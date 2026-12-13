@@ -4296,6 +4296,10 @@ def _match_prior_workflow_baseline(
         legacy_empty_v1110 = _legacy_omitted_empty_ci_p2_json(str(entry.get("v1110_p2_cap_json") or ""))
         if legacy_empty_cur:
             candidates.append(("current-p2-legacy-empty-ci", current_raw_text, {**entry, "p2_cap_json": legacy_empty_cur}, None))
+        if isinstance(entry.get("legacy_ref_p2_cap_json"), str):
+            lref_wf_yaml = str(entry.get("legacy_ref_workflow_run_workflows_yaml") or entry.get("workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"')
+            for lref_p2 in tuple(dict.fromkeys(v for v in (entry["legacy_ref_p2_cap_json"], _legacy_omitted_empty_ci_p2_json(entry["legacy_ref_p2_cap_json"])) if v)):
+                candidates.append(("current-p2-legacy-ref-discovery", current_raw_text, {**entry, "p2_cap_json": lref_p2, "workflow_run_workflows_yaml": lref_wf_yaml}, None))
         for p2_json in disabled_variants:
             candidates.append((
                 "current-p2-disabled",
@@ -4331,6 +4335,15 @@ def _match_prior_workflow_baseline(
             )
             for p2_json in cur_en_variants:
                 candidates.append(("current-p2-enabled", current_raw_text, {**entry, "p2_cap_enabled": True, "p2_cap_json": p2_json, "workflow_run_workflows_yaml": str(entry.get("current_enabled_workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"')}, None))
+        if isinstance(entry.get("legacy_ref_p2_cap_json"), str):
+            lref_wf_yaml = str(entry.get("legacy_ref_workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"')
+            lref_en_variants = (
+                _enabled_p2_cap_json_variants(existing, entry["legacy_ref_p2_cap_json"])
+                if allow_inferred_limit
+                else tuple(dict.fromkeys(v for v in (entry["legacy_ref_p2_cap_json"], _legacy_omitted_empty_ci_p2_json(entry["legacy_ref_p2_cap_json"])) if v))
+            )
+            for p2_json in lref_en_variants:
+                candidates.append(("current-p2-legacy-ref-discovery", current_raw_text, {**entry, "p2_cap_enabled": True, "p2_cap_json": p2_json, "workflow_run_workflows_yaml": lref_wf_yaml}, None))
         for prior_version, prior_raw in priors:
             candidates.append((prior_version, prior_raw, entry, prior_version))
             if prior_version == "v1.11.0" and isinstance(entry.get("v1110_p2_cap_json"), str):

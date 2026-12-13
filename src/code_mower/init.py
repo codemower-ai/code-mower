@@ -1803,7 +1803,7 @@ def _is_unconditional_pr_trigger(on_val: Any) -> bool:
     return isinstance(raw_types, list) and {"opened", "synchronize"}.issubset({t.strip().lower() for t in raw_types if isinstance(t, str)})
 
 
-def _discover_pr_ci_workflows(repo_root: str | Path | None, *, unconditional_only: bool = False, return_paths: bool = False, legacy_v1110: bool = False) -> tuple[str, ...]:
+def _discover_pr_ci_workflows(repo_root: str | Path | None, *, unconditional_only: bool = False, return_paths: bool = False, legacy_v1110: bool = False, legacy_ref_strip: bool = False) -> tuple[str, ...]:
     if repo_root is None:
         return ()
     wf_dir = Path(repo_root) / ".github" / "workflows"
@@ -1817,6 +1817,10 @@ def _discover_pr_ci_workflows(repo_root: str | Path | None, *, unconditional_onl
             continue
         if legacy_v1110:
             if path.suffix not in {".yml", ".yaml"} or path.name.startswith(v1110_skip_prefixes) or path.stem.endswith(("-audit-labeler", "-clear-stale")):
+                continue
+        elif legacy_ref_strip:
+            stripped_name = re.sub(r"^(.+?\.ya?ml)@.*$", r"\1", path.name, flags=re.IGNORECASE)
+            if path.suffix.lower() not in {".yml", ".yaml"} or _is_auxiliary_code_mower_workflow_filename(stripped_name):
                 continue
         elif path.suffix.lower() not in {".yml", ".yaml"} or _is_auxiliary_code_mower_workflow_filename(path.name):
             continue
@@ -1863,6 +1867,8 @@ def _gate_workflow_entry(
     current_enabled_required_ci_workflows: Sequence[str] | None = None,
     v1110_workflow_run_workflows: Sequence[str] = (),
     v1110_required_ci_workflows: Sequence[str] | None = None,
+    legacy_ref_workflow_run_workflows: Sequence[str] | None = None,
+    legacy_ref_required_ci_workflows: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     from .context_contract import normalize_policy
     from .p2_gate_bridge import p2_cap_json_from_config
@@ -1918,6 +1924,14 @@ def _gate_workflow_entry(
         if v1110_p2_json != entry["p2_cap_json"] or v1110_wf_yaml != entry["workflow_run_workflows_yaml"]:
             entry["v1110_p2_cap_json"] = v1110_p2_json
             entry["v1110_workflow_run_workflows_yaml"] = v1110_wf_yaml
+    if legacy_ref_workflow_run_workflows is not None:
+        lref_pr_ci = tuple(dict.fromkeys(w for w in legacy_ref_workflow_run_workflows if w and w != "Code Mower Local CLI Audits"))
+        lref_req_ci = lref_pr_ci if legacy_ref_required_ci_workflows is None else tuple(dict.fromkeys(w for w in legacy_ref_required_ci_workflows if w and w != "Code Mower Local CLI Audits"))
+        lref_p2_json = p2_cap_json_from_config(unfiltered_cfg, owner_decision_label=owner_decision_label, ci_workflows=lref_req_ci)
+        lref_wf_yaml = ", ".join(json.dumps(n) for n in dict.fromkeys(("Code Mower Local CLI Audits", *lref_pr_ci)))
+        if lref_p2_json != entry["p2_cap_json"] or lref_wf_yaml != entry["workflow_run_workflows_yaml"]:
+            entry["legacy_ref_p2_cap_json"] = lref_p2_json
+            entry["legacy_ref_workflow_run_workflows_yaml"] = lref_wf_yaml
     return entry
 
 
@@ -3672,17 +3686,19 @@ def render_init_plan(
             reusable_req_ci_wfs = cur_req_ci_wfs if reusable_p2_enabled else ()
             legacy_ci_wfs = _discover_pr_ci_workflows(repo_root, legacy_v1110=True)
             legacy_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True, legacy_v1110=True)
+            legacy_ref_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True, legacy_ref_strip=True)
             current_p2_json = _p2_cap_json_from_config(
                 config, owner_decision_label=owner_surface["owner_decision_label"], ci_workflows=reusable_req_ci_wfs
             )
             accepted_p2_jsons: list[str] = [current_p2_json]
             if reusable_p2_enabled:
                 from .config import effective_blocker_severities_from_config as _eff_blockers
-                accepted_p2_jsons.append(
-                    _p2_cap_json_from_config(
-                        config, owner_decision_label=owner_surface["owner_decision_label"], ci_workflows=legacy_req_ci_wfs
+                for req_wfs in (legacy_req_ci_wfs, legacy_ref_req_ci_wfs):
+                    accepted_p2_jsons.append(
+                        _p2_cap_json_from_config(
+                            config, owner_decision_label=owner_surface["owner_decision_label"], ci_workflows=req_wfs
+                        )
                     )
-                )
                 if "P2" not in _eff_blockers(config, include_path_escalations=False):
                     legacy_disabled_cfg = {**config, "audit": {**(config.get("audit") or {}), "p2_round_limit": None}}
                     accepted_p2_jsons.append(
@@ -3702,7 +3718,7 @@ def render_init_plan(
                     raw_audit.pop("blocker_severities", None)
                     raw_audit.pop("policy_profile", None)
                     unfiltered_cfg = {**config, "audit": raw_audit}
-                    for req_wfs in (cur_req_ci_wfs, legacy_req_ci_wfs):
+                    for req_wfs in (cur_req_ci_wfs, legacy_req_ci_wfs, legacy_ref_req_ci_wfs):
                         enabled_json = _p2_cap_json_from_config(
                             unfiltered_cfg,
                             owner_decision_label=owner_surface["owner_decision_label"],
@@ -3798,6 +3814,8 @@ def render_init_plan(
             cur_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True)
             v1110_ci_wfs = _discover_pr_ci_workflows(repo_root, legacy_v1110=True)
             v1110_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True, legacy_v1110=True)
+            legacy_ref_ci_wfs = _discover_pr_ci_workflows(repo_root, legacy_ref_strip=True)
+            legacy_ref_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True, legacy_ref_strip=True)
             gate_entry = _gate_workflow_entry(
                 config,
                 selected_lanes,
@@ -3815,6 +3833,8 @@ def render_init_plan(
                 current_enabled_required_ci_workflows=cur_req_ci_wfs if not p2_enabled else None,
                 v1110_workflow_run_workflows=v1110_ci_wfs,
                 v1110_required_ci_workflows=v1110_req_ci_wfs,
+                legacy_ref_workflow_run_workflows=legacy_ref_ci_wfs,
+                legacy_ref_required_ci_workflows=legacy_ref_req_ci_wfs,
             )
         generated_files.append(gate_entry)
 

@@ -447,6 +447,18 @@ class P2GateWiringTests(unittest.TestCase):
             (td / ".github/workflows/code-mower-gate.yml").write_text(legacy_zero_gate, encoding="utf-8")
             z_thin_plan = init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td, reusable_gate_ref="v1.11.1")
             self.assertTrue(any(e["path"] == ".github/workflows/code-mower-gate.yml" for e in z_thin_plan.data["generated_files"]))
+            # codex:3280026304ec7fbf6584: Standalone gate generated before literal .yml@ discovery was fixed upgrades cleanly for both ci_workflows and workflow_run.workflows.
+            (td / ".github/workflows/code-mower-gate.yml@integration.yml").write_text("name: Gate Integration\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
+            lit_entry = next(e for e in init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertIn(".github/workflows/code-mower-gate.yml@integration.yml", json.loads(lit_entry["p2_cap_json"])["ci_workflows"])
+            pre_fix_lit_gate = init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), {**lit_entry, "p2_cap_json": json.dumps({"owner_decision_label": "owner-decision", "p2_followup_issue": "auto", "p2_limit_require_owner": False, "p2_round_limit": 6}, separators=(",", ":"), sort_keys=True), "workflow_run_workflows_yaml": '"Code Mower Local CLI Audits"'})
+            (td / ".github/workflows/code-mower-gate.yml").write_text(pre_fix_lit_gate, encoding="utf-8")
+            rep_lit, rc_lit = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
+            lit_wf = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
+            self.assertTrue(rc_lit == 0 and not rep_lit.get("manual_review") and ".github/workflows/code-mower-gate.yml@integration.yml" in json.loads(lit_wf["env"]["CODE_MOWER_P2_CAP_JSON"])["ci_workflows"] and "Gate Integration" in (lit_wf.get("on") or lit_wf.get(True))["workflow_run"]["workflows"], msg=f"pre-fix .yml@ upgrade failed: {rep_lit}")
+            (td / ".github/workflows/code-mower-gate.yml").write_text(pre_fix_lit_gate, encoding="utf-8")
+            lit_thin_plan = init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td, reusable_gate_ref="v1.11.1")
+            self.assertTrue(any(e["path"] == ".github/workflows/code-mower-gate.yml" and '"Gate Integration"' in e["rendered_text"] for e in lit_thin_plan.data["generated_files"]))
 
     def test_v112_workflow_path_ref_stripping_and_zero_ci_repo_graduation(self) -> None:
         h2 = _sha(2)
@@ -456,10 +468,14 @@ class P2GateWiringTests(unittest.TestCase):
             (".github/workflows/ci.yml@refs/heads/main", ".github/workflows/ci.yml"),
             (".github/workflows/ci.yaml@refs/heads/feat@1", ".github/workflows/ci.yaml"),
             (".github/workflows/ci.yml@refs/heads/branch.yml", ".github/workflows/ci.yml"),
+            (".github/workflows/ci.yml@refs/heads/release.yml@refs/next", ".github/workflows/ci.yml"),
+            (".github/workflows/ci.yml@feat/release.yml", ".github/workflows/ci.yml"),
             (".github/workflows/foo@bar.yml", ".github/workflows/foo@bar.yml"),
             (".github/workflows/foo@bar.yml@refs/tags/v1", ".github/workflows/foo@bar.yml"),
             (".github/workflows/code-mower-gate.yml@integration.yml", ".github/workflows/code-mower-gate.yml@integration.yml"),
             (".github/workflows/code-mower-gate.yml@integration.yml@refs/heads/main", ".github/workflows/code-mower-gate.yml@integration.yml"),
+            (".github/workflows/code-mower-gate.yml@integration.yml@refs/heads/release.yml@refs/next", ".github/workflows/code-mower-gate.yml@integration.yml"),
+            ("owner/repo/.github/workflows/ci.yml@refs/heads/release.yml@refs/next", "owner/repo/.github/workflows/ci.yml"),
             ("dynamic/codeql@refs/heads/main", "dynamic/codeql"),
         ):
             self.assertEqual(p2_gate_bridge._normalize_workflow_path(raw), exp, msg=raw)

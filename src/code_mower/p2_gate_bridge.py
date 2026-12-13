@@ -120,20 +120,15 @@ _CI_OK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _FAIL_CLOSED_FINDINGS = (1, 0, 0, (), (), ())
 _UNSAFE_OWNER_LABEL_CHARS = frozenset({"'", '"', "$", "`"})
 _SAFE_APP_SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?$")
-_WORKFLOW_PATH_REFS_RE = re.compile(r"^(.+\.ya?ml)@refs/.*$", re.IGNORECASE)
-_WORKFLOW_PATH_REF_RE = re.compile(r"^(.+\.ya?ml)@.*$", re.IGNORECASE)
+_WORKFLOW_PATH_RE = re.compile(r"^((?:[^/@]+/[^/@]+/)?\.github/workflows/[^/]+\.ya?ml)(?:@.*)?$", re.IGNORECASE)
 
 
 def _normalize_workflow_path(path: object) -> str:
-    """Strip any trailing GitHub `@<ref>` suffix from an Actions API workflow path."""
+    """Strip any trailing GitHub `@<ref>` suffix from an Actions API workflow path without crossing `/`."""
     text = str(path or "").strip()
     if not text:
         return ""
-    if (match := _WORKFLOW_PATH_REFS_RE.match(text)) is not None:
-        return match.group(1)
-    if text.lower().endswith((".yml", ".yaml")):
-        return text
-    if (match := _WORKFLOW_PATH_REF_RE.match(text)) is not None:
+    if (match := _WORKFLOW_PATH_RE.match(text)) is not None:
         return match.group(1)
     return text.split("@", 1)[0] if "@" in text else text
 
