@@ -95,7 +95,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
             if delta_prompt_section:
                 ids = re.findall(r"^- \[P[0-3]\] `([^`]+)` --", delta_prompt_section, flags=re.MULTILINE)
                 disp = "\n".join(f"RESOLVED: {fid}" for fid in ids)
-                return f"Prior Blocker Dispositions:\n{disp}\nNo merge-blocking regressions found.\n", review_stderr
+                return f"## Prior Blocker Dispositions\n{disp}\n\nNo merge-blocking regressions found.\n", review_stderr
             return "Review prose", review_stderr
         with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(codex_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(codex_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(codex_audit_pr, "preflight_codex_cli", return_value="codex-test"), mock.patch.object(codex_audit_pr, "_fetch_pr_head"), mock.patch.object(codex_audit_pr, "_fetch_base_ref", return_value=b_sha), mock.patch.object(codex_audit_pr, "_build_review_context_diagnostics", return_value=diag), mock.patch.object(codex_audit_pr, "_create_temp_worktree", return_value=self.repo), mock.patch.object(codex_audit_pr, "_remove_worktree"), mock.patch.object(codex_audit_pr, "run_codex_review", side_effect=fake_codex_review), mock.patch.object(codex_audit_pr, "run_codex_verdict_structuring", return_value=(parsed_cx, "{}", "")):
             return codex_audit_pr.audit_pr(cfg_cx, REPO, 42), seen
@@ -352,30 +352,38 @@ class DeltaLiveWiringTests(unittest.TestCase):
         self.assertEqual(verdict_file.read_text(encoding="utf-8"), original_json)
         self.assertEqual([p.name for p in atomic_dir.iterdir()], ["verdict.json"])
 
-        # 6. Round-13: Explicit RESOLVED disposition gate on delta PASS + submodule gitlink (160000) rejection.
+        # 6. Round-13..15: Strict CommonMark ## Prior Blocker Dispositions gate + no delta-on-delta BLOCKED envelope + submodule gitlink (160000) rejection.
         env_opt = de.parse_envelope_marker(r1_opt.comment_body)  # type: ignore[attr-defined]
         assert env_opt is not None
         fid_opt = env_opt.finding_ids[0]
-        r2_ok, s2_ok = self._run("codex", self.head2, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_opt.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, review_prose=f"Prior Blocker Dispositions:\nRESOLVED: {fid_opt}\n")  # type: ignore[attr-defined]
+        r2_ok, s2_ok = self._run("codex", self.head2, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_opt.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, review_prose=f"## Prior Blocker Dispositions\nRESOLVED: {fid_opt}\n")  # type: ignore[attr-defined]
         self.assertEqual((r2_ok.audit_mode, r2_ok.delta_reason_code, len(s2_ok)), ("delta", "ELIGIBLE_DELTA", 1))  # type: ignore[attr-defined]
-        self.assertIn("Prior Blocker Dispositions", s2_ok[0])
-        for bad_prose in ("No blockers found.", f"UNVERIFIED: {fid_opt}\n", f"RESOLVED: {fid_opt}\nSTILL_OPEN: {fid_opt}\n", f"```\nRESOLVED: {fid_opt}\n```\n"):
+        self.assertIn("## Prior Blocker Dispositions", s2_ok[0])
+        for bad_prose in (
+            "No blockers found.",
+            f"RESOLVED: {fid_opt}\n",  # outside ## Prior Blocker Dispositions
+            f"## Prior Blocker Dispositions\n## Summary\nRESOLVED: {fid_opt}\n",  # after next heading
+            f"## Prior Blocker Dispositions\n    RESOLVED: {fid_opt}\n",  # 4-space indented code block
+            f"## Prior Blocker Dispositions\n\tRESOLVED: {fid_opt}\n",  # tab-indented code block
+            f"## Prior Blocker Dispositions\nUNVERIFIED: {fid_opt}\n",
+            f"## Prior Blocker Dispositions\nRESOLVED: {fid_opt}\nSTILL_OPEN: {fid_opt}\n",
+            f"## Prior Blocker Dispositions\n````\n```\nRESOLVED: {fid_opt}\n````\n",  # shorter backtick fence does not close
+            f"## Prior Blocker Dispositions\n````\n~~~~\nRESOLVED: {fid_opt}\n````\n",  # mismatched tilde fence does not close
+        ):
             with self.subTest(bad_prose=bad_prose):
                 r2_fb, s2_fb = self._run("codex", self.head2, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_opt.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, review_prose=bad_prose)  # type: ignore[attr-defined]
                 self.assertEqual((r2_fb.audit_mode, r2_fb.delta_reason_code, len(s2_fb), s2_fb[1]), ("full", "DELTA_DISPOSITION_INCOMPLETE", 2, ""))  # type: ignore[attr-defined]
-        r2_blk, s2_blk = self._run("codex", self.head2, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_opt.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True, review_prose=f"STILL_OPEN: {fid_opt}\n")  # type: ignore[attr-defined]
-        self.assertEqual((r2_blk.audit_mode, r2_blk.verdict, len(s2_blk)), ("delta", "BLOCKED", 1))  # type: ignore[attr-defined]
-        self.assertIn("CODE_MOWER_DELTA_ENVELOPE", r2_blk.comment_body)  # type: ignore[attr-defined]
-        # Round-14: BLOCKED delta reporting a NEW blocker while omitting prior blocker's disposition keeps BLOCKED and withholds CODE_MOWER_DELTA_ENVELOPE.
+        # BLOCKED delta rounds ALWAYS withhold CODE_MOWER_DELTA_ENVELOPE (never chain delta-on-delta envelopes).
         new_blocker = {"severity": "P1", "title": "New regression introduced in fix", "file": "src/app.py", "line": 3, "detail": "New null dereference in fix round."}
-        for bad_blk_prose in ("New regression found in src/app.py:3.", f"UNVERIFIED: {fid_opt}\n", f"STILL_OPEN: {fid_opt}\n"):
-            with self.subTest(bad_blk_prose=bad_blk_prose):
-                r2_unacc, s2_unacc = self._run("codex", self.head2, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_opt.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [new_blocker]), dry_run=True, review_prose=bad_blk_prose)  # type: ignore[attr-defined]
-                self.assertEqual((r2_unacc.audit_mode, r2_unacc.verdict, len(s2_unacc)), ("delta", "BLOCKED", 1))  # type: ignore[attr-defined]
-                self.assertNotIn("CODE_MOWER_DELTA_ENVELOPE", r2_unacc.comment_body)  # type: ignore[attr-defined]
-        # When prior blocker IS explicitly RESOLVED while a new blocker is reported, BLOCKED delta keeps CODE_MOWER_DELTA_ENVELOPE cleanly.
-        r2_acc, _ = self._run("codex", self.head2, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_opt.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [new_blocker]), dry_run=True, review_prose=f"Prior Blocker Dispositions:\nRESOLVED: {fid_opt}\n")  # type: ignore[attr-defined]
-        self.assertIn("CODE_MOWER_DELTA_ENVELOPE", r2_acc.comment_body)  # type: ignore[attr-defined]
+        for blk_findings, blk_prose in (
+            ([_blocker()], f"## Prior Blocker Dispositions\nSTILL_OPEN: {fid_opt}\n"),
+            ([new_blocker], f"## Prior Blocker Dispositions\nRESOLVED: {fid_opt}\n"),
+            ([new_blocker], "New regression found in src/app.py:3."),
+        ):
+            with self.subTest(blk_prose=blk_prose):
+                r2_blk, s2_blk = self._run("codex", self.head2, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_opt.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", blk_findings), dry_run=True, review_prose=blk_prose)  # type: ignore[attr-defined]
+                self.assertEqual((r2_blk.audit_mode, r2_blk.verdict, len(s2_blk)), ("delta", "BLOCKED", 1))  # type: ignore[attr-defined]
+                self.assertNotIn("CODE_MOWER_DELTA_ENVELOPE", r2_blk.comment_body)  # type: ignore[attr-defined]
         _git(self.repo, "checkout", "-b", "submod-delta", self.head1)
         _git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{self.base_sha},deps/submod")
         _git(self.repo, "commit", "-m", "add submodule gitlink")

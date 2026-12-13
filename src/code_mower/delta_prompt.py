@@ -33,8 +33,12 @@ _HEAD_SHA_LINE_RE = re.compile(r"^Head SHA:\s*`([0-9a-f]{40})`\s*$", flags=re.MU
 _ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->", flags=re.IGNORECASE)
 _STRICT_FINDINGS_MARKER_RE = re.compile(r"^<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->$")
 _VALID_FINDINGS_SCHEMAS = frozenset({"codeMower.auditFindings.v1", "code_mower.auditFindings.v1"})
+_DISP_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
+_FENCE_OPEN_BT_RE = re.compile(r"^ {0,3}(`{3,})[^`]*$")
+_FENCE_OPEN_TL_RE = re.compile(r"^ {0,3}(~{3,}).*$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 _DISPOSITION_LINE_RE = re.compile(
-    r"^\s*(?:[-*]\s+)?(?:\*\*)?(RESOLVED|STILL_OPEN|UNVERIFIED)(?:\*\*)?:\s*`?([A-Za-z0-9_:-]+)`?(?:\s.*|[.,;]*)$"
+    r"^ {0,3}(?:[-*]\s+)?(?:\*\*)?(RESOLVED|STILL_OPEN|UNVERIFIED)(?:\*\*)?:\s*`?([A-Za-z0-9_:-]+)`?(?:\s.*|[.,;]*)$"
 )
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _SAFE_GIT_ARGS = (
@@ -571,18 +575,34 @@ def _extract_comment_finding_details(body: str) -> dict[str, str]:
     return {fid: cleaned for fid, raw in raw_details.items() if (cleaned := sanitize_prior_finding_detail(raw))}
 
 
-def _parse_prior_blocker_dispositions(review_text: object) -> tuple[set[str], set[str]] | None:
-    if not isinstance(review_text, str) or not review_text:
-        return None
+def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str]) -> bool:
+    """Return True only when every prior blocking ID has an explicit RESOLVED line inside a Prior Blocker Dispositions heading and none is STILL_OPEN/UNVERIFIED."""
+    expected = {fid for fid in prior_finding_ids if isinstance(fid, str) and fid}
+    if not isinstance(review_text, str) or not review_text or not expected:
+        return False
     resolved: set[str] = set()
     unresolved: set[str] = set()
-    in_fence = False
+    fence_char: str | None = None
+    fence_len = 0
+    in_section = False
     for line in review_text.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith(("```", "~~~")):
-            in_fence = not in_fence
+        if fence_char is not None:
+            close_m = _FENCE_CLOSE_RE.match(line)
+            if close_m is not None and close_m.group(1)[0] == fence_char and len(close_m.group(1)) >= fence_len:
+                fence_char, fence_len = None, 0
             continue
-        if in_fence:
+        if line.startswith(("\t", "    ")):
+            continue
+        open_m = _FENCE_OPEN_BT_RE.match(line) or _FENCE_OPEN_TL_RE.match(line)
+        if open_m is not None:
+            fence_char, fence_len = open_m.group(1)[0], len(open_m.group(1))
+            continue
+        hdr_m = _DISP_HEADING_RE.match(line)
+        if hdr_m is not None:
+            title = hdr_m.group(1).strip().rstrip(":").strip().lower()
+            in_section = title == "prior blocker dispositions"
+            continue
+        if not in_section:
             continue
         match = _DISPOSITION_LINE_RE.match(line)
         if match is None:
@@ -592,30 +612,7 @@ def _parse_prior_blocker_dispositions(review_text: object) -> tuple[set[str], se
             resolved.add(fid)
         else:
             unresolved.add(fid)
-    return resolved, unresolved
-
-
-def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str]) -> bool:
-    """Return True only when every prior blocking ID has an explicit RESOLVED line and none is STILL_OPEN/UNVERIFIED."""
-    expected = {fid for fid in prior_finding_ids if isinstance(fid, str) and fid}
-    parsed = _parse_prior_blocker_dispositions(review_text)
-    if not expected or parsed is None:
-        return False
-    resolved, unresolved = parsed
     return not unresolved and expected.issubset(resolved)
-
-
-def prior_blockers_accounted_for_in_blocked_delta(
-    review_text: object, prior_finding_ids: Iterable[str], current_blocking_finding_ids: Iterable[str],
-) -> bool:
-    """Return True only when every prior blocking ID is explicitly RESOLVED (with no STILL_OPEN/UNVERIFIED) or carried forward in current blocking findings."""
-    expected = {fid for fid in prior_finding_ids if isinstance(fid, str) and fid}
-    carried = {fid for fid in current_blocking_finding_ids if isinstance(fid, str) and fid}
-    parsed = _parse_prior_blocker_dispositions(review_text)
-    if not expected or parsed is None:
-        return False
-    resolved, unresolved = parsed
-    return all((fid in carried) or (fid in resolved and fid not in unresolved) for fid in expected)
 
 
 def _has_submodule_delta(
@@ -703,7 +700,7 @@ def render_delta_prompt_section(
         for f in normalized
     ]
     rule1 = (
-        f"1. Verify whether each prior blocking finding below is resolved at `{current_sha}`. Include a `Prior Blocker Dispositions` section containing one explicit line per prior blocking Finding ID: `RESOLVED: <finding_id>`, `STILL_OPEN: <finding_id>`, or `UNVERIFIED: <finding_id>` (every prior blocking Finding ID must be explicitly marked `RESOLVED: <finding_id>` before a delta `PASS` is accepted). For any unresolved prior blocking finding, also re-report it in review prose as `- [P0|P1|P2|P3] Short title -- path/to/file:<line>` with an explanation below it (the downstream structuring stage converts this prose to JSON and derives deterministic Finding IDs from `(lane, title, file)`). Keep the original title and current repository-relative file path so IDs stay stable, and cite the prior Finding ID in the explanation (especially if renamed)."
+        f"1. Verify whether each prior blocking finding below is resolved at `{current_sha}`. Include a Markdown heading `## Prior Blocker Dispositions` followed by one unindented line per prior blocking Finding ID: `RESOLVED: <finding_id>`, `STILL_OPEN: <finding_id>`, or `UNVERIFIED: <finding_id>` (every prior blocking Finding ID must be explicitly marked `RESOLVED: <finding_id>` under `## Prior Blocker Dispositions` before a delta `PASS` is accepted). For any unresolved prior blocking finding, also re-report it in review prose as `- [P0|P1|P2|P3] Short title -- path/to/file:<line>` with an explanation below it (the downstream structuring stage converts this prose to JSON and derives deterministic Finding IDs from `(lane, title, file)`). Keep the original title and current repository-relative file path so IDs stay stable, and cite the prior Finding ID in the explanation (especially if renamed)."
         if output_format == "prose" else
         f"1. Verify whether each prior blocking finding below is resolved at `{current_sha}`. For any unresolved prior blocking finding, re-report it using the standard JSON verdict schema (`severity`, `title`, `file`, `line`, `detail` -- do not add a `finding_id` key; deterministic Finding IDs are derived by the wrapper from `(lane, title, file)`). Keep the original title and current repository-relative file path so IDs stay stable, and cite the prior Finding ID inside `detail` (especially if renamed)."
     )

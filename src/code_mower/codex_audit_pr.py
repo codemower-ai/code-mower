@@ -2823,20 +2823,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         trailer = STALE_TRAILER
     else:
         normalized_findings = tuple(_normalize_structured_finding(item, lane="codex", roots=worktree_roots) for item in parsed.structured_findings if isinstance(item, dict))
-        blocker_sev_set = frozenset(effective_blockers)
-        current_blocking_ids = [
-            str(item["finding_id"]) for item in normalized_findings
-            if str(item.get("severity") or "").strip().upper() in blocker_sev_set and isinstance(item.get("finding_id"), str) and item["finding_id"]
-        ]
-        suppress_delta_envelope = (
-            delta_plan.is_delta
-            and parsed.verdict == "BLOCKED"
-            and not code_mower_delta_prompt.prior_blockers_accounted_for_in_blocked_delta(
-                review_text,
-                [f.finding_id for f in delta_plan.prior_findings],
-                current_blocking_ids,
-            )
-        )
+        suppress_delta_envelope = delta_plan.is_delta and parsed.verdict != "PASS"
         envelope_marker = "" if (private_evidence_active or bool(context_notice) or suppress_delta_envelope) else code_mower_delta_prompt.build_fresh_envelope_marker(
             base_sha=config.base_ref, head_sha=head_sha_start, policy_digest=current_policy_digest, lane="codex",
             blocker_severities=effective_blockers,

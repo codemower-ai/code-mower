@@ -1990,7 +1990,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         result_verdict = "UNKNOWN"
         trailer = STALE_TRAILER
     else:
-        envelope_marker = "" if (private_context is not None or not current_policy_digest) else code_mower_delta_prompt.build_fresh_envelope_marker(
+        envelope_marker = "" if (private_context is not None or not current_policy_digest or (delta_plan.is_delta and parsed.verdict != "PASS")) else code_mower_delta_prompt.build_fresh_envelope_marker(
             base_sha=config.base_ref, head_sha=head_sha_start, policy_digest=current_policy_digest, lane="claude",
             blocker_severities=effective_blockers,
             findings=tuple(_normalize_structured_finding(item, lane="claude", roots=repo_roots) for item in parsed.findings if isinstance(item, dict)),
