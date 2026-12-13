@@ -725,10 +725,15 @@ def _lane_is_pending_needs_audit(
     )
 
 
-def _is_fresh_pull_request_event() -> bool:
+def _local_audit_request_covered_event(event: Mapping[str, Any], *, needs_label: str) -> bool:
     event_name = (os.environ.get("GITHUB_EVENT_NAME") or "").strip().lower()
     run_attempt = (os.environ.get("GITHUB_RUN_ATTEMPT") or "1").strip()
-    return event_name in {"pull_request", "pull_request_target"} and run_attempt == "1"
+    if event_name not in {"pull_request", "pull_request_target"} or run_attempt != "1":
+        return False
+    if str(event.get("action") or "").strip().lower() not in {"opened", "reopened", "synchronize"}:
+        return False
+    _, _, event_labels = _event_pr_context(dict(event))
+    return any(lbl.strip().lower() == needs_label.strip().lower() for lbl in event_labels)
 
 
 def _default_dispatch_ref(event: dict[str, Any]) -> str:
@@ -910,7 +915,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             decision=result.decision,
             config=config,
         )
-        and (result.requeue_added or not _is_fresh_pull_request_event())
+        and (
+            result.requeue_added
+            or not _local_audit_request_covered_event(event, needs_label=config.needs_label)
+        )
     )
     if should_repo_dispatch:
         is_open = str(pull_request.get("state") or "open").lower() == "open"
@@ -934,6 +942,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 client_payload={
                     "pr_number": issue_number,
                     "head_sha": current_head_sha,
+                    "lane": config.name,
                 },
                 tokens=tokens,
             )

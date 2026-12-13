@@ -17,6 +17,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CODE_MOWER_AGENT_PR_RULES_JSON: "[{\"branch_prefixes\":[\"antigravity/\"],\"builder_label\":\"builder:antigravity\",\"builder_labels\":[\"builder:antigravity\"],\"builder_lane\":\"antigravity\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:claude\",\"builder_labels\":[\"builder:claude\"],\"builder_lane\":\"claude\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:codex\",\"builder_labels\":[\"builder:codex\"],\"builder_lane\":\"codex\"},{\"branch_prefixes\":[\"cursor/\"],\"builder_label\":\"builder:cursor\",\"builder_labels\":[\"builder:cursor\",\"builder:grok-bot\"],\"builder_lane\":\"cursor\"},{\"branch_prefixes\":[\"devin/\"],\"builder_label\":\"builder:devin\",\"builder_labels\":[\"builder:devin\"],\"builder_lane\":\"devin\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:gitar\",\"builder_labels\":[\"builder:gitar\"],\"builder_lane\":\"gitar\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:muse\",\"builder_labels\":[\"builder:muse\"],\"builder_lane\":\"muse\"}]"
   CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON: "[{\"author_lane\":\"codex\",\"blocked\":\"codex-audit-blocked\",\"done\":\"codex-audit-done\",\"id\":\"codex\",\"needs\":\"needs-codex-audit\"},{\"author_lane\":\"claude\",\"blocked\":\"claude-audit-blocked\",\"done\":\"claude-audit-done\",\"id\":\"claude_audit\",\"needs\":\"needs-claude-audit\"}]"
+  CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON: "[\"claude_audit\",\"codex\"]"
   CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR: "true"
   CODE_MOWER_DISPATCH_TOKEN_ENV: "DISPATCH_TOKEN"
 
@@ -97,23 +98,47 @@ jobs:
               if norm_lane(lane.get("author_lane") or lane.get("id")) not in excluded_lanes
           ]
 
+          clear_stale_lanes = {
+              norm_lane(item)
+              for item in json.loads(
+                  os.environ.get("CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON") or "[]"
+              )
+              if norm_lane(item)
+          }
+          action = str(event.get("action") or os.environ.get("PR_ACTION") or "").strip().lower()
+          is_sync = action == "synchronize"
           add_labels = [] if matched_by_label else [match["builder_label"]]
+          remove_labels = []
           lane_guards = []
           for lane in eligible_lanes:
               needs = str(lane.get("needs") or "").strip()
               done = str(lane.get("done") or "").strip()
               blocked = str(lane.get("blocked") or "").strip()
-              existing_any = any(
-                  lbl and lbl.lower() in pr_labels_lower for lbl in (needs, done, blocked)
-              )
-              if needs and not existing_any:
-                  add_labels.append(needs)
-                  lane_guards.append((needs, done, blocked))
+              lane_keys = {norm_lane(lane.get("id")), norm_lane(lane.get("author_lane"))} - {""}
+              has_clear_stale = bool(lane_keys.intersection(clear_stale_lanes))
+              if is_sync and not has_clear_stale:
+                  if needs:
+                      add_labels.append(needs)
+                  for lbl in (done, blocked):
+                      if lbl:
+                          remove_labels.append(lbl)
+              else:
+                  existing_any = any(
+                      lbl and lbl.lower() in pr_labels_lower for lbl in (needs, done, blocked)
+                  )
+                  if needs and not existing_any:
+                      add_labels.append(needs)
+                      lane_guards.append((needs, done, blocked))
           unique_add = list(dict.fromkeys(add_labels))
+          unique_remove = list(dict.fromkeys(remove_labels))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              print(f"has_adds={'true' if unique_add else 'false'}", file=out)
+              print(f"has_adds={'true' if (unique_add or unique_remove) else 'false'}", file=out)
           Path(".code-mower-agent-add-labels.txt").write_text(
               ("\n".join(unique_add) + "\n") if unique_add else "",
+              encoding="utf-8",
+          )
+          Path(".code-mower-agent-remove-labels.txt").write_text(
+              ("\n".join(unique_remove) + "\n") if unique_remove else "",
               encoding="utf-8",
           )
           Path(".code-mower-agent-lane-guards.tsv").write_text(
@@ -215,12 +240,13 @@ jobs:
           }
 
           mapfile -t add_labels < .code-mower-agent-add-labels.txt
+          mapfile -t remove_labels < .code-mower-agent-remove-labels.txt
           current_labels_file="$(mktemp)"
           trap 'rm -f "${current_labels_file:-}"' EXIT
           code_mower_pr_view_labels_retry "${current_labels_file}"
-          # Add missing builder/needs labels only when the lane has neither
-          # needs-* nor a terminal done/blocked label on the live PR; clear-stale
-          # is the sole owner of SHA-aware stale terminal-label removal.
+          # Add missing builder/needs labels first. Lanes with a clear-stale
+          # workflow never remove done/blocked here and guard against live
+          # terminal labels; lanes without clear-stale rearm on synchronize.
           add_args=()
           for label in "${add_labels[@]}"; do
             [ -n "${label}" ] || continue
@@ -245,4 +271,12 @@ jobs:
           if [ "${#add_args[@]}" -gt 0 ]; then
             code_mower_pr_edit_retry "add requested labels" "${add_args[@]}"
           fi
+          for label in "${remove_labels[@]}"; do
+            [ -n "${label}" ] || continue
+            if grep -Fixq -- "${label}" "${current_labels_file}"; then
+              code_mower_pr_edit_retry "remove label ${label}" --remove-label "${label}"
+            else
+              echo "::notice::Label ${label} is already absent; nothing to remove."
+            fi
+          done
           printf '#%s (%s): %s\n' "${PR_NUMBER}" "${PR_ACTION}" "$(paste -sd ', ' .code-mower-agent-add-labels.txt)"

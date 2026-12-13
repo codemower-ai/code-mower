@@ -17,7 +17,7 @@ from unittest import mock
 
 import yaml
 
-from code_mower import clear_stale, config as cm_config, init as cm_init, upgrade
+from code_mower import audit_publication, clear_stale, config as cm_config, init as cm_init, upgrade
 
 ROOT = Path(__file__).resolve().parents[1]
 OLD_SHA = "a" * 40
@@ -30,10 +30,14 @@ _BASH_MAPFILE_SHIM = (
 )
 
 
-def _render_example_agent_labeler(out_dir: Path, *, excludes_author: bool = True) -> str:
+def _render_example_agent_labeler(
+    out_dir: Path, *, excludes_author: bool = True, drop_codex_hygiene: bool = False
+) -> str:
     starter = ROOT / "src/code_mower/templates/code-mower.example.yml"
     cfg = cm_config.load_config(starter)
     cfg["merge_authority_excludes_author"] = excludes_author
+    if drop_codex_hygiene:
+        cfg["lanes"]["codex"].pop("review_hygiene", None)
     plan = cm_init.render_init_plan(
         cfg, profile_id="recommended", config_path=str(starter),
         package_command="code-mower", repo_root=ROOT,
@@ -69,6 +73,7 @@ def _run_agent_plan_step(
             "GITHUB_OUTPUT": str(output_path),
             "CODE_MOWER_AGENT_PR_RULES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_RULES_JSON"],
             "CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON"],
+            "CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON"],
             "CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR": parsed["env"]["CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR"],
         },
         capture_output=True, text=True, check=False,
@@ -86,11 +91,15 @@ def _run_agent_apply_step(
     *,
     current_labels: list[str],
     add_labels: list[str],
+    remove_labels: list[str] = (),
     lane_guards: list[tuple[str, str, str]],
     tmp_dir: Path,
 ) -> list[list[str]]:
     apply_script = yaml.safe_load(workflow_text)["jobs"]["label"]["steps"][1]["run"]
     (tmp_dir / ".code-mower-agent-add-labels.txt").write_text(("\n".join(add_labels) + "\n") if add_labels else "", "utf-8")
+    (tmp_dir / ".code-mower-agent-remove-labels.txt").write_text(
+        ("\n".join(remove_labels) + "\n") if remove_labels else "", "utf-8"
+    )
     (tmp_dir / ".code-mower-agent-lane-guards.tsv").write_text(
         "".join(f"{n}\t{d}\t{b}\n" for n, d, b in lane_guards), "utf-8"
     )
@@ -127,7 +136,6 @@ class SyncRace1264Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root_tmp = Path(tmp)
             workflow_text = _render_example_agent_labeler(root_tmp / "generated")
-            self.assertNotIn("--remove-label", workflow_text)
             self.assertEqual(
                 yaml.safe_load(workflow_text)["jobs"]["label"]["steps"][1]["if"],
                 "steps.plan.outputs.matched == 'true' && steps.plan.outputs.has_adds == 'true'",
@@ -162,6 +170,29 @@ class SyncRace1264Tests(unittest.TestCase):
                                      (matched, lane, want_add))
                     if matched == "true":
                         self.assertEqual(outputs["has_adds"], "true" if want_add else "false")
+
+            # A lane WITHOUT review_hygiene (no clear-stale workflow) still rearms on synchronize,
+            # while a lane WITH review_hygiene delegates stale terminal removal to clear-stale.
+            wf_no_hyg = _render_example_agent_labeler(root_tmp / "generated-no-hyg", drop_codex_hygiene=True)
+            self.assertEqual(
+                json.loads(yaml.safe_load(wf_no_hyg)["env"]["CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON"]),
+                ["claude_audit"],
+            )
+            no_hyg_dir = root_tmp / "sync_no_hygiene"
+            no_hyg_dir.mkdir()
+            outputs, add_labels = _run_agent_plan_step(
+                wf_no_hyg,
+                branch="agy/unified-executive",
+                pr_labels=["builder:antigravity", "codex-audit-done", "claude-audit-done"],
+                tmp_dir=no_hyg_dir,
+                action="synchronize",
+            )
+            rem_file = no_hyg_dir / ".code-mower-agent-remove-labels.txt"
+            rem_labels = [x for x in rem_file.read_text("utf-8").splitlines() if x]
+            self.assertEqual(
+                (outputs["matched"], outputs["has_adds"], add_labels, rem_labels),
+                ("true", "true", ["needs-codex-audit"], ["codex-audit-done", "codex-audit-blocked"]),
+            )
 
             # When merge_authority_excludes_author is false, builder's own audit lane stays eligible.
             wf_no_excl = _render_example_agent_labeler(root_tmp / "generated-no-excl", excludes_author=False)
@@ -275,34 +306,87 @@ class SyncRace1264Tests(unittest.TestCase):
             self.assertEqual(
                 parsed["jobs"]["request"]["concurrency"],
                 {
-                    "group": "code-mower-local-audit-request-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}",
+                    "group": "code-mower-local-audit-request-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}-${{ github.event.action == 'labeled' && github.event.label.name || 'all' }}",
                     "cancel-in-progress": True,
                 },
             )
+        # prepare_review accepts optional lane in ("", "claude", "codex") and rejects bogus lanes;
+        # self-hosted-local-audit filters steps and isolates non-matching lane concurrency.
+        class _StubIO:
+            repo = "owner/repo"
+            def request(self, path):
+                if path == "":
+                    return {"id": 1, "default_branch": "main"}
+                return {
+                    "number": 117,
+                    "state": "open",
+                    "head": {"sha": CURRENT_SHA, "repo": {"id": 1}},
+                    "base": {"ref": "main", "repo": {"id": 1}},
+                }
+        pr_env = {
+            "GITHUB_EVENT_NAME": "repository_dispatch",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_WORKFLOW_REF": f"owner/repo/{audit_publication.SOURCE_WORKFLOW}@refs/heads/main",
+            "GITHUB_RUN_ATTEMPT": "1",
+        }
+        for valid_lane in ("codex", "claude", ""):
+            res_lane = audit_publication.prepare_review(
+                {"action": "code-mower-local-review", "repository": {"id": 1},
+                 "client_payload": {"pr_number": 117, "head_sha": CURRENT_SHA, "lane": valid_lane}},
+                pr_env, _StubIO(),
+            )
+            self.assertEqual(res_lane["lane"], valid_lane)
+        with self.assertRaises(audit_publication.Refused):
+            audit_publication.prepare_review(
+                {"action": "code-mower-local-review", "repository": {"id": 1},
+                 "client_payload": {"pr_number": 117, "head_sha": CURRENT_SHA, "lane": "bogus"}},
+                pr_env, _StubIO(),
+            )
+        for rel_path in (
+            "src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2",
+            ".github/workflows/local-cli-audit.yml",
+        ):
+            raw = (ROOT / rel_path).read_text("utf-8")
+            self.assertIn("requested_lane:", raw, rel_path)
+            self.assertIn("needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane", raw, rel_path)
+
         repo_argv = [
             "--lane", "claude", "--repo", "owner/repo", "--pr", "117", "--head-sha", CURRENT_SHA,
             "--repository-dispatch-event", "code-mower-local-review", "--json",
         ]
-        for dedup_case, env_extra, lbls, want_dispatch in (
-            ("fresh_pr_already_pending_deduped", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"}, ["needs-claude-audit"], False),
-            ("fresh_pr_requeue_added_dispatches", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"}, ["claude-audit-done"], True),
-            ("rerun_attempt2_pending_recovers", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "2"}, ["needs-claude-audit"], True),
-            ("manual_workflow_dispatch_pending", {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"}, ["needs-claude-audit"], True),
+        for dedup_case, env_extra, ev_lbls, live_lbls, want_dispatch in (
+            ("fresh_pr_already_pending_deduped", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"},
+             ["needs-claude-audit"], ["needs-claude-audit"], False),
+            ("fresh_pr_event_lacked_needs_still_dispatches", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"},
+             ["claude-audit-done"], ["needs-claude-audit"], True),
+            ("fresh_pr_requeue_added_dispatches", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"},
+             ["claude-audit-done"], ["claude-audit-done"], True),
+            ("rerun_attempt2_pending_recovers", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "2"},
+             ["needs-claude-audit"], ["needs-claude-audit"], True),
+            ("manual_workflow_dispatch_pending", {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"},
+             [], ["needs-claude-audit"], True),
         ):
-            with self.subTest(dedup=dedup_case):
-                dispatched: list[str] = []
+            with self.subTest(dedup=dedup_case), tempfile.TemporaryDirectory() as ev_tmp:
+                dispatched: list[dict] = []
+                ev_path = Path(ev_tmp) / "ev.json"
+                ev_path.write_text(json.dumps({
+                    "action": "synchronize",
+                    "pull_request": {"number": 117, "head": {"sha": CURRENT_SHA}, "labels": [{"name": n} for n in ev_lbls]},
+                }), encoding="utf-8")
                 with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", **env_extra}, clear=False), \
                         mock.patch.object(clear_stale, "fetch_pull_request", return_value=base_pr), \
-                        mock.patch.object(clear_stale, "fetch_issue_labels", return_value=lbls), \
+                        mock.patch.object(clear_stale, "fetch_issue_labels", return_value=live_lbls), \
                         mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
                         mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=()), \
                         mock.patch.object(clear_stale, "apply_label_decision"), \
-                        mock.patch.object(clear_stale, "dispatch_repository_event", side_effect=lambda *_a, _d=dispatched, **_k: _d.append("dispatch")):
+                        mock.patch.object(clear_stale, "dispatch_repository_event", side_effect=lambda *_a, client_payload, _d=dispatched, **_k: _d.append(client_payload)):
                     out = io.StringIO()
                     with redirect_stdout(out):
-                        rc = clear_stale.main(repo_argv)
+                        rc = clear_stale.main([*repo_argv, "--event-path", str(ev_path)])
                 self.assertEqual((rc, json.loads(out.getvalue())["dispatch_requested"], bool(dispatched)),
                                  (0, want_dispatch, want_dispatch))
+                if want_dispatch:
+                    self.assertEqual(dispatched[0]["lane"], "claude")
 
     def test_v1110_and_v1111_workflows_upgrade_cleanly(self) -> None:
         pkg_root = ROOT / "src" / "code_mower"
@@ -317,9 +401,13 @@ class SyncRace1264Tests(unittest.TestCase):
         stale_priors = dict(upgrade._reconstruct_prior_workflow_templates(
             "review-clear-stale.yml.j2", (wf_dir / "review-clear-stale.yml.j2").read_text("utf-8"), baselines
         ))
+        audit_priors = dict(upgrade._reconstruct_prior_workflow_templates(
+            "self-hosted-local-audit.yml.j2", (wf_dir / "self-hosted-local-audit.yml.j2").read_text("utf-8"), baselines
+        ))
         self.assertIn("v1.11.0", agent_priors)
         self.assertTrue({"v1.11.0", "v1.6.2"}.issubset(req_priors))
         self.assertTrue({"v1.11.0", "v1.8.0", "v1.6.1"}.issubset(stale_priors))
+        self.assertTrue({"v1.11.0", "v1.6.2"}.issubset(audit_priors))
         with tempfile.TemporaryDirectory() as tmp:
             repo, stage = Path(tmp) / "repo", Path(tmp) / "stage"
             repo.mkdir()
@@ -342,6 +430,7 @@ class SyncRace1264Tests(unittest.TestCase):
                 (".github/workflows/code-mower-agent-pr-labeler.yml", agent_priors["v1.11.0"]),
                 (".github/workflows/local-audit-request.yml", req_priors["v1.11.0"]),
                 (".github/workflows/codex-clear-stale.yml", stale_priors["v1.11.0"]),
+                (".github/workflows/local-cli-audit.yml", audit_priors["v1.11.0"]),
             )
             heads = {rel: (repo / rel).read_text("utf-8") for rel, _ in targets}
             for rel, prior_raw in targets:

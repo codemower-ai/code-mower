@@ -15,7 +15,7 @@ jobs:
       ((__LOCAL_AUDIT_LABEL_MATCH__) || (__LOCAL_AUDIT_LABEL_CONTAINS__))
     runs-on: ubuntu-latest
     concurrency:
-      group: {% raw %}code-mower-local-audit-request-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}{% endraw %}
+      group: {% raw %}code-mower-local-audit-request-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}-${{ github.event.action == 'labeled' && github.event.label.name || 'all' }}{% endraw %}
       cancel-in-progress: true
     steps:
       - name: Check optional GitHub App token configuration
@@ -43,8 +43,21 @@ jobs:
           GH_TOKEN: {% raw %}${{ steps.app-token.outputs.token || github.token }}{% endraw %}
           PR_NUMBER: {% raw %}${{ github.event.pull_request.number }}{% endraw %}
           PR_HEAD_SHA: {% raw %}${{ github.event.pull_request.head.sha }}{% endraw %}
+          PR_ACTION: {% raw %}${{ github.event.action }}{% endraw %}
+          PR_EVENT_LABEL: {% raw %}${{ github.event.label.name || '' }}{% endraw %}
+          LOCAL_AUDIT_LANE_LABELS_JSON: __LOCAL_AUDIT_LANE_LABELS_JSON__
         run: |
           set -euo pipefail
-          jq -n --argjson number "$PR_NUMBER" --arg head "$PR_HEAD_SHA" \
-            '{event_type:"code-mower-local-review",client_payload:{pr_number:$number,head_sha:$head}}' |
-            gh api "repos/${GITHUB_REPOSITORY}/dispatches" --input -
+          requested_lane=""
+          if [ "${PR_ACTION}" = "labeled" ] && [ -n "${PR_EVENT_LABEL}" ]; then
+            requested_lane="$(jq -r --arg lbl "${PR_EVENT_LABEL}" '.[$lbl] // ""' <<< "${LOCAL_AUDIT_LANE_LABELS_JSON}")"
+          fi
+          if [ -n "${requested_lane}" ]; then
+            jq -n --argjson number "$PR_NUMBER" --arg head "$PR_HEAD_SHA" --arg lane "$requested_lane" \
+              '{event_type:"code-mower-local-review",client_payload:{pr_number:$number,head_sha:$head,lane:$lane}}' |
+              gh api "repos/${GITHUB_REPOSITORY}/dispatches" --input -
+          else
+            jq -n --argjson number "$PR_NUMBER" --arg head "$PR_HEAD_SHA" \
+              '{event_type:"code-mower-local-review",client_payload:{pr_number:$number,head_sha:$head}}' |
+              gh api "repos/${GITHUB_REPOSITORY}/dispatches" --input -
+          fi

@@ -279,7 +279,7 @@ class ClearStaleTests(unittest.TestCase):
             calls,
             [
                 ("apply", "needs-codex-audit"),
-                ("dispatch", ("owner/repo", "code-mower-local-review", {"pr_number": 42, "head_sha": CURRENT_SHA})),
+                ("dispatch", ("owner/repo", "code-mower-local-review", {"pr_number": 42, "head_sha": CURRENT_SHA, "lane": "codex"})),
             ],
         )
 
@@ -324,18 +324,31 @@ class ClearStaleTests(unittest.TestCase):
                 "body": f"Head SHA: `{CURRENT_SHA}`\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->",
             }
         ]
-        for label, env_extra, current_labels, comments, expect_dispatch, expect_calls in (
+        import tempfile
+
+        for label, env_extra, event_labels, current_labels, comments, expect_dispatch, expect_calls in (
             (
                 "fresh_pr_push_while_needs_present_deduped",
                 {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"},
+                ["needs-codex-audit"],
                 ["needs-codex-audit"],
                 [],
                 False,
                 [],
             ),
             (
+                "fresh_pr_event_lacked_needs_still_dispatches",
+                {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"},
+                ["codex-audit-done"],
+                ["needs-codex-audit"],
+                [],
+                True,
+                ["dispatch"],
+            ),
+            (
                 "fresh_pr_already_needs_with_stale_terminal_deduped",
                 {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"},
+                ["needs-codex-audit", "codex-audit-done"],
                 ["needs-codex-audit", "codex-audit-done"],
                 [],
                 False,
@@ -345,6 +358,7 @@ class ClearStaleTests(unittest.TestCase):
                 "rerun_while_needs_present",
                 {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "2"},
                 ["needs-codex-audit"],
+                ["needs-codex-audit"],
                 [],
                 True,
                 ["dispatch"],
@@ -352,6 +366,7 @@ class ClearStaleTests(unittest.TestCase):
             (
                 "manual_dispatch_already_needs_with_stale_terminal",
                 {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"},
+                [],
                 ["needs-codex-audit", "codex-audit-done"],
                 [],
                 True,
@@ -362,6 +377,7 @@ class ClearStaleTests(unittest.TestCase):
                 {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"},
                 [],
                 [],
+                [],
                 False,
                 [],
             ),
@@ -369,13 +385,26 @@ class ClearStaleTests(unittest.TestCase):
                 "current_head_terminal",
                 {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"},
                 ["codex-audit-done"],
+                ["codex-audit-done"],
                 current_pass_comment,
                 False,
                 [],
             ),
         ):
-            with self.subTest(state=label):
+            with self.subTest(state=label), tempfile.TemporaryDirectory() as ev_tmp:
                 calls.clear()
+                ev_path = Path(ev_tmp) / "event.json"
+                ev_path.write_text(
+                    json.dumps({
+                        "action": "synchronize",
+                        "pull_request": {
+                            "number": 42,
+                            "head": {"sha": CURRENT_SHA},
+                            "labels": [{"name": n} for n in event_labels],
+                        },
+                    }),
+                    encoding="utf-8",
+                )
                 with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", **env_extra}, clear=False), \
                         mock.patch.object(clear_stale, "fetch_pull_request", return_value=base_pr), \
                         mock.patch.object(clear_stale, "fetch_issue_labels", return_value=current_labels), \
@@ -390,6 +419,7 @@ class ClearStaleTests(unittest.TestCase):
                             "--repo", "owner/repo",
                             "--pr", "42",
                             "--head-sha", CURRENT_SHA,
+                            "--event-path", str(ev_path),
                             "--repository-dispatch-event", "code-mower-local-review",
                             "--json",
                         ])
