@@ -344,6 +344,24 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual((cmd[cmd.index("--output-format") + 1], cmd[cmd.index("--model") + 1]), ("json", "gemini-4-neon-high"))
             self.assertNotEqual(Path(str(captured["cwd"])).resolve(), repo.resolve())
 
+            # Multi-lane comparison metrics include Antigravity (2-lane and 3-lane).
+            def multi_runner(req: preflight.PreflightLaneRequest) -> dict:
+                if req.lane == "claude":
+                    return {"verdict": "blocked", "findings": [{"severity": "P1", "file": "big.txt", "line": 10, "title": "Shared with AGY"}]}
+                if req.lane == "antigravity":
+                    return {"verdict": "blocked", "findings": [
+                        {"severity": "P1", "file": "big.txt", "line": 12, "title": "Shared with Claude"},
+                        {"severity": "P2", "file": "big.txt", "line": 40, "title": "AGY unique"},
+                    ]}
+                return {"verdict": "blocked", "findings": [{"severity": "P1", "file": "big.txt", "line": 80, "title": "Codex unique"}]}
+
+            rep2 = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=multi_runner)
+            self.assertEqual((rep2.cross_vendor["comparable_commits"], rep2.cross_vendor["both"], rep2.cross_vendor["claude_only"], rep2.cross_vendor["antigravity_only"]), (1, 1, 0, 1))
+            self.assertEqual(rep2.cross_vendor["pairs"]["antigravity_vs_claude"], {"comparable_commits": 1, "both": 1, "antigravity_only": 1, "claude_only": 0})
+            rep3 = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=multi_runner)
+            self.assertEqual((rep3.cross_vendor["comparable_commits"], rep3.cross_vendor["both"], rep3.cross_vendor["claude_only"], rep3.cross_vendor["codex_only"], rep3.cross_vendor["antigravity_only"]), (1, 1, 0, 1, 1))
+            self.assertIn("antigravity_only=1", replay.render_replay_text(rep3))
+
 
 if __name__ == "__main__":
     unittest.main()

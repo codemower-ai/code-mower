@@ -66,7 +66,7 @@ class ReplayReport:
     commits_skipped_oversized: int
     severity_counts: dict[str, int]
     findings_total: int
-    cross_vendor: dict[str, int]
+    cross_vendor: dict[str, Any]
     commits: tuple[dict[str, Any], ...]
     def to_dict(self) -> dict[str, Any]: return {**(d := asdict(self)), "lanes": list(d["lanes"]), "commits": list(d["commits"])}
     def to_json(self) -> str: return json.dumps(self.to_dict(), indent=2, sort_keys=True)
@@ -238,25 +238,72 @@ def _build_prompt(commit: ReplayCommit, lane: str) -> str:
     hdr = f"You are running a read-only local {lane} retroactive diff-only replay audit for {commit.base_sha[:12]}..{commit.sha[:12]}.\nDo not edit files or run mutating commands. Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
     return f"{hdr}\n{doctrine}\n\n```diff\n{commit.diff_text}\n```\n" if doctrine else f"{hdr}\n```diff\n{commit.diff_text}\n```\n"
 
-def _match_cross_vendor(claude_items: Sequence[Mapping[str, Any]], codex_items: Sequence[Mapping[str, Any]]) -> tuple[int, int, int]:
-    def _dedup(items: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-        seen: set[tuple[str, int, str, str]] = set()
-        return [f for f in items if (k := (str(f["file"]), int(f["line"]), str(f["severity"]), str(f["title"]))) not in seen and not seen.add(k)]
-    c_list, x_list = _dedup(claude_items), _dedup(codex_items)
-    by_file: tuple[dict[str, list[int]], dict[str, list[int]]] = ({}, {})
-    for bucket, items in zip(by_file, (c_list, x_list), strict=True):
-        for f in items:
+def _dedup_findings(items: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    seen: set[tuple[str, int, str, str]] = set()
+    return [
+        f
+        for f in items
+        if (k := (str(f["file"]), int(f["line"]), str(f["severity"]), str(f["title"]))) not in seen and not seen.add(k)
+    ]
+
+
+def _match_pair_indices(
+    left_items: Sequence[Mapping[str, Any]], right_items: Sequence[Mapping[str, Any]]
+) -> list[tuple[int, int]]:
+    by_file: tuple[dict[str, list[tuple[int, int]]], dict[str, list[tuple[int, int]]]] = ({}, {})
+    for bucket, items in zip(by_file, (left_items, right_items), strict=True):
+        for idx, f in enumerate(items):
             if f["file"] != audit_publication.REDACTED_PATH and int(f["line"]) > 0:
-                bucket.setdefault(str(f["file"]), []).append(int(f["line"]))
-    both = 0
-    for path, cl in by_file[0].items():
-        cl, xl, i, j = sorted(cl), sorted(by_file[1].get(path, ())), 0, 0
-        while i < len(cl) and j < len(xl):
-            if abs(cl[i] - xl[j]) <= LINE_TOLERANCE:
-                both, i, j = both + 1, i + 1, j + 1
+                bucket.setdefault(str(f["file"]), []).append((int(f["line"]), idx))
+    matches: list[tuple[int, int]] = []
+    for path, left_entries in by_file[0].items():
+        left_s = sorted(left_entries)
+        right_s = sorted(by_file[1].get(path, ()))
+        i = j = 0
+        while i < len(left_s) and j < len(right_s):
+            if abs(left_s[i][0] - right_s[j][0]) <= LINE_TOLERANCE:
+                matches.append((left_s[i][1], right_s[j][1]))
+                i, j = i + 1, j + 1
             else:
-                i, j = (i + 1, j) if cl[i] < xl[j] else (i, j + 1)
+                i, j = (i + 1, j) if left_s[i][0] < right_s[j][0] else (i, j + 1)
+    return matches
+
+
+def _match_cross_vendor(claude_items: Sequence[Mapping[str, Any]], codex_items: Sequence[Mapping[str, Any]]) -> tuple[int, int, int]:
+    c_list, x_list = _dedup_findings(claude_items), _dedup_findings(codex_items)
+    both = len(_match_pair_indices(c_list, x_list))
     return both, len(c_list) - both, len(x_list) - both
+
+
+def _match_multi_vendor(
+    succeeded: Mapping[str, Sequence[Mapping[str, Any]]], lanes: Sequence[str]
+) -> tuple[int, dict[str, int]]:
+    deduped = {ln: _dedup_findings(succeeded[ln]) for ln in lanes}
+    matched_by_lane: dict[str, set[int]] = {ln: set() for ln in lanes}
+    parent: dict[tuple[str, int], tuple[str, int]] = {}
+
+    def _find(x: tuple[str, int]) -> tuple[str, int]:
+        while parent.get(x, x) != x:
+            p = parent[x]
+            parent[x] = parent.get(p, p)
+            x = parent[x]
+        return x
+
+    def _union(a: tuple[str, int], b: tuple[str, int]) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for idx_a, lane_a in enumerate(lanes):
+        for lane_b in lanes[idx_a + 1 :]:
+            for ia, ib in _match_pair_indices(deduped[lane_a], deduped[lane_b]):
+                matched_by_lane[lane_a].add(ia)
+                matched_by_lane[lane_b].add(ib)
+                _union((lane_a, ia), (lane_b, ib))
+
+    shared_roots = {_find((ln, i)) for ln, idxs in matched_by_lane.items() for i in idxs}
+    unique_only = {ln: len(deduped[ln]) - len(matched_by_lane[ln]) for ln in lanes}
+    return len(shared_roots), unique_only
 
 
 def run_replay(
@@ -272,6 +319,14 @@ def run_replay(
     top, safe_ref, commits = _collect_commits_with_root(repo_root, last=last, ref=ref, max_diff_bytes=max_diff_bytes)
     invoke, sev_counts = (default_replay_lane_runner if runner is None else runner), {s: 0 for s in audit_publication.FINDING_SEVERITIES}
     ok_n = err_n = skip_n = both_n = claude_n = codex_n = comp_n = 0
+    include_generalized = "antigravity" in selected
+    ordered_selected = tuple(sorted(selected))
+    pair_stats: dict[str, dict[str, int]] = {
+        f"{a}_vs_{b}": {"comparable_commits": 0, "both": 0, f"{a}_only": 0, f"{b}_only": 0}
+        for i, a in enumerate(ordered_selected)
+        for b in ordered_selected[i + 1 :]
+    }
+    multi_unique: dict[str, int] = {ln: 0 for ln in selected}
     rows: list[dict[str, Any]] = []
     for c in commits:
         base = {"sha": c.sha, "parents": list(c.parents), "subject": c.subject, "files": list(c.files), "diff_bytes": c.diff_bytes, "truncated": c.truncated}
@@ -304,11 +359,37 @@ def run_replay(
                 sev_counts[f["severity"]] += 1
             lane_rows.append({"status": "ok", **payload})
         err_n, ok_n, status = (err_n + 1, ok_n, "error") if had_err else (err_n, ok_n + 1, "ok")
-        if "claude" in succeeded and "codex" in succeeded:
+        if include_generalized:
+            succeeded_lanes = [ln for ln in selected if ln in succeeded]
+            if len(succeeded_lanes) >= 2:
+                shared_c, uniq_c = _match_multi_vendor(succeeded, succeeded_lanes)
+                comp_n, both_n = comp_n + 1, both_n + shared_c
+                for ln, cnt in uniq_c.items():
+                    multi_unique[ln] += cnt
+                for i, a in enumerate(ordered_selected):
+                    for b in ordered_selected[i + 1 :]:
+                        if a in succeeded and b in succeeded:
+                            pb, pa, pb_only = _match_cross_vendor(succeeded[a], succeeded[b])
+                            entry = pair_stats[f"{a}_vs_{b}"]
+                            entry["comparable_commits"] += 1
+                            entry["both"] += pb
+                            entry[f"{a}_only"] += pa
+                            entry[f"{b}_only"] += pb_only
+        elif "claude" in succeeded and "codex" in succeeded:
             b, co, xo = _match_cross_vendor(succeeded["claude"], succeeded["codex"])
             comp_n, both_n, claude_n, codex_n = comp_n + 1, both_n + b, claude_n + co, codex_n + xo
         rows.append({**base, "status": status, "lanes": lane_rows, "findings_total": c_total})
-    return ReplayReport(REPLAY_SCHEMA, safe_ref, selected, dry_run, True, "none" if dry_run else "selected_vendor_clis", last, len(commits), ok_n, err_n, skip_n, sev_counts, sum(sev_counts.values()), {"comparable_commits": comp_n, "both": both_n, "claude_only": claude_n, "codex_only": codex_n}, tuple(rows))
+    cross_vendor: dict[str, Any] = (
+        {
+            "comparable_commits": comp_n,
+            "both": both_n,
+            **{f"{ln}_only": multi_unique[ln] for ln in selected},
+            "pairs": pair_stats,
+        }
+        if include_generalized
+        else {"comparable_commits": comp_n, "both": both_n, "claude_only": claude_n, "codex_only": codex_n}
+    )
+    return ReplayReport(REPLAY_SCHEMA, safe_ref, selected, dry_run, True, "none" if dry_run else "selected_vendor_clis", last, len(commits), ok_n, err_n, skip_n, sev_counts, sum(sev_counts.values()), cross_vendor, tuple(rows))
 
 
 def render_replay_text(report: ReplayReport) -> str:
@@ -332,7 +413,9 @@ def render_replay_text(report: ReplayReport) -> str:
             if ln.get("findings_truncated"):
                 lines.append(f"      ... ({int(ln.get('findings_total', 0)) - len(ln['findings'])} additional finding(s) omitted from display)")
     sc, cv = report.severity_counts, report.cross_vendor
-    lines.extend(["", f"Findings: P0={sc['P0']}, P1={sc['P1']}, P2={sc['P2']}, P3={sc['P3']} (total={report.findings_total})", f"Cross-vendor unique catches ({cv['comparable_commits']} comparable commit(s)): both={cv['both']}, claude_only={cv['claude_only']}, codex_only={cv['codex_only']}"])
+    only_parts = [f"{k}={cv[k]}" for k in cv if k.endswith("_only")]
+    cv_summary = ", ".join([f"both={cv['both']}", *only_parts])
+    lines.extend(["", f"Findings: P0={sc['P0']}, P1={sc['P1']}, P2={sc['P2']}, P3={sc['P3']} (total={report.findings_total})", f"Cross-vendor unique catches ({cv['comparable_commits']} comparable commit(s)): {cv_summary}"])
     return "\n".join(lines) + "\n"
 
 
