@@ -4633,8 +4633,6 @@ def _fetch_conflict_remediation_values(
                 scopes[name] = "repo"
         elif is_org_repo and isinstance(detail, Mapping) and detail.get("http_status") == 404:
             missing_for_org.append(name)
-            if name != owner_var:
-                scopes[name] = "org"
     if missing_for_org and hasattr(doctor_trusted_authors, "_probe_org_inherited_variables"):
         try:
             org_found, _ = doctor_trusted_authors._probe_org_inherited_variables(
@@ -4670,11 +4668,19 @@ def _format_bot_authors_upgrade_warning(
         org_name = slug.split("/", 1)[0]
         owners_norm = {login.strip().lower() for login in human_owners if login.strip()}
         for var_name in conflicts:
-            if scopes_map.get(var_name) == "org":
+            scope = scopes_map.get(var_name)
+            if scope == "org":
                 host_prefix = f"GH_HOST={valid_host} " if valid_host else ""
                 cmd_prefix = f"{host_prefix}gh variable set {var_name} --org {org_name}"
-            else:
+            elif scope == "repo":
                 cmd_prefix = f"gh variable set {var_name} --repo {repo_target}"
+            else:
+                fix_parts.append(
+                    f"inspect repository and organization Actions variables for {repo_target} to confirm where "
+                    f"{var_name} is defined, then remove the human owner login at that scope (preserving any "
+                    f'dedicated reviewer accounts, or set "github-actions[bot]" if none remain)'
+                )
+                continue
             raw_val = values_map.get(var_name)
             if isinstance(raw_val, str) and owners_norm:
                 entries = [entry.strip() for entry in raw_val.split(",") if entry.strip()]

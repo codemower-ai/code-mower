@@ -3940,14 +3940,31 @@ class UpgradeTests(unittest.TestCase):
                 self.assertIn('GH_HOST=ghe.example.com gh variable set CODEX_BOT_AUTHORS --org acme --body "codex-audit-bot[bot]"', org_warnings[0])
                 self.assertNotIn("CODEX_BOT_AUTHORS --repo", org_warnings[0])
 
-            # When current variable values are unavailable, emit safe manual guidance instead of clobbering.
+            # When variable scope cannot be verified (e.g. 403 or unconfirmed org lookup), emit manual guidance without --repo/--org write commands.
             with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
                     patch.object(upgrade, "_resolve_github_remote", return_value=("github.com", "owner/repo")), \
                     patch.object(doctor_github_api, "_github_api_json", side_effect=lambda _g, ep, **_k: ({"owner": {"type": "User", "login": "owner"}}, {}) if ep == "repos/owner/repo" else (None, {"http_status": 403})), \
                     patch.object(doctor_trusted_authors, "check_trusted_bot_authors_human_owner", return_value=fail_check):
                 manual_rep, manual_code = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True)
                 self.assertEqual(manual_code, upgrade.EXIT_OK)
-                self.assertTrue(any("preserving any dedicated reviewer accounts" in w and "--repo github.com/owner/repo" in w for w in manual_rep["warnings"]))
+                self.assertEqual(len(manual_rep["warnings"]), 1)
+                manual_warn = manual_rep["warnings"][0]
+                self.assertIn("inspect repository and organization Actions variables for github.com/owner/repo", manual_warn)
+                self.assertIn("preserving any dedicated reviewer accounts", manual_warn)
+                self.assertNotIn("gh variable set", manual_warn)
+                self.assertNotIn("--repo", manual_warn)
+                self.assertNotIn("--org", manual_warn)
+
+            with patch.dict(os.environ, {"GH_HOST": "ghe.example.com"}, clear=False), \
+                    patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
+                    patch.object(upgrade, "_resolve_github_remote", return_value=("ghe.example.com", "acme/repo")), \
+                    patch.object(doctor_github_api, "_github_api_json", side_effect=lambda _g, ep, **_k: ({"owner": {"type": "Organization", "login": "acme"}}, {}) if ep == "repos/acme/repo" else (None, {"http_status": 404})), \
+                    patch.object(doctor_trusted_authors, "_probe_org_inherited_variables", return_value=({}, False)), \
+                    patch.object(doctor_trusted_authors, "check_trusted_bot_authors_human_owner", return_value=org_fail):
+                unconfirmed_org_warnings = upgrade._check_upgrade_bot_authors(repo, {})
+                self.assertEqual(len(unconfirmed_org_warnings), 1)
+                self.assertIn("inspect repository and organization Actions variables for ghe.example.com/acme/repo", unconfirmed_org_warnings[0])
+                self.assertNotIn("gh variable set", unconfirmed_org_warnings[0])
 
             # Warn status is also surfaced cleanly; pass status produces no warning.
             with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
