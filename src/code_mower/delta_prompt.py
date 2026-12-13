@@ -654,7 +654,7 @@ def render_delta_prompt_section(
     rule3 = (
         f"3. Report every unresolved or newly introduced `P0`/`P1`/`P2`/`P3` defect (blocking on `{sevs_label}`) in concise review prose (never raw JSON) bound to `{current_sha}`; if all prior blocking findings are resolved and the delta introduces no merge-blocking regressions, state clearly that no merge-blocking regressions were found so the structuring stage emits `PASS`."
         if output_format == "prose" else
-        f'3. Preserve the exact JSON verdict schema (`schema`, `verdict`, `summary`, `findings` only -- do not add `head_sha` or severity count fields, which the wrapper binds and computes): set `verdict` to lowercase `"pass"` or `"blocked"` (for the wrapper-bound `PASS` or `BLOCKED` status at `{current_sha}`, blocking on `{sevs_label}`), and report each unresolved or newly introduced `P0`/`P1`/`P2`/`P3` defect in `findings`.'
+        f'3. Preserve the exact JSON verdict schema (`schema`, `verdict`, `summary`, `findings` only -- do not add `head_sha` or severity count fields, which the wrapper binds and computes): set `verdict` to lowercase `"pass"` or `"blocked"` (bound by the wrapper to `{current_sha}`, blocking on `{sevs_label}`), and report each unresolved or newly introduced `P0`/`P1`/`P2`/`P3` defect in `findings`.'
     )
     lines = [
         "## Delta-Scoped Fix-Round Review", "",
@@ -813,6 +813,9 @@ def extract_prior_delta_state(
             return bool(attest_actions_comment(comment, env))
         except Exception:
             return False
+    def _hydrate_details(raw_items: Iterable[Mapping[str, Any]], body_text: str) -> tuple[dict[str, Any], ...]:
+        details = _extract_comment_finding_details(body_text)
+        return tuple({**dict(item), "detail": (details.get(item["finding_id"], "") if isinstance(item.get("finding_id"), str) else "")} for item in raw_items)
     for comment in reversed(list(comments)):
         if not isinstance(comment, Mapping):
             continue
@@ -833,8 +836,12 @@ def extract_prior_delta_state(
             env, pub_token = delta_envelope.parse_envelope_marker(body), meta.get("delta_envelope")
             if env is None or env.lane != lane or env.head_sha != meta["head_sha_start"] or env.verdict != meta["verdict"] or not isinstance(pub_token, str) or delta_envelope.format_envelope_marker(env) != f"<!-- {delta_envelope.ENVELOPE_MARKER_NAME}: {pub_token} -->" or audit_publication.reservation(meta) not in body or audit_publication.trailer(meta) not in body or not _verify_actions(comment, env):
                 return None, None
+            if meta.get("verdict") != "BLOCKED":
+                return env, ()
             raw_f = meta.get("findings")
-            return env, (tuple(dict(i) for i in raw_f) if isinstance(raw_f, list) and meta.get("findings_truncated") is not True and all(isinstance(i, Mapping) for i in raw_f) else None)
+            if not (isinstance(raw_f, list) and meta.get("findings_truncated") is not True and all(isinstance(i, Mapping) for i in raw_f)):
+                return env, None
+            return env, _hydrate_details(raw_f, body)
         has_done, has_block, has_req = body.count(done_tr), body.count(block_tr), body.count(requeue_tr)
         if has_done == 0 and has_block == 0:
             continue
@@ -851,8 +858,7 @@ def extract_prior_delta_state(
         raw_findings = _decode_direct_findings_marker(body, expected_lane=lane)
         if raw_findings is None:
             return env, None
-        details = _extract_comment_finding_details(body)
-        return env, tuple({**item, "detail": (details.get(item["finding_id"], "") if isinstance(item.get("finding_id"), str) else "")} for item in raw_findings)
+        return env, _hydrate_details(raw_findings, body)
     return None, None
 
 

@@ -146,8 +146,16 @@ class DeltaLiveWiringTests(unittest.TestCase):
         with mock.patch.object(labeler_lib, "fetch_actions_run", return_value=run), mock.patch.object(labeler_lib, "fetch_actions_run_jobs", return_value=run["publication_jobs"]), mock.patch.object(labeler_lib, "github_request_with_fallback", return_value=repo_meta):
             ext_env, ext_findings = dp.extract_prior_delta_state([wf_comment], lane="codex", current_head_sha=self.head2, trusted_authors=("github-actions[bot]",), require_publication_marker=True, attest_actions_comment=lambda c, env: dp.attest_prior_actions_comment(repo=REPO, pr_number=42, comment=c, prior_envelope=env, token="tok", require_publication_marker=True))
             self.assertTrue(ext_env is not None and ext_findings is not None and len(ext_findings) == 1)
-            # Live runner fails closed because cross-repo publication comments intentionally omit finding explanation details.
+            # Live runner fails closed when workflow-published comment omits finding explanation details.
             r2_wf, _ = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
+        # Workflow-published attested comment that includes rendered finding details hydrates detail and resolves to eligible live delta!
+        fid = rich["findings"][0]["finding_id"]
+        rendered_with_detail = f"- [P1] Validate user input -- `src/app.py:2`\n  Finding ID: `{fid}`\n  Workflow-published explanation of missing validation.\n\n" + rendered
+        wf_detail_comment = {"id": 94, "user": {"login": "github-actions[bot]"}, "body": rendered_with_detail}
+        with mock.patch.object(dp, "attest_prior_actions_comment", return_value=True):
+            r2_wf_detail, s2_wf_detail = self._run("codex", self.head2, [wf_detail_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
+        self.assertEqual((r2_wf_detail.audit_mode, r2_wf_detail.delta_reason_code), ("delta", "ELIGIBLE_DELTA"))  # type: ignore[attr-defined]
+        self.assertIn("Detail: Workflow-published explanation of missing validation.", s2_wf_detail[0])
         # Unattested github-actions[bot] comments (unrelated workflow, missing attestation, direct mode, metadata-only) fail closed before detail check.
         rogue_run = {**run, "path": ".github/workflows/untrusted-pr.yml"}
         with mock.patch.object(labeler_lib, "fetch_actions_run", return_value=rogue_run):
