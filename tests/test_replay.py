@@ -500,6 +500,23 @@ class ReplayTests(unittest.TestCase):
             with mock.patch.object(replay, "_git_supports_attr_source", return_value=False), self.assertRaises(replay.ReplayError) as ver_err:
                 replay.collect_recent_commits(repo, last=1)
             self.assertEqual(ver_err.exception.code, "UNSUPPORTED_GIT_VERSION")
+            # Mode-change commits in replay check exact blob line coverage: 4-line script fully visible under -U3 is comparable, 10-line script with unseen lines is incomplete.
+            (repo / "short.sh").write_text("# old\nset -e\necho hi\necho ok\n", encoding="utf-8")
+            (repo / "long.sh").write_text("# old\n" + "".join(f"echo {n}\n" for n in range(9)), encoding="utf-8")
+            _git(repo, "add", "short.sh", "long.sh")
+            _git(repo, "commit", "-m", "add scripts for chmod replay")
+            (repo / "short.sh").write_text("# new\nset -e\necho hi\necho ok\n", encoding="utf-8")
+            os.chmod(repo / "short.sh", 0o755)
+            _git(repo, "add", "short.sh")
+            _git(repo, "commit", "-m", "chmod 4-line script fully visible")
+            rep_short_chmod = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_short_chmod.commits_ok, rep_short_chmod.commits_incomplete, rep_short_chmod.cross_vendor["comparable_commits"]), (1, 0, 1))
+            (repo / "long.sh").write_text("# new\n" + "".join(f"echo {n}\n" for n in range(9)), encoding="utf-8")
+            os.chmod(repo / "long.sh", 0o755)
+            _git(repo, "add", "long.sh")
+            _git(repo, "commit", "-m", "chmod 10-line script partially visible")
+            rep_long_chmod = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_long_chmod.commits_ok, rep_long_chmod.commits_incomplete, rep_long_chmod.cross_vendor["comparable_commits"]), (0, 1, 0))
 
 
 if __name__ == "__main__":

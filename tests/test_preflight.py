@@ -1155,19 +1155,39 @@ class PreflightTests(unittest.TestCase):
             self.assertTrue(preflight.antigravity_cli_audit_pr.diff_omits_text_content(rename_diff))
             rename_lane, _ = preflight.normalize_lane_result("antigravity", {"verdict": "pass", "findings": []}, fail_on="P2", diff_text=rename_diff)
             self.assertEqual((rename_lane["verdict"], rename_lane["review_limitation"]), ("blocked", "insufficient_context"))
-            # Mode-only and partial-body chmod diffs (leaving unseen lines) mark diff-only Antigravity incomplete, while full-body rewrites with mode change allow review.
+            # Mode-change coverage uses exact Git blob line counts: a 4-line script fully visible under -U3 passes, while a 10-line script with unseen lines or mode-only chmod blocks.
+            chmod_repo = _init_repo(Path(tmp) / "chmod-check", add_feature_commit=False)
+            (chmod_repo / "short.sh").write_text("# old\nset -e\necho hi\necho ok\n", encoding="utf-8")
+            (chmod_repo / "long.sh").write_text("# old\n" + "".join(f"echo {n}\n" for n in range(9)), encoding="utf-8")
+            _git(chmod_repo, "add", "short.sh", "long.sh")
+            _git(chmod_repo, "commit", "-m", "add scripts")
+            _git(chmod_repo, "checkout", "-b", "feat/chmod-short")
+            (chmod_repo / "short.sh").write_text("# new\nset -e\necho hi\necho ok\n", encoding="utf-8")
+            os.chmod(chmod_repo / "short.sh", 0o755)
+            _git(chmod_repo, "add", "short.sh")
+            _git(chmod_repo, "commit", "-m", "chmod 4-line script with full context")
+            rc_cs, out_cs, _ = _run_main(
+                ["--repo-root", str(chmod_repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            cs_rep = json.loads(out_cs)
+            self.assertEqual((rc_cs, cs_rep["verdict"], cs_rep.get("status")), (0, "pass", None))
+            _git(chmod_repo, "checkout", "-b", "feat/chmod-long", "main")
+            (chmod_repo / "long.sh").write_text("# new\n" + "".join(f"echo {n}\n" for n in range(9)), encoding="utf-8")
+            os.chmod(chmod_repo / "long.sh", 0o755)
+            _git(chmod_repo, "add", "long.sh")
+            _git(chmod_repo, "commit", "-m", "chmod 10-line script with unseen tail")
+            rc_cl, out_cl, _ = _run_main(
+                ["--repo-root", str(chmod_repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            cl_rep = json.loads(out_cl)
+            self.assertEqual((rc_cl, cl_rep["verdict"], cl_rep["status"]), (1, "blocked", "insufficient_context"))
+            # Standalone diff_omits_text_content without Git blob counts still blocks mode-only and allows full-rewrite chmod.
             chmod_diff = "diff --git a/scripts/run.sh b/scripts/run.sh\nold mode 100644\nnew mode 100755\n"
             self.assertTrue(preflight.antigravity_cli_audit_pr.diff_omits_text_content(chmod_diff))
-            chmod_lane, _ = preflight.normalize_lane_result("antigravity", {"verdict": "pass", "findings": []}, fail_on="P2", diff_text=chmod_diff)
-            self.assertEqual((chmod_lane["verdict"], chmod_lane["review_limitation"]), ("blocked", "insufficient_context"))
-            chmod_partial = "diff --git a/scripts/run.sh b/scripts/run.sh\nold mode 100644\nnew mode 100755\nindex 1111111..2222222\n--- a/scripts/run.sh\n+++ b/scripts/run.sh\n@@ -1,4 +1,4 @@\n-# old comment\n+# new comment\n set -e\n echo hi\n echo ok\n"
-            self.assertTrue(preflight.antigravity_cli_audit_pr.diff_omits_text_content(chmod_partial))
-            chmod_partial_lane, _ = preflight.normalize_lane_result("antigravity", {"verdict": "pass", "findings": []}, fail_on="P2", diff_text=chmod_partial)
-            self.assertEqual((chmod_partial_lane["verdict"], chmod_partial_lane["review_limitation"]), ("blocked", "insufficient_context"))
             chmod_full_rewrite = "diff --git a/scripts/run.sh b/scripts/run.sh\nold mode 100644\nnew mode 100755\nindex 1111111..2222222\n--- a/scripts/run.sh\n+++ b/scripts/run.sh\n@@ -1 +1 @@\n-echo old\n+echo new\n"
             self.assertFalse(preflight.antigravity_cli_audit_pr.diff_omits_text_content(chmod_full_rewrite))
-            chmod_hunk_lane, _ = preflight.normalize_lane_result("antigravity", {"verdict": "pass", "findings": []}, fail_on="P2", diff_text=chmod_full_rewrite)
-            self.assertEqual(chmod_hunk_lane["verdict"], "pass")
             # Environment-provided GIT_ALTERNATE_OBJECT_DIRECTORIES (including Git C-escaped spaces) works natively.
             alt_base = _init_repo(Path(tmp) / "alt base", add_feature_commit=False)
             alt_clone = Path(tmp) / "alt-clone"

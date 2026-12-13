@@ -24,7 +24,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -129,6 +129,7 @@ class LocalDiff:
     deletions: int
     diff_bytes: int
     has_gitlink: bool = False
+    mode_change_line_counts: Mapping[str, tuple[int, int]] = field(default_factory=dict)
 
     def summary_dict(self) -> dict[str, int]:
         return {"files": self.files, "insertions": self.insertions, "deletions": self.deletions, "diff_bytes": self.diff_bytes}
@@ -146,6 +147,7 @@ class PreflightLaneRequest:
     repo_root: Path
     timeout_seconds: int
     diff_incomplete_reason: str | None = None
+    mode_change_line_counts: Mapping[str, tuple[int, int]] | None = None
 
 
 RunnerCallable = Callable[[PreflightLaneRequest], Mapping[str, Any]]
@@ -526,6 +528,43 @@ def _parse_raw_numstat_z(raw_output: bytes) -> tuple[int, int, int, bool]:
     return files, insertions, deletions, has_gitlink
 
 
+def _count_blob_lines(data: bytes) -> int:
+    return 0 if not data else data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+
+
+def _collect_mode_change_line_counts(
+    raw_z: bytes,
+    *,
+    read_blob: Callable[[str], bytes | None],
+) -> dict[str, tuple[int, int]]:
+    """Collect exact ``(old_lines, new_lines)`` for regular-file mode changes (``100644`` <-> ``100755``)."""
+    tokens = raw_z.split(b"\x00")
+    if tokens and not tokens[-1]:
+        tokens.pop()
+    counts: dict[str, tuple[int, int]] = {}
+    i = 0
+    while i < len(tokens) and tokens[i].startswith(b":"):
+        parts = tokens[i][1:].split()
+        is_rename_or_copy = len(parts) >= 5 and parts[4][:1] in (b"R", b"C")
+        step = 3 if is_rename_or_copy else 2
+        if not is_rename_or_copy and len(parts) >= 5 and i + 1 < len(tokens):
+            m1, m2, o1, o2 = parts[0], parts[1], parts[2], parts[3]
+            if m1 != m2 and m1 in (b"100644", b"100755") and m2 in (b"100644", b"100755"):
+                try:
+                    path_str = tokens[i + 1].decode("utf-8")
+                    old_oid = o1.decode("ascii")
+                    new_oid = o2.decode("ascii")
+                except UnicodeDecodeError:
+                    path_str = ""
+                if path_str:
+                    old_blob = read_blob(old_oid)
+                    new_blob = old_blob if new_oid == old_oid else read_blob(new_oid)
+                    if old_blob is not None and new_blob is not None:
+                        counts[path_str] = (_count_blob_lines(old_blob), _count_blob_lines(new_blob))
+        i += step
+    return counts
+
+
 _PARTIAL_CLONE_KEYS_RE = r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$"
 
 
@@ -702,11 +741,32 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
         )
         if diff_proc.returncode != 0:
             raise PreflightError("GIT_ERROR", "failed to compute git diff")
+
+        def _read_iso_blob(oid: str) -> bytes | None:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(iso_env)
+            env["GIT_NO_REPLACE_OBJECTS"] = "1"
+            try:
+                res = _run_bounded_subprocess(
+                    ["git", "cat-file", "blob", oid],
+                    cwd=toplevel,
+                    timeout=30,
+                    max_stdout_bytes=MAX_PROMPT_DIFF_BYTES,
+                    max_stderr_bytes=64 * 1024,
+                    env=env,
+                )
+            except OSError:
+                return None
+            if res.timed_out or res.stdout_exceeded or res.stderr_exceeded or res.returncode != 0:
+                return None
+            return res.stdout
+
+        mode_change_line_counts = _collect_mode_change_line_counts(numstat_proc.stdout, read_blob=_read_iso_blob)
     diff_text = diff_proc.stdout
     return LocalDiff(
         base_ref=safe_base, base_sha=base_sha, head_sha=head_sha, diff_text=diff_text,
         files=files, insertions=insertions, deletions=deletions, diff_bytes=len(diff_text.encode("utf-8")),
-        has_gitlink=has_gitlink,
+        has_gitlink=has_gitlink, mode_change_line_counts=mode_change_line_counts,
     )
 
 
@@ -926,7 +986,10 @@ def run_antigravity_lane_subprocess(
             request.diff_incomplete_reason
             or (
                 "diff omits file content (binary, -diff, rename/copy, mode change, or submodule)"
-                if antigravity_cli_audit_pr.diff_omits_text_content(request.diff_text)
+                if antigravity_cli_audit_pr.diff_omits_text_content(
+                    request.diff_text,
+                    mode_change_line_counts=request.mode_change_line_counts,
+                )
                 else None
             )
         )
@@ -1148,6 +1211,7 @@ def normalize_lane_result(
     diff_text: str | None = None,
     diff_incomplete_reason: str | None = None,
     allow_insufficient_context_marker: bool | None = None,
+    mode_change_line_counts: Mapping[str, tuple[int, int]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Validate and sanitize a single lane verdict using #1165's findings schema."""
     if not isinstance(raw_result, Mapping):
@@ -1206,7 +1270,10 @@ def normalize_lane_result(
             "diff omits file content (binary, -diff, rename/copy, mode change, or submodule)"
             if lane == "antigravity"
             and diff_text
-            and antigravity_cli_audit_pr.diff_omits_text_content(diff_text)
+            and antigravity_cli_audit_pr.diff_omits_text_content(
+                diff_text,
+                mode_change_line_counts=mode_change_line_counts,
+            )
             else (
                 "diff omits before-image content unavailable in detached HEAD checkout"
                 if diff_text and _diff_omits_before_image(diff_text)
@@ -1382,6 +1449,7 @@ def run_preflight(
             prompt=build_preflight_prompt(diff, lane=selected_lane, repo_root=root, fail_on=fail_on_upper),
             repo_root=root, timeout_seconds=timeout_seconds,
             diff_incomplete_reason=gitlink_incomplete_reason,
+            mode_change_line_counts=diff.mode_change_line_counts,
         )
         try:
             raw_result = invoke(request)
@@ -1395,6 +1463,7 @@ def run_preflight(
             fail_on=fail_on_upper,
             diff_text=diff.diff_text,
             diff_incomplete_reason=gitlink_incomplete_reason,
+            mode_change_line_counts=diff.mode_change_line_counts,
         )
         lane_results.append(lane_payload)
         combined_prepared.extend(prepared)

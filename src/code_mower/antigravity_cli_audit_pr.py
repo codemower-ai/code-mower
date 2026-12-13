@@ -427,15 +427,47 @@ def _reviewed_diff_valid_lines(
     return result
 
 
-def _diff_has_non_hunk_marker(diff_text: str, *, gitlink_only: bool = False) -> bool:
+def _ranges_cover_all(ranges: list[tuple[int, int]], total_lines: int) -> bool:
+    if total_lines <= 0:
+        return True
+    covered_end = 0
+    for lo, hi in sorted(ranges):
+        if lo > covered_end + 1:
+            return False
+        if hi > covered_end:
+            covered_end = hi
+    return covered_end >= total_lines
+
+
+def _diff_has_non_hunk_marker(
+    diff_text: str,
+    *,
+    gitlink_only: bool = False,
+    mode_change_line_counts: Mapping[str, tuple[int, int]] | None = None,
+) -> bool:
     old_remaining = 0
     new_remaining = 0
+    section_path: str | None = None
     section_has_mode_change = False
     section_hunk_count = 0
     section_full_rewrite = False
+    section_old_ranges: list[tuple[int, int]] = []
+    section_new_ranges: list[tuple[int, int]] = []
 
     def _mode_change_omits_body() -> bool:
-        return not gitlink_only and section_has_mode_change and not (section_hunk_count == 1 and section_full_rewrite)
+        if gitlink_only or not section_has_mode_change:
+            return False
+        if (
+            mode_change_line_counts is not None
+            and section_path is not None
+            and section_path in mode_change_line_counts
+        ):
+            old_total, new_total = mode_change_line_counts[section_path]
+            return not (
+                _ranges_cover_all(section_old_ranges, old_total)
+                and _ranges_cover_all(section_new_ranges, new_total)
+            )
+        return not (section_hunk_count == 1 and section_full_rewrite)
 
     for raw in diff_text.split("\n"):
         if old_remaining > 0 or new_remaining > 0:
@@ -457,9 +489,17 @@ def _diff_has_non_hunk_marker(diff_text: str, *, gitlink_only: bool = False) -> 
         if raw.startswith("diff --git "):
             if _mode_change_omits_body():
                 return True
+            section_path = _parse_diff_git_target_path(raw)
             section_has_mode_change = False
             section_hunk_count = 0
             section_full_rewrite = False
+            section_old_ranges = []
+            section_new_ranges = []
+            continue
+        if raw.startswith("+++ "):
+            parsed_new_path = _parse_single_diff_path(raw[4:], "b/", strip_tab=True)
+            if parsed_new_path is not None:
+                section_path = parsed_new_path
             continue
         is_gitlink = (
             (raw.startswith("index ") and raw.endswith(" 160000"))
@@ -490,6 +530,10 @@ def _diff_has_non_hunk_marker(diff_text: str, *, gitlink_only: bool = False) -> 
                 new_remaining = parsed_new_rem
                 section_hunk_count += 1
                 section_full_rewrite = section_hunk_count == 1 and parsed_old_start <= 1 and parsed_new_line <= 1
+                if parsed_old > 0:
+                    section_old_ranges.append((parsed_old_start, parsed_old_start + parsed_old - 1))
+                if parsed_new_rem > 0:
+                    section_new_ranges.append((parsed_new_line, parsed_new_line + parsed_new_rem - 1))
     return _mode_change_omits_body()
 
 
@@ -499,10 +543,18 @@ def diff_has_gitlink(diff_text: str) -> bool:
     return _diff_has_non_hunk_marker(diff_text, gitlink_only=True)
 
 
-def diff_omits_text_content(diff_text: str) -> bool:
-    """Return True if any non-hunk entry omits text (binary, ``-diff``, or gitlink/submodule)."""
+def diff_omits_text_content(
+    diff_text: str,
+    *,
+    mode_change_line_counts: Mapping[str, tuple[int, int]] | None = None,
+) -> bool:
+    """Return True if any non-hunk entry omits text (binary, ``-diff``, rename/copy, mode change, or gitlink)."""
 
-    return _diff_has_non_hunk_marker(diff_text, gitlink_only=False)
+    return _diff_has_non_hunk_marker(
+        diff_text,
+        gitlink_only=False,
+        mode_change_line_counts=mode_change_line_counts,
+    )
 
 
 def validate_codex_audit_verdict_schema(

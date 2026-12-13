@@ -10,7 +10,7 @@ import re
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -49,6 +49,7 @@ class ReplayCommit:
     empty_tree_sha: str = EMPTY_TREE_SHA
     diff_lossy_utf8: bool = False
     has_gitlink: bool = False
+    mode_change_line_counts: Mapping[str, tuple[int, int]] = field(default_factory=dict)
     @property
     def base_sha(self) -> str: return self.parents[0] if self.parents else self.empty_tree_sha
 
@@ -197,9 +198,21 @@ def _collect_commits_with_root(
                 f_raw, _ = _git(iso_git, (*_DIFF_FLAGS, "--name-only", "-z", base_sha, sha), fail_msg=f"failed to list files for {sha[:12]}", extra_env=iso_env)
                 files = tuple(item.decode("utf-8", errors="replace") for item in f_raw.split(b"\x00") if item)
                 d_raw, exceeded = _git(iso_git, (f"--attr-source={sha}", *_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}", extra_env=iso_env)
-                has_gitlink = False if exceeded else preflight._raw_z_diff_has_gitlink(
-                    _git(iso_git, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}", extra_env=iso_env)[0]
-                )
+                if exceeded:
+                    has_gitlink = False
+                    mode_change_line_counts: dict[str, tuple[int, int]] = {}
+                else:
+                    raw_z, _ = _git(iso_git, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}", extra_env=iso_env)
+                    has_gitlink = preflight._raw_z_diff_has_gitlink(raw_z)
+
+                    def _read_replay_blob(oid: str) -> bytes | None:
+                        try:
+                            data, over = _git(iso_git, ("cat-file", "blob", oid), max_bytes=cap, allow_exceeded=True, fail_msg="blob read failed", extra_env=iso_env)
+                        except ReplayError:
+                            return None
+                        return None if over else data
+
+                    mode_change_line_counts = preflight._collect_mode_change_line_counts(raw_z, read_blob=_read_replay_blob)
             except ReplayError as exc:
                 commits.append(ReplayCommit(sha, parents, subj, (), "", 0, False, error=exc.message, empty_tree_sha=empty_tree))
                 continue
@@ -213,7 +226,7 @@ def _collect_commits_with_root(
                 except UnicodeDecodeError:
                     diff_text = d_raw.decode("utf-8", errors="replace")
                     lossy_utf8 = True
-                commits.append(ReplayCommit(sha, parents, subj, files, diff_text, len(d_raw), False, empty_tree_sha=empty_tree, diff_lossy_utf8=lossy_utf8, has_gitlink=has_gitlink))
+                commits.append(ReplayCommit(sha, parents, subj, files, diff_text, len(d_raw), False, empty_tree_sha=empty_tree, diff_lossy_utf8=lossy_utf8, has_gitlink=has_gitlink, mode_change_line_counts=mode_change_line_counts))
     if not commits:
         raise ReplayError("GIT_ERROR", f"no commits found for ref {safe_ref!r}")
     return top, safe_ref, commits
@@ -403,14 +416,20 @@ def run_replay(
         lane_rows, succeeded, had_err, had_incomplete, c_total = [], {}, False, False, 0
         if c.has_gitlink or preflight.antigravity_cli_audit_pr.diff_has_gitlink(c.diff_text):
             diff_incomplete_reason: str | None = "diff contains gitlink/submodule commit IDs only"
-        elif preflight.antigravity_cli_audit_pr.diff_omits_text_content(c.diff_text):
+        elif preflight.antigravity_cli_audit_pr.diff_omits_text_content(c.diff_text, mode_change_line_counts=c.mode_change_line_counts):
             diff_incomplete_reason = "diff omits file content (binary, -diff, rename/copy, mode change, or submodule)"
         elif c.diff_lossy_utf8:
             diff_incomplete_reason = "diff contained non-UTF-8 bytes altered during decoding"
         else:
             diff_incomplete_reason = None
         for ln in selected:
-            req = preflight.PreflightLaneRequest(ln, c.base_sha, c.base_sha, c.sha, c.diff_text, {"files": len(c.files), "diff_bytes": c.diff_bytes}, _build_prompt(c, ln), top, timeout_seconds, diff_incomplete_reason=diff_incomplete_reason)
+            req = preflight.PreflightLaneRequest(
+                ln, c.base_sha, c.base_sha, c.sha, c.diff_text,
+                {"files": len(c.files), "diff_bytes": c.diff_bytes},
+                _build_prompt(c, ln), top, timeout_seconds,
+                diff_incomplete_reason=diff_incomplete_reason,
+                mode_change_line_counts=c.mode_change_line_counts,
+            )
             try:
                 raw_res = invoke(req)
                 payload, full_findings = preflight.normalize_lane_result(
@@ -420,6 +439,7 @@ def run_replay(
                     diff_text=c.diff_text,
                     diff_incomplete_reason=diff_incomplete_reason,
                     allow_insufficient_context_marker=True,
+                    mode_change_line_counts=c.mode_change_line_counts,
                 )
                 _validate_replay_citations(raw_res, c.diff_text, lane=ln)
                 match_findings = _findings_for_internal_matching(raw_res, full_findings, c.diff_text, lane=ln)
