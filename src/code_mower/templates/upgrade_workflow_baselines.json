@@ -79,9 +79,16 @@
     "code-mower-gate.yml.j2": [
       {
         "version": "v1.10.0",
-        "base_sha256": "6c1b5cafd05b9f53bd7824da35111c72aa9a5260b943e965a647f725c8f83e53",
+        "base_sha256": "31eb8df5fcbcf82ab915723111654f53ef1176719adc9825cf57126bbadf3858",
         "target_sha256": "bda909033e7d46f5f973395586f887a5c0eaa9e60d30d9b659bf9fcd38e769c9",
         "hunks": [
+          [
+            9,
+            10,
+            [
+              "    workflows: [\"Code Mower Local CLI Audits\"]\n"
+            ]
+          ],
           [
             22,
             23,

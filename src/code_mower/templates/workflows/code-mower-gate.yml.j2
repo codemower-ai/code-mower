@@ -7,7 +7,7 @@ on:
   issue_comment:
     types: [created, edited, deleted]
   workflow_run:
-    workflows: ["Code Mower Local CLI Audits"]
+    workflows: ["Code Mower Local CLI Audits"] # __CODE_MOWER_GATE_WORKFLOW_RUN_WORKFLOWS__
     types: [completed]
   workflow_dispatch:
     inputs:

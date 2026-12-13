@@ -275,7 +275,8 @@ def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, ru
 
 def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] = (), gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
     slug, target_sha = _check_repo(repo), _check_sha(sha)
-    if pr_number is None:
+    expected_wfs = tuple(w.strip().lower() for w in ci_workflows if w and w.strip())
+    if pr_number is None or not expected_wfs:
         return False
     target_pr = _check_int(pr_number, "pr_number", min_value=1)
     gh_token = os.environ.get("GITHUB_TOKEN") or None
@@ -313,17 +314,15 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
         and str(r.get("event") or "").strip().lower() == "pull_request"
         and _run_matches_pr(r, target_pr)
     ]
-    if expected_wfs := tuple(w.strip().lower() for w in ci_workflows if w and w.strip()):
-        for wf in expected_wfs:
-            matched = (
-                any(str(r.get("path") or "").strip().lower() == wf for r in pr_ok_runs)
-                if wf.startswith(".github/workflows/")
-                else any(wf in {str(r.get("name") or "").strip().lower(), str(r.get("path") or "").strip().lower()} for r in pr_ok_runs)
-            )
-            if not matched:
-                return False
-        return True
-    return bool(pr_ok_runs)
+    for wf in expected_wfs:
+        matched = (
+            any(str(r.get("path") or "").strip().lower() == wf for r in pr_ok_runs)
+            if wf.startswith(".github/workflows/")
+            else any(wf in {str(r.get("name") or "").strip().lower(), str(r.get("path") or "").strip().lower()} for r in pr_ok_runs)
+        )
+        if not matched:
+            return False
+    return True
 
 
 def _resolve_posting_actor_login(*, app_token_active: bool = False, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> str | None:

@@ -13,7 +13,7 @@ from typing import Sequence
 
 import yaml
 
-from code_mower import agent_rules, audit_publication, config, init, p2_cap, p2_gate_bridge, p2_graduation
+from code_mower import agent_rules, audit_publication, config, init, p2_cap, p2_gate_bridge, p2_graduation, upgrade
 
 ROOT, REPO = Path(__file__).resolve().parents[1], "codemower-ai/code-mower"
 STARTER_CFG, GATE_TMPL, GATE_WF, REUSABLE_WF = (ROOT / p for p in ("src/code_mower/templates/code-mower.example.yml", "src/code_mower/templates/workflows/code-mower-gate.yml.j2", ".github/workflows/code-mower-gate.yml", ".github/workflows/code-mower-gate-reusable.yml"))
@@ -201,7 +201,7 @@ class P2GateWiringTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({"total_count": 101, "statuses": page1 if ep.endswith("&page=1") else [{"context": "late-fail", "state": "failure"}]}), "")
             return subprocess.CompletedProcess(cmd, 0, '{"total_count":0,"check_runs":[]}', "")
         self.assertEqual((p2_gate_bridge._gh_compare_heads(REPO, h1, h2, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_compare_heads(REPO, h2, h1, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_compare_heads(REPO, h1, h2, runner=mk_runner(ok_checks, compare_files=300))), ((("src/a.py", "src/b.py"), (("src/a.py", "src/b.py"),)), None, None))
-        self.assertEqual((p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=("Code Mower CI",), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml", ".github/workflows/ci2.yml"), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=mk_runner(ok_checks, runs_json=other_pr_ci)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=None, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner(ok_checks, runs_json=push_only_ci)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=vercel_only_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=vercel_only_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=mk_runner((1, "", "HTTP 403"))), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=mk_runner(cross_app_fail)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=mk_runner(cross_suite_fail)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=mk_runner(ok_checks, runs_json=pr_fail_push_pass)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=empty_ci_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, runner=paged_status_fail)), (True, True, False, False, False, False, False, False, False, False, False, False, False, False))
+        self.assertEqual((p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=("Code Mower CI",), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml", ".github/workflows/ci2.yml"), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner(ok_checks, runs_json=other_pr_ci)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=None, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner(ok_checks, runs_json=push_only_ci)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(), runner=vercel_only_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=vercel_only_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner((1, "", "HTTP 403"))), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner(cross_app_fail)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner(cross_suite_fail)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=mk_runner(ok_checks, runs_json=pr_fail_push_pass)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=empty_ci_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), runner=paged_status_fail)), (True, True, False, False, False, False, False, False, False, False, False, False, False, False, False))
         # Standalone gate has checks: read; reusable gate preserves 5-key permissions while offering opt-in read-only checks token.
         for wf in (GATE_TMPL, GATE_WF):
             txt = wf.read_text(encoding="utf-8")
@@ -223,7 +223,7 @@ class P2GateWiringTests(unittest.TestCase):
             prev_env = {k: os.environ.get(k) for k in ("GITHUB_TOKEN", "CODE_MOWER_CHECKS_READ_TOKEN")}
             try:
                 os.environ["GITHUB_TOKEN"], os.environ["CODE_MOWER_CHECKS_READ_TOKEN"] = "gh-tok", "checks-ro"
-                self.assertTrue(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, gh_bin=str(tok_gh)))
+                self.assertTrue(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=1252, ci_workflows=(".github/workflows/ci.yml",), gh_bin=str(tok_gh)))
             finally:
                 for k, v in prev_env.items():
                     os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
@@ -250,13 +250,22 @@ class P2GateWiringTests(unittest.TestCase):
                               "else: print('[]')\n", encoding="utf-8")
             gh_bin.chmod(0o755)
             clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-            base_env = {**clean_env, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "GITHUB_REPOSITORY": REPO, "PR_NUMBER": "1252", "HEAD_SHA": h2, "CODE_MOWER_GATE_LANES_JSON": json.dumps(LANES), "CODE_MOWER_AUTHOR_EXCLUSION_JSON": '{"enabled":false}', "CODE_MOWER_P2_CAP_JSON": json.dumps({"p2_round_limit": 2, "p2_limit_require_owner": False, "p2_followup_issue": "auto", "owner_decision_label": "owner-decision"}), "AUDIT_RUNS_FETCH_FAILED": "false", "XDG_RUNTIME_DIR": str(td)}
+            base_env = {**clean_env, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "GITHUB_REPOSITORY": REPO, "PR_NUMBER": "1252", "HEAD_SHA": h2, "CODE_MOWER_GATE_LANES_JSON": json.dumps(LANES), "CODE_MOWER_AUTHOR_EXCLUSION_JSON": '{"enabled":false}', "CODE_MOWER_P2_CAP_JSON": json.dumps({"ci_workflows": [".github/workflows/ci.yml"], "p2_round_limit": 2, "p2_limit_require_owner": False, "p2_followup_issue": "auto", "owner_decision_label": "owner-decision"}), "AUDIT_RUNS_FETCH_FAILED": "false", "XDG_RUNTIME_DIR": str(td)}
             args = [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, ''); {py_script}", *(str(td / fn) for fn in ("labels.json", "comments.json", "events.json", "pr.json", "runs.json"))]
             ok = subprocess.run(args, cwd=td, env=base_env, text=True, capture_output=True, check=False)
             fail_runs = subprocess.run(args, cwd=td, env={**base_env, "AUDIT_RUNS_FETCH_FAILED": "true"}, text=True, capture_output=True, check=False)
             fail_disabled = subprocess.run(args, cwd=td, env={**base_env, "CODE_MOWER_P2_CAP_JSON": ""}, text=True, capture_output=True, check=False)
             self.assertEqual((ok.returncode, fail_runs.returncode, fail_disabled.returncode), (0, 0, 0), msg=ok.stderr + fail_runs.stderr + fail_disabled.stderr)
             self.assertTrue("gate_state=success" in ok.stdout and "P0/P1 clean; P2 cap 2/2 reached (logged to #77)" in ok.stdout and "gate_state=failure" in fail_runs.stdout and "gate_state=failure" in fail_disabled.stdout)
+            # An unmodified v1.10.0 standalone gate upgrades cleanly without --replace-workflows even when a PR CI workflow exists.
+            (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")
+            (td / ".github/workflows/ci.yml").write_text("name: Repo CI\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
+            v110_raw = upgrade._reconstruct_prior_workflow_templates("code-mower-gate.yml.j2", GATE_TMPL.read_text(encoding="utf-8"), upgrade._load_workflow_baselines(ROOT, ROOT / "src/code_mower"))[0][1]
+            gate_entry = next(e for e in init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            (td / ".github/workflows/code-mower-gate.yml").write_text(init._render_workflow_template(v110_raw, gate_entry), encoding="utf-8")
+            rep, rc = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
+            upgraded_gate = (td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8")
+            self.assertTrue(rc == 0 and not any(m.get("path") == ".github/workflows/code-mower-gate.yml" for m in rep.get("manual_review", ())) and '"Repo CI"' in upgraded_gate and '.github/workflows/ci.yml' in upgraded_gate)
 
 
 if __name__ == "__main__":

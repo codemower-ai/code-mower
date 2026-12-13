@@ -2387,7 +2387,7 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         "__POLICY_PROFILE__": str(entry.get("policy_profile") or "team"), "__USE_GITHUB_APP_TOKEN__": str(entry.get("use_github_app_token_yaml") or "true"),
         "__ENABLE_AUTO_MERGE__": str(entry.get("enable_auto_merge_yaml") or "true"), "__AUDIT_BOT_AUTHORS_JSON__": str(entry.get("audit_bot_authors_json") or '"{}"'),
         "__WORKFLOW_RUN_WORKFLOWS__": str(entry.get("workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"'),
-        'workflows: ["Code Mower Local CLI Audits"]': "workflows: [" + str(entry.get("workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"') + "]",
+        'workflows: ["Code Mower Local CLI Audits"] # __CODE_MOWER_GATE_WORKFLOW_RUN_WORKFLOWS__': "workflows: [" + str(entry.get("workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"') + "]",
     }
     for placeholder, value in replacements.items():
         rendered = rendered.replace(placeholder, value)
