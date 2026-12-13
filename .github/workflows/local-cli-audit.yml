@@ -173,6 +173,7 @@ jobs:
           CODE_MOWER_LOCAL_AUDIT_NEEDS_LABEL: ${{ matrix.lane.needs_label }}
           CODE_MOWER_LOCAL_AUDIT_TOKEN_ENV: ${{ matrix.lane.token_env }}
           CODE_MOWER_LOCAL_AUDIT_SCRIPT: ${{ matrix.lane.script }}
+          CODE_MOWER_DELTA_CONTEXT: ${{ vars.CODE_MOWER_DELTA_CONTEXT }}
           CLAUDE_AUDIT_MAX_BUDGET_USD: ${{ matrix.lane.audit_budget_usd }}
           CLAUDE_AUDIT_MAX_DIFF_BYTES: ${{ matrix.lane.audit_max_diff_bytes }}
           CLAUDE_AUDIT_MAX_DIFF_HARD_LIMIT_BYTES: ${{ matrix.lane.audit_max_diff_hard_limit_bytes }}

@@ -3946,6 +3946,7 @@ jobs:
             self.assertIn("needs-codex-audit", local_cli_audit)
             self.assertIn("needs-claude-audit", local_cli_audit)
             self.assertIn("DISPATCH_TOKEN", local_cli_audit)
+            self.assertIn("CODE_MOWER_DELTA_CONTEXT: ${{ vars.CODE_MOWER_DELTA_CONTEXT }}", local_cli_audit)
             self.assertIn("CLAUDE_AUDIT_MAX_BUDGET_USD", local_cli_audit)
             self.assertIn("CLAUDE_AUDIT_MAX_DIFF_BYTES", local_cli_audit)
             self.assertIn("CLAUDE_AUDIT_MAX_DIFF_HARD_LIMIT_BYTES", local_cli_audit)
