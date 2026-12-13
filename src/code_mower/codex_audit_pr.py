@@ -2614,51 +2614,94 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             print("  delta context: included", file=sys.stderr, flush=True)
         effective_trusted_context = trusted_audit_context
         effective_delta_context = delta_context
-        if (
-            not delta_plan.is_delta
-            and (
-                trusted_audit_context.strip()
-                or config.private_evidence
-                or delta_context.strip()
+
+        def _prepare_full_review_context() -> None:
+            nonlocal context_notice, effective_trusted_context, effective_delta_context, private_input_unavailable
+            if (
+                (
+                    trusted_audit_context.strip()
+                    or config.private_evidence
+                    or delta_context.strip()
+                )
+                and review_context is not None
+                and review_context.was_truncated
+            ):
+                context_notice = _codex_context_omission_notice(
+                    diff_bytes=review_context.diff_bytes,
+                    hard_limit_bytes=review_context.hard_limit_bytes,
+                )
+                effective_trusted_context = ""
+                effective_delta_context = ""
+                if config.private_evidence:
+                    private_input_unavailable = True
+                print(
+                    f"  {context_notice}; " + ("selected context cannot be omitted; emitting UNKNOWN"
+                        if config.private_evidence else "using context-free codex review --base"),
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        def _run_full_codex_review() -> Tuple[str, str]:
+            return (
+                run_codex_review(
+                    config,
+                    worktree_path,
+                    effective_trusted_context,
+                    delta_context_text=effective_delta_context,
+                )
+                if effective_delta_context.strip()
+                else run_codex_review(
+                    config,
+                    worktree_path,
+                    effective_trusted_context,
+                )
             )
-            and review_context is not None
-            and review_context.was_truncated
-        ):
-            context_notice = _codex_context_omission_notice(
-                diff_bytes=review_context.diff_bytes,
-                hard_limit_bytes=review_context.hard_limit_bytes,
-            )
-            effective_trusted_context = ""
-            effective_delta_context = ""
-            if config.private_evidence:
-                private_input_unavailable = True
-            print(
-                f"  {context_notice}; " + ("selected context cannot be omitted; emitting UNKNOWN"
-                    if config.private_evidence else "using context-free codex review --base"),
-                file=sys.stderr,
-                flush=True,
-            )
+
+        if not delta_plan.is_delta:
+            _prepare_full_review_context()
         t0 = time.time()
         review_text, review_stderr = "", ""
+        pre_structured: Optional[Tuple[CodexVerdict, str, str]] = None
         if not private_input_unavailable:
             try:
                 review_text, review_stderr = (
-                    run_codex_review(config, worktree_path, effective_trusted_context, delta_prompt_section=delta_plan.prompt_section) if delta_plan.is_delta else
-                    run_codex_review(
-                        config,
-                        worktree_path,
-                        effective_trusted_context,
-                        delta_context_text=effective_delta_context,
-                    )
-                    if effective_delta_context.strip()
-                    else run_codex_review(
-                        config,
-                        worktree_path,
-                        effective_trusted_context,
-                    )
+                    run_codex_review(config, worktree_path, effective_trusted_context, delta_prompt_section=delta_plan.prompt_section)
+                    if delta_plan.is_delta else _run_full_codex_review()
                 )
             except ContextError:
                 private_input_unavailable = True
+        if delta_plan.is_delta and not private_input_unavailable:
+            prior_ids = [f.finding_id for f in delta_plan.prior_findings]
+            if not code_mower_delta_prompt.verify_prior_blocker_dispositions(review_text, prior_ids):
+                cand, cand_stdout, cand_stderr = run_codex_verdict_structuring(
+                    config,
+                    review_text,
+                    effective_trusted_context,
+                )
+                cand = code_mower_config.apply_blocker_severities_to_verdict(
+                    cand, config.blocker_severities, policy_profile=effective_policy_profile
+                )
+                if cand.verdict == "PASS":
+                    print(
+                        "  delta review returned PASS without explicit RESOLVED disposition for every prior blocker; falling back to full Codex review",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    delta_plan = code_mower_delta_prompt.full_fallback_plan(
+                        reason_code="DELTA_DISPOSITION_INCOMPLETE",
+                        reason="delta review returned PASS without explicit RESOLVED disposition for every prior blocking finding; re-ran full audit",
+                        lane="codex",
+                        current_head_sha=head_sha_start.strip().lower(),
+                        policy_digest=current_policy_digest,
+                    )
+                    _prepare_full_review_context()
+                    if not private_input_unavailable:
+                        try:
+                            review_text, review_stderr = _run_full_codex_review()
+                        except ContextError:
+                            private_input_unavailable = True
+                else:
+                    pre_structured = (cand, cand_stdout, cand_stderr)
         if not context_notice:
             context_notice = _codex_context_omission_notice_from_diagnostics(
                 review_stderr
@@ -2680,6 +2723,8 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
     if private_input_unavailable:
         parsed = _unknown_structured_verdict("Selected context input could not be delivered; reattach and review again")
         structure_stdout, structure_stderr = "", ""
+    elif pre_structured is not None:
+        parsed, structure_stdout, structure_stderr = pre_structured
     else:
         parsed, structure_stdout, structure_stderr = run_codex_verdict_structuring(
             config,

@@ -33,6 +33,9 @@ _HEAD_SHA_LINE_RE = re.compile(r"^Head SHA:\s*`([0-9a-f]{40})`\s*$", flags=re.MU
 _ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->", flags=re.IGNORECASE)
 _STRICT_FINDINGS_MARKER_RE = re.compile(r"^<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->$")
 _VALID_FINDINGS_SCHEMAS = frozenset({"codeMower.auditFindings.v1", "code_mower.auditFindings.v1"})
+_DISPOSITION_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:\*\*)?(RESOLVED|STILL_OPEN|UNVERIFIED)(?:\*\*)?:\s*`?([A-Za-z0-9_:-]+)`?(?:\s.*|[.,;]*)$"
+)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _SAFE_GIT_ARGS = (
     "--no-replace-objects", "--no-optional-locks",
@@ -568,6 +571,62 @@ def _extract_comment_finding_details(body: str) -> dict[str, str]:
     return {fid: cleaned for fid, raw in raw_details.items() if (cleaned := sanitize_prior_finding_detail(raw))}
 
 
+def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str]) -> bool:
+    """Return True only when every prior blocking ID has an explicit RESOLVED line and none is STILL_OPEN/UNVERIFIED."""
+    expected = {fid for fid in prior_finding_ids if isinstance(fid, str) and fid}
+    if not isinstance(review_text, str) or not review_text or not expected:
+        return False
+    resolved: set[str] = set()
+    unresolved: set[str] = set()
+    in_fence = False
+    for line in review_text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = _DISPOSITION_LINE_RE.match(line)
+        if match is None:
+            continue
+        status, fid = match.group(1), match.group(2)
+        if status == "RESOLVED":
+            resolved.add(fid)
+        else:
+            unresolved.add(fid)
+    return not unresolved and expected.issubset(resolved)
+
+
+def _has_submodule_delta(
+    repo_root: str | os.PathLike[str], prior_head_sha: str, current_head_sha: str, *, timeout_seconds: float,
+) -> bool | None:
+    repo = Path(repo_root)
+    try:
+        rc, raw, tr, to = _run_git_bounded(repo, (*_DIFF_FLAGS, "--raw", "-z", prior_head_sha, current_head_sha, "--"), max_bytes=MAX_NUMSTAT_BYTES, timeout_seconds=float(timeout_seconds))
+    except OSError:
+        return None
+    if to or tr or rc != 0:
+        return None
+    if not raw:
+        return False
+    tokens = raw.split(b"\x00")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    if len(tokens) % 2 != 0:
+        return None
+    for i in range(0, len(tokens), 2):
+        try:
+            header = tokens[i].decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        parts = header.split()
+        if len(parts) != 5 or not parts[0].startswith(":"):
+            return None
+        if parts[0][1:] == "160000" or parts[1] == "160000":
+            return True
+    return False
+
+
 def _merge_base_unchanged(
     repo_root: str | os.PathLike[str], base_sha: str, prior_head_sha: str, current_head_sha: str, *, timeout_seconds: float,
 ) -> bool:
@@ -623,7 +682,7 @@ def render_delta_prompt_section(
         for f in normalized
     ]
     rule1 = (
-        f"1. Verify whether each prior blocking finding below is resolved at `{current_sha}`. For any unresolved prior blocking finding, re-report it in review prose as `- [P0|P1|P2|P3] Short title -- path/to/file:<line>` with an explanation below it (the downstream structuring stage converts this prose to JSON and derives deterministic Finding IDs from `(lane, title, file)`). Keep the original title and current repository-relative file path so IDs stay stable, and cite the prior Finding ID in the explanation (especially if renamed)."
+        f"1. Verify whether each prior blocking finding below is resolved at `{current_sha}`. Include a `Prior Blocker Dispositions` section containing one explicit line per prior blocking Finding ID: `RESOLVED: <finding_id>`, `STILL_OPEN: <finding_id>`, or `UNVERIFIED: <finding_id>` (every prior blocking Finding ID must be explicitly marked `RESOLVED: <finding_id>` before a delta `PASS` is accepted). For any unresolved prior blocking finding, also re-report it in review prose as `- [P0|P1|P2|P3] Short title -- path/to/file:<line>` with an explanation below it (the downstream structuring stage converts this prose to JSON and derives deterministic Finding IDs from `(lane, title, file)`). Keep the original title and current repository-relative file path so IDs stay stable, and cite the prior Finding ID in the explanation (especially if renamed)."
         if output_format == "prose" else
         f"1. Verify whether each prior blocking finding below is resolved at `{current_sha}`. For any unresolved prior blocking finding, re-report it using the standard JSON verdict schema (`severity`, `title`, `file`, `line`, `detail` -- do not add a `finding_id` key; deterministic Finding IDs are derived by the wrapper from `(lane, title, file)`). Keep the original title and current repository-relative file path so IDs stay stable, and cite the prior Finding ID inside `detail` (especially if renamed)."
     )
@@ -694,6 +753,8 @@ def build_delta_review_plan(
         return _full("DELTA_CONTENT_OMITTED", "git delta omitted binary or -diff file content; running full audit", gd)
     if gd.error is not None or gd.truncated:
         return _full("GIT_DELTA_ERROR", f"git delta inspection incomplete ({gd.error or 'truncated'}); running full audit", gd)
+    if _has_submodule_delta(repo_root, prior_envelope.head_sha, current_head_sha, timeout_seconds=git_timeout_seconds) is not False:
+        return _full("SUBMODULE_DELTA_UNSUPPORTED", "git delta modifies a submodule gitlink (160000) or raw mode inspection failed; running full audit", gd)
     if not _merge_base_unchanged(repo_root, current_base_sha, prior_envelope.head_sha, current_head_sha, timeout_seconds=git_timeout_seconds):
         return _full("MERGE_BASE_CHANGED", "PR merge-base against target branch changed or could not be verified; running full audit", gd)
     if worktree_read_access is False:

@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -70,7 +71,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
         comments_exc: Exception | None = None, stale_end_sha: str | None = None, dry_run: bool = False,
         env_extra: dict[str, str] | None = None, diff_truncated: bool = False, review_stderr: str = "",
         changed_files: tuple[str, ...] = ("src/app.py", "src/untouched.py"), hard_limit_bytes: int = 120_000,
-        include_delta_context: bool = True, private_evidence: str = "",
+        include_delta_context: bool = True, private_evidence: str = "", review_prose: str | None = None,
     ) -> tuple[object, list[str]]:
         b_sha, branch = base_sha or self.base_sha, ("codex/fix" if lane == "claude" else "claude/fix")
         pr_s, pr_e = complete_pr({"head": {"sha": head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha), complete_pr({"head": {"sha": stale_end_sha or head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha)
@@ -87,7 +88,16 @@ class DeltaLiveWiringTests(unittest.TestCase):
                 return claude_audit_pr.audit_pr(cfg, REPO, 42), seen
         diag, parsed_cx = codex_audit_pr.ReviewContextDiagnostics(b_sha, head_sha, 2, 200_000 if diff_truncated else 128, hard_limit_bytes=hard_limit_bytes, changed_files=changed_files), codex_audit_pr.parse_structured_codex_verdict(verdict_payload, policy_profile=policy_profile)
         cfg_cx = codex_audit_pr.AuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, disable_venv=True, publication=publication, include_plan_context=False, include_decision_context=False, include_delta_context=include_delta_context, private_evidence=private_evidence, policy_profile=policy_profile)
-        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(codex_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(codex_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(codex_audit_pr, "preflight_codex_cli", return_value="codex-test"), mock.patch.object(codex_audit_pr, "_fetch_pr_head"), mock.patch.object(codex_audit_pr, "_fetch_base_ref", return_value=b_sha), mock.patch.object(codex_audit_pr, "_build_review_context_diagnostics", return_value=diag), mock.patch.object(codex_audit_pr, "_create_temp_worktree", return_value=self.repo), mock.patch.object(codex_audit_pr, "_remove_worktree"), mock.patch.object(codex_audit_pr, "run_codex_review", side_effect=lambda _c, _w, _t="", delta_context_text="", delta_prompt_section="": (seen.append(delta_prompt_section) or "Review prose", review_stderr)), mock.patch.object(codex_audit_pr, "run_codex_verdict_structuring", return_value=(parsed_cx, "{}", "")):
+        def fake_codex_review(_c: object, _w: object, _t: str = "", delta_context_text: str = "", delta_prompt_section: str = "") -> tuple[str, str]:
+            seen.append(delta_prompt_section)
+            if review_prose is not None:
+                return review_prose, review_stderr
+            if delta_prompt_section:
+                ids = re.findall(r"^- \[P[0-3]\] `([^`]+)` --", delta_prompt_section, flags=re.MULTILINE)
+                disp = "\n".join(f"RESOLVED: {fid}" for fid in ids)
+                return f"Prior Blocker Dispositions:\n{disp}\nNo merge-blocking regressions found.\n", review_stderr
+            return "Review prose", review_stderr
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(codex_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(codex_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(codex_audit_pr, "preflight_codex_cli", return_value="codex-test"), mock.patch.object(codex_audit_pr, "_fetch_pr_head"), mock.patch.object(codex_audit_pr, "_fetch_base_ref", return_value=b_sha), mock.patch.object(codex_audit_pr, "_build_review_context_diagnostics", return_value=diag), mock.patch.object(codex_audit_pr, "_create_temp_worktree", return_value=self.repo), mock.patch.object(codex_audit_pr, "_remove_worktree"), mock.patch.object(codex_audit_pr, "run_codex_review", side_effect=fake_codex_review), mock.patch.object(codex_audit_pr, "run_codex_verdict_structuring", return_value=(parsed_cx, "{}", "")):
             return codex_audit_pr.audit_pr(cfg_cx, REPO, 42), seen
 
     def test_invalid_git_timeout_in_build_delta_review_plan_falls_back_to_full(self) -> None:
@@ -341,6 +351,27 @@ class DeltaLiveWiringTests(unittest.TestCase):
             dp.record_delta_artifact_metadata(verdict_file, dp.full_fallback_plan(reason_code="DELTA_DISABLED", reason="disabled", lane="codex", current_head_sha=self.head2))
         self.assertEqual(verdict_file.read_text(encoding="utf-8"), original_json)
         self.assertEqual([p.name for p in atomic_dir.iterdir()], ["verdict.json"])
+
+        # 6. Round-13: Explicit RESOLVED disposition gate on delta PASS + submodule gitlink (160000) rejection.
+        env_opt = de.parse_envelope_marker(r1_opt.comment_body)  # type: ignore[attr-defined]
+        assert env_opt is not None
+        fid_opt = env_opt.finding_ids[0]
+        r2_ok, s2_ok = self._run("codex", self.head2, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_opt.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, review_prose=f"Prior Blocker Dispositions:\nRESOLVED: {fid_opt}\n")  # type: ignore[attr-defined]
+        self.assertEqual((r2_ok.audit_mode, r2_ok.delta_reason_code, len(s2_ok)), ("delta", "ELIGIBLE_DELTA", 1))  # type: ignore[attr-defined]
+        self.assertIn("Prior Blocker Dispositions", s2_ok[0])
+        for bad_prose in ("No blockers found.", f"UNVERIFIED: {fid_opt}\n", f"RESOLVED: {fid_opt}\nSTILL_OPEN: {fid_opt}\n", f"```\nRESOLVED: {fid_opt}\n```\n"):
+            with self.subTest(bad_prose=bad_prose):
+                r2_fb, s2_fb = self._run("codex", self.head2, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_opt.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, review_prose=bad_prose)  # type: ignore[attr-defined]
+                self.assertEqual((r2_fb.audit_mode, r2_fb.delta_reason_code, len(s2_fb), s2_fb[1]), ("full", "DELTA_DISPOSITION_INCOMPLETE", 2, ""))  # type: ignore[attr-defined]
+        r2_blk, s2_blk = self._run("codex", self.head2, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_opt.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True, review_prose=f"STILL_OPEN: {fid_opt}\n")  # type: ignore[attr-defined]
+        self.assertEqual((r2_blk.audit_mode, r2_blk.verdict, len(s2_blk)), ("delta", "BLOCKED", 1))  # type: ignore[attr-defined]
+        _git(self.repo, "checkout", "-b", "submod-delta", self.head1)
+        _git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{self.base_sha},deps/submod")
+        _git(self.repo, "commit", "-m", "add submodule gitlink")
+        head_submod = _git(self.repo, "rev-parse", "HEAD")
+        r2_sub, _ = self._run("codex", head_submod, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_opt.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), dry_run=True)  # type: ignore[attr-defined]
+        self.assertEqual((r2_sub.audit_mode, r2_sub.delta_reason_code), ("full", "SUBMODULE_DELTA_UNSUPPORTED"))  # type: ignore[attr-defined]
+        _git(self.repo, "checkout", self.head2)
 
     def test_spoofed_author_cross_lane_and_all_fail_closed_fallbacks(self) -> None:
         r1_cl, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True)
