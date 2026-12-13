@@ -3864,9 +3864,18 @@ class UpgradeTests(unittest.TestCase):
                 detail={"repo": "owner/repo", "conflicting_variables": []},
             )
 
-            # Standard + --pin-only upgrade pin GH_HOST to the remote host, preserve remaining trusted
-            # reviewer accounts, fall back to github-actions[bot] when only human owner was listed,
-            # and format host-qualified --repo <host>/<owner>/<repo> commands.
+            # Untrusted non-github.com origin hosts are skipped with ZERO gh api calls when GH_HOST does not match.
+            for gh_env in ({}, {"GH_HOST": "other.ghe.internal"}):
+                with patch.dict(os.environ, gh_env, clear=True), \
+                        patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
+                        patch.object(upgrade, "_resolve_github_remote", return_value=("evil.example.com", "owner/repo")), \
+                        patch.object(doctor_github_api, "_github_api_json") as api_mock:
+                    self.assertEqual(upgrade._check_upgrade_bot_authors(repo, {}), [])
+                    api_mock.assert_not_called()
+
+            # Standard + --pin-only upgrade allow github.com (pinning GH_HOST away from another GHE host),
+            # preserve remaining trusted reviewer accounts, fall back to github-actions[bot] when only
+            # human owner was listed, and format host-qualified --repo <host>/<owner>/<repo> commands.
             seen_hosts: list[str | None] = []
             def _fake_gh_api(_gh_path: str, endpoint: str, *, http_timeout: int):
                 seen_hosts.append(os.environ.get("GH_HOST"))
@@ -3880,26 +3889,26 @@ class UpgradeTests(unittest.TestCase):
 
             with patch.dict(os.environ, {"GH_HOST": "other.ghe.internal"}, clear=False), \
                     patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
-                    patch.object(upgrade, "_resolve_github_remote", return_value=("ghe.example.com", "owner/repo")), \
+                    patch.object(upgrade, "_resolve_github_remote", return_value=("github.com", "owner/repo")), \
                     patch.object(doctor_github_api, "_github_api_json", side_effect=_fake_gh_api), \
                     patch.object(doctor_trusted_authors, "check_trusted_bot_authors_human_owner", return_value=fail_check):
                 rep, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
                 self.assertEqual(os.environ.get("GH_HOST"), "other.ghe.internal")
-                self.assertTrue(seen_hosts and all(h == "ghe.example.com" for h in seen_hosts))
+                self.assertTrue(seen_hosts and all(h == "github.com" for h in seen_hosts))
                 self.assertEqual(code, upgrade.EXIT_OK)
                 self.assertEqual(len(rep["warnings"]), 1)
                 warn_text = rep["warnings"][0]
-                self.assertIn('gh variable set CLAUDE_AUDIT_BOT_AUTHORS --repo ghe.example.com/owner/repo --body "github-actions[bot]"', warn_text)
-                self.assertIn('gh variable set CODEX_BOT_AUTHORS --repo ghe.example.com/owner/repo --body "codex-audit-bot[bot]"', warn_text)
+                self.assertIn('gh variable set CLAUDE_AUDIT_BOT_AUTHORS --repo github.com/owner/repo --body "github-actions[bot]"', warn_text)
+                self.assertIn('gh variable set CODEX_BOT_AUTHORS --repo github.com/owner/repo --body "codex-audit-bot[bot]"', warn_text)
                 rendered = upgrade.render_upgrade_text(rep)
                 self.assertIn("Warnings (1):", rendered)
-                self.assertIn('gh variable set CODEX_BOT_AUTHORS --repo ghe.example.com/owner/repo --body "codex-audit-bot[bot]"', rendered)
+                self.assertIn('gh variable set CODEX_BOT_AUTHORS --repo github.com/owner/repo --body "codex-audit-bot[bot]"', rendered)
 
                 pin_rep, pin_code = upgrade.run_upgrade(repo=repo, pin="v1.11.2", pin_only=True, check=True, no_actionlint=True)
                 self.assertIn(pin_code, (upgrade.EXIT_OK, upgrade.EXIT_DRIFT))
-                self.assertTrue(any("ghe.example.com/owner/repo" in w and "codex-audit-bot[bot]" in w for w in pin_rep["warnings"]))
+                self.assertTrue(any("github.com/owner/repo" in w and "codex-audit-bot[bot]" in w for w in pin_rep["warnings"]))
 
-            # Org-inherited conflicting variables emit --org <org> with GH_HOST pinned (never creating a shadowing --repo override).
+            # GHE hosts run when GH_HOST explicitly matches; org-inherited conflicting variables emit --org <org>.
             org_fail = doctor_common.DoctorCheck(
                 name="github.trusted_authors.human_owner",
                 status=doctor_common.STATUS_FAIL,
@@ -3913,7 +3922,8 @@ class UpgradeTests(unittest.TestCase):
                 if endpoint.endswith("/CLAUDE_AUDIT_BOT_AUTHORS"):
                     return {"value": "org-human,claude-audit-bot[bot]"}, {}
                 return None, {"http_status": 404}
-            with patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
+            with patch.dict(os.environ, {"GH_HOST": "ghe.example.com"}, clear=False), \
+                    patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"), \
                     patch.object(upgrade, "_resolve_github_remote", return_value=("ghe.example.com", "acme/repo")), \
                     patch.object(doctor_github_api, "_github_api_json", side_effect=_fake_org_gh_api), \
                     patch.object(doctor_trusted_authors, "_probe_org_inherited_variables", return_value=({"CODEX_BOT_AUTHORS": "org-human,codex-audit-bot[bot]", "CODE_MOWER_OWNER_LOGIN": "org-human"}, True)), \

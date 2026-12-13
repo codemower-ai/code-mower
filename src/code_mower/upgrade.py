@@ -4578,6 +4578,16 @@ def _resolve_github_remote(repo_root: Path) -> tuple[str, str]:
     return _parse_github_remote(completed.stdout) if completed.returncode == 0 else ("", "")
 
 
+def _is_trusted_gh_probe_host(host: str) -> bool:
+    norm_host = host.strip().lower()
+    if not norm_host or not _GH_HOST_RE.fullmatch(norm_host):
+        return False
+    if norm_host == "github.com":
+        return True
+    configured_host = (os.environ.get("GH_HOST") or "").strip().lower()
+    return bool(configured_host and norm_host == configured_host)
+
+
 @contextlib.contextmanager
 def _pinned_gh_host(host: str) -> Iterator[None]:
     if not host:
@@ -4687,7 +4697,7 @@ def _check_upgrade_bot_authors(repo_root: Path, config: Mapping[str, Any], *, ht
     if not gh_path:
         return []
     host, slug = _resolve_github_remote(repo_root)
-    if not slug:
+    if not slug or not _is_trusted_gh_probe_host(host):
         return []
     try:
         from .doctor_checks import common as doctor_common, github_api as doctor_github_api, github_trusted_authors as doctor_trusted_authors

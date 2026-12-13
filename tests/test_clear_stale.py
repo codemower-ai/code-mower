@@ -1155,6 +1155,7 @@ class ClearStaleTests(unittest.TestCase):
                 ["builder:antigravity", "needs-claude-audit"],
                 {"CLAUDE_AUDIT_BOT_AUTHORS": "human-owner"},
                 True,
+                "identity_branch_conflict",
                 'gh variable set CLAUDE_AUDIT_BOT_AUTHORS --repo owner/repo --body "github-actions[bot]"',
             ),
             (
@@ -1164,7 +1165,18 @@ class ClearStaleTests(unittest.TestCase):
                 ["builder:antigravity", "needs-codex-audit"],
                 {"CODEX_BOT_AUTHORS": "human-owner,custom-codex-bot"},
                 True,
+                "identity_branch_conflict",
                 'gh variable set CODEX_BOT_AUTHORS --repo owner/repo --body "custom-codex-bot"',
+            ),
+            (
+                "identity_matched_same_lane_also_warns",
+                "claude",
+                "human-owner",
+                ["needs-claude-audit"],
+                {"CLAUDE_AUDIT_BOT_AUTHORS": "human-owner"},
+                True,
+                "identity_matched",
+                'gh variable set CLAUDE_AUDIT_BOT_AUTHORS --org owner --body "github-actions[bot]"',
             ),
             (
                 "genuine_bot_account_no_warning",
@@ -1173,6 +1185,7 @@ class ClearStaleTests(unittest.TestCase):
                 ["builder:antigravity", "needs-codex-audit"],
                 {"CODEX_BOT_AUTHORS": "github-actions[bot]"},
                 False,
+                "",
                 "",
             ),
             (
@@ -1183,18 +1196,10 @@ class ClearStaleTests(unittest.TestCase):
                 {"CLAUDE_AUDIT_BOT_AUTHORS": ""},
                 False,
                 "",
-            ),
-            (
-                "identity_matched_without_conflict_no_warning",
-                "claude",
-                "human-owner",
-                ["needs-claude-audit"],
-                {"CLAUDE_AUDIT_BOT_AUTHORS": "human-owner"},
-                False,
                 "",
             ),
         )
-        for name, lane, pr_author, labels, extra_env, expect_flag, expect_cmd in cases:
+        for name, lane, pr_author, labels, extra_env, expect_flag, expect_reason, expect_cmd in cases:
             with self.subTest(case=name):
                 pr = {
                     "state": "open",
@@ -1231,9 +1236,10 @@ class ClearStaleTests(unittest.TestCase):
                 self.assertTrue(any(method == "DELETE" and path.endswith(f"/needs-{lane}-audit") for method, path in requests))
                 if expect_flag:
                     self.assertIn("::warning::", stderr_text)
-                    self.assertIn("identity_branch_conflict", stderr_text)
+                    self.assertIn(expect_reason, stderr_text)
                     self.assertIn(f"needs-{lane}-audit", stderr_text)
                     self.assertIn("not a dedicated reviewer account", stderr_text)
+                    self.assertIn("repository or organization Actions variables", stderr_text)
                     self.assertIn(expect_cmd, stderr_text)
                 else:
                     self.assertNotIn("::warning::", stderr_text)

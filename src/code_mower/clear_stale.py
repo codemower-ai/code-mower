@@ -110,12 +110,9 @@ def _is_human_author_in_bot_authors(
     *,
     config: Any,
     pr_author: str,
-    lineage_reason: Optional[str],
 ) -> bool:
     pr_author_norm = pr_author.strip().lower()
     if not pr_author_norm or pr_author_norm.endswith("[bot]"):
-        return False
-    if "identity_branch_conflict" not in (lineage_reason or ""):
         return False
     return pr_author_norm in _configured_reviewer_accounts(config)
 
@@ -125,6 +122,7 @@ def _format_human_author_in_bot_authors_warning(
     config: Any,
     pr_author: str,
     repo: str,
+    lineage_reason: Optional[str] = None,
 ) -> str:
     clean_author = pr_author.strip()
     pr_author_norm = clean_author.lower()
@@ -136,23 +134,29 @@ def _format_human_author_in_bot_authors_warning(
     ]
     other_entries = [entry for entry in raw_entries if entry.lower() != pr_author_norm]
     unsafe_other = [entry for entry in other_entries if not _SAFE_LOGIN_RE.fullmatch(entry)]
-    repo_flag = f" --repo {repo}" if _SAFE_REPO_RE.fullmatch(repo) else ""
+    valid_repo = _SAFE_REPO_RE.fullmatch(repo) is not None
+    repo_flag = f" --repo {repo}" if valid_repo else ""
+    org_flag = f" --org {repo.split('/', 1)[0]}" if valid_repo else " --org <org>"
+    reason_text = (lineage_reason or "author exclusion").strip()
     if unsafe_other:
         remediation = (
             f"If '{clean_author}' is a human maintainer or unintended entry (not a dedicated reviewer account), "
-            f"remove only '{clean_author}' from {env_var} while preserving the other trusted accounts "
-            f'(e.g. gh variable set {env_var}{repo_flag} --body "<trusted-bot-authors>").'
+            f"update {env_var} at its source (repository or organization Actions variables — avoid shadowing an "
+            f"org variable with a repo override) to remove only '{clean_author}' while preserving the other "
+            f'trusted accounts (repo: gh variable set {env_var}{repo_flag} --body "<trusted-bot-authors>"; '
+            f'org: gh variable set {env_var}{org_flag} --body "<trusted-bot-authors>").'
         )
     else:
         suggested_body = ",".join(other_entries) if other_entries else "github-actions[bot]"
         remediation = (
             f"If '{clean_author}' is a human maintainer or unintended entry (not a dedicated reviewer account), "
-            f"remove it from {env_var}: gh variable set {env_var}{repo_flag} "
-            f'--body "{suggested_body}"'
+            f"update {env_var} at its source (repository or organization Actions variables — avoid shadowing an "
+            f'org variable with a repo override): gh variable set {env_var}{repo_flag} --body "{suggested_body}" '
+            f'(or if org-inherited: gh variable set {env_var}{org_flag} --body "{suggested_body}")'
         )
     message = (
-        f"PR author '{clean_author}' is listed in {env_var}, causing "
-        f"identity_branch_conflict and deletion of '{config.needs_label}' "
+        f"PR author '{clean_author}' is listed in {env_var}, triggering "
+        f"{reason_text} and deletion of '{config.needs_label}' "
         f"(strict reviewer-floor author exclusion). {remediation}"
     )
     return f"::warning::{_escape_gha_annotation(message)}"
@@ -516,7 +520,6 @@ def resolve_stale_clear_decision(
         human_author_in_bot_authors = _is_human_author_in_bot_authors(
             config=config,
             pr_author=pr_author,
-            lineage_reason=lineage_reason,
         )
         decision = LabelDecision(
             issue_number=issue_number, add_label="",
@@ -936,6 +939,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 config=config,
                 pr_author=pr_author,
                 repo=repo,
+                lineage_reason=result.author_exclusion_reason,
             ),
             file=sys.stderr,
         )
