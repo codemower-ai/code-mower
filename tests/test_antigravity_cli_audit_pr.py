@@ -460,6 +460,23 @@ Usage of agy:
         ):
             with self.assertRaises(ValueError):
                 antigravity_cli_audit_pr.parse_antigravity_json_envelope(bad_json)
+        # Rejected NaN envelope in run_antigravity_cli_audit must not leak NaN into raw_output/usage JSON artifacts.
+        nan_stdout = '{"status": "SUCCESS", "usage": {"cost": NaN}, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}'
+        def _nan_run(args, **kwargs):
+            if "--help" in args:
+                return subprocess.CompletedProcess(args, 0, stdout="--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout=nan_stdout, stderr="")
+        with (
+            mock.patch.dict("os.environ", {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""}, clear=False),
+            mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request", return_value={"head": {"sha": "abc123"}}),
+            mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request_diff", return_value="diff --git a/f.py b/f.py\n+x\n"),
+            mock.patch("code_mower.gemini_cli_audit_pr.subprocess.run", side_effect=_nan_run),
+        ):
+            nan_payload = antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", command="agy", allow_ambient_home=True)
+        self.assertNotIn("raw_output", nan_payload)
+        self.assertNotIn("usage", nan_payload)
+        self.assertEqual(nan_payload["verdict"]["verdict"], "unknown")
+        self.assertTrue(json.dumps(nan_payload, allow_nan=False))
 
 
 if __name__ == "__main__":

@@ -749,7 +749,7 @@ def run_gemini_cli_audit(
     duration_seconds = time.monotonic() - started
 
     raw_payload: dict[str, Any] | None = None
-    if completed.stdout.strip():
+    if envelope_parser is None and completed.stdout.strip():
         try:
             loaded = json.loads(completed.stdout)
             if isinstance(loaded, Mapping):
@@ -765,10 +765,14 @@ def run_gemini_cli_audit(
         else:
             try:
                 raw_structured = envelope_parser(completed.stdout)
-                response_text = json.dumps(raw_structured, sort_keys=True)
+                response_text = json.dumps(raw_structured, sort_keys=True, allow_nan=False)
                 parsed_response = raw_structured
+                loaded_validated = json.loads(completed.stdout)
+                if isinstance(loaded_validated, Mapping):
+                    raw_payload = dict(loaded_validated)
             except (ValueError, RuntimeError):
                 envelope_failed = True
+                raw_payload = None
     elif require_json_envelope:
         if (
             completed.returncode != 0
