@@ -25,7 +25,7 @@ DEFAULT_LANES: tuple[str, ...] = ("claude", "codex")
 LINE_TOLERANCE, MAX_SUBJECT_CHARS = 5, 200
 EXIT_OK, EXIT_FAILED, EXIT_ERROR = 0, 1, 2
 _DIFF_FLAGS = ("diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none")
-_GIT_SAFETY_OPTIONS = ("--no-optional-locks", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", "-c", "fetch.recurseSubmodules=no", "-c", "uploadpack.allowFilter=false")
+_GIT_SAFETY_OPTIONS = ("--no-optional-locks", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", "-c", "fetch.recurseSubmodules=no", "-c", "uploadpack.allowFilter=false", "-c", f"core.attributesFile={os.devnull}")
 _PARTIAL_CLONE_KEYS = r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$"
 
 
@@ -247,26 +247,23 @@ def _findings_for_internal_matching(
     *,
     lane: str,
 ) -> list[dict[str, Any]]:
-    """Preserve validated changed diff paths internally for cross-vendor matching without publishing them."""
+    """Keep only verified in-diff (file, line) citations eligible for cross-vendor matching."""
     raw_findings = raw_res.get("findings")
-    if not isinstance(raw_findings, list) or len(raw_findings) != len(full_findings):
-        return [dict(item) for item in full_findings]
-    valid_lines: dict[str, set[int]] | None = None
+    raw_seq = raw_findings if isinstance(raw_findings, list) and len(raw_findings) == len(full_findings) else [None] * len(full_findings)
+    valid_lines = preflight.antigravity_cli_audit_pr._reviewed_diff_valid_lines(diff_text) if full_findings else {}
     matched: list[dict[str, Any]] = []
-    for raw_item, norm_item in zip(raw_findings, full_findings, strict=True):
+    for raw_item, norm_item in zip(raw_seq, full_findings, strict=True):
         entry = dict(norm_item)
-        if entry.get("file") == audit_publication.REDACTED_PATH and isinstance(raw_item, Mapping):
-            raw_file = raw_item.get("file")
-            line_num = entry.get("line")
-            if isinstance(raw_file, str) and type(line_num) is int:
-                candidate = raw_file
-                if lane != "antigravity":
-                    while candidate.startswith("./"):
-                        candidate = candidate[2:]
-                if valid_lines is None:
-                    valid_lines = preflight.antigravity_cli_audit_pr._reviewed_diff_valid_lines(diff_text)
-                if candidate in valid_lines and line_num in valid_lines[candidate]:
-                    entry["file"] = candidate
+        raw_file = raw_item.get("file") if isinstance(raw_item, Mapping) else entry.get("file")
+        line_num = entry.get("line")
+        candidate = raw_file if isinstance(raw_file, str) else ""
+        if candidate and lane != "antigravity":
+            while candidate.startswith("./"):
+                candidate = candidate[2:]
+        if candidate and type(line_num) is int and candidate in valid_lines and line_num in valid_lines[candidate]:
+            entry["file"] = candidate
+        else:
+            entry["file"] = audit_publication.REDACTED_PATH
         matched.append(entry)
     return matched
 

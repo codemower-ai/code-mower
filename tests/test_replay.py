@@ -469,18 +469,23 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual((rep_redacted_path.commits_ok, rep_redacted_path.commits_errored, rep_redacted_path.findings_total), (1, 0, 2))
             self.assertEqual(rep_redacted_path.commits[0]["lanes"][0]["findings"][0]["file"], replay.audit_publication.REDACTED_PATH)
             self.assertEqual((rep_redacted_path.cross_vendor["both"], rep_redacted_path.cross_vendor["claude_only"], rep_redacted_path.cross_vendor["antigravity_only"]), (1, 0, 0))
-            # Unverified out-of-diff P3 citations on a redacted path are NOT counted as shared catches.
-            rep_p3_unverified = replay.run_replay(
-                repo,
-                last=1,
-                lanes=("claude", "antigravity"),
-                runner=lambda _req: {"verdict": "pass", "findings": [{"severity": "P3", "file": "my file.py", "line": 100, "title": "Out of diff P3"}]},
-            )
-            self.assertEqual(rep_p3_unverified.cross_vendor["both"], 0)
-            # Neither uncommitted working-tree .gitattributes nor $GIT_DIR/info/attributes can poison historical replay diffs.
+            # Unverified out-of-diff P3 citations (both redacted and non-redacted paths) are NOT counted as shared catches.
+            for p3_path in ("my file.py", "plain.py"):
+                rep_p3_unverified = replay.run_replay(
+                    repo,
+                    last=1,
+                    lanes=("claude", "antigravity"),
+                    runner=lambda _req, path=p3_path: {"verdict": "pass", "findings": [{"severity": "P3", "file": path, "line": 100, "title": "Out of diff P3"}]},
+                )
+                self.assertEqual(rep_p3_unverified.cross_vendor["both"], 0)
+            # Neither working-tree .gitattributes, $GIT_DIR/info/attributes, nor user-level XDG git/attributes can poison historical replay diffs.
             (repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
             (repo / ".git" / "info" / "attributes").write_text("*.py -diff\n", encoding="utf-8")
-            rep_dirty_attr = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            xdg_dir = tmp_path / "xdg"
+            (xdg_dir / "git").mkdir(parents=True)
+            (xdg_dir / "git" / "attributes").write_text("*.py -diff\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_dir)}, clear=False):
+                rep_dirty_attr = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
             self.assertEqual((rep_dirty_attr.commits_ok, rep_dirty_attr.commits_incomplete, rep_dirty_attr.cross_vendor["comparable_commits"]), (1, 0, 1))
 
 
