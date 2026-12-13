@@ -70,6 +70,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
         comments_exc: Exception | None = None, stale_end_sha: str | None = None, dry_run: bool = False,
         env_extra: dict[str, str] | None = None, diff_truncated: bool = False, review_stderr: str = "",
         changed_files: tuple[str, ...] = ("src/app.py", "src/untouched.py"), hard_limit_bytes: int = 120_000,
+        include_delta_context: bool = True,
     ) -> tuple[object, list[str]]:
         b_sha, branch = base_sha or self.base_sha, ("codex/fix" if lane == "claude" else "claude/fix")
         pr_s, pr_e = complete_pr({"head": {"sha": head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha), complete_pr({"head": {"sha": stale_end_sha or head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha)
@@ -81,11 +82,11 @@ class DeltaLiveWiringTests(unittest.TestCase):
         if lane == "claude":
             diff_ctx = claude_audit_pr.DiffContext("2 files", "+VAL = 'ROUND1_FULL_ONLY_SENTINEL'\n+return x + 1\n", changed_files, diff_truncated, min(60_000, hard_limit_bytes), hard_limit_bytes, 200_000 if diff_truncated else 64, 64, fetched_base_ref=b_sha)
             parsed = claude_audit_pr.parse_structured_claude_verdict(verdict_payload, policy_profile=policy_profile)
-            cfg = claude_audit_pr.ClaudeAuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, publication=publication, include_plan_context=False, include_decision_context=False, policy_profile=policy_profile)
+            cfg = claude_audit_pr.ClaudeAuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, publication=publication, include_plan_context=False, include_decision_context=False, include_delta_context=include_delta_context, policy_profile=policy_profile)
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(claude_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(claude_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx), mock.patch.object(claude_audit_pr, "run_claude_audit", side_effect=lambda _c, p: (seen.append(p) or parsed, "{}", "")):
                 return claude_audit_pr.audit_pr(cfg, REPO, 42), seen
         diag, parsed_cx = codex_audit_pr.ReviewContextDiagnostics(b_sha, head_sha, 2, 200_000 if diff_truncated else 128, hard_limit_bytes=hard_limit_bytes, changed_files=changed_files), codex_audit_pr.parse_structured_codex_verdict(verdict_payload, policy_profile=policy_profile)
-        cfg_cx = codex_audit_pr.AuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, disable_venv=True, publication=publication, include_plan_context=False, include_decision_context=False, policy_profile=policy_profile)
+        cfg_cx = codex_audit_pr.AuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, disable_venv=True, publication=publication, include_plan_context=False, include_decision_context=False, include_delta_context=include_delta_context, policy_profile=policy_profile)
         with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(codex_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(codex_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(codex_audit_pr, "preflight_codex_cli", return_value="codex-test"), mock.patch.object(codex_audit_pr, "_fetch_pr_head"), mock.patch.object(codex_audit_pr, "_fetch_base_ref", return_value=b_sha), mock.patch.object(codex_audit_pr, "_build_review_context_diagnostics", return_value=diag), mock.patch.object(codex_audit_pr, "_create_temp_worktree", return_value=self.repo), mock.patch.object(codex_audit_pr, "_remove_worktree"), mock.patch.object(codex_audit_pr, "run_codex_review", side_effect=lambda _c, _w, _t="", delta_context_text="", delta_prompt_section="": (seen.append(delta_prompt_section) or "Review prose", review_stderr)), mock.patch.object(codex_audit_pr, "run_codex_verdict_structuring", return_value=(parsed_cx, "{}", "")):
             return codex_audit_pr.audit_pr(cfg_cx, REPO, 42), seen
 
@@ -164,6 +165,10 @@ class DeltaLiveWiringTests(unittest.TestCase):
             archive_path.write_text(json.dumps({**local, "source_run_id": 999}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             r2_wf_bad_arch, _ = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
             self.assertEqual((r2_wf_bad_arch.audit_mode, r2_wf_bad_arch.delta_reason_code), ("full", "PRIOR_BLOCKER_DETAIL_UNAVAILABLE"))  # type: ignore[attr-defined]
+            # Deeply nested JSON in local archive catches RecursionError and fails closed cleanly.
+            archive_path.write_text("[" * 2500 + "]" * 2500, encoding="utf-8")
+            r2_wf_nested, _ = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
+            self.assertEqual((r2_wf_nested.audit_mode, r2_wf_nested.delta_reason_code), ("full", "PRIOR_BLOCKER_DETAIL_UNAVAILABLE"))  # type: ignore[attr-defined]
             archive_path.unlink()
         # Workflow-published attested comment that includes rendered finding details also hydrates cleanly from the comment body.
         fid = rich["findings"][0]["finding_id"]
@@ -314,6 +319,22 @@ class DeltaLiveWiringTests(unittest.TestCase):
         p_mb = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_mb, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/pr.py", "line": 1, "title": "Fix pr", "detail": "Update X."}], current_base_sha=base_tip, current_head_sha=pr_r2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="codex", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=True, output_format="prose")
         self.assertEqual((p_mb.mode, p_mb.reason_code, p_mb.prompt_section), ("full", "MERGE_BASE_CHANGED", ""))
         _git(self.repo, "checkout", self.head2)
+
+        # 5. --no-delta-context (include_delta_context=False) skips delta planning completely; record_delta_artifact_metadata writes atomically without truncating on write failure.
+        r1_opt, _ = self._run("codex", self.head1, [], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True)
+        with mock.patch.object(dp, "resolve_live_delta_plan", side_effect=AssertionError("must not run delta planner when include_delta_context=False")):
+            r2_off_cx, s2_off_cx = self._run("codex", self.head2, [{"user": {"login": "codex-audit-bot[bot]"}, "body": r1_opt.comment_body}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, include_delta_context=False)  # type: ignore[attr-defined]
+            r2_off_cl, _ = self._run("claude", self.head2, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, include_delta_context=False)
+        self.assertEqual((r2_off_cx.audit_mode, r2_off_cx.delta_reason_code, s2_off_cx[0], r2_off_cl.audit_mode, r2_off_cl.delta_reason_code), ("full", "DELTA_DISABLED", "", "full", "DELTA_DISABLED"))  # type: ignore[attr-defined]
+        atomic_dir = self.root / "atomic_test"
+        atomic_dir.mkdir()
+        verdict_file = atomic_dir / "verdict.json"
+        original_json = json.dumps({"verdict": "PASS", "comment_body": "original"}, sort_keys=True) + "\n"
+        verdict_file.write_text(original_json, encoding="utf-8")
+        with mock.patch.object(dp.os, "replace", side_effect=OSError("disk full")):
+            dp.record_delta_artifact_metadata(verdict_file, dp.full_fallback_plan(reason_code="DELTA_DISABLED", reason="disabled", lane="codex", current_head_sha=self.head2))
+        self.assertEqual(verdict_file.read_text(encoding="utf-8"), original_json)
+        self.assertEqual([p.name for p in atomic_dir.iterdir()], ["verdict.json"])
 
     def test_spoofed_author_cross_lane_and_all_fail_closed_fallbacks(self) -> None:
         r1_cl, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True)

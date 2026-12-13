@@ -12,6 +12,7 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -811,7 +812,7 @@ def _load_verified_local_artifact_details(
             if st.st_size <= 0 or st.st_size > 1024 * 1024:
                 continue
             payload = json.loads(cand.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             continue
         if not isinstance(payload, dict) or payload.get("schema") != "code_mower.auditVerdictArtifact.v1" or payload.get("quarantined") is True or payload.get("quarantine_reason"):
             continue
@@ -961,10 +962,23 @@ def resolve_live_delta_plan(*, fetch_comments: Any, local_repo: Path, lane: str,
 def record_delta_artifact_metadata(artifact_path: Path | None, plan: DeltaReviewPlan) -> None:
     if artifact_path is None:
         return
+    tmp_path: Path | None = None
     try:
         payload = json.loads(artifact_path.read_text(encoding="utf-8"))
-        if isinstance(payload, dict):
-            payload.update({"audit_mode": plan.mode, "delta_reason": plan.reason, "delta_reason_code": plan.reason_code, **({"delta_prior_head_sha": plan.prior_head_sha} if plan.prior_head_sha else {}), **({"delta_policy_digest": plan.policy_digest} if plan.policy_digest else {})})
-            artifact_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    except (OSError, json.JSONDecodeError):
+        if not isinstance(payload, dict):
+            return
+        payload.update({"audit_mode": plan.mode, "delta_reason": plan.reason, "delta_reason_code": plan.reason_code, **({"delta_prior_head_sha": plan.prior_head_sha} if plan.prior_head_sha else {}), **({"delta_policy_digest": plan.policy_digest} if plan.policy_digest else {})})
+        serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=artifact_path.parent, prefix=f".{artifact_path.name}.", suffix=".tmp", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(serialized)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, artifact_path)
+        tmp_path = None
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         pass
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()

@@ -2576,7 +2576,10 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         )
         delta_plan = (
             code_mower_delta_prompt.full_fallback_plan(reason_code="CONTEXT_REVIEW_ACTIVE", reason="attached context review active; running full audit", lane="codex", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
-            if private_context is not None else code_mower_delta_prompt.resolve_live_delta_plan(
+            if private_context is not None else
+            code_mower_delta_prompt.full_fallback_plan(reason_code="DELTA_DISABLED", reason="delta review disabled via include_delta_context=False; running full audit", lane="codex", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
+            if not config.include_delta_context else
+            code_mower_delta_prompt.resolve_live_delta_plan(
                 fetch_comments=lambda: fetch_issue_comments(repo, pr_number, token=config.github_token, page_cap=code_mower_decisions.DEFAULT_DECISION_COMMENT_PAGE_CAP),
                 local_repo=local_repo, lane="codex", base_sha=config.base_ref, head_sha=head_sha_start, policy_digest=current_policy_digest,
                 blocker_severities=effective_blockers, trusted_authors=reviewer_accounts, require_publication_marker=(config.publication == "workflow" and config.merge_authority),
