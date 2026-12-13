@@ -48,7 +48,7 @@
     "code-mower-agent-pr-labeler.yml.j2": [
       {
         "version": "v1.11.0",
-        "base_sha256": "fbd5325383522c75c7e59adc7158b919acf594a4e636be26cae39b08611f1c15",
+        "base_sha256": "e8363562905188121ede472e88970da8abb52731a51117810f16194a24c93d30",
         "target_sha256": "6c135a1905d44b76eff4ac2680c5c67f3487258a489dabc9b816acc0e7bee2cc",
         "hunks": [
           [
@@ -134,27 +134,24 @@
           ],
           [
             246,
-            273,
-            []
+            251,
+            [
+              "          for label in \"${remove_labels[@]}\"; do\n"
+            ]
           ],
           [
-            275,
-            276,
+            252,
+            253,
             [
               "            if grep -Fxq -- \"${label}\" \"${current_labels_file}\"; then\n"
             ]
           ],
           [
-            281,
-            281,
+            259,
+            278,
             [
-              "          add_args=()\n",
               "          for label in \"${add_labels[@]}\"; do\n",
-              "            [ -n \"${label}\" ] && add_args+=(--add-label \"${label}\")\n",
-              "          done\n",
-              "          if [ \"${#add_args[@]}\" -gt 0 ]; then\n",
-              "            code_mower_pr_edit_retry \"add requested labels\" \"${add_args[@]}\"\n",
-              "          fi\n"
+              "            [ -n \"${label}\" ] && add_args+=(--add-label \"${label}\")\n"
             ]
           ]
         ]

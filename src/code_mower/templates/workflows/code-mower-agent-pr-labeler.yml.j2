@@ -106,7 +106,7 @@ jobs:
               if norm_lane(item)
           }
           action = str(event.get("action") or os.environ.get("PR_ACTION") or "").strip().lower()
-          is_sync = action == "synchronize"
+          is_rearm_event = action in {"synchronize", "reopened"}
           add_labels = [] if matched_by_label else [match["builder_label"]]
           remove_labels = []
           lane_guards = []
@@ -116,7 +116,7 @@ jobs:
               blocked = str(lane.get("blocked") or "").strip()
               lane_keys = {norm_lane(lane.get("id")), norm_lane(lane.get("author_lane"))} - {""}
               has_clear_stale = bool(lane_keys.intersection(clear_stale_lanes))
-              if is_sync and not has_clear_stale:
+              if is_rearm_event and not has_clear_stale:
                   if needs:
                       add_labels.append(needs)
                   for lbl in (done, blocked):
@@ -244,11 +244,20 @@ jobs:
           current_labels_file="$(mktemp)"
           trap 'rm -f "${current_labels_file:-}"' EXIT
           code_mower_pr_view_labels_retry "${current_labels_file}"
-          # Add missing builder/needs labels first. Lanes with a clear-stale
-          # workflow never remove done/blocked here and guard against live
-          # terminal labels; lanes without clear-stale rearm on synchronize.
+          # Remove stale terminal labels ONLY for lanes without a clear-stale
+          # workflow BEFORE requesting replacement audits so a freshly completed
+          # replacement audit can never have its terminal label removed. Lanes
+          # with clear-stale never populate remove_labels and guard live labels.
+          for label in ${remove_labels[@]+"${remove_labels[@]}"}; do
+            [ -n "${label}" ] || continue
+            if grep -Fixq -- "${label}" "${current_labels_file}"; then
+              code_mower_pr_edit_retry "remove label ${label}" --remove-label "${label}"
+            else
+              echo "::notice::Label ${label} is already absent; nothing to remove."
+            fi
+          done
           add_args=()
-          for label in "${add_labels[@]}"; do
+          for label in ${add_labels[@]+"${add_labels[@]}"}; do
             [ -n "${label}" ] || continue
             if grep -Fixq -- "${label}" "${current_labels_file}"; then
               continue
@@ -271,12 +280,4 @@ jobs:
           if [ "${#add_args[@]}" -gt 0 ]; then
             code_mower_pr_edit_retry "add requested labels" "${add_args[@]}"
           fi
-          for label in "${remove_labels[@]}"; do
-            [ -n "${label}" ] || continue
-            if grep -Fixq -- "${label}" "${current_labels_file}"; then
-              code_mower_pr_edit_retry "remove label ${label}" --remove-label "${label}"
-            else
-              echo "::notice::Label ${label} is already absent; nothing to remove."
-            fi
-          done
           printf '#%s (%s): %s\n' "${PR_NUMBER}" "${PR_ACTION}" "$(paste -sd ', ' .code-mower-agent-add-labels.txt)"

@@ -917,6 +917,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         and (
             result.requeue_added
+            or args.repository_dispatch_event != "code-mower-local-review"
             or not _local_audit_request_covered_event(event, needs_label=config.needs_label)
         )
     )
