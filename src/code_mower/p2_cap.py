@@ -454,7 +454,9 @@ def evaluate_p2_cap(
                                 if fid in matched_curr:
                                     exact_reloc_src_title_counts[(p, t)] = exact_reloc_src_title_counts.get((p, t), 0) + 1
                             else:
-                                prev_untouched_title_counts[(p, t)] = prev_untouched_title_counts.get((p, t), 0) + 1
+                                # codex:fed6211929a9295ec4ff: Exclude confirmed departures (known IDs that moved to another path or changed title) from prev_untouched_title_counts.
+                                if not (fid in curr_fm and (curr_fm[fid] != p or curr_tm.get(fid) != t)):
+                                    prev_untouched_title_counts[(p, t)] = prev_untouched_title_counts.get((p, t), 0) + 1
                     curr_touched_title_counts: dict[tuple[str, str], int] = {}
                     curr_untouched_title_counts: dict[tuple[str, str], int] = {}
                     for fid, p in curr_fm.items():

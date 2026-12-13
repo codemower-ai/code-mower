@@ -178,13 +178,13 @@ def _normalize_ci_workflows(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
-def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] = ()) -> str:
+def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] | None = ()) -> str:
     """Serialize validated P2-cap gate configuration for workflow env injection."""
     cfg = p2_cap_config_from_config(config)
     effective_limit = None if "P2" not in effective_blocker_severities_from_config(config) else cfg.p2_round_limit
     lbl = _check_owner_label(owner_decision_label.strip()) if owner_decision_label and owner_decision_label.strip() else ""
     payload: dict[str, Any] = {"owner_decision_label": lbl, "p2_followup_issue": cfg.p2_followup_issue, "p2_limit_require_owner": cfg.p2_limit_require_owner, "p2_round_limit": effective_limit}
-    if effective_limit is not None:
+    if effective_limit is not None and ci_workflows is not None:
         payload["ci_workflows"] = list(_normalize_ci_workflows(ci_workflows))
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 

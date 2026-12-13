@@ -337,6 +337,13 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ]
         ev_arr = p2_cap.evaluate_p2_cap(untouched_known_arrival, current_head_sha=h2, p2_round_limit=2)
         self.assertEqual((ev_arr.eligible, ev_arr.counted_rounds, ev_arr.resolved_progress_count), (True, 2, 1))
+        # codex:fed6211929a9295ec4ff: Confirmed departure of surviving ID pub_b1 (B->C) is excluded from prev_untouched_title_counts, so simultaneous relocation A->B (pub_b2) is caught even though B's count stays 1.
+        untouched_known_departure = [
+            p2_cap.AuditRoundRecord(h1, "codex", 0, 0, 2, True, (pub_a, pub_b1), "2026-04-01T10:01:00Z", ((pub_a, "src/a.py"), (pub_b1, "src/b.py")), ("src/a.py",), (), ((pub_a, "Missing null check"), (pub_b1, "Missing null check"))),
+            p2_cap.AuditRoundRecord(h2, "codex", 0, 0, 2, True, (pub_b2, pub_b1), "2026-04-01T10:02:00Z", ((pub_b2, "src/b.py"), (pub_b1, "src/c.py")), ("src/a.py",), (), ((pub_b2, "Missing null check"), (pub_b1, "Missing null check"))),
+        ]
+        ev_dep = p2_cap.evaluate_p2_cap(untouched_known_departure, current_head_sha=h2, p2_round_limit=2)
+        self.assertEqual((ev_dep.eligible, ev_dep.counted_rounds, ev_dep.resolved_progress_count), (False, 1, 0))
         # Source title count unchanged (re-hashed ID on src/a.py) while another finding on src/a.py was genuinely fixed -> keeps credit.
         pub_a_rehash = _fid("codex", 89)
         src_title_unchanged = [

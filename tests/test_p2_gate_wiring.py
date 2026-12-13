@@ -569,10 +569,24 @@ class P2GateWiringTests(unittest.TestCase):
         ):
             self.assertFalse(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, ci_workflows=[], runner=_mk_runner(bad_runs, bad_checks, bad_statuses)))
         self.assertFalse(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, ci_workflows=("",), runner=_mk_runner([], [], [])))
-        # codex:16c7a790bbb257fdcfcd: parse_p2_cap_json distinguishes omitted ci_workflows (None -> fail closed) from explicit [] (() -> zero-CI graduation), and p2_cap_json_from_config emits [] explicitly.
+        # codex:16c7a790bbb257fdcfcd & codex:c7b8ba01e60792e7812e: parse_p2_cap_json distinguishes omitted ci_workflows (None -> fail closed) from explicit [] (() -> zero-CI graduation); init emits [] ONLY for truly zero-CI repos and omits ci_workflows when conditional/paths-filtered CI exists.
         base_cfg = config.load_config(STARTER_CFG)
         emitted_zero = json.loads(p2_gate_bridge.p2_cap_json_from_config(base_cfg, ci_workflows=()))
+        emitted_cond = json.loads(p2_gate_bridge.p2_cap_json_from_config(base_cfg, ci_workflows=None))
         self.assertEqual(emitted_zero["ci_workflows"], [])
+        self.assertNotIn("ci_workflows", emitted_cond)
+        with tempfile.TemporaryDirectory() as cond_tmp:
+            croot = Path(cond_tmp)
+            (croot / ".github/workflows").mkdir(parents=True)
+            # Truly zero CI workflows -> explicit ci_workflows: []
+            z_entry = next(e for e in init.render_init_plan(base_cfg, "recommended", repo_root=croot).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(json.loads(z_entry["p2_cap_json"])["ci_workflows"], [])
+            # Sole CI workflow with paths: filter -> ci_workflows omitted (fail closed)
+            (croot / ".github/workflows/docs.yml").write_text("name: Docs CI\non:\n  pull_request:\n    paths: ['docs/**']\njobs: {}\n", encoding="utf-8")
+            c_entry = next(e for e in init.render_init_plan(base_cfg, "recommended", repo_root=croot).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            c_parsed = json.loads(c_entry["p2_cap_json"])
+            self.assertNotIn("ci_workflows", c_parsed)
+            self.assertIsNone(p2_gate_bridge.parse_p2_cap_json(c_entry["p2_cap_json"])[2])  # type: ignore[index]
         self.assertIsNone(p2_gate_bridge.parse_p2_cap_json('{"p2_round_limit":6}')[2])  # type: ignore[index]
         self.assertEqual(p2_gate_bridge.parse_p2_cap_json('{"p2_round_limit":6,"ci_workflows":[]}')[2], ())  # type: ignore[index]
         self.assertFalse(p2_gate_bridge._gh_check_ci_passed(REPO, h2, pr_number=22, runner=_mk_runner([], [], [])))
