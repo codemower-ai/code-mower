@@ -1112,6 +1112,28 @@ class PreflightTests(unittest.TestCase):
             )
             ba_rep = json.loads(out_ba)
             self.assertEqual((rc_ba, ba_rep["verdict"], ba_rep["status"], ba_rep["policy_compliance"]["peers_evaluated_locally"]), (1, "blocked", "insufficient_context", 0))
+            # Updating an existing binary asset also passes on repository-backed Claude while diff-only Antigravity reports insufficient_context.
+            (bin_repo / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x01")
+            _git(bin_repo, "add", "logo.png")
+            _git(bin_repo, "commit", "-m", "update binary asset")
+            rc_bu, out_bu, _ = _run_main(
+                ["--repo-root", str(bin_repo), "--base", "HEAD~1", "--builder", "codex", "--lane", "claude", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            bu_rep = json.loads(out_bu)
+            self.assertEqual((rc_bu, bu_rep["verdict"], bu_rep.get("status"), bu_rep["policy_compliance"]["peers_evaluated_locally"]), (0, "pass", None, 1))
+            # Omitted deleted file content (e.g., committed `-diff` on a deleted source file) is unavailable in detached HEAD and marks Claude incomplete too.
+            del_repo = _init_repo(Path(tmp) / "attr-del")
+            (del_repo / ".gitattributes").write_text("app.py -diff\n", encoding="utf-8")
+            (del_repo / "app.py").unlink()
+            _git(del_repo, "add", "-A")
+            _git(del_repo, "commit", "-m", "delete -diff source file")
+            rc_dc, out_dc, _ = _run_main(
+                ["--repo-root", str(del_repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            dc_rep = json.loads(out_dc)
+            self.assertEqual((rc_dc, dc_rep["verdict"], dc_rep["status"], dc_rep["policy_compliance"]["peers_evaluated_locally"]), (1, "blocked", "insufficient_context", 0))
             # Environment-provided GIT_ALTERNATE_OBJECT_DIRECTORIES (including Git C-escaped spaces) works natively.
             alt_base = _init_repo(Path(tmp) / "alt base", add_feature_commit=False)
             alt_clone = Path(tmp) / "alt-clone"

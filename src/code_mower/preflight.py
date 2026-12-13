@@ -1114,6 +1114,31 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
     raise PreflightError("INVALID_LANE", "unsupported preflight lane")
 
 
+def _diff_omits_deleted_content(diff_text: str) -> bool:
+    """Detect deleted files whose diff content was omitted (e.g., `-diff` or binary deletion)."""
+    in_header = False
+    is_deleted = False
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            in_header = True
+            is_deleted = False
+            continue
+        if not in_header:
+            continue
+        if line.startswith("@@ "):
+            in_header = False
+            continue
+        if line.startswith("deleted file mode "):
+            is_deleted = True
+            continue
+        if is_deleted and (
+            (line.startswith("Binary files ") and line.endswith(" differ"))
+            or line == "GIT binary patch"
+        ):
+            return True
+    return False
+
+
 def normalize_lane_result(
     lane: str,
     raw_result: Mapping[str, Any],
@@ -1173,7 +1198,11 @@ def normalize_lane_result(
             if lane == "antigravity"
             and diff_text
             and antigravity_cli_audit_pr.diff_omits_text_content(diff_text)
-            else None
+            else (
+                "diff omits deleted file content unavailable in detached HEAD checkout"
+                if diff_text and _diff_omits_deleted_content(diff_text)
+                else None
+            )
         )
     )
     allow_marker = (
