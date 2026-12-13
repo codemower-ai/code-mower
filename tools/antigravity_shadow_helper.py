@@ -1,0 +1,453 @@
+"""Pure-stdlib provenance and telemetry helper for Antigravity shadow audits."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import builder_lineage  # noqa: E402
+import yaml_subset  # noqa: E402
+
+GOOGLE_LANES = frozenset({"antigravity", "gemini"})
+
+
+def _load_builder_identity(config_path: Path) -> tuple[builder_lineage.Identity, dict[str, Any]]:
+    cfg = yaml_subset._YamlSubsetParser(config_path.read_text(encoding="utf-8")).parse()
+    bi = cfg.get("builder_identity") if isinstance(cfg, dict) else {}
+    raw_tr = bi.get("trailers", {}) if isinstance(bi, dict) else {}
+    trailers: dict[str, Any] = {}
+    if isinstance(raw_tr, dict):
+        for key, val in raw_tr.items():
+            tok = str(key).strip()
+            if tok.upper().startswith("CODE_MOWER_BUILDER:"):
+                tok = tok.split(":", 1)[1].strip()
+            if tok:
+                trailers[tok] = val
+    identity = builder_lineage.Identity(
+        {
+            "enabled": True,
+            "labels": bi.get("labels", {}) if isinstance(bi, dict) else {},
+            "authors": bi.get("authors", {}) if isinstance(bi, dict) else {},
+            "branch_prefixes": bi.get("branch_prefixes", {}) if isinstance(bi, dict) else {},
+            "trailers": trailers,
+            "require_verified_lineage": False,
+        }
+    )
+    return identity, trailers
+
+
+def _is_google_token(token: object, trailer_map: dict[str, Any]) -> bool:
+    raw = str(token or "").strip().lower()
+    if not raw:
+        return False
+    if raw in GOOGLE_LANES:
+        return True
+    try:
+        normalized = builder_lineage.normalize_builder_trailer_token(raw, trailer_map=trailer_map)
+    except builder_lineage.ContractError:
+        return False
+    return normalized in GOOGLE_LANES
+
+
+def classify_google_provenance(
+    pr_obj: dict[str, Any],
+    *,
+    config_path: Path,
+    commit_messages: list[str] | None = None,
+    range_truncated: bool = False,
+) -> dict[str, Any]:
+    """Classify Google-family builder provenance without crashing on ordinary tokens."""
+    identity, trailers = _load_builder_identity(config_path)
+    labels = [
+        str(item.get("name") or "")
+        for item in (pr_obj.get("labels") or [])
+        if isinstance(item, dict)
+    ]
+    author = str((pr_obj.get("user") or {}).get("login") or "")
+    head_ref = str((pr_obj.get("head") or {}).get("ref") or "")
+    msgs = commit_messages or []
+
+    candidates: set[str] = set()
+    incomplete = bool(range_truncated)
+    try:
+        lineage = builder_lineage.resolve_identity_only(
+            identity, author, labels, head_ref, commit_messages=msgs
+        )
+        candidates.update(lineage.contributors)
+    except builder_lineage.ContractError:
+        incomplete = True
+    try:
+        candidates.update(builder_lineage.commit_builder_lanes(msgs, trailer_map=trailers))
+    except builder_lineage.ContractError:
+        incomplete = True
+    for lbl in labels:
+        low = lbl.strip().lower()
+        if low.startswith("builder:"):
+            candidates.add(low.split(":", 1)[1].strip())
+    if "/" in head_ref:
+        candidates.add(head_ref.split("/", 1)[0].strip().lower())
+    for msg in msgs:
+        candidates.update(builder_lineage.extract_commit_builder_trailers(msg))
+
+    self_authored = any(_is_google_token(tok, trailers) for tok in candidates)
+    return {
+        "self_authored": self_authored,
+        "incomplete_provenance": incomplete,
+        "exclude_auto": self_authored or incomplete,
+    }
+
+
+def _count_dir_entries(path: Path) -> int:
+    """Count non-dotfile entries in a directory; return -1 on unreadable paths."""
+    try:
+        if not path.is_dir():
+            return 0
+        return sum(1 for entry in path.iterdir() if entry.name != ".DS_Store")
+    except OSError:
+        return -1
+
+
+def _count_json_entries(path: Path, *, key: str | None = None) -> int:
+    """Count entries in a JSON manifest or dict key; return -1 on unreadable/invalid JSON."""
+    try:
+        if not path.exists():
+            return 0
+        if not path.is_file():
+            return -1
+        if path.stat().st_size == 0:
+            return 0
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return -1
+    if key is not None:
+        if not isinstance(data, dict):
+            return -1
+        val = data.get(key)
+        if not val:
+            return 0
+        return len(val) if isinstance(val, (dict, list)) else 1
+    if isinstance(data, list):
+        return len(data)
+    if isinstance(data, dict):
+        nested = sum(len(v) if isinstance(v, (dict, list)) else (1 if v else 0) for v in data.values())
+        return nested if nested > 0 else len(data)
+    return 1 if data else 0
+
+
+def audit_ambient_home(home: Path) -> dict[str, int | bool]:
+    """Verify runner HOME has zero ambient plugins, MCP servers, hooks, skills, or rules."""
+    roots = (".gemini/config", ".gemini/antigravity-cli", ".gemini/antigravity", ".gemini", ".agents")
+    unreadable = False
+
+    def _add(count: int) -> int:
+        nonlocal unreadable
+        if count < 0:
+            unreadable = True
+            return 1
+        return count
+
+    plugin_count = 0
+    for root in roots:
+        plugin_count += _add(_count_dir_entries(home / root / "plugins"))
+        plugin_count += _add(_count_json_entries(home / root / "plugins.json"))
+
+    mcp_count = 0
+    for root in roots[:4]:
+        mcp_count += _add(_count_json_entries(home / root / "mcp_config.json", key="mcpServers"))
+
+    hook_count = 0
+    for root in roots:
+        hook_count += _add(_count_json_entries(home / root / "hooks.json"))
+        hook_count += _add(_count_dir_entries(home / root / "hooks"))
+    for rel in (
+        ".gemini/config/config.json",
+        ".gemini/settings.json",
+        ".gemini/antigravity/settings.json",
+        ".gemini/antigravity-cli/settings.json",
+    ):
+        hook_count += _add(_count_json_entries(home / rel, key="hooks"))
+
+    custom_count = 0
+    for root in roots:
+        custom_count += _add(_count_dir_entries(home / root / "skills"))
+        custom_count += _add(_count_dir_entries(home / root / "rules"))
+        custom_count += _add(_count_json_entries(home / root / "skills.json"))
+        custom_count += _add(_count_json_entries(home / root / "rules.json"))
+    for rel in (".gemini/GEMINI.md", ".gemini/AGENTS.md", "GEMINI.md", "AGENTS.md"):
+        try:
+            fp = home / rel
+            if fp.exists() and (not fp.is_file() or fp.stat().st_size > 0):
+                custom_count += 1
+        except OSError:
+            unreadable = True
+            custom_count += 1
+
+    clean = not unreadable and plugin_count == 0 and mcp_count == 0 and hook_count == 0 and custom_count == 0
+    return {
+        "plugin_count": plugin_count,
+        "mcp_count": mcp_count,
+        "hook_count": hook_count,
+        "custom_count": custom_count,
+        "unreadable": unreadable,
+        "clean": clean,
+    }
+
+
+def _safe_int(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def build_telemetry_record(
+    *,
+    repo: str,
+    pr_number: int,
+    base_sha: str,
+    base_ref: str,
+    head_sha: str,
+    self_authored: bool,
+    incomplete_provenance: bool = False,
+    status_override: str,
+    skip_reason: str,
+    audit_exit: int,
+    elapsed_seconds: float,
+    timeout_seconds: int,
+    agy_version: str,
+    model: str,
+    ambient_plugin_count: int,
+    ambient_mcp_count: int,
+    ambient_hook_count: int = 0,
+    raw_result_path: Path | None,
+    raw_stderr_path: Path | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if not status_override and raw_result_path and raw_result_path.is_file() and raw_result_path.stat().st_size > 0:
+        try:
+            loaded = json.loads(raw_result_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                payload = loaded
+        except Exception:
+            payload = {}
+    err_txt = (
+        raw_stderr_path.read_text(encoding="utf-8", errors="replace").lower()
+        if raw_stderr_path and raw_stderr_path.is_file()
+        else ""
+    )
+    v_obj = payload.get("verdict") if isinstance(payload.get("verdict"), dict) else {}
+    diag = payload.get("diagnostics") if isinstance(payload.get("diagnostics"), dict) else {}
+    raw_out = payload.get("raw_output") if isinstance(payload.get("raw_output"), dict) else {}
+    if not raw_out and isinstance(payload.get("response_text"), str) and payload["response_text"].strip().startswith("{"):
+        try:
+            parsed_raw = json.loads(payload["response_text"])
+            if isinstance(parsed_raw, dict):
+                raw_out = parsed_raw
+        except Exception:
+            raw_out = {}
+    usage = raw_out.get("usage") if isinstance(raw_out.get("usage"), dict) else {}
+    cat = str(v_obj.get("result_category") or "")
+    parse_failed = bool(v_obj.get("parse_failed"))
+    diff_trunc = diag.get("diff_truncated") if isinstance(diag.get("diff_truncated"), bool) else None
+    verdict_val = v_obj.get("verdict") if v_obj.get("verdict") in {"pass", "blocked"} else None
+
+    provider_err = str(payload.get("stderr") or "").lower()
+    agy_err = str(raw_out.get("error") or "").lower()
+    agy_reason = str(raw_out.get("finished_reason") or "").strip().lower()
+    is_timeout = (
+        "timed out after" in err_txt
+        or "timeoutexpired" in err_txt
+        or agy_reason == "timeout"
+        or "timed out" in agy_err
+        or "timed out" in provider_err
+    )
+
+    if status_override:
+        status = status_override
+    elif audit_exit == 2:
+        status = "head_changed"
+    elif audit_exit == 0 and verdict_val is not None and not parse_failed:
+        status = "incomplete" if (cat == "audit_input_insufficient" or diff_trunc is True) else "ok"
+    elif is_timeout:
+        status = "timeout"
+    else:
+        status = "error"
+
+    findings = (
+        v_obj.get("findings")
+        if status in {"ok", "incomplete"} and isinstance(v_obj.get("findings"), list)
+        else []
+    )
+    if status not in {"ok", "incomplete"}:
+        verdict_val, cat = None, ""
+    sev = {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
+    for item in findings:
+        if isinstance(item, dict):
+            s = str(item.get("severity") or "").upper()
+            if s in sev:
+                sev[s] += 1
+
+    resolved_self_authored: bool | None = (
+        True if self_authored else (None if incomplete_provenance else False)
+    )
+
+    return {
+        "schema": "codeMower.antigravityShadowTelemetry.v1",
+        "repo": repo,
+        "pr_number": pr_number,
+        "base_sha": base_sha,
+        "base_ref": base_ref,
+        "head_sha": head_sha,
+        "self_authored": resolved_self_authored,
+        "incomplete_provenance": incomplete_provenance,
+        "status": status,
+        "skip_reason": skip_reason or None,
+        "audit_exit": audit_exit if audit_exit >= 0 else None,
+        "elapsed_seconds": round(elapsed_seconds, 2),
+        "timeout_seconds": timeout_seconds,
+        "agy_version": agy_version,
+        "model": model,
+        "ambient_plugin_count": ambient_plugin_count,
+        "ambient_mcp_count": ambient_mcp_count,
+        "ambient_hook_count": ambient_hook_count,
+        "full_diff_bytes": _safe_int(diag.get("full_diff_bytes")),
+        "included_diff_bytes": _safe_int(diag.get("included_diff_bytes")),
+        "diff_truncated": diff_trunc,
+        "input_tokens": _safe_int(usage.get("input_tokens")),
+        "thinking_tokens": _safe_int(usage.get("thinking_tokens")),
+        "output_tokens": _safe_int(usage.get("output_tokens")),
+        "result_category": cat or None,
+        "verdict": verdict_val,
+        "findings_count": len(findings),
+        "severity_counts": sev,
+    }
+
+
+def render_step_summary(rec: dict[str, Any]) -> str:
+    sev = rec["severity_counts"]
+    return "\n".join(
+        [
+            "### Antigravity Shadow Audit (Advisory / Non-Blocking)",
+            "",
+            "| Field | Value |",
+            "| --- | --- |",
+            f"| PR | #{rec['pr_number']} (`{rec['base_sha'][:12]}..{rec['head_sha'][:12]}`) |",
+            f"| Model / CLI | `{rec['model']}` (`agy {rec['agy_version'] or 'n/a'}`) |",
+            f"| Status / Verdict | `{rec['status']}` / `{rec['verdict']}` |",
+            f"| Skip Reason | `{rec['skip_reason']}` |",
+            f"| Diff Bytes (full / included / truncated) | `{rec['full_diff_bytes']}` / `{rec['included_diff_bytes']}` / `{rec['diff_truncated']}` |",
+            f"| Tokens (in / think / out) | `{rec['input_tokens']}` / `{rec['thinking_tokens']}` / `{rec['output_tokens']}` |",
+            f"| Elapsed / Timeout | `{rec['elapsed_seconds']}s` / `{rec['timeout_seconds']}s` |",
+            f"| Ambient HOME Plugins / MCPs / Hooks | `{rec['ambient_plugin_count']}` / `{rec['ambient_mcp_count']}` / `{rec['ambient_hook_count']}` |",
+            f"| Findings (P0/P1/P2/P3) | `{sev['P0']}/{sev['P1']}/{sev['P2']}/{sev['P3']}` (total {rec['findings_count']}) |",
+        ]
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_prov = sub.add_parser("provenance")
+    p_prov.add_argument("--pr-json-file", type=Path, required=True)
+    p_prov.add_argument("--config", type=Path, required=True)
+    p_prov.add_argument("--repo", default="")
+    p_prov.add_argument("--base-sha", default="")
+    p_prov.add_argument("--head-sha", default="")
+
+    p_home = sub.add_parser("check-home")
+    p_home.add_argument("--home", type=Path, default=Path.home())
+
+    p_tel = sub.add_parser("telemetry")
+    p_tel.add_argument("--out", type=Path, required=True)
+    p_tel.add_argument("--raw-result", type=Path, default=None)
+    p_tel.add_argument("--raw-stderr", type=Path, default=None)
+    p_tel.add_argument("--status-override", default="")
+    p_tel.add_argument("--skip-reason", default="")
+    p_tel.add_argument("--audit-exit", type=int, default=-1)
+    p_tel.add_argument("--elapsed", type=float, default=0.0)
+    p_tel.add_argument("--timeout", type=int, default=360)
+    p_tel.add_argument("--agy-version", default="")
+    p_tel.add_argument("--plugins", type=int, default=0)
+    p_tel.add_argument("--mcps", type=int, default=0)
+    p_tel.add_argument("--hooks", type=int, default=0)
+
+    args = parser.parse_args(argv)
+    if args.cmd == "check-home":
+        print(json.dumps(audit_ambient_home(args.home), sort_keys=True))
+        return 0
+    if args.cmd == "provenance":
+        pr_obj = json.loads(args.pr_json_file.read_text(encoding="utf-8"))
+        msgs: list[str] = []
+        truncated = False
+        if args.repo and args.base_sha and args.head_sha:
+            page1 = json.loads(
+                subprocess.check_output(
+                    ["gh", "api", f"repos/{args.repo}/compare/{args.base_sha}...{args.head_sha}?per_page=100&page=1"],
+                    text=True,
+                )
+            )
+            total = int(page1.get("total_commits") or 0) if isinstance(page1, dict) else 0
+            if total > builder_lineage.MAX_COMMIT_MESSAGES:
+                truncated = True
+            else:
+                commits = [c for c in (page1.get("commits") or []) if isinstance(c, dict)] if isinstance(page1, dict) else []
+                page = 2
+                while len(commits) < total and page <= 3:
+                    nxt = json.loads(
+                        subprocess.check_output(
+                            ["gh", "api", f"repos/{args.repo}/compare/{args.base_sha}...{args.head_sha}?per_page=100&page={page}"],
+                            text=True,
+                        )
+                    )
+                    batch = [c for c in (nxt.get("commits") or []) if isinstance(c, dict)] if isinstance(nxt, dict) else []
+                    if not batch:
+                        break
+                    commits.extend(batch)
+                    page += 1
+                truncated = total > len(commits)
+                if not truncated:
+                    msgs = [str((c.get("commit") or {}).get("message") or "") for c in commits]
+        result = classify_google_provenance(
+            pr_obj, config_path=args.config, commit_messages=msgs, range_truncated=truncated
+        )
+        print(json.dumps(result, sort_keys=True))
+        return 0
+
+    rec = build_telemetry_record(
+        repo=os.environ["GITHUB_REPOSITORY"],
+        pr_number=int(os.environ["PR_NUMBER"]),
+        base_sha=os.environ["PR_BASE_SHA"],
+        base_ref=os.environ["PR_BASE_REF"],
+        head_sha=os.environ["PR_HEAD_SHA"],
+        self_authored=os.environ.get("PR_SELF_AUTHORED") == "true"
+        or args.skip_reason == "self_authored_label_added",
+        incomplete_provenance=os.environ.get("PR_INCOMPLETE_PROVENANCE") == "true",
+        status_override=args.status_override,
+        skip_reason=args.skip_reason,
+        audit_exit=args.audit_exit,
+        elapsed_seconds=args.elapsed,
+        timeout_seconds=args.timeout,
+        agy_version=args.agy_version,
+        model=os.environ.get("CODE_MOWER_ANTIGRAVITY_MODEL", ""),
+        ambient_plugin_count=args.plugins,
+        ambient_mcp_count=args.mcps,
+        ambient_hook_count=args.hooks,
+        raw_result_path=args.raw_result,
+        raw_stderr_path=args.raw_stderr,
+    )
+    args.out.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write(render_step_summary(rec) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
