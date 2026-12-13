@@ -360,9 +360,10 @@ def _run_git(
     max_stdout_bytes: int | None = None,
     text: bool = True,
     extra_env: Mapping[str, str] | None = None,
+    strip_git_env: bool = False,
 ) -> subprocess.CompletedProcess[Any]:
     stdout_limit = MAX_RUNNER_OUTPUT_BYTES if max_stdout_bytes is None else max_stdout_bytes
-    git_env = dict(os.environ)
+    git_env = {k: v for k, v in os.environ.items() if not (strip_git_env and k.startswith("GIT_"))}
     git_env["GIT_NO_REPLACE_OBJECTS"] = "1"
     if extra_env:
         git_env.update(extra_env)
@@ -524,52 +525,61 @@ def _parse_raw_numstat_z(raw_output: bytes) -> tuple[int, int, int, bool]:
     return files, insertions, deletions, has_gitlink
 
 
-def _isolated_attr_env(head_sha: str) -> dict[str, str]:
-    """Build Git env isolating diffs from working-tree, user, and system attributes."""
-    env: dict[str, str] = {
-        "GIT_ATTR_SOURCE": head_sha,
-        "GIT_ATTR_NOSYSTEM": "1",
-    }
-    raw_count = os.environ.get("GIT_CONFIG_COUNT", "")
-    if raw_count:
-        if not (raw_count.isascii() and raw_count.isdigit()):
-            raise PreflightError("GIT_ERROR", "invalid GIT_CONFIG_COUNT environment variable")
-        idx = int(raw_count)
-    else:
-        idx = 0
-    env["GIT_CONFIG_COUNT"] = str(idx + 1)
-    env[f"GIT_CONFIG_KEY_{idx}"] = "core.attributesFile"
-    env[f"GIT_CONFIG_VALUE_{idx}"] = os.devnull
-    raw_params = os.environ.get("GIT_CONFIG_PARAMETERS", "").strip()
-    if raw_params:
-        env["GIT_CONFIG_PARAMETERS"] = f"{raw_params} 'core.attributesFile={os.devnull}'"
-    return env
+_PARTIAL_CLONE_KEYS_RE = r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$"
 
 
-def _ensure_no_local_info_attributes(toplevel: Path) -> None:
-    """Fail closed when `$GIT_DIR/info/attributes` defines active local rules above `--attr-source`."""
-    proc = _run_git(toplevel, ("rev-parse", "--path-format=absolute", "--git-path", "info/attributes"), text=False)
-    if proc.returncode != 0:
-        raise PreflightError("GIT_ERROR", "unable to inspect repository info/attributes path")
-    raw_path = os.fsdecode(proc.stdout.rstrip(b"\r\n"))
-    if not raw_path:
+def _hydrate_partial_clone_diff_objects(toplevel: Path, merge_base_sha: str, head_sha: str) -> None:
+    """For partial clones, fetch missing blobs and ancestor `.gitattributes` into the local object store."""
+    cfg_proc = _run_git(toplevel, ("config", "--name-only", "--get-regexp", _PARTIAL_CLONE_KEYS_RE))
+    if cfg_proc.returncode == 1 or (cfg_proc.returncode == 0 and not cfg_proc.stdout.strip()):
         return
-    info_path = Path(raw_path)
-    if not info_path.exists() and not info_path.is_symlink():
+    if cfg_proc.returncode != 0:
+        raise PreflightError("GIT_ERROR", "unable to inspect repository partial-clone configuration")
+    dt_proc = _run_git(toplevel, ("diff-tree", "-r", "--raw", "-z", "--no-renames", merge_base_sha, head_sha), text=False)
+    if dt_proc.returncode != 0:
+        raise PreflightError("GIT_ERROR", "failed to inspect partial-clone diff objects")
+    raw_dt: bytes = dt_proc.stdout
+    if not raw_dt:
         return
+    head_b = head_sha.encode("ascii")
+    specs: list[bytes] = [head_b + b":.gitattributes"]
+    seen: set[bytes] = set(specs)
+    tokens = raw_dt.split(b"\x00")
+    i = 0
+    while i + 1 < len(tokens) and tokens[i].startswith(b":"):
+        parts = tokens[i][1:].split()
+        rel_path = tokens[i + 1]
+        i += 2
+        if len(parts) < 5:
+            continue
+        m1, m2, o1, o2 = parts[0], parts[1], parts[2], parts[3]
+        for mode, oid in ((m1, o1), (m2, o2)):
+            if mode not in (b"000000", b"160000") and oid.strip(b"0") and oid not in seen:
+                seen.add(oid)
+                specs.append(oid)
+        parent = rel_path
+        while b"/" in parent:
+            parent = parent.rsplit(b"/", 1)[0]
+            spec = head_b + b":" + parent + b"/.gitattributes"
+            if spec not in seen:
+                seen.add(spec)
+                specs.append(spec)
+    env = dict(os.environ)
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     try:
-        content = info_path.read_bytes()
+        res = _run_bounded_subprocess(
+            ["git", "cat-file", "--batch-check=%(objectsize)", "-Z"],
+            cwd=toplevel,
+            timeout=60,
+            max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
+            max_stderr_bytes=64 * 1024,
+            env=env,
+            stdin_bytes=b"\x00".join(specs) + b"\x00",
+        )
     except OSError as exc:
-        raise PreflightError(
-            "UNSUPPORTED_LOCAL_ATTRIBUTES",
-            "repository .git/info/attributes cannot be read safely; remove or comment out local rules before running preflight",
-        ) from exc
-    for raw_line in content.splitlines():
-        if raw_line.strip() and not raw_line.startswith(b"#"):
-            raise PreflightError(
-                "UNSUPPORTED_LOCAL_ATTRIBUTES",
-                "repository .git/info/attributes contains local rules that override committed .gitattributes; remove or comment them out before running preflight",
-            )
+        raise PreflightError("GIT_ERROR", "failed to fetch partial-clone objects for preflight diff") from exc
+    if res.timed_out or res.stdout_exceeded or res.stderr_exceeded or res.returncode != 0:
+        raise PreflightError("GIT_ERROR", "failed to fetch partial-clone objects for preflight diff")
 
 
 def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
@@ -584,35 +594,70 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     base_sha = base_proc.stdout.strip().lower()
     if base_proc.returncode != 0 or HEX_SHA_RE.fullmatch(base_sha) is None:
         raise PreflightError("MISSING_BASE_REF", "base ref not found in local git repository")
-    attr_proc = _run_git(toplevel, (f"--attr-source={head_sha}", "rev-parse", "--git-dir"), text=False)
-    if attr_proc.returncode != 0:
-        raise PreflightError(
-            "UNSUPPORTED_GIT_VERSION",
-            "code-mower preflight requires Git 2.41 or newer (--attr-source support) to isolate committed .gitattributes",
+    mb_proc = _run_git(toplevel, ("merge-base", base_sha, head_sha))
+    merge_base_sha = mb_proc.stdout.strip().lower()
+    if mb_proc.returncode != 0 or HEX_SHA_RE.fullmatch(merge_base_sha) is None:
+        raise PreflightError("GIT_ERROR", "failed to compute merge base between base ref and HEAD")
+    obj_proc = _run_git(toplevel, ("rev-parse", "--path-format=absolute", "--git-path", "objects"), text=False)
+    obj_dir = os.fsdecode(obj_proc.stdout.rstrip(b"\r\n"))
+    if obj_proc.returncode != 0 or not obj_dir:
+        raise PreflightError("GIT_ERROR", "unable to locate git object directory")
+
+    with tempfile.TemporaryDirectory(prefix="cm-preflight-git-") as iso_tmp:
+        iso_git = Path(iso_tmp) / "gitdir"
+        iso_git.mkdir(mode=0o700)
+        (iso_git / "refs").mkdir(mode=0o700)
+        (iso_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (iso_git / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tbare = true\n", encoding="utf-8")
+        iso_env = {
+            "GIT_DIR": str(iso_git),
+            "GIT_OBJECT_DIRECTORY": obj_dir,
+            "GIT_ATTR_SOURCE": head_sha,
+            "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.attributesFile",
+            "GIT_CONFIG_VALUE_0": os.devnull,
+        }
+        alt_obj_dirs = os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        if alt_obj_dirs:
+            iso_env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alt_obj_dirs
+        attr_proc = _run_git(
+            toplevel,
+            (f"--attr-source={head_sha}", "rev-parse", "--git-dir"),
+            text=False,
+            extra_env=iso_env,
+            strip_git_env=True,
         )
-    _ensure_no_local_info_attributes(toplevel)
+        if attr_proc.returncode != 0:
+            raise PreflightError(
+                "UNSUPPORTED_GIT_VERSION",
+                "code-mower preflight requires Git 2.41 or newer (--attr-source support) to isolate committed .gitattributes",
+            )
+        _hydrate_partial_clone_diff_objects(toplevel, merge_base_sha, head_sha)
+        numstat_proc = _run_git(
+            toplevel,
+            ("diff", "--no-color", "--raw", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", merge_base_sha, head_sha),
+            max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
+            text=False,
+            extra_env=iso_env,
+            strip_git_env=True,
+        )
+        if numstat_proc.returncode != 0:
+            raise PreflightError("GIT_ERROR", "failed to compute git diff summary")
+        files, insertions, deletions, has_gitlink = _parse_raw_numstat_z(numstat_proc.stdout)
 
-    diff_range = f"{base_sha}...{head_sha}"
-    attr_env = _isolated_attr_env(head_sha)
-    numstat_proc = _run_git(
-        toplevel,
-        ("diff", "--no-color", "--raw", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
-        max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
-        text=False,
-        extra_env=attr_env,
-    )
-    if numstat_proc.returncode != 0:
-        raise PreflightError("GIT_ERROR", "failed to compute git diff summary")
-    files, insertions, deletions, has_gitlink = _parse_raw_numstat_z(numstat_proc.stdout)
-
-    diff_proc = _run_git(
-        toplevel,
-        ("diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
-        max_stdout_bytes=MAX_PROMPT_DIFF_BYTES,
-        extra_env=attr_env,
-    )
-    if diff_proc.returncode != 0:
-        raise PreflightError("GIT_ERROR", "failed to compute git diff")
+        diff_proc = _run_git(
+            toplevel,
+            ("diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", merge_base_sha, head_sha),
+            max_stdout_bytes=MAX_PROMPT_DIFF_BYTES,
+            extra_env=iso_env,
+            strip_git_env=True,
+        )
+        if diff_proc.returncode != 0:
+            raise PreflightError("GIT_ERROR", "failed to compute git diff")
     diff_text = diff_proc.stdout
     return LocalDiff(
         base_ref=safe_base, base_sha=base_sha, head_sha=head_sha, diff_text=diff_text,

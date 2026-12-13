@@ -1056,9 +1056,10 @@ class PreflightTests(unittest.TestCase):
             with mock.patch.object(preflight, "_run_git", side_effect=_no_attr_source), self.assertRaises(preflight.PreflightError) as git_ver_err:
                 preflight.collect_local_diff(repo, "main")
             self.assertEqual(git_ver_err.exception.code, "UNSUPPORTED_GIT_VERSION")
-            # Local working-tree .gitattributes and XDG/config attributes cannot hide committed preflight diffs, and active .git/info/attributes fails closed.
+            # Local working-tree .gitattributes, .git/info/attributes, and XDG git/attributes cannot hide committed preflight diffs.
             iso_repo = _init_repo(Path(tmp) / "iso-attrs")
             (iso_repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+            (iso_repo / ".git" / "info" / "attributes").write_text("*.py -diff\n", encoding="utf-8")
             xdg_dir = Path(tmp) / "xdg-preflight"
             (xdg_dir / "git").mkdir(parents=True)
             (xdg_dir / "git" / "attributes").write_text("*.py -diff\n", encoding="utf-8")
@@ -1066,12 +1067,6 @@ class PreflightTests(unittest.TestCase):
                 iso_diff = preflight.collect_local_diff(iso_repo, "main")
             self.assertIn("@@ ", iso_diff.diff_text)
             self.assertFalse(preflight.antigravity_cli_audit_pr.diff_omits_text_content(iso_diff.diff_text))
-            info_attr_file = iso_repo / ".git" / "info" / "attributes"
-            info_attr_file.write_text("*.py -diff\n", encoding="utf-8")
-            with self.assertRaises(preflight.PreflightError) as info_attr_err:
-                preflight.collect_local_diff(iso_repo, "main")
-            self.assertEqual(info_attr_err.exception.code, "UNSUPPORTED_LOCAL_ATTRIBUTES")
-            info_attr_file.unlink()
             # Shallow clone where base is the shallow boundary still computes merge-base and diff cleanly.
             shallow_src = _init_repo(Path(tmp) / "shallow-src", add_feature_commit=False)
             (shallow_src / "app.py").write_text("print('v2')\n", encoding="utf-8")
@@ -1128,6 +1123,26 @@ class PreflightTests(unittest.TestCase):
                 _git(alt_clone, "commit", "-m", "commit via alternate objects")
                 alt_diff = preflight.collect_local_diff(alt_clone, "main")
             self.assertIn("print('alt')", alt_diff.diff_text)
+            # Blobless partial clones hydrate missing diff blobs and committed .gitattributes before isolated diffing.
+            pc_up = Path(tmp) / "pc-up.git"
+            _git(Path(tmp), "init", "--bare", "-b", "main", str(pc_up))
+            _git(pc_up, "config", "uploadpack.allowFilter", "true")
+            pc_work = Path(tmp) / "pc-work"
+            _git(Path(tmp), "clone", f"file://{pc_up}", str(pc_work))
+            _git(pc_work, "config", "user.name", "Test User")
+            _git(pc_work, "config", "user.email", "test@example.invalid")
+            (pc_work / "app.py").write_text("v = 1\n", encoding="utf-8")
+            _git(pc_work, "add", "app.py")
+            _git(pc_work, "commit", "-m", "pc base")
+            (pc_work / "app.py").write_text("v = 2\n", encoding="utf-8")
+            _git(pc_work, "add", "app.py")
+            _git(pc_work, "commit", "-m", "pc head")
+            _git(pc_work, "push", "origin", "main")
+            pc_clone = Path(tmp) / "pc-clone"
+            _git(Path(tmp), "clone", "--filter=blob:none", f"file://{pc_up}", str(pc_clone))
+            pc_diff = preflight.collect_local_diff(pc_clone, "HEAD~1")
+            self.assertIn("-v = 1", pc_diff.diff_text)
+            self.assertIn("+v = 2", pc_diff.diff_text)
 
 
 if __name__ == "__main__":
