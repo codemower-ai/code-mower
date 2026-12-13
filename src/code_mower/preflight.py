@@ -576,7 +576,7 @@ def _hydrate_partial_clone_diff_objects(
                 continue
             meta_b, _ = rec.split(b"\t", 1)
             meta = meta_b.split()
-            if len(meta) >= 3 and meta[0] in (b"100644", b"100755") and meta[1] == b"blob" and meta[2] not in seen:
+            if len(meta) >= 3 and meta[1] == b"blob" and meta[2] not in seen:
                 seen.add(meta[2])
                 oids.append(meta[2])
     if not oids:
