@@ -4207,9 +4207,6 @@ def _enabled_p2_cap_json_variants(existing: str, base_p2_json: str) -> tuple[str
             if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit >= 1:
                 patched = dict(base_data)
                 patched["p2_round_limit"] = raw_limit
-                raw_req_owner = ex_data.get("p2_limit_require_owner")
-                if isinstance(raw_req_owner, bool):
-                    patched["p2_limit_require_owner"] = raw_req_owner
                 variants.append(json.dumps(patched, separators=(",", ":"), sort_keys=True))
     return tuple(dict.fromkeys(variants))
 
@@ -4264,10 +4261,6 @@ def _match_prior_workflow_baseline(
                 {**entry, "p2_cap_enabled": False, "p2_cap_json": p2_json, "workflow_run_workflows_yaml": '"Code Mower Local CLI Audits"'},
                 None,
             ))
-        cur_p2_json = str(entry.get("p2_cap_json") or "")
-        for p2_json in _enabled_p2_cap_json_variants(existing, cur_p2_json):
-            if p2_json != cur_p2_json:
-                candidates.append(("current-p2-limit", current_raw_text, {**entry, "p2_cap_json": p2_json}, None))
         for prior_version, prior_raw in priors:
             candidates.append((prior_version, prior_raw, entry, prior_version))
             if prior_version == "v1.11.0":
@@ -4278,10 +4271,6 @@ def _match_prior_workflow_baseline(
                         {**entry, "p2_cap_enabled": True, "p2_cap_json": p2_json, "workflow_run_workflows_yaml": '"Code Mower Local CLI Audits"', "v1110_p2_cap_json": p2_json, "v1110_workflow_run_workflows_yaml": '"Code Mower Local CLI Audits"'},
                         prior_version,
                     ))
-                v1110_base_p2 = str(entry.get("v1110_p2_cap_json") or cur_p2_json)
-                for p2_json in _enabled_p2_cap_json_variants(existing, v1110_base_p2):
-                    if p2_json != v1110_base_p2:
-                        candidates.append(("v1.11.0-p2-limit", prior_raw, {**entry, "p2_cap_enabled": True, "v1110_p2_cap_json": p2_json}, prior_version))
     elif entry.get("source") == "code-mower-gate-workflow-template" and entry.get("p2_cap_enabled") is False:
         if isinstance(entry.get("current_enabled_p2_cap_json"), str):
             for p2_json in _enabled_p2_cap_json_variants(existing, entry["current_enabled_p2_cap_json"]):

@@ -229,6 +229,36 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ]
         ev_surv = p2_cap.evaluate_p2_cap(surviving_same_title, current_head_sha=h2, p2_round_limit=2)
         self.assertEqual((ev_surv.eligible, ev_surv.counted_rounds, ev_surv.resolved_progress_count), (True, 2, 1))
+        # After recognizing a relocation onto untouched b.py (0 progress), a later fix on b.py MUST earn progress across clean, previously-fixed, and occupied b.py histories, while anti-gaming remains blocked when no credit was withheld.
+        reloc_then_fix_clean = [
+            _rec(h1, "codex", 0, 0, 2, True, (c1, c3), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c3, "src/c.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 2, True, (c1, c3), "2026-04-01T10:02:00Z", files=((c1, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 1, True, (c3,), "2026-04-01T10:03:00Z", files=((c3, "src/c.py"),), changed=("src/b.py",)),
+        ]
+        reloc_then_fix_prev_zero = [
+            _rec(h1, "codex", 0, 0, 3, True, (c1, c2, c3), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c2, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 2, True, (c1, c3), "2026-04-01T10:02:00Z", files=((c1, "src/a.py"), (c3, "src/c.py")), changed=("src/b.py",)),
+            _rec(h3, "codex", 0, 0, 2, True, (c1, c3), "2026-04-01T10:03:00Z", files=((c1, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py",)),
+            _rec(h4, "codex", 0, 0, 1, True, (c3,), "2026-04-01T10:04:00Z", files=((c3, "src/c.py"),), changed=("src/b.py",)),
+        ]
+        reloc_then_fix_occupied = [
+            _rec(h1, "codex", 0, 0, 3, True, (c1, c2, c3), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c2, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 3, True, (c1, c2, c3), "2026-04-01T10:02:00Z", files=((c1, "src/b.py"), (c2, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 2, True, (c2, c3), "2026-04-01T10:03:00Z", files=((c2, "src/b.py"), (c3, "src/c.py")), changed=("src/b.py",)),
+        ]
+        reloc_plus_new_no_inflate = [
+            _rec(h1, "codex", 0, 0, 3, True, (c1, c2, c3), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (c2, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 4, True, (_fid("codex", 9), c1, c2, c3), "2026-04-01T10:02:00Z", files=((_fid("codex", 9), "src/a.py"), (c1, "src/b.py"), (c2, "src/b.py"), (c3, "src/c.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 3, True, (_fid("codex", 9), c2, c3), "2026-04-01T10:03:00Z", files=((_fid("codex", 9), "src/a.py"), (c2, "src/b.py"), (c3, "src/c.py")), changed=("src/b.py",)),
+        ]
+        self.assertEqual((
+            p2_cap.evaluate_p2_cap(reloc_then_fix_clean[:2], current_head_sha=h2, p2_round_limit=2).counted_rounds,
+            p2_cap.evaluate_p2_cap(reloc_then_fix_clean, current_head_sha=h3, p2_round_limit=2).counted_rounds,
+            p2_cap.evaluate_p2_cap(reloc_then_fix_prev_zero[:3], current_head_sha=h3, p2_round_limit=3).counted_rounds,
+            p2_cap.evaluate_p2_cap(reloc_then_fix_prev_zero, current_head_sha=h4, p2_round_limit=3).counted_rounds,
+            p2_cap.evaluate_p2_cap(reloc_then_fix_occupied, current_head_sha=h3, p2_round_limit=2).counted_rounds,
+            p2_cap.evaluate_p2_cap(reloc_plus_new_no_inflate, current_head_sha=h3, p2_round_limit=2).counted_rounds,
+        ), (1, 2, 2, 3, 2, 1))
 
         # 4. Lane ID regex aligned with config.SAFE_IDENTIFIER_RE: accepts >64-char IDs, rejects whitespace/control/markdown chars without echoing.
         long_lane = "lane_" + "a" * 70

@@ -365,6 +365,23 @@ class P2GateWiringTests(unittest.TestCase):
             rep_exp_chk, rc_exp_chk = upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
             exp_chk_perms = yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))["permissions"]
             self.assertTrue(rc_exp_chk == 0 and exp_chk_perms.get("checks") == "read", msg=f"expected explicit checks: read preserved on P2-disabled gate: {rep_exp_chk}")
+            # Hand-edited p2_limit_require_owner: true in a standalone gate MUST raise UpgradeError for manual review (never silently overwritten to false), both when P2 stays enabled and when disabling P2.
+            custom_owner_gate = sh_gate.replace('\\"p2_limit_require_owner\\":false', '\\"p2_limit_require_owner\\":true')
+            for cfg_text in (STARTER_CFG.read_text(encoding="utf-8"), STARTER_CFG.read_text(encoding="utf-8").replace("  # p2_round_limit: 6", "  p2_round_limit: null")):
+                (td / "code-mower.yml").write_text(cfg_text, encoding="utf-8")
+                (td / ".github/workflows/code-mower-gate.yml").write_text(custom_owner_gate, encoding="utf-8")
+                with self.assertRaises(upgrade.UpgradeError) as req_ctx:
+                    upgrade.run_upgrade(repo=td, profile="recommended", no_actionlint=True)
+                self.assertTrue("CODE_MOWER_P2_CAP_JSON" in str(req_ctx.exception) and '\\"p2_limit_require_owner\\":true' in (td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"), msg=f"custom p2_limit_require_owner was silently overwritten: {req_ctx.exception}")
+            # Converting an unmodified v1.11.0 standalone gate (that included private-standalone-shadow.yml) to a thin reusable caller succeeds and drops Private Shadow, while genuinely custom CODE_MOWER_P2_CAP_JSON is still rejected.
+            (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")
+            (td / ".github/workflows/code-mower-gate.yml").write_text(v1110_shadow_gate, encoding="utf-8")
+            thin_plan = init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td, reusable_gate_ref="v1.11.1")
+            thin_gate = next(e["rendered_text"] for e in thin_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertTrue('"Repo CI"' in thin_gate and "Private Shadow" not in thin_gate)
+            (td / ".github/workflows/code-mower-gate.yml").write_text(v1110_shadow_gate.replace('\\"p2_round_limit\\":6', '\\"p2_round_limit\\":9'), encoding="utf-8")
+            with self.assertRaises(init.ConfigError):
+                init.render_init_plan(config.load_config(td / "code-mower.yml"), "recommended", repo_root=td, reusable_gate_ref="v1.11.1")
 
 
 if __name__ == "__main__":

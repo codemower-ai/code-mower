@@ -1220,7 +1220,7 @@ def _is_standard_app_slug_expr(raw: Any, app_step_ids: set[str]) -> bool:
 def _validate_standalone_gate_env(
     env_map: Mapping[str, Any],
     *,
-    expected_env: Mapping[str, str] | None = None,
+    expected_env: Mapping[str, str | Sequence[str]] | None = None,
     app_step_ids: set[str] | None = None,
 ) -> None:
     for key, val in env_map.items():
@@ -1246,8 +1246,9 @@ def _validate_standalone_gate_env(
                     f"existing standalone gate has malformed {key} JSON; reconcile manually"
                 ) from None
             if expected_env is not None and key in expected_env:
-                expected_obj = json.loads(expected_env[key])
-                if actual_obj != expected_obj:
+                expected_val = expected_env[key]
+                accepted_vals = (expected_val,) if isinstance(expected_val, str) else tuple(expected_val)
+                if not any(actual_obj == json.loads(candidate) for candidate in accepted_vals):
                     raise ValueError(
                         f"existing standalone gate customizes {key} relative to code-mower.yml; reconcile manually"
                     )
@@ -1456,7 +1457,7 @@ def _validate_standalone_app_token_with(with_map: Mapping[str, Any]) -> None:
 def existing_gate_secret_mappings(
     repo_root: str | Path | None,
     *,
-    expected_env: Mapping[str, str] | None = None,
+    expected_env: Mapping[str, str | Sequence[str]] | None = None,
 ) -> dict[str, str] | None:
     """Return preserved `secrets:` mappings for an existing thin or standalone gate workflow."""
     if repo_root is None:

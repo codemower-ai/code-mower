@@ -344,13 +344,13 @@ def evaluate_p2_cap(
                 untouched_curr = {fid for fid, p in curr_fm.items() if p not in touched}
                 matched_curr: set[str] = set()
                 unmatched_touched: list[str] = []
-                relocated = 0
+                relocated_dsts: list[str] = []
                 for fid, old_p in (prev_fm or {}).items():
                     if old_p not in touched:
                         continue
                     if fid in untouched_curr and fid not in matched_curr:
                         matched_curr.add(fid)
-                        relocated += 1
+                        relocated_dsts.append(curr_fm[fid])
                     elif fid not in curr_fm:
                         unmatched_touched.append(fid)
                 if unmatched_touched and prev_tm and curr_tm:
@@ -360,12 +360,19 @@ def evaluate_p2_cap(
                             untouched_by_title.setdefault(ctitle, []).append(cfid)
                     for pfid in unmatched_touched:
                         if (ptitle := prev_tm.get(pfid)) and (pool := untouched_by_title.get(ptitle)):
-                            matched_curr.add(pool.pop())
-                            relocated += 1
-                eff_curr_sum = curr_sum + relocated
+                            cfid = pool.pop()
+                            matched_curr.add(cfid)
+                            relocated_dsts.append(curr_fm[cfid])
+                eff_curr_sum = curr_sum + len(relocated_dsts)
                 min_hist = _min_hist_sum(hist, touched)
-                if eff_curr_sum < prev_sum and eff_curr_sum < min_hist:
-                    round_reduction += min(prev_sum, min_hist) - eff_curr_sum
+                ceiling = min(prev_sum, min_hist)
+                if eff_curr_sum < ceiling:
+                    round_reduction += ceiling - eff_curr_sum
+                withheld = max(0, ceiling - curr_sum) - max(0, ceiling - eff_curr_sum)
+                if withheld > 0:
+                    for dst in sorted(relocated_dsts)[:withheld]:
+                        for st in hist:
+                            st[dst] = st.get(dst, 0) + 1
             hist.append(dict(curr_fc))
             prev_counts[lane] = dict(curr_fc)
             prev_fmaps[lane] = dict(curr_fm)
