@@ -7,6 +7,62 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 1.12.0 — Antigravity agy 1.5.30 runner and preflight/replay lane, delta-context workflow wiring, clear-stale bot-author diagnostics, workflow hardening, and P2 gate hardening
+
+Code Mower 1.12.0 upgrades the Antigravity CLI audit runner to `agy 1.5.30`
+with Google-family model pinning and provenance alignment, adds the opt-in
+Antigravity lane to local `preflight` and multi-lane / pairwise `replay` with
+Git 2.41+ `--attr-source` diff isolation, wires opt-in
+`CODE_MOWER_DELTA_CONTEXT` and live structured delta findings, adds loud
+`*_BOT_AUTHORS` `::warning::` annotations and automatic human-owner upgrade
+checks, hardens `prepare`-stage matrix filtering, `opened` `clear-stale`
+triggers, `agent-pr-labeler`, `code-mower-thin.yml.j2` + reusable gate
+`checks: read`, and custom clear-stale lane/dispatch contracts, and hardens
+`p2_gate_bridge.py` (`@<ref>` matching and explicit `ci_workflows: []` zero-CI
+repo P2 graduation) and `p2_cap.py` on top of v1.11.2. See the
+[release notes](docs/v1120-release-notes.md) and the
+[qualification contract](docs/v1120-qualification.md).
+
+- Upgrade `src/code_mower/antigravity_cli_audit_pr.py` to `agy 1.5.30`
+  read-only `--sandbox --mode plan --output-format json --json-schema` mode
+  with explicit `unsandboxed(*)` session denial, Google-family (`gemini-*`)
+  model pinning (`gemini-4-neon-high` default), `CODE_MOWER_ANTIGRAVITY_MODEL`
+  / `ANTIGRAVITY_MODEL` provenance alignment across `provider_registry.py`,
+  `templates/providers.yml`, `templates/code-mower.example.yml`, and
+  `campaign_adapters.py`, `Decimal`-safe schema validation, blocked-finding
+  invariant enforcement, full-diff UTF-8 byte-offset citation checks, and
+  legacy Gemini validator preservation (#1272).
+- Add opt-in Antigravity lane support to `src/code_mower/preflight.py` and
+  multi-lane / pairwise cross-vendor comparison metrics in
+  `src/code_mower/replay.py` with bare `GIT_DIR` Git 2.41+ `--attr-source`
+  diff isolation, partial-clone blob hydration, exact blob line coverage for
+  renames/copies/mode changes, and diff-verified citation matching (#1277).
+- Forward `vars.CODE_MOWER_DELTA_CONTEXT` via `CODE_MOWER_DELTA_CONTEXT_VAR`
+  in `.github/workflows/local-cli-audit.yml` and
+  `src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2` without
+  clobbering runner-level env settings when the repo variable is unset, record
+  the `v1.11.2` reverse baseline in `upgrade_workflow_baselines.json` (#1276),
+  and enable `publication.include_structured_findings: true` in
+  `code-mower.yml` for live delta review envelopes (#1278).
+- Emit loud `*_BOT_AUTHORS` `::warning::` annotations and
+  `human_author_in_bot_authors: true` in `clear_stale.py`, run automatic
+  best-effort `check_trusted_bot_authors_human_owner` checks during standard
+  and `--pin-only` `code-mower upgrade`, and restrict `"lane"` in
+  `repository_dispatch` `client_payload` to `code-mower-local-review` (#1273,
+  #1270 / PR #1280).
+- Filter the `local-cli-audit.yml` / `self-hosted-local-audit.yml.j2` matrix
+  at the `prepare` stage, add `opened` to `clear-stale` triggers, harden
+  `agent-pr-labeler` and custom clear-stale lane labels, and wire `checks: read`
+  into `code-mower-thin.yml.j2` and `.github/workflows/code-mower-gate-reusable.yml`
+  (#1274, #1270 / PR #1281).
+- Strip trailing `@<ref>` workflow suffixes (preserving literal `.yml@`
+  filenames) and support explicit `ci_workflows: []` zero-CI repo P2
+  graduation in `p2_gate_bridge.py`, harden relocation provenance chaining and
+  title corroboration in `p2_cap.py`, retain P2 cap eligibility under
+  path-escalated policies in `config.py`, accept pre-fix `.yml@` and zero-CI
+  baselines on upgrade / thin conversion, and set explicit
+  `audit.p2_round_limit: 6` in `code-mower.yml` (#1275, #1268 / PR #1282).
+
 ## 1.11.2 — single-owner synchronize-race elimination, existing builder:* label matching, lane-scoped local dispatches, and zero-override upgrades
 
 Code Mower 1.11.2 enforces single-owner separation between `agent-pr-labeler`,
