@@ -7,6 +7,45 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 1.11.1 — standalone P2 gate bridge, GitHub App actor resolution, policy-aware P2 cap, and upgrade permission hardening
+
+Code Mower 1.11.1 hardens standalone P2 round-limit graduation, GitHub App
+installation-token actor resolution, effective blocker-policy
+`CODE_MOWER_P2_CAP_JSON` generation and upgrade toggling, CI/anti-gaming
+evaluation, and upgrade executable-bit preservation on top of v1.11.0. See the
+[release notes](docs/v1111-release-notes.md) and the
+[qualification contract](docs/v1111-qualification.md).
+
+- Verify that the real `apply_init_plan` standalone `tools/` bundle
+  (`tools/decisions.py`, `tools/audit_labeler_lib.py`, and
+  `tools/p2_gate_bridge.py`) imports cleanly under isolated `python -I` with
+  zero stubs and zero `src/` on `PYTHONPATH`, export `CODE_MOWER_GATE_APP_SLUG`
+  from `actions/create-github-app-token` (`app-slug`) across
+  `code-mower-gate.yml.j2`, `.github/workflows/code-mower-gate.yml`, and
+  `.github/workflows/code-mower-gate-reusable.yml` (allowlisted in
+  `agent_rules.py`), and resolve `<app-slug>[bot]` directly in
+  `p2_gate_bridge._resolve_posting_actor_login` for GitHub App installation
+  tokens without failing GraphQL `viewer` queries (#1252, #1265).
+- Resolve effective blocker severities (`effective_blocker_severities_from_config`
+  in `config.py` with a standalone `tools/` fallback in `p2_gate_bridge.py`)
+  combining `audit.blocker_severities` and explicit `audit.policy_profile`,
+  auto-disabling `CODE_MOWER_P2_CAP_JSON` (and omitting default `checks: read`
+  and P2 CI `workflow_run` triggers / `CODE_MOWER_GATE_CHECKS_TOKEN`) in
+  `init.py` and `upgrade.py` when `P2` is non-blocking while supporting clean
+  disable/re-enable upgrades and thin conversions without disturbing genuine
+  custom permissions (#1252, #1265).
+- Share canonical auxiliary non-CI Code Mower workflow exclusions across
+  `_discover_pr_ci_workflows` and `_gh_check_ci_passed`, require at least one
+  non-skipped `conclusion == "success"` `github-actions` check run per required
+  CI suite, fail closed on truncated or incomplete `PASS` findings in
+  `_parse_audit_comment_findings`, block false `round_reduction` progress for
+  relocated finding IDs and normalized titles via a filename-order-independent
+  withheld relocation pool in `src/code_mower/p2_cap.py`, preserve executable
+  (`0o755`) permission bits on `tools/lanes/lineage-producer.sh` during
+  `init`/`upgrade`, and prepend the `v1.11.0` baseline in
+  `src/code_mower/templates/upgrade_workflow_baselines.json` (#1252, #1265;
+  deferred edge cases tracked in #1268).
+
 ## 1.11.0 — fail-closed delta fix-round audits, bounded P2 round-limit graduation, companion init scaffolder, and GraphQL gate override resilience
 
 Code Mower 1.11.0 delivers fail-closed delta-only fix-round audits, bounded
