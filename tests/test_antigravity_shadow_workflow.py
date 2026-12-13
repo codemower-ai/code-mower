@@ -159,12 +159,23 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
     def test_audit_ambient_home_detects_hooks_plugins_and_clean_home(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
+            # Incidental macOS .DS_Store should not mark a clean home dirty.
+            ds_dir = home / ".gemini/config/plugins"
+            ds_dir.mkdir(parents=True, exist_ok=True)
+            (ds_dir / ".DS_Store").write_bytes(b"")
             self.assertTrue(helper.audit_ambient_home(home)["clean"])
+
+            # Manifest-loaded plugins (plugins.json) and CLI skill dirs must be detected.
+            p_manifest = home / ".gemini/plugins.json"
+            p_manifest.write_text('{"plugins": ["/opt/ext-plugin"]}\n', encoding="utf-8")
+            cli_skills = home / ".gemini/antigravity-cli/skills/custom"
+            cli_skills.mkdir(parents=True, exist_ok=True)
             hooks_file = home / ".gemini/antigravity-cli/hooks.json"
-            hooks_file.parent.mkdir(parents=True, exist_ok=True)
             hooks_file.write_text('{"PreToolUse": []}\n', encoding="utf-8")
             dirty = helper.audit_ambient_home(home)
             self.assertFalse(dirty["clean"])
+            self.assertEqual(dirty["plugin_count"], 1)
+            self.assertEqual(dirty["custom_count"], 1)
             self.assertEqual(dirty["hook_count"], 1)
 
 

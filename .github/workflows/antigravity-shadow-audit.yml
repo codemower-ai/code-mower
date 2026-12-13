@@ -163,7 +163,12 @@ jobs:
           if [ -z "${skip_reason}" ] && ! PATH="${probe_path}" command -v agy >/dev/null 2>&1; then
             skip_reason="agy_not_installed"
           elif [ -z "${skip_reason}" ]; then
-            agy_version="$(env -i PATH="${probe_path}" HOME="${HOME}" USER="${USER}" LOGNAME="${LOGNAME}" SHELL="${SHELL}" LANG="${LANG}" agy --version 2>/dev/null | head -n 1 || echo unknown)"
+            if agy_raw="$(env -i PATH="${probe_path}" HOME="${HOME}" USER="${USER}" LOGNAME="${LOGNAME}" SHELL="${SHELL}" LANG="${LANG}" agy --version 2>/dev/null)"; then
+              agy_version="$(printf '%s\n' "${agy_raw}" | head -n 1 | tr -d '\r')"
+              [ -n "${agy_version}" ] || agy_version="unknown"
+            else
+              agy_version="unknown"
+            fi
             if ! env -i PATH="${probe_path}" HOME="${HOME}" USER="${USER}" LOGNAME="${LOGNAME}" SHELL="${SHELL}" LANG="${LANG}" agy login --status >/dev/null 2>&1; then
               skip_reason="agy_not_authenticated"
             elif [ ! -x "${SUPPORT_PATH}/tools/run_antigravity_audit_pr.sh" ]; then
@@ -171,18 +176,22 @@ jobs:
             fi
           fi
           if [ -z "${skip_reason}" ]; then
-            home_json="$(python3 "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" check-home --home "${HOME}")"
-            plugin_count="$(jq -r '.plugin_count' <<< "${home_json}")"
-            mcp_count="$(jq -r '.mcp_count' <<< "${home_json}")"
-            hook_count="$(jq -r '.hook_count' <<< "${home_json}")"
-            home_clean="$(jq -r '.clean' <<< "${home_json}")"
-            if [ "${hook_count}" -ne 0 ]; then
-              echo "::warning::Runner HOME has ${hook_count} ambient Antigravity hook config(s); refusing to execute PR audit with hooks present."
-              skip_reason="ambient_hooks_present"
-            elif [ "${home_clean}" != "true" ]; then
-              echo "::warning::Runner HOME has ${plugin_count} plugin(s), ${mcp_count} MCP server(s), or custom skills/rules."
-              if [ "${EVENT_NAME}" = "pull_request_target" ]; then
-                skip_reason="dirty_ambient_home"
+            if ! home_json="$(python3 "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" check-home --home "${HOME}" 2>/dev/null)"; then
+              skip_reason="home_check_failed"
+            else
+              plugin_count="$(jq -r '.plugin_count' <<< "${home_json}")"
+              mcp_count="$(jq -r '.mcp_count' <<< "${home_json}")"
+              hook_count="$(jq -r '.hook_count' <<< "${home_json}")"
+              home_clean="$(jq -r '.clean' <<< "${home_json}")"
+              home_unreadable="$(jq -r '.unreadable' <<< "${home_json}")"
+              if [ "${hook_count}" -ne 0 ] || [ "${plugin_count}" -ne 0 ] || [ "${home_unreadable}" = "true" ]; then
+                echo "::warning::Runner HOME has ambient hook/plugin configs or unreadable paths (plugins=${plugin_count}, hooks=${hook_count}); refusing to execute PR audit."
+                skip_reason="ambient_hooks_or_plugins_present"
+              elif [ "${home_clean}" != "true" ]; then
+                echo "::warning::Runner HOME has ${mcp_count} MCP server(s) or custom skills/rules."
+                if [ "${EVENT_NAME}" = "pull_request_target" ]; then
+                  skip_reason="dirty_ambient_home"
+                fi
               fi
             fi
           fi

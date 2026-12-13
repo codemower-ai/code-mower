@@ -105,70 +105,98 @@ def classify_google_provenance(
     }
 
 
+def _count_dir_entries(path: Path) -> int:
+    """Count non-dotfile entries in a directory; return -1 on unreadable paths."""
+    try:
+        if not path.is_dir():
+            return 0
+        return sum(1 for entry in path.iterdir() if entry.name != ".DS_Store")
+    except OSError:
+        return -1
+
+
+def _count_json_entries(path: Path, *, key: str | None = None) -> int:
+    """Count entries in a JSON manifest or dict key; return -1 on unreadable/invalid JSON."""
+    try:
+        if not path.exists():
+            return 0
+        if not path.is_file():
+            return -1
+        if path.stat().st_size == 0:
+            return 0
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return -1
+    if key is not None:
+        if not isinstance(data, dict):
+            return -1
+        val = data.get(key)
+        if not val:
+            return 0
+        return len(val) if isinstance(val, (dict, list)) else 1
+    if isinstance(data, list):
+        return len(data)
+    if isinstance(data, dict):
+        nested = sum(len(v) if isinstance(v, (dict, list)) else (1 if v else 0) for v in data.values())
+        return nested if nested > 0 else len(data)
+    return 1 if data else 0
+
+
 def audit_ambient_home(home: Path) -> dict[str, int | bool]:
     """Verify runner HOME has zero ambient plugins, MCP servers, hooks, skills, or rules."""
+    roots = (".gemini/config", ".gemini/antigravity-cli", ".gemini/antigravity", ".gemini", ".agents")
+    unreadable = False
+
+    def _add(count: int) -> int:
+        nonlocal unreadable
+        if count < 0:
+            unreadable = True
+            return 1
+        return count
+
     plugin_count = 0
-    plugins_dir = home / ".gemini/config/plugins"
-    if plugins_dir.is_dir():
-        plugin_count = sum(1 for _ in plugins_dir.iterdir())
+    for root in roots:
+        plugin_count += _add(_count_dir_entries(home / root / "plugins"))
+        plugin_count += _add(_count_json_entries(home / root / "plugins.json"))
 
     mcp_count = 0
-    mcp_file = home / ".gemini/config/mcp_config.json"
-    if mcp_file.is_file() and mcp_file.stat().st_size > 0:
-        try:
-            data = json.loads(mcp_file.read_text(encoding="utf-8"))
-            servers = data.get("mcpServers", {}) if isinstance(data, dict) else None
-            mcp_count = len(servers) if isinstance(servers, dict) else -1
-        except Exception:
-            mcp_count = -1
+    for root in roots[:4]:
+        mcp_count += _add(_count_json_entries(home / root / "mcp_config.json", key="mcpServers"))
 
     hook_count = 0
-    for rel in (
-        ".gemini/antigravity-cli/hooks.json",
-        ".gemini/antigravity/hooks.json",
-        ".gemini/hooks.json",
-        ".gemini/config/hooks.json",
-    ):
-        hp = home / rel
-        if hp.exists():
-            if hp.is_file() and hp.stat().st_size == 0:
-                continue
-            hook_count += 1
-    for rel in (
-        ".gemini/antigravity-cli/hooks",
-        ".gemini/antigravity/hooks",
-        ".gemini/config/hooks",
-    ):
-        hd = home / rel
-        if hd.is_dir():
-            hook_count += sum(1 for _ in hd.iterdir())
+    for root in roots:
+        hook_count += _add(_count_json_entries(home / root / "hooks.json"))
+        hook_count += _add(_count_dir_entries(home / root / "hooks"))
     for rel in (
         ".gemini/config/config.json",
         ".gemini/settings.json",
         ".gemini/antigravity/settings.json",
         ".gemini/antigravity-cli/settings.json",
     ):
-        sp = home / rel
-        if sp.is_file() and sp.stat().st_size > 0:
-            try:
-                data = json.loads(sp.read_text(encoding="utf-8"))
-                if not isinstance(data, dict) or bool(data.get("hooks")):
-                    hook_count += 1
-            except Exception:
-                hook_count += 1
+        hook_count += _add(_count_json_entries(home / rel, key="hooks"))
 
     custom_count = 0
-    for rel in (".gemini/config/skills", ".gemini/config/rules", ".agents/skills"):
-        cd = home / rel
-        if cd.is_dir():
-            custom_count += sum(1 for _ in cd.iterdir())
+    for root in roots:
+        custom_count += _add(_count_dir_entries(home / root / "skills"))
+        custom_count += _add(_count_dir_entries(home / root / "rules"))
+        custom_count += _add(_count_json_entries(home / root / "skills.json"))
+        custom_count += _add(_count_json_entries(home / root / "rules.json"))
+    for rel in (".gemini/GEMINI.md", ".gemini/AGENTS.md", "GEMINI.md", "AGENTS.md"):
+        try:
+            fp = home / rel
+            if fp.exists() and (not fp.is_file() or fp.stat().st_size > 0):
+                custom_count += 1
+        except OSError:
+            unreadable = True
+            custom_count += 1
 
-    clean = plugin_count == 0 and mcp_count == 0 and hook_count == 0 and custom_count == 0
+    clean = not unreadable and plugin_count == 0 and mcp_count == 0 and hook_count == 0 and custom_count == 0
     return {
         "plugin_count": plugin_count,
         "mcp_count": mcp_count,
         "hook_count": hook_count,
         "custom_count": custom_count,
+        "unreadable": unreadable,
         "clean": clean,
     }
 
