@@ -4241,9 +4241,9 @@ def _match_prior_workflow_baseline(
                         {**entry, "p2_cap_enabled": True, "p2_cap_json": p2_json, "workflow_run_workflows_yaml": '"Code Mower Local CLI Audits"', "v1110_p2_cap_json": p2_json, "v1110_workflow_run_workflows_yaml": '"Code Mower Local CLI Audits"'},
                         prior_version,
                     ))
-    elif entry.get("source") == "code-mower-gate-workflow-template" and entry.get("p2_cap_enabled") is False and isinstance(entry.get("v1110_p2_cap_json"), str):
+    elif entry.get("source") == "code-mower-gate-workflow-template" and entry.get("p2_cap_enabled") is False and isinstance(entry.get("current_enabled_p2_cap_json"), str):
         candidates = [
-            ("current-p2-enabled", current_raw_text, {**entry, "p2_cap_enabled": True, "p2_cap_json": entry["v1110_p2_cap_json"], "workflow_run_workflows_yaml": str(entry.get("v1110_workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"')}, None),
+            ("current-p2-enabled", current_raw_text, {**entry, "p2_cap_enabled": True, "p2_cap_json": entry["current_enabled_p2_cap_json"], "workflow_run_workflows_yaml": str(entry.get("current_enabled_workflow_run_workflows_yaml") or '"Code Mower Local CLI Audits"')}, None),
             *((prior_version, prior_raw, entry, prior_version) for prior_version, prior_raw in priors),
         ]
     else:

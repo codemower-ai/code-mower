@@ -60,11 +60,12 @@ except ImportError:  # pragma: no cover - standalone tools/ copy fallback
         return P2CapConfig(parse_p2_round_limit(raw_audit["p2_round_limit"]) if "p2_round_limit" in raw_audit else 6, parse_p2_limit_require_owner(raw_audit["p2_limit_require_owner"]) if "p2_limit_require_owner" in raw_audit else False, parse_p2_followup_issue(raw_audit["p2_followup_issue"]) if "p2_followup_issue" in raw_audit else "auto")
 
 P2_CAP_OWNER_DECISION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_OWNER_DECISION:"
-_GATE_WORKFLOW_BASENAMES = frozenset({"code-mower-gate.yml", "code-mower-gate.yaml", "code-mower-gate-reusable.yml", "code-mower.yml", "code-mower.yaml"})
+_GATE_WORKFLOW_BASENAMES = frozenset({"code-mower-gate.yml", "code-mower-gate.yaml", "code-mower-gate-reusable.yml", "code-mower-gate-reusable.yaml", "code-mower.yml", "code-mower.yaml"})
 _AUXILIARY_WORKFLOW_BASENAMES = frozenset({
     "needs-owner-notify.yml", "needs-owner-notify.yaml",
     "code-mower-agent-pr-labeler.yml", "code-mower-agent-pr-labeler.yaml",
     "code-mower-fix-round-dispatch.yml", "code-mower-fix-round-dispatch.yaml",
+    "code-mower-gate-health.yml", "code-mower-gate-health.yaml",
     "review-clear-stale.yml", "review-clear-stale.yaml",
     "claude-clear-stale.yml", "claude-clear-stale.yaml",
     "codex-clear-stale.yml", "codex-clear-stale.yaml",
@@ -80,8 +81,13 @@ _AUXILIARY_WORKFLOW_BASENAMES = frozenset({
     "private-standalone-shadow.yml", "private-standalone-shadow.yaml",
     "hosted-bridge.yml", "hosted-bridge.yaml",
     "saas-reviewer-labeler.yml", "saas-reviewer-labeler.yaml",
+    "dispatch-lanes.yml", "dispatch-lanes.yaml",
+    "lane-mac-runner.yml", "lane-mac-runner.yaml",
+    "local-cli-audit.yml", "local-cli-audit.yaml",
+    "local-audit-publication.yml", "local-audit-publication.yaml",
+    "local-audit-request.yml", "local-audit-request.yaml",
+    "weekly-status.yml", "weekly-status.yaml",
 })
-_AUXILIARY_WORKFLOW_PREFIXES = ("code-mower-", "local-cli-audit", "local-audit-", "dispatch-lanes", "lane-mac-runner", "needs-owner-", "weekly-status", "release", "cloud-dogfood")
 _AUXILIARY_WORKFLOW_STEM_SUFFIXES = ("-audit-labeler", "-clear-stale", "-audit-bridge", "-reviewer-labeler")
 _GATE_CHECK_NAMES = frozenset({"publish code mower gate status", "code-mower/gate"})
 _CI_OK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -350,8 +356,6 @@ def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, ru
 def _is_auxiliary_code_mower_workflow_filename(filename: str) -> bool:
     base = Path(str(filename or "")).name.lower()
     if base in _GATE_WORKFLOW_BASENAMES or base in _AUXILIARY_WORKFLOW_BASENAMES:
-        return True
-    if base.startswith(_AUXILIARY_WORKFLOW_PREFIXES):
         return True
     return Path(base).stem.endswith(_AUXILIARY_WORKFLOW_STEM_SUFFIXES)
 
