@@ -212,6 +212,18 @@ def resolve_effective_blocker_severities(blocker_severities: Iterable[str] | Non
     return (parsed, parsed | prof if prof is not None else parsed) if parsed is not None else (None, prof or frozenset(DEFAULT_BLOCKER_SEVERITIES))
 
 
+def effective_blocker_severities_from_config(config: Mapping[str, Any]) -> frozenset[str]:
+    """Return effective base blocker severities combining `audit.blocker_severities` and explicit `audit.policy_profile`."""
+    raw_audit = config.get("audit")
+    profile_obj = (
+        policy_profiles.policy_profile_from_config(config)
+        if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit
+        else None
+    )
+    _, effective = resolve_effective_blocker_severities(configured_blocker_severities(config), profile_obj)
+    return effective
+
+
 def parse_trusted_config_blob_size(listing: str, *, max_bytes: int = MAX_TRUSTED_CONFIG_BYTES) -> int | None:
     text = str(listing or "").strip()
     if not text:

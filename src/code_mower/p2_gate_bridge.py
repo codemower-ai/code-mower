@@ -16,10 +16,28 @@ from .p2_cap import AuditRoundRecord, P2_CAP_GRADUATION_MARKER_PREFIX, P2Followu
 from .p2_graduation import CommandRunner, GhP2GraduationIO, P2GraduationIO, _check_int, _check_repo, _check_sha, _default_runner, _normalize_trusted_authors, _truncate_desc, execute_p2_graduation
 
 try:
-    from .config import DEFAULT_P2_FOLLOWUP_ISSUE, DEFAULT_P2_LIMIT_REQUIRE_OWNER, P2CapConfig, p2_cap_config_from_config, parse_p2_followup_issue, parse_p2_limit_require_owner, parse_p2_round_limit
+    from .config import DEFAULT_P2_FOLLOWUP_ISSUE, DEFAULT_P2_LIMIT_REQUIRE_OWNER, P2CapConfig, effective_blocker_severities_from_config, p2_cap_config_from_config, parse_p2_followup_issue, parse_p2_limit_require_owner, parse_p2_round_limit
 except ImportError:  # pragma: no cover - standalone tools/ copy fallback
     DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = False, "auto"
     _POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
+    _PROFILE_BLOCKERS = {"solo": frozenset({"P0", "P1"}), "team": frozenset({"P0", "P1", "P2"}), "regulated": frozenset({"P0", "P1", "P2"})}
+    def effective_blocker_severities_from_config(config: Mapping[str, Any]) -> frozenset[str]:
+        raw_audit = config.get("audit")
+        if not isinstance(raw_audit, Mapping):
+            return frozenset({"P0", "P1", "P2"})
+        parsed: frozenset[str] | None = None
+        if "blocker_severities" in raw_audit:
+            raw_bs = raw_audit.get("blocker_severities")
+            if not isinstance(raw_bs, list) or not all(isinstance(s, str) and s.strip() for s in raw_bs):
+                raise ValueError("audit.blocker_severities must be a list of severities")
+            parsed = frozenset(s.strip().upper() for s in raw_bs)
+        prof: frozenset[str] | None = None
+        if "policy_profile" in raw_audit:
+            raw_prof = raw_audit.get("policy_profile")
+            if not isinstance(raw_prof, str) or raw_prof.strip().lower() not in _PROFILE_BLOCKERS:
+                raise ValueError("audit.policy_profile must be a valid policy profile")
+            prof = _PROFILE_BLOCKERS[raw_prof.strip().lower()]
+        return (parsed | prof if prof is not None else parsed) if parsed is not None else (prof or frozenset({"P0", "P1", "P2"}))
     @dataclass(frozen=True)
     class P2CapConfig:  # type: ignore[no-redef]
         p2_round_limit: int | None = 6
@@ -52,11 +70,41 @@ except ImportError:  # pragma: no cover - standalone tools/ copy fallback
         return P2CapConfig(parse_p2_round_limit(raw_audit["p2_round_limit"]) if "p2_round_limit" in raw_audit else 6, parse_p2_limit_require_owner(raw_audit["p2_limit_require_owner"]) if "p2_limit_require_owner" in raw_audit else False, parse_p2_followup_issue(raw_audit["p2_followup_issue"]) if "p2_followup_issue" in raw_audit else "auto")
 
 P2_CAP_OWNER_DECISION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_OWNER_DECISION:"
-_GATE_WORKFLOW_BASENAMES = frozenset({"code-mower-gate.yml", "code-mower-gate.yaml", "code-mower-gate-reusable.yml", "code-mower.yml", "code-mower.yaml"})
+_GATE_WORKFLOW_BASENAMES = frozenset({"code-mower-gate.yml", "code-mower-gate.yaml", "code-mower-gate-reusable.yml", "code-mower-gate-reusable.yaml", "code-mower.yml", "code-mower.yaml"})
+_KNOWN_LANE_PREFIXES = ("claude", "codex", "gemini", "grok", "devin", "devin-cli", "cursor", "coderabbit", "antigravity", "hermes", "local-llm")
+_KNOWN_LANE_WORKFLOW_SUFFIXES = ("-audit", "-audit-labeler", "-audit-bridge", "-audit-clear-stale", "-clear-stale", "-review-labeler", "-reviewer-labeler", "-review-clear-stale")
+_AUXILIARY_WORKFLOW_BASENAMES = frozenset({
+    f"{stem}.{ext}"
+    for stem in (
+        "needs-owner-notify",
+        "code-mower-agent-pr-labeler",
+        "code-mower-fix-round-dispatch",
+        "code-mower-gate-health",
+        "review-clear-stale",
+        "audit-label-cleanup",
+        "trailer-comment-labeler",
+        "builder-provenance",
+        "builder-lineage-producer",
+        "blind-review-artifacts-dry-run",
+        "code-mower-standalone-shadow",
+        "private-standalone-shadow",
+        "hosted-bridge",
+        "saas-reviewer-labeler",
+        "dispatch-lanes",
+        "lane-mac-runner",
+        "local-cli-audit",
+        "local-audit-publication",
+        "local-audit-request",
+        "weekly-status",
+        *(f"{lane}{suf}" for lane in _KNOWN_LANE_PREFIXES for suf in _KNOWN_LANE_WORKFLOW_SUFFIXES),
+    )
+    for ext in ("yml", "yaml")
+})
 _GATE_CHECK_NAMES = frozenset({"publish code mower gate status", "code-mower/gate"})
 _CI_OK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _FAIL_CLOSED_FINDINGS = (1, 0, 0, (), (), ())
 _UNSAFE_OWNER_LABEL_CHARS = frozenset({"'", '"', "$", "`"})
+_SAFE_APP_SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?$")
 
 
 def _check_owner_label(label: object) -> str:
@@ -91,9 +139,10 @@ def _normalize_ci_workflows(raw: Any) -> tuple[str, ...]:
 def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] = ()) -> str:
     """Serialize validated P2-cap gate configuration for workflow env injection."""
     cfg = p2_cap_config_from_config(config)
+    effective_limit = None if "P2" not in effective_blocker_severities_from_config(config) else cfg.p2_round_limit
     lbl = _check_owner_label(owner_decision_label.strip()) if owner_decision_label and owner_decision_label.strip() else ""
-    payload: dict[str, Any] = {"owner_decision_label": lbl, "p2_followup_issue": cfg.p2_followup_issue, "p2_limit_require_owner": cfg.p2_limit_require_owner, "p2_round_limit": cfg.p2_round_limit}
-    if wf_list := list(_normalize_ci_workflows(ci_workflows)):
+    payload: dict[str, Any] = {"owner_decision_label": lbl, "p2_followup_issue": cfg.p2_followup_issue, "p2_limit_require_owner": cfg.p2_limit_require_owner, "p2_round_limit": effective_limit}
+    if effective_limit is not None and (wf_list := list(_normalize_ci_workflows(ci_workflows))):
         payload["ci_workflows"] = wf_list
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
@@ -143,7 +192,7 @@ def _extract_p2_items(raw_items: Sequence[Mapping[str, Any]], lane_id: str) -> t
     return p0, p1, p2, tuple(fids), tuple(ffiles), tuple(findings)
 
 
-def _is_metadata_only_blocked_publication(body: str) -> bool:
+def _is_metadata_only_publication(body: str) -> bool:
     if audit_publication.MARKER not in body:
         return False
     try:
@@ -151,6 +200,21 @@ def _is_metadata_only_blocked_publication(body: str) -> bool:
     except Exception:
         return False
     return isinstance(meta, Mapping) and not isinstance(meta.get("findings"), list)
+
+
+def _has_complete_findings_marker(body: str) -> bool:
+    match = audit_publication.AUDIT_FINDINGS_MARKER_RE.search(body)
+    if match is None or not (token := match.group(1)) or len(token) > 64 * 1024:
+        return False
+    try:
+        import base64
+        raw = base64.urlsafe_b64decode((token + "=" * (-len(token) % 4)).encode("ascii"))
+        if len(raw) > 64 * 1024:
+            return False
+        payload = audit_publication.decode(raw.decode("utf-8"), 64 * 1024)
+    except Exception:
+        return False
+    return isinstance(payload, Mapping) and payload.get("complete") is True and isinstance(payload.get("findings"), list)
 
 
 def _parse_audit_comment_findings(body: str, *, verdict: str, lane_id: str) -> tuple[int, int, int, tuple[str, ...], tuple[tuple[str, str], ...], tuple[P2FollowupFinding, ...]]:
@@ -162,18 +226,25 @@ def _parse_audit_comment_findings(body: str, *, verdict: str, lane_id: str) -> t
         raw_f, total = meta.get("findings"), _non_bool_int(meta.get("findings_total"))
         has_list = isinstance(raw_f, list)
         truncated = bool(meta.get("findings_truncated")) or (total is not None and has_list and total > len(raw_f))
-        if verdict == "done" and str(meta.get("verdict") or "").upper() == "PASS":
-            return _extract_p2_items([i for i in raw_f if isinstance(i, Mapping)], lane_id) if has_list else (0, 0, 0, (), (), ())
-        if not has_list or truncated:
+        if not has_list or truncated or any(not isinstance(i, Mapping) for i in raw_f):
             return _FAIL_CLOSED_FINDINGS
-        parsed = _extract_p2_items([i for i in raw_f if isinstance(i, Mapping)], lane_id)
+        parsed = _extract_p2_items(raw_f, lane_id)
+        if verdict == "done" and str(meta.get("verdict") or "").upper() == "PASS":
+            return parsed
         return _FAIL_CLOSED_FINDINGS if parsed[:3] == (0, 0, 0) else parsed
 
     header_m = audit_publication.FINDING_COUNTS_HEADER_RE.search(body)
     marker_items, marker_incomplete = audit_publication._extract_marker_findings(body)
-    raw_items, has_omitted = marker_items or audit_publication._extract_bullet_findings(body), bool(audit_publication.OMITTED_FINDINGS_RE.search(body))
+    marker_matches = audit_publication.AUDIT_FINDINGS_MARKER_RE.findall(body)
+    has_marker_tag = len(marker_matches) == 1
+    if ("CODE_MOWER_AUDIT_FINDINGS" in body.upper() and not has_marker_tag) or (has_marker_tag and not _has_complete_findings_marker(body)):
+        marker_incomplete = True
+    raw_items = marker_items or audit_publication._extract_bullet_findings(body)
+    has_omitted = bool(audit_publication.OMITTED_FINDINGS_RE.search(body) or audit_publication.COMMENT_TRUNCATED_RE.search(body))
     item_p0, item_p1, item_p2, fids, ffiles, findings = _extract_p2_items(raw_items, lane_id)
     if verdict == "done":
+        if marker_incomplete or has_omitted or (header_m is None and not has_marker_tag):
+            return _FAIL_CLOSED_FINDINGS
         p0, p1, p2 = (int(header_m.group(1)), int(header_m.group(2)), int(header_m.group(3))) if header_m else (0, 0, 0)
         return max(p0, item_p0), max(p1, item_p1), max(p2, item_p2), fids, ffiles, findings
     if header_m:
@@ -182,7 +253,7 @@ def _parse_audit_comment_findings(body: str, *, verdict: str, lane_id: str) -> t
         p0, p1, p2 = item_p0, item_p1, item_p2
     else:
         return _FAIL_CLOSED_FINDINGS
-    p0, p1 = max(p0, item_p0), max(p1, item_p1)
+    p0, p1, p2 = max(p0, item_p0), max(p1, item_p1), max(p2, item_p2)
     if marker_incomplete or has_omitted:
         return (p0, p1, p2, (), (), ()) if (p0 or p1 or p2) else _FAIL_CLOSED_FINDINGS
     return _FAIL_CLOSED_FINDINGS if (p0 == 0 and p1 == 0 and p2 == 0) else (p0, p1, p2, fids, ffiles, findings)
@@ -292,6 +363,18 @@ def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, ru
     return all_statuses
 
 
+def _is_auxiliary_code_mower_workflow_filename(filename: str) -> bool:
+    base = Path(str(filename or "")).name.lower()
+    return base in _GATE_WORKFLOW_BASENAMES or base in _AUXILIARY_WORKFLOW_BASENAMES
+
+
+def _is_non_ci_code_mower_workflow(run: Mapping[str, Any], expected_wfs: Collection[str]) -> bool:
+    raw_path, raw_name = str(run.get("path") or "").strip(), str(run.get("name") or "").strip().lower()
+    if raw_path in expected_wfs or any(not w.startswith(".github/workflows/") and w.lower() in {raw_name, raw_path.lower()} for w in expected_wfs):
+        return False
+    return _is_auxiliary_code_mower_workflow_filename(raw_path)
+
+
 def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] = (), gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
     slug, target_sha = _check_repo(repo), _check_sha(sha)
     expected_wfs = tuple(w.strip() for w in ci_workflows if w and w.strip())
@@ -315,13 +398,17 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
         return False
     if ((rc := _non_bool_int(runs_d.get("total_count"))) is not None and rc > len(runs_d["workflow_runs"])) or ((cc := _non_bool_int(checks_d.get("total_count"))) is not None and cc > len(checks_d["check_runs"])):
         return False
-    other_pr_suites: set[int] = set()
-    keep_suites: set[int] = set()
+    other_pr_suites, aux_suites, keep_suites = set(), set(), set()
     for r in runs_d["workflow_runs"]:
         if isinstance(r, Mapping) and (sid := _non_bool_int(r.get("check_suite_id"))) is not None:
-            (other_pr_suites if _run_is_other_pr(r, target_pr) else keep_suites).add(sid)
-    excluded_suites = other_pr_suites - keep_suites
-    non_gate_runs = [r for r in runs_d["workflow_runs"] if isinstance(r, Mapping) and Path(str(r.get("path") or "")).name.lower() not in _GATE_WORKFLOW_BASENAMES and not _run_is_other_pr(r, target_pr)]
+            if _run_is_other_pr(r, target_pr):
+                other_pr_suites.add(sid)
+            elif _is_non_ci_code_mower_workflow(r, expected_wfs):
+                aux_suites.add(sid)
+            else:
+                keep_suites.add(sid)
+    excluded_other_pr_suites, excluded_aux_suites = other_pr_suites - keep_suites, aux_suites - keep_suites
+    non_gate_runs = [r for r in runs_d["workflow_runs"] if isinstance(r, Mapping) and not _is_non_ci_code_mower_workflow(r, expected_wfs) and not _run_is_other_pr(r, target_pr)]
     latest_runs = _latest_by_key(non_gate_runs, _workflow_run_key)
     if any(str(r.get("status") or "").lower() != "completed" or str(r.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for r in latest_runs.values()):
         return False
@@ -333,16 +420,28 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
         c for c in checks_d["check_runs"]
         if isinstance(c, Mapping)
         and not (str(c.get("name") or "").strip().lower() in ignored and _check_run_app_identity(c)[1] == "github-actions")
-        and not (isinstance(cs := c.get("check_suite"), Mapping) and _non_bool_int(cs.get("id")) in excluded_suites)
+        and not (isinstance(cs := c.get("check_suite"), Mapping) and (
+            _non_bool_int(cs.get("id")) in excluded_other_pr_suites
+            or (_non_bool_int(cs.get("id")) in excluded_aux_suites and _check_run_app_identity(c)[1] == "github-actions")
+        ))
     ]
     latest_chks = _latest_by_key(non_gate_chks, _check_run_key)
     if any(str(c.get("status") or "").lower() != "completed" or str(c.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for c in latest_chks.values()):
         return False
+    success_actions_suites = {
+        sid for c in latest_chks.values()
+        if str(c.get("conclusion") or "").lower() == "success"
+        and _check_run_app_identity(c)[1] == "github-actions"
+        and isinstance(cs := c.get("check_suite"), Mapping)
+        and (sid := _non_bool_int(cs.get("id"))) is not None
+    }
     pr_ok_runs = [
         r for r in latest_runs.values()
         if str(r.get("conclusion") or "").lower() == "success"
         and str(r.get("event") or "").strip().lower() == "pull_request"
         and _run_matches_pr(r, target_pr)
+        and (sid := _non_bool_int(r.get("check_suite_id"))) is not None
+        and sid in success_actions_suites
     ]
     for wf in expected_wfs:
         matched = (
@@ -355,10 +454,15 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
     return True
 
 
-def _resolve_posting_actor_login(*, app_token_active: bool = False, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> str | None:
+def _resolve_posting_actor_login(*, app_token_active: bool = False, app_slug: str | None = None, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> str | None:
     """Resolve verified bot login for the active gate token; default to github-actions[bot] only when Actions posts."""
     if not app_token_active:
         return "github-actions[bot]"
+    raw_slug = app_slug if app_slug is not None else os.environ.get("CODE_MOWER_GATE_APP_SLUG", "")
+    if isinstance(raw_slug, str) and (slug := raw_slug.strip()):
+        if slug.lower().endswith("[bot]"):
+            slug = slug[:-5]
+        return f"{slug}[bot]" if _SAFE_APP_SLUG_RE.fullmatch(slug) else None
     proc = runner([gh_bin, "api", "graphql", "-f", "query={ viewer { __typename login } }"], None, timeout)
     if proc.returncode != 0:
         return None
@@ -439,7 +543,7 @@ def evaluate_and_graduate_from_gate(
                 continue
             if reviewed_sha == target_sha and current_verdict_comment_ids is not None and current_verdict_comment_ids.get(lane_id) != cid:
                 continue
-            if reviewed_sha == target_sha and verdict == "blocked" and _is_metadata_only_blocked_publication(body):
+            if reviewed_sha == target_sha and _is_metadata_only_publication(body):
                 print(f"::notice::Code Mower P2 cap skipped for lane {lane_id}: metadata-only audit publication omits structured findings (set publication.include_structured_findings: true to enable P2 graduation).", file=sys.stderr)
             raw_entries.append((reviewed_sha, lane_id, verdict, *_parse_audit_comment_findings(body, verdict=verdict, lane_id=lane_id), updated_ts, created_ts, cid, idx))
             break
@@ -490,7 +594,7 @@ def evaluate_and_graduate_from_gate(
             latest_by_hl[hl] = (rank, e)
     if any(cnt > 1 and bad > 0 for cnt, bad in hl_counts.values()):
         return None
-    records = [AuditRoundRecord(e[0], e[1], e[3], e[4], e[5], ci_by_sha[e[0]], e[6], head_first[e[0]][1], e[7], diff_by_sha[e[0]][0], diff_by_sha[e[0]][1]) for _, e in latest_by_hl.values()]
+    records = [AuditRoundRecord(e[0], e[1], e[3], e[4], e[5], ci_by_sha[e[0]], e[6], head_first[e[0]][1], e[7], diff_by_sha[e[0]][0], diff_by_sha[e[0]][1], tuple((f.finding_id, f.summary) for f in e[8] if f.finding_id and f.summary)) for _, e in latest_by_hl.values()]
     evaluation = evaluate_p2_cap(records, current_head_sha=target_sha, p2_round_limit=cfg.p2_round_limit, require_owner=cfg.p2_limit_require_owner, required_lanes=required_ids, current_ci_passed=ci_by_sha.get(target_sha, False))
     if not evaluation.eligible and not evaluation.owner_decision_required:
         return None

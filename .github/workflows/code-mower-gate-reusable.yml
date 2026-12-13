@@ -153,6 +153,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           CODE_MOWER_CHECKS_READ_TOKEN: ${{ steps.ci-checks-token.outputs.token || secrets.CODE_MOWER_GATE_CHECKS_TOKEN || '' }}
           GATE_APP_TOKEN_ACTIVE: ${{ steps.app-token.outputs.token != '' && 'true' || 'false' }}
+          CODE_MOWER_GATE_APP_SLUG: ${{ steps.app-token.outputs.app-slug || '' }}
           CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ inputs.enable_auto_merge && 'true' || 'false' }}
           CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
