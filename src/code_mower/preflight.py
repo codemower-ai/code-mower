@@ -529,7 +529,13 @@ def _parse_raw_numstat_z(raw_output: bytes) -> tuple[int, int, int, bool]:
 _PARTIAL_CLONE_KEYS_RE = r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$"
 
 
-def _hydrate_partial_clone_diff_objects(toplevel: Path, merge_base_sha: str, head_sha: str) -> None:
+def _hydrate_partial_clone_diff_objects(
+    toplevel: Path,
+    merge_base_sha: str,
+    head_sha: str,
+    *,
+    iso_env: Mapping[str, str],
+) -> None:
     """For partial clones, batch-fetch missing diff blobs and ancestor `.gitattributes` without running xdiff."""
     cfg_proc = _run_git(toplevel, ("config", "--name-only", "--get-regexp", _PARTIAL_CLONE_KEYS_RE))
     if cfg_proc.returncode == 1 or (cfg_proc.returncode == 0 and not cfg_proc.stdout.strip()):
@@ -577,7 +583,10 @@ def _hydrate_partial_clone_diff_objects(toplevel: Path, merge_base_sha: str, hea
         return
     env = dict(os.environ)
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    check_env = {**env, "GIT_NO_LAZY_FETCH": "1"}
+    # Probe missing objects via the isolated (non-promisor) Git env so Git 2.41 reports `<oid> missing` instead of aborting on lazy fetch.
+    check_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    check_env.update(iso_env)
+    check_env["GIT_NO_REPLACE_OBJECTS"] = "1"
     missing_oids: list[bytes] = []
     for start in range(0, len(oids), 5000):
         batch = oids[start : start + 5000]
@@ -671,7 +680,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
                 "UNSUPPORTED_GIT_VERSION",
                 "code-mower preflight requires Git 2.41 or newer (--attr-source support) to isolate committed .gitattributes",
             )
-        _hydrate_partial_clone_diff_objects(toplevel, merge_base_sha, head_sha)
+        _hydrate_partial_clone_diff_objects(toplevel, merge_base_sha, head_sha, iso_env=iso_env)
         numstat_proc = _run_git(
             toplevel,
             ("diff", "--no-color", "--raw", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", merge_base_sha, head_sha),
