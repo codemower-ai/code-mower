@@ -108,6 +108,7 @@ def _run_agent_apply_step(
     matched_by_label: bool = False,
     live_head: str = CURRENT_SHA,
     comments_json: str = "[]",
+    api_responses: dict[str, str] | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> list[list[str]]:
     parsed_wf = yaml.safe_load(workflow_text)
@@ -127,10 +128,13 @@ def _run_agent_apply_step(
         f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
         'args = sys.argv[1:]\n'
         'Path(os.environ["FAKE_GH_LOG"]).open("a", encoding="utf-8").write(json.dumps(args) + "\\n")\n'
+        'routes = json.loads(os.environ.get("FAKE_API_RESPONSES", "{}"))\n'
         'if args[:2] == ["pr", "view"]: sys.stdout.write(Path(os.environ["FAKE_GH_LABELS"]).read_text("utf-8"))\n'
+        'elif args[:1] == ["api"] and args[-1] in routes: print(routes[args[-1]])\n'
         'elif args[:1] == ["api"] and "/pulls/117" in " ".join(args) and "/reviews" not in " ".join(args): print(os.environ["FAKE_LIVE_HEAD"])\n'
         'elif args[:1] == ["api"] and "/comments" in " ".join(args): print(os.environ["FAKE_COMMENTS_JSON"])\n'
-        'elif args[:1] == ["api"] and "/reviews" in " ".join(args): print("[]")\n',
+        'elif args[:1] == ["api"] and "/reviews" in " ".join(args): print("[]")\n'
+        'elif args[:1] == ["api"]: print("HTTP 404 Not Found", file=sys.stderr); sys.exit(1)\n',
         encoding="utf-8",
     )
     gh_stub.chmod(gh_stub.stat().st_mode | stat.S_IXUSR)
@@ -148,6 +152,7 @@ def _run_agent_apply_step(
             "GITHUB_REPOSITORY": "owner/repo", "CODE_MOWER_DISPATCH_TOKEN_ENV": "DISPATCH_TOKEN",
             "FAKE_GH_LOG": str(log_path), "FAKE_GH_LABELS": str(labels_path),
             "FAKE_LIVE_HEAD": live_head, "FAKE_COMMENTS_JSON": comments_json,
+            "FAKE_API_RESPONSES": json.dumps(api_responses or {}),
             **(extra_env or {}),
         },
         capture_output=True, text=True, check=False,
@@ -385,18 +390,59 @@ class SyncRace1264Tests(unittest.TestCase):
 
             # Pre-first-removal freshness & author-trust guard: skips initial removal when live
             # head moved or a trusted lane verdict for CURRENT_SHA already exists, while ignoring
-            # untrusted commenters spoofing the SHA + terminal label.
-            for pre_case, live_hd, comm_json, env_ov, want_pre_edits in (
+            # untrusted commenters and unattested github-actions[bot] comments.
+            pub_run = {
+                "id": 9001, "path": audit_publication.WORKFLOW, "name": audit_publication.WORKFLOW_NAME,
+                "event": "repository_dispatch", "run_attempt": 1, "head_branch": "main",
+                "head_sha": "c" * 40, "status": "completed", "conclusion": "success",
+                "repository": {"id": 42, "full_name": "owner/repo"}, "head_repository": {"id": 42},
+            }
+            def _make_attested(verdict: str, cid: int) -> tuple[str, dict[str, str]]:
+                val = {
+                    "schema": audit_publication.SCHEMA, "repository_id": 42, "pr_number": 117,
+                    "head_sha_start": CURRENT_SHA, "head_sha_end": CURRENT_SHA, "lane": "codex",
+                    "verdict": verdict, "created_at": 1700000000, "source_run_id": 8001,
+                    "source_run_attempt": 1, "source_job_id": 8002,
+                }
+                body = audit_publication.render(val, pub_run, cid)
+                routes = {
+                    "repos/owner/repo": json.dumps({"id": 42, "full_name": "owner/repo", "default_branch": "main"}),
+                    "repos/owner/repo/actions/runs/9001": json.dumps(pub_run),
+                    "repos/owner/repo/actions/runs/9001/jobs?per_page=100": json.dumps([{
+                        "jobs": [{
+                            "run_id": 9001, "status": "completed", "conclusion": "success",
+                            "name": audit_publication.receipt_name(val, cid),
+                        }],
+                    }]),
+                }
+                return json.dumps([[{"id": cid, "user": {"login": "github-actions[bot]"}, "body": body}]]), routes
+
+            attested_pass_json, attested_pass_routes = _make_attested("PASS", 555)
+            attested_blocked_json, attested_blocked_routes = _make_attested("BLOCKED", 556)
+            for pre_case, live_hd, comm_json, api_routes, env_ov, want_pre_edits in (
                 ("pre_remove_skips_fresh_trusted_verdict", CURRENT_SHA, json.dumps([[
-                    {"user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA[:8]}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
-                ]]), None, [["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"]]),
+                    {"id": 101, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA[:8]}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                ]]), None, None, [["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"]]),
                 ("pre_remove_skips_trusted_env_override", CURRENT_SHA, json.dumps([[
-                    {"user": {"login": "custom-codex-reviewer"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
-                ]]), {"CODEX_BOT_AUTHORS": "custom-codex-reviewer"}, [["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"]]),
-                ("pre_remove_skips_when_head_moved", OLD_SHA, "[]", None, [["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"]]),
+                    {"id": 102, "user": {"login": "custom-codex-reviewer"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                ]]), None, {"CODEX_BOT_AUTHORS": "custom-codex-reviewer"}, [["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"]]),
+                ("pre_remove_skips_when_head_moved", OLD_SHA, "[]", None, None, [["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"]]),
                 ("pre_remove_ignores_untrusted_commenter", CURRENT_SHA, json.dumps([[
-                    {"user": {"login": "random-untrusted-user"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
-                ]]), None, [
+                    {"id": 103, "user": {"login": "random-untrusted-user"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
+                ("pre_remove_ignores_unattested_github_actions_comment", CURRENT_SHA, json.dumps([[
+                    {"id": 104, "user": {"login": "github-actions[bot]"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
+                ("pre_remove_preserves_attested_github_actions_publication", CURRENT_SHA, attested_pass_json, attested_pass_routes, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
+                ("pre_remove_ignores_mismatched_verdict_attested_publication", CURRENT_SHA, attested_blocked_json, attested_blocked_routes, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
                 ]),
@@ -413,6 +459,7 @@ class SyncRace1264Tests(unittest.TestCase):
                         tmp_dir=pdir,
                         live_head=live_hd,
                         comments_json=comm_json,
+                        api_responses=api_routes,
                         extra_env=env_ov,
                     )
                     self.assertEqual([c for c in pcalls if c[:2] == ["pr", "edit"]], want_pre_edits)
@@ -424,15 +471,15 @@ class SyncRace1264Tests(unittest.TestCase):
             apply_script = parsed_wf["jobs"]["label"]["steps"][1]["run"]
             for rem_case, retry_head, retry_comments_json, want_edits in (
                 ("remove_retries_when_only_other_lane_commented", CURRENT_SHA, json.dumps([[
-                    {"user": {"login": "claude-audit-bot"}, "body": f"## Claude audit\nHead SHA: {CURRENT_SHA}\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->"},
-                    {"user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {OLD_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                    {"id": 201, "user": {"login": "claude-audit-bot"}, "body": f"## Claude audit\nHead SHA: {CURRENT_SHA}\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->"},
+                    {"id": 202, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {OLD_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
                 ]]), [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
                 ]),
                 ("remove_skips_when_fresh_same_lane_verdict_lands", CURRENT_SHA, json.dumps([[
-                    {"user": {"login": "github-actions[bot]"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA[:8]}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+                    {"id": 203, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA[:8]}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
                 ]]), [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
@@ -495,6 +542,71 @@ class SyncRace1264Tests(unittest.TestCase):
                     self.assertEqual(rem_res.returncode, 0, rem_res.stderr)
                     rem_calls = [json.loads(ln) for ln in rlogp.read_text("utf-8").splitlines() if ln.strip()]
                     self.assertEqual([c for c in rem_calls if c[:2] == ["pr", "edit"]], want_edits)
+
+            # Transient freshness-lookup failures retry with backoff; persistent failures exit non-zero
+            # instead of treating removal as succeeded and suppressing needs-*.
+            for lk_case, fail_err, fail_times, want_rc, want_lk_edits in (
+                ("lookup_retries_rate_limit_then_succeeds", "HTTP 429 API rate limit exceeded", 1, 0, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
+                ]),
+                ("lookup_retries_5xx_then_succeeds", "HTTP 502 Bad Gateway", 1, 0, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
+                ]),
+                ("lookup_persistent_error_fails_nonzero", "HTTP 502 Bad Gateway", 9, 1, []),
+            ):
+                with self.subTest(lookup_case=lk_case):
+                    ldir = root_tmp / lk_case
+                    ldir.mkdir()
+                    (ldir / ".code-mower-agent-add-labels.txt").write_text("needs-codex-audit\nneeds-claude-audit\n", "utf-8")
+                    (ldir / ".code-mower-agent-remove-labels.txt").write_text("codex-audit-done\n", "utf-8")
+                    (ldir / ".code-mower-agent-lane-guards.tsv").write_text("".join(f"{n}\t{d}\t{b}\n" for n, d, b in guards), "utf-8")
+                    lbdir, llogp, lstate = ldir / "bin", ldir / "gh.jsonl", ldir / "state.json"
+                    lbdir.mkdir()
+                    lstate.write_text(json.dumps({"comment_calls": 0, "removed": False}), "utf-8")
+                    (lbdir / "sleep").write_text("#!/bin/sh\nexit 0\n", "utf-8")
+                    (lbdir / "sleep").chmod(0o755)
+                    lgh = lbdir / "gh"
+                    lgh.write_text(
+                        f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
+                        'a = sys.argv[1:]\n'
+                        'Path(os.environ["L"]).open("a").write(json.dumps(a) + "\\n")\n'
+                        'st = json.loads(Path(os.environ["S"]).read_text())\n'
+                        'if a[:2] == ["api", "rate_limit"]: print("1"); sys.exit(0)\n'
+                        'if a[:1] == ["api"] and "/pulls/117" in " ".join(a) and "/reviews" not in " ".join(a): print(os.environ["PR_HEAD_SHA"]); sys.exit(0)\n'
+                        'if a[:1] == ["api"] and "/comments" in " ".join(a):\n'
+                        '  st["comment_calls"] += 1; Path(os.environ["S"]).write_text(json.dumps(st))\n'
+                        '  if st["comment_calls"] <= int(os.environ["FAIL_TIMES"]):\n'
+                        '    print(os.environ["FAIL_ERR"], file=sys.stderr); sys.exit(1)\n'
+                        '  print("[]"); sys.exit(0)\n'
+                        'if a[:1] == ["api"] and "/reviews" in " ".join(a): print("[]"); sys.exit(0)\n'
+                        'if a[:2] == ["pr", "view"]:\n'
+                        '  print("builder:antigravity" if st["removed"] else "builder:antigravity\\ncodex-audit-done"); sys.exit(0)\n'
+                        'if a[:2] == ["pr", "edit"] and "--remove-label" in a:\n'
+                        '  st["removed"] = True; Path(os.environ["S"]).write_text(json.dumps(st)); sys.exit(0)\n',
+                        encoding="utf-8",
+                    )
+                    lgh.chmod(0o755)
+                    lres = subprocess.run(
+                        ["bash", "-c", _BASH_MAPFILE_SHIM + apply_script],
+                        cwd=ldir,
+                        env={
+                            **os.environ, "PATH": f"{lbdir}:{os.environ.get('PATH', '')}",
+                            "GH_TOKEN": "tok", "PR_NUMBER": "117", "PR_HEAD_SHA": CURRENT_SHA,
+                            "PR_ACTION": "synchronize", "MATCHED_BUILDER_LANE": "antigravity",
+                            "MATCHED_BY_LABEL": "false",
+                            "CODE_MOWER_AGENT_PR_RULES_JSON": parsed_wf["env"]["CODE_MOWER_AGENT_PR_RULES_JSON"],
+                            "CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON": parsed_wf["env"]["CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON"],
+                            "CODE_MOWER_AGENT_PR_TRUSTED_AUTHORS_JSON": parsed_wf["env"]["CODE_MOWER_AGENT_PR_TRUSTED_AUTHORS_JSON"],
+                            "GITHUB_REPOSITORY": "owner/repo", "CODE_MOWER_DISPATCH_TOKEN_ENV": "DISPATCH_TOKEN",
+                            "L": str(llogp), "S": str(lstate), "FAIL_ERR": fail_err, "FAIL_TIMES": str(fail_times),
+                        },
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(lres.returncode, want_rc, lres.stderr)
+                    lcalls = [json.loads(ln) for ln in llogp.read_text("utf-8").splitlines() if ln.strip()]
+                    self.assertEqual([c for c in lcalls if c[:2] == ["pr", "edit"]], want_lk_edits)
 
     def test_clear_stale_handles_reopened_sha_aware_and_single_dispatch_workflow(self) -> None:
         base_pr = {

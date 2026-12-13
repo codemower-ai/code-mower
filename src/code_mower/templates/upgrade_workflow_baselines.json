@@ -48,39 +48,44 @@
     "code-mower-agent-pr-labeler.yml.j2": [
       {
         "version": "v1.11.2",
-        "base_sha256": "2dd1f7dc9abae8319a69ed6d973ff1f0e3c1765cfd2cba5231f9cb3320c0f71e",
+        "base_sha256": "0d96968f9762b2779bbb31e0c437e85624baac0bf0d5ed1df0565f368fd8ebec",
         "target_sha256": "e8363562905188121ede472e88970da8abb52731a51117810f16194a24c93d30",
         "hunks": [
           [
-            18,
+            8,
+            9,
+            []
+          ],
+          [
             19,
-            []
-          ],
-          [
             20,
+            []
+          ],
+          [
             21,
+            22,
             []
           ],
           [
-            33,
             34,
+            35,
             []
           ],
           [
-            48,
-            50,
+            49,
+            51,
             [
               "          branch = pr.get(\"head\", {}).get(\"ref\", \"\")\n"
             ]
           ],
           [
-            65,
-            104,
+            66,
+            105,
             []
           ],
           [
-            106,
-            115,
+            107,
+            116,
             [
               "          for rule in rules:\n",
               "              prefixes = rule.get(\"branch_prefixes\") or []\n",
@@ -96,13 +101,13 @@
             ]
           ],
           [
-            122,
             123,
+            124,
             []
           ],
           [
-            127,
             128,
+            129,
             [
               "          excluded_lanes = set()\n",
               "          if exclude_author:\n",
@@ -115,43 +120,43 @@
             ]
           ],
           [
-            144,
-            150,
+            145,
+            151,
             [
               "          add_labels = [] if matched_by_label else [match[\"builder_label\"]]\n"
             ]
           ],
           [
-            156,
-            158,
+            157,
+            159,
             [
               "              lane_keys = {norm_lane(lane.get(\"id\")), norm_lane(lane.get(\"author_lane\"))} - {\"\"}\n",
               "              has_clear_stale = bool(lane_keys.intersection(clear_stale_lanes))\n"
             ]
           ],
           [
-            161,
             162,
+            163,
             []
           ],
           [
-            192,
-            196,
+            193,
+            198,
             []
           ],
           [
-            204,
-            205,
+            206,
+            207,
             []
           ],
           [
-            215,
-            216,
+            217,
+            218,
             []
           ],
           [
-            242,
-            246,
+            244,
+            248,
             [
               "            output_file=\"$1\"\n",
               "            attempt=1\n",
@@ -159,13 +164,13 @@
             ]
           ],
           [
-            265,
-            424,
+            267,
+            541,
             []
           ],
           [
-            425,
-            433,
+            542,
+            550,
             [
               "            description=\"$1\"\n",
               "            shift\n",
@@ -174,27 +179,27 @@
             ]
           ],
           [
-            434,
-            475,
+            551,
+            616,
             []
           ],
           [
-            476,
-            477,
+            617,
+            618,
             [
               "              if gh pr edit \"${PR_NUMBER}\" --repo \"${GITHUB_REPOSITORY}\" \"$@\" 2>\"${label_error}\"; then\n"
             ]
           ],
           [
-            497,
-            497,
+            638,
+            638,
             [
               "          code_mower_pr_view_labels_retry \"${current_labels_file}\"\n"
             ]
           ],
           [
-            501,
-            511,
+            642,
+            652,
             [
               "          for label in ${remove_labels[@]+\"${remove_labels[@]}\"}; do\n",
               "            [ -n \"${label}\" ] || continue\n",

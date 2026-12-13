@@ -3875,7 +3875,7 @@ jobs:
             )
             self.assertEqual(
                 agent_parsed["permissions"],
-                {"pull-requests": "write", "issues": "write"},
+                {"actions": "read", "pull-requests": "write", "issues": "write"},
             )
             self.assertEqual(
                 agent_parsed["jobs"]["label"]["if"],
