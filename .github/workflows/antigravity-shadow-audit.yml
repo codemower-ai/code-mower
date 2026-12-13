@@ -1,0 +1,280 @@
+# Non-blocking Antigravity CLI shadow audit for calibration telemetry on Mac Studio.
+# Strictly read-only: never posts comments, mutates labels, or grants merge authority.
+name: Antigravity Shadow Audit
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Same-repository PR number to audit in shadow mode"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CODE_MOWER_LOCAL_AUDIT_PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+jobs:
+  prepare:
+    name: prepare shadow audit
+    if: >-
+      vars.CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED == 'true' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        (
+          vars.CODE_MOWER_ANTIGRAVITY_SHADOW_ENABLED == 'true' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.ref == github.event.repository.default_branch
+        )
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ready: ${{ steps.resolve.outputs.ready }}
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
+      base_ref: ${{ steps.resolve.outputs.base_ref }}
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      self_authored: ${{ steps.resolve.outputs.self_authored }}
+    steps:
+      - name: Check out default-branch provenance helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Validate target pull request
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER_EVENT: ${{ github.event.pull_request.number || '' }}
+          PR_HEAD_EVENT: ${{ github.event.pull_request.head.sha || '' }}
+          PR_NUMBER_INPUT: ${{ inputs.pr_number || '' }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            pr_number="$(printf '%s' "${PR_NUMBER_INPUT}" | tr -d '[:space:]')"
+          else
+            pr_number="${PR_NUMBER_EVENT}"
+          fi
+          if [[ ! "${pr_number}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ready=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          pr_file="${RUNNER_TEMP}/shadow-pr-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          trap 'rm -f "${pr_file}"' EXIT
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}" > "${pr_file}"
+
+          head_repo="$(jq -r '.head.repo.full_name // ""' "${pr_file}")"
+          base_ref="$(jq -r '.base.ref // ""' "${pr_file}")"
+          base_sha="$(jq -r '.base.sha // ""' "${pr_file}")"
+          head_sha="$(jq -r '.head.sha // ""' "${pr_file}")"
+
+          if [ "${head_repo}" != "${GITHUB_REPOSITORY}" ] || \
+             { [ "${EVENT_NAME}" = "pull_request_target" ] && [ "${base_ref}" != "${DEFAULT_BRANCH}" ]; } || \
+             [[ ! "${head_sha}" =~ ^[0-9a-fA-F]{40}$ ]] || [[ ! "${base_sha}" =~ ^[0-9a-fA-F]{40}$ ]] || \
+             { [ "${EVENT_NAME}" = "pull_request_target" ] && [ -n "${PR_HEAD_EVENT}" ] && [ "${head_sha}" != "${PR_HEAD_EVENT}" ]; }; then
+            echo "ready=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          prov_json="$(python3 "${GITHUB_WORKSPACE}/tools/antigravity_shadow_helper.py" provenance \
+            --pr-json-file "${pr_file}" \
+            --config "${GITHUB_WORKSPACE}/code-mower.yml" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --base-sha "${base_sha}" \
+            --head-sha "${head_sha}")"
+          self_authored="$(jq -r '.self_authored' <<< "${prov_json}")"
+          exclude_auto="$(jq -r '.exclude_auto' <<< "${prov_json}")"
+
+          if [ "${EVENT_NAME}" = "pull_request_target" ] && [ "${exclude_auto}" = "true" ]; then
+            echo "::notice::Skipping shadow audit for PR #${pr_number} (self_authored=${self_authored})."
+            { echo "ready=false"; echo "self_authored=${self_authored}"; } >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          {
+            echo "ready=true"
+            echo "pr_number=${pr_number}"
+            echo "base_sha=${base_sha}"
+            echo "base_ref=${base_ref}"
+            echo "head_sha=${head_sha}"
+            echo "self_authored=${self_authored}"
+          } >> "${GITHUB_OUTPUT}"
+
+  shadow_audit:
+    name: shadow audit (antigravity)
+    needs: prepare
+    if: >-
+      needs.prepare.outputs.ready == 'true' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, macOS, code-mower-audit]
+    timeout-minutes: 20
+    concurrency:
+      group: antigravity-shadow-mac-studio
+      cancel-in-progress: false
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+      PR_BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+      PR_BASE_REF: ${{ needs.prepare.outputs.base_ref }}
+      PR_HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+      PR_SELF_AUTHORED: ${{ needs.prepare.outputs.self_authored }}
+      SUPPORT_PATH: ${{ github.workspace }}/code-mower-support
+    steps:
+      - name: Check out trusted Code Mower support files from default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: code-mower-support
+          persist-credentials: false
+
+      - name: Run non-blocking Antigravity shadow audit
+        id: run_shadow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ANTIGRAVITY_CLI_USE_AMBIENT_HOME: "1"
+          CODE_MOWER_ANTIGRAVITY_MODEL: ${{ vars.CODE_MOWER_ANTIGRAVITY_MODEL || 'gemini-4-neon-high' }}
+          CODE_MOWER_ANTIGRAVITY_TIMEOUT_SECONDS: ${{ vars.CODE_MOWER_ANTIGRAVITY_TIMEOUT_SECONDS || '360' }}
+          SHADOW_OUT_DIR: ${{ runner.temp }}/antigravity-shadow-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          export PATH="${HOME}/.local/bin:${CODE_MOWER_LOCAL_AUDIT_PATH}:${PATH}"
+          umask 077
+          rm -rf "${SHADOW_OUT_DIR}"
+          mkdir -p "${SHADOW_OUT_DIR}"
+
+          timeout_seconds="${CODE_MOWER_ANTIGRAVITY_TIMEOUT_SECONDS}"
+          if [[ ! "${timeout_seconds}" =~ ^[0-9]+$ ]] || [ "${timeout_seconds}" -lt 60 ] || [ "${timeout_seconds}" -gt 900 ]; then
+            timeout_seconds="360"
+          fi
+
+          raw_result="${RUNNER_TEMP}/antigravity-shadow-raw-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          raw_stderr="${RUNNER_TEMP}/antigravity-shadow-stderr-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.log"
+          live_pr_file="${RUNNER_TEMP}/antigravity-shadow-pr-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          trap 'rm -f "${raw_result}" "${raw_stderr}" "${live_pr_file}"' EXIT
+
+          skip_reason=""
+          agy_version=""
+          plugin_count=0
+          mcp_count=0
+          for name in USER LOGNAME SHELL LANG; do
+            [ -n "${!name:-}" ] || { skip_reason="missing_runner_env"; break; }
+          done
+          if [ -z "${skip_reason}" ] && ! command -v agy >/dev/null 2>&1; then
+            skip_reason="agy_not_installed"
+          elif [ -z "${skip_reason}" ]; then
+            agy_version="$(agy --version 2>/dev/null | head -n 1 || echo unknown)"
+            if ! agy login --status >/dev/null 2>&1; then
+              skip_reason="agy_not_authenticated"
+            elif [ ! -x "${SUPPORT_PATH}/tools/run_antigravity_audit_pr.sh" ]; then
+              skip_reason="missing_wrapper"
+            fi
+          fi
+
+          if [ -z "${skip_reason}" ]; then
+            [ -d "${HOME}/.gemini/config/plugins" ] && plugin_count="$(find "${HOME}/.gemini/config/plugins" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"
+            if [ -s "${HOME}/.gemini/config/mcp_config.json" ]; then
+              mcp_count="$(python3 -c 'import json,pathlib,sys
+          try:
+              d=json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+              s=d.get("mcpServers",{}) if isinstance(d,dict) else {}
+              print(len(s) if isinstance(s,dict) else 0)
+          except Exception:
+              print(-1)' "${HOME}/.gemini/config/mcp_config.json")"
+            fi
+            if [ "${plugin_count}" -ne 0 ] || [ "${mcp_count}" -ne 0 ]; then
+              echo "::warning::Runner HOME has ${plugin_count} ambient plugin(s) and ${mcp_count} MCP server(s)."
+              if [ "${EVENT_NAME}" = "pull_request_target" ]; then
+                skip_reason="dirty_ambient_home"
+              fi
+            fi
+          fi
+
+          audit_exit=-1
+          elapsed_seconds="0.00"
+          status_override=""
+          pre_merge_sha=""
+          if [ -n "${skip_reason}" ]; then
+            status_override="skipped"
+            echo "::notice::Skipping Antigravity shadow audit (${skip_reason})."
+          elif ! gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" > "${live_pr_file}" 2>/dev/null; then
+            status_override="error"
+          elif [ "$(jq -r '.base.sha // ""' "${live_pr_file}")" != "${PR_BASE_SHA}" ] || \
+               [ "$(jq -r '.base.ref // ""' "${live_pr_file}")" != "${PR_BASE_REF}" ] || \
+               [ "$(jq -r '.head.sha // ""' "${live_pr_file}")" != "${PR_HEAD_SHA}" ]; then
+            status_override="head_changed"
+          else
+            pre_merge_sha="$(jq -r '.merge_commit_sha // ""' "${live_pr_file}")"
+            if [ "${EVENT_NAME}" = "pull_request_target" ]; then
+              live_prov="$(python3 "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" provenance \
+                --pr-json-file "${live_pr_file}" \
+                --config "${SUPPORT_PATH}/code-mower.yml")"
+              if [ "$(jq -r '.exclude_auto' <<< "${live_prov}")" = "true" ]; then
+                status_override="skipped"
+                skip_reason="self_authored_label_added"
+              fi
+            fi
+          fi
+
+          if [ -z "${status_override}" ]; then
+            started_epoch="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
+            command_guard="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+            echo "::stop-commands::${command_guard}"
+            audit_exit=0
+            "${SUPPORT_PATH}/tools/run_antigravity_audit_pr.sh" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pr "${PR_NUMBER}" \
+              --expected-head-sha "${PR_HEAD_SHA}" \
+              --max-diff-bytes 180000 \
+              --timeout "${timeout_seconds}" \
+              --json > "${raw_result}" 2> "${raw_stderr}" || audit_exit=$?
+            echo "::${command_guard}::"
+            elapsed_seconds="$(python3 -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.2f}")' "${started_epoch}")"
+
+            if gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" > "${live_pr_file}" 2>/dev/null; then
+              post_merge_sha="$(jq -r '.merge_commit_sha // ""' "${live_pr_file}")"
+              if [ "$(jq -r '.base.sha // ""' "${live_pr_file}")" != "${PR_BASE_SHA}" ] || \
+                 [ "$(jq -r '.base.ref // ""' "${live_pr_file}")" != "${PR_BASE_REF}" ] || \
+                 [ "$(jq -r '.head.sha // ""' "${live_pr_file}")" != "${PR_HEAD_SHA}" ] || \
+                 { [ -n "${pre_merge_sha}" ] && [ -n "${post_merge_sha}" ] && [ "${post_merge_sha}" != "${pre_merge_sha}" ]; }; then
+                status_override="head_changed"
+              fi
+            else
+              status_override="error"
+            fi
+          fi
+
+          python3 "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" telemetry \
+            --out "${SHADOW_OUT_DIR}/shadow-telemetry.json" \
+            --raw-result "${raw_result}" \
+            --raw-stderr "${raw_stderr}" \
+            --status-override "${status_override}" \
+            --skip-reason "${skip_reason}" \
+            --audit-exit "${audit_exit}" \
+            --elapsed "${elapsed_seconds}" \
+            --timeout "${timeout_seconds}" \
+            --agy-version "${agy_version}" \
+            --plugins "${plugin_count}" \
+            --mcps "${mcp_count}"
+          exit 0
+
+      - name: Upload shadow telemetry artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: antigravity-shadow-pr-${{ needs.prepare.outputs.pr_number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/antigravity-shadow-${{ github.run_id }}-${{ github.run_attempt }}/shadow-telemetry.json
+          retention-days: 30
+          if-no-files-found: ignore
