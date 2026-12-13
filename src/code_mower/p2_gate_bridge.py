@@ -21,7 +21,12 @@ except ImportError:  # pragma: no cover - standalone tools/ copy fallback
     DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = False, "auto"
     _POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
     _PROFILE_BLOCKERS = {"solo": frozenset({"P0", "P1"}), "team": frozenset({"P0", "P1", "P2"}), "regulated": frozenset({"P0", "P1", "P2"})}
-    def effective_blocker_severities_from_config(config: Mapping[str, Any]) -> frozenset[str]:
+    def effective_blocker_severities_from_config(
+        config: Mapping[str, Any],
+        *,
+        include_path_escalations: bool = True,
+        path_profile_rules: Mapping[str, str] | None = None,
+    ) -> frozenset[str]:
         raw_audit = config.get("audit")
         if not isinstance(raw_audit, Mapping):
             return frozenset({"P0", "P1", "P2"})
@@ -37,7 +42,17 @@ except ImportError:  # pragma: no cover - standalone tools/ copy fallback
             if not isinstance(raw_prof, str) or raw_prof.strip().lower() not in _PROFILE_BLOCKERS:
                 raise ValueError("audit.policy_profile must be a valid policy profile")
             prof = _PROFILE_BLOCKERS[raw_prof.strip().lower()]
-        return (parsed | prof if prof is not None else parsed) if parsed is not None else (prof or frozenset({"P0", "P1", "P2"}))
+        base = (parsed | prof if prof is not None else parsed) if parsed is not None else (prof or frozenset({"P0", "P1", "P2"}))
+        if not include_path_escalations:
+            return base
+        # Built-in critical-path escalation promotes matching PRs to regulated (P0/P1/P2).
+        escalated = set(base) | _PROFILE_BLOCKERS["regulated"]
+        if path_profile_rules:
+            for raw_p in path_profile_rules.values():
+                if not isinstance(raw_p, str) or raw_p.strip().lower() not in _PROFILE_BLOCKERS:
+                    raise ValueError("path_profile_rules must map to valid policy profiles")
+                escalated |= _PROFILE_BLOCKERS[raw_p.strip().lower()]
+        return frozenset(escalated)
     @dataclass(frozen=True)
     class P2CapConfig:  # type: ignore[no-redef]
         p2_round_limit: int | None = 6
@@ -105,6 +120,19 @@ _CI_OK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _FAIL_CLOSED_FINDINGS = (1, 0, 0, (), (), ())
 _UNSAFE_OWNER_LABEL_CHARS = frozenset({"'", '"', "$", "`"})
 _SAFE_APP_SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?$")
+_WORKFLOW_PATH_REF_RE = re.compile(r"^(.+?\.ya?ml)@.*$", re.IGNORECASE)
+
+
+def _normalize_workflow_path(path: object) -> str:
+    """Strip any trailing GitHub `@<ref>` suffix from a workflow path string."""
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    if (match := _WORKFLOW_PATH_REF_RE.match(text)) is not None:
+        return match.group(1)
+    if text.lower().endswith((".yml", ".yaml")):
+        return text
+    return text.split("@", 1)[0] if "@" in text else text
 
 
 def _check_owner_label(label: object) -> str:
@@ -299,7 +327,7 @@ def _latest_by_key(items: Sequence[Mapping[str, Any]], key_fn: Callable[[Mapping
 
 def _workflow_run_key(run: Mapping[str, Any], idx: int) -> str:
     raw_wf = run.get("workflow_id")
-    wf = str(raw_wf) if raw_wf is not None and str(raw_wf).strip() else (str(run.get("path") or "").strip() or str(run.get("name") or "").strip().lower())
+    wf = str(raw_wf) if raw_wf is not None and str(raw_wf).strip() else (_normalize_workflow_path(run.get("path")) or str(run.get("name") or "").strip().lower())
     event = str(run.get("event") or "").strip().lower()
     branch = str(run.get("head_branch") or "").strip()
     pr_nums = tuple(sorted({n for p in (run.get("pull_requests") or ()) if isinstance(p, Mapping) and (n := _non_bool_int(p.get("number"))) is not None}))
@@ -364,21 +392,24 @@ def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, ru
 
 
 def _is_auxiliary_code_mower_workflow_filename(filename: str) -> bool:
-    base = Path(str(filename or "")).name.lower()
+    base = Path(_normalize_workflow_path(filename)).name.lower()
     return base in _GATE_WORKFLOW_BASENAMES or base in _AUXILIARY_WORKFLOW_BASENAMES
 
 
 def _is_non_ci_code_mower_workflow(run: Mapping[str, Any], expected_wfs: Collection[str]) -> bool:
-    raw_path, raw_name = str(run.get("path") or "").strip(), str(run.get("name") or "").strip().lower()
+    raw_path, raw_name = _normalize_workflow_path(run.get("path")), str(run.get("name") or "").strip().lower()
     if raw_path in expected_wfs or any(not w.startswith(".github/workflows/") and w.lower() in {raw_name, raw_path.lower()} for w in expected_wfs):
         return False
     return _is_auxiliary_code_mower_workflow_filename(raw_path)
 
 
-def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] = (), gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
+def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] | None = (), gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
     slug, target_sha = _check_repo(repo), _check_sha(sha)
-    expected_wfs = tuple(w.strip() for w in ci_workflows if w and w.strip())
-    if pr_number is None or not expected_wfs:
+    if pr_number is None or ci_workflows is None:
+        return False
+    try:
+        expected_wfs = _normalize_ci_workflows(ci_workflows)
+    except ValueError:
         return False
     target_pr = _check_int(pr_number, "pr_number", min_value=1)
     gh_token = os.environ.get("GITHUB_TOKEN") or None
@@ -428,6 +459,8 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
     latest_chks = _latest_by_key(non_gate_chks, _check_run_key)
     if any(str(c.get("status") or "").lower() != "completed" or str(c.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for c in latest_chks.values()):
         return False
+    if not expected_wfs:
+        return True
     success_actions_suites = {
         sid for c in latest_chks.values()
         if str(c.get("conclusion") or "").lower() == "success"
@@ -445,9 +478,9 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
     ]
     for wf in expected_wfs:
         matched = (
-            any(str(r.get("path") or "").strip() == wf for r in pr_ok_runs)
+            any(_normalize_workflow_path(r.get("path")) == wf for r in pr_ok_runs)
             if wf.startswith(".github/workflows/")
-            else any(wf.lower() in {str(r.get("name") or "").strip().lower(), str(r.get("path") or "").strip().lower()} for r in pr_ok_runs)
+            else any(wf.lower() in {str(r.get("name") or "").strip().lower(), _normalize_workflow_path(r.get("path")).lower()} for r in pr_ok_runs)
         )
         if not matched:
             return False
