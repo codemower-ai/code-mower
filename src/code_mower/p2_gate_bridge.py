@@ -463,12 +463,14 @@ def _is_non_ci_code_mower_workflow(run: Mapping[str, Any], expected_wfs: Collect
 
 def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
     slug, target_sha = _check_repo(repo), _check_sha(sha)
-    if pr_number is None or ci_workflows is None:
+    if pr_number is None:
         return False
-    try:
-        expected_wfs = _normalize_ci_workflows(ci_workflows)
-    except ValueError:
-        return False
+    expected_wfs: tuple[str, ...] | None = None
+    if ci_workflows is not None:
+        try:
+            expected_wfs = _normalize_ci_workflows(ci_workflows)
+        except ValueError:
+            return False
     target_pr = _check_int(pr_number, "pr_number", min_value=1)
     gh_token = os.environ.get("GITHUB_TOKEN") or None
     checks_token = os.environ.get("CODE_MOWER_CHECKS_READ_TOKEN") or gh_token
@@ -502,7 +504,7 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
             return False
         resolved_run_paths[idx] = rpath
         if (sid := _non_bool_int(r.get("check_suite_id"))) is not None:
-            if _is_non_ci_code_mower_workflow(r, expected_wfs, resolved_path=rpath):
+            if _is_non_ci_code_mower_workflow(r, expected_wfs or (), resolved_path=rpath):
                 aux_suites.add(sid)
             else:
                 keep_suites.add(sid)
@@ -512,7 +514,7 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
         for idx, r in enumerate(runs_d["workflow_runs"])
         if isinstance(r, Mapping)
         and not _run_is_other_pr(r, target_pr)
-        and not _is_non_ci_code_mower_workflow(r, expected_wfs, resolved_path=resolved_run_paths[idx])
+        and not _is_non_ci_code_mower_workflow(r, expected_wfs or (), resolved_path=resolved_run_paths[idx])
     ]
     latest_runs = _latest_by_key(non_gate_runs, _workflow_run_key)
     if any(str(r.get("status") or "").lower() != "completed" or str(r.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for r in latest_runs.values()):
@@ -533,7 +535,7 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
     latest_chks = _latest_by_key(non_gate_chks, _check_run_key)
     if any(str(c.get("status") or "").lower() != "completed" or str(c.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for c in latest_chks.values()):
         return False
-    if not expected_wfs:
+    if expected_wfs == ():
         return True
     success_actions_suites = {
         sid for c in latest_chks.values()
@@ -550,6 +552,8 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
         and (sid := _non_bool_int(r.get("check_suite_id"))) is not None
         and sid in success_actions_suites
     ]
+    if expected_wfs is None:
+        return bool(pr_ok_runs)
     for wf in expected_wfs:
         matched = (
             any(str(r.get("_resolved_path") or "") == wf for r in pr_ok_runs)
