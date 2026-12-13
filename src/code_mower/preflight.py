@@ -713,7 +713,7 @@ def run_antigravity_lane_subprocess(
         incomplete_reason = (
             request.diff_incomplete_reason
             or (
-                "diff omits binary or -diff file content"
+                "diff omits binary, -diff, or submodule content"
                 if antigravity_cli_audit_pr.diff_omits_text_content(request.diff_text)
                 else None
             )
@@ -955,7 +955,7 @@ def normalize_lane_result(
         diff_incomplete_reason
         if lane == "antigravity" and diff_incomplete_reason
         else (
-            "diff omits binary or -diff file content"
+            "diff omits binary, -diff, or submodule content"
             if lane == "antigravity"
             and diff_text
             and antigravity_cli_audit_pr.diff_omits_text_content(diff_text)

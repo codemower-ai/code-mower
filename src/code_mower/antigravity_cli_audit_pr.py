@@ -428,7 +428,7 @@ def _reviewed_diff_valid_lines(
 
 
 def diff_omits_text_content(diff_text: str) -> bool:
-    """Return True if any non-hunk entry in ``diff_text`` omits text (binary or ``-diff``)."""
+    """Return True if any non-hunk entry omits text (binary, ``-diff``, or gitlink/submodule)."""
 
     old_remaining = 0
     new_remaining = 0
@@ -448,8 +448,12 @@ def diff_omits_text_content(diff_text: str) -> bool:
                 continue
             old_remaining = 0
             new_remaining = 0
-        if raw.startswith("GIT binary patch") or (
-            raw.startswith(("Binary files ", "Files ")) and raw.endswith(" differ")
+        if (
+            raw.startswith("GIT binary patch")
+            or (raw.startswith(("Binary files ", "Files ")) and raw.endswith(" differ"))
+            or (raw.startswith("index ") and raw.endswith(" 160000"))
+            or raw in ("new file mode 160000", "deleted file mode 160000", "old mode 160000", "new mode 160000")
+            or raw.startswith("Submodule ")
         ):
             return True
         match = _UNIFIED_HUNK_HEADER_RE.match(raw)
