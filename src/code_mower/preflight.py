@@ -701,16 +701,21 @@ def run_antigravity_lane_subprocess(
     if len(stdout.encode("utf-8")) > MAX_RUNNER_OUTPUT_BYTES:
         raise PreflightError("INVALID_RUNNER_OUTPUT", f"{context_label} lane antigravity output exceeded size limit")
     try:
-        return antigravity_cli_audit_pr.parse_antigravity_json_envelope(
+        parsed = antigravity_cli_audit_pr.parse_antigravity_json_envelope(
             stdout,
             allow_insufficient_context=True,
         )
+        antigravity_cli_audit_pr.validate_antigravity_diff_citations(
+            parsed,
+            request.diff_text,
+        )
+        return parsed
     except antigravity_cli_audit_pr.AntigravityCliEnvelopeError as exc:
         raise PreflightError("RUNNER_FAILED", f"antigravity {context_label} lane reported an error envelope") from exc
     except ValueError as exc:
         raise PreflightError(
             "INVALID_RUNNER_OUTPUT",
-            f"{context_label} lane antigravity returned invalid JSON or schema-noncompliant verdict",
+            f"{context_label} lane antigravity returned invalid JSON, schema-noncompliant verdict, or out-of-diff citation",
         ) from exc
 
 

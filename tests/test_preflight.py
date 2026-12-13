@@ -930,6 +930,15 @@ class PreflightTests(unittest.TestCase):
             with mock.patch.dict(os.environ, ok_env, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=_mock_agy(bare_blocked_body)):
                 rc_bare, out_bare, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
             self.assertEqual((rc_bare, json.loads(out_bare)["error_code"]), (2, "INVALID_RUNNER_OUTPUT"))
+            # Blocking findings are validated against request.diff_text: in-diff line succeeds, out-of-diff fails closed.
+            in_diff_body = {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "Real bug.", "findings": [{"severity": "P1", "title": "Bug", "file": "app.py", "line": 2, "detail": "d"}]}}
+            with mock.patch.dict(os.environ, ok_env, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=_mock_agy(in_diff_body)):
+                rc_in, out_in, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
+            self.assertEqual((rc_in, json.loads(out_in)["verdict"], json.loads(out_in)["lanes"][0]["blocking_count"]), (1, "blocked", 1))
+            out_diff_body = {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "Hallucinated.", "findings": [{"severity": "P1", "title": "Bug", "file": "app.py", "line": 99, "detail": "d"}]}}
+            with mock.patch.dict(os.environ, ok_env, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=_mock_agy(out_diff_body)):
+                rc_out, out_out, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
+            self.assertEqual((rc_out, json.loads(out_out)["error_code"]), (2, "INVALID_RUNNER_OUTPUT"))
 
             # Insufficient diff-only context withholds pass without inventing P0/P1/P2 code defects.
             insuff_body = {

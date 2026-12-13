@@ -330,7 +330,7 @@ class ReplayTests(unittest.TestCase):
                 if cmd and (cmd[0] == "git" or "--help" in cmd):
                     return real_bounded(cmd, **kwargs)
                 captured.update(cmd=list(cmd), cwd=kwargs["cwd"])
-                payload = {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "Found issue.", "findings": [{"severity": "P1", "title": "Replay finding", "file": "util.py", "line": 2, "detail": "bug"}]}}
+                payload = {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "Found issue.", "findings": [{"severity": "P1", "title": "Replay finding", "file": "big.txt", "line": 1, "detail": "bug"}]}}
                 return preflight._BoundedSubprocessResult(0, json.dumps(payload).encode("utf-8"), b"", False, False, False)
 
             with mock.patch.dict(os.environ, {"ANTIGRAVITY_CLI_COMMAND": str(fake_agy), "ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "CODE_MOWER_ANTIGRAVITY_MODEL": "gemini-4-neon-high"}, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=fake_bounded):
