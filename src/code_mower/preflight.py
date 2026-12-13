@@ -499,7 +499,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
 
     diff_proc = _run_git(
         toplevel,
-        ("diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
+        ("diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
         max_stdout_bytes=MAX_PROMPT_DIFF_BYTES,
     )
     if diff_proc.returncode != 0:

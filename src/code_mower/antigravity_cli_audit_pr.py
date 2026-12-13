@@ -194,6 +194,9 @@ _UNIFIED_HUNK_HEADER_RE = re.compile(
 _GIT_C_PAIR_HEADER_RE = re.compile(
     r'^diff --git (?:"a/((?:\\.|[^"\\])*)"|a/(\S+)) (?:"b/((?:\\.|[^"\\])*)"|b/(\S+))$'
 )
+_SUBMODULE_HEADER_RE = re.compile(
+    r"^Submodule (?P<path>.+) [0-9a-f]+\.{2,3}[0-9a-f]+(?::| \(.*\):?)?$"
+)
 _GIT_UNESC = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
 
 
@@ -353,6 +356,13 @@ def _reviewed_diff_valid_lines(
         if raw.startswith("diff --git "):
             _flush()
             _reset_section(_parse_diff_git_target_path(raw), git_header=True, line_end=line_end)
+            continue
+        sub_match = _SUBMODULE_HEADER_RE.match(raw)
+        if sub_match is not None:
+            _flush()
+            _reset_section(sub_match.group("path"), line_end=line_end)
+            if line_visible:
+                current_visible_unconditional_no_text = True
             continue
         if raw.startswith("--- "):
             if not seen_git_header:
