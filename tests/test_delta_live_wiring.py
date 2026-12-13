@@ -138,7 +138,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
         local = json.loads(art_path.read_text(encoding="utf-8")) | {"source_run_id": 700, "source_run_attempt": 1, "source_job_id": 701, "quarantined": False, "quarantine_reason": ""}
         repo_meta, now_ts = {"id": 1234, "full_name": REPO, "default_branch": "main"}, int(os.path.getmtime(art_path)) + 1
         meta_only, rich = pub.project_local(local, repo_meta, lane="codex", now=now_ts, include_structured_findings=False), pub.project_local(local, repo_meta, lane="codex", now=now_ts, include_structured_findings=True)
-        self.assertTrue("delta_envelope" not in meta_only and "delta_envelope" in rich)
+        self.assertTrue("delta_envelope" not in meta_only and "blocker_details_sha256" not in meta_only and "delta_envelope" in rich and "blocker_details_sha256" in rich)
         run = {"id": 800, "path": pub.WORKFLOW, "event": "repository_dispatch", "run_attempt": 1, "repository": repo_meta, "head_repository": repo_meta, "head_branch": "main", "head_sha": RUN_SHA, "name": pub.WORKFLOW_NAME, "status": "completed", "conclusion": "success", "publication_jobs": [{"run_id": 800, "name": pub.receipt_name(rich, 91), "status": "completed", "conclusion": "success"}]}
         rendered = pub.render(rich, run, 91)
         self.assertTrue(pub.attested(body=rendered, comment_id=91, repo=REPO, issue_number=42, head_sha=self.head1, run=run, repository=repo_meta))
@@ -155,7 +155,12 @@ class DeltaLiveWiringTests(unittest.TestCase):
             r2_wf_archived, s2_wf_archived = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
             self.assertEqual((r2_wf_archived.audit_mode, r2_wf_archived.delta_reason_code), ("delta", "ELIGIBLE_DELTA"))  # type: ignore[attr-defined]
             self.assertIn("Detail: Missing input validation allows invalid state transitions.", s2_wf_archived[0])
-            # Tampered / mismatched local archive (wrong source_run_id) is rejected fail-closed.
+            # Tampering with ONLY a finding's explanation text (leaving finding_id, envelope, and metadata unchanged) fails blocker_details_sha256 check!
+            tampered_body = str(local["comment_body"]).replace("Missing input validation allows invalid state transitions.", "Tampered explanation claiming trivial typo.")
+            archive_path.write_text(json.dumps({**local, "comment_body": tampered_body}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            r2_wf_bad_detail, _ = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
+            self.assertEqual((r2_wf_bad_detail.audit_mode, r2_wf_bad_detail.delta_reason_code), ("full", "PRIOR_BLOCKER_DETAIL_UNAVAILABLE"))  # type: ignore[attr-defined]
+            # Tampered / mismatched local archive (wrong source_run_id) is also rejected fail-closed.
             archive_path.write_text(json.dumps({**local, "source_run_id": 999}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             r2_wf_bad_arch, _ = self._run("codex", self.head2, [wf_comment], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), publication="workflow")
             self.assertEqual((r2_wf_bad_arch.audit_mode, r2_wf_bad_arch.delta_reason_code), ("full", "PRIOR_BLOCKER_DETAIL_UNAVAILABLE"))  # type: ignore[attr-defined]
@@ -267,14 +272,16 @@ class DeltaLiveWiringTests(unittest.TestCase):
                 p_cx = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_cx, prior_findings=finding, current_base_sha=self.base_sha, current_head_sha=h2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="codex", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=True, output_format="prose")
                 self.assertEqual((p_cl.mode, p_cl.reason_code, p_cx.mode, p_cx.reason_code), ("full", "DELTA_WORKTREE_ACCESS_REQUIRED", "delta", "ELIGIBLE_DELTA"))
 
-        # 2. Prior blocker detail is sanitized/bounded (<=600 chars) and rendered; missing detail (including live comment stripped of explanation) fails closed to PRIOR_BLOCKER_DETAIL_UNAVAILABLE.
+        # 2. Prior blocker detail is sanitized and rendered; missing, over-limit (>4000 chars), or [truncated] explanations fail closed to PRIOR_BLOCKER_DETAIL_UNAVAILABLE (never silently clipped).
         _git(self.repo, "checkout", h1)
         h_fix = _commit(self.repo, {"src/svc.py": "def run():\n    return 3\n"}, "svc fix")
-        long_detail = "<!-- hidden -->Line one.\n\nLine two with details " + ("x" * 700)
-        p_det = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_cx, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/svc.py", "line": 2, "title": "Fix svc", "detail": long_detail}], current_base_sha=self.base_sha, current_head_sha=h_fix, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="codex", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=True, output_format="prose")
-        self.assertTrue(p_det.is_delta and "  Detail: Line one. Line two with details " in p_det.prompt_section and "<!-- hidden -->" not in p_det.prompt_section and len(p_det.prior_findings[0].detail) <= dp.MAX_PRIOR_FINDING_DETAIL_CHARS)
-        p_no_detail = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_cx, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/svc.py", "line": 2, "title": "Fix svc"}], current_base_sha=self.base_sha, current_head_sha=h_fix, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="codex", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=True, output_format="prose")
-        self.assertEqual((p_no_detail.mode, p_no_detail.reason_code), ("full", "PRIOR_BLOCKER_DETAIL_UNAVAILABLE"))
+        clean_detail = "<!-- hidden -->Line one.\n\nLine two with concrete fix details."
+        p_det = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_cx, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/svc.py", "line": 2, "title": "Fix svc", "detail": clean_detail}], current_base_sha=self.base_sha, current_head_sha=h_fix, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="codex", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=True, output_format="prose")
+        self.assertTrue(p_det.is_delta and "  Detail: Line one. Line two with concrete fix details." in p_det.prompt_section and "<!-- hidden -->" not in p_det.prompt_section)
+        for bad_detail in ("", "Explanation cut off... [truncated]", "x" * (dp.MAX_PRIOR_FINDING_DETAIL_CHARS + 50)):
+            with self.subTest(bad_detail_len=len(bad_detail)):
+                p_bad_det = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=env_cx, prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/svc.py", "line": 2, "title": "Fix svc", "detail": bad_detail}], current_base_sha=self.base_sha, current_head_sha=h_fix, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="codex", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=True, output_format="prose")
+                self.assertEqual((p_bad_det.mode, p_bad_det.reason_code), ("full", "PRIOR_BLOCKER_DETAIL_UNAVAILABLE"))
         r1_cx, _ = self._run("codex", h1, [], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [{"severity": "P1", "title": "Fix svc", "file": "src/svc.py", "line": 2, "detail": "Return validated value instead of constant 1."}]), dry_run=True, changed_files=("src/svc.py",))
         stripped_comment = "\n".join(line for line in r1_cx.comment_body.splitlines() if "Return validated value" not in line)  # type: ignore[attr-defined]
         r2_missing_det, _ = self._run("codex", h_fix, [{"user": {"login": "codex-audit-bot[bot]"}, "body": stripped_comment}], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, changed_files=("src/svc.py",))

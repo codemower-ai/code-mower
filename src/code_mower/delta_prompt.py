@@ -26,17 +26,12 @@ DEFAULT_GIT_TIMEOUT_SECONDS = 15.0
 LIVE_DELTA_POLICY_VERSION = "code_mower.liveDeltaPolicy.v1"
 MAX_NUMSTAT_BYTES, MAX_CHANGED_PATHS, MAX_CHANGED_PATH_CHARS = 256 * 1024, 200, 240
 PRIOR_CONTEXT_WINDOW_LINES, MAX_PRIOR_CONTEXT_FILE_BYTES, MAX_PRIOR_CONTEXT_TOTAL_BYTES = 20, 256 * 1024, 24_000
-MAX_PRIOR_FINDING_DETAIL_CHARS = 600
+MAX_PRIOR_FINDING_DETAIL_CHARS = audit_publication.MAX_BLOCKER_DETAIL_CHARS
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
 _HEAD_SHA_LINE_RE = re.compile(r"^Head SHA:\s*`([0-9a-f]{40})`\s*$", flags=re.MULTILINE)
 _ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->", flags=re.IGNORECASE)
 _STRICT_FINDINGS_MARKER_RE = re.compile(r"^<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->$")
 _VALID_FINDINGS_SCHEMAS = frozenset({"codeMower.auditFindings.v1", "code_mower.auditFindings.v1"})
-_COMMENT_TRUNCATED_RE = re.compile(
-    r"(?:^\[[^\n\]]*comment truncated[^\n\]]*\]$"
-    r"|^\.\.\.\s+\d+\s+additional finding\(s\) omitted from the comment to stay within GitHub's comment limits\.$)",
-    flags=re.IGNORECASE | re.MULTILINE,
-)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _SAFE_GIT_ARGS = (
     "--no-replace-objects", "--no-optional-locks",
@@ -207,8 +202,8 @@ class DeltaReviewPlan:
 
 
 def sanitize_prior_finding_detail(raw_detail: object) -> str:
-    """Sanitize and bound a prior blocker explanation for safe prompt inclusion."""
-    if not isinstance(raw_detail, str):
+    """Sanitize a complete prior blocker explanation; fail closed ('') if truncated or over limit."""
+    if not isinstance(raw_detail, str) or "[truncated]" in raw_detail.casefold():
         return ""
     text = audit_publication.ANSI_ESCAPE_RE.sub(" ", raw_detail)
     text = re.sub(r"<!--[\s\S]*?-->", " ", text).replace("<!--", " ").replace("-->", " ")
@@ -218,10 +213,8 @@ def sanitize_prior_finding_detail(raw_detail: object) -> str:
         text = pattern.sub(audit_publication.REDACTED_VALUE, text)
     text = _CONTROL_CHARS_RE.sub(" ", text)
     text = re.sub(r"\s+", " ", text).strip()
-    if text in ("", audit_publication.REDACTED_VALUE, audit_publication.REDACTED_PATH, audit_publication.REDACTED_TITLE):
+    if text in ("", audit_publication.REDACTED_VALUE, audit_publication.REDACTED_PATH, audit_publication.REDACTED_TITLE) or len(text) > MAX_PRIOR_FINDING_DETAIL_CHARS:
         return ""
-    if len(text) > MAX_PRIOR_FINDING_DETAIL_CHARS:
-        text = text[: MAX_PRIOR_FINDING_DETAIL_CHARS - 3].rstrip() + "..."
     return text
 
 
@@ -570,33 +563,8 @@ def _extract_prior_blocker_context(
 
 
 def _extract_comment_finding_details(body: str) -> dict[str, str]:
-    if _COMMENT_TRUNCATED_RE.search(body) is not None:
-        return {}
-    lines = body.splitlines()
-    details: dict[str, str | None] = {}
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if i > 0 and lines[i - 1].startswith("- [") and line.startswith("  "):
-            match = audit_publication.FINDING_ID_LINE_RE.match(line)
-            if match is not None:
-                fid = match.group("finding_id")
-                j = i + 1
-                chunk: list[str] = []
-                while j < len(lines):
-                    if lines[j].startswith("  "):
-                        chunk.append(lines[j][2:])
-                        j += 1
-                    elif lines[j] == "" and j + 1 < len(lines) and lines[j + 1].startswith("  "):
-                        j += 1
-                    else:
-                        break
-                cleaned = sanitize_prior_finding_detail("\n".join(chunk))
-                details[fid] = None if fid in details else cleaned
-                i = j
-                continue
-        i += 1
-    return {fid: text for fid, text in details.items() if text}
+    raw_details = audit_publication.extract_comment_finding_raw_details(body)
+    return {fid: cleaned for fid, raw in raw_details.items() if (cleaned := sanitize_prior_finding_detail(raw))}
 
 
 def _merge_base_unchanged(
@@ -821,6 +789,9 @@ def _load_verified_local_artifact_details(
 ) -> dict[str, str]:
     if verdict_archive_dir is None or not isinstance(repo, str) or not repo.strip() or type(pr_number) is not int or pr_number <= 0 or pub_meta.get("pr_number") != pr_number:
         return {}
+    expected_details_sha = pub_meta.get("blocker_details_sha256")
+    if not isinstance(expected_details_sha, str) or delta_envelope.SHA256_RE.fullmatch(expected_details_sha) is None:
+        return {}
     head_dir = Path(verdict_archive_dir) / _safe_artifact_slug(repo.replace("/", "__")) / f"pr-{pr_number}" / _safe_artifact_slug(prior_envelope.head_sha[:16])
     if head_dir.is_symlink() or not head_dir.is_dir():
         return {}
@@ -864,7 +835,7 @@ def _load_verified_local_artifact_details(
         if local_findings is None:
             continue
         local_ids = {f["finding_id"] for f in local_findings if isinstance(f.get("finding_id"), str) and str(f.get("severity") or "").strip().upper() in blocker_sevs}
-        if local_ids != expected_ids:
+        if local_ids != expected_ids or audit_publication.compute_blocker_details_sha256(body_local, prior_envelope.finding_ids) != expected_details_sha:
             continue
         local_details = _extract_comment_finding_details(body_local)
         if expected_ids.issubset(local_details.keys()):

@@ -66,12 +66,18 @@ FIELDS = frozenset(
         "source_job_id",
     }
 )
-OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated", "delta_envelope"})
+OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated", "delta_envelope", "blocker_details_sha256"})
 MAX_DELTA_ENVELOPE_CHARS = 1536
+MAX_BLOCKER_DETAIL_CHARS = 4_000
 DELTA_ENVELOPE_FIELDS = frozenset({"schema_version", "base_sha", "head_sha", "policy_digest", "lane", "blocker_severities", "finding_ids", "findings_complete", "verdict", "created_at"})
 DELTA_ENVELOPE_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_DELTA_ENVELOPE:\s*([A-Za-z0-9_\-=]+\.[0-9a-f]{64})\s*-->")
 DELTA_ENVELOPE_VALUE_RE = re.compile(r"^[A-Za-z0-9_\-=]+\.[0-9a-f]{64}$")
 DELTA_ENVELOPE_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
+COMMENT_TRUNCATED_RE = re.compile(
+    r"(?:^\[[^\n\]]*comment truncated[^\n\]]*\]$"
+    r"|^\.\.\.\s+\d+\s+additional finding\(s\) omitted from the comment to stay within GitHub's comment limits\.$)",
+    flags=re.IGNORECASE | re.MULTILINE,
+)
 FINDING_FIELDS = frozenset({"finding_id", "severity", "file", "line", "title"})
 FINDING_SEVERITIES = ("P0", "P1", "P2", "P3")
 FINDING_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
@@ -813,6 +819,52 @@ def resolve_include_structured_findings(env, *, include_structured_findings=None
     return read_publication_include_structured_findings(Path("code-mower.yml"))
 
 
+def extract_comment_finding_raw_details(body):
+    """Extract raw indented explanation paragraphs following Finding ID lines (fail-closed on truncation or duplicates)."""
+    if not isinstance(body, str) or not body or COMMENT_TRUNCATED_RE.search(body) is not None:
+        return {}
+    lines = body.splitlines()
+    details = {}
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if i > 0 and lines[i - 1].startswith("- [") and line.startswith("  "):
+            match = FINDING_ID_LINE_RE.match(line)
+            if match is not None:
+                fid = match.group("finding_id")
+                j = i + 1
+                chunk = []
+                while j < len(lines):
+                    if lines[j].startswith("  "):
+                        chunk.append(lines[j][2:])
+                        j += 1
+                    elif lines[j] == "" and j + 1 < len(lines) and lines[j + 1].startswith("  "):
+                        j += 1
+                    else:
+                        break
+                raw_text = "\n".join(chunk).strip()
+                details[fid] = None if fid in details else raw_text
+                i = j
+                continue
+        i += 1
+    return {fid: text for fid, text in details.items() if isinstance(text, str) and text}
+
+
+def compute_blocker_details_sha256(body, finding_ids):
+    """Compute canonical SHA-256 over sorted [[finding_id, raw_detail], ...] for all blocking findings."""
+    if not finding_ids:
+        return None
+    raw_details = extract_comment_finding_raw_details(body)
+    pairs = []
+    for fid in sorted(set(finding_ids)):
+        detail = raw_details.get(fid, "")
+        if not detail or "[truncated]" in detail.casefold() or len(detail) > MAX_BLOCKER_DETAIL_CHARS:
+            return None
+        pairs.append([fid, detail])
+    encoded = json.dumps(pairs, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def _validate_delta_envelope_value(raw_token, value):
     require(isinstance(raw_token, str) and 1 <= len(raw_token) <= MAX_DELTA_ENVELOPE_CHARS and DELTA_ENVELOPE_VALUE_RE.fullmatch(raw_token) is not None, "invalid delta envelope")
     token, expected_digest = raw_token.rsplit(".", 1)
@@ -831,6 +883,7 @@ def _validate_delta_envelope_value(raw_token, value):
         and type(p["findings_complete"]) is bool and isinstance(p["created_at"], str) and DELTA_ENVELOPE_TS_RE.fullmatch(p["created_at"]) is not None,
         "invalid delta envelope",
     )
+    return p
 
 
 def validate(text, expected_digest, *, now=None):
@@ -895,6 +948,13 @@ def validate(text, expected_digest, *, now=None):
     if "delta_envelope" in value:
         require("findings" in value, "invalid delta envelope")
         _validate_delta_envelope_value(value["delta_envelope"], value)
+    if "blocker_details_sha256" in value:
+        require(
+            "delta_envelope" in value
+            and isinstance(value["blocker_details_sha256"], str)
+            and DIGEST.fullmatch(value["blocker_details_sha256"]) is not None,
+            "invalid delta envelope",
+        )
     return value
 
 
@@ -1458,8 +1518,17 @@ def project_local(
             matches = DELTA_ENVELOPE_MARKER_RE.findall(body)
             if len(matches) == 1:
                 try:
-                    _validate_delta_envelope_value(matches[0], value)
-                    if len(canonical(dict(value, delta_envelope=matches[0])).encode("utf-8")) <= MAX_BYTES:
+                    env_payload = _validate_delta_envelope_value(matches[0], value)
+                    candidate = dict(value, delta_envelope=matches[0])
+                    if value.get("verdict") == "BLOCKED" and env_payload["finding_ids"]:
+                        details_sha = compute_blocker_details_sha256(body, env_payload["finding_ids"])
+                        if details_sha is not None:
+                            candidate["blocker_details_sha256"] = details_sha
+                    if len(canonical(candidate).encode("utf-8")) <= MAX_BYTES:
+                        value["delta_envelope"] = matches[0]
+                        if "blocker_details_sha256" in candidate:
+                            value["blocker_details_sha256"] = candidate["blocker_details_sha256"]
+                    elif len(canonical(dict(value, delta_envelope=matches[0])).encode("utf-8")) <= MAX_BYTES:
                         value["delta_envelope"] = matches[0]
                 except Refused:
                     pass
