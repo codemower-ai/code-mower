@@ -127,6 +127,7 @@ class LocalDiff:
     insertions: int
     deletions: int
     diff_bytes: int
+    has_gitlink: bool = False
 
     def summary_dict(self) -> dict[str, int]:
         return {"files": self.files, "insertions": self.insertions, "deletions": self.deletions, "diff_bytes": self.diff_bytes}
@@ -465,6 +466,50 @@ def _resolve_git_toplevel(repo_root: Path) -> Path:
     return Path(toplevel).resolve()
 
 
+def _raw_z_diff_has_gitlink(raw_output: str | bytes) -> bool:
+    """Detect any gitlink (160000) entry in ``git diff --raw -z`` output."""
+    tokens = raw_output.split(b"\x00") if isinstance(raw_output, bytes) else raw_output.split("\x00")
+    if tokens and not tokens[-1]:
+        tokens.pop()
+    i = 0
+    while i < len(tokens):
+        meta = tokens[i].decode("ascii", errors="replace") if isinstance(tokens[i], bytes) else tokens[i]
+        if not meta.startswith(":"):
+            break
+        parts = meta[1:].split()
+        if len(parts) >= 2 and (parts[0] == "160000" or parts[1] == "160000"):
+            return True
+        i += 3 if (len(parts) >= 5 and parts[4][:1] in ("R", "C")) else 2
+    return False
+
+
+def _parse_raw_numstat_z(raw_output: str) -> tuple[int, int, int, bool]:
+    """Parse combined ``git diff --raw --numstat -z`` output into ``(files, ins, dels, has_gitlink)``."""
+    tokens = raw_output.split("\x00")
+    if tokens and not tokens[-1]:
+        tokens.pop()
+    files = insertions = deletions = 0
+    has_gitlink = False
+    i = 0
+    while i < len(tokens) and tokens[i].startswith(":"):
+        parts = tokens[i][1:].split()
+        if len(parts) >= 2 and (parts[0] == "160000" or parts[1] == "160000"):
+            has_gitlink = True
+        i += 3 if (len(parts) >= 5 and parts[4][:1] in ("R", "C")) else 2
+    while i < len(tokens):
+        parts = tokens[i].split("\t", 2)
+        if len(parts) < 3:
+            i += 1
+            continue
+        files += 1
+        if parts[0].isdigit():
+            insertions += int(parts[0])
+        if parts[1].isdigit():
+            deletions += int(parts[1])
+        i += 3 if parts[2] == "" else 1
+    return files, insertions, deletions, has_gitlink
+
+
 def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     """Compute local three-dot diff and advisory size summary against `base_ref`."""
     safe_base = validate_base_ref(base_ref)
@@ -481,21 +526,12 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     diff_range = f"{base_sha}...{head_sha}"
     numstat_proc = _run_git(
         toplevel,
-        ("diff", "--no-color", "--numstat", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
+        ("diff", "--no-color", "--raw", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
         max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
     )
     if numstat_proc.returncode != 0:
         raise PreflightError("GIT_ERROR", "failed to compute git diff summary")
-    files = insertions = deletions = 0
-    for line in numstat_proc.stdout.splitlines():
-        parts = line.split("\t", 2)
-        if not line.strip() or len(parts) < 3:
-            continue
-        files += 1
-        if parts[0].isdigit():
-            insertions += int(parts[0])
-        if parts[1].isdigit():
-            deletions += int(parts[1])
+    files, insertions, deletions, has_gitlink = _parse_raw_numstat_z(numstat_proc.stdout)
 
     diff_proc = _run_git(
         toplevel,
@@ -508,6 +544,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     return LocalDiff(
         base_ref=safe_base, base_sha=base_sha, head_sha=head_sha, diff_text=diff_text,
         files=files, insertions=insertions, deletions=deletions, diff_bytes=len(diff_text.encode("utf-8")),
+        has_gitlink=has_gitlink,
     )
 
 
@@ -908,6 +945,7 @@ def normalize_lane_result(
     fail_on: str,
     diff_text: str | None = None,
     diff_incomplete_reason: str | None = None,
+    allow_insufficient_context_marker: bool | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Validate and sanitize a single lane verdict using #1165's findings schema."""
     if not isinstance(raw_result, Mapping):
@@ -962,7 +1000,12 @@ def normalize_lane_result(
             else None
         )
     )
-    has_prefix = lane == "antigravity" and raw_summary.upper().startswith("INSUFFICIENT_CONTEXT:")
+    allow_marker = (
+        lane == "antigravity"
+        if allow_insufficient_context_marker is None
+        else allow_insufficient_context_marker
+    )
+    has_prefix = allow_marker and raw_summary.upper().startswith("INSUFFICIENT_CONTEXT:")
     insufficient_context = has_prefix or bool(inferred_diff_reason)
     effective_verdict = (
         "blocked"
@@ -1105,7 +1148,7 @@ def run_preflight(
 
     gitlink_incomplete_reason = (
         "diff contains gitlink/submodule commit IDs only"
-        if antigravity_cli_audit_pr.diff_has_gitlink(diff.diff_text)
+        if (diff.has_gitlink or antigravity_cli_audit_pr.diff_has_gitlink(diff.diff_text))
         else None
     )
     invoke = default_lane_runner if runner is None else runner

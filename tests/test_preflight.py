@@ -1026,6 +1026,17 @@ class PreflightTests(unittest.TestCase):
             )
             gl_rep = json.loads(out_gl)
             self.assertEqual((rc_gl, gl_rep["verdict"], gl_rep["status"], gl_rep["policy_compliance"]["peers_evaluated_locally"]), (1, "blocked", "insufficient_context", 0))
+            # Rename-only gitlink move (100% similarity) is also detected via --raw -z --no-renames metadata.
+            _git(repo, "branch", "base-with-sub")
+            _git(repo, "rm", "--cached", "vendor/sub")
+            _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'b' * 40},vendor/sub_moved")
+            _git(repo, "commit", "-m", "rename gitlink only")
+            rc_gl_mv, out_gl_mv, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "base-with-sub", "--builder", "codex", "--lane", "claude", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            gl_mv_rep = json.loads(out_gl_mv)
+            self.assertEqual((rc_gl_mv, gl_mv_rep["verdict"], gl_mv_rep["status"]), (1, "blocked", "insufficient_context"))
 
 
 if __name__ == "__main__":

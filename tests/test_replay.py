@@ -421,6 +421,25 @@ class ReplayTests(unittest.TestCase):
             rep_gitlink = replay.run_replay(repo, last=1, lanes=("claude", "codex"), runner=lambda _req: {"verdict": "pass", "findings": []})
             self.assertEqual((rep_gitlink.commits_ok, rep_gitlink.commits_incomplete, rep_gitlink.cross_vendor["comparable_commits"]), (0, 1, 0))
             self.assertTrue(all(ln["status"] == "incomplete" for ln in rep_gitlink.commits[0]["lanes"]))
+            # Rename-only gitlink move (100% similarity) is also marked incomplete via --raw -z --no-renames metadata.
+            _git(repo, "rm", "--cached", "vendor/sub")
+            _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'a' * 40},vendor/sub_moved")
+            _git(repo, "commit", "-m", "rename gitlink only")
+            rep_gl_mv = replay.run_replay(repo, last=1, lanes=("claude", "codex"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_gl_mv.commits_ok, rep_gl_mv.commits_incomplete, rep_gl_mv.cross_vendor["comparable_commits"]), (0, 1, 0))
+            # Explicit INSUFFICIENT_CONTEXT abstention on Claude/Codex diff-only replay marks lane incomplete and excludes from comparisons.
+            (repo / "plain.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "plain.py")
+            _git(repo, "commit", "-m", "add plain file")
+            rep_abstain = replay.run_replay(
+                repo,
+                last=1,
+                lanes=("claude", "codex"),
+                runner=lambda req: {"verdict": "blocked", "summary": "INSUFFICIENT_CONTEXT: need caller", "findings": []} if req.lane == "claude" else {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual((rep_abstain.commits_ok, rep_abstain.commits_incomplete, rep_abstain.cross_vendor["comparable_commits"]), (0, 1, 0))
+            claude_abstain = next(ln for ln in rep_abstain.commits[0]["lanes"] if ln["lane"] == "claude")
+            self.assertEqual((claude_abstain["status"], claude_abstain["review_limitation"]), ("incomplete", "insufficient_context"))
 
 
 if __name__ == "__main__":

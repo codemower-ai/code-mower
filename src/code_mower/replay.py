@@ -48,6 +48,7 @@ class ReplayCommit:
     error: str | None = None
     empty_tree_sha: str = EMPTY_TREE_SHA
     diff_lossy_utf8: bool = False
+    has_gitlink: bool = False
     @property
     def base_sha(self) -> str: return self.parents[0] if self.parents else self.empty_tree_sha
 
@@ -169,12 +170,14 @@ def _collect_commits_with_root(
         try:
             f_raw, _ = _git(top, (*_DIFF_FLAGS, "--name-only", "-z", base_sha, sha), fail_msg=f"failed to list files for {sha[:12]}")
             files = tuple(item.decode("utf-8", errors="replace") for item in f_raw.split(b"\x00") if item)
+            raw_meta, _ = _git(top, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}")
+            has_gitlink = preflight._raw_z_diff_has_gitlink(raw_meta)
             d_raw, exceeded = _git(top, (*_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}")
         except ReplayError as exc:
             commits.append(ReplayCommit(sha, parents, subj, (), "", 0, False, error=exc.message, empty_tree_sha=empty_tree))
             continue
         if exceeded:
-            commits.append(ReplayCommit(sha, parents, subj, files, "", max(len(d_raw), cap + 1), True, empty_tree_sha=empty_tree))
+            commits.append(ReplayCommit(sha, parents, subj, files, "", max(len(d_raw), cap + 1), True, empty_tree_sha=empty_tree, has_gitlink=has_gitlink))
         else:
             try:
                 f_raw.decode("utf-8")
@@ -183,7 +186,7 @@ def _collect_commits_with_root(
             except UnicodeDecodeError:
                 diff_text = d_raw.decode("utf-8", errors="replace")
                 lossy_utf8 = True
-            commits.append(ReplayCommit(sha, parents, subj, files, diff_text, len(d_raw), False, empty_tree_sha=empty_tree, diff_lossy_utf8=lossy_utf8))
+            commits.append(ReplayCommit(sha, parents, subj, files, diff_text, len(d_raw), False, empty_tree_sha=empty_tree, diff_lossy_utf8=lossy_utf8, has_gitlink=has_gitlink))
     if not commits:
         raise ReplayError("GIT_ERROR", f"no commits found for ref {safe_ref!r}")
     return top, safe_ref, commits
@@ -247,12 +250,7 @@ def _build_prompt(commit: ReplayCommit, lane: str) -> str:
         doctrine = review_prompts.load_review_prompt(("base-audit",), prompt_dir=review_prompts.packaged_prompt_dir(), missing_ok=True).strip()
     except (OSError, ValueError):
         doctrine = ""
-    scope_line = (
-        preflight.ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION
-        if lane == "antigravity"
-        else "Do not edit files or run mutating commands. "
-    )
-    hdr = f"You are running a read-only local {lane} retroactive diff-only replay audit for {commit.base_sha[:12]}..{commit.sha[:12]}.\n{scope_line}Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
+    hdr = f"You are running a read-only local {lane} retroactive diff-only replay audit for {commit.base_sha[:12]}..{commit.sha[:12]}.\n{preflight.ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION}Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
     return f"{hdr}\n{doctrine}\n\n```diff\n{commit.diff_text}\n```\n" if doctrine else f"{hdr}\n```diff\n{commit.diff_text}\n```\n"
 
 def _match_cross_vendor(claude_items: Sequence[Mapping[str, Any]], codex_items: Sequence[Mapping[str, Any]]) -> tuple[int, int, int]:
@@ -314,7 +312,7 @@ def run_replay(
             rows.append({**base, "status": "planned", "planned_lanes": list(selected), "lanes": [], "findings_total": 0})
             continue
         lane_rows, succeeded, had_err, had_incomplete, c_total = [], {}, False, False, 0
-        if preflight.antigravity_cli_audit_pr.diff_has_gitlink(c.diff_text):
+        if c.has_gitlink or preflight.antigravity_cli_audit_pr.diff_has_gitlink(c.diff_text):
             diff_incomplete_reason: str | None = "diff contains gitlink/submodule commit IDs only"
         elif preflight.antigravity_cli_audit_pr.diff_omits_text_content(c.diff_text):
             diff_incomplete_reason = "diff omits binary or -diff file content"
@@ -325,7 +323,14 @@ def run_replay(
         for ln in selected:
             req = preflight.PreflightLaneRequest(ln, c.base_sha, c.base_sha, c.sha, c.diff_text, {"files": len(c.files), "diff_bytes": c.diff_bytes}, _build_prompt(c, ln), top, timeout_seconds, diff_incomplete_reason=diff_incomplete_reason)
             try:
-                payload, full_findings = preflight.normalize_lane_result(ln, invoke(req), fail_on="P2", diff_text=c.diff_text, diff_incomplete_reason=diff_incomplete_reason)
+                payload, full_findings = preflight.normalize_lane_result(
+                    ln,
+                    invoke(req),
+                    fail_on="P2",
+                    diff_text=c.diff_text,
+                    diff_incomplete_reason=diff_incomplete_reason,
+                    allow_insufficient_context_marker=True,
+                )
             except Exception as exc:
                 had_err = True
                 code, msg = (exc.code, exc.message) if isinstance(exc, preflight.PreflightError) else ("RUNNER_FAILED", f"replay lane {ln} raised an unexpected error")
