@@ -1170,7 +1170,9 @@ def normalize_lane_result(
         if diff_incomplete_reason
         else (
             "diff omits binary, -diff, or submodule content"
-            if diff_text and antigravity_cli_audit_pr.diff_omits_text_content(diff_text)
+            if lane == "antigravity"
+            and diff_text
+            and antigravity_cli_audit_pr.diff_omits_text_content(diff_text)
             else None
         )
     )

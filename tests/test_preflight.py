@@ -1095,18 +1095,23 @@ class PreflightTests(unittest.TestCase):
             self.assertNotIn("REPLACED", repl_diff.diff_text)
             with tempfile.TemporaryDirectory(prefix="cm-wt-repl-") as wt_tmp, preflight._detached_head_worktree(iso_repo, orig_head, Path(wt_tmp)) as wt_cwd:
                 self.assertNotIn("REPLACED", (wt_cwd / "app.py").read_text(encoding="utf-8"))
-            # Committed .gitattributes `-diff` omission also marks Claude/Codex lanes incomplete (e.g., hidden deleted file).
-            attr_claude_repo = _init_repo(Path(tmp) / "attr-claude")
-            (attr_claude_repo / ".gitattributes").write_text("app.py -diff\n", encoding="utf-8")
-            (attr_claude_repo / "app.py").unlink()
-            _git(attr_claude_repo, "add", "-A")
-            _git(attr_claude_repo, "commit", "-m", "delete -diff file")
-            rc_ac, out_ac, _ = _run_main(
-                ["--repo-root", str(attr_claude_repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
+            # Binary asset changes allow repository-backed Claude/Codex preflight to pass while diff-only Antigravity reports insufficient_context.
+            bin_repo = _init_repo(Path(tmp) / "bin-asset")
+            (bin_repo / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+            _git(bin_repo, "add", "logo.png")
+            _git(bin_repo, "commit", "-m", "add binary asset")
+            rc_bc, out_bc, _ = _run_main(
+                ["--repo-root", str(bin_repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
                 runner=lambda _req: {"verdict": "pass", "findings": []},
             )
-            ac_rep = json.loads(out_ac)
-            self.assertEqual((rc_ac, ac_rep["verdict"], ac_rep["status"], ac_rep["policy_compliance"]["peers_evaluated_locally"]), (1, "blocked", "insufficient_context", 0))
+            bc_rep = json.loads(out_bc)
+            self.assertEqual((rc_bc, bc_rep["verdict"], bc_rep.get("status"), bc_rep["policy_compliance"]["peers_evaluated_locally"]), (0, "pass", None, 1))
+            rc_ba, out_ba, _ = _run_main(
+                ["--repo-root", str(bin_repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            ba_rep = json.loads(out_ba)
+            self.assertEqual((rc_ba, ba_rep["verdict"], ba_rep["status"], ba_rep["policy_compliance"]["peers_evaluated_locally"]), (1, "blocked", "insufficient_context", 0))
             # Environment-provided GIT_ALTERNATE_OBJECT_DIRECTORIES (including Git C-escaped spaces) works natively.
             alt_base = _init_repo(Path(tmp) / "alt base", add_feature_commit=False)
             alt_clone = Path(tmp) / "alt-clone"
