@@ -3920,6 +3920,25 @@ def _render_workflow_template_text(
             if isinstance(entry.get("v1110_workflow_run_workflows_yaml"), str):
                 v1110_ov["workflow_run_workflows_yaml"] = entry["v1110_workflow_run_workflows_yaml"]
             render_entry = {**render_entry, **v1110_ov}
+        if src == "agent-pr-labeler-workflow-template" and "rule_builder_labels" not in raw_text:
+            try:
+                rules = json.loads(str(render_entry.get("agent_pr_rules_json") or "[]"))
+                if isinstance(rules, list):
+                    prefix_only = [
+                        rule
+                        for rule in rules
+                        if isinstance(rule, Mapping) and rule.get("branch_prefixes")
+                    ]
+                    render_entry = {
+                        **render_entry,
+                        "agent_pr_rules_json": json.dumps(
+                            prefix_only,
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ),
+                    }
+            except (TypeError, ValueError):
+                pass
         rendered = init_mod._render_workflow_template(raw_text, render_entry)
         return rendered.replace(
             "__LOCAL_AUDIT_RUNNER_LABEL__",
@@ -4291,6 +4310,7 @@ def _match_prior_workflow_baseline(
                 candidates.append(("v1.11.0-p2-disabled", prior_raw, {k: v for k, v in entry.items() if k not in {"v1110_p2_cap_json", "v1110_workflow_run_workflows_yaml"}}, prior_version))
     else:
         candidates = [(prior_version, prior_raw, entry, prior_version) for prior_version, prior_raw in priors]
+    best_match: tuple[str, list[dict[str, str]], Any] | None = None
     for cand_label, prior_raw, cand_entry, prior_version in candidates:
         try:
             prior_base = _render_workflow_template_text(
@@ -4337,8 +4357,11 @@ def _match_prior_workflow_baseline(
         pb_lines = prior_base.splitlines()
         pb_top = _parse_workflow_permissions(pb_lines)[0]
         pb_top_perms = _parse_permissions_value(pb_lines[pb_top[1]:pb_top[2]], rel_path, "top-level") if pb_top is not None else None
-        return cand_label, prior_overrides, pb_top_perms
-    return None
+        if not prior_overrides:
+            return cand_label, prior_overrides, pb_top_perms
+        if best_match is None or len(prior_overrides) < len(best_match[1]):
+            best_match = (cand_label, prior_overrides, pb_top_perms)
+    return best_match
 
 
 def _split_pin_comment(raw: str, *, at_word_start: bool = True) -> tuple[str, str]:

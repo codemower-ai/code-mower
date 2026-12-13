@@ -42,15 +42,34 @@ jobs:
           event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
           pr = event["pull_request"]
           branch = pr.get("head", {}).get("ref", "")
+          pr_labels_lower = {
+              str(label.get("name") or "").strip().lower()
+              for label in (pr.get("labels") or [])
+              if isinstance(label, dict) and str(label.get("name") or "").strip()
+          }
           rules = json.loads(os.environ["CODE_MOWER_AGENT_PR_RULES_JSON"])
           audit_lanes = json.loads(os.environ["CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON"])
 
+          def rule_builder_labels(rule):
+              labels = [rule.get("builder_label", ""), *(rule.get("builder_labels") or [])]
+              return {str(item).strip().lower() for item in labels if str(item).strip()}
+
+          def norm_lane(value):
+              return str(value or "").strip().lower().replace("_", "-")
+
           match = None
+          matched_by_label = False
           for rule in rules:
               prefixes = rule.get("branch_prefixes") or []
               if any(branch.startswith(prefix) for prefix in prefixes):
                   match = rule
                   break
+          if match is None:
+              for rule in rules:
+                  if rule_builder_labels(rule).intersection(pr_labels_lower):
+                      match = rule
+                      matched_by_label = True
+                      break
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               if not match:
@@ -59,20 +78,35 @@ jobs:
               print("matched=true", file=out)
               print(f"builder_lane={match['builder_lane']}", file=out)
 
-          add_labels = [match["builder_label"]]
-          add_labels.extend(lane["needs"] for lane in audit_lanes)
+          excluded_lanes = {norm_lane(match.get("builder_lane"))}
+          for rule in rules:
+              if rule_builder_labels(rule).intersection(pr_labels_lower):
+                  lane_name = norm_lane(rule.get("builder_lane"))
+                  if lane_name:
+                      excluded_lanes.add(lane_name)
+
+          eligible_lanes = [
+              lane
+              for lane in audit_lanes
+              if norm_lane(lane.get("author_lane") or lane.get("id")) not in excluded_lanes
+          ]
+
+          add_labels = [] if matched_by_label else [match["builder_label"]]
+          add_labels.extend(lane["needs"] for lane in eligible_lanes if lane.get("needs"))
           remove_labels = [
               lane[key]
-              for lane in audit_lanes
+              for lane in eligible_lanes
               for key in ("done", "blocked")
               if lane.get(key)
           ]
+          unique_add = list(dict.fromkeys(add_labels))
+          unique_remove = list(dict.fromkeys(remove_labels))
           Path(".code-mower-agent-add-labels.txt").write_text(
-              "\n".join(dict.fromkeys(add_labels)) + "\n",
+              ("\n".join(unique_add) + "\n") if unique_add else "",
               encoding="utf-8",
           )
           Path(".code-mower-agent-remove-labels.txt").write_text(
-              "\n".join(dict.fromkeys(remove_labels)) + "\n",
+              ("\n".join(unique_remove) + "\n") if unique_remove else "",
               encoding="utf-8",
           )
           PY
@@ -174,6 +208,19 @@ jobs:
           current_labels_file="$(mktemp)"
           trap 'rm -f "${current_labels_file:-}"' EXIT
           code_mower_pr_view_labels_retry "${current_labels_file}"
+          # Add missing builder/needs labels BEFORE removing stale terminal labels
+          # so concurrent clear-stale runs on synchronize never observe an empty
+          # window with neither terminal nor needs-* labels present.
+          add_args=()
+          for label in "${add_labels[@]}"; do
+            [ -n "${label}" ] || continue
+            if ! grep -Fxq -- "${label}" "${current_labels_file}"; then
+              add_args+=(--add-label "${label}")
+            fi
+          done
+          if [ "${#add_args[@]}" -gt 0 ]; then
+            code_mower_pr_edit_retry "add requested labels" "${add_args[@]}"
+          fi
           for label in "${remove_labels[@]}"; do
             [ -n "${label}" ] || continue
             if grep -Fxq -- "${label}" "${current_labels_file}"; then
@@ -182,11 +229,4 @@ jobs:
               echo "::notice::Label ${label} is already absent; nothing to remove."
             fi
           done
-          add_args=()
-          for label in "${add_labels[@]}"; do
-            [ -n "${label}" ] && add_args+=(--add-label "${label}")
-          done
-          if [ "${#add_args[@]}" -gt 0 ]; then
-            code_mower_pr_edit_retry "add requested labels" "${add_args[@]}"
-          fi
           printf '#%s (%s): %s\n' "${PR_NUMBER}" "${PR_ACTION}" "$(paste -sd ', ' .code-mower-agent-add-labels.txt)"

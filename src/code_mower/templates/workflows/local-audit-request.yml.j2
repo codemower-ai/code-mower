@@ -14,6 +14,9 @@ jobs:
       (github.event.action != 'labeled' || (__LOCAL_AUDIT_LABEL_MATCH__)) &&
       ((__LOCAL_AUDIT_LABEL_MATCH__) || (__LOCAL_AUDIT_LABEL_CONTAINS__))
     runs-on: ubuntu-latest
+    concurrency:
+      group: {% raw %}code-mower-local-audit-request-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}{% endraw %}
+      cancel-in-progress: true
     steps:
       - name: Check optional GitHub App token configuration
         id: app-token-check

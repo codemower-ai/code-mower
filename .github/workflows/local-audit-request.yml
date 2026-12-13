@@ -14,6 +14,9 @@ jobs:
       (github.event.action != 'labeled' || (github.event.label.name == 'needs-codex-audit' || github.event.label.name == 'needs-claude-audit')) &&
       ((github.event.label.name == 'needs-codex-audit' || github.event.label.name == 'needs-claude-audit') || (contains(github.event.pull_request.labels.*.name, 'needs-codex-audit') || contains(github.event.pull_request.labels.*.name, 'needs-claude-audit')))
     runs-on: ubuntu-latest
+    concurrency:
+      group: code-mower-local-audit-request-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: true
     steps:
       - name: Check optional GitHub App token configuration
         id: app-token-check

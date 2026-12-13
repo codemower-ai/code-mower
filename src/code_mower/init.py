@@ -1670,6 +1670,7 @@ def _agent_pr_label_rules(
     identity = config.get("builder_identity")
     identity = identity if isinstance(identity, Mapping) else {}
     prefixes = _identity_section(identity, "branch_prefixes", canonicalize_lanes=True)
+    configured_labels = _identity_section(identity, "labels", canonicalize_lanes=True)
     labels_by_lane = _builder_labels_by_lane(author_exclusion)
     rules_by_lane: dict[str, dict[str, Any]] = {}
     for prefix, lane in sorted(prefixes.items()):
@@ -1684,6 +1685,19 @@ def _agent_pr_label_rules(
             },
         )
         rule["branch_prefixes"].append(prefix)
+    for raw_label, lane in sorted(configured_labels.items()):
+        if not raw_label.startswith("builder:"):
+            continue
+        label = labels_by_lane.get(lane) or raw_label
+        rules_by_lane.setdefault(
+            lane,
+            {
+                "builder_lane": lane,
+                "builder_label": label,
+                "builder_labels": list(_builder_label_aliases(author_exclusion, lane)),
+                "branch_prefixes": [],
+            },
+        )
     return tuple(rules_by_lane[lane] for lane in sorted(rules_by_lane))
 
 
