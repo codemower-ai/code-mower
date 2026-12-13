@@ -3853,11 +3853,12 @@ jobs:
             )
             self.assertIn("secrets.DISPATCH_TOKEN", agent_labeler)
             self.assertIn("--remove-label", agent_labeler)
+            self.assertIn("CODE_MOWER_AGENT_PR_AUTHORS_JSON", agent_labeler)
             self.assertIn("code_mower_backoff_rate_limit", agent_labeler)
             self.assertIn("code_mower_pr_view_labels_retry", agent_labeler)
             self.assertIn("code_mower_pr_edit_retry", agent_labeler)
             self.assertIn('grep -Fixq -- "${label}"', agent_labeler)
-            self.assertIn('code_mower_pr_edit_retry "add requested labels" "${add_args[@]}"', agent_labeler)
+            self.assertIn('code_mower_pr_edit_retry "add requested labels" add', agent_labeler)
             self.assertIn("Retrying ${description} after rate-limit backoff", agent_labeler)
             self.assertNotIn('gh pr edit "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" "${remove_args[@]}" >/dev/null 2>&1 || true', agent_labeler)
             self.assertIn("GitHub API rate limit hit", agent_labeler)
@@ -4021,8 +4022,16 @@ jobs:
                 audit_job["concurrency"]["group"],
             )
             self.assertFalse(audit_job["concurrency"]["cancel-in-progress"])
-            self.assertIn("lane", audit_job["strategy"]["matrix"])
-            first_lane = audit_job["strategy"]["matrix"]["lane"][0]
+            self.assertEqual(
+                audit_job["strategy"]["matrix"]["lane"],
+                "${{ fromJSON(needs.prepare.outputs.lanes_json) }}",
+            )
+            select_lanes_step = next(
+                step
+                for step in parsed_local_cli["jobs"]["prepare"]["steps"]
+                if step.get("id") == "select_lanes"
+            )
+            first_lane = json.loads(select_lanes_step["env"]["LOCAL_AUDIT_LANES_JSON"])[0]
             self.assertEqual(first_lane["audit_budget_usd"], "")
             self.assertEqual(first_lane["audit_max_diff_bytes"], "180000")
             self.assertEqual(first_lane["audit_max_diff_hard_limit_bytes"], "1500000")

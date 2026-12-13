@@ -47,6 +47,172 @@
     ],
     "code-mower-agent-pr-labeler.yml.j2": [
       {
+        "version": "v1.11.2",
+        "base_sha256": "f6d3c3e346ca37bdc307bc2076fcebf3d678d9a464d0140bd8631b72f98b041a",
+        "target_sha256": "e8363562905188121ede472e88970da8abb52731a51117810f16194a24c93d30",
+        "hunks": [
+          [
+            18,
+            19,
+            []
+          ],
+          [
+            46,
+            48,
+            [
+              "          branch = pr.get(\"head\", {}).get(\"ref\", \"\")\n"
+            ]
+          ],
+          [
+            63,
+            76,
+            []
+          ],
+          [
+            78,
+            87,
+            [
+              "          for rule in rules:\n",
+              "              prefixes = rule.get(\"branch_prefixes\") or []\n",
+              "              if any(branch.startswith(prefix) for prefix in prefixes):\n",
+              "                  match = rule\n",
+              "                  break\n"
+            ]
+          ],
+          [
+            89,
+            91,
+            [
+              "                  if rule_builder_labels(rule).intersection(pr_labels_lower):\n"
+            ]
+          ],
+          [
+            92,
+            92,
+            [
+              "                      matched_by_label = True\n"
+            ]
+          ],
+          [
+            93,
+            107,
+            []
+          ],
+          [
+            120,
+            126,
+            [
+              "              excluded_lanes.add(norm_lane(match.get(\"builder_lane\")))\n",
+              "              for rule in rules:\n",
+              "                  if rule_builder_labels(rule).intersection(pr_labels_lower):\n",
+              "                      lane_name = norm_lane(rule.get(\"builder_lane\"))\n",
+              "                      if lane_name:\n",
+              "                          excluded_lanes.add(lane_name)\n"
+            ]
+          ],
+          [
+            142,
+            148,
+            [
+              "          add_labels = [] if matched_by_label else [match[\"builder_label\"]]\n"
+            ]
+          ],
+          [
+            154,
+            156,
+            [
+              "              lane_keys = {norm_lane(lane.get(\"id\")), norm_lane(lane.get(\"author_lane\"))} - {\"\"}\n",
+              "              has_clear_stale = bool(lane_keys.intersection(clear_stale_lanes))\n"
+            ]
+          ],
+          [
+            197,
+            198,
+            []
+          ],
+          [
+            208,
+            209,
+            []
+          ],
+          [
+            235,
+            239,
+            [
+              "            output_file=\"$1\"\n",
+              "            attempt=1\n",
+              "            max_attempts=3\n"
+            ]
+          ],
+          [
+            259,
+            267,
+            [
+              "            description=\"$1\"\n",
+              "            shift\n",
+              "            attempt=1\n",
+              "            max_attempts=3\n"
+            ]
+          ],
+          [
+            268,
+            304,
+            []
+          ],
+          [
+            305,
+            306,
+            [
+              "              if gh pr edit \"${PR_NUMBER}\" --repo \"${GITHUB_REPOSITORY}\" \"$@\" 2>\"${label_error}\"; then\n"
+            ]
+          ],
+          [
+            326,
+            326,
+            [
+              "          code_mower_pr_view_labels_retry \"${current_labels_file}\"\n"
+            ]
+          ],
+          [
+            330,
+            339,
+            [
+              "          for label in ${remove_labels[@]+\"${remove_labels[@]}\"}; do\n",
+              "            [ -n \"${label}\" ] || continue\n",
+              "            if grep -Fixq -- \"${label}\" \"${current_labels_file}\"; then\n",
+              "              code_mower_pr_edit_retry \"remove label ${label}\" --remove-label \"${label}\"\n",
+              "            else\n",
+              "              echo \"::notice::Label ${label} is already absent; nothing to remove.\"\n",
+              "            fi\n",
+              "          done\n",
+              "          add_args=()\n",
+              "          for label in ${add_labels[@]+\"${add_labels[@]}\"}; do\n",
+              "            [ -n \"${label}\" ] || continue\n",
+              "            if grep -Fixq -- \"${label}\" \"${current_labels_file}\"; then\n",
+              "              continue\n",
+              "            fi\n",
+              "            skip_lane=0\n",
+              "            while IFS=$'\\t' read -r g_needs g_done g_blocked; do\n",
+              "              if [ \"${g_needs}\" = \"${label}\" ]; then\n",
+              "                for term in \"${g_done}\" \"${g_blocked}\"; do\n",
+              "                  if [ -n \"${term}\" ] && grep -Fixq -- \"${term}\" \"${current_labels_file}\"; then\n",
+              "                    skip_lane=1\n",
+              "                    break\n",
+              "                  fi\n",
+              "                done\n",
+              "              fi\n",
+              "            done < .code-mower-agent-lane-guards.tsv\n",
+              "            if [ \"${skip_lane}\" -eq 0 ]; then\n",
+              "              add_args+=(--add-label \"${label}\")\n",
+              "            fi\n",
+              "          done\n",
+              "          if [ \"${#add_args[@]}\" -gt 0 ]; then\n",
+              "            code_mower_pr_edit_retry \"add requested labels\" \"${add_args[@]}\"\n"
+            ]
+          ]
+        ]
+      },
+      {
         "version": "v1.11.0",
         "base_sha256": "e8363562905188121ede472e88970da8abb52731a51117810f16194a24c93d30",
         "target_sha256": "6c135a1905d44b76eff4ac2680c5c67f3487258a489dabc9b816acc0e7bee2cc",
@@ -549,6 +715,22 @@
         ]
       }
     ],
+    "code-mower-thin.yml.j2": [
+      {
+        "version": "v1.11.2",
+        "base_sha256": "3d0fd0f4f2f953a35e635aaf4c6c756b7f8c93f7b58e96c6378865819310df2e",
+        "target_sha256": "4e87c69fe7060e2f4a21eeedeb7b2ba92d5540bf2c1448e052c7945e6e5f97de",
+        "hunks": [
+          [
+            10,
+            11,
+            [
+              "permissions: {actions: read, contents: read, issues: write, pull-requests: write, statuses: write}\n"
+            ]
+          ]
+        ]
+      }
+    ],
     "local-audit-publication.yml.j2": [
       {
         "version": "v1.6.2",
@@ -673,6 +855,20 @@
     ],
     "review-clear-stale.yml.j2": [
       {
+        "version": "v1.11.2",
+        "base_sha256": "b072243d701a54262502f4670ad0492ec19f3dabc92a9dac79dd8e824087259a",
+        "target_sha256": "5b43292a71a5d0fa1e3ccf65e247f8d5ae08c9d958e55739f80837596761e751",
+        "hunks": [
+          [
+            8,
+            9,
+            [
+              "    types: [synchronize, reopened]\n"
+            ]
+          ]
+        ]
+      },
+      {
         "version": "v1.11.0",
         "base_sha256": "5b43292a71a5d0fa1e3ccf65e247f8d5ae08c9d958e55739f80837596761e751",
         "target_sha256": "bfb2b746727162de4c6287541c9f33fba6607a2784c58d172a1c91cab71bd5b7",
@@ -719,17 +915,97 @@
     "self-hosted-local-audit.yml.j2": [
       {
         "version": "v1.11.2",
-        "base_sha256": "332e562ea84a0d97bbeceba4315121bc4242e2b2959140511bcf6d6eb5c788b6",
+        "base_sha256": "3f83282fedb891f4639be7afff2e426d89edf1f13e7d8a0c182dfdca0e54ea34",
         "target_sha256": "46c96e1bd04232b5e705621897a8660d401fcf88bc3f1dc759f4ae94f8990495",
         "hunks": [
           [
-            176,
-            177,
+            32,
+            33,
+            [
+              "      ready: {% raw %}${{ steps.validate.outputs.ready }}{% endraw %}\n"
+            ]
+          ],
+          [
+            36,
+            37,
             []
           ],
           [
-            186,
-            189,
+            68,
+            86,
+            []
+          ],
+          [
+            92,
+            95,
+            [
+              "      needs.prepare.outputs.ready == 'true'\n"
+            ]
+          ],
+          [
+            100,
+            101,
+            [
+              "        lane: __LOCAL_AUDIT_LANES_JSON__\n"
+            ]
+          ],
+          [
+            102,
+            103,
+            [
+              "      group: {% raw %}${{ github.workflow }}-${{ needs.prepare.outputs.pr_number }}-${{ needs.prepare.outputs.head_sha }}-${{ matrix.lane.lane }}-${{ (needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane) && 'run' || github.run_id }}{% endraw %}\n"
+            ]
+          ],
+          [
+            114,
+            114,
+            [
+              "        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane\n"
+            ]
+          ],
+          [
+            131,
+            131,
+            [
+              "        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane\n"
+            ]
+          ],
+          [
+            138,
+            138,
+            [
+              "        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane\n"
+            ]
+          ],
+          [
+            143,
+            143,
+            [
+              "        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane\n"
+            ]
+          ],
+          [
+            152,
+            152,
+            [
+              "        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane\n"
+            ]
+          ],
+          [
+            179,
+            179,
+            [
+              "          (needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane) &&\n"
+            ]
+          ],
+          [
+            191,
+            192,
+            []
+          ],
+          [
+            201,
+            204,
             []
           ]
         ]

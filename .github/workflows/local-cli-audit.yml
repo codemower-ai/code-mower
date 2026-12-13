@@ -30,10 +30,11 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      ready: ${{ steps.validate.outputs.ready }}
+      ready: ${{ steps.select_lanes.outputs.ready }}
       pr_number: ${{ steps.validate.outputs.pr_number }}
       head_sha: ${{ steps.validate.outputs.head_sha }}
       requested_lane: ${{ steps.validate.outputs.requested_lane }}
+      lanes_json: ${{ steps.select_lanes.outputs.lanes_json }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -65,21 +66,41 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         run: python3 tools/audit_publication.py prepare-review
+      - name: Select matching local audit lanes
+        id: select_lanes
+        if: steps.validate.outputs.ready == 'true'
+        env:
+          LOCAL_AUDIT_LANES_JSON: "[{\"audit_budget_usd\": \"\", \"audit_max_diff_bytes\": \"180000\", \"audit_max_diff_hard_limit_bytes\": \"1500000\", \"display_name\": \"Codex\", \"lane\": \"codex\", \"needs_label\": \"needs-codex-audit\", \"script\": \"tools/run_codex_audit_pr.sh\", \"token_env\": \"DISPATCH_TOKEN\"}, {\"audit_budget_usd\": \"\", \"audit_max_diff_bytes\": \"180000\", \"audit_max_diff_hard_limit_bytes\": \"1500000\", \"display_name\": \"Claude\", \"lane\": \"claude\", \"needs_label\": \"needs-claude-audit\", \"script\": \"tools/run_claude_audit_pr.sh\", \"token_env\": \"DISPATCH_TOKEN\"}]"
+          REQUESTED_LANE: ${{ steps.validate.outputs.requested_lane }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          lanes = json.loads(os.environ["LOCAL_AUDIT_LANES_JSON"])
+          requested = (os.environ.get("REQUESTED_LANE") or "").strip()
+          selected = [item for item in lanes if not requested or item.get("lane") == requested]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"lanes_json={json.dumps(selected, separators=(',', ':'), sort_keys=True)}\n")
+              out.write(f"ready={'true' if selected else 'false'}\n")
+          PY
 
   audit:
     name: audit (${{ matrix.lane.lane }})
     needs: prepare
     if: >-
       vars.CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED == 'true' &&
-      needs.prepare.outputs.ready == 'true'
+      needs.prepare.outputs.ready == 'true' &&
+      needs.prepare.outputs.lanes_json != '' &&
+      needs.prepare.outputs.lanes_json != '[]'
     runs-on: [self-hosted, macOS, code-mower-audit]
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        lane: [{"audit_budget_usd": "", "audit_max_diff_bytes": "180000", "audit_max_diff_hard_limit_bytes": "1500000", "display_name": "Codex", "lane": "codex", "needs_label": "needs-codex-audit", "script": "tools/run_codex_audit_pr.sh", "token_env": "DISPATCH_TOKEN"}, {"audit_budget_usd": "", "audit_max_diff_bytes": "180000", "audit_max_diff_hard_limit_bytes": "1500000", "display_name": "Claude", "lane": "claude", "needs_label": "needs-claude-audit", "script": "tools/run_claude_audit_pr.sh", "token_env": "DISPATCH_TOKEN"}]
+        lane: ${{ fromJSON(needs.prepare.outputs.lanes_json) }}
     concurrency:
-      group: ${{ github.workflow }}-${{ needs.prepare.outputs.pr_number }}-${{ needs.prepare.outputs.head_sha }}-${{ matrix.lane.lane }}-${{ (needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane) && 'run' || github.run_id }}
+      group: ${{ github.workflow }}-${{ needs.prepare.outputs.pr_number }}-${{ needs.prepare.outputs.head_sha }}-${{ matrix.lane.lane }}
       cancel-in-progress: false
     env:
       PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
@@ -91,7 +112,6 @@ jobs:
       CODE_MOWER_AUDIT_STAGE_PATH: ${{ github.workspace }}/audit-publication-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.lane.lane }}.json
     steps:
       - name: Verify local runner environment
-        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane
         run: |
           set -euo pipefail
           missing=0
@@ -107,7 +127,6 @@ jobs:
           echo "Using Code Mower runner label code-mower-audit"
 
       - name: Check out trusted Code Mower support files from default branch
-        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
@@ -115,13 +134,11 @@ jobs:
           persist-credentials: false
 
       - name: Reset pull request checkout path
-        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane
         run: |
           set -euo pipefail
           rm -rf "${PR_HEAD_PATH}"
 
       - name: Check out pull request head
-        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.prepare.outputs.head_sha }}
@@ -131,7 +148,6 @@ jobs:
 
       - name: Verify pull request checkout
         id: verify_pr_head
-        if: needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -160,7 +176,6 @@ jobs:
       - name: Run matching local CLI audits
         id: run_audit
         if: >-
-          (needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane) &&
           steps.verify_pr_head.conclusion == 'success' &&
           steps.verify_pr_head.outputs.superseded != 'true'
         env:

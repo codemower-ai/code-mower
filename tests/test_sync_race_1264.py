@@ -31,13 +31,19 @@ _BASH_MAPFILE_SHIM = (
 
 
 def _render_example_agent_labeler(
-    out_dir: Path, *, excludes_author: bool = True, drop_codex_hygiene: bool = False
+    out_dir: Path,
+    *,
+    excludes_author: bool = True,
+    drop_codex_hygiene: bool = False,
+    custom_codex_done: str | None = None,
 ) -> str:
     starter = ROOT / "src/code_mower/templates/code-mower.example.yml"
     cfg = cm_config.load_config(starter)
     cfg["merge_authority_excludes_author"] = excludes_author
     if drop_codex_hygiene:
         cfg["lanes"]["codex"].pop("review_hygiene", None)
+    if custom_codex_done is not None:
+        cfg["lanes"]["codex"]["labels"]["done"] = custom_codex_done
     plan = cm_init.render_init_plan(
         cfg, profile_id="recommended", config_path=str(starter),
         package_command="code-mower", repo_root=ROOT,
@@ -47,20 +53,26 @@ def _render_example_agent_labeler(
 
 
 def _run_agent_plan_step(
-    workflow_text: str, *, branch: str, pr_labels: list[str], tmp_dir: Path, action: str = "synchronize"
+    workflow_text: str,
+    *,
+    branch: str,
+    pr_labels: list[str],
+    tmp_dir: Path,
+    action: str = "synchronize",
+    pr_author: str = "",
 ) -> tuple[dict[str, str], list[str]]:
     parsed = yaml.safe_load(workflow_text)
     event_path, output_path = tmp_dir / "event.json", tmp_dir / "github_output.txt"
     output_path.write_text("", encoding="utf-8")
+    pr_payload: dict[str, object] = {
+        "number": 117,
+        "head": {"ref": branch, "sha": CURRENT_SHA},
+        "labels": [{"name": name} for name in pr_labels],
+    }
+    if pr_author:
+        pr_payload["user"] = {"login": pr_author}
     event_path.write_text(
-        json.dumps({
-            "action": action,
-            "pull_request": {
-                "number": 117,
-                "head": {"ref": branch, "sha": CURRENT_SHA},
-                "labels": [{"name": name} for name in pr_labels],
-            },
-        }),
+        json.dumps({"action": action, "pull_request": pr_payload}),
         encoding="utf-8",
     )
     completed = subprocess.run(
@@ -72,6 +84,7 @@ def _run_agent_plan_step(
             "GITHUB_EVENT_PATH": str(event_path),
             "GITHUB_OUTPUT": str(output_path),
             "CODE_MOWER_AGENT_PR_RULES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_RULES_JSON"],
+            "CODE_MOWER_AGENT_PR_AUTHORS_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_AUTHORS_JSON"],
             "CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON"],
             "CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON"],
             "CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR": parsed["env"]["CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR"],
@@ -155,8 +168,10 @@ class SyncRace1264Tests(unittest.TestCase):
                  ["builder:codex"], "true", "codex", ["needs-claude-audit"]),
                 ("exclude_claude_self", "opened", "fix/bug",
                  ["builder:claude"], "true", "claude", ["needs-codex-audit"]),
-                ("multi_builder_excludes_both", "opened", "antigravity/handoff",
-                 ["builder:codex"], "true", "antigravity", ["builder:antigravity", "needs-claude-audit"]),
+                ("stray_label_does_not_suppress_peer", "opened", "antigravity/handoff",
+                 ["builder:codex"], "true", "antigravity", ["builder:antigravity", "needs-codex-audit", "needs-claude-audit"]),
+                ("conflicting_labels_suppress_neither", "opened", "feat/conflict",
+                 ["builder:codex", "builder:claude"], "true", "claude", ["needs-codex-audit", "needs-claude-audit"]),
                 ("human_pr_unmatched", "opened", "feat/human-pr", ["tier:R"], "false", None, []),
             )
             for name, action, branch, labels, matched, lane, want_add in cases:
@@ -170,6 +185,28 @@ class SyncRace1264Tests(unittest.TestCase):
                                      (matched, lane, want_add))
                     if matched == "true":
                         self.assertEqual(outputs["has_adds"], "true" if want_add else "false")
+
+            # Configured builder_identity.authors bot accounts match agent PRs even without branch
+            # prefix or builder:* label, and stray builder:* labels do not suppress peer audits.
+            for name, author, labels, want_lane, want_add in (
+                ("bot_author_matches", "chatgpt-codex-connector[bot]", [], "codex", ["builder:codex", "needs-claude-audit"]),
+                ("bot_author_ignores_stray_label", "claude[bot]", ["builder:codex"], "claude", ["builder:claude", "needs-codex-audit"]),
+            ):
+                with self.subTest(case=name):
+                    case_dir = root_tmp / name
+                    case_dir.mkdir()
+                    outputs, add_labels = _run_agent_plan_step(
+                        workflow_text, branch="feat/bot-pr", pr_labels=labels, tmp_dir=case_dir, action="opened", pr_author=author
+                    )
+                    self.assertEqual((outputs["matched"], outputs.get("builder_lane"), add_labels), ("true", want_lane, want_add))
+
+            # #1270 part 1: custom lane labels not managed by clear-stale stay excluded from
+            # CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON so agent-pr-labeler rearms them directly.
+            wf_custom_lbl = _render_example_agent_labeler(root_tmp / "generated-custom-lbl", custom_codex_done="custom-codex-done")
+            self.assertEqual(
+                json.loads(yaml.safe_load(wf_custom_lbl)["env"]["CODE_MOWER_AGENT_PR_CLEAR_STALE_LANES_JSON"]),
+                ["claude_audit"],
+            )
 
             # A lane WITHOUT review_hygiene (no clear-stale workflow) rearms on BOTH synchronize and
             # reopened, while a lane WITH review_hygiene delegates stale terminal removal to clear-stale.
@@ -261,13 +298,71 @@ class SyncRace1264Tests(unittest.TestCase):
                 ],
             )
 
+            # Rate-limit retry refreshes live labels, re-evaluates guards, and uses local-scoped
+            # lookup counters so nested lookup retries never reset the edit retry counter.
+            for retry_case, fail_all_edits, expect_rc, expect_edits in (
+                ("refresh_guards_on_retry", False, 0, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit"],
+                ]),
+                ("bounded_edit_retries_with_nested_view_retry", True, 1, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit"],
+                ]),
+            ):
+                with self.subTest(retry_case=retry_case):
+                    rdir = root_tmp / retry_case
+                    rdir.mkdir()
+                    apply_script = yaml.safe_load(workflow_text)["jobs"]["label"]["steps"][1]["run"]
+                    (rdir / ".code-mower-agent-add-labels.txt").write_text("needs-codex-audit\nneeds-claude-audit\n", "utf-8")
+                    (rdir / ".code-mower-agent-remove-labels.txt").write_text("", "utf-8")
+                    (rdir / ".code-mower-agent-lane-guards.tsv").write_text("".join(f"{n}\t{d}\t{b}\n" for n, d, b in guards), "utf-8")
+                    bdir, logp, statep = rdir / "bin", rdir / "gh.jsonl", rdir / "state.json"
+                    bdir.mkdir()
+                    statep.write_text(json.dumps({"views": 0, "edits": 0}), "utf-8")
+                    (bdir / "sleep").write_text("#!/bin/sh\nexit 0\n", "utf-8")
+                    (bdir / "sleep").chmod(0o755)
+                    gh_s = bdir / "gh"
+                    gh_s.write_text(
+                        f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
+                        'a = sys.argv[1:]\n'
+                        'Path(os.environ["L"]).open("a").write(json.dumps(a) + "\\n")\n'
+                        'st = json.loads(Path(os.environ["S"]).read_text())\n'
+                        'if a[:2] == ["api", "rate_limit"]: print("1"); sys.exit(0)\n'
+                        'if a[:2] == ["pr", "view"]:\n'
+                        '  st["views"] += 1; Path(os.environ["S"]).write_text(json.dumps(st))\n'
+                        '  if st["views"] == 2: print("HTTP 429 rate limit", file=sys.stderr); sys.exit(1)\n'
+                        '  print("builder:antigravity" if st["views"] == 1 else "builder:antigravity\\nclaude-audit-done"); sys.exit(0)\n'
+                        'if a[:2] == ["pr", "edit"]:\n'
+                        '  st["edits"] += 1; Path(os.environ["S"]).write_text(json.dumps(st))\n'
+                        '  if os.environ["FAIL_ALL"] == "1" or st["edits"] == 1:\n'
+                        '    print("HTTP 429 API rate limit exceeded", file=sys.stderr); sys.exit(1)\n',
+                        encoding="utf-8",
+                    )
+                    gh_s.chmod(0o755)
+                    res = subprocess.run(
+                        ["bash", "-c", _BASH_MAPFILE_SHIM + apply_script],
+                        cwd=rdir,
+                        env={
+                            **os.environ, "PATH": f"{bdir}:{os.environ.get('PATH', '')}",
+                            "GH_TOKEN": "tok", "PR_NUMBER": "117", "PR_ACTION": "synchronize",
+                            "GITHUB_REPOSITORY": "owner/repo", "CODE_MOWER_DISPATCH_TOKEN_ENV": "DISPATCH_TOKEN",
+                            "L": str(logp), "S": str(statep), "FAIL_ALL": "1" if fail_all_edits else "0",
+                        },
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(res.returncode, expect_rc, res.stderr)
+                    calls_r = [json.loads(ln) for ln in logp.read_text("utf-8").splitlines() if ln.strip()]
+                    self.assertEqual([c for c in calls_r if c[:2] == ["pr", "edit"]], expect_edits)
+
     def test_clear_stale_handles_reopened_sha_aware_and_single_dispatch_workflow(self) -> None:
         base_pr = {
             "state": "open",
             "head": {"sha": CURRENT_SHA, "ref": "agy/unified-executive", "repo": {"full_name": "owner/repo"}},
             "base": {"ref": "main", "repo": {"default_branch": "main"}},
         }
-        # Reopened triggers are configured on review-clear-stale template and live workflows.
+        # Opened, synchronize, and reopened triggers are configured on review-clear-stale workflows.
         for rel_path in (
             "src/code_mower/templates/workflows/review-clear-stale.yml.j2",
             ".github/workflows/claude-clear-stale.yml",
@@ -275,7 +370,7 @@ class SyncRace1264Tests(unittest.TestCase):
         ):
             parsed = yaml.safe_load((ROOT / rel_path).read_text("utf-8").replace("{% raw %}", "").replace("{% endraw %}", ""))
             on_cfg = parsed.get("on") or parsed[True]
-            self.assertEqual(on_cfg["pull_request_target"]["types"], ["synchronize", "reopened"], rel_path)
+            self.assertEqual(on_cfg["pull_request_target"]["types"], ["opened", "synchronize", "reopened"], rel_path)
 
         # On reopened: fresh same-SHA terminal label is preserved (no dispatch); stale different-SHA
         # terminal label is cleared, requeued, and dispatched once; rerun with only needs-* does NOT double-dispatch.
@@ -369,7 +464,23 @@ class SyncRace1264Tests(unittest.TestCase):
         ):
             raw = (ROOT / rel_path).read_text("utf-8")
             self.assertIn("requested_lane:", raw, rel_path)
-            self.assertIn("needs.prepare.outputs.requested_lane == '' || needs.prepare.outputs.requested_lane == matrix.lane.lane", raw, rel_path)
+            self.assertIn("lanes_json:", raw, rel_path)
+            self.assertIn("fromJSON(needs.prepare.outputs.lanes_json)", raw, rel_path)
+            self.assertIn("needs.prepare.outputs.lanes_json != '[]'", raw, rel_path)
+        live_local = yaml.safe_load((ROOT / ".github/workflows/local-cli-audit.yml").read_text("utf-8"))
+        select_step = next(s for s in live_local["jobs"]["prepare"]["steps"] if s.get("id") == "select_lanes")
+        with tempfile.TemporaryDirectory() as sel_tmp:
+            for req_lane, want_lanes, want_ready in (("claude", ["claude"], "true"), ("", ["codex", "claude"], "true"), ("unknown", [], "false")):
+                out_f = Path(sel_tmp) / f"out-{req_lane or 'all'}.txt"
+                out_f.write_text("", "utf-8")
+                res_s = subprocess.run(
+                    ["bash", "-c", select_step["run"]],
+                    env={**os.environ, "GITHUB_OUTPUT": str(out_f), "LOCAL_AUDIT_LANES_JSON": select_step["env"]["LOCAL_AUDIT_LANES_JSON"], "REQUESTED_LANE": req_lane},
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(res_s.returncode, 0)
+                kv = dict(ln.split("=", 1) for ln in out_f.read_text("utf-8").splitlines() if "=" in ln)
+                self.assertEqual(([x["lane"] for x in json.loads(kv["lanes_json"])], kv["ready"]), (want_lanes, want_ready))
 
         for dedup_case, event_type, env_extra, ev_lbls, live_lbls, want_dispatch in (
             ("fresh_pr_already_pending_deduped", "code-mower-local-review",
@@ -432,10 +543,10 @@ class SyncRace1264Tests(unittest.TestCase):
         audit_priors = dict(upgrade._reconstruct_prior_workflow_templates(
             "self-hosted-local-audit.yml.j2", (wf_dir / "self-hosted-local-audit.yml.j2").read_text("utf-8"), baselines
         ))
-        self.assertIn("v1.11.0", agent_priors)
+        self.assertTrue({"v1.11.2", "v1.11.0"}.issubset(agent_priors))
         self.assertTrue({"v1.11.0", "v1.6.2"}.issubset(req_priors))
-        self.assertTrue({"v1.11.0", "v1.8.0", "v1.6.1"}.issubset(stale_priors))
-        self.assertTrue({"v1.11.0", "v1.6.2"}.issubset(audit_priors))
+        self.assertTrue({"v1.11.2", "v1.11.0", "v1.8.0", "v1.6.1"}.issubset(stale_priors))
+        self.assertTrue({"v1.11.2", "v1.11.0", "v1.6.2"}.issubset(audit_priors))
         with tempfile.TemporaryDirectory() as tmp:
             repo, stage = Path(tmp) / "repo", Path(tmp) / "stage"
             repo.mkdir()
@@ -454,21 +565,29 @@ class SyncRace1264Tests(unittest.TestCase):
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(stage / rel, dst)
             entries = {str(e["path"]): e for e in plan.data["generated_files"]}
-            targets = (
-                (".github/workflows/code-mower-agent-pr-labeler.yml", agent_priors["v1.11.0"]),
-                (".github/workflows/local-audit-request.yml", req_priors["v1.11.0"]),
-                (".github/workflows/codex-clear-stale.yml", stale_priors["v1.11.0"]),
-                (".github/workflows/local-cli-audit.yml", audit_priors["v1.11.0"]),
-            )
-            heads = {rel: (repo / rel).read_text("utf-8") for rel, _ in targets}
-            for rel, prior_raw in targets:
-                (repo / rel).write_text(
-                    upgrade._render_workflow_template_text(cm_init, prior_raw, entries[rel]), encoding="utf-8"
-                )
-            res, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
-            self.assertEqual((code, res.get("preserved_overrides")), (0, []))
-            for rel, head_text in heads.items():
-                self.assertEqual((repo / rel).read_text("utf-8"), head_text, rel)
+            for ver, targets in (
+                ("v1.11.0", (
+                    (".github/workflows/code-mower-agent-pr-labeler.yml", agent_priors["v1.11.0"]),
+                    (".github/workflows/local-audit-request.yml", req_priors["v1.11.0"]),
+                    (".github/workflows/codex-clear-stale.yml", stale_priors["v1.11.0"]),
+                    (".github/workflows/local-cli-audit.yml", audit_priors["v1.11.0"]),
+                )),
+                ("v1.11.2", (
+                    (".github/workflows/code-mower-agent-pr-labeler.yml", agent_priors["v1.11.2"]),
+                    (".github/workflows/codex-clear-stale.yml", stale_priors["v1.11.2"]),
+                    (".github/workflows/local-cli-audit.yml", audit_priors["v1.11.2"]),
+                )),
+            ):
+                with self.subTest(prior_version=ver):
+                    heads = {rel: (repo / rel).read_text("utf-8") for rel, _ in targets}
+                    for rel, prior_raw in targets:
+                        (repo / rel).write_text(
+                            upgrade._render_workflow_template_text(cm_init, prior_raw, entries[rel]), encoding="utf-8"
+                        )
+                    res, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                    self.assertEqual((code, res.get("preserved_overrides")), (0, []))
+                    for rel, head_text in heads.items():
+                        self.assertEqual((repo / rel).read_text("utf-8"), head_text, rel)
 
 
 if __name__ == "__main__":
