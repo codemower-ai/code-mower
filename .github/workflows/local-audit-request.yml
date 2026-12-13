@@ -2,7 +2,7 @@
 name: Code Mower Local Audit Request
 on:
   pull_request_target:
-    types: [opened, synchronize, labeled]
+    types: [opened, reopened, synchronize, labeled]
 permissions:
   contents: write
 jobs:

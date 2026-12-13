@@ -725,6 +725,12 @@ def _lane_is_pending_needs_audit(
     )
 
 
+def _is_fresh_pull_request_event() -> bool:
+    event_name = (os.environ.get("GITHUB_EVENT_NAME") or "").strip().lower()
+    run_attempt = (os.environ.get("GITHUB_RUN_ATTEMPT") or "1").strip()
+    return event_name in {"pull_request", "pull_request_target"} and run_attempt == "1"
+
+
 def _default_dispatch_ref(event: dict[str, Any]) -> str:
     pull_request = event.get("pull_request") or {}
     base = pull_request.get("base") or {}
@@ -904,6 +910,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             decision=result.decision,
             config=config,
         )
+        and (result.requeue_added or not _is_fresh_pull_request_event())
     )
     if should_repo_dispatch:
         is_open = str(pull_request.get("state") or "open").lower() == "open"

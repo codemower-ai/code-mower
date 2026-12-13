@@ -110,6 +110,8 @@ jobs:
                   add_labels.append(needs)
                   lane_guards.append((needs, done, blocked))
           unique_add = list(dict.fromkeys(add_labels))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print(f"has_adds={'true' if unique_add else 'false'}", file=out)
           Path(".code-mower-agent-add-labels.txt").write_text(
               ("\n".join(unique_add) + "\n") if unique_add else "",
               encoding="utf-8",
@@ -121,7 +123,7 @@ jobs:
           PY
 
       - name: Apply labels with human token
-        if: steps.plan.outputs.matched == 'true'
+        if: steps.plan.outputs.matched == 'true' && steps.plan.outputs.has_adds == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -222,14 +224,14 @@ jobs:
           add_args=()
           for label in "${add_labels[@]}"; do
             [ -n "${label}" ] || continue
-            if grep -Fxq -- "${label}" "${current_labels_file}"; then
+            if grep -Fixq -- "${label}" "${current_labels_file}"; then
               continue
             fi
             skip_lane=0
             while IFS=$'\t' read -r g_needs g_done g_blocked; do
               if [ "${g_needs}" = "${label}" ]; then
                 for term in "${g_done}" "${g_blocked}"; do
-                  if [ -n "${term}" ] && grep -Fxq -- "${term}" "${current_labels_file}"; then
+                  if [ -n "${term}" ] && grep -Fixq -- "${term}" "${current_labels_file}"; then
                     skip_lane=1
                     break
                   fi

@@ -128,6 +128,10 @@ class SyncRace1264Tests(unittest.TestCase):
             root_tmp = Path(tmp)
             workflow_text = _render_example_agent_labeler(root_tmp / "generated")
             self.assertNotIn("--remove-label", workflow_text)
+            self.assertEqual(
+                yaml.safe_load(workflow_text)["jobs"]["label"]["steps"][1]["if"],
+                "steps.plan.outputs.matched == 'true' && steps.plan.outputs.has_adds == 'true'",
+            )
             cases = (
                 ("agy_existing_label_preserves_done", "synchronize", "agy/unified-executive",
                  ["builder:antigravity", "claude-audit-done"], "true", "antigravity", ["needs-codex-audit"]),
@@ -156,6 +160,8 @@ class SyncRace1264Tests(unittest.TestCase):
                     )
                     self.assertEqual((outputs["matched"], outputs.get("builder_lane"), add_labels),
                                      (matched, lane, want_add))
+                    if matched == "true":
+                        self.assertEqual(outputs["has_adds"], "true" if want_add else "false")
 
             # When merge_authority_excludes_author is false, builder's own audit lane stays eligible.
             wf_no_excl = _render_example_agent_labeler(root_tmp / "generated-no-excl", excludes_author=False)
@@ -181,11 +187,11 @@ class SyncRace1264Tests(unittest.TestCase):
             case1, case2 = root_tmp / "apply-live-guard", root_tmp / "apply-already-needs"
             case1.mkdir()
             case2.mkdir()
-            # Even if claude-audit-done arrived between Plan and Apply, live guard skips needs-claude-audit
-            # and never calls --remove-label.
+            # Live label checks match case-insensitively (Claude-Audit-Done / Needs-Codex-Audit) and
+            # never call --remove-label.
             calls = _run_agent_apply_step(
                 workflow_text,
-                current_labels=["builder:antigravity", "claude-audit-done"],
+                current_labels=["builder:antigravity", "Claude-Audit-Done"],
                 add_labels=["needs-codex-audit", "needs-claude-audit"],
                 lane_guards=guards,
                 tmp_dir=case1,
@@ -196,7 +202,7 @@ class SyncRace1264Tests(unittest.TestCase):
             )
             calls_noop = _run_agent_apply_step(
                 workflow_text,
-                current_labels=["builder:antigravity", "needs-codex-audit", "needs-claude-audit"],
+                current_labels=["builder:antigravity", "Needs-Codex-Audit", "Needs-Claude-Audit"],
                 add_labels=["needs-codex-audit", "needs-claude-audit"],
                 lane_guards=guards,
                 tmp_dir=case2,
@@ -254,12 +260,17 @@ class SyncRace1264Tests(unittest.TestCase):
                 self.assertEqual((rc, "apply" in ops, json.loads(out.getvalue())["dispatch_requested"]),
                                  (0, want_apply, want_dispatch))
 
-        # local-audit-request deduplicates concurrent bursts per (pr, head_sha) at job level only.
+        # local-audit-request handles [opened, reopened, synchronize, labeled] with job-level
+        # (pr, head_sha) concurrency; clear-stale skips duplicate repository_dispatch on fresh
+        # pull_request_target attempt 1 when needs-* was already pending, while still dispatching
+        # on requeue_added=True, Actions reruns (attempt > 1), and manual workflow_dispatch.
         for rel_path in (
             "src/code_mower/templates/workflows/local-audit-request.yml.j2",
             ".github/workflows/local-audit-request.yml",
         ):
             parsed = yaml.safe_load((ROOT / rel_path).read_text("utf-8").replace("{% raw %}", "").replace("{% endraw %}", ""))
+            on_cfg = parsed.get("on") or parsed[True]
+            self.assertEqual(on_cfg["pull_request_target"]["types"], ["opened", "reopened", "synchronize", "labeled"], rel_path)
             self.assertNotIn("concurrency", parsed, rel_path)
             self.assertEqual(
                 parsed["jobs"]["request"]["concurrency"],
@@ -268,6 +279,30 @@ class SyncRace1264Tests(unittest.TestCase):
                     "cancel-in-progress": True,
                 },
             )
+        repo_argv = [
+            "--lane", "claude", "--repo", "owner/repo", "--pr", "117", "--head-sha", CURRENT_SHA,
+            "--repository-dispatch-event", "code-mower-local-review", "--json",
+        ]
+        for dedup_case, env_extra, lbls, want_dispatch in (
+            ("fresh_pr_already_pending_deduped", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"}, ["needs-claude-audit"], False),
+            ("fresh_pr_requeue_added_dispatches", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"}, ["claude-audit-done"], True),
+            ("rerun_attempt2_pending_recovers", {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "2"}, ["needs-claude-audit"], True),
+            ("manual_workflow_dispatch_pending", {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"}, ["needs-claude-audit"], True),
+        ):
+            with self.subTest(dedup=dedup_case):
+                dispatched: list[str] = []
+                with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", **env_extra}, clear=False), \
+                        mock.patch.object(clear_stale, "fetch_pull_request", return_value=base_pr), \
+                        mock.patch.object(clear_stale, "fetch_issue_labels", return_value=lbls), \
+                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                        mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=()), \
+                        mock.patch.object(clear_stale, "apply_label_decision"), \
+                        mock.patch.object(clear_stale, "dispatch_repository_event", side_effect=lambda *_a, _d=dispatched, **_k: _d.append("dispatch")):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc = clear_stale.main(repo_argv)
+                self.assertEqual((rc, json.loads(out.getvalue())["dispatch_requested"], bool(dispatched)),
+                                 (0, want_dispatch, want_dispatch))
 
     def test_v1110_and_v1111_workflows_upgrade_cleanly(self) -> None:
         pkg_root = ROOT / "src" / "code_mower"

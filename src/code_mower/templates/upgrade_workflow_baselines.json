@@ -48,7 +48,7 @@
     "code-mower-agent-pr-labeler.yml.j2": [
       {
         "version": "v1.11.0",
-        "base_sha256": "07cdf4ca11e1e61576ad539aef2f8e4d68c7884ffd6adfefde9d07aee5af5159",
+        "base_sha256": "96a4ee0903145e291b73599983b4ead194ac845794798499a4e761d28e0caf5c",
         "target_sha256": "6c135a1905d44b76eff4ac2680c5c67f3487258a489dabc9b816acc0e7bee2cc",
         "hunks": [
           [
@@ -96,34 +96,41 @@
           ],
           [
             98,
-            112,
+            114,
             []
           ],
           [
-            113,
-            114,
+            115,
+            116,
             [
               "              \"\\n\".join(dict.fromkeys(add_labels)) + \"\\n\",\n"
             ]
           ],
           [
-            116,
             118,
+            120,
             [
               "          Path(\".code-mower-agent-remove-labels.txt\").write_text(\n",
               "              \"\\n\".join(dict.fromkeys(remove_labels)) + \"\\n\",\n"
             ]
           ],
           [
-            214,
-            214,
+            125,
+            126,
+            [
+              "        if: steps.plan.outputs.matched == 'true'\n"
+            ]
+          ],
+          [
+            216,
+            216,
             [
               "          mapfile -t remove_labels < .code-mower-agent-remove-labels.txt\n"
             ]
           ],
           [
-            218,
-            221,
+            220,
+            223,
             [
               "          for label in \"${remove_labels[@]}\"; do\n",
               "            [ -n \"${label}\" ] || continue\n",
@@ -136,8 +143,8 @@
             ]
           ],
           [
-            223,
-            241,
+            225,
+            243,
             [
               "            [ -n \"${label}\" ] && add_args+=(--add-label \"${label}\")\n"
             ]
@@ -592,9 +599,16 @@
     "local-audit-request.yml.j2": [
       {
         "version": "v1.11.0",
-        "base_sha256": "e878c5edeeb1e90789f8cc368d8c309342aea4d739d75fd46c45189e76c07b6b",
+        "base_sha256": "9ffd032bd45dfc297e7b5faf05d6fca65caaeffa6173e995c77040db07e31c3b",
         "target_sha256": "6c6b988785637201e2500d394987abda19d049b4ceba8e66ccae1d0319373bb6",
         "hunks": [
+          [
+            4,
+            5,
+            [
+              "    types: [opened, synchronize, labeled]\n"
+            ]
+          ],
           [
             16,
             19,
