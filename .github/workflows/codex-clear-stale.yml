@@ -6,7 +6,7 @@ name: Code Mower Codex Clear Stale Audits
 
 on:
   pull_request_target:
-    types: [synchronize]
+    types: [synchronize, reopened]
   workflow_dispatch:
     inputs:
       lane:

@@ -839,17 +839,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         direct_workflow_dispatch=bool(args.dispatch_workflow),
     )
 
-    lane_pending = _lane_is_pending_needs_audit(
-        labels=labels,
-        decision=result.decision,
-        config=config,
-    )
     dispatch_requested = False
     should_workflow_dispatch = (
         bool(args.dispatch_workflow)
         and not args.dry_run
         and not result.dispatch_blocked
-        and (result.requeue_added or result.dispatch_recovery or lane_pending)
+        and (result.requeue_added or result.dispatch_recovery)
     )
     if (
         should_workflow_dispatch
@@ -898,29 +893,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     tokens=tokens,
                     allow_missing=True,
                 )
-    elif should_workflow_dispatch:
-        dispatch_ref = args.dispatch_ref or _default_dispatch_ref(event)
-        dispatch_inputs = _parse_dispatch_inputs(
-            args.dispatch_input,
-            issue_number=issue_number,
-            head_sha=current_head_sha,
-            lane=config.name,
-        )
-        dispatch_workflow(
-            repo,
-            args.dispatch_workflow,
-            ref=dispatch_ref,
-            inputs=dispatch_inputs,
-            tokens=tokens,
-        )
-        dispatch_requested = True
 
     should_repo_dispatch = (
         bool(args.repository_dispatch_event)
         and not args.dispatch_workflow
         and not args.dry_run
         and not result.dispatch_blocked
-        and lane_pending
+        and _lane_is_pending_needs_audit(
+            labels=labels,
+            decision=result.decision,
+            config=config,
+        )
     )
     if should_repo_dispatch:
         is_open = str(pull_request.get("state") or "open").lower() == "open"

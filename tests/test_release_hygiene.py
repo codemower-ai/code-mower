@@ -3852,12 +3852,11 @@ jobs:
                 ["builder:cursor", "builder:grok-bot"],
             )
             self.assertIn("secrets.DISPATCH_TOKEN", agent_labeler)
-            self.assertIn("--remove-label", agent_labeler)
+            self.assertNotIn("--remove-label", agent_labeler)
             self.assertIn("code_mower_backoff_rate_limit", agent_labeler)
             self.assertIn("code_mower_pr_view_labels_retry", agent_labeler)
             self.assertIn("code_mower_pr_edit_retry", agent_labeler)
             self.assertIn('grep -Fxq -- "${label}"', agent_labeler)
-            self.assertIn('code_mower_pr_edit_retry "remove label ${label}" --remove-label "${label}"', agent_labeler)
             self.assertIn('code_mower_pr_edit_retry "add requested labels" "${add_args[@]}"', agent_labeler)
             self.assertIn("Retrying ${description} after rate-limit backoff", agent_labeler)
             self.assertNotIn('gh pr edit "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" "${remove_args[@]}" >/dev/null 2>&1 || true', agent_labeler)

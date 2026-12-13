@@ -98,33 +98,24 @@ jobs:
           ]
 
           add_labels = [] if matched_by_label else [match["builder_label"]]
-          remove_labels = []
-          action = str(event.get("action") or os.environ.get("PR_ACTION") or "").strip().lower()
-          is_sync = action == "synchronize"
+          lane_guards = []
           for lane in eligible_lanes:
               needs = str(lane.get("needs") or "").strip()
               done = str(lane.get("done") or "").strip()
               blocked = str(lane.get("blocked") or "").strip()
-              if is_sync:
-                  if needs:
-                      add_labels.append(needs)
-                  for lbl in (done, blocked):
-                      if lbl:
-                          remove_labels.append(lbl)
-              else:
-                  terminal_present = any(
-                      lbl and lbl.lower() in pr_labels_lower for lbl in (done, blocked)
-                  )
-                  if needs and not terminal_present and needs.lower() not in pr_labels_lower:
-                      add_labels.append(needs)
+              existing_any = any(
+                  lbl and lbl.lower() in pr_labels_lower for lbl in (needs, done, blocked)
+              )
+              if needs and not existing_any:
+                  add_labels.append(needs)
+                  lane_guards.append((needs, done, blocked))
           unique_add = list(dict.fromkeys(add_labels))
-          unique_remove = list(dict.fromkeys(remove_labels))
           Path(".code-mower-agent-add-labels.txt").write_text(
               ("\n".join(unique_add) + "\n") if unique_add else "",
               encoding="utf-8",
           )
-          Path(".code-mower-agent-remove-labels.txt").write_text(
-              ("\n".join(unique_remove) + "\n") if unique_remove else "",
+          Path(".code-mower-agent-lane-guards.tsv").write_text(
+              "".join(f"{n}\t{d}\t{b}\n" for n, d, b in lane_guards),
               encoding="utf-8",
           )
           PY
@@ -221,30 +212,35 @@ jobs:
             done
           }
 
-          mapfile -t remove_labels < .code-mower-agent-remove-labels.txt
           mapfile -t add_labels < .code-mower-agent-add-labels.txt
           current_labels_file="$(mktemp)"
           trap 'rm -f "${current_labels_file:-}"' EXIT
           code_mower_pr_view_labels_retry "${current_labels_file}"
-          # Add missing builder/needs labels BEFORE removing stale terminal labels
-          # so concurrent clear-stale runs on synchronize never observe an empty
-          # window with neither terminal nor needs-* labels present.
+          # Add missing builder/needs labels only when the lane has neither
+          # needs-* nor a terminal done/blocked label on the live PR; clear-stale
+          # is the sole owner of SHA-aware stale terminal-label removal.
           add_args=()
           for label in "${add_labels[@]}"; do
             [ -n "${label}" ] || continue
-            if ! grep -Fxq -- "${label}" "${current_labels_file}"; then
+            if grep -Fxq -- "${label}" "${current_labels_file}"; then
+              continue
+            fi
+            skip_lane=0
+            while IFS=$'\t' read -r g_needs g_done g_blocked; do
+              if [ "${g_needs}" = "${label}" ]; then
+                for term in "${g_done}" "${g_blocked}"; do
+                  if [ -n "${term}" ] && grep -Fxq -- "${term}" "${current_labels_file}"; then
+                    skip_lane=1
+                    break
+                  fi
+                done
+              fi
+            done < .code-mower-agent-lane-guards.tsv
+            if [ "${skip_lane}" -eq 0 ]; then
               add_args+=(--add-label "${label}")
             fi
           done
           if [ "${#add_args[@]}" -gt 0 ]; then
             code_mower_pr_edit_retry "add requested labels" "${add_args[@]}"
           fi
-          for label in "${remove_labels[@]}"; do
-            [ -n "${label}" ] || continue
-            if grep -Fxq -- "${label}" "${current_labels_file}"; then
-              code_mower_pr_edit_retry "remove label ${label}" --remove-label "${label}"
-            else
-              echo "::notice::Label ${label} is already absent; nothing to remove."
-            fi
-          done
           printf '#%s (%s): %s\n' "${PR_NUMBER}" "${PR_ACTION}" "$(paste -sd ', ' .code-mower-agent-add-labels.txt)"

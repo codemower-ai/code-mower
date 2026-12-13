@@ -48,7 +48,7 @@
     "code-mower-agent-pr-labeler.yml.j2": [
       {
         "version": "v1.11.0",
-        "base_sha256": "d7aa4fd9a6bccb5c5bc8b90d909c6eb3ea712b16d252dda5c90417d5c62f278f",
+        "base_sha256": "07cdf4ca11e1e61576ad539aef2f8e4d68c7884ffd6adfefde9d07aee5af5159",
         "target_sha256": "6c135a1905d44b76eff4ac2680c5c67f3487258a489dabc9b816acc0e7bee2cc",
         "hunks": [
           [
@@ -96,39 +96,50 @@
           ],
           [
             98,
-            121,
+            112,
             []
           ],
           [
-            122,
-            123,
+            113,
+            114,
             [
               "              \"\\n\".join(dict.fromkeys(add_labels)) + \"\\n\",\n"
             ]
           ],
           [
-            126,
-            127,
+            116,
+            118,
             [
+              "          Path(\".code-mower-agent-remove-labels.txt\").write_text(\n",
               "              \"\\n\".join(dict.fromkeys(remove_labels)) + \"\\n\",\n"
             ]
           ],
           [
-            228,
-            241,
-            []
+            214,
+            214,
+            [
+              "          mapfile -t remove_labels < .code-mower-agent-remove-labels.txt\n"
+            ]
           ],
           [
-            249,
-            249,
+            218,
+            221,
             [
-              "          add_args=()\n",
-              "          for label in \"${add_labels[@]}\"; do\n",
-              "            [ -n \"${label}\" ] && add_args+=(--add-label \"${label}\")\n",
-              "          done\n",
-              "          if [ \"${#add_args[@]}\" -gt 0 ]; then\n",
-              "            code_mower_pr_edit_retry \"add requested labels\" \"${add_args[@]}\"\n",
-              "          fi\n"
+              "          for label in \"${remove_labels[@]}\"; do\n",
+              "            [ -n \"${label}\" ] || continue\n",
+              "            if grep -Fxq -- \"${label}\" \"${current_labels_file}\"; then\n",
+              "              code_mower_pr_edit_retry \"remove label ${label}\" --remove-label \"${label}\"\n",
+              "            else\n",
+              "              echo \"::notice::Label ${label} is already absent; nothing to remove.\"\n",
+              "            fi\n",
+              "          done\n"
+            ]
+          ],
+          [
+            223,
+            241,
+            [
+              "            [ -n \"${label}\" ] && add_args+=(--add-label \"${label}\")\n"
             ]
           ]
         ]
@@ -628,6 +639,20 @@
       }
     ],
     "review-clear-stale.yml.j2": [
+      {
+        "version": "v1.11.0",
+        "base_sha256": "5b43292a71a5d0fa1e3ccf65e247f8d5ae08c9d958e55739f80837596761e751",
+        "target_sha256": "bfb2b746727162de4c6287541c9f33fba6607a2784c58d172a1c91cab71bd5b7",
+        "hunks": [
+          [
+            8,
+            9,
+            [
+              "    types: [synchronize]\n"
+            ]
+          ]
+        ]
+      },
       {
         "version": "v1.8.0",
         "base_sha256": "bfb2b746727162de4c6287541c9f33fba6607a2784c58d172a1c91cab71bd5b7",
