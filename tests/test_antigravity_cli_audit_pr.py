@@ -287,7 +287,15 @@ Usage of agy:
             ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.fetch_pull_request_diff",
-                return_value="diff --git a/audit.py b/audit.py\n",
+                return_value=(
+                    "diff --git a/audit.py b/audit.py\n"
+                    "--- a/audit.py\n"
+                    "+++ b/audit.py\n"
+                    "@@ -54,2 +54,3 @@ def run(cmd):\n"
+                    " args = cmd\n"
+                    "+subprocess.run(args, shell=True)\n"
+                    " return args\n"
+                ),
             ),
             mock.patch(
                 "code_mower.gemini_cli_audit_pr.subprocess.run",
@@ -461,7 +469,10 @@ Usage of agy:
             '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": 42.5, "detail": "d"}]}}',
             '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": 42.000000000000001, "detail": "d"}]}}',
             '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": 0, "detail": "d"}]}}',
-            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P3", "title": "t", "file": "a.py", "line": -1, "detail": "d"}]}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "s", "findings": [{"severity": "P3", "title": "t", "file": "a.py", "line": -1, "detail": "d"}]}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": []}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P3", "title": "t", "file": "a.py", "line": 1, "detail": "d"}]}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "", "line": 1, "detail": "d"}]}}',
         ):
             with self.assertRaises(ValueError):
                 antigravity_cli_audit_pr.parse_antigravity_json_envelope(bad_json)
@@ -488,6 +499,78 @@ Usage of agy:
         self.assertNotIn("usage", nan_payload)
         self.assertEqual(nan_payload["verdict"]["verdict"], "unknown")
         self.assertTrue(json.dumps(nan_payload, allow_nan=False))
+
+    def test_verdict_blocker_invariants_and_diff_citation_validation(self) -> None:
+        sample_diff = (
+            "diff --git a/app.py b/app.py\n"
+            "--- a/app.py\n"
+            "+++ b/app.py\n"
+            "@@ -10,2 +10,3 @@ def f():\n"
+            " keep = 1\n"
+            "+bug = 2\n"
+            " return bug\n"
+            "diff --git a/old.py b/old.py\n"
+            "deleted file mode 100644\n"
+            "--- a/old.py\n"
+            "+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n"
+            "-a = 1\n"
+            "-b = 2\n"
+            "diff --git a/dir/my file.py b/dir/my file.py\n"
+            "--- a/dir/my file.py\t\n"
+            "+++ b/dir/my file.py\t\n"
+            "@@ -1 +1 @@\n"
+            "-x = 1\n"
+            "+x = 2\n"
+            "diff --git a/a.png b/a.png\n"
+            "Binary files a/a.png and b/a.png differ\n"
+        )
+
+        def _run_with(structured: dict[str, object], *, diff_text: str = sample_diff, max_diff_bytes: int = 120_000) -> dict[str, object]:
+            def _fake(args, **kwargs):
+                if "--help" in args:
+                    return subprocess.CompletedProcess(args, 0, stdout="--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"status": "SUCCESS", "structured_output": structured}), stderr="")
+            with (
+                mock.patch.dict("os.environ", {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""}, clear=False),
+                mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request", return_value={"head": {"sha": "abc123"}}),
+                mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request_diff", return_value=diff_text),
+                mock.patch("code_mower.gemini_cli_audit_pr.subprocess.run", side_effect=_fake),
+            ):
+                return antigravity_cli_audit_pr.run_antigravity_cli_audit(
+                    repo="owner/repo", pr_number=42, github_token="tok", command="agy", allow_ambient_home=True, max_diff_bytes=max_diff_bytes
+                )
+
+        # pass with P1 finding on a valid reviewed hunk line promotes to blocked.
+        promoted = _run_with({"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": [{"severity": "P1", "title": "t", "file": "app.py", "line": 11, "detail": "d"}]})
+        self.assertEqual(promoted["verdict"]["verdict"], "blocked")
+        self.assertEqual(promoted["verdict"]["blocker_count"], 1)
+        # Deleted/binary files without surviving text accept line 1; spaced paths accept hunk line.
+        for valid_file, valid_line in (("old.py", 1), ("a.png", 1), ("dir/my file.py", 1)):
+            ok = _run_with({"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P2", "title": "t", "file": valid_file, "line": valid_line, "detail": "d"}]})
+            self.assertEqual(ok["verdict"]["verdict"], "blocked")
+        # pass with metadata:0 P3 advisory finding remains usable pass.
+        p3_pass = _run_with({"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": [{"severity": "P3", "title": "note", "file": "metadata", "line": 0, "detail": "d"}]})
+        self.assertEqual(p3_pass["verdict"]["verdict"], "pass")
+        # Blocked without blockers, empty file, out-of-diff file, out-of-hunk line, or deleted-file line>1 all fail closed.
+        for invalid in (
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": []},
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P3", "title": "t", "file": "app.py", "line": 11, "detail": "d"}]},
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "", "line": 1, "detail": "d"}]},
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "missing.py", "line": 1, "detail": "d"}]},
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "app.py", "line": 99, "detail": "d"}]},
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "old.py", "line": 2, "detail": "d"}]},
+        ):
+            res = _run_with(invalid)
+            self.assertEqual(res["verdict"]["verdict"], "unknown")
+            self.assertTrue(res["verdict"]["parse_failed"])
+        # Citation beyond clipped diff truncation boundary fails closed.
+        clipped_res = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.png", "line": 1, "detail": "d"}]},
+            max_diff_bytes=120,
+        )
+        self.assertEqual(clipped_res["verdict"]["verdict"], "unknown")
+        self.assertTrue(clipped_res["verdict"]["parse_failed"])
 
 
 if __name__ == "__main__":

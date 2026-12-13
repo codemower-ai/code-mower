@@ -186,6 +186,161 @@ def build_antigravity_audit_argv(
 _VERDICT_KEYS = frozenset({"schema", "verdict", "summary", "findings"})
 _FINDING_KEYS = frozenset({"severity", "title", "file", "line", "detail"})
 _FINDING_SEVERITIES = frozenset({"P0", "P1", "P2", "P3"})
+_BLOCKING_SEVERITIES = frozenset({"P0", "P1", "P2"})
+_UNIFIED_HUNK_HEADER_RE = re.compile(
+    r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
+    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
+)
+_GIT_C_PAIR_HEADER_RE = re.compile(
+    r'^diff --git (?:"a/((?:\\.|[^"\\])*)"|a/(\S+)) (?:"b/((?:\\.|[^"\\])*)"|b/(\S+))$'
+)
+_GIT_UNESC = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+_DIFF_TRUNCATION_SUFFIX_RE = re.compile(r"\n\n\[Code Mower truncated this PR diff [^\n]*\]\n?$")
+
+
+def _unescape_git_c_path(raw: str) -> str | None:
+    buf, i, n = bytearray(), 0, len(raw)
+    while i < n:
+        if raw[i] != "\\":
+            buf.extend(raw[i].encode("utf-8"))
+            i += 1
+        elif i + 1 < n and raw[i + 1] in _GIT_UNESC:
+            buf.append(_GIT_UNESC[raw[i + 1]])
+            i += 2
+        elif i + 3 < n and all("0" <= c <= "7" for c in raw[i + 1 : i + 4]):
+            val = int(raw[i + 1 : i + 4], 8)
+            if val > 255:
+                return None
+            buf.append(val)
+            i += 4
+        else:
+            return None
+    try:
+        return buf.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _parse_single_diff_path(raw: str, prefix: str, *, strip_tab: bool = False) -> str | None:
+    if strip_tab:
+        raw = raw.split("\t", 1)[0]
+    if raw == "/dev/null":
+        return None
+    if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
+        unescaped = _unescape_git_c_path(raw[1:-1])
+        if unescaped is None:
+            return None
+        return unescaped[len(prefix) :] if unescaped.startswith(prefix) else unescaped
+    return raw[len(prefix) :] if raw.startswith(prefix) else raw
+
+
+def _parse_diff_git_target_path(line: str) -> str | None:
+    m = _GIT_C_PAIR_HEADER_RE.fullmatch(line)
+    if m is not None:
+        return _unescape_git_c_path(m.group(3)) if m.group(3) is not None else m.group(4)
+    rest = line[len("diff --git ") :]
+    if rest.startswith("a/"):
+        mid = (len(rest) - 1) // 2
+        if rest[mid : mid + 3] == " b/" and rest[2:mid] == rest[mid + 3 :]:
+            return rest[mid + 3 :]
+        if " b/" in rest:
+            return rest.split(" b/", 1)[1]
+    return None
+
+
+def _reviewed_diff_valid_lines(diff_text: str) -> dict[str, set[int]]:
+    """Map each file in a unified diff to its valid 1-based new-file citation lines.
+
+    File changes without surviving textual hunk lines (deleted, emptied,
+    rename-only, mode-only, binary, or header-only entries) allow line ``1``.
+    """
+
+    cleaned = _DIFF_TRUNCATION_SUFFIX_RE.sub("", diff_text)
+    was_truncated = cleaned != diff_text
+    file_lines: dict[str, set[int]] = {}
+    current_path: str | None = None
+    current_old_path: str | None = None
+    current_lines: set[int] = set()
+    seen_git_header = False
+    old_remaining = 0
+    new_remaining = 0
+    new_line = 0
+
+    def _flush() -> None:
+        if current_path is not None:
+            file_lines.setdefault(current_path, set()).update(current_lines)
+
+    parts = cleaned.split("\n")
+    last_idx = len(parts) - 1
+    for idx, raw in enumerate(parts):
+        if idx == last_idx and raw == "":
+            break
+        if old_remaining > 0 or new_remaining > 0:
+            if raw.startswith("+") and new_remaining > 0:
+                if current_path is not None and new_line >= 1:
+                    current_lines.add(new_line)
+                new_line += 1
+                new_remaining -= 1
+                continue
+            if (raw.startswith(" ") or raw in ("", "\r")) and old_remaining > 0 and new_remaining > 0:
+                if current_path is not None and new_line >= 1:
+                    current_lines.add(new_line)
+                old_remaining -= 1
+                new_line += 1
+                new_remaining -= 1
+                continue
+            if raw.startswith("-") and old_remaining > 0:
+                old_remaining -= 1
+                continue
+            if raw.startswith("\\"):
+                continue
+            old_remaining = 0
+            new_remaining = 0
+        if was_truncated and idx == last_idx and not cleaned.endswith("\n"):
+            break
+        if raw.startswith("diff --git "):
+            _flush()
+            current_path = _parse_diff_git_target_path(raw)
+            current_old_path = None
+            current_lines = set()
+            seen_git_header = True
+            continue
+        if raw.startswith(("rename to ", "copy to ")):
+            parsed = _parse_single_diff_path(raw.split(" to ", 1)[1], "")
+            if parsed is not None:
+                current_path = parsed
+            continue
+        if raw.startswith("--- "):
+            if not seen_git_header:
+                _flush()
+                current_path = None
+                current_lines = set()
+            current_old_path = _parse_single_diff_path(raw[4:], "a/", strip_tab=True)
+            if current_path is None:
+                current_path = current_old_path
+            continue
+        if raw.startswith("+++ "):
+            seen_git_header = False
+            parsed_new = _parse_single_diff_path(raw[4:], "b/", strip_tab=True)
+            if parsed_new is not None:
+                current_path = parsed_new
+            elif current_old_path is not None:
+                current_path = current_old_path
+            continue
+        match = _UNIFIED_HUNK_HEADER_RE.match(raw)
+        if match is not None:
+            seen_git_header = False
+            old_count_text = match.group("old_count")
+            new_count_text = match.group("new_count")
+            parsed_old = int(old_count_text) if old_count_text is not None else 1
+            parsed_new_line = int(match.group("new_start"))
+            parsed_new_rem = int(new_count_text) if new_count_text is not None else 1
+            if parsed_new_rem == 0 or parsed_new_line >= 1:
+                old_remaining = parsed_old
+                new_line = parsed_new_line
+                new_remaining = parsed_new_rem
+    _flush()
+    return {path: (lines if lines else {1}) for path, lines in file_lines.items()}
 
 
 def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
@@ -204,22 +359,64 @@ def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
     findings = payload.get("findings")
     if not isinstance(findings, list):
         raise ValueError("Antigravity CLI verdict findings must be a list")
+    has_blocker = False
     for item in findings:
         if not isinstance(item, Mapping) or set(item.keys()) != _FINDING_KEYS:
             raise ValueError("Antigravity CLI finding entry does not match codeMower.codexAudit.v1 schema")
         sev = item.get("severity")
+        is_blocker = isinstance(sev, str) and sev in _BLOCKING_SEVERITIES
         raw_line = item.get("line")
-        min_line = 1 if sev in ("P0", "P1", "P2") else 0
+        raw_file = item.get("file")
+        min_line = 1 if is_blocker else 0
         if (
             not isinstance(sev, str)
             or sev not in _FINDING_SEVERITIES
             or not isinstance(item.get("title"), str)
-            or not isinstance(item.get("file"), str)
+            or not isinstance(raw_file, str)
+            or (is_blocker and (not raw_file or raw_file != raw_file.strip()))
             or type(raw_line) is not int
             or raw_line < min_line
             or not isinstance(item.get("detail"), str)
         ):
             raise ValueError("Antigravity CLI finding field types violate codeMower.codexAudit.v1 schema")
+        if is_blocker:
+            has_blocker = True
+    if verdict_val == "blocked" and not has_blocker:
+        raise ValueError("Antigravity CLI blocked verdict requires at least one P0-P2 finding")
+
+
+def validate_antigravity_diff_citations(
+    payload: Mapping[str, Any],
+    diff_text: str,
+) -> None:
+    """Reject blocking findings whose file or line falls outside the reviewed diff."""
+
+    findings = payload.get("findings")
+    if not isinstance(findings, list):
+        raise ValueError("Antigravity CLI verdict findings must be a list")
+    blockers = [
+        item for item in findings
+        if isinstance(item, Mapping)
+        and isinstance(item.get("severity"), str)
+        and item.get("severity") in _BLOCKING_SEVERITIES
+    ]
+    if not blockers:
+        return
+    valid_lines = _reviewed_diff_valid_lines(diff_text)
+    for item in blockers:
+        file_path = item.get("file")
+        line_num = item.get("line")
+        if (
+            not isinstance(file_path, str)
+            or not file_path
+            or type(line_num) is not int
+            or file_path not in valid_lines
+            or line_num not in valid_lines[file_path]
+        ):
+            raise ValueError(
+                f"Antigravity CLI blocking finding citation {file_path!r}:{line_num!r} "
+                "is outside the reviewed diff"
+            )
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -370,6 +567,7 @@ def run_antigravity_cli_audit(
         required_help_sentinels=ANTIGRAVITY_HELP_SENTINELS,
         model=resolved_model,
         verdict_validator=validate_codex_audit_verdict_schema,
+        diff_citation_validator=validate_antigravity_diff_citations,
         schema_name="codeMower.codexAudit.v1",
         require_json_envelope=True,
         envelope_parser=parse_antigravity_json_envelope,

@@ -590,6 +590,7 @@ def run_gemini_cli_audit(
     required_help_sentinels: tuple[str, ...] | None = None,
     model: str | None = None,
     verdict_validator: Any = None,
+    diff_citation_validator: Any = None,
     schema_name: str | None = None,
     require_json_envelope: bool = False,
     envelope_parser: Any = None,
@@ -631,6 +632,7 @@ def run_gemini_cli_audit(
         raise ValueError(
             f"{display_name} calibration diff is empty; check --repo-path and --base-ref"
         )
+    reviewed_diff, _, _, _ = _clip_diff(diff, max_diff_bytes)
     prompt, diagnostics = build_prompt(
         repo=repo,
         pr_number=pr_number,
@@ -802,6 +804,11 @@ def run_gemini_cli_audit(
     if verdict_validator is not None and isinstance(parsed_response, Mapping):
         try:
             verdict_validator(parsed_response)
+        except ValueError:
+            parsed_response = None
+    if diff_citation_validator is not None and isinstance(parsed_response, Mapping):
+        try:
+            diff_citation_validator(parsed_response, reviewed_diff)
         except ValueError:
             parsed_response = None
     verdict = _validate_verdict(parsed_response, display_name=display_name)
