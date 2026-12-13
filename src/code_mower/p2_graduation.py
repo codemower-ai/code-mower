@@ -12,7 +12,18 @@ import re
 import subprocess
 from typing import Callable, Collection, Iterable, Protocol, Sequence
 
-from .config import parse_p2_followup_issue
+try:
+    from .config import parse_p2_followup_issue
+except ImportError:  # pragma: no cover - standalone tools/ copy fallback
+    _POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
+    def parse_p2_followup_issue(raw: object, *, field_name: str = "audit.p2_followup_issue") -> str | int:
+        if isinstance(raw, str) and raw == "auto":
+            return "auto"
+        if not isinstance(raw, bool) and isinstance(raw, int) and raw >= 1:
+            return raw
+        if isinstance(raw, str) and _POS_INT_RE.fullmatch(raw):
+            return int(raw, 10)
+        raise ValueError(f"{field_name} must be 'auto' or a positive integer issue number")
 from .file_locks import exclusive_file_lock
 from .p2_cap import (
     P2_FOLLOWUP_LABEL, P2CapEvaluation, P2FollowupFinding, _SAFE_REPO_SLUG_RE,
@@ -181,7 +192,7 @@ def execute_p2_graduation(
                 canonical = io.find_open_followup_issue(repo_slug, label=P2_FOLLOWUP_LABEL)
                 if canonical is not None and _check_int(canonical, "followup_issue", min_value=1) < issue_number:
                     duplicate_number, issue_number, created_issue = issue_number, canonical, False
-                    if callable(close_fn := getattr(io, "close_issue", None)):
+                    if callable(close_fn := getattr(io, "close_issue", None)) and not io.list_issue_comments(repo_slug, duplicate_number):
                         close_fn(repo_slug, duplicate_number, comment=f"Closing duplicate follow-up tracker; converged on {repo_slug}#{canonical}.")
         else:
             issue_number = followup_target

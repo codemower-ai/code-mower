@@ -7,7 +7,7 @@ on:
   issue_comment:
     types: [created, edited, deleted]
   workflow_run:
-    workflows: ["Code Mower Local CLI Audits"]
+    workflows: ["Code Mower Local CLI Audits"] # __CODE_MOWER_GATE_WORKFLOW_RUN_WORKFLOWS__
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -20,6 +20,7 @@ on:
 
 permissions:
   actions: read
+  checks: read
   contents: read
   issues: write
   pull-requests: write
@@ -40,6 +41,7 @@ env:
   CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE: {% raw %}${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}{% endraw %}
   CODE_MOWER_AUTHOR_EXCLUSION_JSON: __AUTHOR_EXCLUSION_JSON__
   CODE_MOWER_GATE_LANES_JSON: __GATE_LANES_JSON__
+  CODE_MOWER_P2_CAP_JSON: __P2_CAP_JSON__
 
 jobs:
   gate:
@@ -116,6 +118,8 @@ jobs:
       - name: Publish Code Mower gate status
         env:
           GH_TOKEN: {% raw %}${{ steps.app-token.outputs.token || github.token }}{% endraw %}
+          GITHUB_TOKEN: {% raw %}${{ github.token }}{% endraw %}
+          GATE_APP_TOKEN_ACTIVE: {% raw %}${{ steps.app-token.outputs.token != '' && 'true' || 'false' }}{% endraw %}
           CODE_MOWER_GATE_AUTOMERGE_TOKEN: {% raw %}${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}{% endraw %}
           PR_NUMBER: {% raw %}${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number }}{% endraw %}
           HEAD_SHA: {% raw %}${{ github.event.pull_request.head.sha || github.event.inputs.head_sha }}{% endraw %}
@@ -326,6 +330,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           then
             gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/timeline?per_page=100" > "${events_file}"
           fi
+          AUDIT_RUNS_FETCH_FAILED="false"
           if python3 - "${workflow_runs_file}" <<'PY'
           import json
           import os
@@ -450,8 +455,10 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               json.dump(entries, handle)
           PY
           else
+            AUDIT_RUNS_FETCH_FAILED="true"
             printf '[]' > "${audit_runs_file}"
           fi
+          export AUDIT_RUNS_FETCH_FAILED
 
           eval "$(
             python3 - "${labels_file}" "${comments_file}" "${events_file}" "${pr_file}" "${audit_runs_file}" <<'PY'
@@ -776,7 +783,25 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           elif gate_override_label and gate_override_label in labels:
               emit("success", "owner gate override")
           elif blocked:
-              emit("failure", "blocked audit: " + ", ".join(blocked))
+              required = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get("author_lane") or ln.get("id") or ""))]
+              grad_lanes = [ln for ln in lanes if ln in required or latest_current_verdict(ln) == "blocked"]
+              in_flight = in_flight_lanes(grad_lanes)
+              audit_runs_failed = os.environ.get("AUDIT_RUNS_FETCH_FAILED", "").lower() == "true"
+              missing_nb = [ln for ln in required if latest_current_verdict(ln) != "blocked" and (str(ln.get("done") or "") not in labels or latest_current_verdict(ln) != "done")]
+              p2_dec, raw_p2 = None, os.environ.get("CODE_MOWER_P2_CAP_JSON", "").strip()
+              if raw_p2 and required and not in_flight and not audit_runs_failed and not missing_nb:
+                  try:
+                      try:
+                          from tools import p2_gate_bridge
+                      except ImportError:
+                          if not os.path.islink("src/code_mower/p2_gate_bridge.py") and os.path.isfile("src/code_mower/p2_gate_bridge.py") and "src" not in sys.path:
+                              sys.path.append("src")
+                          from code_mower import p2_gate_bridge
+                      cids = {str(ln.get("id") or ""): d.comment_id for ln in lanes if ln.get("id") and (d := latest_current_verdict_detail(ln)) is not None}
+                      p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=os.environ["GITHUB_REPOSITORY"], pr_number=int(pr_number), head_sha=head_sha, lanes=lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_comment_author, p2_cap_json=raw_p2, decision_authorities=tuple(decision_authorities), current_verdict_comment_ids=cids, gate_context=os.environ.get("CODE_MOWER_GATE_CONTEXT", "code-mower/gate"))
+                  except Exception:
+                      p2_dec = None
+              emit(p2_dec.gate_state, p2_dec.gate_description) if p2_dec is not None else emit("failure", "blocked audit: " + ", ".join(blocked))
           else:
               excluded_builder = builder_matches[0] if builder_matches else ""
               required = [

@@ -25,12 +25,13 @@ DEFAULT_AUTHOR_ENV_VARS: tuple[str, ...] = ("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_B
 DEFAULT_WORKFLOW_RUN_WORKFLOWS: tuple[str, ...] = ("Code Mower Local CLI Audits",)
 ALLOWED_REUSABLE_GATE_SECRETS: tuple[str, ...] = (
     "CODE_MOWER_GATE_AUTOMERGE_TOKEN",
+    "CODE_MOWER_GATE_CHECKS_TOKEN",
     "DISPATCH_TOKEN",
     "CODE_MOWER_APP_ID",
     "CODE_MOWER_APP_PRIVATE_KEY",
 )
 _APP_SECRET_KEYS: tuple[str, ...] = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY")
-_NON_APP_SECRET_KEYS: tuple[str, ...] = ("CODE_MOWER_GATE_AUTOMERGE_TOKEN", "DISPATCH_TOKEN")
+_NON_APP_SECRET_KEYS: tuple[str, ...] = ("CODE_MOWER_GATE_AUTOMERGE_TOKEN", "CODE_MOWER_GATE_CHECKS_TOKEN", "DISPATCH_TOKEN")
 _STANDARD_APP_TOKEN_PERMISSIONS: dict[str, str] = {
     "permission-actions": "read",
     "permission-contents": "read",
@@ -38,8 +39,16 @@ _STANDARD_APP_TOKEN_PERMISSIONS: dict[str, str] = {
     "permission-pull-requests": "write",
     "permission-statuses": "write",
 }
+_LEGACY_GATE_PERMISSIONS: dict[str, str] = {
+    "actions": "read",
+    "contents": "read",
+    "issues": "write",
+    "pull-requests": "write",
+    "statuses": "write",
+}
 _STANDARD_GATE_PERMISSIONS: dict[str, str] = {
     "actions": "read",
+    "checks": "read",
     "contents": "read",
     "issues": "write",
     "pull-requests": "write",
@@ -55,6 +64,7 @@ _STANDARD_STANDALONE_JSON_ENV_KEYS = frozenset(
     {
         "CODE_MOWER_AUTHOR_EXCLUSION_JSON",
         "CODE_MOWER_GATE_LANES_JSON",
+        "CODE_MOWER_P2_CAP_JSON",
     }
 )
 _STANDARD_STANDALONE_CONFIG_ENV_KEYS = frozenset(
@@ -587,6 +597,24 @@ def _extract_workflow_run_workflows(
     return _validate_workflow_run_workflows(wr["workflows"])
 
 
+_CHECKS_TOKEN_MIN_SEMVER = (1, 11, 0)
+_SEMVER_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
+_FULL_SHA_REF_RE = re.compile(r"^[0-9a-f]{40}\Z")
+
+
+def reusable_ref_supports_checks_token(ref: str) -> bool:
+    """Return True only for SemVer tags >= v1.11.0 known to declare CODE_MOWER_GATE_CHECKS_TOKEN."""
+    if match := _SEMVER_TAG_RE.fullmatch(ref.strip()):
+        return tuple(int(part) for part in match.groups()) >= _CHECKS_TOKEN_MIN_SEMVER
+    return False
+
+
+def _reusable_ref_allows_explicit_checks_token(ref: str) -> bool:
+    """Return True for SemVer tags >= v1.11.0 or 40-hex commit SHAs (rejecting known pre-v1.11 tags)."""
+    stripped = ref.strip()
+    return reusable_ref_supports_checks_token(stripped) or bool(_FULL_SHA_REF_RE.fullmatch(stripped))
+
+
 def render_thin_gate_caller_workflow(
     *,
     reusable_ref: str,
@@ -600,6 +628,7 @@ def render_thin_gate_caller_workflow(
     fill_default_app_secrets: bool = False,
     author_inputs: Mapping[str, str] | None = None,
     workflow_run_workflows: Sequence[str] = DEFAULT_WORKFLOW_RUN_WORKFLOWS,
+    include_checks_token: bool = False,
 ) -> str:
     """Render a compact caller `.github/workflows/code-mower-gate.yml` delegating to `workflow_call`."""
     pinned_ref = validate_reusable_ref(reusable_ref)
@@ -650,14 +679,24 @@ def render_thin_gate_caller_workflow(
         author_lines = "".join(rendered_author_lines)
     else:
         author_lines = f"      audit_bot_authors_json: {authors_expr}\n"
+    checks_auto = reusable_ref_supports_checks_token(pinned_ref)
+    checks_explicit = _reusable_ref_allows_explicit_checks_token(pinned_ref)
     if preserved_secrets is not None:
-        secret_pairs: list[tuple[str, str]] = [
-            (key, preserved_secrets[key])
-            for key in _NON_APP_SECRET_KEYS
-            if key in preserved_secrets
-        ]
+        secret_pairs: list[tuple[str, str]] = []
+        for key in _NON_APP_SECRET_KEYS:
+            if key == "CODE_MOWER_GATE_CHECKS_TOKEN":
+                if key in preserved_secrets and checks_explicit:
+                    secret_pairs.append((key, preserved_secrets[key]))
+                elif include_checks_token and checks_auto:
+                    secret_pairs.append((key, f"${{{{ secrets.{key} }}}}"))
+            elif key in preserved_secrets:
+                secret_pairs.append((key, preserved_secrets[key]))
     else:
-        secret_pairs = [(key, f"${{{{ secrets.{key} }}}}") for key in _NON_APP_SECRET_KEYS]
+        secret_pairs = [
+            (key, f"${{{{ secrets.{key} }}}}")
+            for key in _NON_APP_SECRET_KEYS
+            if key != "CODE_MOWER_GATE_CHECKS_TOKEN" or (include_checks_token and checks_auto)
+        ]
     if validated_app is not False:
         for key in _APP_SECRET_KEYS:
             if preserved_secrets is not None and not fill_default_app_secrets:
@@ -703,7 +742,7 @@ def _validate_gate_permissions(
     parsed: Mapping[str, Any], *, jobs_to_check: Sequence[Mapping[str, Any]]
 ) -> None:
     def _check_perm_map(raw: Any, scope: str) -> None:
-        if not isinstance(raw, Mapping) or {str(k): v for k, v in raw.items()} != _STANDARD_GATE_PERMISSIONS:
+        if not isinstance(raw, Mapping) or {str(k): v for k, v in raw.items()} not in (_STANDARD_GATE_PERMISSIONS, _LEGACY_GATE_PERMISSIONS):
             raise ValueError(
                 f"existing gate workflow has custom {scope} permissions that differ from the standard gate; reconcile manually"
             )
@@ -840,6 +879,8 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             raw_secrets = job["secrets"]
             try:
                 detected_secrets = _validate_secrets_map(raw_secrets)
+                if "CODE_MOWER_GATE_CHECKS_TOKEN" in detected_secrets and not _reusable_ref_allows_explicit_checks_token(reusable_ref):
+                    invalid_secrets = True
             except ValueError:
                 invalid_secrets = True
         detected_author_inputs: dict[str, str] = {}

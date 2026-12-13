@@ -1844,6 +1844,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/p2_gate_bridge.py",
+      "target": "src/code_mower/p2_gate_bridge.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/p2_graduation.py",
       "target": "src/code_mower/p2_graduation.py"
     },
