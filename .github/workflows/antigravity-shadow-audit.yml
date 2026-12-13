@@ -268,8 +268,8 @@ jobs:
           fi
 
           if [ -z "${status_override}" ]; then
-            started_epoch="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
-            command_guard="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+            started_epoch="$("${SUPPORT_PATH}/scripts/dev-python" -c 'import time; print(f"{time.monotonic():.3f}")')"
+            command_guard="$("${SUPPORT_PATH}/scripts/dev-python" -c 'import secrets; print(secrets.token_hex(32))')"
             echo "::stop-commands::${command_guard}"
             audit_exit=0
             "${SUPPORT_PATH}/tools/run_antigravity_audit_pr.sh" \
@@ -280,7 +280,7 @@ jobs:
               --timeout "${timeout_seconds}" \
               --json > "${raw_result}" 2> "${raw_stderr}" || audit_exit=$?
             echo "::${command_guard}::"
-            elapsed_seconds="$(python3 -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.2f}")' "${started_epoch}")"
+            elapsed_seconds="$("${SUPPORT_PATH}/scripts/dev-python" -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.2f}")' "${started_epoch}")"
 
             if gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" > "${live_pr_file}" 2>/dev/null; then
               post_merge_sha="$(jq -r '.merge_commit_sha // ""' "${live_pr_file}")"
@@ -307,7 +307,7 @@ jobs:
             --agy-version "${agy_version}" \
             --plugins "${plugin_count}" \
             --mcps "${mcp_count}" \
-            --hooks "${hook_count}"
+            --hooks "${hook_count}" || echo "::warning::Unable to write Antigravity shadow telemetry (Python 3.12+ unavailable)."
           exit 0
 
       - name: Upload shadow telemetry artifact
