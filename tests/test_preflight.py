@@ -1138,6 +1138,12 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual((rc_dc, dc_rep["verdict"], dc_rep["status"], dc_rep["policy_compliance"]["peers_evaluated_locally"]), (1, "blocked", "insufficient_context", 0))
             # Unicode line separators inside patch lines must not spoof diff headers in _diff_omits_before_image.
             self.assertFalse(preflight._diff_omits_before_image("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n+x = '\u2028diff --git a/b b/b\u2028Binary files a/b and b/b differ'\n"))
+            # Custom runner= path also enforces Antigravity diff-citation validation at normalization boundary.
+            rc_bad_cite, out_bad_cite, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"],
+                runner=lambda _req: {"verdict": "blocked", "findings": [{"severity": "p1", "file": "unchanged.py", "line": 1, "title": "Bogus citation"}]},
+            )
+            self.assertEqual((rc_bad_cite, json.loads(out_bad_cite)["error_code"]), (2, "INVALID_RUNNER_OUTPUT"))
             # Environment-provided GIT_ALTERNATE_OBJECT_DIRECTORIES (including Git C-escaped spaces) works natively.
             alt_base = _init_repo(Path(tmp) / "alt base", add_feature_commit=False)
             alt_clone = Path(tmp) / "alt-clone"

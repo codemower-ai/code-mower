@@ -144,7 +144,7 @@ def _collect_commits_with_root(
     path = Path(repo_root).expanduser().resolve()
     if not path.is_dir():
         raise ReplayError("GIT_ERROR", "repository path does not exist or is not a directory")
-    top_text = _git(path, ("rev-parse", "--show-toplevel"), fail_msg="current directory is not a git repository")[0].decode("utf-8", errors="replace").rstrip("\r\n")
+    top_text = os.fsdecode(_git(path, ("rev-parse", "--show-toplevel"), fail_msg="current directory is not a git repository")[0].rstrip(b"\r\n"))
     if not top_text:
         raise ReplayError("GIT_ERROR", "current directory is not a git repository")
     top = Path(top_text).resolve()
@@ -163,7 +163,7 @@ def _collect_commits_with_root(
     tip = _git(top, ("rev-parse", "--verify", "--end-of-options", f"{safe_ref}^{{commit}}"), fail_msg=f"git ref {safe_ref!r} did not resolve to a commit", fail_code="INVALID_REF")[0].decode("utf-8", errors="replace").strip().lower()
     if sha_re.fullmatch(tip) is None:
         raise ReplayError("INVALID_REF", f"git ref {safe_ref!r} did not resolve to a commit")
-    obj_dir = _git(top, ("rev-parse", "--path-format=absolute", "--git-path", "objects"), fail_msg="unable to locate git object directory")[0].decode("utf-8", errors="replace").rstrip("\r\n")
+    obj_dir = os.fsdecode(_git(top, ("rev-parse", "--path-format=absolute", "--git-path", "objects"), fail_msg="unable to locate git object directory")[0].rstrip(b"\r\n"))
     log_raw, _ = _git(top, ("log", "--first-parent", "--no-show-signature", "--no-color", "--format=%H%x1f%P%x1f%s%x00", "-n", str(count), "--end-of-options", tip, "--"), fail_msg="failed to read recent git commit log")
 
     commits: list[ReplayCommit] = []

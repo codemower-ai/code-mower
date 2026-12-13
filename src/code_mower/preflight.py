@@ -1160,6 +1160,7 @@ def normalize_lane_result(
     raw_findings = raw_result["findings"]
 
     prepared: list[dict[str, Any]] = []
+    citation_findings: list[dict[str, Any]] = []
     blocking_count = 0
     threshold = FAIL_ON_RANKS[fail_on]
     for item in raw_findings or ():
@@ -1170,6 +1171,7 @@ def normalize_lane_result(
             raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} returned unsupported finding severity")
         if audit_publication.FINDING_SEVERITY_RANK[severity] <= threshold:
             blocking_count += 1
+        citation_findings.append({"severity": severity, "file": item.get("file"), "line": item.get("line")})
         safe_file = audit_publication.sanitize_finding_file(item.get("file"))
         safe_title = audit_publication.sanitize_finding_title(item.get("title"))
         raw_id = item.get("finding_id")
@@ -1181,6 +1183,12 @@ def normalize_lane_result(
         raw_line = item.get("line", 0)
         line = raw_line if type(raw_line) is int and 0 <= raw_line <= audit_publication.MAX_FINDING_LINE else 0
         prepared.append({"finding_id": finding_id, "severity": severity, "file": safe_file, "line": line, "title": safe_title})
+
+    if lane == "antigravity" and diff_text is not None:
+        try:
+            antigravity_cli_audit_pr.validate_antigravity_diff_citations({"findings": citation_findings}, diff_text)
+        except ValueError as exc:
+            raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} emitted invalid diff citations: {exc}") from exc
 
     sanitized, findings_total, findings_truncated = audit_publication.extract_sanitized_findings_with_metadata(
         {"verdict": raw_verdict.upper(), "findings": prepared}
