@@ -4056,11 +4056,25 @@ def _validate_existing_workflow_against_target(
             builders_explicit=builders_explicit,
             default_cron=default_crons.get(Path(rel_path).name),
         )
-        if structural_diffs == ["job 'gate' with"] and is_thin_pin and (yaml_mod := _load_yaml_module()) is not None:
-            ex_with = (_safe_load_yaml(yaml_mod, existing).get("jobs") or {}).get("gate", {}).get("with") or {}
-            gen_with = (_safe_load_yaml(yaml_mod, target_rendered).get("jobs") or {}).get("gate", {}).get("with") or {}
-            if {k: v for k, v in ex_with.items() if k != "runtime_ref"} == {k: v for k, v in gen_with.items() if k != "runtime_ref"}:
-                structural_diffs = []
+        if is_thin_pin and set(structural_diffs) <= {"job 'gate' with", "job 'gate' secrets"} and (yaml_mod := _load_yaml_module()) is not None:
+            ex_gate = ((_safe_load_yaml(yaml_mod, existing) or {}).get("jobs") or {}).get("gate") or {}
+            gen_gate = ((_safe_load_yaml(yaml_mod, target_rendered) or {}).get("jobs") or {}).get("gate") or {}
+            if isinstance(ex_gate, dict) and isinstance(gen_gate, dict):
+                ex_with, gen_with = ex_gate.get("with") or {}, gen_gate.get("with") or {}
+                ex_sec, gen_sec = ex_gate.get("secrets") or {}, gen_gate.get("secrets") or {}
+                with_ok = "job 'gate' with" not in structural_diffs or (
+                    isinstance(ex_with, dict) and isinstance(gen_with, dict)
+                    and {k: v for k, v in ex_with.items() if k != "runtime_ref"} == {k: v for k, v in gen_with.items() if k != "runtime_ref"}
+                )
+                default_checks_secret = "${{ secrets.CODE_MOWER_GATE_CHECKS_TOKEN }}"
+                sec_ok = "job 'gate' secrets" not in structural_diffs or (
+                    isinstance(ex_sec, dict) and isinstance(gen_sec, dict)
+                    and ex_sec.get("CODE_MOWER_GATE_CHECKS_TOKEN") in {None, default_checks_secret}
+                    and gen_sec.get("CODE_MOWER_GATE_CHECKS_TOKEN") in {None, default_checks_secret}
+                    and {k: v for k, v in ex_sec.items() if k != "CODE_MOWER_GATE_CHECKS_TOKEN"} == {k: v for k, v in gen_sec.items() if k != "CODE_MOWER_GATE_CHECKS_TOKEN"}
+                )
+                if with_ok and sec_ok:
+                    structural_diffs = []
         if structural_diffs:
             raise UpgradeError(
                 f"cannot overwrite customized workflow configuration ({', '.join(structural_diffs)}) in {rel_path}; reconcile manually or pass --replace-workflows",

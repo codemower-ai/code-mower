@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 1.10.0
-previous_version: 1.9.0
-previous_wheel_sha256: 1c76492fb9133db2130d0c8d40041614353873a2a0847b8f9ff4b825f7e911d6
-tag: v1.10.0
-package_spec: code-mower==1.10.0
+version: 1.11.0
+previous_version: 1.10.0
+previous_wheel_sha256: 1504cd4292c75325874d4fbb09dc3783f161beb811163e660e8d958433b168e9
+tag: v1.11.0
+package_spec: code-mower==1.11.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v110-release-notes.md
-  qualification: docs/v110-qualification.md
-  runbook: docs/v110-release-runbook.md
+  notes: docs/v1110-release-notes.md
+  qualification: docs/v1110-qualification.md
+  runbook: docs/v1110-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -34,6 +34,12 @@ required_modules:
   - upgrade.py
   - agent_rules.py
   - delta_audit.py
+  - delta_envelope.py
+  - delta_prompt.py
+  - p2_cap.py
+  - p2_graduation.py
+  - p2_gate_bridge.py
+  - companion.py
   - policy_profiles.py
   - execution_sandbox.py
   - replay.py
@@ -64,9 +70,9 @@ required_modules:
   - templates/upgrade_workflow_baselines.json
   - templates/workflows/code-mower-thin.yml.j2
 required_docs:
-  - docs/v110-release-notes.md
-  - docs/v110-qualification.md
-  - docs/v110-release-runbook.md
+  - docs/v1110-release-notes.md
+  - docs/v1110-qualification.md
+  - docs/v1110-release-runbook.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md
   - docs/github-app-setup.md
