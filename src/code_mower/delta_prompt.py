@@ -571,11 +571,9 @@ def _extract_comment_finding_details(body: str) -> dict[str, str]:
     return {fid: cleaned for fid, raw in raw_details.items() if (cleaned := sanitize_prior_finding_detail(raw))}
 
 
-def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str]) -> bool:
-    """Return True only when every prior blocking ID has an explicit RESOLVED line and none is STILL_OPEN/UNVERIFIED."""
-    expected = {fid for fid in prior_finding_ids if isinstance(fid, str) and fid}
-    if not isinstance(review_text, str) or not review_text or not expected:
-        return False
+def _parse_prior_blocker_dispositions(review_text: object) -> tuple[set[str], set[str]] | None:
+    if not isinstance(review_text, str) or not review_text:
+        return None
     resolved: set[str] = set()
     unresolved: set[str] = set()
     in_fence = False
@@ -594,7 +592,30 @@ def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: It
             resolved.add(fid)
         else:
             unresolved.add(fid)
+    return resolved, unresolved
+
+
+def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str]) -> bool:
+    """Return True only when every prior blocking ID has an explicit RESOLVED line and none is STILL_OPEN/UNVERIFIED."""
+    expected = {fid for fid in prior_finding_ids if isinstance(fid, str) and fid}
+    parsed = _parse_prior_blocker_dispositions(review_text)
+    if not expected or parsed is None:
+        return False
+    resolved, unresolved = parsed
     return not unresolved and expected.issubset(resolved)
+
+
+def prior_blockers_accounted_for_in_blocked_delta(
+    review_text: object, prior_finding_ids: Iterable[str], current_blocking_finding_ids: Iterable[str],
+) -> bool:
+    """Return True only when every prior blocking ID is explicitly RESOLVED (with no STILL_OPEN/UNVERIFIED) or carried forward in current blocking findings."""
+    expected = {fid for fid in prior_finding_ids if isinstance(fid, str) and fid}
+    carried = {fid for fid in current_blocking_finding_ids if isinstance(fid, str) and fid}
+    parsed = _parse_prior_blocker_dispositions(review_text)
+    if not expected or parsed is None:
+        return False
+    resolved, unresolved = parsed
+    return all((fid in carried) or (fid in resolved and fid not in unresolved) for fid in expected)
 
 
 def _has_submodule_delta(
