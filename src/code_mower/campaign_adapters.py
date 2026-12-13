@@ -68,6 +68,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from code_mower import antigravity_cli_audit_pr as code_mower_antigravity_cli
     from code_mower import gemini_cli_audit_pr as code_mower_gemini_cli
     from code_mower import muse_cli_audit_pr as code_mower_muse_cli
     from code_mower.migration_install import PACKAGE_INSTALL_FAILURE_REASONS
@@ -89,6 +90,7 @@ if __package__ in {None, ""}:
         validate_adoption_result_payload,
     )
 else:
+    from . import antigravity_cli_audit_pr as code_mower_antigravity_cli
     from . import gemini_cli_audit_pr as code_mower_gemini_cli
     from . import muse_cli_audit_pr as code_mower_muse_cli
     from .migration_install import PACKAGE_INSTALL_FAILURE_REASONS
@@ -1694,7 +1696,11 @@ def run_campaign_adapter(
                     return _fail(provider, readiness["message"])
                 prompt_path = workspace_dir / "campaign.prompt-input.txt"
                 prompt_path.write_text(prompt, encoding="utf-8")
-                agy_model = model or _first_env_value(ANTIGRAVITY_MODEL_ENV_NAMES)
+                agy_model = (
+                    model
+                    or _first_env_value(ANTIGRAVITY_MODEL_ENV_NAMES)
+                    or code_mower_antigravity_cli.DEFAULT_ANTIGRAVITY_MODEL
+                )
                 argv = build_antigravity_argv(
                     agy_bin=resolved_bin,
                     workspace_dir=str(workspace_dir),

@@ -217,11 +217,20 @@ def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
             raise ValueError("Antigravity CLI finding field types violate codeMower.codexAudit.v1 schema")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Antigravity CLI JSON output contained duplicate key: {key!r}")
+        obj[key] = value
+    return obj
+
+
 def parse_antigravity_json_envelope(raw_stdout: str) -> dict[str, Any]:
     """Parse `agy --output-format json` stdout and fail closed on error or schema mismatch."""
 
     try:
-        envelope = json.loads(raw_stdout)
+        envelope = json.loads(raw_stdout, object_pairs_hook=_reject_duplicate_json_keys)
     except ValueError as exc:
         raise ValueError("Antigravity CLI returned invalid JSON output") from exc
     if not isinstance(envelope, dict):
@@ -334,6 +343,7 @@ def run_antigravity_cli_audit(
         verdict_validator=validate_codex_audit_verdict_schema,
         schema_name="codeMower.codexAudit.v1",
         require_json_envelope=True,
+        envelope_parser=parse_antigravity_json_envelope,
         session_settings=ANTIGRAVITY_SESSION_SETTINGS_OBJECT,
     )
 

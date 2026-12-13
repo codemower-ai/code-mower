@@ -592,6 +592,7 @@ def run_gemini_cli_audit(
     verdict_validator: Any = None,
     schema_name: str | None = None,
     require_json_envelope: bool = False,
+    envelope_parser: Any = None,
     session_settings: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     pr_meta = fetch_pull_request(repo, pr_number, token=github_token)
@@ -758,7 +759,17 @@ def run_gemini_cli_audit(
     response_text = completed.stdout
     parsed_response: Mapping[str, Any] | None = None
     envelope_failed = False
-    if require_json_envelope:
+    if envelope_parser is not None:
+        if completed.returncode != 0:
+            envelope_failed = True
+        else:
+            try:
+                raw_structured = envelope_parser(completed.stdout)
+                response_text = json.dumps(raw_structured, sort_keys=True)
+                parsed_response = raw_structured
+            except (ValueError, RuntimeError):
+                envelope_failed = True
+    elif require_json_envelope:
         if (
             completed.returncode != 0
             or raw_payload is None

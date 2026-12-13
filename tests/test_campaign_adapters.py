@@ -1027,6 +1027,11 @@ class AdapterTransportTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIsNone(seen["prompt"])
         self.assertIn("--print-timeout", seen["argv"])
+        self.assertIn("--model", seen["argv"])
+        self.assertEqual(
+            seen["argv"][seen["argv"].index("--model") + 1],
+            campaign_adapters.code_mower_antigravity_cli.DEFAULT_ANTIGRAVITY_MODEL,
+        )
         self.assertEqual(seen["timeout"], 870)
         self.assertTrue(output.is_file())
 

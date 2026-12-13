@@ -452,6 +452,12 @@ Usage of agy:
         ):
             with self.assertRaises(ValueError):
                 antigravity_cli_audit_pr.parse_antigravity_json_envelope(json.dumps(bad_env))
+        for dup_json in (
+            '{"status": "ERROR", "status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "verdict": "pass", "summary": "ok", "findings": []}}',
+        ):
+            with self.assertRaises(ValueError):
+                antigravity_cli_audit_pr.parse_antigravity_json_envelope(dup_json)
 
 
 if __name__ == "__main__":
