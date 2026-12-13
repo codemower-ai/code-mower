@@ -196,6 +196,17 @@ def collect_recent_commits(repo_root: Path | str, *, last: int = DEFAULT_LAST, r
     return _collect_commits_with_root(repo_root, last=last, ref=ref, max_diff_bytes=max_diff_bytes)[2]
 
 
+def _validate_replay_citations(parsed: Mapping[str, Any], diff_text: str, *, lane: str) -> Mapping[str, Any]:
+    try:
+        preflight.antigravity_cli_audit_pr.validate_antigravity_diff_citations(parsed, diff_text)
+    except ValueError as exc:
+        raise preflight.PreflightError(
+            "INVALID_RUNNER_OUTPUT",
+            f"replay lane {lane} returned blocking finding citation outside the reviewed diff",
+        ) from exc
+    return parsed
+
+
 def default_replay_lane_runner(request: preflight.PreflightLaneRequest) -> Mapping[str, Any]:
     """Run local read-only reviewer CLI in an isolated empty temp dir (never touches source .git)."""
     if not preflight.VERDICT_SCHEMA_PATH.is_file():
@@ -216,9 +227,10 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest) -> Mappi
             if out_path.stat().st_size > preflight.MAX_RUNNER_OUTPUT_BYTES:
                 raise preflight.PreflightError("INVALID_RUNNER_OUTPUT", "replay lane codex output exceeded size limit")
             try:
-                return preflight._parse_json_object(out_path.read_bytes().decode("utf-8"), lane="codex")
+                parsed = preflight._parse_json_object(out_path.read_bytes().decode("utf-8"), lane="codex")
             except (OSError, UnicodeDecodeError) as exc:
                 raise preflight.PreflightError("INVALID_RUNNER_OUTPUT", "replay lane codex emitted unreadable or non-UTF-8 output") from exc
+            return _validate_replay_citations(parsed, request.diff_text, lane="codex")
         if request.lane == "claude":
             cli = preflight._resolve_cli("CLAUDE_CLI_PATH", "claude")
             env, _ = preflight.clean_claude_cli_env(os.environ, unset_github_tokens=True, scrub_auth_overrides=True)
@@ -234,7 +246,8 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest) -> Mappi
             if env_obj.get("is_error"):
                 raise preflight.PreflightError("RUNNER_FAILED", "claude replay lane reported an error envelope")
             res = env_obj.get("structured_output") if isinstance(env_obj.get("structured_output"), dict) else env_obj.get("result")
-            return res if isinstance(res, dict) else (preflight._parse_json_object(res, lane="claude") if isinstance(res, str) else env_obj)
+            parsed = res if isinstance(res, dict) else (preflight._parse_json_object(res, lane="claude") if isinstance(res, str) else env_obj)
+            return _validate_replay_citations(parsed, request.diff_text, lane="claude")
         if request.lane == "antigravity":
             return preflight.run_antigravity_lane_subprocess(
                 request,
@@ -252,7 +265,8 @@ def _build_prompt(commit: ReplayCommit, lane: str) -> str:
     except (OSError, ValueError):
         doctrine = ""
     hdr = f"You are running a read-only local {lane} retroactive diff-only replay audit for {commit.base_sha[:12]}..{commit.sha[:12]}.\n{preflight.ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION}Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
-    return f"{hdr}\n{doctrine}\n\n```diff\n{commit.diff_text}\n```\n" if doctrine else f"{hdr}\n```diff\n{commit.diff_text}\n```\n"
+    diff_block = preflight.format_untrusted_diff_block(commit.diff_text)
+    return f"{hdr}\n{doctrine}\n\n{diff_block}" if doctrine else f"{hdr}\n{diff_block}"
 
 def _match_cross_vendor(claude_items: Sequence[Mapping[str, Any]], codex_items: Sequence[Mapping[str, Any]]) -> tuple[int, int, int]:
     def _dedup(items: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -324,9 +338,12 @@ def run_replay(
         for ln in selected:
             req = preflight.PreflightLaneRequest(ln, c.base_sha, c.base_sha, c.sha, c.diff_text, {"files": len(c.files), "diff_bytes": c.diff_bytes}, _build_prompt(c, ln), top, timeout_seconds, diff_incomplete_reason=diff_incomplete_reason)
             try:
+                raw_res = invoke(req)
+                if include_pairwise and isinstance(raw_res, Mapping):
+                    _validate_replay_citations(raw_res, c.diff_text, lane=ln)
                 payload, full_findings = preflight.normalize_lane_result(
                     ln,
-                    invoke(req),
+                    raw_res,
                     fail_on="P2",
                     diff_text=c.diff_text,
                     diff_incomplete_reason=diff_incomplete_reason,

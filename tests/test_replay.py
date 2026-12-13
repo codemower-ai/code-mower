@@ -346,20 +346,35 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual((cmd[cmd.index("--output-format") + 1], cmd[cmd.index("--model") + 1]), ("json", "gemini-4-neon-high"))
             self.assertNotEqual(Path(str(captured["cwd"])).resolve(), repo.resolve())
 
-            # Pairwise cross-vendor comparison for 2-lane and 3-lane Antigravity replays.
+            # Pairwise cross-vendor comparison for 2-lane and 3-lane Antigravity replays,
+            # validating citations uniformly across all lanes.
+            (repo / "multi.py").write_text("".join(f"line_{i} = {i}\n" for i in range(1, 101)), encoding="utf-8")
+            _git(repo, "add", "multi.py")
+            _git(repo, "commit", "-m", "add 100-line fixture for pairwise replay")
+
             def multi_runner(req: preflight.PreflightLaneRequest) -> dict:
                 if req.lane == "claude":
-                    return {"verdict": "blocked", "findings": [{"severity": "P1", "file": "big.txt", "line": 10, "title": "Shared with AGY"}]}
+                    return {"verdict": "blocked", "findings": [{"severity": "P1", "file": "multi.py", "line": 10, "title": "Shared with AGY"}]}
                 if req.lane == "antigravity":
                     return {"verdict": "blocked", "findings": [
-                        {"severity": "P1", "file": "big.txt", "line": 12, "title": "Shared with Claude"},
-                        {"severity": "P2", "file": "big.txt", "line": 40, "title": "AGY unique"},
+                        {"severity": "P1", "file": "multi.py", "line": 12, "title": "Shared with Claude"},
+                        {"severity": "P2", "file": "multi.py", "line": 40, "title": "AGY unique"},
                     ]}
-                return {"verdict": "blocked", "findings": [{"severity": "P1", "file": "big.txt", "line": 80, "title": "Codex unique"}]}
+                return {"verdict": "blocked", "findings": [{"severity": "P1", "file": "multi.py", "line": 80, "title": "Codex unique"}]}
 
             rep2 = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=multi_runner)
             self.assertEqual((rep2.cross_vendor["comparable_commits"], rep2.cross_vendor["both"], rep2.cross_vendor["claude_only"], rep2.cross_vendor["antigravity_only"]), (1, 1, 0, 1))
             self.assertEqual(rep2.cross_vendor["pairs"]["antigravity_vs_claude"], {"comparable_commits": 1, "both": 1, "antigravity_only": 1, "claude_only": 0})
+            # Out-of-diff citation from Claude in pairwise replay fails closed as INVALID_RUNNER_OUTPUT rather than skewing counts.
+            rep_bad_cite = replay.run_replay(
+                repo,
+                last=1,
+                lanes=("claude", "antigravity"),
+                runner=lambda req: {"verdict": "blocked", "findings": [{"severity": "P1", "file": "missing.py", "line": 10, "title": "Bad cite"}]} if req.lane == "claude" else multi_runner(req),
+            )
+            self.assertEqual((rep_bad_cite.commits_errored, rep_bad_cite.cross_vendor["comparable_commits"]), (1, 0))
+            claude_bad_row = next(ln for ln in rep_bad_cite.commits[0]["lanes"] if ln["lane"] == "claude")
+            self.assertEqual((claude_bad_row["status"], claude_bad_row["error_code"]), ("error", "INVALID_RUNNER_OUTPUT"))
             rep3 = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=multi_runner)
             self.assertEqual((rep3.cross_vendor["comparable_commits"], rep3.cross_vendor["comparison_mode"]), (1, "pairwise"))
             self.assertEqual(rep3.cross_vendor["pairs"]["antigravity_vs_claude"], {"comparable_commits": 1, "both": 1, "antigravity_only": 1, "claude_only": 0})
