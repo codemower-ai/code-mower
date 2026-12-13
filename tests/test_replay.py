@@ -30,7 +30,7 @@ def _init_repo(base: Path) -> tuple[Path, list[str]]:
     shas: list[str] = []
     for fname, content, msg in (
         ("app.py", "def greet():\n    return 'hi'\n", "init: root commit"),
-        ("util.py", "def add(a, b):\n    return a + b\n", "feat: café résumé helper"),
+        ("util.py", "def add(a, b):\n    return a + b\n" + "\n" * 98, "feat: café résumé helper"),
         ("big.txt", "x" * 2000 + "\n", "chore: add large fixture"),
     ):
         (repo / fname).write_text(content, encoding="utf-8")
@@ -96,13 +96,13 @@ class ReplayTests(unittest.TestCase):
                 seen_calls.append((req.head_sha, req.lane))
                 if req.head_sha == util_sha and req.lane == "claude":
                     # 12 findings (>10 display cap): totals & cross-vendor matching must use all 12.
-                    items = [{"severity": "P2", "file": "util.py", "line": 10 * (i + 1), "title": f"Claude issue {i}"} for i in range(11)]
-                    items.append({"severity": "P0", "file": "util.py", "line": 200, "title": "Shared tail issue"})
+                    items = [{"severity": "P2", "file": "util.py", "line": 6 * i + 1, "title": f"Claude issue {i}"} for i in range(11)]
+                    items.append({"severity": "P0", "file": "util.py", "line": 80, "title": "Shared tail issue"})
                     return {"verdict": "blocked", "findings": items}
                 if req.head_sha == util_sha and req.lane == "codex":
                     return {"verdict": "blocked", "findings": [
-                        {"severity": "P0", "file": "./util.py", "line": 203, "title": "Same tail issue within 5 lines"},
-                        {"severity": "P1", "file": "util.py", "line": 300, "title": "Codex-only issue"},
+                        {"severity": "P0", "file": "./util.py", "line": 83, "title": "Same tail issue within 5 lines"},
+                        {"severity": "P1", "file": "util.py", "line": 95, "title": "Codex-only issue"},
                     ]}
                 if req.head_sha == root_sha and req.lane == "codex":
                     raise RuntimeError("secret-token=should-not-leak")
@@ -312,6 +312,223 @@ class ReplayTests(unittest.TestCase):
             with redirect_stdout(out_top):
                 rc_top = cli.main(["replay", "--repo", str(repo), "--last", "1", "--dry-run", "--json"])
             self.assertEqual((rc_top, json.loads(out_top.getvalue())["commits_total"]), (0, 1))
+
+    def test_replay_supports_antigravity_lane_with_google_model_pinning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, _ = _init_repo(tmp_path)
+            rc_dry, out_dry, _ = _run_cli(["--repo", str(repo), "--last", "1", "--lanes", "claude,codex,antigravity", "--dry-run", "--json"])
+            self.assertEqual((rc_dry, json.loads(out_dry)["lanes"]), (0, ["claude", "codex", "antigravity"]))
+
+            fake_agy = tmp_path / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema'\n", encoding="utf-8")
+            os.chmod(fake_agy, 0o755)
+            captured: dict[str, object] = {}
+            real_bounded = preflight._run_bounded_subprocess
+
+            def fake_bounded(cmd, **kwargs):
+                if cmd and (cmd[0] == "git" or "--help" in cmd):
+                    return real_bounded(cmd, **kwargs)
+                captured.update(cmd=list(cmd), cwd=kwargs["cwd"])
+                payload = {"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "Found issue.", "findings": [{"severity": "P1", "title": "Replay finding", "file": "big.txt", "line": 1, "detail": "bug"}]}}
+                return preflight._BoundedSubprocessResult(0, json.dumps(payload).encode("utf-8"), b"", False, False, False)
+
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CLI_COMMAND": str(fake_agy), "ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "CODE_MOWER_ANTIGRAVITY_MODEL": "gemini-4-neon-high"}, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=fake_bounded):
+                rep = replay.run_replay(repo, last=1, lanes=("antigravity",))
+            self.assertEqual((rep.lanes, rep.commits_ok, rep.findings_total, rep.commits[0]["lanes"][0]["vendor_family"]), (("antigravity",), 1, 1, "google"))
+            self.assertEqual(rep.cross_vendor, {"comparable_commits": 0, "comparison_mode": "pairwise", "pairs": {}})
+            self.assertIn("single lane selected", replay.render_replay_text(rep))
+            cmd = captured["cmd"]
+            assert isinstance(cmd, list)
+            self.assertIn("--sandbox", cmd)
+            self.assertNotIn("--dangerously-skip-permissions", cmd)
+            self.assertTrue(Path(cmd[cmd.index("--settings") + 1]).is_absolute())
+            self.assertEqual((cmd[cmd.index("--output-format") + 1], cmd[cmd.index("--model") + 1]), ("json", "gemini-4-neon-high"))
+            self.assertNotEqual(Path(str(captured["cwd"])).resolve(), repo.resolve())
+
+            # Pairwise cross-vendor comparison for 2-lane and 3-lane Antigravity replays,
+            # validating citations uniformly across all lanes.
+            (repo / "multi.py").write_text("".join(f"line_{i} = {i}\n" for i in range(1, 101)), encoding="utf-8")
+            _git(repo, "add", "multi.py")
+            _git(repo, "commit", "-m", "add 100-line fixture for pairwise replay")
+
+            def multi_runner(req: preflight.PreflightLaneRequest) -> dict:
+                if req.lane == "claude":
+                    return {"verdict": "blocked", "findings": [{"severity": "P1", "file": "multi.py", "line": 10, "title": "Shared with AGY"}]}
+                if req.lane == "antigravity":
+                    return {"verdict": "blocked", "findings": [
+                        {"severity": "P1", "file": "multi.py", "line": 12, "title": "Shared with Claude"},
+                        {"severity": "P2", "file": "multi.py", "line": 40, "title": "AGY unique"},
+                    ]}
+                return {"verdict": "blocked", "findings": [{"severity": "P1", "file": "multi.py", "line": 80, "title": "Codex unique"}]}
+
+            rep2 = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=multi_runner)
+            self.assertEqual((rep2.cross_vendor["comparable_commits"], rep2.cross_vendor["both"], rep2.cross_vendor["claude_only"], rep2.cross_vendor["antigravity_only"]), (1, 1, 0, 1))
+            self.assertEqual(rep2.cross_vendor["pairs"]["antigravity_vs_claude"], {"comparable_commits": 1, "both": 1, "antigravity_only": 1, "claude_only": 0})
+            # Out-of-diff citation (including lowercase 'p1') fails closed in both pairwise and default 2-lane replay.
+            for test_lanes, bad_sev in ((("claude", "antigravity"), "p1"), (("claude", "codex"), "P1")):
+                rep_bad_cite = replay.run_replay(
+                    repo,
+                    last=1,
+                    lanes=test_lanes,
+                    runner=lambda req, sev=bad_sev: {"verdict": "blocked", "findings": [{"severity": sev, "file": "missing.py", "line": 10, "title": "Bad cite"}]} if req.lane == "claude" else multi_runner(req),
+                )
+                self.assertEqual((rep_bad_cite.commits_errored, rep_bad_cite.cross_vendor["comparable_commits"]), (1, 0))
+                claude_bad_row = next(ln for ln in rep_bad_cite.commits[0]["lanes"] if ln["lane"] == "claude")
+                self.assertEqual((claude_bad_row["status"], claude_bad_row["error_code"]), ("error", "INVALID_RUNNER_OUTPUT"))
+            rep3 = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=multi_runner)
+            self.assertEqual((rep3.cross_vendor["comparable_commits"], rep3.cross_vendor["comparison_mode"]), (1, "pairwise"))
+            self.assertEqual(rep3.cross_vendor["pairs"]["antigravity_vs_claude"], {"comparable_commits": 1, "both": 1, "antigravity_only": 1, "claude_only": 0})
+            self.assertEqual(rep3.cross_vendor["pairs"]["antigravity_vs_codex"], {"comparable_commits": 1, "both": 0, "antigravity_only": 2, "codex_only": 1})
+            self.assertEqual(rep3.cross_vendor["pairs"]["claude_vs_codex"], {"comparable_commits": 1, "both": 0, "claude_only": 1, "codex_only": 1})
+            self.assertIn("antigravity_vs_claude", replay.render_replay_text(rep3))
+
+            # Partial 3-lane failure excludes commit from all-lane count while retaining successful pairs.
+            def partial_runner(req: preflight.PreflightLaneRequest) -> dict:
+                if req.lane == "codex":
+                    raise RuntimeError("timeout")
+                return multi_runner(req)
+            rep_part = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=partial_runner)
+            self.assertEqual(rep_part.cross_vendor["comparable_commits"], 0)
+            self.assertEqual(rep_part.cross_vendor["pairs"]["antigravity_vs_claude"]["comparable_commits"], 1)
+
+            # Antigravity replay prompt includes INSUFFICIENT_CONTEXT instruction, and incomplete reviews
+            # stay visible in the report while being excluded from cross-vendor comparisons.
+            seen_prompts: dict[str, str] = {}
+            def insufficient_runner(req: preflight.PreflightLaneRequest) -> dict:
+                seen_prompts[req.lane] = req.prompt
+                if req.lane == "antigravity":
+                    return {"verdict": "blocked", "summary": "INSUFFICIENT_CONTEXT: missing unmounted helper", "findings": []}
+                return multi_runner(req)
+            rep_insuff = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=insufficient_runner)
+            self.assertIn("INSUFFICIENT_CONTEXT:", seen_prompts["antigravity"])
+            self.assertEqual(rep_insuff.cross_vendor["comparable_commits"], 0)
+            self.assertEqual(rep_insuff.cross_vendor["pairs"]["antigravity_vs_claude"]["comparable_commits"], 0)
+            self.assertEqual(rep_insuff.cross_vendor["pairs"]["antigravity_vs_codex"]["comparable_commits"], 0)
+            self.assertEqual(rep_insuff.cross_vendor["pairs"]["claude_vs_codex"]["comparable_commits"], 1)
+            agy_row = next(ln for ln in rep_insuff.commits[0]["lanes"] if ln["lane"] == "antigravity")
+            self.assertEqual((agy_row["status"], agy_row["verdict"], agy_row["review_limitation"]), ("incomplete", "blocked", "insufficient_context"))
+            self.assertIn("missing unmounted helper", agy_row["review_limitation_detail"])
+            self.assertEqual((rep_insuff.commits_ok, rep_insuff.commits_incomplete, rep_insuff.commits[0]["status"]), (0, 1, "incomplete"))
+            insuff_txt = replay.render_replay_text(rep_insuff)
+            self.assertIn("incomplete=1", insuff_txt)
+            self.assertIn("insufficient diff-only context", insuff_txt)
+            self.assertIn("missing unmounted helper", insuff_txt)
+            # Antigravity-only replay where every review is incomplete exits non-zero (EXIT_FAILED).
+            rc_all_incomplete, out_all_incomplete, _ = _run_cli(
+                ["--repo", str(repo), "--last", "1", "--lanes", "antigravity", "--json"],
+                runner=insufficient_runner,
+            )
+            all_inc_payload = json.loads(out_all_incomplete)
+            self.assertEqual((rc_all_incomplete, all_inc_payload["commits_ok"], all_inc_payload["commits_incomplete"]), (replay.EXIT_FAILED, 0, 1))
+            # Non-UTF-8 textual diff bytes decoded lossily mark all diff-only replay lanes incomplete and exclude from comparisons.
+            (repo / ".gitattributes").write_text("legacy.txt text\n", encoding="utf-8")
+            (repo / "legacy.txt").write_bytes(b"line = '\xff\xfe'\n")
+            _git(repo, "add", ".gitattributes", "legacy.txt")
+            _git(repo, "commit", "-m", "add non-utf8 text file")
+            rep_lossy = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_lossy.commits_ok, rep_lossy.commits_incomplete, rep_lossy.cross_vendor["comparable_commits"]), (0, 1, 0))
+            self.assertTrue(all(ln["status"] == "incomplete" and ln["review_limitation"] == "insufficient_context" for ln in rep_lossy.commits[0]["lanes"]))
+            self.assertIn("non-UTF-8", rep_lossy.commits[0]["lanes"][0]["review_limitation_detail"])
+            # Gitlink/submodule commits under pinned --submodule=short mark all replay lanes incomplete (including Claude/Codex).
+            _git(repo, "config", "diff.submodule", "diff")
+            _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'a' * 40},vendor/sub")
+            _git(repo, "commit", "-m", "add gitlink")
+            rep_gitlink = replay.run_replay(repo, last=1, lanes=("claude", "codex"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_gitlink.commits_ok, rep_gitlink.commits_incomplete, rep_gitlink.cross_vendor["comparable_commits"]), (0, 1, 0))
+            self.assertTrue(all(ln["status"] == "incomplete" for ln in rep_gitlink.commits[0]["lanes"]))
+            # Rename-only gitlink move (100% similarity) is also marked incomplete via --raw -z --no-renames metadata.
+            _git(repo, "rm", "--cached", "vendor/sub")
+            _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'a' * 40},vendor/sub_moved")
+            _git(repo, "commit", "-m", "rename gitlink only")
+            rep_gl_mv = replay.run_replay(repo, last=1, lanes=("claude", "codex"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_gl_mv.commits_ok, rep_gl_mv.commits_incomplete, rep_gl_mv.cross_vendor["comparable_commits"]), (0, 1, 0))
+            # Explicit INSUFFICIENT_CONTEXT abstention on Claude/Codex diff-only replay marks lane incomplete and excludes from comparisons.
+            (repo / "plain.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "plain.py")
+            _git(repo, "commit", "-m", "add plain file")
+            rep_abstain = replay.run_replay(
+                repo,
+                last=1,
+                lanes=("claude", "codex"),
+                runner=lambda req: {"verdict": "blocked", "summary": "INSUFFICIENT_CONTEXT: need caller", "findings": []} if req.lane == "claude" else {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual((rep_abstain.commits_ok, rep_abstain.commits_incomplete, rep_abstain.cross_vendor["comparable_commits"]), (0, 1, 0))
+            claude_abstain = next(ln for ln in rep_abstain.commits[0]["lanes"] if ln["lane"] == "claude")
+            self.assertEqual((claude_abstain["status"], claude_abstain["review_limitation"]), ("incomplete", "insufficient_context"))
+            # Valid citation to a changed path that publication policy redacts (e.g., spaced filename) still validates before redaction.
+            (repo / "my file.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "my file.py")
+            _git(repo, "commit", "-m", "add spaced filename")
+            rep_redacted_path = replay.run_replay(
+                repo,
+                last=1,
+                lanes=("claude", "antigravity"),
+                runner=lambda _req: {"verdict": "blocked", "findings": [{"severity": "P1", "file": "my file.py", "line": 1, "title": "Bug in spaced file"}]},
+            )
+            self.assertEqual((rep_redacted_path.commits_ok, rep_redacted_path.commits_errored, rep_redacted_path.findings_total), (1, 0, 2))
+            self.assertEqual(rep_redacted_path.commits[0]["lanes"][0]["findings"][0]["file"], replay.audit_publication.REDACTED_PATH)
+            self.assertEqual((rep_redacted_path.cross_vendor["both"], rep_redacted_path.cross_vendor["claude_only"], rep_redacted_path.cross_vendor["antigravity_only"]), (1, 0, 0))
+            # Unverified out-of-diff P3 citations (both redacted and non-redacted paths) are NOT counted as shared catches.
+            for p3_path in ("my file.py", "plain.py"):
+                rep_p3_unverified = replay.run_replay(
+                    repo,
+                    last=1,
+                    lanes=("claude", "antigravity"),
+                    runner=lambda _req, path=p3_path: {"verdict": "pass", "findings": [{"severity": "P3", "file": path, "line": 100, "title": "Out of diff P3"}]},
+                )
+                self.assertEqual(
+                    (rep_p3_unverified.cross_vendor["both"], rep_p3_unverified.cross_vendor["claude_only"], rep_p3_unverified.cross_vendor["antigravity_only"], rep_p3_unverified.findings_total),
+                    (0, 0, 0, 2),
+                )
+            # Neither working-tree .gitattributes, $GIT_DIR/info/attributes, nor user-level XDG git/attributes can poison historical replay diffs.
+            (repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+            (repo / ".git" / "info" / "attributes").write_text("*.py -diff\n", encoding="utf-8")
+            xdg_dir = tmp_path / "xdg"
+            (xdg_dir / "git").mkdir(parents=True)
+            (xdg_dir / "git" / "attributes").write_text("*.py -diff\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_dir)}, clear=False):
+                rep_dirty_attr = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_dirty_attr.commits_ok, rep_dirty_attr.commits_incomplete, rep_dirty_attr.cross_vendor["comparable_commits"]), (1, 0, 1))
+            # Committed .gitattributes `-diff` rules ARE applied via --attr-source=<sha>, and Git <= 2.40 fails closed cleanly.
+            (repo / ".gitattributes").write_text("hidden.py -diff\n", encoding="utf-8")
+            (repo / "hidden.py").write_text("secret = 1\n", encoding="utf-8")
+            _git(repo, "add", ".gitattributes", "hidden.py")
+            _git(repo, "commit", "-m", "commit -diff rule")
+            rep_committed_attr = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_committed_attr.commits_ok, rep_committed_attr.commits_incomplete, rep_committed_attr.cross_vendor["comparable_commits"]), (0, 1, 0))
+            with mock.patch.object(replay, "_git_supports_attr_source", return_value=False), self.assertRaises(replay.ReplayError) as ver_err:
+                replay.collect_recent_commits(repo, last=1)
+            self.assertEqual(ver_err.exception.code, "UNSUPPORTED_GIT_VERSION")
+            # Mode-change commits in replay check exact blob line coverage: 4-line script fully visible under -U3 is comparable, 10-line script with unseen lines is incomplete.
+            (repo / "short.sh").write_text("# old\nset -e\necho hi\necho ok\n", encoding="utf-8")
+            (repo / "long.sh").write_text("# old\n" + "".join(f"echo {n}\n" for n in range(9)), encoding="utf-8")
+            _git(repo, "add", "short.sh", "long.sh")
+            _git(repo, "commit", "-m", "add scripts for chmod replay")
+            (repo / "short.sh").write_text("# new\nset -e\necho hi\necho ok\n", encoding="utf-8")
+            os.chmod(repo / "short.sh", 0o755)
+            _git(repo, "add", "short.sh")
+            _git(repo, "commit", "-m", "chmod 4-line script fully visible")
+            rep_short_chmod = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_short_chmod.commits_ok, rep_short_chmod.commits_incomplete, rep_short_chmod.cross_vendor["comparable_commits"]), (1, 0, 1))
+            (repo / "long.sh").write_text("# new\n" + "".join(f"echo {n}\n" for n in range(9)), encoding="utf-8")
+            os.chmod(repo / "long.sh", 0o755)
+            _git(repo, "add", "long.sh")
+            _git(repo, "commit", "-m", "chmod 10-line script partially visible")
+            rep_long_chmod = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_long_chmod.commits_ok, rep_long_chmod.commits_incomplete, rep_long_chmod.cross_vendor["comparable_commits"]), (0, 1, 0))
+            # Fully visible 4-line rename with edit passes replay, while metadata-only 100% rename marks replay incomplete.
+            (repo / "short.sh").unlink()
+            (repo / "short_moved.sh").write_text("# renamed\nset -e\necho hi\necho ok\n", encoding="utf-8")
+            _git(repo, "add", "short.sh", "short_moved.sh")
+            _git(repo, "commit", "-m", "rename 4-line script fully visible")
+            rep_vis_rename = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_vis_rename.commits_ok, rep_vis_rename.commits_incomplete, rep_vis_rename.cross_vendor["comparable_commits"]), (1, 0, 1))
+            (repo / "long.sh").rename(repo / "long_moved.sh")
+            _git(repo, "add", "long.sh", "long_moved.sh")
+            _git(repo, "commit", "-m", "100% rename hides body")
+            rep_opaq_rename = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_opaq_rename.commits_ok, rep_opaq_rename.commits_incomplete, rep_opaq_rename.cross_vendor["comparable_commits"]), (0, 1, 0))
 
 
 if __name__ == "__main__":

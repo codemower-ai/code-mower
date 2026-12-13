@@ -427,7 +427,144 @@ def _reviewed_diff_valid_lines(
     return result
 
 
-def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
+def _ranges_cover_all(ranges: list[tuple[int, int]], total_lines: int) -> bool:
+    if total_lines <= 0:
+        return True
+    covered_end = 0
+    for lo, hi in sorted(ranges):
+        if lo > covered_end + 1:
+            return False
+        if hi > covered_end:
+            covered_end = hi
+    return covered_end >= total_lines
+
+
+def _diff_has_non_hunk_marker(
+    diff_text: str,
+    *,
+    gitlink_only: bool = False,
+    mode_change_line_counts: Mapping[str, tuple[int, int]] | None = None,
+) -> bool:
+    old_remaining = 0
+    new_remaining = 0
+    section_path: str | None = None
+    section_requires_full_body = False
+    section_hunk_count = 0
+    section_full_rewrite = False
+    section_old_ranges: list[tuple[int, int]] = []
+    section_new_ranges: list[tuple[int, int]] = []
+
+    def _section_omits_body() -> bool:
+        if gitlink_only or not section_requires_full_body:
+            return False
+        if (
+            mode_change_line_counts is not None
+            and section_path is not None
+            and section_path in mode_change_line_counts
+        ):
+            old_total, new_total = mode_change_line_counts[section_path]
+            return not (
+                _ranges_cover_all(section_old_ranges, old_total)
+                and _ranges_cover_all(section_new_ranges, new_total)
+            )
+        return not (section_hunk_count == 1 and section_full_rewrite)
+
+    for raw in diff_text.split("\n"):
+        if old_remaining > 0 or new_remaining > 0:
+            if raw.startswith("+") and new_remaining > 0:
+                new_remaining -= 1
+                continue
+            if (raw.startswith(" ") or raw in ("", "\r")) and old_remaining > 0 and new_remaining > 0:
+                old_remaining -= 1
+                new_remaining -= 1
+                section_full_rewrite = False
+                continue
+            if raw.startswith("-") and old_remaining > 0:
+                old_remaining -= 1
+                continue
+            if raw.startswith("\\"):
+                continue
+            old_remaining = 0
+            new_remaining = 0
+        if raw.startswith("diff --git "):
+            if _section_omits_body():
+                return True
+            section_path = _parse_diff_git_target_path(raw)
+            section_requires_full_body = False
+            section_hunk_count = 0
+            section_full_rewrite = False
+            section_old_ranges = []
+            section_new_ranges = []
+            continue
+        if raw.startswith("+++ "):
+            parsed_new_path = _parse_single_diff_path(raw[4:], "b/", strip_tab=True)
+            if parsed_new_path is not None:
+                section_path = parsed_new_path
+            continue
+        is_gitlink = (
+            (raw.startswith("index ") and raw.endswith(" 160000"))
+            or raw in ("new file mode 160000", "deleted file mode 160000", "old mode 160000", "new mode 160000")
+            or raw.startswith("Submodule ")
+        )
+        if is_gitlink:
+            return True
+        if not gitlink_only and (
+            raw.startswith("GIT binary patch")
+            or (raw.startswith(("Binary files ", "Files ")) and raw.endswith(" differ"))
+        ):
+            return True
+        if not gitlink_only and raw.startswith(("old mode ", "new mode ", "rename from ", "rename to ", "copy from ", "copy to ")):
+            section_requires_full_body = True
+            if raw.startswith("rename to "):
+                section_path = _parse_single_diff_path(raw[len("rename to ") :], "")
+            elif raw.startswith("copy to "):
+                section_path = _parse_single_diff_path(raw[len("copy to ") :], "")
+            continue
+        match = _UNIFIED_HUNK_HEADER_RE.match(raw)
+        if match is not None:
+            old_count_text = match.group("old_count")
+            new_count_text = match.group("new_count")
+            parsed_old_start = int(match.group("old_start"))
+            parsed_old = int(old_count_text) if old_count_text is not None else 1
+            parsed_new_line = int(match.group("new_start"))
+            parsed_new_rem = int(new_count_text) if new_count_text is not None else 1
+            if parsed_new_rem == 0 or parsed_new_line >= 1:
+                old_remaining = parsed_old
+                new_remaining = parsed_new_rem
+                section_hunk_count += 1
+                section_full_rewrite = section_hunk_count == 1 and parsed_old_start <= 1 and parsed_new_line <= 1
+                if parsed_old > 0:
+                    section_old_ranges.append((parsed_old_start, parsed_old_start + parsed_old - 1))
+                if parsed_new_rem > 0:
+                    section_new_ranges.append((parsed_new_line, parsed_new_line + parsed_new_rem - 1))
+    return _section_omits_body()
+
+
+def diff_has_gitlink(diff_text: str) -> bool:
+    """Return True if any non-hunk entry in ``diff_text`` is a gitlink/submodule update."""
+
+    return _diff_has_non_hunk_marker(diff_text, gitlink_only=True)
+
+
+def diff_omits_text_content(
+    diff_text: str,
+    *,
+    mode_change_line_counts: Mapping[str, tuple[int, int]] | None = None,
+) -> bool:
+    """Return True if any non-hunk entry omits text (binary, ``-diff``, rename/copy, mode change, or gitlink)."""
+
+    return _diff_has_non_hunk_marker(
+        diff_text,
+        gitlink_only=False,
+        mode_change_line_counts=mode_change_line_counts,
+    )
+
+
+def validate_codex_audit_verdict_schema(
+    payload: Mapping[str, Any],
+    *,
+    allow_insufficient_context: bool = False,
+) -> None:
     """Strictly validate a verdict object against `codex_audit_verdict.schema.json`."""
 
     if set(payload.keys()) != _VERDICT_KEYS:
@@ -466,7 +603,14 @@ def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
         if is_blocker:
             has_blocker = True
     if verdict_val == "blocked" and not has_blocker:
-        raise ValueError("Antigravity CLI blocked verdict requires at least one P0-P2 finding")
+        summary_val = str(payload.get("summary") or "").strip().upper()
+        if not (
+            allow_insufficient_context
+            and summary_val.startswith("INSUFFICIENT_CONTEXT:")
+        ):
+            raise ValueError(
+                "Antigravity CLI blocked verdict requires at least one P0-P2 finding"
+            )
 
 
 def validate_antigravity_diff_citations(
@@ -533,7 +677,11 @@ def _parse_finite_number(token: str) -> int | float:
     return value
 
 
-def parse_antigravity_json_envelope(raw_stdout: str) -> dict[str, Any]:
+def parse_antigravity_json_envelope(
+    raw_stdout: str,
+    *,
+    allow_insufficient_context: bool = False,
+) -> dict[str, Any]:
     """Parse `agy --output-format json` stdout and fail closed on error or schema mismatch."""
 
     try:
@@ -557,7 +705,10 @@ def parse_antigravity_json_envelope(raw_stdout: str) -> dict[str, Any]:
     structured = envelope.get("structured_output")
     if not isinstance(structured, dict):
         raise ValueError("Antigravity CLI structured_output was missing or non-object")
-    validate_codex_audit_verdict_schema(structured)
+    validate_codex_audit_verdict_schema(
+        structured,
+        allow_insufficient_context=allow_insufficient_context,
+    )
     return structured
 
 

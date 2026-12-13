@@ -9,7 +9,8 @@ verify the command path and version after installing. The
 <!-- code-mower:release-facts:end -->
 
 
-Code Mower requires Python 3.12 or newer. Use one install path per machine or
+Code Mower requires Python 3.12 or newer (and Git 2.41 or newer for local
+`preflight` and `replay` committed-attribute isolation). Use one install path per machine or
 agent, then verify the installed command before touching a repository.
 
 After installation, `code-mower init --interactive` lets you choose the initial
