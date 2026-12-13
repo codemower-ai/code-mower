@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from typing import Any, Callable, Collection, Mapping, Sequence
 
 from . import audit_labeler_lib, audit_publication, decisions as cm_decisions
@@ -142,6 +143,16 @@ def _extract_p2_items(raw_items: Sequence[Mapping[str, Any]], lane_id: str) -> t
     return p0, p1, p2, tuple(fids), tuple(ffiles), tuple(findings)
 
 
+def _is_metadata_only_blocked_publication(body: str) -> bool:
+    if audit_publication.MARKER not in body:
+        return False
+    try:
+        meta = audit_publication.metadata(body)
+    except Exception:
+        return False
+    return isinstance(meta, Mapping) and not isinstance(meta.get("findings"), list)
+
+
 def _parse_audit_comment_findings(body: str, *, verdict: str, lane_id: str) -> tuple[int, int, int, tuple[str, ...], tuple[tuple[str, str], ...], tuple[P2FollowupFinding, ...]]:
     if audit_publication.MARKER in body:
         try:
@@ -216,7 +227,8 @@ def _latest_by_key(items: Sequence[Mapping[str, Any]], key_fn: Callable[[Mapping
 
 
 def _workflow_run_key(run: Mapping[str, Any], idx: int) -> str:
-    wf = str(run.get("workflow_id") or run.get("path") or run.get("name") or "").strip().lower()
+    raw_wf = run.get("workflow_id")
+    wf = str(raw_wf) if raw_wf is not None and str(raw_wf).strip() else (str(run.get("path") or "").strip() or str(run.get("name") or "").strip().lower())
     event = str(run.get("event") or "").strip().lower()
     branch = str(run.get("head_branch") or "").strip()
     pr_nums = tuple(sorted({n for p in (run.get("pull_requests") or ()) if isinstance(p, Mapping) and (n := _non_bool_int(p.get("number"))) is not None}))
@@ -229,6 +241,13 @@ def _workflow_run_key(run: Mapping[str, Any], idx: int) -> str:
 def _run_matches_pr(run: Mapping[str, Any], pr_num: int) -> bool:
     prs = run.get("pull_requests")
     return isinstance(prs, list) and any(isinstance(p, Mapping) and _non_bool_int(p.get("number")) == pr_num for p in prs)
+
+
+def _run_is_other_pr(run: Mapping[str, Any], pr_num: int) -> bool:
+    if str(run.get("event") or "").strip().lower() != "pull_request":
+        return False
+    prs = [n for p in (run.get("pull_requests") or ()) if isinstance(p, Mapping) and (n := _non_bool_int(p.get("number"))) is not None]
+    return bool(prs) and pr_num not in prs
 
 
 def _check_run_app_identity(chk: Mapping[str, Any]) -> tuple[str, str]:
@@ -275,7 +294,7 @@ def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, ru
 
 def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] = (), gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
     slug, target_sha = _check_repo(repo), _check_sha(sha)
-    expected_wfs = tuple(w.strip().lower() for w in ci_workflows if w and w.strip())
+    expected_wfs = tuple(w.strip() for w in ci_workflows if w and w.strip())
     if pr_number is None or not expected_wfs:
         return False
     target_pr = _check_int(pr_number, "pr_number", min_value=1)
@@ -296,7 +315,7 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
         return False
     if ((rc := _non_bool_int(runs_d.get("total_count"))) is not None and rc > len(runs_d["workflow_runs"])) or ((cc := _non_bool_int(checks_d.get("total_count"))) is not None and cc > len(checks_d["check_runs"])):
         return False
-    non_gate_runs = [r for r in runs_d["workflow_runs"] if isinstance(r, Mapping) and Path(str(r.get("path") or "")).name.lower() not in _GATE_WORKFLOW_BASENAMES]
+    non_gate_runs = [r for r in runs_d["workflow_runs"] if isinstance(r, Mapping) and Path(str(r.get("path") or "")).name.lower() not in _GATE_WORKFLOW_BASENAMES and not _run_is_other_pr(r, target_pr)]
     latest_runs = _latest_by_key(non_gate_runs, _workflow_run_key)
     if any(str(r.get("status") or "").lower() != "completed" or str(r.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for r in latest_runs.values()):
         return False
@@ -316,9 +335,9 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
     ]
     for wf in expected_wfs:
         matched = (
-            any(str(r.get("path") or "").strip().lower() == wf for r in pr_ok_runs)
+            any(str(r.get("path") or "").strip() == wf for r in pr_ok_runs)
             if wf.startswith(".github/workflows/")
-            else any(wf in {str(r.get("name") or "").strip().lower(), str(r.get("path") or "").strip().lower()} for r in pr_ok_runs)
+            else any(wf.lower() in {str(r.get("name") or "").strip().lower(), str(r.get("path") or "").strip().lower()} for r in pr_ok_runs)
         )
         if not matched:
             return False
@@ -409,6 +428,8 @@ def evaluate_and_graduate_from_gate(
                 continue
             if reviewed_sha == target_sha and current_verdict_comment_ids is not None and current_verdict_comment_ids.get(lane_id) != cid:
                 continue
+            if reviewed_sha == target_sha and verdict == "blocked" and _is_metadata_only_blocked_publication(body):
+                print(f"::notice::Code Mower P2 cap skipped for lane {lane_id}: metadata-only audit publication omits structured findings (set publication.include_structured_findings: true to enable P2 graduation).", file=sys.stderr)
             raw_entries.append((reviewed_sha, lane_id, verdict, *_parse_audit_comment_findings(body, verdict=verdict, lane_id=lane_id), updated_ts, created_ts, cid, idx))
             break
     required_ids = {str(ln.get("id") or "") for ln in required_lanes if isinstance(ln, Mapping) and ln.get("id")}
