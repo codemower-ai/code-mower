@@ -352,8 +352,13 @@ def _run_bounded_subprocess(
 
 
 def _run_git(
-    repo_root: Path, args: Sequence[str], *, timeout: int = 30, max_stdout_bytes: int | None = None
-) -> subprocess.CompletedProcess[str]:
+    repo_root: Path,
+    args: Sequence[str],
+    *,
+    timeout: int = 30,
+    max_stdout_bytes: int | None = None,
+    text: bool = True,
+) -> subprocess.CompletedProcess[Any]:
     stdout_limit = MAX_RUNNER_OUTPUT_BYTES if max_stdout_bytes is None else max_stdout_bytes
     try:
         result = _run_bounded_subprocess(
@@ -376,6 +381,9 @@ def _run_git(
         raise PreflightError("GIT_ERROR", "git command output exceeded size limit")
     if result.stderr_exceeded:
         raise PreflightError("GIT_ERROR", "git stderr output exceeded size limit")
+    stderr = result.stderr.decode("utf-8", errors="replace")
+    if not text:
+        return subprocess.CompletedProcess(["git", *args], result.returncode, result.stdout, stderr)
     try:
         stdout = result.stdout.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -383,7 +391,6 @@ def _run_git(
             "GIT_ERROR",
             "git output contained invalid UTF-8 bytes; preflight requires UTF-8 diff and commit metadata",
         ) from exc
-    stderr = result.stderr.decode("utf-8", errors="replace")
     return subprocess.CompletedProcess(["git", *args], result.returncode, stdout, stderr)
 
 
@@ -483,21 +490,21 @@ def _raw_z_diff_has_gitlink(raw_output: str | bytes) -> bool:
     return False
 
 
-def _parse_raw_numstat_z(raw_output: str) -> tuple[int, int, int, bool]:
-    """Parse combined ``git diff --raw --numstat -z`` output into ``(files, ins, dels, has_gitlink)``."""
-    tokens = raw_output.split("\x00")
+def _parse_raw_numstat_z(raw_output: bytes) -> tuple[int, int, int, bool]:
+    """Parse combined ``git diff --raw --numstat -z`` bytes into ``(files, ins, dels, has_gitlink)``."""
+    tokens = raw_output.split(b"\x00")
     if tokens and not tokens[-1]:
         tokens.pop()
     files = insertions = deletions = 0
     has_gitlink = False
     i = 0
-    while i < len(tokens) and tokens[i].startswith(":"):
+    while i < len(tokens) and tokens[i].startswith(b":"):
         parts = tokens[i][1:].split()
-        if len(parts) >= 2 and (parts[0] == "160000" or parts[1] == "160000"):
+        if len(parts) >= 2 and (parts[0] == b"160000" or parts[1] == b"160000"):
             has_gitlink = True
-        i += 3 if (len(parts) >= 5 and parts[4][:1] in ("R", "C")) else 2
+        i += 3 if (len(parts) >= 5 and parts[4][:1] in (b"R", b"C")) else 2
     while i < len(tokens):
-        parts = tokens[i].split("\t", 2)
+        parts = tokens[i].split(b"\t", 2)
         if len(parts) < 3:
             i += 1
             continue
@@ -506,7 +513,7 @@ def _parse_raw_numstat_z(raw_output: str) -> tuple[int, int, int, bool]:
             insertions += int(parts[0])
         if parts[1].isdigit():
             deletions += int(parts[1])
-        i += 3 if parts[2] == "" else 1
+        i += 3 if parts[2] == b"" else 1
     return files, insertions, deletions, has_gitlink
 
 
@@ -528,6 +535,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
         toplevel,
         ("diff", "--no-color", "--raw", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
         max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
+        text=False,
     )
     if numstat_proc.returncode != 0:
         raise PreflightError("GIT_ERROR", "failed to compute git diff summary")

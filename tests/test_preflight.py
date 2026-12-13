@@ -1037,6 +1037,9 @@ class PreflightTests(unittest.TestCase):
             )
             gl_mv_rep = json.loads(out_gl_mv)
             self.assertEqual((rc_gl_mv, gl_mv_rep["verdict"], gl_mv_rep["status"]), (1, "blocked", "insufficient_context"))
+            # Raw NUL-delimited summary bytes with non-UTF-8 Git pathnames parse cleanly without failing UTF-8 decode.
+            non_utf8_raw = b":100644 100644 1111111 2222222 M\x00bad\xffname.py\x003\t1\tbad\xffname.py\x00"
+            self.assertEqual(preflight._parse_raw_numstat_z(non_utf8_raw), (1, 3, 1, False))
 
 
 if __name__ == "__main__":
