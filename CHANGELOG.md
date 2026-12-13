@@ -7,6 +7,53 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 1.11.0 — fail-closed delta fix-round audits, bounded P2 round-limit graduation, companion init scaffolder, and GraphQL gate override resilience
+
+Code Mower 1.11.0 delivers fail-closed delta-only fix-round audits, bounded
+autonomous `audit.p2_round_limit` graduation with live standalone and reusable
+gate wiring, turnkey `code-mower companion init` scaffolding for Devin Bot and
+Grok Bot, and reverse-paginated GraphQL `timelineItems` `gate:override`
+verification plus v1.10.0 polish on top of v1.10.0. See the
+[release notes](docs/v1110-release-notes.md) and the
+[qualification contract](docs/v1110-qualification.md).
+
+- Add immutable `CODE_MOWER_DELTA_ENVELOPE` metadata and fail-closed
+  `evaluate_delta_eligibility` (`delta_envelope.py`), hardened read-only
+  `inspect_git_delta` and delta-scoped fix-round prompt builder
+  (`delta_prompt.py`), and live delta-only fix-round wiring in
+  `codex_audit_pr.py`, `claude_audit_pr.py`, `audit_publication.py`, and
+  `tools/audit_publication.py` with Codex read-only worktree isolation,
+  cryptographic `blocker_details_sha256` archive binding, strict CommonMark
+  `## Prior Blocker Dispositions` verification, submodule-gitlink rejection,
+  tool-less Claude fail-closed `DELTA_WORKTREE_ACCESS_REQUIRED` with envelope
+  emission, `include_delta_context` / private-evidence opt-outs, and atomic
+  delta metadata writes (#1250, #1253, #1257, #1259).
+- Add bounded `audit.p2_round_limit` (default `6`,
+  `p2_limit_require_owner: false`, `p2_followup_issue: auto`) config and
+  anti-gaming per-subset historical-minimum evaluator (`p2_cap.py`) with an
+  unbypassable `P0`/`P1`/CI safety floor, file-locked autonomous graduation
+  executor and idempotent follow-up issue writer (`p2_graduation.py`), and
+  live standalone/reusable gate bridge (`p2_gate_bridge.py`) with PR-bound CI
+  workflow verification, PR CI `workflow_run` trigger discovery, standalone
+  `tools/` support helpers, and opt-in read-only
+  `CODE_MOWER_GATE_CHECKS_TOKEN` forwarding for `v1.11.0+` thin callers
+  (#1252, #1254, #1258, #1260).
+- Add `code-mower companion init` (`companion.py`) to scaffold Devin Bot and
+  Grok Bot companion instructions directly from canonical `integrations/`
+  templates (packaged across wheels, sdists, Docker images, and standalone
+  materialized packages) with `github.com` remote slug/default-branch
+  detection, `--check` drift detection, atomic writes, and symlink/path
+  containment (#1251, #1256).
+- Switch `code-mower-gate.yml.j2`, `.github/workflows/code-mower-gate.yml`, and
+  `.github/workflows/code-mower-gate-reusable.yml` to unified reverse-paginated
+  GraphQL `timelineItems` queries to prevent GitHub's ~310-event timeline cap
+  from dropping recent `gate:override` or force-push events on long-lived PRs,
+  plus competing gate-workflow detection in
+  `doctor_checks/provider_review_hygiene.py`, confirmed remote-absence handling
+  in `lane_status.py`, `--repo`/`--pr` flags in `docs/thin-onboarding.md`, and
+  per-submodule ignore overrides in native `codex exec review` fallback
+  (#1247, #1255).
+
 ## 1.10.0 — thin 1-file profile, configurable blocker severities, companion bot templates, pin-only upgrades, and fast YAML parsing
 
 Code Mower 1.10.0 delivers `<3`-minute 1-file thin onboarding, configurable
