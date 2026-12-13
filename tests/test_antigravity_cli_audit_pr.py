@@ -457,9 +457,17 @@ Usage of agy:
             '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "verdict": "pass", "summary": "ok", "findings": []}}',
             '{"status": "SUCCESS", "usage": {"cost": NaN}, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}',
             '{"status": "SUCCESS", "usage": {"cost": Infinity}, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}',
+            '{"status": "SUCCESS", "usage": {"cost": 1e400}, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": 42.5, "detail": "d"}]}}',
         ):
             with self.assertRaises(ValueError):
                 antigravity_cli_audit_pr.parse_antigravity_json_envelope(bad_json)
+        # Schema-valid integral float line numbers (42.0 / 4.2e1) are normalized to int.
+        parsed_float_line = antigravity_cli_audit_pr.parse_antigravity_json_envelope(
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": 4.2e1, "detail": "d"}]}}'
+        )
+        self.assertIs(type(parsed_float_line["findings"][0]["line"]), int)
+        self.assertEqual(parsed_float_line["findings"][0]["line"], 42)
         # Rejected NaN envelope in run_antigravity_cli_audit must not leak NaN into raw_output/usage JSON artifacts.
         nan_stdout = '{"status": "SUCCESS", "usage": {"cost": NaN}, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}'
         def _nan_run(args, **kwargs):

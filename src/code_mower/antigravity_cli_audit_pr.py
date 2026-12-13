@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -206,12 +207,21 @@ def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
         if not isinstance(item, Mapping) or set(item.keys()) != _FINDING_KEYS:
             raise ValueError("Antigravity CLI finding entry does not match codeMower.codexAudit.v1 schema")
         sev = item.get("severity")
+        raw_line = item.get("line")
+        if type(raw_line) is int:
+            norm_line: int | None = raw_line
+        elif isinstance(raw_line, float) and math.isfinite(raw_line) and raw_line.is_integer():
+            norm_line = int(raw_line)
+            if isinstance(item, dict):
+                item["line"] = norm_line
+        else:
+            norm_line = None
         if (
             not isinstance(sev, str)
             or sev not in _FINDING_SEVERITIES
             or not isinstance(item.get("title"), str)
             or not isinstance(item.get("file"), str)
-            or type(item.get("line")) is not int
+            or norm_line is None
             or not isinstance(item.get("detail"), str)
         ):
             raise ValueError("Antigravity CLI finding field types violate codeMower.codexAudit.v1 schema")
@@ -230,6 +240,13 @@ def _reject_non_json_constant(token: str) -> Any:
     raise ValueError(f"Antigravity CLI JSON output contained non-JSON constant: {token!r}")
 
 
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Antigravity CLI JSON output contained non-finite number: {token!r}")
+    return value
+
+
 def parse_antigravity_json_envelope(raw_stdout: str) -> dict[str, Any]:
     """Parse `agy --output-format json` stdout and fail closed on error or schema mismatch."""
 
@@ -238,6 +255,7 @@ def parse_antigravity_json_envelope(raw_stdout: str) -> dict[str, Any]:
             raw_stdout,
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=_reject_non_json_constant,
+            parse_float=_parse_finite_float,
         )
     except ValueError as exc:
         raise ValueError("Antigravity CLI returned invalid JSON output") from exc
