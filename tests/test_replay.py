@@ -445,6 +445,20 @@ class ReplayTests(unittest.TestCase):
                 ("claude", "codex", "antigravity"),
             )
             self.assertEqual((shared_max, uniq_max), (2, {"claude": 0, "codex": 0, "antigravity": 0}))
+            # Pure-pair augmentation before triple attachment finds 3 pairs (5<->10, 6<->11, 8<->13) covering all 6 findings.
+            shared_regroup, uniq_regroup = replay._match_multi_vendor(
+                {
+                    "claude": [{"file": "a.py", "line": 5, "severity": "P2", "title": "C1"}, {"file": "a.py", "line": 6, "severity": "P2", "title": "C2"}],
+                    "codex": [{"file": "a.py", "line": 8, "severity": "P2", "title": "X1"}],
+                    "antigravity": [
+                        {"file": "a.py", "line": 10, "severity": "P2", "title": "A1"},
+                        {"file": "a.py", "line": 11, "severity": "P2", "title": "A2"},
+                        {"file": "a.py", "line": 13, "severity": "P2", "title": "A3"},
+                    ],
+                },
+                ("claude", "codex", "antigravity"),
+            )
+            self.assertEqual((shared_regroup, uniq_regroup), (3, {"claude": 0, "codex": 0, "antigravity": 0}))
 
 
 if __name__ == "__main__":

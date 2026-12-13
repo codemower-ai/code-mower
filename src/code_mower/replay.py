@@ -336,38 +336,8 @@ def _match_cluster_multi_lane(
         else:
             open_s[lane_u].append(u)
 
-    # Phase 2: O(N) direct attach of unmatched singletons to incomplete groups.
-    attach_by_missing: dict[str, dict[int, list[int]]] = {ln: {} for ln in cluster_lanes}
-    for gid, g in enumerate(groups):
-        g_lanes = {nodes[m][1] for m in g}
-        for ml in cluster_lanes:
-            if ml not in g_lanes:
-                for m in g:
-                    attach_by_missing[ml].setdefault(nodes[m][0], []).append(gid)
-    for u, (line_u, lane_u, _) in enumerate(nodes):
-        if owner[u] != -1:
-            continue
-        m_map = attach_by_missing[lane_u]
-        for dist in range(LINE_TOLERANCE + 1):
-            attached = False
-            for lv in ((line_u,) if dist == 0 else (line_u - dist, line_u + dist)):
-                bucket = m_map.get(lv)
-                while bucket:
-                    gid = bucket[-1]
-                    if len(groups[gid]) >= len(cluster_lanes) or any(nodes[m][1] == lane_u for m in groups[gid]):
-                        bucket.pop()
-                    else:
-                        break
-                if bucket:
-                    gid = bucket.pop()
-                    groups[gid].append(u)
-                    owner[u] = gid
-                    attached = True
-                    break
-            if attached:
-                break
-
-    # Phase 3: bounded augmenting-path search maximizing matched findings (distance tie-break).
+    # Phase 2 & 3: maximize pure-pair cardinality (splitting same-line triples if needed) BEFORE
+    # attaching cross-line triples, then attach remaining singletons and run a final augmenting pass.
     by_lane_line: dict[str, dict[int, list[int]]] = {ln: {} for ln in cluster_lanes}
     for u, (line_u, lane_u, _) in enumerate(nodes):
         by_lane_line[lane_u].setdefault(line_u, []).append(u)
@@ -412,7 +382,7 @@ def _match_cluster_multi_lane(
             groups.append([v, end_x])
             owner[v] = owner[end_x] = ngid
 
-    def _augment(start_u: int) -> bool:
+    def _augment(start_u: int, *, allow_attach: bool) -> bool:
         nonlocal total_scans
         parent: dict[int, tuple[int, int] | None] = {start_u: None}
         seen_state = {(nodes[start_u][1], nodes[start_u][0])}
@@ -459,7 +429,7 @@ def _match_cluster_multi_lane(
                             if steps > 256:
                                 return False
                             g_lanes = {nodes[m][1] for m in g}
-                            if len(g) < len(cluster_lanes) and lnx not in g_lanes:
+                            if allow_attach and len(g) < len(cluster_lanes) and lnx not in g_lanes:
                                 cursors[ckey] = (pos + 1) % clen
                                 _apply(x, ("attach", v, gid), parent)
                                 return True
@@ -484,21 +454,56 @@ def _match_cluster_multi_lane(
                                     q.append(w)
         return False
 
-    failed_starts: set[tuple[str, int]] = set()
-    changed = True
-    while changed and total_scans < scan_budget:
-        changed = False
-        for u in range(n):
-            if owner[u] != -1:
-                continue
-            key = (nodes[u][1], nodes[u][0])
-            if key in failed_starts:
-                continue
-            if _augment(u):
-                changed = True
-                failed_starts.clear()
-            else:
-                failed_starts.add(key)
+    def _run_augment(*, allow_attach: bool) -> None:
+        failed_starts: set[tuple[str, int]] = set()
+        changed = True
+        while changed and total_scans < scan_budget:
+            changed = False
+            for u in range(n):
+                if owner[u] != -1:
+                    continue
+                key = (nodes[u][1], nodes[u][0])
+                if key in failed_starts:
+                    continue
+                if _augment(u, allow_attach=allow_attach):
+                    changed = True
+                    failed_starts.clear()
+                else:
+                    failed_starts.add(key)
+
+    _run_augment(allow_attach=False)
+
+    attach_by_missing: dict[str, dict[int, list[int]]] = {ln: {} for ln in cluster_lanes}
+    for gid, g in enumerate(groups):
+        g_lanes = {nodes[m][1] for m in g}
+        for ml in cluster_lanes:
+            if ml not in g_lanes:
+                for m in g:
+                    attach_by_missing[ml].setdefault(nodes[m][0], []).append(gid)
+    for u, (line_u, lane_u, _) in enumerate(nodes):
+        if owner[u] != -1:
+            continue
+        m_map = attach_by_missing[lane_u]
+        for dist in range(LINE_TOLERANCE + 1):
+            attached = False
+            for lv in ((line_u,) if dist == 0 else (line_u - dist, line_u + dist)):
+                bucket = m_map.get(lv)
+                while bucket:
+                    gid = bucket[-1]
+                    if len(groups[gid]) >= len(cluster_lanes) or any(nodes[m][1] == lane_u for m in groups[gid]):
+                        bucket.pop()
+                    else:
+                        break
+                if bucket:
+                    gid = bucket.pop()
+                    groups[gid].append(u)
+                    owner[u] = gid
+                    attached = True
+                    break
+            if attached:
+                break
+
+    _run_augment(allow_attach=True)
 
     shared = 0
     for g in groups:
