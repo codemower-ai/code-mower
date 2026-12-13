@@ -480,7 +480,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     diff_range = f"{base_sha}...{head_sha}"
     numstat_proc = _run_git(
         toplevel,
-        ("diff", "--numstat", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
+        ("diff", "--no-color", "--numstat", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
         max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
     )
     if numstat_proc.returncode != 0:
@@ -498,7 +498,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
 
     diff_proc = _run_git(
         toplevel,
-        ("diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
+        ("diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
         max_stdout_bytes=MAX_PROMPT_DIFF_BYTES,
     )
     if diff_proc.returncode != 0:

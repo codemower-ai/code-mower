@@ -24,7 +24,7 @@ DEFAULT_LAST, MAX_LAST, DEFAULT_REF, DEFAULT_MAX_DIFF_BYTES = 5, 25, "HEAD", 120
 DEFAULT_LANES: tuple[str, ...] = ("claude", "codex")
 LINE_TOLERANCE, MAX_SUBJECT_CHARS = 5, 200
 EXIT_OK, EXIT_FAILED, EXIT_ERROR = 0, 1, 2
-_DIFF_FLAGS = ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none")
+_DIFF_FLAGS = ("diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none")
 _GIT_SAFETY_OPTIONS = ("--no-optional-locks", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", "-c", "fetch.recurseSubmodules=no", "-c", "uploadpack.allowFilter=false")
 _PARTIAL_CLONE_KEYS = r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$"
 
