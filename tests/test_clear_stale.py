@@ -1135,6 +1135,150 @@ class ClearStaleTests(unittest.TestCase):
             self.assertNotIn("CODE_MOWER_OWNER_LOGIN", generated_wf)
             self.assertNotIn("CODE_MOWER_AUTHOR_EXCLUSION_JSON_OVERRIDE", generated_wf)
 
+    def test_human_author_in_bot_authors_emits_loud_warning_and_stays_fail_closed(self) -> None:
+        import io
+        import json
+        import os
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+        from code_mower import clear_stale
+
+        exclusion_json = json.dumps({
+            "enabled": True,
+            "labels": {"builder:antigravity": "antigravity", "builder:claude": "claude", "builder:codex": "codex"},
+        })
+        cases = (
+            (
+                "claude_human_only_fallback_body",
+                "claude",
+                "Human-Owner",
+                ["builder:antigravity", "needs-claude-audit"],
+                {"CLAUDE_AUDIT_BOT_AUTHORS": "human-owner"},
+                True,
+                'gh variable set CLAUDE_AUDIT_BOT_AUTHORS --repo owner/repo --body "github-actions[bot]"',
+            ),
+            (
+                "codex_human_preserves_remaining_bot",
+                "codex",
+                "human-owner",
+                ["builder:antigravity", "needs-codex-audit"],
+                {"CODEX_BOT_AUTHORS": "human-owner,custom-codex-bot"},
+                True,
+                'gh variable set CODEX_BOT_AUTHORS --repo owner/repo --body "custom-codex-bot"',
+            ),
+            (
+                "genuine_bot_account_no_warning",
+                "codex",
+                "github-actions[bot]",
+                ["builder:antigravity", "needs-codex-audit"],
+                {"CODEX_BOT_AUTHORS": "github-actions[bot]"},
+                False,
+                "",
+            ),
+            (
+                "default_bot_not_in_env_no_warning",
+                "claude",
+                "claude-audit-bot",
+                ["builder:antigravity", "needs-claude-audit"],
+                {"CLAUDE_AUDIT_BOT_AUTHORS": ""},
+                False,
+                "",
+            ),
+            (
+                "identity_matched_without_conflict_no_warning",
+                "claude",
+                "human-owner",
+                ["needs-claude-audit"],
+                {"CLAUDE_AUDIT_BOT_AUTHORS": "human-owner"},
+                False,
+                "",
+            ),
+        )
+        for name, lane, pr_author, labels, extra_env, expect_flag, expect_cmd in cases:
+            with self.subTest(case=name):
+                pr = {
+                    "state": "open",
+                    "user": {"login": pr_author},
+                    "head": {"sha": CURRENT_SHA, "ref": "feat/work", "repo": {"full_name": "owner/repo"}},
+                    "base": {"ref": "main", "repo": {"default_branch": "main"}},
+                }
+                requests: list[tuple[str, str]] = []
+                env = {
+                    "GITHUB_TOKEN": "tok",
+                    "CODE_MOWER_AUTHOR_EXCLUSION_JSON": exclusion_json,
+                    **extra_env,
+                }
+                with mock.patch.dict(os.environ, env, clear=False), \
+                        mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                        mock.patch.object(clear_stale, "fetch_issue_labels", return_value=labels), \
+                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                        mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=()), \
+                        mock.patch.object(clear_stale, "github_request_with_fallback", side_effect=lambda m, p, _r=requests, **_: _r.append((m, p))), \
+                        mock.patch.object(clear_stale, "dispatch_repository_event") as dispatch_mock:
+                    out, err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out), redirect_stderr(err):
+                        rc = clear_stale.main([
+                            "--lane", lane, "--repo", "owner/repo", "--pr", "42",
+                            "--head-sha", CURRENT_SHA,
+                            "--repository-dispatch-event", "code-mower-local-review",
+                            "--json",
+                        ])
+                payload = json.loads(out.getvalue())
+                stderr_text = err.getvalue()
+                self.assertEqual((rc, payload["author_excluded"], payload["dispatch_requested"]), (0, True, False))
+                self.assertEqual(payload["human_author_in_bot_authors"], expect_flag)
+                dispatch_mock.assert_not_called()
+                self.assertTrue(any(method == "DELETE" and path.endswith(f"/needs-{lane}-audit") for method, path in requests))
+                if expect_flag:
+                    self.assertIn("::warning::", stderr_text)
+                    self.assertIn("identity_branch_conflict", stderr_text)
+                    self.assertIn(f"needs-{lane}-audit", stderr_text)
+                    self.assertIn(expect_cmd, stderr_text)
+                else:
+                    self.assertNotIn("::warning::", stderr_text)
+
+    def test_custom_repository_dispatch_event_omits_lane_from_payload(self) -> None:
+        import io
+        import json
+        import os
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from code_mower import clear_stale
+
+        pr = {
+            "state": "open",
+            "user": {"login": "human-dev"},
+            "head": {"sha": CURRENT_SHA, "ref": "feat/work", "repo": {"full_name": "owner/repo"}},
+            "base": {"ref": "main", "repo": {"default_branch": "main"}},
+        }
+        for event_type, expected_payload in (
+            ("code-mower-local-review", {"pr_number": 42, "head_sha": CURRENT_SHA, "lane": "claude"}),
+            ("custom-review-event", {"pr_number": 42, "head_sha": CURRENT_SHA}),
+        ):
+            with self.subTest(event_type=event_type):
+                dispatched: list[tuple[str, str, dict[str, object]]] = []
+                with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", "CODE_MOWER_AUTHOR_EXCLUSION_JSON": '{"enabled": false}'}, clear=False), \
+                        mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                        mock.patch.object(clear_stale, "fetch_issue_labels", return_value=["claude-audit-done"]), \
+                        mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                        mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=()), \
+                        mock.patch.object(clear_stale, "apply_label_decision"), \
+                        mock.patch.object(
+                            clear_stale,
+                            "dispatch_repository_event",
+                            side_effect=lambda repo, ev, *, client_payload, tokens, _d=dispatched: _d.append((repo, ev, client_payload)),
+                        ):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc = clear_stale.main([
+                            "--lane", "claude", "--repo", "owner/repo", "--pr", "42",
+                            "--head-sha", CURRENT_SHA,
+                            "--repository-dispatch-event", event_type,
+                            "--json",
+                        ])
+                self.assertEqual((rc, json.loads(out.getvalue())["dispatch_requested"]), (0, True))
+                self.assertEqual(dispatched, [("owner/repo", event_type, expected_payload)])
+
 
 if __name__ == "__main__":
     unittest.main()

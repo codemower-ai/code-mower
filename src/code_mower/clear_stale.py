@@ -82,6 +82,73 @@ _LANE_ALIASES: dict[str, str] = {
     "grok-bot": "cursor", "grok_build": "cursor", "claude_audit": "claude", "devin_cli": "devin",
     "antigravity_cli": "antigravity", "gemini_cli": "gemini", "hermes_cli": "hermes", "muse_cli": "muse",
 }
+_SAFE_LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[bot\])?$")
+_SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def _escape_gha_annotation(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _configured_reviewer_accounts(config: Any) -> frozenset[str]:
+    if hasattr(config, "configured_comment_authors"):
+        return frozenset(
+            str(author).strip().lower()
+            for author in config.configured_comment_authors()
+            if str(author).strip()
+        )
+    if hasattr(config, "comment_authors"):
+        return frozenset(
+            str(author).strip().lower()
+            for author in config.comment_authors()
+            if str(author).strip()
+        )
+    return frozenset()
+
+
+def _is_human_author_in_bot_authors(
+    *,
+    config: Any,
+    pr_author: str,
+    lineage_reason: Optional[str],
+) -> bool:
+    pr_author_norm = pr_author.strip().lower()
+    if not pr_author_norm or pr_author_norm.endswith("[bot]"):
+        return False
+    if "identity_branch_conflict" not in (lineage_reason or ""):
+        return False
+    return pr_author_norm in _configured_reviewer_accounts(config)
+
+
+def _format_human_author_in_bot_authors_warning(
+    *,
+    config: Any,
+    pr_author: str,
+    repo: str,
+) -> str:
+    clean_author = pr_author.strip()
+    pr_author_norm = clean_author.lower()
+    env_var = getattr(config, "authors_env_var", None) or f"{config.name.replace('-', '_').upper()}_BOT_AUTHORS"
+    raw_entries = [
+        entry.strip()
+        for entry in (os.environ.get(env_var) or "").split(",")
+        if entry.strip()
+    ]
+    remaining = [
+        entry
+        for entry in raw_entries
+        if entry.lower() != pr_author_norm and _SAFE_LOGIN_RE.fullmatch(entry)
+    ]
+    suggested_body = ",".join(remaining) if remaining else "github-actions[bot]"
+    repo_flag = f" --repo {repo}" if _SAFE_REPO_RE.fullmatch(repo) else ""
+    message = (
+        f"PR author '{clean_author}' is listed in {env_var}, causing "
+        f"identity_branch_conflict and deletion of '{config.needs_label}' "
+        f"(strict reviewer-floor author exclusion). Remove '{clean_author}' "
+        f"from {env_var}: gh variable set {env_var}{repo_flag} "
+        f'--body "{suggested_body}"'
+    )
+    return f"::warning::{_escape_gha_annotation(message)}"
 
 
 @dataclass(frozen=True)
@@ -111,6 +178,7 @@ class StaleClearResult:
     trusted_terminal_author: Optional[str] = None
     author_excluded: bool = False
     author_exclusion_reason: Optional[str] = None
+    human_author_in_bot_authors: bool = False
     dispatch_blocked: bool = False
     commit_inspection_error: Optional[str] = None
     policy_error: Optional[str] = None
@@ -438,6 +506,11 @@ def resolve_stale_clear_decision(
             current_head_sha=current_head_sha, comments=comments, lineage_authorities=lineage_authorities,
         )
     if excluded:
+        human_author_in_bot_authors = _is_human_author_in_bot_authors(
+            config=config,
+            pr_author=pr_author,
+            lineage_reason=lineage_reason,
+        )
         decision = LabelDecision(
             issue_number=issue_number, add_label="",
             remove_labels=(config.done_label, config.blocked_label, config.needs_label, pending_marker),
@@ -449,7 +522,8 @@ def resolve_stale_clear_decision(
             trusted_terminal_status=current_comment.status if current_comment else None,
             trusted_terminal_sha=current_comment.reviewed_sha if current_comment else None,
             trusted_terminal_author=current_comment.author if current_comment else None,
-            author_excluded=True, author_exclusion_reason=lineage_reason, dispatch_blocked=True,
+            author_excluded=True, author_exclusion_reason=lineage_reason,
+            human_author_in_bot_authors=human_author_in_bot_authors, dispatch_blocked=True,
         )
     if policy_error or commit_inspection_error:
         reason = (
@@ -849,6 +923,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lineage_history_incomplete=lineage_history_incomplete,
         direct_workflow_dispatch=bool(args.dispatch_workflow),
     )
+    if result.human_author_in_bot_authors:
+        print(
+            _format_human_author_in_bot_authors_warning(
+                config=config,
+                pr_author=pr_author,
+                repo=repo,
+            ),
+            file=sys.stderr,
+        )
 
     dispatch_requested = False
     should_workflow_dispatch = (
@@ -937,14 +1020,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             bool(base_ref) and bool(default_branch) and base_ref == default_branch
         )
         if is_open and same_repo and targets_default:
+            client_payload: dict[str, Any] = {
+                "pr_number": issue_number,
+                "head_sha": current_head_sha,
+            }
+            if args.repository_dispatch_event == "code-mower-local-review":
+                client_payload["lane"] = config.name
             dispatch_repository_event(
                 repo,
                 args.repository_dispatch_event,
-                client_payload={
-                    "pr_number": issue_number,
-                    "head_sha": current_head_sha,
-                    "lane": config.name,
-                },
+                client_payload=client_payload,
                 tokens=tokens,
             )
             dispatch_requested = True
@@ -960,6 +1045,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "dispatch_requested": dispatch_requested,
         "author_excluded": result.author_excluded,
         "author_exclusion_reason": result.author_exclusion_reason,
+        "human_author_in_bot_authors": result.human_author_in_bot_authors,
         "commit_inspection_error": result.commit_inspection_error,
         "policy_error": result.policy_error,
         "lineage_history_incomplete": result.lineage_history_incomplete,

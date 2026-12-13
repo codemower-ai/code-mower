@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -4518,7 +4519,89 @@ def _scan_workflow_pin_advisories(text: str, target_version: str, *, rel_path: s
     return advisories
 
 
-def _run_pin_only_upgrade(*, repo_root: Path, mode: str, pin: str | None, builders: str | None, config: str | None, profile: str | None, no_actionlint: bool, replace_wrappers: bool, replace_docs: bool, replace_workflows: bool, force: bool = False) -> tuple[dict[str, Any], int]:
+_GH_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_BOT_AUTHOR_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
+def _resolve_github_remote_slug(repo_root: Path) -> str:
+    if not (repo_root / ".git").exists():
+        return ""
+    try:
+        from .doctor_checks.adoption import detect_repo_slug
+    except ImportError:
+        return ""
+    try:
+        slug = detect_repo_slug(repo_root)
+    except Exception:
+        return ""
+    return slug if _GH_REPO_SLUG_RE.fullmatch(slug) else ""
+
+
+def _format_bot_authors_upgrade_warning(check: Any, slug: str) -> str:
+    detail = check.detail if isinstance(getattr(check, "detail", None), Mapping) else {}
+    raw_conflicts = detail.get("conflicting_variables") or ()
+    conflicts = [
+        name for name in raw_conflicts
+        if isinstance(name, str) and _BOT_AUTHOR_VAR_NAME_RE.fullmatch(name)
+    ]
+    message = str(getattr(check, "message", "") or "").strip()
+    remediation = str(getattr(check, "remediation", "") or "").strip()
+    if conflicts and _GH_REPO_SLUG_RE.fullmatch(slug):
+        fix_cmds = "; ".join(
+            f'gh variable set {var_name} --repo {slug} --body "github-actions[bot]"'
+            for var_name in conflicts
+        )
+        return f"{message.rstrip('.')}. Fix: {fix_cmds}" if message else f"Fix: {fix_cmds}"
+    if message and remediation:
+        return f"{message.rstrip('.')}. {remediation}"
+    return message or remediation
+
+
+def _check_upgrade_bot_authors(
+    repo_root: Path,
+    config: Mapping[str, Any],
+    *,
+    http_timeout: int = 10,
+) -> list[str]:
+    gh_path = shutil.which("gh")
+    if not gh_path:
+        return []
+    slug = _resolve_github_remote_slug(repo_root)
+    if not slug:
+        return []
+    try:
+        from .doctor_checks import common as doctor_common
+        from .doctor_checks import github_api as doctor_github_api
+        from .doctor_checks import github_trusted_authors as doctor_trusted_authors
+    except ImportError:
+        return []
+    try:
+        repo_payload, _ = doctor_github_api._github_api_json(
+            gh_path,
+            f"repos/{slug}",
+            http_timeout=http_timeout,
+        )
+    except Exception:
+        return []
+    if repo_payload is None:
+        return []
+    try:
+        check = doctor_trusted_authors.check_trusted_bot_authors_human_owner(
+            gh_path=gh_path,
+            slug=slug,
+            repo_payload=repo_payload,
+            config=config,
+            http_timeout=http_timeout,
+        )
+    except Exception:
+        return []
+    if getattr(check, "status", None) in {doctor_common.STATUS_FAIL, doctor_common.STATUS_WARN}:
+        formatted = _format_bot_authors_upgrade_warning(check, slug)
+        return [formatted] if formatted else []
+    return []
+
+
+def _run_pin_only_upgrade(*, repo_root: Path, mode: str, pin: str | None, builders: str | None, config: str | None, profile: str | None, no_actionlint: bool, replace_wrappers: bool, replace_docs: bool, replace_workflows: bool, force: bool = False, check_bot_authors: bool = True) -> tuple[dict[str, Any], int]:
     """Update standalone pin file (when present) and AGENT_RULES.md; emit read-only workflow pin hints."""
     if bad := [f for f, on in (("--profile", profile is not None), ("--replace-wrappers", replace_wrappers), ("--replace-docs", replace_docs), ("--replace-workflows", replace_workflows)) if on]:
         raise UpgradeError(f"--pin-only cannot be combined with {', '.join(bad)}")
@@ -4647,6 +4730,8 @@ def _run_pin_only_upgrade(*, repo_root: Path, mode: str, pin: str | None, builde
             msg = f"{exc} (partial apply; already updated: {', '.join(applied_paths)})" if applied_paths else str(exc)
             raise (UpgradeError(msg, config_valid=True, actionlint=lint_status) if (applied_paths or not isinstance(exc, UpgradeError)) else exc) from exc
 
+    if check_bot_authors:
+        warnings.extend(_check_upgrade_bot_authors(repo_root, loaded_cfg))
     has_changes = bool(counts["created"] or counts["updated"])
     return {"schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "pin_only": True, "scope_note": PIN_ONLY_SCOPE_NOTE, "status": "drift" if (mode == "check" and has_changes) else "ok", "repo_root": str(repo_root), "profile": None, "pin_ref": pin_ref, "package_version": target_version, "builders": list(builder_lanes), "preserved_customizations": sorted(preserved), "preserved_overrides": [], "obsolete_managed_workflows": [], "warnings": warnings, "manual_review": manual_review, "summary": counts, "files": planned_files, "validation": {"config_valid": None, "actionlint": lint_status, "agent_rules_ignored_by_gitignore": agent_rules_ignored}}, (EXIT_DRIFT if (mode == "check" and has_changes) else EXIT_OK)
 
@@ -4654,14 +4739,14 @@ def run_upgrade(
     *, repo: str | Path = ".", config: str | None = None, profile: str | None = None, pin: str | None = None,
     builders: str | None = None, dry_run: bool = False, check: bool = False, no_actionlint: bool = False,
     replace_wrappers: bool = False, replace_docs: bool = False, replace_workflows: bool = False,
-    pin_only: bool = False, force: bool = False,
+    pin_only: bool = False, force: bool = False, check_bot_authors: bool = True,
 ) -> tuple[dict[str, Any], int]:
     mode, raw_repo = ("check" if check else ("dry-run" if dry_run else "apply")), Path(repo).expanduser()
     if raw_repo.is_symlink() or not raw_repo.is_dir():
         raise UpgradeError(f"invalid or symlinked repo root: {raw_repo}")
     repo_root = raw_repo.resolve()
     if pin_only:
-        return _run_pin_only_upgrade(repo_root=repo_root, mode=mode, pin=pin, builders=builders, config=config, profile=profile, no_actionlint=no_actionlint, replace_wrappers=replace_wrappers, replace_docs=replace_docs, replace_workflows=replace_workflows, force=force)
+        return _run_pin_only_upgrade(repo_root=repo_root, mode=mode, pin=pin, builders=builders, config=config, profile=profile, no_actionlint=no_actionlint, replace_wrappers=replace_wrappers, replace_docs=replace_docs, replace_workflows=replace_workflows, force=force, check_bot_authors=check_bot_authors)
     if force:
         raise UpgradeError("--force is only supported with --pin-only")
     config_path, config_rel = _resolve_config_path(repo_root, config)
@@ -5098,12 +5183,14 @@ def run_upgrade(
         init_mod,
         loaded_cfg,
     )
+    warnings = _check_upgrade_bot_authors(repo_root, loaded_cfg) if check_bot_authors else []
     has_changes = bool(counts["created"] or counts["updated"] or obsolete_managed_workflows)
     return {
         "schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "status": "drift" if (mode == "check" and has_changes) else "ok",
         "repo_root": str(repo_root), "profile": profile_id, "pin_ref": pin_ref, "builders": list(builder_lanes),
         "preserved_customizations": sorted(preserved), "preserved_overrides": preserved_overrides,
         "obsolete_managed_workflows": obsolete_managed_workflows,
+        "warnings": warnings,
         "summary": counts, "files": planned_files,
         "validation": {"config_valid": True, "actionlint": lint_status},
     }, (EXIT_DRIFT if (mode == "check" and has_changes) else EXIT_OK)

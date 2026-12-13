@@ -414,7 +414,10 @@ class SyncRace1264Tests(unittest.TestCase):
                 self.assertEqual((rc, json.loads(out.getvalue())["dispatch_requested"], bool(dispatched)),
                                  (0, want_dispatch, want_dispatch))
                 if want_dispatch:
-                    self.assertEqual(dispatched[0]["lane"], "claude")
+                    if event_type == "code-mower-local-review":
+                        self.assertEqual(dispatched[0]["lane"], "claude")
+                    else:
+                        self.assertEqual(dispatched[0], {"pr_number": 117, "head_sha": CURRENT_SHA})
 
     def test_v1110_and_v1111_workflows_upgrade_cleanly(self) -> None:
         pkg_root = ROOT / "src" / "code_mower"
