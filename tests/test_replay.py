@@ -371,6 +371,24 @@ class ReplayTests(unittest.TestCase):
                 ("claude", "codex", "antigravity"),
             )
             self.assertEqual((shared_n, uniq_n), (2, {"claude": 0, "codex": 0, "antigravity": 0}))
+            # Closest within-tolerance candidates are considered before greedy grouping (10<->10 and 14<->13).
+            shared_c2, uniq_c2 = replay._match_multi_vendor(
+                {
+                    "claude": [{"file": "a.py", "line": 10, "severity": "P1", "title": "A1"}, {"file": "a.py", "line": 14, "severity": "P1", "title": "A2"}],
+                    "codex": [{"file": "a.py", "line": 13, "severity": "P1", "title": "B1"}],
+                    "antigravity": [{"file": "a.py", "line": 10, "severity": "P1", "title": "C1"}],
+                },
+                ("claude", "codex", "antigravity"),
+            )
+            self.assertEqual((shared_c2, uniq_c2), (2, {"claude": 0, "codex": 0, "antigravity": 0}))
+            # Partial 3-lane failure excludes commit from aggregate uniqueness while retaining successful pairs.
+            def partial_runner(req: preflight.PreflightLaneRequest) -> dict:
+                if req.lane == "codex":
+                    raise RuntimeError("timeout")
+                return multi_runner(req)
+            rep_part = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=partial_runner)
+            self.assertEqual((rep_part.cross_vendor["comparable_commits"], rep_part.cross_vendor["claude_only"], rep_part.cross_vendor["antigravity_only"]), (0, 0, 0))
+            self.assertEqual(rep_part.cross_vendor["pairs"]["antigravity_vs_claude"]["comparable_commits"], 1)
 
 
 if __name__ == "__main__":
