@@ -195,7 +195,6 @@ _GIT_C_PAIR_HEADER_RE = re.compile(
     r'^diff --git (?:"a/((?:\\.|[^"\\])*)"|a/(\S+)) (?:"b/((?:\\.|[^"\\])*)"|b/(\S+))$'
 )
 _GIT_UNESC = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
-_DIFF_TRUNCATION_SUFFIX_RE = re.compile(r"\n\n\[Code Mower truncated this PR diff [^\n]*\]\n?$")
 
 
 def _unescape_git_c_path(raw: str) -> str | None:
@@ -248,96 +247,133 @@ def _parse_diff_git_target_path(line: str) -> str | None:
     return None
 
 
-def _reviewed_diff_valid_lines(diff_text: str) -> dict[str, set[int]]:
-    """Map each file in a unified diff to its valid 1-based new-file citation lines.
+def _reviewed_diff_valid_lines(
+    diff_text: str,
+    *,
+    max_diff_bytes: int | None = None,
+) -> dict[str, set[int]]:
+    """Map each file in ``diff_text`` to valid 1-based new-file citation lines.
 
-    File changes that establish they have no surviving textual hunk lines
-    (deleted, emptied, rename-only, copy-only, mode-only, empty new file, or
-    binary entries) allow line ``1``.
+    Uses the full ``diff_text`` to determine exact section boundaries and
+    whether a file has surviving textual hunk lines, while limiting citation
+    eligibility to lines completely contained within ``max_diff_bytes`` (the
+    exact UTF-8 byte slice reviewed by the model).
     """
 
-    cleaned = _DIFF_TRUNCATION_SUFFIX_RE.sub("", diff_text)
-    was_truncated = cleaned != diff_text
-    file_lines: dict[str, set[int]] = {}
+    raw_bytes = diff_text.encode("utf-8", errors="replace")
+    limit_bytes = (
+        len(raw_bytes)
+        if max_diff_bytes is None
+        else max(0, min(max_diff_bytes, len(raw_bytes)))
+    )
+    file_visible_lines: dict[str, set[int]] = {}
+    file_full_has_surviving: set[str] = set()
     file_line1_eligible: set[str] = set()
     current_path: str | None = None
     current_old_path: str | None = None
-    current_lines: set[int] = set()
-    current_unconditional_no_text = False
+    current_visible_lines: set[int] = set()
+    current_full_has_surviving = False
+    current_visible_unconditional_no_text = False
     current_complete_only_no_text = False
     current_similarity_100 = False
+    current_last_line_end = 0
     seen_git_header = False
     old_remaining = 0
     new_remaining = 0
     new_line = 0
 
-    def _flush(*, truncated_eof: bool = False) -> None:
+    def _flush() -> None:
         if current_path is None:
             return
-        if current_lines:
-            file_lines.setdefault(current_path, set()).update(current_lines)
-        elif current_unconditional_no_text or (
-            not truncated_eof and current_complete_only_no_text
+        if current_full_has_surviving:
+            file_full_has_surviving.add(current_path)
+            if current_visible_lines:
+                file_visible_lines.setdefault(current_path, set()).update(current_visible_lines)
+        elif current_visible_unconditional_no_text or (
+            current_complete_only_no_text and current_last_line_end <= limit_bytes
         ):
             file_line1_eligible.add(current_path)
 
-    def _reset_section(path: str | None = None, *, git_header: bool = False) -> None:
-        nonlocal current_path, current_old_path, current_lines
-        nonlocal current_unconditional_no_text, current_complete_only_no_text
-        nonlocal current_similarity_100, seen_git_header
+    def _reset_section(path: str | None = None, *, git_header: bool = False, line_end: int = 0) -> None:
+        nonlocal current_path, current_old_path, current_visible_lines
+        nonlocal current_full_has_surviving, current_visible_unconditional_no_text
+        nonlocal current_complete_only_no_text, current_similarity_100
+        nonlocal current_last_line_end, seen_git_header
         current_path = path
         current_old_path = None
-        current_lines = set()
-        current_unconditional_no_text = False
+        current_visible_lines = set()
+        current_full_has_surviving = False
+        current_visible_unconditional_no_text = False
         current_complete_only_no_text = False
         current_similarity_100 = False
+        current_last_line_end = line_end
         seen_git_header = git_header
 
-    parts = cleaned.split("\n")
-    last_idx = len(parts) - 1
-    for idx, raw in enumerate(parts):
-        if idx == last_idx and raw == "":
+    chunks = raw_bytes.split(b"\n")
+    last_idx = len(chunks) - 1
+    pos = 0
+    for idx, raw_b in enumerate(chunks):
+        if idx == last_idx and raw_b == b"":
             break
-        if was_truncated and idx == last_idx and not cleaned.endswith("\n"):
-            if old_remaining == 0 and new_remaining == 0 and (
-                raw.startswith("diff --git")
-                or (not seen_git_header and raw.startswith("--- "))
-            ):
-                _flush()
-                _reset_section()
-            break
+        has_nl = idx < last_idx
+        line_end = pos + len(raw_b) + (1 if has_nl else 0)
+        line_visible = line_end <= limit_bytes
+        pos = line_end
+        raw = raw_b.decode("utf-8", errors="replace")
+
         if old_remaining > 0 or new_remaining > 0:
             if raw.startswith("+") and new_remaining > 0:
+                current_last_line_end = line_end
                 if current_path is not None and new_line >= 1:
-                    current_lines.add(new_line)
+                    current_full_has_surviving = True
+                    if line_visible:
+                        current_visible_lines.add(new_line)
                 new_line += 1
                 new_remaining -= 1
                 continue
             if (raw.startswith(" ") or raw in ("", "\r")) and old_remaining > 0 and new_remaining > 0:
+                current_last_line_end = line_end
                 if current_path is not None and new_line >= 1:
-                    current_lines.add(new_line)
+                    current_full_has_surviving = True
+                    if line_visible:
+                        current_visible_lines.add(new_line)
                 old_remaining -= 1
                 new_line += 1
                 new_remaining -= 1
                 continue
             if raw.startswith("-") and old_remaining > 0:
+                current_last_line_end = line_end
                 old_remaining -= 1
                 continue
             if raw.startswith("\\"):
+                current_last_line_end = line_end
                 continue
             old_remaining = 0
             new_remaining = 0
         if raw.startswith("diff --git "):
             _flush()
-            _reset_section(_parse_diff_git_target_path(raw), git_header=True)
+            _reset_section(_parse_diff_git_target_path(raw), git_header=True, line_end=line_end)
             continue
+        if raw.startswith("--- "):
+            if not seen_git_header:
+                _flush()
+                _reset_section(line_end=line_end)
+            elif current_path is not None:
+                current_last_line_end = line_end
+            current_old_path = _parse_single_diff_path(raw[4:], "a/", strip_tab=True)
+            if current_path is None:
+                current_path = current_old_path
+            continue
+        if current_path is not None:
+            current_last_line_end = line_end
         if raw == "similarity index 100%":
             current_similarity_100 = True
             continue
         if raw.startswith("deleted file mode ") or raw.startswith("GIT binary patch") or (
             raw.startswith(("Binary files ", "Files ")) and raw.endswith(" differ")
         ):
-            current_unconditional_no_text = True
+            if line_visible:
+                current_visible_unconditional_no_text = True
             continue
         if raw.startswith(("new file mode ", "old mode ", "new mode ")):
             current_complete_only_no_text = True
@@ -346,24 +382,17 @@ def _reviewed_diff_valid_lines(diff_text: str) -> dict[str, set[int]]:
             parsed = _parse_single_diff_path(raw.split(" to ", 1)[1], "")
             if parsed is not None:
                 current_path = parsed
-            if current_similarity_100:
-                current_unconditional_no_text = True
+            if current_similarity_100 and line_visible:
+                current_visible_unconditional_no_text = True
             else:
                 current_complete_only_no_text = True
-            continue
-        if raw.startswith("--- "):
-            if not seen_git_header:
-                _flush()
-                _reset_section()
-            current_old_path = _parse_single_diff_path(raw[4:], "a/", strip_tab=True)
-            if current_path is None:
-                current_path = current_old_path
             continue
         if raw.startswith("+++ "):
             seen_git_header = False
             raw_new = raw[4:].split("\t", 1)[0]
             if raw_new == "/dev/null":
-                current_unconditional_no_text = True
+                if line_visible:
+                    current_visible_unconditional_no_text = True
                 if current_old_path is not None:
                     current_path = current_old_path
             else:
@@ -387,13 +416,13 @@ def _reviewed_diff_valid_lines(diff_text: str) -> dict[str, set[int]]:
                 new_remaining = parsed_new_rem
                 if parsed_new_rem == 0:
                     current_complete_only_no_text = True
-    _flush(truncated_eof=was_truncated)
+    _flush()
     result: dict[str, set[int]] = {}
-    for path in set(file_lines) | file_line1_eligible:
-        lines = file_lines.get(path)
+    for path, lines in file_visible_lines.items():
         if lines:
             result[path] = lines
-        elif path in file_line1_eligible:
+    for path in file_line1_eligible:
+        if path not in file_full_has_surviving and path not in result:
             result[path] = {1}
     return result
 
@@ -443,6 +472,8 @@ def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
 def validate_antigravity_diff_citations(
     payload: Mapping[str, Any],
     diff_text: str,
+    *,
+    max_diff_bytes: int | None = None,
 ) -> None:
     """Reject blocking findings whose file or line falls outside the reviewed diff."""
 
@@ -457,7 +488,7 @@ def validate_antigravity_diff_citations(
     ]
     if not blockers:
         return
-    valid_lines = _reviewed_diff_valid_lines(diff_text)
+    valid_lines = _reviewed_diff_valid_lines(diff_text, max_diff_bytes=max_diff_bytes)
     for item in blockers:
         file_path = item.get("file")
         line_num = item.get("line")

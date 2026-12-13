@@ -634,7 +634,6 @@ def run_gemini_cli_audit(
         raise ValueError(
             f"{display_name} calibration diff is empty; check --repo-path and --base-ref"
         )
-    reviewed_diff, _, _, _ = _clip_diff(diff, max_diff_bytes)
     prompt, diagnostics = build_prompt(
         repo=repo,
         pr_number=pr_number,
@@ -810,7 +809,11 @@ def run_gemini_cli_audit(
             parsed_response = None
     if diff_citation_validator is not None and isinstance(parsed_response, Mapping):
         try:
-            diff_citation_validator(parsed_response, reviewed_diff)
+            diff_citation_validator(
+                parsed_response,
+                diff,
+                max_diff_bytes=max_diff_bytes,
+            )
         except ValueError:
             parsed_response = None
     verdict = _validate_verdict(
