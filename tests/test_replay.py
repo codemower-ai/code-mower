@@ -456,6 +456,18 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual((rep_abstain.commits_ok, rep_abstain.commits_incomplete, rep_abstain.cross_vendor["comparable_commits"]), (0, 1, 0))
             claude_abstain = next(ln for ln in rep_abstain.commits[0]["lanes"] if ln["lane"] == "claude")
             self.assertEqual((claude_abstain["status"], claude_abstain["review_limitation"]), ("incomplete", "insufficient_context"))
+            # Valid citation to a changed path that publication policy redacts (e.g., spaced filename) still validates before redaction.
+            (repo / "my file.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "my file.py")
+            _git(repo, "commit", "-m", "add spaced filename")
+            rep_redacted_path = replay.run_replay(
+                repo,
+                last=1,
+                lanes=("claude", "antigravity"),
+                runner=lambda _req: {"verdict": "blocked", "findings": [{"severity": "P1", "file": "my file.py", "line": 1, "title": "Bug in spaced file"}]},
+            )
+            self.assertEqual((rep_redacted_path.commits_ok, rep_redacted_path.commits_errored, rep_redacted_path.findings_total), (1, 0, 2))
+            self.assertEqual(rep_redacted_path.commits[0]["lanes"][0]["findings"][0]["file"], replay.audit_publication.REDACTED_PATH)
 
 
 if __name__ == "__main__":

@@ -200,12 +200,22 @@ def _validate_replay_citations(parsed: Mapping[str, Any], diff_text: str, *, lan
     raw_findings = parsed.get("findings")
     if not isinstance(raw_findings, list):
         return parsed
-    normalized_items = [
-        {**item, "severity": str(item.get("severity") or "").strip().upper()}
-        if isinstance(item, Mapping)
-        else item
-        for item in raw_findings
-    ]
+    normalized_items = []
+    for item in raw_findings:
+        if not isinstance(item, Mapping):
+            normalized_items.append(item)
+            continue
+        raw_file = item.get("file")
+        if lane != "antigravity" and isinstance(raw_file, str):
+            while raw_file.startswith("./"):
+                raw_file = raw_file[2:]
+        normalized_items.append(
+            {
+                **item,
+                "severity": str(item.get("severity") or "").strip().upper(),
+                "file": raw_file,
+            }
+        )
     try:
         preflight.antigravity_cli_audit_pr.validate_antigravity_diff_citations(
             {"findings": normalized_items},
@@ -359,7 +369,7 @@ def run_replay(
                     diff_incomplete_reason=diff_incomplete_reason,
                     allow_insufficient_context_marker=True,
                 )
-                _validate_replay_citations({"findings": full_findings}, c.diff_text, lane=ln)
+                _validate_replay_citations(raw_res, c.diff_text, lane=ln)
             except Exception as exc:
                 had_err = True
                 code, msg = (exc.code, exc.message) if isinstance(exc, preflight.PreflightError) else ("RUNNER_FAILED", f"replay lane {ln} raised an unexpected error")
