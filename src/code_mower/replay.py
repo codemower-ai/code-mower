@@ -170,9 +170,10 @@ def _collect_commits_with_root(
         try:
             f_raw, _ = _git(top, (*_DIFF_FLAGS, "--name-only", "-z", base_sha, sha), fail_msg=f"failed to list files for {sha[:12]}")
             files = tuple(item.decode("utf-8", errors="replace") for item in f_raw.split(b"\x00") if item)
-            raw_meta, _ = _git(top, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}")
-            has_gitlink = preflight._raw_z_diff_has_gitlink(raw_meta)
             d_raw, exceeded = _git(top, (*_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}")
+            has_gitlink = False if exceeded else preflight._raw_z_diff_has_gitlink(
+                _git(top, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}")[0]
+            )
         except ReplayError as exc:
             commits.append(ReplayCommit(sha, parents, subj, (), "", 0, False, error=exc.message, empty_tree_sha=empty_tree))
             continue
