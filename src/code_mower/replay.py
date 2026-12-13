@@ -378,16 +378,24 @@ def run_replay(
         err_n, ok_n, status = (err_n + 1, ok_n, "error") if had_err else (err_n, ok_n + 1, "ok")
         if include_generalized:
             succeeded_lanes = [ln for ln in selected if ln in succeeded]
+            pair_results: dict[tuple[str, str], tuple[int, int, int]] = {}
             for i, a in enumerate(ordered_selected):
                 for b in ordered_selected[i + 1 :]:
                     if a in succeeded and b in succeeded:
                         pb, pa, pb_only = _match_cross_vendor(succeeded[a], succeeded[b])
+                        pair_results[(a, b)] = (pb, pa, pb_only)
                         entry = pair_stats[f"{a}_vs_{b}"]
                         entry["comparable_commits"] += 1
                         entry["both"] += pb
                         entry[f"{a}_only"] += pa
                         entry[f"{b}_only"] += pb_only
-            if len(selected) >= 2 and len(succeeded_lanes) == len(selected):
+            if len(selected) == 2 and len(succeeded_lanes) == 2:
+                a, b = ordered_selected
+                pb, pa, pb_only = pair_results[(a, b)]
+                comp_n, both_n = comp_n + 1, both_n + pb
+                multi_unique[a] += pa
+                multi_unique[b] += pb_only
+            elif len(selected) >= 3 and len(succeeded_lanes) == len(selected):
                 shared_c, uniq_c = _match_multi_vendor(succeeded, succeeded_lanes)
                 comp_n, both_n = comp_n + 1, both_n + shared_c
                 for ln, cnt in uniq_c.items():

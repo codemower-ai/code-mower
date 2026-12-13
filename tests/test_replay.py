@@ -389,6 +389,26 @@ class ReplayTests(unittest.TestCase):
             rep_part = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=partial_runner)
             self.assertEqual((rep_part.cross_vendor["comparable_commits"], rep_part.cross_vendor["claude_only"], rep_part.cross_vendor["antigravity_only"]), (0, 0, 0))
             self.assertEqual(rep_part.cross_vendor["pairs"]["antigravity_vs_claude"]["comparable_commits"], 1)
+            # Two-lane aggregate uses pairwise matcher so aggregate and pairs totals always agree (10<->14, 15<->20).
+            def staggered_two_lane(req: preflight.PreflightLaneRequest) -> dict:
+                if req.lane == "claude":
+                    return {"verdict": "blocked", "findings": [
+                        {"severity": "P2", "file": "big.txt", "line": 10, "title": "C1"},
+                        {"severity": "P2", "file": "big.txt", "line": 15, "title": "C2"},
+                    ]}
+                return {"verdict": "blocked", "findings": [
+                    {"severity": "P2", "file": "big.txt", "line": 14, "title": "A1"},
+                    {"severity": "P2", "file": "big.txt", "line": 20, "title": "A2"},
+                ]}
+            rep_pair_parity = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=staggered_two_lane)
+            self.assertEqual(
+                (rep_pair_parity.cross_vendor["comparable_commits"], rep_pair_parity.cross_vendor["both"], rep_pair_parity.cross_vendor["claude_only"], rep_pair_parity.cross_vendor["antigravity_only"]),
+                (1, 2, 0, 0),
+            )
+            self.assertEqual(
+                rep_pair_parity.cross_vendor["pairs"]["antigravity_vs_claude"],
+                {"comparable_commits": 1, "both": 2, "antigravity_only": 0, "claude_only": 0},
+            )
 
 
 if __name__ == "__main__":
