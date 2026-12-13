@@ -136,42 +136,6 @@ def _git_supports_attr_source(iso_git: Path, tip: str, iso_env: Mapping[str, str
         return False
 
 
-def _extract_diff_with_worktree_attrs(
-    iso_git: Path,
-    iso_tmp: Path,
-    base_sha: str,
-    sha: str,
-    *,
-    cap: int,
-    iso_env: Mapping[str, str],
-) -> tuple[bytes, bool]:
-    """Git <= 2.40 fallback: materialize only committed regular .gitattributes blobs into an empty worktree."""
-    with tempfile.TemporaryDirectory(dir=iso_tmp, prefix="attr-") as work_tmp:
-        work_dir = Path(work_tmp).resolve()
-        ls_raw, _ = _git(iso_git, ("ls-tree", "-r", "-z", sha), fail_msg=f"failed to inspect attributes for {sha[:12]}", extra_env=iso_env)
-        for rec in ls_raw.split(b"\x00"):
-            if not rec or b"\t" not in rec:
-                continue
-            meta_b, rel_b = rec.split(b"\t", 1)
-            parts = meta_b.decode("ascii", errors="replace").split()
-            if len(parts) < 3 or parts[0] not in ("100644", "100755") or parts[1] != "blob":
-                continue
-            if not (rel_b == b".gitattributes" or rel_b.endswith(b"/.gitattributes")):
-                continue
-            rel_text = os.fsdecode(rel_b)
-            rel_parts = Path(rel_text).parts
-            if not rel_parts or Path(rel_text).is_absolute() or any(part in ("..", "") for part in rel_parts):
-                continue
-            target = (work_dir / rel_text).resolve()
-            if work_dir not in target.parents:
-                continue
-            blob, _ = _git(iso_git, ("cat-file", "blob", parts[2]), max_bytes=1024 * 1024, fail_msg=f"failed to read .gitattributes for {sha[:12]}", extra_env=iso_env)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(blob)
-        wt_env = {**iso_env, "GIT_WORK_TREE": str(work_dir)}
-        return _git(work_dir, ("-c", "core.bare=false", *_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}", extra_env=wt_env)
-
-
 def _collect_commits_with_root(
     repo_root: Path | str, *, last: int = DEFAULT_LAST, ref: str = DEFAULT_REF, max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES
 ) -> tuple[Path, str, list[ReplayCommit]]:
@@ -213,7 +177,11 @@ def _collect_commits_with_root(
         else:
             (iso_git / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tbare = true\n", encoding="utf-8")
         iso_env = {"GIT_DIR": str(iso_git), "GIT_OBJECT_DIRECTORY": obj_dir}
-        supports_attr_source = _git_supports_attr_source(iso_git, tip, iso_env)
+        if not _git_supports_attr_source(iso_git, tip, iso_env):
+            raise ReplayError(
+                "UNSUPPORTED_GIT_VERSION",
+                "code-mower replay requires Git 2.41 or newer (--attr-source support) to isolate committed .gitattributes",
+            )
         for rec in (r.lstrip("\r\n") for r in log_raw.decode("utf-8", errors="replace").split("\x00")):
             if not rec:
                 continue
@@ -228,10 +196,7 @@ def _collect_commits_with_root(
             try:
                 f_raw, _ = _git(iso_git, (*_DIFF_FLAGS, "--name-only", "-z", base_sha, sha), fail_msg=f"failed to list files for {sha[:12]}", extra_env=iso_env)
                 files = tuple(item.decode("utf-8", errors="replace") for item in f_raw.split(b"\x00") if item)
-                if supports_attr_source:
-                    d_raw, exceeded = _git(iso_git, (f"--attr-source={sha}", *_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}", extra_env=iso_env)
-                else:
-                    d_raw, exceeded = _extract_diff_with_worktree_attrs(iso_git, Path(iso_tmp), base_sha, sha, cap=cap, iso_env=iso_env)
+                d_raw, exceeded = _git(iso_git, (f"--attr-source={sha}", *_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}", extra_env=iso_env)
                 has_gitlink = False if exceeded else preflight._raw_z_diff_has_gitlink(
                     _git(iso_git, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}", extra_env=iso_env)[0]
                 )

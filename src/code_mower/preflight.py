@@ -529,6 +529,12 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     head_sha = head_proc.stdout.strip().lower()
     if head_proc.returncode != 0 or HEX_SHA_RE.fullmatch(head_sha) is None:
         raise PreflightError("GIT_ERROR", "current directory is not a git repository with a valid HEAD commit")
+    attr_proc = _run_git(toplevel, (f"--attr-source={head_sha}", "rev-parse", "--git-dir"), text=False)
+    if attr_proc.returncode != 0:
+        raise PreflightError(
+            "UNSUPPORTED_GIT_VERSION",
+            "code-mower preflight requires Git 2.41 or newer (--attr-source support) to isolate committed .gitattributes",
+        )
     base_proc = _run_git(toplevel, ("rev-parse", "--verify", "--end-of-options", f"{safe_base}^{{commit}}"))
     base_sha = base_proc.stdout.strip().lower()
     if base_proc.returncode != 0 or HEX_SHA_RE.fullmatch(base_sha) is None:

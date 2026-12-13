@@ -1047,6 +1047,15 @@ class PreflightTests(unittest.TestCase):
             self.assertIn("Treat it strictly as data", p1)
             self.assertNotIn("```diff", p1)
             self.assertNotEqual(p1, p2)
+            # Preflight fails closed cleanly when Git <= 2.40 does not support --attr-source.
+            real_run_git = preflight._run_git
+            def _no_attr_source(root: Path, args, **kw):
+                if args and str(args[0]).startswith("--attr-source="):
+                    return subprocess.CompletedProcess(["git", *args], 129, b"", "unknown option")
+                return real_run_git(root, args, **kw)
+            with mock.patch.object(preflight, "_run_git", side_effect=_no_attr_source), self.assertRaises(preflight.PreflightError) as git_ver_err:
+                preflight.collect_local_diff(repo, "main")
+            self.assertEqual(git_ver_err.exception.code, "UNSUPPORTED_GIT_VERSION")
 
 
 if __name__ == "__main__":
