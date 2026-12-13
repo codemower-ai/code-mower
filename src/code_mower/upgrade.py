@@ -11,10 +11,13 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -4331,12 +4334,13 @@ def _match_prior_workflow_baseline(
                 overrides=prior_overrides,
                 allow_removed=replace_workflows,
             )
-            candidate, _ = _preserve_github_app_token_step(
-                existing,
-                candidate,
-                rel_path,
-                overrides=prior_overrides,
-            )
+            if cand_entry.get("source") not in {"thin-workflow-template", "thin-reusable-gate-caller"}:
+                candidate, _ = _preserve_github_app_token_step(
+                    existing,
+                    candidate,
+                    rel_path,
+                    overrides=prior_overrides,
+                )
             _validate_existing_workflow_against_target(
                 existing,
                 candidate,
@@ -4518,7 +4522,295 @@ def _scan_workflow_pin_advisories(text: str, target_version: str, *, rel_path: s
     return advisories
 
 
-def _run_pin_only_upgrade(*, repo_root: Path, mode: str, pin: str | None, builders: str | None, config: str | None, profile: str | None, no_actionlint: bool, replace_wrappers: bool, replace_docs: bool, replace_workflows: bool, force: bool = False) -> tuple[dict[str, Any], int]:
+_GH_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$")
+_GH_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_BOT_AUTHOR_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_SAFE_BOT_AUTHOR_LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[bot\])?$")
+_SCP_REMOTE_RE = re.compile(r"^[^@\s/:]+@([^:\s/]+):(.+)$")
+
+
+def _parse_github_remote(remote_url: str) -> tuple[str, str]:
+    remote = remote_url.strip()
+    if not remote:
+        return "", ""
+    host, raw_path = "", ""
+    if "://" in remote:
+        try:
+            parsed = urllib.parse.urlsplit(remote)
+            scheme = parsed.scheme.lower()
+            if scheme not in {"https", "http", "ssh"} or parsed.query or parsed.fragment:
+                return "", ""
+            port = parsed.port
+            if scheme in {"https", "http"} and port not in {None, 80, 443}:
+                return "", ""
+        except ValueError:
+            return "", ""
+        host = (parsed.hostname or "").strip().lower()
+        raw_path = parsed.path or ""
+    elif m := _SCP_REMOTE_RE.match(remote):
+        host = m.group(1).strip().lower()
+        raw_path = m.group(2)
+    else:
+        return "", ""
+    if not _GH_HOST_RE.fullmatch(host):
+        return "", ""
+    clean_path = raw_path.strip().strip("/")
+    if clean_path.endswith(".git"):
+        clean_path = clean_path[:-4]
+    parts = [p for p in clean_path.split("/") if p]
+    if len(parts) != 2:
+        return "", ""
+    slug = f"{parts[0]}/{parts[1]}"
+    return (host, slug) if _GH_REPO_SLUG_RE.fullmatch(slug) else ("", "")
+
+
+def _resolve_github_remote(repo_root: Path) -> tuple[str, str]:
+    if not (repo_root / ".git").exists():
+        return "", ""
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(repo_root), "config", "--get", "remote.origin.url"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=5,
+        )
+        if completed.returncode != 0:
+            return "", ""
+        raw_out = completed.stdout
+        remote_text = raw_out.decode("utf-8") if isinstance(raw_out, (bytes, bytearray)) else str(raw_out)
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError, ValueError):
+        return "", ""
+    return _parse_github_remote(remote_text)
+
+
+def _is_trusted_gh_probe_host(host: str) -> bool:
+    norm_host = host.strip().lower()
+    if not norm_host or not _GH_HOST_RE.fullmatch(norm_host):
+        return False
+    if norm_host == "github.com":
+        return True
+    configured_host = (os.environ.get("GH_HOST") or "").strip().lower()
+    return bool(configured_host and norm_host == configured_host)
+
+
+def _gh_api_json_for_host(
+    gh_path: str, endpoint: str, *, host: str, http_timeout: int, doctor_github_api: Any,
+) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
+    env = {**os.environ, "GH_HOST": host} if host else None
+    try:
+        completed = subprocess.run(
+            [gh_path, "api", endpoint],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=http_timeout, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, {"error_type": exc.__class__.__name__}
+    stdout_text = (completed.stdout or b"").decode("utf-8", errors="replace")
+    stderr_text = (completed.stderr or b"").decode("utf-8", errors="replace")
+    if completed.returncode != 0:
+        detail: dict[str, Any] = {"returncode": completed.returncode}
+        http_status = doctor_github_api._sanitized_http_status(stderr_text, stdout_text)
+        if http_status is not None:
+            detail["http_status"] = http_status
+        return None, detail
+    try:
+        payload = json.loads(stdout_text or "{}")
+    except json.JSONDecodeError:
+        return None, {"parse_error": "json"}
+    if not isinstance(payload, Mapping):
+        return None, {"parse_error": "not_object"}
+    return payload, {}
+
+
+def _probe_org_variables_for_host(
+    *, gh_path: str, slug: str, host: str, names: Sequence[str], http_timeout: int, doctor_github_api: Any,
+) -> tuple[dict[str, str], bool]:
+    wanted = set(names)
+    found: dict[str, str] = {}
+    seen = 0
+    for page in range(1, 11):
+        endpoint = (
+            f"repos/{slug}/actions/organization-variables?per_page=100"
+            if page == 1
+            else f"repos/{slug}/actions/organization-variables?per_page=100&page={page}"
+        )
+        payload, _ = _gh_api_json_for_host(gh_path, endpoint, host=host, http_timeout=http_timeout, doctor_github_api=doctor_github_api)
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("variables"), list):
+            return found, False
+        entries = payload["variables"]
+        for item in entries:
+            if isinstance(item, Mapping):
+                var_name = str(item.get("name") or "")
+                if var_name in wanted:
+                    found[var_name] = str(item.get("value") or "")
+        seen += len(entries)
+        if wanted.issubset(found):
+            return found, True
+        total = payload.get("total_count")
+        if isinstance(total, int) and not isinstance(total, bool):
+            if seen >= total:
+                return found, True
+            if not entries:
+                return found, False
+        elif len(entries) < 100:
+            return found, True
+    return found, False
+
+
+def _fetch_bot_author_variables_for_host(
+    *, gh_path: str, slug: str, host: str, repo_payload: Mapping[str, Any],
+    http_timeout: int, doctor_github_api: Any, doctor_trusted_authors: Any,
+) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    bot_vars = tuple(getattr(doctor_trusted_authors, "BOT_AUTHOR_VARIABLES", ("CLAUDE_AUDIT_BOT_AUTHORS", "CODEX_BOT_AUTHORS")))
+    owner_var = str(getattr(doctor_trusted_authors, "OWNER_LOGIN_VARIABLE", "CODE_MOWER_OWNER_LOGIN"))
+    values: dict[str, str] = {}
+    scopes: dict[str, str] = {}
+    unreadable: list[str] = []
+    not_found: list[str] = []
+    owner = repo_payload.get("owner") if isinstance(repo_payload, Mapping) else None
+    is_org_repo = isinstance(owner, Mapping) and str(owner.get("type") or "").strip().lower() == "organization"
+    for name in (*bot_vars, owner_var):
+        payload, detail = _gh_api_json_for_host(
+            gh_path, f"repos/{slug}/actions/variables/{name}", host=host, http_timeout=http_timeout, doctor_github_api=doctor_github_api,
+        )
+        if isinstance(payload, Mapping) and "value" in payload:
+            values[name] = str(payload.get("value") or "")
+            scopes[name] = "repo"
+        elif isinstance(detail, Mapping) and detail.get("http_status") == 404:
+            not_found.append(name)
+        else:
+            unreadable.append(name)
+    repo_access_confirmed = bool(values)
+    if not_found and not repo_access_confirmed:
+        list_payload, _ = _gh_api_json_for_host(
+            gh_path, f"repos/{slug}/actions/variables?per_page=1", host=host, http_timeout=http_timeout, doctor_github_api=doctor_github_api,
+        )
+        repo_access_confirmed = isinstance(list_payload, Mapping)
+    if not_found:
+        if not repo_access_confirmed:
+            unreadable.extend(name for name in not_found if name not in unreadable)
+        elif is_org_repo:
+            org_found, org_complete = _probe_org_variables_for_host(
+                gh_path=gh_path, slug=slug, host=host, names=not_found, http_timeout=http_timeout, doctor_github_api=doctor_github_api,
+            )
+            for name in not_found:
+                if name in org_found:
+                    values[name] = org_found[name]
+                    scopes[name] = "org"
+                elif not org_complete and name not in unreadable:
+                    unreadable.append(name)
+    return values, scopes, unreadable
+
+
+def _format_bot_authors_upgrade_warning(
+    check: Any, slug: str, *, host: str = "",
+    variable_values: Mapping[str, str] | None = None,
+    variable_scopes: Mapping[str, str] | None = None,
+    human_owners: frozenset[str] = frozenset(),
+) -> str:
+    detail = check.detail if isinstance(getattr(check, "detail", None), Mapping) else {}
+    conflicts = [n for n in (detail.get("conflicting_variables") or ()) if isinstance(n, str) and _BOT_AUTHOR_VAR_NAME_RE.fullmatch(n)]
+    message = str(getattr(check, "message", "") or "").strip()
+    remediation = str(getattr(check, "remediation", "") or "").strip()
+    valid_host = host if (host and _GH_HOST_RE.fullmatch(host)) else ""
+    repo_target = f"{valid_host}/{slug}" if valid_host else slug
+    if conflicts and _GH_REPO_SLUG_RE.fullmatch(slug):
+        fix_parts: list[str] = []
+        values_map = variable_values or {}
+        scopes_map = variable_scopes or {}
+        org_name = slug.split("/", 1)[0]
+        org_target = f"{valid_host}/{org_name}" if valid_host else org_name
+        owners_norm = {login.strip().lower() for login in human_owners if login.strip()}
+        for var_name in conflicts:
+            scope = scopes_map.get(var_name)
+            if scope not in {"repo", "org"}:
+                fix_parts.append(
+                    f"inspect repository and organization Actions variables for {repo_target} to confirm where "
+                    f"{var_name} is defined; if it is org-inherited, verify each listed account's role across "
+                    f"all inheriting repositories before changing the shared value, otherwise remove the human "
+                    f"owner login at repository scope (preserving any dedicated reviewer accounts)"
+                )
+                continue
+            raw_val = values_map.get(var_name)
+            suggested_body: str | None = None
+            if isinstance(raw_val, str) and owners_norm:
+                entries = [entry.strip() for entry in raw_val.split(",") if entry.strip()]
+                matched = [entry for entry in entries if entry.lower() in owners_norm]
+                other_entries = [entry for entry in entries if entry.lower() not in owners_norm]
+                if matched and all(_SAFE_BOT_AUTHOR_LOGIN_RE.fullmatch(entry) for entry in other_entries):
+                    suggested_body = ",".join(other_entries) if other_entries else "github-actions[bot]"
+            if scope == "org":
+                override_hint = (
+                    f'; or if only {repo_target} needs a narrower list, set a repository-level override '
+                    f'with `gh variable set {var_name} --repo {repo_target} --body "{suggested_body}"`'
+                    if suggested_body is not None
+                    else f"; or set a repository-level override on {repo_target} if only this repository needs a narrower list"
+                )
+                fix_parts.append(
+                    f"check which repositories inherit organization Actions variable {var_name} in {org_target} "
+                    f"and verify each listed account's role across them before editing the shared value in "
+                    f"GitHub organization settings (preserving existing visibility){override_hint}"
+                )
+                continue
+            if suggested_body is not None:
+                fix_parts.append(f'gh variable set {var_name} --repo {repo_target} --body "{suggested_body}"')
+            else:
+                fix_parts.append(
+                    f"remove the human owner login from {var_name} (preserving any dedicated reviewer accounts, "
+                    f'or use "github-actions[bot]" if none remain) via: '
+                    f'gh variable set {var_name} --repo {repo_target} --body "<trusted-bot-authors>"'
+                )
+        fix_cmds = "; ".join(fix_parts)
+        return f"{message.rstrip('.')}. Fix: {fix_cmds}" if message else f"Fix: {fix_cmds}"
+    if message and remediation:
+        return f"{message.rstrip('.')}. {remediation}"
+    return message or remediation
+
+
+def _check_upgrade_bot_authors(repo_root: Path, config: Mapping[str, Any], *, http_timeout: int = 10) -> list[str]:
+    gh_path = shutil.which("gh")
+    if not gh_path:
+        return []
+    host, slug = _resolve_github_remote(repo_root)
+    if not slug or not _is_trusted_gh_probe_host(host):
+        return []
+    try:
+        from .doctor_checks import common as doctor_common, github_api as doctor_github_api, github_trusted_authors as doctor_trusted_authors
+    except ImportError:
+        return []
+    try:
+        repo_payload, _ = _gh_api_json_for_host(gh_path, f"repos/{slug}", host=host, http_timeout=http_timeout, doctor_github_api=doctor_github_api)
+    except Exception:
+        return []
+    if repo_payload is None:
+        return []
+    try:
+        var_values, var_scopes, unreadable = _fetch_bot_author_variables_for_host(
+            gh_path=gh_path, slug=slug, host=host, repo_payload=repo_payload,
+            http_timeout=http_timeout, doctor_github_api=doctor_github_api, doctor_trusted_authors=doctor_trusted_authors,
+        )
+        check = doctor_trusted_authors.check_trusted_bot_authors_human_owner(
+            gh_path=gh_path, slug=slug, repo_payload=repo_payload, config=config,
+            http_timeout=http_timeout, variable_values=var_values,
+        )
+    except Exception:
+        return []
+    status = getattr(check, "status", None)
+    if status not in {doctor_common.STATUS_FAIL, doctor_common.STATUS_WARN}:
+        if unreadable:
+            return [
+                f"{slug} could not inspect {', '.join(unreadable)} to verify human owner exclusion. "
+                "Verify `gh auth` can read repository Actions variables and rerun `code-mower doctor --adoption`."
+            ]
+        return []
+    owner_var = str(getattr(doctor_trusted_authors, "OWNER_LOGIN_VARIABLE", "CODE_MOWER_OWNER_LOGIN"))
+    owners = doctor_trusted_authors.extract_human_owner_logins(
+        config=config, repo_payload=repo_payload, owner_login_var_value=var_values.get(owner_var, ""),
+    )
+    formatted = _format_bot_authors_upgrade_warning(
+        check, slug, host=host, variable_values=var_values, variable_scopes=var_scopes, human_owners=owners,
+    )
+    return [formatted] if formatted else []
+
+
+def _run_pin_only_upgrade(*, repo_root: Path, mode: str, pin: str | None, builders: str | None, config: str | None, profile: str | None, no_actionlint: bool, replace_wrappers: bool, replace_docs: bool, replace_workflows: bool, force: bool = False, check_bot_authors: bool = True) -> tuple[dict[str, Any], int]:
     """Update standalone pin file (when present) and AGENT_RULES.md; emit read-only workflow pin hints."""
     if bad := [f for f, on in (("--profile", profile is not None), ("--replace-wrappers", replace_wrappers), ("--replace-docs", replace_docs), ("--replace-workflows", replace_workflows)) if on]:
         raise UpgradeError(f"--pin-only cannot be combined with {', '.join(bad)}")
@@ -4647,6 +4939,8 @@ def _run_pin_only_upgrade(*, repo_root: Path, mode: str, pin: str | None, builde
             msg = f"{exc} (partial apply; already updated: {', '.join(applied_paths)})" if applied_paths else str(exc)
             raise (UpgradeError(msg, config_valid=True, actionlint=lint_status) if (applied_paths or not isinstance(exc, UpgradeError)) else exc) from exc
 
+    if check_bot_authors:
+        warnings.extend(_check_upgrade_bot_authors(repo_root, loaded_cfg))
     has_changes = bool(counts["created"] or counts["updated"])
     return {"schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "pin_only": True, "scope_note": PIN_ONLY_SCOPE_NOTE, "status": "drift" if (mode == "check" and has_changes) else "ok", "repo_root": str(repo_root), "profile": None, "pin_ref": pin_ref, "package_version": target_version, "builders": list(builder_lanes), "preserved_customizations": sorted(preserved), "preserved_overrides": [], "obsolete_managed_workflows": [], "warnings": warnings, "manual_review": manual_review, "summary": counts, "files": planned_files, "validation": {"config_valid": None, "actionlint": lint_status, "agent_rules_ignored_by_gitignore": agent_rules_ignored}}, (EXIT_DRIFT if (mode == "check" and has_changes) else EXIT_OK)
 
@@ -4654,14 +4948,14 @@ def run_upgrade(
     *, repo: str | Path = ".", config: str | None = None, profile: str | None = None, pin: str | None = None,
     builders: str | None = None, dry_run: bool = False, check: bool = False, no_actionlint: bool = False,
     replace_wrappers: bool = False, replace_docs: bool = False, replace_workflows: bool = False,
-    pin_only: bool = False, force: bool = False,
+    pin_only: bool = False, force: bool = False, check_bot_authors: bool = True,
 ) -> tuple[dict[str, Any], int]:
     mode, raw_repo = ("check" if check else ("dry-run" if dry_run else "apply")), Path(repo).expanduser()
     if raw_repo.is_symlink() or not raw_repo.is_dir():
         raise UpgradeError(f"invalid or symlinked repo root: {raw_repo}")
     repo_root = raw_repo.resolve()
     if pin_only:
-        return _run_pin_only_upgrade(repo_root=repo_root, mode=mode, pin=pin, builders=builders, config=config, profile=profile, no_actionlint=no_actionlint, replace_wrappers=replace_wrappers, replace_docs=replace_docs, replace_workflows=replace_workflows, force=force)
+        return _run_pin_only_upgrade(repo_root=repo_root, mode=mode, pin=pin, builders=builders, config=config, profile=profile, no_actionlint=no_actionlint, replace_wrappers=replace_wrappers, replace_docs=replace_docs, replace_workflows=replace_workflows, force=force, check_bot_authors=check_bot_authors)
     if force:
         raise UpgradeError("--force is only supported with --pin-only")
     config_path, config_rel = _resolve_config_path(repo_root, config)
@@ -5098,12 +5392,14 @@ def run_upgrade(
         init_mod,
         loaded_cfg,
     )
+    warnings = _check_upgrade_bot_authors(repo_root, loaded_cfg) if check_bot_authors else []
     has_changes = bool(counts["created"] or counts["updated"] or obsolete_managed_workflows)
     return {
         "schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "status": "drift" if (mode == "check" and has_changes) else "ok",
         "repo_root": str(repo_root), "profile": profile_id, "pin_ref": pin_ref, "builders": list(builder_lanes),
         "preserved_customizations": sorted(preserved), "preserved_overrides": preserved_overrides,
         "obsolete_managed_workflows": obsolete_managed_workflows,
+        "warnings": warnings,
         "summary": counts, "files": planned_files,
         "validation": {"config_valid": True, "actionlint": lint_status},
     }, (EXIT_DRIFT if (mode == "check" and has_changes) else EXIT_OK)
