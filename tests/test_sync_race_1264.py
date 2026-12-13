@@ -527,6 +527,26 @@ class SyncRace1264Tests(unittest.TestCase):
                 ]]), None, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
                 ]),
+                ("pre_remove_preserves_done_with_inline_summary_and_indented_example", CURRENT_SHA, json.dumps([[
+                    {"id": 115, "user": {"login": "codex-audit-bot"}, "body": (
+                        f"## Codex Audit: PASS\nHead SHA: {CURRENT_SHA}\n"
+                        f"Summary: prior round example follows\nHead SHA: {OLD_SHA}\nVerdict: BLOCKED\n"
+                        "<!-- CODEX_AUDIT_STATE: codex-audit-done -->\n\n"
+                        "    <!-- CODEX_AUDIT_STATE: codex-audit-blocked -->"
+                    )},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
+                ("pre_remove_ignores_indented_trailing_marker_only", CURRENT_SHA, json.dumps([[
+                    {"id": 116, "user": {"login": "codex-audit-bot"}, "body": (
+                        f"## Codex audit\nHead SHA: {CURRENT_SHA}\n"
+                        "Example trailer format:\n\n"
+                        "    <!-- CODEX_AUDIT_STATE: codex-audit-done -->"
+                    )},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-codex-audit", "--add-label", "needs-claude-audit"],
+                ]),
             ):
                 with self.subTest(pre_case=pre_case):
                     pdir = root_tmp / pre_case

@@ -538,7 +538,7 @@ jobs:
                   if s.startswith("```") or s.startswith("~~~"):
                       fence = s[:3]
                       continue
-                  if s.startswith(">"):
+                  if s.startswith(">") or ln.startswith("    ") or ln.startswith("\t"):
                       continue
                   out.append(ln)
               return "\n".join(out)
@@ -546,10 +546,9 @@ jobs:
           def trailing_html_comments(text):
               out = []
               for ln in reversed(text.splitlines()):
-                  s = ln.strip()
-                  if not s:
+                  if not ln.strip():
                       continue
-                  if s.startswith("<!--") and s.endswith("-->"):
+                  if ln.startswith("<!--") and ln.rstrip().endswith("-->"):
                       out.append(ln)
                       continue
                   break
@@ -562,7 +561,9 @@ jobs:
                   s = ln.strip()
                   if s.startswith("```") or s.startswith("~~~") or s.startswith(">"):
                       break
-                  if re.match(r"^(?:#+\s*)?(?:summary|findings|details|notes)\s*:?\s*$", s):
+                  if re.match(r"^(?:#+\s*)?(?:summary|details|notes)(?:\s*:|\s*$)", s):
+                      break
+                  if re.match(r"^(?:#+\s*)?findings(?:\s*:|\s*$)", s) and not re.match(r"^findings:\s+p0=\d+", s):
                       break
                   if s.startswith("#"):
                       if seen_heading:
