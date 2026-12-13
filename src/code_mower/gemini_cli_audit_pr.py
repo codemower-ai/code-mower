@@ -529,7 +529,7 @@ def _validate_verdict(
             {
                 "severity": severity,
                 "title": str(finding.get("title") or "").strip(),
-                "file": str(finding.get("file") or "").strip(),
+                "file": str(finding.get("file") or ""),
                 "line": line,
                 "detail": str(finding.get("detail") or "").strip(),
             }

@@ -571,6 +571,29 @@ Usage of agy:
         )
         self.assertEqual(clipped_res["verdict"]["verdict"], "unknown")
         self.assertTrue(clipped_res["verdict"]["parse_failed"])
+        # Clipped mid-line right after '+' must reject that cut-off hunk line.
+        cut_diff = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -10,1 +10,2 @@\n keep = 1\n+bug = 2\n"
+        cut_limit = cut_diff.index("+bug = 2") + 1
+        cut_hunk_res = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "app.py", "line": 11, "detail": "d"}]},
+            diff_text=cut_diff, max_diff_bytes=cut_limit,
+        )
+        self.assertEqual(cut_hunk_res["verdict"]["verdict"], "unknown")
+        # Clipped after a complete `diff --git` header before its hunk must NOT allow line 1 fallback.
+        hdr_limit = cut_diff.index("--- a/app.py")
+        hdr_only_res = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "app.py", "line": 1, "detail": "d"}]},
+            diff_text=cut_diff, max_diff_bytes=hdr_limit,
+        )
+        self.assertEqual(hdr_only_res["verdict"]["verdict"], "unknown")
+        # Exact Git paths with leading/trailing whitespace are preserved and accepted when in diff.
+        ws_diff = "diff --git a/config.py  b/config.py \n--- a/config.py \t\n+++ b/config.py \t\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+        ws_res = _run_with(
+            {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P2", "title": "t", "file": "config.py ", "line": 1, "detail": "d"}]},
+            diff_text=ws_diff,
+        )
+        self.assertEqual(ws_res["verdict"]["verdict"], "blocked")
+        self.assertEqual(ws_res["verdict"]["findings"][0]["file"], "config.py ")
 
 
 if __name__ == "__main__":

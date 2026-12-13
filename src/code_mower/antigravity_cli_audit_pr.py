@@ -251,29 +251,54 @@ def _parse_diff_git_target_path(line: str) -> str | None:
 def _reviewed_diff_valid_lines(diff_text: str) -> dict[str, set[int]]:
     """Map each file in a unified diff to its valid 1-based new-file citation lines.
 
-    File changes without surviving textual hunk lines (deleted, emptied,
-    rename-only, mode-only, binary, or header-only entries) allow line ``1``.
+    File changes that establish they have no surviving textual hunk lines
+    (deleted, emptied, rename-only, copy-only, mode-only, empty new file, or
+    binary entries) allow line ``1``.
     """
 
     cleaned = _DIFF_TRUNCATION_SUFFIX_RE.sub("", diff_text)
     was_truncated = cleaned != diff_text
     file_lines: dict[str, set[int]] = {}
+    file_line1_eligible: set[str] = set()
     current_path: str | None = None
     current_old_path: str | None = None
     current_lines: set[int] = set()
+    current_unconditional_no_text = False
+    current_complete_only_no_text = False
+    current_similarity_100 = False
     seen_git_header = False
     old_remaining = 0
     new_remaining = 0
     new_line = 0
 
-    def _flush() -> None:
-        if current_path is not None:
+    def _flush(*, truncated_eof: bool = False) -> None:
+        if current_path is None:
+            return
+        if current_lines:
             file_lines.setdefault(current_path, set()).update(current_lines)
+        elif current_unconditional_no_text or (
+            not truncated_eof and current_complete_only_no_text
+        ):
+            file_line1_eligible.add(current_path)
+
+    def _reset_section(path: str | None = None, *, git_header: bool = False) -> None:
+        nonlocal current_path, current_old_path, current_lines
+        nonlocal current_unconditional_no_text, current_complete_only_no_text
+        nonlocal current_similarity_100, seen_git_header
+        current_path = path
+        current_old_path = None
+        current_lines = set()
+        current_unconditional_no_text = False
+        current_complete_only_no_text = False
+        current_similarity_100 = False
+        seen_git_header = git_header
 
     parts = cleaned.split("\n")
     last_idx = len(parts) - 1
     for idx, raw in enumerate(parts):
         if idx == last_idx and raw == "":
+            break
+        if was_truncated and idx == last_idx and not cleaned.endswith("\n"):
             break
         if old_remaining > 0 or new_remaining > 0:
             if raw.startswith("+") and new_remaining > 0:
@@ -296,36 +321,51 @@ def _reviewed_diff_valid_lines(diff_text: str) -> dict[str, set[int]]:
                 continue
             old_remaining = 0
             new_remaining = 0
-        if was_truncated and idx == last_idx and not cleaned.endswith("\n"):
-            break
         if raw.startswith("diff --git "):
             _flush()
-            current_path = _parse_diff_git_target_path(raw)
-            current_old_path = None
-            current_lines = set()
-            seen_git_header = True
+            _reset_section(_parse_diff_git_target_path(raw), git_header=True)
+            continue
+        if raw == "similarity index 100%":
+            current_similarity_100 = True
+            continue
+        if raw.startswith("deleted file mode ") or raw.startswith("GIT binary patch") or (
+            raw.startswith(("Binary files ", "Files ")) and raw.endswith(" differ")
+        ):
+            current_unconditional_no_text = True
+            continue
+        if raw.startswith(("new file mode ", "old mode ", "new mode ")):
+            current_complete_only_no_text = True
             continue
         if raw.startswith(("rename to ", "copy to ")):
             parsed = _parse_single_diff_path(raw.split(" to ", 1)[1], "")
             if parsed is not None:
                 current_path = parsed
+            if current_similarity_100:
+                current_unconditional_no_text = True
+            else:
+                current_complete_only_no_text = True
             continue
         if raw.startswith("--- "):
             if not seen_git_header:
                 _flush()
-                current_path = None
-                current_lines = set()
+                _reset_section()
             current_old_path = _parse_single_diff_path(raw[4:], "a/", strip_tab=True)
             if current_path is None:
                 current_path = current_old_path
             continue
         if raw.startswith("+++ "):
             seen_git_header = False
-            parsed_new = _parse_single_diff_path(raw[4:], "b/", strip_tab=True)
-            if parsed_new is not None:
-                current_path = parsed_new
-            elif current_old_path is not None:
-                current_path = current_old_path
+            raw_new = raw[4:].split("\t", 1)[0]
+            if raw_new == "/dev/null":
+                current_unconditional_no_text = True
+                if current_old_path is not None:
+                    current_path = current_old_path
+            else:
+                parsed_new = _parse_single_diff_path(raw_new, "b/")
+                if parsed_new is not None:
+                    current_path = parsed_new
+                elif current_old_path is not None:
+                    current_path = current_old_path
             continue
         match = _UNIFIED_HUNK_HEADER_RE.match(raw)
         if match is not None:
@@ -339,8 +379,20 @@ def _reviewed_diff_valid_lines(diff_text: str) -> dict[str, set[int]]:
                 old_remaining = parsed_old
                 new_line = parsed_new_line
                 new_remaining = parsed_new_rem
-    _flush()
-    return {path: (lines if lines else {1}) for path, lines in file_lines.items()}
+                if parsed_new_rem == 0:
+                    if parsed_new_line == 0:
+                        current_unconditional_no_text = True
+                    else:
+                        current_complete_only_no_text = True
+    _flush(truncated_eof=was_truncated)
+    result: dict[str, set[int]] = {}
+    for path in set(file_lines) | file_line1_eligible:
+        lines = file_lines.get(path)
+        if lines:
+            result[path] = lines
+        elif path in file_line1_eligible:
+            result[path] = {1}
+    return result
 
 
 def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
@@ -373,7 +425,7 @@ def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
             or sev not in _FINDING_SEVERITIES
             or not isinstance(item.get("title"), str)
             or not isinstance(raw_file, str)
-            or (is_blocker and (not raw_file or raw_file != raw_file.strip()))
+            or (is_blocker and not raw_file)
             or type(raw_line) is not int
             or raw_line < min_line
             or not isinstance(item.get("detail"), str)
