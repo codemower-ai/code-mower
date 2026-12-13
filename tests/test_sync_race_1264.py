@@ -505,6 +505,17 @@ class SyncRace1264Tests(unittest.TestCase):
                 ]]), None, None, [
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
                 ]),
+                ("pre_remove_preserves_done_when_fenced_and_quoted_blocked_metadata", CURRENT_SHA, json.dumps([[
+                    {"id": 113, "user": {"login": "codex-audit-bot"}, "body": (
+                        f"## Codex Audit: PASS\nHead SHA: {CURRENT_SHA}\nVerdict: PASS\n\n"
+                        f"Summary:\n```text\n## Codex Audit: BLOCKED\nHead SHA: {CURRENT_SHA}\n"
+                        f"Verdict: BLOCKED\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n```\n"
+                        f"> Head SHA: {OLD_SHA}\n> Verdict: BLOCKED\n\n"
+                        "<!-- CODEX_AUDIT_STATE: codex-audit-done -->"
+                    )},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
             ):
                 with self.subTest(pre_case=pre_case):
                     pdir = root_tmp / pre_case
