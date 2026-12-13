@@ -1056,6 +1056,17 @@ class PreflightTests(unittest.TestCase):
             with mock.patch.object(preflight, "_run_git", side_effect=_no_attr_source), self.assertRaises(preflight.PreflightError) as git_ver_err:
                 preflight.collect_local_diff(repo, "main")
             self.assertEqual(git_ver_err.exception.code, "UNSUPPORTED_GIT_VERSION")
+            # Local working-tree .gitattributes, .git/info/attributes, and XDG git/attributes cannot hide committed preflight diffs.
+            iso_repo = _init_repo(Path(tmp) / "iso-attrs")
+            (iso_repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+            (iso_repo / ".git" / "info" / "attributes").write_text("*.py -diff\n", encoding="utf-8")
+            xdg_dir = Path(tmp) / "xdg-preflight"
+            (xdg_dir / "git").mkdir(parents=True)
+            (xdg_dir / "git" / "attributes").write_text("*.py -diff\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_dir)}, clear=False):
+                iso_diff = preflight.collect_local_diff(iso_repo, "main")
+            self.assertIn("@@ ", iso_diff.diff_text)
+            self.assertFalse(preflight.antigravity_cli_audit_pr.diff_omits_text_content(iso_diff.diff_text))
 
 
 if __name__ == "__main__":
