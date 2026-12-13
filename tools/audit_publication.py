@@ -1858,7 +1858,9 @@ def prepare_review(event, env, io):
         payload = {"pr_number": pr.get("number"), "head_sha": pr.get("head", {}).get("sha")}
     require(
         isinstance(payload, dict)
-        and set(payload) == {"pr_number", "head_sha"}
+        and set(payload) <= {"pr_number", "head_sha", "lane"}
+        and {"pr_number", "head_sha"} <= set(payload)
+        and ("lane" not in payload or payload.get("lane") in ("", "claude", "codex"))
         and positive(payload["pr_number"])
         and isinstance(payload["head_sha"], str)
         and SHA.fullmatch(payload["head_sha"]),
@@ -1890,9 +1892,10 @@ def main():
                 event = decode(stream.read(MAX_EVENT_BYTES + 1).decode("utf-8"), MAX_EVENT_BYTES)
         if sys.argv[1:] == ["prepare-review"]:
             requested = prepare_review(event, env, io)
+            requested_lane = requested.get("lane") or ""
             with Path(env["GITHUB_OUTPUT"]).open("a") as output:
                 output.write(
-                    f"ready=true\npr_number={requested['pr_number']}\nhead_sha={requested['head_sha']}\n"
+                    f"ready=true\npr_number={requested['pr_number']}\nhead_sha={requested['head_sha']}\nrequested_lane={requested_lane}\n"
                 )
         elif sys.argv[1:] == ["publish"]:
             posted = publish(event, env, io)

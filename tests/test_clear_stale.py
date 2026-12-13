@@ -279,7 +279,7 @@ class ClearStaleTests(unittest.TestCase):
             calls,
             [
                 ("apply", "needs-codex-audit"),
-                ("dispatch", ("owner/repo", "code-mower-local-review", {"pr_number": 42, "head_sha": CURRENT_SHA})),
+                ("dispatch", ("owner/repo", "code-mower-local-review", {"pr_number": 42, "head_sha": CURRENT_SHA, "lane": "codex"})),
             ],
         )
 
@@ -312,9 +312,10 @@ class ClearStaleTests(unittest.TestCase):
                 self.assertFalse(json.loads(out.getvalue())["dispatch_requested"])
                 self.assertEqual([kind for kind, _ in calls], ["apply"])
 
-        # Any run leaving the lane pending needs-* (new head pushed while needs-* is
-        # already set, stale terminal + needs-* cleanup, rerun, or manual dispatch)
-        # dispatches for the current head; unlabeled or already-current terminal PRs do not.
+        # On fresh pull_request_target attempt 1, already-pending needs-* skips duplicate
+        # repository_dispatch (local-audit-request handles opened/reopened/synchronize once
+        # under job-level concurrency), while rerun/workflow_dispatch recovery still dispatches.
+        # Unlabeled or already-current terminal PRs never dispatch.
         current_pass_comment = [
             {
                 "id": 99,
@@ -323,15 +324,88 @@ class ClearStaleTests(unittest.TestCase):
                 "body": f"Head SHA: `{CURRENT_SHA}`\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->",
             }
         ]
-        for label, current_labels, comments, expect_dispatch, expect_calls in (
-            ("push_while_needs_present", ["needs-codex-audit"], [], True, ["dispatch"]),
-            ("already_needs_with_stale_terminal", ["needs-codex-audit", "codex-audit-done"], [], True, ["apply", "dispatch"]),
-            ("unlabeled", [], [], False, []),
-            ("current_head_terminal", ["codex-audit-done"], current_pass_comment, False, []),
+        import tempfile
+
+        for label, env_extra, event_labels, current_labels, comments, expect_dispatch, expect_calls in (
+            (
+                "fresh_pr_push_while_needs_present_deduped",
+                {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"},
+                ["needs-codex-audit"],
+                ["needs-codex-audit"],
+                [],
+                False,
+                [],
+            ),
+            (
+                "fresh_pr_event_lacked_needs_still_dispatches",
+                {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"},
+                ["codex-audit-done"],
+                ["needs-codex-audit"],
+                [],
+                True,
+                ["dispatch"],
+            ),
+            (
+                "fresh_pr_already_needs_with_stale_terminal_deduped",
+                {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "1"},
+                ["needs-codex-audit", "codex-audit-done"],
+                ["needs-codex-audit", "codex-audit-done"],
+                [],
+                False,
+                ["apply"],
+            ),
+            (
+                "rerun_while_needs_present",
+                {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_RUN_ATTEMPT": "2"},
+                ["needs-codex-audit"],
+                ["needs-codex-audit"],
+                [],
+                True,
+                ["dispatch"],
+            ),
+            (
+                "manual_dispatch_already_needs_with_stale_terminal",
+                {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"},
+                [],
+                ["needs-codex-audit", "codex-audit-done"],
+                [],
+                True,
+                ["apply", "dispatch"],
+            ),
+            (
+                "unlabeled",
+                {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"},
+                [],
+                [],
+                [],
+                False,
+                [],
+            ),
+            (
+                "current_head_terminal",
+                {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"},
+                ["codex-audit-done"],
+                ["codex-audit-done"],
+                current_pass_comment,
+                False,
+                [],
+            ),
         ):
-            with self.subTest(state=label):
+            with self.subTest(state=label), tempfile.TemporaryDirectory() as ev_tmp:
                 calls.clear()
-                with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), \
+                ev_path = Path(ev_tmp) / "event.json"
+                ev_path.write_text(
+                    json.dumps({
+                        "action": "synchronize",
+                        "pull_request": {
+                            "number": 42,
+                            "head": {"sha": CURRENT_SHA},
+                            "labels": [{"name": n} for n in event_labels],
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", **env_extra}, clear=False), \
                         mock.patch.object(clear_stale, "fetch_pull_request", return_value=base_pr), \
                         mock.patch.object(clear_stale, "fetch_issue_labels", return_value=current_labels), \
                         mock.patch.object(clear_stale, "fetch_issue_comments", return_value=comments), \
@@ -345,6 +419,7 @@ class ClearStaleTests(unittest.TestCase):
                             "--repo", "owner/repo",
                             "--pr", "42",
                             "--head-sha", CURRENT_SHA,
+                            "--event-path", str(ev_path),
                             "--repository-dispatch-event", "code-mower-local-review",
                             "--json",
                         ])

@@ -1091,6 +1091,9 @@ def _agent_pr_labeler_workflow_entry(
     rules: Sequence[Mapping[str, Any]],
     audit_lanes: Sequence[Mapping[str, str]],
     owner_surface: Mapping[str, str],
+    *,
+    exclude_author: bool = True,
+    clear_stale_lanes: Sequence[str] = (),
 ) -> dict[str, str]:
     return {
         "path": AGENT_PR_LABELER_WORKFLOW_PATH,
@@ -1103,6 +1106,12 @@ def _agent_pr_labeler_workflow_entry(
             separators=(",", ":"),
             sort_keys=True,
         ),
+        "agent_pr_clear_stale_lanes_json": json.dumps(
+            sorted(set(clear_stale_lanes)),
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
+        "agent_pr_exclude_author": "true" if exclude_author else "false",
         "dispatch_token_env": owner_surface["dispatch_token_env"],
     }
 
@@ -1670,6 +1679,7 @@ def _agent_pr_label_rules(
     identity = config.get("builder_identity")
     identity = identity if isinstance(identity, Mapping) else {}
     prefixes = _identity_section(identity, "branch_prefixes", canonicalize_lanes=True)
+    configured_labels = _identity_section(identity, "labels", canonicalize_lanes=True)
     labels_by_lane = _builder_labels_by_lane(author_exclusion)
     rules_by_lane: dict[str, dict[str, Any]] = {}
     for prefix, lane in sorted(prefixes.items()):
@@ -1684,6 +1694,19 @@ def _agent_pr_label_rules(
             },
         )
         rule["branch_prefixes"].append(prefix)
+    for raw_label, lane in sorted(configured_labels.items()):
+        if not raw_label.startswith("builder:"):
+            continue
+        label = labels_by_lane.get(lane) or raw_label
+        rules_by_lane.setdefault(
+            lane,
+            {
+                "builder_lane": lane,
+                "builder_label": label,
+                "builder_labels": list(_builder_label_aliases(author_exclusion, lane)),
+                "branch_prefixes": [],
+            },
+        )
     return tuple(rules_by_lane[lane] for lane in sorted(rules_by_lane))
 
 
@@ -2258,6 +2281,10 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         "__AGENT_PR_AUDIT_LANES_JSON__": _yaml_scalar(
             entry.get("agent_pr_audit_lanes_json") or "[]"
         ),
+        "__AGENT_PR_CLEAR_STALE_LANES_JSON__": _yaml_scalar(
+            entry.get("agent_pr_clear_stale_lanes_json") or "[]"
+        ),
+        "__AGENT_PR_EXCLUDE_AUTHOR__": str(entry.get("agent_pr_exclude_author") or "true"),
         "__DISPATCH_TOKEN_ENV__": str(entry.get("dispatch_token_env") or "DISPATCH_TOKEN"),
         "__DISPATCH_TOKEN_EXPIRES_VAR__": str(
             entry.get("dispatch_token_expires_var") or "DISPATCH_TOKEN_EXPIRES_AT"
@@ -2298,6 +2325,9 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         "__LANE_ID__": str(entry.get("lane_id") or ""),
         "__LOCAL_AUDIT_LABEL_CONTAINS__": str(entry.get("local_audit_label_contains") or ""),
         "__LOCAL_AUDIT_LABEL_MATCH__": str(entry.get("local_audit_label_match") or ""),
+        "__LOCAL_AUDIT_LANE_LABELS_JSON__": _yaml_scalar(
+            entry.get("local_audit_lane_labels_json") or "{}"
+        ),
         "__LOCAL_AUDIT_LANES_JSON__": str(entry.get("local_audit_lanes_json") or "[]"),
         "__LOCAL_AUDIT_LEGACY_TRIGGER__": str(entry.get("local_audit_legacy_trigger") or ""),
         "__LOCAL_AUDIT_RUNNER_LABEL__": str(entry.get("local_audit_runner_label") or ""),
@@ -3392,8 +3422,14 @@ def render_init_plan(
         )
         request_entry = dict(generated_files[-1])
         publication_entries = tuple(e for e in local_audit_entries if e["lane"] in {"claude", "codex"})
+        lane_labels_map = {
+            str(e["needs_label"]): str(e["lane"])
+            for e in publication_entries
+            if e.get("needs_label") and e.get("lane")
+        }
         request_entry.update(local_audit_label_match=_local_audit_label_expression(publication_entries, "event") or "false",
-                             local_audit_label_contains=_local_audit_label_expression(publication_entries, "pull_request") or "false")
+                             local_audit_label_contains=_local_audit_label_expression(publication_entries, "pull_request") or "false",
+                             local_audit_lane_labels_json=json.dumps(lane_labels_map, separators=(",", ":"), sort_keys=True))
         request_path = ".github/workflows/local-audit-request.yml"
         request_entry.update(path=request_path,
                              copy_from="templates/workflows/local-audit-request.yml.j2",
@@ -3742,11 +3778,21 @@ def render_init_plan(
             }
         )
         generated_paths.add(AGENT_PR_LABELER_WORKFLOW_PATH)
+        clear_stale_lanes = sorted(
+            {
+                lane_id
+                for lane_id, lane in selected_lanes.items()
+                if isinstance(lane.get("review_hygiene"), Mapping)
+                and bool(lane["review_hygiene"].get("workflow"))
+            }
+        )
         generated_files.append(
             _agent_pr_labeler_workflow_entry(
                 agent_pr_rules,
                 audit_rearm_entries,
                 owner_surface,
+                exclude_author=bool(author_exclusion.get("enabled", True)),
+                clear_stale_lanes=clear_stale_lanes,
             )
         )
 
