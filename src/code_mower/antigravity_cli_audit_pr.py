@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import urllib.error
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from typing import Any, Mapping
@@ -208,20 +209,14 @@ def validate_codex_audit_verdict_schema(payload: Mapping[str, Any]) -> None:
             raise ValueError("Antigravity CLI finding entry does not match codeMower.codexAudit.v1 schema")
         sev = item.get("severity")
         raw_line = item.get("line")
-        if type(raw_line) is int:
-            norm_line: int | None = raw_line
-        elif isinstance(raw_line, float) and math.isfinite(raw_line) and raw_line.is_integer():
-            norm_line = int(raw_line)
-            if isinstance(item, dict):
-                item["line"] = norm_line
-        else:
-            norm_line = None
+        min_line = 1 if sev in ("P0", "P1", "P2") else 0
         if (
             not isinstance(sev, str)
             or sev not in _FINDING_SEVERITIES
             or not isinstance(item.get("title"), str)
             or not isinstance(item.get("file"), str)
-            or norm_line is None
+            or type(raw_line) is not int
+            or raw_line < min_line
             or not isinstance(item.get("detail"), str)
         ):
             raise ValueError("Antigravity CLI finding field types violate codeMower.codexAudit.v1 schema")
@@ -240,10 +235,18 @@ def _reject_non_json_constant(token: str) -> Any:
     raise ValueError(f"Antigravity CLI JSON output contained non-JSON constant: {token!r}")
 
 
-def _parse_finite_float(token: str) -> float:
-    value = float(token)
+def _parse_finite_number(token: str) -> int | float:
+    try:
+        dec = Decimal(token)
+    except InvalidOperation as exc:
+        raise ValueError(f"Antigravity CLI JSON output contained invalid number: {token!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"Antigravity CLI JSON output contained non-finite number: {token!r}")
+    value = float(dec)
     if not math.isfinite(value):
         raise ValueError(f"Antigravity CLI JSON output contained non-finite number: {token!r}")
+    if dec == dec.to_integral_value():
+        return int(dec)
     return value
 
 
@@ -255,7 +258,7 @@ def parse_antigravity_json_envelope(raw_stdout: str) -> dict[str, Any]:
             raw_stdout,
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=_reject_non_json_constant,
-            parse_float=_parse_finite_float,
+            parse_float=_parse_finite_number,
         )
     except ValueError as exc:
         raise ValueError("Antigravity CLI returned invalid JSON output") from exc

@@ -459,6 +459,9 @@ Usage of agy:
             '{"status": "SUCCESS", "usage": {"cost": Infinity}, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}',
             '{"status": "SUCCESS", "usage": {"cost": 1e400}, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}',
             '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": 42.5, "detail": "d"}]}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": 42.000000000000001, "detail": "d"}]}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P1", "title": "t", "file": "a.py", "line": 0, "detail": "d"}]}}',
+            '{"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "blocked", "summary": "s", "findings": [{"severity": "P3", "title": "t", "file": "a.py", "line": -1, "detail": "d"}]}}',
         ):
             with self.assertRaises(ValueError):
                 antigravity_cli_audit_pr.parse_antigravity_json_envelope(bad_json)
