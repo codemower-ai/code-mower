@@ -120,19 +120,27 @@ def _format_human_author_in_bot_authors_warning(
     config: Any,
     pr_author: str,
     lineage_reason: Optional[str] = None,
+    dry_run: bool = False,
 ) -> str:
     clean_author = pr_author.strip()
     env_var = getattr(config, "authors_env_var", None) or f"{config.name.replace('-', '_').upper()}_BOT_AUTHORS"
     reason_text = (lineage_reason or "author exclusion").strip()
+    action_text = (
+        f"would exclude this reviewer lane and clear any matching lane labels (including '{config.needs_label}')"
+        if dry_run
+        else f"excludes this reviewer lane for this PR and clears any matching lane labels (including '{config.needs_label}')"
+    )
     message = (
         f"PR author '{clean_author}' is listed in {env_var}, triggering "
-        f"{reason_text} and deletion of '{config.needs_label}' "
-        f"(strict reviewer-floor author exclusion). Check where {env_var} is "
-        f"defined (repository or organization Actions variables): if "
+        f"{reason_text}; strict reviewer-floor author exclusion {action_text}. "
+        f"Verify whether {env_var} is repository- or organization-scoped: if "
         f"'{clean_author}' is a human maintainer or unintended entry (not a "
-        f"dedicated reviewer account), remove '{clean_author}' at that scope "
-        f"while keeping other trusted reviewer accounts intact (or set it to "
-        f"'github-actions[bot]' if none remain)."
+        f"dedicated reviewer account), check all inheriting repositories and "
+        f"each listed account's role across them before editing a shared "
+        f"organization variable in GitHub organization settings (preserving "
+        f"existing visibility and other trusted reviewer accounts), or edit "
+        f"{env_var} at repository scope (or set a repository-level override) "
+        f"if only this repository needs a narrower list."
     )
     return f"::warning::{_escape_gha_annotation(message)}"
 
@@ -914,6 +922,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 config=config,
                 pr_author=pr_author,
                 lineage_reason=result.author_exclusion_reason,
+                dry_run=args.dry_run,
             ),
             file=sys.stderr,
         )

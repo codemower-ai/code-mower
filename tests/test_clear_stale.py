@@ -1239,12 +1239,18 @@ class ClearStaleTests(unittest.TestCase):
                     self.assertIn(expect_reason, stderr_text)
                     self.assertIn(expect_env_var, stderr_text)
                     self.assertIn(f"needs-{lane}-audit", stderr_text)
+                    self.assertIn("excludes this reviewer lane for this PR and clears any matching lane labels", stderr_text)
                     self.assertIn("not a dedicated reviewer account", stderr_text)
-                    self.assertIn("repository or organization Actions variables", stderr_text)
-                    self.assertIn("keeping other trusted reviewer accounts intact", stderr_text)
+                    self.assertIn("check all inheriting repositories and each listed account's role across them", stderr_text)
+                    self.assertIn("preserving existing visibility and other trusted reviewer accounts", stderr_text)
                     self.assertNotIn("gh variable set", stderr_text)
                 else:
                     self.assertNotIn("::warning::", stderr_text)
+
+        dry_msg = clear_stale._format_human_author_in_bot_authors_warning(
+            config=load_lane_config("claude"), pr_author="Human-Owner", lineage_reason="identity_matched", dry_run=True,
+        )
+        self.assertIn("would exclude this reviewer lane and clear any matching lane labels", dry_msg)
 
     def test_custom_repository_dispatch_event_preserves_lane_in_payload(self) -> None:
         import io
