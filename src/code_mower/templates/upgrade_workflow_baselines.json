@@ -78,6 +78,18 @@
     ],
     "code-mower-gate.yml.j2": [
       {
+        "version": "v1.11.0",
+        "base_sha256": "2d9a48bb0df144f01f8b845611a39ece460eb4693345eae18f1c1e0729c8fc08",
+        "target_sha256": "5c6ae18bab1db9d13e1459e57b8403405440bf8ee6cac3536715988eba043d85",
+        "hunks": [
+          [
+            122,
+            123,
+            []
+          ]
+        ]
+      },
+      {
         "version": "v1.10.0",
         "base_sha256": "5c6ae18bab1db9d13e1459e57b8403405440bf8ee6cac3536715988eba043d85",
         "target_sha256": "bda909033e7d46f5f973395586f887a5c0eaa9e60d30d9b659bf9fcd38e769c9",

@@ -1755,6 +1755,14 @@ def _discover_pr_ci_workflows(repo_root: str | Path | None, *, unconditional_onl
     return tuple(names)
 
 
+def _p2_cap_enabled_for_config(config: Mapping[str, Any]) -> bool:
+    from .config import configured_blocker_severities, p2_cap_config_from_config
+    if p2_cap_config_from_config(config).p2_round_limit is None:
+        return False
+    blockers = configured_blocker_severities(config)
+    return blockers is None or "P2" in blockers
+
+
 def _gate_workflow_entry(
     config: Mapping[str, Any],
     selected_lanes: Mapping[str, Mapping[str, Any]],
@@ -1769,17 +1777,18 @@ def _gate_workflow_entry(
     decision_authorities: str = "",
     workflow_run_workflows: Sequence[str] = (),
     required_ci_workflows: Sequence[str] | None = None,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     from .context_contract import normalize_policy
     from .p2_gate_bridge import p2_cap_json_from_config
     context_policy = normalize_policy(config.get('context'))
+    p2_enabled = _p2_cap_enabled_for_config(config)
     gate_lanes = [
         _gate_lane_entry(lane_id, lane)
         for lane_id, lane in selected_lanes.items()
         if lane.get("merge_authority")
     ]
-    pr_ci_wfs = tuple(dict.fromkeys(w for w in workflow_run_workflows if w and w != "Code Mower Local CLI Audits"))
-    req_ci_wfs = pr_ci_wfs if required_ci_workflows is None else tuple(dict.fromkeys(w for w in required_ci_workflows if w and w != "Code Mower Local CLI Audits"))
+    pr_ci_wfs = tuple(dict.fromkeys(w for w in workflow_run_workflows if w and w != "Code Mower Local CLI Audits")) if p2_enabled else ()
+    req_ci_wfs = () if not p2_enabled else (pr_ci_wfs if required_ci_workflows is None else tuple(dict.fromkeys(w for w in required_ci_workflows if w and w != "Code Mower Local CLI Audits")))
     wf_names = list(dict.fromkeys(("Code Mower Local CLI Audits", *pr_ci_wfs)))
     return {
         "path": GATE_WORKFLOW_PATH,
@@ -1788,6 +1797,7 @@ def _gate_workflow_entry(
         "package_copy_from": GATE_WORKFLOW_TEMPLATE,
         "gate_lanes_json": json.dumps(gate_lanes, separators=(",", ":"), sort_keys=True),
         "p2_cap_json": p2_cap_json_from_config(config, owner_decision_label=owner_decision_label, ci_workflows=req_ci_wfs),
+        "p2_cap_enabled": p2_enabled,
         "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in wf_names),
         "context_required": 'true' if context_policy and context_policy['required'] else 'false',
         "gate_author_env_assignments": _var_env_assignments(
@@ -2391,6 +2401,8 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
     }
     for placeholder, value in replacements.items():
         rendered = rendered.replace(placeholder, value)
+    if entry.get("source") == "code-mower-gate-workflow-template" and entry.get("p2_cap_enabled") is False:
+        rendered = rendered.replace("permissions:\n  actions: read\n  checks: read\n", "permissions:\n  actions: read\n", 1)
     if entry.get("source") == "thin-workflow-template":
         if isinstance(entry.get("rendered_author_lines"), str):
             rendered = rendered.replace(f"      audit_bot_authors_json: {replacements['__AUDIT_BOT_AUTHORS_JSON__']}\n", entry["rendered_author_lines"])
@@ -3177,8 +3189,7 @@ def render_init_plan(
         eff_ref = reusable_gate_ref or (str(detected_gate["reusable_gate_ref"]) if detected_gate else _default_thin_reusable_ref())
         eff_app, eff_am = (use_github_app_token if use_github_app_token is not None else (detected_gate["use_github_app_token"] if detected_gate else True)), (detected_gate["enable_auto_merge"] if detected_gate else True)
         gate_author_vars = tuple(dict.fromkeys(_authors_env_for_lane(lid, ln) for lid, ln in selected_lanes.items() if ln.get("merge_authority") and _authors_env_for_lane(lid, ln)))
-        from .config import p2_cap_config_from_config as _thin_p2_cfg
-        thin_p2_enabled = _thin_p2_cfg(config).p2_round_limit is not None
+        thin_p2_enabled = _p2_cap_enabled_for_config(config)
         thin_ci_wfs = _discover_pr_ci_workflows(repo_root) if thin_p2_enabled else ()
         wf_runs = tuple(dict.fromkeys((*((detected_gate.get("workflow_run_workflows") if detected_gate else None) or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS), *thin_ci_wfs)))
         preserved_secrets, preserved_authors = (detected_gate.get("secrets"), detected_gate.get("author_inputs")) if detected_gate is not None else (None, None)
@@ -3213,14 +3224,17 @@ def render_init_plan(
             lines.extend(["", "Optional Graphify setup (guidance only):", f"- separate-environment pin: {g['package_spec']}", f"- wheel SHA-256: {g['wheel_sha256']}", f"- {g['instructions']}", f"- setup guide: {g['guidance']}"])
         return RenderedPlan(text="\n".join(lines) + "\n", data=data)
 
-    for target, source in (
-        (".github/workflows/builder-lineage-producer.yml", "workflows/builder-lineage-producer.yml.j2"),
-        ("tools/lanes/lineage-producer.sh", "lanes/lineage-producer.sh"),
+    for target, source, mode in (
+        (".github/workflows/builder-lineage-producer.yml", "workflows/builder-lineage-producer.yml.j2", None),
+        ("tools/lanes/lineage-producer.sh", "lanes/lineage-producer.sh", "0755"),
     ):
         if target not in generated_paths:
             generated_paths.add(target)
-            generated_files.append({"path": target, "source": "lineage-producer",
-                "copy_from": "templates/" + source, "package_copy_from": "templates/" + source})
+            entry = {"path": target, "source": "lineage-producer",
+                "copy_from": "templates/" + source, "package_copy_from": "templates/" + source}
+            if mode is not None:
+                entry["mode"] = mode
+            generated_files.append(entry)
 
     for lane_id, lane in selected_lanes.items():
         lane_labels = _labels_for(lane)
@@ -3508,10 +3522,9 @@ def render_init_plan(
                 _authors_env_for_lane(lid, lane) for lid, lane in selected_lanes.items()
                 if lane.get("merge_authority") and _authors_env_for_lane(lid, lane)
             ))
-            from .config import p2_cap_config_from_config as _reusable_p2_cfg
             from .context_contract import normalize_policy as _normalize_context_policy
             from .p2_gate_bridge import p2_cap_json_from_config as _p2_cap_json_from_config
-            reusable_p2_enabled = _reusable_p2_cfg(config).p2_round_limit is not None
+            reusable_p2_enabled = _p2_cap_enabled_for_config(config)
             reusable_ci_wfs = _discover_pr_ci_workflows(repo_root) if reusable_p2_enabled else ()
             reusable_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True) if reusable_p2_enabled else ()
             _ctx_pol = _normalize_context_policy(config.get("context"))
@@ -3589,8 +3602,7 @@ def render_init_plan(
                 "discovered_pr_ci_workflows": list(reusable_ci_wfs),
             }
         else:
-            from .config import p2_cap_config_from_config as _p2_cap_cfg
-            p2_enabled = _p2_cap_cfg(config).p2_round_limit is not None
+            p2_enabled = _p2_cap_enabled_for_config(config)
             ci_wfs = _discover_pr_ci_workflows(repo_root) if p2_enabled else ()
             req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True) if p2_enabled else ()
             gate_entry = _gate_workflow_entry(

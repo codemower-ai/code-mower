@@ -138,6 +138,7 @@ class _HeadSummary:
     ci_passed: bool
     finding_ids: tuple[str, ...]
     lane_file_counts: tuple[tuple[str, tuple[tuple[str, int], ...]], ...]
+    lane_finding_files: tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
     changed_files: frozenset[str]
     renamed_files: tuple[tuple[str, str], ...]
     has_complete_finding_ids: bool
@@ -194,7 +195,7 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
         changed = frozenset(p for e in lm.values() for raw in e[2].changed_files if raw.strip() and (p := sanitize_finding_file(raw)) != REDACTED_PATH) | {p for pair in renames for p in pair}
         complete = all(len(e[2].finding_ids) == e[2].p2 == len(e[2].finding_files) == len(lane_stable[lane]) == len(lane_files[lane]) and set(lane_files[lane]) == lane_stable[lane] for lane, e in lm.items())
         ambiguous = any(lane_stats[(sha, lane)][0] > 1 and lane_stats[(sha, lane)][1] > 0 for lane in lm)
-        summaries.append(_HeadSummary(sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()), sum(e[2].p2 for e in lm.values()), all(e[2].ci_passed for e in lm.values()), _normalize_finding_ids(f for e in lm.values() for f in e[2].finding_ids), tuple((lane, _file_counts(lane_stable[lane], lane_files[lane])) for lane in sorted(lane_stable)), changed, renames, complete, all(e[0][0] == 1 for e in lm.values()), ambiguous, head_first_seen[sha]))
+        summaries.append(_HeadSummary(sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()), sum(e[2].p2 for e in lm.values()), all(e[2].ci_passed for e in lm.values()), _normalize_finding_ids(f for e in lm.values() for f in e[2].finding_ids), tuple((lane, _file_counts(lane_stable[lane], lane_files[lane])) for lane in sorted(lane_stable)), tuple((lane, tuple(sorted((fid, lane_files[lane][fid]) for fid in lane_stable[lane] if fid in lane_files[lane]))) for lane in sorted(lane_stable)), changed, renames, complete, all(e[0][0] == 1 for e in lm.values()), ambiguous, head_first_seen[sha]))
     summaries.sort(key=lambda item: item.sort_key)
     return summaries
 
@@ -202,6 +203,7 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
 def _apply_renames(
     prev_fc: dict[str, int] | None, history_states: dict[str, list[dict[str, int]]],
     lane: str, rename_batches: Sequence[Sequence[tuple[str, str]]],
+    prev_fmap: dict[str, str] | None = None,
 ) -> None:
     if not rename_batches:
         return
@@ -210,6 +212,13 @@ def _apply_renames(
     for batch in rename_batches:
         if not batch:
             continue
+        batch_map: dict[str, str] = {}
+        for old_p, new_p in batch:
+            batch_map.setdefault(old_p, new_p)
+        if prev_fmap is not None:
+            for fid, path in list(prev_fmap.items()):
+                if path in batch_map:
+                    prev_fmap[fid] = batch_map[path]
         for counts in targets:
             snapshot = dict(counts)
             seen_old: set[str] = set()
@@ -260,6 +269,7 @@ def evaluate_p2_cap(
 
     counted_rounds, resolved_progress_count = 0, 0
     prev_counts: dict[str, dict[str, int]] | None = None
+    prev_fmaps: dict[str, dict[str, str]] = {}
     history_states: dict[str, list[dict[str, int]]] = {}
     pending_renames: list[tuple[tuple[str, str], ...]] = []
     pending_changed: set[str] = set()
@@ -279,10 +289,12 @@ def evaluate_p2_cap(
                     pending_changed = {remap.get(p, p) for p in pending_changed}
             continue
         curr_by_lane = {lane: dict(pairs) for lane, pairs in summary.lane_file_counts}
+        curr_fmaps = {lane: dict(pairs) for lane, pairs in summary.lane_finding_files}
         if prev_counts is None:
             pending_renames.clear()
             pending_changed.clear()
             counted_rounds, prev_counts = 1, {lane: dict(fc) for lane, fc in curr_by_lane.items()}
+            prev_fmaps = {lane: dict(fm) for lane, fm in curr_fmaps.items()}
             history_states = {lane: [dict(fc)] for lane, fc in curr_by_lane.items()}
             continue
         effective_renames = tuple(b for b in (*pending_renames, summary.renamed_files) if b)
@@ -293,20 +305,25 @@ def evaluate_p2_cap(
         pending_renames.clear()
         pending_changed.clear()
         for lane in set(prev_counts) - set(curr_by_lane):
-            _apply_renames(prev_counts[lane], history_states, lane, effective_renames)
+            _apply_renames(prev_counts[lane], history_states, lane, effective_renames, prev_fmaps.get(lane))
         round_reduction = 0
         for lane, curr_fc in curr_by_lane.items():
             prev_fc = dict(prev_counts[lane]) if lane in prev_counts else None
-            _apply_renames(prev_fc, history_states, lane, effective_renames)
+            prev_fm = dict(prev_fmaps[lane]) if lane in prev_fmaps else None
+            _apply_renames(prev_fc, history_states, lane, effective_renames, prev_fm)
+            curr_fm = curr_fmaps.get(lane, {})
             hist = history_states.setdefault(lane, [])
             if prev_fc is not None and touched and hist:
                 prev_sum = sum(prev_fc.get(p, 0) for p in touched)
                 curr_sum = sum(curr_fc.get(p, 0) for p in touched)
+                relocated = sum(1 for fid, old_p in (prev_fm or {}).items() if old_p in touched and (new_p := curr_fm.get(fid)) is not None and new_p not in touched)
+                eff_curr_sum = curr_sum + relocated
                 min_hist = _min_hist_sum(hist, touched)
-                if curr_sum < prev_sum and curr_sum < min_hist:
-                    round_reduction += min(prev_sum, min_hist) - curr_sum
+                if eff_curr_sum < prev_sum and eff_curr_sum < min_hist:
+                    round_reduction += min(prev_sum, min_hist) - eff_curr_sum
             hist.append(dict(curr_fc))
             prev_counts[lane] = dict(curr_fc)
+            prev_fmaps[lane] = dict(curr_fm)
         if round_reduction > 0:
             counted_rounds += 1
             resolved_progress_count += round_reduction

@@ -1203,15 +1203,36 @@ def existing_gate_workflow_run_workflows(repo_root: str | Path | None) -> tuple[
     return _extract_workflow_run_workflows(parsed, is_thin_caller=is_thin)
 
 
+def _is_standard_app_slug_expr(raw: Any, app_step_ids: set[str]) -> bool:
+    if not isinstance(raw, str):
+        return False
+    norm = " ".join(raw.split())
+    allowed = {"", "''", '""'}
+    for sid in app_step_ids:
+        allowed.update((
+            f"${{{{ steps.{sid}.outputs.app-slug }}}}",
+            f"${{{{ steps.{sid}.outputs.app-slug || '' }}}}",
+            f'${{{{ steps.{sid}.outputs.app-slug || "" }}}}',
+        ))
+    return norm in allowed
+
+
 def _validate_standalone_gate_env(
     env_map: Mapping[str, Any],
     *,
     expected_env: Mapping[str, str] | None = None,
+    app_step_ids: set[str] | None = None,
 ) -> None:
     for key, val in env_map.items():
         if not isinstance(key, str) or not key.startswith("CODE_MOWER_"):
             continue
         if key in _STANDARD_STANDALONE_HANDLED_ENV_KEYS:
+            continue
+        if key == "CODE_MOWER_GATE_APP_SLUG":
+            if app_step_ids is None or not _is_standard_app_slug_expr(val, app_step_ids):
+                raise ValueError(
+                    "existing standalone gate customizes CODE_MOWER_GATE_APP_SLUG; reconcile manually"
+                )
             continue
         if key in _STANDARD_STANDALONE_JSON_ENV_KEYS:
             if not isinstance(val, str):
@@ -1553,7 +1574,7 @@ def existing_gate_secret_mappings(
                         raise ValueError(f"conflicting {sec_key} bindings in standalone gate; reconcile manually")
                     app_secrets[sec_key] = expr
             step_env = step.get("env") if isinstance(step.get("env"), Mapping) else {}
-            _validate_standalone_gate_env(step_env, expected_env=expected_env)
+            _validate_standalone_gate_env(step_env, expected_env=expected_env, app_step_ids=app_step_ids)
             for tok_var in ("GH_TOKEN", "GITHUB_TOKEN"):
                 if tok_var in step_env and not _is_standard_gh_token_expr(step_env[tok_var], app_step_ids):
                     raise ValueError(
