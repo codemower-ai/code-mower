@@ -101,7 +101,7 @@ def _normalize_lanes(lanes: Sequence[str]) -> tuple[str, ...]:
     return tuple(resolved)
 
 
-def _git(root: Path, args: Sequence[str], *, max_bytes: int = preflight.MAX_RUNNER_OUTPUT_BYTES, allow_exceeded: bool = False, fail_msg: str = "", fail_code: str = "GIT_ERROR", ok_rcs: tuple[int, ...] = (0,)) -> tuple[bytes, bool]:
+def _git(root: Path, args: Sequence[str], *, max_bytes: int = preflight.MAX_RUNNER_OUTPUT_BYTES, allow_exceeded: bool = False, fail_msg: str = "", fail_code: str = "GIT_ERROR", ok_rcs: tuple[int, ...] = (0,), attr_source: str | None = None) -> tuple[bytes, bool]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         GIT_CONFIG_NOSYSTEM="1",
@@ -116,6 +116,8 @@ def _git(root: Path, args: Sequence[str], *, max_bytes: int = preflight.MAX_RUNN
         GIT_TERMINAL_PROMPT="0",
         GIT_SSH_COMMAND="/usr/bin/false",
     )
+    if attr_source:
+        env["GIT_ATTR_SOURCE"] = attr_source
     try:
         res = preflight._run_bounded_subprocess(["git", *_GIT_SAFETY_OPTIONS, *args], cwd=root, timeout=30, max_stdout_bytes=max_bytes, max_stderr_bytes=64 * 1024, env=env)
     except OSError as exc:
@@ -170,7 +172,7 @@ def _collect_commits_with_root(
         try:
             f_raw, _ = _git(top, (*_DIFF_FLAGS, "--name-only", "-z", base_sha, sha), fail_msg=f"failed to list files for {sha[:12]}")
             files = tuple(item.decode("utf-8", errors="replace") for item in f_raw.split(b"\x00") if item)
-            d_raw, exceeded = _git(top, (*_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}")
+            d_raw, exceeded = _git(top, (*_DIFF_FLAGS, base_sha, sha), max_bytes=cap, allow_exceeded=True, fail_msg=f"failed to extract diff for {sha[:12]}", attr_source=sha)
             has_gitlink = False if exceeded else preflight._raw_z_diff_has_gitlink(
                 _git(top, (*_DIFF_FLAGS, "--raw", "-z", "--no-renames", base_sha, sha), fail_msg=f"failed to inspect tree metadata for {sha[:12]}")[0]
             )
@@ -227,6 +229,36 @@ def _validate_replay_citations(parsed: Mapping[str, Any], diff_text: str, *, lan
             f"replay lane {lane} returned blocking finding citation outside the reviewed diff",
         ) from exc
     return parsed
+
+
+def _findings_for_internal_matching(
+    raw_res: Mapping[str, Any],
+    full_findings: Sequence[Mapping[str, Any]],
+    diff_text: str,
+    *,
+    lane: str,
+) -> list[dict[str, Any]]:
+    """Preserve validated changed diff paths internally for cross-vendor matching without publishing them."""
+    raw_findings = raw_res.get("findings")
+    if not isinstance(raw_findings, list) or len(raw_findings) != len(full_findings):
+        return [dict(item) for item in full_findings]
+    valid_paths: set[str] | None = None
+    matched: list[dict[str, Any]] = []
+    for raw_item, norm_item in zip(raw_findings, full_findings, strict=True):
+        entry = dict(norm_item)
+        if entry.get("file") == audit_publication.REDACTED_PATH and isinstance(raw_item, Mapping):
+            raw_file = raw_item.get("file")
+            if isinstance(raw_file, str):
+                candidate = raw_file
+                if lane != "antigravity":
+                    while candidate.startswith("./"):
+                        candidate = candidate[2:]
+                if valid_paths is None:
+                    valid_paths = set(preflight.antigravity_cli_audit_pr._reviewed_diff_valid_lines(diff_text))
+                if candidate in valid_paths:
+                    entry["file"] = candidate
+        matched.append(entry)
+    return matched
 
 
 def default_replay_lane_runner(request: preflight.PreflightLaneRequest) -> Mapping[str, Any]:
@@ -370,6 +402,7 @@ def run_replay(
                     allow_insufficient_context_marker=True,
                 )
                 _validate_replay_citations(raw_res, c.diff_text, lane=ln)
+                match_findings = _findings_for_internal_matching(raw_res, full_findings, c.diff_text, lane=ln)
             except Exception as exc:
                 had_err = True
                 code, msg = (exc.code, exc.message) if isinstance(exc, preflight.PreflightError) else ("RUNNER_FAILED", f"replay lane {ln} raised an unexpected error")
@@ -382,7 +415,7 @@ def run_replay(
             if is_incomplete:
                 had_incomplete = True
             else:
-                succeeded[ln] = full_findings
+                succeeded[ln] = match_findings
             lane_rows.append({"status": "incomplete" if is_incomplete else "ok", **payload})
         if had_err:
             err_n, status = err_n + 1, "error"

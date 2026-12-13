@@ -359,8 +359,10 @@ def _run_git(
     timeout: int = 30,
     max_stdout_bytes: int | None = None,
     text: bool = True,
+    attr_source: str | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     stdout_limit = MAX_RUNNER_OUTPUT_BYTES if max_stdout_bytes is None else max_stdout_bytes
+    git_env = {**os.environ, "GIT_ATTR_SOURCE": attr_source} if attr_source else None
     try:
         result = _run_bounded_subprocess(
             ["git", *args],
@@ -368,6 +370,7 @@ def _run_git(
             timeout=timeout,
             max_stdout_bytes=stdout_limit,
             max_stderr_bytes=64 * 1024,
+            env=git_env,
         )
     except OSError as exc:
         raise PreflightError("GIT_ERROR", "failed to execute git command") from exc
@@ -546,6 +549,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
         toplevel,
         ("diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", diff_range),
         max_stdout_bytes=MAX_PROMPT_DIFF_BYTES,
+        attr_source=head_sha,
     )
     if diff_proc.returncode != 0:
         raise PreflightError("GIT_ERROR", "failed to compute git diff")

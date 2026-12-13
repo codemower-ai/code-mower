@@ -468,6 +468,11 @@ class ReplayTests(unittest.TestCase):
             )
             self.assertEqual((rep_redacted_path.commits_ok, rep_redacted_path.commits_errored, rep_redacted_path.findings_total), (1, 0, 2))
             self.assertEqual(rep_redacted_path.commits[0]["lanes"][0]["findings"][0]["file"], replay.audit_publication.REDACTED_PATH)
+            self.assertEqual((rep_redacted_path.cross_vendor["both"], rep_redacted_path.cross_vendor["claude_only"], rep_redacted_path.cross_vendor["antigravity_only"]), (1, 0, 0))
+            # Uncommitted working-tree .gitattributes `-diff` cannot poison historical replay diffs (GIT_ATTR_SOURCE pins commit).
+            (repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+            rep_dirty_attr = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_dirty_attr.commits_ok, rep_dirty_attr.commits_incomplete, rep_dirty_attr.cross_vendor["comparable_commits"]), (1, 0, 1))
 
 
 if __name__ == "__main__":
