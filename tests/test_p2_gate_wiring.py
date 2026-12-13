@@ -116,8 +116,11 @@ class P2GateWiringTests(unittest.TestCase):
         # App actor rerun deduplicates both follow-up issue comment and PR graduation comment.
         dec2 = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=[*comments, {"id": 999, "user": {"login": app_actor}, "body": posted[0]}], labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cfg_json, io=io, compare_heads=lambda _r, p, c: diffs.get((p, c)), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: posted.append(b), posting_actor_login=app_actor)
         self.assertEqual((dec2.gate_state if dec2 else "", len(posted), len(io.comments[888])), ("success", 1, 1))
-        # GraphQL viewer actor resolution for GitHub App token vs Actions token.
+        # GraphQL viewer actor resolution for GitHub App token vs Actions token, and fail-closed when unresolved.
         self.assertEqual((p2_gate_bridge._resolve_posting_actor_login(app_token_active=False), p2_gate_bridge._resolve_posting_actor_login(app_token_active=True, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, '{"data":{"viewer":{"__typename":"Bot","login":"code-mower-app"}}}', "")), p2_gate_bridge._resolve_posting_actor_login(app_token_active=True, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 1, "", "err"))), ("github-actions[bot]", "code-mower-app[bot]", None))
+        unresolved_io, unresolved_posts = _FakeIO(open_issue=None, next_issue=889), []
+        self.assertIsNone(p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=comments, labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cfg_json, io=unresolved_io, compare_heads=lambda _r, p, c: diffs.get((p, c)), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: unresolved_posts.append(b), followup_trusted_authors=()))
+        self.assertEqual((unresolved_posts, unresolved_io.comments), ([], {}))
         # Owner-decision mode emits pending, applies label, and deduplicates comment.
         owner_cfg, owner_posts = json.dumps({"p2_round_limit": 6, "p2_limit_require_owner": True, "p2_followup_issue": "auto", "owner_decision_label": "owner-decision"}), []
         od1 = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=1252, head_sha=head, lanes=LANES, required_lanes=LANES, comments=comments, labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=owner_cfg, io=_FakeIO(), compare_heads=lambda _r, p, c: diffs.get((p, c)), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda _r, _p, b: owner_posts.append(b), add_pr_label=lambda _r, _p, lbl: labeled.append(lbl))
@@ -139,44 +142,67 @@ class P2GateWiringTests(unittest.TestCase):
 
     def test_ci_check_runs_app_isolation_and_standalone_gate_without_src(self) -> None:
         h1, h2 = _sha(1), _sha(2)
-        def mk_runner(checks_resp: tuple[int, str, str]):
+        def mk_runner(checks_resp: tuple[int, str, str], *, runs_json: str | None = None, compare_files: int = 1):
             def _run(cmd: Sequence[str], _s: str | None, _t: float) -> subprocess.CompletedProcess[str]:
                 ep = cmd[-1]
                 if "/compare/" in ep:
+                    if compare_files >= 300:
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"status": "ahead", "files": [{"filename": f"src/f{i}.py", "status": "modified"} for i in range(compare_files)]}), "")
                     return subprocess.CompletedProcess(cmd, 0, '{"status":"ahead","files":[{"filename":"src/b.py","previous_filename":"src/a.py","status":"renamed"}]}' if ep.endswith(f"...{h2}") else '{"status":"diverged","files":[{"filename":"src/x.py","status":"modified"}]}', "")
                 if "/actions/runs" in ep:
-                    return subprocess.CompletedProcess(cmd, 0, '{"total_count":2,"workflow_runs":[{"id":1,"workflow_id":10,"path":".github/workflows/ci.yml","status":"completed","conclusion":"failure"},{"id":2,"workflow_id":10,"path":".github/workflows/ci.yml","status":"completed","conclusion":"success"},{"id":3,"workflow_id":20,"path":".github/workflows/code-mower-gate.yml","status":"in_progress","conclusion":null}]}', "")
+                    default_runs = '{"total_count":3,"workflow_runs":[{"id":1,"workflow_id":10,"event":"pull_request","head_branch":"feat/a","path":".github/workflows/ci.yml","status":"completed","conclusion":"failure"},{"id":2,"workflow_id":10,"event":"pull_request","head_branch":"feat/a","path":".github/workflows/ci.yml","status":"completed","conclusion":"success"},{"id":3,"workflow_id":20,"event":"pull_request_target","path":".github/workflows/code-mower-gate.yml","status":"in_progress","conclusion":null}]}'
+                    return subprocess.CompletedProcess(cmd, 0, runs_json or default_runs, "")
                 if "/status?" in ep or ep.endswith("/status"):
                     return subprocess.CompletedProcess(cmd, 0, '{"total_count":2,"statuses":[{"context":"code-mower/gate","state":"failure"},{"context":"ci/lint","state":"success"}]}', "")
                 return subprocess.CompletedProcess(cmd, *checks_resp) if "/check-runs" in ep else subprocess.CompletedProcess(cmd, 0, "{}", "")
             return _run
-        # Compare returns None on diverged; check-runs fails closed on 403, isolates cross-app checks, requires positive CI, and paginates commit statuses.
-        ok_checks = (0, '{"total_count":3,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"failure","app":{"id":10,"slug":"ci-a"}},{"id":2,"name":"lint","status":"completed","conclusion":"success","app":{"id":10,"slug":"ci-a"}},{"id":3,"name":"publish Code Mower gate status","status":"in_progress","conclusion":null,"app":{"id":15368,"slug":"github-actions"}}]}', "")
-        cross_app_fail = (0, '{"total_count":2,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"failure","app":{"id":10,"slug":"ci-a"}},{"id":2,"name":"lint","status":"completed","conclusion":"success","app":{"id":20,"slug":"ci-b"}}]}', "")
+        # Compare rejects diverged and >=300-file truncated diffs; check-runs isolates apps/suites/events, fails closed on 403, requires positive CI, and paginates statuses.
+        ok_checks = (0, '{"total_count":3,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"failure","app":{"id":10,"slug":"ci-a"},"check_suite":{"id":100}},{"id":2,"name":"lint","status":"completed","conclusion":"success","app":{"id":10,"slug":"ci-a"},"check_suite":{"id":100}},{"id":3,"name":"publish Code Mower gate status","status":"in_progress","conclusion":null,"app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":101}}]}', "")
+        cross_app_fail = (0, '{"total_count":2,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"failure","app":{"id":10,"slug":"ci-a"},"check_suite":{"id":100}},{"id":2,"name":"lint","status":"completed","conclusion":"success","app":{"id":20,"slug":"ci-b"},"check_suite":{"id":100}}]}', "")
+        cross_suite_fail = (0, '{"total_count":2,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"failure","app":{"id":10,"slug":"ci-a"},"check_suite":{"id":100}},{"id":2,"name":"lint","status":"completed","conclusion":"success","app":{"id":10,"slug":"ci-a"},"check_suite":{"id":200}}]}', "")
+        pr_fail_push_pass = '{"total_count":2,"workflow_runs":[{"id":1,"workflow_id":10,"event":"pull_request","head_branch":"feat/a","path":".github/workflows/ci.yml","status":"completed","conclusion":"failure"},{"id":2,"workflow_id":10,"event":"push","head_branch":"feat/a","path":".github/workflows/ci.yml","status":"completed","conclusion":"success"}]}'
         def empty_ci_runner(cmd: Sequence[str], _s: str | None, _t: float) -> subprocess.CompletedProcess[str]:
             ep = cmd[-1]
             if "/actions/runs" in ep:
-                return subprocess.CompletedProcess(cmd, 0, '{"total_count":1,"workflow_runs":[{"id":1,"workflow_id":1,"path":".github/workflows/ci.yml","status":"completed","conclusion":"skipped"}]}', "")
+                return subprocess.CompletedProcess(cmd, 0, '{"total_count":1,"workflow_runs":[{"id":1,"workflow_id":1,"event":"pull_request","path":".github/workflows/ci.yml","status":"completed","conclusion":"skipped"}]}', "")
             if "/status" in ep:
                 return subprocess.CompletedProcess(cmd, 0, '{"total_count":1,"statuses":[{"context":"code-mower/gate","state":"failure"}]}', "")
             return subprocess.CompletedProcess(cmd, 0, '{"total_count":0,"check_runs":[]}', "")
         def paged_status_fail(cmd: Sequence[str], _s: str | None, _t: float) -> subprocess.CompletedProcess[str]:
             ep = cmd[-1]
             if "/actions/runs" in ep:
-                return subprocess.CompletedProcess(cmd, 0, '{"total_count":1,"workflow_runs":[{"id":1,"workflow_id":1,"path":".github/workflows/ci.yml","status":"completed","conclusion":"success"}]}', "")
+                return subprocess.CompletedProcess(cmd, 0, '{"total_count":1,"workflow_runs":[{"id":1,"workflow_id":1,"event":"pull_request","path":".github/workflows/ci.yml","status":"completed","conclusion":"success"}]}', "")
             if "/status?" in ep:
                 page1 = [{"context": f"ok-{i}", "state": "success"} for i in range(100)]
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({"total_count": 101, "statuses": page1 if ep.endswith("&page=1") else [{"context": "late-fail", "state": "failure"}]}), "")
             return subprocess.CompletedProcess(cmd, 0, '{"total_count":0,"check_runs":[]}', "")
-        self.assertEqual((p2_gate_bridge._gh_compare_heads(REPO, h1, h2, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_compare_heads(REPO, h2, h1, runner=mk_runner(ok_checks))), ((("src/a.py", "src/b.py"), (("src/a.py", "src/b.py"),)), None))
-        self.assertEqual((p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner((1, "", "HTTP 403"))), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner(cross_app_fail)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=empty_ci_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=paged_status_fail)), (True, False, False, False, False))
-        # Standalone gate has checks: read; reusable gate omits checks: read so existing thin callers remain runnable.
+        self.assertEqual((p2_gate_bridge._gh_compare_heads(REPO, h1, h2, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_compare_heads(REPO, h2, h1, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_compare_heads(REPO, h1, h2, runner=mk_runner(ok_checks, compare_files=300))), ((("src/a.py", "src/b.py"), (("src/a.py", "src/b.py"),)), None, None))
+        self.assertEqual((p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner(ok_checks)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner((1, "", "HTTP 403"))), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner(cross_app_fail)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner(cross_suite_fail)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=mk_runner(ok_checks, runs_json=pr_fail_push_pass)), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=empty_ci_runner), p2_gate_bridge._gh_check_ci_passed(REPO, h2, runner=paged_status_fail)), (True, False, False, False, False, False, False))
+        # Standalone gate has checks: read; reusable gate preserves 5-key permissions while offering opt-in read-only checks token.
         for wf in (GATE_TMPL, GATE_WF):
             txt = wf.read_text(encoding="utf-8")
             self.assertTrue("evaluate_and_graduate_from_gate" in txt and "checks: read" in txt)
-        reusable_txt = REUSABLE_WF.read_text(encoding="utf-8")
-        self.assertTrue("evaluate_and_graduate_from_gate" in reusable_txt and "checks: read" not in reusable_txt)
+        reusable_parsed = yaml.safe_load(REUSABLE_WF.read_text(encoding="utf-8"))
+        reusable_steps = reusable_parsed["jobs"]["gate"]["steps"]
+        ci_checks_step = next(s for s in reusable_steps if s.get("id") == "ci-checks-token")
+        self.assertTrue("checks" not in reusable_parsed["permissions"] and "CODE_MOWER_GATE_CHECKS_TOKEN" in (reusable_parsed.get("on") or reusable_parsed.get(True))["workflow_call"]["secrets"] and ci_checks_step.get("continue-on-error") is True and ci_checks_step["with"]["permission-checks"] == "read" and reusable_steps[-1]["env"]["CODE_MOWER_CHECKS_READ_TOKEN"] == "${{ steps.ci-checks-token.outputs.token || secrets.CODE_MOWER_GATE_CHECKS_TOKEN || '' }}")
         self.assertIn("Code Mower CI", GATE_WF.read_text(encoding="utf-8"))
+        # Verify _gh_check_ci_passed routes check-runs through CODE_MOWER_CHECKS_READ_TOKEN while keeping GITHUB_TOKEN for runs/status.
+        with tempfile.TemporaryDirectory() as tok_tmp:
+            tok_gh = Path(tok_tmp) / "gh"
+            tok_gh.write_text(f"#!{sys.executable}\nimport os, sys\nep, tok = sys.argv[-1], os.environ.get('GH_TOKEN', '')\n"
+                              "if '/check-runs' in ep: sys.exit(0 if tok == 'checks-ro' and print('{\"total_count\":1,\"check_runs\":[{\"id\":1,\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\",\"app\":{\"id\":1,\"slug\":\"ci\"},\"check_suite\":{\"id\":9}}]}') is None else 1)\n"
+                              "if '/actions/runs' in ep: sys.exit(0 if tok == 'gh-tok' and print('{\"total_count\":0,\"workflow_runs\":[]}') is None else 1)\n"
+                              "if '/status' in ep: sys.exit(0 if tok == 'gh-tok' and print('{\"total_count\":0,\"statuses\":[]}') is None else 1)\n"
+                              "sys.exit(1)\n", encoding="utf-8")
+            tok_gh.chmod(0o755)
+            prev_env = {k: os.environ.get(k) for k in ("GITHUB_TOKEN", "CODE_MOWER_CHECKS_READ_TOKEN")}
+            try:
+                os.environ["GITHUB_TOKEN"], os.environ["CODE_MOWER_CHECKS_READ_TOKEN"] = "gh-tok", "checks-ro"
+                self.assertTrue(p2_gate_bridge._gh_check_ci_passed(REPO, h2, gh_bin=str(tok_gh)))
+            finally:
+                for k, v in prev_env.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         comments2, _ = _rounds_fixture(2)
         with tempfile.TemporaryDirectory() as tmp:
             td, bin_dir = Path(tmp), Path(tmp) / "bin"

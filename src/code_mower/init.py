@@ -2372,7 +2372,7 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         if isinstance(entry.get("rendered_author_lines"), str):
             rendered = rendered.replace(f"      audit_bot_authors_json: {replacements['__AUDIT_BOT_AUTHORS_JSON__']}\n", entry["rendered_author_lines"])
         if isinstance(entry.get("rendered_secrets_block"), str):
-            rendered = rendered.replace("    secrets:\n      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}\n      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n", entry["rendered_secrets_block"])
+            rendered = rendered.replace("    secrets:\n      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}\n      CODE_MOWER_GATE_CHECKS_TOKEN: ${{ secrets.CODE_MOWER_GATE_CHECKS_TOKEN }}\n      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n", entry["rendered_secrets_block"])
     return rendered
 
 

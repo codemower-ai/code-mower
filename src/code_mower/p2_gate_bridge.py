@@ -161,8 +161,11 @@ def _parse_audit_comment_findings(body: str, *, verdict: str, lane_id: str) -> t
     return _FAIL_CLOSED_FINDINGS if (p0 == 0 and p1 == 0 and p2 == 0) else (p0, p1, p2, fids, ffiles, findings)
 
 
+_COMPARE_FILES_TRUNCATION_LIMIT = 300
+
+
 def _gh_compare_heads(repo: str, prev_sha: str, curr_sha: str, *, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None:
-    """Return verified (changed, renamed) files for ahead/identical commits, or None on unverified/diverged compare."""
+    """Return verified (changed, renamed) files for ahead/identical commits, or None on unverified/diverged/truncated compare."""
     slug, p_sha, c_sha = _check_repo(repo), _check_sha(prev_sha, name="prev_sha"), _check_sha(curr_sha, name="curr_sha")
     if (proc := runner([gh_bin, "api", f"repos/{slug}/compare/{p_sha}...{c_sha}"], None, timeout)).returncode != 0:
         return None
@@ -170,7 +173,7 @@ def _gh_compare_heads(repo: str, prev_sha: str, curr_sha: str, *, gh_bin: str = 
         data = json.loads(proc.stdout or "{}")
     except json.JSONDecodeError:
         return None
-    if not isinstance(data, Mapping) or str(data.get("status") or "") not in {"ahead", "identical"} or not isinstance(data.get("files"), list):
+    if not isinstance(data, Mapping) or str(data.get("status") or "") not in {"ahead", "identical"} or not isinstance(data.get("files"), list) or len(data["files"]) >= _COMPARE_FILES_TRUNCATION_LIMIT:
         return None
     changed, renamed = set(), set()
     for item in data["files"]:
@@ -185,14 +188,25 @@ def _gh_compare_heads(repo: str, prev_sha: str, curr_sha: str, *, gh_bin: str = 
     return tuple(sorted(changed)), tuple(sorted(renamed))
 
 
-def _latest_by_key(items: Sequence[Mapping[str, Any]], key_fn: Callable[[Mapping[str, Any]], str]) -> dict[str, Mapping[str, Any]]:
-    latest: dict[str, tuple[int, Mapping[str, Any]]] = {}
+def _latest_by_key(items: Sequence[Mapping[str, Any]], key_fn: Callable[[Mapping[str, Any], int], str]) -> dict[str, Mapping[str, Any]]:
+    latest: dict[str, tuple[tuple[int, int], Mapping[str, Any]]] = {}
     for idx, item in enumerate(items):
-        if key := key_fn(item):
-            rank = rid if (rid := _non_bool_int(item.get("id"))) is not None else idx
+        if key := key_fn(item, idx):
+            rid = _non_bool_int(item.get("id"))
+            rank = (rid if rid is not None else idx, _non_bool_int(item.get("run_attempt")) or 0)
             if key not in latest or rank >= latest[key][0]:
                 latest[key] = (rank, item)
     return {k: v[1] for k, v in latest.items()}
+
+
+def _workflow_run_key(run: Mapping[str, Any], idx: int) -> str:
+    wf = str(run.get("workflow_id") or run.get("path") or run.get("name") or "").strip().lower()
+    event = str(run.get("event") or "").strip().lower()
+    branch = str(run.get("head_branch") or "").strip()
+    if wf and event:
+        return f"{wf}\0{event}\0{branch}"
+    rid = _non_bool_int(run.get("id"))
+    return f"run:{rid if rid is not None else idx}"
 
 
 def _check_run_app_identity(chk: Mapping[str, Any]) -> tuple[str, str]:
@@ -200,6 +214,16 @@ def _check_run_app_identity(chk: Mapping[str, Any]) -> tuple[str, str]:
     app_id, app_slug = _non_bool_int(app.get("id")), str(app.get("slug") or "").strip().lower()
     app_key = f"id:{app_id}" if app_id is not None else (f"slug:{app_slug}" if app_slug else f"run:{_non_bool_int(chk.get('id')) or ''}")
     return app_key, app_slug
+
+
+def _check_run_key(chk: Mapping[str, Any], idx: int) -> str:
+    rid = _non_bool_int(chk.get("id"))
+    suite = chk.get("check_suite") if isinstance(chk.get("check_suite"), Mapping) else {}
+    suite_id = _non_bool_int(suite.get("id"))
+    name = str(chk.get("name") or "").strip().lower()
+    if suite_id is not None and name:
+        return f"{_check_run_app_identity(chk)[0]}\0suite:{suite_id}\0{name}"
+    return f"run:{rid if rid is not None else idx}"
 
 
 def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, run_cmd: CommandRunner, timeout: float) -> list[Mapping[str, Any]] | None:
@@ -229,9 +253,12 @@ def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, ru
 
 def _gh_check_ci_passed(repo: str, sha: str, *, gate_context: str = "code-mower/gate", gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
     slug, target_sha = _check_repo(repo), _check_sha(sha)
-    run_cmd = runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None)
+    gh_token = os.environ.get("GITHUB_TOKEN") or None
+    checks_token = os.environ.get("CODE_MOWER_CHECKS_READ_TOKEN") or gh_token
+    run_cmd = runner if runner is not None else _runner_with_token(gh_token)
+    checks_cmd = runner if runner is not None else _runner_with_token(checks_token)
     runs_p = run_cmd([gh_bin, "api", f"repos/{slug}/actions/runs?head_sha={target_sha}&per_page=100"], None, timeout)
-    checks_p = run_cmd([gh_bin, "api", f"repos/{slug}/commits/{target_sha}/check-runs?per_page=100"], None, timeout)
+    checks_p = checks_cmd([gh_bin, "api", f"repos/{slug}/commits/{target_sha}/check-runs?per_page=100"], None, timeout)
     statuses = _gh_fetch_all_commit_statuses(slug, target_sha, gh_bin=gh_bin, run_cmd=run_cmd, timeout=timeout)
     if runs_p.returncode != 0 or checks_p.returncode != 0 or statuses is None:
         return False
@@ -244,7 +271,7 @@ def _gh_check_ci_passed(repo: str, sha: str, *, gate_context: str = "code-mower/
     if ((rc := _non_bool_int(runs_d.get("total_count"))) is not None and rc > len(runs_d["workflow_runs"])) or ((cc := _non_bool_int(checks_d.get("total_count"))) is not None and cc > len(checks_d["check_runs"])):
         return False
     non_gate_runs = [r for r in runs_d["workflow_runs"] if isinstance(r, Mapping) and Path(str(r.get("path") or "")).name.lower() not in _GATE_WORKFLOW_BASENAMES]
-    latest_runs = _latest_by_key(non_gate_runs, lambda r: str(r.get("workflow_id") or r.get("path") or r.get("name") or ""))
+    latest_runs = _latest_by_key(non_gate_runs, _workflow_run_key)
     if any(str(r.get("status") or "").lower() != "completed" or str(r.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for r in latest_runs.values()):
         return False
     non_gate_statuses = [st for st in statuses if str(st.get("context") or "") != gate_context]
@@ -252,7 +279,7 @@ def _gh_check_ci_passed(repo: str, sha: str, *, gate_context: str = "code-mower/
         return False
     ignored = _GATE_CHECK_NAMES | {gate_context.strip().lower()}
     non_gate_chks = [c for c in checks_d["check_runs"] if isinstance(c, Mapping) and not (str(c.get("name") or "").strip().lower() in ignored and _check_run_app_identity(c)[1] == "github-actions")]
-    latest_chks = _latest_by_key(non_gate_chks, lambda c: f"{_check_run_app_identity(c)[0]}\0{str(c.get('name') or '').strip().lower()}")
+    latest_chks = _latest_by_key(non_gate_chks, _check_run_key)
     if any(str(c.get("status") or "").lower() != "completed" or str(c.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for c in latest_chks.values()):
         return False
     return (
@@ -383,6 +410,8 @@ def evaluate_and_graduate_from_gate(
     else:
         actor = posting_actor_login.strip() if isinstance(posting_actor_login, str) and posting_actor_login.strip() else _resolve_posting_actor_login(app_token_active=bool(app_token_active) if app_token_active is not None else os.environ.get("GATE_APP_TOKEN_ACTIVE", "").lower() == "true")
         trusted_grad_authors = (actor,) if actor else ()
+    if not _normalize_trusted_authors(trusted_grad_authors):
+        return None
     current_findings = tuple({it.finding_id: it for lid in sorted(required_ids) for it in current_latest[lid][1][8]}.values())
     grad_io, post_fn, label_fn = io if io is not None else GhP2GraduationIO(), post_pr_comment or _gh_post_pr_comment, add_pr_label or _gh_add_pr_label
     result = execute_p2_graduation(evaluation, repo=repo_slug, pr_number=pr_num, head_sha=target_sha, followup_issue_config=cfg.p2_followup_issue, io=grad_io, findings=current_findings, trusted_authors=trusted_grad_authors, lock_path=lock_path)

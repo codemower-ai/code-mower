@@ -62,6 +62,9 @@ on:
       CODE_MOWER_GATE_AUTOMERGE_TOKEN:
         description: "Optional token for head-pinned auto-merge queue/revocation"
         required: false
+      CODE_MOWER_GATE_CHECKS_TOKEN:
+        description: "Optional read-only token with checks:read for private-repo CI check-run verification"
+        required: false
       DISPATCH_TOKEN:
         description: "Optional fallback human automation token for auto-merge"
         required: false
@@ -134,11 +137,21 @@ jobs:
           permission-issues: write
           permission-pull-requests: write
           permission-statuses: write
+      - name: Mint optional read-only GitHub App checks token
+        id: ci-checks-token
+        if: steps.app-token-check.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.CODE_MOWER_APP_ID }}
+          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}
+          permission-checks: read
       - name: Evaluate and publish revision-bound Code Mower gate status
         env:
           PYTHONPATH: ${{ github.workspace }}/runtime/src
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           GITHUB_TOKEN: ${{ github.token }}
+          CODE_MOWER_CHECKS_READ_TOKEN: ${{ steps.ci-checks-token.outputs.token || secrets.CODE_MOWER_GATE_CHECKS_TOKEN || '' }}
           GATE_APP_TOKEN_ACTIVE: ${{ steps.app-token.outputs.token != '' && 'true' || 'false' }}
           CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ inputs.enable_auto_merge && 'true' || 'false' }}
           CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}
