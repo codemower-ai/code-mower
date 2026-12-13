@@ -48,7 +48,7 @@
     "code-mower-agent-pr-labeler.yml.j2": [
       {
         "version": "v1.11.2",
-        "base_sha256": "0d96968f9762b2779bbb31e0c437e85624baac0bf0d5ed1df0565f368fd8ebec",
+        "base_sha256": "c06a63c0126c0ab50f80484af3bddfa53200e977629cee765a4d8f42506be03b",
         "target_sha256": "e8363562905188121ede472e88970da8abb52731a51117810f16194a24c93d30",
         "hunks": [
           [
@@ -165,12 +165,12 @@
           ],
           [
             267,
-            541,
+            583,
             []
           ],
           [
-            542,
-            550,
+            584,
+            592,
             [
               "            description=\"$1\"\n",
               "            shift\n",
@@ -179,27 +179,27 @@
             ]
           ],
           [
-            551,
-            616,
+            593,
+            658,
             []
           ],
           [
-            617,
-            618,
+            659,
+            660,
             [
               "              if gh pr edit \"${PR_NUMBER}\" --repo \"${GITHUB_REPOSITORY}\" \"$@\" 2>\"${label_error}\"; then\n"
             ]
           ],
           [
-            638,
-            638,
+            680,
+            680,
             [
               "          code_mower_pr_view_labels_retry \"${current_labels_file}\"\n"
             ]
           ],
           [
-            642,
-            652,
+            684,
+            694,
             [
               "          for label in ${remove_labels[@]+\"${remove_labels[@]}\"}; do\n",
               "            [ -n \"${label}\" ] || continue\n",

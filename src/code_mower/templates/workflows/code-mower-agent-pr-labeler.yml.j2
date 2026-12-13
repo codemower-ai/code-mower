@@ -517,6 +517,38 @@ __AGENT_PR_AUTHOR_ENV_ASSIGNMENTS__
                           receipt_jobs.append(job["name"])
               return len(receipt_jobs) == 1 and receipt_jobs[0] == want_receipt
 
+          def matches_target_verdict(body_low):
+              if not sha_re.search(body_low):
+                  return False
+              trailers = []
+              for tok in lane_tokens:
+                  for prefix in (tok.replace("-", "_"), tok):
+                      trailers.extend(
+                          m.group(1).strip()
+                          for m in re.finditer(
+                              rf"<!--\s*{re.escape(prefix)}_audit_state:\s*([^\s>]+)\s*-->",
+                              body_low,
+                          )
+                      )
+              if trailers:
+                  return trailers[-1] == target
+              if not matches_lane(body_low):
+                  return False
+              verdicts = set()
+              for m in re.finditer(
+                  r"(?im)^\s*(?:verdict|status)\s*[:=]\s*`?(pass|blocked)`?\b",
+                  body_low,
+              ):
+                  verdicts.add(m.group(1).upper())
+              for tok in lane_tokens:
+                  tok_space = tok.replace("-", " ")
+                  for m in re.finditer(
+                      rf"(?im)^(?:#+\s*)?(?:{re.escape(tok)}|{re.escape(tok_space)})\s+audit\b[^\n]*[:\-]\s*`?(pass|blocked)`?\b",
+                      body_low,
+                  ):
+                      verdicts.add(m.group(1).upper())
+              return bool(verdicts) and verdicts.issubset(expected_verdicts)
+
           for is_comment, src in ((True, sys.argv[2]), (False, sys.argv[3])):
               for item_id, author, body in iter_entries(src):
                   if not author or author not in trusted_logins:
@@ -525,12 +557,22 @@ __AGENT_PR_AUTHOR_ENV_ASSIGNMENTS__
                       if is_comment and attested_publication(item_id, body):
                           raise SystemExit(10)
                       continue
-                  body_low = body.lower()
-                  if sha_re.search(body_low) and matches_lane(body_low):
+                  if matches_target_verdict(body.lower()):
                       raise SystemExit(10)
           PY
             rm -f "${comments_file}" "${reviews_file}"
             if [ "${rc}" -eq 0 ]; then
+              if ! live_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha' 2>"${error_file}")"; then
+                return 2
+              fi
+              if [[ ! "${live_head}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+                echo "PR head SHA recheck returned invalid value for ${target_label}." >"${error_file}"
+                return 2
+              fi
+              if [ "${live_head}" != "${PR_HEAD_SHA}" ]; then
+                echo "::notice::PR #${PR_NUMBER} head changed before removal (${live_head} != ${PR_HEAD_SHA}); skipping removal of ${target_label}."
+                return 1
+              fi
               return 0
             elif [ "${rc}" -eq 10 ]; then
               echo "::notice::Found fresh trusted ${target_label} verdict referencing ${PR_HEAD_SHA:0:8}; keeping ${target_label}."

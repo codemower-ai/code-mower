@@ -446,6 +446,23 @@ class SyncRace1264Tests(unittest.TestCase):
                     ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
                     ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
                 ]),
+                ("pre_remove_ignores_mismatched_bot_blocked_verdict", CURRENT_SHA, json.dumps([[
+                    {"id": 105, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->"},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
+                ("pre_remove_ignores_bot_progress_comment", CURRENT_SHA, json.dumps([[
+                    {"id": 106, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\nReview in progress; codex-audit-done not yet issued."},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--remove-label", "codex-audit-done"],
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
+                ("pre_remove_preserves_matching_verdict_line", CURRENT_SHA, json.dumps([[
+                    {"id": 107, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\nVerdict: PASS"},
+                ]]), None, None, [
+                    ["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"],
+                ]),
             ):
                 with self.subTest(pre_case=pre_case):
                     pdir = root_tmp / pre_case
@@ -607,6 +624,53 @@ class SyncRace1264Tests(unittest.TestCase):
                     self.assertEqual(lres.returncode, want_rc, lres.stderr)
                     lcalls = [json.loads(ln) for ln in llogp.read_text("utf-8").splitlines() if ln.strip()]
                     self.assertEqual([c for c in lcalls if c[:2] == ["pr", "edit"]], want_lk_edits)
+
+            # Head moving AFTER comment/review lookup (immediately before --remove-label) skips removal.
+            with self.subTest(post_lookup_head_move=True):
+                mdir = root_tmp / "post-lookup-head-move"
+                mdir.mkdir()
+                (mdir / ".code-mower-agent-add-labels.txt").write_text("needs-codex-audit\nneeds-claude-audit\n", "utf-8")
+                (mdir / ".code-mower-agent-remove-labels.txt").write_text("codex-audit-done\n", "utf-8")
+                (mdir / ".code-mower-agent-lane-guards.tsv").write_text("".join(f"{n}\t{d}\t{b}\n" for n, d, b in guards), "utf-8")
+                mbdir, mlogp, mstate = mdir / "bin", mdir / "gh.jsonl", mdir / "state.json"
+                mbdir.mkdir()
+                mstate.write_text(json.dumps({"head_calls": 0}), "utf-8")
+                mgh = mbdir / "gh"
+                mgh.write_text(
+                    f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
+                    'a = sys.argv[1:]\n'
+                    'Path(os.environ["L"]).open("a").write(json.dumps(a) + "\\n")\n'
+                    'st = json.loads(Path(os.environ["S"]).read_text())\n'
+                    'if a[:1] == ["api"] and "/pulls/117" in " ".join(a) and "/reviews" not in " ".join(a):\n'
+                    '  st["head_calls"] += 1; Path(os.environ["S"]).write_text(json.dumps(st))\n'
+                    '  print(os.environ["PR_HEAD_SHA"] if st["head_calls"] == 1 else "c" * 40); sys.exit(0)\n'
+                    'if a[:1] == ["api"] and ("/comments" in " ".join(a) or "/reviews" in " ".join(a)): print("[]"); sys.exit(0)\n'
+                    'if a[:2] == ["pr", "view"]: print("builder:antigravity\\ncodex-audit-done"); sys.exit(0)\n',
+                    encoding="utf-8",
+                )
+                mgh.chmod(0o755)
+                mres = subprocess.run(
+                    ["bash", "-c", _BASH_MAPFILE_SHIM + apply_script],
+                    cwd=mdir,
+                    env={
+                        **os.environ, "PATH": f"{mbdir}:{os.environ.get('PATH', '')}",
+                        "GH_TOKEN": "tok", "PR_NUMBER": "117", "PR_HEAD_SHA": CURRENT_SHA,
+                        "PR_ACTION": "synchronize", "MATCHED_BUILDER_LANE": "antigravity",
+                        "MATCHED_BY_LABEL": "false",
+                        "CODE_MOWER_AGENT_PR_RULES_JSON": parsed_wf["env"]["CODE_MOWER_AGENT_PR_RULES_JSON"],
+                        "CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON": parsed_wf["env"]["CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON"],
+                        "CODE_MOWER_AGENT_PR_TRUSTED_AUTHORS_JSON": parsed_wf["env"]["CODE_MOWER_AGENT_PR_TRUSTED_AUTHORS_JSON"],
+                        "GITHUB_REPOSITORY": "owner/repo", "CODE_MOWER_DISPATCH_TOKEN_ENV": "DISPATCH_TOKEN",
+                        "L": str(mlogp), "S": str(mstate),
+                    },
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(mres.returncode, 0, mres.stderr)
+                mcalls = [json.loads(ln) for ln in mlogp.read_text("utf-8").splitlines() if ln.strip()]
+                self.assertEqual(
+                    [c for c in mcalls if c[:2] == ["pr", "edit"]],
+                    [["pr", "edit", "117", "--repo", "owner/repo", "--add-label", "needs-claude-audit"]],
+                )
 
     def test_clear_stale_handles_reopened_sha_aware_and_single_dispatch_workflow(self) -> None:
         base_pr = {
