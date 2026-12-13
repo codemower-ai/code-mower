@@ -75,14 +75,29 @@ class P2GateDecision:
     limit: int | None = None
 
 
-def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "") -> str:
+def _normalize_ci_workflows(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        raise ValueError("ci_workflows must be a list of workflow names")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or item != item.strip() or len(item) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in item):
+            raise ValueError(f"invalid ci_workflows entry: {item!r}")
+        if item not in out:
+            out.append(item)
+    return tuple(out)
+
+
+def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] = ()) -> str:
     """Serialize validated P2-cap gate configuration for workflow env injection."""
     cfg = p2_cap_config_from_config(config)
     lbl = _check_owner_label(owner_decision_label.strip()) if owner_decision_label and owner_decision_label.strip() else ""
-    return json.dumps({"owner_decision_label": lbl, "p2_followup_issue": cfg.p2_followup_issue, "p2_limit_require_owner": cfg.p2_limit_require_owner, "p2_round_limit": cfg.p2_round_limit}, separators=(",", ":"), sort_keys=True)
+    payload: dict[str, Any] = {"owner_decision_label": lbl, "p2_followup_issue": cfg.p2_followup_issue, "p2_limit_require_owner": cfg.p2_limit_require_owner, "p2_round_limit": cfg.p2_round_limit}
+    if wf_list := list(_normalize_ci_workflows(ci_workflows)):
+        payload["ci_workflows"] = wf_list
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
-def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig, str] | None:
+def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig, str, tuple[str, ...]] | None:
     """Parse and strictly validate CODE_MOWER_P2_CAP_JSON; fail closed to None."""
     if raw is None:
         return None
@@ -93,7 +108,8 @@ def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig,
         limit = parse_p2_round_limit(data["p2_round_limit"])
         req_owner = parse_p2_limit_require_owner(data["p2_limit_require_owner"]) if "p2_limit_require_owner" in data else DEFAULT_P2_LIMIT_REQUIRE_OWNER
         followup = parse_p2_followup_issue(data["p2_followup_issue"]) if "p2_followup_issue" in data else DEFAULT_P2_FOLLOWUP_ISSUE
-        return P2CapConfig(limit, req_owner, followup), (_check_owner_label(raw_lbl) if raw_lbl else "")
+        ci_wfs = _normalize_ci_workflows(data["ci_workflows"]) if "ci_workflows" in data else ()
+        return P2CapConfig(limit, req_owner, followup), (_check_owner_label(raw_lbl) if raw_lbl else ""), ci_wfs
     except (ValueError, TypeError, json.JSONDecodeError):
         return None
 
@@ -251,7 +267,7 @@ def _gh_fetch_all_commit_statuses(slug: str, target_sha: str, *, gh_bin: str, ru
     return all_statuses
 
 
-def _gh_check_ci_passed(repo: str, sha: str, *, gate_context: str = "code-mower/gate", gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
+def _gh_check_ci_passed(repo: str, sha: str, *, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] = (), gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
     slug, target_sha = _check_repo(repo), _check_sha(sha)
     gh_token = os.environ.get("GITHUB_TOKEN") or None
     checks_token = os.environ.get("CODE_MOWER_CHECKS_READ_TOKEN") or gh_token
@@ -282,10 +298,19 @@ def _gh_check_ci_passed(repo: str, sha: str, *, gate_context: str = "code-mower/
     latest_chks = _latest_by_key(non_gate_chks, _check_run_key)
     if any(str(c.get("status") or "").lower() != "completed" or str(c.get("conclusion") or "").lower() not in _CI_OK_CONCLUSIONS for c in latest_chks.values()):
         return False
+    if expected_wfs := tuple(w.strip().lower() for w in ci_workflows if w and w.strip()):
+        for wf in expected_wfs:
+            if not any(
+                str(r.get("conclusion") or "").lower() == "success"
+                and str(r.get("event") or "").strip().lower() == "pull_request"
+                and wf in {str(r.get("name") or "").strip().lower(), str(r.get("path") or "").strip().lower()}
+                for r in latest_runs.values()
+            ):
+                return False
+        return True
     return (
-        any(str(r.get("conclusion") or "").lower() == "success" for r in latest_runs.values())
-        or bool(non_gate_statuses)
-        or any(str(c.get("conclusion") or "").lower() == "success" for c in latest_chks.values())
+        any(str(r.get("conclusion") or "").lower() == "success" and str(r.get("event") or "").strip().lower() == "pull_request" for r in latest_runs.values())
+        or any(str(c.get("conclusion") or "").lower() == "success" and _check_run_app_identity(c)[1] == "github-actions" for c in latest_chks.values())
     )
 
 
@@ -352,7 +377,7 @@ def evaluate_and_graduate_from_gate(
     """Evaluate P2-cap eligibility from live gate state and execute graduation fail-closed."""
     if (parsed := parse_p2_cap_json(p2_cap_json)) is None or parsed[0].p2_round_limit is None:
         return None
-    cfg, owner_decision_label = parsed
+    cfg, owner_decision_label, ci_workflows = parsed
     try:
         repo_slug, pr_num, target_sha = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), _check_sha(head_sha)
     except ValueError:
@@ -388,7 +413,7 @@ def evaluate_and_graduate_from_gate(
     ordered_shas = [sha for sha, _ in sorted(head_first_ts.items(), key=lambda kv: kv[1])]
     if target_sha not in ordered_shas or len(ordered_shas := ordered_shas[: ordered_shas.index(target_sha) + 1]) < cfg.p2_round_limit:
         return None
-    compare_fn, ci_fn = compare_heads or _gh_compare_heads, check_ci_passed or (lambda r, s: _gh_check_ci_passed(r, s, gate_context=gate_context))
+    compare_fn, ci_fn = compare_heads or _gh_compare_heads, check_ci_passed or (lambda r, s: _gh_check_ci_passed(r, s, gate_context=gate_context, ci_workflows=ci_workflows))
     diff_by_sha: dict[str, tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = {ordered_shas[0]: ((), ())}
     reset_idx = 0
     for idx in range(1, len(ordered_shas)):

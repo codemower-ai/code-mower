@@ -597,6 +597,21 @@ def _extract_workflow_run_workflows(
     return _validate_workflow_run_workflows(wr["workflows"])
 
 
+_CHECKS_TOKEN_MIN_SEMVER = (1, 11, 0)
+_SEMVER_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
+_FULL_SHA_REF_RE = re.compile(r"^[0-9a-f]{40}\Z")
+
+
+def reusable_ref_supports_checks_token(ref: str) -> bool:
+    """Return True when `ref` is a 40-hex SHA or SemVer tag >= v1.11.0."""
+    stripped = ref.strip()
+    if _FULL_SHA_REF_RE.fullmatch(stripped):
+        return True
+    if match := _SEMVER_TAG_RE.fullmatch(stripped):
+        return tuple(int(part) for part in match.groups()) >= _CHECKS_TOKEN_MIN_SEMVER
+    return False
+
+
 def render_thin_gate_caller_workflow(
     *,
     reusable_ref: str,
@@ -610,6 +625,7 @@ def render_thin_gate_caller_workflow(
     fill_default_app_secrets: bool = False,
     author_inputs: Mapping[str, str] | None = None,
     workflow_run_workflows: Sequence[str] = DEFAULT_WORKFLOW_RUN_WORKFLOWS,
+    include_checks_token: bool = False,
 ) -> str:
     """Render a compact caller `.github/workflows/code-mower-gate.yml` delegating to `workflow_call`."""
     pinned_ref = validate_reusable_ref(reusable_ref)
@@ -660,14 +676,19 @@ def render_thin_gate_caller_workflow(
         author_lines = "".join(rendered_author_lines)
     else:
         author_lines = f"      audit_bot_authors_json: {authors_expr}\n"
+    checks_supported = reusable_ref_supports_checks_token(pinned_ref)
     if preserved_secrets is not None:
         secret_pairs: list[tuple[str, str]] = [
             (key, preserved_secrets[key])
             for key in _NON_APP_SECRET_KEYS
-            if key in preserved_secrets
+            if key in preserved_secrets and (key != "CODE_MOWER_GATE_CHECKS_TOKEN" or checks_supported)
         ]
     else:
-        secret_pairs = [(key, f"${{{{ secrets.{key} }}}}") for key in _NON_APP_SECRET_KEYS]
+        secret_pairs = [
+            (key, f"${{{{ secrets.{key} }}}}")
+            for key in _NON_APP_SECRET_KEYS
+            if key != "CODE_MOWER_GATE_CHECKS_TOKEN" or (include_checks_token and checks_supported)
+        ]
     if validated_app is not False:
         for key in _APP_SECRET_KEYS:
             if preserved_secrets is not None and not fill_default_app_secrets:
@@ -850,6 +871,8 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             raw_secrets = job["secrets"]
             try:
                 detected_secrets = _validate_secrets_map(raw_secrets)
+                if "CODE_MOWER_GATE_CHECKS_TOKEN" in detected_secrets and not reusable_ref_supports_checks_token(reusable_ref):
+                    invalid_secrets = True
             except ValueError:
                 invalid_secrets = True
         detected_author_inputs: dict[str, str] = {}

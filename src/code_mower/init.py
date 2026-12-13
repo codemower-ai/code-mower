@@ -1729,7 +1729,8 @@ def _discover_pr_ci_workflows(repo_root: str | Path | None) -> tuple[str, ...]:
             continue
         on_val = parsed.get("on") if "on" in parsed else parsed.get(True)
         has_pr = on_val == "pull_request" or (isinstance(on_val, list) and "pull_request" in on_val) or (isinstance(on_val, Mapping) and "pull_request" in on_val)
-        wf_name = str(parsed.get("name") or "").strip()
+        raw_name = parsed.get("name")
+        wf_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f".github/workflows/{path.name}"
         if has_pr and wf_name and not any(ord(c) < 32 or ord(c) == 127 for c in wf_name) and wf_name not in names:
             names.append(wf_name)
     return tuple(names)
@@ -1757,14 +1758,15 @@ def _gate_workflow_entry(
         for lane_id, lane in selected_lanes.items()
         if lane.get("merge_authority")
     ]
-    wf_names = list(dict.fromkeys(("Code Mower Local CLI Audits", *(w for w in workflow_run_workflows if w))))
+    pr_ci_wfs = tuple(dict.fromkeys(w for w in workflow_run_workflows if w and w != "Code Mower Local CLI Audits"))
+    wf_names = list(dict.fromkeys(("Code Mower Local CLI Audits", *pr_ci_wfs)))
     return {
         "path": GATE_WORKFLOW_PATH,
         "source": "code-mower-gate-workflow-template",
         "copy_from": GATE_WORKFLOW_TEMPLATE,
         "package_copy_from": GATE_WORKFLOW_TEMPLATE,
         "gate_lanes_json": json.dumps(gate_lanes, separators=(",", ":"), sort_keys=True),
-        "p2_cap_json": p2_cap_json_from_config(config, owner_decision_label=owner_decision_label),
+        "p2_cap_json": p2_cap_json_from_config(config, owner_decision_label=owner_decision_label, ci_workflows=pr_ci_wfs),
         "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in wf_names),
         "context_required": 'true' if context_policy and context_policy['required'] else 'false',
         "gate_author_env_assignments": _var_env_assignments(
@@ -2372,7 +2374,7 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         if isinstance(entry.get("rendered_author_lines"), str):
             rendered = rendered.replace(f"      audit_bot_authors_json: {replacements['__AUDIT_BOT_AUTHORS_JSON__']}\n", entry["rendered_author_lines"])
         if isinstance(entry.get("rendered_secrets_block"), str):
-            rendered = rendered.replace("    secrets:\n      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}\n      CODE_MOWER_GATE_CHECKS_TOKEN: ${{ secrets.CODE_MOWER_GATE_CHECKS_TOKEN }}\n      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n", entry["rendered_secrets_block"])
+            rendered = rendered.replace("    secrets:\n      CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n      CODE_MOWER_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n      CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN }}\n      DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n", entry["rendered_secrets_block"])
     return rendered
 
 
@@ -3155,14 +3157,15 @@ def render_init_plan(
         eff_app, eff_am = (use_github_app_token if use_github_app_token is not None else (detected_gate["use_github_app_token"] if detected_gate else True)), (detected_gate["enable_auto_merge"] if detected_gate else True)
         gate_author_vars = tuple(dict.fromkeys(_authors_env_for_lane(lid, ln) for lid, ln in selected_lanes.items() if ln.get("merge_authority") and _authors_env_for_lane(lid, ln)))
         from .config import p2_cap_config_from_config as _thin_p2_cfg
-        thin_ci_wfs = _discover_pr_ci_workflows(repo_root) if _thin_p2_cfg(config).p2_round_limit is not None else ()
+        thin_p2_enabled = _thin_p2_cfg(config).p2_round_limit is not None
+        thin_ci_wfs = _discover_pr_ci_workflows(repo_root) if thin_p2_enabled else ()
         wf_runs = tuple(dict.fromkeys((*((detected_gate.get("workflow_run_workflows") if detected_gate else None) or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS), *thin_ci_wfs)))
         preserved_secrets, preserved_authors = (detected_gate.get("secrets"), detected_gate.get("author_inputs")) if detected_gate is not None else (None, None)
         fill_default_app = use_github_app_token not in (None, False) or detected_gate is None
         try:
             pinned_ref, v_app, v_am = code_mower_agent_rules.validate_reusable_ref(eff_ref), code_mower_agent_rules._validate_bool_or_expr(eff_app, field="use_github_app_token"), code_mower_agent_rules._validate_bool_or_expr(eff_am, field="enable_auto_merge")
             v_wf_runs, v_auths = code_mower_agent_rules._validate_workflow_run_workflows(wf_runs), code_mower_agent_rules._validate_decision_authorities(decision_authority_list)
-            ref_caller = code_mower_agent_rules.render_thin_gate_caller_workflow(reusable_ref=pinned_ref, use_github_app_token=v_app, enable_auto_merge=v_am, policy_profile=policy_profile_name, lane_profile=profile.profile_id, author_env_vars=gate_author_vars, decision_authorities=decision_authority_list, secrets_map=preserved_secrets, fill_default_app_secrets=fill_default_app, author_inputs=preserved_authors, workflow_run_workflows=v_wf_runs)
+            ref_caller = code_mower_agent_rules.render_thin_gate_caller_workflow(reusable_ref=pinned_ref, use_github_app_token=v_app, enable_auto_merge=v_am, policy_profile=policy_profile_name, lane_profile=profile.profile_id, author_env_vars=gate_author_vars, decision_authorities=decision_authority_list, secrets_map=preserved_secrets, fill_default_app_secrets=fill_default_app, author_inputs=preserved_authors, workflow_run_workflows=v_wf_runs, include_checks_token=thin_p2_enabled)
             rules_text = code_mower_agent_rules.render_agent_rules_markdown(builders=builders, policy_profile=policy_profile_name) if include_agent_rules else ""
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
@@ -3484,8 +3487,11 @@ def render_init_plan(
                 _authors_env_for_lane(lid, lane) for lid, lane in selected_lanes.items()
                 if lane.get("merge_authority") and _authors_env_for_lane(lid, lane)
             ))
+            from .config import p2_cap_config_from_config as _reusable_p2_cfg
             from .context_contract import normalize_policy as _normalize_context_policy
             from .p2_gate_bridge import p2_cap_json_from_config as _p2_cap_json_from_config
+            reusable_p2_enabled = _reusable_p2_cfg(config).p2_round_limit is not None
+            reusable_ci_wfs = _discover_pr_ci_workflows(repo_root) if reusable_p2_enabled else ()
             _ctx_pol = _normalize_context_policy(config.get("context"))
             gate_lanes_json = json.dumps(
                 [_gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")],
@@ -3507,7 +3513,7 @@ def render_init_plan(
                 "CODE_MOWER_AUTHOR_EXCLUSION_JSON": author_exclusion_json,
                 "CODE_MOWER_GATE_LANES_JSON": gate_lanes_json,
                 "CODE_MOWER_P2_CAP_JSON": _p2_cap_json_from_config(
-                    config, owner_decision_label=owner_surface["owner_decision_label"]
+                    config, owner_decision_label=owner_surface["owner_decision_label"], ci_workflows=reusable_ci_wfs
                 ),
             }
             try:
@@ -3534,8 +3540,6 @@ def render_init_plan(
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
             explicit_enable_app = use_github_app_token not in (None, False)
-            from .config import p2_cap_config_from_config as _reusable_p2_cfg
-            reusable_ci_wfs = _discover_pr_ci_workflows(repo_root) if _reusable_p2_cfg(config).p2_round_limit is not None else ()
             merged_wf_runs = tuple(dict.fromkeys((*(preserved_wf_runs or code_mower_agent_rules.DEFAULT_WORKFLOW_RUN_WORKFLOWS), *reusable_ci_wfs)))
             try:
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
@@ -3546,6 +3550,7 @@ def render_init_plan(
                     secrets_map=preserved_secrets, fill_default_app_secrets=explicit_enable_app,
                     author_inputs=preserved_authors,
                     workflow_run_workflows=merged_wf_runs,
+                    include_checks_token=reusable_p2_enabled,
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
