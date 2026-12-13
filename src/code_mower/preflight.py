@@ -709,6 +709,14 @@ def run_antigravity_lane_subprocess(
             parsed,
             request.diff_text,
         )
+        if antigravity_cli_audit_pr.diff_omits_text_content(request.diff_text):
+            summary = str(parsed.get("summary") or "").strip()
+            if not summary.upper().startswith("INSUFFICIENT_CONTEXT:"):
+                parsed = {
+                    **parsed,
+                    "verdict": "blocked",
+                    "summary": "INSUFFICIENT_CONTEXT: diff omits binary or -diff file content",
+                }
         return parsed
     except antigravity_cli_audit_pr.AntigravityCliEnvelopeError as exc:
         raise PreflightError("RUNNER_FAILED", f"antigravity {context_label} lane reported an error envelope") from exc
@@ -884,7 +892,13 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
     raise PreflightError("INVALID_LANE", "unsupported preflight lane")
 
 
-def normalize_lane_result(lane: str, raw_result: Mapping[str, Any], *, fail_on: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def normalize_lane_result(
+    lane: str,
+    raw_result: Mapping[str, Any],
+    *,
+    fail_on: str,
+    diff_text: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Validate and sanitize a single lane verdict using #1165's findings schema."""
     if not isinstance(raw_result, Mapping):
         raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} returned non-mapping result")
@@ -927,7 +941,13 @@ def normalize_lane_result(lane: str, raw_result: Mapping[str, Any], *, fail_on: 
         raise PreflightError("UNSAFE_FINDING_PAYLOAD", "sanitized finding failed schema validation") from exc
 
     raw_summary = str(raw_result.get("summary") or "").strip()
-    insufficient_context = raw_summary.upper().startswith("INSUFFICIENT_CONTEXT:")
+    omitted_diff_content = bool(
+        lane == "antigravity"
+        and diff_text
+        and antigravity_cli_audit_pr.diff_omits_text_content(diff_text)
+    )
+    has_prefix = raw_summary.upper().startswith("INSUFFICIENT_CONTEXT:")
+    insufficient_context = has_prefix or omitted_diff_content
     effective_verdict = (
         "blocked"
         if (blocking_count > 0 or insufficient_context or (findings_total == 0 and raw_verdict == "blocked"))
@@ -939,10 +959,14 @@ def normalize_lane_result(lane: str, raw_result: Mapping[str, Any], *, fail_on: 
         "findings_truncated": findings_truncated, "findings": sanitized,
     }
     if insufficient_context:
-        raw_detail = raw_summary.split(":", 1)[1].strip()
+        raw_detail = raw_summary.split(":", 1)[1].strip() if has_prefix else ""
         safe_detail = audit_publication.sanitize_finding_title(raw_detail) if raw_detail else ""
         if safe_detail in {"", audit_publication.REDACTED_TITLE, audit_publication.REDACTED_VALUE}:
-            safe_detail = "unmounted repository context required to verify diff"
+            safe_detail = (
+                "diff omits binary or -diff file content"
+                if omitted_diff_content
+                else "unmounted repository context required to verify diff"
+            )
         payload["review_limitation"] = "insufficient_context"
         payload["review_limitation_detail"] = safe_detail
     return payload, prepared
@@ -1079,7 +1103,12 @@ def run_preflight(
             raise
         except Exception as exc:
             raise PreflightError("RUNNER_FAILED", f"preflight lane {selected_lane} raised an unexpected error") from exc
-        lane_payload, prepared = normalize_lane_result(selected_lane, raw_result, fail_on=fail_on_upper)
+        lane_payload, prepared = normalize_lane_result(
+            selected_lane,
+            raw_result,
+            fail_on=fail_on_upper,
+            diff_text=diff.diff_text,
+        )
         lane_results.append(lane_payload)
         combined_prepared.extend(prepared)
 

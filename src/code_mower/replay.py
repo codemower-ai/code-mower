@@ -306,7 +306,7 @@ def run_replay(
         for ln in selected:
             req = preflight.PreflightLaneRequest(ln, c.base_sha, c.base_sha, c.sha, c.diff_text, {"files": len(c.files), "diff_bytes": c.diff_bytes}, _build_prompt(c, ln), top, timeout_seconds)
             try:
-                payload, full_findings = preflight.normalize_lane_result(ln, invoke(req), fail_on="P2")
+                payload, full_findings = preflight.normalize_lane_result(ln, invoke(req), fail_on="P2", diff_text=c.diff_text)
             except Exception as exc:
                 had_err = True
                 code, msg = (exc.code, exc.message) if isinstance(exc, preflight.PreflightError) else ("RUNNER_FAILED", f"replay lane {ln} raised an unexpected error")

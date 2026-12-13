@@ -996,6 +996,15 @@ class PreflightTests(unittest.TestCase):
                 runner=lambda _req: unsafe_insuff,
             )
             self.assertNotIn("secret", json.loads(out_unsafe_insuff)["lanes"][0]["review_limitation_detail"])
+            # .gitattributes `-diff` hiding source changes cannot silently pass diff-only Antigravity preflight.
+            (repo / ".gitattributes").write_text("app.py -diff\n", encoding="utf-8")
+            _git(repo, "add", ".gitattributes")
+            _git(repo, "commit", "-m", "hide app.py diff")
+            with mock.patch.dict(os.environ, ok_env, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=_mock_agy(ok_body)):
+                rc_attr, out_attr, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
+            attr_rep = json.loads(out_attr)
+            self.assertEqual((rc_attr, attr_rep["verdict"], attr_rep["status"], attr_rep["lanes"][0]["review_limitation"]), (1, "blocked", "insufficient_context", "insufficient_context"))
+            self.assertEqual(attr_rep["policy_compliance"]["peers_evaluated_locally"], 0)
 
 
 if __name__ == "__main__":

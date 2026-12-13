@@ -427,6 +427,44 @@ def _reviewed_diff_valid_lines(
     return result
 
 
+def diff_omits_text_content(diff_text: str) -> bool:
+    """Return True if any non-hunk entry in ``diff_text`` omits text (binary or ``-diff``)."""
+
+    old_remaining = 0
+    new_remaining = 0
+    for raw in diff_text.split("\n"):
+        if old_remaining > 0 or new_remaining > 0:
+            if raw.startswith("+") and new_remaining > 0:
+                new_remaining -= 1
+                continue
+            if (raw.startswith(" ") or raw in ("", "\r")) and old_remaining > 0 and new_remaining > 0:
+                old_remaining -= 1
+                new_remaining -= 1
+                continue
+            if raw.startswith("-") and old_remaining > 0:
+                old_remaining -= 1
+                continue
+            if raw.startswith("\\"):
+                continue
+            old_remaining = 0
+            new_remaining = 0
+        if raw.startswith("GIT binary patch") or (
+            raw.startswith(("Binary files ", "Files ")) and raw.endswith(" differ")
+        ):
+            return True
+        match = _UNIFIED_HUNK_HEADER_RE.match(raw)
+        if match is not None:
+            old_count_text = match.group("old_count")
+            new_count_text = match.group("new_count")
+            parsed_old = int(old_count_text) if old_count_text is not None else 1
+            parsed_new_line = int(match.group("new_start"))
+            parsed_new_rem = int(new_count_text) if new_count_text is not None else 1
+            if parsed_new_rem == 0 or parsed_new_line >= 1:
+                old_remaining = parsed_old
+                new_remaining = parsed_new_rem
+    return False
+
+
 def validate_codex_audit_verdict_schema(
     payload: Mapping[str, Any],
     *,
