@@ -143,15 +143,22 @@ class ThinProfileTests(unittest.TestCase):
             repo = Path(tmp) / "v110-thin"
             plan_v110 = code_mower_init.render_init_plan(cfg, profile_id="thin", package_mode=True, repo_root=None, reusable_gate_ref="v1.10.0")
             code_mower_init.apply_init_plan(plan_v110, repo, source_root=ROOT)
+            (repo / ".github/workflows/ci.yml").write_text("name: Repo CI\non:\n  pull_request:\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")
             wf_path = repo / ".github/workflows/code-mower.yml"
             wf_path.write_text(wf_path.read_text(encoding="utf-8").replace("secrets.CODE_MOWER_APP_ID", "secrets.CUSTOM_APP_ID"), encoding="utf-8")
             self.assertNotIn("CODE_MOWER_GATE_CHECKS_TOKEN", wf_path.read_text(encoding="utf-8"))
+            self.assertNotIn("Repo CI", wf_path.read_text(encoding="utf-8"))
             _, rc = code_mower_upgrade.run_upgrade(repo=repo, pin="v1.11.0", no_actionlint=True)
             upgraded = wf_path.read_text(encoding="utf-8")
             self.assertEqual(rc, 0)
             self.assertIn(f"{agent_rules.REUSABLE_GATE_WORKFLOW}@v1.11.0", upgraded)
             self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.CUSTOM_APP_ID }}", upgraded)
             self.assertIn("CODE_MOWER_GATE_CHECKS_TOKEN: ${{ secrets.CODE_MOWER_GATE_CHECKS_TOKEN }}", upgraded)
+            parsed_on = yaml.safe_load(upgraded).get("on") or yaml.safe_load(upgraded).get(True)
+            self.assertEqual(parsed_on["workflow_run"]["workflows"], ["Code Mower Local CLI Audits", "Repo CI"])
+            # Unrelated on: trigger customization still fails closed.
+            wf_path.write_text(upgraded.replace("  workflow_dispatch:\n", "  push:\n    branches: [main]\n  workflow_dispatch:\n"), encoding="utf-8")
+            self.assertRaises(code_mower_upgrade.UpgradeError, code_mower_upgrade.run_upgrade, repo=repo, pin="v1.11.0", no_actionlint=True)
             # Custom checks secret is never silently dropped on downgrade to pre-v1.11.0 pin.
             wf_path.write_text(upgraded.replace("secrets.CODE_MOWER_GATE_CHECKS_TOKEN", "secrets.CUSTOM_CHECKS"), encoding="utf-8")
             self.assertRaises(code_mower_upgrade.UpgradeError, code_mower_upgrade.run_upgrade, repo=repo, pin="v1.10.0", no_actionlint=True)

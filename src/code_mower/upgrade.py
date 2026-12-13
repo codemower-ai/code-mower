@@ -4056,9 +4056,16 @@ def _validate_existing_workflow_against_target(
             builders_explicit=builders_explicit,
             default_cron=default_crons.get(Path(rel_path).name),
         )
-        if is_thin_pin and set(structural_diffs) <= {"job 'gate' with", "job 'gate' secrets"} and (yaml_mod := _load_yaml_module()) is not None:
-            ex_gate = ((_safe_load_yaml(yaml_mod, existing) or {}).get("jobs") or {}).get("gate") or {}
-            gen_gate = ((_safe_load_yaml(yaml_mod, target_rendered) or {}).get("jobs") or {}).get("gate") or {}
+        is_thin_source = entry.get("source") in {"thin-workflow-template", "thin-reusable-gate-caller"}
+        allowed_thin_diffs = {"on: trigger/schedule"} | ({"job 'gate' with", "job 'gate' secrets"} if is_thin_pin else set())
+        if is_thin_source and set(structural_diffs) <= allowed_thin_diffs and (yaml_mod := _load_yaml_module()) is not None:
+            try:
+                ex_wf = _safe_load_yaml(yaml_mod, existing)
+                gen_wf = _safe_load_yaml(yaml_mod, target_rendered)
+            except yaml_mod.YAMLError:
+                ex_wf = gen_wf = None
+            ex_gate = ((ex_wf.get("jobs") or {}).get("gate") or {}) if isinstance(ex_wf, Mapping) else None
+            gen_gate = ((gen_wf.get("jobs") or {}).get("gate") or {}) if isinstance(gen_wf, Mapping) else None
             if isinstance(ex_gate, dict) and isinstance(gen_gate, dict):
                 ex_with, gen_with = ex_gate.get("with") or {}, gen_gate.get("with") or {}
                 ex_sec, gen_sec = ex_gate.get("secrets") or {}, gen_gate.get("secrets") or {}
@@ -4073,7 +4080,27 @@ def _validate_existing_workflow_against_target(
                     and gen_sec.get("CODE_MOWER_GATE_CHECKS_TOKEN") in {None, default_checks_secret}
                     and {k: v for k, v in ex_sec.items() if k != "CODE_MOWER_GATE_CHECKS_TOKEN"} == {k: v for k, v in gen_sec.items() if k != "CODE_MOWER_GATE_CHECKS_TOKEN"}
                 )
-                if with_ok and sec_ok:
+                on_ok = "on: trigger/schedule" not in structural_diffs
+                if not on_ok:
+                    ex_on = _normalize_on_value(ex_wf["on"] if "on" in ex_wf else ex_wf.get(True), builders_explicit=builders_explicit)
+                    gen_on = _normalize_on_value(gen_wf["on"] if "on" in gen_wf else gen_wf.get(True), builders_explicit=builders_explicit)
+                    discovered = {w for w in (entry.get("discovered_pr_ci_workflows") or ()) if isinstance(w, str)}
+                    if (
+                        isinstance(ex_on, dict) and isinstance(gen_on, dict)
+                        and {k: v for k, v in ex_on.items() if k != "workflow_run"} == {k: v for k, v in gen_on.items() if k != "workflow_run"}
+                        and isinstance(ex_on.get("workflow_run"), dict) and isinstance(gen_on.get("workflow_run"), dict)
+                        and {k: v for k, v in ex_on["workflow_run"].items() if k != "workflows"} == {k: v for k, v in gen_on["workflow_run"].items() if k != "workflows"}
+                    ):
+                        ex_wfs = ex_on["workflow_run"].get("workflows")
+                        gen_wfs = gen_on["workflow_run"].get("workflows")
+                        if (
+                            isinstance(ex_wfs, list) and isinstance(gen_wfs, list)
+                            and all(isinstance(w, str) for w in (*ex_wfs, *gen_wfs))
+                            and gen_wfs[:len(ex_wfs)] == ex_wfs
+                            and set(gen_wfs[len(ex_wfs):]) <= discovered
+                        ):
+                            on_ok = True
+                if with_ok and sec_ok and on_ok:
                     structural_diffs = []
         if structural_diffs:
             raise UpgradeError(

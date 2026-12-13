@@ -3197,7 +3197,7 @@ def render_init_plan(
         workflow_targets.add(THIN_WORKFLOW_PATH)
         generated_paths.add(THIN_WORKFLOW_PATH)
         workflows.append({"lane": "code-mower-gate", "driver": "gate", "target": THIN_WORKFLOW_PATH})
-        generated_files.append({"path": THIN_WORKFLOW_PATH, "source": "thin-workflow-template", "copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_first": True, "reusable_ref": pinned_ref, "lane_profile": profile.profile_id, "policy_profile": policy_profile_name, "use_github_app_token": v_app, "use_github_app_token_yaml": ("true" if v_app else "false") if type(v_app) is bool else v_app, "enable_auto_merge": v_am, "enable_auto_merge_yaml": am_yaml, "rendered_author_lines": author_lines, "rendered_secrets_block": secrets_block, "decision_authorities": v_auths, "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in v_wf_runs)})
+        generated_files.append({"path": THIN_WORKFLOW_PATH, "source": "thin-workflow-template", "copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_from": THIN_WORKFLOW_TEMPLATE, "package_copy_first": True, "reusable_ref": pinned_ref, "lane_profile": profile.profile_id, "policy_profile": policy_profile_name, "use_github_app_token": v_app, "use_github_app_token_yaml": ("true" if v_app else "false") if type(v_app) is bool else v_app, "enable_auto_merge": v_am, "enable_auto_merge_yaml": am_yaml, "rendered_author_lines": author_lines, "rendered_secrets_block": secrets_block, "decision_authorities": v_auths, "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in v_wf_runs), "discovered_pr_ci_workflows": list(thin_ci_wfs)})
         if include_agent_rules and AGENT_RULES_PATH not in generated_paths:
             generated_paths.add(AGENT_RULES_PATH)
             generated_files.append({"path": AGENT_RULES_PATH, "source": "agent-rules-canonical", "pointer_snippet": code_mower_agent_rules.render_agent_pointer_snippet(), "rendered_text": rules_text})
@@ -3586,6 +3586,7 @@ def render_init_plan(
                 "path": GATE_WORKFLOW_PATH, "source": "thin-reusable-gate-caller",
                 "reusable_ref": effective_reusable_ref, "use_github_app_token": effective_use_app_token,
                 "enable_auto_merge": effective_enable_auto_merge, "rendered_text": thin_text,
+                "discovered_pr_ci_workflows": list(reusable_ci_wfs),
             }
         else:
             from .config import p2_cap_config_from_config as _p2_cap_cfg
