@@ -962,7 +962,7 @@ def normalize_lane_result(
             else None
         )
     )
-    has_prefix = raw_summary.upper().startswith("INSUFFICIENT_CONTEXT:")
+    has_prefix = lane == "antigravity" and raw_summary.upper().startswith("INSUFFICIENT_CONTEXT:")
     insufficient_context = has_prefix or bool(inferred_diff_reason)
     effective_verdict = (
         "blocked"

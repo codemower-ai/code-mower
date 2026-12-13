@@ -1009,6 +1009,10 @@ class PreflightTests(unittest.TestCase):
             gitlink_diff = "diff --git a/vendor/sub b/vendor/sub\nindex 1111111..2222222 160000\n--- a/vendor/sub\n+++ b/vendor/sub\n@@ -1 +1 @@\n-Subproject commit 1111111111111111111111111111111111111111\n+Subproject commit 2222222222222222222222222222222222222222\n"
             gitlink_lane, _ = preflight.normalize_lane_result("antigravity", {"verdict": "pass", "findings": []}, fail_on="P2", diff_text=gitlink_diff)
             self.assertEqual((gitlink_lane["verdict"], gitlink_lane["review_limitation"]), ("blocked", "insufficient_context"))
+            # Non-Antigravity lanes keep free-form summary semantics (INSUFFICIENT_CONTEXT prefix is Antigravity-only).
+            claude_lane, _ = preflight.normalize_lane_result("claude", {"verdict": "pass", "summary": "INSUFFICIENT_CONTEXT: free-form note", "findings": []}, fail_on="P2")
+            self.assertEqual(claude_lane["verdict"], "pass")
+            self.assertNotIn("review_limitation", claude_lane)
 
 
 if __name__ == "__main__":
