@@ -28,7 +28,6 @@ MAX_NUMSTAT_BYTES, MAX_CHANGED_PATHS, MAX_CHANGED_PATH_CHARS = 256 * 1024, 200, 
 PRIOR_CONTEXT_WINDOW_LINES, MAX_PRIOR_CONTEXT_FILE_BYTES, MAX_PRIOR_CONTEXT_TOTAL_BYTES = 20, 256 * 1024, 24_000
 MAX_PRIOR_FINDING_DETAIL_CHARS = 600
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
-_DOC_EXTS = frozenset({".md", ".rst"})
 _HEAD_SHA_LINE_RE = re.compile(r"^Head SHA:\s*`([0-9a-f]{40})`\s*$", flags=re.MULTILINE)
 _ANY_FINDINGS_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_FINDINGS\b[^>]*-->", flags=re.IGNORECASE)
 _STRICT_FINDINGS_MARKER_RE = re.compile(r"^<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*([A-Za-z0-9_\-=]+)\s*-->$")
@@ -640,9 +639,7 @@ def render_delta_prompt_section(
     span, sevs_label = f"{prior_sha[:12]}..{current_sha[:12]}", ", ".join(sevs)
     access_lines = (
         [f"- Repository access: read-only PR worktree at `{current_sha}` (inspect unchanged callers/callees directly; do not execute code)"]
-        if worktree_read_access is True else
-        [f"- Repository access: revision-pinned excerpts at `{current_sha}` only (tools disabled; documentation-only delta with prior-blocker excerpts embedded below)"]
-        if worktree_read_access is False else []
+        if worktree_read_access is True else []
     )
     prior_lines = [
         (f"- [{f.severity}] `{f.finding_id}` -- `{f.file}:{f.line}` -- {f.title}" if f.line > 0 else f"- [{f.severity}] `{f.finding_id}` -- `{f.file}` -- {f.title}")
@@ -657,7 +654,7 @@ def render_delta_prompt_section(
     rule3 = (
         f"3. Report every unresolved or newly introduced `P0`/`P1`/`P2`/`P3` defect (blocking on `{sevs_label}`) in concise review prose (never raw JSON) bound to `{current_sha}`; if all prior blocking findings are resolved and the delta introduces no merge-blocking regressions, state clearly that no merge-blocking regressions were found so the structuring stage emits `PASS`."
         if output_format == "prose" else
-        f"3. Preserve the full JSON audit verdict schema unchanged: emit `PASS` or `BLOCKED` bound to `head_sha` `{current_sha}`, report complete `P0`/`P1`/`P2`/`P3` finding counts (blocking on `{sevs_label}`), and include structured findings for any unresolved or newly introduced defects."
+        f'3. Preserve the exact JSON verdict schema (`schema`, `verdict`, `summary`, `findings` only -- do not add `head_sha` or severity count fields, which the wrapper binds and computes): set `verdict` to lowercase `"pass"` or `"blocked"` (for the wrapper-bound `PASS` or `BLOCKED` status at `{current_sha}`, blocking on `{sevs_label}`), and report each unresolved or newly introduced `P0`/`P1`/`P2`/`P3` defect in `findings`.'
     )
     lines = [
         "## Delta-Scoped Fix-Round Review", "",
@@ -723,8 +720,8 @@ def build_delta_review_plan(
         return _full("GIT_DELTA_ERROR", f"git delta inspection incomplete ({gd.error or 'truncated'}); running full audit", gd)
     if not _merge_base_unchanged(repo_root, current_base_sha, prior_envelope.head_sha, current_head_sha, timeout_seconds=git_timeout_seconds):
         return _full("MERGE_BASE_CHANGED", "PR merge-base against target branch changed or could not be verified; running full audit", gd)
-    if worktree_read_access is False and any(Path(p).suffix.lower() not in _DOC_EXTS for p in gd.changed_paths):
-        return _full("DELTA_WORKTREE_ACCESS_REQUIRED", "fix-round delta modifies non-documentation files and this reviewer lacks read-only worktree access; running full audit", gd)
+    if worktree_read_access is False:
+        return _full("DELTA_WORKTREE_ACCESS_REQUIRED", "delta-only review requires read-only repository worktree access; running full audit", gd)
     if prior_findings is None:
         return _full("PRIOR_FINDINGS_MISMATCH", "prior blocking findings are missing; running full audit", gd)
     try:
@@ -888,14 +885,15 @@ def build_fresh_envelope_marker(
         return ""
 
 
-def resolve_live_delta_plan(*, fetch_comments: Any, local_repo: Path, lane: str, base_sha: str, head_sha: str, policy_digest: str, blocker_severities: Iterable[str], trusted_authors: Collection[str], require_publication_marker: bool = False, attest_actions_comment: Callable[[Mapping[str, Any], delta_envelope.AuditEnvelope], bool] | None = None, worktree_read_access: bool = False, output_format: Literal["json", "prose"] = "json") -> DeltaReviewPlan:
+def resolve_live_delta_plan(*, fetch_comments: Any, local_repo: Path, lane: str, base_sha: str, head_sha: str, policy_digest: str, blocker_severities: Iterable[str], trusted_authors: Collection[str], require_publication_marker: bool = False, attest_actions_comment: Callable[[Mapping[str, Any], delta_envelope.AuditEnvelope], bool] | None = None, worktree_read_access: bool = False, output_format: Literal["json", "prose"] = "json", max_delta_bytes: int | None = None) -> DeltaReviewPlan:
     norm_base, norm_head = (base_sha.strip().lower() if isinstance(base_sha, str) else ""), (head_sha.strip().lower() if isinstance(head_sha, str) else "")
+    effective_max_bytes = min(delta_envelope.DEFAULT_MAX_DELTA_BYTES, max_delta_bytes) if type(max_delta_bytes) is int and max_delta_bytes > 0 else delta_envelope.DEFAULT_MAX_DELTA_BYTES
     try:
         comments = fetch_comments()
     except Exception:
         return full_fallback_plan(reason_code="PRIOR_COMMENTS_UNAVAILABLE", reason="could not fetch PR comments for delta eligibility; running full audit", lane=lane, current_head_sha=norm_head, policy_digest=policy_digest)
     prior_env, prior_findings = extract_prior_delta_state(comments, lane=lane, current_head_sha=norm_head, trusted_authors=trusted_authors, require_publication_marker=require_publication_marker, attest_actions_comment=attest_actions_comment)
-    return build_delta_review_plan(repo_root=local_repo, prior_envelope=prior_env, prior_findings=prior_findings, current_base_sha=norm_base, current_head_sha=norm_head, current_policy_digest=policy_digest, current_blocker_severities=tuple(blocker_severities), expected_lane=lane, require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=worktree_read_access, output_format=output_format)
+    return build_delta_review_plan(repo_root=local_repo, prior_envelope=prior_env, prior_findings=prior_findings, current_base_sha=norm_base, current_head_sha=norm_head, current_policy_digest=policy_digest, current_blocker_severities=tuple(blocker_severities), expected_lane=lane, max_delta_bytes=effective_max_bytes, require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=worktree_read_access, output_format=output_format)
 
 
 def record_delta_artifact_metadata(artifact_path: Path | None, plan: DeltaReviewPlan) -> None:

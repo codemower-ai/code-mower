@@ -1829,6 +1829,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 attest_actions_comment=lambda c, env: code_mower_delta_prompt.attest_prior_actions_comment(repo=repo, pr_number=pr_number, comment=c, prior_envelope=env, token=config.github_token, require_publication_marker=(config.publication == "workflow" and config.merge_authority)),
                 worktree_read_access=False,
                 output_format="json",
+                max_delta_bytes=diff_context.hard_limit_bytes,
             )
         )
         print(f"  delta review mode: {delta_plan.mode} ({delta_plan.reason_code}: {delta_plan.reason})", file=sys.stderr, flush=True)
