@@ -1017,6 +1017,15 @@ class PreflightTests(unittest.TestCase):
             claude_lane, _ = preflight.normalize_lane_result("claude", {"verdict": "pass", "summary": "INSUFFICIENT_CONTEXT: free-form note", "findings": []}, fail_on="P2")
             self.assertEqual(claude_lane["verdict"], "pass")
             self.assertNotIn("review_limitation", claude_lane)
+            # Gitlink commits under pinned --submodule=short also propagate insufficient_context to Codex/Claude preflight.
+            _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'b' * 40},vendor/sub")
+            _git(repo, "commit", "-m", "add gitlink in preflight")
+            rc_gl, out_gl, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            gl_rep = json.loads(out_gl)
+            self.assertEqual((rc_gl, gl_rep["verdict"], gl_rep["status"], gl_rep["policy_compliance"]["peers_evaluated_locally"]), (1, "blocked", "insufficient_context", 0))
 
 
 if __name__ == "__main__":

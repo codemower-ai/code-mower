@@ -405,16 +405,15 @@ class ReplayTests(unittest.TestCase):
             )
             all_inc_payload = json.loads(out_all_incomplete)
             self.assertEqual((rc_all_incomplete, all_inc_payload["commits_ok"], all_inc_payload["commits_incomplete"]), (replay.EXIT_FAILED, 0, 1))
-            # Non-UTF-8 textual diff bytes decoded lossily mark Antigravity replay incomplete and exclude it from comparisons.
+            # Non-UTF-8 textual diff bytes decoded lossily mark all diff-only replay lanes incomplete and exclude from comparisons.
             (repo / ".gitattributes").write_text("legacy.txt text\n", encoding="utf-8")
             (repo / "legacy.txt").write_bytes(b"line = '\xff\xfe'\n")
             _git(repo, "add", ".gitattributes", "legacy.txt")
             _git(repo, "commit", "-m", "add non-utf8 text file")
-            rep_lossy = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
+            rep_lossy = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
             self.assertEqual((rep_lossy.commits_ok, rep_lossy.commits_incomplete, rep_lossy.cross_vendor["comparable_commits"]), (0, 1, 0))
-            lossy_agy = next(ln for ln in rep_lossy.commits[0]["lanes"] if ln["lane"] == "antigravity")
-            self.assertEqual((lossy_agy["status"], lossy_agy["verdict"], lossy_agy["review_limitation"]), ("incomplete", "blocked", "insufficient_context"))
-            self.assertIn("non-UTF-8", lossy_agy["review_limitation_detail"])
+            self.assertTrue(all(ln["status"] == "incomplete" and ln["review_limitation"] == "insufficient_context" for ln in rep_lossy.commits[0]["lanes"]))
+            self.assertIn("non-UTF-8", rep_lossy.commits[0]["lanes"][0]["review_limitation_detail"])
             # Gitlink/submodule commits under pinned --submodule=short mark all replay lanes incomplete (including Claude/Codex).
             _git(repo, "config", "diff.submodule", "diff")
             _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'a' * 40},vendor/sub")

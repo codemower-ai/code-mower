@@ -1103,6 +1103,11 @@ def run_preflight(
             f"local diff ({diff.diff_bytes} bytes) exceeds preflight budget ({MAX_PROMPT_DIFF_BYTES} bytes); split into smaller slices before running preflight",
         )
 
+    gitlink_incomplete_reason = (
+        "diff contains gitlink/submodule commit IDs only"
+        if antigravity_cli_audit_pr.diff_has_gitlink(diff.diff_text)
+        else None
+    )
     invoke = default_lane_runner if runner is None else runner
     lane_results: list[dict[str, Any]] = []
     combined_prepared: list[dict[str, Any]] = []
@@ -1112,6 +1117,7 @@ def run_preflight(
             diff_text=diff.diff_text, diff_summary=diff.summary_dict(),
             prompt=build_preflight_prompt(diff, lane=selected_lane, repo_root=root, fail_on=fail_on_upper),
             repo_root=root, timeout_seconds=timeout_seconds,
+            diff_incomplete_reason=gitlink_incomplete_reason,
         )
         try:
             raw_result = invoke(request)
@@ -1124,6 +1130,7 @@ def run_preflight(
             raw_result,
             fail_on=fail_on_upper,
             diff_text=diff.diff_text,
+            diff_incomplete_reason=gitlink_incomplete_reason,
         )
         lane_results.append(lane_payload)
         combined_prepared.extend(prepared)

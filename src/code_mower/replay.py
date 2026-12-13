@@ -314,23 +314,18 @@ def run_replay(
             rows.append({**base, "status": "planned", "planned_lanes": list(selected), "lanes": [], "findings_total": 0})
             continue
         lane_rows, succeeded, had_err, had_incomplete, c_total = [], {}, False, False, 0
-        gitlink_incomplete_reason = (
-            "diff contains gitlink/submodule commit IDs only"
-            if preflight.antigravity_cli_audit_pr.diff_has_gitlink(c.diff_text)
-            else None
-        )
-        lossy_incomplete_reason = (
-            "diff contained non-UTF-8 bytes altered during decoding"
-            if c.diff_lossy_utf8
-            else None
-        )
+        if preflight.antigravity_cli_audit_pr.diff_has_gitlink(c.diff_text):
+            diff_incomplete_reason: str | None = "diff contains gitlink/submodule commit IDs only"
+        elif preflight.antigravity_cli_audit_pr.diff_omits_text_content(c.diff_text):
+            diff_incomplete_reason = "diff omits binary or -diff file content"
+        elif c.diff_lossy_utf8:
+            diff_incomplete_reason = "diff contained non-UTF-8 bytes altered during decoding"
+        else:
+            diff_incomplete_reason = None
         for ln in selected:
-            lane_incomplete_reason = gitlink_incomplete_reason or (
-                lossy_incomplete_reason if ln == "antigravity" else None
-            )
-            req = preflight.PreflightLaneRequest(ln, c.base_sha, c.base_sha, c.sha, c.diff_text, {"files": len(c.files), "diff_bytes": c.diff_bytes}, _build_prompt(c, ln), top, timeout_seconds, diff_incomplete_reason=lane_incomplete_reason)
+            req = preflight.PreflightLaneRequest(ln, c.base_sha, c.base_sha, c.sha, c.diff_text, {"files": len(c.files), "diff_bytes": c.diff_bytes}, _build_prompt(c, ln), top, timeout_seconds, diff_incomplete_reason=diff_incomplete_reason)
             try:
-                payload, full_findings = preflight.normalize_lane_result(ln, invoke(req), fail_on="P2", diff_text=c.diff_text, diff_incomplete_reason=lane_incomplete_reason)
+                payload, full_findings = preflight.normalize_lane_result(ln, invoke(req), fail_on="P2", diff_text=c.diff_text, diff_incomplete_reason=diff_incomplete_reason)
             except Exception as exc:
                 had_err = True
                 code, msg = (exc.code, exc.message) if isinstance(exc, preflight.PreflightError) else ("RUNNER_FAILED", f"replay lane {ln} raised an unexpected error")
