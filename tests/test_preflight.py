@@ -1145,6 +1145,16 @@ class PreflightTests(unittest.TestCase):
             )
             self.assertEqual((rc_bad_cite, json.loads(out_bad_cite)["error_code"]), (2, "INVALID_RUNNER_OUTPUT"))
             self.assertNotIn("unchanged.py", out_bad_cite)
+            # 100%-similarity rename moving a file into an active path omits its body and marks diff-only Antigravity incomplete.
+            rename_diff = (
+                "diff --git a/examples/build.yml b/.github/workflows/build.yml\n"
+                "similarity index 100%\n"
+                "rename from examples/build.yml\n"
+                "rename to .github/workflows/build.yml\n"
+            )
+            self.assertTrue(preflight.antigravity_cli_audit_pr.diff_omits_text_content(rename_diff))
+            rename_lane, _ = preflight.normalize_lane_result("antigravity", {"verdict": "pass", "findings": []}, fail_on="P2", diff_text=rename_diff)
+            self.assertEqual((rename_lane["verdict"], rename_lane["review_limitation"]), ("blocked", "insufficient_context"))
             # Environment-provided GIT_ALTERNATE_OBJECT_DIRECTORIES (including Git C-escaped spaces) works natively.
             alt_base = _init_repo(Path(tmp) / "alt base", add_feature_commit=False)
             alt_clone = Path(tmp) / "alt-clone"
