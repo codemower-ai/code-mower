@@ -766,10 +766,10 @@ class ClearStaleTests(unittest.TestCase):
             self.assertTrue(payload["policy_error"])
             dispatch_mock.assert_not_called()
 
-        # Direct --dispatch-workflow 1-bit recovery lifecycle:
+        # Direct --dispatch-workflow recovery & synchronize lifecycle:
         # 1) Moved head + transient error replaces stale terminal label with needs-* + <lane>-audit-dispatch-pending (exit 1, zero dispatch).
         # 2) Retry once resolved dispatches ONCE and removes <lane>-audit-dispatch-pending (exit 0).
-        # 3) Repeated run with only needs-* present fires ZERO duplicate paid dispatches (exit 0).
+        # 3) Synchronize push while needs-* is already present (e.g. agent-pr-labeler finished first) still dispatches (exit 0); unlabeled PRs do not.
         wf_argv = [
             "--lane", "devin", "--repo", "owner/repo", "--pr", "42", "--head-sha", CURRENT_SHA,
             "--dispatch-workflow", "devin-audit-bridge.yml", "--dispatch-ref", "main",
@@ -858,7 +858,22 @@ class ClearStaleTests(unittest.TestCase):
             out = io.StringIO()
             with redirect_stdout(out):
                 rc3 = clear_stale.main(wf_argv)
-        self.assertEqual((rc3, json.loads(out.getvalue())["dispatch_requested"], wf_calls), (0, False, []))
+        self.assertEqual(
+            (rc3, json.loads(out.getvalue())["dispatch_requested"], wf_calls),
+            (0, True, [("owner/repo", "devin-audit-bridge.yml", {"pr_number": "42"})]),
+        )
+
+        wf_calls.clear()
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(clear_stale, "fetch_pull_request", return_value=pr), \
+                mock.patch.object(clear_stale, "fetch_issue_labels", return_value=[]), \
+                mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
+                mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=("Work\n\nCODE_MOWER_BUILDER:claude",)), \
+                mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda r, w, *, ref, inputs, **_: wf_calls.append((r, w, inputs))):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc4 = clear_stale.main(wf_argv)
+        self.assertEqual((rc4, json.loads(out.getvalue())["dispatch_requested"], wf_calls), (0, False, []))
 
         # Incomplete comment history (CommentHistoryError from lineage_history or IssueCommentPaginationLimitExceeded)
         # clears stale labels conservatively while setting lineage_history_incomplete=True and blocking dispatch.

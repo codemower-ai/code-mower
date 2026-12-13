@@ -1091,6 +1091,8 @@ def _agent_pr_labeler_workflow_entry(
     rules: Sequence[Mapping[str, Any]],
     audit_lanes: Sequence[Mapping[str, str]],
     owner_surface: Mapping[str, str],
+    *,
+    exclude_author: bool = True,
 ) -> dict[str, str]:
     return {
         "path": AGENT_PR_LABELER_WORKFLOW_PATH,
@@ -1103,6 +1105,7 @@ def _agent_pr_labeler_workflow_entry(
             separators=(",", ":"),
             sort_keys=True,
         ),
+        "agent_pr_exclude_author": "true" if exclude_author else "false",
         "dispatch_token_env": owner_surface["dispatch_token_env"],
     }
 
@@ -2272,6 +2275,7 @@ def _render_workflow_template(text: str, entry: Mapping[str, Any]) -> str:
         "__AGENT_PR_AUDIT_LANES_JSON__": _yaml_scalar(
             entry.get("agent_pr_audit_lanes_json") or "[]"
         ),
+        "__AGENT_PR_EXCLUDE_AUTHOR__": str(entry.get("agent_pr_exclude_author") or "true"),
         "__DISPATCH_TOKEN_ENV__": str(entry.get("dispatch_token_env") or "DISPATCH_TOKEN"),
         "__DISPATCH_TOKEN_EXPIRES_VAR__": str(
             entry.get("dispatch_token_expires_var") or "DISPATCH_TOKEN_EXPIRES_AT"
@@ -3761,6 +3765,7 @@ def render_init_plan(
                 agent_pr_rules,
                 audit_rearm_entries,
                 owner_surface,
+                exclude_author=bool(author_exclusion.get("enabled", True)),
             )
         )
 

@@ -29,10 +29,12 @@ _BASH_MAPFILE_SHIM = (
 )
 
 
-def _render_example_agent_labeler(out_dir: Path) -> str:
+def _render_example_agent_labeler(out_dir: Path, *, excludes_author: bool = True) -> str:
     starter = ROOT / "src/code_mower/templates/code-mower.example.yml"
+    cfg = cm_config.load_config(starter)
+    cfg["merge_authority_excludes_author"] = excludes_author
     plan = cm_init.render_init_plan(
-        cm_config.load_config(starter), profile_id="recommended", config_path=str(starter),
+        cfg, profile_id="recommended", config_path=str(starter),
         package_command="code-mower", repo_root=ROOT,
     )
     cm_init.apply_init_plan(plan, out_dir, source_root=ROOT)
@@ -66,6 +68,7 @@ def _run_agent_plan_step(
             "GITHUB_OUTPUT": str(output_path),
             "CODE_MOWER_AGENT_PR_RULES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_RULES_JSON"],
             "CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON"],
+            "CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR": parsed["env"]["CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR"],
         },
         capture_output=True, text=True, check=False,
     )
@@ -140,6 +143,19 @@ class SyncRace1264Tests(unittest.TestCase):
                     )
                     self.assertEqual((outputs["matched"], outputs.get("builder_lane"), add_labels, rem_labels),
                                      (matched, lane, want_add, want_rem))
+
+            # When merge_authority_excludes_author is false, builder's own audit lane stays eligible.
+            wf_no_excl = _render_example_agent_labeler(root_tmp / "generated-no-excl", excludes_author=False)
+            self.assertEqual(yaml.safe_load(wf_no_excl)["env"]["CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR"], "false")
+            no_excl_dir = root_tmp / "codex_no_excl"
+            no_excl_dir.mkdir()
+            outputs, add_labels, rem_labels = _run_agent_plan_step(
+                wf_no_excl, branch="feat/my-fix", pr_labels=["builder:codex", "claude-audit-done"], tmp_dir=no_excl_dir
+            )
+            self.assertEqual(
+                (outputs["matched"], outputs.get("builder_lane"), add_labels, rem_labels),
+                ("true", "codex", ["needs-codex-audit", "needs-claude-audit"], all_rem),
+            )
 
             # On reopened/opened (head unchanged), preserve existing terminal done/blocked labels and
             # only add needs-* for lanes lacking done, blocked, and needs-*.
@@ -255,31 +271,45 @@ class SyncRace1264Tests(unittest.TestCase):
         )
         self.assertTrue({"antigravity", "codex", "claude"}.issubset({r["builder_lane"] for r in live_rules}))
 
-        # Direct --dispatch-workflow still dispatches when agent-pr-labeler pre-added needs-*
-        # before removing stale done/blocked, but does not re-dispatch once only needs-* remains.
+        # Direct --dispatch-workflow dispatches whenever needs-* is active on synchronize (even if
+        # agent-pr-labeler already added needs-* and removed stale done/blocked before clear-stale ran),
+        # while still respecting missing needs-*, author-exclusion, and dispatch_blocked errors.
         wf_argv = [
             "--lane", "devin", "--repo", "owner/repo", "--pr", "117", "--head-sha", CURRENT_SHA,
             "--dispatch-workflow", "devin-audit-bridge.yml", "--dispatch-ref", "main",
             "--dispatch-input", "pr_number={pr}", "--json",
         ]
-        for wf_case, wf_labels, want_dispatch in (
-            ("pre_added_needs_with_stale_done", ["builder:antigravity", "needs-devin-audit", "devin-audit-done"], True),
-            ("needs_only_no_duplicate_dispatch", ["builder:antigravity", "needs-devin-audit"], False),
+        excl_env = {
+            "GITHUB_TOKEN": "tok",
+            "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": True, "labels": {"builder:devin": "devin"}}),
+        }
+        for wf_case, wf_labels, commit_side_effect, want_rc, want_dispatch in (
+            ("pre_added_needs_with_stale_done", ["builder:antigravity", "needs-devin-audit", "devin-audit-done"], None, 0, True),
+            ("labeler_finished_first_needs_only", ["builder:antigravity", "needs-devin-audit"], None, 0, True),
+            ("unlabeled_no_dispatch", ["builder:antigravity"], None, 0, False),
+            ("author_excluded_no_dispatch", ["builder:devin", "needs-devin-audit"], None, 0, False),
+            ("dispatch_blocked_error_no_dispatch", ["builder:antigravity", "needs-devin-audit"], OSError("boom"), 1, False),
         ):
             with self.subTest(direct_dispatch=wf_case):
                 wf_calls: list[str] = []
-                with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), \
+                commit_mock = (
+                    mock.patch.object(clear_stale, "fetch_pr_commit_messages", side_effect=commit_side_effect)
+                    if commit_side_effect is not None
+                    else mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=())
+                )
+                with mock.patch.dict(os.environ, excl_env, clear=False), \
                         mock.patch.object(clear_stale, "fetch_pull_request", return_value=base_pr), \
                         mock.patch.object(clear_stale, "fetch_issue_labels", return_value=wf_labels), \
                         mock.patch.object(clear_stale, "fetch_issue_comments", return_value=[]), \
-                        mock.patch.object(clear_stale, "fetch_pr_commit_messages", return_value=()), \
+                        commit_mock, \
                         mock.patch.object(clear_stale, "apply_label_decision"), \
+                        mock.patch.object(clear_stale, "github_request_with_fallback"), \
                         mock.patch.object(clear_stale, "dispatch_workflow", side_effect=lambda _r, w, _c=wf_calls, **_: _c.append(w)):
                     out = io.StringIO()
                     with redirect_stdout(out):
                         rc = clear_stale.main(wf_argv)
                 self.assertEqual((rc, json.loads(out.getvalue())["dispatch_requested"], bool(wf_calls)),
-                                 (0, want_dispatch, want_dispatch))
+                                 (want_rc, want_dispatch, want_dispatch))
 
     def test_v1110_agent_labeler_and_local_audit_request_upgrade_cleanly(self) -> None:
         pkg_root = ROOT / "src" / "code_mower"

@@ -17,6 +17,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CODE_MOWER_AGENT_PR_RULES_JSON: "[{\"branch_prefixes\":[\"antigravity/\"],\"builder_label\":\"builder:antigravity\",\"builder_labels\":[\"builder:antigravity\"],\"builder_lane\":\"antigravity\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:claude\",\"builder_labels\":[\"builder:claude\"],\"builder_lane\":\"claude\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:codex\",\"builder_labels\":[\"builder:codex\"],\"builder_lane\":\"codex\"},{\"branch_prefixes\":[\"cursor/\"],\"builder_label\":\"builder:cursor\",\"builder_labels\":[\"builder:cursor\",\"builder:grok-bot\"],\"builder_lane\":\"cursor\"},{\"branch_prefixes\":[\"devin/\"],\"builder_label\":\"builder:devin\",\"builder_labels\":[\"builder:devin\"],\"builder_lane\":\"devin\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:gitar\",\"builder_labels\":[\"builder:gitar\"],\"builder_lane\":\"gitar\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:muse\",\"builder_labels\":[\"builder:muse\"],\"builder_lane\":\"muse\"}]"
   CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON: "[{\"author_lane\":\"codex\",\"blocked\":\"codex-audit-blocked\",\"done\":\"codex-audit-done\",\"id\":\"codex\",\"needs\":\"needs-codex-audit\"},{\"author_lane\":\"claude\",\"blocked\":\"claude-audit-blocked\",\"done\":\"claude-audit-done\",\"id\":\"claude_audit\",\"needs\":\"needs-claude-audit\"}]"
+  CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR: "true"
   CODE_MOWER_DISPATCH_TOKEN_ENV: "DISPATCH_TOKEN"
 
 jobs:
@@ -78,12 +79,17 @@ jobs:
               print("matched=true", file=out)
               print(f"builder_lane={match['builder_lane']}", file=out)
 
-          excluded_lanes = {norm_lane(match.get("builder_lane"))}
-          for rule in rules:
-              if rule_builder_labels(rule).intersection(pr_labels_lower):
-                  lane_name = norm_lane(rule.get("builder_lane"))
-                  if lane_name:
-                      excluded_lanes.add(lane_name)
+          exclude_author = (
+              os.environ.get("CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR", "true").strip().lower() == "true"
+          )
+          excluded_lanes = set()
+          if exclude_author:
+              excluded_lanes.add(norm_lane(match.get("builder_lane")))
+              for rule in rules:
+                  if rule_builder_labels(rule).intersection(pr_labels_lower):
+                      lane_name = norm_lane(rule.get("builder_lane"))
+                      if lane_name:
+                          excluded_lanes.add(lane_name)
 
           eligible_lanes = [
               lane

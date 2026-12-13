@@ -17,6 +17,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CODE_MOWER_AGENT_PR_RULES_JSON: __AGENT_PR_RULES_JSON__
   CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON: __AGENT_PR_AUDIT_LANES_JSON__
+  CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR: "__AGENT_PR_EXCLUDE_AUTHOR__"
   CODE_MOWER_DISPATCH_TOKEN_ENV: "__DISPATCH_TOKEN_ENV__"
 
 jobs:
@@ -78,12 +79,17 @@ jobs:
               print("matched=true", file=out)
               print(f"builder_lane={match['builder_lane']}", file=out)
 
-          excluded_lanes = {norm_lane(match.get("builder_lane"))}
-          for rule in rules:
-              if rule_builder_labels(rule).intersection(pr_labels_lower):
-                  lane_name = norm_lane(rule.get("builder_lane"))
-                  if lane_name:
-                      excluded_lanes.add(lane_name)
+          exclude_author = (
+              os.environ.get("CODE_MOWER_AGENT_PR_EXCLUDE_AUTHOR", "true").strip().lower() == "true"
+          )
+          excluded_lanes = set()
+          if exclude_author:
+              excluded_lanes.add(norm_lane(match.get("builder_lane")))
+              for rule in rules:
+                  if rule_builder_labels(rule).intersection(pr_labels_lower):
+                      lane_name = norm_lane(rule.get("builder_lane"))
+                      if lane_name:
+                          excluded_lanes.add(lane_name)
 
           eligible_lanes = [
               lane

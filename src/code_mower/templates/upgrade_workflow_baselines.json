@@ -48,32 +48,37 @@
     "code-mower-agent-pr-labeler.yml.j2": [
       {
         "version": "v1.11.0",
-        "base_sha256": "3c078e3c0b68707d91e81ea9161c93222bb111911103971d855f365166623025",
+        "base_sha256": "d7aa4fd9a6bccb5c5bc8b90d909c6eb3ea712b16d252dda5c90417d5c62f278f",
         "target_sha256": "6c135a1905d44b76eff4ac2680c5c67f3487258a489dabc9b816acc0e7bee2cc",
         "hunks": [
           [
-            44,
-            49,
+            19,
+            20,
             []
           ],
           [
-            52,
-            59,
+            45,
+            50,
             []
           ],
           [
+            53,
             60,
+            []
+          ],
+          [
             61,
+            62,
             []
           ],
           [
-            66,
-            72,
+            67,
+            73,
             []
           ],
           [
-            80,
-            89,
+            81,
+            95,
             [
               "          add_labels = [match[\"builder_label\"]]\n",
               "          add_labels.extend(lane[\"needs\"] for lane in audit_lanes)\n",
@@ -82,40 +87,40 @@
             ]
           ],
           [
-            90,
-            91,
+            96,
+            97,
             [
               "              for key in (\"done\", \"blocked\")\n",
               "              if lane.get(key)\n"
             ]
           ],
           [
-            92,
-            115,
+            98,
+            121,
             []
           ],
           [
-            116,
-            117,
+            122,
+            123,
             [
               "              \"\\n\".join(dict.fromkeys(add_labels)) + \"\\n\",\n"
             ]
           ],
           [
-            120,
-            121,
+            126,
+            127,
             [
               "              \"\\n\".join(dict.fromkeys(remove_labels)) + \"\\n\",\n"
             ]
           ],
           [
-            222,
-            235,
+            228,
+            241,
             []
           ],
           [
-            243,
-            243,
+            249,
+            249,
             [
               "          add_args=()\n",
               "          for label in \"${add_labels[@]}\"; do\n",
