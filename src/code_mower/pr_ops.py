@@ -157,7 +157,7 @@ def _check_attested_actions_freshness(*, repo: str, pr_number: int, head_sha: st
             if _matches_direct_trusted_verdict(body=body, head_sha=head_sha, pr_number=pr_number, lane=lane, target_label=lbl, expected_verdict=v, min_truncated_chars=min_truncated_chars):
                 return "fresh", v
     return "", ""
-def evaluate_lane_freshness(*, repo: str, pr_number: int, head_sha: str, lane: LaneSpec, comments: Sequence[Mapping[str, Any]], reviews: Sequence[Mapping[str, Any]], check_runs: Sequence[Mapping[str, Any]] = (), attestation_cache: lib.GitHubActionsAttestationCache, min_truncated_chars: int = DEFAULT_MIN_TRUNCATED_CHARS) -> tuple[str, str]:
+def evaluate_lane_freshness(*, repo: str, pr_number: int, head_sha: str, lane: LaneSpec, comments: Sequence[Mapping[str, Any]], reviews: Sequence[Mapping[str, Any]], check_runs: Sequence[Mapping[str, Any]] = (), attestation_cache: lib.GitHubActionsAttestationCache, min_truncated_chars: int = DEFAULT_MIN_TRUNCATED_CHARS, fetch_review_comments: Callable[[str, int, int], list[dict[str, Any]]] | None = None) -> tuple[str, str]:
     hsha, adp = head_sha.lower(), _load_optional_adapter(lane.adapter)
     has_adp_cr, key_id = bool(adp and (adp.check_run_app_slugs or adp.check_run_names)), lambda it: int(it["id"]) if isinstance(it.get("id"), int) or str(it.get("id") or "").isdigit() else 0  # noqa: E731
     active_reviews = [r for r in reviews if isinstance(r, Mapping) and str(r.get("state") or "").upper() not in _IGNORED_REVIEW_STATES]
@@ -190,8 +190,9 @@ def evaluate_lane_freshness(*, repo: str, pr_number: int, head_sha: str, lane: L
         for v, lbl in (("PASS", lane.done), ("BLOCKED", lane.blocked)):
             if _matches_direct_trusted_verdict(body=item["body"], head_sha=hsha, pr_number=pr_number, lane=lane, target_label=lbl, expected_verdict=v, review_commit_id=cid, min_truncated_chars=min_truncated_chars):
                 return "fresh", lbl
-        if adp is not None and adp.event_type == "issue_comment" and kind == "comment" and adp.is_review_author(author) and bool(re.search(rf"(?<![0-9a-f]){re.escape(hsha[:7])}(?:{re.escape(hsha[7:])})?(?![0-9a-f])", _strip_and_header(item["body"].lower())[0])):
-            if (v_adp := adp.classify_verdict({kind: dict(item)}, comment_body=item["body"])) in {"done", "blocked", "needs"}:
+        if adp is not None and adp.is_review_author(author):
+            v_adp = (adp.classify_verdict({"comment": dict(item)}, comment_body=item["body"]) if (adp.event_type == "issue_comment" and kind == "comment" and re.search(rf"(?<![0-9a-f]){re.escape(hsha[:7])}(?:{re.escape(hsha[7:])})?(?![0-9a-f])", _strip_and_header(item["body"].lower())[0])) else (adp.classify_verdict({"review": dict(item)}, review_comments=fetch_review_comments(repo, pr_number, rid)) if (adp.event_type == "pull_request_review" and kind == "review" and cid and hsha.startswith(cid) and fetch_review_comments is not None and (rid := key_id(item))) else None))
+            if v_adp in {"done", "blocked", "needs"}:
                 return ("fresh", lane.done) if v_adp == "done" else (("fresh", lane.blocked) if v_adp == "blocked" else ("stale", ""))
     return "stale", ""
 def _fetch_paginated(path: str, *, tokens: Sequence[lib.GitHubToken], key: str = "", page_cap: int = 5) -> list[dict[str, Any]]:
@@ -211,11 +212,10 @@ def _fetch_paginated(path: str, *, tokens: Sequence[lib.GitHubToken], key: str =
             return items
     return items
 def _clear_cache(cache: lib.GitHubActionsAttestationCache) -> None:
-    for attr in ("_runs", "_jobs"):
-        isinstance(getattr(cache, attr, None), dict) and getattr(cache, attr).clear()
+    [getattr(cache, a).clear() for a in ("_runs", "_jobs") if isinstance(getattr(cache, a, None), dict)]
 def reconcile_pr_ops(
     *, repo: str, pr_number: int, event_action: str, cfg: Mapping[str, Any], removed_label: str = "", added_label: str = "", expected_head_sha: str = "", lane_profile: str = "", local_audit_runner_enabled: bool = False, dispatch_event: str = DEFAULT_DISPATCH_EVENT, decision_authorities: Sequence[str] | None = None, env: Mapping[str, str] | None = None, dry_run: bool = False, min_truncated_chars: int = DEFAULT_MIN_TRUNCATED_CHARS, quiet_adds_trigger_events: bool = False, has_trigger_token: bool = True, defer_retry_delays: Sequence[float] = (), sleep_fn: Callable[[float], None] = time.sleep,
-    fetch_pr: Callable[[str, int], Mapping[str, Any]], fetch_labels: Callable[[str, int], Sequence[str]], fetch_comments: Callable[[str, int], list[dict[str, Any]]], fetch_reviews: Callable[[str, int], list[dict[str, Any]]], fetch_commits: Callable[[str, int, Mapping[str, Any]], tuple[str, ...]], attestation_cache: lib.GitHubActionsAttestationCache, add_labels_fn: Callable[[str, int, Sequence[str], bool], None], remove_label_fn: Callable[[str, int, str], None], dispatch_fn: Callable[[str, str, dict[str, Any]], None], fetch_check_runs: Callable[[str, str], list[dict[str, Any]]] | None = None,
+    fetch_pr: Callable[[str, int], Mapping[str, Any]], fetch_labels: Callable[[str, int], Sequence[str]], fetch_comments: Callable[[str, int], list[dict[str, Any]]], fetch_reviews: Callable[[str, int], list[dict[str, Any]]], fetch_commits: Callable[[str, int, Mapping[str, Any]], tuple[str, ...]], attestation_cache: lib.GitHubActionsAttestationCache, add_labels_fn: Callable[[str, int, Sequence[str], bool], None], remove_label_fn: Callable[[str, int, str], None], dispatch_fn: Callable[[str, str, dict[str, Any]], None], fetch_check_runs: Callable[[str, str], list[dict[str, Any]]] | None = None, fetch_review_comments: Callable[[str, int, int], list[dict[str, Any]]] | None = None,
 ) -> PrOpsResult:
     action = event_action.strip().lower()
     if action not in SUPPORTED_ACTIONS:
@@ -230,8 +230,7 @@ def reconcile_pr_ops(
         to_rm = tuple(dict.fromkeys(live_by_low[lbl.lower()] for ln in extract_lane_specs(cfg, env=env, include_non_authority=True, all_configured=True) for lbl in (ln.needs, ln.done, ln.blocked, f"{ln.dispatch_lane}-audit-dispatch-pending") if lbl.lower() in live_by_low))
         if to_rm and not dry_run and str(fetch_pr(repo, pr_number).get("state") or "").lower() != "closed":
             return PrOpsResult("skipped", repo, pr_number, head_sha, action, reason="PR reopened before close cleanup")
-        for lbl in (() if dry_run else to_rm):
-            remove_label_fn(repo, pr_number, lbl)
+        [remove_label_fn(repo, pr_number, lbl) for lbl in (() if dry_run else to_rm)]
         return PrOpsResult("ok", repo, pr_number, head_sha, action, removed_labels=to_rm, reason="cleaned audit labels on close")
     if action == "closed" or pr_state != "open" or not head_repo or head_repo.lower() != repo.lower() or (expected_head_sha and action in {"opened", "reopened", "synchronize"} and expected_head_sha.strip().lower() != head_sha):
         return PrOpsResult("skipped", repo, pr_number, head_sha, action, reason="PR not open, fork, or head moved")
@@ -253,7 +252,7 @@ def reconcile_pr_ops(
         lbl_map, def_lbl = dict(identity.labels), f"builder:{w}"
         if not ({lbl for lbl, ln in identity.labels if ln == w} | ({def_lbl} if lbl_map.get(def_lbl, w) == w else set())).intersection(live_by_low):
             (chosen_w := def_lbl if lbl_map.get(def_lbl, w) == w else next((lbl for lbl, ln in identity.labels if ln == w and lbl.startswith("builder:")), "")) and add_q.append(chosen_w)
-    eval_fn = lambda ln, cs, rs, crs: evaluate_lane_freshness(repo=repo, pr_number=pr_number, head_sha=head_sha, lane=ln, comments=cs, reviews=rs, check_runs=crs, attestation_cache=attestation_cache, min_truncated_chars=min_truncated_chars)  # noqa: E731
+    eval_fn = lambda ln, cs, rs, crs: evaluate_lane_freshness(repo=repo, pr_number=pr_number, head_sha=head_sha, lane=ln, comments=cs, reviews=rs, check_runs=crs, attestation_cache=attestation_cache, min_truncated_chars=min_truncated_chars, fetch_review_comments=fetch_review_comments)  # noqa: E731
     for lane in lanes:
         if explicit_needs is not None and explicit_needs.id != lane.id:
             continue
@@ -276,6 +275,7 @@ def reconcile_pr_ops(
                 keep = True
                 rm_stale_entries.extend((lane, t) for t in present_terms if t.lower() != desired.lower())
                 add_q.append(desired) if (lineage_ready and desired.lower() not in live_by_low) else None
+                rm_stale_entries.append((lane, live_by_low[lane.needs.lower()])) if (lineage_ready and lane.needs.lower() in live_by_low) else None
             elif st == "stale" and present_terms:
                 rm_stale_entries.extend((lane, term) for term in present_terms); cleared = True  # noqa: E702
         if not lineage_ready or keep:
@@ -290,34 +290,36 @@ def reconcile_pr_ops(
             rm_rearm.append(live_by_low[lane.needs.lower()]); add_ext.append(lane.needs)  # noqa: E702
     rm_stale = [term for _, term in rm_stale_entries]
     if (rm_excl or rm_stale_entries or rm_rearm or add_q or add_ext or armed or pending) and not dry_run:
+        rc_entries = list(rm_stale_entries) + ([] if explicit_needs is not None else [(ln, "") for ln in lanes if (ln.dispatch_lane in armed or ln.dispatch_lane in pending or ln.needs in add_ext or ln.done in add_q or ln.blocked in add_q) and not any(x is ln for x, _ in rm_stale_entries)])
+        fresh_c, fresh_r, _ = (fetch_comments(repo, pr_number), fetch_reviews(repo, pr_number), _clear_cache(attestation_cache)) if rc_entries else ((), (), None)
+        fresh_cr = fetch_check_runs(repo, head_sha) if (rc_entries and fetch_check_runs is not None and any("check_run" in ln.events for ln, _ in rc_entries)) else ()
         recheck = fetch_pr(repo, pr_number)
-        rc_lbls = {str(i.get("name") or "").lower() for i in (recheck.get("labels") or ()) if isinstance(i, Mapping)}
-        if str(recheck.get("state") or "").lower() != "open" or str(((recheck.get("head") or {}).get("sha")) or "").strip().lower() != head_sha or {x for x in rc_lbls if is_builder(x)} != {x for x in live_by_low if is_builder(x)} or (explicit_needs is not None and explicit_needs.needs.lower() not in rc_lbls):
+        rc_by_low = {str(i.get("name") or "").lower(): str(i.get("name") or "") for i in (recheck.get("labels") or ()) if isinstance(i, Mapping) and i.get("name")}
+        if str(recheck.get("state") or "").lower() != "open" or str(((recheck.get("head") or {}).get("sha")) or "").strip().lower() != head_sha or {x for x in rc_by_low if is_builder(x)} != {x for x in live_by_low if is_builder(x)} or (explicit_needs is not None and explicit_needs.needs.lower() not in rc_by_low):
             return PrOpsResult("skipped", repo, pr_number, head_sha, action, lineage.status, lineage.reason, lineage.current_writer or "", lineage.contributors, reason="PR state, head, or builder/request labels changed before mutation")
-        rc_entries = list(rm_stale_entries) + ([] if explicit_needs is not None else [(ln, "") for ln in lanes if (ln.dispatch_lane in armed or ln.dispatch_lane in pending or ln.needs in add_ext) and not any(x is ln for x, _ in rm_stale_entries)])
         if rc_entries:
-            fresh_c, fresh_r, _ = fetch_comments(repo, pr_number), fetch_reviews(repo, pr_number), _clear_cache(attestation_cache)
-            fresh_cr = fetch_check_runs(repo, head_sha) if (fetch_check_runs is not None and any("check_run" in ln.events for ln, _ in rc_entries)) else ()
             rm_stale, drop_l, drop_d, recheck_adds = [], set(), set(), []
             for lane, term in rc_entries:
                 st, desired = eval_fn(lane, fresh_c, fresh_r, fresh_cr)
                 if st in {"fresh", "deferred"}:
                     drop_l.update(x.lower() for x in (lane.needs, lane.done, lane.blocked)); drop_d.add(lane.dispatch_lane)  # noqa: E702
                     if st == "deferred":
-                        deferred.append(term or (desired if desired != "*" else lane.done))
+                        deferred.append((term if term and term.lower() != lane.needs.lower() else "") or (desired if desired != "*" else lane.done))
                     elif explicit_needs is None:
-                        rm_stale.append(term) if (term and desired.lower() != term.lower()) else None
-                        recheck_adds.append(desired) if (lineage_ready and desired.lower() not in rc_lbls) else None
-                elif term:
-                    drop_l.update(x.lower() for x in (lane.done, lane.blocked)); rm_stale.append(term)  # noqa: E702
-                    if lineage_ready and explicit_needs is None and not lane.manual and lane.needs.lower() not in rc_lbls:
+                        rm_stale.extend(rc_by_low[x.lower()] for x in (lane.done, lane.blocked) if x.lower() != desired.lower() and x.lower() in rc_by_low)
+                        rm_stale.append(rc_by_low[lane.needs.lower()]) if (lineage_ready and lane.needs.lower() in rc_by_low) else None
+                        recheck_adds.append(desired) if (lineage_ready and desired.lower() not in rc_by_low) else None
+                else:
+                    drop_l.update(x.lower() for x in (lane.done, lane.blocked)); rm_stale.append(term) if (term and term.lower() != lane.needs.lower()) else None  # noqa: E702
+                    if lineage_ready and explicit_needs is None and not lane.manual and lane.needs.lower() not in rc_by_low:
                         (recheck_adds if lane.driver == "local_cli" else add_ext).append(lane.needs); armed.append(lane.dispatch_lane) if lane.driver == "local_cli" else None  # noqa: E702
+                    elif lineage_ready and explicit_needs is None and lane.needs.lower() in rc_by_low and lane.driver == "local_cli":
+                        pending.append(lane.dispatch_lane)
             if drop_l or drop_d or recheck_adds:
                 add_q, add_ext, rm_rearm, armed, pending = [x for x in add_q if x.lower() not in drop_l] + recheck_adds, [x for x in add_ext if x.lower() not in drop_l], [x for x in rm_rearm if x.lower() not in drop_l], [d for d in armed if d not in drop_d], [d for d in pending if d not in drop_d]
     all_rm, q_adds, e_adds = tuple(dict.fromkeys([*rm_excl, *rm_stale, *rm_rearm])), tuple(dict.fromkeys(add_q)), tuple(dict.fromkeys(add_ext))
     if not dry_run:
-        for lbl in all_rm:
-            remove_label_fn(repo, pr_number, lbl)
+        [remove_label_fn(repo, pr_number, lbl) for lbl in all_rm]
         q_adds and add_labels_fn(repo, pr_number, q_adds, False)
         if e_adds:
             try:
@@ -344,11 +346,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not repo or not re.fullmatch(r"[1-9][0-9]*", raw_pr):
         print("::error::Valid --repo and positive integer --pr are required.", file=sys.stderr); return 1  # noqa: E702
     try:
-        cfg = cm_config.load_config(resolve_safe_config_path(args.config, caller_root=Path(args.caller_root) if args.caller_root.strip() else None))
+        cfg, env = cm_config.load_config(resolve_safe_config_path(args.config, caller_root=Path(args.caller_root) if args.caller_root.strip() else None)), os.environ
         if cm_config.validate_config(cfg):
             raise ValueError("code-mower.yml failed validation")
-        cfg, env = provider_capabilities.normalize_config(cfg), os.environ
-        read_t, gh_only, trig_t = _tokens_from_env(("CODE_MOWER_APP_TOKEN", "GITHUB_TOKEN", "DISPATCH_TOKEN"), env), _tokens_from_env(("GITHUB_TOKEN",), env), _tokens_from_env(("CODE_MOWER_APP_TOKEN", "DISPATCH_TOKEN"), env)
+        cfg, read_t, gh_only, trig_t = provider_capabilities.normalize_config(cfg), _tokens_from_env(("CODE_MOWER_APP_TOKEN", "GITHUB_TOKEN", "DISPATCH_TOKEN"), env), _tokens_from_env(("GITHUB_TOKEN",), env), _tokens_from_env(("CODE_MOWER_APP_TOKEN", "DISPATCH_TOKEN"), env)
         if not read_t:
             raise ValueError("No GitHub token available for pr-ops")
         quiet_t, disp_t, rvar = (gh_only or read_t), (trig_t or read_t), str((cfg.get("owner_surface") if isinstance(cfg.get("owner_surface"), Mapping) else {}).get("local_audit_runner_enabled_var") or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED")
@@ -358,7 +359,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fetch_pr=lambda r, n: lib.fetch_pull_request(r, n, tokens=read_t), fetch_labels=lambda r, n: lib.fetch_issue_labels(r, n, tokens=read_t),
             fetch_comments=lambda r, n: lib.lineage_history(lambda p, s: lib.github_request_with_fallback("GET", f"/repos/{r}/issues/{n}/comments?per_page={s}&page={p}", tokens=read_t, maximum_bytes=lib.GITHUB_COMMENT_RESPONSE_BYTES, include_response_bytes=True), return_raw=True),
             fetch_reviews=lambda r, n: _fetch_paginated(f"/repos/{r}/pulls/{n}/reviews", tokens=read_t), fetch_commits=lambda r, n, p: lib.fetch_pr_commit_messages(r, n, pr_payload=p, tokens=read_t),
-            fetch_check_runs=lambda r, s: _fetch_paginated(f"/repos/{r}/commits/{s}/check-runs?filter=latest", tokens=read_t, key="check_runs"), attestation_cache=lib.GitHubActionsAttestationCache(repo=repo, tokens=read_t),
+            fetch_check_runs=lambda r, s: _fetch_paginated(f"/repos/{r}/commits/{s}/check-runs?filter=latest", tokens=read_t, key="check_runs"), fetch_review_comments=lambda r, n, rid: _fetch_paginated(f"/repos/{r}/pulls/{n}/reviews/{rid}/comments", tokens=read_t), attestation_cache=lib.GitHubActionsAttestationCache(repo=repo, tokens=read_t),
             add_labels_fn=lambda r, n, lbls, ext: lib.github_request_with_fallback("POST", f"/repos/{r}/issues/{n}/labels", tokens=disp_t if ext else quiet_t, body={"labels": list(lbls)}),
             remove_label_fn=lambda r, n, lbl: lib.github_request_with_fallback("DELETE", f"/repos/{r}/issues/{n}/labels/{quote(lbl, safe='')}", tokens=quiet_t, allow_missing=True),
             dispatch_fn=lambda r, ev, pl: lib.github_request_with_fallback("POST", f"/repos/{r}/dispatches", tokens=disp_t, body={"event_type": ev, "client_payload": pl}, allow_empty=True),
