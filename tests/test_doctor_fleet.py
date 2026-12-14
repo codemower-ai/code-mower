@@ -49,6 +49,8 @@ class FakeFleetEnv:
         if tail == "actions/variables":
             return ({"variables": [{"name": f"V{i}", "value": "x"} for i in range(100)]} if slug in self.vars_truncated else {"variables": [{"name": k, "value": v} for k, v in repo["variables"].items()]}), 200, None
         if tail == "branches" or tail.startswith("branches/"):
+            if tail.endswith("/protection"):
+                return {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}, 200, None
             return (repo["branches"], 200, None) if tail == "branches" else ((m, 200, None) if (m := next((b for b in repo["branches"] if b.get("name") == url_parse.unquote(tail[len("branches/"):])), None)) else (None, 404, "HTTP 404"))
         if tail == "pulls":
             if "head=" in endpoint or "base=" in endpoint:
@@ -82,9 +84,9 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertEqual((cm["fleet.repo.owner/repo-a.version_pin"].status, cm["fleet.repo.owner/repo-a.web_metadata"].status, cm["fleet.repo.owner/repo-b.version_pin"].status, cm["fleet.repo.owner/repo-b.web_metadata"].status, cm["fleet.vars.fetch"].status, cm["fleet.vars.retired"].status, cm["fleet.agent_rules"].status), (STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_WARN))
         self.assertTrue("# v1.13.0" in cm["fleet.repo.owner/repo-a.version_pin"].message and "s3cr3t" not in json.dumps(rep_err.as_dict()) and "missing required runtime_ref" in cm["fleet.repo.owner/repo-b.version_pin"].message and "unpinned standalone command/path override" in cm["fleet.repo.owner/repo-b.version_pin"].message)
         env_nosha = FakeFleetEnv(latest_sha=None)
-        env_nosha.add_repo("owner/repo-c", files={".github/workflows/code-mower.yml": f"  uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_OLD} # v1.14.0\n"})
+        env_nosha.add_repo("owner/repo-c", files={".github/workflows/code-mower.yml": f"  uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_OLD} # v1.14.0\n", "package.json": f'{{"x": {"9" * 4500}}}'})
         cm_ns = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-c"], gh_api=env_nosha.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={}))
-        self.assertEqual((cm_ns["fleet.release_target"].status, cm_ns["fleet.repo.owner/repo-c.version_pin"].status), (STATUS_WARN, STATUS_WARN))
+        self.assertEqual((cm_ns["fleet.release_target"].status, cm_ns["fleet.repo.owner/repo-c.version_pin"].status, cm_ns["fleet.repo.owner/repo-c.web_metadata"].status), (STATUS_WARN, STATUS_WARN, STATUS_FAIL))
 
     def test_orphan_branch_ancestor_only_prune_squash_report_and_fork_refusal(self) -> None:
         env = FakeFleetEnv()
