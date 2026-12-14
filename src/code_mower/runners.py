@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import errno
 import getpass
 import json
 import os
@@ -17,8 +16,8 @@ import sys
 import tempfile
 import time
 import xml.parsers.expat
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -28,7 +27,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback.
     pwd = None  # type: ignore[assignment]
 
-from . import __version__, file_locks
+from . import __version__
 from .self_update import PACKAGE_NAME, VERSION_TOKEN_RE, _parse_version, validate_version
 
 SCHEMA_VERSION, DEFAULT_RUNNERS_DIR = "code_mower.runners.v1", "code-mower-audit-runners"
@@ -703,34 +702,7 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
             raise RunnerError(f"runner venv upgrade exceeded overall {int(MAX_LOCAL_UPGRADE_SECONDS)}s timeout budget")
         return min(cap, rem)
 
-    if not dry_run:
-        return _run_locked_venv_upgrade(resolved_venv, _rem_timeout, lambda: _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout), readonly_fallback=lambda: _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout))
-    return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
-
-
-def _venv_lock_path(venv_path: Path) -> Path:
-    dirs = sorted({Path(os.path.realpath(str(p))) for pat in ("lib/python*/site-packages", "lib64/python*/site-packages", "Lib/site-packages", "lib/pypy*/site-packages") for p in venv_path.glob(pat) if p.is_dir()})
-    return (dirs[0] if len(dirs) == 1 else venv_path) / ".code-mower-upgrade.lock"
-
-
-@contextmanager
-def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float) -> Iterator[None]:
-    with file_locks.exclusive_file_lock(_venv_lock_path(venv_path), timeout_seconds=timeout_seconds):
-        yield
-
-
-def _run_locked_venv_upgrade(resolved_venv: Path, rem_timeout: Callable[[float], float], fn: Callable[[], dict[str, Any]], *, readonly_fallback: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-    with ExitStack() as lock_stack:
-        try:
-            lock_stack.enter_context(_venv_upgrade_lock(resolved_venv, timeout_seconds=rem_timeout(UPGRADE_TIMEOUT)))
-        except (file_locks.FileLockError, OSError) as exc:
-            if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS} and (ro := readonly_fallback()).get("update_available") is not True:
-                if ro.get("ok") is True and ro.get("update_available") is False:
-                    return {**ro, "dry_run": False, "status": "up_to_date", "after_version": ro.get("before_version"), "command": None, "commands": []}
-                if ro.get("ok") is False and ro.get("status") in {"ahead_of_target", "probe_failed"}:
-                    return {**ro, "dry_run": False}
-            raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
-        return fn()
+    return _execute_local_venv_upgrade(resolved_venv, validated_target, dry_run, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
 
 
 def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | None, dry_run: bool, allow_downgrade: bool, affected: list[str], target_pys: list[Path], runner: RunFn, env_map: Mapping[str, str], _rem_timeout: Callable[[float], float]) -> dict[str, Any]:

@@ -24,7 +24,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from . import __version__, file_locks
+from . import __version__
 from .agent_rules import AGENT_RULES_PATH
 
 PACKAGE_NAME, PYPI_JSON_URL, SCHEMA_VERSION = "code-mower", "https://pypi.org/pypi/code-mower/json", "code_mower.selfUpdate.v1"
@@ -636,28 +636,15 @@ def run_self_update(
     if dry_run:
         rv, sr, rh = _run_chained(target, allow_downgrade=validated is not None, cli_changing=_parse_version(current_version) != _parse_version(target))
         return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=target, check_only=False, dry_run=True, cli_status="dry_run", cli_avail=True, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=validated is not None)
-    cli_venv, live_already, verified = (Path(info.executable).parent.parent if info.method == "pip" else None), None, None
-    cli_locked = cli_venv is not None and (cli_venv / "pyvenv.cfg").is_file()
     try:
-        from . import runners as _runners
-
-        with (_runners._venv_upgrade_lock(cli_venv, timeout_seconds=INSTALLER_TIMEOUT) if cli_locked else ExitStack()):
-            if cli_locked and validated is None:
-                if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
-                    raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv}; pass --version {target} to pin explicitly")
-                if _parse_version(lv) >= _parse_version(target):
-                    live_already = lv
-            if live_already is None:
-                proc = runner(argv, shell=False, capture_output=True, text=True, check=False, timeout=INSTALLER_TIMEOUT, env=run_env)
-                if proc.returncode != 0:
-                    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-                    raise SelfUpdateError(f"installer failed ({' '.join(argv)}): {detail[-1] if detail else f'exit code {proc.returncode}'}")
-                verified = _verify_installed_version(info, run=runner, env=env_map)
-    except (OSError, subprocess.SubprocessError, file_locks.FileLockError) as exc:
+        proc = runner(argv, shell=False, capture_output=True, text=True, check=False, timeout=INSTALLER_TIMEOUT, env=run_env)
+    except (OSError, subprocess.SubprocessError) as exc:
         raise SelfUpdateError(f"failed to run {' '.join(argv)}: {exc}") from exc
-    if live_already is not None:
-        rv, sr, rh = _run_chained(target, allow_downgrade=False, cli_version=live_already, post_install=True)
-        return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=live_already, check_only=False, dry_run=False, cli_status="updated" if _parse_version(live_already) != _parse_version(current_version) else "up_to_date", cli_avail=False, command=None, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        raise SelfUpdateError(f"installer failed ({' '.join(argv)}): {detail[-1] if detail else f'exit code {proc.returncode}'}")
+
+    verified = _verify_installed_version(info, run=runner, env=env_map)
     if verified is None or _parse_version(verified) != _parse_version(target):
         msg = f"installer succeeded, but post-install version verification failed (expected {target})" if verified is None else f"installer succeeded, but post-install verification {'still reported old version ' if _parse_version(verified) == _parse_version(current_version) else 'reported '}{verified} instead of target {target}"
         sr_skip = {"ok": False, "status": "skipped", "reason": "cli_update_failed"} if sync_rules else None
