@@ -77,7 +77,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
     @mock.patch.object(upgrade, "_verify_thin_reusable_ref", return_value=None)
     def test_fail_closed_custom_wf_deps_working_dir_python_makefile_and_pin_precedence(self, _mock_v: mock.MagicMock) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            comp_ci = "name: Comp CI\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/check-p2\n      - run: python3 tools/my_runner.py && gh workflow run ./.github/workflows/local-audit-request.yml\n      - working-directory: tools\n        run: python3 -c 'import p2_cap, p2_gate_bridge'\n"
+            comp_ci = "name: Comp CI\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/check-p2\n      - run: python3 ${{ github.workspace }}/tools/my_runner.py && gh workflow run ./.github/workflows/local-audit-request.yml\n      - working-directory: ${{ github.workspace }}/tools\n        run: python3 -c 'import p2_cap, p2_gate_bridge'\n"
             repo = _init_repo(Path(tmp), "guarded", extra_workflows={"ci.yml": comp_ci})
             wf_dir = repo / ".github/workflows"
             (repo / ".github/actions/check-p2").mkdir(parents=True)
@@ -89,24 +89,24 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             (wf_dir / "code-mower-agent-pr-labeler.yml").write_text(custom_lbl, encoding="utf-8")
             mod_mirror = (repo / "tools/file_locks.py").read_text(encoding="utf-8") + "\n# local customization\n"
             (repo / "tools/file_locks.py").write_text(mod_mirror, encoding="utf-8")
-            with self.assertRaises(upgrade.UpgradeError):
-                upgrade.run_upgrade(repo=repo, to_thin_reusable=True, reusable_ref="v1.14.0", no_actionlint=True, check_bot_authors=False)
-            report, rc = upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", apply=True, no_actionlint=True, check_bot_authors=False)
-            self.assertEqual((rc, (wf_dir / "code-mower-agent-pr-labeler.yml").read_text(encoding="utf-8"), (repo / "tools/file_locks.py").read_text(encoding="utf-8")), (0, custom_lbl, mod_mirror))
-            self.assertTrue({".github/workflows/code-mower-agent-pr-labeler.yml", ".github/workflows/local-audit-request.yml", "tools/file_locks.py", "tools/p2_cap.py", "tools/p2_graduation.py", "tools/p2_gate_bridge.py", "tools/safe_gh_comment.py"} <= set(report["files_retained"]) and all((repo / p).is_file() for p in (".github/workflows/local-audit-request.yml", "tools/p2_cap.py", "tools/p2_graduation.py", "tools/p2_gate_bridge.py", "tools/safe_gh_comment.py")))
-            pr_ops = wf_dir / "code-mower-pr-ops.yml"
+            with self.assertRaises(upgrade.UpgradeError): upgrade.run_upgrade(repo=repo, to_thin_reusable=True, reusable_ref="v1.14.0", no_actionlint=True, check_bot_authors=False)  # noqa: E701
+            # Dry-run retains customized/referenced dispatchers + workspace/Makefile/working-dir tools; --apply blocks overlapping dispatchers!
+            report, rc = upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", no_actionlint=True, check_bot_authors=False)
+            self.assertTrue(rc == 0 and {".github/workflows/code-mower-agent-pr-labeler.yml", ".github/workflows/local-audit-request.yml", "tools/file_locks.py", "tools/p2_cap.py", "tools/p2_graduation.py", "tools/p2_gate_bridge.py", "tools/safe_gh_comment.py"} <= set(report["files_retained"]) and any("overlap" in w for w in report["warnings"]))
+            with self.assertRaises(upgrade.UpgradeError): upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", apply=True, no_actionlint=True, check_bot_authors=False)  # noqa: E701
+            # Clean repo tests custom secrets preservation, pin precedence, custom pr-ops name, and standalone gate customization/P2 policy drift.
+            repo2 = _init_repo(Path(tmp), "clean_sec")
+            pr_ops = repo2 / ".github/workflows/code-mower-pr-ops.yml"
+            self.assertEqual(upgrade.run_upgrade(repo=repo2, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", apply=True, no_actionlint=True, check_bot_authors=False)[1], 0)
             pr_ops.write_text(pr_ops.read_text(encoding="utf-8").replace("secrets.DISPATCH_TOKEN", "secrets.CUSTOM_PAT"), encoding="utf-8")
-            _, rc2 = upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, reusable_ref="v1.15.0", apply=True, no_actionlint=True, check_bot_authors=False)
+            _, rc2 = upgrade.run_upgrade(repo=repo2, profile="recommended", to_thin_reusable=True, reusable_ref="v1.15.0", apply=True, no_actionlint=True, check_bot_authors=False)
             self.assertTrue(rc2 == 0 and "secrets.CUSTOM_PAT" in pr_ops.read_text(encoding="utf-8") and "@v1.15.0" in pr_ops.read_text(encoding="utf-8"))
-            with mock.patch.object(init, "_default_thin_reusable_ref", return_value="v1.14.0"):
-                kept_pin, _ = upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, check=True, no_actionlint=True, check_bot_authors=False)
-            self.assertEqual(kept_pin["reusable_ref"], "v1.15.0")
+            with mock.patch.object(init, "_default_thin_reusable_ref", return_value="v1.14.0"): self.assertEqual(upgrade.run_upgrade(repo=repo2, profile="recommended", to_thin_reusable=True, check=True, no_actionlint=True, check_bot_authors=False)[0]["reusable_ref"], "v1.15.0")  # noqa: E701
             pr_ops.write_text(pr_ops.read_text(encoding="utf-8").replace("name: Code Mower PR Ops", "name: Custom Ops"), encoding="utf-8")
-            with self.assertRaises(upgrade.UpgradeError): upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, reusable_ref="v1.15.0", no_actionlint=True, check_bot_authors=False)  # noqa: E701
-            # Customized standalone code-mower-gate.yml fails closed.
-            repo2 = _init_repo(Path(tmp), "custom_gate")
-            (g := repo2 / ".github/workflows/code-mower-gate.yml").write_text(g.read_text(encoding="utf-8") + "      - run: echo custom\n", encoding="utf-8")
-            with self.assertRaises(upgrade.UpgradeError): upgrade.run_upgrade(repo=repo2, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", no_actionlint=True, check_bot_authors=False)  # noqa: E701
+            with self.assertRaises(upgrade.UpgradeError): upgrade.run_upgrade(repo=repo2, profile="recommended", to_thin_reusable=True, reusable_ref="v1.15.0", no_actionlint=True, check_bot_authors=False)  # noqa: E701
+            repo3 = _init_repo(Path(tmp), "custom_gate")
+            (g := repo3 / ".github/workflows/code-mower-gate.yml").write_text(g.read_text(encoding="utf-8") + "      - run: echo custom\n", encoding="utf-8")
+            with self.assertRaises(upgrade.UpgradeError): upgrade.run_upgrade(repo=repo3, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", no_actionlint=True, check_bot_authors=False)  # noqa: E701
 
     def test_verify_upstream_reusable_ref_contract_and_flag_errors(self) -> None:
         caller = [("p.yml", "jobs:\n  pr-ops:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-pr-ops-reusable.yml@v1.14.0\n    with:\n      runtime_ref: v1.14.0\n      lane_profile: recommended\n    secrets:\n      dispatch_token: ${{ secrets.DISPATCH_TOKEN }}\n")]
