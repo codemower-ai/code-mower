@@ -5060,7 +5060,7 @@ def _verify_thin_reusable_ref(pinned_ref: str, *, caller_workflows: Sequence[tup
             if bad_type or (p_in - set(up_in)) or (req_in - p_in) or (isinstance(p_sec, Mapping) and (set(p_sec) - set(up_sec))) or (p_sec != "inherit" and (req_sec - (set(p_sec) if isinstance(p_sec, Mapping) else set()))): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} contract mismatch with rendered caller", config_valid=True)  # noqa: E701
             prank, c_perms = {"none": 0, "read": 1, "write": 2}, (c_job.get("permissions") if "permissions" in c_job else c_doc.get("permissions"))
             up_p_maps = [pm for pm in (wf_doc.get("permissions"), *(j.get("permissions") for j in (wf_doc.get("jobs") or {}).values() if isinstance(j, Mapping))) if pm is not None]
-            if isinstance(c_perms, Mapping) and any((isinstance(pm, str) and (pm == "write-all" or (pm == "read-all" and any(prank.get(str(v).lower(), 0) < 1 for v in c_perms.values())))) or (isinstance(pm, Mapping) and any(prank.get(str(sv).lower(), 3) > prank.get(str(c_perms.get(sk, "none")).lower(), 0) for sk, sv in pm.items())) for pm in up_p_maps): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} requires permissions not granted by rendered caller", config_valid=True)  # noqa: E701
+            if (isinstance(c_perms, Mapping) and any((isinstance(pm, str) and pm in {"read-all", "write-all"}) or (isinstance(pm, Mapping) and any(prank.get(str(sv).lower(), 3) > prank.get(str(c_perms.get(sk, "none")).lower(), 0) for sk, sv in pm.items())) for pm in up_p_maps)) or (c_perms == "read-all" and any(pm == "write-all" or (isinstance(pm, Mapping) and any(prank.get(str(sv).lower(), 3) > 1 for sv in pm.values())) for pm in up_p_maps)): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} requires permissions not granted by rendered caller", config_valid=True)  # noqa: E701
         if ok_all: return None  # noqa: E701
     msg = f"could not verify upstream codemower-ai/code-mower@{pinned_ref} reusable caller contract (GitHub API unavailable)"
     if require_verified: raise UpgradeError(f"{msg}; refuse to --apply unverified reusable ref", config_valid=True)  # noqa: E701
@@ -5156,7 +5156,7 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             [_add_ref(f"{base_dir}/{m.group(1)}", wf_rel) for rx in (ACTION_PATH_REL_RE, SCRIPT_DIR_TOOL_RE) for m in rx.finditer(text)]
         if wd_dirs := ({m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(text)} | ({"tools"} if re.search(r"PYTHONPATH[^\n]*\btools\b", text) else set())):
             [_add_ref(f"{wd}/{bm.group(1)}", wf_rel) for wd in wd_dirs for bm in BARE_SCRIPT_RE.finditer(text) if (c := _safe_rel(f"{wd}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
-            [_add_mod(mm.group(1), wf_rel) for mm in re.finditer(r"\bpython(?:3(?:\.\d+)?)?(?:\s+-[A-Za-z0-9]+)*\s+-m\s+([A-Za-z_][A-Za-z0-9_.]*)", text)]
+            [_add_mod(mm.group(1), wf_rel) for mm in re.finditer(r"\bpython(?:3(?:\.\d+)?)?[^\n;|&]*?\s+-m\s+([A-Za-z_][A-Za-z0-9_.]*)", text)]
             [_add_mod(nm, wf_rel) for mm in re.finditer(r"(?<!from\s)\bimport\s+([A-Za-z0-9_.,\s]+)", text) for tok in mm.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", nm)]
             for mm in re.finditer(r"\bfrom\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+\(?([A-Za-z0-9_,\s]+)\)?", text):
                 _add_mod(mm.group(1), wf_rel)
@@ -5369,7 +5369,7 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
             if dep_wfs := sorted(r for r, (wr_ns, body_nc) in ret_meta.items() if bname_re.search(body_nc) or (wf_name and wf_name in (wr_ns - (default_wr if (r == THIN_REUSABLE_GATE_PATH and not has_local_cli) else set())))):
                 wf_candidates.pop(rel); retained_workflows[rel] = wf_text; _retain(rel, f"referenced by retained workflow(s): {', '.join(dep_wfs)}; retained fail-closed", warn=True); changed = True  # noqa: E702
     for rel, (wf_text, wf_bytes, _, reason) in sorted(wf_candidates.items()): _remove(rel, reason, wf_bytes, len(wf_text.splitlines()))  # noqa: E701
-    if overlap_disp := sorted(r for r, t in retained_workflows.items() if r not in {THIN_REUSABLE_GATE_PATH, THIN_REUSABLE_PR_OPS_PATH} and (Path(r).stem in THIN_REUSABLE_SUPERSEDED_WORKFLOW_STEMS or "CODE_MOWER_AGENT_PR_RULES_JSON" in t or "code-mower-local-audit-requested" in t)):
+    if overlap_disp := sorted(r for r, t in retained_workflows.items() if r not in {THIN_REUSABLE_GATE_PATH, THIN_REUSABLE_PR_OPS_PATH} and (Path(r).stem in THIN_REUSABLE_SUPERSEDED_WORKFLOW_STEMS or ("pull_request_target" in (_parse_workflow_meta(t)[0] or {}) and ("CODE_MOWER_AGENT_PR_RULES_JSON" in t or "LOCAL_AUDIT_LANE_LABELS_JSON" in t or ("code-mower-local-review" in t and "/dispatches" in t))))):
         ov_msg = f"retained dispatcher workflow(s) ({', '.join(overlap_disp)}) overlap with {THIN_REUSABLE_PR_OPS_PATH}; reconcile or remove them before applying --to-thin-reusable"
         if mode == "apply": raise UpgradeError(ov_msg, config_valid=True)  # noqa: E701
         warnings.append(ov_msg)

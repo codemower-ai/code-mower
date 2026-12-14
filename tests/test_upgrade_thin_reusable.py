@@ -77,7 +77,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
     @mock.patch.object(upgrade, "_verify_thin_reusable_ref", return_value=None)
     def test_fail_closed_custom_wf_deps_working_dir_python_makefile_and_pin_precedence(self, _mock_v: mock.MagicMock) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            comp_ci = "name: Comp CI\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/check-p2\n      - run: python3 ${{ github.workspace }}/tools/my_runner.py && gh workflow run ./.github/workflows/local-audit-request.yml\n      - working-directory: ${{ github.workspace }}/tools\n        run: python3 ./p2_gate_bridge.py && python3 -u -m p2_cap\n"
+            comp_ci = "name: Comp CI\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/check-p2\n      - run: python3 ${{ github.workspace }}/tools/my_runner.py && gh workflow run ./.github/workflows/local-audit-request.yml\n      - working-directory: ${{ github.workspace }}/tools\n        run: python3 ./p2_gate_bridge.py && python3 -W ignore -m p2_cap\n"
             repo = _init_repo(Path(tmp), "guarded", extra_workflows={"ci.yml": comp_ci})
             wf_dir = repo / ".github/workflows"
             (repo / ".github/actions/check-p2").mkdir(parents=True)
@@ -113,7 +113,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
         ok_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {required: true, type: string}\n      lane_profile: {type: string}\n    secrets:\n      dispatch_token: {}\npermissions: {contents: read}\n").decode()
         bad_sec_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {required: true, type: string}\n      lane_profile: {type: string}\n").decode()
         bad_type_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {required: true, type: string}\n      lane_profile: {type: boolean}\n    secrets:\n      dispatch_token: {}\n").decode()
-        bad_perm_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {required: true, type: string}\n      lane_profile: {type: string}\n    secrets:\n      dispatch_token: {}\npermissions: {contents: write}\n").decode()
+        bad_perm_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {required: true, type: string}\n      lane_profile: {type: string}\n    secrets:\n      dispatch_token: {}\npermissions: read-all\n").decode()
         with mock.patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"):
             with mock.patch.object(upgrade.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 0, json.dumps({"content": ok_b64}).encode(), b"")): self.assertIsNone(upgrade._verify_thin_reusable_ref("v1.14.0", caller_workflows=caller, require_verified=True))  # noqa: E701
             for proc in (subprocess.CompletedProcess(["gh"], 1, b"", b"HTTP 404: Not Found"), *(subprocess.CompletedProcess(["gh"], 0, json.dumps({"content": b}).encode(), b"") for b in (bad_sec_b64, bad_type_b64, bad_perm_b64))):
