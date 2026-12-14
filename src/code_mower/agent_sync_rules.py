@@ -40,7 +40,6 @@ class AgentSyncError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code, self.message = code, message
-
 def _lstat_or_none(path: Path) -> os.stat_result | None:
     try:
         return os.lstat(path)
@@ -56,11 +55,13 @@ def _resolve_home(home: Path | None, env: Mapping[str, str]) -> Path:
     if not resolved.is_absolute():
         raise AgentSyncError("CONFIG_ERROR", "home directory path must be absolute")
     return resolved
+def _norm_sys_root(p: Path) -> Path:
+    return Path("/private", *p.parts[1:]) if (sys.platform == "darwin" and len(p.parts) >= 2 and p.parts[0] == "/" and p.parts[1] in {"var", "tmp", "etc"}) else p
 def _expand_env_dir(raw: str, home: Path) -> tuple[Path, Path]:
     d = home if raw == "~" else ((home / raw[2:]) if raw.startswith(("~/", "~\\")) else Path(raw))
     if not d.is_absolute():
         raise AgentSyncError("CONFIG_ERROR", "configured directory path must be absolute")
-    return (home if d.is_relative_to(home) else d.parent), d
+    return (home if d.is_relative_to(home) else Path(d.anchor)), d
 def _resolve_state_location(*, env: Mapping[str, str], home: Path) -> tuple[Path, Path]:
     if raw := str(env.get("CODE_MOWER_CONFIG_DIR") or "").strip():
         return (rb := _expand_env_dir(raw, home))[0], rb[1] / STATE_FILENAME
@@ -70,13 +71,14 @@ def _resolve_state_location(*, env: Mapping[str, str], home: Path) -> tuple[Path
 def resolve_state_path(*, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
     return _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))[1]
 def _inspect_dir_chain(root: Path, directory: Path, *, label: str) -> bool:
-    anc = root if directory.is_relative_to(root) else directory
+    r, d = _norm_sys_root(root), _norm_sys_root(directory)
+    anc = r if d.is_relative_to(r) else d
     while _lstat_or_none(anc) is None and anc != anc.parent:
         anc = anc.parent
     if (anc_st := _lstat_or_none(anc)) is not None and (stat.S_ISLNK(anc_st.st_mode) or not stat.S_ISDIR(anc_st.st_mode)):
         raise AgentSyncError("UNSAFE_PATH" if stat.S_ISLNK(anc_st.st_mode) else "CONFIG_ERROR", f"invalid directory for {label}")
-    rel = directory.relative_to(anc).parts if directory.is_relative_to(anc) else ()
-    for node in ([anc.joinpath(*rel[:i]) for i in range(1, len(rel) + 1)] if rel else [directory]):
+    rel = d.relative_to(anc).parts if d.is_relative_to(anc) else ()
+    for node in ([anc.joinpath(*rel[:i]) for i in range(1, len(rel) + 1)] if rel else [d]):
         if (st := _lstat_or_none(node)) is None:
             return False
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
@@ -90,21 +92,23 @@ def _inspect_path_under(root: Path, target: Path, *, max_bytes: int, label: str)
     return st
 @contextmanager
 def _pinned_dir(root: Path, directory: Path, *, create: bool, dir_mode: int, label: str) -> Iterator[int | None]:
+    r, d = _norm_sys_root(root), _norm_sys_root(directory)
     if sys.platform == "win32" or not hasattr(os, "O_DIRECTORY") or os.open not in os.supports_dir_fd or os.rename not in os.supports_dir_fd:
         if create:
+            _inspect_dir_chain(r, d, label=label)
             try:
-                directory.mkdir(parents=True, exist_ok=True, mode=dir_mode)
+                d.mkdir(parents=True, exist_ok=True, mode=dir_mode)
             except OSError as exc:
                 raise AgentSyncError("FS_ERROR", f"invalid directory for {label}") from exc
-            _inspect_dir_chain(root, directory, label=label)
+            _inspect_dir_chain(r, d, label=label)
         yield None
         return
-    flags, cur_fd, base = (os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)), None, (root if directory.is_relative_to(root) else directory)
+    flags, cur_fd, base = (os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)), None, (r if d.is_relative_to(r) else d)
     while create and not base.exists() and base != base.parent:
         base = base.parent
     try:
         cur_fd = os.open(str(base), flags)
-        for part in (directory.relative_to(base).parts if directory.is_relative_to(base) else ()):
+        for part in (d.relative_to(base).parts if d.is_relative_to(base) else ()):
             if create:
                 with suppress(FileExistsError):
                     os.mkdir(part, dir_mode, dir_fd=cur_fd)
@@ -118,7 +122,6 @@ def _pinned_dir(root: Path, directory: Path, *, create: bool, dir_mode: int, lab
         yield cur_fd
     finally:
         os.close(cur_fd)
-
 def _read_pinned(root: Path, target: Path, *, max_bytes: int, label: str) -> tuple[os.stat_result | None, bytes | None]:
     if _inspect_path_under(root, target, max_bytes=max_bytes, label=label) is None:
         return None, None
@@ -132,7 +135,6 @@ def _read_pinned(root: Path, target: Path, *, max_bytes: int, label: str) -> tup
                 return st, data
     except OSError as exc:
         raise AgentSyncError("UNSAFE_PATH" if exc.errno == errno.ELOOP else "FS_ERROR", f"unable to read {label}") from exc
-
 @contextmanager
 def _sync_lock(state_root: Path, lock_path: Path, *, readonly: bool = False) -> Iterator[None]:
     _inspect_path_under(state_root, lock_path, max_bytes=4096, label=LOCK_FILENAME)
@@ -174,7 +176,6 @@ def _write_fd(fd: int, data: bytes, mode: int, chmod_path: str | None = None) ->
         fh.write(data)
         fh.flush()
         os.fsync(fh.fileno())
-
 def _atomic_write_text(root: Path, target: Path, content: str, *, default_mode: int, dir_mode: int = 0o755, label: str, max_bytes: int, expected_fp: tuple[int, int, int, int] | None = None, expected_bytes: bytes | None = None, check_concurrent: bool = False, before_replace: Callable[[], None] | None = None) -> None:
     if len(encoded := content.encode("utf-8")) > max_bytes:
         raise AgentSyncError("FILE_TOO_LARGE", f"rendered content exceeds size limit for {label}")
@@ -228,7 +229,6 @@ def _atomic_write_text(root: Path, target: Path, content: str, *, default_mode: 
                 raise
             code = "UNSAFE_PATH" if (isinstance(exc, OSError) and exc.errno == errno.ELOOP) else ("CONCURRENT_MODIFICATION" if (check_concurrent and ((isinstance(exc, FileExistsError) and expected_fp is None) or (isinstance(exc, FileNotFoundError) and expected_fp is not None))) else ("LOCK_TIMEOUT" if isinstance(exc, file_locks.FileLockError) else "FS_ERROR"))
             raise AgentSyncError(code, f"failed to write {label}") from exc
-
 def _service_is_audit_runner(entry: os.DirEntry[str], suffix: str) -> bool:
     if fnmatch.fnmatchcase(name := entry.name.lower(), "actions.runner.*audit*"):
         return True
@@ -337,7 +337,6 @@ def _rollback_hosted_state(state_root: Path, state_path: Path, existed: bool, pr
                 _safe_unlink(state_path.name if dir_fd is not None else str(state_path), {"dir_fd": dir_fd} if dir_fd is not None else {})
         else:
             _write_state_json(state_root, state_path, restored)
-
 def _plan_local_target(*, spec: ToolSpec, scope: str, root: Path, target: Path, dry_run: bool, check: bool) -> tuple[dict[str, Any], tuple[Path, Path, str, str, tuple[int, int, int, int] | None, bytes | None] | None]:
     existing_st, existing_bytes = _read_pinned(root, target, max_bytes=MAX_RULE_BYTES, label=(label := f"{spec.tool_id}:{target.name}"))
     try:
@@ -360,8 +359,8 @@ def run_sync_rules(*, tools: Sequence[str] | str | None = None, dry_run: bool = 
     effective_env, project_root = (os.environ if env is None else env), (Path.cwd() if cwd is None else cwd)
     resolved_home, (selected_tools, explicit_canonical, explicit_raw) = _resolve_home(home, effective_env), parse_tools_arg(tools)
     audit_reasons, (state_root, state_path) = detect_audit_runner_host(home=resolved_home, env=effective_env), _resolve_state_location(env=effective_env, home=resolved_home)
-    claude_root, claude_dir = _expand_env_dir(r, resolved_home) if (r := str(effective_env.get("CLAUDE_CONFIG_DIR") or "").strip()) else (resolved_home, resolved_home / ".claude")
-    codex_root, codex_dir = _expand_env_dir(r, resolved_home) if (r := str(effective_env.get("CODEX_HOME") or "").strip()) else (resolved_home, resolved_home / ".codex")
+    claude_root, claude_dir = _expand_env_dir(r, resolved_home) if ("claude" in selected_tools and (r := str(effective_env.get("CLAUDE_CONFIG_DIR") or "").strip())) else (resolved_home, resolved_home / ".claude")
+    codex_root, codex_dir = _expand_env_dir(r, resolved_home) if ("codex" in selected_tools and (r := str(effective_env.get("CODEX_HOME") or "").strip())) else (resolved_home, resolved_home / ".codex")
     blocked_explicit = bool(audit_reasons and not force and any(t in AUDIT_RUNNER_GUARDED_TOOLS and t in explicit_canonical for t in selected_tools))
     hosted_hashes, pending_updates, drifted_count, results, seen_paths, write_jobs, locked = None, {}, 0, [], set(), [], False
     local_cfgs: Mapping[str, tuple[Path, Path, Path]] = {"antigravity": (resolved_home, resolved_home / ".gemini", resolved_home / ".gemini/config/rules/code-mower-builder.md"), "claude": (claude_root, claude_dir, claude_dir / "CLAUDE.md"), "codex": (codex_root, codex_dir, codex_dir / "AGENTS.md")}
@@ -415,7 +414,6 @@ def run_sync_rules(*, tools: Sequence[str] | str | None = None, dry_run: bool = 
             (_pending_out.update(pending_updates) if _pending_out is not None else _persist_hosted_updates(state_root, state_path, pending_updates, _locked=locked)) if pending_updates else None
     rc = EXIT_ERROR if blocked_explicit else (EXIT_DRIFT if (check and drifted_count > 0) else EXIT_OK)
     return {"schema": SYNC_RULES_SCHEMA, "ok": rc == EXIT_OK, "dry_run": dry_run, "check": check, "force": force, "audit_runner_detected": bool(audit_reasons), "audit_runner_reasons": audit_reasons, "state_path": str(state_path), "drifted_count": drifted_count, "results": results}, rc
-
 def render_sync_summary(payload: Mapping[str, Any]) -> str:
     lines = [f"Notice: self-hosted audit runner detected ({', '.join(payload['audit_runner_reasons'])}); {'overridden via --force' if payload.get('force') else 'guard active (pass --force to override)'}."] if payload.get("audit_runner_detected") else []
     for item in payload.get("results", []):
