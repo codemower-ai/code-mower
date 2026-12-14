@@ -102,7 +102,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
 
     def test_verify_upstream_reusable_ref_contract_and_flag_errors(self) -> None:
         caller = [("p.yml", "permissions: {contents: read, issues: write}\njobs:\n  pr-ops:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-pr-ops-reusable.yml@v1.14.0\n    with:\n      runtime_ref: v1.14.0\n      lane_profile: recommended\n    secrets:\n      dispatch_token: ${{ secrets.DISPATCH_TOKEN }}\n")]
-        ok_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {required: true, type: string}\n      lane_profile: {type: string}\n    secrets:\n      dispatch_token: {}\npermissions: {contents: read}\n").decode()
+        ok_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {required: true, type: string}\n      lane_profile: {type: string}\n    secrets:\n      dispatch_token: {}\npermissions: {contents: read}\njobs:\n  pr-ops:\n    runs-on: ubuntu-latest\n").decode()
         bad_sec_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {required: true, type: string}\n      lane_profile: {type: string}\n").decode()
         bad_type_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {required: true, type: string}\n      lane_profile: {type: boolean}\n    secrets:\n      dispatch_token: {}\n").decode()
         bad_perm_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {required: true, type: string}\n      lane_profile: {type: string}\n    secrets:\n      dispatch_token: {}\npermissions: read-all\n").decode()
