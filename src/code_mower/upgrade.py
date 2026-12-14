@@ -5182,6 +5182,13 @@ def _extract_gh_workflow_run_targets(run_text: str) -> set[str]:
         if kind == "op": cmd_pos, i = (tk in _SHELL_CMD_RESET_OPS), i + 1; continue  # noqa: E701, E702
         if kind in {"redir", "redir_self"}: i = _skip_redirs(i); continue  # noqa: E701, E702
         if not cmd_pos or (not quoted and tk in _SHELL_CMD_KEYWORDS): i += 1; continue  # noqa: E701, E702
+        if not quoted and tk in {"function", "coproc"}:
+            i += 1
+            if tk == "function" and i < len(toks) and toks[i][1] == "word":
+                i += 1
+                if i + 1 < len(toks) and toks[i][:2] == ("(", "op") and toks[i + 1][:2] == (")", "op"): i += 2  # noqa: E701
+            elif tk == "coproc" and i + 1 < len(toks) and toks[i][1] == "word" and (toks[i + 1][:2] == ("(", "op") or (toks[i + 1][1] == "word" and not toks[i + 1][3] and toks[i + 1][0] in {"{", "if", "while", "until", "for", "case", "select", "[["})): i += 1  # noqa: E701
+            continue
         if is_env:
             if tk.endswith("=") and i + 1 < len(toks) and toks[i + 1][:2] == ("(", "op"):
                 i, depth = i + 2, 1
@@ -5353,7 +5360,8 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
     has_bootstrap = (tools_dir / "code_mower_bootstrap.py").is_file() and not (tools_dir / "code_mower_bootstrap.py").is_symlink()
 
     def _safe_rel(raw: str) -> str | None:
-        return norm if ((norm := raw.replace("\\", "/").lstrip("./")) and not Path(norm).is_absolute() and ".." not in Path(norm).parts) else None
+        norm = re.sub(r"^(?:\./)+", "", raw.replace("\\", "/"))
+        return norm if (norm and not Path(norm).is_absolute() and ".." not in Path(norm).parts) else None
     def _add_ref(rel_path: str, wf_rel: str) -> None:
         if (norm := _safe_rel(rel_path)) and wf_rel not in refs.setdefault(norm, set()):
             refs[norm].add(wf_rel); queue.append((norm, wf_rel))  # noqa: E702

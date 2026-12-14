@@ -669,7 +669,6 @@ def evaluate_p2_cap(
                 if all(fid in curr_ctm for fid in untouched_new_fids) and untouched_new_fids.isdisjoint(lane_churn_fids):
                     new_pt = {(curr_fm[fid], curr_ctm[fid]) for fid in curr_new_fids if fid in curr_ctm}
                     churn_fids: set[str] = set()
-                    churn_pt: set[tuple[str, str]] = set()
                     for p in sorted(touched):
                         pf_prev = {fid for fid, fp in (prev_fm or {}).items() if fp == p}
                         pf_curr = {fid for fid, fp in curr_fm.items() if fp == p}
@@ -680,13 +679,14 @@ def evaluate_p2_cap(
                         p_prev_pt = {(p, prev_ctm[fid]) for fid in pf_prev}
                         p_curr_pt = {(p, curr_ctm[fid]) for fid in pf_curr}
                         if any(sp == p and _titles_similar(ct, st) for _, ct in p_curr_pt for sp, st in lane_seen_titles) or any(_titles_similar(pt, nt) for _, pt in p_prev_pt for _, nt in new_pt) or any(_titles_similar(pt, ct) for _, pt in p_prev_pt for _, ct in p_curr_pt) or any(cp == p and _titles_similar(pt, crt) for _, pt in p_prev_pt for cp, crt in (lane_churn_titles | lane_reintro_titles)): continue  # noqa: E701
-                        churn_fids |= pf_prev; churn_pt |= p_prev_pt  # noqa: E702
-                    if churn_fids:
-                        round_reduction += len(churn_fids)
-                        lane_churn_fids |= churn_fids
-                        lane_churn_titles |= churn_pt
+                        churn_fids |= pf_prev
+                    if churn_fids and (churn_add := min(len(churn_fids), max(0, len(resolved_now) - already_churn - eff_net_reduction))) > 0:
+                        round_reduction += churn_add
+                        credited_churn = set(sorted(churn_fids)[:churn_add])
+                        lane_churn_fids |= credited_churn
+                        lane_churn_titles |= {((prev_fm or {})[fid], prev_ctm[fid]) for fid in credited_churn if fid in prev_ctm}
                         for pool in pools:
-                            for cfid in sorted(churn_fids):
+                            for cfid in sorted(credited_churn):
                                 if cfid in pool.fid_origins:
                                     dst_p, srcs = pool.fid_origins.pop(cfid)
                                     if pool.dst_counts.get(dst_p, 0) > 1: pool.dst_counts[dst_p] -= 1  # noqa: E701

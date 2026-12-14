@@ -130,21 +130,18 @@ class ThinReusableUpgradeTests(unittest.TestCase):
     def test_issue_1305_shell_dispatch_parsing_and_input_schema_validation(self) -> None:
         # 1. Preserve dispatch targets after quoted/escaped shell operators and command substitutions.
         for cmd, expected in (
-            ('gh workflow run -f ";" target1.yml', {"target1.yml"}),
-            ("gh workflow run -f ';' --field \"&&\" --ref '|' -R owner/repo target2.yml", {"target2.yml"}),
-            (r'gh workflow run -f \; -- "my;wf.yml"', {"my;wf.yml"}),
-            ('gh workflow run -f "" target3.yml', {"target3.yml"}),
-            ('gh workflow run -f ; gh workflow run target4.yml', {"target4.yml"}),
-            ('gh workflow run -f "$(echo \';\')" target5.yml', {"target5.yml"}),
+            ('gh workflow run -f ";" target1.yml', {"target1.yml"}), ("gh workflow run -f ';' --field \"&&\" --ref '|' -R owner/repo target2.yml", {"target2.yml"}),
+            (r'gh workflow run -f \; -- "my;wf.yml"', {"my;wf.yml"}), ('gh workflow run -f "" target3.yml', {"target3.yml"}),
+            ('gh workflow run -f ; gh workflow run target4.yml', {"target4.yml"}), ('gh workflow run -f "$(echo \';\')" target5.yml', {"target5.yml"}),
             ('GH_TOKEN=tok gh workflow run a.yml && env -u FOO BAR=1 /usr/local/bin/gh workflow run b.yml', {"a.yml", "b.yml"}),
             ('if ! gh workflow run c.yml; then out=$(gh workflow run d.yml); fi', {"c.yml", "d.yml"}),
             ('echo "$(gh workflow run e.yml)" && command -- gh workflow run f.yml', {"e.yml", "f.yml"}),
             ('timeout 30 gh workflow run g.yml; >/dev/null 2>&1 gh workflow run h.yml', {"g.yml", "h.yml"}),
             ('case "$x" in run) gh workflow run i.yml;; esac', {"i.yml"}),
             ("sudo -k gh workflow run j.yml && /usr/bin/env /usr/bin/sudo gh workflow run l.yml", {"j.yml", "l.yml"}),
-            ("cat <<EOF\n$(\n  gh workflow run k.yml\n)\nEOF", {"k.yml"}),
-            ("g\\\nh work\\\nflow >/dev/null 2>&1 run m.yml", {"m.yml"}),
+            ("cat <<EOF\n$(\n  gh workflow run k.yml\n)\nEOF", {"k.yml"}), ("g\\\nh work\\\nflow >/dev/null 2>&1 run m.yml", {"m.yml"}),
             ('env -S "gh workflow" run n.yml && env "GH_TOKEN=tok" gh workflow run o.yml', {"n.yml", "o.yml"}),
+            ("function run_it { gh workflow run p.yml; }; coproc bg { gh workflow run q.yml; }", {"p.yml", "q.yml"}),
         ):
             self.assertEqual(upgrade._extract_gh_workflow_run_targets(cmd), expected, msg=cmd)
         # 2. Require `gh` to be the command being executed (ignore args, comments, heredocs, single-quoted substs, query flags).
@@ -195,12 +192,9 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             local_seed = _init_repo(Path(tmp), "seed_imp")
             shutil.copy2(local_seed / ".github/workflows/local-audit-request.yml", repo / ".github/workflows/local-audit-request.yml")
             for rel, body in (
-                ("src/myapp/helper.py", "from tools import p2_cap\n"),
-                ("tests/test_helper.py", "import tools.decisions\n"),
-                ("src/myapp/alias_use.py", "import tools as cm_tools\nX = cm_tools.safe_gh_comment\n"),
-                ("src/myapp/path_use.py", 'from pathlib import Path\nP = Path("tools") / "file_locks.py"\n'),
-                ("bin/check.sh", "#!/usr/bin/env bash\npython3 tools/p2_graduation.py\n"),
-                ("src/myapp/local_rel.py", "from . import p2_gate_bridge\n"),
+                ("src/myapp/helper.py", "from tools import p2_cap\n"), ("tests/test_helper.py", "import tools.decisions\n"),
+                ("src/myapp/alias_use.py", "import tools as cm_tools\nX = cm_tools.safe_gh_comment\n"), (".github/scripts/dot_use.py", 'from pathlib import Path\nP = Path("tools") / "file_locks.py"\n'),
+                ("bin/check.sh", "#!/usr/bin/env bash\npython3 tools/p2_graduation.py\n"), ("src/myapp/local_rel.py", "from . import p2_gate_bridge\n"),
                 ("src/myapp/unrelated_bare.py", "import p2_gate_bridge\n"),
             ):
                 (p := repo / rel).parent.mkdir(parents=True, exist_ok=True); p.write_text(body, encoding="utf-8")  # noqa: E702
