@@ -69,7 +69,7 @@ FIELDS = frozenset(
         "source_job_id",
     }
 )
-OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated", "delta_envelope", "blocker_details_sha256"})
+OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated", "delta_envelope", "blocker_details_sha256", "base_ref"})
 MAX_DELTA_ENVELOPE_CHARS = 1536
 MAX_BLOCKER_DETAIL_CHARS = 4_000
 DELTA_ENVELOPE_FIELDS = frozenset({"schema_version", "base_sha", "head_sha", "policy_digest", "lane", "blocker_severities", "finding_ids", "findings_complete", "verdict", "created_at"})
@@ -910,6 +910,8 @@ def validate(text, expected_digest, *, now=None):
         "publication digest mismatch",
     )
     require(positive(value["repository_id"]) and positive(value["pr_number"]), "invalid target")
+    if "base_ref" in value:
+        require(isinstance(value["base_ref"], str) and 0 < len(value["base_ref"]) <= 255 and not any(c in value["base_ref"] for c in "\r\n\x00 "), "invalid target")
     require(
         positive(value["source_run_id"])
         and positive(value["source_job_id"])
@@ -1268,7 +1270,7 @@ def verify_run(run, repository, *, run_id=None, terminal=False):
         )
 
 
-def attested(*, body, comment_id, repo, issue_number, head_sha, run, repository):
+def attested(*, body, comment_id, repo, issue_number, head_sha, run, repository, base_ref=None):
     """Strict extension of CODE_MOWER_AUDIT_RUN for repository_dispatch runs."""
     try:
         verify_run(run, repository, terminal=True)
@@ -1278,7 +1280,9 @@ def attested(*, body, comment_id, repo, issue_number, head_sha, run, repository)
             "wrong repository",
         )
         require(
-            value["pr_number"] == issue_number and value["head_sha_start"] == head_sha,
+            value["pr_number"] == issue_number
+            and value["head_sha_start"] == head_sha
+            and ("base_ref" not in value or value["base_ref"] == (repository.get("default_branch") if base_ref is None else base_ref)),
             "wrong PR/head",
         )
         proof = receipts(run)
@@ -1337,14 +1341,14 @@ class GitHub:
         raise Refused("complete GitHub history exceeds page limit")
 
 
-def current_pr(io, value, *, require_default_base=None):
+def current_pr(io, value):
     pr = io.request(f"/pulls/{value['pr_number']}")
     require(
         pr.get("number") == value["pr_number"]
         and pr.get("state") == "open"
         and pr.get("base", {}).get("repo", {}).get("id") == value["repository_id"]
         and pr.get("head", {}).get("sha") == value["head_sha_start"]
-        and (require_default_base is None or (pr.get("base", {}).get("ref") == require_default_base and pr.get("head", {}).get("repo", {}).get("id") == value["repository_id"])),
+        and ("base_ref" not in value or (pr.get("base", {}).get("ref") == value["base_ref"] and pr.get("head", {}).get("repo", {}).get("id") == value["repository_id"])),
         "PR target/head changed",
     )
     return pr
@@ -1402,7 +1406,8 @@ def publish(event, env, io, *, now=None, include_structured_findings=None, sleep
     verify_run(run, repository, run_id=run_id)
     require(run["head_sha"] == env.get("GITHUB_SHA"), "wrong publishing run binding")
     source = verify_source(io, value, repository, sleep=sleep)
-    cloud_base = repository["default_branch"] if source.get("path") == CLOUD_AUDIT_WORKFLOW else None
+    if source.get("path") == CLOUD_AUDIT_WORKFLOW:
+        require(value.get("base_ref") == repository["default_branch"], "PR target/head changed")
     # The per-digest workflow concurrency group serializes reservations for the
     # same artifact. Successful receipt jobs are a second durable replay ledger
     # even if a comment is deleted.
@@ -1413,7 +1418,7 @@ def publish(event, env, io, *, now=None, include_structured_findings=None, sleep
                 not any(RECEIPT.fullmatch(job["name"])[3] == payload["digest"] for job in proof),
                 "replayed publication",
             )
-    current_pr(io, value, require_default_base=cloud_base)
+    current_pr(io, value)
     comments = io.pages(f"/issues/{value['pr_number']}/comments")
     require(
         not any(
@@ -1438,7 +1443,7 @@ def publish(event, env, io, *, now=None, include_structured_findings=None, sleep
     )
     path = f"/issues/comments/{comment['id']}"
     try:
-        current_pr(io, value, require_default_base=cloud_base)
+        current_pr(io, value)
         verify_source(io, value, repository, sleep=sleep)
         body = render(value, run, comment["id"])
         posted = io.request(path, method="PATCH", body={"body": body})
@@ -1448,7 +1453,7 @@ def publish(event, env, io, *, now=None, include_structured_findings=None, sleep
             and posted.get("user", {}).get("login") == "github-actions[bot]",
             "comment publication mismatch",
         )
-        current_pr(io, value, require_default_base=cloud_base)
+        current_pr(io, value)
         verify_source(io, value, repository, sleep=sleep)
         return posted
     except Exception:
@@ -1466,6 +1471,7 @@ def project_local(
     now,
     include_structured_findings=False,
     strip_worktree_prefix=True,
+    base_ref=None,
 ):
     """Project fields explicitly; never upload the local artifact or its prose."""
     require(type(include_structured_findings) is bool, "invalid publication config")
@@ -1512,6 +1518,8 @@ def project_local(
         "source_run_attempt": artifact.get("source_run_attempt"),
         "source_job_id": artifact.get("source_job_id"),
     }
+    if base_ref is not None:
+        value["base_ref"] = base_ref
     if include_structured_findings:
         sanitized, total_valid, truncated = extract_sanitized_findings_with_metadata(
             artifact, strip_worktree_prefix=strip_worktree_prefix
@@ -1610,8 +1618,9 @@ def stage(path, *, token, lane, env=None, io=None, include_structured_findings=N
         lane=lane,
         now=int(time.time()),
         include_structured_findings=include_findings,
+        base_ref=repository["default_branch"] if env.get("GITHUB_WORKFLOW_REF") == f"{io.repo}/{CLOUD_AUDIT_WORKFLOW}@refs/heads/{repository['default_branch']}" else None,
     )
-    current_pr(io, value, require_default_base=repository["default_branch"] if env.get("GITHUB_WORKFLOW_REF") == f"{io.repo}/{CLOUD_AUDIT_WORKFLOW}@refs/heads/{repository['default_branch']}" else None)
+    current_pr(io, value)
     Path(path).write_text(json.dumps(artifact, indent=2, sort_keys=True) + "\n")
     Path(env["CODE_MOWER_AUDIT_STAGE_PATH"]).write_text(canonical(value), encoding="ascii")
     return {"body": "Local audit staged; awaiting trusted workflow publication.", "html_url": ""}
@@ -1835,7 +1844,9 @@ def prepare_label_event(event, env, io, *, sleep=time.sleep):
     value = metadata(accepted[0]["body"])
     source = io.request(f"/actions/runs/{value['source_run_id']}")
     require(isinstance(source, dict) and source.get("id") == value["source_run_id"] and source.get("path") in SOURCE_WORKFLOWS, "untrusted source audit run")
-    pr = current_pr(io, value, require_default_base=repository["default_branch"] if source.get("path") == CLOUD_AUDIT_WORKFLOW else None)
+    if source.get("path") == CLOUD_AUDIT_WORKFLOW:
+        require(value.get("base_ref") == repository["default_branch"], "PR target/head changed")
+    pr = current_pr(io, value)
     if env.get("TRAILER_LANE") and value["lane"] != env["TRAILER_LANE"]:
         return None
     return {"action": "edited", "issue": {**pr, "pull_request": {}}, "comment": accepted[0]}
@@ -1941,7 +1952,9 @@ def main():
                 and str(value["pr_number"]) == env["PR_NUMBER"],
                 "wrong staging binding",
             )
-            current_pr(io, value, require_default_base=io.request("")["default_branch"] if env.get("GITHUB_WORKFLOW_REF", "").startswith(f"{io.repo}/{CLOUD_AUDIT_WORKFLOW}@") else None)
+            if env.get("GITHUB_WORKFLOW_REF", "").startswith(f"{io.repo}/{CLOUD_AUDIT_WORKFLOW}@"):
+                require(value.get("base_ref") == io.request("")["default_branch"], "PR target/head changed")
+            current_pr(io, value)
             if "findings" in value:
                 require(
                     resolve_include_structured_findings(env),

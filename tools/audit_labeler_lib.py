@@ -1420,7 +1420,7 @@ def github_actions_comment_attested(
                 if repository_lookup is not None
                 else github_request_with_fallback("GET", f"/repos/{repo}", tokens=token_list)
             )
-            return (
+            ok = (
                 audit_publication.attested(
                     body=body,
                     comment_id=comment_id,
@@ -1432,6 +1432,10 @@ def github_actions_comment_attested(
                 )
                 and str(run.get("id")) == marker.run_id
             )
+            if ok and isinstance(base_ref := publication_metadata.get("base_ref"), str):
+                pr_obj = github_request_with_fallback("GET", f"/repos/{repo}/pulls/{issue_number}", tokens=token_list)
+                return isinstance(pr_obj, Mapping) and str((pr_obj.get("base") or {}).get("ref") or "") == base_ref and (pr_obj.get("head") or {}).get("repo", {}).get("id") == repository.get("id")
+            return ok
     except Exception:
         return False
     if str(run.get("event") or "") not in TRUSTED_ACTIONS_AUDIT_EVENTS:

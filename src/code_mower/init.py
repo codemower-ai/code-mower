@@ -3466,7 +3466,8 @@ def render_init_plan(
                 raise ConfigError(f"existing thin gate workflow specifies policy_profile {det_pol!r}, differing from code-mower.yml ({policy_profile_name!r}); update audit.policy_profile or reconcile manually")
             if detected_gate.get("job_if") and detected_gate["job_if"] != code_mower_agent_rules._STD_GATE_JOB_IF_SIMPLE:
                 raise ConfigError("existing thin gate workflow uses a narrow issue_comment guard that filters out audit verdict edits/deletions; update it to the broad PR issue_comment guard or regenerate with --profile thin")
-        eff_ref = reusable_gate_ref or (str(detected_gate["reusable_gate_ref"]) if detected_gate else _default_thin_reusable_ref())
+        def_ref = _default_thin_reusable_ref()
+        eff_ref = reusable_gate_ref or (str(detected_gate["reusable_gate_ref"]) if detected_gate else ("v1.15.0" if cloud_audit_ubuntu and (m := re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", def_ref)) and (int(m.group(1)), int(m.group(2))) < (1, 15) else def_ref))
         eff_app, eff_am = (use_github_app_token if use_github_app_token is not None else (detected_gate["use_github_app_token"] if detected_gate else True)), (detected_gate["enable_auto_merge"] if detected_gate else True)
         gate_author_vars = tuple(dict.fromkeys(_authors_env_for_lane(lid, ln) for lid, ln in selected_lanes.items() if ln.get("merge_authority") and _authors_env_for_lane(lid, ln)))
         thin_p2_enabled = _p2_cap_enabled_for_config(config)
@@ -3486,6 +3487,8 @@ def render_init_plan(
             from .config import gate_publisher_from_config as _gate_pub
             if ((detected_gate.get("gate_publisher") if detected_gate is not None else None) or _gate_pub(config)) == "cloud_app" and (m := re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", pinned_ref)) and (int(m.group(1)), int(m.group(2))) < (1, 14):
                 raise ValueError(f"gate.publisher=cloud_app requires reusable_gate_ref >= v1.14.0 (got {pinned_ref!r})")
+            if cloud_audit_ubuntu and (m := re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", pinned_ref)) and (int(m.group(1)), int(m.group(2))) < (1, 15):
+                raise ValueError(f"--cloud-audit-ubuntu requires reusable_gate_ref >= v1.15.0 or pinned commit SHA (got {pinned_ref!r})")
             wf_runs = tuple(w for w in wf_runs if w != "Code Mower Cloud Audits (Ubuntu)") or ("Code Mower Local CLI Audits",)
             v_wf_runs, v_auths = code_mower_agent_rules._validate_workflow_run_workflows(wf_runs), code_mower_agent_rules._validate_decision_authorities(decision_authority_list)
             ref_caller = code_mower_agent_rules.render_thin_gate_caller_workflow(reusable_ref=pinned_ref, use_github_app_token=v_app, enable_auto_merge=v_am, policy_profile=policy_profile_name, lane_profile=profile.profile_id, author_env_vars=gate_author_vars, decision_authorities=decision_authority_list, secrets_map=preserved_secrets, fill_default_app_secrets=fill_default_app, author_inputs=preserved_authors, workflow_run_workflows=v_wf_runs, include_checks_token=thin_p2_enabled, gate_publisher=detected_gate.get("gate_publisher") if detected_gate is not None else None)
@@ -3786,6 +3789,8 @@ def render_init_plan(
         from .config import gate_publisher_from_config as _gate_pub
         if ((detected_gate.get("gate_publisher") if detected_gate is not None else None) or _gate_pub(config)) == "cloud_app" and (effective_reusable_ref is None or ((m := re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", effective_reusable_ref)) and (int(m.group(1)), int(m.group(2))) < (1, 14))):
             raise ConfigError(f"gate.publisher=cloud_app requires reusable_gate_ref >= v1.14.0 (got {effective_reusable_ref!r}); use --profile thin or --reusable-gate-ref v1.14.0+")
+        if cloud_audit_ubuntu and effective_reusable_ref is not None and (m := re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", effective_reusable_ref)) and (int(m.group(1)), int(m.group(2))) < (1, 15):
+            raise ConfigError(f"--cloud-audit-ubuntu requires reusable_gate_ref >= v1.15.0 or pinned commit SHA (got {effective_reusable_ref!r})")
         if effective_reusable_ref is not None:
             if detected_gate is not None and detected_gate.get("invalid_secrets"):
                 raise ConfigError(

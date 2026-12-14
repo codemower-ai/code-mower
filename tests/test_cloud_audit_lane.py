@@ -16,12 +16,11 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from code_mower import audit_publication, builder_lineage, cloud_audit_lane, config as cm_config, init as cm_init, package as cm_package  # noqa: E402
+from code_mower import audit_labeler_lib, audit_publication, builder_lineage, cloud_audit_lane, config as cm_config, init as cm_init, package as cm_package  # noqa: E402
 from code_mower.package_manifest import PACKAGE_FILES, TEMPLATE_FILES  # noqa: E402
 class CloudAuditLaneTests(unittest.TestCase):
     def setUp(self) -> None:
         self.repo_config = cm_config.load_config(ROOT / "code-mower.yml")
-
     def test_render_validate_and_reject_unsafe_inputs(self) -> None:
         yml = cloud_audit_lane.render_cloud_audit_workflow(self.repo_config)
         self.assertEqual(cloud_audit_lane.validate_cloud_audit_workflow(yml), [])
@@ -48,13 +47,13 @@ class CloudAuditLaneTests(unittest.TestCase):
         self.assertIn(git_pin, cloud_audit_lane.render_cloud_audit_workflow(self.repo_config, package_spec=git_pin))
         c_yml = cloud_audit_lane.render_cloud_audit_workflow(self.repo_config, lanes=("codex",), package_spec="dist/code_mower-1.15.0-py3-none-any.whl", enabled_var="CUSTOM_CLOUD_AUDIT_ENABLED", timeout_minutes=45, codex_model="gpt-5.4", codex_npm_spec="@openai/codex@0.114.0")
         self.assertTrue(cloud_audit_lane.validate_cloud_audit_workflow(c_yml, enabled_var="CUSTOM_CLOUD_AUDIT_ENABLED") == [] and any("echoes a secret" in e for e in cloud_audit_lane.validate_cloud_audit_workflow(c_yml.replace("unset ANTHROPIC_API_KEY", "echo $OPENAI_API_KEY"), enabled_var="CUSTOM_CLOUD_AUDIT_ENABLED")) and any("unpinned action" in e for e in cloud_audit_lane.validate_cloud_audit_workflow(c_yml.replace("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/checkout@v4"), enabled_var="CUSTOM_CLOUD_AUDIT_ENABLED")))
-
     def test_author_exclusion_handoffs_live_config_and_provenance(self) -> None:
         lanes, head, prev, both = cloud_audit_lane.extract_cloud_audit_lanes(self.repo_config), "a" * 40, "b" * 40, ("needs-codex-audit", "needs-claude-audit")
         self.assertEqual([x["lane"] for x in cloud_audit_lane.select_cloud_audit_lanes(lanes, config=self.repo_config, pr_author="dev", pr_labels=("needs-codex-audit",), pr_head_ref="feat/x")], ["codex"])
         self.assertEqual([x["lane"] for x in cloud_audit_lane.select_cloud_audit_lanes(lanes, config={**self.repo_config, "merge_authority_excludes_author": False}, pr_author="dev", pr_labels=(*both, "builder:codex"), pr_head_ref="feat/x")], ["claude"])
         self.assertEqual([x["lane"] for x in cloud_audit_lane.select_cloud_audit_lanes(lanes, config={}, pr_author="dev", pr_labels=(*both, "builder:claude_audit"), pr_head_ref="feat/x")], ["codex"])
         self.assertEqual([x["lane"] for x in cloud_audit_lane.select_cloud_audit_lanes(lanes, config={"lanes": {"codex": {"type": "audit", "provider": "codex", "enabled_by_default": False}, "claude_audit": {"type": "audit", "provider": "claude"}}}, pr_author="dev", pr_labels=both, pr_head_ref="feat/x")], ["claude"])
+        self.assertEqual(cloud_audit_lane.select_cloud_audit_lanes(lanes, config={"lanes": {"gitar": {"type": "audit", "provider": "gitar"}}}, pr_author="dev", pr_labels=both, pr_head_ref="feat/x"), [])
         ep = {"sequence": 1, "kind": "handoff", "repo": "owner/repo", "pr_number": 7, "branch": "antigravity/feat", "source_lane": "codex", "destination_lane": "antigravity", "expected_head": prev, "resulting_head": head, "writer_state": "completed"}
         handoff_comment = {"user": {"login": "maintainer"}, "body": f"<!-- {builder_lineage.LINEAGE_MARKER}: {json.dumps({'schema': builder_lineage.LINEAGE_SCHEMA, 'episodes': [ep]}, separators=(',', ':'), sort_keys=True)} -->"}
         self.assertEqual([x["lane"] for x in cloud_audit_lane.select_cloud_audit_lanes(lanes, config={**self.repo_config, "decisions": {"authorities": ["maintainer"]}}, pr_author="dev", pr_labels=(*both, "builder:antigravity"), pr_head_ref="antigravity/feat", pr_comments=[handoff_comment], repo_slug="owner/repo", pr_number=7, head_sha=head)], ["claude"])
@@ -67,14 +66,12 @@ class CloudAuditLaneTests(unittest.TestCase):
             self.assertIn("ready=false", out_file.read_text(encoding="utf-8"))
         with mock.patch.dict(os.environ, {"FORCE_RERUN": "true"}, clear=False):
             self.assertEqual(cloud_audit_lane.main(["is-published"]), 1)
-
     def test_audit_publication_accepts_cloud_workflow_and_fails_closed(self) -> None:
         head, source, repo = "a" * 40, "b" * 40, {"id": 99, "full_name": "owner/repo", "default_branch": "main"}
-        val = {"schema": audit_publication.SCHEMA, "repository_id": 99, "pr_number": 7, "head_sha_start": head, "head_sha_end": head, "lane": "codex", "verdict": "PASS", "created_at": 1_700_000_000, "source_run_id": 500, "source_run_attempt": 1, "source_job_id": 501}
+        val = {"schema": audit_publication.SCHEMA, "repository_id": 99, "pr_number": 7, "head_sha_start": head, "head_sha_end": head, "lane": "codex", "verdict": "PASS", "created_at": 1_700_000_000, "source_run_id": 500, "source_run_attempt": 1, "source_job_id": 501, "base_ref": "main"}
         raw, pub_dig = audit_publication.canonical(val), audit_publication.digest(audit_publication.canonical(val))
         pub_run = {"id": 600, "path": audit_publication.WORKFLOW, "name": audit_publication.WORKFLOW_NAME, "event": "repository_dispatch", "run_attempt": 1, "status": "completed", "conclusion": "success", "head_branch": "main", "head_sha": source, "repository": repo, "head_repository": repo}
         comment = {"id": 700, "user": {"login": "github-actions[bot]"}, "body": audit_publication.render(val, pub_run, 700)}
-
         class _IO:
             repo = "owner/repo"
             def __init__(self, base_ref: str = "main") -> None:
@@ -83,7 +80,6 @@ class CloudAuditLaneTests(unittest.TestCase):
                 return {"": repo, "/pulls/7": {"number": 7, "state": "open", "head": {"sha": head, "repo": repo}, "base": {"ref": self.base_ref, "repo": repo}}, "/actions/runs/600": dict(pub_run)}.get(path, {"id": 500, "run_attempt": 1, "path": audit_publication.CLOUD_AUDIT_WORKFLOW, "event": "repository_dispatch", "head_branch": "main", "head_sha": source, "repository": repo, "head_repository": repo})
             def pages(self, path: str, _key: str | None = None) -> list[dict]:
                 return [{"id": 501, "run_id": 500, "run_attempt": 1, "name": "audit (codex)", "steps": [{"name": audit_publication.SEAL_PREFIX + pub_dig, "status": "completed", "conclusion": "success"}]}] if "/actions/runs/500/" in path else ([{"run_id": 600, "status": "completed", "conclusion": "success", "name": audit_publication.receipt_name(val, 700)}] if "/actions/runs/600/jobs" in path else ([comment] if "/issues/7/comments" in path else []))
-
         env = {"GITHUB_EVENT_NAME": "repository_dispatch", "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_WORKFLOW_REF": f"owner/repo/{audit_publication.CLOUD_AUDIT_WORKFLOW}@refs/heads/main"}
         event = {"action": audit_publication.CLOUD_REVIEW_EVENT, "repository": repo, "client_payload": {"pr_number": 7, "head_sha": head, "lane": "codex", "rerun": True}}
         self.assertTrue(audit_publication.prepare_review(event, env, _IO())["rerun"])
@@ -96,7 +92,15 @@ class CloudAuditLaneTests(unittest.TestCase):
         self.assertEqual((prep["issue"]["number"], prep["issue"]["head"]["sha"]), (7, head))
         with self.assertRaisesRegex(audit_publication.Refused, "PR target/head changed"):
             audit_publication.prepare_label_event({"action": audit_publication.LABEL_EVENT, "client_payload": {"publication_run_id": 600, "lane": "codex"}}, {}, _IO("feature"))
+        toks = (audit_labeler_lib.GitHubToken("GH_TOKEN", "tok"),)
+        for base_ref, expected in (("main", True), ("feature", False)):
+            io_inst = _IO(base_ref)
+            with mock.patch.object(audit_labeler_lib, "github_request_with_fallback", side_effect=lambda _m, p, _io=io_inst, **_k: _io.request(p.removeprefix("/repos/owner/repo"))):
+                self.assertIs(audit_labeler_lib.github_actions_comment_attested(repo="owner/repo", body=comment["body"], comment_id=700, issue_number=7, head_sha=head, workflow_paths=(audit_publication.WORKFLOW,), tokens=toks, actions_run_lookup=lambda rid, _io=io_inst: _io.request(f"/actions/runs/{rid}"), jobs_lookup=lambda rid, _io=io_inst: _io.pages(f"/actions/runs/{rid}/jobs"), repository_lookup=lambda: repo), expected)
+        self.assertFalse(audit_publication.attested(body=comment["body"], comment_id=700, repo="owner/repo", issue_number=7, head_sha=head, run={**pub_run, "publication_jobs": _IO().pages("/actions/runs/600/jobs")}, repository=repo, base_ref="feature"))
     def test_init_cloud_audit_ubuntu_and_actionlint_and_manifest(self) -> None:
+        with self.assertRaisesRegex(cm_init.ConfigError, "reusable_gate_ref >= v1.15.0"):
+            cm_init.render_init_plan(self.repo_config, profile_id="thin", cloud_audit_ubuntu=True, reusable_gate_ref="v1.14.0")
         plan = cm_init.render_init_plan(self.repo_config, profile_id="thin", cloud_audit_ubuntu=True)
         scoped_cfg = {**self.repo_config, "profiles": {**self.repo_config["profiles"], "codex_only": {"description": "codex only", "lanes": ["codex"]}}}
         scoped_plan = cm_init.render_init_plan(scoped_cfg, profile_id="codex_only", cloud_audit_ubuntu=True)

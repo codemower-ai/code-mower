@@ -51,16 +51,13 @@ def _validate_package_spec(spec: str, *, allow_self_source: bool = False) -> str
 
 
 def _discover_config_cloud_lanes(config: Mapping[str, Any] | None) -> tuple[dict[str, Mapping[str, Any]], bool]:
-    discovered, saw_cloud_cfg = {}, False
-    if isinstance(raw_lanes := (config.get("lanes") if isinstance(config, Mapping) else None), Mapping):
+    raw_lanes = config.get("lanes") if isinstance(config, Mapping) else None
+    discovered, saw_cloud_cfg = {}, isinstance(raw_lanes, Mapping)
+    if saw_cloud_cfg:
         for lane_id, lane_cfg in raw_lanes.items():
-            if isinstance(lane_cfg, Mapping) and lane_cfg.get("type") == "audit" and (canonical := next((c for cand in (lane_cfg.get("trailer_lane"), lane_cfg.get("provider"), lane_id) for norm in (str(cand or "").strip().lower(),) for c in (("codex",) if norm in {"codex", "codex_audit"} else ("claude",) if norm in {"claude", "claude_audit"} else ())), None)):
-                saw_cloud_cfg = True
-                if lane_cfg.get("enabled_by_default") is not False and lane_cfg.get("trigger_policy") != "manual" and lane_cfg.get("informational") is not True and lane_cfg.get("merge_authority") is not False and canonical not in discovered:
-                    discovered[canonical] = lane_cfg
+            if isinstance(lane_cfg, Mapping) and lane_cfg.get("type") == "audit" and (canonical := next((c for cand in (lane_cfg.get("trailer_lane"), lane_cfg.get("provider"), lane_id) for norm in (str(cand or "").strip().lower(),) for c in (("codex",) if norm in {"codex", "codex_audit"} else ("claude",) if norm in {"claude", "claude_audit"} else ())), None)) and lane_cfg.get("enabled_by_default") is not False and lane_cfg.get("trigger_policy") != "manual" and lane_cfg.get("informational") is not True and lane_cfg.get("merge_authority") is not False and canonical not in discovered:
+                discovered[canonical] = lane_cfg
     return discovered, saw_cloud_cfg
-
-
 def extract_cloud_audit_lanes(config: Mapping[str, Any] | None = None, *, lanes: Sequence[str] | None = None, codex_model: str | None = None, claude_model: str | None = None, codex_npm_spec: str | None = None, claude_npm_spec: str | None = None) -> tuple[dict[str, str], ...]:
     requested = tuple(str(x).strip().lower() for x in lanes) if lanes is not None else None
     if requested is not None and (not requested or any(x not in SUPPORTED_CLOUD_LANES for x in requested)):
@@ -76,14 +73,10 @@ def extract_cloud_audit_lanes(config: Mapping[str, Any] | None = None, *, lanes:
         labels, pconf = (cfg.get("labels") if isinstance(cfg.get("labels"), Mapping) else {}), (cfg.get("provider_config") if isinstance(cfg.get("provider_config"), Mapping) else {})
         m_ov, npm_ov = (codex_model, codex_npm_spec) if lane == "codex" else (claude_model, claude_npm_spec)
         model, npm_spec = (m_ov if m_ov is not None else str(pconf.get("default_model") or meta["default_model"])).strip(), (npm_ov or meta["npm_spec"]).strip()
-        if model and not _MODEL_RE.fullmatch(model):
-            raise ValueError(f"invalid {lane}_model value: {model!r}")
-        if not npm_spec.startswith("@openai/codex@" if lane == "codex" else "@anthropic-ai/claude-code@") or not _NPM_SPEC_RE.fullmatch(npm_spec):
-            raise ValueError(f"invalid npm spec for {lane}: {npm_spec!r}")
+        if (model and not _MODEL_RE.fullmatch(model)) or not npm_spec.startswith("@openai/codex@" if lane == "codex" else "@anthropic-ai/claude-code@") or not _NPM_SPEC_RE.fullmatch(npm_spec):
+            raise ValueError(f"invalid model or npm spec for {lane}: model={model!r}, npm_spec={npm_spec!r}")
         entries.append({"lane": lane, "needs_label": str(labels.get("needs") or meta["needs_label"]), "secret_env": meta["secret_env"], "npm_spec": npm_spec, "codex_model": model if lane == "codex" else "", "claude_model": model if lane == "claude" else "", "audit_budget_usd": str(limits.budget_usd), "audit_max_diff_bytes": str(limits.max_diff_bytes), "audit_max_diff_hard_limit_bytes": str(limits.max_diff_hard_limit_bytes)})
     return tuple(entries)
-
-
 def render_cloud_audit_workflow(config: Mapping[str, Any] | None = None, *, lanes: Sequence[str] | None = None, package_spec: str | None = None, enabled_var: str = CLOUD_AUDIT_ENABLED_VAR, timeout_minutes: int = DEFAULT_CLOUD_TIMEOUT_MINUTES, python_version: str = DEFAULT_PYTHON_VERSION, codex_model: str | None = None, claude_model: str | None = None, codex_npm_spec: str | None = None, claude_npm_spec: str | None = None) -> str:
     if not isinstance(enabled_var, str) or not _VAR_NAME_RE.fullmatch(enabled_var) or type(timeout_minutes) is not int or not (5 <= timeout_minutes <= 120) or not isinstance(python_version, str) or not _PYTHON_VERSION_RE.fullmatch(python_version):
         raise ValueError("invalid enabled_var, timeout_minutes (5..120), or python_version (>=3.12)")
@@ -95,8 +88,6 @@ def render_cloud_audit_workflow(config: Mapping[str, Any] | None = None, *, lane
     if leftover := sorted(set(_PLACEHOLDER_RE.findall(rendered))):
         raise ValueError(f"unreplaced placeholders in cloud audit template: {leftover}")
     return rendered
-
-
 def validate_cloud_audit_workflow(yaml_text: str, *, enabled_var: str = CLOUD_AUDIT_ENABLED_VAR) -> list[str]:
     try:
         parsed = yaml.safe_load(yaml_text)
@@ -111,8 +102,6 @@ def validate_cloud_audit_workflow(yaml_text: str, *, enabled_var: str = CLOUD_AU
     errors.extend(msg for frag, msg in (("github.event.pull_request.head.repo.full_name == github.repository", "request job missing same-repo PR guard"), ("github.event.pull_request.base.ref == github.event.repository.default_branch", "request job missing default-branch base guard")) if frag not in req_if)
     errors.extend([] if (jobs.get("audit") or {}).get("name") == "audit (${{ matrix.lane.lane }})" else ["audit job name must match audit_publication source job contract"])
     return errors + [f"workflow missing required contract element ({frag!r})" for frag in ("code_mower.cloud_audit_lane select-lanes", "code_mower.cloud_audit_lane is-published", '--base-ref "origin/${DEFAULT_BRANCH}"', "mktemp -d", "chmod 700", "code_mower.audit_publication prepare-seal", "Code Mower reviewer seal ${{ steps.prepare_seal.outputs.digest }}", "code_mower.audit_publication submit-staged", "tools/audit_publication.py prepare-label-event", 'gh workflow run "${GATE_WORKFLOW}"') if frag not in yaml_text]
-
-
 def select_cloud_audit_lanes(candidate_lanes: Sequence[Mapping[str, Any]], *, config: Mapping[str, Any] | None = None, pr_author: str = "", pr_labels: Iterable[str] = (), pr_head_ref: str = "", commit_messages: Iterable[str] = (), requested_lane: str = "", published_lanes: Iterable[str] = (), pr_comments: Sequence[Mapping[str, Any]] | None = None, repo_slug: str = "", pr_number: int | None = None, head_sha: str = "", require_needs_label: bool = True) -> list[dict[str, Any]]:
     cfg = {**dict(config), "merge_authority_excludes_author": True} if isinstance(config, Mapping) else {"merge_authority_excludes_author": True}
     discovered, saw_cloud_cfg = _discover_config_cloud_lanes(cfg)
@@ -129,8 +118,6 @@ def select_cloud_audit_lanes(candidate_lanes: Sequence[Mapping[str, Any]], *, co
     extra = {low.removeprefix("builder:").strip() for lbl in labels_t if (low := lbl.strip().lower()).startswith("builder:")} | ({head_ref.split("/", 1)[0].strip().lower()} if "/" in head_ref else set()) | {pr_author.strip().lower().removesuffix("[bot]")} - {""}
     done, req, labels_set = {str(x).strip().lower() for x in published_lanes if str(x).strip()}, requested_lane.strip().lower(), set(labels_t)
     return [dict(item) for item in candidate_lanes if isinstance(item, Mapping) and (lane := str(item.get("lane") or "").strip().lower()) in SUPPORTED_CLOUD_LANES and (not saw_cloud_cfg or lane in discovered) and (not require_needs_label or not (nl := str(item.get("needs_label") or "").strip()) or nl in labels_set) and lane not in done and (not req or lane == req) and builder_lineage.admit(lineage, lane) and not any(vendor_families.same_vendor_family(sig, lane) for sig in extra)]
-
-
 def _published_lanes_for_head(io: audit_publication.GitHub, pr_number: int, head_sha: str, *, comments: Sequence[Mapping[str, Any]] | None = None, repository: Mapping[str, Any] | None = None) -> set[str]:
     lanes, repo_obj = set(), (dict(repository) if isinstance(repository, Mapping) else io.request(""))
     for item in (comments if comments is not None else io.pages(f"/issues/{pr_number}/comments")):
@@ -138,13 +125,11 @@ def _published_lanes_for_head(io: audit_publication.GitHub, pr_number: int, head
             continue
         try:
             meta = audit_publication.metadata(body)
-            if meta.get("pr_number") == pr_number and meta.get("head_sha_start") == head_sha and meta.get("lane") in SUPPORTED_CLOUD_LANES and audit_publication.attested(body=body, comment_id=item.get("id"), repo=io.repo, issue_number=pr_number, head_sha=head_sha, run=audit_publication.load_run(io, m.group(1)), repository=repo_obj):
+            if meta.get("pr_number") == pr_number and meta.get("head_sha_start") == head_sha and meta.get("lane") in SUPPORTED_CLOUD_LANES and meta.get("base_ref") in (None, repo_obj.get("default_branch")) and audit_publication.attested(body=body, comment_id=item.get("id"), repo=io.repo, issue_number=pr_number, head_sha=head_sha, run=audit_publication.load_run(io, m.group(1)), repository=repo_obj):
                 lanes.add(str(meta["lane"]))
         except Exception:
             continue
     return lanes
-
-
 def cloud_audit_workflow_entry(config: Mapping[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
     lane_entries = extract_cloud_audit_lanes(config, lanes=kwargs.get("lanes"))
     return {"path": CLOUD_AUDIT_WORKFLOW_PATH, "source": "cloud-audit-ubuntu-workflow", "copy_from": CLOUD_AUDIT_WORKFLOW_TEMPLATE, "package_copy_from": CLOUD_AUDIT_WORKFLOW_TEMPLATE, "rendered_text": render_cloud_audit_workflow(config, **kwargs), "enabled_var": str(kwargs.get("enabled_var") or CLOUD_AUDIT_ENABLED_VAR), "required_secrets": [e["secret_env"] for e in lane_entries], "lanes": [e["lane"] for e in lane_entries]}
