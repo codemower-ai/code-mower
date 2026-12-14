@@ -40,9 +40,8 @@ class SelfUpdateTests(unittest.TestCase):
         p = mock.patch.dict(os.environ, {"HOME": self._tmp_home.name}, clear=False)
         p.start()
         self.addCleanup(p.stop)
-        os.environ.pop("CODE_MOWER_RUNNER_VENV", None)
-        os.environ.pop("CODEX_AUDIT_VENV_PATH", None)
-        os.environ.pop("CODE_MOWER_PYTHON", None)
+        for k in ("CODE_MOWER_RUNNER_VENV", "CODEX_AUDIT_VENV_PATH", "CODE_MOWER_PYTHON", "CODE_MOWER_CONFIG_DIR", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CODE_MOWER_LOCAL_AUDIT_LANE"):
+            os.environ.pop(k, None)
         sp = mock.patch.object(runners, "SYSTEM_SYSTEMD_DIR", Path(self._tmp_home.name) / "etc-systemd")
         sp.start()
         self.addCleanup(sp.stop)
@@ -305,3 +304,174 @@ class SelfUpdateTests(unittest.TestCase):
             sys_chk = self_update.run_self_update(check=True, current_version="1.9.0", install_info=pip_info, opener=pypi_190, env=sys_py_env, home=clean_home)
             sys_up = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, env=sys_py_env, home=clean_home)
             self.assertEqual((sys_chk["ok"], sys_chk["status"], sys_up["ok"], sys_up["status"], sys_up.get("runner_venv")), (True, "up_to_date", True, "up_to_date", None))
+
+    def test_chained_sync_rules_and_runners_host_when_already_up_to_date(self) -> None:
+        pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731
+        pip_info = self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")
+        with TemporaryDirectory() as tmp:
+            root, repo_cwd = Path(tmp) / "home", Path(tmp) / "repo"
+            for d in (".gemini", ".claude", ".codex", ".grok"):
+                (root / d).mkdir(parents=True)
+            for d in (".grok", ".cursor"):
+                (repo_cwd / d).mkdir(parents=True)
+            ssh_calls, remote_state = [], {"ver": "1.8.0"}
+
+            def fake_run(argv, **_kw):
+                ssh_calls.append(list(argv))
+                self.assertEqual(argv[0], "ssh")
+                before = remote_state["ver"]
+                status = "up_to_date" if before == "1.9.0" else "updated"
+                remote_state["ver"] = "1.9.0"
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "upgrade", "ok": True, "status": status, "venv_path": "/opt/venv", "target": "1.9.0", "dry_run": False, "before_version": before, "after_version": "1.9.0", "affected_runners": ["r1", "r2"]}), "")
+
+            env = {"HOME": str(root)}
+            rep = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env=env, home=root, cwd=repo_cwd, sync_rules=True, runners_host="mini.example", runners_user="ops", runners_root="/opt/runners", runners_venv_path="/opt/venv")
+            self.assertEqual((rep["ok"], rep["status"], rep["verified"], rep["command"], [s["step"] for s in rep["steps"]]), (True, "updated", True, None, ["cli", "runners_host", "sync_rules"]))
+            self.assertEqual((rep["steps"][0]["status"], rep["sync_rules"]["status"], rep["runners_host"]["status"], rep["runners_host"]["host"], len(ssh_calls)), ("up_to_date", "updated", "updated", "ops@mini.example", 1))
+            self.assertIn("ops@mini.example", ssh_calls[0])
+            for expected_arg in ("--target 1.9.0", "--no-downgrade", "--runners-dir /opt/runners", "--venv-path /opt/venv"):
+                self.assertIn(expected_arg, ssh_calls[0][-1])
+            self.assertTrue(all((root / rel).is_file() for rel in (".gemini/config/rules/code-mower-builder.md", ".claude/CLAUDE.md", ".codex/AGENTS.md", ".grok/RULES.md")))
+            self.assertFalse((repo_cwd / ".grok/RULES.md").exists() or (repo_cwd / ".cursor/AGENT.md").exists())
+            summary = self_update.render_update_summary(rep)
+            for snippet in ("sync_rules: updated", "--- Copy into Grok Bot ---", "runners_host: ops@mini.example 1.8.0 -> 1.9.0 (updated) [runners: r1, r2]"):
+                self.assertIn(snippet, summary)
+            second = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=fake_run, env=env, home=root, cwd=repo_cwd, sync_rules=True, runners_host="mini.example", runners_user="ops")
+            self.assertEqual((second["ok"], second["status"], second["sync_rules"]["status"], second["runners_host"]["status"], len(ssh_calls)), (True, "up_to_date", "up_to_date", "up_to_date", 2))
+
+    def test_chained_post_upgrade_uses_installed_cli_and_skips_on_verification_failure(self) -> None:
+        pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pip_info = self_update.InstallInfo("pip", str(root / "venv/bin/python"), "pip")
+            calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+            def fake_run(argv, env=None, **_kw):
+                calls.append((list(argv), env))
+                if "--version" in argv:
+                    return subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", "")
+                if argv[-3:] == ["agent", "sync-rules", "--json"]:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"schema": "code_mower.agent_sync_rules.v1", "ok": True, "drifted_count": 0, "audit_runner_detected": False, "results": [{"tool": "antigravity", "kind": "local", "status": "updated", "changed": True, "drifted": False}]}), "")
+                if argv[0] == "ssh" and "runners status" in argv[-1]:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "status", "ok": True, "venv_path": "/opt/venv", "venv_exists": True, "venv_version": "1.8.0", "runners": [{"name": "r1", "code_mower_runner": True, "venv_version": "1.8.0"}], "issues": []}), "")
+                if argv[0] == "ssh":
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "upgrade", "ok": True, "status": "updated", "venv_path": "/opt/venv", "target": "1.9.0", "dry_run": False, "before_version": "1.8.0", "after_version": "1.9.0", "affected_runners": ["r1"]}), "")
+                return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+            rep = self_update.run_self_update(current_version="1.8.0", install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root), "PYTHONPATH": "/tmp/stale"}, home=root, cwd=root, sync_rules=True, runners_host="runner.example")
+            self.assertEqual((rep["ok"], rep["status"], rep["verified"], rep["sync_rules"]["status"], rep["runners_host"]["status"]), (True, "updated", True, "updated", "updated"))
+            sync_call = next((c for c in calls if c[0][-3:] == ["agent", "sync-rules", "--json"]), None)
+            self.assertIsNotNone(sync_call)
+            self.assertEqual(sync_call[0][:4], [pip_info.executable, "-P", "-m", "code_mower.cli"])
+            self.assertNotIn("PYTHONPATH", sync_call[1] or {})
+            # Post-install verification failure must NOT invoke sync-rules or SSH runner upgrade
+            fail_calls: list[list[str]] = []
+            bad = self_update.run_self_update(current_version="1.8.0", install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: (fail_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n" if "--version" in argv else "ok\n", ""))[1], env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="runner.example")
+            self.assertEqual((bad["ok"], bad["status"], bad["verified"], bad["sync_rules"]["status"], bad["runners_host"]["status"]), (False, "verification_failed", False, "skipped", "skipped"))
+            self.assertFalse(any(c[0] == "ssh" or "sync-rules" in c for c in fail_calls))
+
+    def test_chained_dry_run_check_mixed_versions_and_downgrade_guard(self) -> None:
+        pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for d in (".gemini", ".grok"):
+                (root / d).mkdir()
+            rv = root / ".local/share/code-mower/audit-runner-venv"
+            (rv / "bin").mkdir(parents=True)
+            (rv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            (rv / "bin/python").write_text("", encoding="utf-8")
+            os.chmod(rv / "bin/python", 0o755)
+            pip_info = self_update.InstallInfo("pip", str(root / "cli/bin/python"), "pip")
+            remote_vers = {"primary": "1.8.0", "r2": "1.8.0"}
+
+            def fake_run(argv, **_kw):
+                if "--version" in argv:
+                    return subprocess.CompletedProcess(argv, 0, f"code-mower {remote_vers['primary']}\n", "")
+                if argv[0] == "ssh":
+                    self.assertIn("--no-downgrade", argv[-1])
+                    if remote_vers["r2"] == "2.0.0":
+                        return subprocess.CompletedProcess(argv, 1, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "upgrade", "ok": False, "status": "ahead_of_target", "venv_path": "/opt/venv", "target": "1.9.0", "dry_run": "--dry-run" in argv[-1], "before_version": "2.0.0", "after_version": "2.0.0", "affected_runners": ["r1", "r2"], "version_drift": True, "error": "runner venv (2.0.0) is ahead of target (1.9.0)"}), "")
+                    self.assertIn("--dry-run", argv[-1])
+                    need = remote_vers["primary"] != "1.9.0" or remote_vers["r2"] != "1.9.0"
+                    cmds = [["/opt/venv/bin/python", "-P", "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"]] if need else []
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "upgrade", "ok": True, "status": "dry_run", "venv_path": "/opt/venv", "target": "1.9.0", "dry_run": True, "before_version": min(remote_vers.values()), "after_version": None, "affected_runners": ["r1", "r2"], "command": cmds[0] if cmds else None, "commands": cmds, "update_available": need}), "")
+                raise AssertionError(f"unexpected mutating command in dry-run/check: {argv}")
+
+            dr = self_update.run_self_update(current_version="1.8.0", dry_run=True, install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example")
+            self.assertEqual((dr["ok"], dr["status"], dr["dry_run"], dr["update_available"], dr["sync_rules"]["status"], dr["runners_host"]["status"], dr["sync_rules"]["template_version"]), (True, "dry_run", True, True, "dry_run", "dry_run", "1.8.0"))
+            self.assertIn("code-mower==1.9.0", dr["command"])
+            self.assertFalse((root / ".gemini/config/rules/code-mower-builder.md").exists() or (root / ".config/code-mower/agent-rules-state.json").exists())
+            dr_text = self_update.render_update_summary(dr)
+            self.assertTrue(all(t in dr_text for t in ("dry_run: true", "planned_command:", "note: preview uses currently installed CLI (1.8.0)")))
+            chk = self_update.run_self_update(current_version="1.9.0", check=True, install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example")
+            self.assertEqual((chk["ok"], chk["status"], chk["update_available"], chk["sync_rules"]["status"], chk["runners_host"]["status"]), (True, "update_available", True, "drifted", "update_available"))
+            hosted_only = Path(tmp) / "hosted-only"
+            hosted_only.mkdir()
+            chk_hosted = self_update.run_self_update(current_version="1.9.0", check=True, skip_runner_venv=True, install_info=pip_info, opener=pypi_190, env={"HOME": str(hosted_only)}, home=hosted_only, sync_rules=True)
+            self.assertEqual((chk_hosted["ok"], chk_hosted["status"], chk_hosted["update_available"], chk_hosted["sync_rules"]["status"]), (True, "update_available", True, "drifted"))
+            self_update.run_self_update(current_version="1.9.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_190, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True)
+            remote_vers.update({"primary": "1.9.0", "r2": "1.9.0"})
+            chk_clean = self_update.run_self_update(current_version="1.9.0", check=True, install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example")
+            dr_clean = self_update.run_self_update(current_version="1.9.0", dry_run=True, install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example")
+            self.assertEqual((chk_clean["ok"], chk_clean["status"], chk_clean["update_available"], dr_clean["ok"], dr_clean["status"], dr_clean["update_available"], dr_clean["runners_host"]["commands"], dr_clean["runner_venv"]["commands"]), (True, "up_to_date", False, True, "dry_run", False, [], []))
+            dr_local_ahead = self_update.run_self_update(current_version="1.9.0", dry_run=True, install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", ""), env={"HOME": str(root)}, home=root)
+            self.assertEqual((dr_local_ahead["ok"], dr_local_ahead["status"], dr_local_ahead["runner_venv"]["status"]), (False, "runner_venv_failed", "ahead_of_target"))
+            r_out = io.StringIO()
+            with mock.patch.object(runners.subprocess, "run", side_effect=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", "")), redirect_stdout(r_out):
+                self.assertEqual(runners.main(["upgrade", "--venv-path", str(rv), "--target", "1.9.0", "--no-downgrade", "--json"]), 1)
+            self.assertEqual(json.loads(r_out.getvalue())["status"], "ahead_of_target")
+            self.assertRaises(runners.RunnerError, runners.upgrade_runner_venv, venv_path=rv, target="latest", allow_downgrade=False, home=root, env={"HOME": str(root)})
+            for bad_stderr in ("python crashed\n", "ModuleNotFoundError: No module named 'yaml'\n", "ModuleNotFoundError: No module named 'code_mower.cli'\n"):
+                bad_probe_run = lambda argv, _e=bad_stderr, **_kw: subprocess.CompletedProcess(argv, 1, "", _e)  # noqa: E731
+                pf = runners.upgrade_runner_venv(venv_path=rv, target="1.9.0", allow_downgrade=False, home=root, env={"HOME": str(root)}, run=bad_probe_run)
+                cpf = self_update.run_self_update(current_version="1.9.0", check=True, install_info=pip_info, opener=pypi_190, env={"HOME": str(root)}, home=root, run=bad_probe_run)
+                self.assertEqual((pf["ok"], pf["status"], cpf["ok"], cpf["runner_venv"]["status"]), (False, "probe_failed", False, "probe_failed"))
+            # Empty runner venv (no dist-info + No module named 'code_mower') bootstraps cleanly under --no-downgrade
+            empty_dr = runners.upgrade_runner_venv(venv_path=rv, target="1.9.0", dry_run=True, allow_downgrade=False, home=root, env={"HOME": str(root)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", "No module named 'code_mower'\n"))
+            self.assertEqual((empty_dr["ok"], empty_dr["status"], empty_dr["update_available"]), (True, "dry_run", True))
+            old_cli_calls: list[str] = []
+            old_cli = self_update.run_self_update(current_version="1.9.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_190, env={"HOME": str(root)}, home=root, runners_host="mini.example", run=lambda argv, **_kw: (old_cli_calls.append(argv[-1]), subprocess.CompletedProcess(argv, 2, "", "error: unrecognized arguments: --no-downgrade\n"))[1])
+            self.assertEqual((old_cli["ok"], old_cli["status"], len(old_cli_calls), "does not support --no-downgrade" in old_cli["error"]), (False, "runners_host_failed", 1, True))
+            remote_vers["r2"] = "1.8.0"
+            chk_mix = self_update.run_self_update(current_version="1.9.0", check=True, skip_runner_venv=True, install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root, runners_host="mini.example")
+            dr_mix = self_update.run_self_update(current_version="1.9.0", dry_run=True, skip_runner_venv=True, install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root, runners_host="mini.example")
+            self.assertEqual((chk_mix["update_available"], chk_mix["runners_host"]["status"], dr_mix["update_available"]), (True, "update_available", True))
+            remote_vers["r2"] = "2.0.0"
+            no_down = self_update.run_self_update(current_version="1.9.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root, runners_host="mini.example")
+            self.assertEqual((no_down["ok"], no_down["status"], no_down["verified"], no_down["runners_host"]["status"]), (False, "runners_host_failed", True, "ahead_of_target"))
+
+    def test_chained_partial_failures_and_cli_flag_validation(self) -> None:
+        pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731
+        pip_info = self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".claude").mkdir()
+            (root / ".claude/CLAUDE.md").write_text("<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\nonly begin\n", encoding="utf-8")
+            ssh_ok = lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "status", "ok": True, "venv_path": "/opt/venv", "venv_exists": True, "venv_version": "1.8.0", "runners": [{"name": "r1", "code_mower_runner": True, "venv_version": "1.8.0"}], "issues": []} if "runners status" in argv[-1] else {"schema_version": runners.SCHEMA_VERSION, "action": "upgrade", "ok": True, "status": "updated", "venv_path": "/opt/venv", "target": "1.9.0", "dry_run": False, "before_version": "1.8.0", "after_version": "1.9.0", "affected_runners": ["r1"]}), "")  # noqa: E731
+            ssh_fail = lambda argv, **_kw: subprocess.CompletedProcess(argv, 255, "", "ssh: connection refused\n")  # noqa: E731
+            sr_fail = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=ssh_ok, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example")
+            self.assertEqual((sr_fail["ok"], sr_fail["status"], sr_fail["verified"], sr_fail["sync_rules"]["ok"], sr_fail["runners_host"]["ok"]), (False, "sync_rules_failed", True, False, True))
+            both_fail = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=ssh_fail, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example")
+            self.assertEqual((both_fail["ok"], both_fail["status"], "sync_rules:" in both_fail["error"], "runners_host:" in both_fail["error"]), (False, "partial_failure", True, True))
+            (root / ".claude/CLAUDE.md").write_text("", encoding="utf-8")
+            rh_fail = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=ssh_fail, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example")
+            self.assertEqual((rh_fail["ok"], rh_fail["status"], rh_fail["verified"], rh_fail["sync_rules"]["ok"], rh_fail["runners_host"]["ok"]), (False, "runners_host_failed", True, True, False))
+            self.assertIn("runners_host: mini.example error", self_update.render_update_summary(rh_fail))
+            # Unmanaged install fails local update and never runs sync-rules
+            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, install_info=self_update.InstallInfo("editable", "/opt/src/.venv/bin/python", "editable", editable=True), opener=pypi_190, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True)
+            # CLI forwarding & exit codes for --sync-rules --runners-host --dry-run --json (hermetically isolated HOME)
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"HOME": str(root)}, clear=False), mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update.urllib.request, "urlopen", side_effect=pypi_190), mock.patch.object(self_update.subprocess, "run", side_effect=ssh_fail), mock.patch.object(self_update, "__version__", "1.9.0"), redirect_stdout(out), redirect_stderr(err):
+                rc_json = cli.main(["self-update", "--sync-rules", "--runners-host", "mini.example", "--runners-user", "ops", "--runners-root", "/opt/runners", "--json"])
+                rc_txt = cli.main(["self-update", "--sync-rules", "--runners-host", "mini.example"])
+            payload = json.loads(out.getvalue())
+            self.assertEqual((rc_json, rc_txt, payload["ok"], payload["status"], payload["runners_host"]["host"]), (1, 1, False, "runners_host_failed", "ops@mini.example"))
+            self.assertIn("status: runners_host_failed", err.getvalue())
+            # Argument validation fails closed before PyPI lookup
+            no_pypi = mock.Mock(side_effect=AssertionError("must not query PyPI on invalid flags"))
+            for bad_args in (["--runners-user", "ops"], ["--runners-root", "/opt/runners"], ["--runners-host", "ops@mini.example", "--runners-user", "ops"], ["--runners-host=-oProxyCommand=evil"], ["--runners-host", "mini.example", "--runners-user=-evil"], ["--runners-host", "mini.example", "--runners-root=-bad"]):
+                j_out = io.StringIO()
+                with mock.patch.object(self_update.urllib.request, "urlopen", no_pypi), redirect_stdout(j_out):
+                    self.assertEqual(cli.main(["self-update", *bad_args, "--json"]), 1, bad_args)
+                self.assertEqual(json.loads(j_out.getvalue())["status"], "error")
+            no_pypi.assert_not_called()
