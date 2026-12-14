@@ -64,7 +64,9 @@ def _resolve_state_location(*, env: Mapping[str, str], home: Path) -> Path:
 def resolve_state_path(*, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
     return _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))
 def _inspect_dir_chain(directory: Path, *, label: str) -> bool:
-    anc = Path((d := _norm_sys_root(directory)).anchor)
+    if ".." in (d := _norm_sys_root(directory)).parts:
+        raise AgentSyncError("UNSAFE_PATH", f"invalid directory for {label}")
+    anc = Path(d.anchor)
     for node in ([anc.joinpath(*rel[:i]) for i in range(1, len(rel) + 1)] if (rel := d.relative_to(anc).parts if d.is_relative_to(anc) else ()) else [d]):
         if (st := _lstat_or_none(node)) is None:
             return False
@@ -79,19 +81,27 @@ def _inspect_path_under(target: Path, *, max_bytes: int, label: str) -> os.stat_
     return st
 @contextmanager
 def _pinned_dir(directory: Path, *, create: bool, dir_mode: int, label: str) -> Iterator[int | None]:
-    d = _norm_sys_root(directory)
+    if ".." in (d := _norm_sys_root(directory)).parts:
+        raise AgentSyncError("UNSAFE_PATH", f"invalid directory for {label}")
     if sys.platform == "win32" or not hasattr(os, "O_DIRECTORY") or os.open not in os.supports_dir_fd or os.rename not in os.supports_dir_fd:
-        if create:
-            _inspect_dir_chain(d, label=label)
-            try:
-                d.mkdir(parents=True, exist_ok=True, mode=dir_mode)
-            except OSError as exc:
-                raise AgentSyncError("FS_ERROR", f"invalid directory for {label}") from exc
-            _inspect_dir_chain(d, label=label)
+        anc = Path(d.anchor)
+        for node in ([anc.joinpath(*rel[:i]) for i in range(1, len(rel) + 1)] if (rel := d.relative_to(anc).parts if d.is_relative_to(anc) else ()) else [d]):
+            if (st := _lstat_or_none(node)) is None:
+                if not create:
+                    raise AgentSyncError("FS_ERROR", f"invalid directory for {label}")
+                try:
+                    with suppress(FileExistsError):
+                        node.mkdir(mode=dir_mode)
+                except OSError as exc:
+                    raise AgentSyncError("FS_ERROR", f"invalid directory for {label}") from exc
+                st = _lstat_or_none(node)
+            if st is None or (is_link := stat.S_ISLNK(st.st_mode) or os.path.isjunction(node)) or not stat.S_ISDIR(st.st_mode):
+                raise AgentSyncError("UNSAFE_PATH" if (st is not None and is_link) else "CONFIG_ERROR", f"invalid directory for {label}")
         yield None
         return
-    walk_flag, nofollow, cur_fd = getattr(os, "O_PATH", getattr(os, "O_SEARCH", getattr(os, "O_EXEC", os.O_RDONLY))), getattr(os, "O_NOFOLLOW", 0), None
-    flags, base = (walk_flag | os.O_DIRECTORY | nofollow), (d if sys.platform == "darwin" else Path(d.anchor))
+    walk_flag = getattr(os, "O_SEARCH", getattr(os, "O_EXEC", 0x40000000)) if sys.platform == "darwin" else getattr(os, "O_PATH", getattr(os, "O_SEARCH", getattr(os, "O_EXEC", os.O_RDONLY)))
+    nofollow, cur_fd, base = getattr(os, "O_NOFOLLOW", 0), None, (d if sys.platform == "darwin" else Path(d.anchor))
+    flags = walk_flag | os.O_DIRECTORY | nofollow
     try:
         if sys.platform == "darwin":
             while create and base != base.parent and _lstat_or_none(base) is None:
@@ -100,7 +110,7 @@ def _pinned_dir(directory: Path, *, create: bool, dir_mode: int, label: str) -> 
             try:
                 cur_fd = os.open(str(base), walk_flag | os.O_DIRECTORY | nfa)
             except OSError as exc:
-                if exc.errno != errno.EINVAL or walk_flag == os.O_RDONLY:
+                if exc.errno not in {errno.EINVAL, getattr(errno, "ENOTSUP", -1)} or walk_flag == os.O_RDONLY:
                     raise
                 flags, cur_fd = (os.O_RDONLY | os.O_DIRECTORY | nofollow), os.open(str(base), os.O_RDONLY | os.O_DIRECTORY | nfa)
         else:
@@ -145,8 +155,7 @@ def _sync_lock(lock_path: Path, *, readonly: bool = False) -> Iterator[None]:
         try:
             dir_fd = stack.enter_context(_pinned_dir(lock_path.parent, create=not readonly, dir_mode=0o700, label=LOCK_FILENAME))
             ref, dfd = (lock_path.name, {"dir_fd": dir_fd}) if dir_fd is not None else (str(lock_path), {})
-            flags = ((os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)) if readonly else (os.O_CREAT | os.O_RDWR)) | getattr(os, "O_NOFOLLOW", 0)
-            fh = stack.enter_context(os.fdopen(os.open(ref, flags, 0o600, **dfd), "r" if readonly else "r+", encoding="utf-8"))
+            fh = stack.enter_context(os.fdopen(os.open(ref, ((os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)) if readonly else (os.O_CREAT | os.O_RDWR)) | getattr(os, "O_NOFOLLOW", 0), 0o600, **dfd), "r" if readonly else "r+", encoding="utf-8"))
             if readonly:
                 deadline = file_locks.time.monotonic() + LOCK_TIMEOUT_SECONDS
                 while True:
@@ -181,12 +190,15 @@ def _atomic_write_text(target: Path, content: str, *, default_mode: int, dir_mod
         raise AgentSyncError("CONCURRENT_MODIFICATION", f"target created concurrently during sync for {label}; rerun safely")
     mode, nofollow, in_cb = (stat.S_IMODE(existing.st_mode) if existing is not None else default_mode), getattr(os, "O_NOFOLLOW", 0), False
     with _pinned_dir(target.parent, create=True, dir_mode=dir_mode, label=label) as dir_fd:
-        dfd, sdfd = ({"dir_fd": dir_fd}, {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd}) if dir_fd is not None else ({}, {})
-        tmp_name = f".{target.name}.{secrets.token_hex(6)}.tmp"
+        dir_id = (dst.st_dev, dst.st_ino) if (dir_fd is None and (dst := _lstat_or_none(target.parent)) is not None) else None
+        dfd, sdfd, tmp_name = ({"dir_fd": dir_fd} if dir_fd is not None else {}), ({"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd} if dir_fd is not None else {}), f".{target.name}.{secrets.token_hex(6)}.tmp"
         tgt_ref, cand_tmp, tmp_ref = (target.name, tmp_name, None) if dir_fd is not None else (str(target), str(target.parent / tmp_name), None)
+        def _pin_check() -> None:
+            if dir_fd is None and (not _inspect_dir_chain(target.parent, label=label) or (cs := _lstat_or_none(target.parent)) is None or (cs.st_dev, cs.st_ino) != dir_id):
+                raise AgentSyncError("UNSAFE_PATH", f"invalid directory for {label}")
         try:
-            fd = os.open(cand_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode, **dfd)
-            tmp_ref = cand_tmp
+            _pin_check()
+            tmp_ref = cand_tmp if (fd := os.open(cand_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode, **dfd)) is not None else None
             _write_fd(fd, encoded, mode, None if dir_fd is not None else cand_tmp)
             if check_concurrent and expected_fp is not None:
                 with os.fdopen(os.open(tgt_ref, os.O_RDWR | nofollow | getattr(os, "O_NONBLOCK", 0), **dfd), "r+b") as lock_fh, file_locks.exclusive_handle_lock(lock_fh, timeout_seconds=LOCK_TIMEOUT_SECONDS):
@@ -198,10 +210,12 @@ def _atomic_write_text(target: Path, content: str, *, default_mode: int, dir_mod
                     if sys.platform != "win32":
                         os.replace(tmp_ref, tgt_ref, **sdfd)
                 if sys.platform == "win32":
+                    _pin_check()
                     if (st2 := _inspect_path_under(target, max_bytes=max_bytes, label=label)) is None or _fp(st2) != expected_fp or (expected_bytes is not None and target.read_bytes() != expected_bytes):
                         raise AgentSyncError("CONCURRENT_MODIFICATION", f"target modified concurrently during sync for {label}; rerun safely")
                     os.replace(tmp_ref, tgt_ref)
             elif check_concurrent:
+                _pin_check()
                 try:
                     os.link(tmp_ref, tgt_ref, **sdfd)
                 except OSError as exc:
@@ -219,6 +233,7 @@ def _atomic_write_text(target: Path, content: str, *, default_mode: int, dir_mod
                     in_cb = True
                     before_replace()
                     in_cb = False
+                _pin_check()
                 os.replace(tmp_ref, tgt_ref, **sdfd)
             tmp_ref = None
         except BaseException as exc:
@@ -245,15 +260,13 @@ def render_evergreen_rules(spec: ToolSpec, *, hosted_heading: str | None = None)
     title, extra = (hosted_heading or f"Code Mower Global Builder Rules ({spec.display_name})"), (f" {spec.extra_note}" if spec.extra_note else "")
     return f"# {title}\n\nApplies in any repo configured with Code Mower (`code-mower.yml`, `.code-mower/AGENT_RULES.md`, or `.github/workflows/code-mower-gate.yml`).\n\n1. **Repo truth first:** Read `.code-mower/AGENT_RULES.md` and `code-mower.yml` for active `blocker_severities`, `p2_round_limit`, `protected_paths`, and lane profiles; use the installed `code-mower` CLI and never hardcode stale template versions.\n2. **Builder provenance (strict):** End every commit with a blank line followed by `CODE_MOWER_BUILDER:{spec.builder_token}`, preserving it across amends, rebases, and squashes.{extra} Apply `{spec.pr_label}` on PRs and never self-audit your own PR or strip/mislabel provenance to evade independent cross-vendor review.\n3. **PR sizing & local preflight:** Keep PRs `<= 600` changed lines and `<= 15` files; commit first, run focused tests/linters, then run `code-mower preflight --builder {spec.builder_token}` before every push (pass `--base <target-ref>` when targeting a non-default base branch; advisory only, never replaces peer audits or `code-mower/gate`).\n4. **Merge authorization clarity:** Squash-merge only when explicitly asked by the repo owner or covered by a standing repo/user merge-authority contract — and only when required CI checks and `code-mower/gate` report `SUCCESS` on the exact current head SHA. Never use `gh pr merge --admin` or bypass branch protection.\n5. **Owner-only merges on protected paths:** Any PR touching `.github/workflows/`, `code-mower.yml`, `CODEOWNERS`, or gate code must be approved and merged by the repo owner (never silently self-merged by a builder), matching the Hosted Cloud Gate's protected-path hold.\n6. **Never hand-edit verdict or override labels:** Never manually add or remove `*-audit-done`, `*-audit-blocked`, or `gate:override` labels; always route Code Mower workflow upgrades through `code-mower upgrade` (never hand-edit managed workflows or open per-agent workflow upgrade PRs).\n"
 def _ensure_frontmatter(text: str, frontmatter: str, nl: str, *, label: str) -> str:
-    lines = text.splitlines(keepends=True)
-    if not lines or lines[0].rstrip("\r\n") != "---":
+    if not (lines := text.splitlines(keepends=True)) or lines[0].rstrip("\r\n") != "---":
         return frontmatter.replace("\r\n", "\n").replace("\n", nl) + nl + text
     if (end_idx := next((i for i in range(1, len(lines)) if lines[i].rstrip("\r\n") in {"---", "..."}), None)) is None:
         raise AgentSyncError("MALFORMED_FRONTMATTER", f"unterminated YAML frontmatter in {label}")
     import yaml
-    fm_src = "".join(lines[1:end_idx])
     try:
-        parsed = yaml.safe_load(fm_src)
+        parsed = yaml.safe_load(fm_src := "".join(lines[1:end_idx]))
     except yaml.YAMLError as exc:
         raise AgentSyncError("MALFORMED_FRONTMATTER", f"invalid YAML frontmatter in {label}") from exc
     if parsed is not None and not isinstance(parsed, dict):
@@ -275,12 +288,10 @@ def _ensure_frontmatter(text: str, frontmatter: str, nl: str, *, label: str) -> 
         raise AgentSyncError("MALFORMED_FRONTMATTER", f"cannot safely rewrite aliased YAML trigger in {label}")
     return f"---{nl}{yaml.safe_dump({**mapping, 'trigger': 'always_on'}, sort_keys=False).replace('\r\n', '\n').replace('\n', nl)}---{nl}" + "".join(lines[end_idx + 1 :])
 def merge_delimited_block(existing_text: str | None, body: str, *, label: str, frontmatter: str | None = None) -> str:
-    nl = "\r\n" if (existing_text and "\r\n" in existing_text) else "\n"
-    block = f"{BEGIN_MARKER}{nl}{body.strip().replace('\r\n', '\n').replace('\n', nl)}{nl}{END_MARKER}"
+    nl, block = ("\r\n" if (existing_text and "\r\n" in existing_text) else "\n"), f"{BEGIN_MARKER}{'\r\n' if (existing_text and '\r\n' in existing_text) else '\n'}{body.strip().replace('\r\n', '\n').replace('\n', '\r\n' if (existing_text and '\r\n' in existing_text) else '\n')}{'\r\n' if (existing_text and '\r\n' in existing_text) else '\n'}{END_MARKER}"
     if not existing_text:
         return f"{(frontmatter.replace('\r\n', '\n').replace('\n', nl) + nl) if frontmatter else ''}{block}{nl}"
-    base = _ensure_frontmatter(existing_text, frontmatter, nl, label=label) if frontmatter else existing_text
-    lines = base.splitlines(keepends=True)
+    lines = (base := _ensure_frontmatter(existing_text, frontmatter, nl, label=label) if frontmatter else existing_text).splitlines(keepends=True)
     body_start = next((i + 1 for i in range(1, len(lines)) if lines[i].rstrip("\r\n") in {"---", "..."}), 0) if frontmatter else 0
     head, body_lines = "".join(lines[:body_start]), lines[body_start:]
     if any((BEGIN_MARKER in ln and ln.strip() != BEGIN_MARKER) or (END_MARKER in ln and ln.strip() != END_MARKER) for ln in body_lines):
@@ -415,8 +426,7 @@ def add_sync_rules_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--tools", action="append", default=None, help="Comma-separated tools (antigravity,claude,codex,grok-build,cursor,grok-bot,muse).")
     [parser.add_argument(flag, action="store_true", help=help_txt) for flag, help_txt in (("--dry-run", "Print unified diffs without modifying files or state."), ("--check", "Exit non-zero if any managed local rule file has drifted."), ("--json", "Emit structured JSON output."), ("--print-hosted", "Print copy-paste snippets for hosted/GUI tools even if unchanged."), ("--force", "Override the headless audit-runner safety guard for Claude/Codex."))]
 def run_sync_rules_cli(args: argparse.Namespace, *, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> int:
-    pending, emitted = {}, False
-    sp = _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))
+    pending, emitted, sp = {}, [False], _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))
     with ExitStack() as lock_stack:
         payload, rc = run_sync_rules(tools=args.tools, dry_run=bool(args.dry_run), check=bool(args.check), print_hosted=bool(args.print_hosted), force=bool(args.force), env=env, home=home, cwd=cwd, _pending_out=pending, _lock_stack=lock_stack)
         if args.json:
@@ -432,14 +442,11 @@ def run_sync_rules_cli(args: argparse.Namespace, *, env: Mapping[str, str] | Non
                     _rollback_hosted_state(sp, existed, prev, pending, _locked=True) if persisted else None
                 raise
             return rc
-        def _emit_text() -> None:
-            nonlocal emitted
-            emitted = True
-            print(render_sync_summary(payload), end="", flush=True)
+        emit_text = lambda: (emitted.__setitem__(0, True), print(render_sync_summary(payload), end="", flush=True))  # noqa: E731
         try:
-            _persist_hosted_updates(sp, pending, before_commit=_emit_text, _locked=True) if pending else _emit_text()
+            _persist_hosted_updates(sp, pending, before_commit=emit_text, _locked=True) if pending else emit_text()
         except AgentSyncError as exc:
-            _emit_text() if not emitted else None
+            emit_text() if not emitted[0] else None
             print(f"agent error [{exc.code}]: {exc.message}", file=sys.stderr)
             return EXIT_ERROR
         return rc

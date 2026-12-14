@@ -15,7 +15,6 @@ def _run_cli(argv: list[str], *, env: dict[str, str]) -> tuple[int, str, str]:
     out, err = StringIO(), StringIO()
     with redirect_stdout(out), redirect_stderr(err):
         return agent_setup.main(["sync-rules", *argv], env=env), out.getvalue(), err.getvalue()
-
 class AgentSyncRulesTests(unittest.TestCase):
     def test_fresh_sync_idempotent_codex_home_and_evergreen_guardrails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -96,18 +95,14 @@ class AgentSyncRulesTests(unittest.TestCase):
             (rc_sym, out_sym, _), (rc_unk, out_unk, _) = _run_cli(["--tools", "claude", "--json"], env=env), _run_cli(["--tools", "unknown-tool", "--json"], env=env)
             self.assertEqual((rc_sym, json.loads(out_sym)["error_code"], outside.read_text(encoding="utf-8"), rc_unk, json.loads(out_unk)["error_code"]), (2, "UNSAFE_PATH", "victim\n", 2, "UNKNOWN_TOOL"))
             (root / "cfg/agent-rules-state.json").write_text("{bad json", encoding="utf-8")
-            rc_st, out_st, _ = _run_cli(["--tools", "muse", "--json"], env=env)
-            self.assertEqual((_run_cli(["--tools", "antigravity", "--json"], env=env)[0], rc_st, json.loads(out_st)["error_code"]), (0, 2, "INVALID_STATE"))
+            self.assertEqual((_run_cli(["--tools", "antigravity", "--json"], env=env)[0], (st_res := _run_cli(["--tools", "muse", "--json"], env=env))[0], json.loads(st_res[1])["error_code"]), (0, 2, "INVALID_STATE"))
             with agent_sync_rules._pinned_dir(home / ".claude", create=False, dir_mode=0o755, label="test") as dfd:
                 self.assertTrue(dfd is None if agent_sync_rules.sys.platform == "win32" else isinstance(dfd, int))
             (home / ".claude/CLAUDE.md").unlink() or (home / ".claude/CLAUDE.md").write_text("v1\n", encoding="utf-8")
-            orig_write = agent_sync_rules._atomic_write_text
-            with mock.patch.object(agent_sync_rules, "_atomic_write_text", side_effect=lambda t, c, **kw: (t.write_text("race\n", encoding="utf-8"), orig_write(t, c, **kw))[1]), self.assertRaises(agent_sync_rules.AgentSyncError) as ce:
+            with mock.patch.object(agent_sync_rules, "_atomic_write_text", side_effect=lambda t, c, _orig=agent_sync_rules._atomic_write_text, **kw: (t.write_text("race\n", encoding="utf-8"), _orig(t, c, **kw))[1]), self.assertRaises(agent_sync_rules.AgentSyncError) as ce:
                 agent_sync_rules.run_sync_rules(tools="claude", env=env, home=home, cwd=home)
-            self.assertEqual((ce.exception.code, (home / ".claude/CLAUDE.md").read_text(encoding="utf-8")), ("CONCURRENT_MODIFICATION", "race\n"))
-            (st_file := root / "cfg/agent-rules-state.json").unlink()
-            [agent_sync_rules._persist_hosted_updates(st_file, upd) for upd in ({"muse": "aaa"}, {"grok-bot": "bbb"})]
-            self.assertEqual(json.loads(st_file.read_text(encoding="utf-8"))["hosted_hashes"], {"grok-bot": "bbb", "muse": "aaa"})
+            (st_file := root / "cfg/agent-rules-state.json").unlink() or [agent_sync_rules._persist_hosted_updates(st_file, upd) for upd in ({"muse": "aaa"}, {"grok-bot": "bbb"})]
+            self.assertEqual((ce.exception.code, (home / ".claude/CLAUDE.md").read_text(encoding="utf-8"), json.loads(st_file.read_text(encoding="utf-8"))["hosted_hashes"]), ("CONCURRENT_MODIFICATION", "race\n", {"grok-bot": "bbb", "muse": "aaa"}))
             st_file.unlink()
             with mock.patch.object(agent_sync_rules, "_persist_hosted_updates", side_effect=agent_sync_rules.AgentSyncError("FS_ERROR", "disk full")):
                 rc_jerr, out_jerr, _ = _run_cli(["--tools", "grok-bot", "--json"], env=env)
@@ -115,18 +110,18 @@ class AgentSyncRulesTests(unittest.TestCase):
                 with mock.patch("builtins.print", side_effect=err_cls("stop")), self.assertRaises(err_cls):
                     agent_setup.main(["sync-rules", "--tools", "grok-bot", "--json"], env=env)
                 self.assertFalse(st_file.exists())
-            (lk := root / "cfg/.agent-sync-rules.lock").chmod(0o444) or None
-            rc_txt, txt, _ = _run_cli(["--tools", "grok-bot", "--dry-run"], env=env)
-            lk.chmod(0o600) or (root / "real-dir/sub").mkdir(parents=True) or (root / "link-anc").symlink_to(root / "real-dir")
+            (lk := root / "cfg/.agent-sync-rules.lock").chmod(0o444) or (rc_txt_res := _run_cli(["--tools", "grok-bot", "--dry-run"], env=env)) and lk.chmod(0o600)
+            (rc_txt, txt, _), _ = rc_txt_res, ((root / "real-dir/sub").mkdir(parents=True) or (root / "link-anc").symlink_to(root / "real-dir"))
             with self.assertRaises(SystemExit) as help_exc, redirect_stdout(StringIO()):
                 cli.main(["agent", "sync-rules", "--help"])
-            (so := root / "so").joinpath("sub").mkdir(parents=True) or (so.chmod(0o111) if agent_sync_rules.sys.platform != "win32" else None)
+            (so := root / "so").joinpath("sub/claude").mkdir(parents=True) or ((so.chmod(0o111), (so / "sub/claude").chmod(0o311)) if agent_sync_rules.sys.platform != "win32" else None)
             try:
                 with mock.patch.object(agent_sync_rules.os, "O_SEARCH", create=True), mock.patch.object(agent_sync_rules.os, "O_EXEC", create=True):
                     (delattr(agent_sync_rules.os, "O_SEARCH"), delattr(agent_sync_rules.os, "O_EXEC")) if agent_sync_rules.sys.platform == "darwin" else None
                     so_rc = _run_cli(["--tools", "claude,grok-bot", "--json"], env={"HOME": str(home), "CLAUDE_CONFIG_DIR": str(so / "sub/claude"), "CODE_MOWER_CONFIG_DIR": str(so / "sub/cfg")})[0]
             finally:
-                so.chmod(0o700) if agent_sync_rules.sys.platform != "win32" else None
+                (so.chmod(0o700), (so / "sub/claude").chmod(0o700)) if agent_sync_rules.sys.platform != "win32" else None
             with mock.patch.object(agent_sync_rules.os.path, "isjunction", side_effect=lambda p: Path(p).name == "real-dir"):
                 junc_err = json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": str(root / "real-dir/sub/cfg")})[1])["error_code"]
-            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code, agent_sync_rules.resolve_state_path(env={"HOME": str(home), "XDG_CONFIG_HOME": "rel/xdg"}), json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": "rel/cfg"})[1])["error_code"], json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": str(root / "link-anc/sub/cfg")})[1])["error_code"], json.loads(_run_cli(["--tools", "antigravity", "--json"], env={"HOME": str(root / "link-anc/sub/home")})[1])["error_code"], junc_err, _run_cli(["--tools", "antigravity", "--json"], env={"HOME": str(home), "CODEX_HOME": "rel/codex"})[0], so_rc, (so / "sub/claude/CLAUDE.md").is_file()), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", 0, True, True, 0, home / ".config/code-mower/agent-rules-state.json", "CONFIG_ERROR", "UNSAFE_PATH", "UNSAFE_PATH", "UNSAFE_PATH", 0, 0, True))
+            dotdot_err = json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": f"{root}/real-dir/../cfg"})[1])["error_code"]
+            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code, agent_sync_rules.resolve_state_path(env={"HOME": str(home), "XDG_CONFIG_HOME": "rel/xdg"}), json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": "rel/cfg"})[1])["error_code"], json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": str(root / "link-anc/sub/cfg")})[1])["error_code"], json.loads(_run_cli(["--tools", "antigravity", "--json"], env={"HOME": str(root / "link-anc/sub/home")})[1])["error_code"], junc_err, dotdot_err, _run_cli(["--tools", "antigravity", "--json"], env={"HOME": str(home), "CODEX_HOME": "rel/codex"})[0], so_rc, (so / "sub/claude/CLAUDE.md").is_file()), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", 0, True, True, 0, home / ".config/code-mower/agent-rules-state.json", "CONFIG_ERROR", "UNSAFE_PATH", "UNSAFE_PATH", "UNSAFE_PATH", "UNSAFE_PATH", 0, 0, True))
