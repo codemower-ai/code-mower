@@ -12,7 +12,7 @@ from typing import Any
 from packaging.version import InvalidVersion, Version
 import yaml
 
-from . import __version__, audit_labeler_lib, audit_limits, audit_publication, builder_lineage, vendor_families
+from . import __version__, audit_labeler_lib, audit_limits, audit_publication, builder_lineage, context_contract, vendor_families
 from .config import load_config
 
 CLOUD_AUDIT_WORKFLOW_PATH, CLOUD_AUDIT_WORKFLOW_TEMPLATE = ".github/workflows/cloud-audit-ubuntu.yml", "templates/workflows/cloud-audit-ubuntu.yml.j2"
@@ -78,6 +78,10 @@ def extract_cloud_audit_lanes(config: Mapping[str, Any] | None = None, *, lanes:
         entries.append({"lane": lane, **({"lane_id": lane_id} if lane_id else {}), "needs_label": str(labels.get("needs") or meta["needs_label"]), "secret_env": meta["secret_env"], "npm_spec": npm_spec, "codex_model": model if lane == "codex" else "", "claude_model": model if lane == "claude" else "", "audit_budget_usd": str(limits.budget_usd), "audit_max_diff_bytes": str(limits.max_diff_bytes), "audit_max_diff_hard_limit_bytes": str(limits.max_diff_hard_limit_bytes)})
     return tuple(entries)
 def render_cloud_audit_workflow(config: Mapping[str, Any] | None = None, *, lanes: Sequence[str] | None = None, package_spec: str | None = None, enabled_var: str = CLOUD_AUDIT_ENABLED_VAR, timeout_minutes: int = DEFAULT_CLOUD_TIMEOUT_MINUTES, python_version: str = DEFAULT_PYTHON_VERSION, codex_model: str | None = None, claude_model: str | None = None, codex_npm_spec: str | None = None, claude_npm_spec: str | None = None, profile_id: str = "") -> str:
+    if (ctx := context_contract.normalize_policy(config.get("context")) if isinstance(config, Mapping) else None) and ctx.get("required"):
+        raise ValueError("cloud-audit-ubuntu does not support context.required=true until audit publication supports context-bound verdicts")
+    if not (isinstance(config, Mapping) and isinstance(pub := config.get("publication"), Mapping) and pub.get("include_structured_findings") is True):
+        raise ValueError("cloud-audit-ubuntu requires publication.include_structured_findings: true in code-mower.yml because ubuntu-latest runners are ephemeral")
     if not isinstance(enabled_var, str) or not _VAR_NAME_RE.fullmatch(enabled_var) or type(timeout_minutes) is not int or not (5 <= timeout_minutes <= 120) or not isinstance(python_version, str) or not _PYTHON_VERSION_RE.fullmatch(python_version) or (profile_id and (len(profile_id) > 128 or any(ord(c) < 32 or c == "\x7f" for c in profile_id))):
         raise ValueError("invalid enabled_var, timeout_minutes (5..120), python_version (>=3.12), or profile_id")
     pinned_spec = _validate_package_spec(package_spec if package_spec is not None else default_cloud_package_spec(config), allow_self_source=_is_self_code_mower_repo(config))
@@ -101,19 +105,21 @@ def validate_cloud_audit_workflow(yaml_text: str, *, enabled_var: str = CLOUD_AU
     req_if = str((jobs.get("request") or {}).get("if") or "")
     errors.extend(msg for frag, msg in (("github.event.pull_request.head.repo.full_name == github.repository", "request job missing same-repo PR guard"), ("github.event.pull_request.base.ref == github.event.repository.default_branch", "request job missing default-branch base guard")) if frag not in req_if)
     errors.extend([] if (jobs.get("audit") or {}).get("name") == "audit (${{ matrix.lane.lane }})" else ["audit job name must match audit_publication source job contract"])
-    return errors + [f"workflow missing required contract element ({frag!r})" for frag in ("code_mower.cloud_audit_lane select-lanes", "code_mower.cloud_audit_lane is-published", '--base-ref "origin/${DEFAULT_BRANCH}"', "mktemp -d", "chmod 700", "code_mower.audit_publication prepare-seal", "Code Mower reviewer seal ${{ steps.prepare_seal.outputs.digest }}", "code_mower.audit_publication submit-staged", "tools/audit_publication.py prepare-label-event", 'gh workflow run "${GATE_WORKFLOW}"') if frag not in yaml_text]
+    return errors + [f"workflow missing required contract element ({frag!r})" for frag in ("code_mower.cloud_audit_lane select-lanes", "code_mower.cloud_audit_lane is-published", '--base-ref "origin/${DEFAULT_BRANCH}"', "mktemp -d", "chmod 700", "steps.submit_staged.outcome == 'success'", "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", "audit-publication-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.lane.lane }}.json", "code_mower.audit_publication prepare-seal", "Code Mower reviewer seal ${{ steps.prepare_seal.outputs.digest }}", "code_mower.audit_publication submit-staged", "tools/audit_publication.py prepare-label-event", 'gh workflow run "${GATE_WORKFLOW}"') if frag not in yaml_text]
 def select_cloud_audit_lanes(candidate_lanes: Sequence[Mapping[str, Any]], *, config: Mapping[str, Any] | None = None, pr_author: str = "", pr_labels: Iterable[str] = (), pr_head_ref: str = "", commit_messages: Iterable[str] = (), requested_lane: str = "", published_lanes: Iterable[str] = (), pr_comments: Sequence[Mapping[str, Any]] | None = None, repo_slug: str = "", pr_number: int | None = None, head_sha: str = "", require_needs_label: bool = True, profile_id: str = "") -> list[dict[str, Any]]:
     cfg = {**dict(config), "merge_authority_excludes_author": True} if isinstance(config, Mapping) else {"merge_authority_excludes_author": True}
     discovered, saw_cloud_cfg = _discover_config_cloud_lanes(config, strict=isinstance(config, Mapping), profile_id=profile_id)
-    if saw_cloud_cfg and not discovered:
+    if saw_cloud_cfg and (not discovered or not (isinstance(pub := config.get("publication"), Mapping) and pub.get("include_structured_findings") is True)):
         return []
     labels_t, head_ref = tuple(str(lbl) for lbl in pr_labels if str(lbl).strip()), pr_head_ref.strip()
     try:
+        if (ctx := context_contract.normalize_policy(config.get("context")) if isinstance(config, Mapping) else None) and ctx.get("required"):
+            return []
         identity = audit_labeler_lib.lineage_identity(cfg)
         for reviewer, accounts in _REVIEWER_FLOOR_ACCOUNTS.items():
             identity = identity.with_reviewer_floor(reviewer, accounts)
         lineage = audit_labeler_lib.lineage_decision(builder_lineage.Target(repo=repo_slug, pr_number=pr_number, branch=head_ref, head_sha=head_sha), identity, audit_labeler_lib.lineage_authorities(cfg), builder_lineage.History(list(pr_comments)), author=pr_author, labels=labels_t, commit_messages=tuple(str(m) for m in commit_messages))[1] if pr_comments is not None else builder_lineage.resolve_identity_only(identity, pr_author, labels_t, head_ref or "main", commit_messages=tuple(str(m) for m in commit_messages))
-    except builder_lineage.ContractError:
+    except (builder_lineage.ContractError, context_contract.ContextError):
         return []
     extra = {low.removeprefix("builder:").strip() for lbl in labels_t if (low := lbl.strip().lower()).startswith("builder:")} | ({head_ref.split("/", 1)[0].strip().lower()} if "/" in head_ref else set()) | {pr_author.strip().lower().removesuffix("[bot]")} - {""}
     done, req, labels_set = {str(x).strip().lower() for x in published_lanes if str(x).strip()}, requested_lane.strip().lower(), set(labels_t)

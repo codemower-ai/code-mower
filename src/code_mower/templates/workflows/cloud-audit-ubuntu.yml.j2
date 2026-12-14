@@ -110,7 +110,8 @@ jobs:
           [ "${rc}" -eq 0 ] || echo "::error::Cloud ${CODE_MOWER_LOCAL_AUDIT_LANE} audit exited ${rc} for PR #${PR_NUMBER} (${PR_HEAD_SHA})."; exit "${rc}"
       - {id: prepare_seal, if: steps.run_audit.outputs.audited == 'true' && steps.run_audit.outputs.staged == 'true', env: {GH_TOKEN: "${{ github.token }}"}, run: '"${RUNNER_TEMP}/cm-venv/bin/python" -m code_mower.audit_publication prepare-seal'}
       - {name: "Code Mower reviewer seal ${{ steps.prepare_seal.outputs.digest }}", if: steps.prepare_seal.outputs.digest != '', run: 'true'}
-      - {if: steps.prepare_seal.outputs.digest != '', env: {GH_TOKEN: "${{ github.token }}"}, run: '"${RUNNER_TEMP}/cm-venv/bin/python" -m code_mower.audit_publication submit-staged'}
+      - {id: submit_staged, if: steps.prepare_seal.outputs.digest != '', env: {GH_TOKEN: "${{ github.token }}"}, run: '"${RUNNER_TEMP}/cm-venv/bin/python" -m code_mower.audit_publication submit-staged'}
+      - {name: Upload sanitized audit publication, if: steps.submit_staged.outcome == 'success', uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9, with: {name: "code-mower-cloud-audit-pr-${{ needs.prepare.outputs.pr_number }}-${{ matrix.lane.lane }}-${{ github.run_id }}-${{ github.run_attempt }}", path: "${{ github.workspace }}/audit-publication-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.lane.lane }}.json", retention-days: 14, if-no-files-found: ignore}}
 
   notify_gate:
     if: vars.__CLOUD_AUDIT_ENABLED_VAR__ == 'true' && github.event_name == 'repository_dispatch' && github.event.action == 'code-mower-local-audit-published' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
