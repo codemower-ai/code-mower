@@ -195,7 +195,7 @@ class ThinProfileTests(unittest.TestCase):
             code_mower_init.apply_init_plan(plan_na, repo_no_app, source_root=ROOT)
             wf_na = repo_no_app / ".github/workflows/code-mower.yml"
             head_na = wf_na.read_text(encoding="utf-8")
-            wf_na.write_text(head_na.replace("actions: read, checks: read, ", "actions: read, "), encoding="utf-8")
+            wf_na.write_text(head_na.replace("reopened, edited, synchronize", "reopened, synchronize").replace("actions: read, checks: read, ", "actions: read, "), encoding="utf-8")
             res, rc = code_mower_upgrade.run_upgrade(repo=repo_no_app, profile="thin", no_actionlint=True)
             self.assertEqual((rc, res.get("preserved_overrides")), (0, []))
             self.assertEqual(wf_na.read_text(encoding="utf-8"), head_na)

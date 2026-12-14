@@ -162,7 +162,7 @@ builder_label="$(
     | jq -r --arg lane "$LANE" '.[$lane] // empty'
 )"
 [ -n "$builder_label" ] || { echo "missing builder label for lane: $LANE" >&2; exit 2; }
-branch_prefixes_json='{"antigravity":["antigravity/"],"claude":["claude/"],"codex":["codex/"],"cursor":["cursor/"],"devin":["devin/"]}'
+branch_prefixes_json='{"antigravity":["antigravity/"],"claude":["claude/"],"codex":["codex/"],"cursor":["cursor/","grok-build/"],"devin":["devin/"]}'
 lane_branch_prefixes_json="$(
   printf '%s\n' "$branch_prefixes_json" \
     | jq -c --arg lane "$LANE" '.[$lane] // []'
@@ -210,8 +210,8 @@ fi
 # this lane's only when at least one of those signals maps to this lane and
 # none maps to another lane; a branch name, including one that merely matches
 # the repository policy, never grants ownership or write authority by itself.
-provenance_labels_json='{"builder:antigravity":"antigravity","builder:claude":"claude","builder:codex":"codex","builder:cursor":"cursor","builder:devin":"devin","builder:gitar":"gitar","builder:grok-bot":"cursor","builder:muse":"muse"}'
-builder_authors_json='{"chatgpt-codex-connector[bot]":"codex","claude[bot]":"claude","cursor[bot]":"cursor","devin-ai-integration":"devin","devin-ai-integration[bot]":"devin","grok-bot[bot]":"cursor"}'
+provenance_labels_json='{"builder:antigravity":"antigravity","builder:claude":"claude","builder:codex":"codex","builder:cursor":"cursor","builder:devin":"devin","builder:gitar":"gitar","builder:grok-bot":"cursor","builder:grok-build":"cursor","builder:muse":"muse"}'
+builder_authors_json='{"chatgpt-codex-connector[bot]":"codex","claude[bot]":"claude","cursor[bot]":"cursor","devin-ai-integration":"devin","devin-ai-integration[bot]":"devin","grok-bot[bot]":"cursor","grok-build[bot]":"cursor"}'
 # shellcheck disable=SC2016  # jq variables are intentionally single-quoted.
 lane_provenance_jq='
   def mapped_lanes:

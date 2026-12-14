@@ -1,7 +1,7 @@
 # Code Mower 1-file thin reusable gate caller workflow (zero tools/*.py mirrors).
 name: Code Mower
 on:
-  pull_request_target: {types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]}
+  pull_request_target: {types: [opened, reopened, edited, synchronize, labeled, unlabeled, ready_for_review]}
   issue_comment: {types: [created, edited, deleted]}
   workflow_run: {workflows: [__WORKFLOW_RUN_WORKFLOWS__], types: [completed]}
   workflow_dispatch:
