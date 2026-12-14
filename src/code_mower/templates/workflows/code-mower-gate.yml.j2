@@ -3,7 +3,7 @@ name: Code Mower gate
 
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]
+    types: [opened, reopened, edited, synchronize, labeled, unlabeled, ready_for_review]
   issue_comment:
     types: [created, edited, deleted]
   workflow_run:
@@ -259,7 +259,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
             echo "::notice::No PR head SHA available for Code Mower gate."
             exit 0
           fi
-          if ! python3 - "${events_file}" "${labels_file}" <<'PY'
+          if ! python3 - "${events_file}" "${labels_file}" "${comments_file}" <<'PY'
           import json, os, subprocess, sys
           from datetime import datetime
           repo, pr_raw, head_sha, override_label = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("PR_NUMBER", ""), os.environ.get("HEAD_SHA", ""), os.environ.get("CODE_MOWER_GATE_OVERRIDE_LABEL", "gate:override")
@@ -269,7 +269,8 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               live_labels = {str(it["name"]) for pg in (raw_labels if isinstance(raw_labels, list) else []) for it in (pg if isinstance(pg, list) else [pg]) if isinstance(it, dict) and it.get("name")}
           except Exception: raise SystemExit(1)
           need_override, (owner, name) = bool(override_label and override_label in live_labels), repo.split("/", 1)
-          item_types = "[LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT]" if need_override else "[HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]"
+          need_checkin_ev = bool(os.environ.get("CODE_MOWER_P2_CAP_JSON", "").strip() and (os.environ.get("CODE_MOWER_OWNER_LABEL", "needs-owner") in live_labels or "CODE_MOWER_P2_OWNER_CHECKIN:" in open(sys.argv[3], encoding="utf-8").read()))
+          item_types = "[LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT]" if (need_override or need_checkin_ev) else "[HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]"
           query = "query($owner: String!, $name: String!, $number: Int!, $before: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { timelineItems(last: 100, before: $before, itemTypes: " + item_types + ") { pageInfo { hasPreviousPage startCursor } nodes { __typename ... on LabeledEvent { createdAt actor { __typename login } label { name } } ... on UnlabeledEvent { createdAt actor { __typename login } label { name } } ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } ... on HeadRefRestoredEvent { createdAt } ... on PullRequestCommit { commit { oid } } } } } } }"
           pages, cursor, found_override, found_head_move, found_rewrite = [], "", not need_override, not need_override, False
           for _ in range(20):
@@ -300,7 +301,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                       found_head_move = found_head_move or bool(head_sha and oid == head_sha)
                       page_events.append({"event": "committed", "sha": oid})
               pages.append(page_events)
-              if not ti["pageInfo"].get("hasPreviousPage") or (found_override and found_head_move and found_rewrite): break
+              if not ti["pageInfo"].get("hasPreviousPage") or (found_override and not need_checkin_ev and found_head_move and found_rewrite): break
               cursor = str(ti["pageInfo"].get("startCursor") or "")
               if not cursor: raise SystemExit(1)
           gql_events = [ev for page in reversed(pages) for ev in page]
@@ -771,7 +772,17 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               )
           )
 
-          if owner_label in labels:
+          raw_p2, bot_checkin_hold = os.environ.get("CODE_MOWER_P2_CAP_JSON", "").strip(), False
+          if raw_p2 and owner_label in labels:
+              try:
+                  try: from tools import p2_gate_bridge as _p2b
+                  except ImportError:
+                      if not os.path.islink("src/code_mower/p2_gate_bridge.py") and os.path.isfile("src/code_mower/p2_gate_bridge.py") and "src" not in sys.path: sys.path.append("src")
+                      from code_mower import p2_gate_bridge as _p2b
+                  _ga = _p2b._resolve_posting_actor_login(app_token_active=os.environ.get("GATE_APP_TOKEN_ACTIVE", "").lower() == "true")
+                  bot_checkin_hold, _ = _p2b.is_bot_p2_checkin_hold(comments, events, head_sha=head_sha, needs_owner_label=owner_label, owner_decision_label=(_p2b.parse_p2_cap_json(raw_p2) or (None, "", None))[1] or "owner-decision", labels=labels, trusted_authors=(_ga,) if _ga else ())
+              except Exception: pass
+          if owner_label in labels and not bot_checkin_hold:
               emit("pending", owner_label + ": waiting on owner")
           elif owner_sitting_label and owner_sitting_label in labels:
               emit("pending", owner_sitting_label + ": waiting on owner")
@@ -799,7 +810,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                               sys.path.append("src")
                           from code_mower import p2_gate_bridge
                       cids = {str(ln.get("id") or ""): d.comment_id for ln in lanes if ln.get("id") and (d := latest_current_verdict_detail(ln)) is not None}
-                      p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=os.environ["GITHUB_REPOSITORY"], pr_number=int(pr_number), head_sha=head_sha, lanes=lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_comment_author, p2_cap_json=raw_p2, decision_authorities=tuple(decision_authorities), current_verdict_comment_ids=cids, gate_context=os.environ.get("CODE_MOWER_GATE_CONTEXT", "code-mower/gate"))
+                      p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=os.environ["GITHUB_REPOSITORY"], pr_number=int(pr_number), head_sha=head_sha, lanes=lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_comment_author, p2_cap_json=raw_p2, decision_authorities=tuple(decision_authorities), current_verdict_comment_ids=cids, gate_context=os.environ.get("CODE_MOWER_GATE_CONTEXT", "code-mower/gate"), needs_owner_label=owner_label, gate_override_label=gate_override_label, pr_base_sha=str(((pr_payload.get("base") or {}).get("sha")) or "") or None, pr_base_ref=str(((pr_payload.get("base") or {}).get("ref")) or "") or None, events=events)
                   except Exception:
                       p2_dec = None
               emit(p2_dec.gate_state, p2_dec.gate_description) if p2_dec is not None else emit("failure", "blocked audit: " + ", ".join(blocked))

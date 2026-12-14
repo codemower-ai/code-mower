@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -193,14 +194,11 @@ _UNSUPPORTED_BRANCH_GLOB_CHARS = frozenset("?[]+\\")
 
 
 def _gha_branches_match(patterns: Sequence[str], target_branch: str) -> bool:
-    def _m(pat: str) -> bool:
-        return bool(re.fullmatch(".*".join(re.escape(s).replace(r"\*", "[^/]*") for s in pat.split("**")), target_branch))
     matched = False
     for raw in patterns:
-        if raw.startswith("!") and (neg := raw[1:]) and _m(neg):
-            matched = False
-        elif not raw.startswith("!") and _m(raw):
-            matched = True
+        neg, pat = raw.startswith("!"), raw[1:] if raw.startswith("!") else raw
+        if pat and re.fullmatch(".*".join(re.escape(s).replace(r"\*", "[^/]*") for s in pat.split("**")), target_branch):
+            matched = not neg
     return matched
 
 
@@ -586,11 +584,10 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
         and isinstance(cs := c.get("check_suite"), Mapping)
         and (sid := _non_bool_int(cs.get("id"))) is not None
     }
+    pr_latest = _latest_by_key([r for r in non_gate_runs if str(r.get("event") or "").strip().lower() == "pull_request" and _run_matches_pr(r, target_pr, expected_base_ref=expected_base_ref)], _workflow_run_key)
     pr_ok_runs = [
-        r for r in latest_runs.values()
+        r for r in pr_latest.values()
         if str(r.get("conclusion") or "").lower() == "success"
-        and str(r.get("event") or "").strip().lower() == "pull_request"
-        and _run_matches_pr(r, target_pr, expected_base_ref=expected_base_ref)
         and (sid := _non_bool_int(r.get("check_suite_id"))) is not None
         and sid in success_actions_suites
     ]
@@ -639,54 +636,41 @@ def _json_or_none(raw: str | None) -> Any:
     except json.JSONDecodeError:
         return None
 
-
 def _extract_file_paths(items: Sequence[Any]) -> tuple[str, ...] | None:
-    if any(not isinstance(it, Mapping) or not isinstance(it.get("filename"), str) or not it["filename"].strip() for it in items):
-        return None
-    return tuple(sorted({fn.strip() for it in items for k in ("filename", "previous_filename") if isinstance(fn := it.get(k), str) and fn.strip()}))
-
+    return None if any(not isinstance(it, Mapping) or not isinstance(it.get("filename"), str) or not it["filename"].strip() for it in items) else tuple(sorted({fn.strip() for it in items for k in ("filename", "previous_filename") if isinstance(fn := it.get(k), str) and fn.strip()}))
 
 def _gh_fetch_pr_refs(repo: str, pr_number: int, *, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> tuple[str, str, str] | None:
-    slug, num = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1)
-    run_cmd = runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None)
-    if (hp := run_cmd([gh_bin, "api", f"repos/{slug}/pulls/{num}"], None, timeout)).returncode != 0 or not isinstance(hd := _json_or_none(hp.stdout or "{}"), Mapping):
+    slug, num, run_cmd = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), (runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None))
+    if (hp := run_cmd([gh_bin, "api", f"repos/{slug}/pulls/{num}"], None, timeout)).returncode != 0 or not isinstance(hd := _json_or_none(hp.stdout), Mapping):
         return None
     h_sha, b_sha, b_ref = str(((hd.get("head") or {}).get("sha")) or "").strip().lower(), str(((hd.get("base") or {}).get("sha")) or "").strip().lower(), str(((hd.get("base") or {}).get("ref")) or "").strip()
     return (h_sha, b_sha, b_ref) if _FULL_SHA_RE.fullmatch(h_sha) and _FULL_SHA_RE.fullmatch(b_sha) else None
 
-
 def _gh_list_pr_files(repo: str, pr_number: int, *, head_sha: str | None = None, base_sha: str | None = None, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> tuple[str, ...] | None:
-    """Return sorted PR changed paths pinned to exact `(base_sha, head_sha)`, or None fail-closed."""
-    slug, num = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1)
-    target_sha, b_sha = (_check_sha(head_sha) if head_sha else None), (_check_sha(base_sha, name="base_sha") if base_sha else None)
-    if b_sha and target_sha and (cmp_p := runner([gh_bin, "api", f"repos/{slug}/compare/{b_sha}...{target_sha}"], None, timeout)).returncode == 0 and isinstance(cmp_d := _json_or_none(cmp_p.stdout or "{}"), Mapping) and isinstance(files := cmp_d.get("files"), list) and len(files) < _COMPARE_FILES_TRUNCATION_LIMIT:
+    slug, num, target_sha, b_sha = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), (_check_sha(head_sha) if head_sha else None), (_check_sha(base_sha, name="base_sha") if base_sha else None)
+    if b_sha and target_sha and (cmp_p := runner([gh_bin, "api", f"repos/{slug}/compare/{b_sha}...{target_sha}"], None, timeout)).returncode == 0 and isinstance(cmp_d := _json_or_none(cmp_p.stdout), Mapping) and isinstance(files := cmp_d.get("files"), list) and len(files) < _COMPARE_FILES_TRUNCATION_LIMIT:
         return _extract_file_paths(files)
     pre_refs = _gh_fetch_pr_refs(slug, num, gh_bin=gh_bin, runner=runner, timeout=timeout) if target_sha else None
-    if (target_sha and (pre_refs is None or pre_refs[0] != target_sha or (b_sha and pre_refs[1] != b_sha))) or (proc := runner([gh_bin, "api", "--paginate", "--slurp", f"repos/{slug}/pulls/{num}/files?per_page=100"], None, timeout)).returncode != 0 or not isinstance(raw := _json_or_none(proc.stdout or "[]"), list):
+    if (target_sha and (pre_refs is None or pre_refs[0] != target_sha or (b_sha and pre_refs[1] != b_sha))) or (proc := runner([gh_bin, "api", "--paginate", "--slurp", f"repos/{slug}/pulls/{num}/files?per_page=100"], None, timeout)).returncode != 0 or not isinstance(raw := _json_or_none(proc.stdout), list):
         return None
     items = [e for page in raw for e in (page if isinstance(page, list) else [page])]
-    if len(items) >= _PR_FILES_TRUNCATION_LIMIT or (target_sha and ((post_refs := _gh_fetch_pr_refs(slug, num, gh_bin=gh_bin, runner=runner, timeout=timeout)) is None or post_refs[:2] != pre_refs[:2])):  # type: ignore[index]
-        return None
-    return _extract_file_paths(items)
-
+    return None if len(items) >= _PR_FILES_TRUNCATION_LIMIT or (target_sha and ((post_refs := _gh_fetch_pr_refs(slug, num, gh_bin=gh_bin, runner=runner, timeout=timeout)) is None or post_refs[:2] != pre_refs[:2])) else _extract_file_paths(items)  # type: ignore[index]
 
 def is_bot_p2_checkin_hold(comments: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, Any]], *, head_sha: str, needs_owner_label: str, owner_decision_label: str, labels: Collection[str], trusted_authors: Collection[str]) -> tuple[bool, bool]:
-    """Return `(is_bot_checkin_hold, checkin_on_current_head)`, correlating timestamps/unlabels so unrelated holds are never bypassed."""
-    trusted_set = _normalize_trusted_authors(trusted_authors)
-    if not needs_owner_label or needs_owner_label not in labels or not owner_decision_label or owner_decision_label not in labels or not trusted_set or not _FULL_SHA_RE.fullmatch(target_sha := head_sha.strip().lower()):
+    if not needs_owner_label or needs_owner_label not in labels or not owner_decision_label or owner_decision_label not in labels or not (trusted_set := _normalize_trusted_authors(trusted_authors)) or not _FULL_SHA_RE.fullmatch(target_sha := head_sha.strip().lower()):
         return False, False
-    last_lbl_actor, last_lbl_ts, last_unlbl_ts = "", (0, 0.0), (0, 0.0)
-    for ev in events:
-        if isinstance(ev, Mapping) and str(((ev.get("label") or {}).get("name")) or "") == needs_owner_label:
-            ev_name, ev_ts = str(ev.get("event") or ""), _parse_timestamp(str(ev.get("created_at") or ev.get("createdAt") or ""))
-            if ev_name == "labeled":
-                last_lbl_actor, last_lbl_ts = str(((ev.get("actor") or {}).get("login")) or "").strip().lower(), ev_ts
-            elif ev_name == "unlabeled" and ev_ts[0] == 1:
-                last_unlbl_ts = max(last_unlbl_ts, ev_ts)
+    lbl_evs = [(str(ev.get("event") or ""), _parse_timestamp(str(ev.get("created_at") or ev.get("createdAt") or "")), str(((ev.get("actor") or {}).get("login")) or "").strip().lower()) for ev in events if isinstance(ev, Mapping) and str(((ev.get("label") or {}).get("name")) or "") == needs_owner_label]
+    last_lbl_actor, last_lbl_ts = next(((act, ts) for en, ts, act in reversed(lbl_evs) if en == "labeled"), ("", (0, 0.0)))
+    last_unlbl_ts = max((ts for en, ts, _ in lbl_evs if en == "unlabeled" and ts[0] == 1), default=(0, 0.0))
     checkins = [(ts[1], sha) for c in comments if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() in trusted_set and (ts := _parse_timestamp(str(c.get("created_at") or c.get("createdAt") or "")))[0] == 1 for sha in _CHECKIN_SHA_RE.findall(str(c.get("body") or ""))]
-    if last_lbl_actor not in trusted_set or last_lbl_ts[0] != 1 or not checkins or not any((last_unlbl_ts[0] != 1 or ts > last_unlbl_ts[1]) and 0.0 <= (last_lbl_ts[1] - ts) <= 60.0 for ts, _ in checkins):
-        return False, False
-    return True, max(checkins, key=lambda x: x[0])[1] == target_sha
+    return (False, False) if last_lbl_actor not in trusted_set or last_lbl_ts[0] != 1 or not checkins or not any((last_unlbl_ts[0] != 1 or ts > last_unlbl_ts[1]) and last_lbl_ts[1] >= ts for ts, _ in checkins) else (True, max(checkins, key=lambda x: x[0])[1] == target_sha)
+
+def _unapplied_checkin_labels(missing: Sequence[str], *, comments: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, Any]] | None, head_sha: str, trusted_authors: Collection[str]) -> list[str]:
+    marker = f"{P2_OWNER_CHECKIN_MARKER_PREFIX} head_sha={head_sha} -->"
+    if not missing or events is None or not (tset := _normalize_trusted_authors(trusted_authors)) or not (c_ts := [ts[1] for c in comments if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() in tset and marker in str(c.get("body") or "") and (ts := _parse_timestamp(str(c.get("created_at") or c.get("createdAt") or "")))[0] == 1]):
+        return []
+    chk_ts = min(c_ts)
+    return [lbl for lbl in missing if not any(isinstance(ev, Mapping) and str(ev.get("event") or "") in {"labeled", "unlabeled"} and str(((ev.get("label") or {}).get("name")) or "") == lbl and ((ets := _parse_timestamp(str(ev.get("created_at") or ev.get("createdAt") or "")))[0] != 1 or ets[1] >= chk_ts) for ev in events)]
 
 
 def _gh_post_pr_comment(repo: str, pr_number: int, body: str, *, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> int | None:
@@ -707,45 +691,24 @@ def _gh_add_pr_label(repo: str, pr_number: int, label: str, *, gh_bin: str = "gh
 def _matching_pr_comments(comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], *, head_sha: str, marker_prefix: str, trusted_authors: Collection[str], followup_issue_ref: str | None = None) -> list[int | None]:
     if not (trusted_set := _normalize_trusted_authors(trusted_authors)):
         return []
-    matches: list[int | None] = []
-    for c in comments:
-        if isinstance(c, FollowupIssueComment):
-            author, body, cid = c.author.strip().lower(), c.body, c.comment_id
-        elif isinstance(c, Mapping):
-            author, body = str(((c.get("user") or {}).get("login")) or "").strip().lower(), str(c.get("body") or "")
-            cid = raw_cid if (raw_cid := _non_bool_int(c.get("id"))) is not None and raw_cid >= 1 else None
-        else:
-            continue
-        if author not in trusted_set or marker_prefix not in body:
-            continue
-        if marker_prefix == P2_CAP_GRADUATION_MARKER_PREFIX:
-            pl = _json_or_none(body.split(marker_prefix, 1)[1].split(" -->", 1)[0].strip())
-            if isinstance(pl, Mapping) and pl.get("head_sha") == head_sha and (followup_issue_ref is None or pl.get("followup_issue") == followup_issue_ref):
-                matches.append(cid)
-        elif f"{marker_prefix} head_sha={head_sha} -->" in body:
-            matches.append(cid)
-    return matches
-
+    entries = [((c.author.strip().lower(), c.body, c.comment_id) if isinstance(c, FollowupIssueComment) else (str(((c.get("user") or {}).get("login")) or "").strip().lower(), str(c.get("body") or ""), raw_cid if (raw_cid := _non_bool_int(c.get("id"))) is not None and raw_cid >= 1 else None)) for c in comments if isinstance(c, (FollowupIssueComment, Mapping))]
+    return [cid for author, body, cid in entries if author in trusted_set and marker_prefix in body and ((isinstance(pl := _json_or_none(body.split(marker_prefix, 1)[1].split(" -->", 1)[0].strip()), Mapping) and pl.get("head_sha") == head_sha and (followup_issue_ref is None or pl.get("followup_issue") == followup_issue_ref)) if marker_prefix == P2_CAP_GRADUATION_MARKER_PREFIX else f"{marker_prefix} head_sha={head_sha} -->" in body)]
 
 def _pr_comment_already_posted(comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], *, head_sha: str, marker_prefix: str, trusted_authors: Collection[str], followup_issue_ref: str | None = None) -> bool:
     return bool(_matching_pr_comments(comments, head_sha=head_sha, marker_prefix=marker_prefix, trusted_authors=trusted_authors, followup_issue_ref=followup_issue_ref))
 
-
 def _post_pr_comment_idempotent(*, repo_slug: str, pr_num: int, body: str, comments: Sequence[Mapping[str, Any]], head_sha: str, marker_prefix: str, trusted_authors: Collection[str], post_fn: Callable[[str, int, str], int | None], list_fn: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None, delete_fn: Callable[[str, int], None] | None = None, followup_issue_ref: str | None = None) -> tuple[bool, int | None]:
-    """Post a PR comment once, pruning race duplicates; return `(newly_posted, posted_id)`."""
     kw = {"head_sha": head_sha, "marker_prefix": marker_prefix, "trusted_authors": trusted_authors, "followup_issue_ref": followup_issue_ref}
     if _pr_comment_already_posted(comments, **kw) or (list_fn is not None and _pr_comment_already_posted(list_fn(repo_slug, pr_num), **kw)):
         return False, None
     posted_id = post_fn(repo_slug, pr_num, body)
     valid_id = posted_id if isinstance(posted_id, int) and not isinstance(posted_id, bool) and posted_id >= 1 else None
     if valid_id is not None and list_fn is not None and delete_fn is not None:
-        try:
+        with contextlib.suppress(Exception):
             winner_ids = [cid for cid in _matching_pr_comments(list_fn(repo_slug, pr_num), **kw) if isinstance(cid, int) and cid >= 1]
             if winner_ids and min(winner_ids) < valid_id:
                 delete_fn(repo_slug, valid_id)
                 return False, None
-        except Exception:
-            pass
     return True, valid_id
 
 
@@ -758,12 +721,9 @@ def evaluate_and_graduate_from_gate(
     check_ci_passed: Callable[[str, str], bool] | None = None, post_pr_comment: Callable[[str, int, str], int | None] | None = None,
     add_pr_label: Callable[[str, int, str], None] | None = None, followup_trusted_authors: Collection[str] | None = None,
     posting_actor_login: str | None = None, app_token_active: bool | None = None, lock_path: str | Path | None = None,
-    needs_owner_label: str | None = None, gate_override_label: str | None = None,
-    pr_changed_files: Sequence[str] | None = None,
-    fetch_pr_files: Callable[[str, int], Sequence[str] | None] | None = None,
-    list_pr_comments: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None,
-    delete_pr_comment: Callable[[str, int], None] | None = None,
-    pr_base_sha: str | None = None, pr_base_ref: str | None = None,
+    needs_owner_label: str | None = None, gate_override_label: str | None = None, pr_changed_files: Sequence[str] | None = None,
+    fetch_pr_files: Callable[[str, int], Sequence[str] | None] | None = None, list_pr_comments: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None,
+    delete_pr_comment: Callable[[str, int], None] | None = None, pr_base_sha: str | None = None, pr_base_ref: str | None = None, events: Sequence[Mapping[str, Any]] | None = None,
 ) -> P2GateDecision | None:
     """Evaluate P2-cap eligibility from live gate state and execute graduation fail-closed."""
     if (parsed := parse_p2_cap_json(p2_cap_json)) is None or parsed[0].p2_round_limit is None:
@@ -875,29 +835,40 @@ def evaluate_and_graduate_from_gate(
             matched_protected = matched_protected_paths(pr_files, cfg.protected_paths)
         except ValueError:
             return None
+    def _refs_ok(*, require_base: bool = True) -> bool:
+        if check_ci_passed is not None or (require_base and not resolved_base_ref):
+            return True
+        lr = _gh_fetch_pr_refs(repo_slug, pr_num)
+        return lr is not None and lr[0] == target_sha and (not require_base or (lr[2] == resolved_base_ref and (not resolved_base_sha or lr[1] == resolved_base_sha)))
     if matched_protected:
-        od_lbl = _check_owner_label(owner_decision_label or "owner-decision")
-        no_lbl = _check_owner_label(needs_owner_label.strip()) if isinstance(needs_owner_label, str) and needs_owner_label.strip() else ""
+        if not _refs_ok(require_base=False):
+            return None
+        od_lbl, no_lbl = _check_owner_label(owner_decision_label or "owner-decision"), (_check_owner_label(needs_owner_label.strip()) if isinstance(needs_owner_label, str) and needs_owner_label.strip() else "")
         raw_ov = os.environ.get("CODE_MOWER_GATE_OVERRIDE_LABEL", "gate:override") if gate_override_label is None else gate_override_label
         ov_lbl = _check_owner_label(raw_ov.strip()) if isinstance(raw_ov, str) and raw_ov.strip() else ""
         checkin_body = format_p2_owner_checkin_comment(repo_slug=repo_slug, pr_number=pr_num, head_sha=target_sha, evaluation=evaluation, protected_paths=matched_protected, owner_decision_label=od_lbl, needs_owner_label=no_lbl, gate_override_label=ov_lbl)
         posted_new, posted_cid = _post_pr_comment_idempotent(repo_slug=repo_slug, pr_num=pr_num, body=checkin_body, comments=comments, head_sha=target_sha, marker_prefix=P2_OWNER_CHECKIN_MARKER_PREFIX, trusted_authors=trusted_grad_authors, post_fn=post_fn, list_fn=list_fn, delete_fn=del_fn)
-        if posted_new:
-            try:
-                for lbl in dict.fromkeys(x for x in (od_lbl, no_lbl) if x and x not in labels):
-                    label_fn(repo_slug, pr_num, lbl)
-            except Exception:
-                if posted_cid is not None and del_fn is not None:
-                    try:
-                        del_fn(repo_slug, posted_cid)
-                    except Exception:
-                        pass
-                raise
+        missing_lbls = [x for x in dict.fromkeys((od_lbl, no_lbl)) if x and x not in labels]
+        to_apply = missing_lbls if posted_new else _unapplied_checkin_labels(missing_lbls, comments=comments, events=events, head_sha=target_sha, trusted_authors=trusted_grad_authors)
+        applied = 0
+        try:
+            for lbl in to_apply:
+                label_fn(repo_slug, pr_num, lbl)
+                applied += 1
+        except Exception:
+            if posted_new and not applied and posted_cid is not None and del_fn is not None:
+                with contextlib.suppress(Exception):
+                    del_fn(repo_slug, posted_cid)
+            raise
         return P2GateDecision("pending", _truncate_desc(f"P2 cap {evaluation.counted_rounds}/{evaluation.limit} reached on protected path; owner check-in required"), "owner_checkin_needed", None, evaluation.counted_rounds, evaluation.limit)
 
+    if not _refs_ok():
+        return None
     current_findings = tuple({it.finding_id: it for lid in sorted(required_ids) for it in current_latest[lid][1][8]}.values())
     result = execute_p2_graduation(evaluation, repo=repo_slug, pr_number=pr_num, head_sha=target_sha, followup_issue_config=cfg.p2_followup_issue, io=grad_io, findings=current_findings, trusted_authors=trusted_grad_authors, lock_path=lock_path)
     if result.action == "graduated" and result.followup_issue_number is not None:
+        if not _refs_ok():
+            return None
         _post_pr_comment_idempotent(repo_slug=repo_slug, pr_num=pr_num, body=result.graduation_comment_body, comments=comments, head_sha=target_sha, marker_prefix=P2_CAP_GRADUATION_MARKER_PREFIX, trusted_authors=trusted_grad_authors, post_fn=post_fn, list_fn=list_fn, delete_fn=del_fn, followup_issue_ref=result.followup_issue_ref)
         return P2GateDecision("success", _truncate_desc(f"P0/P1 clean; P2 cap {evaluation.counted_rounds}/{evaluation.limit} reached (logged to #{result.followup_issue_number})"), "graduated", result.followup_issue_ref, evaluation.counted_rounds, evaluation.limit)
     if result.action == "owner_decision_needed":

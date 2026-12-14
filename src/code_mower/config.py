@@ -177,20 +177,14 @@ def parse_protected_paths(raw: Any, *, field_name: str = "audit.protected_paths"
     except ValueError as exc:
         raise ValueError(f"{field_name}: {exc}") from None
 
-
 def protected_paths_from_config(config: Mapping[str, Any]) -> tuple[str, ...]:
-    if not isinstance(config, Mapping):
-        raise ValueError("config must be a mapping")
-    raw_audit = config.get("audit")
-    if raw_audit is not None and not isinstance(raw_audit, Mapping):
-        raise ValueError("audit must be a mapping")
+    if not isinstance(config, Mapping) or ((raw_audit := config.get("audit")) is not None and not isinstance(raw_audit, Mapping)):
+        raise ValueError("config and audit must be mappings")
     return parse_protected_paths(raw_audit["protected_paths"]) if isinstance(raw_audit, Mapping) and "protected_paths" in raw_audit else DEFAULT_PROTECTED_PATHS
-
 
 def matched_protected_paths(changed_paths: Iterable[str], protected_paths: Iterable[str] = DEFAULT_PROTECTED_PATHS) -> tuple[str, ...]:
     """Return sorted changed paths matching any repo-root-anchored protected path rule."""
-    rules = parse_protected_paths(tuple(protected_paths), field_name="protected_paths")
-    if not rules:
+    if not (rules := parse_protected_paths(tuple(protected_paths), field_name="protected_paths")):
         return ()
     norms = [policy_profiles._normalize_changed_path(p) for p in changed_paths]
     if any(n is None for n in norms):

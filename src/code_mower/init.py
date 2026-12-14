@@ -1816,33 +1816,23 @@ def _fix_round_rules(
 
 
 def _default_branches_from_config(config: Mapping[str, Any] | None) -> tuple[str, ...]:
-    if not isinstance(config, Mapping) or not isinstance(repos := config.get("repositories"), list):
-        return ("main",)
-    branches = [b.strip() for r in repos if isinstance(r, Mapping) and isinstance(b := r.get("default_branch"), str) and b.strip()]
-    return tuple(dict.fromkeys(branches)) or ("main",)
+    repos = config.get("repositories") if isinstance(config, Mapping) else None
+    return tuple(dict.fromkeys(b.strip() for r in (repos if isinstance(repos, list) else ()) if isinstance(r, Mapping) and isinstance(b := r.get("default_branch"), str) and b.strip())) or ("main",)
 
 
 def _extract_pr_branch_patterns(pr_cfg: Mapping[str, Any]) -> tuple[str, ...] | None:
-    """Return ordered GitHub Actions branch patterns for branch-only `pull_request` config, or None if path-filtered/unsupported."""
     from .p2_gate_bridge import _UNSUPPORTED_BRANCH_GLOB_CHARS
-    if set(pr_cfg) - {"types", "branches", "branches-ignore"}:
+    if (set(pr_cfg) - {"types", "branches", "branches-ignore"}) or ((rt := pr_cfg.get("types")) is not None and (not isinstance(raw_types := ([rt] if isinstance(rt, str) else rt), list) or not {"opened", "synchronize"}.issubset({t.strip().lower() for t in raw_types if isinstance(t, str)}))):
         return None
-    if (rt := pr_cfg.get("types")) is not None:
-        raw_types = [rt] if isinstance(rt, str) else rt
-        if not isinstance(raw_types, list) or not {"opened", "synchronize"}.issubset({t.strip().lower() for t in raw_types if isinstance(t, str)}):
-            return None
     has_b, has_bi = pr_cfg.get("branches") is not None, pr_cfg.get("branches-ignore") is not None
     if not has_b and not has_bi:
         return ()
-    if has_b and has_bi:
-        return None
     raw = pr_cfg["branches"] if has_b else pr_cfg["branches-ignore"]
     items = [raw] if isinstance(raw, str) else raw
-    if not isinstance(items, list) or not items or any(not isinstance(x, str) or not (p := x.strip()) or p == "!" or any(c in _UNSUPPORTED_BRANCH_GLOB_CHARS for c in p) for x in items):
+    if (has_b and has_bi) or not isinstance(items, list) or not items or any(not isinstance(x, str) or not (p := x.strip()) or p == "!" or any(c in _UNSUPPORTED_BRANCH_GLOB_CHARS for c in p) for x in items):
         return None
     pats = [x.strip() for x in items]
     return tuple(pats) if has_b else ("**", *(p[1:] if p.startswith("!") else f"!{p}" for p in pats))
-
 
 def _is_unconditional_pr_trigger(on_val: Any, *, default_branches: Sequence[str] = ("main",)) -> bool:
     if on_val == "pull_request" or (isinstance(on_val, list) and "pull_request" in on_val):
@@ -1856,7 +1846,6 @@ def _is_unconditional_pr_trigger(on_val: Any, *, default_branches: Sequence[str]
     from .p2_gate_bridge import _gha_branches_match
     return not pats or (bool(default_branches) and all(_gha_branches_match(pats, b) for b in default_branches))
 
-
 def _load_workflow_on(path: Path) -> Any:
     try:
         parsed = None if (path.is_symlink() or not path.is_file()) else yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -1864,26 +1853,12 @@ def _load_workflow_on(path: Path) -> Any:
         return None
     return (parsed.get("on") if "on" in parsed else parsed.get(True)) if isinstance(parsed, Mapping) else None
 
-
 def _uses_pr_ci_branch_filter(repo_root: str | Path | None, req_pr_paths: Sequence[str]) -> bool:
-    for rel in req_pr_paths if repo_root is not None else ():
-        on_val = _load_workflow_on(Path(repo_root) / rel)
-        if isinstance(on_val, Mapping) and isinstance(pr_cfg := on_val.get("pull_request"), Mapping) and (pr_cfg.get("branches") is not None or pr_cfg.get("branches-ignore") is not None):
-            return True
-    return False
-
+    return any(isinstance(ov := _load_workflow_on(Path(repo_root) / rel), Mapping) and isinstance(pc := ov.get("pull_request"), Mapping) and (pc.get("branches") is not None or pc.get("branches-ignore") is not None) for rel in (req_pr_paths if repo_root is not None else ()))
 
 def _has_push_ci_workflows(repo_root: str | Path | None) -> bool:
-    if repo_root is None or not (wf_dir := Path(repo_root) / ".github" / "workflows").is_dir():
-        return False
     from .p2_gate_bridge import _is_auxiliary_code_mower_workflow_filename
-    for path in sorted(wf_dir.iterdir()):
-        if path.suffix.lower() not in {".yml", ".yaml"} or _is_auxiliary_code_mower_workflow_filename(path.name):
-            continue
-        on_val = _load_workflow_on(path)
-        if on_val == "push" or (isinstance(on_val, list) and "push" in on_val) or (isinstance(on_val, Mapping) and "push" in on_val and (not isinstance(pc := on_val["push"], Mapping) or not (("tags" in pc or "tags-ignore" in pc) and not ("branches" in pc or "branches-ignore" in pc)))):
-            return True
-    return False
+    return repo_root is not None and (wf_dir := Path(repo_root) / ".github" / "workflows").is_dir() and any(path.suffix.lower() in {".yml", ".yaml"} and not _is_auxiliary_code_mower_workflow_filename(path.name) and ((ov := _load_workflow_on(path)) == "push" or (isinstance(ov, list) and "push" in ov) or (isinstance(ov, Mapping) and "push" in ov and (not isinstance(pc := ov["push"], Mapping) or not ("tags" in pc and not ("branches" in pc or "branches-ignore" in pc))))) for path in sorted(wf_dir.iterdir()))
 
 
 def _discover_pr_ci_workflows(repo_root: str | Path | None, *, unconditional_only: bool = False, return_paths: bool = False, legacy_v1110: bool = False, legacy_ref_strip: bool = False, default_branches: Sequence[str] = ("main",)) -> tuple[str, ...]:

@@ -1296,13 +1296,13 @@ def _normalize_run_script(text: str) -> str:
     return "\n".join(lines)
 
 
-@functools.lru_cache(maxsize=1)
-def _canonical_standalone_gate_run_scripts() -> frozenset[str]:
+@functools.lru_cache(maxsize=16)
+def _canonical_standalone_gate_run_scripts(raw_override: str | None = None) -> frozenset[str]:
     import yaml
 
     template_path = Path(__file__).resolve().parent / "templates" / "workflows" / "code-mower-gate.yml.j2"
     try:
-        raw = template_path.read_text(encoding="utf-8")
+        raw = template_path.read_text(encoding="utf-8") if raw_override is None else raw_override
     except (OSError, UnicodeDecodeError):
         return frozenset()
     cleaned = (
@@ -1328,6 +1328,11 @@ def _canonical_standalone_gate_run_scripts() -> frozenset[str]:
                 norm = _normalize_run_script(step["run"])
                 if norm:
                     scripts.add(norm)
+    if raw_override is None:
+        from . import upgrade as cm_upgrade
+        pkg_root = Path(__file__).resolve().parent
+        for _, prior in cm_upgrade._reconstruct_prior_workflow_templates("code-mower-gate.yml.j2", raw, cm_upgrade._load_workflow_baselines(pkg_root, pkg_root)):
+            scripts.update(_canonical_standalone_gate_run_scripts(prior))
     return frozenset(scripts)
 
 
