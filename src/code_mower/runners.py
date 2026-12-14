@@ -704,26 +704,25 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
         return min(cap, rem)
 
     if not dry_run:
-        return _run_locked_venv_upgrade(resolved_venv, _rem_timeout, lambda: _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout), readonly_fallback=lambda: _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout), py_bin=py_bin)
+        return _run_locked_venv_upgrade(resolved_venv, _rem_timeout, lambda: _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout), readonly_fallback=lambda: _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout))
     return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
 
 
-def _venv_lock_path(venv_path: Path, py_bin: Path | None = None) -> Path:
-    py_glob = f"python{m.group(1)}" if (py_bin is not None and (m := re.fullmatch(r"python(\d+\.\d+)", py_bin.name))) else "python*"
-    dirs = sorted({Path(os.path.realpath(str(p))) for pat in (f"lib/{py_glob}/site-packages", f"lib64/{py_glob}/site-packages", "Lib/site-packages", "lib/pypy*/site-packages") for p in venv_path.glob(pat) if p.is_dir()})
+def _venv_lock_path(venv_path: Path) -> Path:
+    dirs = sorted({Path(os.path.realpath(str(p))) for pat in ("lib/python*/site-packages", "lib64/python*/site-packages", "Lib/site-packages", "lib/pypy*/site-packages") for p in venv_path.glob(pat) if p.is_dir()})
     return (dirs[0] if len(dirs) == 1 else venv_path) / ".code-mower-upgrade.lock"
 
 
 @contextmanager
-def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float, py_bin: Path | None = None) -> Iterator[None]:
-    with file_locks.exclusive_file_lock(_venv_lock_path(venv_path, py_bin=py_bin), timeout_seconds=timeout_seconds):
+def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float) -> Iterator[None]:
+    with file_locks.exclusive_file_lock(_venv_lock_path(venv_path), timeout_seconds=timeout_seconds):
         yield
 
 
-def _run_locked_venv_upgrade(resolved_venv: Path, rem_timeout: Callable[[float], float], fn: Callable[[], dict[str, Any]], *, readonly_fallback: Callable[[], dict[str, Any]], py_bin: Path | None = None) -> dict[str, Any]:
+def _run_locked_venv_upgrade(resolved_venv: Path, rem_timeout: Callable[[float], float], fn: Callable[[], dict[str, Any]], *, readonly_fallback: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     with ExitStack() as lock_stack:
         try:
-            lock_stack.enter_context(_venv_upgrade_lock(resolved_venv, timeout_seconds=rem_timeout(UPGRADE_TIMEOUT), py_bin=py_bin))
+            lock_stack.enter_context(_venv_upgrade_lock(resolved_venv, timeout_seconds=rem_timeout(UPGRADE_TIMEOUT)))
         except (file_locks.FileLockError, OSError) as exc:
             if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS} and (ro := readonly_fallback()).get("update_available") is not True:
                 if ro.get("ok") is True and ro.get("update_available") is False:

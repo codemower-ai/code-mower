@@ -641,7 +641,7 @@ def run_self_update(
     try:
         from . import runners as _runners
 
-        with (_runners._venv_upgrade_lock(cli_venv, timeout_seconds=INSTALLER_TIMEOUT, py_bin=Path(info.executable)) if cli_locked else ExitStack()):
+        with (_runners._venv_upgrade_lock(cli_venv, timeout_seconds=INSTALLER_TIMEOUT) if cli_locked else ExitStack()):
             if cli_locked and validated is None:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
                     raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv}; pass --version {target} to pin explicitly")
