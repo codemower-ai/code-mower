@@ -404,7 +404,6 @@ class GateAutomergeBehaviorTests(unittest.TestCase):
             self.assertIn("state=failure", fail_status, fail_calls)
             self.assertNotIn("state=success", fail_status, fail_calls)
             self.assertIn("Auto-merge requires label code-mower:auto-merge", fail_status, fail_calls)
-
             # 2b. Unset CODE_MOWER_GATE_AUTOMERGE_TOKEN holds pending (never red on green PR, never downgrades failure).
             for cur_state, want_state, want_desc in (("success", "state=pending", "Auto-merge requires label code-mower:auto-merge"), ("failure", "state=failure", "blocked audit: Codex")):
                 order_log.unlink(missing_ok=True)
