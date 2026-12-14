@@ -9198,12 +9198,13 @@ class CliServerAndPackagingTests(unittest.TestCase):
             {"name": n, "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}
             for n in ("clear-stale", "clear-stale-on-push", "audit-label-cleanup", "gate-health", "antigravity-shadow", "prepare shadow audit", "shadow audit (antigravity)", "code-mower-agent-pr-labeler", "codex-clear-stale", "publish Code Mower gate status")
         ]
-        server.set_checks("acme/widget", SHA_A, [{"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}])
+        server.set_checks("acme/widget", SHA_A, [{"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
         server.add_attested_audit("acme/widget", SHA_A, lane="claude")
         cfg = _make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=True, app_slug="code-mower-app")
         prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
         cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
         rec = Reconciler(cli, clock=server.clock, owner_logins=("repo-owner",))
+        # Unverified passing housekeeping check must NEVER satisfy affirmative CI evidence.
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_missing",))
         # Unverified pending or failing housekeeping check must NOT be suppressed; verified Code Mower workflow IS ignored.
         server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}}])

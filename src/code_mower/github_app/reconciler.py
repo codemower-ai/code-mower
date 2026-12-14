@@ -238,7 +238,6 @@ _PUBLICATION_WORKFLOW_LINE_RE = re.compile(
     + r"`\s*at\s*`([0-9a-f]{40})`"
 )
 _MAX_PUBLICATION_RUNS_PER_PR = 5
-_MAX_HOUSEKEEPING_WORKFLOW_RUNS_PER_PR = 50
 GITHUB_PULL_FILES_API_CAP = 3000
 NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
 PASSING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -1479,7 +1478,12 @@ def _evaluate_metadata_gate_core(
         elif conclusion in FAILING_CHECK_CONCLUSIONS:
             failing_checks.append(name or "check")
         elif conclusion in PASSING_CHECK_CONCLUSIONS:
-            passing_checks.append(name or "check")
+            slug_l = str(app_slug or "").strip().lower()
+            if not (
+                (not slug_l or slug_l == "github-actions")
+                and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None
+            ):
+                passing_checks.append(name or "check")
         else:
             # Fail closed on unrecognized/missing conclusions rather than treating as green.
             pending_checks.append(name or "check")
@@ -2731,6 +2735,11 @@ class Reconciler:
                     continue
                 if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(str(run.get("name") or "").strip().lower()) is None:
                     continue
+                # Passing housekeeping checks are excluded from affirmative CI without needing workflow lookup.
+                run_st = str(run.get("status") or "").lower()
+                run_conc = str(run.get("conclusion") or "").lower()
+                if run_st == "completed" and run_conc in PASSING_CHECK_CONCLUSIONS:
+                    continue
                 m = _ACTIONS_RUN_URL_RE.search(str(run.get("details_url") or run.get("html_url") or ""))
                 if not m:
                     continue
@@ -2738,23 +2747,20 @@ class Reconciler:
                 if rid not in seen_hk_ids:
                     seen_hk_ids.add(rid)
                     hk_run_ids.append(rid)
-            if len(hk_run_ids) > _MAX_HOUSEKEEPING_WORKFLOW_RUNS_PER_PR:
-                raise GitHubAPIError(
-                    "GET", f"/repos/{slug}/actions/runs", 502,
-                    f"housekeeping workflow run count exceeded cap ({_MAX_HOUSEKEEPING_WORKFLOW_RUNS_PER_PR})",
-                )
             touched_workflow_paths = {
                 path.replace("\\", "/").lstrip("/").lower()
                 for entry in (changed_files or ())
                 for path in ((entry.filename, entry.previous_filename) if entry.previous_filename else (entry.filename,))
             }
             for rid in hk_run_ids:
-                try:
-                    wf = self._client.get_workflow_run(slug, rid)
-                except GitHubAPIError as exc:
-                    if exc.status == 404:
-                        continue
-                    raise
+                wf = publication_runs.get(rid)
+                if wf is None:
+                    try:
+                        wf = self._client.get_workflow_run(slug, rid)
+                    except GitHubAPIError as exc:
+                        if exc.status == 404:
+                            continue
+                        raise
                 wf_repo = wf.get("repository")
                 wf_head_repo = wf.get("head_repository")
                 wf_repo_ok = not isinstance(wf_repo, Mapping) or (
