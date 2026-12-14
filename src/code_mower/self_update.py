@@ -380,8 +380,7 @@ def _verify_installed_version(
 def _validate_remote_path(flag: str, raw: str | Path | None) -> str | None:
     if raw is None:
         return None
-    val = str(raw)
-    if not val or val != val.strip() or val.startswith("-") or any(c in val for c in ("\x00", "\r", "\n")):
+    if not (val := str(raw)) or val != val.strip() or val.startswith("-") or any(c in val for c in ("\x00", "\r", "\n")):
         raise SelfUpdateError(f"invalid {flag}: {raw!r}")
     return val
 
@@ -473,15 +472,13 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
             if _pending_out is not None:
                 from . import agent_sync_rules as _agent_sync_rules
 
-                tmp_cfg = tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))
                 try:
+                    tmp_cfg = tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))
                     real_sp = _agent_sync_rules.resolve_state_path(env=probe_env, home=home)
-                    if _lock_stack is not None:
-                        _lock_stack.enter_context(_agent_sync_rules._sync_lock(real_sp.parent / _agent_sync_rules.LOCK_FILENAME))
-                    if existing_hashes := _agent_sync_rules._read_hosted_state(real_sp, lock=_lock_stack is None):
-                        _agent_sync_rules._write_state_json(Path(tmp_cfg) / _agent_sync_rules.STATE_FILENAME, existing_hashes)
-                except _agent_sync_rules.AgentSyncError as exc:
-                    return err_rep(exc.message, exc.code)
+                    _lock_stack.enter_context(_agent_sync_rules._sync_lock(real_sp.parent / _agent_sync_rules.LOCK_FILENAME)) if _lock_stack is not None else None
+                    _agent_sync_rules._write_state_json(Path(tmp_cfg) / _agent_sync_rules.STATE_FILENAME, existing_hashes) if (existing_hashes := _agent_sync_rules._read_hosted_state(real_sp, lock=_lock_stack is None)) else None
+                except (_agent_sync_rules.AgentSyncError, OSError) as exc:
+                    return err_rep(str(exc), getattr(exc, "code", None))
                 probe_env["CODE_MOWER_CONFIG_DIR"] = tmp_cfg
             try:
                 proc = (subprocess.run if run is None else run)(argv, shell=False, capture_output=True, text=True, check=False, timeout=30.0, env=probe_env, **({"cwd": str(global_cwd)} if global_cwd is not None else {}))
@@ -491,8 +488,7 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
         with suppress(json.JSONDecodeError):
             parsed = json.loads(proc.stdout or "")
         if isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
-            if proc.returncode == 0 and _pending_out is not None:
-                _pending_out.update({str(r["state_key"]): str(r["sha256"]) for r in parsed["results"] if isinstance(r, Mapping) and r.get("kind") == "hosted" and r.get("changed") and r.get("state_key") and r.get("sha256")})
+            _pending_out.update({str(r["state_key"]): str(r["sha256"]) for r in parsed["results"] if isinstance(r, Mapping) and r.get("kind") == "hosted" and r.get("changed") and r.get("state_key") and r.get("sha256")}) if (proc.returncode == 0 and _pending_out is not None) else None
             return _summarize_sync_rules_payload(parsed, rc=proc.returncode, check=False, dry_run=False)
         if isinstance(parsed, dict) and (parsed.get("message") or parsed.get("error")):
             return err_rep(str(parsed.get("message") or parsed.get("error")), parsed.get("error_code"))
@@ -511,6 +507,13 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
     return stage
 
 
+def _version_differs(raw: Any, tgt_v: Any) -> bool:
+    try:
+        return not isinstance(raw, str) or not raw or _parse_version(raw) != tgt_v
+    except ValueError:
+        return True
+
+
 def _run_runners_host_stage(*, host: str, target: str, check: bool, dry_run: bool, allow_downgrade: bool, runners_root: str | None, runners_venv_path: str | None, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None, cli_version: str | None = None) -> dict[str, Any]:
     from . import runners as _runners
 
@@ -523,7 +526,23 @@ def _run_runners_host_stage(*, host: str, target: str, check: bool, dry_run: boo
         return {"ok": False, "status": "error", "host": host, "target": target, "dry_run": dry_run, "error": msg}
     if res.get("ok") is not True:
         return {**res, "ok": False, "host": res.get("host") or host, "target": res.get("target") or target, "status": res.get("status") or "error", "error": str(res.get("error") or f"remote runner upgrade failed on {host}")}
-    remote_avail = bool(res["update_available"]) if "update_available" in res else ((_parse_version(res["before_version"]) != _parse_version(eff_target) if allow_downgrade else _parse_version(res["before_version"]) < _parse_version(eff_target)) if isinstance(res.get("before_version"), str) and res.get("before_version") else bool(res.get("commands")))
+    if "update_available" in res:
+        remote_avail = bool(res["update_available"])
+    elif isinstance(bv := res.get("before_version"), str) and bv:
+        tgt_v, remote_avail = _parse_version(eff_target), True
+        with suppress(ValueError):
+            remote_avail = (_parse_version(bv) != tgt_v) if allow_downgrade else (_parse_version(bv) < tgt_v)
+        if not remote_avail and allow_downgrade and (check or dry_run or cli_ahead):
+            try:
+                st = _runners.run_runners_status(host=host, runners_dir=runners_root, venv_path=runners_venv_path, run=run, env=env, home=home)
+            except _runners.RunnerError as exc:
+                return {"ok": False, "status": "error", "host": host, "target": target, "dry_run": dry_run, "error": str(exc)}
+            if st.get("ok") is not True:
+                return {"ok": False, "status": str(st.get("status") or "error"), "host": st.get("host") or host, "target": target, "dry_run": dry_run, "error": str(st.get("error") or f"remote runner status failed on {host}")}
+            vers = (st.get("venv_version"), *(r.get("venv_version") for r in (st.get("runners") or ()) if isinstance(r, Mapping) and r.get("code_mower_runner", True) and "venv_version" in r and not r.get("uses_different_venv")))
+            remote_avail = any(_version_differs(v, tgt_v) for v in vers)
+    else:
+        remote_avail = bool(res.get("commands"))
     if cli_ahead:
         if remote_avail:
             return {**res, "ok": False, "status": "version_mismatch", "target": cli_version, "pypi_version": target, "dry_run": dry_run, "update_available": True, "error": f"installed CLI ({cli_version}) is ahead of PyPI latest ({target}) while remote runner host {host} is at {res.get('before_version') or 'missing'}; PyPI cannot synchronize remote runners to {cli_version} — pass `--version {target}` to pin explicitly"}
@@ -703,9 +722,7 @@ def _emit_with_hosted_state(report: dict[str, Any], pending: dict[str, str], *, 
     try:
         _agent_sync_rules._persist_hosted_updates(sp, pending, before_commit=emit_text, _locked=True)
     except _agent_sync_rules.AgentSyncError as exc:
-        emit_text() if not emitted[0] else None
-        print(f"error: {exc.message}", file=sys.stderr)
-        return 1
+        return (emit_text() if not emitted[0] else None, print(f"error: {exc.message}", file=sys.stderr), 1)[2]
     return 0 if report["ok"] else 1
 
 

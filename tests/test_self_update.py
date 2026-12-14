@@ -17,7 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from code_mower import cli, runners, self_update
+from code_mower import agent_sync_rules, cli, runners, self_update
 
 _FILE = [{"url": "https://files.pythonhosted.org/packages/code_mower.whl", "yanked": False}]
 
@@ -42,9 +42,10 @@ class SelfUpdateTests(unittest.TestCase):
         self.addCleanup(p.stop)
         for k in ("CODE_MOWER_RUNNER_VENV", "CODEX_AUDIT_VENV_PATH", "CODE_MOWER_PYTHON", "CODE_MOWER_CONFIG_DIR", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CODE_MOWER_LOCAL_AUDIT_LANE"):
             os.environ.pop(k, None)
-        sp = mock.patch.object(runners, "SYSTEM_SYSTEMD_DIR", Path(self._tmp_home.name) / "etc-systemd")
-        sp.start()
-        self.addCleanup(sp.stop)
+        for mod in (runners, agent_sync_rules):
+            sp = mock.patch.object(mod, "SYSTEM_SYSTEMD_DIR", Path(self._tmp_home.name) / "etc-systemd")
+            sp.start()
+            self.addCleanup(sp.stop)
 
     def test_detect_installation_methods_and_markers(self) -> None:
         det = self_update.detect_installation
@@ -429,6 +430,10 @@ class SelfUpdateTests(unittest.TestCase):
             # Empty runner venv (no dist-info + No module named 'code_mower') bootstraps cleanly under --no-downgrade
             empty_dr = runners.upgrade_runner_venv(venv_path=rv, target="1.9.0", dry_run=True, allow_downgrade=False, home=root, env={"HOME": str(root)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", "No module named 'code_mower'\n"))
             self.assertEqual((empty_dr["ok"], empty_dr["status"], empty_dr["update_available"]), (True, "dry_run", True))
+            # Already-current read-only runner venv succeeds without needing write access for the lock file
+            with mock.patch.object(runners.file_locks, "exclusive_file_lock", side_effect=PermissionError(13, "read-only")):
+                ro_ok = runners.upgrade_runner_venv(venv_path=rv, target="1.9.0", allow_downgrade=False, home=root, env={"HOME": str(root)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""))
+            self.assertEqual((ro_ok["ok"], ro_ok["status"]), (True, "up_to_date"))
             old_cli_calls: list[str] = []
             old_cli = self_update.run_self_update(current_version="1.9.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_190, env={"HOME": str(root)}, home=root, runners_host="mini.example", run=lambda argv, **_kw: (old_cli_calls.append(argv[-1]), subprocess.CompletedProcess(argv, 2, "", "error: unrecognized arguments: --no-downgrade\n"))[1])
             self.assertEqual((old_cli["ok"], old_cli["status"], len(old_cli_calls), "does not support --no-downgrade" in old_cli["error"]), (False, "runners_host_failed", 1, True))
@@ -472,6 +477,5 @@ class SelfUpdateTests(unittest.TestCase):
             for bad_args in (["--runners-user", "ops"], ["--runners-root", "/opt/runners"], ["--runners-host", "ops@mini.example", "--runners-user", "ops"], ["--runners-host=-oProxyCommand=evil"], ["--runners-host", "mini.example", "--runners-user=-evil"], ["--runners-host", "mini.example", "--runners-root=-bad"]):
                 j_out = io.StringIO()
                 with mock.patch.object(self_update.urllib.request, "urlopen", no_pypi), redirect_stdout(j_out):
-                    self.assertEqual(cli.main(["self-update", *bad_args, "--json"]), 1, bad_args)
-                self.assertEqual(json.loads(j_out.getvalue())["status"], "error")
+                    self.assertEqual((cli.main(["self-update", *bad_args, "--json"]), json.loads(j_out.getvalue())["status"]), (1, "error"), bad_args)
             no_pypi.assert_not_called()

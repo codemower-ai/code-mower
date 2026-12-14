@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import getpass
 import json
 import os
@@ -646,15 +647,15 @@ def check_runner_venv_update(venv_path: Path, *, target: str, allow_downgrade: b
     failing = [v for v in versions.values() if not _ver_ok(v)]
     ahead = {p_str: v for p_str, v in versions.items() if not allow_downgrade and validated_target and v is not None and _parse_version(v) > _parse_version(validated_target)}
     avail = bool(failing)
-    if not avail and ahead:
+    if ahead:
         max_ahead = max(ahead.values(), key=_parse_version)
         return {
             "ok": False,
             "status": "ahead_of_target",
             "venv_path": str(venv_path),
-            "current_version": max_ahead,
+            "current_version": max_ahead if not avail else (None if any(v is None for v in failing) else min((v for v in failing if v is not None), key=_parse_version)),
             "target_version": validated_target or target,
-            "update_available": False,
+            "update_available": avail,
             "version_drift": True,
             "ahead_interpreters": ahead,
             "error": f"runner venv ({max_ahead}) is ahead of target ({validated_target or target}); pass --version {validated_target or target} to pin explicitly or --skip-runner-venv",
@@ -697,15 +698,19 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
         return min(cap, rem)
 
     if not dry_run:
-        return _run_locked_venv_upgrade(resolved_venv, _rem_timeout, lambda: _execute_local_venv_upgrade(resolved_venv, validated_target, dry_run, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout))
-    return _execute_local_venv_upgrade(resolved_venv, validated_target, dry_run, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
+        return _run_locked_venv_upgrade(resolved_venv, _rem_timeout, lambda: _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout), readonly_fallback=lambda: _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout))
+    return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
 
 
-def _run_locked_venv_upgrade(resolved_venv: Path, rem_timeout: Callable[[float], float], fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+def _run_locked_venv_upgrade(resolved_venv: Path, rem_timeout: Callable[[float], float], fn: Callable[[], dict[str, Any]], *, readonly_fallback: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     try:
         with file_locks.exclusive_file_lock(resolved_venv / ".code-mower-upgrade.lock", timeout_seconds=rem_timeout(UPGRADE_TIMEOUT)):
             return fn()
     except (file_locks.FileLockError, OSError) as exc:
+        if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
+            ro = readonly_fallback()
+            if ro.get("ok") is True and ro.get("update_available") is False:
+                return {**ro, "dry_run": False, "status": "up_to_date", "after_version": ro.get("before_version"), "command": None, "commands": []}
         raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
 
 
@@ -733,7 +738,8 @@ def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | Non
     if dry_run:
         if not allow_downgrade and ahead_before:
             max_ahead = max(ahead_before.values(), key=_parse_version)
-            return {**base, "ok": False, "status": "ahead_of_target", "after_version": max_ahead, "command": None if already_satisfied else cmds[0], "commands": [] if already_satisfied else cmds, "update_available": not already_satisfied, "version_drift": True, "ahead_interpreters": ahead_before, "error": f"runner venv ({max_ahead}) is ahead of target ({validated_target}); refusing implicit downgrade — pass --version {validated_target} to pin explicitly or --skip-runner-venv"}
+            err = f"runner venv ({max_ahead}) is ahead of target ({validated_target}); refusing implicit downgrade — pass --version {validated_target} to pin explicitly or --skip-runner-venv" if already_satisfied else f"runner venv still has interpreter(s) ahead of target ({validated_target}): {max_ahead}; apply would upgrade behind interpreter(s) and still report ahead_of_target — pass --version {validated_target} to pin explicitly or --skip-runner-venv"
+            return {**base, "ok": False, "status": "ahead_of_target", "after_version": max_ahead if already_satisfied else None, "command": None if already_satisfied else cmds[0], "commands": [] if already_satisfied else cmds, "update_available": not already_satisfied, "version_drift": True, "ahead_interpreters": ahead_before, "error": err}
         return {**base, "ok": True, "status": "dry_run", "command": None if already_satisfied else cmds[0], "commands": [] if already_satisfied else cmds, "update_available": not already_satisfied}
     if already_satisfied:
         if ahead_before:
