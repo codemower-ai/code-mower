@@ -37,7 +37,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from .. import audit_publication, pr_budget
+from .. import audit_publication, pr_budget, vendor_families
 from ..participants import ALIASES as PARTICIPANT_ALIASES
 from ..provider_registry import REFERENCE_PROVIDERS
 from .auth import (
@@ -170,70 +170,15 @@ RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
 
 
 def _build_canonical_lane_aliases() -> dict[str, str]:
-    """Derive canonical provider/lane aliases from repository provider_registry + participants."""
+    """Derive canonical provider/lane aliases from vendor_families + provider_registry + participants."""
 
-    explicit: dict[str, str] = {
-        "claude-audit": "claude",
-        "claude-review": "claude",
-        "claude-code": "claude",
-        "claude-cli": "claude",
-        "codex-audit": "codex",
-        "codex-review": "codex",
-        "codex-cli": "codex",
-        "devin-cli": "devin",
-        "devin-cloud": "devin",
-        "devin-api-v3": "devin",
-        "devin-audit": "devin",
-        "gemini-cli": "gemini",
-        "gemini-audit": "gemini",
-        "antigravity-cli": "antigravity",
-        "antigravity-audit": "antigravity",
-        "hermes-cli": "hermes",
-        "hermes-audit": "hermes",
-        "muse-cli": "muse",
-        "muse-audit": "muse",
-        "grok-build": "grok",
-        "grok-cli": "grok",
-        "grok-audit": "grok",
-        "grok-bot": "cursor",
-        "cursor-bugbot": "cursor",
-        "cursor-cloud-agent": "cursor",
-        "coderabbit-cli": "coderabbit",
-        "acp-bridge": "acp",
-    }
-    aliases: dict[str, str] = {}
-    for lane_id, spec in REFERENCE_PROVIDERS.items():
-        norm_lane = lane_id.strip().lower().replace("_", "-")
-        norm_provider = spec.provider.strip().lower().replace("_", "-")
-        canonical = explicit.get(norm_lane) or explicit.get(norm_provider) or norm_provider
-        if norm_lane != canonical:
-            aliases[norm_lane] = canonical
-        if norm_provider != canonical:
-            aliases[norm_provider] = canonical
-        for label in (spec.labels.needs, spec.labels.done, spec.labels.blocked):
-            stem = label.strip().lower()
-            if stem.startswith("needs-"):
-                stem = stem[len("needs-") :]
-            for suffix in (
-                "-audit-done",
-                "-audit-blocked",
-                "-review-done",
-                "-review-blocked",
-                "-audit",
-                "-review",
-            ):
-                if stem.endswith(suffix):
-                    stem = stem[: -len(suffix)]
-                    break
-            if stem and stem != canonical:
-                aliases.setdefault(stem, canonical)
+    aliases = vendor_families.reconciler_lane_aliases(REFERENCE_PROVIDERS)
     for alias_key, target in PARTICIPANT_ALIASES.items():
-        norm_key = alias_key.strip().lower().replace("_", "-")
-        norm_target = target.strip().lower().replace("_", "-")
-        canonical = explicit.get(norm_target, norm_target)
-        if norm_key != canonical:
-            aliases[norm_key] = canonical
-    aliases.update(explicit)
+        norm_key = vendor_families.normalize_vendor_token(alias_key)
+        norm_target = vendor_families.normalize_vendor_token(target)
+        canonical = aliases.get(norm_target, norm_target)
+        if norm_key and norm_key != canonical:
+            aliases.setdefault(norm_key, canonical)
     return aliases
 
 
@@ -837,6 +782,17 @@ def aggregate_shared_head_verdict(verdicts: Sequence[GateVerdict]) -> GateVerdic
     )
 
 
+def _normalize_audit_product_lane(raw: str) -> str:
+    token = vendor_families.normalize_vendor_token(raw)
+    base = token.removesuffix("-audit").removesuffix("-review")
+    if base in {"cursor-bugbot", "cursor-cloud-agent"}:
+        return base
+    for cand in (token, base):
+        if cand in vendor_families.PREFLIGHT_PROVIDERS:
+            return vendor_families.PREFLIGHT_PROVIDERS[cand][0]
+    return _normalize_audit_lane(raw)
+
+
 def _normalize_audit_lane(raw: str) -> str:
     cleaned = str(raw or "").strip().lower().replace("_", "-")
     if not cleaned:
@@ -1297,7 +1253,7 @@ def extract_exact_head_audit_verdicts(
         ctx = str(st.get("context") or "").strip()
         if not ctx.startswith(AUDIT_STATUS_PREFIX):
             continue
-        lane = _normalize_audit_lane(ctx[len(AUDIT_STATUS_PREFIX) :])
+        lane = _normalize_audit_product_lane(ctx[len(AUDIT_STATUS_PREFIX) :])
         if not lane or lane in seen_audit_status_lanes:
             continue
         if not _is_trusted_audit_status(
@@ -1334,7 +1290,7 @@ def extract_exact_head_audit_verdicts(
             trusted_app_slugs_lower=trusted_app_slugs_lower,
         ):
             continue
-        lane = _normalize_audit_lane(name[len(AUDIT_STATUS_PREFIX) :])
+        lane = _normalize_audit_product_lane(name[len(AUDIT_STATUS_PREFIX) :])
         if not lane:
             continue
         status = str(run.get("status") or "").lower()
@@ -1390,7 +1346,7 @@ def extract_exact_head_audit_verdicts(
             comment_id=comment_id,
         ):
             continue
-        lane = _normalize_audit_lane(str(marker.get("lane") or ""))
+        lane = _normalize_audit_product_lane(str(marker.get("lane") or ""))
         verdict_val = str(marker.get("verdict") or "").strip().upper()
         if not lane or verdict_val not in {"PASS", "BLOCKED"}:
             continue
@@ -1641,16 +1597,23 @@ def _evaluate_metadata_gate_core(
             continue
         for suffix in ("-audit", "-review"):
             if label.endswith(suffix):
-                lane_norm = _normalize_audit_lane(label[len("needs-") : -len(suffix)])
+                lane_norm = _normalize_audit_product_lane(label[len("needs-") : -len(suffix)])
                 if lane_norm:
                     needed_lanes_set.add(lane_norm)
                 break
     needed_lanes = sorted(needed_lanes_set)
     # Require exact-HEAD PASS evidence; PR labels alone never grant merge authority.
+    def _excluded_by_builder(lane: str) -> bool:
+        return lane in builder_lanes or any(
+            vendor_families.same_vendor_family(lane, builder) for builder in builder_lanes
+        )
+
     exact_head_passed = {
         lane for lane, state in exact_head_verdicts.items() if state == "pass"
     }
-    independent_passed = sorted(lane for lane in exact_head_passed if lane not in builder_lanes)
+    independent_passed = sorted(
+        lane for lane in exact_head_passed if not _excluded_by_builder(lane)
+    )
 
     unattested_without_actions_read = _has_unattested_publication_comment_without_actions_read(
         snapshot,
@@ -1661,7 +1624,7 @@ def _evaluate_metadata_gate_core(
         missing = [
             lane
             for lane in needed_lanes
-            if lane not in builder_lanes and lane not in exact_head_passed
+            if not _excluded_by_builder(lane) and lane not in exact_head_passed
         ]
         if missing:
             if unattested_without_actions_read:

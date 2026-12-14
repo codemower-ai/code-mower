@@ -687,6 +687,40 @@ class P2GateWiringTests(unittest.TestCase):
         bd = [0]
         self.assertEqual((dec_prot2.gate_state if dec_prot2 else None, len(chk_posts), rec_lbls, rm_lbls, p2_gate_bridge.evaluate_and_graduate_from_gate(**{**gkw, "pr_number": 875, "p2_cap_json": p2_gate_bridge.p2_cap_json_from_config(base_cfg, owner_decision_label="owner-decision", ci_workflows=(".github/workflows/ci.yml",), ci_default_branches=("main",)), "io": _FakeIO(open_issue=900, author="github-actions[bot]")}, post_pr_comment=lambda *_a: None, pr_changed_files=("src/app.py",), pr_base_ref="release/v1"), p2_gate_bridge.evaluate_and_graduate_from_gate(**gkw, fetch_pr_files=lambda _r, _p: None), p2_gate_bridge._gh_list_pr_files(REPO, 880, head_sha=head, base_sha=_sha(1), runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, json.dumps({"files": [{"filename": "src/new.py", "previous_filename": ".github/workflows/old.yml"}]}), "")), p2_gate_bridge._gh_list_pr_files(REPO, 880, head_sha=head, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, json.dumps({"head": {"sha": head}, "base": {"sha": _sha(1) if (bd.__setitem__(0, bd[0] + 1) or bd[0] == 1) else _sha(2), "ref": "main"}} if "/pulls/880" in c[-1] and "/files" not in c[-1] else [[{"filename": "src/a.py"}]]), "")), p2_gate_bridge._gh_list_pr_files(REPO, 880, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, "", "")), p2_gate_bridge._gh_list_pr_files(REPO, 880, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, json.dumps([[{"filename": f"f{i}.py"} for i in range(3000)]]), ""))), ("pending", 1, ["needs-owner"], ["owner-decision"], None, None, (".github/workflows/old.yml", "src/new.py"), None, None, None))  # type: ignore[arg-type]
 
+    def test_gate_publisher_config_grok_build_defaults_and_reusable_deferral(self) -> None:
+        base_cfg = config.load_config(STARTER_CFG)
+        self.assertEqual((config.gate_publisher_from_config(base_cfg), config.gate_publisher_from_config({**base_cfg, "gate": {"publisher": "cloud_app"}}), config.gate_publisher_from_config({**base_cfg, "gate": {"publisher": "actions"}}), config.gate_publisher_from_config({**base_cfg, "gate": {}}), config.validate_config({**base_cfg, "gate": {"publisher": "cloud_app"}}), config.validate_config({**base_cfg, "gate": {"publisher": "actions"}})), ("actions", "cloud_app", "actions", "actions", [], []))
+        for bad_gate in ("cloud_app", {"publisher": "bogus"}, {"publisher": None}, {"unknown": "x"}):
+            self.assertTrue(bool(config.validate_config({**base_cfg, "gate": bad_gate})), bad_gate)
+            self.assertRaises(ValueError, config.gate_publisher_from_config, {**base_cfg, "gate": bad_gate})
+        from code_mower import agent_rules
+        gb_lanes, gb_ov = init._parse_builder_lanes("grok-build"), init._builder_mention_overrides("grok-build")
+        gb_plan = init.render_init_plan({**base_cfg, "builder_identity": {**base_cfg["builder_identity"], "fix_round_mentions": {}}}, "recommended", builders=gb_lanes, builder_mention_overrides=gb_ov)
+        gb_fix_wf = next(e for e in gb_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-fix-round-dispatch.yml")
+        thin_plan = init.render_init_plan({**base_cfg, "gate": {"publisher": "cloud_app"}}, "thin", source_kind="packaged_starter", reusable_gate_ref="v1.14.0")
+        for fn, args, kw in ((init.render_init_plan, ({**base_cfg, "gate": {"publisher": "cloud_app"}}, "thin"), {"source_kind": "packaged_starter", "reusable_gate_ref": "v1.11.0"}), (init.render_init_plan, ({**base_cfg, "gate": {"publisher": "cloud_app"}}, "recommended"), {}), (agent_rules.render_thin_gate_caller_workflow, (), {"reusable_ref": "v1.11.0", "gate_publisher": "cloud_app"})):
+            self.assertRaises((config.ConfigError, ValueError), fn, *args, **kw)
+        gb_cfg = {**base_cfg, "builder_identity": {**base_cfg["builder_identity"], "fix_round_mentions": {**base_cfg["builder_identity"]["fix_round_mentions"], "grok-build": "@Build"}, "trailers": {**base_cfg["builder_identity"]["trailers"], "CODE_MOWER_BUILDER:grok-build": "grok-build", "CODE_MOWER_BUILDER:grok_build": "cursor"}}}
+        self.assertEqual((gb_lanes, gb_ov, gb_plan.data["builder_loop"]["lanes"][0]["mention"], next(r["mention"] for r in json.loads(gb_fix_wf["fix_round_rules_json"]) if r["builder_lane"] == "cursor"), next(e for e in thin_plan.data["generated_files"] if e["path"] == "code-mower.yml")["config_data"]["gate"], config.validate_config(gb_cfg), agent_rules.detect_thin_gate_caller(agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.14.0", gate_publisher="cloud_app"))["gate_publisher"]), (("cursor",), {"cursor": "@Build"}, "@Build", "@Build", {"publisher": "cloud_app"}, [], "cloud_app"))
+        reusable = yaml.safe_load(REUSABLE_WF.read_text(encoding="utf-8"))
+        eval_step = reusable["jobs"]["gate"]["steps"][-1]
+        self.assertEqual(("gate_publisher" in (reusable.get("on") or reusable.get(True))["workflow_call"]["inputs"], eval_step["env"]["INPUT_GATE_PUBLISHER"], eval_step["env"]["CODE_MOWER_GATE_PUBLISHER"]), (True, "${{ inputs.gate_publisher }}", "${{ vars.CODE_MOWER_GATE_PUBLISHER || '' }}"))
+        py_script = eval_step["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            (bin_dir := (td := Path(tmp)) / "bin").mkdir()
+            gh_log, gh_bin, cfg_file = td / "gh.log", bin_dir / "gh", td / "code-mower.yml"
+            gh_bin.write_text(f"#!{sys.executable}\nimport json, os, sys\nopen({str(gh_log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nif sys.argv[-1].endswith('/pulls/42'): print(json.dumps({{'head':{{'sha':'{_sha(9)}'}},'auto_merge':{{'merge_method':'squash'}} if os.environ.get('TEST_AM')=='1' else None}})); sys.exit(0)\nif '/labels' in sys.argv[-1]: print('[[]]'); sys.exit(0)\nif '--disable-auto' in sys.argv or 'statuses/' in ' '.join(sys.argv): sys.exit(0)\nsys.exit(99)\n", encoding="utf-8")
+            gh_bin.chmod(0o755)
+            cfg_file.write_text("version: 1\ngate:\n  publisher: cloud_app\n", encoding="utf-8")
+            base_env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "PYTHONPATH": str(ROOT / "src"), "GITHUB_REPOSITORY": REPO, "GITHUB_RUN_ID": "1", "CALLER_CONFIG_PATH": str(cfg_file), "INPUT_PR_NUMBER": "42", "INPUT_GATE_PUBLISHER": "", "CODE_MOWER_GATE_PUBLISHER": ""}
+            for extra in ({}, {"CALLER_CONFIG_PATH": str(td / "missing.yml"), "CODE_MOWER_GATE_PUBLISHER": "cloud_app"}, {"CALLER_CONFIG_PATH": str(td / "missing.yml"), "INPUT_GATE_PUBLISHER": "cloud_app"}):
+                res = subprocess.run([sys.executable, "-c", py_script], env={**base_env, **extra}, capture_output=True, text=True, check=False)
+                self.assertEqual((res.returncode, "Deferred to Hosted Cloud Gate" in res.stdout, "statuses/" in (gh_log.read_text(encoding="utf-8") if gh_log.exists() else "")), (0, True, False), extra)
+            am_res, old_res = subprocess.run([sys.executable, "-c", py_script], env={**base_env, "TEST_AM": "1"}, capture_output=True, text=True, check=False), subprocess.run([sys.executable, "-c", "import code_mower.config as _c\ndelattr(_c, 'gate_publisher_from_config')\ndelattr(_c, 'parse_gate_publisher')\n" + py_script], env=base_env, capture_output=True, text=True, check=False)
+            am_log = gh_log.read_text(encoding="utf-8")
+            bad_res, ov_res = (subprocess.run([sys.executable, "-c", py_script], env={**base_env, **ex}, capture_output=True, text=True, check=False) for ex in ({"INPUT_GATE_PUBLISHER": "bogus"}, {"INPUT_GATE_PUBLISHER": "actions", "INPUT_PR_NUMBER": ""}))
+            self.assertEqual((am_res.returncode, "--disable-auto" in am_log, "statuses/" in am_log, old_res.returncode, "Deferred to Hosted Cloud Gate" in old_res.stdout, bad_res.returncode, "state=failure" in gh_log.read_text(encoding="utf-8"), ov_res.returncode, "No PR number available" in ov_res.stdout), (0, True, False, 0, True, 1, True, 0, True))
+
 
 if __name__ == "__main__":
     unittest.main()

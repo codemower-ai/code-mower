@@ -26,7 +26,11 @@ AUDIT_FINDINGS_MARKER_RE = re.compile(
     r"<!--\s*CODE_MOWER_AUDIT_FINDINGS:\s*(.*?)\s*-->",
     flags=re.IGNORECASE | re.DOTALL,
 )
+AUDIT_PUBLICATION_MARKER_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_PUBLICATION:\s*(.*?)\s*-->", flags=re.IGNORECASE | re.DOTALL)
 AUDIT_FINDINGS_SCHEMA = "codeMower.auditFindings.v1"
+AUDIT_PUBLICATION_SCHEMA = "code_mower.auditPublication.v1"
+AUDIT_PUBLICATION_STABLE_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,19}:[0-9a-f]{20}$")
+AUDIT_PUBLICATION_DISPLAY_ID_RE = re.compile(r"^F[1-9][0-9]{0,3}$")
 VALID_DECISION_SCOPES = frozenset({"finding", "topic"})
 VALID_DECISION_ACTORS = frozenset({"owner", "orchestrator"})
 DEFAULT_DECISION_COMMENT_PAGE_CAP = 10
@@ -61,10 +65,12 @@ class AuditFinding:
     detail: str
     lane: str = ""
     finding_id: str = ""
+    title_is_sanitized: bool = False
+    blocking: bool | None = None
 
     @property
     def blocker(self) -> bool:
-        return self.severity.upper() in {"P0", "P1", "P2"}
+        return self.blocking if self.blocking is not None else self.severity.upper() in {"P0", "P1", "P2"}
 
     @property
     def primary_file_path(self) -> str:
@@ -447,12 +453,60 @@ def _decode_audit_findings_payload(raw_payload: str) -> Mapping[str, Any] | None
     return payload if isinstance(payload, Mapping) else None
 
 
+def _decode_json_object_no_dupes(raw_json: str) -> Mapping[str, Any] | None:
+    def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len(res := dict(pairs)) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return res
+
+    try:
+        payload = json.loads(raw_json, object_pairs_hook=_pairs)
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+        return None
+    return payload if isinstance(payload, Mapping) else None
+
+
+def _delta_envelope_info(raw_token: Any, *, lane: str, verdict: str, head_sha: str = "") -> tuple[set[str], set[str]] | None:
+    try:
+        token, digest = raw_token.rsplit(".", 1)
+        raw = base64.urlsafe_b64decode(token.encode("ascii"))
+        env = _decode_json_object_no_dupes(raw.decode("utf-8"))
+    except (AttributeError, binascii.Error, ValueError, UnicodeError):
+        return None
+    if not isinstance(raw_token, str) or hashlib.sha256(raw).hexdigest() != digest or not isinstance(env, Mapping) or env.get("findings_complete") is not True or _normalized_lane(str(env.get("lane") or "")) != lane or env.get("verdict") != verdict or (head_sha and str(env.get("head_sha") or "").lower() != head_sha.lower()) or not isinstance(fids := env.get("finding_ids"), list) or not all(isinstance(x, str) for x in fids) or len(set(fids)) != len(fids) or not isinstance(bsevs := env.get("blocker_severities"), list) or not all(isinstance(s, str) and s in {"P0", "P1", "P2", "P3"} for s in bsevs) or not {"P0", "P1"}.issubset(bsevs) or len(set(bsevs)) != len(bsevs):
+        return None
+    return set(fids), set(bsevs)
+
+
+def _extract_publication_audit_findings(raw_payload: str, *, expected_lane: str) -> tuple[AuditFinding, ...]:
+    payload = _decode_json_object_no_dupes(raw_payload)
+    if payload is None or payload.get("schema") != AUDIT_PUBLICATION_SCHEMA or payload.get("verdict") != "BLOCKED" or not (lane := _normalized_lane(str(payload.get("lane") or ""))) or (expected_lane and lane != expected_lane) or not isinstance(raw_findings := payload.get("findings"), list) or (payload.get("findings_truncated") is not False and "delta_envelope" not in payload) or ("findings_truncated" in payload and (not isinstance(payload["findings_truncated"], bool) or payload["findings_truncated"])) or ("findings_total" in payload and (isinstance(payload["findings_total"], bool) or not isinstance(payload["findings_total"], int) or payload["findings_total"] != len(raw_findings))) or ((p_sha := str(payload.get("head_sha_start") or "").strip().lower()) and (p_end := str(payload.get("head_sha_end") or "").strip().lower()) and p_end != p_sha):
+        return ()
+    env_info = _delta_envelope_info(payload["delta_envelope"], lane=lane, verdict="BLOCKED", head_sha=p_sha) if "delta_envelope" in payload else None
+    if "delta_envelope" in payload and env_info is None:
+        return ()
+    env_fids, env_blockers = env_info if env_info is not None else (None, None)
+    findings, seen = [], set()
+    for raw in raw_findings:
+        if not isinstance(raw, Mapping):
+            return ()
+        sev, title, fpath, fid, line = _compact(raw.get("severity")).upper(), _compact(raw.get("title"), 1_000), _compact(raw.get("file"), 1_000), _compact(raw.get("finding_id"), 1_000), raw.get("line")
+        is_blocker = (sev in {"P0", "P1"} or sev in env_blockers or fid in env_fids) if env_info is not None else (sev in {"P0", "P1", "P2"})
+        if sev not in {"P0", "P1", "P2", "P3"} or not title or not fpath or not fid or fid in seen or (line is not None and (isinstance(line, bool) or not isinstance(line, int) or line < 0)) or (env_info is not None and (sev in {"P0", "P1"} or sev in env_blockers) and fid not in env_fids) or (not (AUDIT_PUBLICATION_STABLE_ID_RE.fullmatch(fid) is not None and fid.split(":", 1)[0] == lane) and (is_blocker or AUDIT_PUBLICATION_DISPLAY_ID_RE.fullmatch(fid) is None)):
+            return ()
+        seen.add(fid)
+        findings.append(AuditFinding(severity=sev, title=title, location=f"{fpath}:{line}" if isinstance(line, int) and line >= 1 else fpath, detail="", lane=lane, finding_id=fid, title_is_sanitized=True, blocking=is_blocker))
+    return () if env_fids is not None and not env_fids.issubset(seen) else tuple(findings)
+
+
 def extract_audit_findings(body: str, *, lane: str = "") -> tuple[AuditFinding, ...]:
     """Extract machine-readable findings from a structured audit marker only."""
-
-    marker_matches = list(AUDIT_FINDINGS_MARKER_RE.finditer(body or ""))
-    if len(marker_matches) != 1:
+    text = body or ""
+    marker_matches, pub_matches = list(AUDIT_FINDINGS_MARKER_RE.finditer(text)), list(AUDIT_PUBLICATION_MARKER_RE.finditer(text))
+    if len(marker_matches) + len(pub_matches) != 1:
         return ()
+    if pub_matches:
+        return _extract_publication_audit_findings(pub_matches[0].group(1), expected_lane=_normalized_lane(lane))
 
     payload = _decode_audit_findings_payload(marker_matches[0].group(1))
     if payload is None:
@@ -537,6 +591,8 @@ def primary_file_path_from_location(location: str) -> str:
 def decision_matches_finding(decision: DecisionRecord, finding: AuditFinding) -> bool:
     if decision.finding_id and decision.finding_id == finding.stable_finding_id:
         return True
+    if finding.title_is_sanitized:
+        return False
     return bool(decision.scope == "topic" and decision.resolves == finding.title)
 
 

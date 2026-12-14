@@ -25,12 +25,14 @@ if __package__ in {None, "", "tools"}:
     import tracker_contract  # type: ignore
     import context_contract  # type: ignore
     import branch_policy  # type: ignore
+    import vendor_families  # type: ignore
 else:  # pragma: no cover - exercised after package extraction.
     from . import audit_limits
     from . import policy_profiles
     from . import tracker_contract
     from . import context_contract
     from . import branch_policy
+    from . import vendor_families
 
 
 ALLOWED_LANE_TYPES = {"audit", "review"}
@@ -44,6 +46,7 @@ _POSITIVE_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
 ALL_SEVERITIES, VALID_BLOCKER_SEVERITIES, DEFAULT_BLOCKER_SEVERITIES = ("P0", "P1", "P2", "P3"), ("P0", "P1", "P2"), ("P0", "P1", "P2")
 MANDATORY_BLOCKER_SEVERITIES, MAX_TRUSTED_CONFIG_BYTES = frozenset({"P0", "P1"}), 128 * 1024
 ALLOWED_PUBLICATION_KEYS = {"include_structured_findings"}
+ALLOWED_GATE_KEYS, ALLOWED_GATE_PUBLISHERS, DEFAULT_GATE_PUBLISHER = frozenset({"publisher"}), frozenset({"actions", "cloud_app"}), "actions"
 BUILDER_IDENTITY_SECTIONS = {
     "labels",
     "authors",
@@ -53,11 +56,8 @@ BUILDER_IDENTITY_SECTIONS = {
 }
 _BUILDER_TRAILER_KEY_RE = re.compile(r"^CODE_MOWER_BUILDER\s*:\s*(.*?)\s*$", re.IGNORECASE)
 _BUILDER_TRAILER_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-_BUILDER_TRAILER_LANE_ALIASES = {
-    "grok-bot": "cursor",
-    "claude_audit": "claude",
-    "devin_cli": "devin",
-}
+_BUILDER_TRAILER_LANE_ALIASES = {**dict(vendor_families.LANE_AUTHOR_ALIASES), "grok_build": "cursor", "claude_audit": "claude", "devin_cli": "devin"}
+DEFAULT_FIX_ROUND_MENTIONS: Mapping[str, str] = {"cursor": "@cursor", "grok-build": vendor_families.GROK_BUILD_FIX_ROUND_MENTIONS[0]}
 SELF_HOSTED_ACTIONS_JOB_TIMEOUT_MAX_MINUTES = 5 * 24 * 60
 LANE_MAC_RUNNER_TIMEOUT_GRACE_MINUTES = 15
 LANE_MAC_RUNNER_MAX_MINUTES_LIMIT = (
@@ -760,6 +760,21 @@ def publication_settings_from_config(config: Mapping[str, Any]) -> dict[str, boo
     return {"include_structured_findings": value}
 
 
+def parse_gate_publisher(raw: Any, *, field_name: str = "gate.publisher") -> str:
+    if not isinstance(raw, str) or raw not in ALLOWED_GATE_PUBLISHERS:
+        raise ValueError(f"{field_name} must be one of {', '.join(sorted(ALLOWED_GATE_PUBLISHERS))}")
+    return raw
+
+def gate_publisher_from_config(config: Mapping[str, Any] | None) -> str:
+    if config is None or (isinstance(config, Mapping) and (raw_gate := config.get("gate")) is None):
+        return DEFAULT_GATE_PUBLISHER
+    if not isinstance(config, Mapping) or not isinstance(raw_gate, Mapping):
+        raise ValueError("config and gate must be mappings")
+    if extra := sorted(set(raw_gate) - ALLOWED_GATE_KEYS):
+        raise ValueError(f"gate.{extra[0]} must be publisher")
+    return parse_gate_publisher(raw_gate["publisher"]) if "publisher" in raw_gate else DEFAULT_GATE_PUBLISHER
+
+
 def _validate_delivery_policy(value: Any, path: str, issues: list[ConfigIssue]) -> None:
     policy_map = _as_mapping(value, path, issues)
     for key in policy_map:
@@ -859,7 +874,7 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                             token = normalized
                     valid_lane = _require_identifier(lane_name, item_path, issues)
                     if token is not None and valid_lane is not None:
-                        normalized_lane = valid_lane.strip().lower()
+                        normalized_lane = vendor_families.normalize_vendor_token(valid_lane)
                         target_lane = _BUILDER_TRAILER_LANE_ALIASES.get(normalized_lane, normalized_lane)
                         previous = seen_trailers.get(token)
                         if previous is not None and previous != target_lane:
@@ -1152,6 +1167,15 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                     "must be true or false",
                 )
             )
+
+    if (raw_gate := config.get("gate")) is not None:
+        gate_map = _as_mapping(raw_gate, "gate", issues)
+        issues.extend(ConfigIssue(f"gate.{key}", "must be publisher") for key in gate_map if key not in ALLOWED_GATE_KEYS)
+        if "publisher" in gate_map:
+            try:
+                parse_gate_publisher(gate_map.get("publisher"))
+            except ValueError as exc:
+                issues.append(ConfigIssue("gate.publisher", str(exc)))
 
     all_labels: dict[str, str] = {}
     for lane_id, lane in lanes.items():
