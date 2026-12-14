@@ -13,8 +13,6 @@ import unittest
 import tomllib
 from unittest import mock
 
-import yaml
-
 from code_mower import cli, init, package, release_readiness
 from code_mower.config import load_config
 from code_mower.context_graph_lifecycle import _refuse_broad_exposure
@@ -151,33 +149,13 @@ class GraphifyGuidanceTests(unittest.TestCase):
 
 
 class LegacyProvenanceGuidanceTests(unittest.TestCase):
-    def test_pr_workflow_emits_only_skipped_guidance_without_trusted_inputs(self):
-        template = (ROOT / "src/code_mower/templates/workflows/builder-provenance.yml.j2").read_text()
-        workflow = yaml.safe_load(template)
-        self.assertEqual(workflow[True], {"pull_request": {
-            "types": ["opened", "edited", "synchronize", "reopened", "ready_for_review"],
-        }})
-        steps = workflow["jobs"]["lineage-guidance"]["steps"]
-        self.assertEqual(len(steps), 2)
-        record, upload = steps
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            # No package install, PR payload, credential or lineage environment.
-            result = subprocess.run(
-                ["bash", "-c", record["run"]], cwd=root, env={"PATH": os.defpath},
-                capture_output=True, text=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            artifact = root / upload["with"]["path"]
-            payload = json.loads(artifact.read_text())
-            self.assertEqual(payload["mode"], "builder-provenance-guidance")
-            self.assertEqual(payload["status"], "skipped")
-            self.assertIn("builder-lineage-producer.yml.j2", payload["next_step"])
-            self.assertEqual([p for p in root.rglob('*') if p.is_file()], [artifact])
-            self.assertNotIn("event_type", payload)
-        self.assertEqual(upload["with"]["name"], "code-mower-builder-provenance-skipped")
-        self.assertIs(upload["with"]["include-hidden-files"], True)
-        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+    def test_legacy_untrusted_provenance_template_is_removed(self):
+        self.assertFalse(
+            (ROOT / "src/code_mower/templates/workflows/builder-provenance.yml.j2").exists()
+        )
+        self.assertTrue(
+            (ROOT / "src/code_mower/templates/workflows/builder-lineage-producer.yml.j2").is_file()
+        )
 
 
 class InstalledPromptPackTests(unittest.TestCase):

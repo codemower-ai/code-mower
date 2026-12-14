@@ -10,11 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MUTABLE_ACTION_RE = re.compile(r"uses:\s+[^@\s]+@(?:v\d|release/)")
-HARDCODED_SSH_GITHUB_RE = re.compile(r"git@github\.com:[^{}\s]+")
 RUNNER_CONTEXT_RE = re.compile(r"\$\{\{\s*runner\.")
-PRIVATE_SHADOW_TARGETS = (
-    "src/code_mower/templates/workflows/private-standalone-shadow.yml.j2",
-)
 STATIC_WORKFLOW_SOURCES = (
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
@@ -66,21 +62,6 @@ def main() -> int:
             if MUTABLE_ACTION_RE.search(line):
                 errors.append(f"{rel_path}:{line_no}: mutable GitHub action tag: {line.strip()}")
         errors.extend(_job_env_runner_context_errors(rel_path, text))
-
-    for rel_path in PRIVATE_SHADOW_TARGETS:
-        text = (ROOT / rel_path).read_text(encoding="utf-8")
-        if "code_mower_standalone_repo_url" not in text:
-            errors.append(f"{rel_path}: missing code_mower_standalone_repo_url placeholder")
-        if "code_mower_standalone_package_repo_url" not in text:
-            errors.append(f"{rel_path}: missing code_mower_standalone_package_repo_url placeholder")
-        if "package-install-rehearsal" not in text:
-            errors.append(f"{rel_path}: missing package-install rehearsal")
-        if 'code_mower_ref="${CODE_MOWER_STANDALONE_REF:-}"' not in text:
-            errors.append(f"{rel_path}: package rehearsal does not honor CODE_MOWER_STANDALONE_REF env override")
-        if HARDCODED_SSH_GITHUB_RE.search(text):
-            errors.append(f"{rel_path}: hard-codes a private SSH GitHub repository URL")
-        if "{% raw %}${{ secrets.CODE_MOWER_STANDALONE_DEPLOY_KEY }}{% endraw %}" not in text:
-            errors.append(f"{rel_path}: GitHub secret expression is not Jinja-raw protected")
 
     if errors:
         print("package workflow guard failed:", file=sys.stderr)

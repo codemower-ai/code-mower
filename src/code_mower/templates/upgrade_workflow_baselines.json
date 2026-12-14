@@ -6,45 +6,6 @@
     }
   },
   "templates": {
-    "blind-review-artifacts-dry-run.yml.j2": [
-      {
-        "version": "v1.6.2",
-        "base_sha256": "4b4d86dd07dd08c4d8a26c2fa895f404bd37d243219c8a22103f28a5cbc0ecc3",
-        "target_sha256": "8c39ec06d494c49752d16708cf8380647438537c31febe4e9d9076d590c9b4eb",
-        "hunks": [
-          [
-            46,
-            47,
-            [
-              "        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a\n"
-            ]
-          ],
-          [
-            53,
-            54,
-            [
-              "        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c\n"
-            ]
-          ]
-        ]
-      }
-    ],
-    "builder-provenance.yml.j2": [
-      {
-        "version": "v1.6.2",
-        "base_sha256": "ec1bb15397037ff685e40eb79c968066edba5bb9c164d75315baebdc7fde8d04",
-        "target_sha256": "8e45602a7c493722d09c65922336718b2934e2d32da3a4a9862b0cdf6bc93c88",
-        "hunks": [
-          [
-            32,
-            33,
-            [
-              "        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a\n"
-            ]
-          ]
-        ]
-      }
-    ],
     "code-mower-agent-pr-labeler.yml.j2": [
       {
         "version": "v1.11.2",
@@ -856,22 +817,6 @@
             40,
             [
               "          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}\n"
-            ]
-          ]
-        ]
-      }
-    ],
-    "private-standalone-shadow.yml.j2": [
-      {
-        "version": "v1.6.2",
-        "base_sha256": "d5bb5c1d6d868661df9ff40db9a94f29b79347e1a7416601a72d83a17e695379",
-        "target_sha256": "dae08c9caa1d1d24a67914888b686fdaf013770f2c0c45e80c881349937914b9",
-        "hunks": [
-          [
-            97,
-            98,
-            [
-              "        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a\n"
             ]
           ]
         ]

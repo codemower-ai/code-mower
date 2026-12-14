@@ -168,9 +168,12 @@ mapping.
 
 ## Private Standalone Shadow Workflow
 
-The package includes `templates/workflows/private-standalone-shadow.yml.j2` for
-product repos that consume a private Code Mower source checkout before public
-package publication. It expects:
+The legacy `templates/workflows/private-standalone-shadow.yml.j2` workflow
+template has been retired from the bundled package. Product repos that still
+consume a private Code Mower source checkout before public package publication
+can run `code-mower migration wrapper-rehearsal` and
+`code-mower migration package-install-rehearsal` in a repo-local shadow
+workflow using:
 
 - `tools/code_mower` and `tools/code_mower_standalone_shadow.sh` in the product
   repo;
@@ -197,8 +200,8 @@ repository URL in the job environment, prefer an explicit
 only `CODE_MOWER_STANDALONE_REF` from `tools/code_mower_standalone_pin.env`
 before the package-install step. Sourcing the whole pin file can overwrite the
 SSH deploy-key URL with an HTTPS URL and break the next wrapper invocation.
-The generated workflow exposes `CODE_MOWER_STANDALONE_PACKAGE_REPO_URL` so that
-private repos can keep the package-install rehearsal on the authenticated
+A repo-local shadow workflow can expose `CODE_MOWER_STANDALONE_PACKAGE_REPO_URL`
+so that private repos keep the package-install rehearsal on the authenticated
 `git+ssh` path while public repos can use `git+https`.
 
 For a public standalone repository, the same rehearsal can use a pin-derived
