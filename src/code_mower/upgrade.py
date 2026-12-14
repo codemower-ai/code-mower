@@ -3145,6 +3145,11 @@ def _ensure_app_token_step_env_proxy(
         out = list(preserved_blk)
         out.insert(env_idx + 1, f'{" " * child_ind}NODE_USE_ENV_PROXY: "1"')
         return out
+    if re.fullmatch(
+        r"""\{\s*(?:NODE_USE_ENV_PROXY|"NODE_USE_ENV_PROXY"|'NODE_USE_ENV_PROXY')\s*:\s*(?:1|"1"|'1')\s*,?\s*\}""",
+        env_after,
+    ):
+        return preserved_blk
     if re.fullmatch(r"\{\s*\}", env_after):
         open_col = _strip_yaml_comment(preserved_blk[env_idx]).find("{")
         if open_col >= 0:

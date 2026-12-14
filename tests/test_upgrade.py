@@ -3063,23 +3063,10 @@ class UpgradeTests(unittest.TestCase):
     def test_customized_app_token_step_upgrade_preserves_proxy_env(self) -> None:
         new_pin = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc"
         gen_wf = (
-            "name: Gate\n"
-            "on: push\n"
-            "jobs:\n"
-            "  gate:\n"
-            "    runs-on: ubuntu-latest\n"
-            "    steps:\n"
-            "      - id: app-token\n"
-            f"        uses: {new_pin}\n"
-            "        env:\n"
-            '          NODE_USE_ENV_PROXY: "1"\n'
-            "        with:\n"
-            "          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n"
-            "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
-            "      - name: Run\n"
-            "        env:\n"
-            "          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n"
-            "        run: echo ok\n"
+            "name: Gate\non: push\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+            f"      - id: app-token\n        uses: {new_pin}\n        env:\n          NODE_USE_ENV_PROXY: \"1\"\n"
+            "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
+            "      - name: Run\n        env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n        run: echo ok\n"
         )
         old_uses = "actions/create-github-app-token@0000000000000000000000000000000000000000"
 
@@ -3164,6 +3151,10 @@ class UpgradeTests(unittest.TestCase):
         ex_esc_env = ex_no_env.replace("        with:\n", '        "\\x65nv":\n          CUSTOM_FLAG: "yes"\n        with:\n', 1)
         with patch.dict(sys.modules, {"yaml": None}), self.assertRaises(upgrade.UpgradeError):
             upgrade._preserve_github_app_token_step(ex_esc_env, gen_wf, ".github/workflows/code-mower-gate.yml")
+        with patch.dict(sys.modules, {"yaml": None}):
+            ms1, _ = upgrade._preserve_github_app_token_step(ex_no_env.replace("        with:\n", "        env: {}\n        with:\n", 1), gen_wf, ".github/workflows/code-mower-gate.yml")
+            ms2, _ = upgrade._preserve_github_app_token_step(ms1, gen_wf, ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(ms2, ms1)
         for bad_env in (
             "        env: ${{ vars.CUSTOM_ENV }}\n",
             '        env:\n          NODE_USE_ENV_PROXY: "0"\n',
