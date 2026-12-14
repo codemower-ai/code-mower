@@ -43,12 +43,14 @@ class AgentSyncRulesTests(unittest.TestCase):
             for d in (".gemini/config/rules", ".claude", ".codex"):
                 (home / d).mkdir(parents=True)
             agy_md, claude_md, codex_md = home / ".gemini/config/rules/code-mower-builder.md", home / ".claude/CLAUDE.md", home / ".codex/AGENTS.md"
-            agy_md.write_text("---\ndefs: &d\n  k: v\ntrigger: manual\nref: *d\ndesc: |\n  keep\n  ---\n  block\n---\n\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\nOLD\n<!-- END CODE_MOWER_GLOBAL_RULES -->\n\n# User Note\n", encoding="utf-8")
+            agy_md.write_text("---\ndefs: &d\n  k: v\ntrigger: manual\nref: *d\ndesc: |\n  keep\n  <!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\n  ---\n  <!-- END CODE_MOWER_GLOBAL_RULES -->\n---\n\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\nOLD\n<!-- END CODE_MOWER_GLOBAL_RULES -->\n\n# User Note\n", encoding="utf-8")
             claude_md.write_text("# My Claude Notes\nKeep this untouched.\n", encoding="utf-8")
             codex_md.write_bytes(b"Header\r\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\r\nOLD_BLOCK\r\n<!-- END CODE_MOWER_GLOBAL_RULES -->\r\nFooter\r\n")
             self.assertEqual(agent_sync_rules.run_sync_rules(tools="antigravity,claude,codex", env={"HOME": str(home)}, home=home, cwd=home)[1], 0)
             agy_out, x_raw = agy_md.read_text(encoding="utf-8"), codex_md.read_bytes().decode("utf-8")
-            self.assertTrue("trigger: always_on\n" in agy_out and "trigger: manual" not in agy_out and "defs: &d\n" in agy_out and "ref: *d\n" in agy_out and "keep\n" in agy_out and agy_out.endswith("# User Note\n"))
+            self.assertTrue("trigger: always_on\n" in agy_out and "trigger: manual" not in agy_out and "defs: &d\n" in agy_out and "ref: *d\n" in agy_out and "  <!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\n" in agy_out and agy_out.endswith("# User Note\n"))
+            agy_md.write_text("---\n{globs: \"*.py\", desc: \"A & B\", trigger: manual}\n---\n", encoding="utf-8")
+            self.assertEqual((agent_sync_rules.run_sync_rules(tools="antigravity", env={"HOME": str(home)}, home=home, cwd=home)[1], "trigger: always_on\n" in agy_md.read_text(encoding="utf-8")), (0, True))
             (home / ".codex/AGENTS.override.md").write_text("# Override\n", encoding="utf-8")
             with mock.patch.object(agent_sync_rules.sys, "platform", "win32"):
                 self.assertEqual(agent_sync_rules.run_sync_rules(tools="codex", env={"HOME": str(home)}, home=home, cwd=home)[1], 0)
@@ -133,11 +135,13 @@ class AgentSyncRulesTests(unittest.TestCase):
             self.assertEqual(json.loads((root / "cfg/agent-rules-state.json").read_text(encoding="utf-8"))["hosted_hashes"], {"grok-bot": "bbb", "muse": "aaa"})
             (root / "cfg/agent-rules-state.json").unlink()
             with mock.patch.object(agent_sync_rules, "_persist_hosted_updates", side_effect=agent_sync_rules.AgentSyncError("FS_ERROR", "disk full")):
-                rc_jerr, out_jerr, _ = _run_cli(["--tools", "grok-bot", "--json"], env=env)
+                rc_jerr, out_jerr, err_jerr = _run_cli(["--tools", "grok-bot", "--json"], env=env)
+            with mock.patch("builtins.print", side_effect=BrokenPipeError("closed")), self.assertRaises(BrokenPipeError):
+                agent_setup.main(["sync-rules", "--tools", "grok-bot", "--json"], env=env)
             rc_txt, txt, _ = _run_cli(["--tools", "grok-bot", "--dry-run"], env=env)
             with self.assertRaises(SystemExit) as help_exc, redirect_stdout(StringIO()):
                 cli.main(["agent", "sync-rules", "--help"])
-            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", 0, True, True, 0))
+            self.assertEqual((rc_jerr, json.loads(out_jerr)["schema"], "FS_ERROR" in err_jerr, (root / "cfg/agent-rules-state.json").exists(), rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code), (2, agent_sync_rules.SYNC_RULES_SCHEMA, True, False, 0, True, True, 0))
 
 
 if __name__ == "__main__":

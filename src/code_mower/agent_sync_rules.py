@@ -259,18 +259,18 @@ def _ensure_frontmatter(text: str, frontmatter: str, nl: str, *, label: str) -> 
         raise AgentSyncError("MALFORMED_FRONTMATTER", f"YAML frontmatter must be a mapping in {label}")
     if (mapping := {} if parsed is None else parsed).get("trigger") == "always_on":
         return text
-    cand: str | None = None
+    cand, tokens = None, list(yaml.scan(fm_src))
     if not any(ln.lstrip().startswith("{") for ln in lines[1:end_idx]):
         if "trigger" not in mapping:
             cand = f"trigger: always_on{nl}{fm_src}"
         elif len(t_idx := [i for i in range(1, end_idx) if lines[i].startswith("trigger:")]) == 1:
             t_end = next((j for j in range(t_idx[0] + 1, end_idx) if lines[j].strip() and not lines[j].startswith((" ", "\t"))), end_idx)
-            cand = "".join([*lines[1 : t_idx[0]], f"trigger: always_on{nl}", *lines[t_end:end_idx]]) if not any("&" in ln for ln in lines[t_idx[0] : t_end]) else None
+            cand = "".join([*lines[1 : t_idx[0]], f"trigger: always_on{nl}", *lines[t_end:end_idx]]) if not any(isinstance(t, yaml.AnchorToken) and t_idx[0] <= t.start_mark.line + 1 < t_end for t in tokens) else None
     if cand is not None:
         with suppress(yaml.YAMLError):
             if yaml.safe_load(cand) == {**mapping, "trigger": "always_on"}:
                 return f"{lines[0]}{cand}" + "".join(lines[end_idx:])
-    if "&" in fm_src or "*" in fm_src:
+    if any(isinstance(t, (yaml.AnchorToken, yaml.AliasToken)) for t in tokens):
         raise AgentSyncError("MALFORMED_FRONTMATTER", f"cannot safely rewrite aliased YAML trigger in {label}")
     return f"---{nl}{yaml.safe_dump({**mapping, 'trigger': 'always_on'}, sort_keys=False).replace('\r\n', '\n').replace('\n', nl)}---{nl}" + "".join(lines[end_idx + 1 :])
 
@@ -281,14 +281,16 @@ def merge_delimited_block(existing_text: str | None, body: str, *, label: str, f
         return f"{(frontmatter.replace('\r\n', '\n').replace('\n', nl) + nl) if frontmatter else ''}{block}{nl}"
     base = _ensure_frontmatter(existing_text, frontmatter, nl, label=label) if frontmatter else existing_text
     lines = base.splitlines(keepends=True)
-    if any((BEGIN_MARKER in ln and ln.strip() != BEGIN_MARKER) or (END_MARKER in ln and ln.strip() != END_MARKER) for ln in lines):
+    body_start = next((i + 1 for i in range(1, len(lines)) if lines[i].rstrip("\r\n") in {"---", "..."}), 0) if frontmatter else 0
+    head, body_lines = "".join(lines[:body_start]), lines[body_start:]
+    if any((BEGIN_MARKER in ln and ln.strip() != BEGIN_MARKER) or (END_MARKER in ln and ln.strip() != END_MARKER) for ln in body_lines):
         raise AgentSyncError("MALFORMED_MARKERS", f"marker must appear on its own line in {label}")
-    begins, ends = [i for i, ln in enumerate(lines) if ln.strip() == BEGIN_MARKER], [i for i, ln in enumerate(lines) if ln.strip() == END_MARKER]
+    begins, ends = [i for i, ln in enumerate(body_lines) if ln.strip() == BEGIN_MARKER], [i for i, ln in enumerate(body_lines) if ln.strip() == END_MARKER]
     if not begins and not ends:
         return f"{base}{'' if base.endswith(f'{nl}{nl}') else (nl if base.endswith(nl) else f'{nl}{nl}')}{block}{nl}"
     if len(begins) != 1 or len(ends) != 1 or begins[0] > ends[0]:
         raise AgentSyncError("MALFORMED_MARKERS", f"unbalanced or duplicated Code Mower markers in {label}")
-    return "".join(lines[: begins[0]]) + f"{block}{nl}" + "".join(lines[ends[0] + 1 :])
+    return head + "".join(body_lines[: begins[0]]) + f"{block}{nl}" + "".join(body_lines[ends[0] + 1 :])
 
 def parse_tools_arg(raw_tools: Sequence[str] | str | None) -> tuple[list[str], set[str], set[str]]:
     if raw_tools is None:
@@ -311,12 +313,10 @@ def _read_hosted_state(state_root: Path, state_path: Path) -> dict[str, str]:
         raise AgentSyncError("INVALID_STATE", f"agent-rules-state.json must have schema {SYNC_STATE_SCHEMA!r}")
     return {k: v for k, v in data["hosted_hashes"].items() if isinstance(k, str) and isinstance(v, str)}
 
-def _persist_hosted_updates(state_root: Path, state_path: Path, updates: Mapping[str, str | None], *, only_if: Mapping[str, str] | None = None) -> None:
+def _persist_hosted_updates(state_root: Path, state_path: Path, updates: Mapping[str, str]) -> None:
     if updates:
         with _sync_lock(state_root, state_path.parent / LOCK_FILENAME):
-            cur = _read_hosted_state(state_root, state_path)
-            merged = {k: v for k, v in {**cur, **{k: v for k, v in updates.items() if only_if is None or cur.get(k) == only_if.get(k)}}.items() if v is not None}
-            _atomic_write_text(state_root, state_path, json.dumps({"schema": SYNC_STATE_SCHEMA, "hosted_hashes": dict(sorted(merged.items()))}, indent=2, sort_keys=True) + "\n", default_mode=0o600, dir_mode=0o700, label=STATE_FILENAME, max_bytes=MAX_STATE_BYTES)
+            _atomic_write_text(state_root, state_path, json.dumps({"schema": SYNC_STATE_SCHEMA, "hosted_hashes": dict(sorted({**_read_hosted_state(state_root, state_path), **updates}.items()))}, indent=2, sort_keys=True) + "\n", default_mode=0o600, dir_mode=0o700, label=STATE_FILENAME, max_bytes=MAX_STATE_BYTES)
 
 def _plan_local_target(*, spec: ToolSpec, scope: str, root: Path, target: Path, dry_run: bool, check: bool) -> tuple[dict[str, Any], tuple[Path, Path, str, str, tuple[int, int, int, int] | None, bytes | None] | None]:
     existing_st, existing_bytes = _read_pinned(root, target, max_bytes=MAX_RULE_BYTES, label=(label := f"{spec.tool_id}:{target.name}"))
@@ -409,26 +409,13 @@ def run_sync_rules_cli(args: argparse.Namespace, *, env: Mapping[str, str] | Non
     pending: dict[str, str] = {}
     payload, rc = run_sync_rules(tools=args.tools, dry_run=bool(args.dry_run), check=bool(args.check), print_hosted=bool(args.print_hosted), force=bool(args.force), env=env, home=home, cwd=cwd, _pending_out=pending)
     state_root, sp = _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))
-    if args.json:
-        prev, persisted = (_read_hosted_state(state_root, sp) if pending else {}), False
-        try:
-            _persist_hosted_updates(state_root, sp, pending)
-            persisted = bool(pending)
-        except AgentSyncError as exc:
-            payload, rc = {**payload, "ok": False, "error_code": exc.code, "message": exc.message}, EXIT_ERROR
-        try:
-            print(json.dumps(payload, indent=2, sort_keys=True), flush=True)
-        except OSError:
-            with suppress(AgentSyncError):
-                _persist_hosted_updates(state_root, sp, {k: prev.get(k) for k in pending}, only_if=pending) if persisted else None
-            raise
-        return rc
     for p, lim, lbl in (((sp, MAX_STATE_BYTES, STATE_FILENAME), (sp.parent / LOCK_FILENAME, 4096, LOCK_FILENAME)) if pending else ()):
         _inspect_path_under(state_root, p, max_bytes=lim, label=lbl)
-    print(render_sync_summary(payload), end="", flush=True)
-    try:
-        _persist_hosted_updates(state_root, sp, pending)
-    except AgentSyncError as exc:
-        print(f"agent error [{exc.code}]: {exc.message}", file=sys.stderr)
-        return EXIT_ERROR
+    print(json.dumps(payload, indent=2, sort_keys=True) if args.json else render_sync_summary(payload), end="\n" if args.json else "", flush=True)
+    if pending:
+        try:
+            _persist_hosted_updates(state_root, sp, pending)
+        except AgentSyncError as exc:
+            print(f"agent error [{exc.code}]: {exc.message}", file=sys.stderr)
+            return EXIT_ERROR
     return rc
