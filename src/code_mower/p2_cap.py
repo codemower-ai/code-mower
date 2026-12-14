@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime, timezone
 import difflib
 import json
@@ -291,6 +291,8 @@ class _RelocPool:
     budget: int
     fid_origins: dict[str, tuple[str, list[str]]]
     credited_dst: dict[str, int]
+    credited_pairs_by_idx: list[dict[tuple[str, str], int]] = dataclass_field(default_factory=list)
+    credited_fids: set[str] = dataclass_field(default_factory=set)
 
 
 def _apply_renames(
@@ -322,7 +324,7 @@ def _apply_renames(
                 pt_set.clear()
                 pt_set.update(remapped_pt)
         for pool in lane_pools:
-            for pair_map in pool.pairs_by_idx:
+            for pair_map in (*pool.pairs_by_idx, *pool.credited_pairs_by_idx):
                 if not pair_map:
                     continue
                 remapped: dict[tuple[str, str], int] = {}
@@ -362,28 +364,29 @@ def _min_hist_sum(
         for pool in pools:
             if idx < pool.before_idx:
                 pair_map = pool.pairs_by_idx[idx]
+                cred_map = pool.credited_pairs_by_idx[idx] if idx < len(pool.credited_pairs_by_idx) else {}
                 pool_add = 0
                 pool_sub = 0
-                overlap_by_dst: dict[str, int] = {}
                 for (src_p, dst_p), cnt in sorted(pair_map.items()):
                     if dst_p not in first or cnt <= 0:
                         continue
                     overlap = min(cnt, src_rem.get(src_p, 0)) if src_p in touched else 0
                     if overlap > 0:
                         src_rem[src_p] -= overlap
-                        overlap_by_dst[dst_p] = overlap_by_dst.get(dst_p, 0) + overlap
                     uncounted = cnt - overlap
                     if first[dst_p][0] < pool.before_idx:
                         pool_add += uncounted
-                    elif overlap > 0:
-                        sub = min(overlap, fv_rem.get(dst_p, 0))
-                        if sub > 0:
-                            fv_rem[dst_p] -= sub
-                            pool_sub += sub
+                    else:
+                        cred_here = cred_map.get((src_p, dst_p), 0)
+                        want_sub = max(overlap, cred_here)
+                        if want_sub > 0:
+                            sub = min(want_sub, fv_rem.get(dst_p, 0))
+                            if sub > 0:
+                                fv_rem[dst_p] -= sub
+                                pool_sub += sub
                 for dst_p, ccnt in sorted(pool.credited_dst.items()):
-                    rem_c = max(0, ccnt - overlap_by_dst.get(dst_p, 0))
-                    if dst_p in first and first[dst_p][0] == pool.before_idx and rem_c > 0:
-                        sub = min(rem_c, fv_rem.get(dst_p, 0))
+                    if dst_p in first and first[dst_p][0] == pool.before_idx and ccnt > 0:
+                        sub = min(ccnt, fv_rem.get(dst_p, 0))
                         if sub > 0:
                             fv_rem[dst_p] -= sub
                             pool_sub += sub
@@ -608,6 +611,9 @@ def evaluate_p2_cap(
                                         for pool in pools:
                                             if pfid in pool.fid_origins:
                                                 pool.fid_origins[nfid] = pool.fid_origins.pop(pfid)
+                                                if pfid in pool.credited_fids:
+                                                    pool.credited_fids.discard(pfid)
+                                                    pool.credited_fids.add(nfid)
                                     elif is_cred or any(pfid in pool.fid_origins and pool.fid_origins[pfid][0] == old_dp for pool in pools):
                                         touched_moves.append((pfid, nfid, old_dp, new_dp, is_cred))
                                     break
@@ -627,6 +633,18 @@ def evaluate_p2_cap(
                 strict_fresh = sum(min(max(0, prev_gone_by_p.get(p, 0) - curr_new_by_p.get(p, 0)), fresh_by_p.get(p, 0)) for p in touched) if prev_fm else net_reduction
                 eff_net_reduction = min(net_reduction, strict_fresh)
                 round_reduction += eff_net_reduction
+                if eff_net_reduction > 0 and prev_fm:
+                    rem_strict = eff_net_reduction
+                    for p in sorted(touched):
+                        if rem_strict <= 0: break  # noqa: E701
+                        p_cap = min(rem_strict, max(0, prev_gone_by_p.get(p, 0) - curr_new_by_p.get(p, 0)), fresh_by_p.get(p, 0))
+                        if p_cap <= 0: continue  # noqa: E701
+                        p_fresh = sorted(fid for fid in (effective_resolved - already_churn_fids) if prev_fm.get(fid) == p)
+                        for fid in p_fresh[:p_cap]:
+                            carry_churn_fids.add(fid)
+                            if fid in prev_ctm and not any(curr_fm.get(sf) == p and sf in curr_ctm and _titles_similar(prev_ctm[fid], curr_ctm[sf]) for sf in curr_fm):
+                                carry_churn_titles.add((p, prev_ctm[fid]))
+                        rem_strict -= min(p_cap, len(p_fresh))
                 withheld = raw_reduction - net_reduction
                 spend_raw = eff_net_reduction + withheld
                 if spend_raw > 0 and pools:
@@ -658,6 +676,8 @@ def evaluate_p2_cap(
                                         taken_by_fid = 0
                                         for cfid in cand_fids[:d]:
                                             _dp, srcs = pool.fid_origins.pop(cfid)
+                                            was_cred = cfid in pool.credited_fids
+                                            pool.credited_fids.discard(cfid)
                                             taken_by_fid += 1
                                             for idx_k, sp in enumerate(srcs):
                                                 pm = pool.pairs_by_idx[idx_k]
@@ -665,6 +685,11 @@ def evaluate_p2_cap(
                                                     pm[(sp, p)] -= 1
                                                     if pm[(sp, p)] == 0:
                                                         del pm[(sp, p)]
+                                                if was_cred and idx_k < len(pool.credited_pairs_by_idx):
+                                                    cm = pool.credited_pairs_by_idx[idx_k]
+                                                    if cm.get((sp, p), 0) > 0:
+                                                        cm[(sp, p)] -= 1
+                                                        if cm[(sp, p)] == 0: del cm[(sp, p)]  # noqa: E701
                                             consumed_fid_origins[cfid] = (pool.before_idx, srcs)
                                         rem_pair_d = d - taken_by_fid
                                         if rem_pair_d > 0:
@@ -705,6 +730,8 @@ def evaluate_p2_cap(
                             if not found_prov and src_fid in pool.fid_origins and pool.fid_origins[src_fid][0] == src_p:
                                 found_prov = True
                                 _dp, srcs = pool.fid_origins.pop(src_fid)
+                                was_cred = src_fid in pool.credited_fids
+                                pool.credited_fids.discard(src_fid)
                                 if pool.dst_counts.get(src_p, 0) > 0:
                                     pool.dst_counts[src_p] -= 1
                                     if pool.dst_counts[src_p] == 0:
@@ -715,6 +742,11 @@ def evaluate_p2_cap(
                                         pm[(sp, src_p)] -= 1
                                         if pm[(sp, src_p)] == 0:
                                             del pm[(sp, src_p)]
+                                    if was_cred and idx_k < len(pool.credited_pairs_by_idx):
+                                        cm = pool.credited_pairs_by_idx[idx_k]
+                                        if cm.get((sp, src_p), 0) > 0:
+                                            cm[(sp, src_p)] -= 1
+                                            if cm[(sp, src_p)] == 0: del cm[(sp, src_p)]  # noqa: E701
                                 remaining_dst = sum(pool.dst_counts.values())
                                 if pool.budget > remaining_dst:
                                     transferred_budget += pool.budget - remaining_dst
@@ -726,15 +758,16 @@ def evaluate_p2_cap(
                     dst_counts_new: dict[str, int] = {}
                     hist_len = len(hist)
                     pairs_by_idx_new: list[dict[tuple[str, str], int]] = [{} for _ in range(hist_len)]
+                    cred_pairs_by_idx_new: list[dict[tuple[str, str], int]] = [{} for _ in range(hist_len)]
                     fid_origins_new: dict[str, tuple[str, list[str]]] = {}
+                    cred_fids_new: set[str] = set()
                     uncredited_reloc = 0
                     uncredited_total = 0
-                    credited_dst_new: dict[str, int] = {}
                     for src_fid, dst_fid, src_p, dst_p, is_cred, is_reloc in all_moves:
                         if is_cred:
                             carry_churn_fids.add(dst_fid)
+                            cred_fids_new.add(dst_fid)
                             if dst_fid in curr_ctm: carry_churn_titles.add((dst_p, curr_ctm[dst_fid]))  # noqa: E701
-                            credited_dst_new[dst_p] = credited_dst_new.get(dst_p, 0) + 1
                         else:
                             uncredited_total += 1
                             if is_reloc: uncredited_reloc += 1  # noqa: E701
@@ -746,10 +779,20 @@ def evaluate_p2_cap(
                             orig_srcs.append(orig_src)
                             pm = pairs_by_idx_new[idx]
                             pm[(orig_src, dst_p)] = pm.get((orig_src, dst_p), 0) + 1
+                            if is_cred:
+                                cm = cred_pairs_by_idx_new[idx]
+                                cm[(orig_src, dst_p)] = cm.get((orig_src, dst_p), 0) + 1
                         fid_origins_new[dst_fid] = (dst_p, orig_srcs)
                     new_budget = min(uncredited_total, min(uncredited_reloc, withheld) + transferred_budget)
-                    pools.append(_RelocPool(hist_len, dst_counts_new, pairs_by_idx_new, new_budget, fid_origins_new, credited_dst_new))
+                    pools.append(_RelocPool(hist_len, dst_counts_new, pairs_by_idx_new, new_budget, fid_origins_new, {}, cred_pairs_by_idx_new, cred_fids_new))
                 curr_new_fids = set(curr_fm) - set(prev_fm or ())
+                moved_dst_fids = {df for _sf, df, _sp, _dp, _ic, _ir in all_moves}
+                cred_reappear_dst: dict[str, int] = {}
+                for fid in curr_new_fids - moved_dst_fids:
+                    if fid in lane_churn_fids or (fid in curr_ctm and any(cp == curr_fm[fid] and _titles_similar(curr_ctm[fid], crt) for cp, crt in lane_churn_titles)):
+                        cred_reappear_dst[curr_fm[fid]] = cred_reappear_dst.get(curr_fm[fid], 0) + 1
+                if cred_reappear_dst:
+                    pools.append(_RelocPool(len(hist), {}, [{} for _ in range(len(hist))], 0, {}, cred_reappear_dst))
                 untouched_new_fids = {fid for fid in curr_new_fids if curr_fm[fid] not in touched}
                 if all(fid in curr_ctm for fid in untouched_new_fids) and untouched_new_fids.isdisjoint(lane_churn_fids):
                     new_pt = {(curr_fm[fid], curr_ctm[fid]) for fid in curr_new_fids if fid in curr_ctm}
@@ -777,12 +820,18 @@ def evaluate_p2_cap(
                             for cfid in sorted(credited_churn):
                                 if cfid in pool.fid_origins:
                                     dst_p, srcs = pool.fid_origins.pop(cfid)
+                                    was_cred = cfid in pool.credited_fids
+                                    pool.credited_fids.discard(cfid)
                                     if pool.dst_counts.get(dst_p, 0) > 1: pool.dst_counts[dst_p] -= 1  # noqa: E701
                                     else: pool.dst_counts.pop(dst_p, None)  # noqa: E701
                                     for idx_k, sp in enumerate(srcs):
                                         pm = pool.pairs_by_idx[idx_k]
                                         if pm.get((sp, dst_p), 0) > 1: pm[(sp, dst_p)] -= 1  # noqa: E701
                                         else: pm.pop((sp, dst_p), None)  # noqa: E701
+                                        if was_cred and idx_k < len(pool.credited_pairs_by_idx):
+                                            cm = pool.credited_pairs_by_idx[idx_k]
+                                            if cm.get((sp, dst_p), 0) > 1: cm[(sp, dst_p)] -= 1  # noqa: E701
+                                            else: cm.pop((sp, dst_p), None)  # noqa: E701
                                     pool.budget = min(pool.budget, sum(pool.dst_counts.values()))
                         pools[:] = [pool for pool in pools if pool.budget > 0 or any(pool.pairs_by_idx) or any(pool.credited_dst.values())]
                 lane_churn_fids |= carry_churn_fids
