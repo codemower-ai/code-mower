@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import subprocess
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -621,6 +622,61 @@ Usage of agy:
         )
         self.assertEqual(ws_res["verdict"]["verdict"], "blocked")
         self.assertEqual(ws_res["verdict"]["findings"][0]["file"], "config.py ")
+
+    def test_effort_calibration_hook_validation_contract_and_env(self) -> None:
+        self.assertEqual((antigravity_cli_audit_pr.resolve_antigravity_effort(env={}), antigravity_cli_audit_pr.resolve_antigravity_effort(env={"CODE_MOWER_ANTIGRAVITY_EFFORT": "Medium"}), antigravity_cli_audit_pr.resolve_antigravity_effort("LOW", env={"CODE_MOWER_ANTIGRAVITY_EFFORT": "high"})), (None, "medium", "low"))
+        for bad in ("none", "--evil", "ultra", "", 123):
+            with self.assertRaises(ValueError):
+                antigravity_cli_audit_pr.validate_antigravity_effort(bad)  # type: ignore[arg-type]
+        argv_eff = antigravity_cli_audit_pr.build_antigravity_audit_argv(workspace_dir=Path("/tmp/w"), prompt_instruction="p", effort="low")
+        argv_env = antigravity_cli_audit_pr.build_antigravity_audit_argv(workspace_dir=Path("/tmp/w"), prompt_instruction="p", env={"CODE_MOWER_ANTIGRAVITY_EFFORT": "low"})
+        self.assertTrue("--effort" not in antigravity_cli_audit_pr.build_antigravity_audit_argv(workspace_dir=Path("/tmp/w"), prompt_instruction="p", env={}) and argv_eff[argv_eff.index("--effort") + 1] == "low" and argv_env[argv_env.index("--effort") + 1] == "low")
+        seen_calls, base_help = [], "--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema"
+        def _run_with_help(help_out: str, effort_arg: str | None = None, env_extra: dict[str, str] | None = None) -> dict[str, object]:
+            seen_calls.clear()
+            _fake = lambda args, **kw: (seen_calls.append(list(args)), subprocess.CompletedProcess(args, 0, stdout=help_out if "--help" in args else json.dumps({"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}), stderr=""))[1]  # noqa: E731
+            with mock.patch.dict("os.environ", {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": "", "CODE_MOWER_ANTIGRAVITY_EFFORT": "", **(env_extra or {})}, clear=False), mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request", return_value={"head": {"sha": "abc123"}}), mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request_diff", return_value="diff --git a/a.py b/a.py\n+x\n"), mock.patch("code_mower.gemini_cli_audit_pr.subprocess.run", side_effect=_fake):
+                return antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True, effort=effort_arg)
+        with self.assertRaises(antigravity_cli_audit_pr.AntigravityCliUnsupportedError) as ctx:
+            _run_with_help(base_help, effort_arg="medium")
+        ok_res = _run_with_help(base_help + " --effort", env_extra={"CODE_MOWER_ANTIGRAVITY_EFFORT": "medium"})
+        self.assertTrue("--effort" in str(ctx.exception) and (ok_res["effort"], ok_res["diagnostics"]["effort"], seen_calls[1][seen_calls[1].index("--effort") + 1]) == ("medium", "medium", "medium"))  # type: ignore[index]
+
+    def test_delta_context_file_and_env_validation_wrapping_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            advisory_file, symlink_file, bin_file, empty_file = (root / n for n in ("advisory.md", "link.md", "bin.md", "empty.md"))
+            advisory_file.write_text("Prior note: check null guard in src/app.py.\n", encoding="utf-8")
+            empty_file.write_text(" \n", encoding="utf-8")
+            symlink_file.symlink_to(advisory_file)
+            bin_file.write_bytes(b"a\x00b")
+            for bad_path, kw in ((symlink_file, {}), (root / "missing.md", {}), (bin_file, {}), (empty_file, {}), (advisory_file, {"max_bytes": 4})):
+                with self.assertRaises(ValueError):
+                    antigravity_cli_audit_pr.load_antigravity_delta_context_file(bad_path, **kw)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                antigravity_cli_audit_pr.resolve_antigravity_delta_context(delta_context_file=advisory_file, include_delta_context=False)
+            self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_delta_context(include_delta_context=False, env={"CODE_MOWER_DELTA_CONTEXT_FILE": str(advisory_file)}), ("", False, "none"))
+            self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_delta_context(env={"CODE_MOWER_DELTA_CONTEXT": "0", "CODE_MOWER_DELTA_CONTEXT_FILE": str(advisory_file)}), ("", False, "none"))
+            self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_delta_context(env={"CODE_MOWER_DELTA_CONTEXT": "disabled", "CODE_MOWER_DELTA_CONTEXT_FILE": str(advisory_file)}), ("", False, "none"))
+            self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_delta_context(include_delta_context=True, env={"CODE_MOWER_DELTA_CONTEXT": "0", "CODE_MOWER_DELTA_CONTEXT_FILE": str(advisory_file)})[1:], (True, "env_file"))
+            self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_delta_context(env={"CODE_MOWER_DELTA_CONTEXT": "1"}), ("", True, "env_flag_no_file"))
+            captured_prompts: list[str] = []
+            def _fake_run(args, **kw):
+                if "--help" in args:
+                    return subprocess.CompletedProcess(args, 0, stdout="--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema --effort", stderr="")
+                captured_prompts.append((Path(kw["cwd"]) / "antigravity-cli.prompt-input.txt").read_text(encoding="utf-8"))
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}), stderr="")
+            out_dir = root / "out"
+            for call_kw, env_cfg, exp_src in (({"delta_context_file": advisory_file, "output_dir": out_dir}, {}, "cli_file"), ({}, {"CODE_MOWER_DELTA_CONTEXT": "1", "CODE_MOWER_DELTA_CONTEXT_FILE": str(advisory_file)}, "env_file"), ({}, {"CODE_MOWER_DELTA_CONTEXT_FILE": str(advisory_file)}, "env_file")):
+                with mock.patch.dict("os.environ", {"CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": "", "CODE_MOWER_ANTIGRAVITY_EFFORT": "", "CODE_MOWER_DELTA_CONTEXT": "", "CODE_MOWER_DELTA_CONTEXT_FILE": "", **env_cfg}, clear=False), mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request", return_value={"head": {"sha": "abc123"}}), mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request_diff", return_value="diff --git a/a.py b/a.py\n+x\n") as m_diff, mock.patch("code_mower.gemini_cli_audit_pr.subprocess.run", side_effect=_fake_run):
+                    res = antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True, effort="low", **call_kw)  # type: ignore[arg-type]
+                self.assertEqual((m_diff.call_count, res["effort"], res["diagnostics"]["delta_mode"], res["diagnostics"]["delta_source"], res["diagnostics"]["delta_context_included"]), (1, "low", "advisory", exp_src, True))  # type: ignore[index]
+            before, after = captured_prompts[0].split("BEGIN PRIOR ROUND DELTA CONTEXT", 1)
+            self.assertTrue("do not narrow review scope or skip files in the PR diff" in before and "Prior note: check null guard" in after and json.loads((out_dir / "antigravity-cli.summary.json").read_text(encoding="utf-8"))["diagnostics"]["delta_mode"] == "advisory")
+            buf = io.StringIO()
+            with mock.patch.dict("os.environ", {"ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "GITHUB_TOKEN": "tok"}, clear=False), mock.patch.object(antigravity_cli_audit_pr, "run_antigravity_cli_audit", return_value={"verdict": {"verdict": "pass"}, "returncode": 0}) as m_run, redirect_stdout(buf):
+                rc = antigravity_cli_audit_pr.main(["--repo", "owner/repo", "--pr", "42", "--effort", "low", "--delta-context-file", str(advisory_file), "--json"])
+            self.assertEqual((rc, m_run.call_args.kwargs["effort"], m_run.call_args.kwargs["delta_context_file"]), (0, "low", advisory_file))
 
 
 if __name__ == "__main__":

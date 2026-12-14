@@ -33,8 +33,8 @@ def _commit(repo: Path, files: dict[str, str], msg: str) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-def _payload(schema: str, verdict: str, findings: list[dict[str, object]]) -> dict[str, object]:
-    return {"schema": schema, "verdict": verdict, "summary": "Reviewed pull request diff thoroughly and recorded structured findings.", "findings": findings}
+def _payload(schema: str, verdict: str, findings: list[dict[str, object]], *, summary: str = "Reviewed pull request diff thoroughly and recorded structured findings.") -> dict[str, object]:
+    return {"schema": schema, "verdict": verdict, "summary": summary, "findings": findings}
 
 
 def _blocker() -> dict[str, object]:
@@ -72,6 +72,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
         env_extra: dict[str, str] | None = None, diff_truncated: bool = False, review_stderr: str = "",
         changed_files: tuple[str, ...] = ("src/app.py", "src/untouched.py"), hard_limit_bytes: int = 120_000,
         include_delta_context: bool = True, private_evidence: str = "", review_prose: str | None = None,
+        claude_ro_worktree: bool = True,
     ) -> tuple[object, list[str]]:
         b_sha, branch = base_sha or self.base_sha, ("codex/fix" if lane == "claude" else "claude/fix")
         pr_s, pr_e = complete_pr({"head": {"sha": head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha), complete_pr({"head": {"sha": stale_end_sha or head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha)
@@ -84,7 +85,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
             diff_ctx = claude_audit_pr.DiffContext("2 files", "+VAL = 'ROUND1_FULL_ONLY_SENTINEL'\n+return x + 1\n", changed_files, diff_truncated, min(60_000, hard_limit_bytes), hard_limit_bytes, 200_000 if diff_truncated else 64, 64, fetched_base_ref=b_sha)
             parsed = claude_audit_pr.parse_structured_claude_verdict(verdict_payload, policy_profile=policy_profile)
             cfg = claude_audit_pr.ClaudeAuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, publication=publication, include_plan_context=False, include_decision_context=False, include_delta_context=include_delta_context, policy_profile=policy_profile)
-            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(claude_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(claude_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx), mock.patch.object(claude_audit_pr, "run_claude_audit", side_effect=lambda _c, p: (seen.append(p) or parsed, "{}", "")):
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(claude_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(claude_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx), mock.patch.object(claude_audit_pr, "_claude_supports_readonly_worktree", return_value=claude_ro_worktree), mock.patch.object(claude_audit_pr, "_create_temp_worktree", return_value=self.repo), mock.patch.object(claude_audit_pr, "_remove_worktree"), mock.patch.object(claude_audit_pr, "run_claude_audit", side_effect=lambda _c, p, **_kw: (seen.append(p) or parsed, "{}", "")):
                 return claude_audit_pr.audit_pr(cfg, REPO, 42), seen
         diag, parsed_cx = codex_audit_pr.ReviewContextDiagnostics(b_sha, head_sha, 2, 200_000 if diff_truncated else 128, hard_limit_bytes=hard_limit_bytes, changed_files=changed_files), codex_audit_pr.parse_structured_codex_verdict(verdict_payload, policy_profile=policy_profile)
         cfg_cx = codex_audit_pr.AuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, disable_venv=True, publication=publication, include_plan_context=False, include_decision_context=False, include_delta_context=include_delta_context, private_evidence=private_evidence, policy_profile=policy_profile)
@@ -126,21 +127,38 @@ class DeltaLiveWiringTests(unittest.TestCase):
         self.assertEqual((art2_cx["audit_mode"], art2_cx["delta_reason_code"], art2_cx["delta_prior_head_sha"]), ("delta", "ELIGIBLE_DELTA", self.head1))
         self.assertTrue(s1_cx[0] == "" and "BEGIN DELTA FIX-ROUND REVIEW" in codex_audit_pr._codex_delta_review_prompt(base_ref=self.base_sha, trusted_context="", delta_prompt_section=s2_cx[0]))
 
-        # Claude (tool-less, worktree_read_access=False) emits envelope cleanly and always fails closed (DELTA_WORKTREE_ACCESS_REQUIRED), even on doc-only fix rounds.
+        # Claude (read-only detached worktree) runs live delta on fix rounds when dispositions are complete, fails closed without RO worktree support, and falls back to full when dispositions are incomplete.
         r1_cl, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [_blocker()]))
-        self.assertIsNotNone(de.parse_envelope_marker(r1_cl.comment_body))  # type: ignore[attr-defined]
-        r2_cl_code, s2_cl_code = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []))  # type: ignore[attr-defined]
-        self.assertEqual((r2_cl_code.audit_mode, r2_cl_code.delta_reason_code), ("full", "DELTA_WORKTREE_ACCESS_REQUIRED"))  # type: ignore[attr-defined]
-        self.assertNotIn("## Delta-Scoped Fix-Round Review", s2_cl_code[0])
-        _git(self.repo, "checkout", "-b", "doc-round", self.base_sha)
-        hd1 = _commit(self.repo, {"docs/guide.md": "# Guide\nBroken claim.\n"}, "doc r1")
-        hd2 = _commit(self.repo, {"docs/guide.md": "# Guide\nFixed claim.\n"}, "doc r2")
-        doc_finding = {"severity": "P1", "title": "Fix misleading doc claim", "file": "docs/guide.md", "line": 2, "detail": "Clarify that delta mode requires read-only worktree access."}
-        rd1, _ = self._run("claude", hd1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [doc_finding]), changed_files=("docs/guide.md",))
-        rd2, sd2 = self._run("claude", hd2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": rd1.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), changed_files=("docs/guide.md",))  # type: ignore[attr-defined]
-        self.assertEqual((rd2.verdict, rd2.audit_mode, rd2.delta_reason_code), ("PASS", "full", "DELTA_WORKTREE_ACCESS_REQUIRED"))  # type: ignore[attr-defined]
-        self.assertNotIn("## Delta-Scoped Fix-Round Review", sd2[0])
-        _git(self.repo, "checkout", self.head2)
+        env1_cl = de.parse_envelope_marker(r1_cl.comment_body)  # type: ignore[attr-defined]
+        assert env1_cl is not None
+        fid_cl = env1_cl.finding_ids[0]
+        r2_cl_no_wt, _ = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, claude_ro_worktree=False)  # type: ignore[attr-defined]
+        self.assertEqual((r2_cl_no_wt.audit_mode, r2_cl_no_wt.delta_reason_code), ("full", "DELTA_WORKTREE_ACCESS_REQUIRED"))  # type: ignore[attr-defined]
+        r2_cl_ok, s2_cl_ok = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", [], summary=f"Verified fix.\n\n## Prior Blocker Dispositions\nRESOLVED: {fid_cl}\n"))  # type: ignore[attr-defined]
+        env2_cl = de.parse_envelope_marker(r2_cl_ok.comment_body)  # type: ignore[attr-defined]
+        assert env2_cl is not None and r2_cl_ok.verdict_artifact_path is not None  # type: ignore[attr-defined]
+        self.assertEqual((r2_cl_ok.verdict, r2_cl_ok.audit_mode, r2_cl_ok.delta_reason_code, env2_cl.head_sha, env2_cl.verdict), ("PASS", "delta", "ELIGIBLE_DELTA", self.head2, "PASS"))  # type: ignore[attr-defined]
+        self.assertTrue("## Delta-Scoped Fix-Round Review" in s2_cl_ok[0] and "read-only PR worktree" in s2_cl_ok[0] and fid_cl in s2_cl_ok[0] and "L2:     if x is None:" in s2_cl_ok[0] and "ROUND1_FULL_ONLY_SENTINEL" not in s2_cl_ok[0])
+        art2_cl = json.loads(r2_cl_ok.verdict_artifact_path.read_text(encoding="utf-8"))  # type: ignore[attr-defined]
+        self.assertEqual((art2_cl["audit_mode"], art2_cl["delta_reason_code"], art2_cl["delta_prior_head_sha"]), ("delta", "ELIGIBLE_DELTA", self.head1))
+        for bad_summary in ("No blockers found.", f"## Prior Blocker Dispositions\nUNVERIFIED: {fid_cl}\n", f"## Prior Blocker Dispositions\nRESOLVED: {fid_cl}\nSTILL_OPEN: {fid_cl}\n"):
+            with self.subTest(claude_bad_summary=bad_summary):
+                r2_cl_fb, s2_cl_fb = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", [], summary=bad_summary), dry_run=True)  # type: ignore[attr-defined]
+                self.assertEqual((r2_cl_fb.verdict, r2_cl_fb.audit_mode, r2_cl_fb.delta_reason_code, len(s2_cl_fb)), ("PASS", "full", "DELTA_DISPOSITION_INCOMPLETE", 2))  # type: ignore[attr-defined]
+                self.assertIn("## Delta-Scoped Fix-Round Review", s2_cl_fb[0])
+                self.assertNotIn("## Delta-Scoped Fix-Round Review", s2_cl_fb[1])
+                self.assertTrue(fid_cl in s2_cl_fb[1] and "Missing input validation allows invalid state transitions." in s2_cl_fb[1])
+        r2_cl_blk, s2_cl_blk = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True)  # type: ignore[attr-defined]
+        self.assertEqual((r2_cl_blk.verdict, r2_cl_blk.audit_mode, len(s2_cl_blk)), ("BLOCKED", "delta", 1))  # type: ignore[attr-defined]
+        self.assertNotIn("CODE_MOWER_DELTA_ENVELOPE", r2_cl_blk.comment_body)  # type: ignore[attr-defined]
+        wt_calls: list[bool] = []
+        pr_s = complete_pr({"head": {"sha": self.head2, "ref": "codex/fix"}, "title": "PR"}, number=42, base_sha=self.base_sha)
+        pr_e = complete_pr({"head": {"sha": self.head2, "ref": "codex/fix"}, "title": "PR"}, number=42, base_sha=self.base_sha)
+        diff_ctx = claude_audit_pr.DiffContext("2 files", "+return x + 1\n", ("src/app.py", "src/untouched.py"), False, 60_000, 120_000, 64, 64, fetched_base_ref=self.base_sha)
+        pass_v = claude_audit_pr.parse_structured_claude_verdict(_payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []))
+        with mock.patch.object(claude_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(claude_audit_pr, "fetch_issue_comments", return_value=[{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}]), mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx), mock.patch.object(claude_audit_pr, "_claude_supports_readonly_worktree", return_value=True), mock.patch.object(claude_audit_pr, "_create_temp_worktree", return_value=self.repo), mock.patch.object(claude_audit_pr, "_remove_worktree") as m_rm, mock.patch.object(claude_audit_pr, "run_claude_audit", side_effect=lambda _c, _p, **kw: (wt_calls.append(kw.get("worktree_path") is not None) or (claude_audit_pr._unknown_structured_verdict("Claude CLI exited 1") if kw.get("worktree_path") is not None else pass_v), "{}", "")):
+            r2_cl_err = claude_audit_pr.audit_pr(claude_audit_pr.ClaudeAuditConfig("tok", {REPO: self.repo}, dry_run=True, include_plan_context=False, include_decision_context=False, include_delta_context=True), REPO, 42)
+        self.assertEqual((r2_cl_err.verdict, r2_cl_err.audit_mode, r2_cl_err.delta_reason_code, wt_calls, m_rm.call_count), ("PASS", "full", "DELTA_EXECUTION_FAILED", [True, False], 1))
 
     def test_workflow_publication_preserves_envelope_and_fails_closed_without_detail(self) -> None:
         r1, _ = self._run("codex", self.head1, [], _payload(codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), publication="workflow")
@@ -261,7 +279,9 @@ class DeltaLiveWiringTests(unittest.TestCase):
         self.assertEqual((r1_trunc.verdict, r1_trunc.audit_mode), ("UNKNOWN", "full"))  # type: ignore[attr-defined]
         json_delta_plan = dp.build_delta_review_plan(repo_root=self.repo, prior_envelope=de.AuditEnvelope(base_sha=self.base_sha, head_sha=self.head1, policy_digest=digest, lane="claude", blocker_severities=("P0", "P1", "P2"), finding_ids=("F1",), findings_complete=True, verdict="BLOCKED", created_at="2026-04-01T12:00:00Z"), prior_findings=[{"finding_id": "F1", "severity": "P1", "file": "src/untouched.py", "line": 1, "title": "Fix untouched", "detail": "Update VAL safely."}], current_base_sha=self.base_sha, current_head_sha=self.head2, current_policy_digest=digest, current_blocker_severities=("P0", "P1", "P2"), expected_lane="claude", require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=True, output_format="json")
         with mock.patch.object(dp, "resolve_live_delta_plan", return_value=json_delta_plan):
-            r2_trunc, s2_trunc = self._run("claude", self.head2, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, diff_truncated=True)
+            r2_trunc_bad, _ = self._run("claude", self.head2, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, diff_truncated=True)
+            self.assertEqual((r2_trunc_bad.verdict, r2_trunc_bad.audit_mode, r2_trunc_bad.delta_reason_code), ("UNKNOWN", "full", "DELTA_DISPOSITION_INCOMPLETE"))  # type: ignore[attr-defined]
+            r2_trunc, s2_trunc = self._run("claude", self.head2, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", [], summary="Fixed.\n\n## Prior Blocker Dispositions\nRESOLVED: F1\n"), dry_run=True, diff_truncated=True)
             self.assertEqual((r2_trunc.verdict, r2_trunc.audit_mode), ("PASS", "delta"))  # type: ignore[attr-defined]
             self.assertTrue('lowercase `"pass"` or `"blocked"`' in s2_trunc[0] and "do not add `head_sha` or severity count fields" in s2_trunc[0] and "do not add a `finding_id` key" in s2_trunc[0])
             # Claude guardrail accepts paths from both supplied_context_paths (src/untouched.py) and delta_changed_files (src/app.py) even when diff_context.changed_files is empty.
