@@ -157,9 +157,31 @@ class VendorFamiliesTests(unittest.TestCase):
         self.assertEqual((verified.status, verified.reason), ("ready", "verified_lineage"))
         self.assertFalse(admit(verified, "cursor_bugbot") or admit(verified, "grok_build"))
         self.assertTrue(admit(verified, "codex"))
-        # Distinct recorded transport IDs (e.g. cursor vs grok_build) still require explicit lineage.
-        distinct_chain = Chain.from_arrivals(tgt, [Episode(1, "owner/repo", 9, "grok-build/topic", "cursor", "cursor", "a" * 40, HEAD, "completed", "creation")])
-        self.assertEqual(resolve(distinct_chain, explicit, "grok-build[bot]", ["builder:grok-build"]).reason, "unrecorded_contributor")
+        # Equivalent canonical xAI aliases (cursor, grok_build, grok-bot) match verified lineage consistently (#1159).
+        cursor_chain = Chain.from_arrivals(tgt, [Episode(1, "owner/repo", 9, "grok-build/topic", "cursor", "cursor", "a" * 40, HEAD, "completed", "creation")])
+        alias_verified = resolve(cursor_chain, explicit, "grok-build[bot]", ["builder:grok-build"], commit_messages=("feat: x\n\nCODE_MOWER_BUILDER:grok-build",))
+        self.assertEqual((alias_verified.status, alias_verified.reason), ("ready", "verified_lineage"))
+        self.assertFalse(admit(alias_verified, "cursor_bugbot") or admit(alias_verified, "grok_build"))
+        self.assertTrue(admit(alias_verified, "codex"))
+        # Symmetric alias expansion: grok-build-only identity recognizes cursor/grok-bot signals, and grok-bot chain accepts grok-build trailer.
+        cursor_tgt = Target("owner/repo", 9, "cursor/topic", HEAD)
+        grok_bot_chain = Chain.from_arrivals(cursor_tgt, [Episode(1, "owner/repo", 9, "cursor/topic", "grok-bot", "grok-bot", "a" * 40, HEAD, "completed", "creation")])
+        sym_verified = resolve(grok_bot_chain, explicit, "cursor[bot]", ["builder:grok-bot"], commit_messages=("feat: x\n\nCODE_MOWER_BUILDER:cursor",))
+        self.assertEqual((sym_verified.status, sym_verified.reason), ("ready", "verified_lineage"))
+        self.assertFalse(admit(sym_verified, "grok_build") or admit(sym_verified, "cursor"))
+        self.assertTrue(admit(sym_verified, "claude"))
+        # Distinct canonical lanes (including same vendor family antigravity vs gemini) still conflict in verified lineage.
+        gem_chain = Chain.from_arrivals(Target("owner/repo", 9, "antigravity/topic", HEAD), [Episode(1, "owner/repo", 9, "antigravity/topic", "antigravity", "antigravity", "a" * 40, HEAD, "completed", "creation")])
+        gem_id = Identity({"enabled": True, "require_verified_lineage": True, "labels": {"builder:gemini": "gemini"}})
+        self.assertEqual(resolve(gem_chain, gem_id, "human", ["builder:gemini"]).reason, "unrecorded_contributor")
+        self.assertEqual(resolve(cursor_chain, Identity({"enabled": True, "labels": {"builder:codex": "codex"}}), "human", ["builder:codex"]).reason, "unrecorded_contributor")
+        self.assertEqual(resolve(cursor_chain, Identity({"enabled": True, "labels": {"builder:bugbot": "cursor_bugbot"}}), "human", ["builder:bugbot"]).reason, "unrecorded_contributor")
+        codex_chain = Chain.from_arrivals(Target("owner/repo", 9, "codex/topic", HEAD), [Episode(1, "owner/repo", 9, "codex/topic", "codex", "codex", "a" * 40, HEAD, "completed", "creation")])
+        self.assertEqual(resolve(codex_chain, Identity({"enabled": True, "labels": {"builder:openai": "openai"}}), "human", ["builder:openai"]).reason, "unrecorded_contributor")
+        # Configured trailer fallback for cursor is preserved when grok-bot is also mapped (codex:eb59856b0ad62f3c50d2).
+        fb_id = Identity({"enabled": True, "trailers": {"cursor": "custom_xai", "grok-bot": "grok-bot"}})
+        self.assertEqual(resolve(Chain.from_arrivals(Target("owner/repo", 9, "feat/t", HEAD), []), fb_id, "human", [], commit_messages=("feat: x\n\nCODE_MOWER_BUILDER:grok-build",)).contributors, ("custom_xai",))
+        self.assertEqual(resolve(Chain.from_arrivals(Target("owner/repo", 9, "grok-build/x", HEAD), []), Identity({"enabled": True, "require_verified_lineage": True, "labels": {"builder:cursor": "cursor-agent"}}), "human", ["builder:grok-build"]).contributors, ("cursor-agent",))
 
         cfg = {"enabled": True, "labels": {"builder:cursor": "cursor"}, "authors": {"cursor[bot]": "cursor"}}
         self.assertIsNotNone(audit_labeler_lib.author_exclusion_reason(lane_name="grok_build", labels=["builder:cursor"], author="human", text="", config=cfg))
