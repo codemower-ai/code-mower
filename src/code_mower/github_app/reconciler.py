@@ -121,7 +121,18 @@ _INTERNAL_HOUSEKEEPING_CHECK_RE = re.compile(
 _INTERNAL_HOUSEKEEPING_WORKFLOW_RE = re.compile(
     r"^\.github/workflows/(?:(?:[a-z0-9-]+-)?(?:clear-stale|audit-labeler|audit-label-cleanup)|code-mower-(?:gate(?:-health)?|agent-pr-labeler)|antigravity-shadow-audit)\.ya?ml$"
 )
-_ACTIONS_RUN_URL_RE = re.compile(r"/actions/runs/([1-9][0-9]*)(?:/|$)")
+_ACTIONS_RUN_URL_RE = re.compile(
+    r"^https://github\.com/([^/\s]+/[^/\s]+)/actions/runs/([1-9][0-9]*)(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def _extract_actions_run_id(run: Mapping[str, Any], slug: str) -> int | None:
+    raw_url = str(run.get("details_url") or run.get("html_url") or "").strip()
+    match = _ACTIONS_RUN_URL_RE.match(raw_url)
+    if not match or match.group(1).lower() != slug.lower():
+        return None
+    return int(match.group(2))
 
 
 def _is_internal_code_mower_check(
@@ -240,7 +251,7 @@ _PUBLICATION_WORKFLOW_LINE_RE = re.compile(
 _MAX_PUBLICATION_RUNS_PER_PR = 5
 _MAX_WORKFLOW_META_CACHE_ENTRIES = 4096
 _DEFAULT_BRANCH_HOUSEKEEPING_EVENTS: frozenset[str] = frozenset(
-    {"pull_request_target", "issue_comment", "pull_request_review", "schedule", "workflow_run", "repository_dispatch", "workflow_dispatch"}
+    {"issue_comment", "pull_request_review", "schedule", "workflow_run", "repository_dispatch", "workflow_dispatch"}
 )
 GITHUB_PULL_FILES_API_CAP = 3000
 NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
@@ -1466,8 +1477,8 @@ def _evaluate_metadata_gate_core(
         name = str(run.get("name") or "").strip()
         app_obj = run.get("app")
         app_slug = str(app_obj.get("slug") or "") if isinstance(app_obj, Mapping) else None
-        run_match = _ACTIONS_RUN_URL_RE.search(str(run.get("details_url") or run.get("html_url") or ""))
-        wf_path = snapshot.verified_check_workflows.get(int(run_match.group(1))) if run_match else None
+        run_id = _extract_actions_run_id(run, snapshot.repo)
+        wf_path = snapshot.verified_check_workflows.get(run_id) if run_id is not None else None
         if _is_internal_code_mower_check(
             name, app_slug=app_slug, is_check_run=True, verified_workflow_path=wf_path,
         ):
@@ -2746,7 +2757,8 @@ class Reconciler:
                     raise
 
         verified_check_workflows: dict[int, str] = {}
-        if self._client.actions_read_enabled:
+        base_branch = str(base_obj.get("ref") or "").strip()
+        if self._client.actions_read_enabled and repo_id is not None and default_branch:
             hk_run_ids: list[int] = []
             seen_hk_ids: set[int] = set()
             for run in check_runs:
@@ -2763,14 +2775,15 @@ class Reconciler:
                 run_conc = str(run.get("conclusion") or "").lower()
                 if run_st == "completed" and run_conc in PASSING_CHECK_CONCLUSIONS:
                     continue
-                m = _ACTIONS_RUN_URL_RE.search(str(run.get("details_url") or run.get("html_url") or ""))
-                if not m:
-                    continue
-                rid = int(m.group(1))
-                if rid not in seen_hk_ids:
+                rid = _extract_actions_run_id(run, slug)
+                if rid is not None and rid not in seen_hk_ids:
                     seen_hk_ids.add(rid)
                     hk_run_ids.append(rid)
             uncached_lookups = 0
+            initial_rl = self._client.last_rate_limit
+            initial_remaining = (
+                initial_rl.remaining if initial_rl is not None and initial_rl.remaining is not None else None
+            )
             for rid in hk_run_ids:
                 wf: Mapping[str, Any] | None = publication_runs.get(rid)
                 if wf is None:
@@ -2779,8 +2792,9 @@ class Reconciler:
                         if wf is not None:
                             self._workflow_meta_cache.move_to_end((slug, rid))
                 if wf is None:
-                    live_budget = self._compute_sweep_pr_budget()
-                    if uncached_lookups >= _MAX_PUBLICATION_RUNS_PER_PR or (live_budget is not None and live_budget <= 0):
+                    if uncached_lookups >= _MAX_PUBLICATION_RUNS_PER_PR or not self._has_housekeeping_lookup_headroom(
+                        uncached_lookups, initial_remaining=initial_remaining
+                    ):
                         continue
                     uncached_lookups += 1
                     try:
@@ -2794,20 +2808,58 @@ class Reconciler:
                         self._workflow_meta_cache.move_to_end((slug, rid))
                         while len(self._workflow_meta_cache) > _MAX_WORKFLOW_META_CACHE_ENTRIES:
                             self._workflow_meta_cache.popitem(last=False)
+                if wf.get("id") != rid:
+                    continue
                 wf_repo = wf.get("repository")
                 wf_repo_ok = isinstance(wf_repo, Mapping) and (
                     str(wf_repo.get("full_name") or "").lower() == slug
-                    and (repo_id is None or wf_repo.get("id") == repo_id)
+                    and wf_repo.get("id") == repo_id
                 )
+                wf_path = str(wf.get("path") or "").strip()
+                if not wf_repo_ok or _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_path.lower()) is None:
+                    continue
                 wf_event = str(wf.get("event") or "").strip().lower()
                 wf_branch = str(wf.get("head_branch") or "").strip()
-                wf_path = str(wf.get("path") or "").strip()
-                # Strictly require default-branch workflow provenance (never pull_request/push branch workflows).
-                branch_ok = (
-                    wf_event in _DEFAULT_BRANCH_HOUSEKEEPING_EVENTS
-                    and bool(default_branch and wf_branch and wf_branch == default_branch)
+                wf_head_sha = str(wf.get("head_sha") or "").strip().lower()
+                wf_head_repo = wf.get("head_repository")
+                wf_head_repo_ok = isinstance(wf_head_repo, Mapping) and (
+                    wf_head_repo.get("id") == repo_id
+                    and (not wf_head_repo.get("full_name") or str(wf_head_repo.get("full_name") or "").lower() == slug)
                 )
-                if wf_repo_ok and branch_ok:
+                # Strictly require verified default-branch workflow provenance (never PR/fork branch workflows).
+                if wf_event == "pull_request_target":
+                    wf_prs = wf.get("pull_requests")
+                    def _prt_base_ok(entry: Any) -> bool:
+                        if not isinstance(entry, Mapping):
+                            return False
+                        b = entry.get("base")
+                        br = b.get("repo") if isinstance(b, Mapping) else None
+                        return (
+                            isinstance(b, Mapping)
+                            and isinstance(br, Mapping)
+                            and str(b.get("ref") or "").strip() == default_branch
+                            and br.get("id") == repo_id
+                        )
+                    source_ok = (
+                        base_branch == default_branch
+                        and isinstance(wf_prs, list)
+                        and bool(wf_prs)
+                        and all(_prt_base_ok(entry) for entry in wf_prs)
+                        and any(
+                            entry.get("number") == pr_number
+                            and isinstance(entry.get("head"), Mapping)
+                            and str(entry["head"].get("sha") or "").strip().lower() == head_sha
+                            for entry in wf_prs
+                        )
+                    )
+                else:
+                    source_ok = (
+                        wf_event in _DEFAULT_BRANCH_HOUSEKEEPING_EVENTS
+                        and wf_head_repo_ok
+                        and wf_branch == default_branch
+                        and audit_publication.SHA.fullmatch(wf_head_sha) is not None
+                    )
+                if source_ok:
                     verified_check_workflows[rid] = wf_path
 
         owner_approved = False
@@ -3369,6 +3421,25 @@ class Reconciler:
         reserve = min(500, max(1, int(hourly_limit * POLL_WEBHOOK_RESERVE_RATIO)))
         usable = max(0, rate_limit.remaining - reserve)
         return usable // ESTIMATED_REQUESTS_PER_PR
+
+    def _has_housekeeping_lookup_headroom(
+        self, uncached_lookups: int, *, initial_remaining: int | None
+    ) -> bool:
+        """Reserve webhook + current-PR reconciliation quota before optional housekeeping lookups."""
+
+        rate_limit = self._client.last_rate_limit
+        if rate_limit is None or rate_limit.remaining is None:
+            return True
+        hourly_limit = (
+            rate_limit.limit
+            if rate_limit.limit is not None and rate_limit.limit > 0
+            else DEFAULT_INSTALLATION_HOURLY_LIMIT
+        )
+        reserve = min(500, max(1, int(hourly_limit * POLL_WEBHOOK_RESERVE_RATIO)))
+        effective_remaining = rate_limit.remaining
+        if initial_remaining is not None:
+            effective_remaining = min(effective_remaining, initial_remaining - uncached_lookups)
+        return (effective_remaining - reserve) > ESTIMATED_REQUESTS_PER_PR
 
     def poll_once(
         self,

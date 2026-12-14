@@ -9147,6 +9147,21 @@ class CliServerAndPackagingTests(unittest.TestCase):
             poll_status.record_sweep_report(deferred_report)
             self.assertEqual(_get("/readyz")[0], 503)
             self.assertEqual(poll_status.next_retry_delay_seconds(120), 120)
+            # Partially deferred repo must report degraded on /readyz while keeping resident poll_status healthy.
+            partial_deferred_report = PollSweepReport(
+                schema="code_mower.githubAppPollSweep.v1", profile="shadow", observed_at="2026-12-14T00:00:00Z", halted=False,
+                repositories=(RepoPollResult(repo="acme/ok-repo", status="reconciled", not_modified=False, etag=None, open_pr_count=2, pr_results=(
+                    PrReconcileResult(repo="acme/ok-repo", pr_number=1, head_sha=SHA_A, source="poll", profile="shadow", status="shadow_observed"),
+                    PrReconcileResult(repo="acme/ok-repo", pr_number=2, head_sha=SHA_B, source="poll", profile="shadow", status="deferred_rate_limit"),
+                )),),
+            )
+            poll_status.record_sweep_report(partial_deferred_report)
+            code_pd, body_pd = _get("/readyz")
+            self.assertEqual((code_pd, body_pd["status"]), (200, "degraded"))
+            self.assertEqual(body_pd["repositories"][github_app_cli.repo_health_key("acme/ok-repo")]["status"], "degraded")
+            self.assertEqual(body_pd["repositories"][github_app_cli.repo_health_key("acme/ok-repo")]["last_error"], "deferred_rate_limit")
+            self.assertTrue(poll_status.is_healthy)
+            self.assertFalse(poll_status.is_degraded)
             # Revocation halt flips /livez, /healthz, /readyz to 503.
             prov.record_auth_failure(403, endpoint="/app/installations/789012/access_tokens")
             self.assertEqual(_get("/livez")[0], 503)
@@ -9202,7 +9217,9 @@ class CliServerAndPackagingTests(unittest.TestCase):
         server.files[("acme/widget", 880)] = [{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 2, "deletions": 1}]
         server.workflow_runs[("acme/widget", 777)] = {
             "id": 777, "path": ".github/workflows/codex-clear-stale.yml", "event": "pull_request_target",
-            "head_branch": "main", "repository": {"id": 101, "full_name": "acme/widget"}, "head_repository": {"id": 101},
+            "head_branch": "feat/pr-880", "head_sha": SHA_A, "repository": {"id": 101, "full_name": "acme/widget"},
+            "head_repository": {"id": 101, "full_name": "acme/widget"},
+            "pull_requests": [{"number": 880, "base": {"ref": "main", "repo": {"id": 101}}, "head": {"ref": "feat/pr-880", "sha": SHA_A}}],
         }
         internal_pending = [
             {"name": n, "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}
@@ -9219,13 +9236,47 @@ class CliServerAndPackagingTests(unittest.TestCase):
         # Unverified pending or failing housekeeping check must NOT be suppressed; verified Code Mower workflow IS ignored.
         server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}}])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_pending",))
-        # Non-default-branch push workflow with matching housekeeping name must NOT suppress failing CI.
+        # Non-default-branch push, fork workflow_run, non-default base pull_request_target, and cross-repo URL must NOT suppress failing CI.
         server.workflow_runs[("acme/widget", 778)] = {
             "id": 778, "path": ".github/workflows/codex-clear-stale.yml", "event": "push",
-            "head_branch": "feat/pr-880", "repository": {"id": 101, "full_name": "acme/widget"}, "head_repository": {"id": 101},
+            "head_branch": "feat/pr-880", "head_sha": SHA_A, "repository": {"id": 101, "full_name": "acme/widget"}, "head_repository": {"id": 101},
         }
-        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/778/job/1"}])
-        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
+        server.workflow_runs[("acme/widget", 779)] = {
+            "id": 779, "path": ".github/workflows/codex-clear-stale.yml", "event": "workflow_run",
+            "head_branch": "main", "head_sha": SHA_A, "repository": {"id": 101, "full_name": "acme/widget"},
+            "head_repository": {"id": 999, "full_name": "fork/widget"},
+        }
+        server.workflow_runs[("acme/widget", 780)] = {
+            "id": 780, "path": ".github/workflows/codex-clear-stale.yml", "event": "pull_request_target",
+            "head_branch": "feat/pr-880", "head_sha": SHA_A, "repository": {"id": 101, "full_name": "acme/widget"},
+            "head_repository": {"id": 101, "full_name": "acme/widget"},
+            "pull_requests": [{"number": 880, "base": {"ref": "release/1.0", "repo": {"id": 101}}, "head": {"ref": "feat/pr-880", "sha": SHA_A}}],
+        }
+        for bad_url in (
+            "https://github.com/acme/widget/actions/runs/778/job/1",
+            "https://github.com/acme/widget/actions/runs/779/job/1",
+            "https://github.com/acme/widget/actions/runs/780/job/1",
+            "https://github.com/other/repo/actions/runs/777/job/1",
+        ):
+            server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "details_url": bad_url}])
+            self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
+        # Tight polling quota (<= ESTIMATED_REQUESTS_PER_PR above reserve) skips uncached housekeeping lookups.
+        server.workflow_runs[("acme/widget", 781)] = {
+            "id": 781, "path": ".github/workflows/codex-clear-stale.yml", "event": "repository_dispatch",
+            "head_branch": "main", "head_sha": SHA_B, "repository": {"id": 101, "full_name": "acme/widget"},
+            "head_repository": {"id": 101, "full_name": "acme/widget"},
+        }
+        orig_tr = server.api_transport
+        def _tight_rl_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
+            resp = orig_tr(method, url, headers, body, timeout)
+            hdrs = dict(resp.headers)
+            hdrs.update({"x-ratelimit-limit": "5000", "x-ratelimit-remaining": "508", "x-ratelimit-reset": str(int(server.clock() + 1800))})
+            return RawHttpResponse(status=resp.status, headers=hdrs, body=resp.body)
+        cli_tight = GitHubAppClient(prov, transport=_tight_rl_transport, clock=server.clock, sleep=server.clock.sleep)
+        rec_tight = Reconciler(cli_tight, clock=server.clock, owner_logins=("repo-owner",))
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/781/job/1"}])
+        self.assertEqual(rec_tight.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
+        self.assertNotIn(("acme/widget", 781), rec_tight._workflow_meta_cache)
         server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}, *internal_pending])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
         for bad_tl in (

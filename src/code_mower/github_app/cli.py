@@ -1077,7 +1077,16 @@ class BackgroundPollStatus:
     def is_degraded(self) -> bool:
         with self._lock:
             return self._consecutive_failures > 0 or any(
-                entry.get("status") == "degraded" for entry in self._repo_statuses.values()
+                entry.get("status") == "degraded" and int(entry.get("consecutive_failures", 0)) > 0
+                for entry in self._repo_statuses.values()
+            )
+
+    @property
+    def has_degraded_repos(self) -> bool:
+        with self._lock:
+            return any(
+                entry.get("status") in {"degraded", "deferred"}
+                for entry in self._repo_statuses.values()
             )
 
     @property
@@ -1133,8 +1142,9 @@ class BackgroundPollStatus:
             any_rate_limited = False
             for r in report.repositories:
                 prev, err = self._repo_statuses.get(r.repo, {}), _repo_incomplete_error(r)
+                any_deferred = any(pr.status == "deferred_rate_limit" for pr in r.pr_results)
                 all_deferred = bool(r.pr_results) and all(pr.status == "deferred_rate_limit" for pr in r.pr_results)
-                any_rate_limited = any_rate_limited or all_deferred or err in {"deferred_rate_limit", "HTTP 429", "HTTP 403"} or any(pr.status == "deferred_rate_limit" for pr in r.pr_results)
+                any_rate_limited = any_rate_limited or any_deferred or err in {"deferred_rate_limit", "HTTP 429", "HTTP 403"}
                 if r.status == "halted":
                     st, err_cat = "halted", "halted"
                 elif err is not None:
@@ -1143,15 +1153,19 @@ class BackgroundPollStatus:
                 elif all_deferred:
                     st, err_cat = "deferred", "deferred_rate_limit"
                     deferred_count += 1
+                elif any_deferred:
+                    st, err_cat = "degraded", "deferred_rate_limit"
+                    ok_count += 1
                 else:
                     st, err_cat = "ok", None
                     ok_count += 1
+                rl_only_deferred = err is None and any_deferred
                 self._repo_statuses[r.repo] = {
                     "status": st, "last_attempt_at": now,
-                    "last_success_at": now if st == "ok" else prev.get("last_success_at"),
-                    "last_error_at": prev.get("last_error_at") if st in {"ok", "deferred"} else now,
+                    "last_success_at": now if (st == "ok" or (rl_only_deferred and not all_deferred)) else prev.get("last_success_at"),
+                    "last_error_at": prev.get("last_error_at") if (st == "ok" or rl_only_deferred) else now,
                     "last_error": err_cat,
-                    "consecutive_failures": 0 if st in {"ok", "deferred"} else int(prev.get("consecutive_failures", 0)) + 1,
+                    "consecutive_failures": 0 if (st == "ok" or rl_only_deferred) else int(prev.get("consecutive_failures", 0)) + 1,
                 }
             self._last_attempt_at = now
             if report.halted:
@@ -1336,7 +1350,7 @@ def create_webhook_http_server(
                 elif poll_status is not None and (not poll_status.is_ready or (self.path == "/healthz" and (poll_status.is_degraded or not poll_status.is_healthy))):
                     health_status = "degraded"
                     http_status = 503
-                elif poll_status is not None and (poll_status.is_degraded or not poll_status.is_healthy):
+                elif poll_status is not None and (poll_status.is_degraded or not poll_status.is_healthy or (self.path == "/readyz" and poll_status.has_degraded_repos)):
                     health_status, http_status = "degraded", 200
                 else:
                     health_status = "ok"
