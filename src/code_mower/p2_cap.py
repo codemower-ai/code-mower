@@ -293,6 +293,7 @@ class _RelocPool:
     credited_dst: dict[str, int]
     credited_pairs_by_idx: list[dict[tuple[str, str], int]] = dataclass_field(default_factory=list)
     credited_fids: set[str] = dataclass_field(default_factory=set)
+    credited_dst_fids: dict[str, set[str]] = dataclass_field(default_factory=dict)
 
 
 def _apply_renames(
@@ -335,6 +336,12 @@ def _apply_renames(
                 pair_map.update(remapped)
             for fid, (dst_p, srcs) in list(pool.fid_origins.items()):
                 pool.fid_origins[fid] = (batch_map.get(dst_p, dst_p), [batch_map.get(s, s) for s in srcs])
+            if pool.credited_dst_fids:
+                remapped_cdf: dict[str, set[str]] = {}
+                for dp, fids in pool.credited_dst_fids.items():
+                    remapped_cdf.setdefault(batch_map.get(dp, dp), set()).update(fids)
+                pool.credited_dst_fids.clear()
+                pool.credited_dst_fids.update(remapped_cdf)
         for counts in targets:
             snapshot = dict(counts)
             seen_old: set[str] = set()
@@ -353,6 +360,7 @@ def _min_hist_sum(
     hist: Sequence[dict[str, int]],
     touched: frozenset[str],
     pools: Sequence[_RelocPool] = (),
+    surv_by_path: dict[str, set[str]] | None = None,
 ) -> int:
     first = {p: (i, hist[i][p]) for p in touched if (i := next((j for j, st in enumerate(hist) if st.get(p, 0) > 0), None)) is not None}
 
@@ -365,31 +373,54 @@ def _min_hist_sum(
             if idx < pool.before_idx:
                 pair_map = pool.pairs_by_idx[idx]
                 cred_map = pool.credited_pairs_by_idx[idx] if idx < len(pool.credited_pairs_by_idx) else {}
+                surv_cred_pair: dict[tuple[str, str], int] = {}
+                for cfid in pool.credited_fids:
+                    if cfid in pool.fid_origins:
+                        dp, srcs = pool.fid_origins[cfid]
+                        if surv_by_path and cfid in surv_by_path.get(dp, ()) and idx < len(srcs):
+                            k_p = (srcs[idx], dp)
+                            surv_cred_pair[k_p] = surv_cred_pair.get(k_p, 0) + 1
                 pool_add = 0
+                pool_surv_add = 0
                 pool_sub = 0
                 for (src_p, dst_p), cnt in sorted(pair_map.items()):
                     if dst_p not in first or cnt <= 0:
                         continue
-                    overlap = min(cnt, src_rem.get(src_p, 0)) if src_p in touched else 0
-                    if overlap > 0:
-                        src_rem[src_p] -= overlap
-                    uncounted = cnt - overlap
                     if first[dst_p][0] < pool.before_idx:
-                        pool_add += uncounted
+                        overlap = min(cnt, src_rem.get(src_p, 0)) if src_p in touched else 0
+                        if overlap > 0:
+                            src_rem[src_p] -= overlap
+                        uncounted = cnt - overlap
+                        surv_c = surv_cred_pair.get((src_p, dst_p), 0) if idx >= first[dst_p][0] else 0
+                        surv_add = min(uncounted, surv_c)
+                        pool_surv_add += surv_add
+                        pool_add += uncounted - surv_add
                     else:
                         cred_here = cred_map.get((src_p, dst_p), 0)
-                        want_sub = max(overlap, cred_here)
+                        gone_cred = max(0, cred_here - surv_cred_pair.get((src_p, dst_p), 0))
+                        overlap = min(max(0, cnt - gone_cred), src_rem.get(src_p, 0)) if src_p in touched else 0
+                        if overlap > 0:
+                            src_rem[src_p] -= overlap
+                        want_sub = gone_cred + overlap
                         if want_sub > 0:
                             sub = min(want_sub, fv_rem.get(dst_p, 0))
                             if sub > 0:
                                 fv_rem[dst_p] -= sub
+                                src_rem[dst_p] = max(0, src_rem.get(dst_p, 0) - sub)
                                 pool_sub += sub
                 for dst_p, ccnt in sorted(pool.credited_dst.items()):
                     if dst_p in first and first[dst_p][0] == pool.before_idx and ccnt > 0:
-                        sub = min(ccnt, fv_rem.get(dst_p, 0))
-                        if sub > 0:
-                            fv_rem[dst_p] -= sub
-                            pool_sub += sub
+                        dst_surv = surv_by_path.get(dst_p, ()) if surv_by_path else ()
+                        surv_here = sum(1 for cfid in pool.credited_dst_fids.get(dst_p, ()) if cfid in dst_surv)
+                        gone_here = max(0, ccnt - surv_here)
+                        if gone_here > 0:
+                            sub = min(gone_here, fv_rem.get(dst_p, 0))
+                            if sub > 0:
+                                fv_rem[dst_p] -= sub
+                                src_rem[dst_p] = max(0, src_rem.get(dst_p, 0) - sub)
+                                pool_sub += sub
+                if pool_surv_add > 0:
+                    total += pool_surv_add
                 if pool.budget > 0 and pool_add > 0:
                     total += min(pool.budget, pool_add)
                 if pool_sub > 0:
@@ -566,11 +597,6 @@ def evaluate_p2_cap(
                             avail_src_title_drops[(old_p, ptitle)] -= 1
                             matched_curr.add(cfid)
                             relocated_items.append((pfid, cfid, old_p, curr_fm[cfid]))
-                eff_curr_sum = curr_sum + len(relocated_items)
-                min_hist = _min_hist_sum(hist, touched, pools)
-                ceiling = min(prev_sum, min_hist)
-                raw_reduction = max(0, ceiling - curr_sum)
-                net_reduction = max(0, ceiling - eff_curr_sum)
                 prev_touched_fids = {fid for fid, p in (prev_fm or {}).items() if p in touched}
                 consumed_fid_origins: dict[str, tuple[int, list[str]]] = {}
                 reloc_src_fids = {src_fid for src_fid, _dfid, _sp, _dp in relocated_items}
@@ -614,9 +640,24 @@ def evaluate_p2_cap(
                                                 if pfid in pool.credited_fids:
                                                     pool.credited_fids.discard(pfid)
                                                     pool.credited_fids.add(nfid)
+                                            for fset in pool.credited_dst_fids.values():
+                                                if pfid in fset:
+                                                    fset.discard(pfid); fset.add(nfid)  # noqa: E702
                                     elif is_cred or any(pfid in pool.fid_origins and pool.fid_origins[pfid][0] == old_dp for pool in pools):
                                         touched_moves.append((pfid, nfid, old_dp, new_dp, is_cred))
                                     break
+                eff_curr_sum = curr_sum + len(relocated_items)
+                surv_by_path: dict[str, set[str]] = {}
+                for fid, fp in curr_fm.items():
+                    if fp in touched: surv_by_path.setdefault(fp, set()).add(fid)  # noqa: E701
+                for sf, _df, sp, _dp in relocated_items: surv_by_path.setdefault(sp, set()).add(sf)  # noqa: E701
+                for sf, df, sp, dp, _ic in touched_moves:
+                    if not any((df in pool.credited_fids and pool.fid_origins.get(df, ("", []))[0] == dp) or df in pool.credited_dst_fids.get(dp, ()) for pool in pools):
+                        surv_by_path.setdefault(sp, set()).add(sf)
+                min_hist = _min_hist_sum(hist, touched, pools, surv_by_path)
+                ceiling = min(prev_sum, min_hist)
+                raw_reduction = max(0, ceiling - curr_sum)
+                net_reduction = max(0, ceiling - eff_curr_sum)
                 effective_resolved = resolved_now - rehashed_prev_fids
                 already_churn_fids = raw_already_churn & effective_resolved
                 already_churn = len(already_churn_fids)
@@ -721,7 +762,12 @@ def evaluate_p2_cap(
                     # codex:bb3f32eafbcf766cd616, codex:01d1c3bcb3bc795cade7, codex:e51383466e5f05c279e4:
                     # Inherit provenance keyed strictly by moving finding_id and always remove stale relocation credit from the previous destination.
                     transferred_budget = 0
-                    for src_fid, _dst_fid, src_p, _dst_p, _is_cred, _is_reloc in all_moves:
+                    for src_fid, dst_fid, src_p, _dst_p, _is_cred, _is_reloc in all_moves:
+                        if src_fid != dst_fid:
+                            for pool in pools:
+                                for fset in pool.credited_dst_fids.values():
+                                    if src_fid in fset:
+                                        fset.discard(src_fid); fset.add(dst_fid)  # noqa: E702
                         if src_fid in consumed_fid_origins:
                             continue
                         kept_pools: list[_RelocPool] = []
@@ -736,6 +782,9 @@ def evaluate_p2_cap(
                                     pool.dst_counts[src_p] -= 1
                                     if pool.dst_counts[src_p] == 0:
                                         del pool.dst_counts[src_p]
+                                if was_cred and srcs:
+                                    pool.credited_dst[src_p] = pool.credited_dst.get(src_p, 0) + 1
+                                    pool.credited_dst_fids.setdefault(src_p, set()).add(dst_fid)
                                 for idx_k, sp in enumerate(srcs):
                                     pm = pool.pairs_by_idx[idx_k]
                                     if pm.get((sp, src_p), 0) > 0:
@@ -751,7 +800,7 @@ def evaluate_p2_cap(
                                 if pool.budget > remaining_dst:
                                     transferred_budget += pool.budget - remaining_dst
                                     pool.budget = remaining_dst
-                                consumed_fid_origins[src_fid] = (pool.before_idx, srcs)
+                                consumed_fid_origins[src_fid] = (len(srcs), srcs)
                             if pool.budget > 0 or any(pool.pairs_by_idx) or any(pool.credited_dst.values()):
                                 kept_pools.append(pool)
                         pools[:] = kept_pools
@@ -788,11 +837,18 @@ def evaluate_p2_cap(
                 curr_new_fids = set(curr_fm) - set(prev_fm or ())
                 moved_dst_fids = {df for _sf, df, _sp, _dp, _ic, _ir in all_moves}
                 cred_reappear_dst: dict[str, int] = {}
+                cred_reappear_origins: dict[str, tuple[str, list[str]]] = {}
+                cred_reappear_fids: set[str] = set()
+                cred_reappear_dst_fids: dict[str, set[str]] = {}
                 for fid in curr_new_fids - moved_dst_fids:
                     if fid in lane_churn_fids or (fid in curr_ctm and any(cp == curr_fm[fid] and _titles_similar(curr_ctm[fid], crt) for cp, crt in lane_churn_titles)):
-                        cred_reappear_dst[curr_fm[fid]] = cred_reappear_dst.get(curr_fm[fid], 0) + 1
+                        dp = curr_fm[fid]
+                        cred_reappear_dst[dp] = cred_reappear_dst.get(dp, 0) + 1
+                        cred_reappear_origins[fid] = (dp, [])
+                        cred_reappear_fids.add(fid)
+                        cred_reappear_dst_fids.setdefault(dp, set()).add(fid)
                 if cred_reappear_dst:
-                    pools.append(_RelocPool(len(hist), {}, [{} for _ in range(len(hist))], 0, {}, cred_reappear_dst))
+                    pools.append(_RelocPool(len(hist), {}, [{} for _ in range(len(hist))], 0, cred_reappear_origins, cred_reappear_dst, [], cred_reappear_fids, cred_reappear_dst_fids))
                 untouched_new_fids = {fid for fid in curr_new_fids if curr_fm[fid] not in touched}
                 if all(fid in curr_ctm for fid in untouched_new_fids) and untouched_new_fids.isdisjoint(lane_churn_fids):
                     new_pt = {(curr_fm[fid], curr_ctm[fid]) for fid in curr_new_fids if fid in curr_ctm}
@@ -800,7 +856,7 @@ def evaluate_p2_cap(
                     for p in sorted(touched):
                         pf_prev = {fid for fid, fp in (prev_fm or {}).items() if fp == p}
                         pf_curr = {fid for fid, fp in curr_fm.items() if fp == p}
-                        p_min = _min_hist_sum(hist, frozenset({p}), pools)
+                        p_min = _min_hist_sum(hist, frozenset({p}), pools, {p: pf_curr})
                         if not pf_prev or not pf_curr or p_min <= 0 or len(pf_curr) < p_min: continue  # noqa: E701
                         if not pf_prev.isdisjoint(curr_fm) or not pf_prev.isdisjoint(reloc_src_fids) or not pf_prev.isdisjoint(lane_churn_fids) or not pf_prev.isdisjoint(lane_reintro_fids): continue  # noqa: E701
                         if not pf_curr.isdisjoint(lane_seen_fids) or not all(fid in prev_ctm for fid in pf_prev) or not all(fid in curr_ctm for fid in pf_curr): continue  # noqa: E701
