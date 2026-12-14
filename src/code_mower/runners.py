@@ -16,8 +16,8 @@ import sys
 import tempfile
 import time
 import xml.parsers.expat
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,7 +27,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback.
     pwd = None  # type: ignore[assignment]
 
-from . import __version__
+from . import __version__, file_locks
 from .self_update import PACKAGE_NAME, VERSION_TOKEN_RE, _parse_version, validate_version
 
 SCHEMA_VERSION, DEFAULT_RUNNERS_DIR = "code_mower.runners.v1", "code-mower-audit-runners"
@@ -702,7 +702,24 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
             raise RunnerError(f"runner venv upgrade exceeded overall {int(MAX_LOCAL_UPGRADE_SECONDS)}s timeout budget")
         return min(cap, rem)
 
-    return _execute_local_venv_upgrade(resolved_venv, validated_target, dry_run, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
+    if dry_run:
+        return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
+    try:
+        with _venv_upgrade_lock(resolved_venv, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT)):
+            return _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
+    except (file_locks.FileLockError, OSError) as exc:
+        raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
+
+
+@contextmanager
+def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float) -> Iterator[None]:
+    cfg = venv_path / "pyvenv.cfg"
+    if file_locks._backend() == "posix" and cfg.is_file() and not cfg.is_symlink():
+        with cfg.open("r", encoding="utf-8", errors="ignore") as handle, file_locks.exclusive_handle_lock(handle, timeout_seconds=timeout_seconds):
+            yield
+        return
+    with file_locks.exclusive_file_lock(venv_path / ".code-mower-upgrade.lock", timeout_seconds=timeout_seconds):
+        yield
 
 
 def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | None, dry_run: bool, allow_downgrade: bool, affected: list[str], target_pys: list[Path], runner: RunFn, env_map: Mapping[str, str], _rem_timeout: Callable[[float], float]) -> dict[str, Any]:
