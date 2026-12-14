@@ -99,7 +99,7 @@ def _pinned_dir(directory: Path, *, create: bool, dir_mode: int, label: str) -> 
                         raise AgentSyncError("FS_ERROR", f"invalid directory for {label}") from exc
                     st = _lstat_or_none(node)
                 if k32 is not None:
-                    if (h := k32.CreateFileW(str(node), 0x80, 0x03, None, 3, 0x02200000, None)) in (None, 0, invalid_h):
+                    if (h := k32.CreateFileW(str(node), 0x81, 0x03, None, 3, 0x02200000, None)) in (None, 0, invalid_h):
                         raise AgentSyncError("FS_ERROR", f"invalid directory for {label}")
                     handles.append(h)
                     if not k32.GetFileInformationByHandle(h, ctypes.byref(info := (ctypes.c_uint32 * 13)())):
@@ -220,25 +220,23 @@ def _atomic_write_text(target: Path, content: str, *, default_mode: int, dir_mod
                         raise AgentSyncError("CONCURRENT_MODIFICATION", f"target modified concurrently during sync for {label}; rerun safely")
                     if sys.platform != "win32":
                         os.replace(tmp_ref, tgt_ref, **sdfd)
-                if sys.platform == "win32":
-                    _pin_check()
-                    if (st2 := _inspect_path_under(target, max_bytes=max_bytes, label=label)) is None or _fp(st2) != expected_fp or (expected_bytes is not None and target.read_bytes() != expected_bytes):
-                        raise AgentSyncError("CONCURRENT_MODIFICATION", f"target modified concurrently during sync for {label}; rerun safely")
-                    os.replace(tmp_ref, tgt_ref)
+                    else:
+                        lock_fh.seek(0), lock_fh.write(encoded), lock_fh.truncate(), lock_fh.flush(), os.fsync(lock_fh.fileno())
+                _safe_unlink(tmp_ref, dfd) if sys.platform == "win32" else None
             elif check_concurrent:
                 _pin_check()
                 try:
                     os.link(tmp_ref, tgt_ref, **sdfd)
+                    _safe_unlink(tmp_ref, dfd)
                 except OSError as exc:
                     if isinstance(exc, FileExistsError):
                         raise
-                    nfd = os.open(tgt_ref, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode, **dfd)
                     try:
-                        _write_fd(nfd, encoded, mode, None if dir_fd is not None else tgt_ref)
-                    except OSError:
-                        _safe_unlink(tgt_ref, dfd)
-                        raise
-                _safe_unlink(tmp_ref, dfd)
+                        os.lstat(tgt_ref, **dfd)
+                    except FileNotFoundError:
+                        os.replace(tmp_ref, tgt_ref, **sdfd)
+                    else:
+                        raise FileExistsError(tgt_ref) from None
             else:
                 if before_replace is not None:
                     in_cb = True
