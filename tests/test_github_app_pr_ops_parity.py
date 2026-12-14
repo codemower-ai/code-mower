@@ -97,22 +97,19 @@ class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
         rearm_client = RecordingPrOpsClient(head_sha=SHA_B, labels=sync_lbls, comments=bot_comments, events=bot_events)
         rearm_res = execute_pr_ops_plan(sync_bot, profile=PROFILE_ACTIVE_PR_OPS, client=rearm_client, allowlist=RepositoryAllowlist(("owner/repo",)))
         self.assertTrue(rearm_res.applied and ("owner/repo", 20, "needs-gitar-audit") in rearm_client.removed and ("owner/repo", 20, ("needs-gitar-audit",)) in rearm_client.added)
-        # Mixed-case live owner-hold spelling ("Needs-Owner"/"Owner-Decision") + head-rollback older check-in still clear cleanly!
         cased_events = [{"event": "labeled", "label": {"name": n}, "actor": {"login": "github-actions[bot]"}, "created_at": "2026-12-14T10:00:01Z"} for n in ("Needs-Owner", "Owner-Decision")]
         rollback_cmts = [{"user": {"login": "github-actions[bot]"}, "body": _checkin_md(SHA_A, SCOPE_1), "created_at": "2026-12-14T09:00:00Z"}, {"user": {"login": "github-actions[bot]"}, "body": _checkin_md(SHA_B, SCOPE_1), "created_at": "2026-12-14T10:00:00Z"}]
         rb_plan = plan_pr_ops(repo="owner/repo", pr_number=23, event_action="synchronize", head_sha=SHA_A, previous_head_sha=SHA_B, head_ref="feat/rb", base_ref="main", pr_author="octocat", current_labels=("Needs-Owner", "Owner-Decision"), comments=rollback_cmts, events=cased_events, cfg=_sample_cfg())
         rb_client = RecordingPrOpsClient(head_sha=SHA_A, labels=("Needs-Owner", "Owner-Decision"), comments=rollback_cmts, events=cased_events)
         self.assertEqual(set(execute_pr_ops_plan(rb_plan, profile=PROFILE_ACTIVE_PR_OPS, client=rb_client, allowlist=RepositoryAllowlist(("owner/repo",))).labels_to_remove), {"Needs-Owner", "Owner-Decision"})
-        # Fresh hold for SHA_B preserves owner-hold labels while unrelated audit cleanup still runs!
         fresh_hold_client = RecordingPrOpsClient(head_sha=SHA_B, labels=sync_lbls, comments=[*bot_comments, {"user": {"login": "github-actions[bot]"}, "body": _checkin_md(SHA_B, SCOPE_1), "created_at": "2026-12-14T10:00:00Z"}], events=bot_events)
         fresh_res = execute_pr_ops_plan(sync_bot, profile=PROFILE_ACTIVE_PR_OPS, client=fresh_hold_client, allowlist=RepositoryAllowlist(("owner/repo",)))
         self.assertTrue(fresh_res.applied and "needs-owner" not in fresh_res.labels_to_remove and "codex-audit-done" in fresh_res.labels_to_remove)
-        # Custom configured owner-hold labels, overlap rejection, per-pair isolation, and live-case removal/rearm spelling!
         bad_overlap_cfg = _sample_cfg(extra_lanes={"gitar": {"type": "audit", "driver": "saas_event", "provider": "gitar", "merge_authority": True, "labels": {"needs": "needs-owner-audit", "done": "gitar-audit-done", "blocked": "gitar-audit-blocked"}}})
-        bad_overlap_cfg["owner_surface"] = {"needs_owner_label": "needs-owner-audit", "owner_decision_label": "owner-audit-done", "gate_override_label": "gate:override"}
-        self.assertRaises(ValueError, plan_pr_ops, repo="owner/repo", pr_number=24, event_action="synchronize", head_sha=SHA_B, previous_head_sha=SHA_A, head_ref="feat/c", base_ref="main", pr_author="octocat", current_labels=(), cfg=bad_overlap_cfg)
-        cust_cfg = _sample_cfg()
-        cust_cfg["owner_surface"] = {"needs_owner_label": "needs-owner-audit", "owner_decision_label": "owner-audit-done", "gate_override_label": "gate:override"}
+        bad_overlap_cfg["owner_surface"], bad_bldr_cfg = {"needs_owner_label": "needs-owner-audit", "owner_decision_label": "owner-audit-done", "gate_override_label": "gate:override"}, _sample_cfg()
+        bad_bldr_cfg["owner_surface"] = {"needs_owner_label": "builder:antigravity", "owner_decision_label": "owner-decision", "gate_override_label": "gate:override"}
+        [self.assertRaises(ValueError, plan_pr_ops, repo="owner/repo", pr_number=24, event_action="synchronize", head_sha=SHA_B, previous_head_sha=SHA_A, head_ref="feat/c", base_ref="main", pr_author="octocat", current_labels=(), cfg=c) for c in (bad_overlap_cfg, bad_bldr_cfg)]
+        cust_cfg = _sample_cfg(); cust_cfg["owner_surface"] = {"needs_owner_label": "needs-owner-audit", "owner_decision_label": "owner-audit-done", "gate_override_label": "gate:override"}  # noqa: E702
         cust_evs = [{"event": "labeled", "label": {"name": n}, "actor": {"login": "github-actions[bot]"}, "created_at": "2026-12-14T10:00:01Z"} for n in ("Needs-Owner-Audit", "Owner-Audit-Done", "Needs-Owner")]
         cust_plan = plan_pr_ops(repo="owner/repo", pr_number=24, event_action="synchronize", head_sha=SHA_B, previous_head_sha=SHA_A, head_ref="feat/c", base_ref="main", pr_author="octocat", current_labels=("Needs-Owner-Audit", "Owner-Audit-Done"), comments=bot_comments, events=cust_evs, cfg=cust_cfg)
         self.assertEqual(set(cust_plan.labels_to_remove), {"Needs-Owner-Audit", "Owner-Audit-Done"})
@@ -124,9 +121,9 @@ class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
         part_plan = PrOpsPlan("ok", "owner/repo", 27, SHA_B, "synchronize", base_ref="main", labels_to_remove=("needs-owner", "owner-audit-done", "owner-decision"), observed_managed_labels=("needs-owner", "owner-audit-done", "owner-decision"), owner_hold_labels=("needs-owner", "owner-audit-done"))
         self.assertEqual(set(execute_pr_ops_plan(part_plan, profile=PROFILE_ACTIVE_PR_OPS, client=RecordingPrOpsClient(head_sha=SHA_B, labels=("Needs-Owner", "Owner-Audit-Done", "Owner-Decision"), comments=bot_comments, events=part_evs), allowlist=RepositoryAllowlist(("owner/repo",))).labels_to_remove), {"Needs-Owner", "Owner-Audit-Done"})
         case_client = RecordingPrOpsClient(head_sha=SHA_B, labels=("Codex-Audit-Done", "Needs-Gitar-Audit", "Needs-Owner", "Needs-Owner-Audit"), comments=bot_comments, events=cust_evs)
-        case_plan = PrOpsPlan("ok", "owner/repo", 25, SHA_B, "synchronize", base_ref="main", labels_to_remove=("codex-audit-done",), labels_to_rearm=("needs-gitar-audit", "needs-owner", "needs-owner-audit"), observed_managed_labels=("codex-audit-done", "needs-gitar-audit", "needs-owner", "needs-owner-audit"), owner_hold_labels=("needs-owner-audit", "owner-audit-done"))
+        case_plan = PrOpsPlan("ok", "owner/repo", 25, SHA_B, "synchronize", base_ref="main", labels_to_add=("needs-codex-audit", "needs-owner", "needs-owner-audit"), labels_to_remove=("codex-audit-done",), labels_to_rearm=("needs-gitar-audit", "needs-owner", "needs-owner-audit"), observed_managed_labels=("codex-audit-done", "needs-gitar-audit", "needs-owner", "needs-owner-audit"), owner_hold_labels=("needs-owner-audit", "owner-audit-done"))
         case_res = execute_pr_ops_plan(case_plan, profile=PROFILE_ACTIVE_PR_OPS, client=case_client, allowlist=RepositoryAllowlist(("owner/repo",)))
-        self.assertEqual((case_res.labels_to_remove, case_res.labels_to_rearm, case_client.removed, case_client.added), (("Codex-Audit-Done",), ("Needs-Gitar-Audit",), [("owner/repo", 25, "Codex-Audit-Done"), ("owner/repo", 25, "Needs-Gitar-Audit")], [("owner/repo", 25, ("Needs-Gitar-Audit",))]))
+        self.assertEqual((case_res.labels_to_add, case_res.labels_to_remove, case_res.labels_to_rearm, case_client.removed, case_client.added), (("needs-codex-audit",), ("Codex-Audit-Done",), ("Needs-Gitar-Audit",), [("owner/repo", 25, "Codex-Audit-Done"), ("owner/repo", 25, "Needs-Gitar-Audit")], [("owner/repo", 25, ("needs-codex-audit",)), ("owner/repo", 25, ("Needs-Gitar-Audit",))]))
         poll_recover = plan_pr_ops(repo="owner/repo", pr_number=20, event_action="poll", head_sha=SHA_B, head_ref="feat/fix", base_ref="main", pr_author="octocat", current_labels=("codex-audit-done", "claude-audit-blocked"), fresh_verdicts={}, cfg=_sample_cfg())
         self.assertEqual((set(poll_recover.labels_to_remove), poll_recover.labels_to_add), ({"codex-audit-done", "claude-audit-blocked"}, ("needs-codex-audit", "needs-claude-audit")))
         collision_cfg = _sample_cfg(extra_lanes={"claude": {"type": "audit", "driver": "local_cli", "provider": "claude", "trailer_lane": "claude-primary", "merge_authority": True, "labels": {"needs": "needs-claude-primary-audit", "done": "claude-primary-audit-done", "blocked": "claude-primary-audit-blocked"}}})
@@ -157,7 +154,6 @@ class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
         self.assertTrue(applied.applied and applied.to_dict()["applied"] and client.ops.index("comment") < client.ops.index("add:needs-owner,owner-decision"))
         replay = execute_pr_ops_plan(plan, profile=PROFILE_ACTIVE_PR_OPS, client=client, allowlist=RepositoryAllowlist(("owner/repo",)))
         self.assertEqual((replay.p2_checkin_comment, replay.p2_checkin_labels_to_add, len(client.comments)), (None, (), 1))
-        # Owner-removed needs-owner is NOT restored even if original check-in comment is missing; never-applied owner-decision IS applied!
         rm_evs = [{"event": "labeled", "label": {"name": "needs-owner"}, "actor": {"login": client.app_bot_login}, "created_at": "2026-12-14T12:00:01Z"}, {"event": "unlabeled", "label": {"name": "needs-owner"}, "actor": {"login": "owner"}, "created_at": "2026-12-14T12:05:00Z"}]
         owner_cleared = plan_pr_ops(app_bot_login=client.app_bot_login, **{**common, "comments": list(client.live_comments), "events": rm_evs})
         self.assertEqual((owner_cleared.p2_checkin_comment, owner_cleared.p2_checkin_labels_to_add), (None, ("owner-decision",)))
@@ -166,11 +162,15 @@ class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
         drift_client = RecordingPrOpsClient(labels=())
         drift_client.add_labels = lambda r, n, ls: (RecordingPrOpsClient.add_labels(drift_client, r, n, ls), drift_client.live.__setitem__("head_sha", SHA_B))  # type: ignore[method-assign]
         self.assertEqual((execute_pr_ops_plan(plan, profile=PROFILE_ACTIVE_PR_OPS, client=drift_client, allowlist=RepositoryAllowlist(("owner/repo",))).p2_checkin_comment, drift_client.comments), (None, []))
+        no_hist_client, calls = RecordingPrOpsClient(labels=()), [0]
+        no_hist_client.get_pr_state = lambda r, n: (calls.__setitem__(0, calls[0] + 1) or ({**no_hist_client.live, "comments": [], "events": []} if calls[0] == 1 else dict(no_hist_client.live)))  # type: ignore[method-assign]
+        self.assertRaises(ValueError, execute_pr_ops_plan, plan, profile=PROFILE_ACTIVE_PR_OPS, client=no_hist_client, allowlist=RepositoryAllowlist(("owner/repo",)))
         new_scope_plan = plan_pr_ops(app_bot_login=client.app_bot_login, **{**common, "comments": list(client.live_comments), "p2_checkin_comment": checkin_s2, "p2_checkin_scope": SCOPE_2})
         self.assertEqual((new_scope_plan.p2_checkin_comment, new_scope_plan.p2_checkin_labels_to_add), (checkin_s2, ("needs-owner", "owner-decision")))
         for bad_kwargs in ({"p2_checkin_labels": ("gate:override",)}, {"p2_checkin_labels": ("codex-audit-done",)}, {"p2_checkin_comment": "missing marker"}, {"p2_checkin_comment": _checkin_md(SHA_A)}, {"p2_checkin_comment": _checkin_md(SHA_B, SCOPE_1)}, {"p2_checkin_comment": checkin_s1, "p2_checkin_scope": SCOPE_2}, {"p2_checkin_comment": f"{checkin_s1}\n<!--CODE_MOWER_DECISION:x-->"}, {"p2_checkin_comment": f"{checkin_s1}\nCODE_MOWER_DECISION: waive"}):
             self.assertRaises(PermissionProfileError, plan_pr_ops, **{**common, **bad_kwargs})
         self.assertRaises(PermissionProfileError, PrOpsPlan, "ok", "owner/repo", 1, SHA_A, "opened", labels_to_add=("gate:override",))
+        self.assertRaises(PermissionProfileError, PrOpsPlan, "ok", "owner/repo", 1, SHA_A, "opened", p2_checkin_labels_to_add=("builder:antigravity",), owner_hold_labels=("builder:antigravity", "owner-decision"))
         partial = PermissionProfile("partial", True, MappingProxyType({"issues": "write", "statuses": "write"}), MappingProxyType({}), frozenset({"add_managed_label"}))
         partial_client = RecordingPrOpsClient()
         self.assertRaises(PermissionProfileError, execute_pr_ops_plan, PrOpsPlan("ok", "owner/repo", 1, SHA_A, "opened", labels_to_add=("needs-codex-audit",), labels_to_remove=("codex-audit-done",)), profile=partial, client=partial_client, allowlist=RepositoryAllowlist(("owner/repo",)))
