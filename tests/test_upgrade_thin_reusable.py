@@ -52,12 +52,12 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             dry = json.loads(buf.getvalue())
             self.assertEqual((rc, dry["mode"], dry["reusable_ref"], dry["has_local_cli_lanes"], dry["net_workflow_reduction"], dry["removed_dirs"]), (0, "dry-run", "v1.14.0", False, 3, ["tools/lane_configs"]))
             self.assertTrue(dry["files_written"] == [".github/workflows/code-mower-gate.yml", ".github/workflows/code-mower-pr-ops.yml"] and {".github/workflows/ci.yml"} <= set(dry["files_retained"]) and {"tools/audit_publication.py", "tools/audit_labeler_lib.py", "tools/lane_configs/claude.py"} <= set(dry["files_removed"]) and sorted(p.name for p in wf_dir.glob("*.yml")) == before_wfs and "net_workflow_reduction=3" in upgrade.render_upgrade_text(dry))
+            thin_rep, thin_rc = upgrade.run_upgrade(repo=repo, profile="thin", to_thin_reusable=True, reusable_ref="v1.14.0", no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((thin_rc, thin_rep["profile"]), (0, "thin"))
             applied, app_rc = upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", apply=True, no_actionlint=True, check_bot_authors=False)
             self.assertEqual((app_rc, applied["mode"], sorted(p.name for p in wf_dir.glob("*.yml")), sorted(p.name for p in (repo / "tools").glob("*.py")), (repo / "tools/lane_configs").exists()), (0, "apply", ["ci.yml", "code-mower-gate.yml", "code-mower-pr-ops.yml"], ["my_app_helper.py"], False))
             self.assertTrue('lane_profile: "recommended"' in (pr_ops_t := (wf_dir / "code-mower-pr-ops.yml").read_text(encoding="utf-8")) and "secrets.CUSTOM_DISP_SECRET" in pr_ops_t)
-            # Regular `code-mower upgrade` fails closed on migrated repos (never recreates or prunes); `--to-thin-reusable --check` is idempotent.
-            with self.assertRaises(upgrade.UpgradeError):
-                upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True, check_bot_authors=False)
+            with self.assertRaises(upgrade.UpgradeError): upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True, check_bot_authors=False)  # noqa: E701
             again, again_rc = upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, check=True, no_actionlint=True, check_bot_authors=False)
             self.assertEqual((again_rc, again["reusable_ref"], again["files_written"], again["files_removed"]), (0, "v1.14.0", [], []))
 
@@ -81,7 +81,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
     @mock.patch.object(upgrade, "_verify_thin_reusable_ref", return_value=None)
     def test_fail_closed_custom_wf_deps_working_dir_python_makefile_and_pin_precedence(self, _mock_v: mock.MagicMock) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            comp_ci = "name: Comp CI\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/check-p2\n      - run: python3 tools/my_runner.py && gh workflow run ./.github/workflows/local-audit-request.yml\n      - working-directory: tools\n        run: python3 p2_gate_bridge.py\n"
+            comp_ci = "name: Comp CI\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/check-p2\n      - run: python3 tools/my_runner.py && gh workflow run ./.github/workflows/local-audit-request.yml\n      - working-directory: tools\n        run: python3 -m p2_gate_bridge\n"
             repo = _init_repo(Path(tmp), "guarded", extra_workflows={"ci.yml": comp_ci})
             wf_dir = repo / ".github/workflows"
             (repo / ".github/actions/check-p2").mkdir(parents=True)
@@ -110,15 +110,16 @@ class ThinReusableUpgradeTests(unittest.TestCase):
                 upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, reusable_ref="v1.15.0", no_actionlint=True, check_bot_authors=False)
 
     def test_verify_upstream_reusable_ref_contract_and_flag_errors(self) -> None:
-        ok_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {}\n      lane_profile: {}\n      config_path: {}\n      local_audit_runner_enabled: {}\n").decode()
-        bad_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {}\n").decode()
+        caller = [("p.yml", "jobs:\n  pr-ops:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-pr-ops-reusable.yml@v1.14.0\n    with:\n      runtime_ref: v1.14.0\n      lane_profile: recommended\n    secrets:\n      dispatch_token: ${{ secrets.DISPATCH_TOKEN }}\n")]
+        ok_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {required: true}\n      lane_profile: {}\n    secrets:\n      dispatch_token: {}\n").decode()
+        bad_sec_b64 = base64.b64encode(b"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {required: true}\n      lane_profile: {}\n").decode()
         with mock.patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"):
-            with mock.patch.object(upgrade.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 0, json.dumps({"content": ok_b64}).encode(), b"")): self.assertIsNone(upgrade._verify_thin_reusable_ref("v1.14.0", require_verified=True))  # noqa: E701
-            for proc in (subprocess.CompletedProcess(["gh"], 1, b"", b"HTTP 404: Not Found"), subprocess.CompletedProcess(["gh"], 0, json.dumps({"content": bad_b64}).encode(), b"")):
-                with mock.patch.object(upgrade.subprocess, "run", return_value=proc), self.assertRaises(upgrade.UpgradeError): upgrade._verify_thin_reusable_ref("v1.14.0", require_verified=False)  # noqa: E701
+            with mock.patch.object(upgrade.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 0, json.dumps({"content": ok_b64}).encode(), b"")): self.assertIsNone(upgrade._verify_thin_reusable_ref("v1.14.0", caller_workflows=caller, require_verified=True))  # noqa: E701
+            for proc in (subprocess.CompletedProcess(["gh"], 1, b"", b"HTTP 404: Not Found"), subprocess.CompletedProcess(["gh"], 0, json.dumps({"content": bad_sec_b64}).encode(), b"")):
+                with mock.patch.object(upgrade.subprocess, "run", return_value=proc), self.assertRaises(upgrade.UpgradeError): upgrade._verify_thin_reusable_ref("v1.14.0", caller_workflows=caller, require_verified=False)  # noqa: E701
         with mock.patch.object(upgrade.shutil, "which", return_value=None):
-            self.assertIn("--apply will require verification", upgrade._verify_thin_reusable_ref("v1.14.0", require_verified=False) or "")
-            with self.assertRaises(upgrade.UpgradeError): upgrade._verify_thin_reusable_ref("v1.14.0", require_verified=True)  # noqa: E701
+            self.assertIn("--apply will require verification", upgrade._verify_thin_reusable_ref("v1.14.0", caller_workflows=caller, require_verified=False) or "")
+            with self.assertRaises(upgrade.UpgradeError): upgrade._verify_thin_reusable_ref("v1.14.0", caller_workflows=caller, require_verified=True)  # noqa: E701
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_repo(Path(tmp), "flags")
             for kwargs in ({"reusable_ref": "v1.14.0"}, {"to_thin_reusable": True, "pin_only": True}, {"to_thin_reusable": True, "reusable_ref": "main"}, {"to_thin_reusable": True, "reusable_ref": "v1.12.0"}, {"to_thin_reusable": True, "apply": True, "dry_run": True}):
