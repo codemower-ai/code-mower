@@ -718,22 +718,18 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
 @contextmanager
 def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float) -> Iterator[None]:
     cfg = venv_path / "pyvenv.cfg"
+    if file_locks._backend() != "posix" or not cfg.is_file() or cfg.is_symlink():
+        with file_locks.exclusive_file_lock(venv_path / ".code-mower-upgrade.lock", timeout_seconds=timeout_seconds):
+            yield
+        return
     with ExitStack() as stack:
-        locked = False
-        if file_locks._backend() == "posix" and cfg.is_file() and not cfg.is_symlink():
-            for mode in ("r+", "r"):
-                with ExitStack() as attempt:
-                    try:
-                        attempt.enter_context(file_locks.exclusive_handle_lock(attempt.enter_context(cfg.open(mode, encoding="utf-8", errors="ignore")), timeout_seconds=timeout_seconds))
-                    except OSError as exc:
-                        if (mode == "r+" and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}) or (mode == "r" and exc.errno in {errno.EBADF, errno.ENOLCK, errno.EOPNOTSUPP}):
-                            continue
-                        raise
-                    stack.push(attempt.pop_all())
-                    locked = True
-                    break
-        if not locked:
-            stack.enter_context(file_locks.exclusive_file_lock(venv_path / ".code-mower-upgrade.lock", timeout_seconds=timeout_seconds))
+        try:
+            handle = stack.enter_context(cfg.open("r+", encoding="utf-8", errors="ignore"))
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS}:
+                raise
+            handle = stack.enter_context(cfg.open("r", encoding="utf-8", errors="ignore"))
+        stack.enter_context(file_locks.exclusive_handle_lock(handle, timeout_seconds=timeout_seconds))
         yield
 
 

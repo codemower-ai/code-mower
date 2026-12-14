@@ -457,15 +457,6 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
         probe_env.update({"HOME": str(home), **({"USERPROFILE": str(home)} if os.name == "nt" else {})}) if home is not None else None
         cli_venv = next((p for p in (Path(post_install_info.executable).parent, Path(post_install_info.executable).parent.parent) if (p / "pyvenv.cfg").is_file()), None) if post_install_info.method == "pip" else None
         with ExitStack() as tmp_stack:
-            if cli_venv is not None:
-                from . import runners as _runners
-
-                try:
-                    tmp_stack.enter_context(_runners._venv_upgrade_lock(cli_venv, timeout_seconds=30.0))
-                except (file_locks.FileLockError, OSError) as exc:
-                    return err_rep(f"unable to lock CLI venv for --sync-rules: {exc}")
-            if target_version and ((live_v := _verify_installed_version(post_install_info, run=runner_fn, env=probe_env)) is None or _parse_version(live_v) != _parse_version(target_version)):
-                return err_rep(f"installed CLI version changed before --sync-rules (expected {target_version}, got {live_v or 'unknown'})")
             if _pending_out is not None:
                 try:
                     tmp_cfg = str(Path(tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))).resolve())
@@ -475,10 +466,21 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
                     probe_env["CODE_MOWER_CONFIG_DIR"] = tmp_cfg
                 except (_agent_sync_rules.AgentSyncError, OSError) as exc:
                     return err_rep(str(exc), getattr(exc, "code", None))
+            if cli_venv is not None:
+                from . import runners as _runners
+
+                try:
+                    tmp_stack.enter_context(_runners._venv_upgrade_lock(cli_venv, timeout_seconds=30.0))
+                except (file_locks.FileLockError, OSError) as exc:
+                    return err_rep(f"unable to lock CLI venv for --sync-rules: {exc}")
+            if target_version and ((live_v := _verify_installed_version(post_install_info, run=runner_fn, env=probe_env)) is None or _parse_version(live_v) != _parse_version(target_version)):
+                return err_rep(f"installed CLI version changed before --sync-rules (expected {target_version}, got {live_v or 'unknown'})")
             try:
                 proc = runner_fn(argv, shell=False, capture_output=True, text=True, check=False, timeout=30.0, env=probe_env, **({"cwd": str(global_cwd)} if global_cwd is not None else {}))
             except (OSError, subprocess.SubprocessError) as exc:
                 return err_rep(f"post-upgrade agent sync-rules failed: {exc}")
+            if cli_venv is None and target_version and proc.returncode == 0 and ((post_v := _verify_installed_version(post_install_info, run=runner_fn, env=probe_env)) is None or _parse_version(post_v) != _parse_version(target_version)):
+                return err_rep(f"installed CLI version changed during --sync-rules (expected {target_version}, got {post_v or 'unknown'})")
         parsed = None
         with suppress(json.JSONDecodeError):
             parsed = json.loads(proc.stdout or "")
