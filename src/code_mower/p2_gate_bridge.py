@@ -840,35 +840,28 @@ def evaluate_and_graduate_from_gate(
         matched_protected = matched_protected_paths(pr_files, cfg.protected_paths) if cfg.protected_paths else ()
     except ValueError:
         return None
-    def _refs_ok() -> bool:
-        return (check_ci_passed is not None or not resolved_base_ref) or ((lr := _gh_fetch_pr_refs(repo_slug, pr_num)) is not None and lr[0] == target_sha and lr[2] == resolved_base_ref and (not resolved_base_sha or lr[1] == resolved_base_sha))
+    def _refs_state() -> str:
+        if check_ci_passed is not None or not resolved_base_ref:
+            return "ok"
+        return "error" if (lr := _gh_fetch_pr_refs(repo_slug, pr_num)) is None else ("ok" if lr[0] == target_sha and lr[2] == resolved_base_ref and (not resolved_base_sha or lr[1] == resolved_base_sha) else "stale")
+    stale_dec = P2GateDecision("skip", "PR head or base changed", "stale_refs", None, evaluation.counted_rounds, evaluation.limit)
+    if (rs := _refs_state()) != "ok":
+        return stale_dec if rs == "stale" else None
     if matched_protected:
-        if not _refs_ok():
-            return None
         od_lbl, no_lbl = _check_owner_label(owner_decision_label or "owner-decision"), (_check_owner_label(needs_owner_label.strip()) if isinstance(needs_owner_label, str) and needs_owner_label.strip() else "")
         ov_lbl = _check_owner_label(raw_ov.strip()) if isinstance(raw_ov := (os.environ.get("CODE_MOWER_GATE_OVERRIDE_LABEL", "gate:override") if gate_override_label is None else gate_override_label), str) and raw_ov.strip() else ""
         checkin_body = format_p2_owner_checkin_comment(repo_slug=repo_slug, pr_number=pr_num, head_sha=target_sha, evaluation=evaluation, protected_paths=matched_protected, owner_decision_label=od_lbl, needs_owner_label=no_lbl, gate_override_label=ov_lbl)
-        posted_new, posted_cid = _post_pr_comment_idempotent(repo_slug=repo_slug, pr_num=pr_num, body=checkin_body, comments=comments, head_sha=target_sha, marker_prefix=P2_OWNER_CHECKIN_MARKER_PREFIX, trusted_authors=trusted_grad_authors, post_fn=post_fn, list_fn=list_fn, delete_fn=del_fn)
+        posted_new, _ = _post_pr_comment_idempotent(repo_slug=repo_slug, pr_num=pr_num, body=checkin_body, comments=comments, head_sha=target_sha, marker_prefix=P2_OWNER_CHECKIN_MARKER_PREFIX, trusted_authors=trusted_grad_authors, post_fn=post_fn, list_fn=list_fn, delete_fn=del_fn)
         missing_lbls = [x for x in dict.fromkeys((od_lbl, no_lbl)) if x and x not in labels]
-        to_apply, applied = (missing_lbls if posted_new else _unapplied_checkin_labels(missing_lbls, comments=comments, events=events, head_sha=target_sha, trusted_authors=trusted_grad_authors, list_fn=list_fn, fetch_live_events=(list_pr_comments is None and post_pr_comment is None), repo_slug=repo_slug, pr_num=pr_num)), 0
-        try:
-            for lbl in to_apply:
-                label_fn(repo_slug, pr_num, lbl)
-                applied += 1
-        except Exception:
-            if posted_new and not applied and posted_cid is not None and del_fn is not None:
-                with contextlib.suppress(Exception):
-                    del_fn(repo_slug, posted_cid)
-            raise
+        for lbl in (missing_lbls if posted_new else _unapplied_checkin_labels(missing_lbls, comments=comments, events=events, head_sha=target_sha, trusted_authors=trusted_grad_authors, list_fn=list_fn, fetch_live_events=(list_pr_comments is None and post_pr_comment is None), repo_slug=repo_slug, pr_num=pr_num)):
+            label_fn(repo_slug, pr_num, lbl)
         return P2GateDecision("pending", _truncate_desc(f"P2 cap {evaluation.counted_rounds}/{evaluation.limit} reached on protected path; owner check-in required"), "owner_checkin_needed", None, evaluation.counted_rounds, evaluation.limit)
 
-    if not _refs_ok():
-        return None
     current_findings = tuple({it.finding_id: it for lid in sorted(required_ids) for it in current_latest[lid][1][8]}.values())
     result = execute_p2_graduation(evaluation, repo=repo_slug, pr_number=pr_num, head_sha=target_sha, followup_issue_config=cfg.p2_followup_issue, io=grad_io, findings=current_findings, trusted_authors=trusted_grad_authors, lock_path=lock_path)
     if result.action == "graduated" and result.followup_issue_number is not None:
-        if not _refs_ok():
-            return None
+        if (rs2 := _refs_state()) != "ok":
+            return stale_dec if rs2 == "stale" else None
         _post_pr_comment_idempotent(repo_slug=repo_slug, pr_num=pr_num, body=result.graduation_comment_body, comments=comments, head_sha=target_sha, marker_prefix=P2_CAP_GRADUATION_MARKER_PREFIX, trusted_authors=trusted_grad_authors, post_fn=post_fn, list_fn=list_fn, delete_fn=del_fn, followup_issue_ref=result.followup_issue_ref)
         return P2GateDecision("success", _truncate_desc(f"P0/P1 clean; P2 cap {evaluation.counted_rounds}/{evaluation.limit} reached (logged to #{result.followup_issue_number})"), "graduated", result.followup_issue_ref, evaluation.counted_rounds, evaluation.limit)
     if result.action == "owner_decision_needed":
