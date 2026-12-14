@@ -120,20 +120,29 @@ def _owner_removed_in_scope(events: Sequence[Mapping[str, Any]] | None, trusted_
             last_ev[lname] = (en, str(((ev.get("actor") if isinstance(ev.get("actor"), Mapping) else {}).get("login")) or "").strip().lower())
     return frozenset(lbl for lbl, (en, act) in last_ev.items() if en == "unlabeled" and act not in trusted)
 
-def _has_fresh_scoped_checkin(comments: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, Any]], *, head_sha: str, trusted_authors: Sequence[str]) -> bool:
+def _has_fresh_checkin(comments: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, Any]], *, head_sha: str, trusted_authors: Sequence[str]) -> bool:
     bad_bc, bc_ts, live_bc = p2_bridge._base_change_info(events)
     if bad_bc:
         return True
-    trusted, h_low = {str(a).strip().lower() for a in trusted_authors if str(a).strip()}, head_sha.lower()
-    return any(isinstance(it, Mapping) and str(((it.get("user") if isinstance(it.get("user"), Mapping) else {}).get("login")) or "").strip().lower() in trusted and any(m.group(1).lower() == h_low and m.group(2).startswith(f"bc={live_bc} ") for m in _CHECKIN_SCOPE_MARKER_RE.finditer(str(it.get("body") or ""))) and (bc_ts is None or ((ts := p2_cap._parse_timestamp(str(it.get("created_at") or it.get("createdAt") or "")))[0] == 1 and ts[1] >= bc_ts)) for it in comments)
+    trusted, h_low, entries = {str(a).strip().lower() for a in trusted_authors if str(a).strip()}, head_sha.lower(), []
+    for idx, it in enumerate(comments):
+        if not isinstance(it, Mapping) or str(((it.get("user") if isinstance(it.get("user"), Mapping) else {}).get("login")) or "").strip().lower() not in trusted or (ts := p2_cap._parse_timestamp(str(it.get("created_at") or it.get("createdAt") or "")))[0] != 1:
+            continue
+        cid, body = (it["id"] if type(it.get("id")) is int else 0), str(it.get("body") or "")
+        scoped = {m.group(1).lower(): int(m.group(2).split()[0][3:]) for m in _CHECKIN_SCOPE_MARKER_RE.finditer(body)}
+        entries.extend((ts[1], scoped.get(m.group(1).lower()), cid, idx, m.group(1).lower(), body) for m in _CHECKIN_MARKER_RE.finditer(body))
+    if not entries:
+        return False
+    t, bc, _, _, sha, body = max(entries, key=lambda e: (e[0], e[1] if e[1] is not None else -1, e[2], e[3]))
+    return sha == h_low and (bc_ts is None or p2_bridge._checkin_ts_after_floor(body, t, bc_ts)) and (bc is None or bc == live_bc)
 
 def _owner_surface_labels(cfg: Mapping[str, Any]) -> tuple[str, str, str]:
     oc = cfg.get("owner_surface") if isinstance(cfg.get("owner_surface"), Mapping) else {}
     return str(oc.get("needs_owner_label") or "needs-owner").strip(), str(oc.get("owner_decision_label") or "owner-decision").strip(), str(oc.get("gate_override_label") or "gate:override").strip().lower()
 
-def _extract_live_pr_fields(payload: Mapping[str, Any]) -> tuple[str, str, str, frozenset[str] | None, Sequence[Mapping[str, Any]] | None, Sequence[Mapping[str, Any]] | None]:
+def _extract_live_pr_fields(payload: Mapping[str, Any]) -> tuple[str, str, str, dict[str, str] | None, Sequence[Mapping[str, Any]] | None, Sequence[Mapping[str, Any]] | None]:
     head, base = (payload.get("head") if isinstance(payload.get("head"), Mapping) else {}), (payload.get("base") if isinstance(payload.get("base"), Mapping) else {})
-    live_managed = frozenset(n.lower() for item in payload["labels"] for n in [item["name"] if isinstance(item, Mapping) and isinstance(item.get("name"), str) else item] if isinstance(n, str) and is_managed_pr_ops_label(n)) if isinstance(payload.get("labels"), (list, tuple, set, frozenset)) else None
+    live_managed = {n.lower(): n for item in payload["labels"] for n in [item["name"] if isinstance(item, Mapping) and isinstance(item.get("name"), str) else item] if isinstance(n, str) and is_managed_pr_ops_label(n)} if isinstance(payload.get("labels"), (list, tuple, set, frozenset)) else None
     return str(payload.get("state") or "").strip().lower(), str(payload.get("head_sha") or head.get("sha") or "").strip().lower(), str(payload.get("base_ref") or base.get("ref") or "").strip(), live_managed, (payload["comments"] if isinstance(payload.get("comments"), (list, tuple)) else None), (payload["events"] if isinstance(payload.get("events"), (list, tuple)) else None)
 
 def plan_pr_ops(
@@ -189,8 +198,8 @@ def plan_pr_ops(
             if chosen := (def_lbl if lbl_map.get(def_lbl, writer) == writer else next((lbl for lbl, ln in identity.labels if ln == writer and lbl.startswith("builder:")), "")):
                 _q_add(chosen)
     if stale_trigger:
-        if events is not None and needs_owner_lbl and owner_decision_lbl and not _has_fresh_scoped_checkin(comments, events, head_sha=sha_low, trusted_authors=all_trusted):
-            is_bot_hold, is_fresh_hold = p2_bridge.is_bot_p2_checkin_hold(comments, events, head_sha=sha_low, needs_owner_label=needs_owner_lbl, owner_decision_label=owner_decision_lbl, labels=tuple(live_by_low.values()), trusted_authors=all_trusted)
+        if events is not None and needs_owner_lbl and owner_decision_lbl and not _has_fresh_checkin(comments, events, head_sha=sha_low, trusted_authors=all_trusted):
+            is_bot_hold, is_fresh_hold = p2_bridge.is_bot_p2_checkin_hold(comments, events, head_sha=sha_low, needs_owner_label=live_by_low.get(needs_owner_lbl.lower(), needs_owner_lbl), owner_decision_label=live_by_low.get(owner_decision_lbl.lower(), owner_decision_lbl), labels=tuple(live_by_low.values()), trusted_authors=all_trusted)
             if is_bot_hold and not is_fresh_hold:
                 [_q_rm(live_by_low[lbl.lower()]) for lbl in owner_labels if lbl.lower() in live_by_low and _label_bot_attributed(live_by_low[lbl.lower()], events, all_trusted)]
         active_ids = {ln.id for ln in lanes}
@@ -266,18 +275,19 @@ def execute_pr_ops_plan(
         raise RepositoryNotAllowedError("explicit RepositoryAllowlist is required before executing PR ops mutations")
     if client is None:
         raise ValueError("PrOpsClient is required when applying mutations in active_pr_ops mode")
-    need_rm, need_add = bool(plan.labels_to_remove or plan.labels_to_rearm), bool(plan.labels_to_add or plan.labels_to_rearm or plan.p2_checkin_labels_to_add)
-    [profile.assert_mutation_allowed(op) for cond, op in ((need_rm, "remove_managed_label"), (need_add, "add_managed_label"), (plan.p2_checkin_comment is not None, "post_p2_checkin_comment")) if cond]
-    live_state, live_sha, live_base, live_managed, live_comments, live_events = _extract_live_pr_fields(client.get_pr_state(plan.repo, plan.pr_number))
-    if live_state != plan.expected_pr_state or live_managed is None or live_managed != frozenset(plan.observed_managed_labels) or (plan.expected_pr_state == "open" and (live_sha != plan.head_sha or (plan.base_ref and live_base != plan.base_ref))):
+    [profile.assert_mutation_allowed(op) for cond, op in ((bool(plan.labels_to_remove or plan.labels_to_rearm), "remove_managed_label"), (bool(plan.labels_to_add or plan.labels_to_rearm or plan.p2_checkin_labels_to_add), "add_managed_label"), (plan.p2_checkin_comment is not None, "post_p2_checkin_comment")) if cond]
+    live_state, live_sha, live_base, live_managed_map, live_comments, live_events = _extract_live_pr_fields(client.get_pr_state(plan.repo, plan.pr_number))
+    if live_state != plan.expected_pr_state or live_managed_map is None or frozenset(live_managed_map) != frozenset(plan.observed_managed_labels) or (plan.expected_pr_state == "open" and (live_sha != plan.head_sha or (plan.base_ref and live_base != plan.base_ref))):
         return replace(plan, status="skipped", applied=False, dry_run=False, profile=profile.name, reason="live PR state, head, base, or managed labels changed or unavailable before mutation")
     trusted = plan.trusted_checkin_authors or tuple(dict.fromkeys(["github-actions[bot]", *([_norm_bot_login(getattr(client, "app_bot_login", ""))] if _norm_bot_login(getattr(client, "app_bot_login", "")) else [])]))
     effective_removes = list(plan.labels_to_remove)
     owner_rms = [lbl for lbl in effective_removes if lbl.lower() in _OWNER_HOLD_NAMES]
     if owner_rms:
-        live_comments = client.list_comments(plan.repo, plan.pr_number) if (live_comments is None and hasattr(client, "list_comments")) else live_comments
-        live_by_low = {lbl.lower(): lbl for lbl in (*plan.labels_to_remove, *plan.observed_managed_labels)}
-        hold_still_stale = bool(live_events is not None and live_comments is not None and not _has_fresh_scoped_checkin(live_comments, live_events, head_sha=plan.head_sha, trusted_authors=trusted) and (hold := p2_bridge.is_bot_p2_checkin_hold(live_comments, live_events, head_sha=plan.head_sha, needs_owner_label=live_by_low.get("needs-owner", "needs-owner"), owner_decision_label=live_by_low.get("owner-decision", "owner-decision"), labels=tuple(live_by_low.values()), trusted_authors=trusted))[0] and not hold[1])
+        if live_events is None and hasattr(client, "list_events"):
+            live_events, live_comments = client.list_events(plan.repo, plan.pr_number), (client.list_comments(plan.repo, plan.pr_number) if hasattr(client, "list_comments") else live_comments)
+        elif live_comments is None and hasattr(client, "list_comments"):
+            live_comments = client.list_comments(plan.repo, plan.pr_number)
+        hold_still_stale = bool(live_events is not None and live_comments is not None and not _has_fresh_checkin(live_comments, live_events, head_sha=plan.head_sha, trusted_authors=trusted) and (hold := p2_bridge.is_bot_p2_checkin_hold(live_comments, live_events, head_sha=plan.head_sha, needs_owner_label=live_managed_map.get("needs-owner", "needs-owner"), owner_decision_label=live_managed_map.get("owner-decision", "owner-decision"), labels=tuple(live_managed_map.values()), trusted_authors=trusted))[0] and not hold[1])
         effective_removes = [lbl for lbl in effective_removes if lbl.lower() not in _OWNER_HOLD_NAMES or (hold_still_stale and live_events is not None and _label_bot_attributed(lbl, live_events, trusted))]
     for lbl in effective_removes:
         profile.assert_mutation_allowed("remove_managed_label"); client.remove_label(plan.repo, plan.pr_number, assert_managed_pr_ops_label(lbl))  # noqa: E702
@@ -290,18 +300,19 @@ def execute_pr_ops_plan(
                 profile.assert_mutation_allowed("remove_managed_label"); client.remove_label(plan.repo, plan.pr_number, assert_managed_pr_ops_label(lbl)); removed_rearm.append(lbl)  # noqa: E702
             profile.assert_mutation_allowed("add_managed_label"); client.add_labels(plan.repo, plan.pr_number, tuple(assert_managed_pr_ops_label(lbl) for lbl in plan.labels_to_rearm))  # noqa: E702
         except Exception:
-            if removed_rearm:
-                with suppress(Exception):
-                    client.add_labels(plan.repo, plan.pr_number, tuple(removed_rearm))
+            with suppress(Exception):
+                removed_rearm and client.add_labels(plan.repo, plan.pr_number, tuple(removed_rearm))
             raise
     comment_to_post, checkin_labels_applied = plan.p2_checkin_comment, plan.p2_checkin_labels_to_add
     if comment_to_post is not None or checkin_labels_applied:
-        live_comments = client.list_comments(plan.repo, plan.pr_number) if (live_comments is None and hasattr(client, "list_comments")) else live_comments
+        if live_events is None and hasattr(client, "list_events"):
+            live_events, live_comments = client.list_events(plan.repo, plan.pr_number), (client.list_comments(plan.repo, plan.pr_number) if hasattr(client, "list_comments") else live_comments)
+        elif live_comments is None and hasattr(client, "list_comments"):
+            live_comments = client.list_comments(plan.repo, plan.pr_number)
         if live_comments is None:
             raise ValueError("live PR comments are required before applying P2 check-in mutations")
         bc_invalid, bc_ts = _scope_bc_mismatch(plan.p2_checkin_scope, live_events)
-        owner_removed = _owner_removed_in_scope(live_events, trusted)
-        checkin_labels_applied = tuple(lbl for lbl in checkin_labels_applied if lbl.lower() not in owner_removed)
+        checkin_labels_applied = tuple(lbl for lbl in checkin_labels_applied if lbl.lower() not in _owner_removed_in_scope(live_events, trusted))
         unapplied = lambda: tuple(p2_bridge._unapplied_checkin_labels(checkin_labels_applied, comments=live_comments, events=live_events, head_sha=plan.head_sha, trusted_authors=trusted, checkin_scope=plan.p2_checkin_scope or None, min_created_at=bc_ts)) if live_events is not None else ()  # noqa: E731
         if bc_invalid:
             comment_to_post, checkin_labels_applied = None, ()

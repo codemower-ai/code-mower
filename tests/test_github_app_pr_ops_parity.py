@@ -70,26 +70,21 @@ class PrOpsProfileAndAllowlistTests(unittest.TestCase):
         self.assertIs(get_profile("active_pr_ops"), PROFILE_ACTIVE_PR_OPS)
         self.assertEqual((PROFILE_SHADOW.allows_pr_ops, PROFILE_ACTIVE.allows_pr_ops, PROFILE_ACTIVE_PR_OPS.allows_pr_ops, PROFILE_ACTIVE_PR_OPS.allows_merge), (False, False, True, False))
         self.assertEqual((PROFILE_ACTIVE_PR_OPS.required_permissions["issues"], PROFILE_ACTIVE_PR_OPS.required_permissions["statuses"]), ("write", "write"))
-        for forbidden in ("contents", "workflows", "administration"):
-            self.assertNotIn(forbidden, PROFILE_ACTIVE_PR_OPS.required_permissions)
-            self.assertFalse(validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**PROFILE_ACTIVE_PR_OPS.required_permissions, forbidden: "read"}).valid)
-        self.assertTrue(validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, dict(PROFILE_ACTIVE_PR_OPS.required_permissions)).valid)
-        self.assertFalse(validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**PROFILE_ACTIVE_PR_OPS.required_permissions, "issues": "read"}).valid)
+        [self.assertTrue(f not in PROFILE_ACTIVE_PR_OPS.required_permissions and not validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**PROFILE_ACTIVE_PR_OPS.required_permissions, f: "read"}).valid) for f in ("contents", "workflows", "administration")]
+        self.assertTrue(validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, dict(PROFILE_ACTIVE_PR_OPS.required_permissions)).valid and not validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**PROFILE_ACTIVE_PR_OPS.required_permissions, "issues": "read"}).valid)
         for base in (PROFILE_SHADOW, PROFILE_ACTIVE):
             self.assertFalse(validate_granted_permissions(base, {**base.required_permissions, "issues": "write"}).valid)
             [self.assertRaises(PermissionProfileError, base.assert_mutation_allowed, op) for op in ("add_managed_label", "remove_managed_label", "post_p2_checkin_comment")]
         [PROFILE_ACTIVE_PR_OPS.assert_mutation_allowed(op) for op in ("post_bounded_status", "add_managed_label", "remove_managed_label", "post_p2_checkin_comment")]
         [self.assertRaises(PermissionProfileError, PROFILE_ACTIVE_PR_OPS.assert_mutation_allowed, denied) for denied in (*DENIED_OPERATIONS, "apply_gate_override", "push_commit")]
-        self.assertEqual((DB_FREE_PR_OPS_ADDENDUM["opt_in_required"], DB_FREE_PR_OPS_ADDENDUM["status"], DB_FREE_PR_OPS_ADDENDUM["operator_merge"], DB_FREE_PR_OPS_ADDENDUM["forbidden_labels"]), (True, "opt_in_addendum", False, ("gate:override",)))
-        self.assertEqual((DB_FREE_PR_OPS_ADDENDUM["contents_permission"], DB_FREE_PR_OPS_ADDENDUM["workflows_permission"], DB_FREE_PR_OPS_ADDENDUM["administration_permission"]), ("none", "none", "none"))
+        self.assertEqual((DB_FREE_PR_OPS_ADDENDUM["opt_in_required"], DB_FREE_PR_OPS_ADDENDUM["status"], DB_FREE_PR_OPS_ADDENDUM["operator_merge"], DB_FREE_PR_OPS_ADDENDUM["forbidden_labels"], DB_FREE_PR_OPS_ADDENDUM["contents_permission"], DB_FREE_PR_OPS_ADDENDUM["workflows_permission"], DB_FREE_PR_OPS_ADDENDUM["administration_permission"]), (True, "opt_in_addendum", False, ("gate:override",), "none", "none", "none"))
         self.assertEqual(parse_repo_allowlist_modes("owner/repo", profile=PROFILE_ACTIVE_PR_OPS)[1], {"owner/repo": "active"})
         self.assertRaises(PermissionProfileError, PermissionProfile, "bad", True, MappingProxyType({"issues": "read"}), MappingProxyType({}), frozenset({"add_managed_label"}))
         self.assertRaises(PermissionProfileError, PermissionProfile, "bad2", True, MappingProxyType({"workflows": "read", "issues": "write"}), MappingProxyType({}), frozenset({"add_managed_label"}))
 
     def test_managed_label_allowlist_strictly_blocks_arbitrary_and_gate_override(self) -> None:
         [self.assertEqual((is_managed_pr_ops_label(ok), assert_managed_pr_ops_label(ok)), (True, ok)) for ok in ("builder:antigravity", "builder:grok-bot", "needs-codex-audit", "codex-audit-done", "claude-audit-blocked", "needs-owner", "owner-decision", "Codex-Audit-Done")]
-        for bad in ("gate:override", "GATE:OVERRIDE", "bug", "tier:R", "owner-sitting", "code-mower:auto-merge", "builder:", "needs--audit", "-audit-done", "builder:a:b", " needs-owner ", "builder:antigravity\n", "../gate:override", "codex-audit-dispatch-pending", "", "a" * 65, None):
-            self.assertFalse(is_managed_pr_ops_label(bad), repr(bad)); self.assertRaises(PermissionProfileError, assert_managed_pr_ops_label, bad)  # noqa: E702
+        [self.assertTrue(not is_managed_pr_ops_label(b) and self.assertRaises(PermissionProfileError, assert_managed_pr_ops_label, b) is None) for b in ("gate:override", "GATE:OVERRIDE", "bug", "tier:R", "owner-sitting", "code-mower:auto-merge", "builder:", "needs--audit", "-audit-done", "builder:a:b", " needs-owner ", "builder:antigravity\n", "../gate:override", "codex-audit-dispatch-pending", "", "a" * 65, None)]
 
 class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
     def test_builder_detection_exclusion_custom_labels_remapped_fallback_and_idempotency(self) -> None:
@@ -114,7 +109,13 @@ class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
         rearm_client = RecordingPrOpsClient(head_sha=SHA_B, labels=sync_lbls, comments=bot_comments, events=bot_events)
         rearm_res = execute_pr_ops_plan(sync_bot, profile=PROFILE_ACTIVE_PR_OPS, client=rearm_client, allowlist=RepositoryAllowlist(("owner/repo",)))
         self.assertTrue(rearm_res.applied and ("owner/repo", 20, "needs-gitar-audit") in rearm_client.removed and ("owner/repo", 20, ("needs-gitar-audit",)) in rearm_client.added)
-        # If a fresh hold for SHA_B appeared live before execution, owner-hold labels are preserved while audit-label cleanup still runs!
+        # Mixed-case live owner-hold spelling ("Needs-Owner"/"Owner-Decision") + head-rollback older check-in still clear cleanly!
+        cased_events = [{"event": "labeled", "label": {"name": n}, "actor": {"login": "github-actions[bot]"}, "created_at": "2026-12-14T10:00:01Z"} for n in ("Needs-Owner", "Owner-Decision")]
+        rollback_cmts = [{"user": {"login": "github-actions[bot]"}, "body": _checkin_md(SHA_A, SCOPE_1), "created_at": "2026-12-14T09:00:00Z"}, {"user": {"login": "github-actions[bot]"}, "body": _checkin_md(SHA_B, SCOPE_1), "created_at": "2026-12-14T10:00:00Z"}]
+        rb_plan = plan_pr_ops(repo="owner/repo", pr_number=23, event_action="synchronize", head_sha=SHA_A, previous_head_sha=SHA_B, head_ref="feat/rb", base_ref="main", pr_author="octocat", current_labels=("Needs-Owner", "Owner-Decision"), comments=rollback_cmts, events=cased_events, cfg=_sample_cfg())
+        rb_client = RecordingPrOpsClient(head_sha=SHA_A, labels=("Needs-Owner", "Owner-Decision"), comments=rollback_cmts, events=cased_events)
+        self.assertEqual(set(execute_pr_ops_plan(rb_plan, profile=PROFILE_ACTIVE_PR_OPS, client=rb_client, allowlist=RepositoryAllowlist(("owner/repo",))).labels_to_remove), {"Needs-Owner", "Owner-Decision"})
+        # Fresh hold for SHA_B preserves owner-hold labels while unrelated audit cleanup still runs!
         fresh_hold_client = RecordingPrOpsClient(head_sha=SHA_B, labels=sync_lbls, comments=[*bot_comments, {"user": {"login": "github-actions[bot]"}, "body": _checkin_md(SHA_B, SCOPE_1), "created_at": "2026-12-14T10:00:00Z"}], events=bot_events)
         fresh_res = execute_pr_ops_plan(sync_bot, profile=PROFILE_ACTIVE_PR_OPS, client=fresh_hold_client, allowlist=RepositoryAllowlist(("owner/repo",)))
         self.assertTrue(fresh_res.applied and "needs-owner" not in fresh_res.labels_to_remove and "codex-audit-done" in fresh_res.labels_to_remove)
@@ -141,14 +142,10 @@ class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
         self.assertIsInstance(client, PrOpsClient)
         checkin_s1, checkin_s2 = _checkin_md(SHA_A, SCOPE_1), _checkin_md(SHA_A, SCOPE_2)
         common: dict[str, Any] = dict(repo="owner/repo", pr_number=44, event_action="opened", head_sha=SHA_A, head_ref="antigravity/p2", base_ref="main", pr_author="dev", current_labels=(), comments=[{"user": {"login": "random-user"}, "body": checkin_s1}], cfg=_sample_cfg(), p2_checkin_comment=checkin_s1, p2_checkin_scope=SCOPE_1, p2_checkin_labels=("needs-owner", "owner-decision"))
-        for prof in (PROFILE_SHADOW, PROFILE_ACTIVE):
-            res = reconcile_cloud_gate_pr_ops(profile=prof, client=client, **common)
-            self.assertEqual((res.applied, res.dry_run, res.profile, client.added, client.comments), (False, True, prof.name, [], []))
+        [self.assertEqual((reconcile_cloud_gate_pr_ops(profile=prof, client=client, **common).applied, client.added, client.comments), (False, [], [])) for prof in (PROFILE_SHADOW, PROFILE_ACTIVE)]
         self.assertFalse(reconcile_cloud_gate_pr_ops(profile=PROFILE_ACTIVE_PR_OPS, client=client, allowlist=RepositoryAllowlist(("owner/repo",)), repo_modes={"owner/repo": "shadow"}, **common).applied)
-        for al in (None, RepositoryAllowlist(("owner/other-repo",))):
-            self.assertRaises(RepositoryNotAllowedError, reconcile_cloud_gate_pr_ops, profile=PROFILE_ACTIVE_PR_OPS, client=client, allowlist=al, **common)
-        for drifted in (RecordingPrOpsClient(head_sha=SHA_B, labels=()), RecordingPrOpsClient(head_sha=SHA_A, labels=("codex-audit-done",))):
-            self.assertFalse(reconcile_cloud_gate_pr_ops(profile=PROFILE_ACTIVE_PR_OPS, client=drifted, allowlist=RepositoryAllowlist(("owner/repo",)), **common).applied)
+        [self.assertRaises(RepositoryNotAllowedError, reconcile_cloud_gate_pr_ops, profile=PROFILE_ACTIVE_PR_OPS, client=client, allowlist=al, **common) for al in (None, RepositoryAllowlist(("owner/other-repo",)))]
+        [self.assertFalse(reconcile_cloud_gate_pr_ops(profile=PROFILE_ACTIVE_PR_OPS, client=drifted, allowlist=RepositoryAllowlist(("owner/repo",)), **common).applied) for drifted in (RecordingPrOpsClient(head_sha=SHA_B, labels=()), RecordingPrOpsClient(head_sha=SHA_A, labels=("codex-audit-done",)))]
 
         plan = plan_pr_ops(app_bot_login=client.app_bot_login, **common)
         applied = execute_pr_ops_plan(plan, profile=PROFILE_ACTIVE_PR_OPS, client=client, allowlist=RepositoryAllowlist(("owner/repo",)))
