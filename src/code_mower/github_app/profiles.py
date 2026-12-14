@@ -29,6 +29,19 @@ ALLOWED_GATE_STATUS_CONTEXTS: frozenset[str] = frozenset(
 REPO_PUBLISH_MODES: frozenset[str] = frozenset({"shadow", "active"})
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
+# Bounded Code Mower PR housekeeping mutations gated by the ADR-1096 v2 opt-in addendum.
+PR_OPS_MUTATIONS: frozenset[str] = frozenset({"add_managed_label", "remove_managed_label", "post_p2_checkin_comment"})
+MANAGED_PR_OPS_LABEL_PATTERNS: tuple[str, ...] = (
+    "builder:*", "needs-*-audit", "*-audit-done", "*-audit-blocked", "needs-owner", "owner-decision",
+)
+_MANAGED_LABEL_TOKEN = r"[a-z0-9]+(?:[-_][a-z0-9]+)*"
+_MANAGED_LABEL_RE = re.compile(
+    rf"\A(?:builder:{_MANAGED_LABEL_TOKEN}|needs-{_MANAGED_LABEL_TOKEN}-audit"
+    rf"|{_MANAGED_LABEL_TOKEN}-audit-(?:done|blocked)|needs-owner|owner-decision)\Z",
+    re.IGNORECASE,
+)
+MAX_MANAGED_LABEL_CHARS = 64
+
 # Operations unconditionally denied by docs/operator-contract-v1.md (#1101).
 DENIED_OPERATIONS: frozenset[str] = frozenset(
     {
@@ -83,6 +96,19 @@ DB_FREE_POST_BOUNDED_STATUS_ADDENDUM: Mapping[str, Any] = MappingProxyType(
     }
 )
 
+# Explicit opt-in ADR-1096 v2 bounded `issues: write` addendum (Ref #1159).
+# Frozen v1 defaults (`shadow`, `active`) remain unchanged unless owner opts in.
+DB_FREE_PR_OPS_ADDENDUM: Mapping[str, Any] = MappingProxyType({
+    "schema": "code_mower.operatorAddendum.v2", "addendum_version": "1.15-db-free-pr-ops", "status": "opt_in_addendum",
+    "default_profiles_unchanged": ("shadow", "active"), "parent_contract": "code_mower.operatorPolicy.v1",
+    "adr_reference": "docs/adr-1096-operator-rescope.md", "profile": "active_pr_ops", "opt_in_required": True,
+    "exempted_mutations": ("post_bounded_status", "add_managed_label", "remove_managed_label", "post_p2_checkin_comment"),
+    "allowed_status_contexts": (GATE_STATUS_CONTEXT, GATE_SHADOW_STATUS_CONTEXT),
+    "managed_label_patterns": MANAGED_PR_OPS_LABEL_PATTERNS, "forbidden_labels": ("gate:override",),
+    "issues_permission": "write", "contents_permission": "none", "workflows_permission": "none",
+    "administration_permission": "none", "client_boundary_patch_stripping": True, "operator_merge": False, "merge_approval": "human_required",
+})
+
 _LEVEL_RANK: Mapping[str, int] = MappingProxyType(
     {
         "none": 0,
@@ -95,6 +121,18 @@ _LEVEL_RANK: Mapping[str, int] = MappingProxyType(
 
 class PermissionProfileError(ValueError):
     """Raised when a profile name, permission grant, or mutation violates policy."""
+
+
+def is_managed_pr_ops_label(label: object) -> bool:
+    """Return True iff ``label`` matches the strict Cloud Gate managed-label allowlist."""
+    return isinstance(label, str) and bool(label) and len(label) <= MAX_MANAGED_LABEL_CHARS and label.isascii() and label == label.strip() and label.lower() != "gate:override" and _MANAGED_LABEL_RE.fullmatch(label) is not None
+
+
+def assert_managed_pr_ops_label(label: object) -> str:
+    """Fail closed unless ``label`` is strictly within the managed-label allowlist."""
+    if not is_managed_pr_ops_label(label):
+        raise PermissionProfileError(f"label {label!r} is outside the Cloud Gate managed-label allowlist")
+    return str(label)
 
 
 @dataclass(frozen=True)
@@ -116,6 +154,9 @@ class PermissionProfile:
             raise PermissionProfileError(
                 "GitHub App profile must never request 'contents' permission"
             )
+        forbidden_declared = (set(self.required_permissions) | set(self.optional_permissions)) & FORBIDDEN_PERMISSIONS
+        if forbidden_declared:
+            raise PermissionProfileError(f"GitHub App profile declared forbidden permissions: {sorted(forbidden_declared)}")
         if not self.mutations_enabled and self.allowed_mutations:
             raise PermissionProfileError("read-only profile cannot allow remote mutations")
         forbidden_mutations = self.allowed_mutations & DENIED_OPERATIONS
@@ -123,6 +164,12 @@ class PermissionProfile:
             raise PermissionProfileError(
                 f"profile attempted to allow denied operations: {sorted(forbidden_mutations)}"
             )
+        if (self.allowed_mutations & PR_OPS_MUTATIONS) and self.required_permissions.get("issues") != "write":
+            raise PermissionProfileError("PR ops mutations require explicit 'issues: write' permission")
+
+    @property
+    def allows_pr_ops(self) -> bool:
+        return self.mutations_enabled and bool(self.allowed_mutations & PR_OPS_MUTATIONS)
 
     def token_request_permissions(
         self,
@@ -224,10 +271,19 @@ PROFILE_ACTIVE = PermissionProfile(
     ),
 )
 
+PROFILE_ACTIVE_PR_OPS = PermissionProfile(
+    name="active_pr_ops", mutations_enabled=True,
+    required_permissions=MappingProxyType({"metadata": "read", "pull_requests": "read", "issues": "write", "checks": "read", "statuses": "write"}),
+    optional_permissions=MappingProxyType({"checks": "write", "actions": "read"}),
+    allowed_mutations=frozenset({"post_bounded_status", *PR_OPS_MUTATIONS}), allows_merge=False,
+    description="Opt-in ADR-1096 v2 profile adding bounded PR label/housekeeping operations (issues: write, managed-label allowlist only) without contents, workflows, administration, or merge authority.",
+)
+
 PROFILES: Mapping[str, PermissionProfile] = MappingProxyType(
     {
         "shadow": PROFILE_SHADOW,
         "active": PROFILE_ACTIVE,
+        "active_pr_ops": PROFILE_ACTIVE_PR_OPS,
     }
 )
 
@@ -293,7 +349,7 @@ def parse_repo_allowlist_modes(
         if explicit_modes[active_slug] == "shadow":
             raise PermissionProfileError(f"repository {active_slug!r} conflicts (:shadow vs active)")
         active_set.add(active_slug)
-    default_mode = "shadow" if (has_explicit_modes or active_repos_csv is not None) else profile.name
+    default_mode = "shadow" if (has_explicit_modes or active_repos_csv is not None) else ("active" if profile.mutations_enabled else "shadow")
     repo_modes = {s: ("active" if s in active_set else (explicit_modes[s] or default_mode)) for s in ordered_repos}
     if not profile.mutations_enabled and (validated_shadow_ctx is not None or any(m == "active" for m in repo_modes.values())):
         raise PermissionProfileError("active per-repo mode or shadow publish context requires profile 'active'")
