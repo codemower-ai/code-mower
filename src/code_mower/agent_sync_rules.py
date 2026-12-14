@@ -14,8 +14,8 @@ import secrets
 import stat
 import sys
 from collections import namedtuple
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -26,11 +26,7 @@ EXIT_OK, EXIT_DRIFT, EXIT_ERROR, BEGIN_MARKER, END_MARKER = 0, 1, 2, "<!-- BEGIN
 MAX_RULE_BYTES, MAX_STATE_BYTES, LOCK_TIMEOUT_SECONDS, SYSTEM_SYSTEMD_DIR = 2 * 1024 * 1024, 128 * 1024, 10.0, Path("/etc/systemd/system")
 DEFAULT_TOOLS: tuple[str, ...] = ("antigravity", "claude", "codex", "grok-build", "grok-bot", "muse")
 TOOL_ALIASES, AUDIT_RUNNER_GUARDED_TOOLS, _FALSY_ENV, SUPPORTED_TOOLS = {"cursor": "grok-build"}, frozenset({"claude", "codex"}), frozenset({"", "0", "false"}), frozenset((*DEFAULT_TOOLS, "cursor"))
-
-
 ToolSpec = namedtuple("ToolSpec", "tool_id display_name builder_token pr_label hosted frontmatter extra_note", defaults=(False, None, None))
-
-
 TOOL_SPECS: Mapping[str, ToolSpec] = {
     "antigravity": ToolSpec("antigravity", "Antigravity", "antigravity", "builder:antigravity", frontmatter="---\ntrigger: always_on\n---\n"),
     "claude": ToolSpec("claude", "Claude Code", "claude", "builder:claude"),
@@ -39,7 +35,6 @@ TOOL_SPECS: Mapping[str, ToolSpec] = {
     "grok-bot": ToolSpec("grok-bot", "Grok Bot", "grok-bot", "builder:grok-bot", hosted=True, extra_note="If a `Co-Authored-By:` trailer is present, place `CODE_MOWER_BUILDER:grok-bot` directly above it with no blank line."),
     "muse": ToolSpec("muse", "Muse", "muse", "builder:muse", hosted=True),
 }
-
 
 class AgentSyncError(ValueError):
     def __init__(self, code: str, message: str) -> None:
@@ -100,7 +95,10 @@ def _inspect_path_under(root: Path, target: Path, *, max_bytes: int, label: str)
 def _pinned_dir(root: Path, directory: Path, *, create: bool, dir_mode: int, label: str) -> Iterator[int | None]:
     if sys.platform == "win32" or not hasattr(os, "O_DIRECTORY") or os.open not in os.supports_dir_fd or os.rename not in os.supports_dir_fd:
         if create:
-            directory.mkdir(parents=True, exist_ok=True, mode=dir_mode)
+            try:
+                directory.mkdir(parents=True, exist_ok=True, mode=dir_mode)
+            except OSError as exc:
+                raise AgentSyncError("FS_ERROR", f"invalid directory for {label}") from exc
             _inspect_dir_chain(root, directory, label=label)
         yield None
         return
@@ -130,7 +128,7 @@ def _read_pinned(root: Path, target: Path, *, max_bytes: int, label: str) -> tup
     try:
         with _pinned_dir(root, target.parent, create=False, dir_mode=0o755, label=label) as dir_fd:
             ref, dfd = (target.name, {"dir_fd": dir_fd}) if dir_fd is not None else (str(target), {})
-            with os.fdopen(os.open(ref, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), **dfd), "rb") as fh:
+            with os.fdopen(os.open(ref, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), **dfd), "rb") as fh:
                 st = os.fstat(fh.fileno())
                 if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes or len(data := fh.read(max_bytes + 1)) > max_bytes:
                     raise AgentSyncError("FILE_TOO_LARGE" if stat.S_ISREG(st.st_mode) else "UNSAFE_PATH", f"invalid target file for {label}")
@@ -141,13 +139,15 @@ def _read_pinned(root: Path, target: Path, *, max_bytes: int, label: str) -> tup
 @contextmanager
 def _sync_lock(state_root: Path, lock_path: Path) -> Iterator[None]:
     _inspect_path_under(state_root, lock_path, max_bytes=4096, label=LOCK_FILENAME)
-    try:
-        with _pinned_dir(state_root, lock_path.parent, create=True, dir_mode=0o700, label=LOCK_FILENAME) as dir_fd:
+    with ExitStack() as stack:
+        try:
+            dir_fd = stack.enter_context(_pinned_dir(state_root, lock_path.parent, create=True, dir_mode=0o700, label=LOCK_FILENAME))
             ref, dfd = (lock_path.name, {"dir_fd": dir_fd}) if dir_fd is not None else (str(lock_path), {})
-            with os.fdopen(os.open(ref, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600, **dfd), "r+", encoding="utf-8") as fh, file_locks.exclusive_handle_lock(fh, timeout_seconds=LOCK_TIMEOUT_SECONDS):
-                yield
-    except (file_locks.FileLockError, OSError) as exc:
-        raise AgentSyncError("LOCK_TIMEOUT" if isinstance(exc, file_locks.FileLockError) else "FS_ERROR", f"unable to lock {LOCK_FILENAME}") from exc
+            fh = stack.enter_context(os.fdopen(os.open(ref, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600, **dfd), "r+", encoding="utf-8"))
+            stack.enter_context(file_locks.exclusive_handle_lock(fh, timeout_seconds=LOCK_TIMEOUT_SECONDS))
+        except (file_locks.FileLockError, OSError) as exc:
+            raise AgentSyncError("LOCK_TIMEOUT" if isinstance(exc, file_locks.FileLockError) else "FS_ERROR", f"unable to lock {LOCK_FILENAME}") from exc
+        yield
 
 def _fp(st: os.stat_result) -> tuple[int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
@@ -163,12 +163,12 @@ def _write_fd(fd: int, data: bytes, mode: int, chmod_path: str | None = None) ->
         fh.flush()
         os.fsync(fh.fileno())
 
-def _atomic_write_text(root: Path, target: Path, content: str, *, default_mode: int, dir_mode: int = 0o755, label: str, max_bytes: int, expected_fp: tuple[int, int, int, int] | None = None, expected_bytes: bytes | None = None, check_concurrent: bool = False) -> None:
+def _atomic_write_text(root: Path, target: Path, content: str, *, default_mode: int, dir_mode: int = 0o755, label: str, max_bytes: int, expected_fp: tuple[int, int, int, int] | None = None, expected_bytes: bytes | None = None, check_concurrent: bool = False, before_replace: Callable[[], None] | None = None) -> None:
     if len(encoded := content.encode("utf-8")) > max_bytes:
         raise AgentSyncError("FILE_TOO_LARGE", f"rendered content exceeds size limit for {label}")
     if (existing := _inspect_path_under(root, target, max_bytes=max_bytes, label=label)) is not None and check_concurrent and expected_fp is None:
         raise AgentSyncError("CONCURRENT_MODIFICATION", f"target created concurrently during sync for {label}; rerun safely")
-    mode, nofollow = (stat.S_IMODE(existing.st_mode) if existing is not None else default_mode), getattr(os, "O_NOFOLLOW", 0)
+    mode, nofollow, in_cb = (stat.S_IMODE(existing.st_mode) if existing is not None else default_mode), getattr(os, "O_NOFOLLOW", 0), False
     with _pinned_dir(root, target.parent, create=True, dir_mode=dir_mode, label=label) as dir_fd:
         dfd, sdfd = ({"dir_fd": dir_fd}, {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd}) if dir_fd is not None else ({}, {})
         tmp_name = f".{target.name}.{secrets.token_hex(6)}.tmp"
@@ -178,7 +178,7 @@ def _atomic_write_text(root: Path, target: Path, content: str, *, default_mode: 
             tmp_ref = cand_tmp
             _write_fd(fd, encoded, mode, None if dir_fd is not None else cand_tmp)
             if check_concurrent and expected_fp is not None:
-                with os.fdopen(os.open(tgt_ref, os.O_RDWR | nofollow, **dfd), "r+b") as lock_fh, file_locks.exclusive_handle_lock(lock_fh, timeout_seconds=LOCK_TIMEOUT_SECONDS):
+                with os.fdopen(os.open(tgt_ref, os.O_RDWR | nofollow | getattr(os, "O_NONBLOCK", 0), **dfd), "r+b") as lock_fh, file_locks.exclusive_handle_lock(lock_fh, timeout_seconds=LOCK_TIMEOUT_SECONDS):
                     cur_st, fd_st = os.lstat(tgt_ref, **dfd), os.fstat(lock_fh.fileno())
                     if stat.S_ISLNK(cur_st.st_mode) or not stat.S_ISREG(cur_st.st_mode):
                         raise AgentSyncError("UNSAFE_PATH", f"invalid target file for {label}")
@@ -204,11 +204,15 @@ def _atomic_write_text(root: Path, target: Path, content: str, *, default_mode: 
                         raise
                 _safe_unlink(tmp_ref, dfd)
             else:
+                if before_replace is not None:
+                    in_cb = True
+                    before_replace()
+                    in_cb = False
                 os.replace(tmp_ref, tgt_ref, **sdfd)
             tmp_ref = None
-        except (AgentSyncError, file_locks.FileLockError, OSError) as exc:
+        except BaseException as exc:
             _safe_unlink(tmp_ref, dfd) if tmp_ref is not None else None
-            if isinstance(exc, AgentSyncError):
+            if in_cb or isinstance(exc, AgentSyncError) or not isinstance(exc, (file_locks.FileLockError, OSError)):
                 raise
             code = "UNSAFE_PATH" if (isinstance(exc, OSError) and exc.errno == errno.ELOOP) else ("CONCURRENT_MODIFICATION" if (check_concurrent and ((isinstance(exc, FileExistsError) and expected_fp is None) or (isinstance(exc, FileNotFoundError) and expected_fp is not None))) else ("LOCK_TIMEOUT" if isinstance(exc, file_locks.FileLockError) else "FS_ERROR"))
             raise AgentSyncError(code, f"failed to write {label}") from exc
@@ -313,10 +317,10 @@ def _read_hosted_state(state_root: Path, state_path: Path) -> dict[str, str]:
         raise AgentSyncError("INVALID_STATE", f"agent-rules-state.json must have schema {SYNC_STATE_SCHEMA!r}")
     return {k: v for k, v in data["hosted_hashes"].items() if isinstance(k, str) and isinstance(v, str)}
 
-def _persist_hosted_updates(state_root: Path, state_path: Path, updates: Mapping[str, str]) -> None:
+def _persist_hosted_updates(state_root: Path, state_path: Path, updates: Mapping[str, str], *, before_commit: Callable[[], None] | None = None) -> None:
     if updates:
         with _sync_lock(state_root, state_path.parent / LOCK_FILENAME):
-            _atomic_write_text(state_root, state_path, json.dumps({"schema": SYNC_STATE_SCHEMA, "hosted_hashes": dict(sorted({**_read_hosted_state(state_root, state_path), **updates}.items()))}, indent=2, sort_keys=True) + "\n", default_mode=0o600, dir_mode=0o700, label=STATE_FILENAME, max_bytes=MAX_STATE_BYTES)
+            _atomic_write_text(state_root, state_path, json.dumps({"schema": SYNC_STATE_SCHEMA, "hosted_hashes": dict(sorted({**_read_hosted_state(state_root, state_path), **updates}.items()))}, indent=2, sort_keys=True) + "\n", default_mode=0o600, dir_mode=0o700, label=STATE_FILENAME, max_bytes=MAX_STATE_BYTES, before_replace=before_commit)
 
 def _plan_local_target(*, spec: ToolSpec, scope: str, root: Path, target: Path, dry_run: bool, check: bool) -> tuple[dict[str, Any], tuple[Path, Path, str, str, tuple[int, int, int, int] | None, bytes | None] | None]:
     existing_st, existing_bytes = _read_pinned(root, target, max_bytes=MAX_RULE_BYTES, label=(label := f"{spec.tool_id}:{target.name}"))
@@ -406,16 +410,23 @@ def add_sync_rules_arguments(parser: argparse.ArgumentParser) -> None:
         parser.add_argument(flag, action="store_true", help=help_txt)
 
 def run_sync_rules_cli(args: argparse.Namespace, *, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> int:
-    pending: dict[str, str] = {}
+    pending, emitted = {}, False
     payload, rc = run_sync_rules(tools=args.tools, dry_run=bool(args.dry_run), check=bool(args.check), print_hosted=bool(args.print_hosted), force=bool(args.force), env=env, home=home, cwd=cwd, _pending_out=pending)
     state_root, sp = _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))
-    for p, lim, lbl in (((sp, MAX_STATE_BYTES, STATE_FILENAME), (sp.parent / LOCK_FILENAME, 4096, LOCK_FILENAME)) if pending else ()):
-        _inspect_path_under(state_root, p, max_bytes=lim, label=lbl)
-    print(json.dumps(payload, indent=2, sort_keys=True) if args.json else render_sync_summary(payload), end="\n" if args.json else "", flush=True)
-    if pending:
-        try:
-            _persist_hosted_updates(state_root, sp, pending)
-        except AgentSyncError as exc:
+    def _emit(out: Mapping[str, Any]) -> None:
+        nonlocal emitted
+        print(json.dumps(out, indent=2, sort_keys=True) if args.json else render_sync_summary(out), end="\n" if args.json else "", flush=True)
+        emitted = True
+    if not pending:
+        _emit(payload)
+        return rc
+    try:
+        _persist_hosted_updates(state_root, sp, pending, before_commit=lambda: _emit(payload))
+    except AgentSyncError as exc:
+        if not emitted and args.json:
+            _emit({**payload, "ok": False, "error_code": exc.code, "message": exc.message})
+        else:
+            _emit(payload) if not emitted else None
             print(f"agent error [{exc.code}]: {exc.message}", file=sys.stderr)
-            return EXIT_ERROR
+        return EXIT_ERROR
     return rc
