@@ -37,7 +37,7 @@ DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, 
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
 STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json")
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
-_WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)['"]?uses['"]?\s*:\s*(?P<q>['"]?)codemower-ai/code-mower/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
+_WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)['"]?uses['"]?\s*:\s*(?P<q>['"]?)(?i:codemower-ai/code-mower)/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
 _RUNTIME_REF_RE = re.compile(r"""(?m)(?:^\s*|[{,]\s*)['"]?runtime_ref['"]?\s*:\s*(?P<q>['"]?)(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
 _STANDALONE_REF_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REF\s*[:=]\s*(?P<q>['"]?)(?P<ref>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
 _STANDALONE_URL_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REPO_URL\s*[:=]\s*(?P<q>['"]?)(?P<url>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
@@ -196,12 +196,12 @@ def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout:
     if err is not None: return None if status == 404 else DoctorCheck(cname, STATUS_WARN, f"could not read package.json: {err}", detail={"repo": repo})  # noqa: E701
     if not isinstance(pkg := _json_or_none(pkg_text or ""), Mapping) or ("codemower" in pkg and not isinstance(pkg.get("codemower"), Mapping)): return DoctorCheck(cname, STATUS_FAIL, "package.json is invalid JSON or invalid codemower block", detail={"repo": repo})  # noqa: E701
     if not isinstance(cm := pkg.get("codemower"), Mapping): return None  # noqa: E701
-    observed, drifted, pub = {}, [], cm.get("publicClient")
+    observed, drifted, pub, safe_ver = {}, [], cm.get("publicClient"), (lambda val: val if _norm_ver(val) is not None else "<redacted>")
     raw_pub = pub.get("version") if isinstance(pub, Mapping) else cm.get("version")
     if isinstance(raw_pub, str) and (rp := raw_pub.strip()):
-        observed["package.json:codemower.publicClient.version"] = rp
+        observed["package.json:codemower.publicClient.version"] = safe_ver(rp)
         if not (norm := _norm_ver(rp)) or not _vers_equal(norm, target_ver):
-            drifted.append(f"package.json ({rp} != v{target_ver})")
+            drifted.append(f"package.json ({safe_ver(rp)} != v{target_ver})")
     else:
         drifted.append("package.json codemower.publicClient.version missing")
     declared_rf, rf_clean = cm.get("releaseFactsPath"), (cm.get("releaseFactsPath").strip() if isinstance(cm.get("releaseFactsPath"), str) else "")
@@ -216,7 +216,7 @@ def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout:
             drifted.append(f"{rf_path} {'missing (HTTP 404)' if rf_status == 404 else f'unreadable ({rf_err or "invalid JSON"})'}")
             break
         rf_items = [(f"{rf_path}:{k}", v.strip()) for k in ("version", "latestVersion", "latest_version", "cliVersion", "publicClientVersion", "release") if isinstance(v := rf_data.get(k), str) and v.strip()] + ([(f"{rf_path}:publicClient.version", rf_pub["version"].strip())] if isinstance(rf_pub := rf_data.get("publicClient"), Mapping) and isinstance(rf_pub.get("version"), str) and rf_pub["version"].strip() else [])
-        drifted.extend([f"{rf_path} missing version field"] if not rf_items else [f"{lb} ({v} != v{target_ver})" for lb, v in rf_items if (observed.__setitem__(lb, v) or not (n := _norm_ver(v)) or not _vers_equal(n, target_ver))])
+        drifted.extend([f"{rf_path} missing version field"] if not rf_items else [f"{lb} ({safe_ver(v)} != v{target_ver})" for lb, v in rf_items if (observed.__setitem__(lb, safe_ver(v)) or not (n := _norm_ver(v)) or not _vers_equal(n, target_ver))])
         break
     detail = {"repo": repo, "target_version": target_ver, "observed": observed, "drifted": drifted, "release_facts_found": rf_found}
     return DoctorCheck(cname, STATUS_FAIL, f"web metadata drift: {', '.join(drifted)}", detail=detail, remediation="Sync package.json codemower.publicClient.version and release-facts with the latest release.") if drifted else (DoctorCheck(cname, STATUS_PASS, f"web metadata aligned at v{target_ver}", detail=detail) if rf_found else DoctorCheck(cname, STATUS_WARN, f"package.json aligned at v{target_ver}, but no release-facts.json found", detail=detail))
@@ -260,12 +260,12 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
                     wf_pins = []
                     for jn, j in jobs.items():
-                        if isinstance(j, Mapping) and isinstance(u := j.get("uses"), str) and u.startswith("codemower-ai/code-mower/.github/workflows/") and "@" in u:
+                        if isinstance(j, Mapping) and isinstance(u := j.get("uses"), str) and u.lower().startswith("codemower-ai/code-mower/.github/workflows/") and "@" in u:
                             u_path, r = (p.strip() for p in u.rsplit("@", 1))
                             rr = str(j["with"]["runtime_ref"]).strip() if (isinstance(j.get("with"), Mapping) and j["with"].get("runtime_ref") is not None) else ""
                             wf_pins.append({"source": path, "ref": r, "comment": job_cmts.get((str(jn), "uses")), "kind": "git_ref"})
                             if rr: wf_pins.append({"source": path, "ref": rr, "comment": job_cmts.get((str(jn), "runtime_ref")), "kind": "git_ref"})  # noqa: E701
-                            elif u_path in _REQ_RUNTIME_REUSABLES: pin_errs[f"{path}:{jn}.runtime_ref"] = "missing required runtime_ref"  # noqa: E701
+                            elif u_path.lower() in _REQ_RUNTIME_REUSABLES: pin_errs[f"{path}:{jn}.runtime_ref"] = "missing required runtime_ref"  # noqa: E701
                     env_maps = [e for e in (parsed_wf.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for j in jobs.values() if isinstance(j, Mapping) and isinstance(j.get("steps"), list) for s in j["steps"] if isinstance(s, Mapping))) if isinstance(e, Mapping)]
                     for em in env_maps:
                         if any(isinstance(em.get(k), str) and em[k].strip() for k in _STANDALONE_OVR_KEYS):
@@ -335,13 +335,14 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     if not ok_m or not live_def or live_def != default_branch or bname == live_def or bool(live_meta.get("fork")) or int(live_meta.get("forks_count") or 0) > 0 or (live_full and live_full.lower() != repo.lower()):
                         err_msg = lm_err or "repo metadata changed before prune"
                     else:
-                        (live_br, _, lb_err), (live_cmp, _, lc_err) = gh_api(f"repos/{repo}/branches/{url_parse.quote(bname, safe='')}", timeout=timeout), gh_api(f"repos/{repo}/compare/{url_parse.quote(live_def, safe='/')}...{exp_sha}", timeout=timeout)
-                        if lb_err is not None or not isinstance(live_br, Mapping) or bool(live_br.get("protected")) or str((live_br.get("commit") or {}).get("sha") or "").lower() != exp_sha or lc_err is not None or not isinstance(live_cmp, Mapping) or live_cmp.get("status") not in {"behind", "identical"} or live_cmp.get("ahead_by") != 0:
-                            err_msg = lb_err or lc_err or "branch state changed before prune"
+                        (live_def_br, _, ld_err), (live_br, _, lb_err) = gh_api(f"repos/{repo}/branches/{url_parse.quote(live_def, safe='')}", timeout=timeout), gh_api(f"repos/{repo}/branches/{url_parse.quote(bname, safe='')}", timeout=timeout)
+                        def_sha = str((live_def_br.get("commit") or {}).get("sha") or "").lower() if (ld_err is None and isinstance(live_def_br, Mapping)) else ""
+                        if ld_err is not None or not isinstance(live_def_br, Mapping) or not bool(live_def_br.get("protected")) or not _SHA40_RE.fullmatch(def_sha) or lb_err is not None or not isinstance(live_br, Mapping) or bool(live_br.get("protected")) or str((live_br.get("commit") or {}).get("sha") or "").lower() != exp_sha:
+                            err_msg = ld_err or lb_err or "default branch unprotected or branch state changed before prune"
                         else:
                             q_h, q_b = url_parse.quote(f"{live_owner}:{bname}", safe=""), url_parse.quote(bname, safe="")
-                            (oh, _, ohe), (ob, _, obe) = gh_api(f"repos/{repo}/pulls?state=open&head={q_h}&per_page=1", timeout=timeout), gh_api(f"repos/{repo}/pulls?state=open&base={q_b}&per_page=1", timeout=timeout)
-                            err_msg = (ohe or obe or "open PR recheck failed") if (ohe is not None or obe is not None or not isinstance(oh, list) or not isinstance(ob, list)) else ("branch referenced by open PR" if (oh or ob) else prune_branch(repo, bname, exp_sha, timeout, eff_host))
+                            (oh, _, ohe), (ob, _, obe), (live_cmp, _, lc_err) = gh_api(f"repos/{repo}/pulls?state=open&head={q_h}&per_page=1", timeout=timeout), gh_api(f"repos/{repo}/pulls?state=open&base={q_b}&per_page=1", timeout=timeout), gh_api(f"repos/{repo}/compare/{def_sha}...{exp_sha}", timeout=timeout)
+                            err_msg = (ohe or obe or lc_err or "live prune safety recheck failed") if (ohe is not None or obe is not None or lc_err is not None or not isinstance(oh, list) or not isinstance(ob, list) or not isinstance(live_cmp, Mapping)) else ("commit no longer contained in protected default branch" if (live_cmp.get("status") not in {"behind", "identical"} or live_cmp.get("ahead_by") != 0) else ("branch referenced by open PR" if (oh or ob) else prune_branch(repo, bname, exp_sha, timeout, eff_host)))
                 (prune_errors.__setitem__(bname, err_msg) if err_msg else pruned.append(bname))
             _add("orphan_branches", STATUS_FAIL if (prune_errors or closed_err or cmp_errors) else (STATUS_WARN if (incomplete or squash_only) else STATUS_PASS), f"pruned {len(pruned)} merged branch(es); {len(prune_errors)} failed" if prune_errors else f"pruned {len(pruned)} confirmed already-merged branch(es)" + (f" ({len(squash_only)} squash-merged retained for manual review)" if squash_only else ""), detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": pruned, "prune_errors": prune_errors, "incomplete": incomplete})
         else:
