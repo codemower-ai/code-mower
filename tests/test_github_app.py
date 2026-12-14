@@ -9138,14 +9138,17 @@ class CliServerAndPackagingTests(unittest.TestCase):
             self.assertNotIn("repositories", _get("/livez")[1])
             self.assertNotIn("repositories", _get("/healthz")[1])
             self.assertEqual((_get("/readyz")[1]["status"], poll_status.next_retry_delay_seconds(120)), ("ok", 120))
-            # All-deferred rate-limited sweep must NOT report /readyz 200.
+            # All-deferred rate-limited sweep (even alongside an empty 0-PR repo) must NOT report /readyz 200.
             from code_mower.github_app.reconciler import PollSweepReport, PrReconcileResult, RepoPollResult
             deferred_report = PollSweepReport(
                 schema="code_mower.githubAppPollSweep.v1", profile="shadow", observed_at="2026-12-14T00:00:00Z", halted=False,
-                repositories=(RepoPollResult(repo="acme/ok-repo", status="reconciled", not_modified=False, etag=None, open_pr_count=1, pr_results=(PrReconcileResult(repo="acme/ok-repo", pr_number=1, head_sha=SHA_A, source="poll", profile="shadow", status="deferred_rate_limit"),)),),
+                repositories=(
+                    RepoPollResult(repo="acme/empty-repo", status="reconciled", not_modified=False, etag=None, open_pr_count=0, pr_results=()),
+                    RepoPollResult(repo="acme/ok-repo", status="reconciled", not_modified=False, etag=None, open_pr_count=1, pr_results=(PrReconcileResult(repo="acme/ok-repo", pr_number=1, head_sha=SHA_A, source="poll", profile="shadow", status="deferred_rate_limit"),)),
+                ),
             )
             poll_status.record_sweep_report(deferred_report)
-            self.assertEqual(_get("/readyz")[0], 503)
+            self.assertEqual((_get("/readyz")[0], _get("/readyz")[1]["poll_loop"]["last_sweep_status"]), (503, "deferred"))
             self.assertEqual(poll_status.next_retry_delay_seconds(120), 120)
             # Partially deferred repo must report degraded on /readyz while keeping resident poll_status healthy.
             partial_deferred_report = PollSweepReport(
@@ -9232,8 +9235,16 @@ class CliServerAndPackagingTests(unittest.TestCase):
         prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
         cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
         rec = Reconciler(cli, clock=server.clock, owner_logins=("repo-owner",))
-        # Unverified passing housekeeping check must NEVER satisfy affirmative CI evidence.
+        # Unverified passing housekeeping check must NEVER satisfy affirmative CI evidence,
+        # while a verified non-Code-Mower CI workflow with a colliding name IS preserved.
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_missing",))
+        server.workflow_runs[("acme/widget", 776)] = {
+            "id": 776, "path": ".github/workflows/ci.yml", "event": "pull_request",
+            "head_branch": "feat/pr-880", "head_sha": SHA_A, "check_suite_id": 7760,
+            "repository": {"id": 101, "full_name": "acme/widget"},
+        }
+        server.set_checks("acme/widget", SHA_A, [{"name": "gate-health", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}, "check_suite": {"id": 7760}, "details_url": "https://github.com/acme/widget/actions/runs/776/job/1"}])
+        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
         # Unverified pending or failing housekeeping check must NOT be suppressed; verified Code Mower workflow IS ignored.
         server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}}])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_pending",))
@@ -9301,8 +9312,14 @@ class CliServerAndPackagingTests(unittest.TestCase):
         server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 9001}, "details_url": "https://github.com/acme/widget/actions/runs/781/job/1"}])
         self.assertEqual(rec_multi.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
         self.assertNotIn(("acme/widget", 781), rec_multi._workflow_meta_cache)
-        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 7770}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}, *internal_pending])
+        # Earlier 404 workflow run lookups must not starve verification of a live housekeeping run.
+        missing_404_checks = [
+            {"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}, "check_suite": {"id": 8900 + i}, "details_url": f"https://github.com/acme/widget/actions/runs/{990 + i}/job/1"}
+            for i in range(5)
+        ]
+        server.set_checks("acme/widget", SHA_A, [*missing_404_checks, {"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 7770}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}, *internal_pending])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
+        self.assertIsNone(rec._workflow_meta_cache.get(("acme/widget", 990)))
         for bad_tl in (
             [{"event": "committed", "sha": SHA_A}, {"event": "committed", "sha": SHA_B}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}],
             [{"event": "committed", "sha": SHA_A}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "intruder"}}],

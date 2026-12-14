@@ -1145,11 +1145,17 @@ class BackgroundPollStatus:
         now = _utc_iso(self._clock())
         with self._lock:
             ok_count = failed_count = deferred_count = partial_deferred_count = 0
+            reconciled_pr_count = deferred_pr_count = 0
             any_rate_limited = False
             for r in report.repositories:
                 prev, err = self._repo_statuses.get(r.repo, {}), _repo_incomplete_error(r)
-                any_deferred = any(pr.status == "deferred_rate_limit" for pr in r.pr_results)
-                all_deferred = bool(r.pr_results) and all(pr.status == "deferred_rate_limit" for pr in r.pr_results)
+                repo_deferred_prs = sum(1 for pr in r.pr_results if pr.status == "deferred_rate_limit")
+                deferred_pr_count += repo_deferred_prs
+                reconciled_pr_count += sum(
+                    1 for pr in r.pr_results if pr.status not in _ONE_SHOT_INCOMPLETE_PR_STATUSES
+                )
+                any_deferred = repo_deferred_prs > 0
+                all_deferred = bool(r.pr_results) and repo_deferred_prs == len(r.pr_results)
                 any_rate_limited = any_rate_limited or any_deferred or err in {"deferred_rate_limit", "HTTP 429", "HTTP 403"}
                 if r.status == "halted":
                     st, err_cat = "halted", "halted"
@@ -1184,7 +1190,9 @@ class BackgroundPollStatus:
                 self._last_error_is_rate_limit = True
                 self._last_error_type = None
                 self._consecutive_failures = 0
-                if ok_count > 0 or partial_deferred_count > 0:
+                if deferred_pr_count > 0 and reconciled_pr_count == 0:
+                    self._last_sweep_status = "deferred"
+                elif ok_count > 0 or partial_deferred_count > 0:
                     self._last_sweep_status, self._last_success_at = "partial_deferred", now
                 else:
                     self._last_sweep_status = "deferred"
