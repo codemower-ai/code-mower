@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import errno
 import http.client
 import json
 import os
@@ -442,19 +441,18 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
         probe_env.update({"HOME": str(home), **({"USERPROFILE": str(home)} if os.name == "nt" else {})}) if home is not None else None
         cli_venv = None if _cli_locked else _cli_venv_root(post_install_info)
         with ExitStack() as tmp_stack:
-            if _pending_out is not None:
-                try:
-                    tmp_cfg, real_sp = str(Path(tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))).resolve()), _agent_sync_rules.resolve_state_path(env=probe_env, home=home)
-                    _lock_stack.enter_context(_agent_sync_rules._sync_lock(real_sp.parent / _agent_sync_rules.LOCK_FILENAME)) if _lock_stack is not None else None
-                    _agent_sync_rules._write_state_json(Path(tmp_cfg) / _agent_sync_rules.STATE_FILENAME, existing_hashes) if (existing_hashes := _agent_sync_rules._read_hosted_state(real_sp, lock=_lock_stack is None)) else None
-                    probe_env["CODE_MOWER_CONFIG_DIR"] = tmp_cfg
-                except (_agent_sync_rules.AgentSyncError, OSError) as exc:
-                    return err_rep(str(exc), getattr(exc, "code", None))
             try:
                 if cli_venv is not None:
                     from . import runners as _runners
                     tmp_stack.enter_context(_runners._venv_upgrade_lock(cli_venv, timeout_seconds=30.0))
+                if _pending_out is not None:
+                    tmp_cfg, real_sp = str(Path(tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))).resolve()), _agent_sync_rules.resolve_state_path(env=probe_env, home=home)
+                    _lock_stack.enter_context(_agent_sync_rules._sync_lock(real_sp.parent / _agent_sync_rules.LOCK_FILENAME)) if _lock_stack is not None else None
+                    _agent_sync_rules._write_state_json(Path(tmp_cfg) / _agent_sync_rules.STATE_FILENAME, existing_hashes) if (existing_hashes := _agent_sync_rules._read_hosted_state(real_sp, lock=_lock_stack is None)) else None
+                    probe_env["CODE_MOWER_CONFIG_DIR"] = tmp_cfg
                 proc = runner_fn(argv, shell=False, capture_output=True, text=True, check=False, timeout=30.0, env=probe_env, **({"cwd": str(global_cwd)} if global_cwd is not None else {}))
+            except _agent_sync_rules.AgentSyncError as exc:
+                return err_rep(str(exc), getattr(exc, "code", None))
             except (file_locks.FileLockError, OSError, subprocess.SubprocessError) as exc:
                 return err_rep(f"post-upgrade agent sync-rules failed: {exc}")
         parsed = None
@@ -572,6 +570,10 @@ def run_self_update(
         sr = precomputed_sr if precomputed_sr is not None else (_run_sync_rules_stage(check=check, dry_run=dry_run, env=env, home=home, post_install_info=info if post_install else None, run=runner, _pending_out=_sync_pending_out, _lock_stack=_sync_lock_stack, preview_from_version=current_version if cli_changing else None, target_version=(cli_version if (post_install and cli_version) else target)) if sync_rules else None)
         return rv, sr, rh
 
+    def _ver_fail_report(target_v: str, new_v: str | None, msg: str, cmd: list[str] | None) -> dict[str, Any]:
+        sr_skip, rh_skip = ({"ok": False, "status": "skipped", "reason": "cli_update_failed"} if sync_rules else None), ({"ok": False, "status": "skipped", "host": remote_host, "target": target_v, "reason": "cli_update_failed"} if remote_host is not None else None)
+        return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target_v, new_version=new_v, check_only=False, dry_run=False, command=cmd, verified=False, error=msg, cwd=cwd, sync_rules=sr_skip, runners_host=rh_skip, steps=_build_steps(cli_ok=False, cli_status="verification_failed", current_version=current_version, target_version=target_v, new_version=new_v, cli_error=msg, runner_venv=None, sync_rules=sr_skip, runners_host=rh_skip))
+
     if check:
         target = fetch_pypi_version(validated, opener=opener)
         cur_v, tgt_v = _parse_version(current_version), _parse_version(target)
@@ -587,16 +589,21 @@ def run_self_update(
         up_ver, up_sr = current_version, None
         if not dry_run and sync_rules:
             from . import runners as _runners
-            up_venv, up_locked = _cli_venv_root(info), False
+            up_venv = _cli_venv_root(info)
             with ExitStack() as up_stack:
-                if up_venv is not None:
-                    try:
-                        up_locked = (up_stack.enter_context(_runners._venv_upgrade_lock(up_venv, timeout_seconds=30.0)), True)[1]
-                    except (file_locks.FileLockError, OSError) as exc:
-                        up_locked, up_sr = (True, None) if (isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}) else (False, {"ok": False, "status": "error", "dry_run": False, "check": False, "error": f"unable to lock CLI venv for --sync-rules: {exc}"})
+                try:
+                    up_locked = (up_stack.enter_context(_runners._venv_upgrade_lock(up_venv, timeout_seconds=30.0)), True)[1] if up_venv is not None else False
+                except (file_locks.FileLockError, OSError) as exc:
+                    up_locked, up_sr = False, {"ok": False, "status": "error", "dry_run": False, "check": False, "error": f"unable to lock CLI venv for --sync-rules: {exc}"}
                 if up_sr is None:
                     lv = _verify_installed_version(info, run=runner, env=env_map)
-                    up_ver, up_sr = (current_version, {"ok": False, "status": "error", "dry_run": False, "check": False, "error": f"unable to verify installed code-mower version before --sync-rules (expected {current_version})"}) if lv is None else (("", None) if _parse_version(lv) < _parse_version(target) else (lv, _run_sync_rules_stage(check=False, dry_run=False, env=env, home=home, post_install_info=info if _parse_version(lv) != _parse_version(current_version) else None, run=runner, _pending_out=_sync_pending_out, _lock_stack=_sync_lock_stack, target_version=lv, _cli_locked=up_locked)))
+                    if lv is None:
+                        return _ver_fail_report(target, None, f"unable to verify installed code-mower version before --sync-rules (expected {current_version})", None)
+                    if _parse_version(lv) < _parse_version(target):
+                        up_ver = ""
+                    else:
+                        sub_info = info if _parse_version(lv) != _parse_version(current_version) else None
+                        up_ver, up_sr = lv, _run_sync_rules_stage(check=False, dry_run=False, env=env, home=home, post_install_info=sub_info, run=runner, _pending_out=_sync_pending_out, _lock_stack=_sync_lock_stack, target_version=lv, _cli_locked=up_locked)
         if up_ver:
             rv, sr, rh = _run_chained(target, allow_downgrade=False, cli_version=up_ver, precomputed_sr=up_sr)
             return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=up_ver, check_only=False, dry_run=dry_run, cli_status="updated" if _parse_version(up_ver) != _parse_version(current_version) else "up_to_date", cli_avail=False, command=None, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh)
@@ -638,8 +645,7 @@ def run_self_update(
         return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=live_already, check_only=False, dry_run=False, cli_status="updated" if _parse_version(live_already) != _parse_version(current_version) else "up_to_date", cli_avail=False, command=None, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh)
     if verified is None or _parse_version(verified) != _parse_version(target):
         msg = f"installer succeeded, but post-install version verification failed (expected {target})" if verified is None else f"installer succeeded, but post-install verification {'still reported old version ' if _parse_version(verified) == _parse_version(current_version) else 'reported '}{verified} instead of target {target}"
-        sr_skip, rh_skip = ({"ok": False, "status": "skipped", "reason": "cli_update_failed"} if sync_rules else None), ({"ok": False, "status": "skipped", "host": remote_host, "target": target, "reason": "cli_update_failed"} if remote_host is not None else None)
-        return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, dry_run=False, command=argv, verified=False, error=msg, cwd=cwd, sync_rules=sr_skip, runners_host=rh_skip, steps=_build_steps(cli_ok=False, cli_status="verification_failed", current_version=current_version, target_version=target, new_version=verified, cli_error=msg, runner_venv=None, sync_rules=sr_skip, runners_host=rh_skip))
+        return _ver_fail_report(target, verified, msg, argv)
     rv, sr, rh = _run_chained(target, allow_downgrade=validated is not None, post_install=True, precomputed_sr=post_sr)
     return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, dry_run=False, cli_status="updated" if _parse_version(verified) != _parse_version(current_version) else "up_to_date", cli_avail=None, command=argv, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=validated is not None)
 
