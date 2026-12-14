@@ -580,7 +580,7 @@ def _extract_comment_finding_details(body: str) -> dict[str, str]:
     return {fid: cleaned for fid, raw in raw_details.items() if (cleaned := sanitize_prior_finding_detail(raw))}
 
 
-def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str], *, allowed_still_open_ids: Iterable[str] = ()) -> bool:
+def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str], *, allowed_still_open_ids: Iterable[str] = (), published_still_open_ids: Iterable[str] | None = None) -> bool:
     """Return True only when every required prior ID is RESOLVED, allowed_still_open_ids are RESOLVED or STILL_OPEN, and none is UNVERIFIED or contradictory."""
     expected = {fid for fid in prior_finding_ids if isinstance(fid, str) and fid}
     allowed_open = {fid for fid in allowed_still_open_ids if isinstance(fid, str) and fid} - expected
@@ -621,7 +621,7 @@ def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: It
             still_open.add(fid)
         else:
             unverified.add(fid)
-    return not unverified and not (resolved & still_open) and expected.issubset(resolved) and allowed_open.issubset(resolved | still_open) and still_open.issubset(allowed_open)
+    return not unverified and not (resolved & still_open) and expected.issubset(resolved) and allowed_open.issubset(resolved | still_open) and still_open.issubset(allowed_open) and (published_still_open_ids is None or still_open.issubset(set(published_still_open_ids)))
 
 
 def _has_submodule_delta(

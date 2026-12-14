@@ -158,8 +158,9 @@ class DeltaLiveWiringTests(unittest.TestCase):
         assert env1_p2 is not None
         fid_p2 = env1_p2.finding_ids[0]
         r2_p2_miss, _ = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl_p2.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [{**_blocker(), "severity": "P2"}]), dry_run=True)  # type: ignore[attr-defined]
+        r2_p2_unpub, _ = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl_p2.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [{**_blocker(), "severity": "P2", "title": "Different P2 title"}], summary=f"Still open.\n\n## Prior Blocker Dispositions\nSTILL_OPEN: {fid_p2}\n"), dry_run=True)  # type: ignore[attr-defined]
         r2_p2_open, _ = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl_p2.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [{**_blocker(), "severity": "P2"}], summary=f"Still open.\n\n## Prior Blocker Dispositions\nSTILL_OPEN: {fid_p2}\n"), dry_run=True)  # type: ignore[attr-defined]
-        self.assertEqual((r2_p2_miss.audit_mode, r2_p2_miss.delta_reason_code, r2_p2_open.audit_mode, r2_p2_open.verdict), ("full", "DELTA_DISPOSITION_INCOMPLETE", "delta", "BLOCKED"))  # type: ignore[attr-defined]
+        self.assertEqual((r2_p2_miss.audit_mode, r2_p2_miss.delta_reason_code, r2_p2_unpub.audit_mode, r2_p2_unpub.delta_reason_code, r2_p2_open.audit_mode, r2_p2_open.verdict), ("full", "DELTA_DISPOSITION_INCOMPLETE", "full", "DELTA_DISPOSITION_INCOMPLETE", "delta", "BLOCKED"))  # type: ignore[attr-defined]
         # Round 2 fix-round delta excludes unrelated Round 1 PR files (e.g., CLAUDE.md) from required_paths and reports omitted snapshot paths in the prompt.
         seen_req: list[tuple[str, ...]] = []
         def _fake_wt(_r: Path, _s: str, *, required_paths: tuple[str, ...] = (), omitted_out: list[str] | None = None) -> Path:
@@ -168,7 +169,8 @@ class DeltaLiveWiringTests(unittest.TestCase):
                 omitted_out.append("CLAUDE.md")
             return self.repo
         r2_cl_om, s2_cl_om = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", [], summary=f"Verified.\n\n## Prior Blocker Dispositions\nRESOLVED: {fid_cl}\n"), changed_files=("src/app.py", "CLAUDE.md"), dry_run=True, wt_side_effect=_fake_wt)  # type: ignore[attr-defined]
-        self.assertTrue(r2_cl_om.verdict == "PASS" and r2_cl_om.audit_mode == "delta" and "CLAUDE.md" not in seen_req[0] and "Trusted snapshot notice: 1 non-regular or agent-config path(s)" in s2_cl_om[0] and "### Omitted Read-Only Snapshot Paths" in s2_cl_om[0] and "`CLAUDE.md`" in s2_cl_om[0])  # type: ignore[attr-defined]
+        r2_cl_om_big, _ = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", []), dry_run=True, wt_side_effect=lambda _r, _s, *, required_paths=(), omitted_out=None: (omitted_out.extend(f"dir/{i}/sym.py (non-regular)" for i in range(400)) if omitted_out is not None else None) or self.repo)  # type: ignore[attr-defined]
+        self.assertTrue(r2_cl_om.verdict == "PASS" and r2_cl_om.audit_mode == "delta" and r2_cl_om_big.audit_mode == "full" and r2_cl_om_big.delta_reason_code == "DELTA_WORKTREE_UNAVAILABLE" and "CLAUDE.md" not in seen_req[0] and "Trusted snapshot notice: 1 non-regular or agent-config path(s)" in s2_cl_om[0] and "### Omitted Read-Only Snapshot Paths" in s2_cl_om[0] and "`CLAUDE.md`" in s2_cl_om[0])  # type: ignore[attr-defined]
         wt_calls: list[bool] = []
         pr_s = complete_pr({"head": {"sha": self.head2, "ref": "codex/fix"}, "title": "PR"}, number=42, base_sha=self.base_sha)
         pr_e = complete_pr({"head": {"sha": self.head2, "ref": "codex/fix"}, "title": "PR"}, number=42, base_sha=self.base_sha)

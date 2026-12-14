@@ -655,8 +655,9 @@ Usage of agy:
             for bad_path, kw in ((symlink_file, {}), (root / "missing.md", {}), (bin_file, {}), (empty_file, {}), (advisory_file, {"max_bytes": 4})):
                 with self.assertRaises(ValueError):
                     antigravity_cli_audit_pr.load_antigravity_delta_context_file(bad_path, **kw)  # type: ignore[arg-type]
-            with self.assertRaises(ValueError):
-                antigravity_cli_audit_pr.resolve_antigravity_delta_context(delta_context_file=advisory_file, include_delta_context=False)
+            for bad_ctx in ({"delta_context_file": advisory_file, "include_delta_context": False}, {"delta_context_file": advisory_file, "delta_context_text": "inline"}):
+                with self.assertRaises(ValueError):
+                    antigravity_cli_audit_pr.resolve_antigravity_delta_context(**bad_ctx)  # type: ignore[arg-type]
             self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_delta_context(include_delta_context=False, env={"CODE_MOWER_DELTA_CONTEXT_FILE": str(advisory_file)}), ("", False, "none"))
             self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_delta_context(env={"CODE_MOWER_DELTA_CONTEXT": "0", "CODE_MOWER_DELTA_CONTEXT_FILE": str(advisory_file)}), ("", False, "none"))
             self.assertEqual(antigravity_cli_audit_pr.resolve_antigravity_delta_context(env={"CODE_MOWER_DELTA_CONTEXT": "disabled", "CODE_MOWER_DELTA_CONTEXT_FILE": str(advisory_file)}), ("", False, "none"))

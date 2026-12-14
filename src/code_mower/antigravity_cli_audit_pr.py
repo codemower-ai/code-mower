@@ -180,6 +180,8 @@ def resolve_antigravity_delta_context(*, delta_context_file: Path | None = None,
         if delta_context_file is not None or delta_context_text.strip():
             raise ValueError("Cannot disable delta context while supplying explicit delta context input")
         return "", False, "none"
+    if delta_context_file is not None and delta_context_text.strip():
+        raise ValueError("Cannot supply both delta_context_file and delta_context_text")
     if delta_context_file is not None:
         return load_antigravity_delta_context_file(delta_context_file, max_bytes=max_bytes), True, "cli_file"
     if delta_context_text.strip():
