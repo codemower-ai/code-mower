@@ -268,10 +268,16 @@ def detect_local_runner_venv(*, env: Mapping[str, str] | None = None, home: Path
     return None
 
 
-def _venv_has_dist_info(venv_path: Path | None) -> bool:
-    if venv_path is None:
-        return False
-    return any(True for pat in ("lib*/python*/site-packages/code_mower*.dist-info", "Lib/site-packages/code_mower*.dist-info") for _ in venv_path.glob(pat))
+def _venv_has_dist_info(venv_path: Path | None, py_bin: Path | None = None) -> bool:
+    root = py_bin.parent.parent if py_bin is not None else venv_path
+    if root is None:
+        return True
+    py_glob = f"python{m.group(1)}" if (py_bin is not None and (m := re.fullmatch(r"python(\d+\.\d+)", py_bin.name))) else "python*"
+    sites, names = (f"lib*/{py_glob}/site-packages", f"lib*/{py_glob}/dist-packages", "Lib/site-packages", "lib*/pypy*/site-packages"), ("code_mower", "code[_-]mower-[0-9]*.dist-info", "code[_-]mower.egg-info", "code[_-]mower-[0-9]*.egg-info", "code[_-]mower.egg-link", "__editable__.code[_-]mower-[0-9]*.pth")
+    try:
+        return not (cfg := root / "pyvenv.cfg").is_file() or bool(re.search(r"(?im)^\s*include-system-site-packages\s*=\s*true\s*$", cfg.read_text(encoding="utf-8", errors="ignore"))) or any(True for s in sites for n in names for _ in root.glob(f"{s}/{n}"))
+    except OSError:
+        return True
 
 
 def _probe_python_version_checked(py_bin: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None, timeout: float = VERIFY_TIMEOUT, venv_path: Path | None = None) -> tuple[str | None, bool]:
@@ -284,7 +290,7 @@ def _probe_python_version_checked(py_bin: Path, *, run: RunFn | None = None, env
             with suppress(ValueError):
                 return validate_version(m.group(1)), True
         return None, False
-    return None, bool(re.search(r"No module named ['\"]code_mower['\"]", f"{proc.stderr or ''}\n{proc.stdout or ''}") and not _venv_has_dist_info(venv_path))
+    return None, bool(re.search(r"No module named ['\"]code_mower['\"]", f"{proc.stderr or ''}\n{proc.stdout or ''}") and not _venv_has_dist_info(venv_path, py_bin))
 
 
 def _probe_python_version(py_bin: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None, timeout: float = VERIFY_TIMEOUT) -> str | None:
@@ -711,6 +717,8 @@ def _run_locked_venv_upgrade(resolved_venv: Path, rem_timeout: Callable[[float],
             ro = readonly_fallback()
             if ro.get("ok") is True and ro.get("update_available") is False:
                 return {**ro, "dry_run": False, "status": "up_to_date", "after_version": ro.get("before_version"), "command": None, "commands": []}
+            if ro.get("ok") is False and ro.get("status") in {"ahead_of_target", "probe_failed"} and ro.get("update_available") is not True:
+                return {**ro, "dry_run": False}
         raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
 
 

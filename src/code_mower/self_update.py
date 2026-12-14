@@ -18,18 +18,18 @@ import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, file_locks
 from .agent_rules import AGENT_RULES_PATH
 
 PACKAGE_NAME, PYPI_JSON_URL, SCHEMA_VERSION = "code-mower", "https://pypi.org/pypi/code-mower/json", "code_mower.selfUpdate.v1"
 DEFAULT_HTTP_TIMEOUT, INSTALLER_TIMEOUT, VERIFY_TIMEOUT, MAX_PYPI_BYTES = 10.0, 300.0, 15.0, 10 * 1024 * 1024
-VERSION_RE, VERSION_TOKEN_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?\Z"), re.compile(r"code-mower\s+([0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?)")
+VERSION_RE, VERSION_TOKEN_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?\Z"), re.compile(r"code-mower\s+([0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?)(?=$|\s)")
 _PEP440_RE = re.compile(
     r"^(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)"
     r"(?:[-_.]?(?P<pre_l>alpha|beta|preview|pre|rc|a|b|c)[-_.]?(?P<pre_n>[0-9]+)?)?"
@@ -473,7 +473,7 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
                 from . import agent_sync_rules as _agent_sync_rules
 
                 try:
-                    tmp_cfg = tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))
+                    tmp_cfg = str(Path(tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))).resolve())
                     real_sp = _agent_sync_rules.resolve_state_path(env=probe_env, home=home)
                     _lock_stack.enter_context(_agent_sync_rules._sync_lock(real_sp.parent / _agent_sync_rules.LOCK_FILENAME)) if _lock_stack is not None else None
                     _agent_sync_rules._write_state_json(Path(tmp_cfg) / _agent_sync_rules.STATE_FILENAME, existing_hashes) if (existing_hashes := _agent_sync_rules._read_hosted_state(real_sp, lock=_lock_stack is None)) else None
@@ -543,13 +543,14 @@ def _run_runners_host_stage(*, host: str, target: str, check: bool, dry_run: boo
             remote_avail = any(_version_differs(v, tgt_v) for v in vers)
     else:
         remote_avail = bool(res.get("commands"))
+    cleared = {"command": None, "commands": []} if not remote_avail else {}
     if cli_ahead:
         if remote_avail:
             return {**res, "ok": False, "status": "version_mismatch", "target": cli_version, "pypi_version": target, "dry_run": dry_run, "update_available": True, "error": f"installed CLI ({cli_version}) is ahead of PyPI latest ({target}) while remote runner host {host} is at {res.get('before_version') or 'missing'}; PyPI cannot synchronize remote runners to {cli_version} — pass `--version {target}` to pin explicitly"}
-        return {**res, "ok": True, "target": target, "dry_run": dry_run, "status": "dry_run" if dry_run else "up_to_date", "after_version": None if (dry_run or check) else res.get("before_version"), "command": None, "commands": [], **({"check_only": True, "update_available": False} if check else ({"update_available": False} if dry_run else {}))}
+        return {**res, **cleared, "ok": True, "target": target, "dry_run": dry_run, "status": "dry_run" if dry_run else "up_to_date", "after_version": None if (dry_run or check) else res.get("before_version"), **({"check_only": True, "update_available": False} if check else ({"update_available": False} if dry_run else {}))}
     if check:
-        return {**res, "ok": True, "check_only": True, "update_available": remote_avail, "status": "update_available" if remote_avail else "up_to_date"}
-    return {**res, "ok": True, "update_available": remote_avail} if dry_run else dict(res)
+        return {**res, **cleared, "ok": True, "check_only": True, "update_available": remote_avail, "status": "update_available" if remote_avail else "up_to_date"}
+    return {**res, **cleared, "ok": True, "update_available": remote_avail} if dry_run else dict(res)
 
 
 def _build_steps(*, cli_ok: bool, cli_status: str, current_version: str, target_version: str, new_version: str | None, cli_error: str | None, runner_venv: Mapping[str, Any] | None, sync_rules: Mapping[str, Any] | None, runners_host: Mapping[str, Any] | None) -> list[dict[str, Any]]:
@@ -615,7 +616,7 @@ def render_update_summary(report: Mapping[str, Any]) -> str:
     if isinstance(rh := report.get("runners_host"), Mapping):
         rh_host, st, suffix = rh.get("host", "unknown"), rh.get("status", "unknown"), (f" [runners: {', '.join(str(r) for r in rh['affected_runners'])}]" if rh.get("affected_runners") else "")
         lines.append(f"runners_host: {rh_host} error ({rh.get('error', 'failed')})" if st == "error" else (f"runners_host: {rh_host} skipped ({rh.get('reason', 'skipped')})" if st == "skipped" else f"runners_host: {rh_host} {rh.get('before_version') or 'unknown'} -> {rh.get('after_version') or rh.get('target') or 'unknown'} ({st}){suffix}"))
-        lines.extend(f"  planned_runners_host: {shlex.join(str(c) for c in cmd)}" for cmd in (rh.get("commands") or ()) if report.get("dry_run"))
+        lines.extend(f"  planned_runners_host ({rh_host}): {shlex.join(str(c) for c in cmd)}" for cmd in (rh.get("commands") or ()) if report.get("dry_run"))
     if isinstance(sr := report.get("sync_rules"), Mapping):
         st = sr.get("status", "unknown")
         lines.append(f"sync_rules: error ({sr.get('error', 'failed')})" if st == "error" else (f"sync_rules: skipped ({sr.get('reason', 'skipped')})" if st == "skipped" else f"sync_rules: {st} (changed={sr.get('changed_count', 0)}, up_to_date={sr.get('up_to_date_count', 0)}, drifted={sr.get('drifted_count', 0)}, skipped={sr.get('skipped_count', 0)})"))
@@ -679,15 +680,26 @@ def run_self_update(
     if dry_run:
         rv, sr, rh = _run_chained(target, allow_downgrade=validated is not None, cli_changing=_parse_version(current_version) != _parse_version(target))
         return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=target, check_only=False, dry_run=True, cli_status="dry_run", cli_avail=True, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=validated is not None)
+    cli_venv, live_already, verified = (Path(info.executable).parent.parent if info.method == "pip" else None), None, None
+    cli_locked = cli_venv is not None and (cli_venv / "pyvenv.cfg").is_file()
     try:
-        proc = runner(argv, shell=False, capture_output=True, text=True, check=False, timeout=INSTALLER_TIMEOUT, env=run_env)
-    except (OSError, subprocess.SubprocessError) as exc:
+        with (file_locks.exclusive_file_lock(cli_venv / ".code-mower-upgrade.lock", timeout_seconds=INSTALLER_TIMEOUT) if cli_locked else nullcontext()):
+            if cli_locked and validated is None:
+                if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
+                    raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv}; pass --version {target} to pin explicitly")
+                if _parse_version(lv) >= _parse_version(target):
+                    live_already = lv
+            if live_already is None:
+                proc = runner(argv, shell=False, capture_output=True, text=True, check=False, timeout=INSTALLER_TIMEOUT, env=run_env)
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                    raise SelfUpdateError(f"installer failed ({' '.join(argv)}): {detail[-1] if detail else f'exit code {proc.returncode}'}")
+                verified = _verify_installed_version(info, run=runner, env=env_map)
+    except (OSError, subprocess.SubprocessError, file_locks.FileLockError) as exc:
         raise SelfUpdateError(f"failed to run {' '.join(argv)}: {exc}") from exc
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-        raise SelfUpdateError(f"installer failed ({' '.join(argv)}): {detail[-1] if detail else f'exit code {proc.returncode}'}")
-
-    verified = _verify_installed_version(info, run=runner, env=env_map)
+    if live_already is not None:
+        rv, sr, rh = _run_chained(target, allow_downgrade=False, cli_version=live_already, post_install=True)
+        return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=live_already, check_only=False, dry_run=False, cli_status="updated" if _parse_version(live_already) != _parse_version(current_version) else "up_to_date", cli_avail=False, command=None, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh)
     if verified is None or _parse_version(verified) != _parse_version(target):
         msg = f"installer succeeded, but post-install version verification failed (expected {target})" if verified is None else f"installer succeeded, but post-install verification {'still reported old version ' if _parse_version(verified) == _parse_version(current_version) else 'reported '}{verified} instead of target {target}"
         sr_skip = {"ok": False, "status": "skipped", "reason": "cli_update_failed"} if sync_rules else None
