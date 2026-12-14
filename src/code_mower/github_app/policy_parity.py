@@ -118,14 +118,13 @@ def collect_trusted_decisions(comments: Sequence[Mapping[str, Any]], *, authorit
                         if (key := (rec.id, rec.scope, rec.resolves, rec.by, rec.finding_id, rec.ref)) not in seen:
                             seen.add(key), records.append(cm_decisions.DecisionRecord(*key, source, author))
     return tuple(records), prot
-def extract_p2_round_findings(marker: Mapping[str, Any], *, p3_is_blocker: bool = False) -> tuple[int, int, int, tuple[str, ...], tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
+def extract_p2_round_findings(marker: Mapping[str, Any], *, p3_is_blocker: bool = False, body: str = "") -> tuple[int, int, int, tuple[str, ...], tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
     verdict = str(marker.get("verdict") or "").strip().upper()
-    if verdict == "PASS" and "findings" not in marker and marker.get("findings_truncated") is not True:
-        return 0, 0, 0, (), (), ()
-    if not (isinstance(raw_f := marker.get("findings"), list) and marker.get("findings_truncated") is not True and not (type(raw_t := marker.get("findings_total")) is int and raw_t > len(raw_f)) and all(isinstance(i, Mapping) for i in raw_f)):
+    if len(em := audit_publication.DELTA_ENVELOPE_MARKER_RE.findall(body or "")) > 1 or ("delta_envelope" in marker and em and em[0] != marker["delta_envelope"]) or (env := cm_decisions._delta_envelope_info(env_tok, lane=str(marker.get("lane") or "").strip().lower().replace("_", "-"), verdict=verdict, head_sha=str(marker.get("head_sha_start") or "").strip().lower()) if (env_tok := marker["delta_envelope"] if "delta_envelope" in marker else (em[0] if em else None)) is not None else (frozenset(), frozenset())) is None or (p3_is_blocker and env_tok is not None and "P3" not in env[1]):
         return _FAIL_CLOSED_FINDINGS
-    env = cm_decisions._delta_envelope_info(marker["delta_envelope"], lane=str(marker.get("lane") or "").strip().lower().replace("_", "-"), verdict=verdict, head_sha=str(marker.get("head_sha_start") or "").strip().lower()) if "delta_envelope" in marker else (frozenset(), frozenset())
-    if env is None or any((sev := str(i.get("severity") or "").strip().upper()) not in {"P0", "P1", "P2"} and (sev in (env[1] | ({"P3"} if p3_is_blocker else set())) or str(i.get("finding_id") or "").strip() in env[0]) for i in raw_f):
+    if verdict == "PASS" and "findings" not in marker and marker.get("findings_truncated") is not True:
+        return _FAIL_CLOSED_FINDINGS if env[0] else (0, 0, 0, (), (), ())
+    if not (isinstance(raw_f := marker.get("findings"), list) and marker.get("findings_truncated") is not True and not (type(raw_t := marker.get("findings_total")) is int and raw_t > len(raw_f)) and all(isinstance(i, Mapping) for i in raw_f)) or not env[0].issubset({str(i.get("finding_id") or "").strip() for i in raw_f}) or any((sev := str(i.get("severity") or "").strip().upper()) not in {"P0", "P1", "P2"} and (sev in (env[1] | ({"P3"} if p3_is_blocker else set())) or str(i.get("finding_id") or "").strip() in env[0]) for i in raw_f):
         return _FAIL_CLOSED_FINDINGS
     p0, p1, p2i = sum(str(i.get("severity") or "").strip().upper() == "P0" for i in raw_f), sum(str(i.get("severity") or "").strip().upper() == "P1" for i in raw_f), [i for i in raw_f if str(i.get("severity") or "").strip().upper() == "P2"]
     return _FAIL_CLOSED_FINDINGS if verdict == "BLOCKED" and (p0, p1, len(p2i)) == (0, 0, 0) else (p0, p1, len(p2i), tuple(fid for i in p2i if (fid := str(i.get("finding_id") or "").strip())), tuple((fid, fp) for i in p2i if (fid := str(i.get("finding_id") or "").strip()) and (fp := str(i.get("file") or "").strip())), tuple((fid, ft) for i in p2i if (fid := str(i.get("finding_id") or "").strip()) and (ft := str(i.get("title") or "").strip())))
@@ -193,7 +192,7 @@ def collect_p2_history_evidence(client: Any, slug: str, *, repo_id: int | None, 
     if (req_info := required_p2_lanes(labels, blocked_head_lanes={ln for ln, (_sk, v) in latest_head_v.items() if v == "BLOCKED"}, norm_builder=norm_builder, norm_product=norm_product, recognized_builders=recognized_builders)) is None:
         return {}, {}
     cands = [(rsha, rid, cid, idx, pts, m, body) for rsha, ln, rid, cid, idx, m, body, ts in raw_cands if ln in req_info[0] and (pts := p2_cap._parse_timestamp(ts))[0] == 1]
-    if not any(rsha == head_sha and str(m.get("verdict") or "").upper() == "BLOCKED" and _ok(body, rid, cid, rsha) and (f := extract_p2_round_findings(m, p3_is_blocker=repo_policy.p3_is_blocker))[:2] == (0, 0) and f[2] > 0 for rsha, rid, cid, _, _, m, body in cands) or len({c[0] for c in cands}) < repo_policy.p2_round_limit:
+    if not any(rsha == head_sha and str(m.get("verdict") or "").upper() == "BLOCKED" and _ok(body, rid, cid, rsha) and (f := extract_p2_round_findings(m, p3_is_blocker=repo_policy.p3_is_blocker, body=body))[:2] == (0, 0) and f[2] > 0 for rsha, rid, cid, _, _, m, body in cands) or len({c[0] for c in cands}) < repo_policy.p2_round_limit:
         return {}, {}
     for _rsha, rid, *_rest in sorted(cands, key=lambda x: (x[4], x[2], x[3]), reverse=True):
         if rid not in publication_runs and len(publication_runs) < max(24, repo_policy.p2_round_limit * 4) and (run_obj := _safe_api(client.get_publication_workflow_run, slug, rid)) is not None:
@@ -217,7 +216,7 @@ def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozens
             rsha, body = str(marker.get("head_sha_start") or "").lower(), str(c.get("body") or "")
             if is_attested(snapshot, body=body, run_id=run_id, comment_id=comment_id, target_head_sha=rsha) and (lane := norm_lane(raw_lane := str(marker.get("lane") or ""))) and (vval := str(marker.get("verdict") or "").strip().upper()) in {"PASS", "BLOCKED"}:
                 if collect_p2_history and _after_base_change(c, snapshot.latest_base_change_at) and _after_base_change({"created_at": (ts := utc_iso_from_epoch(marker.get("created_at"), str(c.get("created_at") or "")))}, snapshot.latest_base_change_at):
-                    p2_entries.append(P2RoundEntry(rsha, lane, "pass" if vval == "PASS" else "blocked", *extract_p2_round_findings(marker, p3_is_blocker=p3_blk), ts, comment_id, idx))
+                    p2_entries.append(P2RoundEntry(rsha, lane, "pass" if vval == "PASS" else "blocked", *extract_p2_round_findings(marker, p3_is_blocker=p3_blk, body=body), ts, comment_id, idx))
                 if rsha == target_sha and (sk := (marker.get("created_at") if type(marker.get("created_at")) is int else 0, comment_id, idx)) >= (latest_head[lane][0] if lane in latest_head else (-1, -1, -1)):
                     latest_head[lane] = (sk, waived := (vval == "BLOCKED" and is_blocked_publication_decision_covered(body, lane=raw_lane, decision_records=decision_records, p3_is_blocker=p3_blk)), vval == "BLOCKED" and not waived)
     return frozenset(ln for ln, (_sk, w, _b) in latest_head.items() if w and exact_head_verdicts.get(ln) == "pass"), protected_waived, tuple(p2_entries), frozenset(ln for ln, (_sk, _w, b) in latest_head.items() if b)
