@@ -240,7 +240,7 @@ def _reusable_caller_gate_publishers(repo_root: Path | None) -> tuple[frozenset[
         reusable = [j for j in (parsed.get("jobs").values() if isinstance(parsed, Mapping) and isinstance(parsed.get("jobs"), Mapping) else ()) if isinstance(j, Mapping) and "code-mower-gate-reusable.yml" in str(j.get("uses") or "")]
         pubs.update((str(w["gate_publisher"]).strip() or None) if isinstance(w := j.get("with"), Mapping) and w.get("gate_publisher") is not None else None for j in reusable)
         has_legacy_reusable = has_legacy_reusable or any((m := _SEMVER_REF_RE.search(str(j.get("uses") or "").strip())) is not None and (int(m.group(1)), int(m.group(2))) < (1, 14) for j in reusable)
-        has_standalone = has_standalone or (wf.name == "code-mower-gate.yml" and not reusable and "Deferred to Hosted Cloud Gate" not in text)
+        has_standalone = has_standalone or (wf.name in {"code-mower-gate.yml", "code-mower-gate.yaml"} and not reusable and "Deferred to Hosted Cloud Gate" not in text)
     return frozenset(pubs), has_standalone, has_legacy_reusable
 
 
@@ -276,20 +276,22 @@ def check_gate_dual_writer(
         return _chk(STATUS_WARN, f"could not list pull requests to inspect {gate_context} commit statuses for {slug}", {"gate_publisher": gate_publisher, **pulls_detail}, f"Verify the active GitHub token can read pull requests and commit statuses for `{slug}`.")
     open_prs = [pr for pr in pulls if isinstance(pr, Mapping) and str(pr.get("state") or "open").lower() == "open" and _SHA40_RE.fullmatch(str(((pr.get("head") or {}).get("sha")) or "").strip().lower())]
     refs = list(dict.fromkeys(str(((pr.get("head") or {}).get("sha")) or "").strip().lower() for pr in ([pr for pr in open_prs if not pr.get("draft")] + [pr for pr in open_prs if pr.get("draft")])[:5])) or [urllib.parse.quote(default_branch, safe="")]
-    ctx_low, all_writers, all_cloud = gate_context.strip().lower(), set(), set()
+    ctx_low, all_writers, all_actions, all_cloud = gate_context.strip().lower(), set(), set(), set()
     for idx, ref in enumerate(refs):
         statuses, status_detail = _github_api_list(gh_path, f"repos/{slug}/commits/{ref}/statuses?per_page=100", http_timeout=http_timeout)
         if statuses is None:
             return _chk(STATUS_WARN, f"could not inspect {gate_context} commit statuses on {ref[:12]} for {slug}", {"gate_publisher": gate_publisher, "failed_ref": ref, **status_detail}, f"Verify the active GitHub token can read commit statuses for `{slug}`.")
         rows = [(login, is_act, (not is_act and (login in _HOSTED_CLOUD_GATE_BOTS or (login.endswith("[bot]") and "code-mower" in login and any(k in login for k in ("gate", "cloud", "app"))) or (isinstance(config, Mapping) and isinstance(surf := config.get("owner_surface"), Mapping) and isinstance(gid := surf.get("gate_app_id"), int) and isinstance(item.get("app"), Mapping) and item["app"].get("id") == gid)))) for item in statuses if isinstance(item, Mapping) and str(item.get("context") or "").strip().lower() == ctx_low and isinstance(creator := item.get("creator"), Mapping) and (login := str(creator.get("login") or "").strip().lower()) and ((is_act := _is_actions_gate_status(item, login)) or True)]
         ref_writers, ref_actions, ref_non_actions = {r[0] for r in rows}, {r[0] for r in rows if r[1]}, {r[0] for r in rows if not r[1]}
-        all_writers, all_cloud = all_writers | ref_writers, all_cloud | {r[0] for r in rows if r[2]}
+        all_writers, all_actions, all_cloud = all_writers | ref_writers, all_actions | ref_actions, all_cloud | {r[0] for r in rows if r[2]}
         if len(ref_writers) > 1 or (ref_actions and ref_non_actions):
             return _chk(STATUS_FAIL, f"{slug} detected dual writers for {gate_context} on {ref[:12]}: {', '.join(sorted(ref_writers))}", {"gate_publisher": gate_publisher, "publisher_source": publisher_source, "observed_creators": sorted(ref_writers), "inspected_refs": refs[: idx + 1], "dual_writer_detected": True, "collision_ref": ref, "bot_creators": sorted(ref_writers), "mixed_actions_and_app_writers": bool(ref_actions and ref_non_actions), "owner_action": True, "owner_action_kind": "gate_dual_writer"}, "Enforce a single writer for `code-mower/gate`: set `gate.publisher: cloud_app` in `code-mower.yml` (or `CODE_MOWER_GATE_PUBLISHER=cloud_app`) when Hosted Cloud Gate is active, or disable Hosted Cloud Gate when using Actions Gate (push a new commit after cutover if this SHA predates the switch).")
     base = {"gate_publisher": gate_publisher, "publisher_source": publisher_source, "observed_creators": sorted(all_writers), "inspected_refs": refs}
     if dynamic_pub:
         return _chk(STATUS_WARN, f"{slug} uses a dynamic workflow expression for gate_publisher; cannot statically confirm effective publisher", base, "Verify the evaluated `gate_publisher` expression matches your active gate writer.")
     if gate_publisher == "cloud_app":
+        if all_actions:
+            return _chk(STATUS_FAIL, f"{slug} sets gate.publisher=cloud_app but Actions Gate wrote {gate_context} ({', '.join(sorted(all_actions))})", {**base, "cloud_gate_active": bool(all_cloud), "dual_writer_detected": bool(all_cloud), "publisher_mismatch": True, "owner_action": True, "owner_action_kind": "gate_publisher_mismatch"}, "Ensure all active PRs defer Actions Gate to Hosted Cloud Gate (`code-mower-gate-reusable.yml@v1.14.0+`) and re-run on affected PR heads.")
         return _chk(STATUS_PASS, f"{slug} single-writer gate verified (publisher=cloud_app, writer={', '.join(sorted(all_cloud))})", {**base, "cloud_gate_active": True, "dual_writer_detected": False}) if all_cloud else _chk(STATUS_FAIL, f"{slug} sets gate.publisher=cloud_app without an active Hosted Cloud Gate writer for {gate_context}", {**base, "cloud_gate_active": False, "owner_action": True, "owner_action_kind": "cloud_gate_inactive"}, "Verify the Hosted Cloud Gate GitHub App is installed and actively publishing `code-mower/gate` for this repository, or set `gate.publisher: actions` in `code-mower.yml`.")
     if all_cloud:
         return _chk(STATUS_FAIL, f"{slug} sets gate.publisher=actions but {gate_context} was written by Hosted Cloud Gate ({', '.join(sorted(all_cloud))})", {**base, "dual_writer_detected": False, "publisher_mismatch": True, "owner_action": True, "owner_action_kind": "gate_publisher_mismatch"}, "Set `gate.publisher: cloud_app` in `code-mower.yml` (or `CODE_MOWER_GATE_PUBLISHER=cloud_app`), or disable Hosted Cloud Gate for this repository.")

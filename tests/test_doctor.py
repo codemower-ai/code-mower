@@ -413,26 +413,25 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
                 return check_gate_dual_writer(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", config=cfg or {}, http_timeout=1, repo_root=repo_root)
         no_var = (None, {"http_status": 404})
         # 1-2. Dual writers (distinct logins, same App mixing /actions/runs/ + non-Actions, or on a 2nd open PR) & inactive cloud_app fail red.
-        for prs, sts_list in (([{"head": {"sha": sha1}}], [[_st("code-mower-actions-gate[bot]"), _st("code-mower-gate[bot]")]]), ([{"head": {"sha": sha1}}], [[_st("code-mower-gate[bot]", target_url="https://github.com/owner/repo/actions/runs/9"), _st("code-mower-gate[bot]")]]), ([{"state": "open", "head": {"sha": sha1}}, {"state": "open", "head": {"sha": sha2}}], [[_st("code-mower-gate[bot]")], [_st("code-mower-actions-gate[bot]"), _st("code-mower-gate[bot]")]])):
+        for prs, sts_list in (([{"head": {"sha": sha1}}], [[_st("code-mower-actions-gate[bot]"), _st("code-mower-gate[bot]")]]), ([{"head": {"sha": sha1}}], [[_st("code-mower-gate[bot]", target_url="https://github.com/owner/repo/actions/runs/9"), _st("code-mower-gate[bot]")]]), ([{"state": "open", "head": {"sha": sha1}}, {"state": "open", "head": {"sha": sha2}}], [[_st("code-mower-gate[bot]")], [_st("code-mower-actions-gate[bot]"), _st("code-mower-gate[bot]")]]), ([{"state": "open", "head": {"sha": sha1}}, {"state": "open", "head": {"sha": sha2}}], [[_st("code-mower-gate[bot]")], [_st("code-mower-actions-gate[bot]")]])):
             d = _run(no_var, [(prs, {}), *((s, {}) for s in sts_list)], cfg={"gate": {"publisher": "cloud_app"}})
             self.assertEqual((d.status, d.detail["dual_writer_detected"]), ("fail", True))
         for sts in ([], [_st("code-mower-actions-gate[bot]")], [_st("code-mower-gate[bot]", target_url="https://github.com/owner/repo/actions/runs/99")], [_st("dependabot[bot]")]):
             x = _run(no_var, [([{"head": {"sha": sha1}}], {}), (sts, {})], cfg={"gate": {"publisher": "cloud_app"}})
             self.assertEqual((x.status, x.detail["cloud_gate_active"]), ("fail", False))
-        # 3-4. Latest open PR evaluated directly; actions mismatch/invalid/unreadable/standalone/workflow-input (and empty/equivalent default+explicit) checks.
+        # 3-4. Latest open PR evaluated directly; actions mismatch/invalid/unreadable/standalone (.yml/.yaml)/workflow-input (and empty/equivalent default+explicit) checks.
         ok_cloud = _run(({"value": "cloud_app"}, {}), [([{"state": "open", "head": {"sha": sha1}}, {"state": "closed", "head": {"sha": sha2}}], {}), ([_st("code-mower-gate[bot]")], {})])
         self.assertEqual((ok_cloud.status, ok_cloud.detail["cloud_gate_active"], ok_cloud.detail["publisher_source"]), ("pass", True, "repo_variable"))
         self.assertEqual((_run(no_var, [([{"state": "open", "head": {"sha": sha1}}, {"state": "closed", "head": {"sha": sha2}}], {}), ([], {}), ([_st("code-mower-gate[bot]")], {})], cfg={"gate": {"publisher": "cloud_app"}}).status, _run(no_var, [([{"state": "open", "head": {"sha": sha1}}, {"state": "closed", "head": {"sha": sha2}}], {}), (None, {"http_status": 500})], cfg={"gate": {"publisher": "cloud_app"}}).status, _run((None, {"http_status": 403}), []).status, _run(no_var, [([{"state": "open", "head": {"sha": sha1}}], {}), ([_st("code-mower-actions-gate[bot]")], {})], cfg={"gate": {"publisher": "actions"}}).status, _run(no_var, [([{"state": "open", "head": {"sha": sha1}}], {}), ([_st("code-mower-gate[bot]")], {})], cfg={"gate": {"publisher": "actions"}}).status, _run(({"value": "bogus"}, {}), []).status, _run(no_var, [(None, {"http_status": 403})]).status), ("fail", "warn", "warn", "pass", "fail", "fail", "warn"))
         with tempfile.TemporaryDirectory() as td:
             (wf_dir := Path(td) / ".github" / "workflows").mkdir(parents=True)
-            (wf_dir / "code-mower-gate.yml").write_text("name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n", encoding="utf-8")
+            (wf_dir / "code-mower-gate.yaml").write_text("name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n", encoding="utf-8")
             sa_conflict = _run(no_var, [], cfg={"gate": {"publisher": "cloud_app"}}, repo_root=Path(td))
-            (wf_dir / "code-mower-gate.yml").unlink()
+            (wf_dir / "code-mower-gate.yaml").unlink()
             (wf_dir / "merge-gate.yml").write_text("jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14.0\n    with:\n      gate_publisher: cloud_app\n", encoding="utf-8")
             wf_ov = _run(no_var, [([{"state": "open", "head": {"sha": sha1}}], {}), ([_st("code-mower-gate[bot]")], {})], cfg={"gate": {"publisher": "actions"}}, repo_root=Path(td))
             (wf_dir / "merge-gate2.yml").write_text('jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14.0\n    with:\n      gate_publisher: ""\n', encoding="utf-8")
-            wf_equiv = _run(no_var, [([{"state": "open", "head": {"sha": sha1}}], {}), ([_st("code-mower-gate[bot]")], {})], cfg={"gate": {"publisher": "cloud_app"}}, repo_root=Path(td))
-            self.assertEqual((sa_conflict.status, sa_conflict.detail["standalone_actions_gate_active"], wf_ov.status, wf_ov.detail["publisher_source"], wf_equiv.status), ("fail", True, "pass", "workflow_input", "pass"))
+            self.assertEqual((sa_conflict.status, sa_conflict.detail["standalone_actions_gate_active"], wf_ov.status, wf_ov.detail["publisher_source"], _run(no_var, [([{"state": "open", "head": {"sha": sha1}}], {}), ([_st("code-mower-gate[bot]")], {})], cfg={"gate": {"publisher": "cloud_app"}}, repo_root=Path(td)).status), ("fail", True, "pass", "workflow_input", "pass"))
 
 
 if __name__ == "__main__":

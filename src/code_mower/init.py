@@ -3748,6 +3748,9 @@ def render_init_plan(
             }
         )
         generated_paths.add(GATE_WORKFLOW_PATH)
+        from .config import gate_publisher_from_config as _gate_pub
+        if ((detected_gate.get("gate_publisher") if detected_gate is not None else None) or _gate_pub(config)) == "cloud_app" and (effective_reusable_ref is None or ((m := re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", effective_reusable_ref)) and (int(m.group(1)), int(m.group(2))) < (1, 14))):
+            raise ConfigError(f"gate.publisher=cloud_app requires reusable_gate_ref >= v1.14.0 (got {effective_reusable_ref!r}); use --profile thin or --reusable-gate-ref v1.14.0+")
         if effective_reusable_ref is not None:
             if detected_gate is not None and detected_gate.get("invalid_secrets"):
                 raise ConfigError(
@@ -3914,9 +3917,6 @@ def render_init_plan(
                 target_ci_wfs=reusable_ci_wfs,
             )
             try:
-                from .config import gate_publisher_from_config as _gate_pub
-                if ((detected_gate.get("gate_publisher") if detected_gate is not None else None) or _gate_pub(config)) == "cloud_app" and (m := re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", effective_reusable_ref)) and (int(m.group(1)), int(m.group(2))) < (1, 14):
-                    raise ValueError(f"gate.publisher=cloud_app requires reusable_gate_ref >= v1.14.0 (got {effective_reusable_ref!r})")
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
                     reusable_ref=effective_reusable_ref, use_github_app_token=effective_use_app_token,
                     enable_auto_merge=effective_enable_auto_merge,

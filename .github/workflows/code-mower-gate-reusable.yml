@@ -293,6 +293,7 @@ jobs:
                       publish(defer_sha, "failure", f"Failed to remove stale {gate_override_label} label before deferring to Hosted Cloud Gate", code=1)
                   am_state, am_desc = check_and_revoke_automerge("success", "")
                   if am_state != "success": post_status(defer_sha, "failure", am_desc); raise SystemExit(1)
+              if isinstance(cfg, dict) and cm_init._p2_cap_enabled_for_config(cfg): print("::notice::gate.publisher=cloud_app defers code-mower/gate and P2 graduation to Hosted Cloud Gate (#1288).")
               print("Deferred to Hosted Cloud Gate"); raise SystemExit(0)
 
           pr_payload = gh_json(f"repos/{repo}/pulls/{pr_num}")

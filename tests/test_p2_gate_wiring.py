@@ -693,16 +693,15 @@ class P2GateWiringTests(unittest.TestCase):
         for bad_gate in ("cloud_app", {"publisher": "bogus"}, {"publisher": None}, {"unknown": "x"}):
             self.assertTrue(bool(config.validate_config({**base_cfg, "gate": bad_gate})), bad_gate)
             self.assertRaises(ValueError, config.gate_publisher_from_config, {**base_cfg, "gate": bad_gate})
-        # Grok Build / @Build defaults wire into init.py (even with empty fix_round_mentions) & config.py; thin callers preserve gate_publisher.
         from code_mower import agent_rules
         gb_lanes, gb_ov = init._parse_builder_lanes("grok-build"), init._builder_mention_overrides("grok-build")
         gb_plan = init.render_init_plan({**base_cfg, "builder_identity": {**base_cfg["builder_identity"], "fix_round_mentions": {}}}, "recommended", builders=gb_lanes, builder_mention_overrides=gb_ov)
         gb_fix_wf = next(e for e in gb_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-fix-round-dispatch.yml")
         thin_plan = init.render_init_plan({**base_cfg, "gate": {"publisher": "cloud_app"}}, "thin", source_kind="packaged_starter", reusable_gate_ref="v1.14.0")
-        self.assertRaises(config.ConfigError, init.render_init_plan, {**base_cfg, "gate": {"publisher": "cloud_app"}}, "thin", source_kind="packaged_starter", reusable_gate_ref="v1.11.0")
+        for args, kw in ((({**base_cfg, "gate": {"publisher": "cloud_app"}}, "thin"), {"source_kind": "packaged_starter", "reusable_gate_ref": "v1.11.0"}), (({**base_cfg, "gate": {"publisher": "cloud_app"}}, "recommended"), {})):
+            self.assertRaises(config.ConfigError, init.render_init_plan, *args, **kw)
         gb_cfg = {**base_cfg, "builder_identity": {**base_cfg["builder_identity"], "fix_round_mentions": {**base_cfg["builder_identity"]["fix_round_mentions"], "grok-build": "@Build"}, "trailers": {**base_cfg["builder_identity"]["trailers"], "CODE_MOWER_BUILDER:grok-build": "grok-build", "CODE_MOWER_BUILDER:grok_build": "cursor"}}}
         self.assertEqual((gb_lanes, gb_ov, gb_plan.data["builder_loop"]["lanes"][0]["mention"], next(r["mention"] for r in json.loads(gb_fix_wf["fix_round_rules_json"]) if r["builder_lane"] == "cursor"), next(e for e in thin_plan.data["generated_files"] if e["path"] == "code-mower.yml")["config_data"]["gate"], config.validate_config(gb_cfg), agent_rules.detect_thin_gate_caller(agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.14.0", gate_publisher="cloud_app"))["gate_publisher"]), (("cursor",), {"cursor": "@Build"}, "@Build", "@Build", {"publisher": "cloud_app"}, [], "cloud_app"))
-        # Reusable gate workflow exposes gate_publisher input + repo var, defers cleanly (still revoking unauthorized auto-merge!), and fails closed with status on invalid publisher.
         reusable = yaml.safe_load(REUSABLE_WF.read_text(encoding="utf-8"))
         eval_step = reusable["jobs"]["gate"]["steps"][-1]
         self.assertEqual(("gate_publisher" in (reusable.get("on") or reusable.get(True))["workflow_call"]["inputs"], eval_step["env"]["INPUT_GATE_PUBLISHER"], eval_step["env"]["CODE_MOWER_GATE_PUBLISHER"]), (True, "${{ inputs.gate_publisher }}", "${{ vars.CODE_MOWER_GATE_PUBLISHER || '' }}"))
@@ -717,8 +716,7 @@ class P2GateWiringTests(unittest.TestCase):
             for extra in ({}, {"CALLER_CONFIG_PATH": str(td / "missing.yml"), "CODE_MOWER_GATE_PUBLISHER": "cloud_app"}, {"CALLER_CONFIG_PATH": str(td / "missing.yml"), "INPUT_GATE_PUBLISHER": "cloud_app"}):
                 res = subprocess.run([sys.executable, "-c", py_script], env={**base_env, **extra}, capture_output=True, text=True, check=False)
                 self.assertEqual((res.returncode, "Deferred to Hosted Cloud Gate" in res.stdout, "statuses/" in (gh_log.read_text(encoding="utf-8") if gh_log.exists() else "")), (0, True, False), extra)
-            am_res = subprocess.run([sys.executable, "-c", py_script], env={**base_env, "TEST_AM": "1"}, capture_output=True, text=True, check=False)
-            old_res = subprocess.run([sys.executable, "-c", "import code_mower.config as _c\ndelattr(_c, 'gate_publisher_from_config')\ndelattr(_c, 'parse_gate_publisher')\n" + py_script], env=base_env, capture_output=True, text=True, check=False)
+            am_res, old_res = subprocess.run([sys.executable, "-c", py_script], env={**base_env, "TEST_AM": "1"}, capture_output=True, text=True, check=False), subprocess.run([sys.executable, "-c", "import code_mower.config as _c\ndelattr(_c, 'gate_publisher_from_config')\ndelattr(_c, 'parse_gate_publisher')\n" + py_script], env=base_env, capture_output=True, text=True, check=False)
             am_log = gh_log.read_text(encoding="utf-8")
             bad_res, ov_res = (subprocess.run([sys.executable, "-c", py_script], env={**base_env, **ex}, capture_output=True, text=True, check=False) for ex in ({"INPUT_GATE_PUBLISHER": "bogus"}, {"INPUT_GATE_PUBLISHER": "actions", "INPUT_PR_NUMBER": ""}))
             self.assertEqual((am_res.returncode, "--disable-auto" in am_log, "statuses/" in am_log, old_res.returncode, "Deferred to Hosted Cloud Gate" in old_res.stdout, bad_res.returncode, "state=failure" in gh_log.read_text(encoding="utf-8"), ov_res.returncode, "No PR number available" in ov_res.stdout), (0, True, False, 0, True, 1, True, 0, True))
