@@ -541,10 +541,11 @@ def _watched_workflows_from_active_gate(repo_slug: str = "", *, gh_bin: str = "g
                 text = gp.stdout
                 break
     if text is None and run_cmd is not None and repo_slug:
-        cp = run_cmd([gh_bin, "api", f"repos/{repo_slug}/contents/{rel}?ref={wf_sha}"], None, timeout)
-        if cp.returncode == 0 and isinstance(cd := _json_or_none(cp.stdout), Mapping) and cd.get("type") == "file" and cd.get("encoding") == "base64" and isinstance(cd.get("content"), str):
-            with contextlib.suppress(Exception):
-                text = base64.b64decode(cd["content"]).decode("utf-8")
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            cp = run_cmd([gh_bin, "api", f"repos/{repo_slug}/contents/{rel}?ref={wf_sha}"], None, timeout)
+            if cp.returncode == 0 and isinstance(cd := _json_or_none(cp.stdout), Mapping) and cd.get("type") == "file" and cd.get("encoding") == "base64" and isinstance(cd.get("content"), str):
+                with contextlib.suppress(Exception):
+                    text = base64.b64decode(cd["content"]).decode("utf-8")
     try:
         data = _parse_gate_on_block(text) if text else None
         on_blk = (data.get("on") or data.get(True)) if isinstance(data, Mapping) else None
@@ -577,9 +578,6 @@ def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gat
     checks_token = os.environ.get("CODE_MOWER_CHECKS_READ_TOKEN") or gh_token
     run_cmd = runner if runner is not None else _runner_with_token(gh_token)
     checks_cmd = runner if runner is not None else _runner_with_token(checks_token)
-    if watched_ci_workflows is None:
-        active_watched = _watched_workflows_from_active_gate(slug, gh_bin=gh_bin, run_cmd=run_cmd, timeout=timeout)
-        watched_wfs = active_watched if active_watched is not None else expected_wfs
     runs_p = run_cmd([gh_bin, "api", f"repos/{slug}/actions/runs?head_sha={target_sha}&per_page=100"], None, timeout)
     checks_p = checks_cmd([gh_bin, "api", f"repos/{slug}/commits/{target_sha}/check-runs?per_page=100"], None, timeout)
     statuses = _gh_fetch_all_commit_statuses(slug, target_sha, gh_bin=gh_bin, run_cmd=run_cmd, timeout=timeout)
@@ -675,6 +673,9 @@ def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gat
     pr_pending_runs = [r for r in pr_latest.values() if str(r.get("status") or "").lower() in _CI_ACTIVE_PENDING_STATUSES]
     pr_pending_ids, pr_pending_suites = {id(r) for r in pr_pending_runs}, {sid for r in pr_pending_runs if (sid := _non_bool_int(r.get("check_suite_id"))) is not None}
     other_pending = has_external_pending or any(str(r.get("status") or "").lower() in _CI_PENDING_STATUSES and id(r) not in pr_pending_ids for r in latest_runs.values()) or any(str(c.get("status") or "").lower() in _CI_PENDING_STATUSES and not (str(c.get("status") or "").lower() in _CI_ACTIVE_PENDING_STATUSES and _check_run_app_identity(c)[1] == "github-actions" and isinstance(cs := c.get("check_suite"), Mapping) and _non_bool_int(cs.get("id")) in pr_pending_suites) for c in latest_chks.values())
+    if watched_ci_workflows is None and pr_pending_runs and not other_pending:
+        active_watched = _watched_workflows_from_active_gate(slug, gh_bin=gh_bin, run_cmd=run_cmd, timeout=timeout)
+        watched_wfs = active_watched if active_watched is not None else expected_wfs
     all_pending_watched = bool(watched_wfs) and bool(pr_pending_runs) and all(any(_workflow_matches_any(wf, (r,)) for wf in watched_wfs) for r in pr_pending_runs)
     if expected_wfs is None:
         return ("passed" if pr_ok_runs else "failed") if (not has_actions_pending and not has_external_pending) else ("pending" if (not other_pending and all_pending_watched) else "failed")
@@ -769,7 +770,7 @@ def _checkin_scope_token(*, head_sha: str, base_ref: str | None, protected_paths
 def _comment_matches_checkin(body: str, *, head_sha: str, checkin_scope: str | None = None) -> bool:
     if f"{P2_OWNER_CHECKIN_MARKER_PREFIX} head_sha={head_sha} -->" not in body:
         return False
-    return True if not checkin_scope else f"{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={head_sha} {checkin_scope} -->" in body
+    return True if not checkin_scope else (f"{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={head_sha} {checkin_scope} -->" in body or f"{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={head_sha} scope={checkin_scope.split(' scope=', 1)[-1]} -->" in body)
 
 
 _BASE_CHANGE_EVENTS = frozenset({"base_ref_changed", "automatic_base_change_succeeded"})
