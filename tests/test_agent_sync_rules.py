@@ -37,11 +37,12 @@ class AgentSyncRulesTests(unittest.TestCase):
             self.assertTrue("trigger: always_on\n" in agy_out and "trigger: manual" not in agy_out and "defs: &d\n" in agy_out and "ref: *d\n" in agy_out and "  <!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\n" in agy_out and agy_out.endswith("# User Note\n"))
             agy_md.write_text("---\n{globs: \"*.py\", desc: \"A & B\", trigger: manual}\n---\n", encoding="utf-8") and (home / ".codex/AGENTS.override.md").write_text("# Override\n", encoding="utf-8")
             self.assertEqual((agent_sync_rules.run_sync_rules(tools="antigravity", env={"HOME": str(home)}, home=home, cwd=home)[1], "trigger: always_on\n" in agy_md.read_text(encoding="utf-8")), (0, True))
-            import ctypes, os as _os  # noqa: E401
+            import ctypes, os as _os, sys as _sys  # noqa: E401
             closed, hmap = [], {}
-            k32 = mock.Mock(CreateFileW=mock.Mock(side_effect=lambda p, *a: (h := 999 if (hmap.get("junc") and Path(p).name == ".codex") else (100 + len(hmap)), hmap.__setitem__(h, p))[0]), GetFileInformationByHandle=mock.Mock(side_effect=lambda h, p: (ctypes.c_uint32.from_address(ctypes.addressof(p._obj)).__setattr__("value", 0x410 if h == 999 else 0x10), 1)[1]), SetFileInformationByHandle=mock.Mock(side_effect=lambda h, cls, p, sz: (_os.replace(hmap[h], p._obj.FileName), 1)[1]), CloseHandle=mock.Mock(side_effect=lambda h: closed.append(h)))
-            with mock.patch.object(agent_sync_rules.sys, "platform", "win32"), mock.patch.object(ctypes, "windll", mock.Mock(kernel32=k32), create=True):
-                self.assertEqual((agent_sync_rules.run_sync_rules(tools="codex", env={"HOME": str(home.resolve())}, home=home.resolve(), cwd=home.resolve())[1], len(closed) > 0, k32.SetFileInformationByHandle.called), (0, True, True))
+            k32 = mock.Mock(CreateFileW=mock.Mock(side_effect=lambda p, *a: (h := 999 if (hmap.get("junc") and Path(p).name == ".codex") else (100 + len(hmap)), hmap.__setitem__(h, p))[0]), GetFileInformationByHandle=mock.Mock(side_effect=lambda h, p: (ctypes.c_uint32.from_address(ctypes.addressof(p._obj)).__setattr__("value", 0x410 if h == 999 else 0x10), 1)[1]), SetFileInformationByHandle=mock.Mock(side_effect=lambda h, cls, p, sz: (_os.replace(hmap[h], bytes(p._obj.FileName[: p._obj.FileNameLength]).decode("utf-16-le")), 1)[1]), CloseHandle=mock.Mock(side_effect=lambda h: closed.append(h)))
+            fake_msvcrt = mock.Mock(open_osfhandle=mock.Mock(side_effect=lambda h, fl: _os.open(hmap[h], _os.O_RDONLY)))
+            with mock.patch.object(agent_sync_rules.sys, "platform", "win32"), mock.patch.object(ctypes, "windll", mock.Mock(kernel32=k32), create=True), mock.patch.dict(_sys.modules, {"msvcrt": fake_msvcrt}):
+                self.assertEqual((agent_sync_rules.run_sync_rules(tools="codex", env={"HOME": str(home.resolve())}, home=home.resolve(), cwd=home.resolve())[1], len(closed) > 0, k32.SetFileInformationByHandle.called, fake_msvcrt.open_osfhandle.called), (0, True, True, True))
                 hmap["junc"] = True
                 with self.assertRaises(agent_sync_rules.AgentSyncError) as rp_exc:
                     agent_sync_rules.run_sync_rules(tools="codex", env={"HOME": str(home.resolve())}, home=home.resolve(), cwd=home.resolve())

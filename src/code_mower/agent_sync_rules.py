@@ -201,12 +201,13 @@ def _rename_noreplace(tmp_ref: str, tgt_ref: str, dir_fd: int | None) -> None:
     if fn(dir_fd, os.fsencode(tmp_ref), dir_fd, os.fsencode(tgt_ref), flag) != 0:
         raise (FileExistsError if (err := ctypes.get_errno()) == errno.EEXIST else OSError)(err, os.strerror(err), tgt_ref)
 def _win_replace_posix(ctypes_mod: Any, k32: Any, invalid_h: int, tmp_ref: str, tgt_ref: str) -> None:
+    name_bytes = tgt_ref.encode("utf-16-le")
     class _RI(ctypes_mod.Structure):
-        _fields_ = [("Flags", ctypes_mod.c_uint32), ("RootDirectory", ctypes_mod.c_void_p), ("FileNameLength", ctypes_mod.c_uint32), ("FileName", ctypes_mod.c_wchar * (len(tgt_ref) + 1))]
+        _fields_ = [("Flags", ctypes_mod.c_uint32), ("RootDirectory", ctypes_mod.c_void_p), ("FileNameLength", ctypes_mod.c_uint32), ("FileName", ctypes_mod.c_ubyte * (len(name_bytes) + 2))]
     if (ht := k32.CreateFileW(tmp_ref, 0x10000, 0x07, None, 3, 0, None)) in (None, 0, invalid_h):
         raise OSError(errno.EACCES, "unable to open temp file for rename", tmp_ref)
     try:
-        if not k32.SetFileInformationByHandle(ht, 22, ctypes_mod.byref(ri := _RI(0x03, None, len(tgt_ref.encode("utf-16-le")), tgt_ref)), ctypes_mod.sizeof(ri)):
+        if not k32.SetFileInformationByHandle(ht, 22, ctypes_mod.byref(ri := _RI(0x03, None, len(name_bytes), (ctypes_mod.c_ubyte * (len(name_bytes) + 2)).from_buffer_copy(name_bytes + b"\x00\x00"))), ctypes_mod.sizeof(ri)):
             raise OSError(errno.EACCES, "atomic replace failed", tgt_ref)
     finally:
         k32.CloseHandle(ht)
@@ -242,7 +243,7 @@ def _atomic_write_text(target: Path, content: str, *, default_mode: int, dir_mod
                     cur_st, fd_st = os.lstat(tgt_ref, **dfd), os.fstat(lock_fh.fileno())
                     if stat.S_ISLNK(cur_st.st_mode) or not stat.S_ISREG(cur_st.st_mode):
                         raise AgentSyncError("UNSAFE_PATH", f"invalid target file for {label}")
-                    if _fp(cur_st) != expected_fp or (fd_st.st_dev, fd_st.st_ino) != (cur_st.st_dev, cur_st.st_ino) or (expected_bytes is not None and lock_fh.read() != expected_bytes):
+                    if _fp(cur_st) != expected_fp or (fd_st.st_dev, fd_st.st_ino) != (cur_st.st_dev, cur_st.st_ino) or (expected_bytes is not None and lock_fh.read() != expected_bytes) or _fp(st_post := os.lstat(tgt_ref, **dfd)) != expected_fp or (st_post.st_dev, st_post.st_ino) != (fd_st.st_dev, fd_st.st_ino):
                         raise AgentSyncError("CONCURRENT_MODIFICATION", f"target modified concurrently during sync for {label}; rerun safely")
                     _win_replace_posix(ctypes_mod, k32, invalid_h, tmp_ref, tgt_ref) if (sys.platform == "win32" and k32 is not None) else os.replace(tmp_ref, tgt_ref, **sdfd)
             elif check_concurrent:
