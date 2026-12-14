@@ -5416,19 +5416,45 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
         delta = len(rep) - (end - start)
         toks[start:end] = rep
         if delta and hd_bodies: hd_bodies = {(hk + delta if hk >= end else hk): hv for hk, hv in hd_bodies.items() if not (start <= hk < end)}  # noqa: E701
-    i, cmd_pos, pipe_stdin, next_pipe_stdin, awaiting_pipe_cmd = 0, True, None, None, False
+    i, cmd_pos, pipe_stdin, next_pipe_stdin, awaiting_pipe_cmd, group_outs = 0, True, None, None, False, []
     while i < len(toks):
         tk, kind, is_env, quoted = toks[i]
         if kind == "op":
             if tk == "\n" and awaiting_pipe_cmd: cmd_pos, i = True, i + 1; continue  # noqa: E701, E702
+            if tk == "(":
+                group_outs.append([])
+                if not awaiting_pipe_cmd: pipe_stdin, stdin_fds["0"] = None, None  # noqa: E701
+                next_pipe_stdin = None
+                pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
+                cmd_pos, i = True, i + 1; continue  # noqa: E702
+            if tk == ")":
+                g_out = group_outs.pop() if group_outs else []
+                awaiting_pipe_cmd, pipe_stdin = False, None
+                stdin_fds.clear(); stdin_fds["0"] = None  # noqa: E702
+                pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
+                i = _skip_redirs(i + 1, track_stdin=True)
+                next_pipe_stdin = "\n".join(g_out) if (g_out and "1" in pipe_fds) else None
+                if group_outs and next_pipe_stdin: group_outs[-1].append(next_pipe_stdin)  # noqa: E701
+                cmd_pos = True; continue  # noqa: E702
             awaiting_pipe_cmd = tk in {"|", "|&"}
-            pipe_stdin = next_pipe_stdin if awaiting_pipe_cmd else None
+            if awaiting_pipe_cmd and group_outs and group_outs[-1] and next_pipe_stdin == group_outs[-1][-1]: group_outs[-1].pop()  # noqa: E701
+            pipe_stdin = next_pipe_stdin if (awaiting_pipe_cmd and "1" in pipe_fds) else None
             next_pipe_stdin = None
             stdin_fds.clear(); stdin_fds["0"] = pipe_stdin  # noqa: E702
             pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
             cmd_pos, i = (tk in _SHELL_CMD_RESET_OPS), i + 1; continue  # noqa: E702
         if kind in {"redir", "redir_self"}: i = _skip_redirs(i, track_stdin=True); continue  # noqa: E701, E702
-        if not cmd_pos or (not quoted and tk in _SHELL_CMD_KEYWORDS): i += 1; continue  # noqa: E701, E702
+        if not quoted and tk == "}" and group_outs:
+            g_out = group_outs.pop()
+            awaiting_pipe_cmd = False
+            pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
+            i = _skip_redirs(i + 1, track_stdin=True)
+            next_pipe_stdin = "\n".join(g_out) if (g_out and "1" in pipe_fds) else None
+            if group_outs and next_pipe_stdin: group_outs[-1].append(next_pipe_stdin)  # noqa: E701
+            cmd_pos = False; continue  # noqa: E702
+        if not cmd_pos or (not quoted and tk in _SHELL_CMD_KEYWORDS):
+            if not quoted and tk == "{": group_outs.append([])  # noqa: E701
+            i += 1; continue  # noqa: E702
         awaiting_pipe_cmd = False
         if not quoted and tk in {"function", "coproc"}:
             i += 1
@@ -5482,6 +5508,7 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
                         next_pipe_stdin = "".join(out_p)
                     else: next_pipe_stdin = fmt  # noqa: E701
                 elif wname == "cat" and (not p_args or p_args == ["-"]): next_pipe_stdin = stdin_fds.get("0")  # noqa: E701
+                if group_outs and next_pipe_stdin: group_outs[-1].append(next_pipe_stdin)  # noqa: E701
             cmd_pos, i = False, j; continue  # noqa: E702
         if wname in {"sh", "bash", "zsh", "dash", "ksh"}:
             j, saw_c, saw_s, sh_abort = i + 1, False, False, False
@@ -5612,6 +5639,7 @@ _GHA_LITERAL_WORDS = frozenset({"true", "false", "null", "NaN", "Infinity"})
 _GHA_FN_ARITY: dict[str, tuple[int, int]] = {"case": (3, 255), "contains": (2, 2), "endswith": (2, 2), "format": (1, 255), "join": (1, 2), "startswith": (2, 2), "tojson": (1, 1), "fromjson": (1, 1)}
 _GHA_INPUT_DEFAULT_CONTEXTS = frozenset({"github", "inputs", "vars"})
 _GHA_CALLER_WITH_CONTEXTS = frozenset({"github", "inputs", "vars", "needs", "strategy", "matrix"})
+_GHA_OUTPUT_VALUE_CONTEXTS = frozenset({"github", "inputs", "vars", "jobs"})
 
 
 def _is_gha_number(tok: str) -> bool:
@@ -5725,7 +5753,7 @@ def _valid_reusable_workflow_call_schema(wc: Mapping[str, Any]) -> bool:
     for key, spec in (wc.get("secrets") or {}).items():
         if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or (spec is not None and (not isinstance(spec, Mapping) or not set(spec) <= {"description", "required"} or ("required" in spec and not isinstance(spec["required"], bool)) or ("description" in spec and spec["description"] is not None and not isinstance(spec["description"], str)))): return False  # noqa: E701
     for key, spec in (wc.get("outputs") or {}).items():
-        if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or not isinstance(spec, Mapping) or not set(spec) <= {"description", "value"} or not isinstance(spec.get("value"), str) or ("description" in spec and spec["description"] is not None and not isinstance(spec["description"], str)): return False  # noqa: E701
+        if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or not isinstance(spec, Mapping) or not set(spec) <= {"description", "value"} or not isinstance(spec.get("value"), str) or not _valid_reusable_input_value(spec["value"], "string", allowed_contexts=_GHA_OUTPUT_VALUE_CONTEXTS) or ("description" in spec and spec["description"] is not None and not isinstance(spec["description"], str)): return False  # noqa: E701
     return True
 
 
