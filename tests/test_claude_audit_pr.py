@@ -970,13 +970,19 @@ class ClaudeAuditPrTests(unittest.TestCase):
             _git("add", "-A")
             _git("commit", "-m", "sym")
             sym_sha = _git("rev-parse", "HEAD")
-            snap_sym = cap._create_temp_worktree(repo, sym_sha)
+            omitted_sym: list[str] = []
+            snap_sym = cap._create_temp_worktree(repo, sym_sha, omitted_out=omitted_sym)
             try:
-                self.assertTrue((snap_sym / "src" / "caller.py").is_file() and not (snap_sym / "src" / "sym.py").exists())
+                self.assertTrue((snap_sym / "src" / "caller.py").is_file() and not (snap_sym / "src" / "sym.py").exists() and "src/sym.py" in omitted_sym and "CLAUDE.md" in omitted_sym)
             finally:
                 cap._remove_worktree(repo, snap_sym)
             with self.assertRaises(ValueError):
                 cap._create_temp_worktree(repo, sym_sha, required_paths=("src/sym.py",))
+            (repo / "src" / "ws.py ").symlink_to("caller.py")
+            _git("add", "-A")
+            _git("commit", "-m", "ws-sym")
+            with self.assertRaises(ValueError):
+                cap._create_temp_worktree(repo, _git("rev-parse", "HEAD"), required_paths=("src/ws.py ",))
             (wt / "src").mkdir(parents=True)
             (wt / "src" / "caller.py").write_text("x = 1\n", encoding="utf-8")
             full_help = "--restricted confines the file tools to the working directories --safe-mode --tools --allowed-tools --permission-mode --permission-prompts"

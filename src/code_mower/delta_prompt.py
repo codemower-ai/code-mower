@@ -1047,17 +1047,17 @@ _SNAPSHOT_SKIP_FILES = frozenset({"agents.md", "claude.md", "claude.local.md", "
 _SNAPSHOT_SKIP_DIRS = frozenset({".claude", ".mcp", ".gemini", ".agent", ".agents", ".cursor", ".grok", ".codex", ".git"})
 
 
-def materialize_readonly_repo_snapshot(repo_root: str | os.PathLike[str], head_sha: str, dest_dir: Path, *, max_bytes: int = 64 * 1024 * 1024, timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, required_paths: Collection[str] = ()) -> dict[str, int]:
+def materialize_readonly_repo_snapshot(repo_root: str | os.PathLike[str], head_sha: str, dest_dir: Path, *, max_bytes: int = 64 * 1024 * 1024, timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, required_paths: Collection[str] = (), omitted_out: list[str] | None = None) -> dict[str, int]:
     """Materialize a sanitized, read-only PR tree snapshot via ls-tree/cat-file and return text line counts."""
     sha_norm = _require_match(head_sha.strip().lower() if isinstance(head_sha, str) else head_sha, delta_envelope.SHA_RE, "invalid snapshot head_sha")
-    repo, deadline, req_set = Path(repo_root), time.monotonic() + float(timeout_seconds), {re.sub(r"^(?:\./)+", "", p.strip()) for p in required_paths if isinstance(p, str) and p.strip()}
+    repo, deadline, req_set = Path(repo_root), time.monotonic() + float(timeout_seconds), {re.sub(r"^(?:\./)+", "", p) for p in required_paths if isinstance(p, str) and p}
     try:
         rc, raw_tree, tr, to = _run_git_bounded(repo, ("ls-tree", "-r", "-z", "-l", sha_norm), max_bytes=8 * 1024 * 1024, timeout_seconds=max(0.1, deadline - time.monotonic()))
     except OSError as exc:
         raise ValueError("readonly repo snapshot git ls-tree failed") from exc
     if to or tr or rc != 0:
         raise ValueError("readonly repo snapshot ls-tree failed or exceeded size cap")
-    entries, written = [], 0
+    entries, written, seen_dirs = [], 0, {}
     for rec in raw_tree.split(b"\x00"):
         if not rec:
             continue
@@ -1075,11 +1075,18 @@ def materialize_readonly_repo_snapshot(repo_root: str | os.PathLike[str], head_s
         if len(meta) != 4 or meta[0] not in ("100644", "100755") or meta[1] != "blob" or not meta[3].isdigit():
             if rel in req_set:
                 raise ValueError(f"readonly repo snapshot does not support non-regular required path: {rel}")
+            if omitted_out is not None:
+                omitted_out.append(rel)
             continue
         if Path(rel).name.lower() in _SNAPSHOT_SKIP_FILES or any(p.lower() in _SNAPSHOT_SKIP_DIRS for p in parts):
             if rel in req_set:
                 raise ValueError(f"readonly repo snapshot cannot include omitted config path: {rel}")
+            if omitted_out is not None:
+                omitted_out.append(rel)
             continue
+        for i in range(1, len(parts)):
+            if seen_dirs.setdefault(tuple(p.casefold() for p in parts[:i]), parts[:i]) != parts[:i]:
+                raise ValueError(f"readonly repo snapshot encountered case-colliding directory: {rel}")
         if (written := written + (sz := int(meta[3]))) > max_bytes:
             raise ValueError("readonly repo snapshot exceeded size cap")
         entries.append((meta[2], sz, rel))

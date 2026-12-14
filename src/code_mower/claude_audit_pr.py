@@ -1370,11 +1370,11 @@ def _extract_structured_output(
 CLAUDE_READONLY_WORKTREE_TOOLS = "Read,Glob,Grep"
 CLAUDE_READONLY_WORKTREE_REQUIRED_HELP_FLAGS = ("--restricted", "--safe-mode", "--tools", "--allowed-tools", "--permission-mode", "--permission-prompts")
 CLAUDE_RESTRICTED_CONFINEMENT_HELP_SENTINEL = "confines the file tools to the working directories"
-def _create_temp_worktree(local_repo: Path, head_sha: str, *, required_paths: Tuple[str, ...] = ()) -> Path:
+def _create_temp_worktree(local_repo: Path, head_sha: str, *, required_paths: Tuple[str, ...] = (), omitted_out: Optional[List[str]] = None) -> Path:
     tmp_root = Path(tempfile.mkdtemp(prefix="claude-audit-"))
     wt = tmp_root / "wt"
     try:
-        code_mower_delta_prompt.materialize_readonly_repo_snapshot(local_repo, head_sha.strip().lower(), wt, required_paths=required_paths)
+        code_mower_delta_prompt.materialize_readonly_repo_snapshot(local_repo, head_sha.strip().lower(), wt, required_paths=required_paths, omitted_out=omitted_out)
     except Exception:
         shutil.rmtree(tmp_root, ignore_errors=True)
         raise
@@ -1874,18 +1874,24 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         )
         delta_ran_successfully, prior_blockers_fallback = False, ""
         if delta_plan.is_delta:
-            required_snap_paths = tuple(dict.fromkeys((*diff_context.changed_files, *delta_plan.delta_changed_files, *delta_plan.supplied_context_paths)))
+            required_snap_paths = tuple(dict.fromkeys((*delta_plan.delta_changed_files, *delta_plan.supplied_context_paths, *(f.file for f in delta_plan.prior_findings if f.file))))
             prior_blockers_text = "\n".join(f"- [{f.severity}] `{f.finding_id}` -- `{f.file}:{f.line}` -- {f.title}" + (f"\n  Detail: {f.detail}" if f.detail else "") for f in delta_plan.prior_findings)
-            delta_worktree_path: Optional[Path] = None
+            delta_worktree_path, omitted_snap_paths = None, []
             try:
                 try:
-                    delta_worktree_path = _create_temp_worktree(local_repo, head_sha_start, required_paths=required_snap_paths)
+                    delta_worktree_path = _create_temp_worktree(local_repo, head_sha_start, required_paths=required_snap_paths, omitted_out=omitted_snap_paths)
                 except Exception:
                     prior_blockers_fallback = prior_blockers_text
                     delta_plan = code_mower_delta_prompt.full_fallback_plan(reason_code="DELTA_WORKTREE_UNAVAILABLE", reason="could not create sanitized read-only PR snapshot for Claude delta review; running full audit", lane="claude", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
                 if delta_plan.is_delta and delta_worktree_path is not None:
                     print(f"  delta review mode: {delta_plan.mode} ({delta_plan.reason_code}: {delta_plan.reason})", file=sys.stderr, flush=True)
-                    delta_base_prompt = attempt_prompt = _review_prompt(repo=repo, pr_number=pr_number, head_sha=head_sha_start, base_ref=config.base_ref, branch_name=branch_name, title=title, diff_stat=diff_context.stat, diff_text=diff_context.diff, was_truncated=diff_context.was_truncated, diff_diagnostics=diff_context.diagnostics(), review_doctrine=review_doctrine, plan_context_text=plan_text, decision_registry_text=decision_registry_context, delta_context_text="", delta_prompt_section=delta_plan.prompt_section, private_evidence_text=private_context.text if private_context is not None else "", blocker_severities=effective_blockers)
+                    delta_section_text = delta_plan.prompt_section
+                    if omitted_snap_paths:
+                        shown = [f"- `{code_mower_delta_prompt._sanitize_inline_path(p)}`" for p in omitted_snap_paths[:20]]
+                        if len(omitted_snap_paths) > 20:
+                            shown.append(f"- *({len(omitted_snap_paths) - 20} additional omitted path(s))*" )
+                        delta_section_text = f"{delta_section_text.rstrip()}\n\n### Omitted Read-Only Snapshot Paths\nThe sanitized read-only PR snapshot intentionally excluded these non-regular or agent-config paths (not missing from Git):\n" + "\n".join(shown) + "\n"
+                    delta_base_prompt = attempt_prompt = _review_prompt(repo=repo, pr_number=pr_number, head_sha=head_sha_start, base_ref=config.base_ref, branch_name=branch_name, title=title, diff_stat=diff_context.stat, diff_text=diff_context.diff, was_truncated=diff_context.was_truncated, diff_diagnostics=diff_context.diagnostics(), review_doctrine=review_doctrine, plan_context_text=plan_text, decision_registry_text=decision_registry_context, delta_context_text="", delta_prompt_section=delta_section_text, private_evidence_text=private_context.text if private_context is not None else "", blocker_severities=effective_blockers)
                     delta_allowed = diff_context.changed_files or tuple(dict.fromkeys((*delta_plan.delta_changed_files, *delta_plan.supplied_context_paths)))
                     t0 = time.time()
                     for attempt in range(1, MAX_CLAUDE_AUDIT_ATTEMPTS + 1):
@@ -1906,7 +1912,12 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                             attempt_prompt = _guardrail_retry_prompt(delta_base_prompt, guardrail_reason, delta_allowed, blocker_severities=effective_blockers)
                             continue
                         break
-                    if parsed.verdict == "UNKNOWN" or (parsed.verdict == "PASS" and not code_mower_delta_prompt.verify_prior_blocker_dispositions(parsed.summary, [f.finding_id for f in delta_plan.prior_findings])):
+                    prior_hard_ids = [f.finding_id for f in delta_plan.prior_findings if f.severity in ("P0", "P1")]
+                    disp_missing = (
+                        (parsed.verdict == "PASS" and not code_mower_delta_prompt.verify_prior_blocker_dispositions(parsed.summary, [f.finding_id for f in delta_plan.prior_findings]))
+                        or (parsed.verdict == "BLOCKED" and parsed.p0_count == 0 and parsed.p1_count == 0 and prior_hard_ids and not code_mower_delta_prompt.verify_prior_blocker_dispositions(parsed.summary, prior_hard_ids))
+                    )
+                    if parsed.verdict == "UNKNOWN" or disp_missing:
                         fb_code, fb_reason = ("DELTA_EXECUTION_FAILED", "delta Claude invocation returned UNKNOWN; re-ran full audit") if parsed.verdict == "UNKNOWN" else ("DELTA_DISPOSITION_INCOMPLETE", "delta review returned PASS without explicit RESOLVED disposition for every prior blocking finding; re-ran full audit")
                         print(f"  {fb_reason}; falling back to full Claude review", file=sys.stderr, flush=True)
                         prior_blockers_fallback = prior_blockers_text

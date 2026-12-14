@@ -72,7 +72,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
         env_extra: dict[str, str] | None = None, diff_truncated: bool = False, review_stderr: str = "",
         changed_files: tuple[str, ...] = ("src/app.py", "src/untouched.py"), hard_limit_bytes: int = 120_000,
         include_delta_context: bool = True, private_evidence: str = "", review_prose: str | None = None,
-        claude_ro_worktree: bool = True,
+        claude_ro_worktree: bool = True, wt_side_effect: object = None,
     ) -> tuple[object, list[str]]:
         b_sha, branch = base_sha or self.base_sha, ("codex/fix" if lane == "claude" else "claude/fix")
         pr_s, pr_e = complete_pr({"head": {"sha": head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha), complete_pr({"head": {"sha": stale_end_sha or head_sha, "ref": branch}, "title": "Fix"}, number=42, base_sha=b_sha)
@@ -85,7 +85,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
             diff_ctx = claude_audit_pr.DiffContext("2 files", "+VAL = 'ROUND1_FULL_ONLY_SENTINEL'\n+return x + 1\n", changed_files, diff_truncated, min(60_000, hard_limit_bytes), hard_limit_bytes, 200_000 if diff_truncated else 64, 64, fetched_base_ref=b_sha)
             parsed = claude_audit_pr.parse_structured_claude_verdict(verdict_payload, policy_profile=policy_profile)
             cfg = claude_audit_pr.ClaudeAuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, publication=publication, include_plan_context=False, include_decision_context=False, include_delta_context=include_delta_context, policy_profile=policy_profile)
-            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(claude_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(claude_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx), mock.patch.object(claude_audit_pr, "_claude_supports_readonly_worktree", return_value=claude_ro_worktree), mock.patch.object(claude_audit_pr, "_create_temp_worktree", return_value=self.repo), mock.patch.object(claude_audit_pr, "_remove_worktree"), mock.patch.object(claude_audit_pr, "run_claude_audit", side_effect=lambda _c, p, **_kw: (seen.append(p) or parsed, "{}", "")):
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(claude_audit_pr, "fetch_pull_request", side_effect=[pr_s, pr_e]), mock.patch.object(claude_audit_pr, "fetch_issue_comments", side_effect=fake_comments), mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx), mock.patch.object(claude_audit_pr, "_claude_supports_readonly_worktree", return_value=claude_ro_worktree), mock.patch.object(claude_audit_pr, "_create_temp_worktree", return_value=self.repo, side_effect=wt_side_effect), mock.patch.object(claude_audit_pr, "_remove_worktree"), mock.patch.object(claude_audit_pr, "run_claude_audit", side_effect=lambda _c, p, **_kw: (seen.append(p) or parsed, "{}", "")):
                 return claude_audit_pr.audit_pr(cfg, REPO, 42), seen
         diag, parsed_cx = codex_audit_pr.ReviewContextDiagnostics(b_sha, head_sha, 2, 200_000 if diff_truncated else 128, hard_limit_bytes=hard_limit_bytes, changed_files=changed_files), codex_audit_pr.parse_structured_codex_verdict(verdict_payload, policy_profile=policy_profile)
         cfg_cx = codex_audit_pr.AuditConfig("tok", {REPO: self.repo}, dry_run=dry_run, disable_venv=True, publication=publication, include_plan_context=False, include_decision_context=False, include_delta_context=include_delta_context, private_evidence=private_evidence, policy_profile=policy_profile)
@@ -151,6 +151,17 @@ class DeltaLiveWiringTests(unittest.TestCase):
         r2_cl_blk, s2_cl_blk = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [_blocker()]), dry_run=True)  # type: ignore[attr-defined]
         self.assertEqual((r2_cl_blk.verdict, r2_cl_blk.audit_mode, len(s2_cl_blk)), ("BLOCKED", "delta", 1))  # type: ignore[attr-defined]
         self.assertNotIn("CODE_MOWER_DELTA_ENVELOPE", r2_cl_blk.comment_body)  # type: ignore[attr-defined]
+        r2_cl_p2_drop, s2_cl_p2_drop = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [{**_blocker(), "severity": "P2"}]), dry_run=True)  # type: ignore[attr-defined]
+        self.assertEqual((r2_cl_p2_drop.verdict, r2_cl_p2_drop.audit_mode, r2_cl_p2_drop.delta_reason_code, len(s2_cl_p2_drop)), ("BLOCKED", "full", "DELTA_DISPOSITION_INCOMPLETE", 2))  # type: ignore[attr-defined]
+        # Round 2 fix-round delta excludes unrelated Round 1 PR files (e.g., CLAUDE.md) from required_paths and reports omitted snapshot paths in the prompt.
+        seen_req: list[tuple[str, ...]] = []
+        def _fake_wt(_r: Path, _s: str, *, required_paths: tuple[str, ...] = (), omitted_out: list[str] | None = None) -> Path:
+            seen_req.append(required_paths)
+            if omitted_out is not None:
+                omitted_out.append("CLAUDE.md")
+            return self.repo
+        r2_cl_om, s2_cl_om = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", [], summary=f"Verified.\n\n## Prior Blocker Dispositions\nRESOLVED: {fid_cl}\n"), changed_files=("src/app.py", "CLAUDE.md"), dry_run=True, wt_side_effect=_fake_wt)  # type: ignore[attr-defined]
+        self.assertTrue(r2_cl_om.verdict == "PASS" and r2_cl_om.audit_mode == "delta" and "CLAUDE.md" not in seen_req[0] and "### Omitted Read-Only Snapshot Paths" in s2_cl_om[0] and "`CLAUDE.md`" in s2_cl_om[0])  # type: ignore[attr-defined]
         wt_calls: list[bool] = []
         pr_s = complete_pr({"head": {"sha": self.head2, "ref": "codex/fix"}, "title": "PR"}, number=42, base_sha=self.base_sha)
         pr_e = complete_pr({"head": {"sha": self.head2, "ref": "codex/fix"}, "title": "PR"}, number=42, base_sha=self.base_sha)
