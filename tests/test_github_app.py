@@ -9245,10 +9245,12 @@ class CliServerAndPackagingTests(unittest.TestCase):
         prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
         cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
         rec = Reconciler(cli, clock=server.clock, owner_logins=("repo-owner",))
-        # Verified passing housekeeping check must NEVER satisfy affirmative CI evidence,
-        # while a non-Code-Mower CI workflow or unavailable Actions metadata preserves passing CI.
+        # Unambiguous Code Mower housekeeping checks (verified or without Actions metadata) must NEVER
+        # satisfy affirmative CI, while generic/non-Code-Mower CI workflows preserve passing CI.
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_missing",))
         server.set_checks("acme/widget", SHA_A, [{"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
+        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_missing",))
+        server.set_checks("acme/widget", SHA_A, [{"name": "gate-health", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
         server.workflow_runs[("acme/widget", 776)] = {
             "id": 776, "path": ".github/workflows/ci.yml", "event": "pull_request",

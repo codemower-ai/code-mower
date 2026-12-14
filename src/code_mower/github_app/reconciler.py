@@ -112,6 +112,12 @@ DEFAULT_PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
 )
 DEFAULT_GATE_OVERRIDE_LABEL = "gate:override"
 _OWNER_HOLD_LABELS: frozenset[str] = frozenset({"needs-owner", "owner-sitting"})
+_UNAMBIGUOUS_HOUSEKEEPING_CHECK_RE = re.compile(
+    r"^(?:(?:codex|claude|devin|cursor|gitar|gemini|antigravity|grok|hermes|muse|aider|coderabbit)-(?:clear-stale|audit-labeler)"
+    r"|clear-stale(?:-on-push)?|audit-label(?:-cleanup|er)?|code-mower-gate-health(?:\s*/\s*health)?"
+    r"|antigravity-shadow(?:-audit)?|prepare shadow audit|shadow audit \(antigravity\)"
+    r"|code-mower-agent-pr-labeler(?:\s*/\s*label)?|publish code mower gate status)$"
+)
 _INTERNAL_HOUSEKEEPING_CHECK_RE = re.compile(
     r"^(?:(?:codex|claude|devin|cursor|gitar|gemini|antigravity|grok|hermes|muse|aider|coderabbit)-(?:clear-stale|audit-labeler)"
     r"|clear-stale(?:-on-push)?|audit-label(?:-cleanup|er)?|gate-health|code-mower-gate-health(?:\s*/\s*health)?"
@@ -666,6 +672,7 @@ class PullRequestSnapshot:
     invalid_gate_override_reason: str | None = None
     verified_check_workflows: Mapping[tuple[int, int], str] = field(default_factory=dict)
     verified_housekeeping_passing_workflows: Mapping[int, int | None] = field(default_factory=dict)
+    verified_non_housekeeping_workflows: Mapping[int, int | None] = field(default_factory=dict)
     repo_private: bool | None = None
     additions: int | None = None
     deletions: int | None = None
@@ -1507,19 +1514,27 @@ def _evaluate_metadata_gate_core(
         elif conclusion in PASSING_CHECK_CONCLUSIONS:
             slug_l = str(app_slug or "").strip().lower()
             is_verified_hk_passing = False
-            if (
-                slug_l == "github-actions"
-                and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None
-                and run_id is not None
-                and run_id in snapshot.verified_housekeeping_passing_workflows
-            ):
-                expected_hk_suite = snapshot.verified_housekeeping_passing_workflows[run_id]
-                is_verified_hk_passing = (
-                    expected_hk_suite is None
-                    or run_suite_id is None
-                    or run_suite_id == expected_hk_suite
-                )
-            if not is_verified_hk_passing:
+            is_verified_non_hk = False
+            if slug_l == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None:
+                if run_id is not None and run_id in snapshot.verified_housekeeping_passing_workflows:
+                    expected_hk_suite = snapshot.verified_housekeeping_passing_workflows[run_id]
+                    is_verified_hk_passing = (
+                        expected_hk_suite is None
+                        or run_suite_id is None
+                        or run_suite_id == expected_hk_suite
+                    )
+                elif run_id is not None and run_id in snapshot.verified_non_housekeeping_workflows:
+                    expected_non_hk_suite = snapshot.verified_non_housekeeping_workflows[run_id]
+                    is_verified_non_hk = (
+                        expected_non_hk_suite is None
+                        or run_suite_id is None
+                        or run_suite_id == expected_non_hk_suite
+                    )
+                elif _UNAMBIGUOUS_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None:
+                    # Fail closed for unambiguous Code Mower housekeeping names when Actions
+                    # metadata is unavailable so housekeeping success never satisfies CI.
+                    is_verified_hk_passing = True
+            if is_verified_non_hk or not is_verified_hk_passing:
                 passing_checks.append(name or "check")
         else:
             # Fail closed on unrecognized/missing conclusions rather than treating as green.
@@ -2781,6 +2796,7 @@ class Reconciler:
 
         verified_check_workflows: dict[tuple[int, int], str] = {}
         verified_housekeeping_passing_workflows: dict[int, int | None] = {}
+        verified_non_housekeeping_workflows: dict[int, int | None] = {}
         base_branch = str(base_obj.get("ref") or "").strip()
         if self._client.actions_read_enabled and repo_id is not None:
             hk_run_ids: list[int] = []
@@ -2875,6 +2891,7 @@ class Reconciler:
                 if not wf_repo_ok or not wf_path:
                     continue
                 if _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_path.lower()) is None:
+                    verified_non_housekeeping_workflows[rid] = wf_suite_id
                     continue
                 # Verified Code Mower housekeeping workflow: exclude passing checks from affirmative CI.
                 verified_housekeeping_passing_workflows[rid] = wf_suite_id
@@ -2965,6 +2982,7 @@ class Reconciler:
             invalid_gate_override_reason=invalid_gate_override_reason,
             verified_check_workflows=verified_check_workflows,
             verified_housekeeping_passing_workflows=verified_housekeeping_passing_workflows,
+            verified_non_housekeeping_workflows=verified_non_housekeeping_workflows,
             repo_private=repo_private,
             additions=raw_additions if type(raw_additions) is int and raw_additions >= 0 else None,
             deletions=raw_deletions if type(raw_deletions) is int and raw_deletions >= 0 else None,
