@@ -5232,7 +5232,7 @@ def _read_shell_subst(script: str, start: int, *, kind: str, in_dq: bool = False
 
 
 def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], list[str]]:
-    toks, sub_cmds, heredocs, n, k, pending_hd, lex_cmd_pos = [], [], [], len(script), 0, None, True
+    toks, sub_cmds, heredocs, n, k, pending_hd, lex_cmd_pos, skip_redir_w = [], [], [], len(script), 0, None, True, False
     def _cont(pos: int) -> int:
         return (pos + 3 if (script[pos + 1] == "\r" and pos + 2 < n and script[pos + 2] == "\n") else pos + 2) if (script[pos] == "\\" and pos + 1 < n and script[pos + 1] in "\r\n") else pos
     while k < n:
@@ -5242,7 +5242,7 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
         if script[k] == "#":
             nl = script.find("\n", k); k = nl if nl >= 0 else n; continue  # noqa: E702
         if script[k] == "\n":
-            toks.append(("\n", "op", False, False)); k += 1; pending_hd, lex_cmd_pos = None, True  # noqa: E702
+            toks.append(("\n", "op", False, False)); k += 1; pending_hd, lex_cmd_pos, skip_redir_w = None, True, False  # noqa: E702
             while heredocs and k < n:
                 delim, strip_tabs, delim_quoted = heredocs.pop(0)
                 hd_lines: list[str] = []
@@ -5266,9 +5266,9 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
             pending_hd = None
             if ch == "&" and k + 1 < n and script[k + 1] == ">":
                 end = k + 3 if (k + 2 < n and script[k + 2] == ">") else k + 2
-                toks.append((script[k:end], "redir", False, False)); k = end  # noqa: E702
-            elif script[k : k + 2] in {"&&", "||", ";;", "|&"}: toks.append((script[k : k + 2], "op", False, False)); lex_cmd_pos = True; k += 2  # noqa: E701, E702
-            else: toks.append((ch, "op", False, False)); lex_cmd_pos = ch in _SHELL_CMD_RESET_OPS; k += 1  # noqa: E701, E702
+                toks.append((script[k:end], "redir", False, False)); skip_redir_w = True; k = end  # noqa: E702
+            elif script[k : k + 2] in {"&&", "||", ";;", "|&"}: toks.append((script[k : k + 2], "op", False, False)); lex_cmd_pos, skip_redir_w = True, False; k += 2  # noqa: E701, E702
+            else: toks.append((ch, "op", False, False)); lex_cmd_pos, skip_redir_w = (ch in _SHELL_CMD_RESET_OPS), False; k += 1  # noqa: E701, E702
             continue
         if (m_red := _SHELL_REDIR_RE.match(script, k)):
             op, k, pending_hd = m_red.group(2), m_red.end(), None
@@ -5278,6 +5278,7 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
                 toks.append((m_red.group(0) + script[s:k], "redir_self", False, False))
             else:
                 toks.append((m_red.group(0), "redir", False, False))
+                skip_redir_w = True
                 if op in {"<<", "<<-"}: pending_hd = op == "<<-"  # noqa: E701
             continue
         buf, eq_assign, quoted, br_d, br_ok, br_closed = [], None, False, 0, False, False
@@ -5315,7 +5316,7 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
                 inner, k = _read_shell_subst(script, k + 1, kind="`"); sub_cmds.append(inner); buf.append(f"`{inner}`")  # noqa: E702
                 if br_d > 0: br_ok = True  # noqa: E701
             else:
-                if eq_assign is None and c == "[" and not br_closed and (br_d > 0 or (lex_cmd_pos and bool(_SHELL_ENV_ASSIGN_RE.fullmatch("".join(buf))))):
+                if eq_assign is None and c == "[" and not br_closed and (br_d > 0 or (lex_cmd_pos and not skip_redir_w and bool(_SHELL_ENV_ASSIGN_RE.fullmatch("".join(buf))))):
                     if br_d > 0: br_ok, br_d = True, br_d + 1  # noqa: E701
                     else:
                         sk, sd, s_sq, s_dq = k + 1, 1, False, False
@@ -5357,7 +5358,8 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
                 buf.append(c); k += 1  # noqa: E702
         word = "".join(buf)
         toks.append((word, "word", bool(eq_assign), quoted))
-        if lex_cmd_pos and not eq_assign and (quoted or word not in _SHELL_CMD_KEYWORDS): lex_cmd_pos = False  # noqa: E701
+        if skip_redir_w: skip_redir_w = False  # noqa: E701
+        elif lex_cmd_pos and not eq_assign and (quoted or word not in _SHELL_CMD_KEYWORDS): lex_cmd_pos = False  # noqa: E701
         if pending_hd is not None: heredocs.append((word, pending_hd, quoted)); pending_hd = None  # noqa: E701, E702
     return toks, sub_cmds
 

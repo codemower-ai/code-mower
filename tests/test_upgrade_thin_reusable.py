@@ -150,7 +150,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             ('echo "${a:-\'$(gh workflow run x.yml)\'}" && out=$([[ -n "$y" && case == in ]] && gh workflow run y.yml)', {"x.yml", "y.yml"}),
             ('out=$(coproc BG case "$x" in a) gh workflow run z.yml;; esac)\nout=$(cat <<\'EOF\'\n)\nEOF\n[[ $x =~ [a)] ]] && gh workflow run z2.yml)', {"z.yml", "z2.yml"}),
             ('out=$(cat <<""\n)\n\ngh workflow run z3.yml)', {"z3.yml"}),
-            ('FOO+=bar gh workflow run z4.yml && a["k=v"]=1 a[k=1]=2 a[0 + 1]=3 a[\'k]v\']=4 a[b[0]]+=5 a[0]\\\n=6 gh workflow run z5.yml && echo a[0 && gh workflow run z6.yml && b]=1', {"z4.yml", "z5.yml", "z6.yml"}),
+            ('FOO+=bar gh workflow run z4.yml && >/dev/null a["k=v"]=1 a[k=1]=2 a[0 + 1]=3 a[\'k]v\']=4 a[b[0]]+=5 a[0]\\\n=6 gh workflow run z5.yml && echo a[0 && gh workflow run z6.yml && b]=1', {"z4.yml", "z5.yml", "z6.yml"}),
         ):
             self.assertEqual(upgrade._extract_gh_workflow_run_targets(cmd), expected, msg=cmd)
         # 2. Require `gh` to be the command being executed (ignore args, comments, heredocs, single-quoted substs, query flags).

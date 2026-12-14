@@ -562,6 +562,12 @@ def evaluate_p2_cap(
                 reloc_src_fids = {src_fid for src_fid, _dfid, _sp, _dp in relocated_items}
                 resolved_now = {fid for fid in prev_touched_fids if fid not in curr_fm and fid not in reloc_src_fids}
                 raw_already_churn = {fid for fid in resolved_now if fid in lane_churn_fids or (fid in prev_ctm and any(cp == (prev_fm or {}).get(fid) and _titles_similar(prev_ctm[fid], crt) for cp, crt in lane_churn_titles))}
+                carry_churn_fids: set[str] = set()
+                carry_churn_titles: set[tuple[str, str]] = set()
+                for fid, old_p in (prev_fm or {}).items():
+                    if fid in curr_fm and curr_fm[fid] != old_p and (fid in lane_churn_fids or (fid in prev_ctm and any(cp == old_p and _titles_similar(prev_ctm[fid], crt) for cp, crt in lane_churn_titles))):
+                        carry_churn_fids.add(fid)
+                        if fid in curr_ctm: carry_churn_titles.add((curr_fm[fid], curr_ctm[fid]))  # noqa: E701
                 rehashed_prev_fids: set[str] = set()
                 rehashed_curr_fids: set[str] = set()
                 rehash_groups = [(sorted((fid for fid in resolved_now if (prev_fm or {}).get(fid) == p), key=lambda f: (1 if f in raw_already_churn else 0, f)), sorted(nfid for nfid, fp in curr_fm.items() if fp == p and nfid not in (prev_fm or ()))) for p in sorted(touched)]
@@ -574,7 +580,12 @@ def evaluate_p2_cap(
                             for nfid in c_fids:
                                 if nfid in rehashed_curr_fids: continue  # noqa: E701
                                 matched = (bool(pt_n) and pt_n == curr_tm.get(nfid)) if exact_only else (bool(pt_c) and nfid in curr_ctm and _titles_similar(pt_c, curr_ctm[nfid]))
-                                if matched: rehashed_prev_fids.add(pfid); rehashed_curr_fids.add(nfid); break  # noqa: E701, E702
+                                if matched:
+                                    rehashed_prev_fids.add(pfid); rehashed_curr_fids.add(nfid)  # noqa: E702
+                                    if pfid in raw_already_churn:
+                                        carry_churn_fids.add(nfid)
+                                        if nfid in curr_ctm: carry_churn_titles.add((curr_fm[nfid], curr_ctm[nfid]))  # noqa: E701
+                                    break
                 effective_resolved = resolved_now - rehashed_prev_fids
                 already_churn_fids = raw_already_churn & effective_resolved
                 already_churn = len(already_churn_fids)
@@ -680,6 +691,9 @@ def evaluate_p2_cap(
                     pairs_by_idx_new: list[dict[tuple[str, str], int]] = [{} for _ in range(hist_len)]
                     fid_origins_new: dict[str, tuple[str, list[str]]] = {}
                     for src_fid, dst_fid, src_p, dst_p in relocated_items:
+                        if src_fid in lane_churn_fids or (src_fid in prev_ctm and any(cp == src_p and _titles_similar(prev_ctm[src_fid], crt) for cp, crt in lane_churn_titles)):
+                            carry_churn_fids.add(dst_fid)
+                            if dst_fid in curr_ctm: carry_churn_titles.add((dst_p, curr_ctm[dst_fid]))  # noqa: E701
                         dst_counts_new[dst_p] = dst_counts_new.get(dst_p, 0) + 1
                         chain_entry = consumed_fid_origins.get(src_fid)
                         orig_srcs: list[str] = []
@@ -727,6 +741,8 @@ def evaluate_p2_cap(
                                         else: pm.pop((sp, dst_p), None)  # noqa: E701
                                     pool.budget = min(pool.budget, sum(pool.dst_counts.values()))
                         pools[:] = [pool for pool in pools if pool.budget > 0 or any(pool.pairs_by_idx)]
+                lane_churn_fids |= carry_churn_fids
+                lane_churn_titles |= carry_churn_titles
                 for fid in curr_new_fids:
                     if fid in lane_seen_fids:
                         lane_reintro_fids.add(fid)
