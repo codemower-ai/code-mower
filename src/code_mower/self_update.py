@@ -427,10 +427,10 @@ def _summarize_sync_rules_payload(payload: Mapping[str, Any], *, rc: int, check:
     ok, status, error = (False, "error", str(payload.get("message") or payload.get("error") or f"agent rule sync failed (exit code {rc})")) if bad else (True, ("drifted" if needs else "up_to_date") if check else ("dry_run" if dry_run else ("updated" if changed > 0 else "up_to_date")), None)
     return {"schema_version": payload.get("schema"), "ok": ok, "status": status, "dry_run": dry_run, "check": check, "drifted_count": drifted, "hosted_changed_count": hosted_changed, "changed_count": changed, "up_to_date_count": up_to_date, "skipped_count": skipped, "audit_runner_detected": bool(payload.get("audit_runner_detected")), "results": results, **({"update_available": False if bad else needs} if (check or dry_run) else {}), **({"error": error} if error is not None else {})}
 def _cli_venv_root(info: InstallInfo) -> Path | None:
-    return next((p for p in (Path(info.executable).parent, Path(info.executable).parent.parent) if (p / "pyvenv.cfg").is_file()), None) if info.method in {"pip", "uv", "pipx"} else None
-def _cli_lock_ctx(info: InstallInfo, cli_venv: Path, *, timeout_seconds: float) -> Any:
+    return (root if (root := Path(info.executable).parent.parent).parent.is_dir() else None) if info.method in {"uv", "pipx"} else (next((p for p in (Path(info.executable).parent, Path(info.executable).parent.parent) if (p / "pyvenv.cfg").is_file()), None) if info.method == "pip" else None)
+def _cli_lock_ctx(info: InstallInfo, cli_venv: Path, *, timeout_seconds: float, env: Mapping[str, str] | None = None) -> Any:
     from . import runners as _runners
-    return _runners._venv_upgrade_lock(cli_venv, timeout_seconds=timeout_seconds, lock_path=None if info.method == "pip" else (cli_venv.parent / f".{cli_venv.name}.code-mower-upgrade.lock"))
+    return _runners._venv_upgrade_lock(cli_venv, timeout_seconds=timeout_seconds, env=env, tool_lock=info.method in {"uv", "pipx"})
 def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] | None, home: Path | None, post_install_info: InstallInfo | None = None, verify_info: InstallInfo | None = None, run: Callable[..., subprocess.CompletedProcess[str]] | None = None, _pending_out: dict[str, str] | None = None, _lock_stack: ExitStack | None = None, preview_from_version: str | None = None, target_version: str | None = None) -> dict[str, Any]:
     sync_home = _resolve_sync_home(home, env)
     global_cwd, err_rep = (sync_home if (sync_home is not None and sync_home.is_absolute()) else None), (lambda msg, code=None: {"ok": False, "status": "error", "dry_run": dry_run, "check": check, **({"error_code": code} if code else {}), "error": msg})  # noqa: E731
@@ -440,12 +440,11 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
         argv = [post_install_info.executable, "-P", "-c", code, target_version or "", "agent", "sync-rules", "--json"] if post_install_info.method in {"pip", "uv", "pipx"} else _installed_cli_argv(post_install_info, "agent", "sync-rules", "--json")
         if argv is None:
             return err_rep("updated code-mower executable not found for --sync-rules")
-        probe_env, runner_fn = {k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"}, (subprocess.run if run is None else run)
+        probe_env, runner_fn, cli_venv = {k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"}, (subprocess.run if run is None else run), _cli_venv_root(post_install_info)
         probe_env.update({"HOME": str(home), **({"USERPROFILE": str(home)} if os.name == "nt" else {})}) if home is not None else None
-        cli_venv = _cli_venv_root(post_install_info)
         with ExitStack() as tmp_stack:
             try:
-                tmp_stack.enter_context(_cli_lock_ctx(post_install_info, cli_venv, timeout_seconds=30.0)) if cli_venv is not None else None
+                tmp_stack.enter_context(_cli_lock_ctx(post_install_info, cli_venv, timeout_seconds=30.0, env=env)) if cli_venv is not None else None
                 if _pending_out is not None:
                     tmp_cfg, real_sp = str(Path(tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))).resolve()), _agent_sync_rules.resolve_state_path(env=probe_env, home=home)
                     _lock_stack.enter_context(_agent_sync_rules._sync_lock(real_sp.parent / _agent_sync_rules.LOCK_FILENAME)) if _lock_stack is not None else None
@@ -467,8 +466,7 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
     with ExitStack() as sync_stack:
         if not check and not dry_run and verify_info is not None:
             try:
-                if (v_venv := _cli_venv_root(verify_info)) is not None:
-                    sync_stack.enter_context(_cli_lock_ctx(verify_info, v_venv, timeout_seconds=30.0))
+                sync_stack.enter_context(_cli_lock_ctx(verify_info, v_venv, timeout_seconds=30.0, env=env)) if (v_venv := _cli_venv_root(verify_info)) is not None else None
                 if target_version and ((lv := _verify_installed_version(verify_info, run=run, env=env)) is None or _parse_version(lv) != _parse_version(target_version)):
                     return err_rep(f"installed CLI version changed before --sync-rules (expected {target_version}, got {lv or 'unknown'})")
             except (file_locks.FileLockError, OSError) as exc:
@@ -577,14 +575,12 @@ def run_self_update(
     def _run_chained(target: str, *, allow_downgrade: bool, cli_version: str | None = None, post_install: bool = False, cli_changing: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
         rv = _maybe_runner_venv(target=target, check=check, dry_run=dry_run, skip_runner_venv=skip_runner_venv, allow_downgrade=allow_downgrade, run=runner, env=env, home=home, cli_version=cli_version)
         rh = _run_runners_host_stage(host=remote_host, target=target, check=check, dry_run=dry_run, allow_downgrade=allow_downgrade, runners_root=remote_root, runners_venv_path=remote_venv, run=runner, env=env, home=home, cli_version=cli_version) if remote_host is not None else None
-        eff_sr_ver = cli_version if cli_version else target
-        sr = _run_sync_rules_stage(check=check, dry_run=dry_run, env=env, home=home, post_install_info=info if post_install else None, verify_info=None if post_install else info, run=runner, _pending_out=_sync_pending_out, _lock_stack=_sync_lock_stack, preview_from_version=current_version if cli_changing else None, target_version=eff_sr_ver) if sync_rules else None
+        sr = _run_sync_rules_stage(check=check, dry_run=dry_run, env=env, home=home, post_install_info=info if post_install else None, verify_info=None if post_install else info, run=runner, _pending_out=_sync_pending_out, _lock_stack=_sync_lock_stack, preview_from_version=current_version if cli_changing else None, target_version=target if (check or dry_run) else (cli_version or target)) if sync_rules else None
         return rv, sr, rh
 
     def _ver_fail_report(target_v: str, new_v: str | None, msg: str, cmd: list[str] | None) -> dict[str, Any]:
         sr_skip, rh_skip = ({"ok": False, "status": "skipped", "reason": "cli_update_failed"} if sync_rules else None), ({"ok": False, "status": "skipped", "host": remote_host, "target": target_v, "reason": "cli_update_failed"} if remote_host is not None else None)
         return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target_v, new_version=new_v, check_only=False, dry_run=False, command=cmd, verified=False, error=msg, cwd=cwd, sync_rules=sr_skip, runners_host=rh_skip, steps=_build_steps(cli_ok=False, cli_status="verification_failed", current_version=current_version, target_version=target_v, new_version=new_v, cli_error=msg, runner_venv=None, sync_rules=sr_skip, runners_host=rh_skip))
-
     if check:
         target = fetch_pypi_version(validated, opener=opener)
         cur_v, tgt_v = _parse_version(current_version), _parse_version(target)
@@ -599,9 +595,8 @@ def run_self_update(
     if validated is None and _parse_version(current_version) >= _parse_version(target):
         up_ver = current_version
         if not dry_run and sync_rules:
-            up_venv = _cli_venv_root(info)
             try:
-                with (_cli_lock_ctx(info, up_venv, timeout_seconds=30.0) if up_venv is not None else ExitStack()):
+                with (_cli_lock_ctx(info, up_venv, timeout_seconds=30.0, env=env_map) if (up_venv := _cli_venv_root(info)) is not None else ExitStack()):
                     lv = _verify_installed_version(info, run=runner, env=env_map)
             except (file_locks.FileLockError, OSError) as exc:
                 return _ver_fail_report(target, None, f"unable to lock CLI venv for --sync-rules: {exc}", None)
@@ -626,8 +621,8 @@ def run_self_update(
         return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=target, check_only=False, dry_run=True, cli_status="dry_run", cli_avail=True, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=validated is not None)
     cli_venv, live_already, verified = _cli_venv_root(info), None, None
     try:
-        with (_cli_lock_ctx(info, cli_venv, timeout_seconds=INSTALLER_TIMEOUT) if cli_venv is not None else ExitStack()):
-            if cli_venv is not None and validated is None:
+        with (_cli_lock_ctx(info, cli_venv, timeout_seconds=INSTALLER_TIMEOUT, env=env_map) if cli_venv is not None else ExitStack()):
+            if cli_venv is not None and (cli_venv / "pyvenv.cfg").is_file() and validated is None:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
                     raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv}; pass --version {target} to pin explicitly")
                 if _parse_version(lv) >= _parse_version(target):
