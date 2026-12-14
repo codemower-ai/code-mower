@@ -488,6 +488,28 @@ Findings:
             ("needs-codex-audit", "codex-audit-blocked"),
         )
 
+    def test_extract_audit_findings_parses_publication_json_and_fails_closed(self) -> None:
+        import base64
+        import hashlib
+        from code_mower import audit_labeler_lib
+
+        fid1, fid2 = "codex:1234567890abcdef1234", "codex:fedcba09876543210000"
+        base_pub = {"schema": "code_mower.auditPublication.v1", "lane": "codex", "verdict": "BLOCKED", "findings_total": 2, "findings_truncated": False, "findings": [{"finding_id": fid1, "severity": "P2", "file": "src/a.py", "line": 42, "title": "Sanitized title"}, {"finding_id": fid2, "severity": "P3", "file": "src/b.py", "line": 0, "title": "Advisory note"}]}
+        body = f"## Codex audit\nHead SHA: `{HEAD_SHA}`\n<!-- CODE_MOWER_AUDIT_PUBLICATION: {json.dumps(base_pub, sort_keys=True)} -->\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->\n"
+        rec, f1_rec = decisions.DecisionRecord(id="D-1295", scope="finding", resolves="", by="owner", finding_id=fid1), decisions.DecisionRecord(id="D-F1", scope="finding", resolves="", by="owner", finding_id="F1")
+        lane_entry = {"id": "codex", "author_lane": "codex", "done": "codex-audit-done", "blocked": "codex-audit-blocked", "decision_coverage": True}
+        self.assertEqual(([(f.severity, f.location, f.finding_id, f.lane) for f in decisions.extract_audit_findings(body, lane="codex")], decisions.audit_blockers_are_decision_covered(body, (rec,), lane="codex"), decisions.decision_covered_blocker_ids(body, (rec,), lane="codex"), decisions.audit_blockers_are_decision_covered(body, (rec,), lane="claude"), audit_labeler_lib.terminal_audit_trailer_verdict(lane_entry, body, decisions=(rec,))), ([("P2", "src/a.py:42", fid1, "codex"), ("P3", "src/b.py", fid2, "codex")], True, ("D-1295",), False, "done"))
+        def _env(d: dict) -> str:
+            return f"{base64.urlsafe_b64encode(r := json.dumps(d).encode()).decode()}.{hashlib.sha256(r).hexdigest()}"
+        inc_env, dg_env = _env({"findings_complete": False}), _env({"lane": "codex", "verdict": "BLOCKED", "findings_complete": True, "blocker_severities": ["P2"], "finding_ids": [fid1]})
+        for bad in ({**base_pub, "verdict": "PASS"}, {**base_pub, "findings_truncated": True}, {**base_pub, "findings_total": 3}, {**base_pub, "verdict": ["BLOCKED"]}, {**base_pub, "delta_envelope": inc_env}, {**base_pub, "delta_envelope": dg_env}, {k: v for k, v in base_pub.items() if k not in {"findings", "findings_total", "findings_truncated"}}, {**base_pub, "findings": [{**base_pub["findings"][0], "finding_id": "F1"}], "findings_total": 1}, {**base_pub, "findings": [{**base_pub["findings"][0], "finding_id": "claude:1234567890abcdef1234"}], "findings_total": 1}, {**base_pub, "findings": [base_pub["findings"][0], base_pub["findings"][0]]}, {**base_pub, "findings": [{**base_pub["findings"][0], "line": -1}], "findings_total": 1}, {**base_pub, "findings": [{**base_pub["findings"][0], "line": True}], "findings_total": 1}):
+            self.assertEqual((decisions.extract_audit_findings(b := f"<!-- CODE_MOWER_AUDIT_PUBLICATION: {json.dumps(bad)} -->", lane="codex"), decisions.audit_blockers_are_decision_covered(b, (rec, f1_rec), lane="codex")), ((), False))
+        topic_sanitized = decisions.DecisionRecord(id="D-TOP", scope="topic", resolves="Sanitized title", by="owner")
+        dup_key = '<!-- CODE_MOWER_AUDIT_PUBLICATION: {"schema":"code_mower.auditPublication.v1","lane":"codex","verdict":"BLOCKED","findings":[],"findings":[]} -->'
+        adv_f2 = f'<!-- CODE_MOWER_AUDIT_PUBLICATION: {json.dumps({**base_pub, "findings": [base_pub["findings"][0], {**base_pub["findings"][1], "finding_id": "F2"}]})} -->'
+        solo_body = f'<!-- CODE_MOWER_AUDIT_PUBLICATION: {json.dumps({**base_pub, "delta_envelope": _env({"lane": "codex", "verdict": "BLOCKED", "findings_complete": True, "blocker_severities": ["P0", "P1"], "finding_ids": [fid1]}), "findings": [{**base_pub["findings"][0], "severity": "P1"}, {**base_pub["findings"][1], "severity": "P2", "finding_id": "F2"}]})} -->'
+        self.assertEqual((decisions.audit_blockers_are_decision_covered(body, (topic_sanitized,), lane="codex"), decisions.extract_audit_findings(dup_key, lane="codex"), decisions.extract_audit_findings(body + _structured_audit_body(lane="codex", title="Other", file_path="src/x.py"), lane="codex"), decisions.audit_blockers_are_decision_covered(adv_f2, (rec,), lane="codex"), decisions.audit_blockers_are_decision_covered(solo_body, (rec,), lane="codex")), (False, (), (), True, True))
+
 
 if __name__ == "__main__":
     unittest.main()
