@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -13,12 +14,13 @@ from typing import Any, Callable, Collection, Mapping, Sequence
 
 from . import audit_labeler_lib, audit_publication, decisions as cm_decisions
 from .p2_cap import AuditRoundRecord, P2_CAP_GRADUATION_MARKER_PREFIX, P2FollowupFinding, _FULL_SHA_RE, _parse_timestamp, evaluate_p2_cap
-from .p2_graduation import CommandRunner, GhP2GraduationIO, P2GraduationIO, _check_int, _check_repo, _check_sha, _default_runner, _normalize_trusted_authors, _truncate_desc, execute_p2_graduation
+from .p2_graduation import CommandRunner, FollowupIssueComment, GhP2GraduationIO, P2_OWNER_CHECKIN_MARKER_PREFIX, P2GraduationIO, _check_int, _check_repo, _check_sha, _default_runner, _normalize_trusted_authors, _truncate_desc, execute_p2_graduation, format_p2_owner_checkin_comment
 
 try:
-    from .config import DEFAULT_P2_FOLLOWUP_ISSUE, DEFAULT_P2_LIMIT_REQUIRE_OWNER, P2CapConfig, effective_blocker_severities_from_config, p2_cap_config_from_config, parse_p2_followup_issue, parse_p2_limit_require_owner, parse_p2_round_limit
+    from .config import DEFAULT_P2_FOLLOWUP_ISSUE, DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_PROTECTED_PATHS, P2CapConfig, effective_blocker_severities_from_config, matched_protected_paths, p2_cap_config_from_config, parse_p2_followup_issue, parse_p2_limit_require_owner, parse_p2_round_limit, parse_protected_paths
 except ImportError:  # pragma: no cover - standalone tools/ copy fallback
     DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = False, "auto"
+    DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".github/workflows/", "code-mower.yml", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".code-mower/")
     _POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
     _PROFILE_BLOCKERS = {"solo": frozenset({"P0", "P1"}), "team": frozenset({"P0", "P1", "P2"}), "regulated": frozenset({"P0", "P1", "P2"})}
     def effective_blocker_severities_from_config(
@@ -58,6 +60,7 @@ except ImportError:  # pragma: no cover - standalone tools/ copy fallback
         p2_round_limit: int | None = 6
         p2_limit_require_owner: bool = False
         p2_followup_issue: str | int = "auto"
+        protected_paths: tuple[str, ...] = DEFAULT_PROTECTED_PATHS
     def parse_p2_round_limit(raw: Any, *, field_name: str = "audit.p2_round_limit") -> int | None:
         if raw is None:
             return None
@@ -78,11 +81,20 @@ except ImportError:  # pragma: no cover - standalone tools/ copy fallback
         if isinstance(raw, str) and _POS_INT_RE.fullmatch(raw):
             return int(raw, 10)
         raise ValueError(f"{field_name} must be 'auto' or a positive integer issue number")
+    def parse_protected_paths(raw: Any, *, field_name: str = "audit.protected_paths") -> tuple[str, ...]:
+        if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, (list, tuple)) or any(not isinstance(x, str) or not x or x != x.strip() or "\\" in x or x.startswith("/") or "//" in x or any(ord(c) < 32 or ord(c) == 127 or c in "*?[]" for c in x) or not (b := x[:-1] if x.endswith("/") else x) or any(s in {"", ".", ".."} for s in b.split("/")) for x in raw):
+            raise ValueError(f"{field_name} must be a list of relative POSIX paths")
+        return tuple(dict.fromkeys(raw))
+    def matched_protected_paths(changed_paths: Sequence[str], protected_paths: Sequence[str] = DEFAULT_PROTECTED_PATHS) -> tuple[str, ...]:
+        rules = parse_protected_paths(tuple(protected_paths), field_name="protected_paths")
+        if any(not isinstance(p, str) or not p or p != p.strip() or "\\" in p or p.startswith("/") or p.endswith("/") or "//" in p or any(ord(c) < 32 or ord(c) == 127 for c in p) or any(s in {"", ".", ".."} for s in p.split("/")) for p in changed_paths):
+            raise ValueError("invalid changed path")
+        return tuple(sorted({p for p in changed_paths if any((p.casefold().startswith(rcf) or p.casefold() == rcf.rstrip("/")) if (rcf := r.casefold()).endswith("/") else (p.casefold() == rcf or p.casefold().startswith(f"{rcf}/")) for r in rules)}))
     def p2_cap_config_from_config(config: Mapping[str, Any]) -> P2CapConfig:
         raw_audit = config.get("audit") or {}
         if not isinstance(raw_audit, Mapping):
             raise ValueError("audit must be a mapping")
-        return P2CapConfig(parse_p2_round_limit(raw_audit["p2_round_limit"]) if "p2_round_limit" in raw_audit else 6, parse_p2_limit_require_owner(raw_audit["p2_limit_require_owner"]) if "p2_limit_require_owner" in raw_audit else False, parse_p2_followup_issue(raw_audit["p2_followup_issue"]) if "p2_followup_issue" in raw_audit else "auto")
+        return P2CapConfig(parse_p2_round_limit(raw_audit["p2_round_limit"]) if "p2_round_limit" in raw_audit else 6, parse_p2_limit_require_owner(raw_audit["p2_limit_require_owner"]) if "p2_limit_require_owner" in raw_audit else False, parse_p2_followup_issue(raw_audit["p2_followup_issue"]) if "p2_followup_issue" in raw_audit else "auto", parse_protected_paths(raw_audit["protected_paths"]) if "protected_paths" in raw_audit else DEFAULT_PROTECTED_PATHS)
 
 P2_CAP_OWNER_DECISION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_OWNER_DECISION:"
 _GATE_WORKFLOW_BASENAMES = frozenset({"code-mower-gate.yml", "code-mower-gate.yaml", "code-mower-gate-reusable.yml", "code-mower-gate-reusable.yaml", "code-mower.yml", "code-mower.yaml"})
@@ -178,7 +190,25 @@ def _normalize_ci_workflows(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
-def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] | None = ()) -> str:
+_UNSUPPORTED_BRANCH_GLOB_CHARS = frozenset("?[]+\\")
+
+
+def _gha_branches_match(patterns: Sequence[str], target_branch: str) -> bool:
+    matched = False
+    for raw in patterns:
+        neg, pat = raw.startswith("!"), raw[1:] if raw.startswith("!") else raw
+        if pat and re.fullmatch(".*".join(re.escape(s).replace(r"\*", "[^/]*") for s in pat.split("**")), target_branch):
+            matched = not neg
+    return matched
+
+
+def _normalize_ci_default_branches(raw: Any) -> tuple[str, ...]:
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence) or not raw or any(not isinstance(x, str) or not x.strip() or x != x.strip() or len(x) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in x) for x in raw):
+        raise ValueError("ci_default_branches must be a non-empty list of branch names")
+    return tuple(dict.fromkeys(raw))
+
+
+def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] | None = None, ci_default_branches: Sequence[str] | None = None) -> str:
     """Serialize validated P2-cap gate configuration for workflow env injection."""
     cfg = p2_cap_config_from_config(config)
     effective_limit = None if "P2" not in effective_blocker_severities_from_config(config) else cfg.p2_round_limit
@@ -186,6 +216,10 @@ def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: 
     payload: dict[str, Any] = {"owner_decision_label": lbl, "p2_followup_issue": cfg.p2_followup_issue, "p2_limit_require_owner": cfg.p2_limit_require_owner, "p2_round_limit": effective_limit}
     if effective_limit is not None and ci_workflows is not None:
         payload["ci_workflows"] = list(_normalize_ci_workflows(ci_workflows))
+    if effective_limit is not None and ci_default_branches:
+        payload["ci_default_branches"] = list(_normalize_ci_default_branches(ci_default_branches))
+    if effective_limit is not None and cfg.protected_paths != DEFAULT_PROTECTED_PATHS:
+        payload["protected_paths"] = list(cfg.protected_paths)
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
@@ -200,8 +234,11 @@ def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig,
         limit = parse_p2_round_limit(data["p2_round_limit"])
         req_owner = parse_p2_limit_require_owner(data["p2_limit_require_owner"]) if "p2_limit_require_owner" in data else DEFAULT_P2_LIMIT_REQUIRE_OWNER
         followup = parse_p2_followup_issue(data["p2_followup_issue"]) if "p2_followup_issue" in data else DEFAULT_P2_FOLLOWUP_ISSUE
+        prot_paths = parse_protected_paths(data["protected_paths"]) if "protected_paths" in data else DEFAULT_PROTECTED_PATHS
         ci_wfs = _normalize_ci_workflows(data["ci_workflows"]) if "ci_workflows" in data else None
-        return P2CapConfig(limit, req_owner, followup), (_check_owner_label(raw_lbl) if raw_lbl else ""), ci_wfs
+        if "ci_default_branches" in data:
+            _normalize_ci_default_branches(data["ci_default_branches"])
+        return P2CapConfig(limit, req_owner, followup, prot_paths), (_check_owner_label(raw_lbl) if raw_lbl else ""), ci_wfs
     except (ValueError, TypeError, json.JSONDecodeError):
         return None
 
@@ -351,9 +388,12 @@ def _workflow_run_key(run: Mapping[str, Any], idx: int) -> str:
     return f"run:{rid if rid is not None else idx}"
 
 
-def _run_matches_pr(run: Mapping[str, Any], pr_num: int) -> bool:
-    prs = run.get("pull_requests")
-    return isinstance(prs, list) and any(isinstance(p, Mapping) and _non_bool_int(p.get("number")) == pr_num for p in prs)
+def _run_matches_pr(run: Mapping[str, Any], pr_num: int, *, expected_base_ref: str | None = None) -> bool:
+    prs, want = run.get("pull_requests"), str(expected_base_ref or "").strip()
+    return isinstance(prs, list) and any(
+        isinstance(p, Mapping) and _non_bool_int(p.get("number")) == pr_num and (not want or (isinstance(p.get("base"), Mapping) and str(p["base"].get("ref") or "").strip() == want))
+        for p in prs
+    )
 
 
 def _run_is_other_pr(run: Mapping[str, Any], pr_num: int) -> bool:
@@ -461,7 +501,7 @@ def _is_non_ci_code_mower_workflow(run: Mapping[str, Any], expected_wfs: Collect
     return _is_auxiliary_code_mower_workflow_filename(raw_path)
 
 
-def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
+def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", ci_workflows: Sequence[str] | None = None, expected_base_ref: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
     slug, target_sha = _check_repo(repo), _check_sha(sha)
     if pr_number is None:
         return False
@@ -544,11 +584,10 @@ def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, ga
         and isinstance(cs := c.get("check_suite"), Mapping)
         and (sid := _non_bool_int(cs.get("id"))) is not None
     }
+    pr_latest = _latest_by_key([r for r in non_gate_runs if str(r.get("event") or "").strip().lower() == "pull_request" and _run_matches_pr(r, target_pr, expected_base_ref=expected_base_ref)], _workflow_run_key)
     pr_ok_runs = [
-        r for r in latest_runs.values()
+        r for r in pr_latest.values()
         if str(r.get("conclusion") or "").lower() == "success"
-        and str(r.get("event") or "").strip().lower() == "pull_request"
-        and _run_matches_pr(r, target_pr)
         and (sid := _non_bool_int(r.get("check_suite_id"))) is not None
         and sid in success_actions_suites
     ]
@@ -587,10 +626,67 @@ def _resolve_posting_actor_login(*, app_token_active: bool = False, app_slug: st
     return f"{norm}[bot]" if viewer.get("__typename") == "Bot" and not norm.lower().endswith("[bot]") else norm
 
 
-def _gh_post_pr_comment(repo: str, pr_number: int, body: str, *, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> None:
+_PR_FILES_TRUNCATION_LIMIT = 3000
+_CHECKIN_SHA_RE = re.compile(re.escape(P2_OWNER_CHECKIN_MARKER_PREFIX) + r" head_sha=([0-9a-f]{40}) -->")
+
+
+def _json_or_none(raw: str | None) -> Any:
+    try:
+        return json.loads(raw or "")
+    except json.JSONDecodeError:
+        return None
+
+def _extract_file_paths(items: Sequence[Any]) -> tuple[str, ...] | None:
+    return None if any(not isinstance(it, Mapping) or not isinstance(it.get("filename"), str) or not it["filename"].strip() for it in items) else tuple(sorted({fn.strip() for it in items for k in ("filename", "previous_filename") if isinstance(fn := it.get(k), str) and fn.strip()}))
+
+def _gh_fetch_pr_refs(repo: str, pr_number: int, *, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> tuple[str, str, str] | None:
+    slug, num, run_cmd = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), (runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None))
+    if (hp := run_cmd([gh_bin, "api", f"repos/{slug}/pulls/{num}"], None, timeout)).returncode != 0 or not isinstance(hd := _json_or_none(hp.stdout), Mapping):
+        return None
+    h_sha, b_sha, b_ref = str(((hd.get("head") or {}).get("sha")) or "").strip().lower(), str(((hd.get("base") or {}).get("sha")) or "").strip().lower(), str(((hd.get("base") or {}).get("ref")) or "").strip()
+    return (h_sha, b_sha, b_ref) if _FULL_SHA_RE.fullmatch(h_sha) and _FULL_SHA_RE.fullmatch(b_sha) else None
+
+def _gh_list_pr_files(repo: str, pr_number: int, *, head_sha: str | None = None, base_sha: str | None = None, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> tuple[str, ...] | None:
+    slug, num, target_sha, b_sha = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), (_check_sha(head_sha) if head_sha else None), (_check_sha(base_sha, name="base_sha") if base_sha else None)
+    if b_sha and target_sha and (cmp_p := runner([gh_bin, "api", f"repos/{slug}/compare/{b_sha}...{target_sha}"], None, timeout)).returncode == 0 and isinstance(cmp_d := _json_or_none(cmp_p.stdout), Mapping) and isinstance(files := cmp_d.get("files"), list) and len(files) < _COMPARE_FILES_TRUNCATION_LIMIT:
+        return _extract_file_paths(files)
+    pre_refs = _gh_fetch_pr_refs(slug, num, gh_bin=gh_bin, runner=runner, timeout=timeout) if target_sha else None
+    if (target_sha and (pre_refs is None or pre_refs[0] != target_sha or (b_sha and pre_refs[1] != b_sha))) or (proc := runner([gh_bin, "api", "--paginate", "--slurp", f"repos/{slug}/pulls/{num}/files?per_page=100"], None, timeout)).returncode != 0 or not isinstance(raw := _json_or_none(proc.stdout), list):
+        return None
+    items = [e for page in raw for e in (page if isinstance(page, list) else [page])]
+    return None if len(items) >= _PR_FILES_TRUNCATION_LIMIT or (target_sha and ((post_refs := _gh_fetch_pr_refs(slug, num, gh_bin=gh_bin, runner=runner, timeout=timeout)) is None or post_refs[:2] != pre_refs[:2])) else _extract_file_paths(items)  # type: ignore[index]
+
+def is_bot_p2_checkin_hold(comments: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, Any]], *, head_sha: str, needs_owner_label: str, owner_decision_label: str, labels: Collection[str], trusted_authors: Collection[str]) -> tuple[bool, bool]:
+    if not needs_owner_label or needs_owner_label not in labels or not owner_decision_label or owner_decision_label not in labels or not (trusted_set := _normalize_trusted_authors(trusted_authors)) or not _FULL_SHA_RE.fullmatch(target_sha := head_sha.strip().lower()):
+        return False, False
+    lbl_evs = [(str(ev.get("event") or ""), _parse_timestamp(str(ev.get("created_at") or ev.get("createdAt") or "")), str(((ev.get("actor") or {}).get("login")) or "").strip().lower()) for ev in events if isinstance(ev, Mapping) and str(((ev.get("label") or {}).get("name")) or "") == needs_owner_label]
+    last_lbl_actor, last_lbl_ts = next(((act, ts) for en, ts, act in reversed(lbl_evs) if en == "labeled"), ("", (0, 0.0)))
+    last_unlbl_ts = max((ts for en, ts, _ in lbl_evs if en == "unlabeled" and ts[0] == 1), default=(0, 0.0))
+    checkins = [(ts[1], sha) for c in comments if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() in trusted_set and (ts := _parse_timestamp(str(c.get("created_at") or c.get("createdAt") or "")))[0] == 1 for sha in _CHECKIN_SHA_RE.findall(str(c.get("body") or ""))]
+    return (False, False) if last_lbl_actor not in trusted_set or last_lbl_ts[0] != 1 or not checkins or not any((last_unlbl_ts[0] != 1 or ts > last_unlbl_ts[1]) and last_lbl_ts[1] >= ts for ts, _ in checkins) else (True, max(checkins, key=lambda x: x[0])[1] == target_sha)
+
+def _gh_list_issue_events(repo: str, pr_number: int, *, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> list[Mapping[str, Any]] | None:
+    slug, num, run_cmd = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), (runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None))
+    return None if (p := run_cmd([gh_bin, "api", "--paginate", "--slurp", f"repos/{slug}/issues/{num}/events?per_page=100"], None, timeout)).returncode != 0 or not isinstance(raw := _json_or_none(p.stdout), list) else [e for pg in raw for e in (pg if isinstance(pg, list) else [pg]) if isinstance(e, Mapping)]
+
+def _unapplied_checkin_labels(missing: Sequence[str], *, comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], events: Sequence[Mapping[str, Any]] | None, head_sha: str, trusted_authors: Collection[str], list_fn: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None, fetch_live_events: bool = False, repo_slug: str = "", pr_num: int = 0) -> list[str]:
+    marker = f"{P2_OWNER_CHECKIN_MARKER_PREFIX} head_sha={head_sha} -->"
+    if not missing or not (tset := _normalize_trusted_authors(trusted_authors)):
+        return []
+    def _ts_from(items: Sequence[Mapping[str, Any] | FollowupIssueComment | str]) -> list[float]:
+        return [ts[1] for c in items for author, body, raw_ts in [((c.author.strip().lower(), c.body, c.created_at) if isinstance(c, FollowupIssueComment) else (str(((c.get("user") or {}).get("login")) or "").strip().lower(), str(c.get("body") or ""), str(c.get("created_at") or c.get("createdAt") or "")) if isinstance(c, Mapping) else ("", "", ""))] if author in tset and marker in body and (ts := _parse_timestamp(raw_ts))[0] == 1]
+    c_ts, eff_events = _ts_from(comments), events
+    if not c_ts and list_fn is not None and (c_ts := _ts_from(list_fn(repo_slug, pr_num))) and fetch_live_events:
+        eff_events = _gh_list_issue_events(repo_slug, pr_num)
+    return [] if not c_ts or eff_events is None else [lbl for lbl in missing if not any(isinstance(ev, Mapping) and str(ev.get("event") or "") in {"labeled", "unlabeled"} and str(((ev.get("label") or {}).get("name")) or "") == lbl and ((ets := _parse_timestamp(str(ev.get("created_at") or ev.get("createdAt") or "")))[0] != 1 or ets[1] >= min(c_ts)) for ev in eff_events)]
+
+
+def _gh_post_pr_comment(repo: str, pr_number: int, body: str, *, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> int | None:
     slug, num = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1)
     if (p := runner([gh_bin, "api", "-X", "POST", f"repos/{slug}/issues/{num}/comments", "--input", "-"], json.dumps({"body": body}), timeout)).returncode != 0:
         raise RuntimeError(f"gh api pr comment failed (exit {p.returncode})")
+    cid = data.get("id") if isinstance(data := _json_or_none(p.stdout or "{}"), Mapping) else None
+    return cid if isinstance(cid, int) and not isinstance(cid, bool) and cid >= 1 else None
 
 
 def _gh_add_pr_label(repo: str, pr_number: int, label: str, *, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> None:
@@ -599,25 +695,28 @@ def _gh_add_pr_label(repo: str, pr_number: int, label: str, *, gh_bin: str = "gh
         raise RuntimeError(f"gh api pr label failed (exit {p.returncode})")
 
 
-def _pr_comment_already_posted(comments: Sequence[Mapping[str, Any]], *, head_sha: str, marker_prefix: str, trusted_authors: Collection[str], followup_issue_ref: str | None = None) -> bool:
+def _matching_pr_comments(comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], *, head_sha: str, marker_prefix: str, trusted_authors: Collection[str], followup_issue_ref: str | None = None) -> list[int | None]:
     if not (trusted_set := _normalize_trusted_authors(trusted_authors)):
-        return False
-    for comment in comments:
-        if not isinstance(comment, Mapping):
-            continue
-        author, body = str(((comment.get("user") or {}).get("login")) or "").strip().lower(), str(comment.get("body") or "")
-        if author not in trusted_set or marker_prefix not in body:
-            continue
-        if marker_prefix == P2_CAP_GRADUATION_MARKER_PREFIX:
-            try:
-                pl = json.loads(body.split(marker_prefix, 1)[1].split(" -->", 1)[0].strip())
-            except json.JSONDecodeError:
-                continue
-            if isinstance(pl, Mapping) and pl.get("head_sha") == head_sha and (followup_issue_ref is None or pl.get("followup_issue") == followup_issue_ref):
-                return True
-        elif f"{marker_prefix} head_sha={head_sha} -->" in body:
-            return True
-    return False
+        return []
+    entries = [((c.author.strip().lower(), c.body, c.comment_id) if isinstance(c, FollowupIssueComment) else (str(((c.get("user") or {}).get("login")) or "").strip().lower(), str(c.get("body") or ""), raw_cid if (raw_cid := _non_bool_int(c.get("id"))) is not None and raw_cid >= 1 else None)) for c in comments if isinstance(c, (FollowupIssueComment, Mapping))]
+    return [cid for author, body, cid in entries if author in trusted_set and marker_prefix in body and ((isinstance(pl := _json_or_none(body.split(marker_prefix, 1)[1].split(" -->", 1)[0].strip()), Mapping) and pl.get("head_sha") == head_sha and (followup_issue_ref is None or pl.get("followup_issue") == followup_issue_ref)) if marker_prefix == P2_CAP_GRADUATION_MARKER_PREFIX else f"{marker_prefix} head_sha={head_sha} -->" in body)]
+
+def _pr_comment_already_posted(comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], *, head_sha: str, marker_prefix: str, trusted_authors: Collection[str], followup_issue_ref: str | None = None) -> bool:
+    return bool(_matching_pr_comments(comments, head_sha=head_sha, marker_prefix=marker_prefix, trusted_authors=trusted_authors, followup_issue_ref=followup_issue_ref))
+
+def _post_pr_comment_idempotent(*, repo_slug: str, pr_num: int, body: str, comments: Sequence[Mapping[str, Any]], head_sha: str, marker_prefix: str, trusted_authors: Collection[str], post_fn: Callable[[str, int, str], int | None], list_fn: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None, delete_fn: Callable[[str, int], None] | None = None, followup_issue_ref: str | None = None) -> tuple[bool, int | None]:
+    kw = {"head_sha": head_sha, "marker_prefix": marker_prefix, "trusted_authors": trusted_authors, "followup_issue_ref": followup_issue_ref}
+    if _pr_comment_already_posted(comments, **kw) or (list_fn is not None and _pr_comment_already_posted(list_fn(repo_slug, pr_num), **kw)):
+        return False, None
+    posted_id = post_fn(repo_slug, pr_num, body)
+    valid_id = posted_id if isinstance(posted_id, int) and not isinstance(posted_id, bool) and posted_id >= 1 else None
+    if valid_id is not None and list_fn is not None and delete_fn is not None:
+        with contextlib.suppress(Exception):
+            winner_ids = [cid for cid in _matching_pr_comments(list_fn(repo_slug, pr_num), **kw) if isinstance(cid, int) and cid >= 1]
+            if winner_ids and min(winner_ids) < valid_id:
+                delete_fn(repo_slug, valid_id)
+                return False, None
+    return True, valid_id
 
 
 def evaluate_and_graduate_from_gate(
@@ -626,17 +725,29 @@ def evaluate_and_graduate_from_gate(
     p2_cap_json: str | Mapping[str, Any] | None, decision_authorities: Sequence[str] = (), current_verdict_comment_ids: Mapping[str, int] | None = None,
     gate_context: str = "code-mower/gate", io: P2GraduationIO | None = None,
     compare_heads: Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None = None,
-    check_ci_passed: Callable[[str, str], bool] | None = None, post_pr_comment: Callable[[str, int, str], None] | None = None,
+    check_ci_passed: Callable[[str, str], bool] | None = None, post_pr_comment: Callable[[str, int, str], int | None] | None = None,
     add_pr_label: Callable[[str, int, str], None] | None = None, followup_trusted_authors: Collection[str] | None = None,
     posting_actor_login: str | None = None, app_token_active: bool | None = None, lock_path: str | Path | None = None,
+    needs_owner_label: str | None = None, gate_override_label: str | None = None, pr_changed_files: Sequence[str] | None = None,
+    fetch_pr_files: Callable[[str, int], Sequence[str] | None] | None = None, list_pr_comments: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None,
+    delete_pr_comment: Callable[[str, int], None] | None = None, pr_base_sha: str | None = None, pr_base_ref: str | None = None, events: Sequence[Mapping[str, Any]] | None = None,
 ) -> P2GateDecision | None:
     """Evaluate P2-cap eligibility from live gate state and execute graduation fail-closed."""
     if (parsed := parse_p2_cap_json(p2_cap_json)) is None or parsed[0].p2_round_limit is None:
         return None
     cfg, owner_decision_label, ci_workflows = parsed
     try:
+        raw_p2_obj = json.loads(p2_cap_json) if isinstance(p2_cap_json, str) else p2_cap_json
+        ci_default_branches = _normalize_ci_default_branches(raw_p2_obj["ci_default_branches"]) if isinstance(raw_p2_obj, Mapping) and "ci_default_branches" in raw_p2_obj else ()
         repo_slug, pr_num, target_sha = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), _check_sha(head_sha)
-    except ValueError:
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
+    resolved_base_sha, resolved_base_ref = pr_base_sha, pr_base_ref
+    if not resolved_base_ref and check_ci_passed is None:
+        if (pr_refs := _gh_fetch_pr_refs(repo_slug, pr_num)) is None or pr_refs[0] != target_sha:
+            return None
+        resolved_base_sha, resolved_base_ref = resolved_base_sha or pr_refs[1], pr_refs[2]
+    if ci_default_branches and ((resolved_base_ref and resolved_base_ref not in ci_default_branches) or (not resolved_base_ref and check_ci_passed is None)):
         return None
     decisions, raw_entries = cm_decisions.collect_decision_records_from_comments(comments, authorities=decision_authorities), []
     for idx, comment in enumerate(comments):
@@ -677,7 +788,7 @@ def evaluate_and_graduate_from_gate(
     ordered_shas = [sha for sha, _ in sorted(head_first.items(), key=lambda kv: kv[1][0])]
     if target_sha not in ordered_shas or len(ordered_shas := ordered_shas[: ordered_shas.index(target_sha) + 1]) < cfg.p2_round_limit:
         return None
-    compare_fn, ci_fn = compare_heads or _gh_compare_heads, check_ci_passed or (lambda r, s: _gh_check_ci_passed(r, s, pr_number=pr_num, gate_context=gate_context, ci_workflows=ci_workflows))
+    compare_fn, ci_fn = compare_heads or _gh_compare_heads, check_ci_passed or (lambda r, s: _gh_check_ci_passed(r, s, pr_number=pr_num, gate_context=gate_context, ci_workflows=ci_workflows, expected_base_ref=resolved_base_ref))
     diff_by_sha: dict[str, tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = {ordered_shas[0]: ((), ())}
     reset_idx = 0
     for idx in range(1, len(ordered_shas)):
@@ -716,18 +827,47 @@ def evaluate_and_graduate_from_gate(
         trusted_grad_authors = (actor,) if actor else ()
     if not _normalize_trusted_authors(trusted_grad_authors):
         return None
+    grad_io = io if io is not None else GhP2GraduationIO()
+    post_fn: Callable[[str, int, str], int | None] = post_pr_comment if post_pr_comment is not None else grad_io.post_issue_comment
+    list_fn: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = list_pr_comments if list_pr_comments is not None else (grad_io.list_issue_comments if post_pr_comment is None else None)
+    del_fn: Callable[[str, int], None] | None = delete_pr_comment if delete_pr_comment is not None else (getattr(grad_io, "delete_issue_comment", None) if post_pr_comment is None else None)
+    label_fn = add_pr_label or _gh_add_pr_label
+
+    if not (pr_files := pr_changed_files if pr_changed_files is not None else (fetch_pr_files(repo_slug, pr_num) if fetch_pr_files is not None else _gh_list_pr_files(repo_slug, pr_num, head_sha=target_sha, base_sha=resolved_base_sha)) if cfg.protected_paths else ()):
+        if cfg.protected_paths and pr_files is None:
+            return None
+    try:
+        matched_protected = matched_protected_paths(pr_files, cfg.protected_paths) if cfg.protected_paths else ()
+    except ValueError:
+        return None
+    def _refs_state() -> str:
+        if check_ci_passed is not None or not resolved_base_ref:
+            return "ok"
+        return "error" if (lr := _gh_fetch_pr_refs(repo_slug, pr_num)) is None else ("ok" if lr[0] == target_sha and lr[2] == resolved_base_ref and (not resolved_base_sha or lr[1] == resolved_base_sha) else "stale")
+    stale_dec = P2GateDecision("skip", "PR head or base changed", "stale_refs", None, evaluation.counted_rounds, evaluation.limit)
+    if (rs := _refs_state()) != "ok":
+        return stale_dec if rs == "stale" else None
+    if matched_protected:
+        od_lbl, no_lbl = _check_owner_label(owner_decision_label or "owner-decision"), (_check_owner_label(needs_owner_label.strip()) if isinstance(needs_owner_label, str) and needs_owner_label.strip() else "")
+        ov_lbl = _check_owner_label(raw_ov.strip()) if isinstance(raw_ov := (os.environ.get("CODE_MOWER_GATE_OVERRIDE_LABEL", "gate:override") if gate_override_label is None else gate_override_label), str) and raw_ov.strip() else ""
+        checkin_body = format_p2_owner_checkin_comment(repo_slug=repo_slug, pr_number=pr_num, head_sha=target_sha, evaluation=evaluation, protected_paths=matched_protected, owner_decision_label=od_lbl, needs_owner_label=no_lbl, gate_override_label=ov_lbl)
+        posted_new, _ = _post_pr_comment_idempotent(repo_slug=repo_slug, pr_num=pr_num, body=checkin_body, comments=comments, head_sha=target_sha, marker_prefix=P2_OWNER_CHECKIN_MARKER_PREFIX, trusted_authors=trusted_grad_authors, post_fn=post_fn, list_fn=list_fn, delete_fn=del_fn)
+        missing_lbls = [x for x in dict.fromkeys((od_lbl, no_lbl)) if x and x not in labels]
+        for lbl in (missing_lbls if posted_new else _unapplied_checkin_labels(missing_lbls, comments=comments, events=events, head_sha=target_sha, trusted_authors=trusted_grad_authors, list_fn=list_fn, fetch_live_events=(list_pr_comments is None and post_pr_comment is None), repo_slug=repo_slug, pr_num=pr_num)):
+            label_fn(repo_slug, pr_num, lbl)
+        return P2GateDecision("pending", _truncate_desc(f"P2 cap {evaluation.counted_rounds}/{evaluation.limit} reached on protected path; owner check-in required"), "owner_checkin_needed", None, evaluation.counted_rounds, evaluation.limit)
+
     current_findings = tuple({it.finding_id: it for lid in sorted(required_ids) for it in current_latest[lid][1][8]}.values())
-    grad_io, post_fn, label_fn = io if io is not None else GhP2GraduationIO(), post_pr_comment or _gh_post_pr_comment, add_pr_label or _gh_add_pr_label
     result = execute_p2_graduation(evaluation, repo=repo_slug, pr_number=pr_num, head_sha=target_sha, followup_issue_config=cfg.p2_followup_issue, io=grad_io, findings=current_findings, trusted_authors=trusted_grad_authors, lock_path=lock_path)
     if result.action == "graduated" and result.followup_issue_number is not None:
-        if not _pr_comment_already_posted(comments, head_sha=target_sha, marker_prefix=P2_CAP_GRADUATION_MARKER_PREFIX, trusted_authors=trusted_grad_authors, followup_issue_ref=result.followup_issue_ref):
-            post_fn(repo_slug, pr_num, result.graduation_comment_body)
+        if (rs2 := _refs_state()) != "ok":
+            return stale_dec if rs2 == "stale" else None
+        _post_pr_comment_idempotent(repo_slug=repo_slug, pr_num=pr_num, body=result.graduation_comment_body, comments=comments, head_sha=target_sha, marker_prefix=P2_CAP_GRADUATION_MARKER_PREFIX, trusted_authors=trusted_grad_authors, post_fn=post_fn, list_fn=list_fn, delete_fn=del_fn, followup_issue_ref=result.followup_issue_ref)
         return P2GateDecision("success", _truncate_desc(f"P0/P1 clean; P2 cap {evaluation.counted_rounds}/{evaluation.limit} reached (logged to #{result.followup_issue_number})"), "graduated", result.followup_issue_ref, evaluation.counted_rounds, evaluation.limit)
     if result.action == "owner_decision_needed":
+        owner_body = f"{result.graduation_comment_body.rstrip()}\n\n{P2_CAP_OWNER_DECISION_MARKER_PREFIX} head_sha={target_sha} -->\n"
+        _post_pr_comment_idempotent(repo_slug=repo_slug, pr_num=pr_num, body=owner_body, comments=comments, head_sha=target_sha, marker_prefix=P2_CAP_OWNER_DECISION_MARKER_PREFIX, trusted_authors=trusted_grad_authors, post_fn=post_fn, list_fn=list_fn, delete_fn=del_fn)
         if owner_decision_label and owner_decision_label not in labels:
             label_fn(repo_slug, pr_num, owner_decision_label)
-        owner_body = f"{result.graduation_comment_body.rstrip()}\n\n{P2_CAP_OWNER_DECISION_MARKER_PREFIX} head_sha={target_sha} -->\n"
-        if not _pr_comment_already_posted(comments, head_sha=target_sha, marker_prefix=P2_CAP_OWNER_DECISION_MARKER_PREFIX, trusted_authors=trusted_grad_authors):
-            post_fn(repo_slug, pr_num, owner_body)
         return P2GateDecision("pending", _truncate_desc(f"P2 cap {evaluation.counted_rounds}/{evaluation.limit} reached; owner decision required"), "owner_decision_needed", None, evaluation.counted_rounds, evaluation.limit)
     return None

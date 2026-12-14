@@ -341,6 +341,12 @@
     ],
     "code-mower-gate.yml.j2": [
       {
+        "version": "v1.12.0",
+        "base_sha256": "219cd58d27438c4d13996259628cf5e66ffafd26066d0035c9c3036193c1e553",
+        "target_sha256": "2d9a48bb0df144f01f8b845611a39ece460eb4693345eae18f1c1e0729c8fc08",
+        "hunks": [[5, 6, ["    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]\n"]], [261, 262, ["          if ! python3 - \"${events_file}\" \"${labels_file}\" <<'PY'\n"]], [271, 273, ["          item_types = \"[LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT]\" if need_override else \"[HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]\"\n"]], [303, 304, ["              if not ti[\"pageInfo\"].get(\"hasPreviousPage\") or (found_override and found_head_move and found_rewrite): break\n"]], [774, 785, ["          if owner_label in labels:\n"]], [812, 813, ["                      p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=os.environ[\"GITHUB_REPOSITORY\"], pr_number=int(pr_number), head_sha=head_sha, lanes=lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_comment_author, p2_cap_json=raw_p2, decision_authorities=tuple(decision_authorities), current_verdict_comment_ids=cids, gate_context=os.environ.get(\"CODE_MOWER_GATE_CONTEXT\", \"code-mower/gate\"))\n"]], [815, 819, []], [961, 968, []]]
+      },
+      {
         "version": "v1.11.0",
         "base_sha256": "2d9a48bb0df144f01f8b845611a39ece460eb4693345eae18f1c1e0729c8fc08",
         "target_sha256": "5c6ae18bab1db9d13e1459e57b8403405440bf8ee6cac3536715988eba043d85",

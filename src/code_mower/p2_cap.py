@@ -553,7 +553,9 @@ def evaluate_p2_cap(
                     pools[:] = updated_pools
                 withheld = raw_reduction - net_reduction
                 if relocated_items:
-                    # codex:bb3f32eafbcf766cd616 & codex:01d1c3bcb3bc795cade7: Inherit provenance keyed strictly by moving finding_id so a different surviving finding on src_p keeps its own provenance intact.
+                    # codex:bb3f32eafbcf766cd616, codex:01d1c3bcb3bc795cade7, codex:e51383466e5f05c279e4:
+                    # Inherit provenance keyed strictly by moving finding_id and always remove stale relocation credit from the previous destination.
+                    transferred_budget = 0
                     for src_fid, _dst_fid, src_p, _dst_p in relocated_items:
                         if src_fid in consumed_fid_origins:
                             continue
@@ -562,22 +564,22 @@ def evaluate_p2_cap(
                         for pool in pools:
                             if not found_prov and src_fid in pool.fid_origins and pool.fid_origins[src_fid][0] == src_p:
                                 found_prov = True
-                                if pool.budget == 0:
-                                    _dp, srcs = pool.fid_origins.pop(src_fid)
-                                    if pool.dst_counts.get(src_p, 0) > 0:
-                                        pool.dst_counts[src_p] -= 1
-                                        if pool.dst_counts[src_p] == 0:
-                                            del pool.dst_counts[src_p]
-                                    for idx_k, sp in enumerate(srcs):
-                                        pm = pool.pairs_by_idx[idx_k]
-                                        if pm.get((sp, src_p), 0) > 0:
-                                            pm[(sp, src_p)] -= 1
-                                            if pm[(sp, src_p)] == 0:
-                                                del pm[(sp, src_p)]
-                                    consumed_fid_origins[src_fid] = (pool.before_idx, srcs)
-                                else:
-                                    _dp, srcs = pool.fid_origins[src_fid]
-                                    consumed_fid_origins[src_fid] = (pool.before_idx, list(srcs))
+                                _dp, srcs = pool.fid_origins.pop(src_fid)
+                                if pool.dst_counts.get(src_p, 0) > 0:
+                                    pool.dst_counts[src_p] -= 1
+                                    if pool.dst_counts[src_p] == 0:
+                                        del pool.dst_counts[src_p]
+                                for idx_k, sp in enumerate(srcs):
+                                    pm = pool.pairs_by_idx[idx_k]
+                                    if pm.get((sp, src_p), 0) > 0:
+                                        pm[(sp, src_p)] -= 1
+                                        if pm[(sp, src_p)] == 0:
+                                            del pm[(sp, src_p)]
+                                remaining_dst = sum(pool.dst_counts.values())
+                                if pool.budget > remaining_dst:
+                                    transferred_budget += pool.budget - remaining_dst
+                                    pool.budget = remaining_dst
+                                consumed_fid_origins[src_fid] = (pool.before_idx, srcs)
                             if pool.budget > 0 or any(pool.pairs_by_idx):
                                 kept_pools.append(pool)
                         pools[:] = kept_pools
@@ -595,7 +597,8 @@ def evaluate_p2_cap(
                             pm = pairs_by_idx_new[idx]
                             pm[(orig_src, dst_p)] = pm.get((orig_src, dst_p), 0) + 1
                         fid_origins_new[dst_fid] = (dst_p, orig_srcs)
-                    pools.append(_RelocPool(hist_len, dst_counts_new, pairs_by_idx_new, withheld, fid_origins_new))
+                    new_budget = min(len(relocated_items), withheld + transferred_budget)
+                    pools.append(_RelocPool(hist_len, dst_counts_new, pairs_by_idx_new, new_budget, fid_origins_new))
             hist.append(dict(curr_fc))
             prev_counts[lane] = dict(curr_fc)
             prev_fmaps[lane] = dict(curr_fm)
