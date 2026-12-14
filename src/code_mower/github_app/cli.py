@@ -1088,7 +1088,7 @@ class BackgroundPollStatus:
     @property
     def is_ready(self) -> bool:
         with self._lock:
-            return self._last_sweep_status in {"ok", "partial"}
+            return self._last_sweep_status in {"ok", "partial", "partial_deferred"}
 
     def next_retry_delay_seconds(self, base_interval_seconds: int, *, rate_limit_interval_seconds: int | None = None) -> int:
         if rate_limit_interval_seconds is not None and rate_limit_interval_seconds > base_interval_seconds:
@@ -1129,27 +1129,46 @@ class BackgroundPollStatus:
     def record_sweep_report(self, report: PollSweepReport) -> tuple[str, int]:
         now = _utc_iso(self._clock())
         with self._lock:
-            ok_count = failed_count = 0
+            ok_count = failed_count = deferred_count = 0
             any_rate_limited = False
             for r in report.repositories:
                 prev, err = self._repo_statuses.get(r.repo, {}), _repo_incomplete_error(r)
-                any_rate_limited = any_rate_limited or err in {"deferred_rate_limit", "HTTP 429", "HTTP 403"} or any(pr.status == "deferred_rate_limit" for pr in r.pr_results)
-                st = "halted" if r.status == "halted" else ("degraded" if err is not None else "ok")
-                failed_count, ok_count = failed_count + int(st == "degraded"), ok_count + int(st == "ok")
+                all_deferred = bool(r.pr_results) and all(pr.status == "deferred_rate_limit" for pr in r.pr_results)
+                any_rate_limited = any_rate_limited or all_deferred or err in {"deferred_rate_limit", "HTTP 429", "HTTP 403"} or any(pr.status == "deferred_rate_limit" for pr in r.pr_results)
+                if r.status == "halted":
+                    st, err_cat = "halted", "halted"
+                elif err is not None:
+                    st, err_cat = "degraded", _sanitize_repo_error_category(err)
+                    failed_count += 1
+                elif all_deferred:
+                    st, err_cat = "deferred", "deferred_rate_limit"
+                    deferred_count += 1
+                else:
+                    st, err_cat = "ok", None
+                    ok_count += 1
                 self._repo_statuses[r.repo] = {
                     "status": st, "last_attempt_at": now,
                     "last_success_at": now if st == "ok" else prev.get("last_success_at"),
-                    "last_error_at": prev.get("last_error_at") if st == "ok" else now,
-                    "last_error": None if st == "ok" else _sanitize_repo_error_category("halted" if st == "halted" else err),
-                    "consecutive_failures": 0 if st == "ok" else int(prev.get("consecutive_failures", 0)) + 1,
+                    "last_error_at": prev.get("last_error_at") if st in {"ok", "deferred"} else now,
+                    "last_error": err_cat,
+                    "consecutive_failures": 0 if st in {"ok", "deferred"} else int(prev.get("consecutive_failures", 0)) + 1,
                 }
             self._last_attempt_at = now
             if report.halted:
                 self._last_sweep_status = "halted"
                 return "halted", self._consecutive_failures
-            if failed_count == 0:
+            if failed_count == 0 and deferred_count == 0:
                 self._last_sweep_status, self._last_success_at, self._last_error_type, self._consecutive_failures, self._last_error_is_rate_limit = "ok", now, None, 0, False
                 return "ok", 0
+            if failed_count == 0 and deferred_count > 0:
+                self._last_error_is_rate_limit = True
+                self._last_error_type = None
+                self._consecutive_failures = 0
+                if ok_count > 0:
+                    self._last_sweep_status, self._last_success_at = "partial_deferred", now
+                else:
+                    self._last_sweep_status = "deferred"
+                return self._last_sweep_status, 0
             self._last_error_at, self._last_error_type, self._last_error_is_rate_limit = now, "PartialSweepError", any_rate_limited
             self._consecutive_failures += 1
             self._last_sweep_status = "partial" if ok_count > 0 else "error"
@@ -1317,7 +1336,7 @@ def create_webhook_http_server(
                 elif poll_status is not None and (not poll_status.is_ready or (self.path == "/healthz" and (poll_status.is_degraded or not poll_status.is_healthy))):
                     health_status = "degraded"
                     http_status = 503
-                elif poll_status is not None and poll_status.is_degraded:
+                elif poll_status is not None and (poll_status.is_degraded or not poll_status.is_healthy):
                     health_status, http_status = "degraded", 200
                 else:
                     health_status = "ok"

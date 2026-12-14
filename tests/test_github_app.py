@@ -9138,6 +9138,16 @@ class CliServerAndPackagingTests(unittest.TestCase):
             self.assertNotIn("repositories", _get("/livez")[1])
             self.assertNotIn("repositories", _get("/healthz")[1])
             self.assertEqual((_get("/readyz")[1]["status"], poll_status.next_retry_delay_seconds(120)), ("ok", 120))
+            # All-deferred rate-limited sweep must NOT report /readyz 200.
+            from code_mower.github_app.reconciler import PollSweepReport, PrReconcileResult, RepoPollResult
+            deferred_report = PollSweepReport(
+                schema="code_mower.githubAppPollSweep.v1", profile="shadow", observed_at="2026-12-14T00:00:00Z", halted=False,
+                repositories=(RepoPollResult(repo="acme/ok-repo", status="reconciled", not_modified=False, etag=None, open_pr_count=1, pr_results=(PrReconcileResult(repo="acme/ok-repo", pr_number=1, head_sha=SHA_A, source="poll", profile="shadow", status="deferred_rate_limit"),)),),
+            )
+            poll_status.record_sweep_report(deferred_report)
+            self.assertEqual(_get("/readyz")[0], 503)
+            self.assertEqual(poll_status.next_retry_delay_seconds(120), 120)
+            # Revocation halt flips /livez, /healthz, /readyz to 503.
             prov.record_auth_failure(403, endpoint="/app/installations/789012/access_tokens")
             self.assertEqual(_get("/livez")[0], 503)
             self.assertEqual(github_app_cli.main(["healthcheck", "--port", str(port)], env={}), 1)
@@ -9209,6 +9219,13 @@ class CliServerAndPackagingTests(unittest.TestCase):
         # Unverified pending or failing housekeeping check must NOT be suppressed; verified Code Mower workflow IS ignored.
         server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}}])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_pending",))
+        # Non-default-branch push workflow with matching housekeeping name must NOT suppress failing CI.
+        server.workflow_runs[("acme/widget", 778)] = {
+            "id": 778, "path": ".github/workflows/codex-clear-stale.yml", "event": "push",
+            "head_branch": "feat/pr-880", "repository": {"id": 101, "full_name": "acme/widget"}, "head_repository": {"id": 101},
+        }
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/778/job/1"}])
+        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
         server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}, *internal_pending])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
         for bad_tl in (

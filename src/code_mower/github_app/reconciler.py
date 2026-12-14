@@ -238,6 +238,11 @@ _PUBLICATION_WORKFLOW_LINE_RE = re.compile(
     + r"`\s*at\s*`([0-9a-f]{40})`"
 )
 _MAX_PUBLICATION_RUNS_PER_PR = 5
+_MAX_HOUSEKEEPING_WORKFLOW_LOOKUPS_PER_PR = 15
+_MAX_WORKFLOW_META_CACHE_ENTRIES = 4096
+_DEFAULT_BRANCH_HOUSEKEEPING_EVENTS: frozenset[str] = frozenset(
+    {"pull_request_target", "issue_comment", "pull_request_review", "schedule", "workflow_run", "repository_dispatch", "workflow_dispatch"}
+)
 GITHUB_PULL_FILES_API_CAP = 3000
 NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
 PASSING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -2024,6 +2029,8 @@ class Reconciler:
         self._repo_inventory_locks_guard = threading.Lock()
         self._repo_inventory_locks: dict[str, threading.Lock] = {}
         self._open_pulls_cache: dict[str, tuple[str, tuple[Mapping[str, Any], ...]]] = {}
+        self._workflow_meta_lock = threading.Lock()
+        self._workflow_meta_cache: OrderedDict[tuple[str, int], Mapping[str, Any]] = OrderedDict()
         with self._checkpoint_lock:
             self._prune_checkpoint_bounds_locked()
             if self._checkpoint.etags:
@@ -2318,9 +2325,23 @@ class Reconciler:
             peer_drifted = False
             for _peer_attempt in range(MAX_HEAD_RACE_RETRIES):
                 peer_drifted = False
+                peer_override_drifted = False
                 try:
                     peer_snapshot = self._build_snapshot(slug, peer_pr)
                     confirmed_peer = self._client.get_pull_request(slug, peer_num)
+                    if (
+                        peer_snapshot.invalid_gate_override_reason is None
+                        and self._gate_override_label
+                        and self._owner_logins
+                        and any(lbl.strip().lower() == self._gate_override_label for lbl in peer_snapshot.labels)
+                    ):
+                        peer_override_drifted = not has_exact_head_owner_gate_override(
+                            self._client.list_issue_timeline(slug, peer_num),
+                            labels=peer_snapshot.labels,
+                            head_sha=peer_snapshot.head_sha,
+                            owner_logins=self._owner_logins,
+                            override_label=self._gate_override_label,
+                        )
                 except _FATAL_AUTH_ERRORS:
                     raise
                 except (GitHubAPIError, GitHubAppAuthError) as exc:
@@ -2347,7 +2368,7 @@ class Reconciler:
                         self._set_pr_head_locked(slug, peer_num, confirmed_peer_head)
                     peer_verdict = None
                     break
-                if _pr_metadata_fingerprint(confirmed_peer) != _pr_metadata_fingerprint(peer_pr):
+                if peer_override_drifted or _pr_metadata_fingerprint(confirmed_peer) != _pr_metadata_fingerprint(peer_pr):
                     peer_pr = confirmed_peer
                     peer_drifted = True
                     continue
@@ -2752,40 +2773,59 @@ class Reconciler:
                 for entry in (changed_files or ())
                 for path in ((entry.filename, entry.previous_filename) if entry.previous_filename else (entry.filename,))
             }
+            pr_base_ref = str(base_obj.get("ref") or "").strip()
+            uncached_lookups = 0
             for rid in hk_run_ids:
-                wf = publication_runs.get(rid)
+                wf: Mapping[str, Any] | None = publication_runs.get(rid)
                 if wf is None:
+                    with self._workflow_meta_lock:
+                        wf = self._workflow_meta_cache.get((slug, rid))
+                        if wf is not None:
+                            self._workflow_meta_cache.move_to_end((slug, rid))
+                if wf is None:
+                    if uncached_lookups >= _MAX_HOUSEKEEPING_WORKFLOW_LOOKUPS_PER_PR:
+                        continue
+                    uncached_lookups += 1
                     try:
                         wf = self._client.get_workflow_run(slug, rid)
                     except GitHubAPIError as exc:
                         if exc.status == 404:
                             continue
                         raise
+                    with self._workflow_meta_lock:
+                        self._workflow_meta_cache[(slug, rid)] = wf
+                        self._workflow_meta_cache.move_to_end((slug, rid))
+                        while len(self._workflow_meta_cache) > _MAX_WORKFLOW_META_CACHE_ENTRIES:
+                            self._workflow_meta_cache.popitem(last=False)
                 wf_repo = wf.get("repository")
                 wf_head_repo = wf.get("head_repository")
-                wf_repo_ok = not isinstance(wf_repo, Mapping) or (
-                    (not wf_repo.get("full_name") or str(wf_repo.get("full_name")).lower() == slug)
-                    and (repo_id is None or not wf_repo.get("id") or wf_repo.get("id") == repo_id)
+                wf_repo_ok = isinstance(wf_repo, Mapping) and (
+                    str(wf_repo.get("full_name") or "").lower() == slug
+                    and (repo_id is None or wf_repo.get("id") == repo_id)
                 )
                 wf_head_ok = not isinstance(wf_head_repo, Mapping) or (
-                    repo_id is None or not wf_head_repo.get("id") or wf_head_repo.get("id") == repo_id
+                    repo_id is None or wf_head_repo.get("id") == repo_id
                 )
                 wf_event = str(wf.get("event") or "").strip().lower()
                 wf_branch = str(wf.get("head_branch") or "").strip()
                 wf_path = str(wf.get("path") or "").strip()
                 wf_path_lower = wf_path.lower()
-                # Require default-branch provenance for pull_request_target/schedule/etc.; allow
-                # unmodified same-repo code-mower-agent-pr-labeler.yml on pull_request when files are complete.
+                # Fail closed: require non-empty default_branch provenance. Allow pull_request
+                # ONLY for unmodified same-repo code-mower-agent-pr-labeler.yml targeting default_branch.
                 if wf_event == "pull_request":
                     branch_ok = (
-                        wf_head_ok
+                        bool(default_branch)
+                        and pr_base_ref == default_branch
+                        and wf_head_ok
                         and wf_path_lower == ".github/workflows/code-mower-agent-pr-labeler.yml"
                         and not changed_files_incomplete
                         and changed_files is not None
                         and wf_path_lower not in touched_workflow_paths
                     )
+                elif wf_event in _DEFAULT_BRANCH_HOUSEKEEPING_EVENTS:
+                    branch_ok = bool(default_branch and wf_branch and wf_branch == default_branch)
                 else:
-                    branch_ok = not default_branch or not wf_branch or wf_branch == default_branch
+                    branch_ok = False
                 if wf_repo_ok and wf_head_ok and branch_ok:
                     verified_check_workflows[rid] = wf_path
 
@@ -3127,7 +3167,7 @@ class Reconciler:
                                 pr_number,
                                 snapshot.head_sha,
                                 snapshot.updated_at,
-                                effective_verdict.state,
+                                f"shadow:{effective_verdict.state}",
                             )
                         return PrReconcileResult(
                             repo=slug,
@@ -3155,7 +3195,7 @@ class Reconciler:
                             pr_number,
                             snapshot.head_sha,
                             snapshot.updated_at,
-                            effective_verdict.state,
+                            f"{publish_context}:{effective_verdict.state}",
                         )
                     return PrReconcileResult(
                         repo=slug,
@@ -3487,9 +3527,10 @@ class Reconciler:
                             pr_head and prev_head == pr_head and prev_upd == pr_updated_at
                         )
                         age = now_sweep_ts - last_ts
+                        expected_fresh_state = f"{self.publish_context_for_repo(slug) or 'shadow'}:success"
                         if (
                             unchanged
-                            and prev_state == "success"
+                            and prev_state == expected_fresh_state
                             and 0.0 <= age < self._settled_pr_refresh_ttl_seconds
                         ):
                             pr_results.append(
