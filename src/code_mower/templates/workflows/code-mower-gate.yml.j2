@@ -122,6 +122,8 @@ jobs:
           GATE_APP_TOKEN_ACTIVE: {% raw %}${{ steps.app-token.outputs.token != '' && 'true' || 'false' }}{% endraw %}
           CODE_MOWER_GATE_APP_SLUG: {% raw %}${{ steps.app-token.outputs.app-slug || '' }}{% endraw %}
           CODE_MOWER_GATE_AUTOMERGE_TOKEN: {% raw %}${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}{% endraw %}
+          EVENT_BASE_CHANGED: {% raw %}${{ github.event_name == 'pull_request_target' && github.event.action == 'edited' && (github.event.changes.base.ref.from || github.event.changes.base.sha.from) != '' && 'true' || 'false' }}{% endraw %}
+          EVENT_PREV_BASE_SHA: {% raw %}${{ github.event.changes.base.sha.from || '' }}{% endraw %}
           PR_NUMBER: {% raw %}${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number || github.event.workflow_run.pull_requests[0].number }}{% endraw %}
           HEAD_SHA: {% raw %}${{ github.event.pull_request.head.sha || github.event.inputs.head_sha }}{% endraw %}
           WORKFLOW_RUN_HEAD_SHA: {% raw %}${{ github.event.workflow_run.head_sha || '' }}{% endraw %}
@@ -270,8 +272,8 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           except Exception: raise SystemExit(1)
           need_override, (owner, name) = bool(override_label and override_label in live_labels), repo.split("/", 1)
           need_checkin_ev = bool(os.environ.get("CODE_MOWER_P2_CAP_JSON", "").strip() and (os.environ.get("CODE_MOWER_OWNER_LABEL", "needs-owner") in live_labels or (sys.argv[3] and os.path.isfile(sys.argv[3]) and "CODE_MOWER_P2_OWNER_CHECKIN:" in open(sys.argv[3], encoding="utf-8").read())))
-          item_types = "[LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT]" if (need_override or need_checkin_ev) else "[HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]"
-          query = "query($owner: String!, $name: String!, $number: Int!, $before: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { timelineItems(last: 100, before: $before, itemTypes: " + item_types + ") { pageInfo { hasPreviousPage startCursor } nodes { __typename ... on LabeledEvent { createdAt actor { __typename login } label { name } } ... on UnlabeledEvent { createdAt actor { __typename login } label { name } } ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } ... on HeadRefRestoredEvent { createdAt } ... on PullRequestCommit { commit { oid } } } } } } }"
+          item_types = "[LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT, BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]" if (need_override or need_checkin_ev) else "[HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]"
+          query = "query($owner: String!, $name: String!, $number: Int!, $before: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { timelineItems(last: 100, before: $before, itemTypes: " + item_types + ") { pageInfo { hasPreviousPage startCursor } nodes { __typename ... on LabeledEvent { createdAt actor { __typename login } label { name } } ... on UnlabeledEvent { createdAt actor { __typename login } label { name } } ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } ... on HeadRefRestoredEvent { createdAt } ... on PullRequestCommit { commit { oid } } ... on BaseRefChangedEvent { createdAt } ... on AutomaticBaseChangeSucceededEvent { createdAt } } } } } }"
           pages, cursor, found_override, found_head_move, found_rewrite = [], "", not need_override, not need_override, False
           for _ in range(20):
               completed = subprocess.run(["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={int(pr_raw)}", "-f", f"query={query}"] + (["-f", f"before={cursor}"] if cursor else []), check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -300,6 +302,8 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                       oid = str(((node.get("commit") if isinstance(node.get("commit"), dict) else {}).get("oid")) or "")
                       found_head_move = found_head_move or bool(head_sha and oid == head_sha)
                       page_events.append({"event": "committed", "sha": oid})
+                  elif tname in ("BaseRefChangedEvent", "AutomaticBaseChangeSucceededEvent"):
+                      page_events.append({"event": "base_ref_changed", "created_at": created})
               pages.append(page_events)
               if not ti["pageInfo"].get("hasPreviousPage") or (found_override and not need_checkin_ev and found_head_move and found_rewrite): break
               cursor = str(ti["pageInfo"].get("startCursor") or "")
@@ -464,10 +468,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
 
           eval "$(
             python3 - "${labels_file}" "${comments_file}" "${events_file}" "${pr_file}" "${audit_runs_file}" <<'PY'
-          import json
-          import os
-          import shlex
-          import sys
+          import base64, hashlib, json, os, re, shlex, subprocess, sys; from datetime import datetime
 
           try:
               from tools.context_review import required_for_checkout
@@ -483,6 +484,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                   lineage_snapshot,
                   github_actions_comment_attested,
                   latest_current_audit_verdict_detail,
+                  parse_audit_run_id,
               )
           except ImportError:  # pragma: no cover - unit-test/package fallback
               from code_mower.context_review import required_for_checkout
@@ -498,6 +500,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                   lineage_snapshot,
                   github_actions_comment_attested,
                   latest_current_audit_verdict_detail,
+                  parse_audit_run_id,
               )
 
           # github_actions_comment_attested verifies the hidden CODE_MOWER_AUDIT_RUN marker
@@ -618,6 +621,46 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                   **attestation_cache.lookup_kwargs(),
               )
 
+          def lane_display(lane): return str(lane.get("display_name") or lane.get("id") or lane.get("done") or "")
+          def _parse_iso_ts(raw):
+              try: dt = datetime.fromisoformat(str(raw or "").strip().replace("Z", "+00:00")); return dt.timestamp() if dt.tzinfo is not None else None
+              except ValueError: return None
+          event_base_changed, current_base_sha, event_prev_base_sha, _base_cmp = os.environ.get("EVENT_BASE_CHANGED", "").strip().lower() == "true", str(((pr_payload.get("base") or {}).get("sha")) or "").strip().lower(), os.environ.get("EVENT_PREV_BASE_SHA", "").strip().lower(), {}
+          base_ts_vals = [_parse_iso_ts(ev.get("created_at") or ev.get("createdAt")) for ev in events if isinstance(ev, dict) and str(ev.get("event") or "") in {"base_ref_changed", "automatic_base_change_succeeded"}]
+          base_change_unparseable, last_base_change_ts = any(ts is None for ts in base_ts_vals), max((ts for ts in base_ts_vals if ts is not None), default=None)
+          if event_base_changed:
+              try: ev_ts = _parse_iso_ts((json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8")).get("pull_request") or {}).get("updated_at")) if os.path.isfile(os.environ.get("GITHUB_EVENT_PATH", "")) else None
+              except Exception: ev_ts = None
+              ev_ts = ev_ts if ev_ts is not None else (_parse_iso_ts(pr_payload.get("updated_at") or pr_payload.get("updatedAt")) if last_base_change_ts is None else None)
+              if ev_ts is not None: last_base_change_ts = max(last_base_change_ts, ev_ts) if last_base_change_ts is not None else ev_ts
+              elif last_base_change_ts is None: base_change_unparseable = True
+          audit_runs = [e for e in audit_runs if isinstance(e, dict) and not base_change_unparseable and (last_base_change_ts is None or ((rt := _parse_iso_ts((e.get("run") or {}).get("created_at"))) is not None and rt > last_base_change_ts))]
+          comment_created_ts, stale_base_verdicts, _DELTA_ENV_RE = {c.get("id"): _parse_iso_ts(c.get("created_at") or c.get("createdAt")) for c in comments if isinstance(c, dict) and c.get("id") is not None}, set(), re.compile(r"<!--\s*CODE_MOWER_DELTA_ENVELOPE:\s*([A-Za-z0-9_\-=]+\.[0-9a-f]{64})\s*-->")
+          def _de_ok(raw, chk_b):
+              if isinstance(raw, str) and "." in raw:
+                  try: tok, dig = raw.split(".", 1); b = base64.urlsafe_b64decode(tok.encode("ascii")); raw = json.loads(b.decode("utf-8")) if hashlib.sha256(b).hexdigest() == dig else None
+                  except Exception: raw = None
+              if not isinstance(raw, dict) or (raw.get("created_at") and ((d_ts := _parse_iso_ts(raw.get("created_at"))) is None or d_ts <= last_base_change_ts)): return False
+              if not (chk_b and (db := str(raw.get("base_sha") or "").strip().lower()) and current_base_sha and db != current_base_sha): return True
+              if (event_prev_base_sha and db == event_prev_base_sha) or not (re.fullmatch(r"[0-9a-f]{40}", db) and re.fullmatch(r"[0-9a-f]{40}", current_base_sha)): return False
+              if db not in _base_cmp: p = r.stdout.strip().split("\t") if (r := subprocess.run(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/{db}...{current_base_sha}", "--jq", '[.status,(.commits[0].commit.committer.date//""),(.ahead_by//0),(.commits|length)]|@tsv'], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)).returncode == 0 else []; _base_cmp[db] = bool(p) and (p[0] == "identical" or (p[0] == "ahead" and len(p) == 4 and p[2].isdigit() and int(p[2]) > 0 and p[2] == p[3] and (ct := _parse_iso_ts(p[1])) is not None and ct > last_base_change_ts))
+              return _base_cmp[db]
+          def _verdict_predates_base_change(author, body, comment_id, *, check_base_sha=True):
+              if base_change_unparseable or (last_base_change_ts is not None and ((c_ts := comment_created_ts.get(comment_id)) is None or c_ts <= last_base_change_ts)): return True
+              if last_base_change_ts is None: return False
+              de_toks = _DELTA_ENV_RE.findall(body)
+              if "<!-- CODE_MOWER_AUDIT_PUBLICATION: " in body:
+                  try: pub = json.loads(body.split("<!-- CODE_MOWER_AUDIT_PUBLICATION: ", 1)[1].split(" -->", 1)[0])
+                  except ValueError: return True
+                  if isinstance(pub, dict):
+                      if isinstance(p_ts := pub.get("created_at"), (int, float)) and not isinstance(p_ts, bool) and p_ts <= last_base_change_ts: return True
+                      de_toks += [pub["delta_envelope"]] if "delta_envelope" in pub else []
+              return any(not _de_ok(t, check_base_sha) for t in de_toks) or (author.strip().lower() == "github-actions[bot]" and isinstance(ro := attestation_cache._runs.get(parse_audit_run_id(body) or ""), dict) and ((r_ts := _parse_iso_ts(ro.get("created_at"))) is None or r_ts <= last_base_change_ts))
+          def trusted_verdict_author(lane, author, body, comment_id, expected_head_sha=None):
+              ok = trusted_comment_author(lane, author, body, comment_id, expected_head_sha=expected_head_sha)
+              if ok and _verdict_predates_base_change(author, body, comment_id, check_base_sha=(expected_head_sha is None or expected_head_sha == head_sha)): stale_base_verdicts.add(lane_display(lane)); return False
+              return ok
+
           context_required = required_for_checkout(
               'code-mower.yml', fallback=os.environ.get('CODE_MOWER_CONTEXT_REQUIRED') == 'true'
           )
@@ -634,7 +677,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                       lane,
                       comments,
                       head_sha=head_sha,
-                      trusted_comment_author=trusted_comment_author,
+                      trusted_comment_author=trusted_verdict_author,
                       decision_authorities=tuple(decision_authorities),
                       context_required=context_required,
                   )
@@ -675,9 +718,6 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               emit("failure" if lineage.status == "conflict" else "pending", "lineage " + lineage.reason)
               raise SystemExit(0)
           builder_matches = list(lineage.contributors)
-
-          def lane_display(lane):
-              return str(lane.get("display_name") or lane.get("id") or lane.get("done") or "")
 
           def in_flight_lanes(required):
               names = []
@@ -733,12 +773,13 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                   return str(event.get("commit_id") or "") == head_sha
               return False
 
+          override_event_ts = None
           if gate_override_label:
               for index, event in enumerate(events):
                   if is_sha_head_move(event):
                       sha_head_move_seen = True
                       head_move_event_key = event_key(index, event)
-                  elif str(event.get("event") or "") == "head_ref_restored":
+                  elif str(event.get("event") or "") in {"head_ref_restored", "base_ref_changed", "automatic_base_change_succeeded"}:
                       head_move_event_key = event_key(index, event)
                   if event.get("event") != "labeled":
                       continue
@@ -746,11 +787,13 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                       continue
                   override_actor = str(((event.get("actor") or {}).get("login")) or "").lower()
                   override_event_key = event_key(index, event)
+                  override_event_ts = _parse_iso_ts(event.get("created_at") or event.get("createdAt"))
           override_current_head = (
               override_event_key is not None
               and sha_head_move_seen
               and head_move_event_key is not None
               and override_event_key > head_move_event_key
+              and not (event_base_changed and (base_change_unparseable or last_base_change_ts is None or override_event_ts is None or override_event_ts <= last_base_change_ts))
           )
           has_history_rewrite_event = any(
               str(event.get("event") or "") in {"head_ref_force_pushed", "head_ref_restored"}
@@ -810,7 +853,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                               sys.path.append("src")
                           from code_mower import p2_gate_bridge
                       cids = {str(ln.get("id") or ""): d.comment_id for ln in lanes if ln.get("id") and (d := latest_current_verdict_detail(ln)) is not None}
-                      p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=os.environ["GITHUB_REPOSITORY"], pr_number=int(pr_number), head_sha=head_sha, lanes=lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_comment_author, p2_cap_json=raw_p2, decision_authorities=tuple(decision_authorities), current_verdict_comment_ids=cids, gate_context=os.environ.get("CODE_MOWER_GATE_CONTEXT", "code-mower/gate"), needs_owner_label=owner_label, gate_override_label=gate_override_label, pr_base_sha=str(((pr_payload.get("base") or {}).get("sha")) or "") or None, pr_base_ref=str(((pr_payload.get("base") or {}).get("ref")) or "") or None, events=events)
+                      p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=os.environ["GITHUB_REPOSITORY"], pr_number=int(pr_number), head_sha=head_sha, lanes=lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_verdict_author, p2_cap_json=raw_p2, decision_authorities=tuple(decision_authorities), current_verdict_comment_ids=cids, gate_context=os.environ.get("CODE_MOWER_GATE_CONTEXT", "code-mower/gate"), needs_owner_label=owner_label, gate_override_label=gate_override_label, pr_base_sha=str(((pr_payload.get("base") or {}).get("sha")) or "") or None, pr_base_ref=str(((pr_payload.get("base") or {}).get("ref")) or "") or None, events=events)
                   except Exception:
                       p2_dec = None
               if p2_dec is not None and p2_dec.action == "stale_refs":
@@ -840,9 +883,18 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               elif in_flight:
                   emit("pending", "audit in flight: " + ", ".join(in_flight))
               elif missing:
-                  emit("pending", "waiting for audit: " + ", ".join(missing))
+                  emit("pending", ("base branch changed; waiting for audit: " if (event_base_changed or stale_base_verdicts) else "waiting for audit: ") + ", ".join(missing))
+              elif bot_checkin_hold: emit("pending", owner_label + ": waiting on owner")
               else:
                   emit("success", "Code Mower merge gate passed")
+          if (event_base_changed or stale_base_verdicts) and not ((owner_label in labels and not bot_checkin_hold) or (owner_sitting_label and owner_sitting_label in labels) or (gate_override_label and gate_override_label in labels)):
+              _req, _cfg_needs = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get("author_lane") or ln.get("id") or ""))], {}
+              try: from tools.yaml_subset import _YamlSubsetParser as _YP
+              except ImportError: from code_mower.yaml_subset import _YamlSubsetParser as _YP
+              if not os.path.islink("code-mower.yml") and os.path.isfile("code-mower.yml"):
+                  try: _cfg_needs = {str(k): str(((v or {}).get("labels") or {}).get("needs") or "") for k, v in ((_YP(open("code-mower.yml", encoding="utf-8").read()).parse() or {}).get("lanes") or {}).items() if isinstance(v, dict)}
+                  except Exception: pass
+              if (_rearm := [{**ln, "needs": str(ln.get("needs") or _cfg_needs.get(str(ln.get("id") or ""), "")), "in_flight": bool(in_flight_lanes([ln]))} for ln in _req if not latest_current_verdict(ln)]): print("base_rearm_ctx=" + shlex.quote(json.dumps({"lanes": _rearm, "cutoff": last_base_change_ts, "unparseable": base_change_unparseable, "ev_bc": event_base_changed, "base_sha": current_base_sha, "base_ref": str(((pr_payload.get("base") or {}).get("ref")) or "").strip(), "prev_base_sha": event_prev_base_sha, "auth": sorted(decision_authorities), "ctx_req": bool(context_required)})))
           PY
           )"
 
@@ -905,8 +957,9 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           fi
 
           # CODE_MOWER_GATE_AUTOMERGE_REVOKE_BEGIN
-          automerge_revoke_attempted=false
+          automerge_revoke_attempted=false; automerge_has_token=false; [ -n "${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-}" ] && automerge_has_token=true
           automerge_token="${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}"
+          automerge_actionable_desc="${CODE_MOWER_GATE_AUTO_MERGE_LABEL:+Auto-merge requires label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} (or disable --auto and squash-merge once gate is green)}"; automerge_actionable_desc="${automerge_actionable_desc:-Auto-merge is not authorized (disable --auto and squash-merge once gate is green)}"; automerge_actionable_desc="${automerge_actionable_desc:0:140}"
           if [ "${CODE_MOWER_GATE_ENABLE_AUTO_MERGE}" = "true" ] && [ -s "${pr_file}" ] && python3 - "${pr_file}" <<'PY'
           import json
           import sys
@@ -943,10 +996,13 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                 else
                   disable_error="$(head -n 1 "${disable_stderr_file}")"
                   rm -f "${disable_stderr_file}"
-                  gate_state="failure"
-                  gate_description="Failed to revoke queued auto-merge after authorization label was removed"
-                  gate_log_description="${gate_description}: ${disable_error:-unknown error}"
-                  echo "::warning::Label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent, and queued auto-merge could not be disabled: $(printf '%.200s' "${disable_error:-unknown error}"); failing gate closed."
+                  if [ "${automerge_has_token}" = "true" ]; then
+                    gate_state="failure"; gate_description="${automerge_actionable_desc}"; gate_log_description="${gate_description}: ${disable_error:-unknown error}"
+                    echo "::warning::Label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent, and queued auto-merge could not be disabled: $(printf '%.200s' "${disable_error:-unknown error}"); failing gate closed."
+                  else
+                    [ "${gate_state}" != "failure" ] && { gate_state="pending"; gate_description="${automerge_actionable_desc}"; gate_log_description="${gate_description}: ${disable_error:-unknown error}"; }
+                    echo "::warning::Label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent, and queued auto-merge could not be disabled without CODE_MOWER_GATE_AUTOMERGE_TOKEN: $(printf '%.200s' "${disable_error:-unknown error}"); holding gate (${gate_state})."
+                  fi
                 fi
               fi
             else
@@ -960,11 +1016,16 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           # CODE_MOWER_GATE_AUTOMERGE_REVOKE_END
 
           if [ "${gate_state}" = "skip" ] && [ "${p2_stale_refs:-false}" = "true" ]; then echo "::notice::PR head or base changed during P2 evaluation; skipping stale gate status publish."; exit 0; fi
-          if [ "${gate_state}" = "success" ] && [ "${p2_graduated:-false}" = "true" ]; then
-            want_refs="$(jq -r '[.head.sha//"",.base.sha//"",.base.ref//""]|@tsv' "${pr_file}" 2>/dev/null || true)"
-            live_refs="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '[.head.sha//"",.base.sha//"",.base.ref//""]|@tsv' 2>/dev/null || true)"
-            if [ -z "${live_refs}" ]; then gate_state="failure"; gate_description="Could not verify PR refs before publishing P2 graduation"; gate_log_description="${gate_description}"
-            elif [ "${live_refs}" != "${want_refs}" ]; then echo "::notice::PR head or base changed during P2 graduation; skipping stale gate status publish."; exit 0; fi
+          if [ "${gate_state}" = "success" ]; then
+            want_refs="$(jq -r '[.head.sha//"",.base.sha//"",.base.ref//""]|@tsv' "${pr_file}" 2>/dev/null || true)"; IFS=$'\t' read -r wh wb wr <<< "${want_refs}"
+            if [ "${p2_graduated:-false}" = "true" ] || { [ -n "${wh}" ] && [ -n "${wb}" ] && [ -n "${wr}" ]; }; then
+              live_refs="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '[.head.sha//"",.base.sha//"",.base.ref//""]|@tsv' 2>/dev/null || true)"
+              if [ -z "${live_refs}" ]; then gate_state="failure"; gate_description="Could not verify PR refs before publishing gate status"; gate_log_description="${gate_description}"
+              elif [ "${live_refs}" != "${want_refs}" ]; then
+                IFS=$'\t' read -r lh lb lr <<< "${live_refs}"; if [ "${p2_graduated:-false}" = "true" ] || [ "${lh}" != "${wh}" ] || [ "${lr}" != "${wr}" ]; then echo "::notice::PR head or base changed during gate evaluation; skipping stale gate status publish."; exit 0; fi
+                cmp_st="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${wb}...${lb}" --jq .status 2>/dev/null || true)"; if [ -z "${cmp_st}" ]; then gate_state="failure"; gate_description="Could not verify base branch progression before publishing gate status"; gate_log_description="${gate_description}"; elif [ "${cmp_st}" != "ahead" ] && [ "${cmp_st}" != "identical" ]; then gate_state="pending"; gate_description="PR base branch tip rewritten (${cmp_st}); re-audit required"; gate_log_description="${gate_description}"; fi
+              fi
+            fi
           fi
           target_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
@@ -974,6 +1035,49 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
             -f target_url="${target_url}" >/dev/null
 
           echo "Code Mower gate: ${gate_state} - ${gate_log_description:-${gate_description}}"
+
+          if [ -n "${base_rearm_ctx:-}" ] && [ "${gate_state}" != "success" ]; then
+            [ -z "${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-}" ] && echo "::warning::CODE_MOWER_GATE_AUTOMERGE_TOKEN/DISPATCH_TOKEN unset; GITHUB_TOKEN label writes will not trigger replacement audit workflows."
+            GH_TOKEN="${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}" python3 - "${base_rearm_ctx}" <<'PY' || echo "::warning::Could not re-arm audit labels after base branch change."
+          import base64, hashlib, json, os, re, subprocess, sys; from datetime import datetime, timezone
+          try: from tools import audit_labeler_lib as _al
+          except ImportError: from code_mower import audit_labeler_lib as _al
+          m, repo, pr, head_sha, _bc = json.loads(sys.argv[1]), os.environ["GITHUB_REPOSITORY"], os.environ["PR_NUMBER"], os.environ["HEAD_SHA"], {}; cutoff, unp, ev_bc, bsha, pbsha = m["cutoff"], m["unparseable"], m["ev_bc"], m["base_sha"], m["prev_base_sha"]
+          if (pr_r := subprocess.run(["gh", "api", f"repos/{repo}/pulls/{pr}", "--jq", '[.head.sha//"",.base.ref//""]|@tsv'], capture_output=True, text=True, check=False)).returncode != 0 or not m["base_ref"] or pr_r.stdout.strip() != f"{head_sha}\t{m['base_ref']}": raise SystemExit(0)
+          def _ts(s):
+              try: dt = datetime.fromisoformat(str(s or "").strip().replace("Z", "+00:00")); return dt.timestamp() if dt.tzinfo is not None else None
+              except ValueError: return None
+          sq = f"&since={datetime.fromtimestamp(cutoff, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}" if (cutoff is not None and not m["ctx_req"]) else ""; lp, cp = (subprocess.run(["gh", "api", "--paginate", "--slurp", ep], capture_output=True, text=True, check=False) for ep in (f"repos/{repo}/issues/{pr}/labels?per_page=100", f"repos/{repo}/issues/{pr}/comments?per_page=100{sq}"))
+          if lp.returncode or cp.returncode: raise SystemExit(1)
+          cur, live_cmts = {str(i.get("name") or "") for i in _al.flatten_paginated_items(json.loads(lp.stdout or "[]")) if isinstance(i, dict)}, ([] if (unp or cutoff is None) else [c for c in _al.flatten_paginated_items(json.loads(cp.stdout or "[]")) if isinstance(c, dict)]); live_ts = {c.get("id"): _ts(c.get("created_at")) for c in live_cmts if c.get("id") is not None}
+          toks = (_al.GitHubToken("GH_TOKEN", os.environ.get("GH_TOKEN", "")),); cache, _de_re, _ed = _al.GitHubActionsAttestationCache(repo=repo, tokens=toks), re.compile(r"<!--\s*CODE_MOWER_DELTA_ENVELOPE:\s*([A-Za-z0-9_\-=]+\.[0-9a-f]{64})\s*-->"), lambda f, l: subprocess.run(["gh", "issue", "edit", pr, "--repo", repo, f, l], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+          def _de_ok(raw, chk_b):
+              if isinstance(raw, str) and "." in raw:
+                  try: tok, dig = raw.split(".", 1); b = base64.urlsafe_b64decode(tok.encode("ascii")); raw = json.loads(b.decode("utf-8")) if hashlib.sha256(b).hexdigest() == dig else None
+                  except Exception: raw = None
+              if not isinstance(raw, dict) or (raw.get("created_at") and ((dt := _ts(raw.get("created_at"))) is None or dt <= cutoff)): return False
+              if not (chk_b and (db := str(raw.get("base_sha") or "").strip().lower()) and bsha and db != bsha): return True
+              if (pbsha and db == pbsha) or not (re.fullmatch(r"[0-9a-f]{40}", db) and re.fullmatch(r"[0-9a-f]{40}", bsha)): return False
+              if db not in _bc: p = r.stdout.strip().split("\t") if (r := subprocess.run(["gh", "api", f"repos/{repo}/compare/{db}...{bsha}", "--jq", '[.status,(.commits[0].commit.committer.date//""),(.ahead_by//0),(.commits|length)]|@tsv'], capture_output=True, text=True, check=False)).returncode == 0 else []; _bc[db] = bool(p) and (p[0] == "identical" or (p[0] == "ahead" and len(p) == 4 and p[2].isdigit() and int(p[2]) > 0 and p[2] == p[3] and (ct := _ts(p[1])) is not None and ct > cutoff))
+              return _bc[db]
+          def _trust(ln, author, body, cid, expected_head_sha=None):
+              login, dtoks, chk_b = author.strip().lower(), _de_re.findall(body), (expected_head_sha is None or expected_head_sha == head_sha)
+              if (ct := live_ts.get(cid)) is None or ct <= cutoff or login not in {a.strip().lower() for a in (str(ln.get("bot_authors") or "") + "," + os.environ.get(str(ln.get("authors_env") or ""), "")).split(",") if a.strip()} or (login == "github-actions[bot]" and not _al.github_actions_comment_attested(repo=repo, body=body, comment_id=cid, issue_number=int(pr), head_sha=expected_head_sha or head_sha, workflow_paths={w.strip() for w in str(ln.get("github_actions_workflows") or "").split(",") if w.strip()}, tokens=toks, **cache.lookup_kwargs())): return False
+              if "<!-- CODE_MOWER_AUDIT_PUBLICATION: " in body:
+                  try: pub = json.loads(body.split("<!-- CODE_MOWER_AUDIT_PUBLICATION: ", 1)[1].split(" -->", 1)[0])
+                  except ValueError: return False
+                  if isinstance(pub, dict):
+                      if isinstance(pt := pub.get("created_at"), (int, float)) and not isinstance(pt, bool) and pt <= cutoff: return False
+                      dtoks += [pub["delta_envelope"]] if "delta_envelope" in pub else []
+              return not any(not _de_ok(t, chk_b) for t in dtoks) and not (login == "github-actions[bot]" and isinstance(ro := cache._runs.get(_al.parse_audit_run_id(body) or ""), dict) and ((rt := _ts(ro.get("created_at"))) is None or rt <= cutoff))
+          for ln in m["lanes"]:
+              if live_cmts and _al.latest_current_audit_verdict_detail(ln, live_cmts, head_sha=head_sha, trusted_comment_author=_trust, decision_authorities=tuple(m["auth"]), context_required=m["ctx_req"]) is not None: continue
+              rm = [lbl for lbl in (ln.get("done"), ln.get("blocked")) if lbl and lbl in cur]
+              if (rf := [lbl for lbl in rm if _ed("--remove-label", lbl)]): print(f"::warning::Failed to remove stale label(s) {', '.join(rf)}; skipping audit re-arm"); continue
+              if (needs := str(ln.get("needs") or "")) and needs in cur and (ev_bc or rm) and not ln.get("in_flight"): cur.discard(needs) if _ed("--remove-label", needs) == 0 else print(f"::warning::Failed to remove {needs} before re-arming")
+              if needs and needs not in cur and _ed("--add-label", needs): print(f"::warning::Failed to add replacement audit label {needs}")
+          PY
+          fi
 
           # The merge signal is the commit status above. Keep expected
           # pending/failure verdicts from creating a second required check-run.
@@ -987,7 +1091,8 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           # merge-now share a single call. --match-head-commit refuses a moved
           # head instead of merging unaudited commits.
           # CODE_MOWER_GATE_AUTOMERGE_BEGIN
-          automerge_token="${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}"
+          automerge_revoke_state="pending"; [ -n "${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-}" ] && automerge_revoke_state="failure"; automerge_token="${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}"
+          automerge_actionable_desc="${CODE_MOWER_GATE_AUTO_MERGE_LABEL:+Auto-merge requires label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} (or disable --auto and squash-merge once gate is green)}"; automerge_actionable_desc="${automerge_actionable_desc:-Auto-merge is not authorized (disable --auto and squash-merge once gate is green)}"; automerge_actionable_desc="${automerge_actionable_desc:0:140}"
           automerge_pr_has_queued() {
             local check_file="$1"
             [ -n "${check_file}" ] && [ -s "${check_file}" ] && python3 - "${check_file}" <<'PY'
@@ -999,17 +1104,15 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           PY
           }
           automerge_republish_failure() {
-            local fail_description="$1"
+            local fail_description="$1" new_state="${2:-failure}"
             gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
-              -f state="failure" \
+              -f state="${new_state}" \
               -f context="${CODE_MOWER_GATE_CONTEXT:-code-mower/gate}" \
-              -f description="${fail_description}" \
+              -f description="${fail_description:0:140}" \
               -f target_url="${target_url:-https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID:-0}}" >/dev/null
           }
           automerge_revoke_or_fail_closed() {
-            local reason="$1"
-            local fail_description="$2"
-            local disable_stderr_file disable_error
+            local reason="$1" fail_description="$2" fail_state="${3:-failure}" disable_stderr_file disable_error
             disable_stderr_file="$(mktemp)"
             if GH_TOKEN="${automerge_token}" gh pr merge "${PR_NUMBER}" \
               --repo "${GITHUB_REPOSITORY}" \
@@ -1020,8 +1123,8 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
             fi
             disable_error="$(head -n 1 "${disable_stderr_file}")"
             rm -f "${disable_stderr_file}"
-            echo "::warning::Could not disable queued auto-merge (${reason}): $(printf '%.200s' "${disable_error:-unknown error}"); republishing gate failure."
-            automerge_republish_failure "${fail_description}"
+            echo "::warning::Could not disable queued auto-merge (${reason}): $(printf '%.200s' "${disable_error:-unknown error}"); republishing gate ${fail_state}."
+            automerge_republish_failure "${fail_description}" "${fail_state}"
             exit 0
           }
           automerge_check_live_queued_on_retry() {
@@ -1110,7 +1213,8 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                 if [ "${live_rc}" -eq 0 ]; then
                   automerge_revoke_or_fail_closed \
                     "label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent" \
-                    "Failed to revoke queued auto-merge after authorization label was removed"
+                    "${automerge_actionable_desc}" \
+                    "${automerge_revoke_state}"
                 elif [ "${live_rc}" -ne 1 ]; then
                   automerge_revoke_or_fail_closed \
                     "PR auto-merge state could not be verified after label removal" \
@@ -1119,7 +1223,8 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               elif [ "${automerge_revoke_attempted:-false}" != "true" ] && automerge_pr_has_queued "${pr_file:-}"; then
                 automerge_revoke_or_fail_closed \
                   "label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is absent" \
-                  "Failed to revoke queued auto-merge after authorization label was removed"
+                  "${automerge_actionable_desc}" \
+                  "${automerge_revoke_state}"
               fi
               echo "::notice::Code Mower gate is green. Auto-merge remains off until label ${CODE_MOWER_GATE_AUTO_MERGE_LABEL} is added."
               exit 0
