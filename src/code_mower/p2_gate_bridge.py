@@ -742,7 +742,7 @@ def _gh_list_pr_files_with_merge_base(repo: str, pr_number: int, *, head_sha: st
     merge_base_sha = ""
     if b_sha and target_sha:
         merge_base_sha, cmp_files = _compare(b_sha)
-        if cmp_files is not None and len(cmp_files) < _COMPARE_FILES_TRUNCATION_LIMIT:
+        if cmp_files is not None and merge_base_sha and len(cmp_files) < _COMPARE_FILES_TRUNCATION_LIMIT:
             return None if (extracted := _extract_file_paths(cmp_files)) is None else (extracted, merge_base_sha)
     pre_refs = _gh_fetch_pr_refs(slug, num, gh_bin=gh_bin, runner=run_cmd, timeout=timeout) if target_sha else None
     if (target_sha and (pre_refs is None or pre_refs[0] != target_sha or (b_sha and pre_refs[1] != b_sha))) or (proc := run_cmd([gh_bin, "api", "--paginate", "--slurp", f"repos/{slug}/pulls/{num}/files?per_page=100"], None, timeout)).returncode != 0 or not isinstance(raw := _json_or_none(proc.stdout), list):
@@ -767,10 +767,10 @@ def _checkin_scope_token(*, head_sha: str, base_ref: str | None, protected_paths
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
 
 
-def _comment_matches_checkin(body: str, *, head_sha: str, checkin_scope: str | Sequence[str] | None = None) -> bool:
+def _comment_matches_checkin(body: str, *, head_sha: str, checkin_scope: str | None = None) -> bool:
     if f"{P2_OWNER_CHECKIN_MARKER_PREFIX} head_sha={head_sha} -->" not in body:
         return False
-    return True if not checkin_scope else any(f"{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={head_sha} {t} -->" in body or f"{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={head_sha} scope={t.split(' scope=', 1)[-1]} -->" in body for t in ((checkin_scope,) if isinstance(checkin_scope, str) else checkin_scope) if t)
+    return True if not checkin_scope else (f"{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={head_sha} {checkin_scope} -->" in body or f"{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={head_sha} scope={checkin_scope.split(' scope=', 1)[-1]} -->" in body)
 
 
 _BASE_CHANGE_EVENTS = frozenset({"base_ref_changed", "automatic_base_change_succeeded"})
@@ -821,7 +821,7 @@ def _gh_list_issue_events(repo: str, pr_number: int, *, gh_bin: str = "gh", runn
     slug, num, run_cmd = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), (runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None))
     return None if (p := run_cmd([gh_bin, "api", "--paginate", "--slurp", f"repos/{slug}/issues/{num}/events?per_page=100"], None, timeout)).returncode != 0 or not isinstance(raw := _json_or_none(p.stdout), list) else [e for pg in raw for e in (pg if isinstance(pg, list) else [pg]) if isinstance(e, Mapping)]
 
-def _unapplied_checkin_labels(missing: Sequence[str], *, comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], events: Sequence[Mapping[str, Any]] | None, head_sha: str, trusted_authors: Collection[str], list_fn: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None, fetch_live_events: bool = False, repo_slug: str = "", pr_num: int = 0, checkin_scope: str | Sequence[str] | None = None, min_created_at: float | None = None) -> list[str]:
+def _unapplied_checkin_labels(missing: Sequence[str], *, comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], events: Sequence[Mapping[str, Any]] | None, head_sha: str, trusted_authors: Collection[str], list_fn: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None, fetch_live_events: bool = False, repo_slug: str = "", pr_num: int = 0, checkin_scope: str | None = None, min_created_at: float | None = None) -> list[str]:
     if not missing or not (tset := _normalize_trusted_authors(trusted_authors)):
         return []
     def _ts_from(items: Sequence[Mapping[str, Any] | FollowupIssueComment | str], floor_ts: float | None) -> list[float]:
@@ -868,7 +868,7 @@ def _gh_add_pr_label(repo: str, pr_number: int, label: str, *, gh_bin: str = "gh
     _gh_add_pr_labels(repo, pr_number, (label,), gh_bin=gh_bin, runner=runner, timeout=timeout)
 
 
-def _matching_pr_comments(comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], *, head_sha: str, marker_prefix: str, trusted_authors: Collection[str], followup_issue_ref: str | None = None, checkin_scope: str | Sequence[str] | None = None, min_created_at: float | None = None) -> list[int | None]:
+def _matching_pr_comments(comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], *, head_sha: str, marker_prefix: str, trusted_authors: Collection[str], followup_issue_ref: str | None = None, checkin_scope: str | None = None, min_created_at: float | None = None) -> list[int | None]:
     if not (trusted_set := _normalize_trusted_authors(trusted_authors)):
         return []
     entries = [((c.author.strip().lower(), c.body, c.comment_id, c.created_at) if isinstance(c, FollowupIssueComment) else (str(((c.get("user") or {}).get("login")) or "").strip().lower(), str(c.get("body") or ""), raw_cid if (raw_cid := _non_bool_int(c.get("id"))) is not None and raw_cid >= 1 else None, str(c.get("created_at") or c.get("createdAt") or ""))) for c in comments if isinstance(c, (FollowupIssueComment, Mapping))]
@@ -889,10 +889,10 @@ def _matching_pr_comments(comments: Sequence[Mapping[str, Any] | FollowupIssueCo
             out.append(cid)
     return out
 
-def _pr_comment_already_posted(comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], *, head_sha: str, marker_prefix: str, trusted_authors: Collection[str], followup_issue_ref: str | None = None, checkin_scope: str | Sequence[str] | None = None, min_created_at: float | None = None) -> bool:
+def _pr_comment_already_posted(comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], *, head_sha: str, marker_prefix: str, trusted_authors: Collection[str], followup_issue_ref: str | None = None, checkin_scope: str | None = None, min_created_at: float | None = None) -> bool:
     return bool(_matching_pr_comments(comments, head_sha=head_sha, marker_prefix=marker_prefix, trusted_authors=trusted_authors, followup_issue_ref=followup_issue_ref, checkin_scope=checkin_scope, min_created_at=min_created_at))
 
-def _post_pr_comment_idempotent(*, repo_slug: str, pr_num: int, body: str, comments: Sequence[Mapping[str, Any]], head_sha: str, marker_prefix: str, trusted_authors: Collection[str], post_fn: Callable[[str, int, str], int | None], list_fn: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None, delete_fn: Callable[[str, int], None] | None = None, followup_issue_ref: str | None = None, checkin_scope: str | Sequence[str] | None = None, min_created_at: float | None = None) -> tuple[bool, int | None]:
+def _post_pr_comment_idempotent(*, repo_slug: str, pr_num: int, body: str, comments: Sequence[Mapping[str, Any]], head_sha: str, marker_prefix: str, trusted_authors: Collection[str], post_fn: Callable[[str, int, str], int | None], list_fn: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None, delete_fn: Callable[[str, int], None] | None = None, followup_issue_ref: str | None = None, checkin_scope: str | None = None, min_created_at: float | None = None) -> tuple[bool, int | None]:
     kw = {"head_sha": head_sha, "marker_prefix": marker_prefix, "trusted_authors": trusted_authors, "followup_issue_ref": followup_issue_ref, "checkin_scope": checkin_scope, "min_created_at": min_created_at}
     if _pr_comment_already_posted(comments, **kw) or (list_fn is not None and _pr_comment_already_posted(list_fn(repo_slug, pr_num), **kw)):
         return False, None
@@ -1090,14 +1090,13 @@ def evaluate_and_graduate_from_gate(
         if bad_bc:
             return None
         scope_tag = f"bc={bc_count} scope={_checkin_scope_token(head_sha=target_sha, base_ref=resolved_base_ref, protected_paths=matched_protected, base_change_count=bc_count, merge_base_sha=evaluated_merge_base)}"
-        match_scopes: str | tuple[str, ...] = (scope_tag, f"scope={_checkin_scope_token(head_sha=target_sha, base_ref=resolved_base_ref, protected_paths=matched_protected, base_change_count=bc_count)}") if evaluated_merge_base else scope_tag
         checkin_body = (
             format_p2_owner_checkin_comment(repo_slug=repo_slug, pr_number=pr_num, head_sha=target_sha, evaluation=evaluation, protected_paths=matched_protected, owner_decision_label=od_lbl, needs_owner_label=no_lbl, gate_override_label=ov_lbl).rstrip()
             + f"\n{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={target_sha} {scope_tag} -->\n"
         )
-        posted_new, posted_cid = _post_pr_comment_idempotent(repo_slug=repo_slug, pr_num=pr_num, body=checkin_body, comments=comments, head_sha=target_sha, marker_prefix=P2_OWNER_CHECKIN_MARKER_PREFIX, trusted_authors=trusted_grad_authors, post_fn=post_fn, list_fn=list_fn, delete_fn=del_fn, checkin_scope=match_scopes, min_created_at=bc_ts)
+        posted_new, posted_cid = _post_pr_comment_idempotent(repo_slug=repo_slug, pr_num=pr_num, body=checkin_body, comments=comments, head_sha=target_sha, marker_prefix=P2_OWNER_CHECKIN_MARKER_PREFIX, trusted_authors=trusted_grad_authors, post_fn=post_fn, list_fn=list_fn, delete_fn=del_fn, checkin_scope=scope_tag, min_created_at=bc_ts)
         missing_lbls = [x for x in dict.fromkeys((od_lbl, no_lbl)) if x and x not in labels]
-        labels_to_apply = missing_lbls if posted_new else _unapplied_checkin_labels(missing_lbls, comments=comments, events=eff_events, head_sha=target_sha, trusted_authors=trusted_grad_authors, list_fn=list_fn, fetch_live_events=live_events_mode, repo_slug=repo_slug, pr_num=pr_num, checkin_scope=match_scopes, min_created_at=bc_ts)
+        labels_to_apply = missing_lbls if posted_new else _unapplied_checkin_labels(missing_lbls, comments=comments, events=eff_events, head_sha=target_sha, trusted_authors=trusted_grad_authors, list_fn=list_fn, fetch_live_events=live_events_mode, repo_slug=repo_slug, pr_num=pr_num, checkin_scope=scope_tag, min_created_at=bc_ts)
         if (rs_lbl := _refs_state()) != "ok":
             if posted_new and posted_cid is not None and del_fn is not None:
                 with contextlib.suppress(Exception):
