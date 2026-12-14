@@ -5051,7 +5051,7 @@ def _verify_thin_reusable_ref(pinned_ref: str, *, caller_workflows: Sequence[tup
             except (ValueError, KeyError, UnicodeDecodeError, yaml_mod.YAMLError): ok_all = False; break  # noqa: E701, E702
             wc_on = wf_doc.get("on", wf_doc.get(True)) if isinstance(wf_doc, Mapping) else None
             wc = wc_on.get("workflow_call") if isinstance(wc_on, Mapping) else None
-            if not isinstance(wc, Mapping) or not isinstance(wf_doc.get("jobs"), Mapping) or not wf_doc["jobs"]: raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} lacks workflow_call trigger or jobs", config_valid=True)  # noqa: E701
+            if not isinstance(wc, Mapping) or not isinstance(wf_doc.get("jobs"), Mapping) or not wf_doc["jobs"] or any(not isinstance(j, Mapping) or not (j.get("uses") or (j.get("runs-on") and isinstance(j.get("steps"), list))) for j in wf_doc["jobs"].values()): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} lacks valid workflow_call trigger or jobs", config_valid=True)  # noqa: E701
             if ("inputs" in wc and wc["inputs"] is not None and not isinstance(wc["inputs"], Mapping)) or ("secrets" in wc and wc["secrets"] is not None and not isinstance(wc["secrets"], Mapping)): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} has invalid workflow_call schema", config_valid=True)  # noqa: E701
             up_in, up_sec = (wc.get("inputs") or {}), (wc.get("secrets") or {})
             p_with, p_sec = (c_job.get("with") if isinstance(c_job.get("with"), Mapping) else {}), c_job.get("secrets")
@@ -5157,7 +5157,7 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
         if wd_dirs := ({m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(text)} | {m.group(1).rstrip("/") for ln in text.splitlines() if "PYTHONPATH" in ln for m in re.finditer(r"(?<![A-Za-z0-9_.-])(tools(?:/[A-Za-z0-9_.-]+)*)", ln)}):
             wd_pfxs = {"" if wd == "tools" else wd[6:].replace("/", ".") for wd in wd_dirs}
             [_add_ref(f"{wd}/{bm.group(1)}", wf_rel) for wd in wd_dirs for bm in BARE_SCRIPT_RE.finditer(text) if (c := _safe_rel(f"{wd}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
-            [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs for mm in re.finditer(r"""\bpython(?:3(?:\.\d+)?)?['"]?[^\n;|&]*?\s+-m\s+['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", text)]
+            [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs for mm in re.finditer(r"""\bpython(?:3(?:\.\d+)?)?['"]?[^\n;|&]*?\s+-m\s+['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", re.sub(r"\\\r?\n", " ", text))]
             [_add_mod(f"{p}.{nm}" if p else nm, wf_rel) for p in wd_pfxs for mm in re.finditer(r"(?<!from\s)\bimport\s+([A-Za-z0-9_.,\s]+)", text) for tok in mm.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", nm)]
             for mm in re.finditer(r"\bfrom\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+\(?([A-Za-z0-9_,\s]+)\)?", text):
                 [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs]
@@ -5366,14 +5366,14 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
         for rel in list(wf_candidates):
             wf_text, _, wf_name, _ = wf_candidates[rel]
             bname_re = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(Path(rel).name)}(?![A-Za-z0-9_.-])")
-            disp_name_re = re.compile(rf"""\bgh\s+workflow\s+run\s+['"]?{re.escape(wf_name)}['"]?""") if wf_name else None
+            disp_name_re = re.compile(rf"""\bgh\s+workflow\s+run\b[^\n;|&]*['"]?{re.escape(wf_name)}['"]?""") if wf_name else None
             if dep_wfs := sorted(r for r, (wr_ns, body_nc) in ret_meta.items() if bname_re.search(body_nc) or (disp_name_re and disp_name_re.search(body_nc)) or (wf_name and wf_name in (wr_ns - (default_wr if (r == THIN_REUSABLE_GATE_PATH and not has_local_cli) else set())))):
                 wf_candidates.pop(rel); retained_workflows[rel] = wf_text; _retain(rel, f"referenced by retained workflow(s): {', '.join(dep_wfs)}; retained fail-closed", warn=True); changed = True  # noqa: E702
     for rel, (wf_text, wf_bytes, _, reason) in sorted(wf_candidates.items()): _remove(rel, reason, wf_bytes, len(wf_text.splitlines()))  # noqa: E701
     def _is_renamed_prt_dispatcher(wf_t: str) -> bool:
         if "pull_request_target" not in (_parse_workflow_meta(wf_t)[0] or {}): return False  # noqa: E701
         if _extract_workflow_env_map_matching(wf_t, lambda k: k in {"CODE_MOWER_AGENT_PR_RULES_JSON", "LOCAL_AUDIT_LANE_LABELS_JSON"}): return True  # noqa: E701
-        return any(("code-mower-local-review" in r_txt and "/dispatches" in r_txt) or bool(re.search(r"""\bgh\s+workflow\s+run\b[^\n;|&]*(?:local-cli-audit\.ya?ml|Code Mower Local CLI Audits)""", " ".join(re.sub(r"\\\r?\n", " ", r_txt).split()))) for r_txt in _wf_runs_text(wf_t))
+        return any(("code-mower-local-review" in r_txt and "/dispatches" in r_txt) or bool(re.search(r"""\bgh\s+workflow\s+run\b[^\n;|&]*(?:local-cli-audit\.ya?ml|Code Mower Local CLI Audits)""", re.sub(r"\\\r?\n", " ", r_txt))) for r_txt in _wf_runs_text(wf_t))
     if overlap_disp := sorted(r for r, t in retained_workflows.items() if r not in {THIN_REUSABLE_GATE_PATH, THIN_REUSABLE_PR_OPS_PATH} and (Path(r).stem in THIN_REUSABLE_SUPERSEDED_WORKFLOW_STEMS or _is_renamed_prt_dispatcher(t))):
         ov_msg = f"retained dispatcher workflow(s) ({', '.join(overlap_disp)}) overlap with {THIN_REUSABLE_PR_OPS_PATH}; reconcile or remove them before applying --to-thin-reusable"
         if mode == "apply": raise UpgradeError(ov_msg, config_valid=True)  # noqa: E701
