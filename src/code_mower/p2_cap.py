@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import difflib
 import json
 import re
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 
 from .audit_publication import FINDING_ID_RE, REDACTED_PATH, REDACTED_TITLE, REDACTED_VALUE, contains_unsafe_finding_text, sanitize_finding_file, sanitize_finding_title
 try:
@@ -56,6 +57,36 @@ def _normalized_title(value: object) -> str:
         return ""
     norm = " ".join(_TITLE_NORM_RE.sub(" ", raw.lower()).split())
     return "" if (not norm or norm in _PLACEHOLDER_NORMALIZED_TITLES) else norm
+
+
+_CHURN_STOPWORDS = frozenset({
+    "a", "an", "the", "to", "of", "in", "on", "for", "by", "with", "from", "when", "that", "be", "is", "are", "as", "at", "or", "and", "its", "it", "them", "each", "all",
+})
+
+
+def _churn_title(value: object) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    cleaned = _REDACTED_TITLE_TOKEN_RE.sub(" ", raw)
+    for tok in (REDACTED_VALUE, REDACTED_PATH, REDACTED_TITLE):
+        cleaned = re.sub(re.escape(tok), " ", cleaned, flags=re.IGNORECASE)
+    norm = " ".join(_TITLE_NORM_RE.sub(" ", cleaned.lower()).split())
+    return "" if (not norm or norm in _PLACEHOLDER_NORMALIZED_TITLES or len(norm.split()) < 2) else norm
+
+
+def _churn_title_tokens(norm_title: str) -> frozenset[str]:
+    def _stem(w: str) -> str:
+        for suf in ("ing", "ed", "es", "s"):
+            if len(w) > len(suf) + 2 and w.endswith(suf) and not (suf == "s" and w.endswith("ss")): return w[: -len(suf)]  # noqa: E701
+        return w
+    return frozenset(_stem(w) for w in norm_title.split() if w not in _CHURN_STOPWORDS)
+
+
+def _titles_similar(a: str, b: str) -> bool:
+    if a == b: return True  # noqa: E701
+    ta, tb = _churn_title_tokens(a), _churn_title_tokens(b)
+    return (bool(ta and tb) and (len(ta & tb) / len(ta | tb)) >= 0.75) or difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
 
 
 def _check_int(value: object, name: str, *, min_value: int) -> int:
@@ -175,6 +206,7 @@ class _HeadSummary:
     lane_file_counts: tuple[tuple[str, tuple[tuple[str, int], ...]], ...]
     lane_finding_files: tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
     lane_finding_titles: tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
+    lane_churn_titles: tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
     changed_files: frozenset[str]
     renamed_files: tuple[tuple[str, str], ...]
     has_complete_finding_ids: bool
@@ -197,10 +229,10 @@ def _lane_file_map(record: AuditRoundRecord) -> dict[str, str]:
     return {fid: path for fid, path in files.items() if fid not in conflicting}
 
 
-def _lane_title_map(record: AuditRoundRecord) -> dict[str, str]:
+def _lane_title_map(record: AuditRoundRecord, *, normalizer: Callable[[object], str] = _normalized_title) -> dict[str, str]:
     titles, conflicting = {}, set()
     for raw_fid, raw_title in record.finding_titles:
-        fid, title = _valid_finding_id(raw_fid, stable_only=True), _normalized_title(raw_title)
+        fid, title = _valid_finding_id(raw_fid, stable_only=True), normalizer(raw_title)
         if fid is None or not title:
             continue
         if fid in titles and titles[fid] != title:
@@ -241,11 +273,12 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
         lane_stable = {lane: frozenset(_normalize_finding_ids(e[2].finding_ids, stable_only=True)) for lane, e in lm.items()}
         lane_files = {lane: _lane_file_map(e[2]) for lane, e in lm.items()}
         lane_titles = {lane: _lane_title_map(e[2]) for lane, e in lm.items()}
+        lane_churn_titles = {lane: _lane_title_map(e[2], normalizer=_churn_title) for lane, e in lm.items()}
         renames = tuple(sorted({(op, np) for e in lm.values() for ro, rn in e[2].renamed_files if ro.strip() and rn.strip() and (op := sanitize_finding_file(ro)) != REDACTED_PATH and (np := sanitize_finding_file(rn)) != REDACTED_PATH}))
         changed = frozenset(p for e in lm.values() for raw in e[2].changed_files if raw.strip() and (p := sanitize_finding_file(raw)) != REDACTED_PATH) | {p for pair in renames for p in pair}
         complete = all(len(e[2].finding_ids) == e[2].p2 == len(e[2].finding_files) == len(lane_stable[lane]) == len(lane_files[lane]) and set(lane_files[lane]) == lane_stable[lane] for lane, e in lm.items())
         ambiguous = any(lane_stats[(sha, lane)][0] > 1 and lane_stats[(sha, lane)][1] > 0 for lane in lm)
-        summaries.append(_HeadSummary(sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()), sum(e[2].p2 for e in lm.values()), all(e[2].ci_passed for e in lm.values()), _normalize_finding_ids(f for e in lm.values() for f in e[2].finding_ids), tuple((lane, _file_counts(lane_stable[lane], lane_files[lane])) for lane in sorted(lane_stable)), tuple((lane, tuple(sorted((fid, lane_files[lane][fid]) for fid in lane_stable[lane] if fid in lane_files[lane]))) for lane in sorted(lane_stable)), tuple((lane, tuple(sorted((fid, lane_titles[lane][fid]) for fid in lane_stable[lane] if fid in lane_titles[lane]))) for lane in sorted(lane_stable)), changed, renames, complete, all(e[0][0] == 1 for e in lm.values()), ambiguous, head_first_seen[sha]))
+        summaries.append(_HeadSummary(sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()), sum(e[2].p2 for e in lm.values()), all(e[2].ci_passed for e in lm.values()), _normalize_finding_ids(f for e in lm.values() for f in e[2].finding_ids), tuple((lane, _file_counts(lane_stable[lane], lane_files[lane])) for lane in sorted(lane_stable)), tuple((lane, tuple(sorted((fid, lane_files[lane][fid]) for fid in lane_stable[lane] if fid in lane_files[lane]))) for lane in sorted(lane_stable)), tuple((lane, tuple(sorted((fid, lane_titles[lane][fid]) for fid in lane_stable[lane] if fid in lane_titles[lane]))) for lane in sorted(lane_stable)), tuple((lane, tuple(sorted((fid, lane_churn_titles[lane][fid]) for fid in lane_stable[lane] if fid in lane_churn_titles[lane]))) for lane in sorted(lane_stable)), changed, renames, complete, all(e[0][0] == 1 for e in lm.values()), ambiguous, head_first_seen[sha]))
     summaries.sort(key=lambda item: item.sort_key)
     return summaries
 
@@ -264,6 +297,7 @@ def _apply_renames(
     lane: str, rename_batches: Sequence[Sequence[tuple[str, str]]],
     prev_fmap: dict[str, str] | None = None,
     lane_pools: Sequence[_RelocPool] = (),
+    path_title_sets: Sequence[set[tuple[str, str]]] = (),
 ) -> None:
     if not rename_batches:
         return
@@ -280,6 +314,11 @@ def _apply_renames(
             for fid, path in list(prev_fmap.items()):
                 if path in batch_map:
                     prev_fmap[fid] = batch_map[path]
+        for pt_set in path_title_sets:
+            if pt_set:
+                remapped_pt = {(batch_map.get(p, p), t) for p, t in pt_set}
+                pt_set.clear()
+                pt_set.update(remapped_pt)
         for pool in lane_pools:
             for pair_map in pool.pairs_by_idx:
                 if not pair_map:
@@ -379,6 +418,13 @@ def evaluate_p2_cap(
     prev_counts: dict[str, dict[str, int]] | None = None
     prev_fmaps: dict[str, dict[str, str]] = {}
     prev_tmaps: dict[str, dict[str, str]] = {}
+    prev_ctmaps: dict[str, dict[str, str]] = {}
+    seen_fids: dict[str, set[str]] = {}
+    seen_titles: dict[str, set[tuple[str, str]]] = {}
+    reintro_fids: dict[str, set[str]] = {}
+    reintro_titles: dict[str, set[tuple[str, str]]] = {}
+    churn_credited_fids: dict[str, set[str]] = {}
+    churn_credited_titles: dict[str, set[tuple[str, str]]] = {}
     history_states: dict[str, list[dict[str, int]]] = {}
     reloc_pools: dict[str, list[_RelocPool]] = {}
     pending_renames: list[tuple[tuple[str, str], ...]] = []
@@ -401,12 +447,20 @@ def evaluate_p2_cap(
         curr_by_lane = {lane: dict(pairs) for lane, pairs in summary.lane_file_counts}
         curr_fmaps = {lane: dict(pairs) for lane, pairs in summary.lane_finding_files}
         curr_tmaps = {lane: dict(pairs) for lane, pairs in summary.lane_finding_titles}
+        curr_ctmaps = {lane: dict(pairs) for lane, pairs in summary.lane_churn_titles}
         if prev_counts is None:
             pending_renames.clear()
             pending_changed.clear()
             counted_rounds, prev_counts = 1, {lane: dict(fc) for lane, fc in curr_by_lane.items()}
             prev_fmaps = {lane: dict(fm) for lane, fm in curr_fmaps.items()}
             prev_tmaps = {lane: dict(tm) for lane, tm in curr_tmaps.items()}
+            prev_ctmaps = {lane: dict(ctm) for lane, ctm in curr_ctmaps.items()}
+            seen_fids = {lane: set(fm) for lane, fm in curr_fmaps.items()}
+            seen_titles = {lane: {(curr_fmaps[lane][fid], t) for fid, t in ctm.items() if fid in curr_fmaps[lane]} for lane, ctm in curr_ctmaps.items()}
+            reintro_fids = {lane: set() for lane in curr_fmaps}
+            reintro_titles = {lane: set() for lane in curr_fmaps}
+            churn_credited_fids = {lane: set() for lane in curr_fmaps}
+            churn_credited_titles = {lane: set() for lane in curr_fmaps}
             history_states = {lane: [dict(fc)] for lane, fc in curr_by_lane.items()}
             continue
         effective_renames = tuple(b for b in (*pending_renames, summary.renamed_files) if b)
@@ -417,15 +471,22 @@ def evaluate_p2_cap(
         pending_renames.clear()
         pending_changed.clear()
         for lane in set(prev_counts) - set(curr_by_lane):
-            _apply_renames(prev_counts[lane], history_states, lane, effective_renames, prev_fmaps.get(lane), reloc_pools.get(lane, ()))
+            _apply_renames(prev_counts[lane], history_states, lane, effective_renames, prev_fmaps.get(lane), reloc_pools.get(lane, ()), (seen_titles.setdefault(lane, set()), reintro_titles.setdefault(lane, set()), churn_credited_titles.setdefault(lane, set())))
         round_reduction = 0
         for lane, curr_fc in curr_by_lane.items():
             prev_fc = dict(prev_counts[lane]) if lane in prev_counts else None
             prev_fm = dict(prev_fmaps[lane]) if lane in prev_fmaps else None
             prev_tm = dict(prev_tmaps[lane]) if lane in prev_tmaps else {}
+            prev_ctm = dict(prev_ctmaps[lane]) if lane in prev_ctmaps else {}
             pools = reloc_pools.setdefault(lane, [])
-            _apply_renames(prev_fc, history_states, lane, effective_renames, prev_fm, pools)
-            curr_fm, curr_tm = curr_fmaps.get(lane, {}), curr_tmaps.get(lane, {})
+            lane_seen_fids = seen_fids.setdefault(lane, set())
+            lane_seen_titles = seen_titles.setdefault(lane, set())
+            lane_reintro_fids = reintro_fids.setdefault(lane, set())
+            lane_reintro_titles = reintro_titles.setdefault(lane, set())
+            lane_churn_fids = churn_credited_fids.setdefault(lane, set())
+            lane_churn_titles = churn_credited_titles.setdefault(lane, set())
+            _apply_renames(prev_fc, history_states, lane, effective_renames, prev_fm, pools, (lane_seen_titles, lane_reintro_titles, lane_churn_titles))
+            curr_fm, curr_tm, curr_ctm = curr_fmaps.get(lane, {}), curr_tmaps.get(lane, {}), curr_ctmaps.get(lane, {})
             hist = history_states.setdefault(lane, [])
             if prev_fc is not None and touched and hist:
                 prev_sum = sum(prev_fc.get(p, 0) for p in touched)
@@ -496,9 +557,13 @@ def evaluate_p2_cap(
                 ceiling = min(prev_sum, min_hist)
                 raw_reduction = max(0, ceiling - curr_sum)
                 net_reduction = max(0, ceiling - eff_curr_sum)
-                round_reduction += net_reduction
+                prev_touched_fids = {fid for fid, p in (prev_fm or {}).items() if p in touched}
                 consumed_fid_origins: dict[str, tuple[int, list[str]]] = {}
                 reloc_src_fids = {src_fid for src_fid, _dfid, _sp, _dp in relocated_items}
+                resolved_now = {fid for fid in prev_touched_fids if fid not in curr_fm and fid not in reloc_src_fids}
+                already_churn = sum(1 for fid in resolved_now if fid in lane_churn_fids or (fid in prev_ctm and any(cp == (prev_fm or {}).get(fid) and _titles_similar(prev_ctm[fid], crt) for cp, crt in lane_churn_titles)))
+                eff_net_reduction = min(net_reduction, max(0, len(resolved_now) - already_churn))
+                round_reduction += eff_net_reduction
                 if raw_reduction > 0 and pools:
                     rem_raw = raw_reduction
                     path_drops = {p: max(0, prev_fc.get(p, 0) - curr_fc.get(p, 0)) for p in touched}
@@ -599,10 +664,52 @@ def evaluate_p2_cap(
                         fid_origins_new[dst_fid] = (dst_p, orig_srcs)
                     new_budget = min(len(relocated_items), withheld + transferred_budget)
                     pools.append(_RelocPool(hist_len, dst_counts_new, pairs_by_idx_new, new_budget, fid_origins_new))
+                curr_new_fids = set(curr_fm) - set(prev_fm or ())
+                untouched_new_fids = {fid for fid in curr_new_fids if curr_fm[fid] not in touched}
+                if all(fid in curr_ctm for fid in untouched_new_fids) and untouched_new_fids.isdisjoint(lane_churn_fids):
+                    new_pt = {(curr_fm[fid], curr_ctm[fid]) for fid in curr_new_fids if fid in curr_ctm}
+                    churn_fids: set[str] = set()
+                    churn_pt: set[tuple[str, str]] = set()
+                    for p in sorted(touched):
+                        pf_prev = {fid for fid, fp in (prev_fm or {}).items() if fp == p}
+                        pf_curr = {fid for fid, fp in curr_fm.items() if fp == p}
+                        p_min = _min_hist_sum(hist, frozenset({p}), pools)
+                        if not pf_prev or not pf_curr or p_min <= 0 or len(pf_curr) < p_min: continue  # noqa: E701
+                        if not pf_prev.isdisjoint(curr_fm) or not pf_prev.isdisjoint(reloc_src_fids) or not pf_prev.isdisjoint(lane_churn_fids) or not pf_prev.isdisjoint(lane_reintro_fids): continue  # noqa: E701
+                        if not pf_curr.isdisjoint(lane_seen_fids) or not all(fid in prev_ctm for fid in pf_prev) or not all(fid in curr_ctm for fid in pf_curr): continue  # noqa: E701
+                        p_prev_pt = {(p, prev_ctm[fid]) for fid in pf_prev}
+                        p_curr_pt = {(p, curr_ctm[fid]) for fid in pf_curr}
+                        if any(sp == p and _titles_similar(ct, st) for _, ct in p_curr_pt for sp, st in lane_seen_titles) or any(_titles_similar(pt, nt) for _, pt in p_prev_pt for _, nt in new_pt) or any(_titles_similar(pt, ct) for _, pt in p_prev_pt for _, ct in p_curr_pt) or any(cp == p and _titles_similar(pt, crt) for _, pt in p_prev_pt for cp, crt in (lane_churn_titles | lane_reintro_titles)): continue  # noqa: E701
+                        churn_fids |= pf_prev; churn_pt |= p_prev_pt  # noqa: E702
+                    if churn_fids:
+                        round_reduction += len(churn_fids)
+                        lane_churn_fids |= churn_fids
+                        lane_churn_titles |= churn_pt
+                        for pool in pools:
+                            for cfid in sorted(churn_fids):
+                                if cfid in pool.fid_origins:
+                                    dst_p, srcs = pool.fid_origins.pop(cfid)
+                                    if pool.dst_counts.get(dst_p, 0) > 1: pool.dst_counts[dst_p] -= 1  # noqa: E701
+                                    else: pool.dst_counts.pop(dst_p, None)  # noqa: E701
+                                    for idx_k, sp in enumerate(srcs):
+                                        pm = pool.pairs_by_idx[idx_k]
+                                        if pm.get((sp, dst_p), 0) > 1: pm[(sp, dst_p)] -= 1  # noqa: E701
+                                        else: pm.pop((sp, dst_p), None)  # noqa: E701
+                                    pool.budget = min(pool.budget, sum(pool.dst_counts.values()))
+                        pools[:] = [pool for pool in pools if pool.budget > 0 or any(pool.pairs_by_idx)]
+                for fid in curr_new_fids:
+                    if fid in lane_seen_fids:
+                        lane_reintro_fids.add(fid)
+                    if fid in curr_ctm and any(sp == curr_fm[fid] and _titles_similar(curr_ctm[fid], st) for sp, st in lane_seen_titles):
+                        lane_reintro_fids.add(fid)
+                        lane_reintro_titles.add((curr_fm[fid], curr_ctm[fid]))
             hist.append(dict(curr_fc))
             prev_counts[lane] = dict(curr_fc)
             prev_fmaps[lane] = dict(curr_fm)
             prev_tmaps[lane] = dict(curr_tm)
+            prev_ctmaps[lane] = dict(curr_ctm)
+            lane_seen_fids |= set(curr_fm)
+            lane_seen_titles |= {(curr_fm[fid], t) for fid, t in curr_ctm.items() if fid in curr_fm}
         if round_reduction > 0:
             counted_rounds += 1
             resolved_progress_count += round_reduction

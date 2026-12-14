@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 from pathlib import Path
 import unittest
@@ -446,6 +447,71 @@ class P2CapEvaluatorTests(unittest.TestCase):
         # 4. Repo root code-mower.yml explicitly dogfoods audit.p2_round_limit: 6.
         root_cfg = cfg_mod.load_config(Path(__file__).resolve().parents[1] / "code-mower.yml")
         self.assertEqual((cfg_mod.validate_config(root_cfg), root_cfg["audit"]["p2_round_limit"], cfg_mod.p2_cap_config_from_config(root_cfg).p2_round_limit), ([], "6", 6))
+
+    def test_issue_1305_same_file_churn_genuine_and_anti_gaming(self) -> None:
+        def _trec(sha: str, items: Sequence[tuple[str, str, str]], ts: str, *, ci: bool = True, changed: tuple[str, ...] = ("src/upgrade.py",)) -> p2_cap.AuditRoundRecord:
+            return p2_cap.AuditRoundRecord(sha, "codex", 0, 0, len(items), ci, tuple(f for f, _, _ in items), ts, tuple((f, p) for f, p, _ in items), changed, (), tuple((f, t) for f, _, t in items))
+
+        # 1. Genuine same-file churn mirroring PR #1304 (3->4->4->4->4->5->4), including partially-redacted titles.
+        round_titles = (
+            ("Preserve helpers with quoted module names", "Check dispatcher markers in executable content", "Revalidate removal targets before deleting"),
+            ("Detect dispatcher overlap from parsed fields", "Preserve Python helpers when [redacted] is quoted", "Preserve workflows dispatched by display name", "Revalidate each caller before writing"),
+            ("Preserve workflows through folded YAML", "Resolve Python modules relative to tools dir", "Detect retained dispatchers using workflow run", "Identify migrated repos from uses field"),
+            ("Preserve dependencies across shell continuations", "Detect dispatchers using valid workflow selector", "Preserve modules loaded through nested [redacted]", "Reject reusable workflow definitions with no jobs"),
+            ("Preserve dependencies when flags precede name", "Preserve modules referenced by continued commands", "Keep command boundaries when detecting dispatchers", "Reject reusable workflows with invalid job definitions"),
+            ("Preserve dispatch targets after quoted flag values", "Match workflow argument when detecting dispatchers", "Preserve modules spanning shell continuations", "Reject malformed reusable jobs before pruning", "Allow migration for non-authority local lane"),
+            ("Preserve dispatch targets after quoted shell operators", "Require [redacted] to be the command executed", "Reject invalid reusable input declarations", "Preserve tool mirrors imported by repo code"),
+        )
+        churn_recs, fid_seq = [], 100
+        for r_idx, titles in enumerate(round_titles, 1):
+            items = tuple((_fid("codex", fid_seq + j), "src/upgrade.py", t) for j, t in enumerate(titles))
+            fid_seq += len(titles)
+            churn_recs.append(_trec(f"{r_idx:07x}" + "c" * 33, items, f"2026-04-02T10:{r_idx:02d}:00Z", changed=("src/upgrade.py", "tests/test_upgrade.py")))
+        ev5 = p2_cap.evaluate_p2_cap(churn_recs[:5], current_head_sha=churn_recs[4].head_sha, p2_round_limit=6)
+        ev6 = p2_cap.evaluate_p2_cap(churn_recs[:6], current_head_sha=churn_recs[5].head_sha, p2_round_limit=6)
+        ev7 = p2_cap.evaluate_p2_cap(churn_recs, current_head_sha=churn_recs[-1].head_sha, p2_round_limit=6)
+        self.assertEqual((ev5.eligible, ev5.counted_rounds, ev5.resolved_progress_count), (False, 5, 15))
+        self.assertEqual((ev6.eligible, ev6.reason, ev6.counted_rounds, ev6.resolved_progress_count), (True, "p2_round_limit_reached", 6, 19))
+        self.assertEqual((ev7.eligible, ev7.counted_rounds, ev7.resolved_progress_count), (True, 7, 24))
+
+        # 2. Same-file churn across a skipped CI-fail intermediate round earns credit once CI passes.
+        h1, h2, h3, h4, h5 = (f"{i:07x}" + "e" * 33 for i in range(1, 6))
+        c1, c2, c3, c4, c5 = (_fid("codex", i) for i in range(201, 206))
+        ci_skip = [
+            _trec(h1, ((c1, "src/a.py", "Fix alpha edge case"),), "2026-04-02T11:01:00Z", changed=("src/a.py",)),
+            _trec(h2, ((c2, "src/a.py", "Fix beta edge case"),), "2026-04-02T11:02:00Z", ci=False, changed=("src/a.py",)),
+            _trec(h3, ((c2, "src/a.py", "Fix beta edge case"),), "2026-04-02T11:03:00Z", ci=True, changed=("tests/t.py",)),
+        ]
+        self.assertEqual(p2_cap.evaluate_p2_cap(ci_skip, current_head_sha=h3, p2_round_limit=2).counted_rounds, 2)
+
+        # 3. Anti-gaming: no-op repeat IDs, partial dummy-bug farming, same-title/reworded re-hash, and stub/redacted titles ALL earn 0 extra credit.
+        anti_zero = (
+            ("noop", [_trec(h1, ((c1, "src/a.py", "Fix alpha edge case"),), "2026-04-02T12:01:00Z", changed=("src/a.py",)), _trec(h2, ((c1, "src/a.py", "Fix alpha edge case"),), "2026-04-02T12:02:00Z", changed=("src/a.py",))]),
+            ("partial_dummy", [_trec(h1, ((c1, "src/a.py", "Real blocker issue"), (c2, "src/a.py", "Dummy warning one")), "2026-04-02T12:01:00Z", changed=("src/a.py",)), _trec(h2, ((c1, "src/a.py", "Real blocker issue"), (c3, "src/a.py", "Dummy warning two")), "2026-04-02T12:02:00Z", changed=("src/a.py",)), _trec(h3, ((c1, "src/a.py", "Real blocker issue"), (c4, "src/a.py", "Dummy warning three")), "2026-04-02T12:03:00Z", changed=("src/a.py",))]),
+            ("same_title", [_trec(h1, ((c1, "src/a.py", "Handle [redacted] safely"),), "2026-04-02T12:01:00Z", changed=("src/a.py",)), _trec(h2, ((c2, "src/a.py", "Handle [redacted] safely"),), "2026-04-02T12:02:00Z", changed=("src/a.py",))]),
+            ("reworded_minor", [_trec(h1, ((c1, "src/a.py", "Null deref on cache miss"),), "2026-04-02T12:01:00Z", changed=("src/a.py",)), _trec(h2, ((c2, "src/a.py", "Null dereference on cache miss"),), "2026-04-02T12:02:00Z", changed=("src/a.py",))]),
+            ("reworded_reorder", [_trec(h1, ((c1, "src/a.py", "Handle missing token safely"),), "2026-04-02T12:01:00Z", changed=("src/a.py",)), _trec(h2, ((c2, "src/a.py", "Safely handle missing token"),), "2026-04-02T12:02:00Z", changed=("src/a.py",))]),
+            ("stub_title", [_trec(h1, ((c1, "src/a.py", "Check [redacted]"),), "2026-04-02T12:01:00Z", changed=("src/a.py",)), _trec(h2, ((c2, "src/a.py", "Fix [redacted]"),), "2026-04-02T12:02:00Z", changed=("src/a.py",))]),
+            ("reloc_with_new", [_trec(h1, ((c1, "src/a.py", "Fix alpha edge case"),), "2026-04-02T14:01:00Z", changed=("src/a.py",)), _trec(h2, ((c2, "src/a.py", "Fix beta edge case"), (c1, "src/b.py", "Fix alpha edge case")), "2026-04-02T14:02:00Z", changed=("src/a.py",))]),
+            ("reloc_redacted_untouched", [_trec(h1, ((c1, "src/a.py", "Fix alpha edge case"),), "2026-04-02T14:01:00Z", changed=("src/a.py",)), _trec(h2, ((c2, "src/a.py", "Fix beta edge case"), (c3, "src/b.py", "[redacted]")), "2026-04-02T14:02:00Z", changed=("src/a.py",))]),
+        )
+        for label, seq in anti_zero:
+            ev = p2_cap.evaluate_p2_cap(seq, current_head_sha=seq[-1].head_sha, p2_round_limit=2)
+            self.assertEqual((ev.eligible, ev.counted_rounds, ev.resolved_progress_count), (False, 1, 0), msg=label)
+
+        # 4. Oscillation/reverts, strict-drop double-credit, untouched reintro, cleared-file churn, cross-file same-title isolation, and capped strict credit.
+        osc_revert = [_trec(h1, ((c1, "src/a.py", "Fix alpha edge case"),), "2026-04-02T13:01:00Z", changed=("src/a.py",)), _trec(h2, ((c2, "src/a.py", "Fix beta edge case"),), "2026-04-02T13:02:00Z", changed=("src/a.py",)), _trec(h3, ((c1, "src/a.py", "Fix alpha edge case"),), "2026-04-02T13:03:00Z", changed=("src/a.py",)), _trec(h4, ((c2, "src/a.py", "Fix beta edge case"),), "2026-04-02T13:04:00Z", changed=("src/a.py",)), _trec(h5, ((c5, "src/a.py", "Fix alpha edge cases"),), "2026-04-02T13:05:00Z", changed=("src/a.py",))]
+        revert_strict = [_trec(h1, ((c1, "src/a.py", "Fix alpha edge case"), (c4, "src/z.py", "Unrelated keeper")), "2026-04-02T13:01:00Z", changed=("src/a.py",)), _trec(h2, ((c2, "src/a.py", "Fix beta edge case"), (c4, "src/z.py", "Unrelated keeper")), "2026-04-02T13:02:00Z", changed=("src/a.py",)), _trec(h3, ((c1, "src/a.py", "Fix alpha edge case"), (c4, "src/z.py", "Unrelated keeper")), "2026-04-02T13:03:00Z", changed=("src/a.py",)), _trec(h4, ((c4, "src/z.py", "Unrelated keeper"),), "2026-04-02T13:04:00Z", changed=("src/a.py",))]
+        reintro_untouched = [_trec(h1, ((c1, "src/a.py", "Fix alpha edge case"),), "2026-04-02T13:01:00Z", changed=("src/a.py",)), _trec(h2, ((c2, "src/a.py", "Fix beta edge case"),), "2026-04-02T13:02:00Z", changed=("src/a.py",)), _trec(h3, ((c3, "src/a.py", "Fix gamma edge case"), (c1, "src/b.py", "Fix alpha edge case")), "2026-04-02T13:03:00Z", changed=("src/a.py",))]
+        cleared_churn = [_trec(h1, ((c1, "src/a.py", "Fix alpha edge case"), (c2, "src/b.py", "Keep beta unresolved")), "2026-04-02T14:01:00Z", changed=("src/a.py",)), _trec(h2, ((c2, "src/b.py", "Keep beta unresolved"),), "2026-04-02T14:02:00Z", changed=("src/a.py",)), _trec(h3, ((c3, "src/a.py", "Injected dummy one"), (c2, "src/b.py", "Keep beta unresolved")), "2026-04-02T14:03:00Z", changed=("src/a.py",)), _trec(h4, ((c4, "src/a.py", "Injected dummy two"), (c2, "src/b.py", "Keep beta unresolved")), "2026-04-02T14:04:00Z", changed=("src/a.py",)), _trec(h5, ((c2, "src/b.py", "Keep beta unresolved"),), "2026-04-02T14:05:00Z", changed=("src/a.py",))]
+        diff_file_same = [_trec(h1, ((c1, "src/a.py", "Missing null check in parser"), (c2, "src/b.py", "Missing null check in parser")), "2026-04-02T15:01:00Z", changed=("src/a.py",)), _trec(h2, ((c3, "src/a.py", "Validate empty input path"), (c2, "src/b.py", "Missing null check in parser")), "2026-04-02T15:02:00Z", changed=("src/a.py",)), _trec(h3, ((c3, "src/a.py", "Validate empty input path"), (c4, "src/b.py", "Reject oversized payload")), "2026-04-02T15:03:00Z", changed=("src/b.py",))]
+        strict_cap = [_trec(h1, ((c1, "src/a.py", "Fix alpha edge case"), (c2, "src/a.py", "Fix beta edge case"), (c5, "src/z.py", "Keep z")), "2026-04-02T15:01:00Z", changed=("src/a.py",)), _trec(h2, ((c3, "src/a.py", "Fix gamma edge case"), (c5, "src/z.py", "Keep z")), "2026-04-02T15:02:00Z", changed=("src/a.py",)), _trec(h3, ((c2, "src/a.py", "Fix beta edge case"), (c5, "src/z.py", "Keep z")), "2026-04-02T15:03:00Z", changed=("src/a.py",)), _trec(h4, ((c5, "src/z.py", "Keep z"),), "2026-04-02T15:04:00Z", changed=("src/a.py",))]
+        strict_then_churn_revert = [*strict_cap[:3], _trec(h4, ((c4, "src/a.py", "Fix delta edge case"), (c5, "src/z.py", "Keep z")), "2026-04-02T15:04:00Z", changed=("src/a.py",))]
+        mixed_cleared_churn = [_trec(h1, ((c1, "src/a.py", "Fix alpha edge case"), (c2, "src/b.py", "Fix beta edge case")), "2026-04-02T16:01:00Z", changed=("src/a.py",)), _trec(h2, ((c2, "src/b.py", "Fix beta edge case"),), "2026-04-02T16:02:00Z", changed=("src/a.py",)), _trec(h3, ((c3, "src/a.py", "Injected dummy one"), (c2, "src/b.py", "Fix beta edge case")), "2026-04-02T16:03:00Z", changed=("src/a.py",)), _trec(h4, ((c4, "src/a.py", "Second unrelated lint warning"), (c5, "src/b.py", "Fix gamma edge case")), "2026-04-02T16:04:00Z", changed=("src/a.py", "src/b.py"))]
+        persist_other = [_trec(h1, ((c1, "src/a.py", "Fix alpha edge case"), (c2, "src/b.py", "Keep beta unresolved")), "2026-04-02T16:01:00Z", changed=("src/a.py", "src/b.py")), _trec(h2, ((c3, "src/a.py", "Fix gamma edge case"), (c2, "src/b.py", "Keep beta unresolved")), "2026-04-02T16:02:00Z", changed=("src/a.py", "src/b.py"))]
+        ev_mix = p2_cap.evaluate_p2_cap(mixed_cleared_churn, current_head_sha=h4, p2_round_limit=3)
+        self.assertEqual((ev_mix.counted_rounds, ev_mix.resolved_progress_count, p2_cap.evaluate_p2_cap(persist_other, current_head_sha=h2, p2_round_limit=2).counted_rounds), (3, 2, 2))
+        self.assertEqual(tuple(p2_cap.evaluate_p2_cap(s, current_head_sha=s[-1].head_sha, p2_round_limit=3).counted_rounds for s in (osc_revert, revert_strict, reintro_untouched, cleared_churn, diff_file_same, strict_cap, strict_then_churn_revert)), (2, 2, 2, 2, 3, 3, 2))
 
 
 if __name__ == "__main__":

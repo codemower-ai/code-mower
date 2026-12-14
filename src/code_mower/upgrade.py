@@ -5041,31 +5041,236 @@ def _wf_runs_text(wf_t: str) -> list[str]:
             return [str(st["run"]) for sl in sls for st in sl if isinstance(st, Mapping) and isinstance(st.get("run"), str)]
     return []
 
+_SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SHELL_REDIR_RE = re.compile(r"(\d*)(>>|<<-|<<<|<<|>\||<>|>&|<&|[<>])")
+_SHELL_CMD_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "{"})
+_SHELL_CMD_RESET_OPS = frozenset({";", ";;", "|", "||", "|&", "&", "&&", "(", ")", "\n"})
+_SHELL_WRAPPER_FLAGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "env": (frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}), frozenset()),
+    "command": (frozenset(), frozenset({"-v", "-V"})),
+    "exec": (frozenset({"-a"}), frozenset()),
+    "nohup": (frozenset(), frozenset()),
+    "nice": (frozenset({"-n", "--adjustment"}), frozenset()),
+    "setsid": (frozenset(), frozenset()),
+    "stdbuf": (frozenset({"-i", "--input", "-o", "--output", "-e", "--error"}), frozenset()),
+    "time": (frozenset(), frozenset()),
+    "timeout": (frozenset({"-k", "--kill-after", "-s", "--signal"}), frozenset()),
+    "sudo": (frozenset({"-u", "--user", "-g", "--group", "-C", "--close-from", "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type", "-T", "--command-timeout", "-U", "--other-user"}), frozenset({"-l", "--list", "-v", "--validate", "-V", "--version", "--help"})),
+}
+_GHA_CALL_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_GHA_EXPR_FULL_RE = re.compile(r"^\s*\$\{\{((?:(?!\$\{\{|\}\}).)*)\}\}\s*$", re.DOTALL)
+_GHA_EXPR_SEG_RE = re.compile(r"\$\{\{((?:(?!\$\{\{|\}\}).)*)\}\}", re.DOTALL)
+_YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+_YAML12_LOADERS: dict[type[Any], type[Any]] = {}
+_REPO_CODE_SKIP_DIRS = frozenset({".git", ".hg", ".svn", ".venv", "venv", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "__pycache__", "node_modules", ".next", ".nuxt", "dist", "build", ".eggs", ".cache", ".idea", ".vscode"})
+_REPO_CODE_FILENAMES = frozenset({"Makefile", "GNUmakefile", "package.json", "pyproject.toml", "tox.ini", "setup.cfg", "pytest.ini", "justfile", "Justfile", ".pre-commit-config.yaml", ".pre-commit-config.yml", "Taskfile.yml", "Taskfile.yaml", "Dockerfile"})
+_REPO_CODE_SUFFIXES = frozenset({".py", ".pyi", ".sh", ".bash", ".zsh"})
+_TOOLS_PYTHONPATH_RE = re.compile(r"""(?i)(?:PYTHONPATH|pythonpath|sys\.path)[^\n]*tools""")
+
+
+def _read_shell_subst(script: str, start: int, *, kind: str, in_dq: bool = False) -> tuple[str, int]:
+    n, k = len(script), start
+    if kind == "`":
+        while k < n and script[k] != "`": k += 2 if (script[k] == "\\" and k + 1 < n) else 1  # noqa: E701
+        inner = script[start:k]
+        return (re.sub(r'\\([\\$`"])', r"\1", inner) if in_dq else inner), (k + 1 if k < n else k)
+    depth, in_sq, sub_dq = 1, False, False
+    while k < n and depth > 0:
+        sc = script[k]
+        if in_sq: in_sq, k = (sc != "'"), k + 1  # noqa: E701
+        elif sc == "\\" and k + 1 < n: k += 2  # noqa: E701
+        elif sub_dq: sub_dq, k = (sc != '"'), k + 1  # noqa: E701
+        else:
+            if sc == "'": in_sq = True  # noqa: E701
+            elif sc == '"': sub_dq = True  # noqa: E701
+            elif sc == "(": depth += 1  # noqa: E701
+            elif sc == ")": depth -= 1  # noqa: E701
+            k += 1
+    return script[start : k - 1 if depth == 0 else k], k
+
+
+def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], list[str]]:
+    toks, sub_cmds, heredocs, n, k, pending_hd = [], [], [], len(script), 0, None
+    def _cont(pos: int) -> int:
+        return (pos + 3 if (script[pos + 1] == "\r" and pos + 2 < n and script[pos + 2] == "\n") else pos + 2) if (script[pos] == "\\" and pos + 1 < n and script[pos + 1] in "\r\n") else pos
+    while k < n:
+        while k < n and script[k] in " \t\r": k += 1  # noqa: E701
+        if k >= n: break  # noqa: E701
+        if (nk := _cont(k)) > k: k = nk; continue  # noqa: E701, E702
+        if script[k] == "#":
+            nl = script.find("\n", k); k = nl if nl >= 0 else n; continue  # noqa: E702
+        if script[k] == "\n":
+            toks.append(("\n", "op", False, False)); k += 1; pending_hd = None  # noqa: E702
+            while heredocs and k < n:
+                delim, strip_tabs, delim_quoted = heredocs.pop(0)
+                hd_lines: list[str] = []
+                while k < n:
+                    nl = script.find("\n", k)
+                    body_ln = (script[k:nl] if nl >= 0 else script[k:]).rstrip("\r")
+                    k = nl + 1 if nl >= 0 else n
+                    if (body_ln.lstrip("\t") if strip_tabs else body_ln) == delim: break  # noqa: E701
+                    hd_lines.append(body_ln)
+                if not delim_quoted and hd_lines:
+                    hd_body = "\n".join(hd_lines)
+                    h_k, h_n = 0, len(hd_body)
+                    while h_k < h_n:
+                        if hd_body[h_k] == "\\" and h_k + 1 < h_n: h_k += 2  # noqa: E701
+                        elif hd_body[h_k : h_k + 2] == "$(": inner, h_k = _read_shell_subst(hd_body, h_k + 2, kind="$("); sub_cmds.append(inner)  # noqa: E701, E702
+                        elif hd_body[h_k] == "`": inner, h_k = _read_shell_subst(hd_body, h_k + 1, kind="`", in_dq=True); sub_cmds.append(inner)  # noqa: E701, E702
+                        else: h_k += 1  # noqa: E701
+            continue
+        ch = script[k]
+        if ch in ";|&()":
+            pending_hd = None
+            if ch == "&" and k + 1 < n and script[k + 1] == ">":
+                end = k + 3 if (k + 2 < n and script[k + 2] == ">") else k + 2
+                toks.append((script[k:end], "redir", False, False)); k = end  # noqa: E702
+            elif script[k : k + 2] in {"&&", "||", ";;", "|&"}: toks.append((script[k : k + 2], "op", False, False)); k += 2  # noqa: E701, E702
+            else: toks.append((ch, "op", False, False)); k += 1  # noqa: E701, E702
+            continue
+        if (m_red := _SHELL_REDIR_RE.match(script, k)):
+            op, k, pending_hd = m_red.group(2), m_red.end(), None
+            if op in {">&", "<&"} and k < n and (script[k].isdigit() or script[k] == "-"):
+                s = k
+                while k < n and (script[k].isdigit() or script[k] == "-"): k += 1  # noqa: E701
+                toks.append((m_red.group(0) + script[s:k], "redir_self", False, False))
+            else:
+                toks.append((m_red.group(0), "redir", False, False))
+                if op in {"<<", "<<-"}: pending_hd = op == "<<-"  # noqa: E701
+            continue
+        buf, eq_assign, quoted = [], None, False
+        while k < n and script[k] not in " \t\r\n;|&()<>":
+            c = script[k]
+            if c == "'":
+                quoted, eq_assign, k = True, (False if eq_assign is None else eq_assign), k + 1
+                while k < n and script[k] != "'": buf.append(script[k]); k += 1  # noqa: E701, E702
+                k += int(k < n)
+            elif c == '"':
+                quoted, eq_assign, k = True, (False if eq_assign is None else eq_assign), k + 1
+                while k < n and script[k] != '"':
+                    if (nk := _cont(k)) > k: k = nk  # noqa: E701
+                    elif script[k] == "\\" and k + 1 < n and script[k + 1] in {'"', "\\", "$", "`"}: buf.append(script[k + 1]); k += 2  # noqa: E701, E702
+                    elif script[k : k + 2] == "$(": inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds.append(inner); buf.append(f"$({inner})")  # noqa: E701, E702
+                    elif script[k] == "`": inner, k = _read_shell_subst(script, k + 1, kind="`", in_dq=True); sub_cmds.append(inner); buf.append(f"`{inner}`")  # noqa: E701, E702
+                    else: buf.append(script[k]); k += 1  # noqa: E701, E702
+                k += int(k < n)
+            elif c == "\\":
+                if (nk := _cont(k)) > k: k = nk  # noqa: E701
+                else: quoted, eq_assign = True, (False if eq_assign is None else eq_assign); buf.append(script[k + 1] if k + 1 < n else "\\"); k += 2 if k + 1 < n else 1  # noqa: E701, E702
+            elif script[k : k + 2] == "$(": inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds.append(inner); buf.append(f"$({inner})")  # noqa: E701, E702
+            elif c == "`": inner, k = _read_shell_subst(script, k + 1, kind="`"); sub_cmds.append(inner); buf.append(f"`{inner}`")  # noqa: E701, E702
+            else:
+                if c == "=" and eq_assign is None: eq_assign = bool(_SHELL_ENV_ASSIGN_RE.fullmatch("".join(buf)))  # noqa: E701
+                buf.append(c); k += 1  # noqa: E702
+        word = "".join(buf)
+        toks.append((word, "word", bool(eq_assign), quoted))
+        if pending_hd is not None: heredocs.append((word, pending_hd, quoted)); pending_hd = None  # noqa: E701, E702
+    return toks, sub_cmds
+
+
 def _extract_gh_workflow_run_targets(run_text: str) -> set[str]:
-    val_flags, ops, targets = {"-f", "--raw-field", "-F", "--field", "-r", "--ref", "-R", "--repo"}, {";", "|", "||", "&", "&&", "(", ")"}, set()
-    for ln in re.sub(r"\\\r?\n", "", run_text).splitlines():
-        if "gh" not in ln or "workflow" not in ln: continue  # noqa: E701
-        try: lx = shlex.shlex(ln, posix=True, punctuation_chars=";|&()"); lx.whitespace_split = True; toks = list(lx)  # noqa: E701, E702
-        except ValueError: toks = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in {"'", '"'} else t for t in re.findall(r"""'[^']*'|"[^"]*"|[^\s;|&()]+|[;|&()]+""", ln)]  # noqa: E701
-        i = 0
-        while i < len(toks):
-            if (toks[i] == "gh" or toks[i].endswith("/gh")) and i + 2 < len(toks) and toks[i + 1] == "workflow" and toks[i + 2] == "run":
-                j = i + 3
-                while j < len(toks) and toks[j] not in ops:
-                    if toks[j] == "--": j += 1; break  # noqa: E701, E702
-                    if toks[j] in val_flags: j += 1 if (j + 1 < len(toks) and toks[j + 1] in ops) else 2  # noqa: E701
-                    elif toks[j].startswith("-"): j += 1  # noqa: E701
-                    else: break  # noqa: E701
-                if j < len(toks) and toks[j] not in ops: targets.add(toks[j])  # noqa: E701
-                i = j
-            i += 1
+    val_flags, targets = {"-f", "--raw-field", "-F", "--field", "-r", "--ref", "-R", "--repo"}, set()
+    toks, sub_cmds = _lex_shell_script(run_text)
+    [targets.update(_extract_gh_workflow_run_targets(sub)) for sub in sub_cmds]
+    def _skip_redirs(pos: int) -> int:
+        while pos < len(toks) and toks[pos][1] in {"redir", "redir_self"}:
+            pos += 1 if toks[pos][1] == "redir_self" else (2 if (pos + 1 < len(toks) and toks[pos + 1][1] == "word") else 1)
+        return pos
+    i, cmd_pos = 0, True
+    while i < len(toks):
+        tk, kind, is_env, quoted = toks[i]
+        if kind == "op": cmd_pos, i = (tk in _SHELL_CMD_RESET_OPS), i + 1; continue  # noqa: E701, E702
+        if kind in {"redir", "redir_self"}: i = _skip_redirs(i); continue  # noqa: E701, E702
+        if not cmd_pos or (not quoted and tk in _SHELL_CMD_KEYWORDS): i += 1; continue  # noqa: E701, E702
+        if is_env:
+            if tk.endswith("=") and i + 1 < len(toks) and toks[i + 1][:2] == ("(", "op"):
+                i, depth = i + 2, 1
+                while i < len(toks) and depth > 0:
+                    if toks[i][:2] == ("(", "op"): depth += 1  # noqa: E701
+                    elif toks[i][:2] == (")", "op"): depth -= 1  # noqa: E701
+                    i += 1
+                continue
+            i += 1; continue  # noqa: E702
+        wname = tk if tk in {"command", "exec"} else (tk.rsplit("/", 1)[-1] if "/" in tk else tk)
+        if wname in _SHELL_WRAPPER_FLAGS and (wname not in {"command", "exec"} or tk == wname):
+            w_val, w_abort = _SHELL_WRAPPER_FLAGS[wname]
+            j, aborted, split_used = i + 1, False, False
+            while j < len(toks) and toks[j][1] != "op":
+                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j); continue  # noqa: E701, E702
+                wtk, _, wenv, _ = toks[j]
+                if wtk == "--": j += 1; break  # noqa: E701, E702
+                if wtk in w_abort or (wname == "command" and wtk.startswith("-") and not wtk.startswith("--") and any(c in wtk[1:] for c in ("v", "V"))): aborted, j = True, j + 1; break  # noqa: E701, E702
+                if wname == "env" and not split_used and ((wtk in {"-S", "--split-string"} and j + 1 < len(toks) and toks[j + 1][1] == "word") or (wtk.startswith(("-S", "--split-string=")) and len(wtk) > 2)):
+                    raw_s, span = (toks[j + 1][0], 2) if wtk in {"-S", "--split-string"} else ((wtk[15:] if wtk.startswith("--split-string=") else wtk[2:]), 1)
+                    s_toks, _ = _lex_shell_script(raw_s)
+                    toks[j : j + span] = [(t, "word", e, q) for t, knd, e, q in s_toks if not (knd == "op" and t == "\n")]
+                    split_used = True; continue  # noqa: E702
+                if wtk in w_val: j += 2 if (j + 1 < len(toks) and toks[j + 1][1] == "word") else 1  # noqa: E701
+                elif wtk.startswith("-") or (wname in {"env", "sudo"} and (wenv or ("=" in wtk and bool(_SHELL_ENV_ASSIGN_RE.fullmatch(wtk.split("=", 1)[0]))))): j += 1  # noqa: E701
+                else: break  # noqa: E701
+            if not aborted and wname == "timeout" and (j := _skip_redirs(j)) < len(toks) and toks[j][1] == "word": j += 1  # noqa: E701
+            cmd_pos, i = (not aborted), j; continue  # noqa: E702
+        if (tk == "gh" or tk.endswith("/gh")) and (w1 := _skip_redirs(i + 1)) < len(toks) and toks[w1][:2] == ("workflow", "word") and (w2 := _skip_redirs(w1 + 1)) < len(toks) and toks[w2][:2] == ("run", "word"):
+            j = w2 + 1
+            while j < len(toks) and toks[j][1] != "op":
+                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j); continue  # noqa: E701, E702
+                ftk = toks[j][0]
+                if ftk == "--": j += 1; break  # noqa: E701, E702
+                if ftk in val_flags: j += 2 if (j + 1 < len(toks) and toks[j + 1][1] == "word") else 1  # noqa: E701
+                elif ftk.startswith("-"): j += 1  # noqa: E701
+                else: break  # noqa: E701
+            if (j := _skip_redirs(j)) < len(toks) and toks[j][1] == "word": targets.add(toks[j][0]); j += 1  # noqa: E701, E702
+            cmd_pos, i = False, j; continue  # noqa: E702
+        cmd_pos, i = False, i + 1
     return targets
+
+
+def _yaml12_safe_load(yaml_mod: Any, text: str) -> Any:
+    base = _no_date_loader_cls(getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader))
+    if (loader := _YAML12_LOADERS.get(base)) is None:
+        class _Yaml12Loader(base): pass  # noqa: E701
+        res = {ch: [(tag, rx) for tag, rx in ents if tag != "tag:yaml.org,2002:bool"] for ch, ents in base.yaml_implicit_resolvers.items()}
+        for ch in ("t", "T", "f", "F"): res.setdefault(ch, []).append(("tag:yaml.org,2002:bool", _YAML12_BOOL_RE))  # noqa: E701
+        _Yaml12Loader.yaml_implicit_resolvers = res
+        loader = _YAML12_LOADERS[base] = _Yaml12Loader
+    return yaml_mod.load(text, Loader=loader)
+
+
+def _valid_gha_expr_body(body: str) -> bool:
+    if not body.strip() or body.count("'") % 2 != 0: return False  # noqa: E701
+    p_depth, b_depth, in_sq = 0, 0, False
+    for ch in body:
+        if ch == "'": in_sq = not in_sq  # noqa: E701
+        elif not in_sq:
+            if ch == '"': return False  # noqa: E701
+            p_depth += (1 if ch == "(" else (-1 if ch == ")" else 0))
+            b_depth += (1 if ch == "[" else (-1 if ch == "]" else 0))
+            if p_depth < 0 or b_depth < 0: return False  # noqa: E701
+    return p_depth == 0 and b_depth == 0
+
+
+def _valid_reusable_input_value(val: Any, input_type: str) -> bool:
+    if isinstance(val, str) and (m := _GHA_EXPR_FULL_RE.fullmatch(val)): return _valid_gha_expr_body(m.group(1))  # noqa: E701
+    if input_type == "boolean": return isinstance(val, bool)  # noqa: E701
+    if input_type == "number": return (isinstance(val, int) and not isinstance(val, bool)) or (isinstance(val, float) and val == val and abs(val) != float("inf"))  # noqa: E701
+    return (isinstance(val, str) and all(_valid_gha_expr_body(m.group(1)) for m in _GHA_EXPR_SEG_RE.finditer(val)) and "${{" not in _GHA_EXPR_SEG_RE.sub("", val)) if input_type == "string" else False
+
+
+def _valid_reusable_workflow_call_schema(wc: Mapping[str, Any]) -> bool:
+    if ("inputs" in wc and wc["inputs"] is not None and not isinstance(wc["inputs"], Mapping)) or ("secrets" in wc and wc["secrets"] is not None and not isinstance(wc["secrets"], Mapping)): return False  # noqa: E701
+    for key, spec in (wc.get("inputs") or {}).items():
+        if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or not isinstance(spec, Mapping) or not isinstance(in_type := spec.get("type"), str) or in_type not in {"boolean", "number", "string"}: return False  # noqa: E701
+        if ("required" in spec and not isinstance(spec["required"], bool)) or ("description" in spec and spec["description"] is not None and not isinstance(spec["description"], str)) or ("default" in spec and not _valid_reusable_input_value(spec["default"], in_type)): return False  # noqa: E701
+    for key, spec in (wc.get("secrets") or {}).items():
+        if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or (spec is not None and (not isinstance(spec, Mapping) or ("required" in spec and not isinstance(spec["required"], bool)) or ("description" in spec and spec["description"] is not None and not isinstance(spec["description"], str)))): return False  # noqa: E701
+    return True
+
 
 def _verify_thin_reusable_ref(pinned_ref: str, *, caller_workflows: Sequence[tuple[str, str]], require_verified: bool) -> str | None:
     if (gh_path := shutil.which("gh")) and (yaml_mod := _load_yaml_module()):
         ok_all = True
         for _rel, caller_text in caller_workflows:
-            c_doc = _safe_load_yaml(yaml_mod, caller_text)
+            c_doc = _yaml12_safe_load(yaml_mod, caller_text)
             c_job = next((j for j in (c_doc.get("jobs") or {}).values() if isinstance(j, Mapping) and str(j.get("uses") or "").startswith("codemower-ai/code-mower/.github/workflows/")), None) if isinstance(c_doc, Mapping) else None
             if not isinstance(c_job, Mapping): continue  # noqa: E701
             wf = str(c_job["uses"]).split("codemower-ai/code-mower/", 1)[1].split("@", 1)[0]
@@ -5074,15 +5279,15 @@ def _verify_thin_reusable_ref(pinned_ref: str, *, caller_workflows: Sequence[tup
             if res.returncode != 0:
                 if any(tok in ((res.stderr or b"").decode("utf-8", errors="replace") + (res.stdout or b"").decode("utf-8", errors="replace")) for tok in ("404", "Not Found", "No commit found")): raise UpgradeError(f"reusable ref {pinned_ref!r} is missing required reusable workflow {wf} on codemower-ai/code-mower", config_valid=True)  # noqa: E701
                 ok_all = False; break  # noqa: E702
-            try: wf_doc = _safe_load_yaml(yaml_mod, base64.b64decode(json.loads((res.stdout or b"{}").decode("utf-8")).get("content", "")).decode("utf-8"))  # noqa: E701
+            try: wf_doc = _yaml12_safe_load(yaml_mod, base64.b64decode(json.loads((res.stdout or b"{}").decode("utf-8")).get("content", "")).decode("utf-8"))  # noqa: E701
             except (ValueError, KeyError, UnicodeDecodeError, yaml_mod.YAMLError): ok_all = False; break  # noqa: E701, E702
             wc_on = wf_doc.get("on", wf_doc.get(True)) if isinstance(wf_doc, Mapping) else None
             wc = wc_on.get("workflow_call") if isinstance(wc_on, Mapping) else None
             if not isinstance(wc, Mapping) or not isinstance(wf_doc.get("jobs"), Mapping) or not wf_doc["jobs"] or not all(isinstance(k, str) and bool(k.strip()) and _valid_reusable_job(v) for k, v in wf_doc["jobs"].items()): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} lacks valid workflow_call trigger or jobs", config_valid=True)  # noqa: E701
-            if ("inputs" in wc and wc["inputs"] is not None and not isinstance(wc["inputs"], Mapping)) or ("secrets" in wc and wc["secrets"] is not None and not isinstance(wc["secrets"], Mapping)): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} has invalid workflow_call schema", config_valid=True)  # noqa: E701
+            if not _valid_reusable_workflow_call_schema(wc): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} has invalid workflow_call schema", config_valid=True)  # noqa: E701
             up_in, up_sec, p_with, p_sec = (wc.get("inputs") or {}), (wc.get("secrets") or {}), (c_job.get("with") if isinstance(c_job.get("with"), Mapping) else {}), c_job.get("secrets")
-            p_in, req_in, req_sec = set(p_with), {k for k, v in up_in.items() if isinstance(v, Mapping) and v.get("required") is True}, {k for k, v in up_sec.items() if isinstance(v, Mapping) and v.get("required") is True}
-            bad_type = any((ut := str(up_in[k].get("type") or "").strip().lower() if isinstance(up_in.get(k), Mapping) else "") and not (isinstance(v, str) and "${{" in v) and ((ut == "boolean" and not isinstance(v, bool)) or (ut == "number" and (isinstance(v, bool) or not isinstance(v, (int, float)))) or (ut == "string" and not isinstance(v, str))) for k, v in p_with.items() if k in up_in)
+            p_in, req_in, req_sec = set(p_with), {k for k, v in up_in.items() if v.get("required") is True}, {k for k, v in up_sec.items() if isinstance(v, Mapping) and v.get("required") is True}
+            bad_type = any(not _valid_reusable_input_value(v, up_in[k]["type"]) for k, v in p_with.items() if k in up_in)
             if bad_type or (p_in - set(up_in)) or (req_in - p_in) or (isinstance(p_sec, Mapping) and (set(p_sec) - set(up_sec))) or (p_sec != "inherit" and (req_sec - (set(p_sec) if isinstance(p_sec, Mapping) else set()))): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} contract mismatch with rendered caller", config_valid=True)  # noqa: E701
             prank, c_perms, up_p_maps = {"none": 0, "read": 1, "write": 2}, (c_job.get("permissions") if "permissions" in c_job else c_doc.get("permissions")), [pm for pm in (wf_doc.get("permissions"), *(j.get("permissions") for j in (wf_doc.get("jobs") or {}).values() if isinstance(j, Mapping))) if pm is not None]
             if (isinstance(c_perms, Mapping) and any((isinstance(pm, str) and pm in {"read-all", "write-all"}) or (isinstance(pm, Mapping) and any(prank.get(str(sv).lower(), 3) > prank.get(str(c_perms.get(sk, "none")).lower(), 0) for sk, sv in pm.items())) for pm in up_p_maps)) or (c_perms == "read-all" and any(pm == "write-all" or (isinstance(pm, Mapping) and any(prank.get(str(sv).lower(), 3) > 1 for sv in pm.values())) for pm in up_p_maps)): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} requires permissions not granted by rendered caller", config_valid=True)  # noqa: E701
@@ -5144,7 +5349,7 @@ def _superseded_workflow_stems_for_config(cfg: Mapping[str, Any], *, profile_id:
 
 
 def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mapping[str, str], *, managed_tool_paths: set[str] = frozenset()) -> tuple[dict[str, set[str]], bool]:
-    refs, scan_ok, tools_dir, queue, visited, scanned_actions = {}, True, repo_root / "tools", [], set(), set()
+    refs, scan_ok, repo_exposes_tools, tools_dir, queue, visited, scanned_actions = {}, True, False, repo_root / "tools", [], set(), set()
     has_bootstrap = (tools_dir / "code_mower_bootstrap.py").is_file() and not (tools_dir / "code_mower_bootstrap.py").is_symlink()
 
     def _safe_rel(raw: str) -> str | None:
@@ -5160,12 +5365,15 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             if sub == "lane_configs" and (tools_dir / "lane_configs").is_dir() and not (tools_dir / "lane_configs").is_symlink():
                 [_add_ref(f"tools/lane_configs/{c.name}", wf_rel) for c in sorted((tools_dir / "lane_configs").glob("*.py")) if c.is_file() and not c.is_symlink()]
     def _scan_text_refs(text: str, wf_rel: str, *, base_dir: str | None = None) -> None:
+        nonlocal repo_exposes_tools
         joined = re.sub(r"\\\r?\n", "", text)
+        if _TOOLS_PYTHONPATH_RE.search(joined): repo_exposes_tools = True  # noqa: E701
         [_add_ref(f"tools/{m.group(1)}", wf_rel) for m in TOOLS_PATH_ANY_RE.finditer(joined)]
         [_add_mod(m.group(1), wf_rel) for m in TOOLS_PY_MODULE_RE.finditer(joined)]
         [_add_mod(f"{m.group(1)}.{nm}" if m.group(1) else nm, wf_rel) for m in TOOLS_FROM_IMPORT_RE.finditer(joined) for tok in m.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
         if base_dir is not None: [_add_ref(f"{base_dir}/{m.group(1)}", wf_rel) for rx in (ACTION_PATH_REL_RE, SCRIPT_DIR_TOOL_RE) for m in rx.finditer(joined)]  # noqa: E701
         if wd_dirs := ({m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(joined)} | {m.group(1).rstrip("/") for ln in joined.splitlines() if "PYTHONPATH" in ln for m in re.finditer(r"(?<![A-Za-z0-9_.-])(tools(?:/[A-Za-z0-9_.-]+)*)", ln)}):
+            repo_exposes_tools = True
             wd_pfxs = {"" if wd == "tools" else wd[6:].replace("/", ".") for wd in wd_dirs}
             [_add_ref(f"{wd}/{bm.group(1)}", wf_rel) for wd in wd_dirs for bm in BARE_SCRIPT_RE.finditer(joined) if (c := _safe_rel(f"{wd}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
             [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs for mm in re.finditer(r"""\bpython(?:3(?:\.\d+)?)?['"]?[^\n;|&]*?\s+-m\s+['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", joined)]
@@ -5192,8 +5400,26 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             except (OSError, UnicodeDecodeError):
                 scan_ok = False
     [_scan_yaml(wf_text, wf_rel) for wf_rel, wf_text in sorted(retained_workflows.items())]
-    for src_p in (*(p for p in (repo_root / "Makefile", repo_root / "package.json", repo_root / "pyproject.toml") if p.is_file() and not p.is_symlink()), *(p for d in (repo_root / "scripts", tools_dir) if d.is_dir() and not d.is_symlink() for p in sorted(d.rglob("*")) if p.is_file() and not p.is_symlink() and p.suffix in {".py", ".sh"} and p.relative_to(repo_root).as_posix() not in managed_tool_paths)):
-        _add_ref(src_p.relative_to(repo_root).as_posix(), src_p.relative_to(repo_root).as_posix())
+    def _walk_err(_exc: OSError) -> None:
+        nonlocal scan_ok
+        scan_ok = False
+    scan_tokens = {"tools", "lane_configs", *(Path(p).stem for p in managed_tool_paths if Path(p).stem != "__init__")}
+    for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False, onerror=_walk_err):
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(repo_root).as_posix()
+        dirnames[:] = sorted(d for d in dirnames if d not in _REPO_CODE_SKIP_DIRS and not d.endswith(".egg-info") and not (cur_dir / d).is_symlink() and not (rel_dir == ".github" and d in {"workflows", "actions"}))
+        for fname in sorted(filenames):
+            p = cur_dir / fname
+            if p.is_symlink() or not p.is_file(): continue  # noqa: E701
+            rel_posix = p.relative_to(repo_root).as_posix()
+            if rel_posix in managed_tool_paths: continue  # noqa: E701
+            is_build = fname in _REPO_CODE_FILENAMES or fname.startswith("Dockerfile.")
+            if not (is_build or p.suffix in _REPO_CODE_SUFFIXES): continue  # noqa: E701
+            try: raw_t = p.read_bytes().decode("utf-8", errors="replace")  # noqa: E701
+            except OSError: scan_ok = False; continue  # noqa: E701, E702
+            if "tools" in raw_t and (_TOOLS_PYTHONPATH_RE.search(raw_t) or any(m in raw_t for m in ("PYTHONPATH", "pythonpath", "sys.path"))): repo_exposes_tools = True  # noqa: E701
+            if not is_build and not (rel_dir in {".", "scripts", "tools"} or rel_dir.startswith(("scripts/", "tools/"))) and not any(tok in raw_t for tok in scan_tokens): continue  # noqa: E701
+            _add_ref(rel_posix, rel_posix)
     while queue:
         file_rel, wf_rel = queue.pop(0)
         if (file_rel, wf_rel) in visited: continue  # noqa: E701
@@ -5202,24 +5428,54 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
         if target.is_symlink() or any((repo_root / Path(*parts[:i + 1])).is_symlink() for i in range(len(parts))): scan_ok = False; continue  # noqa: E701, E702
         if not target.is_file(): continue  # noqa: E701
         try:
-            body = target.read_text(encoding="utf-8")
-            tree = ast.parse(body, filename=file_rel) if file_rel.endswith(".py") else None
+            raw_bytes = target.read_bytes()
+            if file_rel.endswith((".py", ".pyi")):
+                tree = ast.parse(raw_bytes, filename=file_rel)
+                body = raw_bytes.decode("utf-8", errors="replace")
+            else:
+                body, tree = raw_bytes.decode("utf-8"), None
         except (OSError, UnicodeDecodeError, SyntaxError):
             scan_ok = False; continue  # noqa: E702
         base_dir = None if (parent_rel := Path(file_rel).parent.as_posix()) == "." else parent_rel
         if tree is not None:
-            rel_parts = parts[1:-1] if file_rel.startswith("tools/") else ()
+            is_tools_file = file_rel.startswith("tools/")
+            allow_bare_tools = is_tools_file or repo_exposes_tools or ("tools" in body)
+            rel_parts = parts[1:-1] if is_tools_file else ()
+            tools_aliases: set[str] = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
-                    [_add_mod(a.name.removeprefix("tools."), wf_rel) for a in node.names]
+                    for a in node.names:
+                        if a.name == "tools":
+                            tools_aliases.add(a.asname or "tools")
+                            if (tools_dir / "__init__.py").exists() or (tools_dir / "__init__.py").is_symlink(): _add_ref("tools/__init__.py", wf_rel)  # noqa: E701
+                        elif a.name.startswith("tools."): _add_mod(a.name.removeprefix("tools."), wf_rel)  # noqa: E701
+                        elif allow_bare_tools: _add_mod(a.name, wf_rel)  # noqa: E701
                 elif isinstance(node, ast.ImportFrom):
-                    base = ".".join((*rel_parts[: max(0, len(rel_parts) - (node.level - 1))], *([node.module] if node.module else ()))) if node.level > 0 else ("" if node.module == "tools" else (node.module or "").removeprefix("tools."))
+                    if node.level > 0:
+                        if not is_tools_file: continue  # noqa: E701
+                        base = ".".join((*rel_parts[: max(0, len(rel_parts) - (node.level - 1))], *([node.module] if node.module else ())))
+                    elif node.module == "tools":
+                        base = ""
+                        if (tools_dir / "__init__.py").exists() or (tools_dir / "__init__.py").is_symlink(): _add_ref("tools/__init__.py", wf_rel)  # noqa: E701
+                        if any(a.name == "*" for a in node.names): scan_ok = False  # noqa: E701
+                    elif (node.module or "").startswith("tools."):
+                        base = (node.module or "").removeprefix("tools.")
+                    elif allow_bare_tools:
+                        base = node.module or ""
+                    else:
+                        continue
                     base and _add_mod(base, wf_rel)
                     [_add_mod(f"{base}.{a.name}" if base else a.name, wf_rel) for a in node.names if a.name != "*"]
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value:
                     _scan_text_refs(node.value, wf_rel, base_dir=base_dir)
                     if base_dir and (val := node.value.strip()) and re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", val) and (cand := _safe_rel(f"{base_dir}/{val}")) and ((repo_root / cand).is_file() or (repo_root / cand).is_symlink()):
                         _add_ref(cand, wf_rel)
+            if tools_aliases:
+                [_add_mod(node.attr, wf_rel) for node in ast.walk(tree) if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in tools_aliases]
+            str_consts = {v.strip() for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str) and (v := node.value.strip())}
+            if any(s == "tools" or s.endswith("/tools") for s in str_consts):
+                if "lane_configs" in str_consts: _add_mod("lane_configs", wf_rel)  # noqa: E701
+                [_add_ref(c, wf_rel) for s in str_consts if re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|sh)", s) for base_t in ("tools", *(f"tools/{d}" for d in str_consts if re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", d) and (repo_root / "tools" / d).is_dir())) if (c := _safe_rel(f"{base_t}/{s}")) and ((repo_root / c).is_file() or (repo_root / c).is_symlink())]
         else:
             scan_b = body.split('if [ ! -f "${script_dir}/code_mower_bootstrap.py" ]', 1)[0] if (file_rel == "tools/code_mower" and not has_bootstrap) else body
             _scan_text_refs(scan_b, wf_rel, base_dir=base_dir)

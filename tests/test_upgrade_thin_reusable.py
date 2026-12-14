@@ -126,3 +126,94 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             repo = _init_repo(Path(tmp), "flags")
             for kwargs in ({"reusable_ref": "v1.14.0"}, {"to_thin_reusable": True, "pin_only": True}, {"to_thin_reusable": True, "reusable_ref": "main"}, {"to_thin_reusable": True, "reusable_ref": "v1.12.0"}, {"to_thin_reusable": True, "apply": True, "dry_run": True}):
                 with self.assertRaises(upgrade.UpgradeError): upgrade.run_upgrade(repo=repo, **kwargs)  # noqa: E701
+
+    def test_issue_1305_shell_dispatch_parsing_and_input_schema_validation(self) -> None:
+        # 1. Preserve dispatch targets after quoted/escaped shell operators and command substitutions.
+        for cmd, expected in (
+            ('gh workflow run -f ";" target1.yml', {"target1.yml"}),
+            ("gh workflow run -f ';' --field \"&&\" --ref '|' -R owner/repo target2.yml", {"target2.yml"}),
+            (r'gh workflow run -f \; -- "my;wf.yml"', {"my;wf.yml"}),
+            ('gh workflow run -f "" target3.yml', {"target3.yml"}),
+            ('gh workflow run -f ; gh workflow run target4.yml', {"target4.yml"}),
+            ('gh workflow run -f "$(echo \';\')" target5.yml', {"target5.yml"}),
+            ('GH_TOKEN=tok gh workflow run a.yml && env -u FOO BAR=1 /usr/local/bin/gh workflow run b.yml', {"a.yml", "b.yml"}),
+            ('if ! gh workflow run c.yml; then out=$(gh workflow run d.yml); fi', {"c.yml", "d.yml"}),
+            ('echo "$(gh workflow run e.yml)" && command -- gh workflow run f.yml', {"e.yml", "f.yml"}),
+            ('timeout 30 gh workflow run g.yml; >/dev/null 2>&1 gh workflow run h.yml', {"g.yml", "h.yml"}),
+            ('case "$x" in run) gh workflow run i.yml;; esac', {"i.yml"}),
+            ("sudo -k gh workflow run j.yml && /usr/bin/env /usr/bin/sudo gh workflow run l.yml", {"j.yml", "l.yml"}),
+            ("cat <<EOF\n$(\n  gh workflow run k.yml\n)\nEOF", {"k.yml"}),
+            ("g\\\nh work\\\nflow >/dev/null 2>&1 run m.yml", {"m.yml"}),
+            ('env -S "gh workflow" run n.yml && env "GH_TOKEN=tok" gh workflow run o.yml', {"n.yml", "o.yml"}),
+        ):
+            self.assertEqual(upgrade._extract_gh_workflow_run_targets(cmd), expected, msg=cmd)
+        # 2. Require `gh` to be the command being executed (ignore args, comments, heredocs, single-quoted substs, query flags).
+        for non_cmd in (
+            "echo gh workflow run local-cli-audit.yml", 'printf "%s" gh workflow run local-cli-audit.yml',
+            'echo foo ";" gh workflow run local-cli-audit.yml', "command -v gh workflow run local-cli-audit.yml",
+            '"if" gh workflow run local-cli-audit.yml', "# gh workflow run local-cli-audit.yml",
+            "cat <<'EOF'\n$(gh workflow run local-cli-audit.yml)\nEOF", "cat <<EOF\n\\$(gh workflow run local-cli-audit.yml)\nEOF",
+            'echo "\ngh workflow run local-cli-audit.yml\n"', 'env -S "echo ; gh workflow run local-cli-audit.yml"',
+            "args=(gh workflow run local-cli-audit.yml)", "echo '$(gh workflow run local-cli-audit.yml)'",
+        ):
+            self.assertEqual(upgrade._extract_gh_workflow_run_targets(non_cmd), set(), msg=non_cmd)
+        # 3. Reject invalid reusable workflow input/secret declarations before pruning.
+        caller = [("p.yml", "permissions: {contents: read}\njobs:\n  pr-ops:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-pr-ops-reusable.yml@v1.14.0\n    with:\n      runtime_ref: v1.14.0\n      lane_profile: recommended\n    secrets:\n      dispatch_token: ${{ secrets.DISPATCH_TOKEN }}\n")]
+        base_jobs = "permissions: {contents: read}\njobs:\n  pr-ops:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+        valid_yaml = f"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {{required: true, type: string}}\n      lane_profile: {{type: string, default: recommended}}\n      yes: {{type: string, default: off}}\n      retries: {{type: number, default: 2}}\n      dry: {{type: boolean, default: '${{{{ vars.DRY }}}}'}}\n    secrets:\n      dispatch_token:\n{base_jobs}"
+        ok_in = "    inputs:\n      runtime_ref: {required: true, type: string}\n      "
+        bad_yamls = tuple(
+            f"on:\n  workflow_call:\n{ok_in}{frag}\n{base_jobs}"
+            for frag in (
+                "lane_profile: {}\n    secrets: {dispatch_token: {}}", "lane_profile: null\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: choice}\n    secrets: {dispatch_token: {}}", "lane_profile: {type: string}\n      unused_opt: {type: bogus}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string, required: 'true'}\n    secrets: {dispatch_token: {}}", "lane_profile: {type: string, default: 42}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: 'false'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ (vars.X }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: 'prefix ${{ vars.X }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      count: {type: number, default: true}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n    secrets:\n      dispatch_token: invalid", "lane_profile: {type: string}\n    secrets:\n      dispatch_token: {required: 'yes'}",
+            )
+        )
+        with mock.patch.object(upgrade.shutil, "which", return_value="/usr/bin/gh"):
+            ok_proc = subprocess.CompletedProcess(["gh"], 0, json.dumps({"content": base64.b64encode(valid_yaml.encode()).decode()}).encode(), b"")
+            with mock.patch.object(upgrade.subprocess, "run", return_value=ok_proc):
+                self.assertIsNone(upgrade._verify_thin_reusable_ref("v1.14.0", caller_workflows=caller, require_verified=True))
+            for idx, bad_y in enumerate(bad_yamls):
+                bad_proc = subprocess.CompletedProcess(["gh"], 0, json.dumps({"content": base64.b64encode(bad_y.encode()).decode()}).encode(), b"")
+                with mock.patch.object(upgrade.subprocess, "run", return_value=bad_proc), self.assertRaises(upgrade.UpgradeError, msg=f"bad_yaml[{idx}]"):
+                    upgrade._verify_thin_reusable_ref("v1.14.0", caller_workflows=caller, require_verified=False)
+
+    @mock.patch.object(upgrade, "_verify_thin_reusable_ref", return_value=None)
+    def test_issue_1305_preserve_tools_imported_by_retained_repo_code_and_echo_prt(self, _mock_v: mock.MagicMock) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config.load_config(EXAMPLE_CONFIG)
+            for lid in ("codex", "claude_audit"): cfg["lanes"][lid]["driver"] = "hosted_bridge"  # noqa: E701
+            echo_prt = 'name: Echo PRT\non:\n  pull_request_target:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gh workflow run local-cli-audit.yml\n'
+            quoted_disp = 'name: Quoted Disp\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gh workflow run -f ";" "Code Mower Local Audit Request"\n'
+            repo = _init_repo(Path(tmp), "repo_imports", cfg_override=cfg, extra_workflows={"echo-prt.yml": echo_prt, "quoted-disp.yml": quoted_disp})
+            local_seed = _init_repo(Path(tmp), "seed_imp")
+            shutil.copy2(local_seed / ".github/workflows/local-audit-request.yml", repo / ".github/workflows/local-audit-request.yml")
+            for rel, body in (
+                ("src/myapp/helper.py", "from tools import p2_cap\n"),
+                ("tests/test_helper.py", "import tools.decisions\n"),
+                ("src/myapp/alias_use.py", "import tools as cm_tools\nX = cm_tools.safe_gh_comment\n"),
+                ("src/myapp/path_use.py", 'from pathlib import Path\nP = Path("tools") / "file_locks.py"\n'),
+                ("bin/check.sh", "#!/usr/bin/env bash\npython3 tools/p2_graduation.py\n"),
+                ("src/myapp/local_rel.py", "from . import p2_gate_bridge\n"),
+                ("src/myapp/unrelated_bare.py", "import p2_gate_bridge\n"),
+            ):
+                (p := repo / rel).parent.mkdir(parents=True, exist_ok=True); p.write_text(body, encoding="utf-8")  # noqa: E702
+            report, rc = upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", no_actionlint=True, check_bot_authors=False)
+            self.assertEqual(rc, 0)
+            retained = set(report["files_retained"])
+            self.assertTrue({"tools/p2_cap.py", "tools/decisions.py", "tools/safe_gh_comment.py", "tools/file_locks.py", "tools/p2_graduation.py", ".github/workflows/local-audit-request.yml"} <= retained)
+            self.assertIn("tools/p2_gate_bridge.py", report["files_removed"])
+            self.assertFalse(any("echo-prt.yml" in w for w in report["warnings"]))
+            (repo / "scripts").mkdir(exist_ok=True); (repo / "scripts/run.py").write_text('import sys\nP = "tools"\nsys.path.insert(0, P)\n', encoding="utf-8")  # noqa: E702
+            rep_pp, rc_pp = upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", no_actionlint=True, check_bot_authors=False)
+            self.assertEqual(rc_pp, 0); self.assertIn("tools/p2_gate_bridge.py", rep_pp["files_retained"])  # noqa: E702
+            # Unreadable source directory fails closed (scan_ok=False) and prevents obsolete tool pruning.
+            with mock.patch.object(upgrade.os, "walk", side_effect=lambda *a, onerror=None, **kw: (onerror(PermissionError("denied")) if onerror else None, iter(()))[1]):
+                _, scan_ok = upgrade._collect_retained_tool_references(repo, {}, managed_tool_paths=set())
+            self.assertFalse(scan_ok)
