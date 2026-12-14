@@ -477,7 +477,8 @@ def _validate_workflow_run_workflows(workflows: Sequence[str]) -> tuple[str, ...
 _STANDARD_GATE_TRIGGER_EVENTS = frozenset(
     {"pull_request_target", "issue_comment", "workflow_run", "workflow_dispatch"}
 )
-_STANDARD_PRT_TYPES = frozenset({"opened", "reopened", "synchronize", "labeled", "unlabeled", "ready_for_review"})
+_LEGACY_PRT_TYPES = frozenset({"opened", "reopened", "synchronize", "labeled", "unlabeled", "ready_for_review"})
+_STANDARD_PRT_TYPES = _LEGACY_PRT_TYPES | {"edited"}
 _STANDARD_IC_TYPES = frozenset({"created", "edited", "deleted"})
 _STANDARD_WD_INPUTS = frozenset({"pr_number", "head_sha"})
 
@@ -517,7 +518,7 @@ def _extract_workflow_run_workflows(
             raise ValueError(
                 f"existing gate workflow has custom pull_request_target filters ({', '.join(sorted(map(str, extra_prt)))}); reconcile manually"
             )
-        if _normalize_trigger_types(prt.get("types")) != _STANDARD_PRT_TYPES:
+        if _normalize_trigger_types(prt.get("types")) not in (_STANDARD_PRT_TYPES, _LEGACY_PRT_TYPES):
             raise ValueError("existing gate workflow has custom pull_request_target.types; reconcile manually")
     if "issue_comment" in on_block:
         ic = on_block["issue_comment"]
@@ -715,11 +716,11 @@ def render_thin_gate_caller_workflow(
         "# Code Mower thin gate caller workflow (delegates to reusable workflow_call).\n"
         "name: Code Mower gate\n"
         "on:\n"
-        "  pull_request_target:\n    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]\n"
+        "  pull_request_target:\n    types: [opened, reopened, edited, synchronize, labeled, unlabeled, ready_for_review]\n"
         "  issue_comment:\n    types: [created, edited, deleted]\n"
         f"  workflow_run:\n    workflows: [{wf_runs_yaml}]\n    types: [completed]\n"
         "  workflow_dispatch:\n    inputs:\n      pr_number:\n        description: \"Pull request number\"\n        required: true\n        type: string\n      head_sha:\n        description: \"Pull request head SHA\"\n        required: false\n        type: string\n"
-        "permissions:\n  actions: read\n  contents: read\n  issues: write\n  pull-requests: write\n  statuses: write\n"
+        "permissions:\n  actions: read\n  checks: read\n  contents: read\n  issues: write\n  pull-requests: write\n  statuses: write\n"
         "jobs:\n  gate:\n"
         "    if: >-\n"
         "      (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) &&\n"
