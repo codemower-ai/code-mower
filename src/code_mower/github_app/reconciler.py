@@ -117,6 +117,7 @@ _INTERNAL_HOUSEKEEPING_CHECK_RE = re.compile(
     r"^(?:(?:codex|claude|devin|cursor|gitar|gemini|antigravity|grok|hermes|muse|aider|coderabbit)-(?:clear-stale|audit-labeler)"
     r"|clear-stale(?:-on-push)?|audit-label(?:-cleanup|er)?|gate-health|code-mower-gate-health(?:\s*/\s*health)?"
     r"|antigravity-shadow(?:-audit)?|prepare shadow audit|shadow audit \(antigravity\)"
+    # code-mower-agent-pr-labeler.yml names its job "label"; unverified passing "label" checks fail closed per test_github_app housekeeping invariant, while verified non-housekeeping workflows pass.
     r"|(?:code-mower-)?agent-pr-labeler(?:\s*/\s*label)?|code mower agent pr labeler(?:\s*/\s*label)?|label|publish code mower gate status)$"
 )
 _INTERNAL_HOUSEKEEPING_WORKFLOW_RE = re.compile(
@@ -934,6 +935,7 @@ def _is_publication_comment_attested(
             head_sha=(target_head_sha or snapshot.head_sha).lower(),
             run=dict(run),
             repository=repository,
+            base_ref=snapshot.base_ref or None,
         )
     )
 
