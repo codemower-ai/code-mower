@@ -13,7 +13,7 @@ import subprocess
 import sys
 from typing import Any, Callable, Collection, Mapping, Sequence
 
-from . import audit_labeler_lib, audit_publication, decisions as cm_decisions
+from . import audit_labeler_lib, audit_publication, decisions as cm_decisions, yaml_subset
 from .p2_cap import AuditRoundRecord, P2_CAP_GRADUATION_MARKER_PREFIX, P2FollowupFinding, _FULL_SHA_RE, _escape_md_cell, _parse_timestamp, evaluate_p2_cap
 from .p2_graduation import CommandRunner, FollowupIssueComment, GhP2GraduationIO, P2_OWNER_CHECKIN_MARKER_PREFIX, P2GraduationIO, _check_int, _check_repo, _check_sha, _default_runner, _normalize_trusted_authors, _truncate_desc, execute_p2_graduation, format_p2_owner_checkin_comment
 
@@ -510,6 +510,46 @@ def _workflow_matches_any(wf: str, runs: Sequence[Mapping[str, Any]]) -> bool:
     return any(str(r.get("_resolved_path") or "") == wf for r in runs) if wf.startswith(".github/workflows/") else any(wf.lower() in {str(r.get("name") or "").strip().lower(), str(r.get("_resolved_path") or "").lower()} for r in runs)
 
 
+def _parse_gate_on_block(text: str) -> Any:
+    try:
+        import yaml
+        return yaml.safe_load(text)
+    except ImportError:
+        lines, in_on = [], False
+        for raw in text.splitlines():
+            if not in_on:
+                if raw.startswith(("on:", '"on":', "'on':")):
+                    in_on, lines = True, ["on:" + raw.split(":", 1)[1]]
+            elif (s := raw.strip()) and not s.startswith("#") and not raw[0].isspace():
+                break
+            else:
+                lines.append(raw)
+        return yaml_subset._YamlSubsetParser("\n".join(lines)).parse() if lines else {}
+
+
+def _watched_workflows_from_active_gate(repo_slug: str = "") -> tuple[str, ...] | None:
+    wf_path = _normalize_workflow_path(os.environ.get("GITHUB_WORKFLOW_REF", "").strip())
+    rel = wf_path[wf_path.find(".github/workflows/") :] if ".github/workflows/" in wf_path else ""
+    if not rel or ".." in Path(rel).parts:
+        return None
+    if repo_slug and not wf_path.lower().startswith(f"{repo_slug.lower()}/"):
+        return ()
+    for cand in (r / rel for r in [*(Path(p).parent for p in (os.environ.get("CALLER_CONFIG_PATH", "").strip(),) if p), *(Path(w) for w in (os.environ.get("GITHUB_WORKSPACE", "").strip(),) if w)]):
+        if cand.is_file() and not cand.is_symlink():
+            try:
+                data = _parse_gate_on_block(cand.read_text(encoding="utf-8"))
+                on_blk = (data.get("on") or data.get(True)) if isinstance(data, Mapping) else None
+                wf_run = on_blk.get("workflow_run") if isinstance(on_blk, Mapping) else None
+                types = wf_run.get("types") if isinstance(wf_run, Mapping) else None
+                if not isinstance(wf_run, Mapping) or wf_run.get("branches") is not None or wf_run.get("branches-ignore") is not None or (types is not None and "completed" not in [str(t).strip().lower() for t in (types if isinstance(types, list) else [types])]):
+                    return ()
+                raw_wfs = wf_run.get("workflows")
+                return tuple(w for w in (_normalize_ci_workflows([raw_wfs] if isinstance(raw_wfs, str) else raw_wfs) if isinstance(raw_wfs, (list, str)) else ()) if not w.startswith(".github/workflows/"))
+            except Exception:
+                return ()
+    return ()
+
+
 def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", shadow_gate_context: str | None = _GATE_SHADOW_CONTEXT, ci_workflows: Sequence[str] | None = None, watched_ci_workflows: Sequence[str] | None = None, expected_base_ref: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> str:
     """Return 'passed', 'pending', or 'failed' for CI checks/runs/statuses on a PR commit."""
     slug, target_sha = _check_repo(repo), _check_sha(sha)
@@ -519,7 +559,11 @@ def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gat
     try:
         if ci_workflows is not None:
             expected_wfs = _normalize_ci_workflows(ci_workflows)
-        watched_wfs = _normalize_ci_workflows(watched_ci_workflows) if watched_ci_workflows is not None else expected_wfs
+        if watched_ci_workflows is not None:
+            watched_wfs: tuple[str, ...] | None = _normalize_ci_workflows(watched_ci_workflows)
+        else:
+            active_watched = _watched_workflows_from_active_gate(slug)
+            watched_wfs = active_watched if active_watched is not None else expected_wfs
     except ValueError:
         return "failed"
     target_pr = _check_int(pr_number, "pr_number", min_value=1)
@@ -568,22 +612,17 @@ def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gat
         and not _is_non_ci_code_mower_workflow(r, expected_wfs or (), resolved_path=resolved_run_paths[idx])
     ]
     latest_runs = _latest_by_key(non_gate_runs, _workflow_run_key)
-    has_actions_pending = False
-    has_external_pending = False
+    has_actions_pending = has_external_pending = False
     for r in latest_runs.values():
         r_status, r_conc = str(r.get("status") or "").lower(), str(r.get("conclusion") or "").lower()
-        if r_status == "completed":
-            if r_conc not in _CI_OK_CONCLUSIONS:
-                return "failed"
-        elif r_status in _CI_PENDING_STATUSES:
-            has_actions_pending = True
-        else:
+        if (r_status == "completed" and r_conc not in _CI_OK_CONCLUSIONS) or (r_status != "completed" and r_status not in _CI_PENDING_STATUSES):
             return "failed"
+        has_actions_pending = has_actions_pending or (r_status != "completed")
     excluded_contexts = {ctx.strip().lower() for ctx in (gate_context, _GATE_SHADOW_CONTEXT, shadow_gate_context or "") if isinstance(ctx, str) and ctx.strip()}
-    non_gate_statuses = [st for st in statuses if str(st.get("context") or "").strip().lower() not in excluded_contexts]
-    for st in non_gate_statuses:
-        st_state = str(st.get("state") or "").lower()
-        if st_state == "pending":
+    for st in statuses:
+        if str(st.get("context") or "").strip().lower() in excluded_contexts:
+            continue
+        if (st_state := str(st.get("state") or "").lower()) == "pending":
             has_external_pending = True
         elif st_state != "success":
             return "failed"
@@ -600,16 +639,13 @@ def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gat
     latest_chks = _latest_by_key(non_gate_chks, _check_run_key)
     for c in latest_chks.values():
         c_status, c_conc = str(c.get("status") or "").lower(), str(c.get("conclusion") or "").lower()
-        if c_status == "completed":
-            if c_conc not in _CI_OK_CONCLUSIONS:
-                return "failed"
-        elif c_status in _CI_PENDING_STATUSES:
+        if (c_status == "completed" and c_conc not in _CI_OK_CONCLUSIONS) or (c_status != "completed" and c_status not in _CI_PENDING_STATUSES):
+            return "failed"
+        if c_status != "completed":
             if _check_run_app_identity(c)[1] == "github-actions":
                 has_actions_pending = True
             else:
                 has_external_pending = True
-        else:
-            return "failed"
     if expected_wfs == ():
         return "passed" if (not has_actions_pending and not has_external_pending) else "failed"
     success_actions_suites = {
@@ -628,24 +664,14 @@ def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gat
         and sid in success_actions_suites
     ]
     pr_pending_runs = [r for r in pr_latest.values() if str(r.get("status") or "").lower() in _CI_ACTIVE_PENDING_STATUSES]
-    # Only surface 'pending' when every active pending PR workflow is in watched_wfs (guaranteed workflow_run re-trigger) and no external/waiting check is pending.
-    pr_pending_ids = {id(r) for r in pr_pending_runs}
-    pr_pending_suites = {sid for r in pr_pending_runs if (sid := _non_bool_int(r.get("check_suite_id"))) is not None}
-    other_pending = (
-        has_external_pending
-        or any(str(r.get("status") or "").lower() in _CI_PENDING_STATUSES and id(r) not in pr_pending_ids for r in latest_runs.values())
-        or any(str(c.get("status") or "").lower() in _CI_PENDING_STATUSES and not (str(c.get("status") or "").lower() in _CI_ACTIVE_PENDING_STATUSES and _check_run_app_identity(c)[1] == "github-actions" and isinstance(cs := c.get("check_suite"), Mapping) and _non_bool_int(cs.get("id")) in pr_pending_suites) for c in latest_chks.values())
-    )
+    pr_pending_ids, pr_pending_suites = {id(r) for r in pr_pending_runs}, {sid for r in pr_pending_runs if (sid := _non_bool_int(r.get("check_suite_id"))) is not None}
+    other_pending = has_external_pending or any(str(r.get("status") or "").lower() in _CI_PENDING_STATUSES and id(r) not in pr_pending_ids for r in latest_runs.values()) or any(str(c.get("status") or "").lower() in _CI_PENDING_STATUSES and not (str(c.get("status") or "").lower() in _CI_ACTIVE_PENDING_STATUSES and _check_run_app_identity(c)[1] == "github-actions" and isinstance(cs := c.get("check_suite"), Mapping) and _non_bool_int(cs.get("id")) in pr_pending_suites) for c in latest_chks.values())
     all_pending_watched = bool(watched_wfs) and bool(pr_pending_runs) and all(any(_workflow_matches_any(wf, (r,)) for wf in watched_wfs) for r in pr_pending_runs)
     if expected_wfs is None:
-        if not has_actions_pending and not has_external_pending:
-            return "passed" if pr_ok_runs else "failed"
-        return "pending" if (not other_pending and all_pending_watched) else "failed"
+        return ("passed" if pr_ok_runs else "failed") if (not has_actions_pending and not has_external_pending) else ("pending" if (not other_pending and all_pending_watched) else "failed")
     if not has_actions_pending and not has_external_pending and all(_workflow_matches_any(wf, pr_ok_runs) for wf in expected_wfs):
         return "passed"
-    if not other_pending and all_pending_watched and all(_workflow_matches_any(wf, (*pr_ok_runs, *pr_pending_runs)) for wf in expected_wfs):
-        return "pending"
-    return "failed"
+    return "pending" if (not other_pending and all_pending_watched and all(_workflow_matches_any(wf, (*pr_ok_runs, *pr_pending_runs)) for wf in expected_wfs)) else "failed"
 
 
 def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", shadow_gate_context: str | None = _GATE_SHADOW_CONTEXT, ci_workflows: Sequence[str] | None = None, watched_ci_workflows: Sequence[str] | None = None, expected_base_ref: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
@@ -697,19 +723,25 @@ def _gh_fetch_pr_refs(repo: str, pr_number: int, *, gh_bin: str = "gh", runner: 
 def _gh_list_pr_files_with_merge_base(repo: str, pr_number: int, *, head_sha: str | None = None, base_sha: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> tuple[tuple[str, ...], str] | None:
     slug, num, target_sha, b_sha = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), (_check_sha(head_sha) if head_sha else None), (_check_sha(base_sha, name="base_sha") if base_sha else None)
     run_cmd = runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None)
-    merge_base_sha = ""
-    if b_sha and target_sha and (cmp_p := run_cmd([gh_bin, "api", f"repos/{slug}/compare/{b_sha}...{target_sha}"], None, timeout)).returncode == 0 and isinstance(cmp_d := _json_or_none(cmp_p.stdout), Mapping):
+    def _compare(cmp_base: str) -> tuple[str, list[Any] | None]:
+        if (cmp_p := run_cmd([gh_bin, "api", f"repos/{slug}/compare/{cmp_base}...{target_sha}"], None, timeout)).returncode != 0 or not isinstance(cmp_d := _json_or_none(cmp_p.stdout), Mapping):
+            return "", None
         raw_mb = str(((cmp_d.get("merge_base_commit") or {}).get("sha")) or "").strip().lower() if isinstance(cmp_d.get("merge_base_commit"), Mapping) else ""
-        merge_base_sha = raw_mb if _FULL_SHA_RE.fullmatch(raw_mb) else ""
-        if isinstance(files := cmp_d.get("files"), list) and len(files) < _COMPARE_FILES_TRUNCATION_LIMIT:
-            return None if (extracted := _extract_file_paths(files)) is None else (extracted, merge_base_sha)
+        return (raw_mb if _FULL_SHA_RE.fullmatch(raw_mb) else ""), (cmp_d["files"] if isinstance(cmp_d.get("files"), list) else None)
+    merge_base_sha = ""
+    if b_sha and target_sha:
+        merge_base_sha, cmp_files = _compare(b_sha)
+        if cmp_files is not None and len(cmp_files) < _COMPARE_FILES_TRUNCATION_LIMIT:
+            return None if (extracted := _extract_file_paths(cmp_files)) is None else (extracted, merge_base_sha)
     pre_refs = _gh_fetch_pr_refs(slug, num, gh_bin=gh_bin, runner=run_cmd, timeout=timeout) if target_sha else None
     if (target_sha and (pre_refs is None or pre_refs[0] != target_sha or (b_sha and pre_refs[1] != b_sha))) or (proc := run_cmd([gh_bin, "api", "--paginate", "--slurp", f"repos/{slug}/pulls/{num}/files?per_page=100"], None, timeout)).returncode != 0 or not isinstance(raw := _json_or_none(proc.stdout), list):
         return None
     items = [e for page in raw for e in (page if isinstance(page, list) else [page])]
     if len(items) >= _PR_FILES_TRUNCATION_LIMIT or (target_sha and ((post_refs := _gh_fetch_pr_refs(slug, num, gh_bin=gh_bin, runner=run_cmd, timeout=timeout)) is None or post_refs != pre_refs)) or (extracted := _extract_file_paths(items)) is None:  # type: ignore[index]
         return None
-    return extracted, merge_base_sha
+    if not merge_base_sha and target_sha and pre_refs and pre_refs[1] and pre_refs[1] != b_sha:
+        merge_base_sha = _compare(pre_refs[1])[0]
+    return None if (target_sha and not merge_base_sha) else (extracted, merge_base_sha)
 
 
 def _gh_list_pr_files(repo: str, pr_number: int, *, head_sha: str | None = None, base_sha: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> tuple[str, ...] | None:
@@ -718,8 +750,10 @@ def _gh_list_pr_files(repo: str, pr_number: int, *, head_sha: str | None = None,
 
 
 def _checkin_scope_token(*, head_sha: str, base_ref: str | None, protected_paths: Sequence[str], base_change_count: int = 0, merge_base_sha: str = "") -> str:
-    payload = json.dumps({"base_changes": base_change_count, "base_ref": (base_ref or "").strip(), "head_sha": head_sha, "merge_base_sha": merge_base_sha.strip().lower(), "protected_paths": sorted(protected_paths)}, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    data: dict[str, Any] = {"base_changes": base_change_count, "base_ref": (base_ref or "").strip(), "head_sha": head_sha, "protected_paths": sorted(protected_paths)}
+    if mb := merge_base_sha.strip().lower():
+        data["merge_base_sha"] = mb
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
 
 
 def _legacy_checkin_paths_line(protected_paths: Sequence[str]) -> str:
@@ -735,7 +769,6 @@ def _comment_matches_checkin(body: str, *, head_sha: str, checkin_scope: str | N
         return True
     if P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX in body:
         return f"{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={head_sha} scope={checkin_scope} -->" in body
-    # Legacy pre-scope check-in comments match when the exact rendered protected-paths line matches (preserving owner label removals across upgrades).
     return bool(protected_paths) and _legacy_checkin_paths_line(protected_paths) in body.splitlines()
 
 
@@ -831,15 +864,7 @@ def _gh_add_pr_label(repo: str, pr_number: int, label: str, *, gh_bin: str = "gh
 def _matching_pr_comments(comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], *, head_sha: str, marker_prefix: str, trusted_authors: Collection[str], followup_issue_ref: str | None = None, checkin_scope: str | None = None, protected_paths: Sequence[str] = (), min_created_at: float | None = None) -> list[int | None]:
     if not (trusted_set := _normalize_trusted_authors(trusted_authors)):
         return []
-    entries = [
-        (
-            (c.author.strip().lower(), c.body, c.comment_id, c.created_at)
-            if isinstance(c, FollowupIssueComment)
-            else (str(((c.get("user") or {}).get("login")) or "").strip().lower(), str(c.get("body") or ""), raw_cid if (raw_cid := _non_bool_int(c.get("id"))) is not None and raw_cid >= 1 else None, str(c.get("created_at") or c.get("createdAt") or ""))
-        )
-        for c in comments
-        if isinstance(c, (FollowupIssueComment, Mapping))
-    ]
+    entries = [((c.author.strip().lower(), c.body, c.comment_id, c.created_at) if isinstance(c, FollowupIssueComment) else (str(((c.get("user") or {}).get("login")) or "").strip().lower(), str(c.get("body") or ""), raw_cid if (raw_cid := _non_bool_int(c.get("id"))) is not None and raw_cid >= 1 else None, str(c.get("created_at") or c.get("createdAt") or ""))) for c in comments if isinstance(c, (FollowupIssueComment, Mapping))]
     out: list[int | None] = []
     for author, body, cid, raw_ts in entries:
         if author not in trusted_set or marker_prefix not in body:
