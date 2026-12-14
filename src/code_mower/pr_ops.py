@@ -283,11 +283,11 @@ def reconcile_pr_ops(
         if explicit_needs is not None:
             pending.append(lane.dispatch_lane) if (lane.driver == "local_cli" and lane.needs.lower() in live_by_low) else None
         elif lane.needs.lower() not in live_by_low and not lane.manual:
-            (add_q if lane.driver == "local_cli" else add_ext).append(lane.needs); armed.append(lane.dispatch_lane) if lane.driver == "local_cli" else None  # noqa: E702
+            (add_q if lane.driver == "local_cli" else (add_ext if has_trigger_token else deferred)).append(lane.needs); armed.append(lane.dispatch_lane) if lane.driver == "local_cli" else None  # noqa: E702
         elif lane.needs.lower() in live_by_low and lane.driver == "local_cli":
             pending.append(lane.dispatch_lane)
-        elif lane.needs.lower() in live_by_low and lane.driver != "local_cli" and has_trigger_token and (cleared or action in {"reopened", "synchronize", "labeled", "unlabeled"}):
-            rm_rearm.append(live_by_low[lane.needs.lower()]); add_ext.append(lane.needs)  # noqa: E702
+        elif lane.needs.lower() in live_by_low and lane.driver != "local_cli" and (cleared or action in {"reopened", "synchronize", "labeled", "unlabeled"}):
+            (rm_rearm.append(live_by_low[lane.needs.lower()]), add_ext.append(lane.needs)) if has_trigger_token else deferred.append(live_by_low[lane.needs.lower()])
     rm_stale = [term for _, term in rm_stale_entries]
     if (rm_excl or rm_stale_entries or rm_rearm or add_q or add_ext or armed or pending) and not dry_run:
         rc_entries = list(rm_stale_entries) + ([] if explicit_needs is not None else [(ln, "") for ln in lanes if (ln.dispatch_lane in armed or ln.dispatch_lane in pending or ln.needs in add_ext or ln.done in add_q or ln.blocked in add_q) and not any(x is ln for x, _ in rm_stale_entries)])
@@ -312,7 +312,7 @@ def reconcile_pr_ops(
                 else:
                     drop_l.update(x.lower() for x in (lane.done, lane.blocked)); rm_stale.extend(rc_by_low[x.lower()] for x in (lane.done, lane.blocked) if x.lower() in rc_by_low)  # noqa: E702
                     if lineage_ready and explicit_needs is None and not lane.manual and lane.needs.lower() not in rc_by_low:
-                        (recheck_adds if lane.driver == "local_cli" else add_ext).append(lane.needs); armed.append(lane.dispatch_lane) if lane.driver == "local_cli" else None  # noqa: E702
+                        (recheck_adds if lane.driver == "local_cli" else (add_ext if has_trigger_token else deferred)).append(lane.needs); armed.append(lane.dispatch_lane) if lane.driver == "local_cli" else None  # noqa: E702
                     elif lineage_ready and explicit_needs is None and lane.needs.lower() in rc_by_low and lane.driver == "local_cli":
                         pending.append(lane.dispatch_lane)
             if drop_l or drop_d or recheck_adds:
@@ -334,7 +334,7 @@ def reconcile_pr_ops(
         payloads = [{"pr_number": pr_number, "head_sha": head_sha}] if (dispatch_event != DEFAULT_DISPATCH_EVENT or (set(targets) == set(all_local) and len(all_local) > 1)) else [{"pr_number": pr_number, "head_sha": head_sha, "lane": ln} for ln in targets]
         for pl in payloads:
             not dry_run and dispatch_fn(repo, dispatch_event, pl); dispatched.append({"event_type": dispatch_event, "client_payload": pl})  # noqa: E702
-    return PrOpsResult("deferred" if def_t else "ok", repo, pr_number, head_sha, action, lineage.status, lineage.reason, lineage.current_writer or "", lineage.contributors, tuple(dict.fromkeys([*q_adds, *e_adds])), all_rm, def_t, tuple(dispatched), "deferred pending in-progress audit publication" if def_t else "reconciled")
+    return PrOpsResult("deferred" if def_t else "ok", repo, pr_number, head_sha, action, lineage.status, lineage.reason, lineage.current_writer or "", lineage.contributors, tuple(dict.fromkeys([*q_adds, *e_adds])), all_rm, def_t, tuple(dispatched), "deferred pending publication or external trigger token" if def_t else "reconciled")
 def _tokens_from_env(names: Sequence[str], env: Mapping[str, str]) -> tuple[lib.GitHubToken, ...]:
     seen: set[str] = set()
     return tuple(lib.GitHubToken(n, v) for n in names if (v := str(env.get(n) or "").strip()) and not (v in seen or seen.add(v)))
@@ -360,7 +360,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fetch_comments=lambda r, n: lib.lineage_history(lambda p, s: lib.github_request_with_fallback("GET", f"/repos/{r}/issues/{n}/comments?per_page={s}&page={p}", tokens=read_t, maximum_bytes=lib.GITHUB_COMMENT_RESPONSE_BYTES, include_response_bytes=True), return_raw=True),
             fetch_reviews=lambda r, n: _fetch_paginated(f"/repos/{r}/pulls/{n}/reviews", tokens=read_t), fetch_commits=lambda r, n, p: lib.fetch_pr_commit_messages(r, n, pr_payload=p, tokens=read_t),
             fetch_check_runs=lambda r, s: _fetch_paginated(f"/repos/{r}/commits/{s}/check-runs?filter=latest", tokens=read_t, key="check_runs"), fetch_review_comments=lambda r, n, rid: _fetch_paginated(f"/repos/{r}/pulls/{n}/reviews/{rid}/comments", tokens=read_t), attestation_cache=lib.GitHubActionsAttestationCache(repo=repo, tokens=read_t),
-            add_labels_fn=lambda r, n, lbls, ext: lib.github_request_with_fallback("POST", f"/repos/{r}/issues/{n}/labels", tokens=disp_t if ext else quiet_t, body={"labels": list(lbls)}),
+            add_labels_fn=lambda r, n, lbls, ext: lib.github_request_with_fallback("POST", f"/repos/{r}/issues/{n}/labels", tokens=trig_t if ext else quiet_t, body={"labels": list(lbls)}),
             remove_label_fn=lambda r, n, lbl: lib.github_request_with_fallback("DELETE", f"/repos/{r}/issues/{n}/labels/{quote(lbl, safe='')}", tokens=quiet_t, allow_missing=True),
             dispatch_fn=lambda r, ev, pl: lib.github_request_with_fallback("POST", f"/repos/{r}/dispatches", tokens=disp_t, body={"event_type": ev, "client_payload": pl}, allow_empty=True),
         )
