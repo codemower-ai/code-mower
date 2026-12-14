@@ -290,6 +290,7 @@ class _RelocPool:
     pairs_by_idx: list[dict[tuple[str, str], int]]
     budget: int
     fid_origins: dict[str, tuple[str, list[str]]]
+    credited_dst: dict[str, int]
 
 
 def _apply_renames(
@@ -304,6 +305,7 @@ def _apply_renames(
     targets = [prev_fc] if prev_fc is not None else []
     targets.extend(history_states.get(lane, ()))
     targets.extend(pool.dst_counts for pool in lane_pools)
+    targets.extend(pool.credited_dst for pool in lane_pools)
     for batch in rename_batches:
         if not batch:
             continue
@@ -362,17 +364,26 @@ def _min_hist_sum(
                 pair_map = pool.pairs_by_idx[idx]
                 pool_add = 0
                 pool_sub = 0
+                overlap_by_dst: dict[str, int] = {}
                 for (src_p, dst_p), cnt in sorted(pair_map.items()):
                     if dst_p not in first or cnt <= 0:
                         continue
                     overlap = min(cnt, src_rem.get(src_p, 0)) if src_p in touched else 0
                     if overlap > 0:
                         src_rem[src_p] -= overlap
+                        overlap_by_dst[dst_p] = overlap_by_dst.get(dst_p, 0) + overlap
                     uncounted = cnt - overlap
                     if first[dst_p][0] < pool.before_idx:
                         pool_add += uncounted
                     elif overlap > 0:
                         sub = min(overlap, fv_rem.get(dst_p, 0))
+                        if sub > 0:
+                            fv_rem[dst_p] -= sub
+                            pool_sub += sub
+                for dst_p, ccnt in sorted(pool.credited_dst.items()):
+                    rem_c = max(0, ccnt - overlap_by_dst.get(dst_p, 0))
+                    if dst_p in first and first[dst_p][0] == pool.before_idx and rem_c > 0:
+                        sub = min(rem_c, fv_rem.get(dst_p, 0))
                         if sub > 0:
                             fv_rem[dst_p] -= sub
                             pool_sub += sub
@@ -564,10 +575,16 @@ def evaluate_p2_cap(
                 raw_already_churn = {fid for fid in resolved_now if fid in lane_churn_fids or (fid in prev_ctm and any(cp == (prev_fm or {}).get(fid) and _titles_similar(prev_ctm[fid], crt) for cp, crt in lane_churn_titles))}
                 carry_churn_fids: set[str] = set()
                 carry_churn_titles: set[tuple[str, str]] = set()
+                touched_moves: list[tuple[str, str, str, str, bool]] = []
                 for fid, old_p in (prev_fm or {}).items():
-                    if fid in curr_fm and curr_fm[fid] != old_p and (fid in lane_churn_fids or (fid in prev_ctm and any(cp == old_p and _titles_similar(prev_ctm[fid], crt) for cp, crt in lane_churn_titles))):
-                        carry_churn_fids.add(fid)
-                        if fid in curr_ctm: carry_churn_titles.add((curr_fm[fid], curr_ctm[fid]))  # noqa: E701
+                    if fid in curr_fm and curr_fm[fid] != old_p:
+                        new_p = curr_fm[fid]
+                        is_cred = fid in lane_churn_fids or (fid in prev_ctm and any(cp == old_p and _titles_similar(prev_ctm[fid], crt) for cp, crt in lane_churn_titles))
+                        if is_cred:
+                            carry_churn_fids.add(fid)
+                            if fid in curr_ctm: carry_churn_titles.add((new_p, curr_ctm[fid]))  # noqa: E701
+                        if fid not in reloc_src_fids and (is_cred or any(fid in pool.fid_origins and pool.fid_origins[fid][0] == old_p for pool in pools)):
+                            touched_moves.append((fid, fid, old_p, new_p, is_cred))
                 rehashed_prev_fids: set[str] = set()
                 rehashed_curr_fids: set[str] = set()
                 rehash_groups = [(sorted((fid for fid in resolved_now if (prev_fm or {}).get(fid) == p), key=lambda f: (1 if f in raw_already_churn else 0, f)), sorted(nfid for nfid, fp in curr_fm.items() if fp == p and nfid not in (prev_fm or ()))) for p in sorted(touched)]
@@ -582,9 +599,17 @@ def evaluate_p2_cap(
                                 matched = (bool(pt_n) and pt_n == curr_tm.get(nfid)) if exact_only else (bool(pt_c) and nfid in curr_ctm and _titles_similar(pt_c, curr_ctm[nfid]))
                                 if matched:
                                     rehashed_prev_fids.add(pfid); rehashed_curr_fids.add(nfid)  # noqa: E702
-                                    if pfid in raw_already_churn:
+                                    old_dp, new_dp = (prev_fm or {}).get(pfid, ""), curr_fm[nfid]
+                                    is_cred = pfid in raw_already_churn
+                                    if is_cred:
                                         carry_churn_fids.add(nfid)
-                                        if nfid in curr_ctm: carry_churn_titles.add((curr_fm[nfid], curr_ctm[nfid]))  # noqa: E701
+                                        if nfid in curr_ctm: carry_churn_titles.add((new_dp, curr_ctm[nfid]))  # noqa: E701
+                                    if new_dp == old_dp:
+                                        for pool in pools:
+                                            if pfid in pool.fid_origins:
+                                                pool.fid_origins[nfid] = pool.fid_origins.pop(pfid)
+                                    elif is_cred or any(pfid in pool.fid_origins and pool.fid_origins[pfid][0] == old_dp for pool in pools):
+                                        touched_moves.append((pfid, nfid, old_dp, new_dp, is_cred))
                                     break
                 effective_resolved = resolved_now - rehashed_prev_fids
                 already_churn_fids = raw_already_churn & effective_resolved
@@ -602,8 +627,10 @@ def evaluate_p2_cap(
                 strict_fresh = sum(min(max(0, prev_gone_by_p.get(p, 0) - curr_new_by_p.get(p, 0)), fresh_by_p.get(p, 0)) for p in touched) if prev_fm else net_reduction
                 eff_net_reduction = min(net_reduction, strict_fresh)
                 round_reduction += eff_net_reduction
-                if raw_reduction > 0 and pools:
-                    rem_raw = raw_reduction
+                withheld = raw_reduction - net_reduction
+                spend_raw = eff_net_reduction + withheld
+                if spend_raw > 0 and pools:
+                    rem_raw = spend_raw
                     path_drops = {p: max(0, prev_fc.get(p, 0) - curr_fc.get(p, 0)) for p in touched}
                     updated_pools: list[_RelocPool] = []
                     for pool in pools:
@@ -651,15 +678,25 @@ def evaluate_p2_cap(
                                                     if pm[(sp, dp)] == 0:
                                                         del pm[(sp, dp)]
                                                     rem_d -= take_pair
-                        if pool.budget > 0 or any(pool.pairs_by_idx):
+                        if pool.budget > 0 or any(pool.pairs_by_idx) or any(pool.credited_dst.values()):
                             updated_pools.append(pool)
                     pools[:] = updated_pools
-                withheld = raw_reduction - net_reduction
-                if relocated_items:
+                all_moves: list[tuple[str, str, str, str, bool, bool]] = [
+                    *(
+                        (
+                            sf, df, sp, dp,
+                            sf in lane_churn_fids or (sf in prev_ctm and any(cp == sp and _titles_similar(prev_ctm[sf], crt) for cp, crt in lane_churn_titles)),
+                            True,
+                        )
+                        for sf, df, sp, dp in relocated_items
+                    ),
+                    *((sf, df, sp, dp, is_cred, False) for sf, df, sp, dp, is_cred in touched_moves),
+                ]
+                if all_moves:
                     # codex:bb3f32eafbcf766cd616, codex:01d1c3bcb3bc795cade7, codex:e51383466e5f05c279e4:
                     # Inherit provenance keyed strictly by moving finding_id and always remove stale relocation credit from the previous destination.
                     transferred_budget = 0
-                    for src_fid, _dst_fid, src_p, _dst_p in relocated_items:
+                    for src_fid, _dst_fid, src_p, _dst_p, _is_cred, _is_reloc in all_moves:
                         if src_fid in consumed_fid_origins:
                             continue
                         kept_pools: list[_RelocPool] = []
@@ -683,17 +720,24 @@ def evaluate_p2_cap(
                                     transferred_budget += pool.budget - remaining_dst
                                     pool.budget = remaining_dst
                                 consumed_fid_origins[src_fid] = (pool.before_idx, srcs)
-                            if pool.budget > 0 or any(pool.pairs_by_idx):
+                            if pool.budget > 0 or any(pool.pairs_by_idx) or any(pool.credited_dst.values()):
                                 kept_pools.append(pool)
                         pools[:] = kept_pools
                     dst_counts_new: dict[str, int] = {}
                     hist_len = len(hist)
                     pairs_by_idx_new: list[dict[tuple[str, str], int]] = [{} for _ in range(hist_len)]
                     fid_origins_new: dict[str, tuple[str, list[str]]] = {}
-                    for src_fid, dst_fid, src_p, dst_p in relocated_items:
-                        if src_fid in lane_churn_fids or (src_fid in prev_ctm and any(cp == src_p and _titles_similar(prev_ctm[src_fid], crt) for cp, crt in lane_churn_titles)):
+                    uncredited_reloc = 0
+                    uncredited_total = 0
+                    credited_dst_new: dict[str, int] = {}
+                    for src_fid, dst_fid, src_p, dst_p, is_cred, is_reloc in all_moves:
+                        if is_cred:
                             carry_churn_fids.add(dst_fid)
                             if dst_fid in curr_ctm: carry_churn_titles.add((dst_p, curr_ctm[dst_fid]))  # noqa: E701
+                            credited_dst_new[dst_p] = credited_dst_new.get(dst_p, 0) + 1
+                        else:
+                            uncredited_total += 1
+                            if is_reloc: uncredited_reloc += 1  # noqa: E701
                         dst_counts_new[dst_p] = dst_counts_new.get(dst_p, 0) + 1
                         chain_entry = consumed_fid_origins.get(src_fid)
                         orig_srcs: list[str] = []
@@ -703,8 +747,8 @@ def evaluate_p2_cap(
                             pm = pairs_by_idx_new[idx]
                             pm[(orig_src, dst_p)] = pm.get((orig_src, dst_p), 0) + 1
                         fid_origins_new[dst_fid] = (dst_p, orig_srcs)
-                    new_budget = min(len(relocated_items), withheld + transferred_budget)
-                    pools.append(_RelocPool(hist_len, dst_counts_new, pairs_by_idx_new, new_budget, fid_origins_new))
+                    new_budget = min(uncredited_total, min(uncredited_reloc, withheld) + transferred_budget)
+                    pools.append(_RelocPool(hist_len, dst_counts_new, pairs_by_idx_new, new_budget, fid_origins_new, credited_dst_new))
                 curr_new_fids = set(curr_fm) - set(prev_fm or ())
                 untouched_new_fids = {fid for fid in curr_new_fids if curr_fm[fid] not in touched}
                 if all(fid in curr_ctm for fid in untouched_new_fids) and untouched_new_fids.isdisjoint(lane_churn_fids):
@@ -740,7 +784,7 @@ def evaluate_p2_cap(
                                         if pm.get((sp, dst_p), 0) > 1: pm[(sp, dst_p)] -= 1  # noqa: E701
                                         else: pm.pop((sp, dst_p), None)  # noqa: E701
                                     pool.budget = min(pool.budget, sum(pool.dst_counts.values()))
-                        pools[:] = [pool for pool in pools if pool.budget > 0 or any(pool.pairs_by_idx)]
+                        pools[:] = [pool for pool in pools if pool.budget > 0 or any(pool.pairs_by_idx) or any(pool.credited_dst.values())]
                 lane_churn_fids |= carry_churn_fids
                 lane_churn_titles |= carry_churn_titles
                 for fid in curr_new_fids:
