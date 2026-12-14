@@ -433,6 +433,16 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ]
         ev_mid = p2_cap.evaluate_p2_cap(mid_first_b, current_head_sha=h4, p2_round_limit=2)
         self.assertEqual((ev_mid.eligible, ev_mid.counted_rounds, ev_mid.resolved_progress_count), (True, 2, 1))
+        # (f) #1284 item 3 (codex:e51383466e5f05c279e4): Moving c1 B->C while adding dummy c3 on B removes stale B credit (deleting c3 earns 0), while fixing c1 on C still earns 1.
+        f_b0, f_b_new, f_c0 = "codex:bbbb000000000001", "codex:bbbb000000000002", "codex:cccc000000000001"
+        base_chain = [
+            _rec(h1, "codex", 0, 0, 4, True, (c1, f_b0, f_c0, c5), "2026-04-01T10:01:00Z", files=((c1, "src/a.py"), (f_b0, "src/b.py"), (f_c0, "src/c.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h2, "codex", 0, 0, 4, True, (c1, f_b0, f_c0, c5), "2026-04-01T10:02:00Z", files=((c1, "src/b.py"), (f_b0, "src/b.py"), (f_c0, "src/c.py"), (c5, "src/z.py")), changed=("src/a.py",)),
+            _rec(h3, "codex", 0, 0, 5, True, (c1, f_b0, f_b_new, f_c0, c5), "2026-04-01T10:03:00Z", files=((c1, "src/c.py"), (f_b0, "src/b.py"), (f_b_new, "src/b.py"), (f_c0, "src/c.py"), (c5, "src/z.py")), changed=("src/b.py",)),
+        ]
+        ev_stale_b = p2_cap.evaluate_p2_cap([*base_chain, _rec(h4, "codex", 0, 0, 4, True, (c1, f_b0, f_c0, c5), "2026-04-01T10:04:00Z", files=((c1, "src/c.py"), (f_b0, "src/b.py"), (f_c0, "src/c.py"), (c5, "src/z.py")), changed=("src/b.py",))], current_head_sha=h4, p2_round_limit=2)
+        ev_honest_c = p2_cap.evaluate_p2_cap([*base_chain, _rec(h4, "codex", 0, 0, 4, True, (f_b0, f_b_new, f_c0, c5), "2026-04-01T10:04:00Z", files=((f_b0, "src/b.py"), (f_b_new, "src/b.py"), (f_c0, "src/c.py"), (c5, "src/z.py")), changed=("src/c.py",)), _rec(h5, "codex", 0, 0, 3, True, (f_b0, f_c0, c5), "2026-04-01T10:05:00Z", files=((f_b0, "src/b.py"), (f_c0, "src/c.py"), (c5, "src/z.py")), changed=("src/b.py",))], current_head_sha=h5, p2_round_limit=2)
+        self.assertEqual(((ev_stale_b.eligible, ev_stale_b.counted_rounds, ev_stale_b.resolved_progress_count), (ev_honest_c.eligible, ev_honest_c.counted_rounds, ev_honest_c.resolved_progress_count)), ((False, 1, 0), (True, 2, 1)))
         # 4. Repo root code-mower.yml explicitly dogfoods audit.p2_round_limit: 6.
         root_cfg = cfg_mod.load_config(Path(__file__).resolve().parents[1] / "code-mower.yml")
         self.assertEqual((cfg_mod.validate_config(root_cfg), root_cfg["audit"]["p2_round_limit"], cfg_mod.p2_cap_config_from_config(root_cfg).p2_round_limit), ([], "6", 6))

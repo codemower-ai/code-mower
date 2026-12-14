@@ -37,8 +37,9 @@ ALLOWED_LANE_TYPES = {"audit", "review"}
 ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_model"}
 ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
 ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
-ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "policy_profile", "blocker_severities", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue"}
+ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "policy_profile", "blocker_severities", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths"}
 DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = 6, False, "auto"
+DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".github/workflows/", "code-mower.yml", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".code-mower/")
 _POSITIVE_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
 ALL_SEVERITIES, VALID_BLOCKER_SEVERITIES, DEFAULT_BLOCKER_SEVERITIES = ("P0", "P1", "P2", "P3"), ("P0", "P1", "P2"), ("P0", "P1", "P2")
 MANDATORY_BLOCKER_SEVERITIES, MAX_TRUSTED_CONFIG_BYTES = frozenset({"P0", "P1"}), 128 * 1024
@@ -165,6 +166,30 @@ class P2CapConfig:
     p2_round_limit: int | None = DEFAULT_P2_ROUND_LIMIT
     p2_limit_require_owner: bool = DEFAULT_P2_LIMIT_REQUIRE_OWNER
     p2_followup_issue: str | int = DEFAULT_P2_FOLLOWUP_ISSUE
+    protected_paths: tuple[str, ...] = DEFAULT_PROTECTED_PATHS
+
+
+def parse_protected_paths(raw: Any, *, field_name: str = "audit.protected_paths") -> tuple[str, ...]:
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, (list, tuple)):
+        raise ValueError(f"{field_name} must be a list of relative POSIX paths")
+    try:
+        return tuple(dict.fromkeys(policy_profiles._validate_path_pattern(item) for item in raw))
+    except ValueError as exc:
+        raise ValueError(f"{field_name}: {exc}") from None
+
+def protected_paths_from_config(config: Mapping[str, Any]) -> tuple[str, ...]:
+    if not isinstance(config, Mapping) or ((raw_audit := config.get("audit")) is not None and not isinstance(raw_audit, Mapping)):
+        raise ValueError("config and audit must be mappings")
+    return parse_protected_paths(raw_audit["protected_paths"]) if isinstance(raw_audit, Mapping) and "protected_paths" in raw_audit else DEFAULT_PROTECTED_PATHS
+
+def matched_protected_paths(changed_paths: Iterable[str], protected_paths: Iterable[str] = DEFAULT_PROTECTED_PATHS) -> tuple[str, ...]:
+    """Return sorted changed paths matching any repo-root-anchored protected path rule."""
+    if not (rules := parse_protected_paths(tuple(protected_paths), field_name="protected_paths")):
+        return ()
+    norms = [policy_profiles._normalize_changed_path(p) for p in changed_paths]
+    if any(n is None for n in norms):
+        raise ValueError("invalid changed path")
+    return tuple(sorted({n for n in norms if n and any((n.casefold().startswith(rcf) or n.casefold() == rcf.rstrip("/")) if (rcf := pat.casefold()).endswith("/") else (n.casefold() == rcf or n.casefold().startswith(f"{rcf}/")) for pat in rules)}))
 
 
 def _parse_strict_positive_int(raw: Any, *, field_name: str, expected: str) -> int:
@@ -204,6 +229,7 @@ def p2_cap_config_from_config(config: Mapping[str, Any]) -> P2CapConfig:
         p2_round_limit=parse_p2_round_limit(raw_audit["p2_round_limit"]) if "p2_round_limit" in raw_audit else DEFAULT_P2_ROUND_LIMIT,
         p2_limit_require_owner=parse_p2_limit_require_owner(raw_audit["p2_limit_require_owner"]) if "p2_limit_require_owner" in raw_audit else DEFAULT_P2_LIMIT_REQUIRE_OWNER,
         p2_followup_issue=parse_p2_followup_issue(raw_audit["p2_followup_issue"]) if "p2_followup_issue" in raw_audit else DEFAULT_P2_FOLLOWUP_ISSUE,
+        protected_paths=parse_protected_paths(raw_audit["protected_paths"]) if "protected_paths" in raw_audit else DEFAULT_PROTECTED_PATHS,
     )
 
 
@@ -1062,6 +1088,7 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
             ("p2_round_limit", parse_p2_round_limit),
             ("p2_limit_require_owner", parse_p2_limit_require_owner),
             ("p2_followup_issue", parse_p2_followup_issue),
+            ("protected_paths", parse_protected_paths),
         ):
             if key in audit_map:
                 try:

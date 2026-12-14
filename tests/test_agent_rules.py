@@ -65,6 +65,7 @@ class AgentRulesTests(unittest.TestCase):
         for ref in ("v1.8.0", "v0.9.4", VALID_SHA):
             with self.subTest(ref=ref):
                 rendered = agent_rules.render_thin_gate_caller_workflow(reusable_ref=ref)
+                self.assertTrue("  checks: read\n" in rendered and "types: [opened, reopened, edited, synchronize" in rendered)
                 self.assertIn(f"uses: {agent_rules.REUSABLE_GATE_WORKFLOW}@{ref}", rendered)
                 self.assertIn(f'runtime_ref: "{ref}"', rendered)
                 self.assertIn("head_sha: ${{ github.event.pull_request.head.sha || github.event.inputs.head_sha || '' }}", rendered)
