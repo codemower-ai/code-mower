@@ -513,17 +513,11 @@ def _run_runners_host_stage(*, host: str, target: str, check: bool, dry_run: boo
                 return {**res, "ok": False, "status": "probe_failed", "host": st.get("host") or host, "target": target, "dry_run": dry_run, "command": None, "commands": [], "error": str(exc)}
     cleared = {"command": None, "commands": []} if not remote_avail else {}
     return ({**res, "ok": False, "status": "version_mismatch", "target": cli_version, "pypi_version": target, "dry_run": dry_run, "update_available": True, "error": f"installed CLI ({cli_version}) is ahead of PyPI latest ({target}) while remote runner host {host} is at {res.get('before_version') or 'missing'}; PyPI cannot synchronize remote runners to {cli_version} — pass `--version {target}` to pin explicitly"} if remote_avail else {**res, **cleared, "ok": True, "target": target, "dry_run": dry_run, "status": "dry_run" if dry_run else "up_to_date", "after_version": None if (dry_run or check) else res.get("before_version"), **({"check_only": True, "update_available": False} if check else ({"update_available": False} if dry_run else {}))}) if cli_ahead else ({**res, **cleared, "ok": True, "check_only": True, "update_available": remote_avail, "status": "update_available" if remote_avail else "up_to_date"} if check else ({**res, **cleared, "ok": True, "update_available": remote_avail} if dry_run else dict(res)))
-
-
 def _build_steps(*, cli_ok: bool, cli_status: str, current_version: str, target_version: str, new_version: str | None, cli_error: str | None, runner_venv: Mapping[str, Any] | None, sync_rules: Mapping[str, Any] | None, runners_host: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     return [{"step": "cli", "ok": cli_ok, "status": cli_status, "current_version": current_version, "target_version": target_version, "new_version": new_version, **({"error": cli_error} if cli_error else {})}, *({"step": n, "ok": s.get("ok") is not False, "status": s.get("status", "unknown"), **{k: s[k] for k in ks if s.get(k) is not None}} for n, s, ks in (("runner_venv", runner_venv, ("venv_path", "reason", "error")), ("runners_host", runners_host, ("host", "before_version", "after_version", "target", "affected_runners", "reason", "error")), ("sync_rules", sync_rules, ("changed_count", "up_to_date_count", "drifted_count", "skipped_count", "reason", "error"))) if isinstance(s, Mapping))]
-
-
 def _build_report(*, status: str, ok: bool, info: InstallInfo, current_version: str, target_version: str, new_version: str | None, check_only: bool, dry_run: bool = False, command: list[str] | None = None, command_env: dict[str, str] | None = None, update_available: bool | None = None, verified: bool | None = None, error: str | None = None, cwd: Path | None = None, runner_venv: dict[str, Any] | None = None, sync_rules: dict[str, Any] | None = None, runners_host: dict[str, Any] | None = None, steps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     summary: dict[str, Any] = {"old_version": current_version, "new_version": new_version, "installer": info.method, "repo_workflows_note": REPO_WORKFLOWS_NOTE, "agent_rules": AGENT_RULES_PATH, **({"runner_venv": runner_venv} if runner_venv is not None else {}), **{key: {k: val[k] for k in sk if k in val} for key, val, sk in (("sync_rules", sync_rules, ("ok", "status", "changed_count", "up_to_date_count", "drifted_count", "skipped_count", "reason", "error")), ("runners_host", runners_host, ("ok", "status", "host", "before_version", "after_version", "target", "affected_runners", "reason", "error"))) if val is not None}}
     return {"schema_version": SCHEMA_VERSION, "ok": ok, "status": status, "check_only": check_only, "dry_run": dry_run, "current_version": current_version, "target_version": target_version, "new_version": new_version, "installer": info.method, "installer_reason": info.reason, "command": command, "agent_rules_path": AGENT_RULES_PATH, "agent_rules_present": ((cwd or Path.cwd()) / AGENT_RULES_PATH).is_file(), "agent_update_summary": summary, **{k: v for k, v in (("command_env", command_env), ("update_available", update_available), ("verified", verified), ("error", error), ("steps", steps), ("runner_venv", runner_venv), ("sync_rules", sync_rules), ("runners_host", runners_host)) if v is not None}, **({"guidance": manual_update_guidance(info)} if info.method in {"editable", "unmanaged"} else {})}
-
-
 def _finalize_chained_report(*, info: InstallInfo, current_version: str, target_version: str, new_version: str | None, check_only: bool, dry_run: bool, cli_status: str, cli_avail: bool | None, command: list[str] | None, cwd: Path | None, runner_venv: dict[str, Any] | None, sync_rules: dict[str, Any] | None, runners_host: dict[str, Any] | None, allow_downgrade: bool = False, command_env: dict[str, str] | None = None) -> dict[str, Any]:
     stages = (runner_venv, sync_rules, runners_host)
     failures = [(n, str(s.get("error") or fb)) for n, s, fb in (("runner_venv", runner_venv, "runner venv discovery failed" if check_only else "runner venv upgrade failed"), ("sync_rules", sync_rules, "agent rule sync failed"), ("runners_host", runners_host, "remote runner upgrade failed")) if isinstance(s, Mapping) and s.get("ok") is False]
@@ -531,8 +525,6 @@ def _finalize_chained_report(*, info: InstallInfo, current_version: str, target_
     status, error = (((f"{failures[0][0]}_failed", failures[0][1]) if len(failures) == 1 else ("partial_failure", "; ".join(f"{n}: {m}" for n, m in failures))) if failures else (("unmanaged" if cli_status == "unmanaged" else ("update_available" if avail else "up_to_date")) if check_only else ("dry_run" if dry_run else ("updated" if (cli_status == "updated" or any(isinstance(s, Mapping) and s.get("status") == "updated" for s in stages)) else "up_to_date")), None))
     steps = _build_steps(cli_ok=True, cli_status=cli_status, current_version=current_version, target_version=target_version, new_version=new_version, cli_error=None, runner_venv=runner_venv, sync_rules=sync_rules, runners_host=runners_host)
     return _build_report(status=status, ok=not failures, info=info, current_version=current_version, target_version=target_version, new_version=new_version, check_only=check_only, dry_run=dry_run, command=command, command_env=command_env, update_available=avail, verified=(None if (check_only or dry_run) else (not (isinstance(runner_venv, Mapping) and runner_venv.get("ok") is False))), error=error, cwd=cwd, runner_venv=runner_venv, sync_rules=sync_rules, runners_host=runners_host, steps=steps)
-
-
 def render_update_summary(report: Mapping[str, Any]) -> str:
     s = report["agent_update_summary"]
     rules = f"{AGENT_RULES_PATH} ({'present in repo' if report['agent_rules_present'] else 'see this file in Code Mower repos'})"
@@ -547,8 +539,7 @@ def render_update_summary(report: Mapping[str, Any]) -> str:
         lines.extend(f"  planned_runner_venv: {shlex.join(str(c) for c in cmd)}" for cmd in (rv.get("commands") or ()) if report.get("dry_run"))
     if isinstance(rh := report.get("runners_host"), Mapping):
         rh_host, st, suffix = rh.get("host", "unknown"), rh.get("status", "unknown"), (f" [runners: {', '.join(str(r) for r in rh['affected_runners'])}]" if rh.get("affected_runners") else "")
-        lines.append(f"runners_host: {rh_host} error ({rh.get('error', 'failed')})" if st == "error" else (f"runners_host: {rh_host} skipped ({rh.get('reason', 'skipped')})" if st == "skipped" else f"runners_host: {rh_host} {rh.get('before_version') or 'unknown'} -> {rh.get('after_version') or rh.get('target') or 'unknown'} ({st}){suffix}"))
-        lines.extend(f"  planned_runners_host ({rh_host}): {shlex.join(str(c) for c in cmd)}" for cmd in (rh.get("commands") or ()) if report.get("dry_run"))
+        lines.extend([f"runners_host: {rh_host} error ({rh.get('error', 'failed')})" if st == "error" else (f"runners_host: {rh_host} skipped ({rh.get('reason', 'skipped')})" if st == "skipped" else f"runners_host: {rh_host} {rh.get('before_version') or 'unknown'} -> {rh.get('after_version') or rh.get('target') or 'unknown'} ({st}){suffix}"), *(f"  planned_runners_host ({rh_host}): {shlex.join(str(c) for c in cmd)}" for cmd in (rh.get("commands") or ()) if report.get("dry_run"))])
     if isinstance(sr := report.get("sync_rules"), Mapping):
         st = sr.get("status", "unknown")
         lines.extend([f"sync_rules: error ({sr.get('error', 'failed')})" if st == "error" else (f"sync_rules: skipped ({sr.get('reason', 'skipped')})" if st == "skipped" else f"sync_rules: {st} (changed={sr.get('changed_count', 0)}, up_to_date={sr.get('up_to_date_count', 0)}, drifted={sr.get('drifted_count', 0)}, skipped={sr.get('skipped_count', 0)})"), *([f"  note: {sr['preview_note']}"] if sr.get("preview_note") else [])])
@@ -556,8 +547,6 @@ def render_update_summary(report: Mapping[str, Any]) -> str:
             lines.append(str(item["diff"]).rstrip("\n")) if (isinstance(item, Mapping) and report.get("dry_run") and item.get("kind") == "local" and item.get("diff")) else (lines.extend([f"--- Copy into {item.get('display_name', item.get('tool', 'hosted'))} ---", str(item["snippet"]).rstrip("\n"), "--- End snippet ---"]) if (isinstance(item, Mapping) and item.get("kind") == "hosted" and item.get("printed") and item.get("snippet")) else None)
     lines.extend(f"{k}: {report[k]}" for k in ("guidance", "error") if report.get(k))
     return "\n".join(lines) + "\n"
-
-
 def run_self_update(
     *, version: str | None = None, check: bool = False, dry_run: bool = False, skip_runner_venv: bool = False,
     sync_rules: bool = False, runners_host: str | None = None, runners_user: str | None = None,
@@ -643,8 +632,6 @@ def run_self_update(
         return _ver_fail_report(target, verified, msg, argv)
     rv, sr, rh = _run_chained(target, allow_downgrade=validated is not None, post_install=True)
     return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, dry_run=False, cli_status="updated" if _parse_version(verified) != _parse_version(current_version) else "up_to_date", cli_avail=None, command=argv, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=validated is not None)
-
-
 def _emit_with_hosted_state(report: dict[str, Any], pending: dict[str, str], *, as_json: bool, out_stream: Any) -> int:
     from . import agent_sync_rules as _agent_sync_rules
     sp, emitted = _agent_sync_rules.resolve_state_path(), [False]
@@ -668,8 +655,6 @@ def _emit_with_hosted_state(report: dict[str, Any], pending: dict[str, str], *, 
             _agent_sync_rules._rollback_hosted_state(sp, existed, prev, pending, _locked=True) if persisted else None
         raise
     return 0 if report["ok"] else 1
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="code-mower self-update", description="Check for or install updates to the packaged code-mower CLI.")
     for flag, kw in (("--version", {"default": None, "help": "Install or check a specific PyPI version (e.g. 1.9.0)"}), ("--check", {"action": "store_true", "help": "Query PyPI and report update status without mutating"}), ("--dry-run", {"action": "store_true", "help": "Plan CLI, rule-sync, and remote runner updates without mutating"}), ("--skip-runner-venv", {"action": "store_true", "help": "Skip upgrading the local shared audit-runner-venv if present"}), ("--sync-rules", {"action": "store_true", "help": "Sync global AI client builder rules after updating the CLI"}), ("--runners-host", {"default": None, "help": "Upgrade self-hosted audit runners on an SSH host (host or user@host)"}), ("--runners-user", {"default": None, "help": "SSH username for --runners-host when host omits user@"}), ("--runners-root", {"default": None, "help": "Remote runners directory forwarded to `runners upgrade --runners-dir`"}), ("--runners-venv-path", {"default": None, "help": "Remote shared runner venv path forwarded to `runners upgrade --venv-path`"}), ("--json", {"action": "store_true", "help": "Emit structured JSON output"})):

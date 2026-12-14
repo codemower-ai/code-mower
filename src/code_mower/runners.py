@@ -691,11 +691,7 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
         raise RunnerError(f"{'; '.join(invalid_py)}; fix the runner .env or pass --venv-path explicitly")
     if conflicting_venvs:
         raise RunnerError(f"multiple conflicting runner venv paths discovered ({', '.join(conflicting_venvs)}); pass --venv-path explicitly")
-    venv_ok, py_bin, venv_err = _validate_venv_dir(resolved_venv)
-    if not venv_ok or py_bin is None:
-        raise RunnerError(venv_err or f"invalid runner venv: {resolved_venv}")
-    affected, configured_pys, target_pys = _collect_venv_interpreters(resolved_venv, py_bin, discovered, env_map=env_map, base_home=base_home, include_runners=include_runners, runners_dir=exp_runners_dir)
-    deadline = time.monotonic() + MAX_LOCAL_UPGRADE_SECONDS
+    deadline, pre_key = time.monotonic() + MAX_LOCAL_UPGRADE_SECONDS, None
 
     def _rem_timeout(cap: float) -> float:
         rem = deadline - time.monotonic()
@@ -703,13 +699,22 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
             raise RunnerError(f"runner venv upgrade exceeded overall {int(MAX_LOCAL_UPGRADE_SECONDS)}s timeout budget")
         return min(cap, rem)
 
-    if dry_run:
-        return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
-    lock_roots = sorted({os.path.realpath(str(v)): v for v in (resolved_venv, *(p.parent.parent for p in target_pys)) if (v / "pyvenv.cfg").is_file()}.items())
     with ExitStack() as lock_stack:
+        if not dry_run and _is_tool_venv(resolved_venv, env_map) and resolved_venv.parent.is_dir():
+            try:
+                pre_key = (lock_stack.enter_context(_venv_upgrade_lock(resolved_venv, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT), env=env_map)), os.path.realpath(str(resolved_venv)))[1]
+            except (file_locks.FileLockError, OSError) as exc:
+                if not (isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}):
+                    raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
+        venv_ok, py_bin, venv_err = _validate_venv_dir(resolved_venv)
+        if not venv_ok or py_bin is None:
+            raise RunnerError(venv_err or f"invalid runner venv: {resolved_venv}")
+        affected, configured_pys, target_pys = _collect_venv_interpreters(resolved_venv, py_bin, discovered, env_map=env_map, base_home=base_home, include_runners=include_runners, runners_dir=exp_runners_dir)
+        if dry_run:
+            return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
+        lock_roots = sorted({os.path.realpath(str(v)): v for v in (resolved_venv, *(p.parent.parent for p in target_pys)) if v == resolved_venv or (v / "pyvenv.cfg").is_file() or _is_tool_venv(v, env_map)}.items())
         try:
-            for _, lroot in lock_roots:
-                lock_stack.enter_context(_venv_upgrade_lock(lroot, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT), env=env_map))
+            [lock_stack.enter_context(_venv_upgrade_lock(lroot, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT), env=env_map)) for lkey, lroot in lock_roots if lkey != pre_key]
         except (file_locks.FileLockError, OSError) as exc:
             if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS} and (ro := _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)).get("update_available") is not True:
                 if ro.get("ok") is True and ro.get("update_available") is False:
