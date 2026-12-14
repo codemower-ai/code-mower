@@ -858,6 +858,7 @@ def run_antigravity_lane_subprocess(
     tmp_path: Path,
     prompt_in_cwd: bool = False,
     context_label: str = "preflight",
+    model_override: str | None = None,
 ) -> Mapping[str, Any]:
     """Run Antigravity CLI (`agy`) read-only with Google-family model pinning and JSON schema enforcement."""
     cli = _resolve_antigravity_cli()
@@ -867,8 +868,9 @@ def run_antigravity_lane_subprocess(
             "antigravity CLI local OAuth requires explicit ambient-home opt-in; "
             f"set {antigravity_cli_audit_pr.ANTIGRAVITY_AMBIENT_HOME_ENV}=1 in trusted local environments",
         )
+    model_env = {**os.environ, antigravity_cli_audit_pr.ANTIGRAVITY_MODEL_ENV_VARS[0]: model_override} if model_override else os.environ
     try:
-        model = antigravity_cli_audit_pr.resolve_antigravity_model(env=os.environ)
+        model = antigravity_cli_audit_pr.resolve_antigravity_model(env=model_env)
     except ValueError as exc:
         raise PreflightError("INVALID_MODEL", str(exc)) from exc
     try:

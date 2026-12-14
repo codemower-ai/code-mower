@@ -954,6 +954,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/calibration_suite.py",
+      "target": "src/code_mower/calibration_suite.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/campaign_adapters.py",
       "target": "src/code_mower/campaign_adapters.py"
     },
