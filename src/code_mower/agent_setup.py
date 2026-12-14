@@ -24,7 +24,10 @@ AGENT_RULES_PATH = ".code-mower/AGENT_RULES.md"
 CONFIG_FILENAME, MAX_CONFIG_BYTES, EXIT_OK, EXIT_ERROR = "agent.json", 64 * 1024, 0, 2
 
 _SAFE_BUILDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
-_FALSY_ENV_VALUES = frozenset({"", "0", "false"})
+_FALSY_ENV_VALUES = frozenset({"", "0", "false", "no", "off"})
+_STATUS_SOURCE_LABELS = {
+    "heuristic": "live session env",
+}
 _HEURISTIC_EXACT = {
     "CLAUDECODE": "claude",
     "CLAUDE_CODE_ENTRYPOINT": "claude",
@@ -34,6 +37,8 @@ _HEURISTIC_EXACT = {
     "CURSOR_AGENT": "cursor",
     "CURSOR_TRACE_ID": "cursor",
     "DEVIN_SESSION_ID": "devin",
+    "ANTIGRAVITY_AGENT": "antigravity",
+    "ANTIGRAVITY_CONVERSATION_ID": "antigravity",
     "ANTIGRAVITY_SESSION_ID": "antigravity",
     "AGY_SESSION_ID": "antigravity",
 }
@@ -226,7 +231,14 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Configure default AI builder identity and sync global builder rules.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    setup_p = sub.add_parser("setup", help="Save default AI builder vendor in user config.")
+    setup_p = sub.add_parser(
+        "setup",
+        help="Save a single-agent fallback builder in user config (leave unset on multi-agent workstations).",
+        description=(
+            "Save a single-agent fallback builder in agent.json. "
+            "Do not run this on multi-agent workstations; leave agent.json unset and pass --builder <vendor> directly to preflight/other commands instead."
+        ),
+    )
     setup_p.add_argument("--builder", default=None, help="Canonical AI builder vendor (auto-detected if omitted).")
     setup_p.add_argument("--json", action="store_true", help="Emit structured JSON output.")
     status_p = sub.add_parser("status", help="Show detected builder, source, config path, and commit trailer.")
@@ -256,17 +268,23 @@ def main(argv: list[str] | None = None, *, env: Mapping[str, str] | None = None)
     if want_json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     elif payload["schema"] == AGENT_SETUP_SCHEMA:
+        detected_label = _STATUS_SOURCE_LABELS.get(payload["detected_source"], payload["detected_source"])
         print(
-            f"Configured default builder: {payload['builder']} (source: {payload['detected_source']})\n"
+            f"Configured default builder: {payload['builder']} (source: {detected_label})\n"
             f"Config written: {payload['config_path']}\n"
             f"Commit trailer: {payload['commit_trailer']}\n"
             f"Agent rules: see {payload['agent_rules_path']} for repository provenance and preflight conventions."
         )
     else:
-        cfg_state = "present" if payload["config_exists"] else "missing"
+        source_label = _STATUS_SOURCE_LABELS.get(payload["source"], payload["source"])
+        cfg_state = (
+            "present"
+            if payload["config_exists"]
+            else "not set - optional when live session is detected"
+        )
         print(
-            f"Builder: {payload['builder'] or 'none'} (source: {payload['source']})\n"
-            f"Config: {payload['config_path'] or 'unresolved'} ({cfg_state})\n"
+            f"Builder: {payload['builder'] or 'none'} (source: {source_label})\n"
+            f"Fallback config: {payload['config_path'] or 'unresolved'} ({cfg_state})\n"
             f"Commit trailer: {payload['commit_trailer'] or 'none'}"
         )
     return EXIT_OK
