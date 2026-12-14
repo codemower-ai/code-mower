@@ -64,9 +64,20 @@ _LANE_TO_FAMILY: dict[str | None, str] = {
 _VENDOR_FAMILIES: dict[str, str] = {alias: _LANE_TO_FAMILY[lane] for alias, lane in _CANONICAL_LANES.items()}
 
 
+_GROK_CURSOR_BUILDER_ALIASES = frozenset({
+    "cursor", "cursor-agent", "cursor-cloud-agent", "cursor-grok-bot",
+    "grok", "grok-bot", "grok-build", "grok-cli", "xai",
+})
+
+
 def _canonical_lane(lane: str) -> str:
     mapped = _CANONICAL_LANES.get(re.sub(r"[\s_]+", "-", lane.strip().lower()))
     return mapped if mapped is not None else lane
+
+
+def _verified_lineage_lane(lane: str) -> str:
+    norm = re.sub(r"[\s_]+", "-", lane.strip().lower())
+    return "cursor" if norm in _GROK_CURSOR_BUILDER_ALIASES else lane
 
 
 def _vendor_family(lane: str) -> str | None:
@@ -648,23 +659,21 @@ def _signals(identity: Identity, author: object, labels: object, branch: object,
     if not identity.enabled:
         return set(), None
     label_map, author_map, trailer_map = dict(identity.labels), dict(identity.authors), dict(identity.trailers)
-    for target_map, sources, alias_key in (
-        (label_map, ("builder:cursor", "builder:grok-bot"), "builder:grok-build"),
-        (author_map, ("cursor[bot]", "grok-bot[bot]"), "grok-build[bot]"),
+    prefix_map = dict(identity.branch_prefixes)
+    for target_map, alias_keys in (
+        (label_map, ("builder:cursor", "builder:grok-bot", "builder:grok-build")),
+        (author_map, ("cursor[bot]", "grok-bot[bot]", "grok-build[bot]")),
+        (prefix_map, ("cursor/", "grok-bot/", "grok-build/")),
     ):
-        for src in sources:
-            if (v := target_map.get(src)) and _canonical_lane(v) == "cursor":
-                target_map.setdefault(alias_key, v)
+        for src in alias_keys:
+            if (v := target_map.get(src)) and _verified_lineage_lane(v) == "cursor":
+                for alias_key in alias_keys:
+                    target_map.setdefault(alias_key, v)
                 break
     lanes = {label_map[label] for label in label_keys if label in label_map}
     if account in author_map:
         lanes.add(author_map[account])
     lanes.update(commit_builder_lanes(messages, trailer_map=trailer_map))
-    prefix_map = dict(identity.branch_prefixes)
-    for src in ("cursor/", "grok-bot/"):
-        if (v := prefix_map.get(src)) and _canonical_lane(v) == "cursor":
-            prefix_map.setdefault("grok-build/", v)
-            break
     prefixes = [(prefix, lane) for prefix, lane in prefix_map.items()
                 if branch.lower().startswith(prefix)] if identity.require_verified_lineage else []
     branch_lane = max(prefixes, key=lambda item: len(item[0]))[1] if prefixes else None
@@ -707,7 +716,8 @@ def resolve(chain: Chain, identity: Identity, author: object, labels: object,
     if branch_lane:
         lanes.add(branch_lane)
     writer = chain.episodes[-1].destination_lane
-    if lanes - contributors:
+    recorded = {_verified_lineage_lane(lane) for lane in contributors}
+    if any(_verified_lineage_lane(lane) not in recorded for lane in lanes):
         return _decision(chain.target, contributors | lanes, writer, "conflict",
                          "unrecorded_contributor", "Provide verified lineage for every contributor.")
     if chain.episodes[-1].resulting_head != chain.target.head_sha:
