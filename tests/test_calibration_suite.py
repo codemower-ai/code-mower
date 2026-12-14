@@ -61,10 +61,10 @@ class CalibrationSuiteTests(unittest.TestCase):
         self.assertEqual((no_ctrl.drift["vendors"][0]["status"], "missing_controls" in no_ctrl.drift["vendors"][0]["reasons"]), ("uncalibrated", True))
         zero_thr = cs.evaluate_calibration_suite((cases[0], cases[3]), [cb.VendorRunInput("claude", cases[0].case_id, "BLOCKED", (_f(d0.file_path, d0.line_start, "P0"),)), cb.VendorRunInput("claude", cases[3].case_id, "PASS", ())], provenance=[cs.VendorProvenance("claude", "m1", "1.15")], baseline=[cs.VendorBaseline("claude", "m1", "1.15", 1.0, 0.0)], recall_drop_threshold=0.0, fpr_spike_threshold=0.0)
         reloaded, fp = cs.parse_baseline_payload(json.loads(zero_thr.to_json()))
+        self.assertRaises(ValueError, cs.parse_baseline_payload, {**json.loads(zero_thr.to_json()), "drift": {"vendors": [{"vendor_id": "claude", "reasons": [["bad"]]}]}})
         alt = (cb.BenchmarkCase(cases[0].case_id, cases[0].title, (cb.DefectGroundTruth(cases[0].case_id, d0.defect_class, d0.file_path, d0.line_start + 1, d0.line_end + 1, d0.expected_severity, d0.spoiler_free_summary),), False), cases[3])
         self.assertEqual(zero_thr.drift["vendors"][0]["status"], "calibrated")
         self.assertRaises(ValueError, cs.evaluate_calibration_suite, alt, [cb.VendorRunInput("claude", cases[0].case_id, "PASS", ()), cb.VendorRunInput("claude", cases[3].case_id, "PASS", ())], provenance=[cs.VendorProvenance("claude", "m1", "1.15")], baseline=reloaded, baseline_fingerprint=fp)
-
     def test_load_results_formats_replay_artifacts_and_fail_closed_validation(self) -> None:
         cases = cs.default_seeded_suite_cases()
         d0, sha256_id = cases[0].defects[0], "a" * 64
@@ -93,9 +93,10 @@ class CalibrationSuiteTests(unittest.TestCase):
                 self.assertRaises(ValueError, cs.load_results_file, t / name)
             self.assertRaises(ValueError, cs.evaluate_calibration_suite, cases, loaded["runs"], cost_records=[cs.CostAttributionRecord(cases[6].case_id, 1.0)], cost_unit="per_case")
             self.assertRaises(ValueError, cs.evaluate_calibration_suite, cases, loaded["runs"], cost_records=[cs.CostAttributionRecord(f"claude:{cases[6].case_id}", 1.0)], cost_unit="per_run")
+            att_sc = cs.evaluate_calibration_suite(cases, rep_l["runs"], cost_records=[cs.CostAttributionRecord(f"codex:{cases[0].case_id}", 0.5)], execution=rep_l["execution"], attempted_run_ids=rep_l["attempted_run_ids"])
+            self.assertEqual((att_sc.cost_attribution["records_total"], att_sc.cost_attribution["builder_usd"], att_sc.cost_attribution["unmeasured_count"]), (2, 0.5, 5))
             os.symlink(jsonl_p, t / "link.json")
             self.assertRaises(ValueError, cs.load_results_file, t / "link.json")
-
     def test_replay_cli_benchmark_catalog_offline_live_and_backward_compat(self) -> None:
         cases, d0 = cs.default_seeded_suite_cases(), cs.default_seeded_suite_cases()[0].defects[0]
         rc_cat, out_cat, err_cat = _run_replay(["--benchmark", "--json"])
@@ -143,5 +144,3 @@ class CalibrationSuiteTests(unittest.TestCase):
         for bad in (["--benchmark", "--json", "--markdown"], ["--benchmark", "--list", "--live", "--json"], ["--results-file", "x.json", "--json"], ["--markdown", "--json"], ["--benchmark", "--model", "claude=m1", "--json"], ["--benchmark", "--live", "--lanes", "claude", "--model", "codex=m1", "--json"], ["--benchmark", "--live", "--lanes", "claude", "--model", "claude=--bad", "--json"]):
             rc_b, out_b, _ = _run_replay(bad)
             self.assertEqual((rc_b, json.loads(out_b)["error_code"]), (replay.EXIT_ERROR, "INVALID_ARGS"))
-if __name__ == "__main__":
-    unittest.main()

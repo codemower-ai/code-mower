@@ -568,7 +568,7 @@ def _run_benchmark_cli(args: argparse.Namespace, *, runner: preflight.RunnerCall
         if args.results_file:
             loaded = calibration_suite.load_results_file(args.results_file)
             base, base_fp = calibration_suite.load_baseline_file(args.baseline) if args.baseline else (loaded["baseline"], loaded["baseline_fingerprint"])
-            scorecard = calibration_suite.evaluate_calibration_suite(cases or loaded["cases"] or calibration_suite.default_seeded_suite_cases(), loaded["runs"], cost_records=loaded["costs"], cost_unit=loaded["cost_unit"], provenance=loaded["provenance"], baseline=base, baseline_fingerprint=base_fp, execution=loaded["execution"], repo_label=args.repo_label or loaded["repo"] or calibration_suite.DEFAULT_REPO_LABEL, suite_id=loaded["suite_id"] or ("custom" if (cases or loaded["cases"]) else calibration_suite.DEFAULT_SUITE_ID), line_tolerance=tol)
+            scorecard = calibration_suite.evaluate_calibration_suite(cases or loaded["cases"] or calibration_suite.default_seeded_suite_cases(), loaded["runs"], cost_records=loaded["costs"], cost_unit=loaded["cost_unit"], provenance=loaded["provenance"], baseline=base, baseline_fingerprint=base_fp, execution=loaded["execution"], attempted_run_ids=loaded["attempted_run_ids"], repo_label=args.repo_label or loaded["repo"] or calibration_suite.DEFAULT_REPO_LABEL, suite_id=loaded["suite_id"] or ("custom" if (cases or loaded["cases"]) else calibration_suite.DEFAULT_SUITE_ID), line_tolerance=tol)
             exit_code = EXIT_OK
         elif args.live and not args.dry_run:
             selected = _normalize_lanes([x.strip() for x in args.lanes.split(",")])
