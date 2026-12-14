@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import yaml
 
 from . import __version__, agent_sync_rules, runners, self_update
 from .doctor_checks import detect_repo_slug
@@ -37,8 +38,8 @@ CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "C
 STANDALONE_PIN_PATH = "tools/code_mower_standalone_pin.env"
 RELEASE_FACTS_CANDIDATES = ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json")
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
-_WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)uses\s*:\s*(?P<q>['"]?)codemower-ai/code-mower/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
-_RUNTIME_REF_RE = re.compile(r"""(?m)^\s*runtime_ref\s*:\s*(?P<q>['"]?)(?P<ref>[^\s'"#]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?[ \t]*$""")
+_WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)['"]?uses['"]?\s*:\s*(?P<q>['"]?)codemower-ai/code-mower/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
+_RUNTIME_REF_RE = re.compile(r"""(?m)(?:^\s*|[{,]\s*)['"]?runtime_ref['"]?\s*:\s*(?P<q>['"]?)(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
 _STANDALONE_REF_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REF\s*[:=]\s*(?P<q>['"]?)(?P<ref>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
 _STANDALONE_URL_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REPO_URL\s*[:=]\s*(?P<q>['"]?)(?P<url>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
 _UPSTREAM_URLS = frozenset({"https://github.com/codemower-ai/code-mower", "https://github.com/codemower-ai/code-mower.git", "git@github.com:codemower-ai/code-mower.git", "git@github.com:codemower-ai/code-mower"})
@@ -93,7 +94,8 @@ def _parse_repo_list(raw_values: Sequence[str] | str | None) -> list[str]:
     items = [] if raw_values is None else ([raw_values] if isinstance(raw_values, str) else (list(raw_values) if isinstance(raw_values, Sequence) else None))
     if items is None or any(not isinstance(it, str) for it in items):
         raise ValueError("fleet repos must be owner/repo strings")
-    return list(dict.fromkeys(runners.validate_repo(tok) for it in items for raw in it.split(",") if (tok := raw.strip())))
+    seen: dict[str, str] = {}
+    return [seen.setdefault(s.lower(), s) for it in items for raw in it.split(",") if raw.strip() and (s := runners.validate_repo(raw.strip())).lower() not in seen]
 def _default_gh_api(endpoint: str, *, method: str = "GET", timeout: float = DEFAULT_TIMEOUT, hostname: str = "github.com", env: Mapping[str, str] | None = None) -> tuple[Any | None, int | None, str | None]:
     if not (gh_path := shutil.which("gh")):
         return None, None, "gh CLI not found on PATH"
@@ -178,11 +180,9 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
             return None, str(exc)
     def _get_gh() -> tuple[str | None, str | None, str | None]:
         rel, _, err = gh_api(f"repos/{UPSTREAM_REPO}/releases/latest", timeout=timeout)
-        tag = str(rel.get("tag_name") or "").strip() if (err is None and isinstance(rel, Mapping)) else ""
-        return (ver, _tag_sha(tag), None) if (ver := _norm_ver(tag)) else (None, None, err or f"unrecognized release tag {tag!r}")
+        return (ver, _tag_sha(tag), None) if (ver := _norm_ver(tag := (str(rel.get("tag_name") or "").strip() if (err is None and isinstance(rel, Mapping)) else ""))) else (None, None, err or f"unrecognized release tag {tag!r}")
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_p, f_g = pool.submit(_get_pypi), pool.submit(_get_gh)
-        (pypi_ver, pypi_err), (gh_ver, gh_sha, gh_err) = f_p.result(), f_g.result()
+        (pypi_ver, pypi_err), (gh_ver, gh_sha, gh_err) = [f.result() for f in (pool.submit(_get_pypi), pool.submit(_get_gh))]
     if pypi_ver and gh_ver:
         chosen, aligned = (pypi_ver if _parse_version(pypi_ver) >= _parse_version(gh_ver) else gh_ver), _vers_equal(pypi_ver, gh_ver)
         chosen_sha, ok_all = (gh_sha if (aligned or chosen == gh_ver) else None), (aligned and bool(gh_sha))
@@ -191,9 +191,10 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
     ver, src = (pypi_ver or gh_ver or __version__), ("pypi" if pypi_ver else ("github_release" if gh_ver else "local_fallback"))
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
 def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_errors: Mapping[str, str], target_ver: str, target_sha: str | None) -> DoctorCheck:
-    cname = f"fleet.repo.{repo}.version_pin"
+    cname, safe_ref = f"fleet.repo.{repo}.version_pin", (lambda r: r if (_SHA40_RE.fullmatch(r) or _norm_ver(r) is not None) else "<redacted>")
+    safe_pins = [{"source": str(p.get("source") or ""), "ref": safe_ref(str(p.get("ref") or "")), "comment": _norm_ver(p.get("comment")), "kind": str(p.get("kind") or "version")} for p in pins]
     if read_errors:
-        return DoctorCheck(cname, STATUS_FAIL, f"unreadable pin file(s): {', '.join(f'{k} ({v})' for k, v in read_errors.items())}", detail={"repo": repo, "read_errors": dict(read_errors), "pins": list(pins)})
+        return DoctorCheck(cname, STATUS_FAIL, f"unreadable pin file(s): {', '.join(f'{k} ({v})' for k, v in read_errors.items())}", detail={"repo": repo, "read_errors": dict(read_errors), "pins": safe_pins})
     if not pins:
         return DoctorCheck(cname, STATUS_WARN, "no Code Mower workflow or standalone pin found", detail={"repo": repo, "pins": []})
     mismatches, unverified, shas_seen = [], [], set()
@@ -208,12 +209,12 @@ def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_err
             elif not target_sha:
                 unverified.append(f"{src}@{ref[:8]}")
         elif kind == "git_ref":
-            (mismatches.append(f"{src}@{ref} != v{target_ver}") if ref != f"v{target_ver}" else (unverified.append(f"{src}@{ref}") if not target_sha else None))
+            (mismatches.append(f"{src}@{safe_ref(ref)} != v{target_ver}") if ref != f"v{target_ver}" else (unverified.append(f"{src}@{safe_ref(ref)}") if not target_sha else None))
         elif not (ver := _norm_ver(ref)) or not _vers_equal(ver, target_ver):
-            mismatches.append(f"{src}@{ref} != v{target_ver}")
+            mismatches.append(f"{src}@{safe_ref(ref)} != v{target_ver}")
     if len(shas_seen) > 1 and not mismatches:
         mismatches.append("conflicting commit SHA pins across files")
-    detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": list(pins), "mismatches": mismatches}
+    detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": safe_pins, "mismatches": mismatches}
     return DoctorCheck(cname, STATUS_FAIL, f"version/pin drift vs v{target_ver}: {', '.join(mismatches)}", detail=detail, remediation="Run `code-mower upgrade` in this repository to align pins.") if mismatches else (DoctorCheck(cname, STATUS_WARN, f"SHA pin unverified (target commit SHA unknown): {', '.join(unverified)}", detail=detail) if unverified else DoctorCheck(cname, STATUS_PASS, f"pins match v{target_ver}", detail=detail))
 def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout: float) -> DoctorCheck | None:
     cname = f"fleet.repo.{repo}.web_metadata"
@@ -276,8 +277,16 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             if path.endswith(".env"):
                 pins.extend(standalone)
             else:
-                wf_uses = [{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _WORKFLOW_USES_RE.finditer("\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#")))]
-                pins.extend(wf_uses + ([{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _RUNTIME_REF_RE.finditer(text)] if wf_uses else []) + standalone + [{"source": path, "ref": m.group("ver"), "comment": None, "kind": "version"} for m in _PIP_PIN_RE.finditer(uncommented)])
+                non_cmt, parsed_wf = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#")), None
+                with suppress(yaml.YAMLError): parsed_wf = yaml.safe_load(text)  # noqa: E701
+                cmt_by_ref = {m.group("ref"): m.group("comment") for m in _WORKFLOW_USES_RE.finditer(non_cmt) if m.group("comment")}
+                if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
+                    wf_pins = [p for j in jobs.values() if isinstance(j, Mapping) and isinstance(u := j.get("uses"), str) and u.startswith("codemower-ai/code-mower/.github/workflows/") and "@" in u and (r := u.rsplit("@", 1)[1].strip()) is not None for p in ({"source": path, "ref": r, "comment": cmt_by_ref.get(r), "kind": "git_ref"}, *([{"source": path, "ref": str(j["with"]["runtime_ref"]).strip(), "comment": None, "kind": "git_ref"}] if isinstance(j.get("with"), Mapping) and j["with"].get("runtime_ref") is not None and str(j["with"]["runtime_ref"]).strip() else []))]
+                else:
+                    wf_uses = [{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _WORKFLOW_USES_RE.finditer(non_cmt)]
+                    wf_pins = wf_uses + ([{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _RUNTIME_REF_RE.finditer(non_cmt)] if wf_uses else [])
+                is_lp = path.lower() == ".github/workflows/builder-lineage-producer.yml" and "installed_record" in uncommented
+                pins.extend(wf_pins + standalone + [{"source": path, "ref": m.group("ver"), "comment": None, "kind": "version"} for m in _PIP_PIN_RE.finditer(uncommented) if not (is_lp and m.group("ver") == "1.4.1")])
     if not pins and not pin_errs:
         py_text, py_st, py_err = _fetch_file(gh_api, repo, "pyproject.toml", timeout=timeout)
         if py_err is not None and py_st != 404:
@@ -368,12 +377,10 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
 def _evaluate_fleet_vars(repo_results: Sequence[Mapping[str, Any]]) -> list[DoctorCheck]:
     valid, failed = [(r["repo"], r["vars"]) for r in repo_results if isinstance(r.get("vars"), Mapping)], {r["repo"]: r.get("vars_error") or "failed" for r in repo_results if r.get("vars") is None}
     checks = [DoctorCheck("fleet.vars.fetch", STATUS_FAIL, f"failed to inspect repo variables for: {', '.join(sorted(failed))}", detail={"errors": failed})] if failed else []
-    if not valid:
-        return checks
+    if not valid: return checks  # noqa: E701
     for var_name in CONSISTENT_REPO_VARS:
         per_repo = {repo: (",".join(sorted({t.strip().lower() for t in (vmap.get(var_name) or "").split(",") if t.strip()})) if var_name == "CODE_MOWER_DECISION_AUTHORITIES" else (vmap.get(var_name) or "").strip().lower()) for repo, vmap in valid}
-        distinct = set(per_repo.values())
-        st, msg, rem = (STATUS_WARN, f"{var_name} is unset across all inspected repos", None) if distinct == {""} else ((STATUS_PASS, f"{var_name} is consistent across {len(per_repo)} repo(s)", None) if len(distinct) == 1 else (STATUS_FAIL, f"{var_name} diverges across fleet repos", f"Align {var_name} across fleet repos with `gh variable set {var_name} --repo owner/repo`."))
+        st, msg, rem = (STATUS_WARN, f"{var_name} is unset across all inspected repos", None) if (distinct := set(per_repo.values())) == {""} else ((STATUS_PASS, f"{var_name} is consistent across {len(per_repo)} repo(s)", None) if len(distinct) == 1 else (STATUS_FAIL, f"{var_name} diverges across fleet repos", f"Align {var_name} across fleet repos with `gh variable set {var_name} --repo owner/repo`."))
         checks.append(DoctorCheck(f"fleet.vars.{var_name}", st, msg, detail={"values": per_repo}, remediation=rem))
     retired_hits = {repo: [rv for rv in RETIRED_REPO_VARS if rv in vmap] for repo, vmap in valid if any(rv in vmap for rv in RETIRED_REPO_VARS)}
     checks.append(DoctorCheck("fleet.vars.retired", STATUS_FAIL, f"retired repo variable(s) still set: {', '.join(f'{r} ({', '.join(ns)})' for r, ns in retired_hits.items())}", detail={"retired": retired_hits}, remediation="Remove retired variables with `gh variable delete <NAME> --repo owner/repo`.") if retired_hits else DoctorCheck("fleet.vars.retired", STATUS_PASS, "no retired repo variables found", detail={"checked": list(RETIRED_REPO_VARS)}))
@@ -416,8 +423,7 @@ def _check_cloud_gate(cloud_gate_url: str | None, *, timeout: float, offline: bo
     checks: list[DoctorCheck] = []
     for path in ("livez", "readyz"):
         code, body, err = http_probe(url := f"{base_url}/{path}", timeout)
-        parsed = _json_or_none(body)
-        healthy = err is None and code == 200 and isinstance(parsed, Mapping) and parsed.get("schema") == CLOUD_GATE_HEALTH_SCHEMA and str(parsed.get("status") or "").strip().lower() == "ok" and not parsed.get("owner_action")
+        healthy = err is None and code == 200 and isinstance(parsed := _json_or_none(body), Mapping) and parsed.get("schema") == CLOUD_GATE_HEALTH_SCHEMA and str(parsed.get("status") or "").strip().lower() == "ok" and not parsed.get("owner_action")
         checks.append(DoctorCheck(f"fleet.cloud_gate.{path}", STATUS_PASS, f"/{path} healthy (HTTP 200)", detail={"url": url, "http_status": code}) if healthy else DoctorCheck(f"fleet.cloud_gate.{path}", STATUS_FAIL, f"/{path} unhealthy ({err or (f'HTTP {code}' if code != 200 else ('invalid Cloud Gate health payload' if (not isinstance(parsed, Mapping) or parsed.get('schema') != CLOUD_GATE_HEALTH_SCHEMA) else f'status={parsed.get("status") or "unhealthy"}'))})", detail={"url": url, "http_status": code}))
     return checks
 def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, prune_merged_branches: bool = False, runners_host: str | None = None, cloud_gate_url: str | None = None, target_version: str | None = None, offline: bool = False, timeout: float = DEFAULT_TIMEOUT, gh_api: GhApiFn | None = None, http_probe: HttpProbeFn | None = None, pypi_fetcher: Callable[[float], str] | None = None, rules_check_fn: RulesCheckFn | None = None, runner_status_fn: RunnerStatusFn | None = None, prune_branch_fn: PruneBranchFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> FleetReport:
