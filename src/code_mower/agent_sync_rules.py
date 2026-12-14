@@ -48,13 +48,11 @@ def _lstat_or_none(path: Path) -> os.stat_result | None:
         return None
     except OSError as exc:
         raise AgentSyncError("FS_ERROR", f"unable to inspect path: {path.name}") from exc
-
 def _resolve_home(home: Path | None, env: Mapping[str, str]) -> Path:
     try:
         return home if home is not None else (Path(raw) if (raw := str(env.get("HOME") or env.get("USERPROFILE") or "").strip()) else Path.home())
     except (RuntimeError, OSError) as exc:
         raise AgentSyncError("CONFIG_ERROR", "unable to resolve home directory") from exc
-
 def _expand_env_dir(raw: str, home: Path) -> tuple[Path, Path]:
     d = home if raw == "~" else ((home / raw[2:]) if raw.startswith(("~/", "~\\")) else Path(raw))
     return (home if d.is_relative_to(home) else d.parent), d
@@ -80,14 +78,12 @@ def _inspect_dir_chain(root: Path, directory: Path, *, label: str) -> bool:
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise AgentSyncError("UNSAFE_PATH" if stat.S_ISLNK(st.st_mode) else "CONFIG_ERROR", f"invalid directory for {label}")
     return True
-
 def _inspect_path_under(root: Path, target: Path, *, max_bytes: int, label: str) -> os.stat_result | None:
     if not _inspect_dir_chain(root, target.parent, label=label) or (st := _lstat_or_none(target)) is None:
         return None
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
         raise AgentSyncError("FILE_TOO_LARGE" if (not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode)) else "UNSAFE_PATH", f"invalid target file for {label}")
     return st
-
 @contextmanager
 def _pinned_dir(root: Path, directory: Path, *, create: bool, dir_mode: int, label: str) -> Iterator[int | None]:
     if sys.platform == "win32" or not hasattr(os, "O_DIRECTORY") or os.open not in os.supports_dir_fd or os.rename not in os.supports_dir_fd:
@@ -136,14 +132,27 @@ def _read_pinned(root: Path, target: Path, *, max_bytes: int, label: str) -> tup
 @contextmanager
 def _sync_lock(state_root: Path, lock_path: Path, *, readonly: bool = False) -> Iterator[None]:
     _inspect_path_under(state_root, lock_path, max_bytes=4096, label=LOCK_FILENAME)
-    ro_posix = readonly and sys.platform != "win32"
+    if readonly and (sys.platform == "win32" or file_locks.fcntl is None):
+        yield
+        return
     with ExitStack() as stack:
         try:
             dir_fd = stack.enter_context(_pinned_dir(state_root, lock_path.parent, create=not readonly, dir_mode=0o700, label=LOCK_FILENAME))
             ref, dfd = (lock_path.name, {"dir_fd": dir_fd}) if dir_fd is not None else (str(lock_path), {})
-            flags = ((os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)) if ro_posix else (os.O_RDWR if readonly else (os.O_CREAT | os.O_RDWR))) | getattr(os, "O_NOFOLLOW", 0)
-            fh = stack.enter_context(os.fdopen(os.open(ref, flags, 0o600, **dfd), "r" if ro_posix else "r+", encoding="utf-8"))
-            stack.enter_context(file_locks.exclusive_handle_lock(fh, timeout_seconds=LOCK_TIMEOUT_SECONDS))
+            flags = ((os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)) if readonly else (os.O_CREAT | os.O_RDWR)) | getattr(os, "O_NOFOLLOW", 0)
+            fh = stack.enter_context(os.fdopen(os.open(ref, flags, 0o600, **dfd), "r" if readonly else "r+", encoding="utf-8"))
+            if readonly:
+                deadline = file_locks.time.monotonic() + LOCK_TIMEOUT_SECONDS
+                while True:
+                    try:
+                        file_locks.fcntl.flock(fh.fileno(), file_locks.fcntl.LOCK_SH | file_locks.fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if file_locks.time.monotonic() >= deadline:
+                            raise file_locks.FileLockError("timed out waiting for shared lock") from None
+                        file_locks.time.sleep(0.05)
+            else:
+                stack.enter_context(file_locks.exclusive_handle_lock(fh, timeout_seconds=LOCK_TIMEOUT_SECONDS))
         except (file_locks.FileLockError, OSError) as exc:
             if readonly and isinstance(exc, (FileNotFoundError, PermissionError)):
                 yield
@@ -222,8 +231,6 @@ def _service_is_audit_runner(entry: os.DirEntry[str], suffix: str) -> bool:
     with suppress(OSError):
         return name.startswith("actions.runner.") and name.endswith(suffix) and stat.S_ISREG((st := os.stat(entry.path)).st_mode) and st.st_size <= 65536 and b"code-mower-audit" in Path(entry.path).read_bytes().lower()
     return False
-
-
 def detect_audit_runner_host(*, home: Path, env: Mapping[str, str]) -> list[str]:
     reasons = [r for cond, r in ((str(env.get("CODE_MOWER_LOCAL_AUDIT_LANE") or "").strip().lower() not in _FALSY_ENV, "env:CODE_MOWER_LOCAL_AUDIT_LANE"), (_lstat_or_none(home / "code-mower-audit-runners") is not None, "dir:code-mower-audit-runners")) if cond]
     for svc_dir, suffix, tag in ((home / "Library/LaunchAgents", ".plist", "launch_agent:actions.runner.*audit*"), (home / ".config/systemd/user", ".service", "systemd_unit:actions.runner.*audit*"), (SYSTEM_SYSTEMD_DIR, ".service", "systemd_unit:actions.runner.*audit*")):
@@ -232,8 +239,6 @@ def detect_audit_runner_host(*, home: Path, env: Mapping[str, str]) -> list[str]
                 if any(_service_is_audit_runner(e, suffix) for e in os.scandir(svc_dir)):
                     reasons.append(tag)
     return reasons
-
-
 def render_evergreen_rules(spec: ToolSpec, *, hosted_heading: str | None = None) -> str:
     title, extra = (hosted_heading or f"Code Mower Global Builder Rules ({spec.display_name})"), (f" {spec.extra_note}" if spec.extra_note else "")
     return (
@@ -241,7 +246,6 @@ def render_evergreen_rules(spec: ToolSpec, *, hosted_heading: str | None = None)
         f"1. **Repo truth first:** Read `.code-mower/AGENT_RULES.md` and `code-mower.yml` for active `blocker_severities`, `p2_round_limit`, `protected_paths`, and lane profiles; use the installed `code-mower` CLI and never hardcode stale template versions.\n2. **Builder provenance (strict):** End every commit with a blank line followed by `CODE_MOWER_BUILDER:{spec.builder_token}`, preserving it across amends, rebases, and squashes.{extra} Apply `{spec.pr_label}` on PRs and never self-audit your own PR or strip/mislabel provenance to evade independent cross-vendor review.\n3. **PR sizing & local preflight:** Keep PRs `<= 600` changed lines and `<= 15` files; commit first, run focused tests/linters, then run `code-mower preflight --builder {spec.builder_token}` before every push (pass `--base <target-ref>` when targeting a non-default base branch; advisory only, never replaces peer audits or `code-mower/gate`).\n"
         "4. **Merge authorization clarity:** Squash-merge only when explicitly asked by the repo owner or covered by a standing repo/user merge-authority contract — and only when required CI checks and `code-mower/gate` report `SUCCESS` on the exact current head SHA. Never use `gh pr merge --admin` or bypass branch protection.\n5. **Owner-only merges on protected paths:** Any PR touching `.github/workflows/`, `code-mower.yml`, `CODEOWNERS`, or gate code must be approved and merged by the repo owner (never silently self-merged by a builder), matching the Hosted Cloud Gate's protected-path hold.\n6. **Never hand-edit verdict or override labels:** Never manually add or remove `*-audit-done`, `*-audit-blocked`, or `gate:override` labels; always route Code Mower workflow upgrades through `code-mower upgrade` (never hand-edit managed workflows or open per-agent workflow upgrade PRs).\n"
     )
-
 def _ensure_frontmatter(text: str, frontmatter: str, nl: str, *, label: str) -> str:
     lines = text.splitlines(keepends=True)
     if not lines or lines[0].rstrip("\r\n") != "---":
@@ -272,7 +276,6 @@ def _ensure_frontmatter(text: str, frontmatter: str, nl: str, *, label: str) -> 
     if any(isinstance(t, (yaml.AnchorToken, yaml.AliasToken)) for t in tokens):
         raise AgentSyncError("MALFORMED_FRONTMATTER", f"cannot safely rewrite aliased YAML trigger in {label}")
     return f"---{nl}{yaml.safe_dump({**mapping, 'trigger': 'always_on'}, sort_keys=False).replace('\r\n', '\n').replace('\n', nl)}---{nl}" + "".join(lines[end_idx + 1 :])
-
 def merge_delimited_block(existing_text: str | None, body: str, *, label: str, frontmatter: str | None = None) -> str:
     nl = "\r\n" if (existing_text and "\r\n" in existing_text) else "\n"
     block = f"{BEGIN_MARKER}{nl}{body.strip().replace('\r\n', '\n').replace('\n', nl)}{nl}{END_MARKER}"
@@ -290,7 +293,6 @@ def merge_delimited_block(existing_text: str | None, body: str, *, label: str, f
     if len(begins) != 1 or len(ends) != 1 or begins[0] > ends[0]:
         raise AgentSyncError("MALFORMED_MARKERS", f"unbalanced or duplicated Code Mower markers in {label}")
     return head + "".join(body_lines[: begins[0]]) + f"{block}{nl}" + "".join(body_lines[ends[0] + 1 :])
-
 def parse_tools_arg(raw_tools: Sequence[str] | str | None) -> tuple[list[str], set[str], set[str]]:
     if raw_tools is None:
         return list(DEFAULT_TOOLS), set(), set()
@@ -300,7 +302,6 @@ def parse_tools_arg(raw_tools: Sequence[str] | str | None) -> tuple[list[str], s
         raise AgentSyncError("UNKNOWN_TOOL", f"unsupported tool {bad!r}; expected one of: {', '.join(sorted(SUPPORTED_TOOLS))}")
     ordered = list(dict.fromkeys(TOOL_ALIASES.get(t, t) for t in tokens))
     return ordered, set(ordered), set(tokens)
-
 def _read_hosted_state(state_root: Path, state_path: Path, *, lock: bool = False) -> dict[str, str]:
     with (_sync_lock(state_root, state_path.parent / LOCK_FILENAME, readonly=True) if lock else nullcontext()):
         if (raw := _read_pinned(state_root, state_path, max_bytes=MAX_STATE_BYTES, label=STATE_FILENAME)[1]) is None:
@@ -420,11 +421,9 @@ def render_sync_summary(payload: Mapping[str, Any]) -> str:
         detail = f" ({item['reason']})" if item.get("reason") else ""
         lines.extend([f"[{item['status']}] {item['display_name']} ({item['scope']}): {item['path']}{detail}", *([item["diff"].rstrip("\n")] if item.get("diff") else [])] if item["kind"] == "local" else [f"[{item['status']}] {item['display_name']} (hosted{(', sha256=' + item['sha256'][:12]) if item.get('sha256') else ''}){detail}", *([f"--- Copy into {item['display_name']} ---", item["snippet"].rstrip("\n"), "--- End snippet ---"] if (item.get("printed") and item.get("snippet")) else [])])
     return "\n".join(lines) + ("\n" if lines else "")
-
 def add_sync_rules_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--tools", action="append", default=None, help="Comma-separated tools (antigravity,claude,codex,grok-build,cursor,grok-bot,muse).")
     [parser.add_argument(flag, action="store_true", help=help_txt) for flag, help_txt in (("--dry-run", "Print unified diffs without modifying files or state."), ("--check", "Exit non-zero if any managed local rule file has drifted."), ("--json", "Emit structured JSON output."), ("--print-hosted", "Print copy-paste snippets for hosted/GUI tools even if unchanged."), ("--force", "Override the headless audit-runner safety guard for Claude/Codex."))]
-
 def run_sync_rules_cli(args: argparse.Namespace, *, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> int:
     pending, emitted = {}, False
     state_root, sp = _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))
