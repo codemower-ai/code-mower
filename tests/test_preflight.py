@@ -908,10 +908,20 @@ class PreflightTests(unittest.TestCase):
             assert isinstance(child_env, dict)
             self.assertTrue(all(k not in child_env for k in ("GITHUB_TOKEN", "GEMINI_API_KEY", "AWS_SECRET_ACCESS_KEY")))
 
-            # Non-Google model configured on Antigravity lane fails closed.
+            # Non-Google model or invalid/unsupported reasoning effort configured on Antigravity lane fails closed; supported --effort passes through.
             with mock.patch.dict(os.environ, {"ANTIGRAVITY_CLI_COMMAND": str(fake_agy), "ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "CODE_MOWER_ANTIGRAVITY_MODEL": "claude-opus-5-5-high"}, clear=False):
                 rc_bad, out_bad, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
             self.assertEqual((rc_bad, json.loads(out_bad)["error_code"]), (2, "INVALID_MODEL"))
+            with mock.patch.dict(os.environ, {**ok_env, "CODE_MOWER_ANTIGRAVITY_EFFORT": "invalid"}, clear=False):
+                rc_be, out_be, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
+            with mock.patch.dict(os.environ, {**ok_env, "CODE_MOWER_ANTIGRAVITY_EFFORT": "medium"}, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=_mock_agy(ok_body)):
+                rc_ne, out_ne, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
+            fake_agy_eff = Path(tmp) / "agy-eff"
+            fake_agy_eff.write_text("#!/bin/sh\necho '--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema --effort'\n", encoding="utf-8")
+            os.chmod(fake_agy_eff, 0o755)
+            with mock.patch.dict(os.environ, {**ok_env, "ANTIGRAVITY_CLI_COMMAND": str(fake_agy_eff), "CODE_MOWER_ANTIGRAVITY_EFFORT": "medium"}, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=_mock_agy(ok_body)):
+                rc_ef, _, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"])
+            self.assertEqual((rc_be, json.loads(out_be)["error_code"], rc_ne, json.loads(out_ne)["error_code"], rc_ef, captured["cmd"][captured["cmd"].index("--effort") + 1]), (2, "INVALID_EFFORT", 2, "RUNNER_UNAVAILABLE", 0, "medium"))  # type: ignore[index]
 
             # Non-SUCCESS JSON envelope fails closed.
             err_body = {"status": "ERROR", "structured_output": {"verdict": "pass", "findings": []}}

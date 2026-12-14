@@ -871,6 +871,10 @@ def run_antigravity_lane_subprocess(
         model = antigravity_cli_audit_pr.resolve_antigravity_model(env=os.environ)
     except ValueError as exc:
         raise PreflightError("INVALID_MODEL", str(exc)) from exc
+    try:
+        effort = antigravity_cli_audit_pr.resolve_antigravity_effort(env=os.environ)
+    except ValueError as exc:
+        raise PreflightError("INVALID_EFFORT", str(exc)) from exc
     env = gemini_cli_audit_pr.build_gemini_child_env(
         tmp_path / "home",
         gemini_api_key=None,
@@ -895,8 +899,13 @@ def run_antigravity_lane_subprocess(
         + "\n"
         + probe.stderr.decode("utf-8", errors="replace")
     )
+    help_sentinels = (
+        (*antigravity_cli_audit_pr.ANTIGRAVITY_HELP_SENTINELS, antigravity_cli_audit_pr.ANTIGRAVITY_EFFORT_HELP_SENTINEL)
+        if effort is not None
+        else antigravity_cli_audit_pr.ANTIGRAVITY_HELP_SENTINELS
+    )
     missing = [
-        s for s in antigravity_cli_audit_pr.ANTIGRAVITY_HELP_SENTINELS
+        s for s in help_sentinels
         if re.search(rf"(?<!\S){re.escape(s)}(?![A-Za-z0-9_-])", help_text) is None
     ]
     if probe.timed_out or probe.stdout_exceeded or probe.stderr_exceeded or probe.returncode != 0 or missing:
@@ -923,6 +932,7 @@ def run_antigravity_lane_subprocess(
         prompt_instruction=instruction,
         timeout_seconds=request.timeout_seconds,
         model=model,
+        effort=effort,
         schema_path=VERDICT_SCHEMA_PATH,
         settings_path=settings_path,
     )

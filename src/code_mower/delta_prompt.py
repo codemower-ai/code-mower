@@ -93,12 +93,17 @@ def _decode_utf8_bounded(data: bytes, *, max_bytes: int, truncated: bool) -> tup
     return text, len(trimmed), truncated, False
 
 
-def _run_git_bounded(repo_root: Path, git_args: Sequence[str], *, max_bytes: int, timeout_seconds: float) -> tuple[int, bytes, bool, bool]:
+def _isolated_git_env() -> dict[str, str]:
     env = {
         "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C",
     }
     env.update({k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "TMP", "TEMP") if k in os.environ})
+    return env
+
+
+def _run_git_bounded(repo_root: Path, git_args: Sequence[str], *, max_bytes: int, timeout_seconds: float) -> tuple[int, bytes, bool, bool]:
+    env = _isolated_git_env()
     proc = subprocess.Popen(["git", *_SAFE_GIT_ARGS, *git_args], cwd=str(repo_root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=(os.name == "posix"))
     chunks: list[bytes] = []
     truncated = False
@@ -575,13 +580,15 @@ def _extract_comment_finding_details(body: str) -> dict[str, str]:
     return {fid: cleaned for fid, raw in raw_details.items() if (cleaned := sanitize_prior_finding_detail(raw))}
 
 
-def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str]) -> bool:
-    """Return True only when every prior blocking ID has an explicit RESOLVED line inside a Prior Blocker Dispositions heading and none is STILL_OPEN/UNVERIFIED."""
+def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str], *, allowed_still_open_ids: Iterable[str] = (), published_still_open_ids: Iterable[str] | None = None) -> bool:
+    """Return True only when every required prior ID is RESOLVED, allowed_still_open_ids are RESOLVED or STILL_OPEN, and none is UNVERIFIED or contradictory."""
     expected = {fid for fid in prior_finding_ids if isinstance(fid, str) and fid}
-    if not isinstance(review_text, str) or not review_text or not expected:
+    allowed_open = {fid for fid in allowed_still_open_ids if isinstance(fid, str) and fid} - expected
+    if not isinstance(review_text, str) or not review_text or not (expected | allowed_open):
         return False
     resolved: set[str] = set()
-    unresolved: set[str] = set()
+    still_open: set[str] = set()
+    unverified: set[str] = set()
     fence_char: str | None = None
     fence_len = 0
     in_section = False
@@ -610,9 +617,12 @@ def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: It
         status, fid = match.group(1), match.group(2)
         if status == "RESOLVED":
             resolved.add(fid)
+        elif status == "STILL_OPEN":
+            still_open.add(fid)
         else:
-            unresolved.add(fid)
-    return not unresolved and expected.issubset(resolved)
+            unverified.add(fid)
+    published = set(published_still_open_ids) if published_still_open_ids is not None else None
+    return not unverified and not (resolved & still_open) and expected.issubset(resolved) and allowed_open.issubset(resolved | still_open) and still_open.issubset(allowed_open) and (published is None or (still_open.issubset(published) and not (resolved & published)))
 
 
 def _has_submodule_delta(
@@ -1036,6 +1046,88 @@ def resolve_live_delta_plan(*, fetch_comments: Any, local_repo: Path, lane: str,
         return full_fallback_plan(reason_code="PRIOR_COMMENTS_UNAVAILABLE", reason="could not fetch PR comments for delta eligibility; running full audit", lane=lane, current_head_sha=norm_head, policy_digest=policy_digest)
     prior_env, prior_findings = extract_prior_delta_state(comments, lane=lane, current_head_sha=norm_head, trusted_authors=trusted_authors, require_publication_marker=require_publication_marker, attest_actions_comment=attest_actions_comment, verdict_archive_dir=verdict_archive_dir, repo=repo, pr_number=pr_number)
     return build_delta_review_plan(repo_root=local_repo, prior_envelope=prior_env, prior_findings=prior_findings, current_base_sha=norm_base, current_head_sha=norm_head, current_policy_digest=policy_digest, current_blocker_severities=tuple(blocker_severities), expected_lane=lane, max_delta_bytes=effective_max_bytes, require_prior_blocker_context=True, require_prior_blocker_detail=True, worktree_read_access=worktree_read_access, output_format=output_format)
+
+
+_SNAPSHOT_SKIP_FILES = frozenset({"agents.md", "claude.md", "claude.local.md", "gemini.md", "rules.md", ".mcp.json", ".claude.json", ".cursorrules", ".windsurfrules", "copilot-instructions.md"})
+_SNAPSHOT_SKIP_DIRS = frozenset({".claude", ".mcp", ".gemini", ".agent", ".agents", ".cursor", ".grok", ".codex", ".git"})
+
+
+def materialize_readonly_repo_snapshot(repo_root: str | os.PathLike[str], head_sha: str, dest_dir: Path, *, max_bytes: int = 64 * 1024 * 1024, timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, required_paths: Collection[str] = (), omitted_out: list[str] | None = None) -> dict[str, int]:
+    """Materialize a sanitized, read-only PR tree snapshot via ls-tree/cat-file and return text line counts."""
+    sha_norm = _require_match(head_sha.strip().lower() if isinstance(head_sha, str) else head_sha, delta_envelope.SHA_RE, "invalid snapshot head_sha")
+    repo, deadline, req_set = Path(repo_root), time.monotonic() + float(timeout_seconds), {re.sub(r"^(?:\./)+", "", p) for p in required_paths if isinstance(p, str) and p}
+    try:
+        rc, raw_tree, tr, to = _run_git_bounded(repo, ("ls-tree", "-r", "-z", "-l", sha_norm), max_bytes=8 * 1024 * 1024, timeout_seconds=max(0.1, deadline - time.monotonic()))
+    except OSError as exc:
+        raise ValueError("readonly repo snapshot git ls-tree failed") from exc
+    if to or tr or rc != 0:
+        raise ValueError("readonly repo snapshot ls-tree failed or exceeded size cap")
+    entries, written, unique_dirs = [], 0, set()
+    for rec in raw_tree.split(b"\x00"):
+        if not rec:
+            continue
+        if b"\t" not in rec:
+            raise ValueError("readonly repo snapshot encountered malformed ls-tree record")
+        meta_b, rel_b = rec.split(b"\t", 1)
+        meta = meta_b.decode("ascii", errors="ignore").split()
+        try:
+            rel = rel_b.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("readonly repo snapshot encountered non-UTF-8 path") from exc
+        parts = Path(rel).parts
+        if not rel or rel.startswith("/") or "\\" in rel or "\x00" in rel or any(p in ("", ".", "..") for p in parts):
+            raise ValueError(f"readonly repo snapshot encountered unsafe path: {rel!r}")
+        if len(meta) != 4 or meta[0] not in ("100644", "100755") or meta[1] != "blob" or not meta[3].isdigit():
+            if rel in req_set:
+                raise ValueError(f"readonly repo snapshot does not support non-regular required path: {rel}")
+            if omitted_out is not None:
+                omitted_out.append(f"{rel} (non-regular)")
+            continue
+        if Path(rel).name.lower() in _SNAPSHOT_SKIP_FILES or any(p.lower() in _SNAPSHOT_SKIP_DIRS for p in parts):
+            if rel in req_set:
+                raise ValueError(f"readonly repo snapshot cannot include omitted config path: {rel}")
+            if omitted_out is not None:
+                omitted_out.append(f"{rel} (agent-config)")
+            continue
+        for i in range(1, len(parts)):
+            unique_dirs.add(parts[:i])
+        if (written := written + (sz := int(meta[3]))) > max_bytes:
+            raise ValueError("readonly repo snapshot exceeded size cap")
+        entries.append((meta[2], sz, rel))
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for dir_parts in sorted(unique_dirs, key=lambda t: (len(t), t)):
+        try:
+            dest_dir.joinpath(*dir_parts).mkdir(exist_ok=False)
+        except FileExistsError as exc:
+            raise ValueError(f"readonly repo snapshot encountered colliding directory alias: {'/'.join(dir_parts)}") from exc
+    if not entries:
+        return {}
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise ValueError("readonly repo snapshot timed out before blob extraction")
+    try:
+        done = subprocess.run(["git", *_SAFE_GIT_ARGS, "-C", str(repo), "cat-file", "--batch"], input=("\n".join(e[0] for e in entries) + "\n").encode("ascii"), capture_output=True, check=False, env=_isolated_git_env(), timeout=rem)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("readonly repo snapshot git cat-file failed") from exc
+    if done.returncode != 0:
+        raise ValueError("readonly repo snapshot git cat-file failed")
+    root, raw, pos, line_counts = dest_dir.resolve(), done.stdout, 0, {}
+    for sha, sz, rel in entries:
+        nl, target = raw.find(b"\n", pos), (dest_dir / rel).resolve()
+        if nl < 0 or raw[pos:nl].decode("ascii", errors="ignore") != f"{sha} blob {sz}" or nl + 1 + sz >= len(raw) or raw[nl + 1 + sz : nl + 2 + sz] != b"\n" or not target.is_relative_to(root) or target.exists():
+            raise ValueError(f"readonly repo snapshot extraction mismatch for {rel}")
+        blob = raw[nl + 1 : nl + 1 + sz]
+        try:
+            with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
+                handle.write(blob)
+        except FileExistsError as exc:
+            raise ValueError(f"readonly repo snapshot encountered colliding file alias: {rel}") from exc
+        os.chmod(target, 0o444)
+        line_counts[rel] = 0 if b"\x00" in blob else len(blob.splitlines())
+        pos = nl + 2 + sz
+    if pos != len(raw):
+        raise ValueError("readonly repo snapshot trailing cat-file output")
+    return line_counts
 
 
 def record_delta_artifact_metadata(artifact_path: Path | None, plan: DeltaReviewPlan) -> None:
