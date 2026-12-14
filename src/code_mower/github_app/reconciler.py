@@ -1204,9 +1204,11 @@ def has_exact_head_owner_gate_override(
             after_sha = str(after.get("sha") or after.get("id") or "").strip().lower() if isinstance(after, Mapping) else str(after or "").strip().lower()
             cid = str(event.get("commit_id") or "").strip().lower()
             head_move_index, latest_head_matches = index, (after_sha == target_sha or cid == target_sha)
-        elif ev in {"head_ref_restored", "base_ref_changed", "automatic_base_change_succeeded"}:
+        elif ev == "head_ref_restored":
             cid = str(event.get("commit_id") or "").strip().lower()
             head_move_index, latest_head_matches = index, (cid == target_sha if cid else latest_head_matches)
+        elif ev in {"base_ref_changed", "automatic_base_change_succeeded", "base_ref_force_pushed"}:
+            head_move_index = index
         elif ev in {"labeled", "unlabeled"}:
             lbl_obj = event.get("label")
             lbl_name = str(lbl_obj.get("name") or "").strip().lower() if isinstance(lbl_obj, Mapping) else ""
@@ -1338,7 +1340,6 @@ def extract_exact_head_audit_verdicts(
     eff_owners = policy_parity.merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
     eff_auth = policy_parity.effective_decision_authorities(snapshot, owners=eff_owners)
     decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
-    p3_blk = bool(snapshot.repo_policy and snapshot.repo_policy.p3_is_blocker)
     trusted_lower = {author.lower() for author in trusted_audit_authors}
     latest_comment_by_lane: dict[str, tuple[tuple[int, int, int], str]] = {}
     for index, comment in enumerate(snapshot.comments):
@@ -1369,7 +1370,7 @@ def extract_exact_head_audit_verdicts(
             continue
         created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
         sort_key = (created_at, comment_id, index)
-        waived = verdict_val == "BLOCKED" and policy_parity.is_blocked_publication_decision_covered(body, lane=raw_lane, decision_records=decision_records, p3_is_blocker=p3_blk)
+        waived = verdict_val == "BLOCKED" and policy_parity.is_blocked_publication_waived(comment, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at)
         mapped = "pass" if (verdict_val == "PASS" or waived) else "blocked"
         prev = latest_comment_by_lane.get(lane)
         if prev is None or sort_key >= prev[0]:
@@ -2950,13 +2951,13 @@ class Reconciler:
         repo_policy = self._resolve_repo_policy(slug, default_branch, repo_private=repo_private)
         eff_owners = policy_parity.merge_decision_authorities(self._owner_logins, repo_policy.owner_logins if repo_policy is not None else ())
         eff_auth = self._decision_authorities if self._decision_authorities_override else (policy_parity.merge_decision_authorities(policy_parity.cm_decisions.decision_authorities_from_env(raw_ov)) if (raw_ov := os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip()) else policy_parity.merge_decision_authorities(repo_policy.decision_authorities if repo_policy is not None else (), self._decision_authorities, eff_owners))
-        base_touched = None if (changed_files is None or changed_files_incomplete) else frozenset(p.strip().lower() for e in changed_files for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if p.strip())
+        base_touched, hist_wf_runs = (None if (changed_files is None or changed_files_incomplete) else frozenset(p.strip().lower() for e in changed_files for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if p.strip())), {}
 
         def _verify_hist_hk(run_obj: Mapping[str, Any], target_sha: str, touched: frozenset[str] | None) -> tuple[str | None, bool, bool]:
             if repo_id is None or (rid := _extract_actions_run_id(run_obj, slug)) is None:
                 return None, False, False
             sid = run_obj["check_suite"].get("id") if isinstance(run_obj.get("check_suite"), Mapping) else None
-            wf = publication_runs.get(rid) if rid in publication_runs else (self._fetch_cached_workflow_run(slug, rid, publication_runs) if len(publication_runs) < 48 else None)
+            wf = publication_runs[rid] if rid in publication_runs else (hist_wf_runs[rid] if rid in hist_wf_runs else (hist_wf_runs.setdefault(rid, self._fetch_cached_workflow_run(slug, rid, publication_runs)) if len(hist_wf_runs) < 48 else None))
             return (None, False, False) if (wf is None or wf.get("id") != rid) else policy_parity.classify_housekeeping_workflow(wf, slug=slug, repo_id=repo_id, pr_number=pr_number, target_sha=target_sha, default_branch=default_branch, base_branch=base_branch, run_suite_id=sid if type(sid) is int and sid > 0 else None, touched_paths=touched, hk_wf_re=_INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE)
 
         pr_author = str((pr_payload.get("user") or {}).get("login") or "")
@@ -2984,7 +2985,7 @@ class Reconciler:
                     invalid_gate_override_reason = "gate_override_invalid_or_stale"
         elif (eff_auth and any(policy_parity.cm_decisions.decision_comment_is_trusted(c, authorities=eff_auth) and policy_parity.cm_decisions.DECISION_MARKER_RE.search(str(c.get("body") or "")) for c in comments if isinstance(c, Mapping))) or any(str(((c.get("user") or {}).get("login")) or "").strip().lower() in {a for raw in (*self._trusted_audit_creators, getattr(self._client, "status_creator_login", None) or "", *eff_owners) if (a := str(raw).strip().lower()) and a not in policy_parity._FORBIDDEN_GRAD_AUTHORS} and policy_parity.p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)) or (repo_policy is not None and repo_policy.p2_round_limit is not None and any(str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and "CODE_MOWER_AUDIT_PUBLICATION:" in str(c.get("body") or "") and '"verdict":"BLOCKED"' in str(c.get("body") or "") for c in comments if isinstance(c, Mapping))):
             timeline = self._client.list_issue_timeline(slug, pr_number)
-        latest_base_change_at = policy_parity.latest_base_change_timestamp(timeline) if timeline else ""
+        latest_base_change_at = policy_parity.latest_base_change_timestamp(timeline)
         p2_round_diffs, p2_round_ci_passed = policy_parity.collect_p2_history_evidence(self._client, slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, default_branch=default_branch, base_branch=base_branch, repo_private=repo_private, labels=labels, comments=comments, publication_runs=publication_runs, repo_policy=repo_policy, parse_binding=_parse_publication_comment_binding, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at)
 
         raw_additions = pr_payload.get("additions")
