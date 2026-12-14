@@ -492,8 +492,10 @@ jobs:
                   break
 
           gate_state, gate_desc = check_and_revoke_automerge(gate_state, gate_desc)
-          if gate_state == "success" and p2_dec and p2_dec.action == "graduated" and (p2_gate_bridge._gh_fetch_pr_refs(repo, pr_num) or ("", "", "")) != (head_sha, pr_base_sha, pr_base_ref):
-              gate_state, gate_desc = "failure", "PR head or base changed during P2 graduation"
+          if gate_state == "success" and p2_dec and p2_dec.action == "graduated":
+              live_r = p2_gate_bridge._gh_fetch_pr_refs(repo, pr_num)
+              if live_r is None: gate_state, gate_desc = "failure", "Could not verify PR refs before publishing P2 graduation"
+              elif live_r != (head_sha, pr_base_sha, pr_base_ref): print("::notice::PR head or base changed during P2 graduation; skipping stale gate status publish."); raise SystemExit(0)
           post_status(head_sha, gate_state, gate_desc)
           if enable_auto_merge and gate_state == "success" and auto_merge_label:
               def revoke_or_fail(reason, fail_desc):

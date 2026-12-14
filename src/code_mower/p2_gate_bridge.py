@@ -665,16 +665,20 @@ def is_bot_p2_checkin_hold(comments: Sequence[Mapping[str, Any]], events: Sequen
     checkins = [(ts[1], sha) for c in comments if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() in trusted_set and (ts := _parse_timestamp(str(c.get("created_at") or c.get("createdAt") or "")))[0] == 1 for sha in _CHECKIN_SHA_RE.findall(str(c.get("body") or ""))]
     return (False, False) if last_lbl_actor not in trusted_set or last_lbl_ts[0] != 1 or not checkins or not any((last_unlbl_ts[0] != 1 or ts > last_unlbl_ts[1]) and last_lbl_ts[1] >= ts for ts, _ in checkins) else (True, max(checkins, key=lambda x: x[0])[1] == target_sha)
 
-def _unapplied_checkin_labels(missing: Sequence[str], *, comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], events: Sequence[Mapping[str, Any]] | None, head_sha: str, trusted_authors: Collection[str], list_fn: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None, repo_slug: str = "", pr_num: int = 0) -> list[str]:
+def _gh_list_issue_events(repo: str, pr_number: int, *, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> list[Mapping[str, Any]] | None:
+    slug, num, run_cmd = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), (runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None))
+    return None if (p := run_cmd([gh_bin, "api", "--paginate", "--slurp", f"repos/{slug}/issues/{num}/events?per_page=100"], None, timeout)).returncode != 0 or not isinstance(raw := _json_or_none(p.stdout), list) else [e for pg in raw for e in (pg if isinstance(pg, list) else [pg]) if isinstance(e, Mapping)]
+
+def _unapplied_checkin_labels(missing: Sequence[str], *, comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], events: Sequence[Mapping[str, Any]] | None, head_sha: str, trusted_authors: Collection[str], list_fn: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None, fetch_live_events: bool = False, repo_slug: str = "", pr_num: int = 0) -> list[str]:
     marker = f"{P2_OWNER_CHECKIN_MARKER_PREFIX} head_sha={head_sha} -->"
-    if not missing or events is None or not (tset := _normalize_trusted_authors(trusted_authors)):
+    if not missing or not (tset := _normalize_trusted_authors(trusted_authors)):
         return []
     def _ts_from(items: Sequence[Mapping[str, Any] | FollowupIssueComment | str]) -> list[float]:
         return [ts[1] for c in items for author, body, raw_ts in [((c.author.strip().lower(), c.body, c.created_at) if isinstance(c, FollowupIssueComment) else (str(((c.get("user") or {}).get("login")) or "").strip().lower(), str(c.get("body") or ""), str(c.get("created_at") or c.get("createdAt") or "")) if isinstance(c, Mapping) else ("", "", ""))] if author in tset and marker in body and (ts := _parse_timestamp(raw_ts))[0] == 1]
-    if not (c_ts := _ts_from(comments) or (_ts_from(list_fn(repo_slug, pr_num)) if list_fn is not None else [])):
-        return []
-    chk_ts = min(c_ts)
-    return [lbl for lbl in missing if not any(isinstance(ev, Mapping) and str(ev.get("event") or "") in {"labeled", "unlabeled"} and str(((ev.get("label") or {}).get("name")) or "") == lbl and ((ets := _parse_timestamp(str(ev.get("created_at") or ev.get("createdAt") or "")))[0] != 1 or ets[1] >= chk_ts) for ev in events)]
+    c_ts, eff_events = _ts_from(comments), events
+    if not c_ts and list_fn is not None and (c_ts := _ts_from(list_fn(repo_slug, pr_num))) and fetch_live_events:
+        eff_events = _gh_list_issue_events(repo_slug, pr_num)
+    return [] if not c_ts or eff_events is None else [lbl for lbl in missing if not any(isinstance(ev, Mapping) and str(ev.get("event") or "") in {"labeled", "unlabeled"} and str(((ev.get("label") or {}).get("name")) or "") == lbl and ((ets := _parse_timestamp(str(ev.get("created_at") or ev.get("createdAt") or "")))[0] != 1 or ets[1] >= min(c_ts)) for ev in eff_events)]
 
 
 def _gh_post_pr_comment(repo: str, pr_number: int, body: str, *, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> int | None:
@@ -846,7 +850,7 @@ def evaluate_and_graduate_from_gate(
         checkin_body = format_p2_owner_checkin_comment(repo_slug=repo_slug, pr_number=pr_num, head_sha=target_sha, evaluation=evaluation, protected_paths=matched_protected, owner_decision_label=od_lbl, needs_owner_label=no_lbl, gate_override_label=ov_lbl)
         posted_new, posted_cid = _post_pr_comment_idempotent(repo_slug=repo_slug, pr_num=pr_num, body=checkin_body, comments=comments, head_sha=target_sha, marker_prefix=P2_OWNER_CHECKIN_MARKER_PREFIX, trusted_authors=trusted_grad_authors, post_fn=post_fn, list_fn=list_fn, delete_fn=del_fn)
         missing_lbls = [x for x in dict.fromkeys((od_lbl, no_lbl)) if x and x not in labels]
-        to_apply, applied = (missing_lbls if posted_new else _unapplied_checkin_labels(missing_lbls, comments=comments, events=events, head_sha=target_sha, trusted_authors=trusted_grad_authors, list_fn=list_fn, repo_slug=repo_slug, pr_num=pr_num)), 0
+        to_apply, applied = (missing_lbls if posted_new else _unapplied_checkin_labels(missing_lbls, comments=comments, events=events, head_sha=target_sha, trusted_authors=trusted_grad_authors, list_fn=list_fn, fetch_live_events=(list_pr_comments is None and post_pr_comment is None), repo_slug=repo_slug, pr_num=pr_num)), 0
         try:
             for lbl in to_apply:
                 label_fn(repo_slug, pr_num, lbl)
