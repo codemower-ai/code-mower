@@ -518,15 +518,16 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
 FIRST_USER_COMMANDS = (
     "init",
     "upgrade",
-    "self-update",
-    "session",
+    "preflight",
     "doctor",
-    "checks",
-    "board",
-    "next-steps",
-    "config",
+    "agent",
+    "runners",
+    "audit-findings",
+    "companion",
+    "replay",
     "lanes",
-    "productivity",
+    "self-update",
+    "config",
 )
 
 
@@ -621,10 +622,10 @@ def _top_level_help(show_all: bool) -> str:
             "Common first run:",
             "  code-mower init --easy",
             "  code-mower doctor --adoption --repo OWNER/REPO",
-            "  code-mower next-steps --repo OWNER/REPO --pr NUMBER",
+            "  code-mower preflight",
             "  code-mower lanes status --repo OWNER/REPO",
-            "  code-mower productivity report --repo OWNER/REPO",
-            "  code-mower board serve --repo OWNER/REPO",
+            "  code-mower audit-findings --repo OWNER/REPO --pr NUMBER",
+            "  code-mower upgrade",
         ]
     )
     return "\n".join(lines) + "\n"

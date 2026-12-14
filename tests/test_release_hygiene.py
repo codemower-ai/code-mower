@@ -579,6 +579,13 @@ class ReleaseHygieneTests(unittest.TestCase):
         )
 
     def test_cli_default_help_is_first_user_focused(self) -> None:
+        self.assertEqual(
+            code_mower_cli.FIRST_USER_COMMANDS,
+            (
+                "init", "upgrade", "preflight", "doctor", "agent", "runners",
+                "audit-findings", "companion", "replay", "lanes", "self-update", "config",
+            ),
+        )
         out = StringIO()
         with redirect_stdout(out):
             exit_code = code_mower_cli.main(["--help"])
@@ -588,25 +595,22 @@ class ReleaseHygieneTests(unittest.TestCase):
         self.assertIn("First-user commands:", help_text)
         self.assertIn("code-mower --help-all", help_text)
         self.assertNotIn("package-install-rehearsal", help_text)
-        self.assertIn("  init", help_text)
-        self.assertIn("  doctor", help_text)
-        self.assertIn("  checks", help_text)
-        self.assertIn("  board", help_text)
-        self.assertNotIn("  calibration", help_text)
-        self.assertNotIn("  cloud", help_text)
-        self.assertNotIn("  controller", help_text)
-        self.assertIn("  lanes", help_text)
-        self.assertNotIn("  project-context", help_text)
+        for command in code_mower_cli.FIRST_USER_COMMANDS:
+            self.assertIn(f"  {command}", help_text)
+        for hidden_command in (
+            "board", "calibration", "checks", "cloud", "controller", "migration",
+            "next-steps", "productivity", "project-context", "providers", "session", "work-order",
+        ):
+            self.assertNotIn(f"  {hidden_command} ", help_text)
+        self.assertIn("code-mower init --easy", help_text)
         self.assertIn("code-mower doctor --adoption --repo OWNER/REPO", help_text)
-        self.assertIn("code-mower next-steps --repo OWNER/REPO --pr NUMBER", help_text)
+        self.assertIn("code-mower preflight", help_text)
         self.assertIn("code-mower lanes status --repo OWNER/REPO", help_text)
-        self.assertIn("code-mower board serve --repo OWNER/REPO", help_text)
+        self.assertIn("code-mower audit-findings --repo OWNER/REPO --pr NUMBER", help_text)
+        self.assertIn("code-mower upgrade", help_text)
         self.assertNotIn("trailer-comment-labeler", help_text)
         self.assertNotIn("codex-audit-env-preflight", help_text)
         self.assertNotIn("claude-bounce", help_text)
-        self.assertNotIn("  work-order", help_text)
-        self.assertNotIn("  providers", help_text)
-        self.assertNotIn("  migration", help_text)
 
     def test_cli_help_all_shows_operator_commands(self) -> None:
         out = StringIO()
@@ -617,16 +621,15 @@ class ReleaseHygieneTests(unittest.TestCase):
         help_text = out.getvalue()
         self.assertIn("First-user commands:", help_text)
         self.assertIn("Advanced/provider/operator commands:", help_text)
-        self.assertIn("trailer-comment-labeler", help_text)
-        self.assertIn("codex-audit-env-preflight", help_text)
-        self.assertIn("claude-bounce", help_text)
-        self.assertIn("builder-experiment", help_text)
-        self.assertIn("controller", help_text)
-        self.assertIn("context", help_text)
+        for command in (
+            "board", "builder-experiment", "checks", "claude-bounce",
+            "codex-audit-env-preflight", "context", "controller", "migration",
+            "next-steps", "productivity", "providers", "session",
+            "trailer-comment-labeler", "work-order",
+        ):
+            self.assertIn(f"  {command}", help_text)
+            self.assertIn(command, code_mower_cli.COMMAND_HANDLERS)
         self.assertNotIn("observe", help_text)
-        self.assertIn("work-order", help_text)
-        self.assertIn("providers", help_text)
-        self.assertIn("migration", help_text)
 
     def test_codex_audit_transport_commands_skip_git_repo_check(self) -> None:
         config = codex_audit_pr.AuditConfig(
@@ -1346,7 +1349,7 @@ exit 1
                     continue
                 self.assertEqual(target.read_bytes(), authored.read_bytes())
                 projected += 1
-            self.assertGreaterEqual(projected, 35)
+            self.assertGreaterEqual(projected, 32)
 
     def test_clear_stale_workflow_template_matches_package_generator(self) -> None:
         template = (
@@ -1376,7 +1379,6 @@ exit 1
     def test_reviewer_workflow_templates_are_real_and_packaged(self) -> None:
         workflow_templates = (
             "audit-label-cleanup.yml.j2",
-            "builder-provenance.yml.j2",
             "code-mower-agent-pr-labeler.yml.j2",
             "code-mower-fix-round-dispatch.yml.j2",
             "code-mower-gate-health.yml.j2",
@@ -1384,7 +1386,6 @@ exit 1
             "dispatch-lanes.yml.j2",
             "hosted-bridge.yml.j2",
             "lane-mac-runner.yml.j2",
-            "local-cli-audit.yml.j2",
             "self-hosted-local-audit.yml.j2",
             "saas-reviewer-labeler.yml.j2",
             "trailer-comment-labeler.yml.j2",
@@ -1408,11 +1409,6 @@ exit 1
                 )
                 self.assertNotIn("Replace placeholders", template)
                 self.assertNotIn("Install this generated template", template)
-                if filename == "builder-provenance.yml.j2":
-                    self.assertIn('"status": "skipped"', template)
-                    self.assertIn("builder-lineage-producer.yml.j2", template)
-                    self.assertNotIn("builder auto-record", template)
-                    self.assertNotIn("pip install", template)
 
     def test_generated_workflows_use_checkout_v7_pin(self) -> None:
         workflow_paths = [
@@ -5922,39 +5918,36 @@ printf 'repo:%s:%s:%s\\n' "${lane}" "${stdin_flag}" "${token}"
             text,
         )
 
-    def test_private_shadow_workflow_uses_authenticated_package_rehearsal(self) -> None:
-        for rel_path in (
-            "src/code_mower/templates/workflows/private-standalone-shadow.yml.j2",
-        ):
-            with self.subTest(rel_path=rel_path):
-                text = (ROOT / rel_path).read_text(encoding="utf-8")
-                self.assertIn("CODE_MOWER_STANDALONE_DEPLOY_KEY", text)
-                self.assertIn("CODE_MOWER_STANDALONE_REPO_URL", text)
-                self.assertIn("CODE_MOWER_STANDALONE_PACKAGE_REPO_URL", text)
-                self.assertIn('code_mower_ref="${CODE_MOWER_STANDALONE_REF:-}"', text)
-                self.assertIn('if [ -z "${code_mower_ref}" ]; then', text)
-                self.assertIn("code_mower_ref=\"$(sed -n", text)
-                self.assertIn(
-                    'if [ "${code_mower_ref}" = "<pin-a-reviewed-code-mower-commit-or-tag>" ]; then',
-                    text,
+    def test_dead_legacy_workflow_templates_are_removed(self) -> None:
+        removed_templates = (
+            "blind-review-artifacts-dry-run.yml.j2",
+            "builder-provenance.yml.j2",
+            "local-cli-audit.yml.j2",
+            "private-standalone-shadow.yml.j2",
+        )
+        packaged_template_targets = {
+            target for _kind, target in code_mower_package.TEMPLATE_FILES
+        }
+        baselines = json.loads(
+            (ROOT / "src/code_mower/templates/upgrade_workflow_baselines.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        baseline_templates = set(baselines.get("templates", {}))
+        for filename in removed_templates:
+            with self.subTest(template=filename):
+                self.assertFalse(
+                    (ROOT / "src/code_mower/templates/workflows" / filename).exists()
                 )
-                self.assertIn(
-                    'replace CODE_MOWER_STANDALONE_PACKAGE_REPO_URL',
-                    text,
+                self.assertNotIn(
+                    f"templates/workflows/{filename}",
+                    packaged_template_targets,
                 )
-                self.assertIn(
-                    'package_spec="${CODE_MOWER_STANDALONE_PACKAGE_REPO_URL}@${code_mower_ref}"',
-                    text,
+                self.assertNotIn(
+                    f"src/code_mower/templates/workflows/{filename}",
+                    packaged_template_targets,
                 )
-                self.assertIn("tools/code_mower migration package-install-rehearsal", text)
-                self.assertIn(".code-mower/package-install-rehearsal.json", text)
-                self.assertNotIn("source tools/code_mower_standalone_pin.env", text)
-                self.assertEqual(
-                    code_mower_package_content._workflow_template_text(
-                        "templates/workflows/private-standalone-shadow.yml.j2"
-                    ),
-                    text,
-                )
+                self.assertNotIn(filename, baseline_templates)
 
         package_content_text = (
             ROOT / "src/code_mower/package_content.py"
