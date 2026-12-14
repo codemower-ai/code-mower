@@ -17,7 +17,7 @@ import tempfile
 import time
 import xml.parsers.expat
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -704,8 +704,11 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
 
     if dry_run:
         return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
+    lock_roots = sorted({os.path.realpath(str(v)): v for v in (resolved_venv, *(p.parent.parent for p in target_pys)) if (v / "pyvenv.cfg").is_file()}.items())
     try:
-        with _venv_upgrade_lock(resolved_venv, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT)):
+        with ExitStack() as lock_stack:
+            for _, lroot in lock_roots:
+                lock_stack.enter_context(_venv_upgrade_lock(lroot, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT)))
             return _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
     except (file_locks.FileLockError, OSError) as exc:
         raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
