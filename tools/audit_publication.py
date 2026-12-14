@@ -1752,7 +1752,7 @@ def submit_value(value, *, io, timeout=900, clock=time.monotonic, sleep=time.sle
     )
     deadline = clock() + timeout
     while clock() < deadline:
-        current_pr(io, value)
+        pr = current_pr(io, value)
         comments = io.pages(f"/issues/{value['pr_number']}/comments")
         matching = [
             item
@@ -1779,6 +1779,7 @@ def submit_value(value, *, io, timeout=900, clock=time.monotonic, sleep=time.sle
                         head_sha=value["head_sha_start"],
                         run=run,
                         repository=repository,
+                        base_ref=str((pr.get("base") or {}).get("ref") or ""),
                     ),
                     "published comment binding failed",
                 )
@@ -1838,6 +1839,7 @@ def prepare_label_event(event, env, io, *, sleep=time.sleep):
             head_sha=pr.get("head", {}).get("sha"),
             run=run,
             repository=repository,
+            base_ref=str((pr.get("base") or {}).get("ref") or ""),
         )
     ]
     require(len(accepted) == 1, "publication comment not found at current head")

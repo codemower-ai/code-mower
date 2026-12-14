@@ -48,12 +48,10 @@ def _validate_package_spec(spec: str, *, allow_self_source: bool = False) -> str
             raise ValueError(f"invalid version in package_spec: {spec!r}") from exc
         raise ValueError(f"package_spec version must be >= {MIN_CLOUD_AUDIT_VERSION}: {spec!r}")
     raise ValueError("package_spec must be pinned 'code-mower==<ver>=1.15.0', commit-pinned git URL, or >=1.15.0 wheel")
-
-
-def _discover_config_cloud_lanes(config: Mapping[str, Any] | None) -> tuple[dict[str, Mapping[str, Any]], bool]:
+def _discover_config_cloud_lanes(config: Mapping[str, Any] | None, *, strict: bool = False) -> tuple[dict[str, Mapping[str, Any]], bool]:
     raw_lanes = config.get("lanes") if isinstance(config, Mapping) else None
-    discovered, saw_cloud_cfg = {}, isinstance(raw_lanes, Mapping)
-    if saw_cloud_cfg:
+    discovered, saw_cloud_cfg = {}, isinstance(config, Mapping) and (strict or "lanes" in config or "profiles" in config or "repositories" in config)
+    if isinstance(raw_lanes, Mapping):
         for lane_id, lane_cfg in raw_lanes.items():
             if isinstance(lane_cfg, Mapping) and lane_cfg.get("type") == "audit" and (canonical := next((c for cand in (lane_cfg.get("trailer_lane"), lane_cfg.get("provider"), lane_id) for norm in (str(cand or "").strip().lower(),) for c in (("codex",) if norm in {"codex", "codex_audit"} else ("claude",) if norm in {"claude", "claude_audit"} else ())), None)) and lane_cfg.get("enabled_by_default") is not False and lane_cfg.get("trigger_policy") != "manual" and lane_cfg.get("informational") is not True and lane_cfg.get("merge_authority") is not False and canonical not in discovered:
                 discovered[canonical] = lane_cfg
@@ -63,10 +61,8 @@ def extract_cloud_audit_lanes(config: Mapping[str, Any] | None = None, *, lanes:
     if requested is not None and (not requested or any(x not in SUPPORTED_CLOUD_LANES for x in requested)):
         raise ValueError(f"lanes must be a non-empty subset of {SUPPORTED_CLOUD_LANES}")
     limits, (discovered, saw_cloud_cfg) = audit_limits.audit_limits_from_config(config or {}), _discover_config_cloud_lanes(config)
-    if requested is None and saw_cloud_cfg and not discovered:
-        raise ValueError("all configured cloud audit lanes are disabled; enable a lane or pass lanes explicitly")
-    if requested is not None and saw_cloud_cfg and (dis := [x for x in requested if x not in discovered]):
-        raise ValueError(f"requested cloud audit lane(s) disabled or non-merge-authority in config: {dis}")
+    if (requested is None and saw_cloud_cfg and not discovered) or (requested is not None and saw_cloud_cfg and any(x not in discovered for x in requested)):
+        raise ValueError("all configured cloud audit lanes are disabled or requested lane(s) disabled or non-merge-authority in config")
     entries: list[dict[str, str]] = []
     for lane in tuple(dict.fromkeys(requested or tuple(discovered) or SUPPORTED_CLOUD_LANES)):
         cfg, meta = discovered.get(lane, {}), DEFAULT_LANE_META[lane]
@@ -104,7 +100,7 @@ def validate_cloud_audit_workflow(yaml_text: str, *, enabled_var: str = CLOUD_AU
     return errors + [f"workflow missing required contract element ({frag!r})" for frag in ("code_mower.cloud_audit_lane select-lanes", "code_mower.cloud_audit_lane is-published", '--base-ref "origin/${DEFAULT_BRANCH}"', "mktemp -d", "chmod 700", "code_mower.audit_publication prepare-seal", "Code Mower reviewer seal ${{ steps.prepare_seal.outputs.digest }}", "code_mower.audit_publication submit-staged", "tools/audit_publication.py prepare-label-event", 'gh workflow run "${GATE_WORKFLOW}"') if frag not in yaml_text]
 def select_cloud_audit_lanes(candidate_lanes: Sequence[Mapping[str, Any]], *, config: Mapping[str, Any] | None = None, pr_author: str = "", pr_labels: Iterable[str] = (), pr_head_ref: str = "", commit_messages: Iterable[str] = (), requested_lane: str = "", published_lanes: Iterable[str] = (), pr_comments: Sequence[Mapping[str, Any]] | None = None, repo_slug: str = "", pr_number: int | None = None, head_sha: str = "", require_needs_label: bool = True) -> list[dict[str, Any]]:
     cfg = {**dict(config), "merge_authority_excludes_author": True} if isinstance(config, Mapping) else {"merge_authority_excludes_author": True}
-    discovered, saw_cloud_cfg = _discover_config_cloud_lanes(cfg)
+    discovered, saw_cloud_cfg = _discover_config_cloud_lanes(config, strict=isinstance(config, Mapping))
     if saw_cloud_cfg and not discovered:
         return []
     labels_t, head_ref = tuple(str(lbl) for lbl in pr_labels if str(lbl).strip()), pr_head_ref.strip()
@@ -118,14 +114,15 @@ def select_cloud_audit_lanes(candidate_lanes: Sequence[Mapping[str, Any]], *, co
     extra = {low.removeprefix("builder:").strip() for lbl in labels_t if (low := lbl.strip().lower()).startswith("builder:")} | ({head_ref.split("/", 1)[0].strip().lower()} if "/" in head_ref else set()) | {pr_author.strip().lower().removesuffix("[bot]")} - {""}
     done, req, labels_set = {str(x).strip().lower() for x in published_lanes if str(x).strip()}, requested_lane.strip().lower(), set(labels_t)
     return [dict(item) for item in candidate_lanes if isinstance(item, Mapping) and (lane := str(item.get("lane") or "").strip().lower()) in SUPPORTED_CLOUD_LANES and (not saw_cloud_cfg or lane in discovered) and (not require_needs_label or not (nl := str(item.get("needs_label") or "").strip()) or nl in labels_set) and lane not in done and (not req or lane == req) and builder_lineage.admit(lineage, lane) and not any(vendor_families.same_vendor_family(sig, lane) for sig in extra)]
-def _published_lanes_for_head(io: audit_publication.GitHub, pr_number: int, head_sha: str, *, comments: Sequence[Mapping[str, Any]] | None = None, repository: Mapping[str, Any] | None = None) -> set[str]:
+def _published_lanes_for_head(io: audit_publication.GitHub, pr_number: int, head_sha: str, *, comments: Sequence[Mapping[str, Any]] | None = None, repository: Mapping[str, Any] | None = None, base_ref: str | None = None) -> set[str]:
     lanes, repo_obj = set(), (dict(repository) if isinstance(repository, Mapping) else io.request(""))
+    pr_base = base_ref if isinstance(base_ref, str) else str(((io.request(f"/pulls/{pr_number}") or {}).get("base") or {}).get("ref") or "")
     for item in (comments if comments is not None else io.pages(f"/issues/{pr_number}/comments")):
         if not isinstance(item, Mapping) or (item.get("user") or {}).get("login") != "github-actions[bot]" or audit_publication.MARKER not in (body := str(item.get("body") or "")) or (m := _RUN_MARKER_RE.search(body)) is None:
             continue
         try:
             meta = audit_publication.metadata(body)
-            if meta.get("pr_number") == pr_number and meta.get("head_sha_start") == head_sha and meta.get("lane") in SUPPORTED_CLOUD_LANES and meta.get("base_ref") in (None, repo_obj.get("default_branch")) and audit_publication.attested(body=body, comment_id=item.get("id"), repo=io.repo, issue_number=pr_number, head_sha=head_sha, run=audit_publication.load_run(io, m.group(1)), repository=repo_obj):
+            if meta.get("pr_number") == pr_number and meta.get("head_sha_start") == head_sha and meta.get("lane") in SUPPORTED_CLOUD_LANES and audit_publication.attested(body=body, comment_id=item.get("id"), repo=io.repo, issue_number=pr_number, head_sha=head_sha, run=audit_publication.load_run(io, m.group(1)), repository=repo_obj, base_ref=pr_base):
                 lanes.add(str(meta["lane"]))
         except Exception:
             continue
@@ -136,20 +133,18 @@ def cloud_audit_workflow_entry(config: Mapping[str, Any] | None = None, **kwargs
 def _run_select_lanes_cli() -> int:
     env = os.environ
     io, pr_number, expected_sha = audit_publication.GitHub(env["GITHUB_REPOSITORY"], env["GH_TOKEN"]), int(env["PR_NUMBER"]), env.get("PR_HEAD_SHA", "").strip()
-    pr, repo_obj = io.request(f"/pulls/{pr_number}"), io.request("")
-    head = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
+    pr, repo_obj, cfg_path = io.request(f"/pulls/{pr_number}"), io.request(""), Path(env.get("CODE_MOWER_CONFIG_PATH") or "code-mower.yml")
+    head, pr_base = (pr.get("head") if isinstance(pr.get("head"), Mapping) else {}), str((pr.get("base") or {}).get("ref") or "")
     head_repo, head_sha, expected_commits, selected = ((head.get("repo") or {}).get("full_name") if isinstance(head.get("repo"), Mapping) else ""), str(head.get("sha") or ""), pr.get("commits"), []
-    if head_repo == env["GITHUB_REPOSITORY"] and (not expected_sha or head_sha == expected_sha) and type(expected_commits) is int and 0 < expected_commits <= builder_lineage.MAX_COMMIT_MESSAGES:
+    if cfg_path.is_file() and head_repo == env["GITHUB_REPOSITORY"] and pr_base == repo_obj.get("default_branch") and (not expected_sha or head_sha == expected_sha) and type(expected_commits) is int and 0 < expected_commits <= builder_lineage.MAX_COMMIT_MESSAGES:
         raw_commits = [c for c in io.pages(f"/pulls/{pr_number}/commits") if isinstance(c, Mapping)]
         if len(raw_commits) == expected_commits and raw_commits[-1].get("sha") == head_sha:
-            cfg_path, raw_comments = Path(env.get("CODE_MOWER_CONFIG_PATH") or "code-mower.yml"), [c for c in io.pages(f"/issues/{pr_number}/comments") if isinstance(c, Mapping)]
-            pub_lanes = set() if env.get("FORCE_RERUN", "").strip().lower() == "true" else _published_lanes_for_head(io, pr_number, head_sha, comments=raw_comments, repository=repo_obj)
-            selected = select_cloud_audit_lanes(json.loads(env["CLOUD_AUDIT_LANES_JSON"]), config=load_config(cfg_path) if cfg_path.is_file() else {}, pr_author=str((pr.get("user") or {}).get("login") or ""), pr_labels=[str(lbl.get("name") or "") for lbl in (pr.get("labels") or ()) if isinstance(lbl, Mapping)], pr_head_ref=str(head.get("ref") or ""), commit_messages=[str((c.get("commit") or {}).get("message") or "") for c in raw_commits], requested_lane=env.get("REQUESTED_LANE", ""), published_lanes=pub_lanes, pr_comments=raw_comments, repo_slug=env["GITHUB_REPOSITORY"], pr_number=pr_number, head_sha=head_sha)
+            raw_comments = [c for c in io.pages(f"/issues/{pr_number}/comments") if isinstance(c, Mapping)]
+            pub_lanes = set() if env.get("FORCE_RERUN", "").strip().lower() == "true" else _published_lanes_for_head(io, pr_number, head_sha, comments=raw_comments, repository=repo_obj, base_ref=pr_base)
+            selected = select_cloud_audit_lanes(json.loads(env["CLOUD_AUDIT_LANES_JSON"]), config=load_config(cfg_path), pr_author=str((pr.get("user") or {}).get("login") or ""), pr_labels=[str(lbl.get("name") or "") for lbl in (pr.get("labels") or ()) if isinstance(lbl, Mapping)], pr_head_ref=str(head.get("ref") or ""), commit_messages=[str((c.get("commit") or {}).get("message") or "") for c in raw_commits], requested_lane=env.get("REQUESTED_LANE", ""), published_lanes=pub_lanes, pr_comments=raw_comments, repo_slug=env["GITHUB_REPOSITORY"], pr_number=pr_number, head_sha=head_sha)
     with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
         out.write(f"lanes_json={json.dumps(selected, separators=(',', ':'), sort_keys=True)}\nready={'true' if selected else 'false'}\n")
     return 0
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     args, env = list(sys.argv[1:] if argv is None else argv), os.environ
     if args == ["select-lanes"]:
