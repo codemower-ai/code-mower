@@ -5013,24 +5013,53 @@ LOCAL_ACTION_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|\{[^}\n]*)(?:"uses"|'
 
 def _resolve_thin_reusable_ref(raw_ref: str | None, init_mod: Any, cm_agent_rules: Any, *, existing_pr_ops: str | None = None, existing_gate: str | None = None) -> str:
     if raw_ref is None:
-        pr_ref = em.group(1) if (existing_pr_ops and (em := re.search(rf"""(?m)^\s*uses\s*:\s*['"]?{re.escape(THIN_REUSABLE_PR_OPS_WORKFLOW)}@([A-Za-z0-9._-]+)['"]?\s*(?:#.*)?$""", existing_pr_ops))) else None
-        gate_det = None
+        pr_ref, gate_det = (em.group(1) if (existing_pr_ops and (em := re.search(rf"""(?m)^\s*uses\s*:\s*['"]?{re.escape(THIN_REUSABLE_PR_OPS_WORKFLOW)}@([A-Za-z0-9._-]+)['"]?\s*(?:#.*)?$""", existing_pr_ops))) else None), None
         if existing_gate:
             with contextlib.suppress(ValueError): gate_det = cm_agent_rules.detect_thin_gate_caller(existing_gate)  # noqa: E701
         gate_ref = str(gate_det.get("reusable_gate_ref") or "").strip() if isinstance(gate_det, Mapping) else None
-        if pr_ref and gate_ref and pr_ref != gate_ref:
-            raise UpgradeError(f"existing thin callers pin different refs ({gate_ref!r} vs {pr_ref!r}); pass --reusable-ref explicitly", config_valid=True)
+        if pr_ref and gate_ref and pr_ref != gate_ref: raise UpgradeError(f"existing thin callers pin different refs ({gate_ref!r} vs {pr_ref!r}); pass --reusable-ref explicitly", config_valid=True)  # noqa: E701
         if pr_ref or gate_ref: raw_ref = pr_ref or gate_ref  # noqa: E701
         elif (m := re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", cand := str(init_mod._default_thin_reusable_ref()).strip())) and tuple(int(p) for p in m.groups()) >= THIN_REUSABLE_MIN_SEMVER: return cand  # noqa: E701
         else: raise UpgradeError(f"installed Code Mower version ({cand}) predates {THIN_REUSABLE_DEFAULT_REF}; pass --reusable-ref <40-hex-sha-or-{THIN_REUSABLE_DEFAULT_REF}+> explicitly", config_valid=True)  # noqa: E701
-    try:
-        pinned = cm_agent_rules.validate_reusable_ref(str(raw_ref).strip())
-    except ValueError as exc:
-        raise UpgradeError(f"invalid reusable ref {raw_ref!r}: {exc}", config_valid=True) from exc
-    if (m := re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", pinned)) and tuple(int(p) for p in m.groups()) < THIN_REUSABLE_MIN_SEMVER:
-        raise UpgradeError(f"reusable ref {pinned!r} predates {THIN_REUSABLE_DEFAULT_REF} and does not include code-mower-pr-ops-reusable.yml; pass {THIN_REUSABLE_DEFAULT_REF}+ or a 40-hex commit SHA", config_valid=True)
+    try: pinned = cm_agent_rules.validate_reusable_ref(str(raw_ref).strip())  # noqa: E701
+    except ValueError as exc: raise UpgradeError(f"invalid reusable ref {raw_ref!r}: {exc}", config_valid=True) from exc  # noqa: E701
+    if (m := re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", pinned)) and tuple(int(p) for p in m.groups()) < THIN_REUSABLE_MIN_SEMVER: raise UpgradeError(f"reusable ref {pinned!r} predates {THIN_REUSABLE_DEFAULT_REF} and does not include code-mower-pr-ops-reusable.yml; pass {THIN_REUSABLE_DEFAULT_REF}+ or a 40-hex commit SHA", config_valid=True)  # noqa: E701
     return pinned
 
+def _valid_reusable_job(j: Any) -> bool:
+    if not isinstance(j, Mapping): return False  # noqa: E701
+    if "uses" in j: return isinstance(j["uses"], str) and bool(j["uses"].strip()) and "runs-on" not in j and "steps" not in j  # noqa: E701
+    ro, st = j.get("runs-on"), j.get("steps")
+    ro_ok = (isinstance(ro, str) and bool(ro.strip())) or (isinstance(ro, list) and bool(ro) and all(isinstance(x, str) and bool(x.strip()) for x in ro)) or (isinstance(ro, Mapping) and bool(ro))
+    return ro_ok and isinstance(st, list) and bool(st) and all(isinstance(s, Mapping) and ((isinstance(s.get("run"), str) and bool(s["run"].strip())) ^ (isinstance(s.get("uses"), str) and bool(s["uses"].strip()))) for s in st)
+
+def _wf_runs_text(wf_t: str) -> list[str]:
+    if (ym := _load_yaml_module()) is None: return []  # noqa: E701
+    with contextlib.suppress(ym.YAMLError):
+        if isinstance(doc := _safe_load_yaml(ym, wf_t), Mapping):
+            sls = [*(j.get("steps") for j in (doc.get("jobs") or {}).values() if isinstance(j, Mapping) and isinstance(j.get("steps"), list)), *([doc["runs"]["steps"]] if isinstance(doc.get("runs"), Mapping) and isinstance(doc["runs"].get("steps"), list) else ())]
+            return [str(st["run"]) for sl in sls for st in sl if isinstance(st, Mapping) and isinstance(st.get("run"), str)]
+    return []
+
+def _extract_gh_workflow_run_targets(run_text: str) -> set[str]:
+    val_flags, ops, targets = {"-f", "--raw-field", "-F", "--field", "-r", "--ref", "-R", "--repo"}, {";", "|", "||", "&", "&&", "(", ")"}, set()
+    for ln in re.sub(r"\\\r?\n", "", run_text).splitlines():
+        if "gh" not in ln or "workflow" not in ln: continue  # noqa: E701
+        try: lx = shlex.shlex(ln, posix=True, punctuation_chars=";|&()"); lx.whitespace_split = True; toks = list(lx)  # noqa: E701, E702
+        except ValueError: toks = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in {"'", '"'} else t for t in re.findall(r"""'[^']*'|"[^"]*"|[^\s;|&()]+|[;|&()]+""", ln)]  # noqa: E701
+        i = 0
+        while i < len(toks):
+            if (toks[i] == "gh" or toks[i].endswith("/gh")) and i + 2 < len(toks) and toks[i + 1] == "workflow" and toks[i + 2] == "run":
+                j = i + 3
+                while j < len(toks) and toks[j] not in ops:
+                    if toks[j] == "--": j += 1; break  # noqa: E701, E702
+                    if toks[j] in val_flags: j += 1 if (j + 1 < len(toks) and toks[j + 1] in ops) else 2  # noqa: E701
+                    elif toks[j].startswith("-"): j += 1  # noqa: E701
+                    else: break  # noqa: E701
+                if j < len(toks) and toks[j] not in ops: targets.add(toks[j])  # noqa: E701
+                i = j
+            i += 1
+    return targets
 
 def _verify_thin_reusable_ref(pinned_ref: str, *, caller_workflows: Sequence[tuple[str, str]], require_verified: bool) -> str | None:
     if (gh_path := shutil.which("gh")) and (yaml_mod := _load_yaml_module()):
@@ -5040,10 +5069,8 @@ def _verify_thin_reusable_ref(pinned_ref: str, *, caller_workflows: Sequence[tup
             c_job = next((j for j in (c_doc.get("jobs") or {}).values() if isinstance(j, Mapping) and str(j.get("uses") or "").startswith("codemower-ai/code-mower/.github/workflows/")), None) if isinstance(c_doc, Mapping) else None
             if not isinstance(c_job, Mapping): continue  # noqa: E701
             wf = str(c_job["uses"]).split("codemower-ai/code-mower/", 1)[1].split("@", 1)[0]
-            try:
-                res = subprocess.run([gh_path, "api", f"repos/codemower-ai/code-mower/contents/{wf}?ref={pinned_ref}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=10)
-            except (OSError, subprocess.TimeoutExpired):
-                ok_all = False; break  # noqa: E702
+            try: res = subprocess.run([gh_path, "api", f"repos/codemower-ai/code-mower/contents/{wf}?ref={pinned_ref}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=10)  # noqa: E701
+            except (OSError, subprocess.TimeoutExpired): ok_all = False; break  # noqa: E701, E702
             if res.returncode != 0:
                 if any(tok in ((res.stderr or b"").decode("utf-8", errors="replace") + (res.stdout or b"").decode("utf-8", errors="replace")) for tok in ("404", "Not Found", "No commit found")): raise UpgradeError(f"reusable ref {pinned_ref!r} is missing required reusable workflow {wf} on codemower-ai/code-mower", config_valid=True)  # noqa: E701
                 ok_all = False; break  # noqa: E702
@@ -5051,48 +5078,38 @@ def _verify_thin_reusable_ref(pinned_ref: str, *, caller_workflows: Sequence[tup
             except (ValueError, KeyError, UnicodeDecodeError, yaml_mod.YAMLError): ok_all = False; break  # noqa: E701, E702
             wc_on = wf_doc.get("on", wf_doc.get(True)) if isinstance(wf_doc, Mapping) else None
             wc = wc_on.get("workflow_call") if isinstance(wc_on, Mapping) else None
-            if not isinstance(wc, Mapping) or not isinstance(wf_doc.get("jobs"), Mapping) or not wf_doc["jobs"] or any(not isinstance(j, Mapping) or not (j.get("uses") or (j.get("runs-on") and isinstance(j.get("steps"), list))) for j in wf_doc["jobs"].values()): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} lacks valid workflow_call trigger or jobs", config_valid=True)  # noqa: E701
+            if not isinstance(wc, Mapping) or not isinstance(wf_doc.get("jobs"), Mapping) or not wf_doc["jobs"] or not all(isinstance(k, str) and bool(k.strip()) and _valid_reusable_job(v) for k, v in wf_doc["jobs"].items()): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} lacks valid workflow_call trigger or jobs", config_valid=True)  # noqa: E701
             if ("inputs" in wc and wc["inputs"] is not None and not isinstance(wc["inputs"], Mapping)) or ("secrets" in wc and wc["secrets"] is not None and not isinstance(wc["secrets"], Mapping)): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} has invalid workflow_call schema", config_valid=True)  # noqa: E701
-            up_in, up_sec = (wc.get("inputs") or {}), (wc.get("secrets") or {})
-            p_with, p_sec = (c_job.get("with") if isinstance(c_job.get("with"), Mapping) else {}), c_job.get("secrets")
+            up_in, up_sec, p_with, p_sec = (wc.get("inputs") or {}), (wc.get("secrets") or {}), (c_job.get("with") if isinstance(c_job.get("with"), Mapping) else {}), c_job.get("secrets")
             p_in, req_in, req_sec = set(p_with), {k for k, v in up_in.items() if isinstance(v, Mapping) and v.get("required") is True}, {k for k, v in up_sec.items() if isinstance(v, Mapping) and v.get("required") is True}
             bad_type = any((ut := str(up_in[k].get("type") or "").strip().lower() if isinstance(up_in.get(k), Mapping) else "") and not (isinstance(v, str) and "${{" in v) and ((ut == "boolean" and not isinstance(v, bool)) or (ut == "number" and (isinstance(v, bool) or not isinstance(v, (int, float)))) or (ut == "string" and not isinstance(v, str))) for k, v in p_with.items() if k in up_in)
             if bad_type or (p_in - set(up_in)) or (req_in - p_in) or (isinstance(p_sec, Mapping) and (set(p_sec) - set(up_sec))) or (p_sec != "inherit" and (req_sec - (set(p_sec) if isinstance(p_sec, Mapping) else set()))): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} contract mismatch with rendered caller", config_valid=True)  # noqa: E701
-            prank, c_perms = {"none": 0, "read": 1, "write": 2}, (c_job.get("permissions") if "permissions" in c_job else c_doc.get("permissions"))
-            up_p_maps = [pm for pm in (wf_doc.get("permissions"), *(j.get("permissions") for j in (wf_doc.get("jobs") or {}).values() if isinstance(j, Mapping))) if pm is not None]
+            prank, c_perms, up_p_maps = {"none": 0, "read": 1, "write": 2}, (c_job.get("permissions") if "permissions" in c_job else c_doc.get("permissions")), [pm for pm in (wf_doc.get("permissions"), *(j.get("permissions") for j in (wf_doc.get("jobs") or {}).values() if isinstance(j, Mapping))) if pm is not None]
             if (isinstance(c_perms, Mapping) and any((isinstance(pm, str) and pm in {"read-all", "write-all"}) or (isinstance(pm, Mapping) and any(prank.get(str(sv).lower(), 3) > prank.get(str(c_perms.get(sk, "none")).lower(), 0) for sk, sv in pm.items())) for pm in up_p_maps)) or (c_perms == "read-all" and any(pm == "write-all" or (isinstance(pm, Mapping) and any(prank.get(str(sv).lower(), 3) > 1 for sv in pm.values())) for pm in up_p_maps)): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} requires permissions not granted by rendered caller", config_valid=True)  # noqa: E701
         if ok_all: return None  # noqa: E701
     msg = f"could not verify upstream codemower-ai/code-mower@{pinned_ref} reusable caller contract (GitHub API unavailable)"
     if require_verified: raise UpgradeError(f"{msg}; refuse to --apply unverified reusable ref", config_valid=True)  # noqa: E701
     return f"{msg}; --apply will require verification"
 
-
 def _resolve_thin_reusable_profile(repo_root: Path, cfg: Mapping[str, Any], profile_arg: str | None) -> str:
-    if not isinstance(profiles := cfg.get("profiles"), Mapping) or not profiles:
-        raise UpgradeError("config defines no profiles")
+    if not isinstance(profiles := cfg.get("profiles"), Mapping) or not profiles: raise UpgradeError("config defines no profiles")  # noqa: E701
     if profile_arg is not None:
         if profile_arg in profiles: return profile_arg  # noqa: E701
         raise UpgradeError(f"unknown profile {profile_arg!r}", config_valid=True)
-    try:
-        return _resolve_profile(repo_root, cfg, None)
+    try: return _resolve_profile(repo_root, cfg, None)  # noqa: E701
     except UpgradeError as exc:
-        if (m := re.fullmatch(r"ambiguous active profile \(([^)]+)\); pass --profile <name>", str(exc))) and (matched := [p.strip() for p in m.group(1).split(",") if p.strip() in profiles]) and len({frozenset(str(lid) for lid in (profiles[p].get("lanes") or ())) for p in matched if isinstance(profiles[p], Mapping)}) == 1 and (pick := next((p for p in ("recommended", "thin") if p in matched), None)):
-            return pick
+        if (m := re.fullmatch(r"ambiguous active profile \(([^)]+)\); pass --profile <name>", str(exc))) and (matched := [p.strip() for p in m.group(1).split(",") if p.strip() in profiles]) and len({frozenset(str(lid) for lid in (profiles[p].get("lanes") or ())) for p in matched if isinstance(profiles[p], Mapping)}) == 1 and (pick := next((p for p in ("recommended", "thin") if p in matched), None)): return pick  # noqa: E701
         raise
-
 
 def _parse_workflow_meta(text: str) -> tuple[dict[str, set[str] | None] | None, str | None, set[str]]:
     if (yaml_mod := _load_yaml_module()) is None: return None, None, set()  # noqa: E701
-    try:
-        parsed = _safe_load_yaml(yaml_mod, text)
-    except yaml_mod.YAMLError:
-        return None, None, set()
+    try: parsed = _safe_load_yaml(yaml_mod, text)  # noqa: E701
+    except yaml_mod.YAMLError: return None, None, set()  # noqa: E701
     if not isinstance(parsed, Mapping): return None, None, set()  # noqa: E701
     on_block, name = parsed.get("on", parsed.get(True)), (str(parsed["name"]).strip() if isinstance(parsed.get("name"), str) and parsed["name"].strip() else None)
     ev_map: dict[str, set[str] | None] | None = ({on_block.strip(): None} if on_block.strip() else {}) if isinstance(on_block, str) else ({str(k).strip(): None for k in on_block if str(k).strip()} if isinstance(on_block, list) else ({str(k).strip(): ({str(t).strip() for t in (v["types"] if isinstance(v["types"], list) else [v["types"]]) if str(t).strip()} if (isinstance(v, Mapping) and v.get("types") is not None) else None) for k, v in on_block.items() if str(k).strip()} if isinstance(on_block, Mapping) else None))
     wr = on_block.get("workflow_run") if isinstance(on_block, Mapping) else None
     return ev_map, name, {str(w).strip() for w in (wr.get("workflows") if isinstance(wr, Mapping) and isinstance(wr.get("workflows"), list) else ()) if str(w).strip()}
-
 
 def _is_verified_code_mower_tool_mirror(rel_path: str, text: str, *, pkg_root: Path, source_root: Path, init_mod: Any) -> bool:
     norm, src_rel = text.replace("\r\n", "\n"), next((str(p) for t, p, *_ in getattr(init_mod, "PRODUCT_SUPPORT_FILES", ()) if t == rel_path), rel_path[6:] if (rel_path.startswith("tools/lane_configs/") and rel_path.endswith(".py")) else None)
@@ -5101,24 +5118,18 @@ def _is_verified_code_mower_tool_mirror(rel_path: str, text: str, *, pkg_root: P
             if cand.is_file() and not cand.is_symlink() and cand.read_text(encoding="utf-8").replace("\r\n", "\n") == norm: return True  # noqa: E701
     return False
 
-
 def _is_verified_unmodified_managed_workflow(rel_path: str, wf_text: str, *, entries: Mapping[str, Mapping[str, Any]], init_mod: Any, source_root: Path, pkg_root: Path, baselines: Mapping[str, Any], default_env_vals: Mapping[str, str], default_crons: Mapping[str, str]) -> bool:
     if (entry := entries.get(rel_path)) is None: return False  # noqa: E701
-    try:
-        mat = init_mod._materialize_generated_file({**entry, "package_copy_first": True} if entry.get("package_copy_from") else entry, rel_path, Path(rel_path), source_root=source_root)
-    except (OSError, KeyError, ValueError):
-        return False
+    try: mat = init_mod._materialize_generated_file({**entry, "package_copy_first": True} if entry.get("package_copy_from") else entry, rel_path, Path(rel_path), source_root=source_root)  # noqa: E701
+    except (OSError, KeyError, ValueError): return False  # noqa: E701
     if mat.placeholder: return False  # noqa: E701
     if wf_text.replace("\r\n", "\n") == mat.text.replace("\r\n", "\n"): return True  # noqa: E701
-    common = {"rel_path": rel_path, "entry": entry, "source_root": source_root, "pkg_root": pkg_root, "replace_workflows": False, "builders_explicit": False, "default_env_vals": default_env_vals, "default_crons": default_crons, "migrated_pin_vals": {}, "pin": None}
-    ov: list[dict[str, str]] = []
+    common, ov = {"rel_path": rel_path, "entry": entry, "source_root": source_root, "pkg_root": pkg_root, "replace_workflows": False, "builders_explicit": False, "default_env_vals": default_env_vals, "default_crons": default_crons, "migrated_pin_vals": {}, "pin": None}, []
     with contextlib.suppress(UpgradeError):
         cand, perm_ok = _preserve_workflow_permissions(wf_text, mat.text, rel_path, overrides=ov, allow_removed=False)
         cand, app_ok = _preserve_github_app_token_step(wf_text, cand, rel_path, overrides=ov)
-        if not perm_ok and not app_ok and not ov:
-            _validate_existing_workflow_against_target(wf_text, cand, **common); return True  # noqa: E702
+        if not perm_ok and not app_ok and not ov: _validate_existing_workflow_against_target(wf_text, cand, **common); return True  # noqa: E701, E702
     return (pm := _match_prior_workflow_baseline(wf_text, init_mod=init_mod, baselines=baselines, **common)) is not None and not pm[1]
-
 
 def _superseded_workflow_stems_for_config(cfg: Mapping[str, Any], *, profile_id: str, has_local_cli_lanes: bool) -> set[str]:
     stems, lanes = set(THIN_REUSABLE_SUPERSEDED_WORKFLOW_STEMS) | (set() if has_local_cli_lanes else {"local-cli-audit", "local-audit-publication"}), (cfg.get("lanes") if isinstance(cfg.get("lanes"), Mapping) else {})
@@ -5149,22 +5160,22 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             if sub == "lane_configs" and (tools_dir / "lane_configs").is_dir() and not (tools_dir / "lane_configs").is_symlink():
                 [_add_ref(f"tools/lane_configs/{c.name}", wf_rel) for c in sorted((tools_dir / "lane_configs").glob("*.py")) if c.is_file() and not c.is_symlink()]
     def _scan_text_refs(text: str, wf_rel: str, *, base_dir: str | None = None) -> None:
-        [_add_ref(f"tools/{m.group(1)}", wf_rel) for m in TOOLS_PATH_ANY_RE.finditer(text)]
-        [_add_mod(m.group(1), wf_rel) for m in TOOLS_PY_MODULE_RE.finditer(text)]
-        [_add_mod(f"{m.group(1)}.{nm}" if m.group(1) else nm, wf_rel) for m in TOOLS_FROM_IMPORT_RE.finditer(text) for tok in m.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
-        if base_dir is not None:
-            [_add_ref(f"{base_dir}/{m.group(1)}", wf_rel) for rx in (ACTION_PATH_REL_RE, SCRIPT_DIR_TOOL_RE) for m in rx.finditer(text)]
-        if wd_dirs := ({m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(text)} | {m.group(1).rstrip("/") for ln in text.splitlines() if "PYTHONPATH" in ln for m in re.finditer(r"(?<![A-Za-z0-9_.-])(tools(?:/[A-Za-z0-9_.-]+)*)", ln)}):
+        joined = re.sub(r"\\\r?\n", "", text)
+        [_add_ref(f"tools/{m.group(1)}", wf_rel) for m in TOOLS_PATH_ANY_RE.finditer(joined)]
+        [_add_mod(m.group(1), wf_rel) for m in TOOLS_PY_MODULE_RE.finditer(joined)]
+        [_add_mod(f"{m.group(1)}.{nm}" if m.group(1) else nm, wf_rel) for m in TOOLS_FROM_IMPORT_RE.finditer(joined) for tok in m.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
+        if base_dir is not None: [_add_ref(f"{base_dir}/{m.group(1)}", wf_rel) for rx in (ACTION_PATH_REL_RE, SCRIPT_DIR_TOOL_RE) for m in rx.finditer(joined)]  # noqa: E701
+        if wd_dirs := ({m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(joined)} | {m.group(1).rstrip("/") for ln in joined.splitlines() if "PYTHONPATH" in ln for m in re.finditer(r"(?<![A-Za-z0-9_.-])(tools(?:/[A-Za-z0-9_.-]+)*)", ln)}):
             wd_pfxs = {"" if wd == "tools" else wd[6:].replace("/", ".") for wd in wd_dirs}
-            [_add_ref(f"{wd}/{bm.group(1)}", wf_rel) for wd in wd_dirs for bm in BARE_SCRIPT_RE.finditer(text) if (c := _safe_rel(f"{wd}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
-            [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs for mm in re.finditer(r"""\bpython(?:3(?:\.\d+)?)?['"]?[^\n;|&]*?\s+-m\s+['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", re.sub(r"\\\r?\n", " ", text))]
-            [_add_mod(f"{p}.{nm}" if p else nm, wf_rel) for p in wd_pfxs for mm in re.finditer(r"(?<!from\s)\bimport\s+([A-Za-z0-9_.,\s]+)", text) for tok in mm.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", nm)]
-            for mm in re.finditer(r"\bfrom\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+\(?([A-Za-z0-9_,\s]+)\)?", text):
+            [_add_ref(f"{wd}/{bm.group(1)}", wf_rel) for wd in wd_dirs for bm in BARE_SCRIPT_RE.finditer(joined) if (c := _safe_rel(f"{wd}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
+            [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs for mm in re.finditer(r"""\bpython(?:3(?:\.\d+)?)?['"]?[^\n;|&]*?\s+-m\s+['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", joined)]
+            [_add_mod(f"{p}.{nm}" if p else nm, wf_rel) for p in wd_pfxs for mm in re.finditer(r"(?<!from\s)\bimport\s+([A-Za-z0-9_.,\s]+)", joined) for tok in mm.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", nm)]
+            for mm in re.finditer(r"\bfrom\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+\(?([A-Za-z0-9_,\s]+)\)?", joined):
                 [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs]
                 [_add_mod(f"{p}.{mm.group(1)}.{nm}" if p else f"{mm.group(1)}.{nm}", wf_rel) for p in wd_pfxs for tok in mm.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
     def _scan_yaml(text: str, wf_rel: str, *, action_dir: str | None = None) -> None:
         nonlocal scan_ok
-        _scan_text_refs(text, wf_rel, base_dir=action_dir)
+        _scan_text_refs(text + ("\n" + "\n".join(rt) if (rt := _wf_runs_text(text)) else ""), wf_rel, base_dir=action_dir)
         [_add_ref(norm, wf_rel) for sup in _extract_workflow_support_paths(text) if (norm := _safe_rel(sup)) and ((repo_root / norm).exists() or (repo_root / norm).is_symlink())]
         for m in LOCAL_ACTION_USES_RE.finditer(text):
             if not (act_rel := _safe_rel(m.group(1))): scan_ok = False; continue  # noqa: E701, E702
@@ -5221,39 +5232,29 @@ def _render_thin_reusable_gate_workflow(*, repo_root: Path, existing_gate: str |
     alt_gate = _validate_managed_path(repo_root, ".github/workflows/code-mower-gate.yaml")
     if alt_gate.exists() or alt_gate.is_symlink(): raise UpgradeError(f"existing .github/workflows/code-mower-gate.yaml conflicts with {THIN_REUSABLE_GATE_PATH}; remove or rename it manually", config_valid=True)  # noqa: E701
     if existing_gate is not None:
-        try:
-            gate_det = cm_agent_rules.detect_thin_gate_caller(existing_gate)
-        except ValueError as exc:
-            raise UpgradeError(f"existing {THIN_REUSABLE_GATE_PATH} is an unsupported thin gate caller: {exc}", config_valid=True) from exc
+        try: gate_det = cm_agent_rules.detect_thin_gate_caller(existing_gate)  # noqa: E701
+        except ValueError as exc: raise UpgradeError(f"existing {THIN_REUSABLE_GATE_PATH} is an unsupported thin gate caller: {exc}", config_valid=True) from exc  # noqa: E701
         if gate_det is None and not any(m in existing_gate for m in ("code-mower/gate", "CODE_MOWER_GATE_LANES_JSON")): raise UpgradeError(f"existing {THIN_REUSABLE_GATE_PATH} is not a recognized Code Mower workflow; reconcile manually", config_valid=True)  # noqa: E701
     eff_cfg, render_prof = loaded_cfg, profile_id
     if profile_id == getattr(init_mod, "THIN_PROFILE_ID", "thin"):
         profiles, render_prof = (loaded_cfg.get("profiles") if isinstance(loaded_cfg.get("profiles"), Mapping) else {}), "cm-thin-upgrade"
         while render_prof in profiles: render_prof += "x"  # noqa: E701
         eff_cfg = {**loaded_cfg, "profiles": {**profiles, render_prof: profiles[profile_id]}}
-    try:
-        plan = init_mod.render_init_plan(eff_cfg, profile_id=render_prof, config_path=portable_config_path, package_command="code-mower", builders=(), repo_root=repo_root, source_kind="explicit_repository_config", reusable_gate_ref=reusable_ref)
-    except cm_config.ConfigError as exc:
-        raise UpgradeError(str(exc), config_valid=True) from exc
-    if not (rendered := next((e["rendered_text"] for e in (plan.data.get("generated_files") or ()) if str(e.get("path")) == THIN_REUSABLE_GATE_PATH and isinstance(e.get("rendered_text"), str)), None)):
-        raise UpgradeError(f"profile {profile_id!r} produced no {THIN_REUSABLE_GATE_PATH} caller (requires at least one merge-authority lane)", config_valid=True)
+    try: plan = init_mod.render_init_plan(eff_cfg, profile_id=render_prof, config_path=portable_config_path, package_command="code-mower", builders=(), repo_root=repo_root, source_kind="explicit_repository_config", reusable_gate_ref=reusable_ref)  # noqa: E701
+    except cm_config.ConfigError as exc: raise UpgradeError(str(exc), config_valid=True) from exc  # noqa: E701
+    if not (rendered := next((e["rendered_text"] for e in (plan.data.get("generated_files") or ()) if str(e.get("path")) == THIN_REUSABLE_GATE_PATH and isinstance(e.get("rendered_text"), str)), None)): raise UpgradeError(f"profile {profile_id!r} produced no {THIN_REUSABLE_GATE_PATH} caller (requires at least one merge-authority lane)", config_valid=True)  # noqa: E701
     return rendered.replace(f'      lane_profile: "{render_prof}"\n', f'      lane_profile: "{profile_id}"\n', 1) if render_prof != profile_id else rendered
-
 
 def _render_and_validate_pr_ops_workflow(*, existing_text: str | None, reusable_ref: str, config_path: str, profile_id: str, runner_var: str, dispatch_secret: str, cm_pr_ops: Any, cm_agent_rules: Any) -> str:
     if not cm_config.SAFE_ENV_NAME_RE.fullmatch(dispatch_secret): raise UpgradeError(f"invalid owner_surface.dispatch_token_env: {dispatch_secret!r}", config_valid=True)  # noqa: E701
-    try:
-        valid_prof, rendered = cm_agent_rules._validate_lane_profile(profile_id), cm_pr_ops.render_pr_ops_caller_workflow(reusable_ref=reusable_ref, config_path=config_path, runner_enabled_var=runner_var)
-    except ValueError as exc:
-        raise UpgradeError(str(exc), config_valid=True) from exc
+    try: valid_prof, rendered = cm_agent_rules._validate_lane_profile(profile_id), cm_pr_ops.render_pr_ops_caller_workflow(reusable_ref=reusable_ref, config_path=config_path, runner_enabled_var=runner_var)  # noqa: E701
+    except ValueError as exc: raise UpgradeError(str(exc), config_valid=True) from exc  # noqa: E701
     if (cfg_line := f'      config_path: "{config_path}"\n') in rendered and "      lane_profile:" not in rendered: rendered = rendered.replace(cfg_line, f'{cfg_line}      lane_profile: "{valid_prof}"\n', 1)  # noqa: E701
     if dispatch_secret != "DISPATCH_TOKEN": rendered = rendered.replace("dispatch_token: ${{ secrets.DISPATCH_TOKEN }}", f"dispatch_token: ${{{{ secrets.{dispatch_secret} }}}}", 1)  # noqa: E701
     if existing_text is None: return rendered  # noqa: E701
     if (yaml_mod := _load_yaml_module()) is None: raise UpgradeError(f"cannot validate existing {THIN_REUSABLE_PR_OPS_PATH} without PyYAML; reconcile manually", config_valid=True)  # noqa: E701
-    try:
-        ex_doc, gen_doc = _safe_load_yaml(yaml_mod, existing_text), _safe_load_yaml(yaml_mod, rendered)
-    except yaml_mod.YAMLError as exc:
-        raise UpgradeError(f"existing {THIN_REUSABLE_PR_OPS_PATH} is invalid YAML; reconcile manually", config_valid=True) from exc
+    try: ex_doc, gen_doc = _safe_load_yaml(yaml_mod, existing_text), _safe_load_yaml(yaml_mod, rendered)  # noqa: E701
+    except yaml_mod.YAMLError as exc: raise UpgradeError(f"existing {THIN_REUSABLE_PR_OPS_PATH} is invalid YAML; reconcile manually", config_valid=True) from exc  # noqa: E701
     ex_jobs = ex_doc.get("jobs") if isinstance(ex_doc, Mapping) else None
     ex_job, gen_job = (ex_jobs.get("pr-ops") if isinstance(ex_jobs, Mapping) and set(ex_jobs) == {"pr-ops"} else None), gen_doc["jobs"]["pr-ops"]
     if not isinstance(ex_job, Mapping) or not str(ex_job.get("uses") or "").startswith(f"{THIN_REUSABLE_PR_OPS_WORKFLOW}@"): raise UpgradeError(f"existing {THIN_REUSABLE_PR_OPS_PATH} is not a recognized Code Mower PR ops caller; reconcile manually", config_valid=True)  # noqa: E701
@@ -5263,12 +5264,9 @@ def _render_and_validate_pr_ops_workflow(*, existing_text: str | None, reusable_
     head, sep, _ = rendered.partition("    secrets:\n")
     if "secrets" not in ex_job: return head if sep else rendered  # noqa: E701
     if not isinstance(raw_sec := ex_job.get("secrets"), Mapping) or (set(raw_sec) - set(THIN_REUSABLE_PR_OPS_SECRETS)): raise UpgradeError(f"existing {THIN_REUSABLE_PR_OPS_PATH} has unsupported secrets configuration; reconcile manually", config_valid=True)  # noqa: E701
-    try:
-        sec_lines = [f"      {k}: {cm_agent_rules._validate_gha_expr(raw_sec[k], field=f'secrets.{k}')}\n" for k in THIN_REUSABLE_PR_OPS_SECRETS if k in raw_sec]
-    except ValueError as exc:
-        raise UpgradeError(f"existing {THIN_REUSABLE_PR_OPS_PATH} has invalid secret expression; reconcile manually", config_valid=True) from exc
+    try: sec_lines = [f"      {k}: {cm_agent_rules._validate_gha_expr(raw_sec[k], field=f'secrets.{k}')}\n" for k in THIN_REUSABLE_PR_OPS_SECRETS if k in raw_sec]  # noqa: E701
+    except ValueError as exc: raise UpgradeError(f"existing {THIN_REUSABLE_PR_OPS_PATH} has invalid secret expression; reconcile manually", config_valid=True) from exc  # noqa: E701
     return f"{head}{sep}{''.join(sec_lines)}" if (sep and sec_lines) else (head if sep else rendered)
-
 
 def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None, profile: str | None, reusable_ref: str | None, pin: str | None, builders: str | None, no_actionlint: bool, replace_wrappers: bool, replace_docs: bool, replace_workflows: bool, pin_only: bool, force: bool, check_bot_authors: bool = True) -> tuple[dict[str, Any], int]:
     if bad := [f for f, on in (("--pin-only", pin_only), ("--force", force), ("--builders", builders is not None), ("--replace-wrappers", replace_wrappers), ("--replace-docs", replace_docs), ("--replace-workflows", replace_workflows)) if on]: raise UpgradeError(f"--to-thin-reusable cannot be combined with {', '.join(bad)}")  # noqa: E701
@@ -5303,13 +5301,10 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
                 for e in init_mod.render_init_plan(cfg_cand, profile_id=std_prof, config_path=portable_config_path, package_command="code-mower", builders=(), repo_root=repo_root, source_kind="explicit_repository_config").data["generated_files"]:
                     if (ep := str(e["path"])) and _is_github_workflow_path(ep) and (only_paths is None or ep in only_paths) and ep not in std_entries: std_entries[ep] = e  # noqa: E701
     if existing_gate is not None and cm_agent_rules.detect_thin_gate_caller(existing_gate) is None:
-        if not _is_verified_unmodified_managed_workflow(THIN_REUSABLE_GATE_PATH, existing_gate, entries=std_entries, init_mod=init_mod, source_root=source_root, pkg_root=pkg_root, baselines=baselines, default_env_vals=default_env_vals, default_crons=default_crons):
-            raise UpgradeError(f"existing {THIN_REUSABLE_GATE_PATH} has local customizations; reconcile manually before --to-thin-reusable", config_valid=True)
+        if not _is_verified_unmodified_managed_workflow(THIN_REUSABLE_GATE_PATH, existing_gate, entries=std_entries, init_mod=init_mod, source_root=source_root, pkg_root=pkg_root, baselines=baselines, default_env_vals=default_env_vals, default_crons=default_crons): raise UpgradeError(f"existing {THIN_REUSABLE_GATE_PATH} has local customizations; reconcile manually before --to-thin-reusable", config_valid=True)  # noqa: E701
         if (g_ent := std_entries.get(THIN_REUSABLE_GATE_PATH)) and (g_mat := init_mod._materialize_generated_file({**g_ent, "package_copy_first": True} if g_ent.get("package_copy_from") else g_ent, THIN_REUSABLE_GATE_PATH, Path(THIN_REUSABLE_GATE_PATH), source_root=source_root)) and not g_mat.placeholder:
             p2_pred = lambda k: k in {"CODE_MOWER_P2_CAP_JSON", "CODE_MOWER_BLOCKER_SEVERITIES"}  # noqa: E731
-            if _extract_workflow_env_map_matching(existing_gate, p2_pred) != _extract_workflow_env_map_matching(g_mat.text, p2_pred):
-                raise UpgradeError(f"existing {THIN_REUSABLE_GATE_PATH} P2 policy differs from code-mower.yml; reconcile P2 policy before --to-thin-reusable", config_valid=True)
-
+            if _extract_workflow_env_map_matching(existing_gate, p2_pred) != _extract_workflow_env_map_matching(g_mat.text, p2_pred): raise UpgradeError(f"existing {THIN_REUSABLE_GATE_PATH} P2 policy differs from code-mower.yml; reconcile P2 policy before --to-thin-reusable", config_valid=True)  # noqa: E701
     planned_files, writes, removals, warnings, files_written, files_removed, files_retained = [], [], [], [], [], [], []
     counts = {"created": 0, "updated": 0, "removed": 0, "unchanged": 0, "preserved": 0, "retained": 0, "written": 0}
     def _retain(rel_p: str, reason: str, *, warn: bool = False) -> None:
@@ -5334,14 +5329,10 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
     if not github_dir.is_symlink() and not wf_dir.is_symlink() and wf_dir.is_dir():
         for wf in sorted(p for p in wf_dir.iterdir() if p.suffix in {".yml", ".yaml"}):
             rel, workflows_before = f".github/workflows/{wf.name}", workflows_before + 1
-            if rel in {THIN_REUSABLE_GATE_PATH, THIN_REUSABLE_PR_OPS_PATH}:
-                continue
-            if wf.is_symlink() or not wf.is_file():
-                wf_scan_ok = False; _retain(rel, "symlink or non-regular file; refused to delete", warn=True); continue  # noqa: E702
-            try:
-                wf_bytes = wf.read_bytes(); wf_text = wf_bytes.decode("utf-8")  # noqa: E702
-            except (OSError, UnicodeDecodeError):
-                wf_scan_ok = False; _retain(rel, "unreadable UTF-8 workflow; refused to delete and skipped tools/ pruning", warn=True); continue  # noqa: E702
+            if rel in {THIN_REUSABLE_GATE_PATH, THIN_REUSABLE_PR_OPS_PATH}: continue  # noqa: E701
+            if wf.is_symlink() or not wf.is_file(): wf_scan_ok = False; _retain(rel, "symlink or non-regular file; refused to delete", warn=True); continue  # noqa: E701, E702
+            try: wf_bytes = wf.read_bytes(); wf_text = wf_bytes.decode("utf-8")  # noqa: E701, E702
+            except (OSError, UnicodeDecodeError): wf_scan_ok = False; _retain(rel, "unreadable UTF-8 workflow; refused to delete and skipped tools/ pruning", warn=True); continue  # noqa: E701, E702
             if wf.stem not in superseded_stems: retained_workflows[rel] = wf_text; _retain(rel, "required for configured local_cli audit lanes" if (wf.stem in {"local-cli-audit", "local-audit-publication"} and has_local_cli) else ("not superseded by reusable gate/pr-ops callers; retained for scheduled gate-health monitoring" if wf.stem == "code-mower-gate-health" else "unrelated or non-superseded workflow")); continue  # noqa: E701, E702
             is_local_disabled = wf.stem in {"local-cli-audit", "local-audit-publication"} and not has_local_cli
             wf_ev_map, wf_name, _ = _parse_workflow_meta(wf_text)
@@ -5353,34 +5344,40 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
             else: retained_workflows[rel] = wf_text; _retain(rel, "customized or non-baseline workflow; refused to delete", warn=True)  # noqa: E701, E702
     default_wr, changed = set(getattr(cm_agent_rules, "DEFAULT_WORKFLOW_RUN_WORKFLOWS", ())), wf_scan_ok
     if not wf_scan_ok:
-        for rel, (wf_text, *_) in sorted(wf_candidates.items()):
-            retained_workflows[rel] = wf_text; _retain(rel, "retained fail-closed because another workflow could not be read cleanly")  # noqa: E702
+        for rel, (wf_text, *_) in sorted(wf_candidates.items()): retained_workflows[rel] = wf_text; _retain(rel, "retained fail-closed because another workflow could not be read cleanly")  # noqa: E701, E702
         wf_candidates.clear()
-    def _wf_runs_text(wf_t: str) -> list[str]:
-        if (ym := _load_yaml_module()) is not None:
-            with contextlib.suppress(ym.YAMLError): doc = _safe_load_yaml(ym, wf_t); return [str(st.get("run") or "") for j in ((doc.get("jobs") or {}).values() if isinstance(doc, Mapping) and isinstance(doc.get("jobs"), Mapping) else ()) if isinstance(j, Mapping) for st in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(st, Mapping)]  # noqa: E701, E702
-        return []
     while changed and wf_candidates:
         changed = False
-        ret_meta = {r: (_parse_workflow_meta(t)[2], "\n".join(ln for ln in t.splitlines() if not ln.lstrip().startswith("#")) + "\n" + "\n".join(" ".join(re.sub(r"\\\r?\n", " ", rs).split()) for rs in _wf_runs_text(t))) for r, t in retained_workflows.items()}
+        ret_meta = {r: (_parse_workflow_meta(t)[2], "\n".join(ln for ln in t.splitlines() if not ln.lstrip().startswith("#")), {tg for rs in _wf_runs_text(t) for tg in _extract_gh_workflow_run_targets(rs)}) for r, t in retained_workflows.items()}
         for rel in list(wf_candidates):
             wf_text, _, wf_name, _ = wf_candidates[rel]
-            bname_re = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(Path(rel).name)}(?![A-Za-z0-9_.-])")
-            disp_name_re = re.compile(rf"""\bgh\s+workflow\s+run\b[^\n;|&]*['"]?{re.escape(wf_name)}['"]?""") if wf_name else None
-            if dep_wfs := sorted(r for r, (wr_ns, body_nc) in ret_meta.items() if bname_re.search(body_nc) or (disp_name_re and disp_name_re.search(body_nc)) or (wf_name and wf_name in (wr_ns - (default_wr if (r == THIN_REUSABLE_GATE_PATH and not has_local_cli) else set())))):
+            bname, bname_re = Path(rel).name, re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(Path(rel).name)}(?![A-Za-z0-9_.-])")
+            if dep_wfs := sorted(r for r, (wr_ns, body_nc, disp_tgts) in ret_meta.items() if bname_re.search(body_nc) or any(tg in {bname, rel, f"./{rel}", wf_name} or tg.endswith(f"/{bname}") for tg in disp_tgts) or (wf_name and wf_name in (wr_ns - (default_wr if (r == THIN_REUSABLE_GATE_PATH and not has_local_cli) else set())))):
                 wf_candidates.pop(rel); retained_workflows[rel] = wf_text; _retain(rel, f"referenced by retained workflow(s): {', '.join(dep_wfs)}; retained fail-closed", warn=True); changed = True  # noqa: E702
     for rel, (wf_text, wf_bytes, _, reason) in sorted(wf_candidates.items()): _remove(rel, reason, wf_bytes, len(wf_text.splitlines()))  # noqa: E701
+    auth_local_needs = {str((ln.get("labels") or {}).get("needs") or "").strip().lower() for lid in prof_lanes if isinstance(ln := lanes_map.get(lid), Mapping) and ln.get("merge_authority") and str(ln.get("driver") or "").strip() == "local_cli" and isinstance(ln.get("labels"), Mapping)} - {""}
+    has_auth_local = any(isinstance(ln := lanes_map.get(lid), Mapping) and ln.get("merge_authority") and str(ln.get("driver") or "").strip() == "local_cli" for lid in prof_lanes)
+    has_non_auth_local_cfg = any(isinstance(ln := lanes_map.get(lid), Mapping) and not ln.get("merge_authority") and str(ln.get("driver") or "").strip() == "local_cli" for lid in prof_lanes)
+    def _is_non_auth_only_local_disp(wf_t: str) -> bool:
+        if not has_non_auth_local_cfg: return False  # noqa: E701
+        if not has_auth_local: return True  # noqa: E701
+        if ((_parse_workflow_meta(wf_t)[0] or {}).get("pull_request_target") or set()) != {"labeled"}: return False  # noqa: E701
+        raw_j = _extract_workflow_env_map_matching(wf_t, lambda k: k == "LOCAL_AUDIT_LANE_LABELS_JSON").get("LOCAL_AUDIT_LANE_LABELS_JSON")
+        with contextlib.suppress(ValueError, TypeError):
+            if isinstance(data := json.loads(raw_j) if isinstance(raw_j, str) else None, Mapping) and data: return {str(k).strip().lower() for k in data}.isdisjoint(auth_local_needs)  # noqa: E701
+        return False
     def _is_renamed_prt_dispatcher(wf_t: str) -> bool:
         if "pull_request_target" not in (_parse_workflow_meta(wf_t)[0] or {}): return False  # noqa: E701
-        if _extract_workflow_env_map_matching(wf_t, lambda k: k in {"CODE_MOWER_AGENT_PR_RULES_JSON", "LOCAL_AUDIT_LANE_LABELS_JSON"}): return True  # noqa: E701
-        return any(("code-mower-local-review" in r_txt and "/dispatches" in r_txt) or bool(re.search(r"""\bgh\s+workflow\s+run\b[^\n;|&]*(?:local-cli-audit\.ya?ml|Code Mower Local CLI Audits)""", re.sub(r"\\\r?\n", " ", r_txt))) for r_txt in _wf_runs_text(wf_t))
-    if overlap_disp := sorted(r for r, t in retained_workflows.items() if r not in {THIN_REUSABLE_GATE_PATH, THIN_REUSABLE_PR_OPS_PATH} and (Path(r).stem in THIN_REUSABLE_SUPERSEDED_WORKFLOW_STEMS or _is_renamed_prt_dispatcher(t))):
+        if _extract_workflow_env_map_matching(wf_t, lambda k: k == "CODE_MOWER_AGENT_PR_RULES_JSON"): return True  # noqa: E701
+        if _is_non_auth_only_local_disp(wf_t): return False  # noqa: E701
+        if _extract_workflow_env_map_matching(wf_t, lambda k: k == "LOCAL_AUDIT_LANE_LABELS_JSON"): return True  # noqa: E701
+        return any(("code-mower-local-review" in rt and "/dispatches" in rt) or any(tg in {"local-cli-audit.yml", "local-cli-audit.yaml", ".github/workflows/local-cli-audit.yml", "./.github/workflows/local-cli-audit.yml", "Code Mower Local CLI Audits"} or tg.endswith(("/local-cli-audit.yml", "/local-cli-audit.yaml")) for tg in _extract_gh_workflow_run_targets(rt)) for rt in _wf_runs_text(wf_t))
+    if overlap_disp := sorted(r for r, t in retained_workflows.items() if r not in {THIN_REUSABLE_GATE_PATH, THIN_REUSABLE_PR_OPS_PATH} and ((Path(r).stem in THIN_REUSABLE_SUPERSEDED_WORKFLOW_STEMS and not (Path(r).stem == "local-audit-request" and _is_non_auth_only_local_disp(t))) or _is_renamed_prt_dispatcher(t))):
         ov_msg = f"retained dispatcher workflow(s) ({', '.join(overlap_disp)}) overlap with {THIN_REUSABLE_PR_OPS_PATH}; reconcile or remove them before applying --to-thin-reusable"
         if mode == "apply": raise UpgradeError(ov_msg, config_valid=True)  # noqa: E701
         warnings.append(ov_msg)
     tools_dir, lane_cfg_dir = repo_root / "tools", repo_root / "tools" / "lane_configs"
-    if tools_dir.is_symlink():
-        warnings.append("tools/: symlinked tools directory; skipped obsolete tools/*.py pruning (fail closed)")
+    if tools_dir.is_symlink(): warnings.append("tools/: symlinked tools directory; skipped obsolete tools/*.py pruning (fail closed)")  # noqa: E701
     else:
         managed_tools = {p for p in (*THIN_REUSABLE_TOOL_MIRRORS, *(str(t) for t, *_ in getattr(init_mod, "PRODUCT_SUPPORT_FILES", ())), *(f"tools/lane_configs/{c.name}" for c in (sorted(lane_cfg_dir.glob("*.py")) if (not lane_cfg_dir.is_symlink() and lane_cfg_dir.is_dir()) else ()))) if not ((tp := repo_root / p).is_file() and not tp.is_symlink() and p.endswith(".py") and not _is_verified_code_mower_tool_mirror(p, tp.read_text(encoding="utf-8", errors="ignore"), pkg_root=pkg_root, source_root=source_root, init_mod=init_mod))}
         tool_refs, tool_scan_ok = _collect_retained_tool_references(repo_root, retained_workflows, managed_tool_paths=managed_tools)
@@ -5390,10 +5387,8 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
             target = repo_root / rel_tool
             if not (target.exists() or target.is_symlink()): continue  # noqa: E701
             if target.is_symlink() or not target.is_file(): _retain(rel_tool, "symlink or non-regular file; refused to delete", warn=True); continue  # noqa: E701, E702
-            try:
-                tool_bytes = target.read_bytes(); tool_text = tool_bytes.decode("utf-8")  # noqa: E702
-            except (OSError, UnicodeDecodeError):
-                _retain(rel_tool, "unreadable UTF-8 file; refused to delete", warn=True); continue  # noqa: E702
+            try: tool_bytes = target.read_bytes(); tool_text = tool_bytes.decode("utf-8")  # noqa: E701, E702
+            except (OSError, UnicodeDecodeError): _retain(rel_tool, "unreadable UTF-8 file; refused to delete", warn=True); continue  # noqa: E701, E702
             if ref_wfs := sorted(tool_refs.get(rel_tool, ())): _retain(rel_tool, f"referenced by retained workflow(s): {', '.join(ref_wfs)}")  # noqa: E701
             elif not can_prune_tools: _retain(rel_tool, "retained fail-closed because workflow/tool dependency scan was incomplete")  # noqa: E701
             elif _is_verified_code_mower_tool_mirror(rel_tool, tool_text, pkg_root=pkg_root, source_root=source_root, init_mod=init_mod): _remove(rel_tool, "obsolete Code Mower tools/*.py mirror unused by retained workflows", tool_bytes, len(tool_text.splitlines()))  # noqa: E701
@@ -5404,12 +5399,9 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
     removed_dirs = ["tools/lane_configs"] if (not tools_dir.is_symlink() and not lane_cfg_dir.is_symlink() and lane_cfg_dir.is_dir() and any(p.startswith("tools/lane_configs/") for p in files_removed) and all(f"tools/lane_configs/{c.name}" in files_removed for c in lane_cfg_dir.iterdir())) else []
     planned_files.sort(key=lambda item: item["path"]); files_written.sort(); files_removed.sort(); files_retained.sort()  # noqa: E702
     workflows_to_lint, lint_status = [(THIN_REUSABLE_GATE_PATH, rendered_gate), (THIN_REUSABLE_PR_OPS_PATH, rendered_pr_ops)], "skipped_by_flag"
-    if ref_warn := _verify_thin_reusable_ref(pinned_ref, caller_workflows=workflows_to_lint, require_verified=(mode == "apply" and bool(writes or removals))):
-        warnings.append(ref_warn)
+    if ref_warn := _verify_thin_reusable_ref(pinned_ref, caller_workflows=workflows_to_lint, require_verified=(mode == "apply" and bool(writes or removals))): warnings.append(ref_warn)  # noqa: E701
     if not no_actionlint:
-        try:
-            from . import workflow_actionlint as wf_lint
-            wf_lint.run_actionlint_on_workflows([wf_lint.GeneratedWorkflow(path=p, text=t) for p, t in workflows_to_lint]); lint_status = "passed"  # noqa: E702
+        try: from . import workflow_actionlint as wf_lint; wf_lint.run_actionlint_on_workflows([wf_lint.GeneratedWorkflow(path=p, text=t) for p, t in workflows_to_lint]); lint_status = "passed"  # noqa: E701, E702
         except ImportError: lint_status = "skipped_not_installed"  # noqa: E701
         except Exception as exc:
             if type(exc).__name__ == "WorkflowLintUnavailable": lint_status = "skipped_not_installed"  # noqa: E701
@@ -5429,9 +5421,7 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
             for rp, _, sha in removals: _chk_r(rp, sha).unlink(); applied_paths.append(rp)  # noqa: E701, E702
             for rel_d in removed_dirs:
                 with contextlib.suppress(OSError): (repo_root / rel_d).rmdir()  # noqa: E701
-        except (UpgradeError, OSError) as exc:
-            msg = f"{exc} (partial apply; already mutated: {', '.join(applied_paths)})" if applied_paths else str(exc)
-            raise (UpgradeError(msg, config_valid=True, actionlint=lint_status) if (applied_paths or not isinstance(exc, UpgradeError)) else exc) from exc
+        except (UpgradeError, OSError) as exc: raise (UpgradeError(f"{exc} (partial apply; already mutated: {', '.join(applied_paths)})", config_valid=True, actionlint=lint_status) if applied_paths else (exc if isinstance(exc, UpgradeError) else UpgradeError(str(exc), config_valid=True, actionlint=lint_status))) from exc  # noqa: E701
     check_bot_authors and warnings.extend(_check_upgrade_bot_authors(repo_root, loaded_cfg))
     has_changes = bool(files_written or files_removed)
     return {"schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "to_thin_reusable": True, "status": "drift" if (mode == "check" and has_changes) else "ok", "repo_root": str(repo_root), "profile": profile_id, "pin_ref": pinned_ref, "reusable_ref": pinned_ref, "has_local_cli_lanes": has_local_cli, "builders": [], "preserved_customizations": sorted({portable_config_path, *(r for r in THIN_REUSABLE_LOCAL_AUDIT_WORKFLOWS if r in files_retained)}), "preserved_overrides": [], "obsolete_managed_workflows": [], "files_written": files_written, "files_removed": files_removed, "files_retained": files_retained, "removed_dirs": removed_dirs, "net_workflow_reduction": net_reduction, "warnings": warnings, "summary": counts, "files": planned_files, "validation": {"config_valid": True, "actionlint": lint_status}}, (EXIT_DRIFT if (mode == "check" and has_changes) else EXIT_OK)
