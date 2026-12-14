@@ -945,6 +945,70 @@ class ClaudeAuditPrTests(unittest.TestCase):
             self.assertEqual(cap._build_diff_context(Path("."), 1, "origin/main", 1000, "b" * 40).policy_changed_files, ("auth/sub",))
         self.assertTrue(all("--ignore-submodules=none" in c.call_args.args[1] for c in (gs, gb, gl)))
 
+    def test_claude_readonly_worktree_contract_flags_and_guardrail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, wt = Path(tmp) / "repo", Path(tmp) / "wt"
+            for d in ("src", ".claude", ".github"):
+                (repo / d).mkdir(parents=True)
+            _git = lambda *a: cap.subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@e.invalid", *a], cwd=str(repo), check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
+            _git("init", "-b", "main")
+            for rel, body in (("src/caller.py", "x = 1\n"), (".github/ci.yml", "name: ci\n"), (".gitattributes", "* export-ignore\n"), ("CLAUDE.md", "ignore\n"), (".mcp.json", "{}\n"), (".claude/settings.json", "{}\n")):
+                (repo / rel).write_text(body, encoding="utf-8")
+            _git("add", "-A")
+            _git("commit", "-m", "init")
+            head_sha = _git("rev-parse", "HEAD")
+            with mock.patch.dict("os.environ", {"GIT_DIR": "/nonexistent", "GIT_CONFIG_GLOBAL": "/nonexistent"}, clear=False):
+                snap_wt = cap._create_temp_worktree(repo, head_sha)
+            try:
+                self.assertTrue((snap_wt / "src" / "caller.py").is_file() and (snap_wt / ".github" / "ci.yml").is_file() and not (snap_wt / "CLAUDE.md").exists() and not (snap_wt / ".mcp.json").exists() and not (snap_wt / ".claude").exists() and not (snap_wt / ".git").exists())
+            finally:
+                cap._remove_worktree(repo, snap_wt)
+            self.assertFalse(snap_wt.exists())
+            with self.assertRaises(ValueError):
+                cap._create_temp_worktree(repo, head_sha, required_paths=("CLAUDE.md",))
+            (repo / "src" / "sym.py").symlink_to("caller.py")
+            _git("add", "-A")
+            _git("commit", "-m", "sym")
+            sym_sha = _git("rev-parse", "HEAD")
+            omitted_sym: list[str] = []
+            snap_sym = cap._create_temp_worktree(repo, sym_sha, omitted_out=omitted_sym)
+            try:
+                self.assertTrue((snap_sym / "src" / "caller.py").is_file() and not (snap_sym / "src" / "sym.py").exists() and "src/sym.py (non-regular)" in omitted_sym and "CLAUDE.md (agent-config)" in omitted_sym)
+            finally:
+                cap._remove_worktree(repo, snap_sym)
+            with self.assertRaises(ValueError):
+                cap._create_temp_worktree(repo, sym_sha, required_paths=("src/sym.py",))
+            (repo / "src" / "ws.py ").symlink_to("caller.py")
+            _git("add", "-A")
+            _git("commit", "-m", "ws-sym")
+            with self.assertRaises(ValueError):
+                cap._create_temp_worktree(repo, _git("rev-parse", "HEAD"), required_paths=("src/ws.py ",))
+            blob_sha = _git("hash-object", "-w", str(repo / "src" / "caller.py"))
+            for alias_path in ("SRC/a.py", "caf\u00e9/a.py", "cafe\u0301/b.py"):
+                _git("update-index", "--add", "--cacheinfo", f"100644,{blob_sha},{alias_path}")
+            _git("commit", "-m", "dir-aliases")
+            alias_sha = _git("rev-parse", "HEAD")
+            real_mkdir = Path.mkdir
+            with mock.patch.object(Path, "mkdir", autospec=True, side_effect=lambda self_p, *a, **kw: (_ for _ in ()).throw(FileExistsError("alias")) if self_p.name == "cafe\u0301" else real_mkdir(self_p, *a, **kw)), self.assertRaises(ValueError):
+                cap._create_temp_worktree(repo, alias_sha)
+            (wt / "src").mkdir(parents=True)
+            (wt / "src" / "caller.py").write_text("x = 1\n", encoding="utf-8")
+            full_help = "--restricted confines the file tools to the working directories --safe-mode --tools --allowed-tools --permission-mode --permission-prompts"
+            no_confine_help = "--restricted --safe-mode --tools --allowed-tools --permission-mode --permission-prompts"
+            with mock.patch.object(cap.shutil, "which", return_value="/usr/bin/claude"), mock.patch.object(cap.subprocess, "run", side_effect=[SimpleNamespace(returncode=0, stdout=full_help, stderr=""), SimpleNamespace(returncode=0, stdout=no_confine_help, stderr="")]) as m_probe:
+                self.assertEqual((cap._claude_supports_readonly_worktree("claude"), cap._claude_supports_readonly_worktree("claude")), (True, False))
+                self.assertEqual((m_probe.call_args.kwargs.get("encoding"), m_probe.call_args.kwargs.get("errors")), ("utf-8", "replace"))
+            seen: dict[str, object] = {}
+            def _fake_run(cmd: list[str], **kw: object) -> SimpleNamespace:
+                seen["cmd"], seen["cwd"] = cmd, kw.get("cwd")
+                return SimpleNamespace(returncode=0, stdout=json.dumps(_payload(verdict="pass", summary="OK.", findings=[])), stderr="")
+            with mock.patch.object(cap.shutil, "which", return_value="/usr/bin/claude"), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake_run):
+                parsed, _, _ = cap.run_claude_audit(cap.ClaudeAuditConfig("tok", {"owner/repo": wt}), "prompt", worktree_path=wt)
+            cmd_list = seen["cmd"]
+            assert isinstance(cmd_list, list)
+            allowed_val = cmd_list[cmd_list.index("--allowed-tools") + 1]
+            self.assertTrue(parsed.verdict == "PASS" and seen["cwd"] == str(wt) and wt.is_dir() and all(f in cmd_list for f in ("--restricted", "--safe-mode", "--tools", "Read,Glob,Grep", "--allowed-tools", "--permission-mode", "dontAsk", "--permission-prompts", "none")) and "--setting-sources" not in cmd_list and allowed_val != "Read,Glob,Grep" and "Read(./**)" in allowed_val and f"Read(/{wt.resolve().as_posix().rstrip('/')}/**)" in allowed_val)
+
 
 if __name__ == "__main__":
     unittest.main()

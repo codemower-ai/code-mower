@@ -1108,6 +1108,7 @@ def _review_prompt(
     decision_registry_text: str = "",
     delta_context_text: str = "",
     delta_prompt_section: str = "",
+    omitted_snapshot_count: int = 0,
     private_evidence_text: str = "",
     blocker_severities: Optional[Iterable[str]] = None,
 ) -> str:
@@ -1169,10 +1170,15 @@ def _review_prompt(
         )
     if delta_prompt_section.strip():
         delta_begin, delta_end = f"----- BEGIN DELTA FIX-ROUND REVIEW [{nonce}] -----", f"----- END DELTA FIX-ROUND REVIEW [{nonce}] -----"
+        omitted_notice = (
+            f"Trusted snapshot notice: {omitted_snapshot_count} non-regular or agent-config path(s) were intentionally omitted from the read-only snapshot (see `### Omitted Read-Only Snapshot Paths` inside the untrusted data section below); do not treat them as deleted or missing from Git, and do not return verdict \"pass\" (mark `UNVERIFIED: <finding_id>`) if inspecting an omitted path is required to verify a prior blocker or potential regression.\n\n"
+            if omitted_snapshot_count > 0 else "\n"
+        )
         return (
             "You are Claude Audit, an automated code-review lane running a sound delta-only fix-round audit.\n\n"
-            f"Do not execute code. Verdict policy: {policy_text}. Verify whether each prior blocking finding is resolved and review ONLY the fix-round delta for regressions or newly introduced {blocking_slash} defects. {advisory_note}\n"
-            f'If all prior blocking findings are resolved and the delta introduces no {blocking_slash} regressions, return verdict "pass".\n\n'
+            f"Do not execute code. Verdict policy: {policy_text}. Verify whether each prior blocking finding is resolved and review ONLY the fix-round delta and affected callers/callees in the read-only PR snapshot for regressions or newly introduced {blocking_slash} defects (anchor every blocking finding to the responsible changed file in the PR diff, naming any affected unchanged callers/callees in `detail`). {advisory_note}\n"
+            f'Required trusted disposition contract: inside the JSON `summary` field, include a Markdown heading `## Prior Blocker Dispositions` followed by one unindented line per prior blocking Finding ID (`RESOLVED: <finding_id>`, `STILL_OPEN: <finding_id>`, or `UNVERIFIED: <finding_id>`). Return verdict "pass" ONLY when every prior blocking Finding ID is marked `RESOLVED: <finding_id>` under `## Prior Blocker Dispositions` and the delta introduces no {blocking_slash} regressions.\n'
+            f"{omitted_notice}"
             "Independence guard: Claude audit is for non-Claude PRs. The wrapper refuses claude/* branches by default; if this prompt nevertheless describes a Claude-authored PR, report that limitation instead of self-approving.\n\n"
             f"Return only the structured JSON object required by the provided schema.\n{doctrine_block}\n{plan_context_block}\n{decision_registry_block}\n{private_evidence_text}\n\n"
             f"Repository: {repo}\nPull request: #{pr_number}\nTitle: {safe_title}\nHead SHA: {head_sha}\nHead branch: {safe_branch_name}\nBase ref: {base_ref}\n\n"
@@ -1367,11 +1373,38 @@ def _extract_structured_output(
     )
 
 
+CLAUDE_READONLY_WORKTREE_TOOLS = "Read,Glob,Grep"
+CLAUDE_READONLY_WORKTREE_REQUIRED_HELP_FLAGS = ("--restricted", "--safe-mode", "--tools", "--allowed-tools", "--permission-mode", "--permission-prompts")
+CLAUDE_RESTRICTED_CONFINEMENT_HELP_SENTINEL = "confines the file tools to the working directories"
+def _create_temp_worktree(local_repo: Path, head_sha: str, *, required_paths: Tuple[str, ...] = (), omitted_out: Optional[List[str]] = None) -> Path:
+    tmp_root = Path(tempfile.mkdtemp(prefix="claude-audit-"))
+    wt = tmp_root / "wt"
+    try:
+        code_mower_delta_prompt.materialize_readonly_repo_snapshot(local_repo, head_sha.strip().lower(), wt, required_paths=required_paths, omitted_out=omitted_out)
+    except Exception:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+        raise
+    return wt
+def _remove_worktree(local_repo: Path, worktree_path: Path) -> None:
+    shutil.rmtree(worktree_path.parent if (worktree_path.name == "wt" and worktree_path.parent.name.startswith("claude-audit-")) else worktree_path, ignore_errors=True)
+def _claude_supports_readonly_worktree(claude_cli_path: str) -> bool:
+    resolved_cli = shutil.which(claude_cli_path) or (str(Path(claude_cli_path).expanduser().resolve()) if Path(claude_cli_path).expanduser().exists() else None)
+    if resolved_cli is None:
+        return False
+    try:
+        completed = subprocess.run([str(Path(resolved_cli).expanduser().resolve()), "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, env=_claude_env(), check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    help_text = f"{completed.stdout}\n{completed.stderr}"
+    return completed.returncode == 0 and all(f in help_text for f in CLAUDE_READONLY_WORKTREE_REQUIRED_HELP_FLAGS) and CLAUDE_RESTRICTED_CONFINEMENT_HELP_SENTINEL in " ".join(help_text.split()).lower()
+
+
 def run_claude_audit(
     config: ClaudeAuditConfig,
     prompt: str,
     *,
     worktree_roots: Tuple[str, ...] = (),
+    worktree_path: Optional[Path] = None,
 ) -> Tuple[ClaudeVerdict, str, str]:
     max_budget_usd = str(config.max_budget_usd or DEFAULT_MAX_BUDGET_USD)
     resolved_cli = shutil.which(config.claude_cli_path)
@@ -1408,7 +1441,12 @@ def run_claude_audit(
         "--json-schema",
         json.dumps(CLAUDE_VERDICT_SCHEMA, separators=(",", ":")),
     ]
-    tmp_dir = Path(tempfile.mkdtemp(prefix="claude-audit-"))
+    if worktree_path is not None:
+        wt_posix = worktree_path.resolve().as_posix().rstrip("/")
+        scoped_allowed_tools = ",".join((f"{t}({p})" for p in ("./**", f"/{wt_posix}/**") for t in ("Read", "Glob", "Grep")))
+        command = [resolved_cli, "--print", "--output-format", "json", "--no-session-persistence", "--restricted", "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--tools", CLAUDE_READONLY_WORKTREE_TOOLS, "--allowed-tools", scoped_allowed_tools, "--permission-mode", "dontAsk", "--permission-prompts", "none", "--model", config.model, "--max-budget-usd", max_budget_usd, "--json-schema", json.dumps(CLAUDE_VERDICT_SCHEMA, separators=(",", ":"))]
+    tmp_dir = Path(tempfile.mkdtemp(prefix="claude-audit-")) if worktree_path is None else None
+    run_cwd = str(worktree_path if worktree_path is not None else tmp_dir)
     try:
         try:
             result = run_subprocess_with_progress(
@@ -1416,7 +1454,7 @@ def run_claude_audit(
                 progress=config.progress or AuditProgress("claude-audit"),
                 phase="claude-cli",
                 run=subprocess.run,
-                cwd=str(tmp_dir),
+                cwd=run_cwd,
                 input=prompt,
                 text=True,
                 capture_output=True,
@@ -1430,7 +1468,8 @@ def run_claude_audit(
                 _timeout_output(exc.stderr),
             )
     finally:
-        shutil.rmtree(str(tmp_dir), ignore_errors=True)
+        if tmp_dir is not None:
+            shutil.rmtree(str(tmp_dir), ignore_errors=True)
 
     if result.returncode != 0:
         return (
@@ -1438,12 +1477,13 @@ def run_claude_audit(
             result.stdout,
             result.stderr,
         )
+    effective_roots = tuple(dict.fromkeys((*worktree_roots, *config.worktree_roots, *((str(worktree_path),) if worktree_path is not None else ()))))
     return (
         _extract_structured_output(
             result.stdout,
             policy_profile=config.policy_profile,
             blocker_severities=config.blocker_severities,
-            worktree_roots=worktree_roots or config.worktree_roots,
+            worktree_roots=effective_roots,
         ),
         result.stdout,
         result.stderr,
@@ -1830,7 +1870,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 local_repo=local_repo, lane="claude", base_sha=config.base_ref, head_sha=head_sha_start, policy_digest=current_policy_digest,
                 blocker_severities=effective_blockers, trusted_authors=reviewer_accounts, require_publication_marker=(config.publication == "workflow" and config.merge_authority),
                 attest_actions_comment=lambda c, env: code_mower_delta_prompt.attest_prior_actions_comment(repo=repo, pr_number=pr_number, comment=c, prior_envelope=env, token=config.github_token, require_publication_marker=(config.publication == "workflow" and config.merge_authority)),
-                worktree_read_access=False,
+                worktree_read_access=_claude_supports_readonly_worktree(config.claude_cli_path),
                 output_format="json",
                 max_delta_bytes=diff_context.hard_limit_bytes,
                 verdict_archive_dir=code_mower_delta_prompt.default_verdict_archive_dir(),
@@ -1838,11 +1878,77 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 pr_number=pr_number,
             )
         )
-        print(f"  delta review mode: {delta_plan.mode} ({delta_plan.reason_code}: {delta_plan.reason})", file=sys.stderr, flush=True)
+        delta_ran_successfully, prior_blockers_fallback = False, ""
+        if delta_plan.is_delta:
+            required_snap_paths = tuple(dict.fromkeys((*delta_plan.delta_changed_files, *delta_plan.supplied_context_paths, *(f.file for f in delta_plan.prior_findings if f.file))))
+            prior_blockers_text = "\n".join(f"- [{f.severity}] `{f.finding_id}` -- `{f.file}:{f.line}` -- {f.title}" + (f"\n  Detail: {f.detail}" if f.detail else "") for f in delta_plan.prior_findings)
+            delta_worktree_path, omitted_snap_paths = None, []
+            try:
+                try:
+                    delta_worktree_path = _create_temp_worktree(local_repo, head_sha_start, required_paths=required_snap_paths, omitted_out=omitted_snap_paths)
+                except Exception:
+                    prior_blockers_fallback = prior_blockers_text
+                    delta_plan = code_mower_delta_prompt.full_fallback_plan(reason_code="DELTA_WORKTREE_UNAVAILABLE", reason="could not create sanitized read-only PR snapshot for Claude delta review; running full audit", lane="claude", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
+                if delta_plan.is_delta and delta_worktree_path is not None and omitted_snap_paths:
+                    omitted_clean = [code_mower_delta_prompt._sanitize_inline_path(p) for p in omitted_snap_paths]
+                    omitted_block = "\n".join(f"- `{c}`" for c in omitted_clean)
+                    if omitted_clean != omitted_snap_paths or len(omitted_block.encode("utf-8")) > 8000:
+                        prior_blockers_fallback = prior_blockers_text
+                        delta_plan = code_mower_delta_prompt.full_fallback_plan(reason_code="DELTA_WORKTREE_UNAVAILABLE", reason="omitted read-only snapshot path inventory could not be represented verbatim within prompt budget; running full audit", lane="claude", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
+                if delta_plan.is_delta and delta_worktree_path is not None:
+                    print(f"  delta review mode: {delta_plan.mode} ({delta_plan.reason_code}: {delta_plan.reason})", file=sys.stderr, flush=True)
+                    delta_section_text = delta_plan.prompt_section if not omitted_snap_paths else f"{delta_plan.prompt_section.rstrip()}\n\n### Omitted Read-Only Snapshot Paths\nThe sanitized read-only PR snapshot intentionally excluded these non-regular or agent-config paths (not missing from Git):\n{omitted_block}\n"
+                    delta_base_prompt = attempt_prompt = _review_prompt(repo=repo, pr_number=pr_number, head_sha=head_sha_start, base_ref=config.base_ref, branch_name=branch_name, title=title, diff_stat=diff_context.stat, diff_text=diff_context.diff, was_truncated=diff_context.was_truncated, diff_diagnostics=diff_context.diagnostics(), review_doctrine=review_doctrine, plan_context_text=plan_text, decision_registry_text=decision_registry_context, delta_context_text="", delta_prompt_section=delta_section_text, omitted_snapshot_count=len(omitted_snap_paths), private_evidence_text=private_context.text if private_context is not None else "", blocker_severities=effective_blockers)
+                    delta_allowed = tuple(dict.fromkeys((*diff_context.changed_files, *delta_plan.delta_changed_files, *delta_plan.supplied_context_paths, *(f.file for f in delta_plan.prior_findings if f.file))))
+                    t0 = time.time()
+                    for attempt in range(1, MAX_CLAUDE_AUDIT_ATTEMPTS + 1):
+                        try:
+                            cand, claude_stdout, claude_stderr = run_claude_audit(config, attempt_prompt, worktree_path=delta_worktree_path)
+                        except OSError as exc:
+                            if isinstance(exc, FileNotFoundError):
+                                raise
+                            cand, claude_stdout, claude_stderr = _unknown_structured_verdict(f"Claude delta launch failed: {exc}"), "", str(exc)
+                        cand = code_mower_config.apply_blocker_severities_to_verdict(cand, config.blocker_severities, policy_profile=effective_policy_profile)
+                        parsed, guardrail_reason = _apply_claude_verdict_guardrails(cand, delta_allowed)
+                        final_fixture_reason = _fixture_structured_quarantine_reason(cand)
+                        raw_output_attempts.append({"attempt": len(raw_output_attempts) + 1, "stdout": claude_stdout, "stderr": claude_stderr, "verdict": cand.verdict, "guardrail_rejection": guardrail_reason, "max_budget_usd": config.max_budget_usd})
+                        if cand.verdict == "UNKNOWN" and not budget_was_explicit and _claude_cli_budget_exhausted(claude_stdout, claude_stderr) and attempt < MAX_CLAUDE_AUDIT_ATTEMPTS and (raised_budget := code_mower_audit_limits.next_audit_budget_usd(str(config.max_budget_usd or DEFAULT_MAX_BUDGET_USD))) != config.max_budget_usd:
+                            config = replace(config, max_budget_usd=raised_budget)
+                            continue
+                        if guardrail_reason and attempt < MAX_CLAUDE_AUDIT_ATTEMPTS:
+                            attempt_prompt = _guardrail_retry_prompt(delta_base_prompt, guardrail_reason, delta_allowed, blocker_severities=effective_blockers)
+                            continue
+                        break
+                    prior_hard_ids = [f.finding_id for f in delta_plan.prior_findings if f.severity in ("P0", "P1")]
+                    prior_p2_ids = [f.finding_id for f in delta_plan.prior_findings if f.severity not in ("P0", "P1")]
+                    published_open_ids = {str(_normalize_structured_finding(item, lane="claude", roots=(str(local_repo), str(delta_worktree_path))).get("finding_id") or "") for item in parsed.findings if isinstance(item, dict) and str(item.get("severity") or "").upper() in effective_blockers}
+                    disp_missing = (
+                        (parsed.verdict == "PASS" and not code_mower_delta_prompt.verify_prior_blocker_dispositions(parsed.summary, [f.finding_id for f in delta_plan.prior_findings]))
+                        or (parsed.verdict == "BLOCKED" and parsed.p0_count == 0 and parsed.p1_count == 0 and bool(delta_plan.prior_findings) and not code_mower_delta_prompt.verify_prior_blocker_dispositions(parsed.summary, prior_hard_ids, allowed_still_open_ids=prior_p2_ids, published_still_open_ids=published_open_ids))
+                    )
+                    if parsed.verdict == "UNKNOWN" or disp_missing:
+                        fb_code, fb_reason = (
+                            ("DELTA_EXECUTION_FAILED", "delta Claude invocation returned UNKNOWN; re-ran full audit")
+                            if parsed.verdict == "UNKNOWN" else
+                            ("DELTA_DISPOSITION_INCOMPLETE", "delta review returned PASS without explicit RESOLVED disposition for every prior blocking finding; re-ran full audit" if parsed.verdict == "PASS" else "delta review returned P2-only BLOCKED without complete prior blocker dispositions (every prior P0/P1 RESOLVED and every prior P2 RESOLVED or STILL_OPEN); re-ran full audit")
+                        )
+                        print(f"  {fb_reason}; falling back to full Claude review", file=sys.stderr, flush=True)
+                        prior_blockers_fallback = prior_blockers_text
+                        delta_plan = code_mower_delta_prompt.full_fallback_plan(reason_code=fb_code, reason=fb_reason, lane="claude", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
+                    else:
+                        delta_ran_successfully = True
+                        print(f"  claude audit completed in {time.time() - t0:.0f}s", file=sys.stderr, flush=True)
+            finally:
+                if delta_worktree_path is not None:
+                    _remove_worktree(local_repo, delta_worktree_path)
+        if not delta_ran_successfully:
+            print(f"  delta review mode: {delta_plan.mode} ({delta_plan.reason_code}: {delta_plan.reason})", file=sys.stderr, flush=True)
 
-        if diff_context.was_truncated and not delta_plan.is_delta:
+        if delta_ran_successfully:
+            pass
+        elif diff_context.was_truncated:
             unknown_reason = _diff_truncation_unknown_reason(diff_context)
-            parsed = _unknown_structured_verdict(unknown_reason)
+            parsed, final_fixture_reason, claude_stdout, claude_stderr = _unknown_structured_verdict(unknown_reason), None, "", ""
             print(
                 "  diff truncated by wrapper; emitting UNKNOWN instead of "
                 "asking Claude to review incomplete input",
@@ -1855,8 +1961,10 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                     repo, pr_number, local_repo=local_repo, head_sha=head_sha_start,
                     token=config.github_token, trusted_authors=reviewer_accounts,
                 )
-                if (config.include_delta_context and not delta_plan.is_delta) else ""
+                if config.include_delta_context else ""
             )
+            if prior_blockers_fallback:
+                delta_context = f"### Verified Prior Blocking Findings (Unverified in Delta Pass)\n{prior_blockers_fallback}" + (f"\n\n{delta_context}" if delta_context.strip() else "")
             if delta_context.strip():
                 print("  delta context: included", file=sys.stderr, flush=True)
 
@@ -1875,16 +1983,12 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 plan_context_text=plan_text,
                 decision_registry_text=decision_registry_context,
                 delta_context_text=delta_context,
-                delta_prompt_section=delta_plan.prompt_section,
+                delta_prompt_section="",
                 private_evidence_text=private_context.text if private_context is not None else "",
                 blocker_severities=effective_blockers,
             )
 
-            allowed_finding_files = (
-                tuple(dict.fromkeys((*diff_context.changed_files, *delta_plan.delta_changed_files, *delta_plan.supplied_context_paths)))
-                if delta_plan.is_delta and (delta_plan.delta_changed_files or delta_plan.supplied_context_paths)
-                else diff_context.changed_files
-            )
+            allowed_finding_files = diff_context.changed_files
             attempt_prompt = prompt
             t0 = time.time()
             for attempt in range(1, MAX_CLAUDE_AUDIT_ATTEMPTS + 1):
@@ -1904,7 +2008,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 final_fixture_reason = _fixture_structured_quarantine_reason(parsed_candidate)
                 raw_output_attempts.append(
                     {
-                        "attempt": attempt,
+                        "attempt": len(raw_output_attempts) + 1,
                         "stdout": attempt_stdout,
                         "stderr": attempt_stderr,
                         "verdict": parsed_candidate.verdict,
