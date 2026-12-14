@@ -21,12 +21,13 @@ from code_mower.audit_labeler_lib import lineage_identity
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "e818a3b639dfe903bdc16aff3674af98a5a08233"
 # #1206 adds pure commit-trailer (`CODE_MOWER_BUILDER:<vendor>`) extraction and
-# monotonic contributor-lane resolution to the pure contract, and #1229 extends
-# `extract_commit_builder_trailers()` to walk backward across separated standard
-# git trailer paragraphs (`Co-Authored-By:`, `Signed-off-by:`, etc.), so both
-# mirrors of that file move together to the digest below while preserving all
-# prior #963 / #1020 handoff, continuation, and creation semantics verbatim.
-CORE_HASH = "dafb60d035a839b1ea3fb87fb93593a07c8369675adc2cd92086ba97f668106c"
+# monotonic contributor-lane resolution to the pure contract, #1229 extends
+# `extract_commit_builder_trailers()` across trailing standard git footer blocks,
+# #1247 restricts matching strictly to the trailing trailer block (ignoring body
+# prose), and #1291 adds vendor-family-aware `admit()` parity, so both mirrors
+# move together to the digest below while preserving all prior handoff,
+# continuation, and creation semantics verbatim.
+CORE_HASH = "be2ac710cc61321fea554430dd7fa1260e0573b4b7e5a8a8448212a574af5ff8"
 ASSETS = ("workflows/builder-lineage-producer.yml.j2", "lanes/lineage-producer.sh")
 
 

@@ -13,6 +13,7 @@ from typing import Any, Mapping
 
 from . import antigravity_cli_audit_pr
 from . import local_llm_profiles
+from . import vendor_families
 
 
 @dataclass(frozen=True)
@@ -42,9 +43,16 @@ class ProviderLane:
     provider_config: Mapping[str, Any] = field(default_factory=dict)
     product: str | None = None
     transport: str | None = None
+    vendor_family: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provider_config", _freeze_mapping(self.provider_config))
+        if self.vendor_family is None:
+            resolved = (
+                vendor_families.resolve_vendor_family(self.lane_id)
+                or vendor_families.resolve_vendor_family(self.provider)
+            )
+            object.__setattr__(self, "vendor_family", resolved)
 
     @property
     def is_paid_optional(self) -> bool:
@@ -331,7 +339,7 @@ REFERENCE_PROVIDERS: dict[str, ProviderLane] = {
         trigger_policy="manual",
         spend_policy="paid",
         provider_config={
-            "bot_authors": ("cursor[bot]", "cursor"),
+            "bot_authors": vendor_families.GROK_BUILD_BOT_AUTHORS,
             "bot_authors_env": "CURSOR_CLOUD_AGENT_BOT_AUTHORS",
             # Real builder trigger contract: the `@cursor` mention dispatch
             # comment (see docs/lanes/cursor.md and the dispatch-lanes
@@ -344,8 +352,8 @@ REFERENCE_PROVIDERS: dict[str, ProviderLane] = {
             "role": "builder",
             "capability": "work_order_execution",
             "status": (
-                "hosted async builder with release qualification capability; "
-                "can execute work orders and package-install campaigns"
+                "hosted async builder for Grok Build (formerly Cursor) with release "
+                "qualification capability; can execute work orders and package-install campaigns"
             ),
         },
     ),
@@ -368,14 +376,14 @@ REFERENCE_PROVIDERS: dict[str, ProviderLane] = {
         trigger_policy="manual",
         spend_policy="paid",
         provider_config={
-            "bot_authors": ("cursor[bot]", "cursor"),
+            "bot_authors": vendor_families.GROK_BUILD_BOT_AUTHORS,
             "bot_authors_env": "CURSOR_BUGBOT_BOT_AUTHORS",
             "trigger_comments": ("bugbot run", "@cursor review"),
             "rules_file": ".cursor/BUGBOT.md",
             "role": "reviewer",
             "capability": "code_review",
             "status": (
-                "manual informational review lane; Grok Bot and BugBot are "
+                "manual informational review lane for Grok Build (formerly Cursor) BugBot; "
                 "review surfaces only and cannot execute package-install campaigns"
             ),
         },

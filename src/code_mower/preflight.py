@@ -36,6 +36,7 @@ from . import gemini_cli_audit_pr
 from . import policy_profiles
 from . import pr_budget
 from . import prompts as review_prompts
+from . import vendor_families
 from .builder_lineage import extract_commit_builder_trailers
 from .claude_cli_environment import clean_claude_cli_env
 from .decisions import AUDIT_FINDINGS_SCHEMA, stable_finding_id
@@ -55,51 +56,26 @@ MAX_RUNNER_OUTPUT_BYTES = 2 * 1024 * 1024
 EXIT_PASS, EXIT_BLOCKED, EXIT_ERROR = 0, 1, 2
 DEFAULT_AUTO_LANES = ("codex", "claude")
 SUPPORTED_LANES = ("codex", "claude", "antigravity")
-LANE_VENDOR_FAMILY: dict[str, str] = {"codex": "openai", "claude": "anthropic", "antigravity": "google"}
+LANE_VENDOR_FAMILY: dict[str, str] = {
+    lane: fam for lane in SUPPORTED_LANES if (fam := vendor_families.resolve_vendor_family(lane)) is not None
+}
 FAIL_ON_RANKS: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
 SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_~.-]{0,199}$")
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SCRUBBED_ENV_KEYS = ("GITHUB_TOKEN", "GH_TOKEN", "DISPATCH_TOKEN", "CODE_MOWER_CLOUD_TOKEN")
 
+
 def _canonical_token(raw: str) -> str:
-    return raw.strip().lower().replace("_", "-").replace(" ", "-")
+    return vendor_families.normalize_vendor_token(raw)
 
 
-_CANONICAL_LANE_FAMILIES: dict[str, tuple[str, str]] = {
-    "codex": ("codex", "openai"),
-    "claude-audit": ("claude", "anthropic"),
-    "claude-review": ("claude", "anthropic"),
-    "antigravity-cli": ("antigravity", "google"),
-    "muse-cli": ("muse", "muse"),
-    "cursor-cloud-agent": ("cursor", "cursor"),
-    "cursor-bugbot": ("cursor", "cursor"),
-    "grok-build": ("grok-bot", "xai"),
-    "devin": ("devin", "cognition"),
-    "devin-cli": ("devin", "cognition"),
-}
-_EXTRA_PROVIDER_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("codex", "openai", ("codex-cli", "codex-audit", "openai", "openai-codex", "gpt", "chatgpt")),
-    ("claude", "anthropic", ("claude-cli", "anthropic")),
-    ("antigravity", "google", ("antigravity-audit", "google")),
-    ("gemini", "google", ("gemini", "gemini-cli", "gemini-audit", "google-gemini")),
-    ("cursor", "cursor", ("cursor-agent",)),
-    ("devin", "cognition", ("devin-audit", "cognition")),
-    ("grok-bot", "xai", ("xai",)),
-    ("muse", "muse", ("muse-audit",)),
-    ("hermes", "hermes", ("hermes", "hermes-cli", "hermes-audit")),
-    ("human", "human", ("human", "operator")),
-)
 PROVIDER_ALIASES: dict[str, tuple[str, str]] = {
     **{
-        _canonical_token(alias): _CANONICAL_LANE_FAMILIES[_canonical_token(target)]
+        _canonical_token(alias): resolved
         for alias, target in PROVIDER_ALIAS_MAP.items()
-        if _canonical_token(target) in _CANONICAL_LANE_FAMILIES
+        if (resolved := vendor_families.resolve_preflight_vendor(target)) is not None
     },
-    **{
-        alias: (provider, family)
-        for provider, family, aliases in _EXTRA_PROVIDER_GROUPS
-        for alias in aliases
-    },
+    **dict(vendor_families.PREFLIGHT_PROVIDERS),
 }
 LANE_ALIASES: dict[str, str] = {
     "auto": "auto",

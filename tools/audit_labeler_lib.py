@@ -37,6 +37,14 @@ else:  # pragma: no cover - direct helper execution
     import context_review as code_mower_context_review  # type: ignore
     import builder_lineage as lineage_core  # type: ignore
 
+try:
+    if __package__:
+        from . import vendor_families as code_mower_vendor_families
+    else:  # pragma: no cover - direct helper execution
+        import vendor_families as code_mower_vendor_families  # type: ignore
+except ImportError:  # pragma: no cover - standalone tools/ fallback
+    code_mower_vendor_families = None  # type: ignore
+
 
 # GitHub documents a 65,536-character issue-comment body ceiling. Four-byte
 # UTF-8 makes one legal body at most 256 KiB before its REST metadata. Keep a
@@ -92,19 +100,38 @@ def decode_github_response(raw: str | bytes, *, maximum_bytes: int = GITHUB_COMM
         raise CommentHistoryError("GitHub response is not valid unique-key JSON") from None
 
 
+def _canonical_author_lane(lane: object) -> Any:
+    if not isinstance(lane, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", lane.strip().lower()):
+        return lane
+    if code_mower_vendor_families is not None:
+        return code_mower_vendor_families.canonicalize_lane_alias(lane)
+    stripped = lane.strip().lower()
+    mapped = lineage_core._CANONICAL_LANES.get(re.sub(r"_+", "-", stripped))
+    return mapped if mapped is not None else stripped
+
+
+def _same_vendor_family(left: object, right: object) -> bool:
+    if code_mower_vendor_families is not None:
+        return code_mower_vendor_families.same_vendor_family(left, right)
+    if not (isinstance(left, str) and isinstance(right, str)):
+        return False
+    lt, rt = re.sub(r"[\s_]+", "-", left.strip().lower()), re.sub(r"[\s_]+", "-", right.strip().lower())
+    lf, rf = lineage_core._vendor_family(lt), lineage_core._vendor_family(rt)
+    return bool(lt and rt) and (lt == rt or (lf is not None and lf != "human" and lf == rf))
+
+
 def lineage_identity(config):
     raw = config.get("builder_identity", {})
     if not isinstance(raw, dict):
         raise lineage_core.ContractError("Malformed builder identity configuration")
     if set(raw) - {"labels", "authors", "branch_prefixes", "trailers", "fix_round_mentions"}:
         raise lineage_core.ContractError("Unknown builder identity fields")
-    aliases = {"grok-bot": "cursor", "claude_audit": "claude", "devin_cli": "devin"}
     value = {"enabled": config.get("merge_authority_excludes_author", True)}
     for section in ("labels", "authors", "branch_prefixes"):
         mapping = raw.get(section, {})
         if not isinstance(mapping, dict):
             raise lineage_core.ContractError("Malformed identity mapping")
-        value[section] = {key: aliases.get(lane, lane) for key, lane in mapping.items()}
+        value[section] = {key: _canonical_author_lane(lane) for key, lane in mapping.items()}
     trailers = raw.get("trailers", {})
     if not isinstance(trailers, dict):
         raise lineage_core.ContractError("Malformed identity mapping")
@@ -113,11 +140,7 @@ def lineage_identity(config):
         if not isinstance(raw_key, str) or (match := lineage_core._BUILDER_TRAILER_RE.match(raw_key.strip())) is None or not match.group(1):
             raise lineage_core.ContractError("Malformed builder trailer mapping")
         token = re.sub(r"[\s_]+", "-", match.group(1).strip().lower())
-        if isinstance(lane, str):
-            normalized_lane = lane.strip().lower()
-            target_lane = aliases.get(normalized_lane, normalized_lane)
-        else:
-            target_lane = lane
+        target_lane = _canonical_author_lane(lane)
         previous = parsed_trailers.get(token)
         if previous is not None and previous != target_lane:
             raise lineage_core.ContractError("Conflicting normalized trailers aliases")
@@ -556,10 +579,14 @@ def builder_identity_matches(
     if not bool(config.get("enabled")):
         return ()
     label_map = _string_mapping(config.get("labels"))
+    if any(_canonical_author_lane(label_map.get(k)) == "cursor" for k in ("builder:cursor", "builder:grok-bot")):
+        label_map.setdefault("builder:grok-build", "cursor")
     author_map = {
         key.lower(): value
         for key, value in _string_mapping(config.get("authors")).items()
     }
+    if any(_canonical_author_lane(author_map.get(k)) == "cursor" for k in ("cursor[bot]", "grok-bot[bot]")):
+        author_map.setdefault("grok-build[bot]", "cursor")
     matches: list[str] = []
 
     for label in labels:
@@ -591,10 +618,11 @@ def author_exclusion_reason(
     )
     if not matches:
         return None
-    if len(set(matches)) > 1:
+    canonical_matches = tuple(dict.fromkeys(_canonical_author_lane(item) for item in matches))
+    if len(canonical_matches) > 1:
         return "conflicting builder identity; skipping author-excluded label update"
-    builder_lane = matches[0]
-    if builder_lane == lane_name:
+    builder_lane = canonical_matches[0]
+    if _same_vendor_family(builder_lane, lane_name):
         return f"{lane_name} lane excluded for builder-authored PR"
     return None
 

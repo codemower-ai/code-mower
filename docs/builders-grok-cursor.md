@@ -1,25 +1,29 @@
-# Cursor Cloud Agent And Grok Bot Separation
+# Grok Build (formerly Cursor) And BugBot Separation
 
-Code Mower distinguishes between Cursor's hosted builder and review capabilities:
+Cursor rebranded to **Grok Build** under xAI. Code Mower unifies all Grok Build and legacy Cursor identifiers into the same `xai` vendor family for cross-vendor author-exclusion while keeping distinct transport/provider IDs and permanent backward compatibility for legacy `cursor*` / `grok-bot` identifiers:
 
-- `cursor_cloud_agent` is the hosted async builder/executor identity that can take work orders and execute package-install qualification campaigns.
-- `cursor_bugbot` (also known as Grok Bot or BugBot) is Cursor's review service and remains informational/manual; it cannot execute work orders.
+- `cursor_cloud_agent` is the hosted async builder/executor identity for Grok Build (formerly Cursor) that can take work orders and execute package-install qualification campaigns.
+- `cursor_bugbot` (also known as Grok Bot or BugBot) is the hosted review service and remains informational/manual; it cannot execute work orders.
 - `grok_build` is the local Grok Build CLI reviewer lane.
 
 This distinction matters:
 
 - `cursor_cloud_agent` has `role: builder` and `capability: work_order_execution`, qualifying it for release campaigns.
 - `cursor_bugbot` has `role: reviewer` and `capability: code_review`, excluding it from builder tasks.
+- All three (`cursor_cloud_agent`, `cursor_bugbot`, and `grok_build`) share the `xai` vendor family so a PR built by Grok Build (whether emitting `CODE_MOWER_BUILDER:grok-build`, `grok-build/`, `grok-build[bot]`, `builder:grok-build`, or legacy `cursor*` / `grok-bot` signals) can never be self-audited by `grok_build` or `cursor_bugbot`.
 
 ## Provider Aliases and Compatibility
 
-The provider alias map routes spellings to canonical identities:
+The provider alias map and canonical vendor-family registry route both Grok Build and permanent legacy `cursor*` spellings cleanly:
 
-- `cursor` → `cursor_cloud_agent` (builder)
-- `cursor_cloud_agent` → `cursor_cloud_agent` (builder)
-- `cursor_bugbot` → `cursor_bugbot` (reviewer)
-- `cursor_grok_bot` → `cursor_bugbot` (reviewer)
-- `grok_bot` → `cursor_bugbot` (reviewer)
+- `cursor` → `cursor_cloud_agent` (builder, `xai` vendor family; permanent legacy alias)
+- `cursor_cloud_agent` → `cursor_cloud_agent` (builder, `xai` vendor family)
+- `cursor_bugbot` → `cursor_bugbot` (reviewer, `xai` vendor family)
+- `cursor_grok_bot` → `cursor_bugbot` (reviewer, `xai` vendor family; legacy alias)
+- `grok_bot` → `cursor_bugbot` (reviewer, `xai` vendor family; legacy alias)
+- `grok` / `grok_build` → `grok_build` (local CLI lane, `xai` vendor family)
+
+Default provenance resolution recognizes `grok-build[bot]`, `grok-build/`, `builder:grok-build`, and `CODE_MOWER_BUILDER:grok-build` alongside permanent legacy `cursor[bot]`, `grok-bot[bot]`, `cursor/`, `builder:cursor`, `builder:grok-bot`, and `CODE_MOWER_BUILDER:cursor` aliases; configure `@Build` (or keep legacy `@cursor`) in `builder_identity.fix_round_mentions`.
 
 Historical `cursor_bugbot` campaigns created before v1.0.8 remain valid but are not accepted for new release qualification work. The separation preserves existing stored evidence through an explicit compatibility path without silently reinterpreting old data.
 
@@ -38,7 +42,7 @@ code-mower work-order draft \
   --output .code-mower/work-orders/example.md
 ```
 
-Give the work order to Cursor Cloud Agent. After it opens a PR, record source-free provenance:
+Give the work order to Grok Build (formerly Cursor Cloud Agent). After it opens a PR, record source-free provenance:
 
 ```bash
 code-mower builder record \
