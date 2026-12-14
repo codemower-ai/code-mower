@@ -1004,6 +1004,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/cloud_audit_lane.py",
+      "target": "src/code_mower/cloud_audit_lane.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/cloud_client/__init__.py",
       "target": "src/code_mower/cloud_client/__init__.py"
     },
@@ -2495,6 +2500,11 @@
     {
       "kind": "workflow",
       "source": "generated",
+      "target": "src/code_mower/templates/workflows/cloud-audit-ubuntu.yml.j2"
+    },
+    {
+      "kind": "workflow",
+      "source": "generated",
       "target": "src/code_mower/templates/workflows/code-mower-agent-pr-labeler.yml.j2"
     },
     {
@@ -2816,6 +2826,11 @@
       "kind": "template",
       "source": "src/code_mower/templates/workflows/builder-lineage-producer.yml.j2",
       "target": "templates/workflows/builder-lineage-producer.yml.j2"
+    },
+    {
+      "kind": "workflow",
+      "source": "generated",
+      "target": "templates/workflows/cloud-audit-ubuntu.yml.j2"
     },
     {
       "kind": "workflow",

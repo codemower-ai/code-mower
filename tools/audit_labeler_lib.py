@@ -1420,6 +1420,12 @@ def github_actions_comment_attested(
                 if repository_lookup is not None
                 else github_request_with_fallback("GET", f"/repos/{repo}", tokens=token_list)
             )
+            base_ref = None
+            if isinstance(publication_metadata.get("base_ref"), str):
+                pr_obj = github_request_with_fallback("GET", f"/repos/{repo}/pulls/{issue_number}", tokens=token_list)
+                if not (isinstance(pr_obj, Mapping) and (pr_obj.get("head") or {}).get("repo", {}).get("id") == repository.get("id")):
+                    return False
+                base_ref = str((pr_obj.get("base") or {}).get("ref") or "")
             return (
                 audit_publication.attested(
                     body=body,
@@ -1429,6 +1435,7 @@ def github_actions_comment_attested(
                     head_sha=head_sha,
                     run=run,
                     repository=repository,
+                    base_ref=base_ref,
                 )
                 and str(run.get("id")) == marker.run_id
             )
