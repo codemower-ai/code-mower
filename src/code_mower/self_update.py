@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import http.client
 import json
 import os
@@ -18,7 +19,7 @@ import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack, nullcontext, suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
@@ -507,13 +508,6 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
     return stage
 
 
-def _version_differs(raw: Any, tgt_v: Any) -> bool:
-    try:
-        return not isinstance(raw, str) or not raw or _parse_version(raw) != tgt_v
-    except ValueError:
-        return True
-
-
 def _run_runners_host_stage(*, host: str, target: str, check: bool, dry_run: bool, allow_downgrade: bool, runners_root: str | None, runners_venv_path: str | None, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None, cli_version: str | None = None) -> dict[str, Any]:
     from . import runners as _runners
 
@@ -539,8 +533,14 @@ def _run_runners_host_stage(*, host: str, target: str, check: bool, dry_run: boo
                 return {"ok": False, "status": "error", "host": host, "target": target, "dry_run": dry_run, "error": str(exc)}
             if st.get("ok") is not True:
                 return {"ok": False, "status": str(st.get("status") or "error"), "host": st.get("host") or host, "target": target, "dry_run": dry_run, "error": str(st.get("error") or f"remote runner status failed on {host}")}
-            vers = (st.get("venv_version"), *(r.get("venv_version") for r in (st.get("runners") or ()) if isinstance(r, Mapping) and r.get("code_mower_runner", True) and "venv_version" in r and not r.get("uses_different_venv")))
-            remote_avail = any(_version_differs(v, tgt_v) for v in vers)
+            r_list = [r for r in (st.get("runners") or ()) if isinstance(r, Mapping) and r.get("code_mower_runner", True) and not r.get("uses_different_venv")]
+            vers = (st.get("venv_version"), *(r.get("venv_version") for r in r_list))
+            try:
+                if any(r.get("invalid_code_mower_python") or r.get("env_read_error") for r in r_list) or any(not isinstance(v, str) or not v for v in vers):
+                    raise ValueError(f"remote runner status on {host} was inconclusive; unable to verify pinned version {eff_target}")
+                remote_avail = any(pv != tgt_v for pv in [_parse_version(v) for v in vers])
+            except ValueError as exc:
+                return {**res, "ok": False, "status": "probe_failed", "host": st.get("host") or host, "target": target, "dry_run": dry_run, "command": None, "commands": [], "error": str(exc)}
     else:
         remote_avail = bool(res.get("commands"))
     cleared = {"command": None, "commands": []} if not remote_avail else {}
@@ -683,7 +683,13 @@ def run_self_update(
     cli_venv, live_already, verified = (Path(info.executable).parent.parent if info.method == "pip" else None), None, None
     cli_locked = cli_venv is not None and (cli_venv / "pyvenv.cfg").is_file()
     try:
-        with (file_locks.exclusive_file_lock(cli_venv / ".code-mower-upgrade.lock", timeout_seconds=INSTALLER_TIMEOUT) if cli_locked else nullcontext()):
+        with ExitStack() as inst_stack:
+            if cli_locked:
+                try:
+                    inst_stack.enter_context(file_locks.exclusive_file_lock(cli_venv / ".code-mower-upgrade.lock", timeout_seconds=INSTALLER_TIMEOUT))
+                except OSError as lock_exc:
+                    if lock_exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS}:
+                        raise
             if cli_locked and validated is None:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
                     raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv}; pass --version {target} to pin explicitly")

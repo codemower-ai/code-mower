@@ -310,11 +310,8 @@ class SelfUpdateTests(unittest.TestCase):
         pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731
         pip_info = self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")
         with TemporaryDirectory() as tmp:
-            root, repo_cwd = Path(tmp) / "home", Path(tmp) / "repo"
-            for base, dirs in ((root, (".gemini", ".claude", ".codex", ".grok")), (repo_cwd, (".grok", ".cursor"))):
-                for d in dirs:
-                    (base / d).mkdir(parents=True)
-            ssh_calls, remote_state = [], {"ver": "1.8.0"}
+            root, repo_cwd, ssh_calls, remote_state = Path(tmp) / "home", Path(tmp) / "repo", [], {"ver": "1.8.0"}
+            [(base / d).mkdir(parents=True) for base, dirs in ((root, (".gemini", ".claude", ".codex", ".grok")), (repo_cwd, (".grok", ".cursor"))) for d in dirs]
 
             def fake_run(argv, **_kw):
                 ssh_calls.append(list(argv))
@@ -353,16 +350,12 @@ class SelfUpdateTests(unittest.TestCase):
     def test_chained_dry_run_check_mixed_versions_and_downgrade_guard(self) -> None:
         pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for d in (".gemini", ".grok"):
-                (root / d).mkdir()
-            rv = root / ".local/share/code-mower/audit-runner-venv"
-            (rv / "bin").mkdir(parents=True)
-            (rv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            root, rv = Path(tmp), Path(tmp) / ".local/share/code-mower/audit-runner-venv"
+            [(root / d).mkdir(parents=True) for d in (".gemini", ".grok", ".local/share/code-mower/audit-runner-venv/bin")]
+            (rv / "pyvenv.cfg").write_text("home = /usr/bin\ninclude-system-site-packages = true\n", encoding="utf-8")
             (rv / "bin/python").write_text("", encoding="utf-8")
             os.chmod(rv / "bin/python", 0o755)
-            pip_info = self_update.InstallInfo("pip", str(root / "cli/bin/python"), "pip")
-            remote_vers = {"primary": "1.8.0", "r2": "1.8.0"}
+            pip_info, remote_vers = self_update.InstallInfo("pip", str(root / "cli/bin/python"), "pip"), {"primary": "1.8.0", "r2": "1.8.0"}
 
             def fake_run(argv, **_kw):
                 if "--version" in argv:
@@ -407,6 +400,9 @@ class SelfUpdateTests(unittest.TestCase):
             legacy_cmd = ["/opt/venv/bin/python", "-P", "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"]
             legacy_run = lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "status", "ok": True, "venv_path": "/opt/venv", "venv_exists": True, "venv_version": "1.9.0", "runners": [{"name": "r1", "code_mower_runner": True, "venv_version": "1.9.0"}], "issues": []} if "runners status" in argv[-1] else {"schema_version": runners.SCHEMA_VERSION, "action": "upgrade", "ok": True, "status": "dry_run", "venv_path": "/opt/venv", "target": "1.9.0", "dry_run": True, "before_version": "1.9.0", "after_version": None, "affected_runners": ["r1"], "command": legacy_cmd, "commands": [legacy_cmd]}), "")  # noqa: E731
             leg_dr = self_update.run_self_update(current_version="1.9.0", version="1.9.0", dry_run=True, skip_runner_venv=True, install_info=pip_info, opener=pypi_190, env={"HOME": str(root)}, home=root, runners_host="mini.example", run=legacy_run)
+            leg_inc = self_update.run_self_update(current_version="1.9.0", version="1.9.0", dry_run=True, skip_runner_venv=True, install_info=pip_info, opener=pypi_190, env={"HOME": str(root)}, home=root, runners_host="mini.example", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "status", "ok": True, "venv_path": "/opt/venv", "venv_exists": True, "venv_version": "1.9.0", "runners": [{"name": "r1", "code_mower_runner": True, "venv_version": None}], "issues": []} if "runners status" in argv[-1] else {"schema_version": runners.SCHEMA_VERSION, "action": "upgrade", "ok": True, "status": "dry_run", "venv_path": "/opt/venv", "target": "1.9.0", "dry_run": True, "before_version": "1.9.0", "after_version": None, "affected_runners": ["r1"], "command": legacy_cmd, "commands": [legacy_cmd]}), ""))
+            with mock.patch.object(self_update.file_locks, "exclusive_file_lock", side_effect=PermissionError(13, "read-only")):
+                ro_cli = self_update.run_self_update(current_version="1.8.0", version="1.9.0", skip_runner_venv=True, install_info=self_update.InstallInfo("pip", str(rv / "bin/python"), "pip"), opener=pypi_190, env={"HOME": str(root)}, home=root, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if "--version" in argv else "ok\n", ""))
             old_cli_calls: list[str] = []
             old_cli = self_update.run_self_update(current_version="1.9.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_190, env={"HOME": str(root)}, home=root, runners_host="mini.example", run=lambda argv, **_kw: (old_cli_calls.append(argv[-1]), subprocess.CompletedProcess(argv, 2, "", "error: unrecognized arguments: --no-downgrade\n"))[1])
             remote_vers["r2"] = "1.8.0"
@@ -414,7 +410,7 @@ class SelfUpdateTests(unittest.TestCase):
             dr_mix = self_update.run_self_update(current_version="1.9.0", dry_run=True, skip_runner_venv=True, install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root, runners_host="mini.example")
             remote_vers["r2"] = "2.0.0"
             no_down = self_update.run_self_update(current_version="1.9.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root, runners_host="mini.example")
-            self.assertEqual((empty_dr["ok"], empty_dr["status"], empty_dr["update_available"], ro_ok["ok"], ro_ok["status"], ro_ah["ok"], ro_ah["status"], leg_dr["ok"], leg_dr["runners_host"]["update_available"], leg_dr["runners_host"]["command"], leg_dr["runners_host"]["commands"], "planned_runners_host" in self_update.render_update_summary(leg_dr), old_cli["ok"], old_cli["status"], len(old_cli_calls), "does not support --no-downgrade" in old_cli["error"], chk_mix["update_available"], chk_mix["runners_host"]["status"], dr_mix["update_available"], no_down["ok"], no_down["status"], no_down["verified"], no_down["runners_host"]["status"]), (True, "dry_run", True, True, "up_to_date", False, "ahead_of_target", True, False, None, [], False, False, "runners_host_failed", 1, True, True, "update_available", True, False, "runners_host_failed", True, "ahead_of_target"))
+            self.assertEqual((empty_dr["ok"], empty_dr["status"], empty_dr["update_available"], ro_ok["ok"], ro_ok["status"], ro_ah["ok"], ro_ah["status"], leg_dr["ok"], leg_dr["runners_host"]["update_available"], leg_dr["runners_host"]["command"], leg_dr["runners_host"]["commands"], "planned_runners_host" in self_update.render_update_summary(leg_dr), leg_inc["ok"], leg_inc["runners_host"]["status"], ro_cli["ok"], ro_cli["status"], old_cli["ok"], old_cli["status"], len(old_cli_calls), "does not support --no-downgrade" in old_cli["error"], chk_mix["update_available"], chk_mix["runners_host"]["status"], dr_mix["update_available"], no_down["ok"], no_down["status"], no_down["verified"], no_down["runners_host"]["status"]), (True, "dry_run", True, True, "up_to_date", False, "ahead_of_target", True, False, None, [], False, False, "probe_failed", True, "updated", False, "runners_host_failed", 1, True, True, "update_available", True, False, "runners_host_failed", True, "ahead_of_target"))
 
     def test_chained_partial_failures_and_cli_flag_validation(self) -> None:
         pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731

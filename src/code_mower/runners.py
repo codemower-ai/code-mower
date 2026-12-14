@@ -275,7 +275,7 @@ def _venv_has_dist_info(venv_path: Path | None, py_bin: Path | None = None) -> b
     py_glob = f"python{m.group(1)}" if (py_bin is not None and (m := re.fullmatch(r"python(\d+\.\d+)", py_bin.name))) else "python*"
     sites, names = (f"lib*/{py_glob}/site-packages", f"lib*/{py_glob}/dist-packages", "Lib/site-packages", "lib*/pypy*/site-packages"), ("code_mower", "code[_-]mower-[0-9]*.dist-info", "code[_-]mower.egg-info", "code[_-]mower-[0-9]*.egg-info", "code[_-]mower.egg-link", "__editable__.code[_-]mower-[0-9]*.pth")
     try:
-        return not (cfg := root / "pyvenv.cfg").is_file() or bool(re.search(r"(?im)^\s*include-system-site-packages\s*=\s*true\s*$", cfg.read_text(encoding="utf-8", errors="ignore"))) or any(True for s in sites for n in names for _ in root.glob(f"{s}/{n}"))
+        return not (root / "pyvenv.cfg").is_file() or any(True for s in sites for n in names for _ in root.glob(f"{s}/{n}"))
     except OSError:
         return True
 
