@@ -3043,31 +3043,12 @@ class UpgradeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp), "v1140_app_token_upgrade")
             cfg = config.load_config(repo / "code-mower.yml")
-            plan = init.render_init_plan(
-                cfg,
-                profile_id="recommended",
-                config_path="code-mower.yml",
-                package_command="code-mower",
-                repo_root=repo,
-                source_kind="explicit_repository_config",
-            )
+            plan = init.render_init_plan(cfg, profile_id="recommended", config_path="code-mower.yml", package_command="code-mower", repo_root=repo, source_kind="explicit_repository_config")
             entries = {str(e["path"]): e for e in plan.data["generated_files"]}
             for rel, tmpl in path_to_tmpl.items():
-                priors = dict(
-                    upgrade._reconstruct_prior_workflow_templates(
-                        tmpl,
-                        (wf_dir / tmpl).read_text(encoding="utf-8"),
-                        baselines,
-                    )
-                )
+                priors = dict(upgrade._reconstruct_prior_workflow_templates(tmpl, (wf_dir / tmpl).read_text(encoding="utf-8"), baselines))
                 self.assertIn("v1.14.0", priors, tmpl)
-                prior_rendered = upgrade._render_workflow_template_text(
-                    init,
-                    priors["v1.14.0"],
-                    entries[rel],
-                    prior_version="v1.14.0",
-                    baselines=baselines,
-                )
+                prior_rendered = upgrade._render_workflow_template_text(init, priors["v1.14.0"], entries[rel], prior_version="v1.14.0", baselines=baselines)
                 self.assertNotIn(new_pin, prior_rendered, rel)
                 (repo / rel).write_text(prior_rendered, encoding="utf-8")
 
@@ -3172,7 +3153,17 @@ class UpgradeTests(unittest.TestCase):
         with self.assertRaises(upgrade.UpgradeError):
             upgrade._preserve_github_app_token_step(ex_shared_anchor, gen_wf, ".github/workflows/code-mower-gate.yml")
 
-        # (4) Unmergeable env expressions and v3-incompatible NODE_USE_ENV_PROXY values fail closed.
+        # Trailing-line clipped block scalar (missing trailing newline) and stdlib escaped env key fail closed.
+        ex_end_clipped = ex_no_env.replace(
+            "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
+            "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n        env:\n          NODE_USE_ENV_PROXY: |\n            1\n",
+            1,
+        )
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_github_app_token_step(ex_end_clipped, gen_wf, ".github/workflows/code-mower-gate.yml")
+        ex_esc_env = ex_no_env.replace("        with:\n", '        "\\x65nv":\n          CUSTOM_FLAG: "yes"\n        with:\n', 1)
+        with patch.dict(sys.modules, {"yaml": None}), self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_github_app_token_step(ex_esc_env, gen_wf, ".github/workflows/code-mower-gate.yml")
         for bad_env in (
             "        env: ${{ vars.CUSTOM_ENV }}\n",
             '        env:\n          NODE_USE_ENV_PROXY: "0"\n',

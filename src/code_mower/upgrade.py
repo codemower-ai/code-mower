@@ -2949,7 +2949,7 @@ def _parse_step_yaml_for_proxy(
     step_idx: int | None = None,
 ) -> Mapping[str, Any] | None:
     try:
-        parsed = _load_yaml_base(yaml_mod, "\n".join(blk))
+        parsed = _load_yaml_base(yaml_mod, "\n".join(blk) + "\n")
         if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], Mapping):
             return parsed[0]
         return None
@@ -2960,7 +2960,7 @@ def _parse_step_yaml_for_proxy(
     full_lines = list(ex_lines)
     full_lines[s:e] = _reindent(list(blk), ex_ind - gen_ind)
     try:
-        wf = _load_yaml_base(yaml_mod, "\n".join(full_lines))
+        wf = _load_yaml_base(yaml_mod, "\n".join(full_lines) + "\n")
     except yaml_mod.YAMLError:
         return None
     if not isinstance(wf, Mapping):
@@ -3093,6 +3093,12 @@ def _ensure_app_token_step_env_proxy(
     if env_idx < 0:
         if uses_idx < 0:
             raise UpgradeError(env_err, config_valid=True)
+        for idx in range(len(preserved_blk)):
+            cand = _step_level_candidate(preserved_blk, idx, key_ind, first_prefix)
+            if cand is not None:
+                step_k = cand.split(":", 1)[0].strip() if ":" in cand else ""
+                if not re.fullmatch(r"""(?:[A-Za-z0-9_-]+|'[A-Za-z0-9_-]+'|"[A-Za-z0-9_-]+")""", step_k):
+                    raise UpgradeError(env_err, config_valid=True)
         out = list(preserved_blk)
         out[uses_idx + 1 : uses_idx + 1] = [f'{" " * key_ind}env:', f'{" " * (key_ind + 2)}NODE_USE_ENV_PROXY: "1"']
         return out
@@ -3120,7 +3126,7 @@ def _ensure_app_token_step_env_proxy(
                 raise UpgradeError(env_err, config_valid=True)
             raw_k, raw_v = clean_child.split(":", 1)
             raw_k_s = raw_k.strip()
-            if raw_k_s.startswith('"') and "\\" in raw_k_s:
+            if not re.fullmatch(r"""(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")""", raw_k_s):
                 raise UpgradeError(env_err, config_valid=True)
             if _unquote_yaml_value(raw_k_s) == "NODE_USE_ENV_PROXY":
                 has_cont = next(
