@@ -75,12 +75,12 @@ class DoctorFleetTests(unittest.TestCase):
     def test_pin_pip_malformed_pkg_missing_sha_and_truncated_vars(self) -> None:
         env = FakeFleetEnv()
         env.add_repo("owner/repo-a", files={".github/workflows/custom-caller.yml": f"jobs:\n  yes:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST} # v1.14.0\n    with:\n      runtime_ref: {SHA_LATEST} # v1.13.0\n  other:\n    uses: other/repo/.github/workflows/ci.yml@v1\n    with:\n      runtime_ref: v1.14.0 # v1.11.0\n", "package.json": f'{{"x": {"9" * 4500}}}'}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice", "CODE_MOWER_CANDIDATE_RUN_ID": "999"})
-        env.add_repo("owner/repo-b", files={".github/workflows/bad.yml": ": [unclosed\n", "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REPO_URL=https://user:s3cr3t@other.example/fork.git\nCODE_MOWER_STANDALONE_REF=1234_s3cr3t_pin\n", "package.json": json.dumps({"codemower": {}})})
+        env.add_repo("owner/repo-b", files={".github/workflows/bad.yml": ": [unclosed\n", ".github/workflows/missing-rr.yml": f"jobs:\n  g:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST}\n", "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_COMMAND=\"/usr/local/bin/my code-mower\"\nCODE_MOWER_STANDALONE_REPO_URL=https://user:s3cr3t@other.example/fork.git\nCODE_MOWER_STANDALONE_REF=1234_s3cr3t_pin\n", "package.json": json.dumps({"codemower": {}})})
         env.vars_truncated.add("owner/repo-b")
         rep_err = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-a", "owner/repo-b"], gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=lambda: ({"drifted_count": 0, "results": [{"tool": "claude", "kind": "local", "status": "skipped"}, {"tool": "devin", "kind": "hosted", "status": "unchanged"}]}, 0), env={})
         cm = _cmap(rep_err)
         self.assertEqual((cm["fleet.repo.owner/repo-a.version_pin"].status, cm["fleet.repo.owner/repo-a.web_metadata"].status, cm["fleet.repo.owner/repo-b.version_pin"].status, cm["fleet.repo.owner/repo-b.web_metadata"].status, cm["fleet.vars.fetch"].status, cm["fleet.vars.retired"].status, cm["fleet.agent_rules"].status), (STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_WARN))
-        self.assertTrue("# v1.13.0" in cm["fleet.repo.owner/repo-a.version_pin"].message and "s3cr3t" not in json.dumps(rep_err.as_dict()))
+        self.assertTrue("# v1.13.0" in cm["fleet.repo.owner/repo-a.version_pin"].message and "s3cr3t" not in json.dumps(rep_err.as_dict()) and "missing required runtime_ref" in cm["fleet.repo.owner/repo-b.version_pin"].message and "unpinned standalone command/path override" in cm["fleet.repo.owner/repo-b.version_pin"].message)
         env_nosha = FakeFleetEnv(latest_sha=None)
         env_nosha.add_repo("owner/repo-c", files={".github/workflows/code-mower.yml": f"  uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_OLD} # v1.14.0\n"})
         cm_ns = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-c"], gh_api=env_nosha.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={}))
@@ -120,6 +120,8 @@ class DoctorFleetTests(unittest.TestCase):
             with patch.object(doctor_fleet, "detect_repo_slug", return_value="owner/cwd-repo"):
                 rep = doctor_fleet.run_fleet_doctor(fleet_config=cfg, prune_merged_branches=True, target_version="1.14.0", gh_api=env.gh_api, prune_branch_fn=env.prune_branch, rules_check_fn=_OK_RULES, env={"CODE_MOWER_FLEET_REPOS": ""}, cwd=Path(tmp))
             self.assertEqual((rep.repos, env.pruned), ((), []))
+        local_drift = doctor_fleet._check_runners("local", target_ver="1.14.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "1.13.0"}, env={}, home=None)
+        self.assertTrue(local_drift.status == STATUS_FAIL and local_drift.remediation and "--host local" not in local_drift.remediation)
         fake = doctor_fleet.FleetReport("1.14.0", SHA_LATEST, ("owner/repo-a",), (doctor_fleet.DoctorCheck("fleet.repos", STATUS_WARN, "warn"),), 12)
         with patch.object(doctor_fleet, "run_fleet_doctor", return_value=fake), redirect_stdout(buf := io.StringIO()):
             self.assertEqual((doctor.main(["--fleet", "--json"]), doctor.main(["--fleet", "--strict", "--json"])), (0, 1))

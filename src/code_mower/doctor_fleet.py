@@ -42,7 +42,8 @@ _RUNTIME_REF_RE = re.compile(r"""(?m)(?:^\s*|[{,]\s*)['"]?runtime_ref['"]?\s*:\s
 _STANDALONE_REF_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REF\s*[:=]\s*(?P<q>['"]?)(?P<ref>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
 _STANDALONE_URL_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REPO_URL\s*[:=]\s*(?P<q>['"]?)(?P<url>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
 _STANDALONE_OVR_KEYS = ("CODE_MOWER_STANDALONE_COMMAND", "CODE_MOWER_STANDALONE_PATH", "CODE_MOWER_STANDALONE_SOURCE_DIR")
-_STANDALONE_OVR_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_(?:COMMAND|PATH|SOURCE_DIR)\s*=\s*(?P<q>['"]?)(?P<val>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
+_STANDALONE_OVR_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_(?:COMMAND|PATH|SOURCE_DIR)\s*=\s*(?:'[^'\r\n]*\S[^'\r\n]*'|"[^"\r\n]*\S[^"\r\n]*"|[^\s'"#]+)[ \t]*(?:#.*)?$""")
+_REQ_RUNTIME_REUSABLES = frozenset({"codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml", "codemower-ai/code-mower/.github/workflows/code-mower-pr-ops-reusable.yml"})
 _UPSTREAM_URLS = frozenset({"https://github.com/codemower-ai/code-mower", "https://github.com/codemower-ai/code-mower.git", "git@github.com:codemower-ai/code-mower.git", "git@github.com:codemower-ai/code-mower"})
 _PYPROJECT_NAME_RE, _PYPROJECT_VER_RE = re.compile(r"""(?m)^\s*name\s*=\s*["']code-mower["']"""), re.compile(r"""(?m)^\s*version\s*=\s*["']([^"']+)["']""")
 _LOOPBACK_HOSTS, CLOUD_GATE_HEALTH_SCHEMA = frozenset({"localhost", "127.0.0.1", "::1"}), "code_mower.githubAppHealth.v1"
@@ -103,9 +104,10 @@ def _default_gh_api(endpoint: str, *, method: str = "GET", timeout: float = DEFA
 def _default_prune_branch(repo: str, branch: str, expected_sha: str, timeout: float, gh_host: str = "github.com", *, env: Mapping[str, str] | None = None) -> str | None:
     if not (git_path := shutil.which("git")) or not (gh_path := shutil.which("gh")) or not _safe_ref(branch) or not _SHA40_RE.fullmatch(expected_sha): return "git and gh CLIs are required for atomic branch pruning" if (not shutil.which("git") or not shutil.which("gh")) else "invalid branch name or expected SHA"  # noqa: E701
     try:
-        host, run_env = (h := runners.validate_host(gh_host)), {**(os.environ if env is None else env), "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GH_HOST": h}
+        host = runners.validate_host(gh_host)
+        run_env = {**{k: v for k, v in (os.environ if env is None else env).items() if not k.startswith("GIT_")}, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GH_HOST": host}
         with tempfile.TemporaryDirectory(prefix="cm-prune-") as tmp:
-            subprocess.run([git_path, "init", "-q", tmp], shell=False, capture_output=True, check=True, timeout=timeout, env=run_env)
+            subprocess.run([git_path, "init", "-q", "--template=", tmp], shell=False, capture_output=True, check=True, timeout=timeout, env=run_env)
             proc = subprocess.run([git_path, "-C", tmp, "-c", "credential.helper=", "-c", f"credential.https://{host}.helper=!{shlex.quote(gh_path)} auth git-credential", "push", f"--force-with-lease=refs/heads/{branch}:{expected_sha}", f"https://{host}/{repo}.git", f":refs/heads/{branch}"], shell=False, capture_output=True, text=True, check=False, timeout=timeout, env=run_env)
     except (runners.RunnerError, OSError, subprocess.SubprocessError) as exc:
         return str(exc) if isinstance(exc, runners.RunnerError) else f"atomic branch delete failed: {exc.__class__.__name__}"
@@ -124,8 +126,10 @@ def _default_http_probe(url: str, timeout: float) -> tuple[int | None, str, str 
         return exc.code, body, f"HTTP {exc.code}"
     except (url_error.URLError, http.client.HTTPException, TimeoutError, OSError, ssl.SSLError) as exc:
         return None, "", exc.__class__.__name__
-def _default_runner_status(host: str, target_version: str, _timeout: float, *, env: Mapping[str, str], home: Path | None) -> Mapping[str, Any]:
-    try: return runners.run_runners_status(host=(None if host == "local" else host), current_version=target_version, env=env, home=home)  # noqa: E701
+def _default_runner_status(host: str, target_version: str, timeout: float, *, env: Mapping[str, str], home: Path | None) -> Mapping[str, Any]:
+    def _bounded_run(argv: Sequence[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([f"ConnectTimeout={max(1, min(int(timeout), 10))}" if a.startswith("ConnectTimeout=") else a for a in argv], **{**kw, "timeout": timeout})
+    try: return runners.run_runners_status(host=(None if host == "local" else host), current_version=target_version, env=env, home=home, run=(_bounded_run if host != "local" else None))  # noqa: E701
     except runners.RunnerError as exc: return {"ok": False, "host": host, "error": str(exc)}  # noqa: E701
 def _gh_paginated(gh_api: GhApiFn, endpoint: str, *, timeout: float, item_key: str | None = None, max_pages: int = MAX_API_PAGES) -> tuple[list[Any] | None, bool, str | None]:
     items, sep = [], ("&" if "?" in endpoint else "?")
@@ -254,7 +258,14 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     pin_errs[path] = f"YAML parse error ({exc.__class__.__name__})"
                     continue
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
-                    wf_pins = [p for jn, j in jobs.items() if isinstance(j, Mapping) and isinstance(u := j.get("uses"), str) and u.startswith("codemower-ai/code-mower/.github/workflows/") and "@" in u and (r := u.rsplit("@", 1)[1].strip()) is not None and (rr := (str(j["with"]["runtime_ref"]).strip() if isinstance(j.get("with"), Mapping) and j["with"].get("runtime_ref") is not None else "")) is not None for p in ({"source": path, "ref": r, "comment": job_cmts.get((str(jn), "uses")), "kind": "git_ref"}, *([{"source": path, "ref": rr, "comment": job_cmts.get((str(jn), "runtime_ref")), "kind": "git_ref"}] if rr else []))]
+                    wf_pins = []
+                    for jn, j in jobs.items():
+                        if isinstance(j, Mapping) and isinstance(u := j.get("uses"), str) and u.startswith("codemower-ai/code-mower/.github/workflows/") and "@" in u:
+                            u_path, r = (p.strip() for p in u.rsplit("@", 1))
+                            rr = str(j["with"]["runtime_ref"]).strip() if (isinstance(j.get("with"), Mapping) and j["with"].get("runtime_ref") is not None) else ""
+                            wf_pins.append({"source": path, "ref": r, "comment": job_cmts.get((str(jn), "uses")), "kind": "git_ref"})
+                            if rr: wf_pins.append({"source": path, "ref": rr, "comment": job_cmts.get((str(jn), "runtime_ref")), "kind": "git_ref"})  # noqa: E701
+                            elif u_path in _REQ_RUNTIME_REUSABLES: pin_errs[f"{path}:{jn}.runtime_ref"] = "missing required runtime_ref"  # noqa: E701
                     env_maps = [e for e in (parsed_wf.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for j in jobs.values() if isinstance(j, Mapping) and isinstance(j.get("steps"), list) for s in j["steps"] if isinstance(s, Mapping))) if isinstance(e, Mapping)]
                     for em in env_maps:
                         if any(isinstance(em.get(k), str) and em[k].strip() for k in _STANDALONE_OVR_KEYS):
@@ -369,7 +380,7 @@ def _check_runners(runners_host: str | None, *, target_ver: str, timeout: float,
     venv_ver, issues = _norm_ver(payload.get("venv_version")), list(payload.get("issues") or [])
     drifted = [f"{r.get('name', 'runner')}={rv}" for r in (payload.get("runners") or []) if isinstance(r, Mapping) and (rv := _norm_ver(r.get("venv_version"))) and not _vers_equal(rv, target_ver)]
     if not venv_ver or not _vers_equal(venv_ver, target_ver) or drifted:
-        return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} " + (f"venv version ({venv_ver or 'missing'}) != v{target_ver}" if (not venv_ver or not _vers_equal(venv_ver, target_ver)) else f"per-runner drift: {', '.join(drifted)}"), detail={"host": host, "venv_version": venv_ver, "target_version": target_ver, "drifted_runners": drifted, "issues": issues}, remediation=f"Run `code-mower runners upgrade --host {host} --target {target_ver}`.")
+        return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} " + (f"venv version ({venv_ver or 'missing'}) != v{target_ver}" if (not venv_ver or not _vers_equal(venv_ver, target_ver)) else f"per-runner drift: {', '.join(drifted)}"), detail={"host": host, "venv_version": venv_ver, "target_version": target_ver, "drifted_runners": drifted, "issues": issues}, remediation=f"Run `code-mower runners upgrade{' --host ' + host if host != 'local' else ''} --target {target_ver}`.")
     non_cli = [str(i) for i in issues if "differs from CLI version" not in str(i)]
     return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} reported {len(non_cli) or 1} issue(s)", detail={"host": host, "venv_version": venv_ver, "issues": non_cli or issues}) if (non_cli or (payload.get("healthy") is False and not issues)) else DoctorCheck("fleet.runners", STATUS_PASS, f"runner host {host} healthy at v{venv_ver} ({payload.get('runner_count', 0)} runner(s))", detail={"host": host, "venv_version": venv_ver, "runner_count": payload.get("runner_count", 0)})
 def _check_cloud_gate(cloud_gate_url: str | None, *, timeout: float, offline: bool, http_probe: HttpProbeFn) -> list[DoctorCheck]:
