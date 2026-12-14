@@ -1,23 +1,16 @@
 """Cross-vendor reviewer calibration suite, cost attribution, drift, and scorecards (#1178)."""
-
 from __future__ import annotations
-
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib, json, math, re, tempfile  # noqa: E401
 from pathlib import Path
 from typing import Any
-
 from . import calibration_benchmark as cb, preflight, prompts as review_prompts
-
-SCORECARD_SCHEMA, SUITE_CATALOG_SCHEMA = "code_mower.calibrationScorecard.v1", "code_mower.calibrationSuite.v1"
-DEFAULT_SUITE_ID, DEFAULT_REPO_LABEL = "seeded-v1", "seeded-benchmark"
-DEFAULT_RECALL_DROP_THRESHOLD, DEFAULT_FPR_SPIKE_THRESHOLD, DEFAULT_MAX_CLEAN_CONTROL_FPR = 0.10, 0.10, 0.25
-MAX_INPUT_BYTES, _MAX_META_CHARS = 4 * 1024 * 1024, 80
+SCORECARD_SCHEMA, SUITE_CATALOG_SCHEMA, DEFAULT_SUITE_ID, DEFAULT_REPO_LABEL = "code_mower.calibrationScorecard.v1", "code_mower.calibrationSuite.v1", "seeded-v1", "seeded-benchmark"
+DEFAULT_RECALL_DROP_THRESHOLD, DEFAULT_FPR_SPIKE_THRESHOLD, DEFAULT_MAX_CLEAN_CONTROL_FPR, MAX_INPUT_BYTES, _MAX_META_CHARS = 0.10, 0.10, 0.25, 4 * 1024 * 1024, 80
 _COST_KEYS, _COST_UNITS = ("builder_usd", "reviewer_usd", "ci_infra_usd"), frozenset({"per_run", "per_case"})
-_REC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,128}$")
-default_seeded_suite_cases = cb.default_seeded_benchmark_cases
-
+_EXEC_TOP_KEYS, _EXEC_V_KEYS = frozenset({"attempted", "succeeded", "errored", "incomplete", "cases_attempted", "by_vendor"}), frozenset({"attempted", "succeeded", "errored", "incomplete"})
+_REC_ID_RE, default_seeded_suite_cases = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,128}$"), cb.default_seeded_benchmark_cases
 # Sanitized, spoiler-free synthetic diffs aligned to default_seeded_benchmark_cases().
 SEEDED_CASE_DIFFS: Mapping[str, str] = {
     cid: f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -{s},0 +{s},{len(b)} @@\n" + "\n".join(f"+{ln}" for ln in b) + "\n"
@@ -32,8 +25,6 @@ SEEDED_CASE_DIFFS: Mapping[str, str] = {
         ("case-clean-control-08", "src/schema/strict_validator.py", 20, ("def parse_positive_int(raw: object) -> int:", "    if isinstance(raw, bool) or type(raw) is not int or raw <= 0:", '        raise ValueError("expected positive integer")', "    return raw")),
     )
 }
-
-
 def _opt_float(val: Any, name: str, *, max_val: float | None = None) -> float | None:
     if val is None:
         return None
@@ -55,8 +46,21 @@ def _suite_digest(cases: Sequence[cb.BenchmarkCase], diffs_by_case: Mapping[str,
 def _check_baseline_fp(fp: Mapping[str, Any] | None, *, suite_id: str, line_tolerance: int, cases: Sequence[cb.BenchmarkCase], diffs_by_case: Mapping[str, str] | None = None) -> None:
     if fp is not None and any(fp.get(k) != v for k, v in (("suite_id", suite_id), ("line_tolerance", line_tolerance), ("suite_digest", _suite_digest(cases, diffs_by_case)))):
         raise ValueError("baseline scorecard is incompatible with current suite ground truth, diffs, or line_tolerance")
-
-
+def _sanitize_execution(raw: Any) -> dict[str, Any]:
+    obj = _req_map(raw, "execution")
+    if set(obj) - _EXEC_TOP_KEYS:
+        raise ValueError("execution contains unsupported keys")
+    out: dict[str, Any] = {k: cb._require_int(obj.get(k, 0), f"execution.{k}", min_value=0) for k in ("attempted", "succeeded", "errored", "incomplete", "cases_attempted")}
+    bv, clean_bv = _req_map(obj.get("by_vendor", {}), "execution.by_vendor"), {}
+    for k, v in bv.items():
+        vid, vm = cb._require_id(k, "execution.by_vendor key", vendor=True), _req_map(v, "execution.by_vendor entry")
+        cnt = {ek: cb._require_int(vm.get(ek, 0), f"execution.by_vendor.{ek}", min_value=0) for ek in ("attempted", "succeeded", "errored", "incomplete")}
+        if (set(vm) - _EXEC_V_KEYS) or cnt["succeeded"] + cnt["errored"] + cnt["incomplete"] != cnt["attempted"]:
+            raise ValueError("execution.by_vendor entry invalid or mismatched attempted count")
+        clean_bv[vid] = cnt
+    if out["succeeded"] + out["errored"] + out["incomplete"] != out["attempted"]:
+        raise ValueError("execution counters must sum to attempted count")
+    return {**out, "by_vendor": clean_bv}
 @dataclass(frozen=True)
 class CostAttributionRecord:
     record_id: str; builder_usd: float | None = None; reviewer_usd: float | None = None; ci_infra_usd: float | None = None  # noqa: E702
@@ -76,13 +80,14 @@ class VendorBaseline:
 @dataclass(frozen=True)
 class CalibrationScorecard:
     suite_id: str; suite_digest: str; repo: str; report: cb.CalibrationBenchmarkReport; cost_attribution: dict[str, Any]; drift: dict[str, Any]; execution: dict[str, Any] | None = None  # noqa: E702
+    def __post_init__(self) -> None:
+        if self.execution is not None:
+            cb._set(self, execution=_sanitize_execution(self.execution))
     def to_dict(self) -> dict[str, Any]:
         base = self.report.to_dict()
         out = {"schema": SCORECARD_SCHEMA, "benchmark_schema": base.pop("schema"), "suite_id": self.suite_id, "suite_digest": self.suite_digest, "repo": self.repo, "metadata_only": True, **base, "cost_attribution": cb._to_jsonable(self.cost_attribution), "drift": cb._to_jsonable(self.drift)}
-        return {**out, "execution": cb._to_jsonable(self.execution)} if self.execution is not None else out
+        return {**out, "execution": cb._to_jsonable(_sanitize_execution(self.execution))} if self.execution is not None else out
     def to_json(self) -> str: return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
 def build_suite_catalog(cases: Sequence[cb.BenchmarkCase] | None = None, *, suite_id: str = DEFAULT_SUITE_ID) -> dict[str, Any]:
     resolved = tuple(default_seeded_suite_cases() if cases is None else cases)
     if not resolved:
@@ -156,17 +161,28 @@ def evaluate_calibration_suite(cases: Iterable[cb.BenchmarkCase], vendor_runs: I
     case_list, run_list, sid = list(cb._iter_items(cases, "cases")), list(cb._iter_items(vendor_runs, "vendor_runs")), cb._require_id(suite_id, "suite_id")
     report = cb.evaluate_calibration_benchmark(case_list, run_list, line_tolerance=line_tolerance)
     _check_baseline_fp(baseline_fingerprint, suite_id=sid, line_tolerance=report.line_tolerance, cases=case_list, diffs_by_case=diffs_by_case)
-    cost_list = [] if cost_records is None else list(cb._iter_items(cost_records, "cost_records"))
-    exec_by_v = execution.get("by_vendor") if isinstance(execution, Mapping) else None
+    cost_list, exec_clean = ([] if cost_records is None else list(cb._iter_items(cost_records, "cost_records"))), (None if execution is None else _sanitize_execution(execution))
+    exec_by_v, run_ids, case_ids, suite_cids = (None if exec_clean is None else exec_clean["by_vendor"]), {f"{r.vendor_id}:{r.case_id}" for r in run_list}, {r.case_id for r in run_list}, {c.case_id for c in case_list}
+    exp_cases = max(len(case_ids), exec_clean["cases_attempted"] if exec_clean else 0)
+    exp_recs = exp_cases if cost_unit == "per_case" else max(len(run_ids), exec_clean["attempted"] if exec_clean else 0)
     if cost_list:
-        all_v = {r.vendor_id for r in run_list} | (set(exec_by_v) if isinstance(exec_by_v, Mapping) else set())
-        valid_ids = {c.case_id for c in case_list} if cost_unit == "per_case" else {f"{v}:{c.case_id}" for v in all_v for c in case_list}
-        if any(not isinstance(rec, CostAttributionRecord) or rec.record_id not in valid_ids for rec in cost_list):
-            raise ValueError(f"cost_records record_id must match suite {'case_id' if cost_unit == 'per_case' else 'vendor_id:case_id'}")
-    exp_recs = max(len({r.case_id for r in run_list}), int(execution.get("cases_attempted", 0)) if isinstance(execution, Mapping) else 0) if cost_unit == "per_case" else max(len(run_list), int(execution.get("attempted", 0)) if isinstance(execution, Mapping) else 0)
+        if any(not isinstance(rec, CostAttributionRecord) for rec in cost_list):
+            raise ValueError("cost_records must contain CostAttributionRecord instances")
+        cost_ids = {rec.record_id for rec in cost_list}
+        if cost_unit == "per_case" and ((cost_ids - suite_cids) or len(case_ids | cost_ids) > exp_cases or ((cost_ids - case_ids) and not (exec_clean and (exec_clean["errored"] or exec_clean["incomplete"])))):
+            raise ValueError("cost_records record_id must match attempted suite case_id")
+        if cost_unit != "per_case":
+            failed_v, extra_v = {v: m["errored"] + m["incomplete"] for v, m in (exec_by_v or {}).items() if m["errored"] + m["incomplete"] > 0}, {}
+            for rid in cost_ids - run_ids:
+                v, sep, cid = rid.partition(":")
+                if not sep or v not in failed_v or cid not in suite_cids:
+                    raise ValueError("cost_records record_id must match attempted suite vendor_id:case_id")
+                extra_v[v] = extra_v.get(v, 0) + 1
+            if any(n > failed_v[v] for v, n in extra_v.items()) or len(run_ids | cost_ids) > exp_recs or len(case_ids | {rid.partition(":")[2] for rid in cost_ids}) > exp_cases:
+                raise ValueError("cost_records exceed attempted runs or cases")
     costs = summarize_cost_attribution(cost_list, expected_records=exp_recs, unit=cost_unit)
     drift = evaluate_calibration_drift(report.vendors, cases_total=report.cases_total, provenance=_vmap(provenance, VendorProvenance, "provenance"), baseline=None if baseline is None else _vmap(baseline, VendorBaseline, "baseline"), recall_drop_threshold=recall_drop_threshold, fpr_spike_threshold=fpr_spike_threshold, max_clean_control_fpr=max_clean_control_fpr, execution_by_vendor=exec_by_v)
-    return CalibrationScorecard(sid, _suite_digest(case_list, diffs_by_case), cb.normalize_relative_path(repo_label, "repo_label"), report, costs, drift, dict(execution) if execution is not None else None)
+    return CalibrationScorecard(sid, _suite_digest(case_list, diffs_by_case), cb.normalize_relative_path(repo_label, "repo_label"), report, costs, drift, exec_clean)
 def _read_bounded_json(path: Path | str, label: str, *, allow_jsonl: bool = False) -> Any:
     target = Path(path)
     try:
@@ -180,12 +196,12 @@ def _read_bounded_json(path: Path | str, label: str, *, allow_jsonl: bool = Fals
     try:
         return json.loads(text)
     except json.JSONDecodeError as exc:
-        if not allow_jsonl:
-            raise ValueError(f"{label} contains invalid JSON") from exc
-        try:
-            return [json.loads(ln) for ln in text.splitlines() if ln.strip()]
-        except json.JSONDecodeError as jexc:
-            raise ValueError(f"{label} contains invalid JSON/JSONL") from jexc
+        if allow_jsonl:
+            try:
+                return [json.loads(ln) for ln in text.splitlines() if ln.strip()]
+            except json.JSONDecodeError as jexc:
+                raise ValueError(f"{label} contains invalid JSON/JSONL") from jexc
+        raise ValueError(f"{label} contains invalid JSON") from exc
 def _project_finding(raw: Any, *, allow_replay_keys: bool = False) -> cb.ReviewerFinding:
     return cb.ReviewerFinding.from_record(raw) if (isinstance(raw, cb.ReviewerFinding) or not allow_replay_keys) else cb.ReviewerFinding.from_record({k: _req_map(raw, "finding")[k] for k in cb.ALLOWED_FINDING_KEYS if k in raw and (k != "finding_id" or raw[k] is not None)})
 def _parse_case_list(raw_cases: Any) -> tuple[cb.BenchmarkCase, ...]:
@@ -203,22 +219,21 @@ def _parse_case_list(raw_cases: Any) -> tuple[cb.BenchmarkCase, ...]:
 def parse_baseline_payload(data: Any) -> tuple[dict[str, VendorBaseline], dict[str, Any] | None]:
     fp: dict[str, Any] | None = None
     if isinstance(data, Mapping) and data.get("schema") == SCORECARD_SCHEMA:
-        fp, raw_d = {k: data.get(k) for k in ("suite_id", "line_tolerance", "suite_digest")}, data.get("drift")
+        fp, raw_d, c_tot = {k: data.get(k) for k in ("suite_id", "line_tolerance", "suite_digest")}, data.get("drift"), cb._require_int(data.get("cases_total"), "baseline.cases_total", min_value=1)
+        if data.get("execution") is not None and ((ex := _sanitize_execution(data["execution"]))["errored"] or ex["incomplete"] or (ex["attempted"] and ex["cases_attempted"] != c_tot) or any(m["errored"] or m["incomplete"] for m in ex["by_vendor"].values())):
+            raise ValueError("baseline scorecard has errored or incomplete execution")
         d_by_v = {d["vendor_id"]: d for d in (_req_map(x, "baseline.drift.vendors entry") for x in cb._iter_items(raw_d.get("vendors", []) if isinstance(raw_d, Mapping) else [], "baseline.drift.vendors")) if "vendor_id" in d}
-        raw_list = [{"vendor_id": v.get("vendor_id"), "model": d_by_v.get(v.get("vendor_id"), {}).get("model"), "harness_version": d_by_v.get(v.get("vendor_id"), {}).get("harness_version"), "recall": v.get("recall"), "clean_control_fpr": v.get("clean_control_fpr")} for v in (_req_map(x, "baseline.vendors entry") for x in cb._iter_items(data.get("vendors", []), "baseline.vendors"))]
+        raw_vs = [_req_map(x, "baseline.vendors entry") for x in cb._iter_items(data.get("vendors", []), "baseline.vendors")]
+        if not raw_vs or any(type(v.get("cases_evaluated")) is not int or v.get("cases_evaluated") != c_tot or any(r in {"partial_suite_coverage", "incomplete_execution"} for r in cb._iter_items(d_by_v.get(v.get("vendor_id"), {}).get("reasons", ()), "baseline.drift.reasons")) for v in raw_vs):
+            raise ValueError("baseline scorecard must have full suite coverage for every vendor")
+        raw_list = [{"vendor_id": v.get("vendor_id"), "model": d_by_v.get(v.get("vendor_id"), {}).get("model"), "harness_version": d_by_v.get(v.get("vendor_id"), {}).get("harness_version"), "recall": v.get("recall"), "clean_control_fpr": v.get("clean_control_fpr")} for v in raw_vs]
     elif isinstance(data, Mapping):
         if "vendors" not in data:
             raise ValueError("baseline object must contain 'vendors'")
         raw_list = list(cb._iter_items(data["vendors"], "baseline.vendors"))
     else:
         raw_list = list(cb._iter_items(data, "baseline"))
-    out: dict[str, VendorBaseline] = {}
-    for row in (_req_map(r, "baseline vendor entry") for r in raw_list):
-        vb = VendorBaseline(row.get("vendor_id"), row.get("model"), row.get("harness_version"), row.get("recall"), row.get("clean_control_fpr"))
-        if vb.vendor_id in out:
-            raise ValueError("duplicate vendor_id in baseline")
-        out[vb.vendor_id] = vb
-    return out, fp
+    return _vmap((VendorBaseline(row.get("vendor_id"), row.get("model"), row.get("harness_version"), row.get("recall"), row.get("clean_control_fpr")) for row in (_req_map(r, "baseline vendor entry") for r in raw_list)), VendorBaseline, "baseline"), fp
 def load_cases_file(path: Path | str) -> tuple[cb.BenchmarkCase, ...]:
     d = _read_bounded_json(path, "cases file")
     return _parse_case_list(d["cases"] if isinstance(d, Mapping) and "cases" in d else d)
@@ -279,10 +294,9 @@ def load_results_file(path: Path | str) -> dict[str, Any]:
     else:
         raw_runs = list(cb._iter_items(payload, "runs"))
     parsed_rows = [_req_map(r, "run entry") for r in raw_runs]
-    any_inline = any(row.get("cost") is not None for row in parsed_rows)
+    any_inline, inline_costs = any(row.get("cost") is not None for row in parsed_rows), []
     if has_top_costs and any_inline:
         raise ValueError("cannot specify both top-level 'costs' and inline run 'cost' entries")
-    inline_costs = []
     for row in parsed_rows:
         if "findings" not in row:
             raise ValueError("run entry missing required 'findings' field")
@@ -294,23 +308,18 @@ def load_results_file(path: Path | str) -> dict[str, Any]:
     if not runs:
         raise ValueError("results file contains no vendor runs to score")
     return {"runs": tuple(runs), "provenance": prov, "costs": tuple(costs) if has_top_costs else (tuple(inline_costs) if any_inline else None), "cost_unit": "per_case" if has_top_costs else "per_run", "cases": cases, "baseline": baseline, "baseline_fingerprint": base_fp, "repo": repo_label, "suite_id": suite_id, "execution": None}
-
 def run_seeded_benchmark(*, lanes: Sequence[str], runner: preflight.RunnerCallable, cases: Sequence[cb.BenchmarkCase] | None = None, diffs_by_case: Mapping[str, str] | None = None, repo_label: str = DEFAULT_REPO_LABEL, suite_id: str = DEFAULT_SUITE_ID, timeout_seconds: int = preflight.DEFAULT_TIMEOUT_SECONDS, line_tolerance: int = 5, baseline: Mapping[str, VendorBaseline] | Iterable[VendorBaseline] | None = None, baseline_fingerprint: Mapping[str, Any] | None = None, provenance: Mapping[str, VendorProvenance] | Iterable[VendorProvenance] | None = None, cost_records: Iterable[CostAttributionRecord] | None = None) -> tuple[CalibrationScorecard, dict[str, Any]]:
     """Invoke reviewer lanes against spoiler-free seeded diffs in an isolated temp dir."""
     if not lanes or (cases is not None and diffs_by_case is None):
         raise ValueError("lanes must not be empty and custom cases require matching diffs_by_case")
-    lane_ids = tuple(cb._require_id(ln, "lane", vendor=True) for ln in lanes)
-    if len(set(lane_ids)) != len(lane_ids):
-        raise ValueError("lanes must not contain duplicates")
-    resolved_cases, diff_map = tuple(default_seeded_suite_cases() if cases is None else cases), (SEEDED_CASE_DIFFS if diffs_by_case is None else diffs_by_case)
+    lane_ids, resolved_cases, diff_map = tuple(cb._require_id(ln, "lane", vendor=True) for ln in lanes), tuple(default_seeded_suite_cases() if cases is None else cases), (SEEDED_CASE_DIFFS if diffs_by_case is None else diffs_by_case)
     sid, tol = cb._require_id(suite_id, "suite_id"), cb._require_int(line_tolerance, "line_tolerance", min_value=0)
+    if len(set(lane_ids)) != len(lane_ids) or any(not diff_map.get(c.case_id) for c in resolved_cases):
+        raise ValueError("lanes must be unique and every live case must have a non-empty diff fixture")
     cb.normalize_relative_path(repo_label, "repo_label")
     cb.evaluate_calibration_benchmark(resolved_cases, (), line_tolerance=tol)
-    if any(not diff_map.get(c.case_id) for c in resolved_cases):
-        raise ValueError("every live benchmark case must have a non-empty diff fixture")
-    prov_map, base_map = _vmap(provenance, VendorProvenance, "provenance"), (None if baseline is None else _vmap(baseline, VendorBaseline, "baseline"))
+    prov_map, base_map, cost_list = _vmap(provenance, VendorProvenance, "provenance"), (None if baseline is None else _vmap(baseline, VendorBaseline, "baseline")), (None if cost_records is None else list(cb._iter_items(cost_records, "cost_records")))
     _check_baseline_fp(baseline_fingerprint, suite_id=sid, line_tolerance=tol, cases=resolved_cases, diffs_by_case=diff_map)
-    cost_list = None if cost_records is None else list(cb._iter_items(cost_records, "cost_records"))
     if cost_list:
         valid_ids = {f"{ln}:{c.case_id}" for ln in lane_ids for c in resolved_cases}
         if any(not isinstance(rec, CostAttributionRecord) or rec.record_id not in valid_ids for rec in cost_list):
@@ -325,7 +334,7 @@ def run_seeded_benchmark(*, lanes: Sequence[str], runner: preflight.RunnerCallab
         isolated_root = Path(tmp)
         for case in resolved_cases:
             diff_text = diff_map[case.case_id]
-            diff_block = preflight.format_untrusted_diff_block(diff_text)
+            diff_block, valid_lines = preflight.format_untrusted_diff_block(diff_text), preflight.antigravity_cli_audit_pr._reviewed_diff_valid_lines(diff_text)
             for ln in lane_ids:
                 vb = stats["by_vendor"][ln]
                 stats["attempted"], vb["attempted"] = stats["attempted"] + 1, vb["attempted"] + 1
@@ -338,6 +347,8 @@ def run_seeded_benchmark(*, lanes: Sequence[str], runner: preflight.RunnerCallab
                         continue
                     seen_ids: set[str] = set()
                     proj = [cb.ReviewerFinding(rf.file, rf.line, rf.severity, rf.title, None) if (rf.finding_id is not None and rf.finding_id in seen_ids) else (seen_ids.add(rf.finding_id) or rf if rf.finding_id is not None else rf) for rf in (_project_finding(f, allow_replay_keys=True) for f in full_findings)]
+                    if any(rf.file not in valid_lines or rf.line not in valid_lines[rf.file] for rf in proj):
+                        raise ValueError("live finding cites file or line outside reviewed diff")
                     runs.append(cb.VendorRunInput(ln, case.case_id, str(payload.get("verdict", "pass")).upper(), tuple(proj)))
                 except Exception:
                     stats["errored"], vb["errored"] = stats["errored"] + 1, vb["errored"] + 1

@@ -338,15 +338,7 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest, *, model
             parsed = res if isinstance(res, dict) else (preflight._parse_json_object(res, lane="claude") if isinstance(res, str) else env_obj)
             return _validate_replay_citations(parsed, request.diff_text, lane="claude")
         if request.lane == "antigravity":
-            agy_key = preflight.antigravity_cli_audit_pr.ANTIGRAVITY_MODEL_ENV_VARS[0]
-            prev_agy = os.environ.get(agy_key)
-            try:
-                if model:
-                    os.environ[agy_key] = model
-                return preflight.run_antigravity_lane_subprocess(request, cwd=workspace, tmp_path=tmp_path, prompt_in_cwd=True, context_label="replay")
-            finally:
-                if model:
-                    os.environ.pop(agy_key, None) if prev_agy is None else os.environ.__setitem__(agy_key, prev_agy)
+            return preflight.run_antigravity_lane_subprocess(request, cwd=workspace, tmp_path=tmp_path, prompt_in_cwd=True, context_label="replay", model_override=model)
     raise preflight.PreflightError("INVALID_LANE", "unsupported replay lane")
 
 
