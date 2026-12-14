@@ -41,6 +41,8 @@ _WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)['"]?uses['"]?\s
 _RUNTIME_REF_RE = re.compile(r"""(?m)(?:^\s*|[{,]\s*)['"]?runtime_ref['"]?\s*:\s*(?P<q>['"]?)(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
 _STANDALONE_REF_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REF\s*[:=]\s*(?P<q>['"]?)(?P<ref>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
 _STANDALONE_URL_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REPO_URL\s*[:=]\s*(?P<q>['"]?)(?P<url>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
+_STANDALONE_OVR_KEYS = ("CODE_MOWER_STANDALONE_COMMAND", "CODE_MOWER_STANDALONE_PATH", "CODE_MOWER_STANDALONE_SOURCE_DIR")
+_STANDALONE_OVR_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_(?:COMMAND|PATH|SOURCE_DIR)\s*=\s*(?P<q>['"]?)(?P<val>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
 _UPSTREAM_URLS = frozenset({"https://github.com/codemower-ai/code-mower", "https://github.com/codemower-ai/code-mower.git", "git@github.com:codemower-ai/code-mower.git", "git@github.com:codemower-ai/code-mower"})
 _PYPROJECT_NAME_RE, _PYPROJECT_VER_RE = re.compile(r"""(?m)^\s*name\s*=\s*["']code-mower["']"""), re.compile(r"""(?m)^\s*version\s*=\s*["']([^"']+)["']""")
 _LOOPBACK_HOSTS, CLOUD_GATE_HEALTH_SCHEMA = frozenset({"localhost", "127.0.0.1", "::1"}), "code_mower.githubAppHealth.v1"
@@ -227,7 +229,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
     if meta_err is not None or not isinstance(meta, Mapping):
         _add("access", STATUS_FAIL, f"cannot inspect {repo}: {meta_err or 'invalid response'}", detail={"repo": repo})
         return {"repo": repo, "checks": checks, "vars": None, "vars_error": meta_err or "repo metadata unavailable"}
-    default_branch, owner_login, is_fork, pins, pin_errs = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], bool(meta.get("fork")), [], {}
+    default_branch, owner_login, has_forks, pins, pin_errs = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}
     clone_host = (url_parse.urlsplit(str(meta.get("clone_url") or meta.get("html_url") or "")).hostname or "").lower()
     wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows", timeout=timeout)
     all_wf = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if (wf_err is None and isinstance(wf_entries, list)) else []
@@ -238,12 +240,14 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
         if err is not None and (st_code != 404 or path != STANDALONE_PIN_PATH):
             pin_errs[path] = err
         elif err is None and text is not None:
-            if any(um.group("url").rstrip("/").lower() not in _UPSTREAM_URLS for um in _STANDALONE_URL_RE.finditer(text)):
-                pin_errs[f"{path}:source_url"] = "unexpected standalone repo URL"
-            standalone = [{"source": path, "ref": m.group("ref"), "comment": None, "kind": "git_ref"} for m in _STANDALONE_REF_RE.finditer(text)]
-            if path.endswith(".env"): pins.extend(standalone)  # noqa: E701
+            non_cmt = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+            if path.endswith(".env"):
+                if any(um.group("url").rstrip("/").lower() not in _UPSTREAM_URLS for um in _STANDALONE_URL_RE.finditer(non_cmt)):
+                    pin_errs[f"{path}:source_url"] = "unexpected standalone repo URL"
+                if _STANDALONE_OVR_RE.search(non_cmt):
+                    pin_errs[f"{path}:standalone_override"] = "unpinned standalone command/path override"
+                pins.extend({"source": path, "ref": m.group("ref"), "comment": None, "kind": "git_ref"} for m in _STANDALONE_REF_RE.finditer(non_cmt))
             else:
-                non_cmt = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
                 try:
                     parsed_wf, job_cmts = yaml.load(text, Loader=yaml.BaseLoader), _yaml_job_comments(text)
                 except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
@@ -251,10 +255,20 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     continue
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
                     wf_pins = [p for jn, j in jobs.items() if isinstance(j, Mapping) and isinstance(u := j.get("uses"), str) and u.startswith("codemower-ai/code-mower/.github/workflows/") and "@" in u and (r := u.rsplit("@", 1)[1].strip()) is not None and (rr := (str(j["with"]["runtime_ref"]).strip() if isinstance(j.get("with"), Mapping) and j["with"].get("runtime_ref") is not None else "")) is not None for p in ({"source": path, "ref": r, "comment": job_cmts.get((str(jn), "uses")), "kind": "git_ref"}, *([{"source": path, "ref": rr, "comment": job_cmts.get((str(jn), "runtime_ref")), "kind": "git_ref"}] if rr else []))]
+                    env_maps = [e for e in (parsed_wf.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for j in jobs.values() if isinstance(j, Mapping) and isinstance(j.get("steps"), list) for s in j["steps"] if isinstance(s, Mapping))) if isinstance(e, Mapping)]
+                    for em in env_maps:
+                        if any(isinstance(em.get(k), str) and em[k].strip() for k in _STANDALONE_OVR_KEYS):
+                            pin_errs[f"{path}:standalone_override"] = "unpinned standalone command/path override"
+                        if isinstance(su := em.get("CODE_MOWER_STANDALONE_REPO_URL"), str) and (su_c := su.strip()):
+                            if "${{" in su_c or su_c.rstrip("/").lower() not in _UPSTREAM_URLS:
+                                pin_errs[f"{path}:source_url"] = "unverifiable or unexpected standalone repo URL"
+                        if isinstance(sr := em.get("CODE_MOWER_STANDALONE_REF"), str) and (sr_c := sr.strip()):
+                            if "${{" in sr_c: pin_errs[f"{path}:standalone_ref"] = "unverifiable dynamic standalone ref"  # noqa: E701
+                            else: wf_pins.append({"source": path, "ref": sr_c, "comment": None, "kind": "git_ref"})  # noqa: E701
                 else:
                     wf_uses = [{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _WORKFLOW_USES_RE.finditer(non_cmt)]
                     wf_pins = wf_uses + ([{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _RUNTIME_REF_RE.finditer(non_cmt)] if wf_uses else [])
-                pins.extend(wf_pins + standalone)
+                pins.extend(wf_pins)
     if not pins and not pin_errs:
         py_text, py_st, py_err = _fetch_file(gh_api, repo, "pyproject.toml", timeout=timeout)
         if py_err is not None and py_st != 404:
@@ -302,12 +316,12 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
         elif prune_merged_branches and confirmed:
             pruned, prune_errors, eff_host = [], {}, (clone_host or gh_host)
             for bname, exp_sha in confirmed:
-                err_msg: str | None = (f"host mismatch ({clone_host} != {gh_host})" if (clone_host and clone_host != gh_host.lower()) else ("automatic pruning disabled on forks (may back cross-fork PRs)" if is_fork else None))
+                err_msg: str | None = (f"host mismatch ({clone_host} != {gh_host})" if (clone_host and clone_host != gh_host.lower()) else ("automatic pruning disabled on forks or forked repos (may back cross-repo PRs)" if has_forks else None))
                 if err_msg is None:
                     live_meta, _, lm_err = gh_api(f"repos/{repo}", timeout=timeout)
                     ok_m = lm_err is None and isinstance(live_meta, Mapping)
                     live_def, live_full, live_owner = (str(live_meta.get("default_branch") or ""), str(live_meta.get("full_name") or ""), str((live_meta.get("owner") or {}).get("login") or owner_login) if isinstance(live_meta.get("owner"), Mapping) else owner_login) if ok_m else ("", "", owner_login)
-                    if not ok_m or not live_def or live_def != default_branch or bname == live_def or bool(live_meta.get("fork")) or (live_full and live_full.lower() != repo.lower()):
+                    if not ok_m or not live_def or live_def != default_branch or bname == live_def or bool(live_meta.get("fork")) or int(live_meta.get("forks_count") or 0) > 0 or (live_full and live_full.lower() != repo.lower()):
                         err_msg = lm_err or "repo metadata changed before prune"
                     else:
                         (live_br, _, lb_err), (live_cmp, _, lc_err) = gh_api(f"repos/{repo}/branches/{url_parse.quote(bname, safe='')}", timeout=timeout), gh_api(f"repos/{repo}/compare/{url_parse.quote(live_def, safe='/')}...{exp_sha}", timeout=timeout)
