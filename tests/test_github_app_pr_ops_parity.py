@@ -149,7 +149,7 @@ class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
         self.assertFalse(reconcile_cloud_gate_pr_ops(profile=PROFILE_ACTIVE_PR_OPS, client=client, allowlist=RepositoryAllowlist(("owner/repo",)), repo_modes={"owner/repo": "shadow"}, **common).applied)
         [self.assertRaises(RepositoryNotAllowedError, reconcile_cloud_gate_pr_ops, profile=PROFILE_ACTIVE_PR_OPS, client=client, allowlist=al, **common) for al in (None, RepositoryAllowlist(("owner/other-repo",)))]
         [self.assertFalse(reconcile_cloud_gate_pr_ops(profile=PROFILE_ACTIVE_PR_OPS, client=drifted, allowlist=RepositoryAllowlist(("owner/repo",)), **common).applied) for drifted in (RecordingPrOpsClient(head_sha=SHA_B, labels=()), RecordingPrOpsClient(head_sha=SHA_A, labels=("codex-audit-done",)))]
-        plan = plan_pr_ops(app_bot_login=client.app_bot_login, **common)
+        plan = plan_pr_ops(**common)
         applied = execute_pr_ops_plan(plan, profile=PROFILE_ACTIVE_PR_OPS, client=client, allowlist=RepositoryAllowlist(("owner/repo",)))
         self.assertTrue(applied.applied and applied.to_dict()["applied"] and client.ops.index("comment") < client.ops.index("add:needs-owner,owner-decision"))
         replay = execute_pr_ops_plan(plan, profile=PROFILE_ACTIVE_PR_OPS, client=client, allowlist=RepositoryAllowlist(("owner/repo",)))
@@ -165,6 +165,10 @@ class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
         no_hist_client, calls = RecordingPrOpsClient(labels=()), [0]
         no_hist_client.get_pr_state = lambda r, n: (calls.__setitem__(0, calls[0] + 1) or ({**no_hist_client.live, "comments": [], "events": []} if calls[0] == 1 else dict(no_hist_client.live)))  # type: ignore[method-assign]
         self.assertRaises(ValueError, execute_pr_ops_plan, plan, profile=PROFILE_ACTIVE_PR_OPS, client=no_hist_client, allowlist=RepositoryAllowlist(("owner/repo",)))
+        split_c = RecordingPrOpsClient(labels=())
+        split_c.get_pr_state, split_c.list_events, split_c.list_comments = (lambda r, n: dict(split_c.live)), (lambda r, n: []), (lambda r, n: (split_c.live.__setitem__("head_sha", SHA_B) or []))  # type: ignore[method-assign,attr-defined]
+        split_p = PrOpsPlan("ok", "owner/repo", 45, SHA_A, "poll", base_ref="main", p2_checkin_comment=checkin_s1, p2_checkin_scope=SCOPE_1)
+        self.assertEqual((execute_pr_ops_plan(split_p, profile=PROFILE_ACTIVE_PR_OPS, client=split_c, allowlist=RepositoryAllowlist(("owner/repo",))).p2_checkin_comment, split_c.comments), (None, []))
         new_scope_plan = plan_pr_ops(app_bot_login=client.app_bot_login, **{**common, "comments": list(client.live_comments), "p2_checkin_comment": checkin_s2, "p2_checkin_scope": SCOPE_2})
         self.assertEqual((new_scope_plan.p2_checkin_comment, new_scope_plan.p2_checkin_labels_to_add), (checkin_s2, ("needs-owner", "owner-decision")))
         for bad_kwargs in ({"p2_checkin_labels": ("gate:override",)}, {"p2_checkin_labels": ("codex-audit-done",)}, {"p2_checkin_comment": "missing marker"}, {"p2_checkin_comment": _checkin_md(SHA_A)}, {"p2_checkin_comment": _checkin_md(SHA_B, SCOPE_1)}, {"p2_checkin_comment": checkin_s1, "p2_checkin_scope": SCOPE_2}, {"p2_checkin_comment": f"{checkin_s1}\n<!--CODE_MOWER_DECISION:x-->"}, {"p2_checkin_comment": f"{checkin_s1}\nCODE_MOWER_DECISION: waive"}):

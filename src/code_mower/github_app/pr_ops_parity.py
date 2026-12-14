@@ -1,6 +1,5 @@
 """Hosted Cloud Gate PR label and clear-stale ops parity (ADR-1096 v2, Ref #1159)."""
 from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
@@ -10,14 +9,12 @@ from .. import audit_labeler_lib as lib, builder_lineage as lineage_core, decisi
 from ..p2_graduation import P2_OWNER_CHECKIN_MARKER_PREFIX
 from .auth import RepositoryAllowlist, RepositoryNotAllowedError, normalize_repo_slug
 from .profiles import PermissionProfile, PermissionProfileError, assert_managed_pr_ops_label, is_managed_pr_ops_label
-
 SUPPORTED_PR_OPS_ACTIONS: frozenset[str] = frozenset({"opened", "reopened", "synchronize", "edited", "labeled", "unlabeled", "closed", "poll"})
 MAX_P2_CHECKIN_COMMENT_CHARS = 16_384
 _FULL_SHA_RE, _SCOPE_BC_RE, _DECISION_LINE_RE = re.compile(r"\A[0-9a-f]{40}\Z"), re.compile(r"\Abc=([0-9]+) scope=[0-9a-f]{16}\Z"), re.compile(r"(?im)^\s*code_mower_decision\b")
 _CHECKIN_MARKER_RE = re.compile(rf"{re.escape(P2_OWNER_CHECKIN_MARKER_PREFIX)} head_sha=([0-9a-f]{{40}}) -->")
 _CHECKIN_SCOPE_MARKER_RE = re.compile(rf"{re.escape(p2_bridge.P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX)} head_sha=([0-9a-f]{{40}}) (bc=[0-9]+ scope=[0-9a-f]{{16}}) -->")
 _OWNER_HOLD_NAMES, _VALID_VERDICTS = frozenset({"needs-owner", "owner-decision"}), frozenset({"PASS", "BLOCKED"})
-
 @runtime_checkable
 class PrOpsClient(Protocol):
     """Injectable bounded GitHub issues/labels client for Cloud Gate PR ops."""
@@ -25,7 +22,6 @@ class PrOpsClient(Protocol):
     def add_labels(self, repo: str, pr_number: int, labels: Sequence[str]) -> Any: ...
     def remove_label(self, repo: str, pr_number: int, label: str) -> Any: ...
     def post_comment(self, repo: str, pr_number: int, body: str) -> Any: ...
-
 def _norm_bot_login(raw: str) -> str:
     cleaned = str(raw or "").strip().lower()
     return f"{cleaned}[bot]" if cleaned and not cleaned.endswith("[bot]") else cleaned
@@ -68,10 +64,8 @@ class PrOpsPlan:
     def has_mutations(self) -> bool:
         return bool(self.labels_to_add or self.labels_to_remove or self.labels_to_rearm or self.p2_checkin_labels_to_add or self.p2_checkin_comment is not None)
     def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
-        d["has_p2_checkin_comment"] = d.pop("p2_checkin_comment") is not None
+        d = asdict(self); d["has_p2_checkin_comment"] = d.pop("p2_checkin_comment") is not None  # noqa: E702
         return {k: list(v) if isinstance(v, tuple) else v for k, v in d.items()}
-
 def _resolve_lane_verdicts(lanes: Sequence[pr_ops.LaneSpec], raw: Mapping[str, str] | None) -> dict[str, str]:
     normalized: dict[str, str] = {}
     for key, verdict in (raw or {}).items():
@@ -223,9 +217,7 @@ def plan_pr_ops(
                 _q_add(lane.needs)
             elif (stale_trigger or (verdicts_evaluated and present_terms)) and lane.driver != "local_cli":
                 (rearms if _is_safe(lane.needs) else skipped_unmanaged).append(live_by_low[lane.needs.lower()])
-
-    allowed_checkin_lows = {lbl.lower() for lbl in owner_labels}
-    validated_checkin_labels = []
+    allowed_checkin_lows, validated_checkin_labels = {lbl.lower() for lbl in owner_labels}, []
     for lbl in p2_checkin_labels:
         if (checked := assert_managed_pr_ops_label(lbl)).lower() not in allowed_checkin_lows:
             raise PermissionProfileError(f"P2 check-in label {lbl!r} must be an allowed owner check-in label ({sorted(allowed_checkin_lows)})")
@@ -248,8 +240,7 @@ def plan_pr_ops(
     return PrOpsPlan(status="ok" if lineage_ready else "skipped_lineage", repo=repo_slug, pr_number=pr_number, head_sha=sha_low, event_action=action, base_ref=cur_base, expected_pr_state="open", labels_to_add=dedup_add, labels_to_remove=dedup_rm, labels_to_rearm=dedup_rearm, p2_checkin_labels_to_add=dedup_checkin_add, observed_managed_labels=obs_managed, skipped_unmanaged_labels=tuple(dict.fromkeys(skipped_unmanaged)), p2_checkin_comment=planned_comment, p2_checkin_scope=eff_scope, trusted_checkin_authors=all_trusted, lineage_status=lineage.status, lineage_reason=lineage.reason, current_writer=lineage.current_writer or "", contributors=lineage.contributors, stale_cleared=bool((stale_trigger or verdicts_evaluated) and (dedup_rm or dedup_rearm)), applied=False, dry_run=True, reason=f"lineage {lineage.status}: {lineage.reason}" if not lineage_ready else ("clear_stale_reconciled" if stale_trigger else "reconciled"), owner_hold_labels=(needs_owner_lbl, owner_decision_lbl))
 def execute_pr_ops_plan(plan: PrOpsPlan, *, profile: PermissionProfile, client: PrOpsClient | None = None, allowlist: RepositoryAllowlist | None = None, repo_modes: Mapping[str, str] | None = None, dry_run: bool = False) -> PrOpsPlan:
     """Execute ``plan`` ONLY when ``profile`` opts into PR ops, allowlist + repo_modes authorize repo, and live PR matches."""
-    if allowlist is not None:
-        allowlist.assert_allowed(plan.repo)
+    allowlist is not None and allowlist.assert_allowed(plan.repo)
     [assert_managed_pr_ops_label(lbl) for lbl in (*plan.labels_to_add, *plan.labels_to_remove, *plan.labels_to_rearm, *plan.p2_checkin_labels_to_add)]
     plan.p2_checkin_comment is not None and _assert_bounded_p2_checkin_comment(plan.p2_checkin_comment, expected_head_sha=plan.head_sha, expected_scope=plan.p2_checkin_scope)
     repo_mode = str(repo_modes.get(plan.repo) or "shadow").strip().lower() if repo_modes is not None else "active"
@@ -266,27 +257,32 @@ def execute_pr_ops_plan(plan: PrOpsPlan, *, profile: PermissionProfile, client: 
     live_state, live_sha, live_base, live_managed_map, live_all_map, live_comments, live_events = _extract_live_pr_fields(client.get_pr_state(plan.repo, plan.pr_number))
     if live_state != plan.expected_pr_state or live_managed_map is None or live_all_map is None or frozenset(live_managed_map) != frozenset(plan.observed_managed_labels) or (plan.expected_pr_state == "open" and (live_sha != plan.head_sha or (plan.base_ref and live_base != plan.base_ref))):
         return replace(plan, status="skipped", applied=False, dry_run=False, profile=profile.name, reason="live PR state, head, base, or managed labels changed or unavailable before mutation")
-    trusted = plan.trusted_checkin_authors or tuple(dict.fromkeys(["github-actions[bot]", *([_norm_bot_login(getattr(client, "app_bot_login", ""))] if _norm_bot_login(getattr(client, "app_bot_login", "")) else [])]))
+    bot_login = _norm_bot_login(getattr(client, "app_bot_login", ""))
+    trusted = tuple(dict.fromkeys([*(plan.trusted_checkin_authors or ("github-actions[bot]",)), *([bot_login] if bot_login else [])]))
     cfg_pair = (plan.owner_hold_labels[0].strip() or "needs-owner", plan.owner_hold_labels[1].strip() or "owner-decision")
-    cfg_lows = frozenset(x.lower() for x in cfg_pair)
-    all_hold_lows, extra_def_lows = (cfg_lows | _OWNER_HOLD_NAMES), (_OWNER_HOLD_NAMES - cfg_lows)
+    cfg_lows, extra_def_lows = frozenset(x.lower() for x in cfg_pair), _OWNER_HOLD_NAMES - frozenset(x.lower() for x in cfg_pair)
+    all_hold_lows = cfg_lows | _OWNER_HOLD_NAMES
     effective_adds = tuple(dict.fromkeys(lbl for lbl in plan.labels_to_add if lbl.lower() not in all_hold_lows))
     effective_removes = list(dict.fromkeys(live_managed_map[lbl.lower()] for lbl in plan.labels_to_remove if lbl.lower() in live_managed_map and lbl.lower() not in extra_def_lows))
     effective_rearms = list(dict.fromkeys(live_managed_map[lbl.lower()] for lbl in plan.labels_to_rearm if lbl.lower() in live_managed_map and lbl.lower() not in all_hold_lows and lbl.lower() not in {x.lower() for x in effective_removes}))
     def _ensure_history(*, force: bool = False) -> bool:
-        nonlocal live_events, live_comments
-        has_ev, has_cm = hasattr(client, "list_events"), hasattr(client, "list_comments")
+        nonlocal live_events, live_comments, live_all_map
+        has_ev, has_cm, fetched = hasattr(client, "list_events"), hasattr(client, "list_comments"), False
         if (force or live_events is None) and has_ev:
-            live_events, live_comments = client.list_events(plan.repo, plan.pr_number), (client.list_comments(plan.repo, plan.pr_number) if has_cm else live_comments)
+            live_events, live_comments, fetched = client.list_events(plan.repo, plan.pr_number), (client.list_comments(plan.repo, plan.pr_number) if has_cm else live_comments), True
         elif (force or live_comments is None) and has_cm:
-            live_comments = client.list_comments(plan.repo, plan.pr_number)
-        if force:
-            st2, sha2, base2, _, _, c2, e2 = _extract_live_pr_fields(client.get_pr_state(plan.repo, plan.pr_number))
-            live_events, live_comments = (live_events if has_ev else e2), (live_comments if has_cm else c2)
+            live_comments, fetched = client.list_comments(plan.repo, plan.pr_number), True
+        if force or fetched:
+            st2, sha2, base2, m2, a2, c2, e2 = _extract_live_pr_fields(client.get_pr_state(plan.repo, plan.pr_number))
+            if not force and (m2 is None or a2 is None or frozenset(m2) != frozenset(plan.observed_managed_labels)):
+                return False
+            live_all_map = a2 if a2 is not None else live_all_map
+            live_events, live_comments = (live_events if has_ev else (e2 if force or e2 is not None else live_events)), (live_comments if has_cm else (c2 if force or c2 is not None else live_comments))
             return st2 == plan.expected_pr_state and (plan.expected_pr_state != "open" or (sha2 == plan.head_sha and (not plan.base_ref or base2 == plan.base_ref)))
         return True
     if any(lbl.lower() in cfg_lows for lbl in effective_removes):
-        _ensure_history()
+        if not _ensure_history():
+            return replace(plan, status="skipped", applied=False, dry_run=False, profile=profile.name, reason="live PR state, head, or base changed while fetching history")
         cfg_stale = bool(live_events is not None and live_comments is not None and not _has_fresh_checkin(live_comments, live_events, head_sha=plan.head_sha, trusted_authors=trusted) and (hold := _is_bot_hold_ci(live_comments, live_events, head_sha=plan.head_sha, needs_lbl=cfg_pair[0], dec_lbl=cfg_pair[1], labels=tuple(live_all_map.values()), trusted=trusted))[0] and not hold[1])
         effective_removes = [lbl for lbl in effective_removes if lbl.lower() not in cfg_lows or (cfg_stale and live_events is not None and _label_bot_attributed(lbl, live_events, trusted))]
     for lbl in effective_removes:
