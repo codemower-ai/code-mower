@@ -77,7 +77,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
     @mock.patch.object(upgrade, "_verify_thin_reusable_ref", return_value=None)
     def test_fail_closed_custom_wf_deps_working_dir_python_makefile_and_pin_precedence(self, _mock_v: mock.MagicMock) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            comp_ci = "name: Comp CI\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/check-p2\n      - run: python3 ${{ github.workspace }}/tools/my_runner.py && gh workflow run ./.github/workflows/local-audit-request.yml\n      - working-directory: ${{ github.workspace }}/tools\n        run: python3 ./p2_gate_bridge.py && python3 -W ignore -m p2_cap\n"
+            comp_ci = "name: Comp CI\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/check-p2\n      - run: python3 ${{ github.workspace }}/tools/my_runner.py && gh workflow run ./.github/workflows/local-audit-request.yml\n      - working-directory: ${{ github.workspace }}/tools\n        run: python3 ./p2_gate_bridge.py && python3 -W ignore -m 'p2_cap'\n"
             repo = _init_repo(Path(tmp), "guarded", extra_workflows={"ci.yml": comp_ci})
             wf_dir = repo / ".github/workflows"
             (repo / ".github/actions/check-p2").mkdir(parents=True)
