@@ -6,7 +6,6 @@ import json, math, os, sys, tempfile, unittest  # noqa: E401
 from pathlib import Path
 from unittest import mock
 from code_mower import calibration_benchmark as cb, calibration_suite as cs, cli, preflight, replay
-
 def _run_replay(argv: list[str], *, runner=None) -> tuple[int, str, str]:
     out, err = StringIO(), StringIO()
     with redirect_stdout(out), redirect_stderr(err):
@@ -56,7 +55,6 @@ class CalibrationSuiteTests(unittest.TestCase):
         self.assertTrue(d0.file_path not in raw and "Seeded finding" not in raw and "unmeasured (0/12)" in cs.render_scorecard(sc, markdown=True) and "$0.0000" not in cs.render_scorecard(sc, markdown=True) and "Calibration Scorecard [owner/repo]" in cs.render_scorecard(sc))
         self.assertRaises(ValueError, cs.parse_baseline_payload, parsed)
         self.assertRaises(ValueError, cs.evaluate_calibration_suite, cases, runs, execution={"attempted": 12, "succeeded": 12, "errored": 0, "incomplete": 0, "cases_attempted": 4, "secret_trace": "leak"})
-        # Missing clean controls cannot be marked calibrated; zero thresholds don't flag unchanged metrics; full scorecard checks suite_digest
         no_ctrl = cs.evaluate_calibration_suite((cases[0],), [cb.VendorRunInput("claude", cases[0].case_id, "BLOCKED", (_f(d0.file_path, d0.line_start, "P0"),))], provenance=[cs.VendorProvenance("claude", "m1", "1.15")])
         self.assertEqual((no_ctrl.drift["vendors"][0]["status"], "missing_controls" in no_ctrl.drift["vendors"][0]["reasons"]), ("uncalibrated", True))
         zero_thr = cs.evaluate_calibration_suite((cases[0], cases[3]), [cb.VendorRunInput("claude", cases[0].case_id, "BLOCKED", (_f(d0.file_path, d0.line_start, "P0"),)), cb.VendorRunInput("claude", cases[3].case_id, "PASS", ())], provenance=[cs.VendorProvenance("claude", "m1", "1.15")], baseline=[cs.VendorBaseline("claude", "m1", "1.15", 1.0, 0.0)], recall_drop_threshold=0.0, fpr_spike_threshold=0.0)
@@ -91,10 +89,12 @@ class CalibrationSuiteTests(unittest.TestCase):
             ):
                 (t / name).write_text(json.dumps(body), encoding="utf-8")
                 self.assertRaises(ValueError, cs.load_results_file, t / name)
-            self.assertRaises(ValueError, cs.evaluate_calibration_suite, cases, loaded["runs"], cost_records=[cs.CostAttributionRecord(cases[6].case_id, 1.0)], cost_unit="per_case")
-            self.assertRaises(ValueError, cs.evaluate_calibration_suite, cases, loaded["runs"], cost_records=[cs.CostAttributionRecord(f"claude:{cases[6].case_id}", 1.0)], cost_unit="per_run")
+            for bad_c, bad_u in ((cases[6].case_id, "per_case"), (f"claude:{cases[6].case_id}", "per_run")):
+                self.assertRaises(ValueError, cs.evaluate_calibration_suite, cases, loaded["runs"], cost_records=[cs.CostAttributionRecord(bad_c, 1.0)], cost_unit=bad_u)
             att_sc = cs.evaluate_calibration_suite(cases, rep_l["runs"], cost_records=[cs.CostAttributionRecord(f"codex:{cases[0].case_id}", 0.5)], execution=rep_l["execution"], attempted_run_ids=rep_l["attempted_run_ids"])
             self.assertEqual((att_sc.cost_attribution["records_total"], att_sc.cost_attribution["builder_usd"], att_sc.cost_attribution["unmeasured_count"]), (2, 0.5, 5))
+            for bad_ex, bad_att in (({**rep_l["execution"], "cases_attempted": 8}, None), ({**rep_l["execution"], "by_vendor": {}}, rep_l["attempted_run_ids"]), (None, rep_l["attempted_run_ids"])):
+                self.assertRaises(ValueError, cs.evaluate_calibration_suite, cases, rep_l["runs"], execution=bad_ex, attempted_run_ids=bad_att)
             os.symlink(jsonl_p, t / "link.json")
             self.assertRaises(ValueError, cs.load_results_file, t / "link.json")
     def test_replay_cli_benchmark_catalog_offline_live_and_backward_compat(self) -> None:
