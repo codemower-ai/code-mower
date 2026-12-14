@@ -51,8 +51,8 @@ def _validate_package_spec(spec: str, *, allow_self_source: bool = False) -> str
 def _discover_config_cloud_lanes(config: Mapping[str, Any] | None, *, strict: bool = False, profile_id: str = "") -> tuple[dict[str, tuple[str, Mapping[str, Any]]], bool]:
     raw_lanes, profiles = (config.get("lanes") if isinstance(config, Mapping) else None), (config.get("profiles") if isinstance(config, Mapping) else None)
     eff_prof = profile_id or ("recommended" if isinstance(profiles, Mapping) and "recommended" in profiles else "")
-    prof = (profiles.get(eff_prof) or (profiles.get("recommended") if eff_prof == "thin" else None)) if eff_prof and isinstance(profiles, Mapping) else None
-    allowed_ids = ({str(x) for x in prof["lanes"]} if isinstance(prof, Mapping) and isinstance(prof.get("lanes"), Sequence) else (None if eff_prof == "thin" else set())) if eff_prof else None
+    prof = (profiles[eff_prof] if eff_prof in profiles else (profiles.get("recommended") if eff_prof == "thin" else None)) if eff_prof and isinstance(profiles, Mapping) else None
+    allowed_ids = ({str(x) for x in prof["lanes"]} if isinstance(prof, Mapping) and isinstance(prof.get("lanes"), Sequence) else set()) if eff_prof else None
     discovered, saw_cloud_cfg = {}, isinstance(config, Mapping) and (strict or "lanes" in config or "profiles" in config or "repositories" in config)
     if isinstance(raw_lanes, Mapping):
         for lane_id, lane_cfg in raw_lanes.items():
