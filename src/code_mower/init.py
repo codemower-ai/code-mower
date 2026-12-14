@@ -3186,14 +3186,14 @@ def _resolve_effective_profile_id(
     return "recommended"
 
 
-def _append_cloud_audit_ubuntu(config: Mapping[str, Any], selected_lanes: Mapping[str, Mapping[str, Any]], workflows: list[dict[str, str]], workflow_targets: set[str], generated_files: list[dict[str, Any]], generated_paths: set[str], required_secrets: set[str], required_variables: set[str], include_publication_support: bool, package_spec: str | None = None) -> None:
+def _append_cloud_audit_ubuntu(config: Mapping[str, Any], selected_lanes: Mapping[str, Mapping[str, Any]], workflows: list[dict[str, str]], workflow_targets: set[str], generated_files: list[dict[str, Any]], generated_paths: set[str], required_secrets: set[str], required_variables: set[str], include_publication_support: bool, package_spec: str | None = None, profile_id: str = "") -> None:
     from . import cloud_audit_lane
     scoped_cfg = {**dict(config), "lanes": dict(selected_lanes)}
-    discovered, _ = cloud_audit_lane._discover_config_cloud_lanes(scoped_cfg)
+    discovered, _ = cloud_audit_lane._discover_config_cloud_lanes(scoped_cfg, profile_id=profile_id)
     if not discovered:
         raise ConfigError("selected profile has no enabled merge-authority codex/claude lanes for --cloud-audit-ubuntu")
     try:
-        entry = cloud_audit_lane.cloud_audit_workflow_entry(scoped_cfg, lanes=tuple(discovered), package_spec=package_spec)
+        entry = cloud_audit_lane.cloud_audit_workflow_entry(scoped_cfg, lanes=tuple(discovered), package_spec=package_spec, profile_id=profile_id)
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
     if (path := str(entry["path"])) not in generated_paths:
@@ -3509,7 +3509,7 @@ def render_init_plan(
             if code_mower_agent_rules.agent_rules_ignored_by_gitignore(repo_root):
                 warnings.append(f"{AGENT_RULES_PATH}: currently ignored by .gitignore; unignore it so rules can be committed")
         if cloud_audit_ubuntu:
-            _append_cloud_audit_ubuntu(config, selected_lanes, workflows, workflow_targets, generated_files, generated_paths, required_secrets, required_variables, True, package_spec=cloud_package_spec)
+            _append_cloud_audit_ubuntu(config, selected_lanes, workflows, workflow_targets, generated_files, generated_paths, required_secrets, required_variables, True, package_spec=cloud_package_spec, profile_id=profile.profile_id)
         audit_settings, has_root = code_mower_audit_limits.audit_limits_from_config(config), root_adoption_config_present(repo_root)
         display_cfg = PACKAGED_STARTER_CONFIG_NAME if resolved_source_kind == "packaged_starter" else config_path
         data = {"mode": "dry-run", "profile": {"id": profile.profile_id, "description": profile.description, "lanes": list(profile.lanes)}, "config_source": {"kind": resolved_source_kind, "requested_path": display_cfg, "root_config_present": has_root}, "setup_drift_hint": setup_drift_next_step(profile_id=profile.profile_id) if resolved_source_kind == "packaged_starter" and has_root else "", "participant_selection": selection_changes, "transport_selection": {"product": transport_selection[0], "transport": transport_selection[1]} if transport_selection is not None else None, "labels": sorted(set(labels)), "workflows": workflows, "generated_files": generated_files, "required_secrets": sorted(required_secrets), "optional_secrets": sorted(optional_secrets), "required_variables": sorted(required_variables), "human_automation_token": {"required": False, "secret": owner_surface["dispatch_token_env"], "expires_var": owner_surface["dispatch_token_expires_var"], "scopes": list(HUMAN_AUTOMATION_TOKEN_SCOPES)}, "builder_loop": {"enabled": False, "builders": list(builders), "role_eligibility": builder_eligibility, "lanes": [], "ready_label": owner_surface["ready_label"], "owner_labels": [], "wip_cap": owner_surface["builder_wip_cap"], "runner_labels": list(_lane_runner_label_items(owner_surface["lane_runner_labels"])), "runner_enabled_var": owner_surface["lane_runner_enabled_var"]}, "adoption_config": {"path": ADOPTION_CONFIG_PATH, "fields_to_edit": list(ADOPTION_CONFIG_FIELDS), "trusted_author_variables": sorted(dict.fromkeys(gate_author_vars)), "pilot_doctor_command": "code-mower doctor --adoption --profile thin --repo OWNER/REPO --json"}, "repositories": _repository_entries(config), "additional_repositories": list(add_repositories), "audit": {"budget_usd": audit_settings.budget_usd, "budget_description": audit_settings.budget_description, "max_diff_bytes": audit_settings.max_diff_bytes, "max_diff_hard_limit_bytes": audit_settings.max_diff_hard_limit_bytes}, "merge_authority_lanes": merge_authority_lanes, "informational_lanes": informational_lanes, "merge_authority_excludes_author": json.loads(author_exclusion_json)["enabled"], "tracker": "jira_cloud" if isinstance(config.get("tracker"), Mapping) and config["tracker"].get("kind") == "jira_cloud" else "github", "smoke_tests": smoke_tests, "warnings": warnings}
@@ -3675,7 +3675,7 @@ def render_init_plan(
         workflows.append({"lane": "local-audit-request", "driver": "local_cli", "target": request_path})
 
     if cloud_audit_ubuntu:
-        _append_cloud_audit_ubuntu(config, selected_lanes, workflows, workflow_targets, generated_files, generated_paths, required_secrets, required_variables, False, package_spec=cloud_package_spec)
+        _append_cloud_audit_ubuntu(config, selected_lanes, workflows, workflow_targets, generated_files, generated_paths, required_secrets, required_variables, False, package_spec=cloud_package_spec, profile_id=profile.profile_id)
 
     if builder_entries and BUILDER_DISPATCH_WORKFLOW_PATH not in generated_paths:
         workflow_targets.add(BUILDER_DISPATCH_WORKFLOW_PATH)

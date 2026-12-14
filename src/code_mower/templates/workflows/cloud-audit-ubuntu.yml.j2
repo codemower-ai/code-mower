@@ -51,7 +51,7 @@ jobs:
       - {uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0, with: {python-version: __PYTHON_VERSION_YAML__}}
       - {env: {CODE_MOWER_PACKAGE_SPEC: __CODE_MOWER_PACKAGE_SPEC_YAML__}, run: 'set -euo pipefail; python3 -m venv "${RUNNER_TEMP}/cm-venv"; "${RUNNER_TEMP}/cm-venv/bin/pip" install --quiet --no-cache-dir "${CODE_MOWER_PACKAGE_SPEC}"'}
       - {id: validate, env: {GH_TOKEN: "${{ github.token }}"}, run: '"${RUNNER_TEMP}/cm-venv/bin/python" -m code_mower.audit_publication prepare-review'}
-      - {id: select_lanes, if: steps.validate.outputs.ready == 'true', env: {GH_TOKEN: "${{ github.token }}", PR_NUMBER: "${{ steps.validate.outputs.pr_number }}", PR_HEAD_SHA: "${{ steps.validate.outputs.head_sha }}", REQUESTED_LANE: "${{ steps.validate.outputs.requested_lane }}", FORCE_RERUN: "${{ steps.validate.outputs.rerun }}", CLOUD_AUDIT_LANES_JSON: __CLOUD_AUDIT_LANES_JSON_YAML__, CODE_MOWER_CONFIG_PATH: code-mower.yml}, run: '"${RUNNER_TEMP}/cm-venv/bin/python" -m code_mower.cloud_audit_lane select-lanes'}
+      - {id: select_lanes, if: steps.validate.outputs.ready == 'true', env: {GH_TOKEN: "${{ github.token }}", PR_NUMBER: "${{ steps.validate.outputs.pr_number }}", PR_HEAD_SHA: "${{ steps.validate.outputs.head_sha }}", REQUESTED_LANE: "${{ steps.validate.outputs.requested_lane }}", FORCE_RERUN: "${{ steps.validate.outputs.rerun }}", CLOUD_AUDIT_LANES_JSON: __CLOUD_AUDIT_LANES_JSON_YAML__, CODE_MOWER_CONFIG_PATH: code-mower.yml, CODE_MOWER_PROFILE: __CLOUD_AUDIT_PROFILE_YAML__}, run: '"${RUNNER_TEMP}/cm-venv/bin/python" -m code_mower.cloud_audit_lane select-lanes'}
 
   audit:
     name: audit (${{ matrix.lane.lane }})

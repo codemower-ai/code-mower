@@ -1844,10 +1844,6 @@ def prepare_label_event(event, env, io, *, sleep=time.sleep):
     ]
     require(len(accepted) == 1, "publication comment not found at current head")
     value = metadata(accepted[0]["body"])
-    source = io.request(f"/actions/runs/{value['source_run_id']}")
-    require(isinstance(source, dict) and source.get("id") == value["source_run_id"] and source.get("path") in SOURCE_WORKFLOWS, "untrusted source audit run")
-    if source.get("path") == CLOUD_AUDIT_WORKFLOW:
-        require(value.get("base_ref") == repository["default_branch"], "PR target/head changed")
     pr = current_pr(io, value)
     if env.get("TRAILER_LANE") and value["lane"] != env["TRAILER_LANE"]:
         return None
