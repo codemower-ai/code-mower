@@ -31,6 +31,9 @@ WORKFLOW_NAME = "Code Mower Local Audit Publication"
 EVENT = "code-mower-local-audit"
 LABEL_EVENT = "code-mower-local-audit-published"
 SOURCE_WORKFLOW = ".github/workflows/local-cli-audit.yml"
+CLOUD_AUDIT_WORKFLOW = ".github/workflows/cloud-audit-ubuntu.yml"
+SOURCE_WORKFLOWS = frozenset({SOURCE_WORKFLOW, CLOUD_AUDIT_WORKFLOW})
+CLOUD_REVIEW_EVENT = "code-mower-cloud-review"
 MAX_BYTES = 6144
 MAX_METADATA_BYTES = 2048
 MAX_COMMENT_BYTES = 16384
@@ -66,7 +69,7 @@ FIELDS = frozenset(
         "source_job_id",
     }
 )
-OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated", "delta_envelope", "blocker_details_sha256"})
+OPTIONAL_FIELDS = frozenset({"findings", "findings_total", "findings_truncated", "delta_envelope", "blocker_details_sha256", "base_ref"})
 MAX_DELTA_ENVELOPE_CHARS = 1536
 MAX_BLOCKER_DETAIL_CHARS = 4_000
 DELTA_ENVELOPE_FIELDS = frozenset({"schema_version", "base_sha", "head_sha", "policy_digest", "lane", "blocker_severities", "finding_ids", "findings_complete", "verdict", "created_at"})
@@ -907,6 +910,8 @@ def validate(text, expected_digest, *, now=None):
         "publication digest mismatch",
     )
     require(positive(value["repository_id"]) and positive(value["pr_number"]), "invalid target")
+    if "base_ref" in value:
+        require(isinstance(value["base_ref"], str) and 0 < len(value["base_ref"]) <= 255 and not any(c in value["base_ref"] for c in "\r\n\x00 "), "invalid target")
     require(
         positive(value["source_run_id"])
         and positive(value["source_job_id"])
@@ -972,7 +977,7 @@ def _load_verified_source_job(io, value, repository):
     require(
         source.get("id") == value["source_run_id"]
         and source.get("run_attempt") == value["source_run_attempt"]
-        and source.get("path") == SOURCE_WORKFLOW
+        and source.get("path") in SOURCE_WORKFLOWS
         and source.get("event") == "repository_dispatch"
         and source.get("head_branch") == repository["default_branch"]
         and isinstance(source.get("head_sha"), str)
@@ -1265,7 +1270,7 @@ def verify_run(run, repository, *, run_id=None, terminal=False):
         )
 
 
-def attested(*, body, comment_id, repo, issue_number, head_sha, run, repository):
+def attested(*, body, comment_id, repo, issue_number, head_sha, run, repository, base_ref=None):
     """Strict extension of CODE_MOWER_AUDIT_RUN for repository_dispatch runs."""
     try:
         verify_run(run, repository, terminal=True)
@@ -1275,7 +1280,9 @@ def attested(*, body, comment_id, repo, issue_number, head_sha, run, repository)
             "wrong repository",
         )
         require(
-            value["pr_number"] == issue_number and value["head_sha_start"] == head_sha,
+            value["pr_number"] == issue_number
+            and value["head_sha_start"] == head_sha
+            and ("base_ref" not in value or value["base_ref"] == (repository.get("default_branch") if base_ref is None else base_ref)),
             "wrong PR/head",
         )
         proof = receipts(run)
@@ -1340,7 +1347,8 @@ def current_pr(io, value):
         pr.get("number") == value["pr_number"]
         and pr.get("state") == "open"
         and pr.get("base", {}).get("repo", {}).get("id") == value["repository_id"]
-        and pr.get("head", {}).get("sha") == value["head_sha_start"],
+        and pr.get("head", {}).get("sha") == value["head_sha_start"]
+        and ("base_ref" not in value or (pr.get("base", {}).get("ref") == value["base_ref"] and pr.get("head", {}).get("repo", {}).get("id") == value["repository_id"])),
         "PR target/head changed",
     )
     return pr
@@ -1397,7 +1405,9 @@ def publish(event, env, io, *, now=None, include_structured_findings=None, sleep
     run = io.request(f"/actions/runs/{run_id}")
     verify_run(run, repository, run_id=run_id)
     require(run["head_sha"] == env.get("GITHUB_SHA"), "wrong publishing run binding")
-    verify_source(io, value, repository, sleep=sleep)
+    source = verify_source(io, value, repository, sleep=sleep)
+    if source.get("path") == CLOUD_AUDIT_WORKFLOW:
+        require(value.get("base_ref") == repository["default_branch"], "PR target/head changed")
     # The per-digest workflow concurrency group serializes reservations for the
     # same artifact. Successful receipt jobs are a second durable replay ledger
     # even if a comment is deleted.
@@ -1461,6 +1471,7 @@ def project_local(
     now,
     include_structured_findings=False,
     strip_worktree_prefix=True,
+    base_ref=None,
 ):
     """Project fields explicitly; never upload the local artifact or its prose."""
     require(type(include_structured_findings) is bool, "invalid publication config")
@@ -1507,6 +1518,8 @@ def project_local(
         "source_run_attempt": artifact.get("source_run_attempt"),
         "source_job_id": artifact.get("source_job_id"),
     }
+    if base_ref is not None:
+        value["base_ref"] = base_ref
     if include_structured_findings:
         sanitized, total_valid, truncated = extract_sanitized_findings_with_metadata(
             artifact, strip_worktree_prefix=strip_worktree_prefix
@@ -1573,10 +1586,10 @@ def stage(path, *, token, lane, env=None, io=None, include_structured_findings=N
     artifact = read_local(path)
     io = io or GitHub(artifact.get("repo"), token)
     repository = io.request("")
+    trusted_refs = {f"{io.repo}/{wf}@refs/heads/{repository['default_branch']}" for wf in SOURCE_WORKFLOWS}
     require(
         env.get("GITHUB_EVENT_NAME") == "repository_dispatch"
-        and env.get("GITHUB_WORKFLOW_REF")
-        == f"{io.repo}/{SOURCE_WORKFLOW}@refs/heads/{repository['default_branch']}"
+        and env.get("GITHUB_WORKFLOW_REF") in trusted_refs
         and env.get("GITHUB_RUN_ATTEMPT") == "1"
         and env.get("CODE_MOWER_LOCAL_AUDIT_LANE") == lane
         and env.get("PR_HEAD_SHA") == artifact.get("head_sha_start"),
@@ -1605,6 +1618,7 @@ def stage(path, *, token, lane, env=None, io=None, include_structured_findings=N
         lane=lane,
         now=int(time.time()),
         include_structured_findings=include_findings,
+        base_ref=repository["default_branch"] if env.get("GITHUB_WORKFLOW_REF") == f"{io.repo}/{CLOUD_AUDIT_WORKFLOW}@refs/heads/{repository['default_branch']}" else None,
     )
     current_pr(io, value)
     Path(path).write_text(json.dumps(artifact, indent=2, sort_keys=True) + "\n")
@@ -1738,7 +1752,7 @@ def submit_value(value, *, io, timeout=900, clock=time.monotonic, sleep=time.sle
     )
     deadline = clock() + timeout
     while clock() < deadline:
-        current_pr(io, value)
+        pr = current_pr(io, value)
         comments = io.pages(f"/issues/{value['pr_number']}/comments")
         matching = [
             item
@@ -1765,6 +1779,7 @@ def submit_value(value, *, io, timeout=900, clock=time.monotonic, sleep=time.sle
                         head_sha=value["head_sha_start"],
                         run=run,
                         repository=repository,
+                        base_ref=str((pr.get("base") or {}).get("ref") or ""),
                     ),
                     "published comment binding failed",
                 )
@@ -1824,12 +1839,13 @@ def prepare_label_event(event, env, io, *, sleep=time.sleep):
             head_sha=pr.get("head", {}).get("sha"),
             run=run,
             repository=repository,
+            base_ref=str((pr.get("base") or {}).get("ref") or ""),
         )
     ]
     require(len(accepted) == 1, "publication comment not found at current head")
     value = metadata(accepted[0]["body"])
-    current_pr(io, value)
-    if value["lane"] != env["TRAILER_LANE"]:
+    pr = current_pr(io, value)
+    if env.get("TRAILER_LANE") and value["lane"] != env["TRAILER_LANE"]:
         return None
     return {"action": "edited", "issue": {**pr, "pull_request": {}}, "comment": accepted[0]}
 
@@ -1838,16 +1854,19 @@ def prepare_review(event, env, io):
     repository = io.request("")
     default_ref = "refs/heads/" + repository["default_branch"]
     legacy = env.get("GITHUB_EVENT_NAME") == "pull_request_target"
+    wf_ref = env.get("GITHUB_WORKFLOW_REF")
     require(
         (
             (
                 env.get("GITHUB_EVENT_NAME") == "repository_dispatch"
-                and event.get("action") == "code-mower-local-review"
+                and (
+                    (event.get("action") == "code-mower-local-review" and wf_ref == f"{io.repo}/{SOURCE_WORKFLOW}@{default_ref}")
+                    or (event.get("action") == CLOUD_REVIEW_EVENT and wf_ref == f"{io.repo}/{CLOUD_AUDIT_WORKFLOW}@{default_ref}")
+                )
             )
-            or (legacy and event.get("action") in ("opened", "synchronize", "labeled"))
+            or (legacy and event.get("action") in ("opened", "synchronize", "labeled") and wf_ref == f"{io.repo}/{SOURCE_WORKFLOW}@{default_ref}")
         )
         and env.get("GITHUB_REF") == default_ref
-        and env.get("GITHUB_WORKFLOW_REF") == f"{io.repo}/{SOURCE_WORKFLOW}@{default_ref}"
         and env.get("GITHUB_RUN_ATTEMPT") == "1"
         and event.get("repository", {}).get("id") == repository["id"],
         "untrusted review request",
@@ -1856,11 +1875,13 @@ def prepare_review(event, env, io):
     if legacy:
         pr = event.get("pull_request", {})
         payload = {"pr_number": pr.get("number"), "head_sha": pr.get("head", {}).get("sha")}
+    allowed_keys = {"pr_number", "head_sha", "lane", "rerun"} if event.get("action") == CLOUD_REVIEW_EVENT else {"pr_number", "head_sha", "lane"}
     require(
         isinstance(payload, dict)
-        and set(payload) <= {"pr_number", "head_sha", "lane"}
+        and set(payload) <= allowed_keys
         and {"pr_number", "head_sha"} <= set(payload)
         and ("lane" not in payload or payload.get("lane") in ("", "claude", "codex"))
+        and ("rerun" not in payload or type(payload.get("rerun")) is bool)
         and positive(payload["pr_number"])
         and isinstance(payload["head_sha"], str)
         and SHA.fullmatch(payload["head_sha"]),
@@ -1895,7 +1916,7 @@ def main():
             requested_lane = requested.get("lane") or ""
             with Path(env["GITHUB_OUTPUT"]).open("a") as output:
                 output.write(
-                    f"ready=true\npr_number={requested['pr_number']}\nhead_sha={requested['head_sha']}\nrequested_lane={requested_lane}\n"
+                    f"ready=true\npr_number={requested['pr_number']}\nhead_sha={requested['head_sha']}\nrequested_lane={requested_lane}\nrerun={'true' if requested.get('rerun') is True else 'false'}\n"
                 )
         elif sys.argv[1:] == ["publish"]:
             posted = publish(event, env, io)
@@ -1915,7 +1936,7 @@ def main():
                 path.write_text(canonical(prepared), encoding="utf-8")
                 with Path(env["GITHUB_OUTPUT"]).open("a") as output:
                     output.write(
-                        f"event_path={path}\npr_number={prepared['issue']['number']}\nready=true\n"
+                        f"event_path={path}\npr_number={prepared['issue']['number']}\nhead_sha={prepared['issue']['head']['sha']}\nready=true\n"
                     )
         elif sys.argv[1:] in (["prepare-seal"], ["submit-staged"]):
             with Path(env["CODE_MOWER_AUDIT_STAGE_PATH"]).open("rb") as stream:
@@ -1929,6 +1950,8 @@ def main():
                 and str(value["pr_number"]) == env["PR_NUMBER"],
                 "wrong staging binding",
             )
+            if env.get("GITHUB_WORKFLOW_REF", "").startswith(f"{io.repo}/{CLOUD_AUDIT_WORKFLOW}@"):
+                require(value.get("base_ref") == io.request("")["default_branch"], "PR target/head changed")
             current_pr(io, value)
             if "findings" in value:
                 require(
