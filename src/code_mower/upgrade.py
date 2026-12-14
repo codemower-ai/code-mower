@@ -5042,6 +5042,7 @@ def _wf_runs_text(wf_t: str) -> list[str]:
     return []
 
 _SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SHELL_ASSIGN_LHS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\n]+\])?\+?$")
 _SHELL_REDIR_RE = re.compile(r"(\d*)(>>|<<-|<<<|<<|>\||<>|>&|<&|[<>])")
 _SHELL_CMD_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "{"})
 _SHELL_CMD_RESET_OPS = frozenset({";", ";;", "|", "||", "|&", "&", "&&", "(", ")", "\n"})
@@ -5279,15 +5280,15 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
                 toks.append((m_red.group(0), "redir", False, False))
                 if op in {"<<", "<<-"}: pending_hd = op == "<<-"  # noqa: E701
             continue
-        buf, eq_assign, quoted = [], None, False
+        buf, eq_assign, quoted, br_d = [], None, False, 0
         while k < n and script[k] not in " \t\r\n;|&()<>":
             c = script[k]
             if c == "'":
-                quoted, eq_assign, k = True, (False if eq_assign is None else eq_assign), k + 1
+                quoted, eq_assign, k = True, (False if (eq_assign is None and br_d == 0) else eq_assign), k + 1
                 while k < n and script[k] != "'": buf.append(script[k]); k += 1  # noqa: E701, E702
                 k += int(k < n)
             elif c == '"':
-                quoted, eq_assign, k = True, (False if eq_assign is None else eq_assign), k + 1
+                quoted, eq_assign, k = True, (False if (eq_assign is None and br_d == 0) else eq_assign), k + 1
                 while k < n and script[k] != '"':
                     if (nk := _cont(k)) > k: k = nk  # noqa: E701
                     elif script[k] == "\\" and k + 1 < n and script[k + 1] in {'"', "\\", "$", "`"}: buf.append(script[k + 1]); k += 2  # noqa: E701, E702
@@ -5298,12 +5299,14 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
                 k += int(k < n)
             elif c == "\\":
                 if (nk := _cont(k)) > k: k = nk  # noqa: E701
-                else: quoted, eq_assign = True, (False if eq_assign is None else eq_assign); buf.append(script[k + 1] if k + 1 < n else "\\"); k += 2 if k + 1 < n else 1  # noqa: E701, E702
+                else: quoted, eq_assign = True, (False if (eq_assign is None and br_d == 0) else eq_assign); buf.append(script[k + 1] if k + 1 < n else "\\"); k += 2 if k + 1 < n else 1  # noqa: E701, E702
             elif script[k : k + 2] == "$(": inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds.append(inner); buf.append(f"$({inner})")  # noqa: E701, E702
             elif script[k : k + 2] == "${": end_p = _skip_shell_param_exp(script, k + 2, sub_cmds); buf.append(script[k:end_p]); k = end_p  # noqa: E701, E702
             elif c == "`": inner, k = _read_shell_subst(script, k + 1, kind="`"); sub_cmds.append(inner); buf.append(f"`{inner}`")  # noqa: E701, E702
             else:
-                if c == "=" and eq_assign is None: eq_assign = bool(_SHELL_ENV_ASSIGN_RE.fullmatch("".join(buf)))  # noqa: E701
+                if eq_assign is None and c == "[" and (br_d > 0 or bool(_SHELL_ENV_ASSIGN_RE.fullmatch("".join(buf)))): br_d += 1  # noqa: E701
+                elif eq_assign is None and c == "]" and br_d > 0: br_d -= 1  # noqa: E701
+                elif c == "=" and eq_assign is None and br_d == 0: eq_assign = bool(_SHELL_ASSIGN_LHS_RE.fullmatch("".join(buf)))  # noqa: E701
                 buf.append(c); k += 1  # noqa: E702
         word = "".join(buf)
         toks.append((word, "word", bool(eq_assign), quoted))

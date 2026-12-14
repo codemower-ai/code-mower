@@ -561,18 +561,33 @@ def evaluate_p2_cap(
                 consumed_fid_origins: dict[str, tuple[int, list[str]]] = {}
                 reloc_src_fids = {src_fid for src_fid, _dfid, _sp, _dp in relocated_items}
                 resolved_now = {fid for fid in prev_touched_fids if fid not in curr_fm and fid not in reloc_src_fids}
-                already_churn_fids = {fid for fid in resolved_now if fid in lane_churn_fids or (fid in prev_ctm and any(cp == (prev_fm or {}).get(fid) and _titles_similar(prev_ctm[fid], crt) for cp, crt in lane_churn_titles))}
+                raw_already_churn = {fid for fid in resolved_now if fid in lane_churn_fids or (fid in prev_ctm and any(cp == (prev_fm or {}).get(fid) and _titles_similar(prev_ctm[fid], crt) for cp, crt in lane_churn_titles))}
+                rehashed_prev_fids: set[str] = set()
+                rehashed_curr_fids: set[str] = set()
+                for p in sorted(touched):
+                    cand_new = sorted(nfid for nfid, fp in curr_fm.items() if fp == p and nfid not in (prev_fm or ()))
+                    p_prev_fids = sorted((fid for fid in resolved_now if (prev_fm or {}).get(fid) == p), key=lambda f: (1 if f in raw_already_churn else 0, f))
+                    for exact_only in (True, False):
+                        for pfid in p_prev_fids:
+                            if pfid in rehashed_prev_fids: continue  # noqa: E701
+                            pt_c, pt_n = prev_ctm.get(pfid), prev_tm.get(pfid)
+                            for nfid in cand_new:
+                                if nfid in rehashed_curr_fids: continue  # noqa: E701
+                                matched = (bool(pt_n) and pt_n == curr_tm.get(nfid)) if exact_only else (bool(pt_c) and nfid in curr_ctm and _titles_similar(pt_c, curr_ctm[nfid]))
+                                if matched: rehashed_prev_fids.add(pfid); rehashed_curr_fids.add(nfid); break  # noqa: E701, E702
+                effective_resolved = resolved_now - rehashed_prev_fids
+                already_churn_fids = raw_already_churn & effective_resolved
                 already_churn = len(already_churn_fids)
                 fresh_by_p: dict[str, int] = {}
                 prev_gone_by_p: dict[str, int] = {}
-                for fid in resolved_now:
+                for fid in effective_resolved:
                     fp = (prev_fm or {}).get(fid)
                     if fp is not None:
                         prev_gone_by_p[fp] = prev_gone_by_p.get(fp, 0) + 1
                         if fid not in already_churn_fids: fresh_by_p[fp] = fresh_by_p.get(fp, 0) + 1  # noqa: E701
                 curr_new_by_p: dict[str, int] = {}
                 for fid, fp in curr_fm.items():
-                    if fp in touched and fid not in (prev_fm or ()): curr_new_by_p[fp] = curr_new_by_p.get(fp, 0) + 1  # noqa: E701
+                    if fp in touched and fid not in (prev_fm or ()) and fid not in rehashed_curr_fids: curr_new_by_p[fp] = curr_new_by_p.get(fp, 0) + 1  # noqa: E701
                 strict_fresh = sum(min(max(0, prev_gone_by_p.get(p, 0) - curr_new_by_p.get(p, 0)), fresh_by_p.get(p, 0)) for p in touched) if prev_fm else net_reduction
                 eff_net_reduction = min(net_reduction, strict_fresh)
                 round_reduction += eff_net_reduction
@@ -692,9 +707,9 @@ def evaluate_p2_cap(
                         p_curr_pt = {(p, curr_ctm[fid]) for fid in pf_curr}
                         if any(sp == p and _titles_similar(ct, st) for _, ct in p_curr_pt for sp, st in lane_seen_titles) or any(_titles_similar(pt, nt) for _, pt in p_prev_pt for _, nt in new_pt) or any(_titles_similar(pt, ct) for _, pt in p_prev_pt for _, ct in p_curr_pt) or any(cp == p and _titles_similar(pt, crt) for _, pt in p_prev_pt for cp, crt in (lane_churn_titles | lane_reintro_titles)): continue  # noqa: E701
                         churn_fids |= pf_prev
-                    churn_add = min(len(churn_fids), max(0, len(resolved_now) - already_churn - eff_net_reduction)) if churn_fids else 0
+                    churn_add = min(len(churn_fids), max(0, len(effective_resolved) - already_churn - eff_net_reduction)) if churn_fids else 0
                     round_reduction += churn_add
-                    non_churn_fresh = len((resolved_now - already_churn_fids) - churn_fids)
+                    non_churn_fresh = len((effective_resolved - already_churn_fids) - churn_fids)
                     churn_credit_cnt = min(len(churn_fids), max(churn_add, eff_net_reduction + churn_add - non_churn_fresh)) if churn_fids else 0
                     if churn_credit_cnt > 0:
                         credited_churn = set(sorted(churn_fids)[:churn_credit_cnt])

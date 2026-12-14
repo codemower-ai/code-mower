@@ -150,6 +150,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             ('echo "${a:-\'$(gh workflow run x.yml)\'}" && out=$([[ -n "$y" && case == in ]] && gh workflow run y.yml)', {"x.yml", "y.yml"}),
             ('out=$(coproc BG case "$x" in a) gh workflow run z.yml;; esac)\nout=$(cat <<\'EOF\'\n)\nEOF\n[[ $x =~ [a)] ]] && gh workflow run z2.yml)', {"z.yml", "z2.yml"}),
             ('out=$(cat <<""\n)\n\ngh workflow run z3.yml)', {"z3.yml"}),
+            ('FOO+=bar gh workflow run z4.yml && a["k=v"]=1 a[k=1]=2 gh workflow run z5.yml', {"z4.yml", "z5.yml"}),
         ):
             self.assertEqual(upgrade._extract_gh_workflow_run_targets(cmd), expected, msg=cmd)
         # 2. Require `gh` to be the command being executed (ignore args, comments, heredocs, single-quoted substs, query flags).
@@ -159,7 +160,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             '"if" gh workflow run local-cli-audit.yml', "# gh workflow run local-cli-audit.yml",
             "cat <<'EOF'\n$(gh workflow run local-cli-audit.yml)\nEOF", "cat <<EOF\n\\$(gh workflow run local-cli-audit.yml)\nEOF",
             'echo "\ngh workflow run local-cli-audit.yml\n"', 'env -S "echo ; gh workflow run local-cli-audit.yml"',
-            "args=(gh workflow run local-cli-audit.yml)", "echo '$(gh workflow run local-cli-audit.yml)'",
+            "args=(gh workflow run local-cli-audit.yml)", "args+=(gh workflow run local-cli-audit.yml)", "echo '$(gh workflow run local-cli-audit.yml)'",
         ):
             self.assertEqual(upgrade._extract_gh_workflow_run_targets(non_cmd), set(), msg=non_cmd)
         # 3. Reject invalid reusable workflow input/secret declarations before pruning.
