@@ -9182,8 +9182,9 @@ class CliServerAndPackagingTests(unittest.TestCase):
             github_app_cli.ENV_APP_ID: "123", github_app_cli.ENV_INSTALLATION_ID: "456", github_app_cli.ENV_PRIVATE_KEY: "dummy-pem",
             github_app_cli.ENV_APP_SLUG: "cm-gate", github_app_cli.ENV_PROFILE: "active", github_app_cli.ENV_REPO_ALLOWLIST: "acme/live,acme/obs",
             github_app_cli.ENV_ACTIVE_REPOS: "acme/live", github_app_cli.ENV_SHADOW_CONTEXT: GATE_SHADOW_STATUS_CONTEXT,
+            github_app_cli.ENV_GATE_OVERRIDE_LABEL: "",
         })
-        self.assertEqual((rec_cli.repo_modes, rec_cli.shadow_status_context), ({"acme/live": "active", "acme/obs": "shadow"}, GATE_SHADOW_STATUS_CONTEXT))
+        self.assertEqual((rec_cli.repo_modes, rec_cli.shadow_status_context, rec_cli._gate_override_label), ({"acme/live": "active", "acme/obs": "shadow"}, GATE_SHADOW_STATUS_CONTEXT, ""))
 
     def test_policy_parity_internal_checks_filter_and_exact_head_gate_override(self) -> None:
         server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
@@ -9200,9 +9201,14 @@ class CliServerAndPackagingTests(unittest.TestCase):
         cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
         rec = Reconciler(cli, clock=server.clock, owner_logins=("repo-owner",))
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_missing",))
-        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure"}])
+        # Unverified failing housekeeping check must NOT be suppressed; verified Code Mower workflow failure IS ignored.
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
-        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, *internal_pending])
+        server.workflow_runs[("acme/widget", 777)] = {
+            "id": 777, "path": ".github/workflows/codex-clear-stale.yml", "event": "pull_request_target",
+            "head_branch": "main", "repository": {"id": 101, "full_name": "acme/widget"}, "head_repository": {"id": 101},
+        }
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}, *internal_pending])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
         for bad_tl in (
             [{"event": "committed", "sha": SHA_A}, {"event": "committed", "sha": SHA_B}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}],

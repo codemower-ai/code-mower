@@ -1040,6 +1040,19 @@ def repo_health_key(repo: str) -> str:
     return "repo:" + hashlib.sha256(str(repo or "").strip().lower().encode("utf-8")).hexdigest()[:12]
 
 
+def _sanitize_repo_error_category(err: str | None) -> str | None:
+    if err is None:
+        return None
+    cleaned = str(err).strip()
+    if cleaned in {"halted", "deferred_rate_limit", "dispatch_failed", "auth_unavailable"}:
+        return cleaned
+    if cleaned in {"head_moving", "pr_metadata_drifted"}:
+        return "head_moving"
+    if cleaned.startswith("HTTP ") and len(cleaned) == 8 and cleaned[5:].isdigit():
+        return cleaned
+    return "sweep_error"
+
+
 class BackgroundPollStatus:
     """Thread-safe metadata-only health state for the resident polling loop."""
 
@@ -1127,7 +1140,7 @@ class BackgroundPollStatus:
                     "status": st, "last_attempt_at": now,
                     "last_success_at": now if st == "ok" else prev.get("last_success_at"),
                     "last_error_at": prev.get("last_error_at") if st == "ok" else now,
-                    "last_error": None if st == "ok" else ("halted" if st == "halted" else err),
+                    "last_error": None if st == "ok" else _sanitize_repo_error_category("halted" if st == "halted" else err),
                     "consecutive_failures": 0 if st == "ok" else int(prev.get("consecutive_failures", 0)) + 1,
                 }
             self._last_attempt_at = now
@@ -1685,7 +1698,12 @@ def _build_reconciler_from_args(
         max_loc=args.max_loc,
         max_files=args.max_files,
     )
-    gate_override_label = (args.gate_override_label or source.get(ENV_GATE_OVERRIDE_LABEL) or DEFAULT_GATE_OVERRIDE_LABEL).strip()
+    if args.gate_override_label is not None:
+        gate_override_label = args.gate_override_label.strip()
+    elif ENV_GATE_OVERRIDE_LABEL in source:
+        gate_override_label = source[ENV_GATE_OVERRIDE_LABEL].strip()
+    else:
+        gate_override_label = DEFAULT_GATE_OVERRIDE_LABEL
     return Reconciler(
         client,
         webhook_secret=webhook_secret,

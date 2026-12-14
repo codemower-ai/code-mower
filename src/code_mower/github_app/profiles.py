@@ -73,6 +73,7 @@ DB_FREE_POST_BOUNDED_STATUS_ADDENDUM: Mapping[str, Any] = MappingProxyType(
         "parent_contract": "code_mower.operatorPolicy.v1",
         "adr_reference": "docs/adr-1096-operator-rescope.md",
         "exempted_mutations": ("post_bounded_status",),
+        "allowed_status_contexts": (GATE_STATUS_CONTEXT, GATE_SHADOW_STATUS_CONTEXT),
         "idempotency_key_fields": ("repo_id", "pr_number", "head_sha", "context"),
         "skip_unchanged_status": True,
         "contents_permission": "none",

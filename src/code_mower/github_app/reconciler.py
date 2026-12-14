@@ -111,15 +111,24 @@ DEFAULT_PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
     ".code-mower/",
 )
 DEFAULT_GATE_OVERRIDE_LABEL = "gate:override"
+_OWNER_HOLD_LABELS: frozenset[str] = frozenset({"needs-owner", "owner-sitting"})
 _INTERNAL_HOUSEKEEPING_CHECK_RE = re.compile(
     r"^(?:(?:codex|claude|devin|cursor|gitar|gemini|antigravity|grok|hermes|muse|aider|coderabbit)-(?:clear-stale|audit-labeler)"
     r"|clear-stale(?:-on-push)?|audit-label(?:-cleanup|er)?|gate-health|code-mower-gate-health(?:\s*/\s*health)?"
     r"|antigravity-shadow(?:-audit)?|prepare shadow audit|shadow audit \(antigravity\)"
     r"|code-mower-agent-pr-labeler(?:\s*/\s*label)?|publish code mower gate status)$"
 )
+_INTERNAL_HOUSEKEEPING_WORKFLOW_RE = re.compile(
+    r"^\.github/workflows/(?:(?:[a-z0-9-]+-)?(?:clear-stale|audit-labeler|audit-label-cleanup)|code-mower-(?:gate(?:-health)?|agent-pr-labeler)|antigravity-shadow-audit)\.ya?ml$"
+)
+_ACTIONS_RUN_URL_RE = re.compile(r"/actions/runs/([1-9][0-9]*)(?:/|$)")
 
 
-def _is_internal_code_mower_check(name: str, *, app_slug: str | None = None, is_check_run: bool = True) -> bool:
+def _is_internal_code_mower_check(
+    name: str, *, app_slug: str | None = None, is_check_run: bool = True,
+    conclusion: str = "", verified_workflow_path: str | None = None,
+    has_actions_run_url: bool = False, actions_read_enabled: bool = False,
+) -> bool:
     cleaned = str(name or "").strip()
     lowered = cleaned.lower()
     if lowered in ALLOWED_GATE_STATUS_CONTEXTS or lowered.startswith(AUDIT_STATUS_PREFIX):
@@ -130,7 +139,14 @@ def _is_internal_code_mower_check(name: str, *, app_slug: str | None = None, is_
         return True
     if str(app_slug or "").strip().lower() != "github-actions":
         return False
-    return _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(lowered) is not None
+    if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(lowered) is None:
+        return False
+    if verified_workflow_path is not None:
+        return _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(verified_workflow_path.strip().lower()) is not None
+    if actions_read_enabled and has_actions_run_url:
+        return False
+    # Without actions:read workflow provenance, never suppress a failing CI check run.
+    return conclusion.lower() not in FAILING_CHECK_CONCLUSIONS
 RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
     {
         "human",
@@ -641,6 +657,7 @@ class PullRequestSnapshot:
     actions_read_enabled: bool = False
     owner_approved: bool = False
     invalid_gate_override_reason: str | None = None
+    verified_check_workflows: Mapping[int, str] = field(default_factory=dict)
     repo_private: bool | None = None
     additions: int | None = None
     deletions: int | None = None
@@ -1151,6 +1168,29 @@ def has_exact_head_owner_approval(
     )
 
 
+def _has_owner_changes_requested(
+    reviews: Sequence[Mapping[str, Any]], *, owner_logins: Sequence[str] | frozenset[str]
+) -> bool:
+    owners_lower = frozenset(str(u).strip().lower() for u in owner_logins if str(u).strip())
+    if not owners_lower:
+        return False
+    latest: dict[str, tuple[tuple[str, int, int], str]] = {}
+    for idx, rev in enumerate(reviews):
+        if not isinstance(rev, Mapping):
+            continue
+        user_obj = rev.get("user")
+        login = str(user_obj.get("login") or "").strip().lower() if isinstance(user_obj, Mapping) else ""
+        state = str(rev.get("state") or "").strip().upper()
+        if not login or login not in owners_lower or state not in _DECISIVE_REVIEW_STATES:
+            continue
+        rid = rev.get("id") if type(rev.get("id")) is int and rev.get("id") > 0 else 0
+        key = (str(rev.get("submitted_at") or "").strip(), rid, idx)
+        prev = latest.get(login)
+        if prev is None or (key >= prev[0] if key[0] and prev[0][0] else (rid, idx) >= (prev[0][1], prev[0][2])):
+            latest[login] = (key, state)
+    return any(st == "CHANGES_REQUESTED" for _k, st in latest.values())
+
+
 def has_exact_head_owner_gate_override(
     timeline_events: Sequence[Mapping[str, Any]],
     *,
@@ -1413,6 +1453,9 @@ def _evaluate_metadata_gate_core(
             description="PR is in draft; waiting until ready for review.",
             reasons=("pr_draft",),
         )
+    owner_holds = sorted(lbl for lbl in snapshot.labels if lbl.strip().lower() in _OWNER_HOLD_LABELS)
+    if owner_holds:
+        return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="pending", description=f"{owner_holds[0]}: waiting on owner", reasons=("owner_hold_label",))
     if snapshot.invalid_gate_override_reason:
         return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="failure", description=f"Owner gate override label is invalid or stale for {snapshot.head_sha[:7]}.", reasons=(snapshot.invalid_gate_override_reason,))
 
@@ -1425,7 +1468,13 @@ def _evaluate_metadata_gate_core(
         name = str(run.get("name") or "").strip()
         app_obj = run.get("app")
         app_slug = str(app_obj.get("slug") or "") if isinstance(app_obj, Mapping) else None
-        if _is_internal_code_mower_check(name, app_slug=app_slug, is_check_run=True):
+        run_match = _ACTIONS_RUN_URL_RE.search(str(run.get("details_url") or run.get("html_url") or ""))
+        wf_path = snapshot.verified_check_workflows.get(int(run_match.group(1))) if run_match else None
+        if _is_internal_code_mower_check(
+            name, app_slug=app_slug, is_check_run=True, conclusion=str(run.get("conclusion") or ""),
+            verified_workflow_path=wf_path, has_actions_run_url=run_match is not None,
+            actions_read_enabled=snapshot.actions_read_enabled,
+        ):
             continue
         run_sha = str(run.get("head_sha") or "").strip().lower()
         if run_sha and run_sha != target_sha:
@@ -1921,20 +1970,26 @@ class Reconciler:
         self._owner_logins = tuple(
             sorted({str(login).strip().lower() for login in owner_logins if str(login).strip()})
         )
-        self._gate_override_label = str(gate_override_label or DEFAULT_GATE_OVERRIDE_LABEL).strip().lower()
+        self._gate_override_label = (
+            DEFAULT_GATE_OVERRIDE_LABEL if gate_override_label is None else str(gate_override_label).strip().lower()
+        )
         self._budget_thresholds = budget_thresholds
         self._client = client
         self._shadow_status_context = validate_shadow_status_context(shadow_status_context)
-        if self._shadow_status_context is not None and not client.profile.mutations_enabled:
+        client_profile = getattr(client, "profile", None)
+        client_allowlist = getattr(client, "allowlist", None)
+        mutations_enabled = bool(getattr(client_profile, "mutations_enabled", False))
+        if self._shadow_status_context is not None and not mutations_enabled:
             raise PermissionProfileError("shadow_status_context requires profile 'active'")
         resolved_repo_modes: dict[str, str] = {}
         for raw_repo, raw_mode in (repo_modes or {}).items():
             slug_key, mode_val = client.allowlist.assert_allowed(raw_repo), str(raw_mode or "").strip().lower()
-            if mode_val not in REPO_PUBLISH_MODES or (mode_val == "active" and not client.profile.mutations_enabled):
+            if mode_val not in REPO_PUBLISH_MODES or (mode_val == "active" and not mutations_enabled):
                 raise PermissionProfileError(f"invalid publish mode {raw_mode!r} for {slug_key!r}")
             resolved_repo_modes[slug_key] = mode_val
-        default_mode = "shadow" if repo_modes is not None else client.profile.name
-        self._repo_modes = {slug: resolved_repo_modes.get(slug, default_mode) for slug in client.allowlist.repositories}
+        default_mode = "shadow" if repo_modes is not None else str(getattr(client_profile, "name", "shadow"))
+        allowed_repos = getattr(client_allowlist, "repositories", ())
+        self._repo_modes = {slug: resolved_repo_modes.get(slug, default_mode) for slug in allowed_repos}
         if self._shadow_status_context is not None and not any(m == "shadow" for m in self._repo_modes.values()):
             raise PermissionProfileError("shadow_status_context requires at least one repo in shadow mode")
         self._webhook_secret = webhook_secret
@@ -2673,7 +2728,44 @@ class Reconciler:
                         continue
                     raise
 
+        verified_check_workflows: dict[int, str] = {}
+        if self._client.actions_read_enabled:
+            for run in check_runs:
+                app_obj = run.get("app")
+                if not isinstance(app_obj, Mapping) or str(app_obj.get("slug") or "").strip().lower() != "github-actions":
+                    continue
+                if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(str(run.get("name") or "").strip().lower()) is None:
+                    continue
+                m = _ACTIONS_RUN_URL_RE.search(str(run.get("details_url") or run.get("html_url") or ""))
+                if not m or int(m.group(1)) in verified_check_workflows or len(verified_check_workflows) >= _MAX_PUBLICATION_RUNS_PER_PR:
+                    continue
+                try:
+                    wf = self._client.get_workflow_run(slug, int(m.group(1)))
+                except GitHubAPIError as exc:
+                    if exc.status == 404:
+                        continue
+                    raise
+                wf_repo = wf.get("repository")
+                wf_head_repo = wf.get("head_repository")
+                wf_repo_ok = not isinstance(wf_repo, Mapping) or (
+                    (not wf_repo.get("full_name") or str(wf_repo.get("full_name")).lower() == slug)
+                    and (repo_id is None or not wf_repo.get("id") or wf_repo.get("id") == repo_id)
+                )
+                wf_head_ok = not isinstance(wf_head_repo, Mapping) or (
+                    repo_id is None or not wf_head_repo.get("id") or wf_head_repo.get("id") == repo_id
+                )
+                wf_event = str(wf.get("event") or "").strip().lower()
+                wf_branch = str(wf.get("head_branch") or "").strip()
+                branch_ok = (
+                    (not default_branch or not wf_branch or wf_branch == default_branch)
+                    if wf_event != "pull_request"
+                    else wf_head_ok
+                )
+                if wf_repo_ok and wf_head_ok and branch_ok:
+                    verified_check_workflows[int(m.group(1))] = str(wf.get("path") or "")
+
         owner_approved = False
+        owner_changes_requested = False
         invalid_gate_override_reason: str | None = None
         if self._owner_logins:
             reviews = self._client.list_pull_reviews(slug, pr_number)
@@ -2682,11 +2774,13 @@ class Reconciler:
                 head_sha=head_sha,
                 owner_logins=self._owner_logins,
             )
+            owner_changes_requested = _has_owner_changes_requested(reviews, owner_logins=self._owner_logins)
         if self._gate_override_label and any(lbl.strip().lower() == self._gate_override_label for lbl in labels):
             if not self._owner_logins:
                 invalid_gate_override_reason = "gate_override_owner_unconfigured"
             elif has_exact_head_owner_gate_override(self._client.list_issue_timeline(slug, pr_number), labels=labels, head_sha=head_sha, owner_logins=self._owner_logins, override_label=self._gate_override_label):
-                owner_approved = True
+                if not owner_changes_requested:
+                    owner_approved = True
             else:
                 invalid_gate_override_reason = "gate_override_invalid_or_stale"
 
@@ -2715,6 +2809,7 @@ class Reconciler:
             actions_read_enabled=self._client.actions_read_enabled,
             owner_approved=owner_approved,
             invalid_gate_override_reason=invalid_gate_override_reason,
+            verified_check_workflows=verified_check_workflows,
             repo_private=repo_private,
             additions=raw_additions if type(raw_additions) is int and raw_additions >= 0 else None,
             deletions=raw_deletions if type(raw_deletions) is int and raw_deletions >= 0 else None,
@@ -2920,6 +3015,24 @@ class Reconciler:
                             repo_id=confirmed_repo_id,
                             reason="pr_metadata_drifted",
                         )
+                    if (
+                        self._gate_override_label
+                        and self._owner_logins
+                        and snapshot.owner_approved
+                        and any(lbl.strip().lower() == self._gate_override_label for lbl in snapshot.labels)
+                    ):
+                        if not has_exact_head_owner_gate_override(
+                            self._client.list_issue_timeline(slug, pr_number),
+                            labels=snapshot.labels,
+                            head_sha=snapshot.head_sha,
+                            owner_logins=self._owner_logins,
+                            override_label=self._gate_override_label,
+                        ):
+                            return _HeadMoved(
+                                head_sha=confirmed_head or snapshot.head_sha,
+                                repo_id=confirmed_repo_id,
+                                reason="pr_metadata_drifted",
+                            )
 
                     verdict = self._evaluator(snapshot)
                     with self._checkpoint_lock:
