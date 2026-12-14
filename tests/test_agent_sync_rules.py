@@ -11,12 +11,10 @@ from unittest import mock
 
 from code_mower import agent_setup, agent_sync_rules, cli
 
-
 def _run_cli(argv: list[str], *, env: dict[str, str]) -> tuple[int, str, str]:
     out, err = StringIO(), StringIO()
     with redirect_stdout(out), redirect_stderr(err):
         return agent_setup.main(["sync-rules", *argv], env=env), out.getvalue(), err.getvalue()
-
 
 class AgentSyncRulesTests(unittest.TestCase):
     def test_fresh_sync_idempotent_codex_home_and_evergreen_guardrails(self) -> None:
@@ -39,9 +37,7 @@ class AgentSyncRulesTests(unittest.TestCase):
             home = Path(tmp) / "home"
             [(home / d).mkdir(parents=True) for d in (".gemini/config/rules", ".claude", ".codex")]
             agy_md, claude_md, codex_md = home / ".gemini/config/rules/code-mower-builder.md", home / ".claude/CLAUDE.md", home / ".codex/AGENTS.md"
-            agy_md.write_text("---\ndefs: &d\n  k: v\ntrigger: manual\nref: *d\ndesc: |\n  keep\n  <!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\n  ---\n  <!-- END CODE_MOWER_GLOBAL_RULES -->\n---\n\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\nOLD\n<!-- END CODE_MOWER_GLOBAL_RULES -->\n\n# User Note\n", encoding="utf-8")
-            claude_md.write_text("# My Claude Notes\nKeep this untouched.\n", encoding="utf-8")
-            codex_md.write_bytes(b"Header\r\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\r\nOLD_BLOCK\r\n<!-- END CODE_MOWER_GLOBAL_RULES -->\r\nFooter\r\n")
+            agy_md.write_text("---\ndefs: &d\n  k: v\ntrigger: manual\nref: *d\ndesc: |\n  keep\n  <!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\n  ---\n  <!-- END CODE_MOWER_GLOBAL_RULES -->\n---\n\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\nOLD\n<!-- END CODE_MOWER_GLOBAL_RULES -->\n\n# User Note\n", encoding="utf-8") and claude_md.write_text("# My Claude Notes\nKeep this untouched.\n", encoding="utf-8") and codex_md.write_bytes(b"Header\r\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\r\nOLD_BLOCK\r\n<!-- END CODE_MOWER_GLOBAL_RULES -->\r\nFooter\r\n")
             self.assertEqual(agent_sync_rules.run_sync_rules(tools="antigravity,claude,codex", env={"HOME": str(home)}, home=home, cwd=home)[1], 0)
             agy_out, x_raw = agy_md.read_text(encoding="utf-8"), codex_md.read_bytes().decode("utf-8")
             self.assertTrue("trigger: always_on\n" in agy_out and "trigger: manual" not in agy_out and "defs: &d\n" in agy_out and "ref: *d\n" in agy_out and "  <!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\n" in agy_out and agy_out.endswith("# User Note\n"))
@@ -70,10 +66,9 @@ class AgentSyncRulesTests(unittest.TestCase):
             (p_dry, rc_dry), (p_chk, rc_chk) = agent_sync_rules.run_sync_rules(dry_run=True, env=env, home=home, cwd=repo), agent_sync_rules.run_sync_rules(tools="cursor", check=True, env=env, home=home, cwd=repo)
             proj_dry = next(r for r in p_dry["results"] if r["kind"] == "local" and r["scope"] == "project_legacy")
             self.assertEqual((rc_dry, (repo / ".cursor/AGENT.md").exists(), (home / ".config/code-mower/agent-rules-state.json").exists(), proj_dry["status"], proj_dry["display_name"], "+++ " in proj_dry["diff"], rc_chk, p_chk["ok"], p_chk["drifted_count"], (home / ".grok").exists(), any(r["kind"] == "hosted" and r["state_key"] == "cursor-ui" for r in p_chk["results"])), (0, False, False, "would_create", "Grok Build (formerly Cursor)", True, 1, False, 1, False, True))
-            (repo / ".cursor/AGENT.md").write_text("# Agent\n", encoding="utf-8")
-            (repo / ".cursor/RULES.md").write_text("# Other\n", encoding="utf-8")
+            (repo / ".cursor/AGENT.md").write_text("# Agent\n", encoding="utf-8") and (repo / ".cursor/RULES.md").write_text("# Other\n", encoding="utf-8")
             self.assertEqual((agent_sync_rules.run_sync_rules(tools="cursor", env=env, home=home, cwd=repo)[1], "<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->" in (repo / ".cursor/AGENT.md").read_text(encoding="utf-8"), (repo / ".cursor/RULES.md").read_text(encoding="utf-8"), (home / ".grok").exists(), agent_sync_rules.run_sync_rules(tools="cursor", check=True, env=env, home=home, cwd=repo)[1]), (0, True, "# Other\n", False, 0))
-            p_home, _ = agent_sync_rules.run_sync_rules(tools="cursor", env=env, home=home, cwd=home)
+            p_home = agent_sync_rules.run_sync_rules(tools="cursor", env=env, home=home, cwd=home)[0]
             self.assertEqual(((home / ".cursor/AGENT.md").exists(), any(r.get("scope") == "project_legacy" for r in p_home["results"]), agent_sync_rules.run_sync_rules(tools="antigravity,grok-build", env=env, home=home, cwd=home)[1], (home / ".gemini/config/rules/code-mower-builder.md").is_file(), (home / ".grok/RULES.md").is_file()), (False, False, 0, True, True))
 
     def test_headless_audit_runner_guard_atomic_refusal_and_force_override(self) -> None:
@@ -85,12 +80,9 @@ class AgentSyncRulesTests(unittest.TestCase):
                 if trigger == "dir":
                     (home / "code-mower-audit-runners").mkdir()
                 elif trigger == "launch_agent":
-                    (home / "Library/LaunchAgents").mkdir(parents=True)
-                    (home / "Library/LaunchAgents/actions.runner.private-org-repo.mac-studio.plist").write_text("<plist><string>/tmp/code-mower-audit-runners/r1</string></plist>", encoding="utf-8")
+                    (home / "Library/LaunchAgents").mkdir(parents=True) or (home / "Library/LaunchAgents/actions.runner.private-org-repo.mac-studio.plist").write_text("<plist><string>/tmp/code-mower-audit-runners/r1</string></plist>", encoding="utf-8")
                 elif trigger == "systemd_link":
-                    (home / ".config/systemd/user").mkdir(parents=True)
-                    (unit := Path(tmp) / "runner-unit.service").write_text("[Service]\nExecStart=/opt/code-mower-audit-runners/run.sh\n", encoding="utf-8")
-                    (home / ".config/systemd/user/actions.runner.private-org-repo.service").symlink_to(unit)
+                    (home / ".config/systemd/user").mkdir(parents=True) or (unit := Path(tmp) / "runner-unit.service").write_text("[Service]\nExecStart=/opt/code-mower-audit-runners/run.sh\n", encoding="utf-8") and (home / ".config/systemd/user/actions.runner.private-org-repo.service").symlink_to(unit)
                 p_ref, rc_ref = agent_sync_rules.run_sync_rules(tools="antigravity,grok-bot,claude", env=env, home=home, cwd=home)
                 ref_ok = (rc_ref, (home / ".gemini/config/rules/code-mower-builder.md").exists(), (home / ".claude/CLAUDE.md").exists(), {r["tool"]: r["status"] for r in p_ref["results"]})
                 (p_def, rc_def), (p_force, rc_force) = agent_sync_rules.run_sync_rules(env=env, home=home, cwd=home), agent_sync_rules.run_sync_rules(tools="claude,codex", force=True, env=env, home=home, cwd=home)
@@ -100,8 +92,7 @@ class AgentSyncRulesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home, outside, env = (root := Path(tmp)) / "home", root / "outside.md", {"HOME": str(root / "home"), "CODE_MOWER_CONFIG_DIR": str(root / "cfg")}
             [d.mkdir(parents=True) for d in (home / ".claude", home / ".gemini", root / "cfg")]
-            outside.write_text("victim\n", encoding="utf-8")
-            (home / ".claude/CLAUDE.md").symlink_to(outside)
+            outside.write_text("victim\n", encoding="utf-8") and (home / ".claude/CLAUDE.md").symlink_to(outside)
             (rc_sym, out_sym, _), (rc_unk, out_unk, _) = _run_cli(["--tools", "claude", "--json"], env=env), _run_cli(["--tools", "unknown-tool", "--json"], env=env)
             self.assertEqual((rc_sym, json.loads(out_sym)["error_code"], outside.read_text(encoding="utf-8"), rc_unk, json.loads(out_unk)["error_code"]), (2, "UNSAFE_PATH", "victim\n", 2, "UNKNOWN_TOOL"))
             (root / "cfg/agent-rules-state.json").write_text("{bad json", encoding="utf-8")
@@ -109,16 +100,15 @@ class AgentSyncRulesTests(unittest.TestCase):
             self.assertEqual((_run_cli(["--tools", "antigravity", "--json"], env=env)[0], rc_st, json.loads(out_st)["error_code"]), (0, 2, "INVALID_STATE"))
             with agent_sync_rules._pinned_dir(root, home / ".claude", create=False, dir_mode=0o755, label="test") as dfd:
                 self.assertTrue(dfd is None if agent_sync_rules.sys.platform == "win32" else isinstance(dfd, int))
-            (home / ".claude/CLAUDE.md").unlink()
-            (home / ".claude/CLAUDE.md").write_text("v1\n", encoding="utf-8")
+            (home / ".claude/CLAUDE.md").unlink() or (home / ".claude/CLAUDE.md").write_text("v1\n", encoding="utf-8")
             orig_write = agent_sync_rules._atomic_write_text
             with mock.patch.object(agent_sync_rules, "_atomic_write_text", side_effect=lambda r, t, c, **kw: (t.write_text("race\n", encoding="utf-8"), orig_write(r, t, c, **kw))[1]), self.assertRaises(agent_sync_rules.AgentSyncError) as ce:
                 agent_sync_rules.run_sync_rules(tools="claude", env=env, home=home, cwd=home)
             self.assertEqual((ce.exception.code, (home / ".claude/CLAUDE.md").read_text(encoding="utf-8")), ("CONCURRENT_MODIFICATION", "race\n"))
-            (root / "cfg/agent-rules-state.json").unlink()
-            [agent_sync_rules._persist_hosted_updates(root / "cfg", root / "cfg/agent-rules-state.json", upd) for upd in ({"muse": "aaa"}, {"grok-bot": "bbb"})]
-            self.assertEqual(json.loads((root / "cfg/agent-rules-state.json").read_text(encoding="utf-8"))["hosted_hashes"], {"grok-bot": "bbb", "muse": "aaa"})
-            (root / "cfg/agent-rules-state.json").unlink()
+            (st_file := root / "cfg/agent-rules-state.json").unlink()
+            [agent_sync_rules._persist_hosted_updates(root / "cfg", st_file, upd) for upd in ({"muse": "aaa"}, {"grok-bot": "bbb"})]
+            self.assertEqual(json.loads(st_file.read_text(encoding="utf-8"))["hosted_hashes"], {"grok-bot": "bbb", "muse": "aaa"})
+            st_file.unlink()
             with mock.patch.object(agent_sync_rules, "_persist_hosted_updates", side_effect=agent_sync_rules.AgentSyncError("FS_ERROR", "disk full")):
                 rc_jerr, out_jerr, _ = _run_cli(["--tools", "grok-bot", "--json"], env=env)
             with mock.patch("builtins.print", side_effect=BrokenPipeError("closed")), self.assertRaises(BrokenPipeError):
@@ -126,4 +116,4 @@ class AgentSyncRulesTests(unittest.TestCase):
             rc_txt, txt, _ = _run_cli(["--tools", "grok-bot", "--dry-run"], env=env)
             with self.assertRaises(SystemExit) as help_exc, redirect_stdout(StringIO()):
                 cli.main(["agent", "sync-rules", "--help"])
-            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], (root / "cfg/agent-rules-state.json").exists(), rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", False, 0, True, True, 0))
+            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], st_file.exists(), rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", False, 0, True, True, 0))

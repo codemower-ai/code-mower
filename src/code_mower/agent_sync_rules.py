@@ -356,53 +356,63 @@ def _process_hosted(*, tool_id: str, state_key: str, display_name: str, snippet:
 def _skip_entry(spec: ToolSpec, scope: str, target: Path, *, status: str, reason: str, guard_reasons: list[str] | None = None) -> dict[str, Any]:
     return {"tool": spec.tool_id, "display_name": spec.display_name, "kind": "local", "scope": scope, "path": str(target), "status": status, "reason": reason, "changed": False, "drifted": False, **({"guard_reasons": list(guard_reasons)} if guard_reasons is not None else {})}
 
-def run_sync_rules(*, tools: Sequence[str] | str | None = None, dry_run: bool = False, check: bool = False, print_hosted: bool = False, force: bool = False, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None, _pending_out: dict[str, str] | None = None) -> tuple[dict[str, Any], int]:
+def run_sync_rules(*, tools: Sequence[str] | str | None = None, dry_run: bool = False, check: bool = False, print_hosted: bool = False, force: bool = False, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None, _pending_out: dict[str, str] | None = None, _lock_stack: ExitStack | None = None) -> tuple[dict[str, Any], int]:
     effective_env, project_root = (os.environ if env is None else env), (Path.cwd() if cwd is None else cwd)
     resolved_home, (selected_tools, explicit_canonical, explicit_raw) = _resolve_home(home, effective_env), parse_tools_arg(tools)
     audit_reasons, (state_root, state_path) = detect_audit_runner_host(home=resolved_home, env=effective_env), _resolve_state_location(env=effective_env, home=resolved_home)
     claude_root, claude_dir = _expand_env_dir(r, resolved_home) if (r := str(effective_env.get("CLAUDE_CONFIG_DIR") or "").strip()) else (resolved_home, resolved_home / ".claude")
     codex_root, codex_dir = _expand_env_dir(r, resolved_home) if (r := str(effective_env.get("CODEX_HOME") or "").strip()) else (resolved_home, resolved_home / ".codex")
     blocked_explicit = bool(audit_reasons and not force and any(t in AUDIT_RUNNER_GUARDED_TOOLS and t in explicit_canonical for t in selected_tools))
-    hosted_hashes, pending_updates, drifted_count, results, seen_paths, write_jobs = None, {}, 0, [], set(), []
+    hosted_hashes, pending_updates, drifted_count, results, seen_paths, write_jobs, locked = None, {}, 0, [], set(), [], False
     local_cfgs: Mapping[str, tuple[Path, Path, Path]] = {"antigravity": (resolved_home, resolved_home / ".gemini", resolved_home / ".gemini/config/rules/code-mower-builder.md"), "claude": (claude_root, claude_dir, claude_dir / "CLAUDE.md"), "codex": (codex_root, codex_dir, codex_dir / "AGENTS.md")}
-
-    def _add_local(spec: ToolSpec, scope: str, root: Path, target: Path) -> None:
-        nonlocal drifted_count
-        if (key := os.path.abspath(str(target))) not in seen_paths:
-            seen_paths.add(key)
-            entry, job = _plan_local_target(spec=spec, scope=scope, root=root, target=target, dry_run=dry_run, check=check)
-            drifted_count += int(bool(entry["drifted"]))
-            results.append(entry)
-            write_jobs.append(job) if job is not None else None
-    for tool_id in selected_tools:
-        spec, is_explicit = TOOL_SPECS[tool_id], tool_id in explicit_canonical
-        if tool_id in AUDIT_RUNNER_GUARDED_TOOLS and audit_reasons and not force:
-            results.append(_skip_entry(spec, "user", local_cfgs[tool_id][2], status="blocked_audit_runner", reason="headless_audit_runner_guard", guard_reasons=audit_reasons))
-        elif blocked_explicit:
-            results.append({"tool": spec.tool_id, "display_name": spec.display_name, "kind": "hosted", "status": "skipped", "reason": "aborted_audit_runner_guard", "changed": False, "printed": False} if spec.hosted else _skip_entry(spec, "user", local_cfgs[tool_id][2] if tool_id in local_cfgs else (resolved_home / ".grok/RULES.md"), status="skipped", reason="aborted_audit_runner_guard"))
-        elif spec.hosted:
-            hosted_hashes = _read_hosted_state(state_root, state_path, lock=not dry_run and not check) if hosted_hashes is None else hosted_hashes
-            results.append(_process_hosted(tool_id=tool_id, state_key=tool_id, display_name=spec.display_name, snippet=render_evergreen_rules(spec), hosted_hashes=hosted_hashes, pending_updates=pending_updates, print_hosted=print_hosted, dry_run=dry_run, check=check))
-        elif tool_id in local_cfgs:
-            root, cfg_dir, target = local_cfgs[tool_id]
-            _add_local(spec, "user", root, (cfg_dir / "AGENTS.override.md") if (tool_id == "codex" and dir_ok and (ov_st := _lstat_or_none(cfg_dir / "AGENTS.override.md")) is not None and (not stat.S_ISREG(ov_st.st_mode) or ov_st.st_size > 0)) else target) if ((dir_ok := _inspect_dir_chain(root, cfg_dir, label=tool_id)) or is_explicit) else results.append(_skip_entry(spec, "user", target, status="skipped", reason="config_dir_missing"))
-        elif tool_id == "grok-build":
-            has_user_grok, explicit_grok = _inspect_dir_chain(resolved_home, user_grok := resolved_home / ".grok", label="grok-build"), "grok-build" in explicit_raw
-            _add_local(spec, "user", resolved_home, user_grok / "RULES.md") if (has_user_grok or explicit_grok) else results.append(_skip_entry(spec, "user", user_grok / "RULES.md", status="skipped", reason="config_dir_missing"))
-            if os.path.abspath(str(project_root)) != os.path.abspath(str(resolved_home)):
-                if _inspect_dir_chain(project_root, project_root / ".grok", label="grok-build:project"):
-                    _add_local(spec, "project", project_root, project_root / ".grok/RULES.md")
-                elif _inspect_dir_chain(project_root, project_root / ".cursor", label="grok-build:project-legacy"):
-                    _add_local(spec, "project_legacy", project_root, project_root / ".cursor" / ("RULES.md" if (_lstat_or_none(project_root / ".cursor/AGENT.md") is None and _lstat_or_none(project_root / ".cursor/RULES.md") is not None) else "AGENT.md"))
-            if not has_user_grok and not explicit_grok:
-                hosted_hashes = _read_hosted_state(state_root, state_path, lock=not dry_run and not check) if hosted_hashes is None else hosted_hashes
-                results.append(_process_hosted(tool_id="grok-build", state_key="cursor-ui", display_name="Grok Build (formerly Cursor) — Legacy Cursor User Rules UI", snippet=render_evergreen_rules(spec, hosted_heading="Code Mower Global Builder Rules (Grok Build / Legacy Cursor User Rules)"), hosted_hashes=hosted_hashes, pending_updates=pending_updates, print_hosted=print_hosted, dry_run=dry_run, check=check))
-    if not dry_run and not check and not blocked_explicit:
-        if write_jobs:
-            with _sync_lock(state_root, state_path.parent / LOCK_FILENAME):
+    with ExitStack() as local_stack:
+        lock_stack = _lock_stack if _lock_stack is not None else local_stack
+        def _ensure_lock() -> None:
+            nonlocal locked
+            if not locked:
+                lock_stack.enter_context(_sync_lock(state_root, state_path.parent / LOCK_FILENAME))
+                locked = True
+        def _load_hosted() -> dict[str, str]:
+            nonlocal hosted_hashes
+            if hosted_hashes is None:
+                _ensure_lock() if (not dry_run and not check) else None
+                hosted_hashes = _read_hosted_state(state_root, state_path, lock=(dry_run or check) and _lstat_or_none(state_path.parent / LOCK_FILENAME) is not None)
+            return hosted_hashes
+        def _add_local(spec: ToolSpec, scope: str, root: Path, target: Path) -> None:
+            nonlocal drifted_count
+            if (key := os.path.abspath(str(target))) not in seen_paths:
+                seen_paths.add(key)
+                entry, job = _plan_local_target(spec=spec, scope=scope, root=root, target=target, dry_run=dry_run, check=check)
+                drifted_count += int(bool(entry["drifted"]))
+                results.append(entry)
+                write_jobs.append(job) if job is not None else None
+        for tool_id in selected_tools:
+            spec, is_explicit = TOOL_SPECS[tool_id], tool_id in explicit_canonical
+            if tool_id in AUDIT_RUNNER_GUARDED_TOOLS and audit_reasons and not force:
+                results.append(_skip_entry(spec, "user", local_cfgs[tool_id][2], status="blocked_audit_runner", reason="headless_audit_runner_guard", guard_reasons=audit_reasons))
+            elif blocked_explicit:
+                results.append({"tool": spec.tool_id, "display_name": spec.display_name, "kind": "hosted", "status": "skipped", "reason": "aborted_audit_runner_guard", "changed": False, "printed": False} if spec.hosted else _skip_entry(spec, "user", local_cfgs[tool_id][2] if tool_id in local_cfgs else (resolved_home / ".grok/RULES.md"), status="skipped", reason="aborted_audit_runner_guard"))
+            elif spec.hosted:
+                results.append(_process_hosted(tool_id=tool_id, state_key=tool_id, display_name=spec.display_name, snippet=render_evergreen_rules(spec), hosted_hashes=_load_hosted(), pending_updates=pending_updates, print_hosted=print_hosted, dry_run=dry_run, check=check))
+            elif tool_id in local_cfgs:
+                root, cfg_dir, target = local_cfgs[tool_id]
+                _add_local(spec, "user", root, (cfg_dir / "AGENTS.override.md") if (tool_id == "codex" and dir_ok and (ov_st := _lstat_or_none(cfg_dir / "AGENTS.override.md")) is not None and (not stat.S_ISREG(ov_st.st_mode) or ov_st.st_size > 0)) else target) if ((dir_ok := _inspect_dir_chain(root, cfg_dir, label=tool_id)) or is_explicit) else results.append(_skip_entry(spec, "user", target, status="skipped", reason="config_dir_missing"))
+            elif tool_id == "grok-build":
+                has_user_grok, explicit_grok = _inspect_dir_chain(resolved_home, user_grok := resolved_home / ".grok", label="grok-build"), "grok-build" in explicit_raw
+                _add_local(spec, "user", resolved_home, user_grok / "RULES.md") if (has_user_grok or explicit_grok) else results.append(_skip_entry(spec, "user", user_grok / "RULES.md", status="skipped", reason="config_dir_missing"))
+                if os.path.abspath(str(project_root)) != os.path.abspath(str(resolved_home)):
+                    if _inspect_dir_chain(project_root, project_root / ".grok", label="grok-build:project"):
+                        _add_local(spec, "project", project_root, project_root / ".grok/RULES.md")
+                    elif _inspect_dir_chain(project_root, project_root / ".cursor", label="grok-build:project-legacy"):
+                        _add_local(spec, "project_legacy", project_root, project_root / ".cursor" / ("RULES.md" if (_lstat_or_none(project_root / ".cursor/AGENT.md") is None and _lstat_or_none(project_root / ".cursor/RULES.md") is not None) else "AGENT.md"))
+                if not has_user_grok and not explicit_grok:
+                    results.append(_process_hosted(tool_id="grok-build", state_key="cursor-ui", display_name="Grok Build (formerly Cursor) — Legacy Cursor User Rules UI", snippet=render_evergreen_rules(spec, hosted_heading="Code Mower Global Builder Rules (Grok Build / Legacy Cursor User Rules)"), hosted_hashes=_load_hosted(), pending_updates=pending_updates, print_hosted=print_hosted, dry_run=dry_run, check=check))
+        if not dry_run and not check and not blocked_explicit:
+            if write_jobs:
+                _ensure_lock()
                 for root, target, desired, label, fp, existing_bytes in write_jobs:
                     _atomic_write_text(root, target, desired, default_mode=0o644, label=label, max_bytes=MAX_RULE_BYTES, expected_fp=fp, expected_bytes=existing_bytes, check_concurrent=True)
-        (_pending_out.update(pending_updates) if _pending_out is not None else _persist_hosted_updates(state_root, state_path, pending_updates)) if pending_updates else None
+            (_pending_out.update(pending_updates) if _pending_out is not None else _persist_hosted_updates(state_root, state_path, pending_updates, _locked=locked)) if pending_updates else None
     rc = EXIT_ERROR if blocked_explicit else (EXIT_DRIFT if (check and drifted_count > 0) else EXIT_OK)
     return {"schema": SYNC_RULES_SCHEMA, "ok": rc == EXIT_OK, "dry_run": dry_run, "check": check, "force": force, "audit_runner_detected": bool(audit_reasons), "audit_runner_reasons": audit_reasons, "state_path": str(state_path), "drifted_count": drifted_count, "results": results}, rc
 
@@ -419,15 +429,13 @@ def add_sync_rules_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run_sync_rules_cli(args: argparse.Namespace, *, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> int:
     pending, emitted = {}, False
-    payload, rc = run_sync_rules(tools=args.tools, dry_run=bool(args.dry_run), check=bool(args.check), print_hosted=bool(args.print_hosted), force=bool(args.force), env=env, home=home, cwd=cwd, _pending_out=pending)
     state_root, sp = _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))
-    if args.json:
-        existed, prev, persisted = False, {}, False
-        with ExitStack() as stack:
+    with ExitStack() as lock_stack:
+        payload, rc = run_sync_rules(tools=args.tools, dry_run=bool(args.dry_run), check=bool(args.check), print_hosted=bool(args.print_hosted), force=bool(args.force), env=env, home=home, cwd=cwd, _pending_out=pending, _lock_stack=lock_stack)
+        if args.json:
+            existed, prev, persisted = False, {}, False
             try:
-                if pending:
-                    stack.enter_context(_sync_lock(state_root, sp.parent / LOCK_FILENAME))
-                    (existed, prev), persisted = _persist_hosted_updates(state_root, sp, pending, _locked=True), True
+                (existed, prev), persisted = (_persist_hosted_updates(state_root, sp, pending, _locked=True), True) if pending else ((False, {}), False)
             except AgentSyncError as exc:
                 payload, rc = {**payload, "ok": False, "error_code": exc.code, "message": exc.message}, EXIT_ERROR
             try:
@@ -436,15 +444,15 @@ def run_sync_rules_cli(args: argparse.Namespace, *, env: Mapping[str, str] | Non
                 with suppress(AgentSyncError):
                     _rollback_hosted_state(state_root, sp, existed, prev, pending, _locked=True) if persisted else None
                 raise
+            return rc
+        def _emit_text() -> None:
+            nonlocal emitted
+            emitted = True
+            print(render_sync_summary(payload), end="", flush=True)
+        try:
+            _persist_hosted_updates(state_root, sp, pending, before_commit=_emit_text, _locked=True) if pending else _emit_text()
+        except AgentSyncError as exc:
+            _emit_text() if not emitted else None
+            print(f"agent error [{exc.code}]: {exc.message}", file=sys.stderr)
+            return EXIT_ERROR
         return rc
-    def _emit_text() -> None:
-        nonlocal emitted
-        emitted = True
-        print(render_sync_summary(payload), end="", flush=True)
-    try:
-        _persist_hosted_updates(state_root, sp, pending, before_commit=_emit_text) if pending else _emit_text()
-    except AgentSyncError as exc:
-        _emit_text() if not emitted else None
-        print(f"agent error [{exc.code}]: {exc.message}", file=sys.stderr)
-        return EXIT_ERROR
-    return rc
