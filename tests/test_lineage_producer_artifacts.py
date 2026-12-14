@@ -345,12 +345,14 @@ print(init._render_workflow_template(source.read_text(), {}), end='')
             '.github/workflows/local-audit-request.yml',
             '.github/workflows/release-candidate.yml',
             '.github/workflows/code-mower-gate-reusable.yml',
+            '.github/workflows/code-mower-pr-ops-reusable.yml',
             '.github/workflows/antigravity-shadow-audit.yml',
         }, 'Actual init/runner/workflow inventory differs from accepted baseline, #1022, #1027 and #1208')
         activated = {'src/code_mower/init.py', 'tools/lanes/run_mac_lane.sh',
             'src/code_mower/templates/lanes/run_mac_lane.sh',
             '.github/workflows/code-mower-gate.yml',
-            '.github/workflows/code-mower-gate-reusable.yml'} | publication_workflows | release_workflows | clear_stale_workflows | agent_pr_labeler_workflows | actions_pin_workflows | shadow_audit_workflows
+            '.github/workflows/code-mower-gate-reusable.yml',
+            '.github/workflows/code-mower-pr-ops-reusable.yml'} | publication_workflows | release_workflows | clear_stale_workflows | agent_pr_labeler_workflows | actions_pin_workflows | shadow_audit_workflows
         for path in paths:
             if path not in activated:
                 content = (ROOT/path).read_bytes()
