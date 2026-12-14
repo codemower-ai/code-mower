@@ -99,16 +99,14 @@ DB_FREE_POST_BOUNDED_STATUS_ADDENDUM: Mapping[str, Any] = MappingProxyType(
 # Explicit opt-in ADR-1096 v2 bounded `issues: write` addendum (Ref #1159).
 # Frozen v1 defaults (`shadow`, `active`) remain unchanged unless owner opts in.
 DB_FREE_PR_OPS_ADDENDUM: Mapping[str, Any] = MappingProxyType({
-    "schema": "code_mower.operatorAddendum.v2", "addendum_version": "1.15-db-free-pr-ops",
-    "status": "opt_in_addendum", "default_profiles_unchanged": ("shadow", "active"),
-    "parent_contract": "code_mower.operatorPolicy.v1", "adr_reference": "docs/adr-1096-operator-rescope.md",
-    "profile": "active_pr_ops", "opt_in_required": True,
+    "schema": "code_mower.operatorAddendum.v2", "addendum_version": "1.15-db-free-pr-ops", "status": "opt_in_addendum",
+    "default_profiles_unchanged": ("shadow", "active"), "parent_contract": "code_mower.operatorPolicy.v1",
+    "adr_reference": "docs/adr-1096-operator-rescope.md", "profile": "active_pr_ops", "opt_in_required": True,
     "exempted_mutations": ("post_bounded_status", "add_managed_label", "remove_managed_label", "post_p2_checkin_comment"),
     "allowed_status_contexts": (GATE_STATUS_CONTEXT, GATE_SHADOW_STATUS_CONTEXT),
     "managed_label_patterns": MANAGED_PR_OPS_LABEL_PATTERNS, "forbidden_labels": ("gate:override",),
     "issues_permission": "write", "contents_permission": "none", "workflows_permission": "none",
-    "administration_permission": "none", "client_boundary_patch_stripping": True,
-    "operator_merge": False, "merge_approval": "human_required",
+    "administration_permission": "none", "client_boundary_patch_stripping": True, "operator_merge": False, "merge_approval": "human_required",
 })
 
 _LEVEL_RANK: Mapping[str, int] = MappingProxyType(
@@ -127,19 +125,14 @@ class PermissionProfileError(ValueError):
 
 def is_managed_pr_ops_label(label: object) -> bool:
     """Return True iff ``label`` matches the strict Cloud Gate managed-label allowlist."""
-    if not isinstance(label, str) or not label or len(label) > MAX_MANAGED_LABEL_CHARS:
-        return False
-    if not label.isascii() or label != label.strip() or label.lower() == "gate:override":
-        return False
-    return _MANAGED_LABEL_RE.fullmatch(label) is not None
+    return isinstance(label, str) and bool(label) and len(label) <= MAX_MANAGED_LABEL_CHARS and label.isascii() and label == label.strip() and label.lower() != "gate:override" and _MANAGED_LABEL_RE.fullmatch(label) is not None
 
 
 def assert_managed_pr_ops_label(label: object) -> str:
     """Fail closed unless ``label`` is strictly within the managed-label allowlist."""
     if not is_managed_pr_ops_label(label):
         raise PermissionProfileError(f"label {label!r} is outside the Cloud Gate managed-label allowlist")
-    assert isinstance(label, str)
-    return label
+    return str(label)
 
 
 @dataclass(frozen=True)
