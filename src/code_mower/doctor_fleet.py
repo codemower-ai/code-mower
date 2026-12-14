@@ -73,10 +73,8 @@ def _safe_ref(name: str) -> bool:
     return bool(name) and len(name) <= 255 and not name.startswith("/") and not name.endswith("/") and ".." not in name and "//" not in name and "@{" not in name and not any(c in ":~^?*[\\" or c.isspace() or ord(c) < 32 for c in name)
 def _validate_cloud_gate_url(raw: str) -> str:
     text, parts = (t := raw.strip().rstrip("/")), url_parse.urlsplit(t)
-    if parts.username or parts.password:
-        raise ValueError("--cloud-gate-url must not contain embedded credentials")
-    if not text or any(c.isspace() or ord(c) < 32 for c in text) or parts.query or parts.fragment or not (host := (parts.hostname or "").lower()) or not (parts.scheme == "https" or (parts.scheme == "http" and host in _LOOPBACK_HOSTS)):
-        raise ValueError("--cloud-gate-url must be a clean https:// (or http://localhost) base URL")
+    if parts.username or parts.password or not text or any(c.isspace() or ord(c) < 32 for c in text) or parts.query or parts.fragment or not (host := (parts.hostname or "").lower()) or not (parts.scheme == "https" or (parts.scheme == "http" and host in _LOOPBACK_HOSTS)):
+        raise ValueError("--cloud-gate-url must not contain embedded credentials" if (parts.username or parts.password) else "--cloud-gate-url must be a clean https:// (or http://localhost) base URL")
     return text
 def _load_fleet_config(*, fleet_config: Path | None, env: Mapping[str, str], home: Path | None) -> tuple[dict[str, Any], DoctorCheck | None]:
     path = fleet_config if fleet_config is not None else ((Path(r).expanduser() / "fleet.json") if (r := str(env.get("CODE_MOWER_CONFIG_DIR") or "").strip()) else ((Path(x).expanduser() / "code-mower" / "fleet.json") if (x := str(env.get("XDG_CONFIG_HOME") or "").strip()) else ((home if home is not None else Path.home()) / ".config" / "code-mower" / "fleet.json")))
@@ -103,17 +101,12 @@ def _default_gh_api(endpoint: str, *, method: str = "GET", timeout: float = DEFA
         proc = subprocess.run([gh_path, "api", "--hostname", runners.validate_host(hostname), *(["-X", method] if method != "GET" else ()), endpoint], shell=False, capture_output=True, text=True, check=False, timeout=timeout, env=dict(env) if env is not None else None)
     except (runners.RunnerError, OSError, subprocess.TimeoutExpired) as exc:
         return None, None, str(exc) if isinstance(exc, runners.RunnerError) else exc.__class__.__name__
-    if proc.returncode != 0:
-        return None, (st := _sanitized_http_status(proc.stderr or "", proc.stdout or "")), (f"HTTP {st}" if st is not None else f"gh api failed (exit {proc.returncode})")
-    return ({}, (204 if method == "DELETE" else 200), None) if not (proc.stdout or "").strip() else ((parsed, 200, None) if (parsed := _json_or_none(proc.stdout)) is not None else (None, 200, "invalid JSON response"))
+    return (None, (st := _sanitized_http_status(proc.stderr or "", proc.stdout or "")), (f"HTTP {st}" if st is not None else f"gh api failed (exit {proc.returncode})")) if proc.returncode != 0 else (({}, (204 if method == "DELETE" else 200), None) if not (proc.stdout or "").strip() else ((parsed, 200, None) if (parsed := _json_or_none(proc.stdout)) is not None else (None, 200, "invalid JSON response")))
 def _default_prune_branch(repo: str, branch: str, expected_sha: str, timeout: float, gh_host: str = "github.com", *, env: Mapping[str, str] | None = None) -> str | None:
-    if not (git_path := shutil.which("git")) or not (gh_path := shutil.which("gh")):
-        return "git and gh CLIs are required for atomic branch pruning"
-    if not _safe_ref(branch) or not _SHA40_RE.fullmatch(expected_sha):
-        return "invalid branch name or expected SHA"
+    if not (git_path := shutil.which("git")) or not (gh_path := shutil.which("gh")) or not _safe_ref(branch) or not _SHA40_RE.fullmatch(expected_sha):
+        return "git and gh CLIs are required for atomic branch pruning" if (not shutil.which("git") or not shutil.which("gh")) else "invalid branch name or expected SHA"
     try:
-        host = runners.validate_host(gh_host)
-        run_env = {**(os.environ if env is None else env), "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GH_HOST": host}
+        host, run_env = (h := runners.validate_host(gh_host)), {**(os.environ if env is None else env), "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GH_HOST": h}
         with tempfile.TemporaryDirectory(prefix="cm-prune-") as tmp:
             subprocess.run([git_path, "init", "-q", tmp], shell=False, capture_output=True, check=True, timeout=timeout, env=run_env)
             proc = subprocess.run([git_path, "-C", tmp, "-c", "credential.helper=", "-c", f"credential.https://{host}.helper=!{shlex.quote(gh_path)} auth git-credential", "push", f"--force-with-lease=refs/heads/{branch}:{expected_sha}", f"https://{host}/{repo}.git", f":refs/heads/{branch}"], shell=False, capture_output=True, text=True, check=False, timeout=timeout, env=run_env)
@@ -156,8 +149,7 @@ def _fetch_file(gh_api: GhApiFn, repo: str, path: str, *, timeout: float) -> tup
         return (payload[:MAX_FILE_BYTES], 200, None) if err is None else (None, status, err)
     if not isinstance(payload, Mapping) or not isinstance(raw := payload.get("content"), str):
         return None, status, "missing or invalid file content"
-    if payload.get("encoding") != "base64":
-        return raw[:MAX_FILE_BYTES], 200, None
+    if payload.get("encoding") != "base64": return raw[:MAX_FILE_BYTES], 200, None  # noqa: E701
     with suppress(ValueError, UnicodeEncodeError):
         decoded = base64.b64decode(raw.encode("ascii"), validate=False)
         return (None, status, "file exceeds size limit") if len(decoded) > MAX_FILE_BYTES else (decoded.decode("utf-8", errors="replace"), 200, None)
@@ -167,12 +159,9 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
         c, _, _ = gh_api(f"repos/{UPSTREAM_REPO}/commits/refs/tags/{url_parse.quote(tag, safe='')}", timeout=timeout)
         return c["sha"] if isinstance(c, Mapping) and isinstance(c.get("sha"), str) and _SHA40_RE.fullmatch(c["sha"]) else None
     if target_version is not None:
-        if not (ver := _norm_ver(target_version)):
-            raise ValueError(f"invalid --target-version: {target_version!r}")
-        sha = None if offline else _tag_sha(f"v{ver}")
-        return ver, sha, DoctorCheck("fleet.release_target", STATUS_PASS if (offline or sha) else STATUS_WARN, f"explicit target v{ver}" + (f" ({sha[:8]})" if sha else ("" if offline else " (release SHA lookup failed)")), detail={"source": "explicit", "target_version": ver, "target_sha": sha})
-    if offline:
-        return __version__, None, DoctorCheck("fleet.release_target", STATUS_PASS, f"offline mode using local CLI v{__version__}", detail={"source": "local", "target_version": __version__})
+        if not (ver := _norm_ver(target_version)): raise ValueError(f"invalid --target-version: {target_version!r}")  # noqa: E701
+        return ver, (sha := None if offline else _tag_sha(f"v{ver}")), DoctorCheck("fleet.release_target", STATUS_PASS if (offline or sha) else STATUS_WARN, f"explicit target v{ver}" + (f" ({sha[:8]})" if sha else ("" if offline else " (release SHA lookup failed)")), detail={"source": "explicit", "target_version": ver, "target_sha": sha})
+    if offline: return __version__, None, DoctorCheck("fleet.release_target", STATUS_PASS, f"offline mode using local CLI v{__version__}", detail={"source": "local", "target_version": __version__})  # noqa: E701
     def _get_pypi() -> tuple[str | None, str | None]:
         try:
             return _norm_ver((pypi_fetcher or (lambda t: self_update.fetch_pypi_version(timeout=t)))(timeout)), None
@@ -251,6 +240,11 @@ def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout:
         break
     detail = {"repo": repo, "target_version": target_ver, "observed": observed, "drifted": drifted, "release_facts_found": rf_found}
     return DoctorCheck(cname, STATUS_FAIL, f"web metadata drift: {', '.join(drifted)}", detail=detail, remediation="Sync package.json codemower.publicClient.version and release-facts with the latest release.") if drifted else (DoctorCheck(cname, STATUS_PASS, f"web metadata aligned at v{target_ver}", detail=detail) if rf_found else DoctorCheck(cname, STATUS_WARN, f"package.json aligned at v{target_ver}, but no release-facts.json found", detail=detail))
+def _extract_cmts(rx: re.Pattern[str], text: str) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for m in rx.finditer(text):
+        if m.group("comment"): out.setdefault(m.group("ref"), []).append(m.group("comment"))  # noqa: E701
+    return out
 def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_merged_branches: bool, timeout: float, gh_host: str, gh_api: GhApiFn, prune_branch: PruneBranchFn) -> dict[str, Any]:
     checks: list[DoctorCheck] = []
     def _add(suffix: str, st: str, msg: str, **kw: Any) -> None:
@@ -274,19 +268,23 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                 pin_errs[f"{path}:source_url"] = "unexpected standalone repo URL"
             standalone = [{"source": path, "ref": m.group("ref"), "comment": None, "kind": "git_ref"} for m in _STANDALONE_REF_RE.finditer(text)]
             uncommented = "\n".join(ln.split("#", 1)[0] for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-            if path.endswith(".env"):
-                pins.extend(standalone)
+            if path.endswith(".env"): pins.extend(standalone)  # noqa: E701
             else:
-                non_cmt, parsed_wf = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#")), None
-                with suppress(yaml.YAMLError): parsed_wf = yaml.safe_load(text)  # noqa: E701
-                cmt_by_ref = {m.group("ref"): m.group("comment") for m in _WORKFLOW_USES_RE.finditer(non_cmt) if m.group("comment")}
+                non_cmt = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+                try:
+                    parsed_wf = yaml.safe_load(text)
+                except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
+                    pin_errs[path] = f"YAML parse error ({exc.__class__.__name__})"
+                    continue
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
-                    wf_pins = [p for j in jobs.values() if isinstance(j, Mapping) and isinstance(u := j.get("uses"), str) and u.startswith("codemower-ai/code-mower/.github/workflows/") and "@" in u and (r := u.rsplit("@", 1)[1].strip()) is not None for p in ({"source": path, "ref": r, "comment": cmt_by_ref.get(r), "kind": "git_ref"}, *([{"source": path, "ref": str(j["with"]["runtime_ref"]).strip(), "comment": None, "kind": "git_ref"}] if isinstance(j.get("with"), Mapping) and j["with"].get("runtime_ref") is not None and str(j["with"]["runtime_ref"]).strip() else []))]
+                    u_cmts, r_cmts = _extract_cmts(_WORKFLOW_USES_RE, non_cmt), ({} if any(isinstance(j, Mapping) and not (isinstance(j.get("uses"), str) and j["uses"].startswith("codemower-ai/code-mower/.github/workflows/")) and isinstance(j.get("with"), Mapping) and "runtime_ref" in j["with"] for j in jobs.values()) else _extract_cmts(_RUNTIME_REF_RE, non_cmt))
+                    wf_pins = [p for j in jobs.values() if isinstance(j, Mapping) and isinstance(u := j.get("uses"), str) and u.startswith("codemower-ai/code-mower/.github/workflows/") and "@" in u and (r := u.rsplit("@", 1)[1].strip()) is not None and (rr := (str(j["with"]["runtime_ref"]).strip() if isinstance(j.get("with"), Mapping) and j["with"].get("runtime_ref") is not None else "")) is not None for p in ([*({"source": path, "ref": r, "comment": c, "kind": "git_ref"} for c in (u_cmts.get(r) or [None])), *([{"source": path, "ref": rr, "comment": c, "kind": "git_ref"} for c in (r_cmts.get(rr) or [None])] if rr else [])])]
+                    is_lp = path.lower() == ".github/workflows/builder-lineage-producer.yml" and isinstance(attr := jobs.get("attribute"), Mapping) and isinstance(attr.get("steps"), list) and any(isinstance(s, Mapping) and "installed_record" in str(s.get("run") or "") for s in attr["steps"])
+                    pip_src = "\n".join(ln.split("#", 1)[0] for jn, j in jobs.items() if isinstance(j, Mapping) and isinstance(j.get("steps"), list) for s in j["steps"] if isinstance(s, Mapping) and isinstance(s.get("run"), str) and not (is_lp and jn == "attribute" and str(s.get("name") or "") == "Install released Code Mower" and re.fullmatch(r"python(?:\d+(?:\.\d+)*)?\s+-m\s+pip\s+install\s+['\"]?code-mower==1\.4\.1['\"]?", s["run"].strip())) for ln in s["run"].splitlines() if not ln.lstrip().startswith("#"))
                 else:
                     wf_uses = [{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _WORKFLOW_USES_RE.finditer(non_cmt)]
-                    wf_pins = wf_uses + ([{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _RUNTIME_REF_RE.finditer(non_cmt)] if wf_uses else [])
-                is_lp = path.lower() == ".github/workflows/builder-lineage-producer.yml" and "installed_record" in uncommented
-                pins.extend(wf_pins + standalone + [{"source": path, "ref": m.group("ver"), "comment": None, "kind": "version"} for m in _PIP_PIN_RE.finditer(uncommented) if not (is_lp and m.group("ver") == "1.4.1")])
+                    wf_pins, pip_src = (wf_uses + ([{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _RUNTIME_REF_RE.finditer(non_cmt)] if wf_uses else [])), uncommented
+                pins.extend(wf_pins + standalone + [{"source": path, "ref": m.group("ver"), "comment": None, "kind": "version"} for m in _PIP_PIN_RE.finditer(pip_src)])
     if not pins and not pin_errs:
         py_text, py_st, py_err = _fetch_file(gh_api, repo, "pyproject.toml", timeout=timeout)
         if py_err is not None and py_st != 404:
