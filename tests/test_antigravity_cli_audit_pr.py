@@ -630,7 +630,9 @@ Usage of agy:
                 antigravity_cli_audit_pr.validate_antigravity_effort(bad)  # type: ignore[arg-type]
         argv_eff = antigravity_cli_audit_pr.build_antigravity_audit_argv(workspace_dir=Path("/tmp/w"), prompt_instruction="p", effort="low")
         argv_env = antigravity_cli_audit_pr.build_antigravity_audit_argv(workspace_dir=Path("/tmp/w"), prompt_instruction="p", env={"CODE_MOWER_ANTIGRAVITY_EFFORT": "low"})
-        self.assertTrue("--effort" not in antigravity_cli_audit_pr.build_antigravity_audit_argv(workspace_dir=Path("/tmp/w"), prompt_instruction="p", env={}) and argv_eff[argv_eff.index("--effort") + 1] == "low" and argv_env[argv_env.index("--effort") + 1] == "low")
+        with mock.patch.dict("os.environ", {"CODE_MOWER_ANTIGRAVITY_EFFORT": "medium"}, clear=False):
+            argv_os = antigravity_cli_audit_pr.build_antigravity_audit_argv(workspace_dir=Path("/tmp/w"), prompt_instruction="p")
+        self.assertTrue("--effort" not in antigravity_cli_audit_pr.build_antigravity_audit_argv(workspace_dir=Path("/tmp/w"), prompt_instruction="p", env={}) and argv_eff[argv_eff.index("--effort") + 1] == "low" and argv_env[argv_env.index("--effort") + 1] == "low" and argv_os[argv_os.index("--effort") + 1] == "medium")
         seen_calls, base_help = [], "--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema"
         def _run_with_help(help_out: str, effort_arg: str | None = None, env_extra: dict[str, str] | None = None) -> dict[str, object]:
             seen_calls.clear()

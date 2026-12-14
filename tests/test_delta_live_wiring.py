@@ -295,10 +295,10 @@ class DeltaLiveWiringTests(unittest.TestCase):
             r2_trunc, s2_trunc = self._run("claude", self.head2, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", [], summary="Fixed.\n\n## Prior Blocker Dispositions\nRESOLVED: F1\n"), dry_run=True, diff_truncated=True)
             self.assertEqual((r2_trunc.verdict, r2_trunc.audit_mode), ("PASS", "delta"))  # type: ignore[attr-defined]
             self.assertTrue('lowercase `"pass"` or `"blocked"`' in s2_trunc[0] and "do not add `head_sha` or severity count fields" in s2_trunc[0] and "do not add a `finding_id` key" in s2_trunc[0])
-            # Claude guardrail accepts paths from both supplied_context_paths (src/untouched.py) and delta_changed_files (src/app.py) even when diff_context.changed_files is empty.
-            for target_file in ("src/untouched.py", "src/app.py"):
+            # Claude guardrail accepts delta_changed_files and supplied_context_paths both when diff_context.changed_files is empty and when a prior-blocker file was reverted to base (absent from changed_files).
+            for target_file, cf in (("src/untouched.py", ()), ("src/app.py", ()), ("src/untouched.py", ("src/app.py",))):
                 f_item = {"severity": "P1", "title": f"Issue in {target_file}", "file": target_file, "line": 1, "detail": "Concrete finding citing allowed delta path."}
-                r_g, _ = self._run("claude", self.head2, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [f_item]), dry_run=True, changed_files=())
+                r_g, _ = self._run("claude", self.head2, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [f_item]), dry_run=True, changed_files=cf)
                 self.assertEqual((r_g.audit_mode, r_g.verdict), ("delta", "BLOCKED"))  # type: ignore[attr-defined]
         for bad_marker_obj in ({"schema": {"bad": 1}, "lane": "claude", "complete": True, "findings": []}, {"schema": "codeMower.auditFindings.v1", "lane": ["claude"], "complete": True, "findings": []}):
             tok = base64.urlsafe_b64encode(json.dumps(bad_marker_obj).encode("utf-8")).decode("ascii")

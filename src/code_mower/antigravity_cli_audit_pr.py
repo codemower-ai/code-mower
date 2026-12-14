@@ -221,7 +221,7 @@ def build_antigravity_audit_argv(
     """Build structured argv for headless Antigravity CLI audit inside sandbox."""
     validated_model = validate_antigravity_model(model)
     extra_args: list[str] = list(ANTIGRAVITY_REQUIRED_FLAGS)
-    resolved_effort = resolve_antigravity_effort(effort, env=env) if (effort is not None or env is not None) else None
+    resolved_effort = resolve_antigravity_effort(effort, env=env)
     if resolved_effort is not None:
         extra_args.extend(["--effort", resolved_effort])
     if settings_path is not None:

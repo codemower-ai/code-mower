@@ -1392,7 +1392,7 @@ def _claude_supports_readonly_worktree(claude_cli_path: str) -> bool:
     if resolved_cli is None:
         return False
     try:
-        completed = subprocess.run([str(Path(resolved_cli).expanduser().resolve()), "--help"], capture_output=True, text=True, timeout=10, env=_claude_env(), check=False)
+        completed = subprocess.run([str(Path(resolved_cli).expanduser().resolve()), "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, env=_claude_env(), check=False)
     except (OSError, subprocess.TimeoutExpired):
         return False
     help_text = f"{completed.stdout}\n{completed.stderr}"
@@ -1898,7 +1898,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                             shown.append(f"- *({len(omitted_snap_paths) - 20} additional omitted path(s))*" )
                         delta_section_text = f"{delta_section_text.rstrip()}\n\n### Omitted Read-Only Snapshot Paths\nThe sanitized read-only PR snapshot intentionally excluded these non-regular or agent-config paths (not missing from Git):\n" + "\n".join(shown) + "\n"
                     delta_base_prompt = attempt_prompt = _review_prompt(repo=repo, pr_number=pr_number, head_sha=head_sha_start, base_ref=config.base_ref, branch_name=branch_name, title=title, diff_stat=diff_context.stat, diff_text=diff_context.diff, was_truncated=diff_context.was_truncated, diff_diagnostics=diff_context.diagnostics(), review_doctrine=review_doctrine, plan_context_text=plan_text, decision_registry_text=decision_registry_context, delta_context_text="", delta_prompt_section=delta_section_text, omitted_snapshot_count=len(omitted_snap_paths), private_evidence_text=private_context.text if private_context is not None else "", blocker_severities=effective_blockers)
-                    delta_allowed = diff_context.changed_files or tuple(dict.fromkeys((*delta_plan.delta_changed_files, *delta_plan.supplied_context_paths)))
+                    delta_allowed = tuple(dict.fromkeys((*diff_context.changed_files, *delta_plan.delta_changed_files, *delta_plan.supplied_context_paths, *(f.file for f in delta_plan.prior_findings if f.file))))
                     t0 = time.time()
                     for attempt in range(1, MAX_CLAUDE_AUDIT_ATTEMPTS + 1):
                         try:

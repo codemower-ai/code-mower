@@ -987,8 +987,9 @@ class ClaudeAuditPrTests(unittest.TestCase):
             (wt / "src" / "caller.py").write_text("x = 1\n", encoding="utf-8")
             full_help = "--restricted confines the file tools to the working directories --safe-mode --tools --allowed-tools --permission-mode --permission-prompts"
             no_confine_help = "--restricted --safe-mode --tools --allowed-tools --permission-mode --permission-prompts"
-            with mock.patch.object(cap.shutil, "which", return_value="/usr/bin/claude"), mock.patch.object(cap.subprocess, "run", side_effect=[SimpleNamespace(returncode=0, stdout=full_help, stderr=""), SimpleNamespace(returncode=0, stdout=no_confine_help, stderr="")]):
+            with mock.patch.object(cap.shutil, "which", return_value="/usr/bin/claude"), mock.patch.object(cap.subprocess, "run", side_effect=[SimpleNamespace(returncode=0, stdout=full_help, stderr=""), SimpleNamespace(returncode=0, stdout=no_confine_help, stderr="")]) as m_probe:
                 self.assertEqual((cap._claude_supports_readonly_worktree("claude"), cap._claude_supports_readonly_worktree("claude")), (True, False))
+                self.assertEqual((m_probe.call_args.kwargs.get("encoding"), m_probe.call_args.kwargs.get("errors")), ("utf-8", "replace"))
             seen: dict[str, object] = {}
             def _fake_run(cmd: list[str], **kw: object) -> SimpleNamespace:
                 seen["cmd"], seen["cwd"] = cmd, kw.get("cwd")
