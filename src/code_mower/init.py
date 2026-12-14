@@ -1604,6 +1604,7 @@ def _audit_rearm_entries(
 
 def _builder_labels_by_lane(author_exclusion: Mapping[str, Any]) -> dict[str, str]:
     labels = _identity_section(author_exclusion, "labels")
+    labels_lower = {key.strip().lower(): val for key, val in labels.items()}
     out: dict[str, str] = {}
     labels_by_lane: dict[str, list[str]] = {}
     for label, lane in sorted(labels.items()):
@@ -1616,7 +1617,12 @@ def _builder_labels_by_lane(author_exclusion: Mapping[str, Any]) -> dict[str, st
             out[lane] = default_label
             continue
         custom_labels = [label for label in lane_labels if label not in legacy_labels]
-        out[lane] = custom_labels[0] if custom_labels else default_label
+        if custom_labels:
+            out[lane] = custom_labels[0]
+        elif labels_lower.get(default_label) in {None, lane}:
+            out[lane] = default_label
+        else:
+            out[lane] = lane_labels[0]
     return out
 
 
@@ -1627,9 +1633,8 @@ def _builder_label_aliases(
     labels = _identity_section(author_exclusion, "labels")
     labels_lower = {key.strip().lower(): val for key, val in labels.items()}
     default_primary = f"builder:{builder_lane}"
-    primary_label = _builder_labels_by_lane(author_exclusion).get(builder_lane) or (
-        default_primary if labels_lower.get(default_primary) in {None, builder_lane} else ""
-    )
+    selected = _builder_labels_by_lane(author_exclusion).get(builder_lane) or default_primary
+    primary_label = selected if labels_lower.get(selected.strip().lower()) in {None, builder_lane} else ""
     aliases = [
         primary_label,
         *(

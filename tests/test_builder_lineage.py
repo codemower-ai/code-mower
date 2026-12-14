@@ -125,13 +125,13 @@ class VendorFamiliesTests(unittest.TestCase):
         explicit = audit_labeler_lib.lineage_identity({
             "merge_authority_excludes_author": True,
             "builder_identity": {
-                "labels": {"builder:grok-build": "grok-build"}, "authors": {"grok-build[bot]": "grok_build"},
-                "branch_prefixes": {"grok-build/": "grok"}, "trailers": {"CODE_MOWER_BUILDER:grok-build": "xai"},
+                "labels": {"builder:grok-build": "grok_build"}, "authors": {"grok-build[bot]": "grok_build"},
+                "branch_prefixes": {"grok-build/": "grok_build"}, "trailers": {"CODE_MOWER_BUILDER:grok-build": "grok_build"},
             },
         })
         self.assertEqual(
             (dict(explicit.labels), dict(explicit.authors), dict(explicit.branch_prefixes), dict(explicit.trailers)),
-            ({"builder:grok-build": "cursor"}, {"grok-build[bot]": "cursor"}, {"grok-build/": "cursor"}, {"grok-build": "cursor"}),
+            ({"builder:grok-build": "grok_build"}, {"grok-build[bot]": "grok_build"}, {"grok-build/": "grok_build"}, {"grok-build": "grok_build"}),
         )
         with self.assertRaises(ContractError):
             audit_labeler_lib.lineage_identity({"builder_identity": {"labels": {"builder:bad": "claude code"}}})
@@ -145,18 +145,18 @@ class VendorFamiliesTests(unittest.TestCase):
         self.assertEqual((raw_alias_dec.status, raw_alias_dec.current_writer, raw_alias_dec.contributors), ("ready", "cursor", ("cursor",)))
         self.assertFalse(admit(raw_alias_dec, "cursor_bugbot") or admit(raw_alias_dec, "grok_build"))
         self.assertTrue(admit(raw_alias_dec, "codex"))
-        floored = explicit.with_reviewer_floor("grok_build", ("grok-build[bot]",))
-        self.assertEqual(dict(floored.authors)["grok-build[bot]"], "cursor")
+        floored = explicit.with_reviewer_floor("cursor", ("grok-build[bot]",))
+        self.assertEqual(dict(floored.authors)["grok-build[bot]"], "grok_build")
         with self.assertRaises(ContractError):
             explicit.with_reviewer_floor("claude", ("grok-build[bot]",))
         tgt = Target("owner/repo", 9, "grok-build/topic", HEAD)
-        chain = Chain.from_arrivals(tgt, [Episode(1, "owner/repo", 9, "grok-build/topic", "cursor", "cursor", "a" * 40, HEAD, "completed", "creation")])
+        chain = Chain.from_arrivals(tgt, [Episode(1, "owner/repo", 9, "grok-build/topic", "grok_build", "grok_build", "a" * 40, HEAD, "completed", "creation")])
         verified = resolve(chain, explicit, "grok-build[bot]", ["builder:grok-build"], commit_messages=("feat: x\n\nCODE_MOWER_BUILDER:grok-build",))
         self.assertEqual((verified.status, verified.reason), ("ready", "verified_lineage"))
         self.assertFalse(admit(verified, "cursor_bugbot") or admit(verified, "grok_build"))
         self.assertTrue(admit(verified, "codex"))
-        # Distinct recorded transport IDs (e.g. grok_build vs cursor) still require explicit lineage.
-        distinct_chain = Chain.from_arrivals(tgt, [Episode(1, "owner/repo", 9, "grok-build/topic", "grok_build", "grok_build", "a" * 40, HEAD, "completed", "creation")])
+        # Distinct recorded transport IDs (e.g. cursor vs grok_build) still require explicit lineage.
+        distinct_chain = Chain.from_arrivals(tgt, [Episode(1, "owner/repo", 9, "grok-build/topic", "cursor", "cursor", "a" * 40, HEAD, "completed", "creation")])
         self.assertEqual(resolve(distinct_chain, explicit, "grok-build[bot]", ["builder:grok-build"]).reason, "unrecorded_contributor")
 
         cfg = {"enabled": True, "labels": {"builder:cursor": "cursor"}, "authors": {"cursor[bot]": "cursor"}}
