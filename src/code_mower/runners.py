@@ -706,31 +706,47 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
     if dry_run:
         return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
     lock_roots = sorted({os.path.realpath(str(v)): v for v in (resolved_venv, *(p.parent.parent for p in target_pys)) if (v / "pyvenv.cfg").is_file()}.items())
-    try:
-        with ExitStack() as lock_stack:
+    with ExitStack() as lock_stack:
+        try:
             for _, lroot in lock_roots:
                 lock_stack.enter_context(_venv_upgrade_lock(lroot, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT)))
-            return _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
-    except (file_locks.FileLockError, OSError) as exc:
-        raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
+        except (file_locks.FileLockError, OSError) as exc:
+            if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS} and (ro := _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)).get("update_available") is not True:
+                if ro.get("ok") is True and ro.get("update_available") is False:
+                    return {**ro, "dry_run": False, "status": "up_to_date", "after_version": ro.get("before_version"), "command": None, "commands": []}
+                if ro.get("ok") is False and ro.get("status") in {"ahead_of_target", "probe_failed"}:
+                    return {**ro, "dry_run": False}
+            raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
+        return _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
 
 
 @contextmanager
 def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float) -> Iterator[None]:
-    cfg = venv_path / "pyvenv.cfg"
-    if file_locks._backend() != "posix" or not cfg.is_file() or cfg.is_symlink():
-        with file_locks.exclusive_file_lock(venv_path / ".code-mower-upgrade.lock", timeout_seconds=timeout_seconds):
+    lock_dir = bin_dir if (bin_dir := venv_path / ("Scripts" if os.name == "nt" else "bin")).is_dir() else venv_path
+    lock_path = lock_dir / ".code-mower-upgrade.lock"
+    if os.name == "nt":
+        with file_locks.exclusive_file_lock(lock_path, timeout_seconds=timeout_seconds):
             yield
         return
-    with ExitStack() as stack:
+    flags, created = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), False
+    try:
+        fd = os.open(lock_path, flags)
+    except FileNotFoundError:
         try:
-            handle = stack.enter_context(cfg.open("r+", encoding="utf-8", errors="ignore"))
-        except OSError as exc:
-            if exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS}:
-                raise
-            handle = stack.enter_context(cfg.open("r", encoding="utf-8", errors="ignore"))
-        stack.enter_context(file_locks.exclusive_handle_lock(handle, timeout_seconds=timeout_seconds))
-        yield
+            fd, created = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o666), True
+        except FileExistsError:
+            fd = os.open(lock_path, flags)
+    with os.fdopen(fd, "r+", encoding="utf-8") as handle:
+        if not stat.S_ISREG((st := os.fstat(handle.fileno())).st_mode):
+            raise OSError(errno.EINVAL, "lock path is not a regular file")
+        if created and st.st_nlink == 1:
+            with suppress(AttributeError, OSError):
+                ds, cur = os.stat(lock_dir), st.st_mode & 0o777
+                os.fchown(handle.fileno(), -1, ds.st_gid) if (ds.st_mode & stat.S_IWGRP and st.st_gid != ds.st_gid) else None
+                want = cur | (0o060 if (ds.st_mode & stat.S_IWGRP) else 0) | (0o006 if (ds.st_mode & stat.S_IWOTH) else 0)
+                os.fchmod(handle.fileno(), want) if want != cur else None
+        with file_locks.exclusive_handle_lock(handle, timeout_seconds=timeout_seconds):
+            yield
 
 
 def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | None, dry_run: bool, allow_downgrade: bool, affected: list[str], target_pys: list[Path], runner: RunFn, env_map: Mapping[str, str], _rem_timeout: Callable[[float], float]) -> dict[str, Any]:

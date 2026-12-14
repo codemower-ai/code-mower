@@ -389,7 +389,6 @@ def _resolve_remote_runners_target(*, runners_host: str | None, runners_user: st
             raise SelfUpdateError("--runners-user, --runners-root, and --runners-venv-path require --runners-host")
         return None, None, None
     from . import runners as _runners
-
     try:
         effective_host = _runners.validate_host(runners_host)
         if runners_user is not None:
@@ -405,7 +404,6 @@ def _maybe_runner_venv(*, target: str, check: bool, dry_run: bool = False, skip_
     if skip_runner_venv:
         return {"status": "skipped", "reason": "--skip-runner-venv"}
     from . import runners as _runners
-
     try:
         if (venv_path := _runners.detect_local_runner_venv(env=env, home=home)) is None:
             return None
@@ -422,10 +420,8 @@ def _maybe_runner_venv(*, target: str, check: bool, dry_run: bool = False, skip_
 
 
 def _resolve_sync_home(home: Path | None, env: Mapping[str, str] | None) -> Path | None:
-    if home is not None:
-        return home
-    if raw := str((os.environ if env is None else env).get("HOME") or (os.environ if env is None else env).get("USERPROFILE") or "").strip():
-        return Path(raw)
+    if home is not None or (raw := str((eff := os.environ if env is None else env).get("HOME") or eff.get("USERPROFILE") or "").strip()):
+        return home if home is not None else Path(raw)
     with suppress(RuntimeError, OSError):
         return Path.home()
     return None
@@ -433,25 +429,21 @@ def _resolve_sync_home(home: Path | None, env: Mapping[str, str] | None) -> Path
 
 def _summarize_sync_rules_payload(payload: Mapping[str, Any], *, rc: int, check: bool, dry_run: bool, exit_drift: int = 1) -> dict[str, Any]:
     results = [r for r in (payload.get("results") or ()) if isinstance(r, Mapping)]
-    hosted_changed, changed, up_to_date, skipped, drifted, error = sum(1 for r in results if r.get("kind") == "hosted" and r.get("changed")), sum(1 for r in results if r.get("changed")), sum(1 for r in results if r.get("kind") == "local" and r.get("status") == "up_to_date"), sum(1 for r in results if r.get("status") in {"skipped", "blocked_audit_runner"}), int(payload.get("drifted_count") or 0), None
-    if rc != 0 and not (check and rc == exit_drift):
-        ok, status, avail, error = False, "error", False, str(payload.get("message") or payload.get("error") or f"agent rule sync failed (exit code {rc})")
-    elif check:
-        needs = rc == exit_drift or drifted > 0 or hosted_changed > 0
-        ok, status, avail = True, ("drifted" if needs else "up_to_date"), needs
-    else:
-        ok, status, avail = True, ("dry_run" if dry_run else ("updated" if changed > 0 else "up_to_date")), (changed > 0 if dry_run else False)
-    return {"schema_version": payload.get("schema"), "ok": ok, "status": status, "dry_run": dry_run, "check": check, "drifted_count": drifted, "hosted_changed_count": hosted_changed, "changed_count": changed, "up_to_date_count": up_to_date, "skipped_count": skipped, "audit_runner_detected": bool(payload.get("audit_runner_detected")), "results": results, **({"update_available": avail} if (check or dry_run) else {}), **({"error": error} if error is not None else {})}
+    hosted_changed, changed, up_to_date, skipped, drifted = sum(1 for r in results if r.get("kind") == "hosted" and r.get("changed")), sum(1 for r in results if r.get("changed")), sum(1 for r in results if r.get("kind") == "local" and r.get("status") == "up_to_date"), sum(1 for r in results if r.get("status") in {"skipped", "blocked_audit_runner"}), int(payload.get("drifted_count") or 0)
+    bad = rc != 0 and not (check and rc == exit_drift)
+    needs = (rc == exit_drift or drifted > 0 or hosted_changed > 0) if check else (changed > 0 if dry_run else False)
+    ok, status, error = (False, "error", str(payload.get("message") or payload.get("error") or f"agent rule sync failed (exit code {rc})")) if bad else (True, ("drifted" if needs else "up_to_date") if check else ("dry_run" if dry_run else ("updated" if changed > 0 else "up_to_date")), None)
+    return {"schema_version": payload.get("schema"), "ok": ok, "status": status, "dry_run": dry_run, "check": check, "drifted_count": drifted, "hosted_changed_count": hosted_changed, "changed_count": changed, "up_to_date_count": up_to_date, "skipped_count": skipped, "audit_runner_detected": bool(payload.get("audit_runner_detected")), "results": results, **({"update_available": False if bad else needs} if (check or dry_run) else {}), **({"error": error} if error is not None else {})}
 
 
 def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] | None, home: Path | None, post_install_info: InstallInfo | None = None, run: Callable[..., subprocess.CompletedProcess[str]] | None = None, _pending_out: dict[str, str] | None = None, _lock_stack: ExitStack | None = None, preview_from_version: str | None = None, target_version: str | None = None) -> dict[str, Any]:
     sync_home = _resolve_sync_home(home, env)
-    global_cwd = sync_home if (sync_home is not None and sync_home.is_absolute()) else None
-    err_rep = lambda msg, code=None: {"ok": False, "status": "error", "dry_run": dry_run, "check": check, **({"error_code": code} if code else {}), "error": msg}  # noqa: E731
+    global_cwd, err_rep = (sync_home if (sync_home is not None and sync_home.is_absolute()) else None), (lambda msg, code=None: {"ok": False, "status": "error", "dry_run": dry_run, "check": check, **({"error_code": code} if code else {}), "error": msg})  # noqa: E731
     from . import agent_sync_rules as _agent_sync_rules
-
     if post_install_info is not None and not check and not dry_run:
-        if (argv := _installed_cli_argv(post_install_info, "agent", "sync-rules", "--json")) is None:
+        code = "import sys, code_mower, code_mower.agent_setup as _a, code_mower.agent_sync_rules as _s, code_mower.self_update as _u; from importlib import metadata as _m; exp, cur = sys.argv[1], getattr(code_mower, '__version__', ''); dist = _m.version('code-mower') if exp else ''; pv = getattr(_u, '_parse_version', lambda v: v); sys.exit(f'installed CLI version changed before --sync-rules (expected {exp}, got {cur or \"unknown\"}/{dist})') if (exp and not (pv(cur) == pv(exp) == pv(dist))) else sys.exit(_a.main(sys.argv[3:]))"
+        argv = [post_install_info.executable, "-P", "-c", code, target_version or "", "agent", "sync-rules", "--json"] if post_install_info.method in {"pip", "uv", "pipx"} else _installed_cli_argv(post_install_info, "agent", "sync-rules", "--json")
+        if argv is None:
             return err_rep("updated code-mower executable not found for --sync-rules")
         probe_env, runner_fn = {k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"}, (subprocess.run if run is None else run)
         probe_env.update({"HOME": str(home), **({"USERPROFILE": str(home)} if os.name == "nt" else {})}) if home is not None else None
@@ -459,8 +451,7 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
         with ExitStack() as tmp_stack:
             if _pending_out is not None:
                 try:
-                    tmp_cfg = str(Path(tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))).resolve())
-                    real_sp = _agent_sync_rules.resolve_state_path(env=probe_env, home=home)
+                    tmp_cfg, real_sp = str(Path(tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))).resolve()), _agent_sync_rules.resolve_state_path(env=probe_env, home=home)
                     _lock_stack.enter_context(_agent_sync_rules._sync_lock(real_sp.parent / _agent_sync_rules.LOCK_FILENAME)) if _lock_stack is not None else None
                     _agent_sync_rules._write_state_json(Path(tmp_cfg) / _agent_sync_rules.STATE_FILENAME, existing_hashes) if (existing_hashes := _agent_sync_rules._read_hosted_state(real_sp, lock=_lock_stack is None)) else None
                     probe_env["CODE_MOWER_CONFIG_DIR"] = tmp_cfg
@@ -468,19 +459,14 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
                     return err_rep(str(exc), getattr(exc, "code", None))
             if cli_venv is not None:
                 from . import runners as _runners
-
                 try:
                     tmp_stack.enter_context(_runners._venv_upgrade_lock(cli_venv, timeout_seconds=30.0))
                 except (file_locks.FileLockError, OSError) as exc:
                     return err_rep(f"unable to lock CLI venv for --sync-rules: {exc}")
-            if target_version and ((live_v := _verify_installed_version(post_install_info, run=runner_fn, env=probe_env)) is None or _parse_version(live_v) != _parse_version(target_version)):
-                return err_rep(f"installed CLI version changed before --sync-rules (expected {target_version}, got {live_v or 'unknown'})")
             try:
                 proc = runner_fn(argv, shell=False, capture_output=True, text=True, check=False, timeout=30.0, env=probe_env, **({"cwd": str(global_cwd)} if global_cwd is not None else {}))
             except (OSError, subprocess.SubprocessError) as exc:
                 return err_rep(f"post-upgrade agent sync-rules failed: {exc}")
-            if cli_venv is None and target_version and proc.returncode == 0 and ((post_v := _verify_installed_version(post_install_info, run=runner_fn, env=probe_env)) is None or _parse_version(post_v) != _parse_version(target_version)):
-                return err_rep(f"installed CLI version changed during --sync-rules (expected {target_version}, got {post_v or 'unknown'})")
         parsed = None
         with suppress(json.JSONDecodeError):
             parsed = json.loads(proc.stdout or "")
@@ -503,7 +489,6 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
 
 def _run_runners_host_stage(*, host: str, target: str, check: bool, dry_run: bool, allow_downgrade: bool, runners_root: str | None, runners_venv_path: str | None, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None, cli_version: str | None = None) -> dict[str, Any]:
     from . import runners as _runners
-
     cli_ahead = not allow_downgrade and cli_version is not None and _parse_version(cli_version) > _parse_version(target)
     eff_target = cli_version if (cli_ahead and cli_version is not None) else target
     try:
@@ -652,7 +637,6 @@ def run_self_update(
     cli_locked = cli_venv is not None
     try:
         from . import runners as _runners
-
         with (_runners._venv_upgrade_lock(cli_venv, timeout_seconds=INSTALLER_TIMEOUT) if cli_locked else ExitStack()):
             if cli_locked and validated is None:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
@@ -683,7 +667,6 @@ def run_self_update(
 
 def _emit_with_hosted_state(report: dict[str, Any], pending: dict[str, str], *, as_json: bool, out_stream: Any) -> int:
     from . import agent_sync_rules as _agent_sync_rules
-
     sp, emitted = _agent_sync_rules.resolve_state_path(), [False]
     if as_json:
         existed, prev, persisted = False, {}, False
