@@ -86,7 +86,7 @@ def _churn_title_tokens(norm_title: str) -> frozenset[str]:
 def _titles_similar(a: str, b: str) -> bool:
     if a == b: return True  # noqa: E701
     ta, tb = _churn_title_tokens(a), _churn_title_tokens(b)
-    return (bool(ta and tb) and (len(ta & tb) / len(ta | tb)) >= 0.75) or difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
+    return (bool(ta and tb) and (len(ta & tb) / len(ta | tb)) >= 0.75) or (len(a) >= 12 and len(b) >= 12 and difflib.SequenceMatcher(None, a, b).ratio() >= 0.85)
 
 
 def _check_int(value: object, name: str, *, min_value: int) -> int:
@@ -588,6 +588,7 @@ def evaluate_p2_cap(
                         if (ctitle := curr_tm.get(cfid)) and avail_dst_title_gains.get((dst_p, ctitle), 0) > 0:
                             avail_dst_title_gains[(dst_p, ctitle)] -= 1
                             untouched_by_title.setdefault(ctitle, []).append(cfid)
+                    rem_unmatched: list[tuple[str, str]] = []
                     for pfid, old_p in unmatched_touched:
                         if (
                             (ptitle := prev_tm.get(pfid))
@@ -595,6 +596,17 @@ def evaluate_p2_cap(
                             and (cand_pool := untouched_by_title.get(ptitle))
                         ):
                             cfid = cand_pool.pop(0)
+                            avail_src_title_drops[(old_p, ptitle)] -= 1
+                            matched_curr.add(cfid)
+                            relocated_items.append((pfid, cfid, old_p, curr_fm[cfid]))
+                        else:
+                            rem_unmatched.append((pfid, old_p))
+                    for pfid, old_p in rem_unmatched:
+                        ptitle, pct = prev_tm.get(pfid, ""), prev_ctm.get(pfid, "")
+                        if not pct or avail_src_title_drops.get((old_p, ptitle), 0) <= 0: continue  # noqa: E701
+                        sim_match = next(((ct, cpool) for ct, cpool in sorted(untouched_by_title.items()) if cpool and (cct := curr_ctm.get(cpool[0], "")) and _titles_similar(pct, cct)), None)
+                        if sim_match is not None:
+                            cfid = sim_match[1].pop(0)
                             avail_src_title_drops[(old_p, ptitle)] -= 1
                             matched_curr.add(cfid)
                             relocated_items.append((pfid, cfid, old_p, curr_fm[cfid]))

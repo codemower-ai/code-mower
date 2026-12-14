@@ -5393,7 +5393,8 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
                 if rtk in {"<<", "<<-", "0<<", "0<<-"}: cmd_stdin[0] = hd_bodies.get(pos)  # noqa: E701
                 elif rtk in {"<<<", "0<<<"} and pos + 1 < len(toks) and toks[pos + 1][1] == "word": cmd_stdin[0] = toks[pos + 1][0]  # noqa: E701
                 elif rtk in {"<", "0<", "<>", "0<>"} or rtk.startswith(("<&", "0<&")): cmd_stdin[0] = None  # noqa: E701
-                if rtk in {">", ">>", ">|", "1>", "1>>", "1>|", "&>", "&>>", ">&", "1>&"} or (rtk.startswith((">&", "1>&")) and rtk not in {">&1", "1>&1"}): cmd_stdout_redir[0] = True  # noqa: E701
+                nxt_w = toks[pos + 1][0] if (rk == "redir" and pos + 1 < len(toks) and toks[pos + 1][1] == "word") else ""
+                if rtk in {">", ">>", ">|", "1>", "1>>", "1>|", "&>", "&>>"} or (rtk in {">&", "1>&"} and nxt_w != "1") or (rk == "redir_self" and rtk.startswith((">&", "1>&")) and rtk not in {">&1", "1>&1"}): cmd_stdout_redir[0] = True  # noqa: E701
             pos += 1 if rk == "redir_self" else (2 if (pos + 1 < len(toks) and toks[pos + 1][1] == "word") else 1)
         return pos
     def _consume_opt_arg(pos: int, *, track_stdin: bool = False) -> tuple[str | None, int]:
@@ -5461,11 +5462,12 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
                     fmt, fargs = p_args[0].replace("\\n", "\n"), p_args[1:]
                     if not fargs: next_pipe_stdin = fmt  # noqa: E701
                     elif "%s" in fmt:
-                        out_p, ai = [], 0
+                        parts, out_p, ai = fmt.split("%s"), [], 0
                         while ai < len(fargs):
-                            seg = fmt
-                            while "%s" in seg: seg, ai = seg.replace("%s", fargs[ai] if ai < len(fargs) else "", 1), ai + 1  # noqa: E701
-                            out_p.append(seg)
+                            out_p.append(parts[0])
+                            for p_seg in parts[1:]:
+                                out_p.append((fargs[ai] if ai < len(fargs) else "") + p_seg)
+                                ai += 1
                         next_pipe_stdin = "".join(out_p)
                     else: next_pipe_stdin = fmt  # noqa: E701
                 elif wname == "cat" and (not p_args or p_args == ["-"]): next_pipe_stdin = cmd_stdin[0]  # noqa: E701
