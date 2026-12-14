@@ -208,7 +208,7 @@ jobs:
                   if proc.returncode != 0: print(f"::error::Failed to publish gate status: {proc.stderr.strip()}", file=sys.stderr); raise SystemExit(1)
               print(f"Code Mower gate: {state} - {short}")
 
-          pr_payload, auto_merge_label, automerge_revoke_attempted = None, "code-mower:auto-merge", False
+          pr_payload, auto_merge_label, automerge_revoke_attempted, defer_cloud = None, "code-mower:auto-merge", False, False
           enable_auto_merge = os.environ.get("CODE_MOWER_GATE_ENABLE_AUTO_MERGE", "true").strip().lower() == "true"
 
           def check_and_revoke_automerge(cur_state, cur_desc):
@@ -223,8 +223,10 @@ jobs:
               return cur_state, cur_desc
 
           def publish(head_sha, state, desc, code=0):
-              state, desc = check_and_revoke_automerge(state, desc)
-              post_status(head_sha, state, desc); raise SystemExit(code)
+              am_state, am_desc = check_and_revoke_automerge(state, desc)
+              if defer_cloud and am_desc == desc and not override_clear_failed: print(f"::notice::{desc}\nDeferred to Hosted Cloud Gate"); raise SystemExit(code)
+              target_sha = str(((pr_payload.get("head") or {}).get("sha")) or "") if (am_desc != desc and isinstance(pr_payload, dict)) else ""
+              post_status(target_sha or head_sha, am_state, am_desc); raise SystemExit(1 if defer_cloud else code)
 
           def live_label_names(pr_num):
               raw_lbls = gh_json(f"repos/{repo}/issues/{pr_num}/labels?per_page=100", paginate=True)
@@ -284,17 +286,18 @@ jobs:
               if rm.returncode != 0:
                   try: override_clear_failed = gate_override_label in live_label_names(pr_num)
                   except Exception: override_clear_failed = True
-          if not gate_pub_err and gate_publisher == "cloud_app":
-              # Explicit single-writer cutover (#1288): Hosted Cloud Gate owns code-mower/gate evaluation; defer without writing status unless emergency revocation fails.
+          defer_cloud, run_cloud_p2 = (not gate_pub_err and gate_publisher == "cloud_app"), False
+          if defer_cloud and isinstance(cfg, dict) and hasattr(cm_init, "_p2_cap_enabled_for_config"):
+              try: run_cloud_p2 = not cm_config.validate_config(cfg) and cm_init._p2_cap_enabled_for_config(cfg)
+              except Exception: run_cloud_p2 = False
+          if defer_cloud:
               if override_clear_failed or enable_auto_merge:
                   pr_payload = gh_json(f"repos/{repo}/pulls/{pr_num}")
                   defer_sha = str(((pr_payload.get("head") or {}).get("sha")) or "") if isinstance(pr_payload, dict) else ""
-                  if override_clear_failed:
-                      publish(defer_sha, "failure", f"Failed to remove stale {gate_override_label} label before deferring to Hosted Cloud Gate", code=1)
+                  if override_clear_failed: am_s, am_d = check_and_revoke_automerge("failure", f"Failed to remove stale {gate_override_label} label before deferring to Hosted Cloud Gate"); post_status(defer_sha, am_s, am_d); raise SystemExit(1)
                   am_state, am_desc = check_and_revoke_automerge("success", "")
                   if am_state != "success": post_status(defer_sha, "failure", am_desc); raise SystemExit(1)
-              if isinstance(cfg, dict) and cm_init._p2_cap_enabled_for_config(cfg): print("::notice::gate.publisher=cloud_app defers code-mower/gate and P2 graduation to Hosted Cloud Gate (#1288).")
-              print("Deferred to Hosted Cloud Gate"); raise SystemExit(0)
+              if not run_cloud_p2: print("Deferred to Hosted Cloud Gate"); raise SystemExit(0)
 
           pr_payload = gh_json(f"repos/{repo}/pulls/{pr_num}")
           head_sha = str(((pr_payload.get("head") or {}).get("sha")) or "") if isinstance(pr_payload, dict) else ""
@@ -508,6 +511,7 @@ jobs:
                               req_wfs = cm_init._discover_pr_ci_workflows(caller_root, unconditional_only=True, return_paths=True, default_branches=(caller_default_branch,))
                               ci_wfs = cm_init._required_p2_ci_workflows(cm_init._discover_pr_ci_workflows(caller_root, return_paths=True), req_wfs, has_push_ci=cm_init._has_push_ci_workflows(caller_root))
                               p2_cfg_json = p2_gate_bridge.p2_cap_json_from_config(cfg, owner_decision_label=owner_surface.get("owner_decision_label", ""), ci_workflows=ci_wfs, ci_default_branches=(caller_default_branch,) if (ci_wfs and cm_init._uses_pr_ci_branch_filter(caller_root, req_wfs)) else None)
+                              if defer_cloud: p2_cfg_json = json.dumps({**json.loads(p2_cfg_json), "p2_limit_require_owner": True}, separators=(",", ":"), sort_keys=True)
                               cids = {lid: det.comment_id for lid, det in v_details.items() if det is not None}
                               p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=repo, pr_number=pr_num, head_sha=head_sha, lanes=gate_lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_author, p2_cap_json=p2_cfg_json, decision_authorities=tuple(authorities), current_verdict_comment_ids=cids, gate_context=ctx, needs_owner_label=owner_surface.get("needs_owner_label", "needs-owner"), gate_override_label=gate_override_label, pr_base_sha=pr_base_sha or None, pr_base_ref=pr_base_ref or None, events=events)
                       except Exception: p2_dec = None
@@ -535,6 +539,9 @@ jobs:
               live_r = p2_gate_bridge._gh_fetch_pr_refs(repo, pr_num)
               if live_r is None: gate_state, gate_desc = "failure", "Could not verify PR refs before publishing P2 graduation"
               elif live_r != (head_sha, pr_base_sha, pr_base_ref): print("::notice::PR head or base changed during P2 graduation; skipping stale gate status publish."); raise SystemExit(0)
+          if defer_cloud:
+              if override_clear_failed or (gate_state == "failure" and gate_desc.startswith(("Could not verify auto-merge", "Failed to revoke queued auto-merge"))): post_status(head_sha, "failure", gate_desc if gate_state == "failure" else f"Failed to remove stale {gate_override_label} label"); raise SystemExit(1)
+              print("Deferred to Hosted Cloud Gate"); raise SystemExit(0)
           post_status(head_sha, gate_state, gate_desc)
           if enable_auto_merge and gate_state == "success" and auto_merge_label:
               def revoke_or_fail(reason, fail_desc):
