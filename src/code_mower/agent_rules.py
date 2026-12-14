@@ -646,8 +646,8 @@ def render_thin_gate_caller_workflow(
     validated_am = _validate_bool_or_expr(enable_auto_merge, field="enable_auto_merge")
     enable_am_yaml = ("true" if validated_am else "false") if type(validated_am) is bool else validated_am
     pub_line = f"      gate_publisher: {json.dumps(gate_publisher)}\n" if gate_publisher and (gate_publisher in {"actions", "cloud_app"} or (_GHA_EXPR_RE.fullmatch(gate_publisher) and not _NON_CALLER_CTX_RE.search(gate_publisher) and not _has_control_chars(gate_publisher))) else ""
-    if gate_publisher and (not pub_line or not ((m := _SEMVER_TAG_RE.fullmatch(pinned_ref)) is not None and tuple(int(p) for p in m.groups()) >= (1, 14, 0))):
-        raise ValueError("gate_publisher requires a SemVer reusable_ref >= v1.14.0 and must be 'actions', 'cloud_app', or a valid caller expression")
+    if gate_publisher and (not pub_line or not (_FULL_SHA_REF_RE.fullmatch(pinned_ref) or ((m := _SEMVER_TAG_RE.fullmatch(pinned_ref)) is not None and tuple(int(p) for p in m.groups()) >= (1, 14, 0)))):
+        raise ValueError("gate_publisher requires reusable_ref >= v1.14.0 or a 40-hex commit SHA and must be 'actions', 'cloud_app', or a valid caller expression")
     preserved_secrets = _validate_secrets_map(secrets_map) if secrets_map is not None else None
     preserved_authors = _validate_author_inputs(author_inputs) if author_inputs is not None else None
     authors_expr = _render_default_authors_expr(env_vars)
