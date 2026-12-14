@@ -131,6 +131,7 @@ PACKAGE_FILES = (
     ("requirements/requirements.txt", "requirements/requirements.txt", "tooling"),
     ("src/code_mower/code_mower_calibration.py", "src/code_mower/code_mower_calibration.py", "core"),
     ("src/code_mower/calibration_benchmark.py", "src/code_mower/calibration_benchmark.py", "core"),
+    ("src/code_mower/calibration_suite.py", "src/code_mower/calibration_suite.py", "core"),
     ("src/code_mower/checks.py", "src/code_mower/checks.py", "core"),
     ("src/code_mower/decisions.py", "src/code_mower/decisions.py", "core"),
     ("src/code_mower/delta_audit.py", "src/code_mower/delta_audit.py", "core"),

@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
 
-from . import audit_publication, preflight, prompts as review_prompts
+from . import __version__, audit_publication, calibration_suite, preflight, prompts as review_prompts
 
 REPLAY_SCHEMA, REPLAY_ERROR_SCHEMA = "code_mower.replayReport.v1", "code_mower.replayError.v1"
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -294,10 +294,12 @@ def _findings_for_internal_matching(
     return matched
 
 
-def default_replay_lane_runner(request: preflight.PreflightLaneRequest) -> Mapping[str, Any]:
+def default_replay_lane_runner(request: preflight.PreflightLaneRequest, *, model: str | None = None) -> Mapping[str, Any]:
     """Run local read-only reviewer CLI in an isolated empty temp dir (never touches source .git)."""
     if not preflight.VERDICT_SCHEMA_PATH.is_file():
         raise preflight.PreflightError("RUNNER_FAILED", "replay verdict schema file is unavailable")
+    if model is not None and (not isinstance(model, str) or not model or model.startswith("-") or any(c.isspace() for c in model)):
+        raise preflight.PreflightError("INVALID_MODEL", "model override must be a clean non-flag token")
     with tempfile.TemporaryDirectory(prefix=f"cm-replay-{request.lane}-") as tmp:
         tmp_path, workspace = Path(tmp), Path(tmp) / "workspace"
         workspace.mkdir(mode=0o700)
@@ -307,7 +309,7 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest) -> Mappi
             env = {k: v for k, v in os.environ.items() if k not in preflight.SCRUBBED_ENV_KEYS}
             preflight._wire_scratch_tmpdir(env, tmp_path)
             out_path = tmp_path / "verdict.json"
-            cmd = [cli, "exec", "--ignore-user-config", "--sandbox", "read-only", "--skip-git-repo-check", "--output-schema", str(preflight.VERDICT_SCHEMA_PATH), "--output-last-message", str(out_path), "-"]
+            cmd = [cli, "exec", "--ignore-user-config", *(["--model", model] if model else ()), "--sandbox", "read-only", "--skip-git-repo-check", "--output-schema", str(preflight.VERDICT_SCHEMA_PATH), "--output-last-message", str(out_path), "-"]
             preflight._exec_lane_subprocess("codex", cmd, cwd=workspace, prompt=request.prompt, timeout=request.timeout_seconds, env=env)
             if out_path.is_symlink() or not out_path.is_file():
                 raise preflight.PreflightError("RUNNER_FAILED", "codex replay lane produced no regular output file")
@@ -328,7 +330,7 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest) -> Mappi
                 compact = json.dumps(json.loads(preflight.VERDICT_SCHEMA_PATH.read_text(encoding="utf-8")), separators=(",", ":"))
             except (OSError, ValueError) as exc:
                 raise preflight.PreflightError("RUNNER_FAILED", "replay verdict schema could not be loaded") from exc
-            cmd = [cli, "--print", "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--permission-mode", "plan", "--tools", "", "--json-schema", compact]
+            cmd = [cli, "--print", *(["--model", model] if model else ()), "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--permission-mode", "plan", "--tools", "", "--json-schema", compact]
             env_obj = preflight._parse_json_object(preflight._exec_lane_subprocess("claude", cmd, cwd=workspace, prompt=request.prompt, timeout=request.timeout_seconds, env=env).stdout, lane="claude")
             if env_obj.get("is_error"):
                 raise preflight.PreflightError("RUNNER_FAILED", "claude replay lane reported an error envelope")
@@ -336,13 +338,15 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest) -> Mappi
             parsed = res if isinstance(res, dict) else (preflight._parse_json_object(res, lane="claude") if isinstance(res, str) else env_obj)
             return _validate_replay_citations(parsed, request.diff_text, lane="claude")
         if request.lane == "antigravity":
-            return preflight.run_antigravity_lane_subprocess(
-                request,
-                cwd=workspace,
-                tmp_path=tmp_path,
-                prompt_in_cwd=True,
-                context_label="replay",
-            )
+            agy_key = preflight.antigravity_cli_audit_pr.ANTIGRAVITY_MODEL_ENV_VARS[0]
+            prev_agy = os.environ.get(agy_key)
+            try:
+                if model:
+                    os.environ[agy_key] = model
+                return preflight.run_antigravity_lane_subprocess(request, cwd=workspace, tmp_path=tmp_path, prompt_in_cwd=True, context_label="replay")
+            finally:
+                if model:
+                    os.environ.pop(agy_key, None) if prev_agy is None else os.environ.__setitem__(agy_key, prev_agy)
     raise preflight.PreflightError("INVALID_LANE", "unsupported replay lane")
 
 
@@ -549,15 +553,64 @@ class _ReplayArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         raise ReplayError("INVALID_ARGS", "invalid replay CLI arguments; run 'code-mower replay --help' for usage")
 
+def _parse_live_provenance(selected: Sequence[str], raw_models: Sequence[str], harness_version: str | None) -> dict[str, calibration_suite.VendorProvenance]:
+    models: dict[str, str] = {}
+    for part in (p.strip() for entry in raw_models for p in entry.split(",") if p.strip()):
+        if "=" not in part:
+            raise ReplayError("INVALID_ARGS", "--model entries must use LANE=MODEL format")
+        lane, model_val = _normalize_lanes([part.split("=", 1)[0].strip()])[0], part.split("=", 1)[1].strip()
+        if lane not in selected or lane in models or not model_val or model_val.startswith("-") or any(c.isspace() for c in model_val):
+            raise ReplayError("INVALID_ARGS", f"invalid or duplicate --model override for lane {lane!r}")
+        models[lane] = model_val
+    hv = __version__ if harness_version is None else harness_version
+    return {ln: calibration_suite.VendorProvenance(ln, models.get(ln), hv) for ln in selected}
+
+
+def _run_benchmark_cli(args: argparse.Namespace, *, runner: preflight.RunnerCallable | None = None) -> tuple[str, int]:
+    if (args.json and args.markdown) or (args.list and (args.results_file or args.live)) or (args.results_file and (args.live or args.dry_run)) or ((args.model or args.harness_version is not None) and not args.live):
+        raise ReplayError("INVALID_ARGS", "conflicting or invalid --benchmark flags")
+    tol = LINE_TOLERANCE if args.line_tolerance is None else args.line_tolerance
+    try:
+        calibration_suite.cb._require_int(tol, "line_tolerance", min_value=0)
+        cases = calibration_suite.load_cases_file(args.cases_file) if args.cases_file else None
+        if args.results_file:
+            loaded = calibration_suite.load_results_file(args.results_file)
+            base, base_fp = calibration_suite.load_baseline_file(args.baseline) if args.baseline else (loaded["baseline"], loaded["baseline_fingerprint"])
+            scorecard = calibration_suite.evaluate_calibration_suite(cases or loaded["cases"] or calibration_suite.default_seeded_suite_cases(), loaded["runs"], cost_records=loaded["costs"], cost_unit=loaded["cost_unit"], provenance=loaded["provenance"], baseline=base, baseline_fingerprint=base_fp, execution=loaded["execution"], repo_label=args.repo_label or loaded["repo"] or calibration_suite.DEFAULT_REPO_LABEL, suite_id=loaded["suite_id"] or ("custom" if (cases or loaded["cases"]) else calibration_suite.DEFAULT_SUITE_ID), line_tolerance=tol)
+            exit_code = EXIT_OK
+        elif args.live and not args.dry_run:
+            selected = _normalize_lanes([x.strip() for x in args.lanes.split(",")])
+            _check_int(args.timeout, "timeout", 1, preflight.MAX_TIMEOUT_SECONDS, "INVALID_TIMEOUT")
+            base, base_fp = calibration_suite.load_baseline_file(args.baseline) if args.baseline else (None, None)
+            prov = _parse_live_provenance(selected, args.model, args.harness_version)
+            live_runner = (lambda req: default_replay_lane_runner(req, model=prov[req.lane].model)) if runner is None else runner
+            scorecard, live_stats = calibration_suite.run_seeded_benchmark(lanes=selected, runner=live_runner, cases=cases, repo_label=args.repo_label or calibration_suite.DEFAULT_REPO_LABEL, timeout_seconds=args.timeout, line_tolerance=tol, baseline=base, baseline_fingerprint=base_fp, provenance=prov)
+            exit_code = EXIT_FAILED if (live_stats["attempted"] > 0 and live_stats["succeeded"] == 0) else EXIT_OK
+        else:
+            catalog = calibration_suite.build_suite_catalog(cases)
+            return (json.dumps(catalog, indent=2, sort_keys=True) + "\n" if args.json else calibration_suite.render_suite_catalog(catalog, markdown=args.markdown)), EXIT_OK
+    except ReplayError:
+        raise
+    except ValueError as exc:
+        raise ReplayError("INVALID_BENCHMARK_INPUT", str(exc)) from exc
+    return (scorecard.to_json() + "\n" if args.json else calibration_suite.render_scorecard(scorecard, markdown=args.markdown)), exit_code
+
+
 def main(argv: list[str] | None = None, *, runner: preflight.RunnerCallable | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     want_json = "--json" in raw_argv
-    p = _ReplayArgumentParser(prog="code-mower replay", description="Run read-only local retroactive PR replay (--dry-run is offline; live mode sends diffs to selected vendor CLIs).")
-    for flag, kw in (("--repo", {"default": "."}), ("--last", {"type": int, "default": DEFAULT_LAST}), ("--ref", {"default": DEFAULT_REF}), ("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--max-diff-bytes", {"type": int, "default": DEFAULT_MAX_DIFF_BYTES}), ("--timeout", {"type": int, "default": preflight.DEFAULT_TIMEOUT_SECONDS}), ("--dry-run", {"action": "store_true"}), ("--json", {"action": "store_true"})):
+    p = _ReplayArgumentParser(prog="code-mower replay", description="Run read-only local retroactive PR replay or cross-vendor calibration benchmark (--benchmark).")
+    for flag, kw in (("--repo", {"default": "."}), ("--last", {"type": int, "default": DEFAULT_LAST}), ("--ref", {"default": DEFAULT_REF}), ("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--max-diff-bytes", {"type": int, "default": DEFAULT_MAX_DIFF_BYTES}), ("--timeout", {"type": int, "default": preflight.DEFAULT_TIMEOUT_SECONDS}), ("--dry-run", {"action": "store_true"}), ("--json", {"action": "store_true"}), ("--benchmark", {"action": "store_true"}), ("--list", {"action": "store_true"}), ("--live", {"action": "store_true"}), ("--markdown", {"action": "store_true"}), ("--results-file", {"default": None}), ("--cases-file", {"default": None}), ("--baseline", {"default": None}), ("--repo-label", {"default": None}), ("--line-tolerance", {"type": int, "default": None}), ("--model", {"action": "append", "default": []}), ("--harness-version", {"default": None})):
         p.add_argument(flag, **kw)
     try:
         args = p.parse_args(raw_argv)
         want_json = bool(args.json)
+        if args.benchmark:
+            output, exit_code = _run_benchmark_cli(args, runner=runner)
+            print(output, end="")
+            return exit_code
+        if any((args.list, args.live, args.markdown, args.results_file, args.cases_file, args.baseline, args.repo_label, args.line_tolerance is not None, args.model, args.harness_version is not None)):
+            raise ReplayError("INVALID_ARGS", "benchmark-only flags require --benchmark")
         report = run_replay(args.repo, last=args.last, ref=args.ref, lanes=[x.strip() for x in args.lanes.split(",")], dry_run=args.dry_run, max_diff_bytes=args.max_diff_bytes, timeout_seconds=args.timeout, runner=runner)
     except Exception as exc:
         code, msg = (exc.code, exc.message) if isinstance(exc, ReplayError) else ("INTERNAL_ERROR", "unexpected internal error during replay execution")
