@@ -5155,12 +5155,13 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
         if base_dir is not None:
             [_add_ref(f"{base_dir}/{m.group(1)}", wf_rel) for rx in (ACTION_PATH_REL_RE, SCRIPT_DIR_TOOL_RE) for m in rx.finditer(text)]
         if wd_dirs := ({m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(text)} | ({"tools"} if re.search(r"PYTHONPATH[^\n]*\btools\b", text) else set())):
+            wd_pfxs = {"" if wd == "tools" else wd[6:].replace("/", ".") for wd in wd_dirs}
             [_add_ref(f"{wd}/{bm.group(1)}", wf_rel) for wd in wd_dirs for bm in BARE_SCRIPT_RE.finditer(text) if (c := _safe_rel(f"{wd}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
-            [_add_mod(mm.group(1), wf_rel) for mm in re.finditer(r"""\bpython(?:3(?:\.\d+)?)?['"]?[^\n;|&]*?\s+-m\s+['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", text)]
-            [_add_mod(nm, wf_rel) for mm in re.finditer(r"(?<!from\s)\bimport\s+([A-Za-z0-9_.,\s]+)", text) for tok in mm.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", nm)]
+            [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs for mm in re.finditer(r"""\bpython(?:3(?:\.\d+)?)?['"]?[^\n;|&]*?\s+-m\s+['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", text)]
+            [_add_mod(f"{p}.{nm}" if p else nm, wf_rel) for p in wd_pfxs for mm in re.finditer(r"(?<!from\s)\bimport\s+([A-Za-z0-9_.,\s]+)", text) for tok in mm.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", nm)]
             for mm in re.finditer(r"\bfrom\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+\(?([A-Za-z0-9_,\s]+)\)?", text):
-                _add_mod(mm.group(1), wf_rel)
-                [_add_mod(f"{mm.group(1)}.{nm}", wf_rel) for tok in mm.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
+                [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs]
+                [_add_mod(f"{p}.{mm.group(1)}.{nm}" if p else f"{mm.group(1)}.{nm}", wf_rel) for p in wd_pfxs for tok in mm.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
     def _scan_yaml(text: str, wf_rel: str, *, action_dir: str | None = None) -> None:
         nonlocal scan_ok
         _scan_text_refs(text, wf_rel, base_dir=action_dir)
@@ -5355,9 +5356,13 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
         for rel, (wf_text, *_) in sorted(wf_candidates.items()):
             retained_workflows[rel] = wf_text; _retain(rel, "retained fail-closed because another workflow could not be read cleanly")  # noqa: E702
         wf_candidates.clear()
+    def _wf_runs_text(wf_t: str) -> list[str]:
+        if (ym := _load_yaml_module()) is not None:
+            with contextlib.suppress(ym.YAMLError): doc = _safe_load_yaml(ym, wf_t); return [str(st.get("run") or "") for j in ((doc.get("jobs") or {}).values() if isinstance(doc, Mapping) and isinstance(doc.get("jobs"), Mapping) else ()) if isinstance(j, Mapping) for st in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(st, Mapping)]  # noqa: E701, E702
+        return []
     while changed and wf_candidates:
         changed = False
-        ret_meta = {r: (_parse_workflow_meta(t)[2], "\n".join(ln for ln in t.splitlines() if not ln.lstrip().startswith("#"))) for r, t in retained_workflows.items()}
+        ret_meta = {r: (_parse_workflow_meta(t)[2], "\n".join(ln for ln in t.splitlines() if not ln.lstrip().startswith("#")) + "\n" + "\n".join(" ".join(rs.split()) for rs in _wf_runs_text(t))) for r, t in retained_workflows.items()}
         for rel in list(wf_candidates):
             wf_text, _, wf_name, _ = wf_candidates[rel]
             bname_re = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(Path(rel).name)}(?![A-Za-z0-9_.-])")
@@ -5368,9 +5373,7 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
     def _is_renamed_prt_dispatcher(wf_t: str) -> bool:
         if "pull_request_target" not in (_parse_workflow_meta(wf_t)[0] or {}): return False  # noqa: E701
         if _extract_workflow_env_map_matching(wf_t, lambda k: k in {"CODE_MOWER_AGENT_PR_RULES_JSON", "LOCAL_AUDIT_LANE_LABELS_JSON"}): return True  # noqa: E701
-        if (ym := _load_yaml_module()) is not None:
-            with contextlib.suppress(ym.YAMLError): doc = _safe_load_yaml(ym, wf_t); return any("code-mower-local-review" in str(st.get("run") or "") and "/dispatches" in str(st.get("run") or "") for j in ((doc.get("jobs") or {}).values() if isinstance(doc, Mapping) and isinstance(doc.get("jobs"), Mapping) else ()) if isinstance(j, Mapping) for st in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(st, Mapping))  # noqa: E701, E702
-        return False
+        return any(("code-mower-local-review" in r_txt and "/dispatches" in r_txt) or bool(re.search(r"""\bgh\s+workflow\s+run\s+['"]?(?:local-cli-audit\.yml|Code Mower Local CLI Audits)['"]?""", " ".join(r_txt.split()))) for r_txt in _wf_runs_text(wf_t))
     if overlap_disp := sorted(r for r, t in retained_workflows.items() if r not in {THIN_REUSABLE_GATE_PATH, THIN_REUSABLE_PR_OPS_PATH} and (Path(r).stem in THIN_REUSABLE_SUPERSEDED_WORKFLOW_STEMS or _is_renamed_prt_dispatcher(t))):
         ov_msg = f"retained dispatcher workflow(s) ({', '.join(overlap_disp)}) overlap with {THIN_REUSABLE_PR_OPS_PATH}; reconcile or remove them before applying --to-thin-reusable"
         if mode == "apply": raise UpgradeError(ov_msg, config_valid=True)  # noqa: E701
@@ -5457,8 +5460,10 @@ def run_upgrade(
     if force:
         raise UpgradeError("--force is only supported with --pin-only")
     pr_ops_p = repo_root / THIN_REUSABLE_PR_OPS_PATH
-    if not (repo_root / ".github").is_symlink() and not (repo_root / ".github" / "workflows").is_symlink() and not pr_ops_p.is_symlink() and pr_ops_p.is_file() and THIN_REUSABLE_PR_OPS_WORKFLOW in _read_utf8(pr_ops_p, THIN_REUSABLE_PR_OPS_PATH):
-        raise UpgradeError(f"repository is already migrated to thin reusable callers ({THIN_REUSABLE_PR_OPS_PATH} present); rerun with --to-thin-reusable (add --apply to write/prune) so removed workflows are not recreated", config_valid=True)
+    if not (repo_root / ".github").is_symlink() and not (repo_root / ".github" / "workflows").is_symlink() and not pr_ops_p.is_symlink() and pr_ops_p.is_file() and (ym := _load_yaml_module()) is not None:
+        pr_doc = None
+        with contextlib.suppress(ym.YAMLError): pr_doc = _safe_load_yaml(ym, _read_utf8(pr_ops_p, THIN_REUSABLE_PR_OPS_PATH))  # noqa: E701
+        if any(isinstance(j, Mapping) and str(j.get("uses") or "").startswith(f"{THIN_REUSABLE_PR_OPS_WORKFLOW}@") for j in ((pr_doc.get("jobs") or {}).values() if isinstance(pr_doc, Mapping) and isinstance(pr_doc.get("jobs"), Mapping) else ())): raise UpgradeError(f"repository is already migrated to thin reusable callers ({THIN_REUSABLE_PR_OPS_PATH} present); rerun with --to-thin-reusable (add --apply to write/prune) so removed workflows are not recreated", config_valid=True)  # noqa: E701
     config_path, config_rel = _resolve_config_path(repo_root, config)
     try:
         loaded_cfg = cm_config.load_config(config_path)

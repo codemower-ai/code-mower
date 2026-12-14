@@ -81,20 +81,14 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             (repo / ".github/actions/check-p2").mkdir(parents=True)
             (repo / ".github/actions/check-p2/action.yml").write_text("name: Check\nruns:\n  using: composite\n  steps:\n    - run: ${{ github.action_path }}/run.sh\n      shell: bash\n", encoding="utf-8")
             (repo / ".github/actions/check-p2/run.sh").write_text("#!/usr/bin/env bash\npython3 tools/p2_graduation.py\n", encoding="utf-8")
-            (repo / "tools/my_runner.py").write_text("import subprocess\nsubprocess.run(['python3', 'tools/p2_cap.py'])\n", encoding="utf-8")
-            (repo / "Makefile").write_text("check:\n\tpython3 tools/safe_gh_comment.py\n", encoding="utf-8")
-            custom_lbl = (wf_dir / "code-mower-agent-pr-labeler.yml").read_text(encoding="utf-8").replace("pull-requests: write", "pull-requests: write\n  checks: write")
-            (wf_dir / "code-mower-agent-pr-labeler.yml").write_text(custom_lbl, encoding="utf-8")
-            mod_mirror = (repo / "tools/file_locks.py").read_text(encoding="utf-8") + "\n# local customization\n"
-            (repo / "tools/file_locks.py").write_text(mod_mirror, encoding="utf-8")
+            (repo / "tools/my_runner.py").write_text("import subprocess\nsubprocess.run(['python3', 'tools/p2_cap.py'])\n", encoding="utf-8"); (repo / "Makefile").write_text("check:\n\tpython3 tools/safe_gh_comment.py\n", encoding="utf-8")  # noqa: E702
+            (wf_dir / "code-mower-agent-pr-labeler.yml").write_text((wf_dir / "code-mower-agent-pr-labeler.yml").read_text(encoding="utf-8").replace("pull-requests: write", "pull-requests: write\n  checks: write"), encoding="utf-8")
+            (repo / "tools/file_locks.py").write_text((repo / "tools/file_locks.py").read_text(encoding="utf-8") + "\n# local customization\n", encoding="utf-8")
             with self.assertRaises(upgrade.UpgradeError): upgrade.run_upgrade(repo=repo, to_thin_reusable=True, reusable_ref="v1.14.0", no_actionlint=True, check_bot_authors=False)  # noqa: E701
-            # Dry-run retains customized/referenced dispatchers + workspace/Makefile/working-dir tools; --apply blocks overlapping dispatchers!
             report, rc = upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", no_actionlint=True, check_bot_authors=False)
             self.assertTrue(rc == 0 and {".github/workflows/code-mower-agent-pr-labeler.yml", ".github/workflows/local-audit-request.yml", "tools/file_locks.py", "tools/p2_cap.py", "tools/p2_graduation.py", "tools/p2_gate_bridge.py", "tools/safe_gh_comment.py"} <= set(report["files_retained"]) and any("overlap" in w for w in report["warnings"]))
             with self.assertRaises(upgrade.UpgradeError): upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", apply=True, no_actionlint=True, check_bot_authors=False)  # noqa: E701
-            # Clean repo tests custom secrets preservation, pin precedence, custom pr-ops name, and standalone gate customization/P2 policy drift.
-            repo2 = _init_repo(Path(tmp), "clean_sec")
-            pr_ops = repo2 / ".github/workflows/code-mower-pr-ops.yml"
+            repo2 = _init_repo(Path(tmp), "clean_sec"); pr_ops = repo2 / ".github/workflows/code-mower-pr-ops.yml"  # noqa: E702
             self.assertEqual(upgrade.run_upgrade(repo=repo2, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", apply=True, no_actionlint=True, check_bot_authors=False)[1], 0)
             pr_ops.write_text(pr_ops.read_text(encoding="utf-8").replace("secrets.DISPATCH_TOKEN", "secrets.CUSTOM_PAT"), encoding="utf-8")
             _, rc2 = upgrade.run_upgrade(repo=repo2, profile="recommended", to_thin_reusable=True, reusable_ref="v1.15.0", apply=True, no_actionlint=True, check_bot_authors=False)
