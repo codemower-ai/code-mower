@@ -94,7 +94,8 @@ class PrOpsTests(unittest.TestCase):
         self.assertEqual(_run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "greptile-audit-blocked")), cfg=cfg, reviews=[{**newer_rev, "state": "DISMISSED"}], review_comments={9: [{"body": '<img alt="P1"> bug'}]})[2], ["greptile-audit-blocked"])
         res_ext, a_ext, rm_ext, _ = _run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "needs-greptile-audit")), cfg=cfg)
         res_notrig, a_notrig, rm_notrig, _ = _run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "needs-greptile-audit")), cfg=cfg, has_trigger_token=False)
-        self.assertEqual((res_ext.status, rm_ext, (("needs-greptile-audit",), True) in a_ext, res_notrig.status, rm_notrig, "needs-greptile-audit" in res_notrig.deferred_labels, any(ext for _, ext in a_notrig)), ("ok", ["needs-greptile-audit"], True, "deferred", [], True, False))
+        res_new_notrig, a_new_notrig, _, _ = _run_ops(action="opened", pr=_make_pr(labels=("builder:antigravity",)), cfg={**cfg, "lanes": {**cfg["lanes"], "ext": {"type": "audit", "driver": "api_model", "provider": "ext", "merge_authority": True, "labels": {"needs": "needs-ext-audit", "done": "ext-audit-done", "blocked": "ext-audit-blocked"}}}, "profiles": {"recommended": {"lanes": ["ext"]}}}, has_trigger_token=False)
+        self.assertEqual((res_ext.status, rm_ext, (("needs-greptile-audit",), True) in a_ext, res_notrig.status, rm_notrig, "needs-greptile-audit" in res_notrig.deferred_labels, any(ext for _, ext in a_notrig), res_new_notrig.status, res_new_notrig.deferred_labels, a_new_notrig), ("ok", ["needs-greptile-audit"], True, "deferred", [], True, False, "deferred", ("needs-ext-audit",), []))
         with mock.patch.object(lib, "github_request_with_fallback", side_effect=[{"total_count": 101, "check_runs": [{"id": i} for i in range(100)]}, {"total_count": 101, "check_runs": [{"id": 100}]}]):
             self.assertEqual(len(pr_ops._fetch_paginated(f"/repos/{REPO}/commits/{SHA1}/check-runs", tokens=(), key="check_runs")), 101)
         res_cl, a_cl, rm_cl, d_cl = _run_ops(action="synchronize", pr=_make_pr(state="closed", head_repo=None, labels=("builder:antigravity", "custom-codex-done", "needs-claude-audit", "gitar-audit-done")), cfg=cfg)
@@ -103,8 +104,7 @@ class PrOpsTests(unittest.TestCase):
             root = Path(tmp); (root / "code-mower.yml").write_text("version: 1\n", encoding="utf-8"); (root / "link.yml").symlink_to(root / "code-mower.yml")  # noqa: E702
             for bad in ("../escape.yml", "link.yml"):
                 self.assertRaises(ValueError, pr_ops.resolve_safe_config_path, bad, caller_root=root)
-            for bad_kw in ({"reusable_ref": "main"}, {"reusable_ref": "v1.12.0", "config_path": "${{ secrets.X }}/code-mower.yml"}):
-                self.assertRaises(ValueError, pr_ops.render_pr_ops_caller_workflow, **bad_kw)
+            [self.assertRaises(ValueError, pr_ops.render_pr_ops_caller_workflow, **kw) for kw in ({"reusable_ref": "main"}, {"reusable_ref": "v1.12.0", "config_path": "${{ secrets.X }}/code-mower.yml"})]
             reusable, rendered_text = ROOT / ".github/workflows/code-mower-pr-ops-reusable.yml", pr_ops.render_pr_ops_caller_workflow(reusable_ref="v1.12.0", runner_enabled_var="CUSTOM_RUNNER_ON")
             self.assertIn("vars.CUSTOM_RUNNER_ON", rendered_text); self.assertNotIn("secrets: inherit", rendered_text)  # noqa: E702
             rendered = root / "code-mower-pr-ops.yml"; rendered.write_text(rendered_text, encoding="utf-8")  # noqa: E702

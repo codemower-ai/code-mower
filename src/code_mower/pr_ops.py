@@ -168,8 +168,8 @@ def evaluate_lane_freshness(*, repo: str, pr_number: int, head_sha: str, lane: L
         if kind == "check_run":
             if item.get("head_sha") and str(item["head_sha"]).strip().lower() != hsha:
                 continue
-            cr_d, slug = dict(item), str(((item.get("app") or {}).get("slug")) or "").strip().lower()
-            if (not (adp.is_check_run_author(cr_d) and adp.is_check_run_name(cr_d))) if has_adp_cr else (not slug or (slug not in lane.trusted_authors and f"{slug}[bot]" not in lane.trusted_authors)):
+            cr_d, slug, cname = dict(item), str(((item.get("app") or {}).get("slug")) or "").strip().lower(), re.sub(r"[\s_]+", "-", str(item.get("name") or "").strip().lower())
+            if (not (adp.is_check_run_author(cr_d) and adp.is_check_run_name(cr_d))) if has_adp_cr else (not slug or (slug not in lane.trusted_authors and f"{slug}[bot]" not in lane.trusted_authors) or not any(tok in cname for tok in lane.lane_tokens)):
                 continue
             if str(item.get("status") or "").lower() != "completed":
                 return "deferred", "*"
@@ -232,8 +232,8 @@ def reconcile_pr_ops(
             return PrOpsResult("skipped", repo, pr_number, head_sha, action, reason="PR reopened before close cleanup")
         [remove_label_fn(repo, pr_number, lbl) for lbl in (() if dry_run else to_rm)]
         return PrOpsResult("ok", repo, pr_number, head_sha, action, removed_labels=to_rm, reason="cleaned audit labels on close")
-    if action == "closed" or pr_state != "open" or not head_repo or head_repo.lower() != repo.lower() or (expected_head_sha and action in {"opened", "reopened", "synchronize"} and expected_head_sha.strip().lower() != head_sha):
-        return PrOpsResult("skipped", repo, pr_number, head_sha, action, reason="PR not open, fork, or head moved")
+    if action == "closed" or pr_state != "open" or not head_repo or head_repo.lower() != repo.lower():
+        return PrOpsResult("skipped", repo, pr_number, head_sha, action, reason="PR not open or fork")
     if not _FULL_SHA_RE.fullmatch(head_sha):
         raise ValueError("PR head SHA unavailable or invalid")
     lanes, identity = extract_lane_specs(cfg, lane_profile=lane_profile, env=env), lib.lineage_identity(cfg)
