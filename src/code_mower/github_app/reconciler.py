@@ -621,6 +621,7 @@ class PullRequestSnapshot:
     diff_bytes: int | None = None
     repo_policy: policy_parity.RepoPolicy | None = None
     decision_authorities: tuple[str, ...] = ()
+    decision_authorities_override: bool = False
     owner_logins: tuple[str, ...] = ()
     owner_changes_requested: bool = False
     base_sha: str = ""
@@ -1335,7 +1336,7 @@ def extract_exact_head_audit_verdicts(
 
     # 3. Attested canonical CODE_MOWER_AUDIT_PUBLICATION comments bound to exact HEAD.
     eff_owners = policy_parity.merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
-    eff_auth = policy_parity.merge_decision_authorities(snapshot.repo_policy.decision_authorities if snapshot.repo_policy is not None else (), snapshot.decision_authorities, eff_owners)
+    eff_auth = policy_parity.merge_decision_authorities(() if snapshot.decision_authorities_override else (snapshot.repo_policy.decision_authorities if snapshot.repo_policy is not None else ()), snapshot.decision_authorities, eff_owners)
     decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
     p3_blk = bool(snapshot.repo_policy and snapshot.repo_policy.p3_is_blocker)
     trusted_lower = {author.lower() for author in trusted_audit_authors}
@@ -2943,7 +2944,7 @@ class Reconciler:
                     verified_check_workflows[(rid, wf_suite_id)] = wf_path
 
         base_sha = str(base_obj.get("sha") or "").strip().lower()
-        repo_policy = self._resolve_repo_policy(slug, default_branch)
+        repo_policy = self._resolve_repo_policy(slug, default_branch, repo_private=repo_private)
         eff_owners = policy_parity.merge_decision_authorities(self._owner_logins, repo_policy.owner_logins if repo_policy is not None else ())
         eff_auth = policy_parity.merge_decision_authorities(self._decision_authorities, eff_owners) if self._decision_authorities_override else policy_parity.merge_decision_authorities(repo_policy.decision_authorities if repo_policy is not None else (), self._decision_authorities, eff_owners)
         base_touched = None if (changed_files is None or changed_files_incomplete) else frozenset(p.strip().lower() for e in changed_files for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if p.strip())
@@ -2979,7 +2980,7 @@ class Reconciler:
                         owner_approved = True
                 else:
                     invalid_gate_override_reason = "gate_override_invalid_or_stale"
-        elif (eff_owners and any("CODE_MOWER_DECISION:" in str(c.get("body") or "") for c in comments if isinstance(c, Mapping))) or any("CODE_MOWER_P2_CAP_GRADUATED:" in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)):
+        elif (eff_auth and any(policy_parity.cm_decisions.decision_comment_is_trusted(c, authorities=eff_auth) and policy_parity.cm_decisions.DECISION_MARKER_RE.search(str(c.get("body") or "")) for c in comments if isinstance(c, Mapping))) or any(str(((c.get("user") or {}).get("login")) or "").strip().lower() in {a for raw in (*self._trusted_audit_creators, getattr(self._client, "status_creator_login", None) or "", *eff_owners) if (a := str(raw).strip().lower()) and a not in policy_parity._FORBIDDEN_GRAD_AUTHORS} and policy_parity.p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)):
             timeline = self._client.list_issue_timeline(slug, pr_number)
         latest_base_change_at = policy_parity.latest_base_change_timestamp(timeline) if timeline else ""
 
@@ -3015,8 +3016,8 @@ class Reconciler:
             additions=raw_additions if type(raw_additions) is int and raw_additions >= 0 else None,
             deletions=raw_deletions if type(raw_deletions) is int and raw_deletions >= 0 else None,
             changed_files_count=raw_changed_count if type(raw_changed_count) is int and raw_changed_count >= 0 else None,
-            repo_policy=repo_policy, decision_authorities=eff_auth, owner_logins=eff_owners, owner_changes_requested=owner_changes_requested,
-            base_sha=base_sha, latest_base_change_at=latest_base_change_at, app_bot_login=self._client.status_creator_login or "", p2_round_diffs=p2_round_diffs, p2_round_ci_passed=p2_round_ci_passed,
+            repo_policy=repo_policy, decision_authorities=eff_auth, decision_authorities_override=self._decision_authorities_override, owner_logins=eff_owners, owner_changes_requested=owner_changes_requested,
+            base_sha=base_sha, latest_base_change_at=latest_base_change_at, app_bot_login=getattr(self._client, "status_creator_login", None) or "", p2_round_diffs=p2_round_diffs, p2_round_ci_passed=p2_round_ci_passed,
         )
 
     def _fetch_cached_workflow_run(self, slug: str, rid: int, pub_runs: Mapping[int, Mapping[str, Any]]) -> Mapping[str, Any] | None:
@@ -3033,14 +3034,16 @@ class Reconciler:
                     self._workflow_meta_cache.popitem(last=False)
         return wf
     def _effective_publish_context(self, slug: str, publish_context: str | None, repo_policy: policy_parity.RepoPolicy | None) -> str | None:
-        return (self._shadow_status_context if (self._shadow_status_context and (self._client._repo_status_contexts is None or self._client._repo_status_contexts.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app") else publish_context
-    def _resolve_repo_policy(self, slug: str, default_branch: str) -> policy_parity.RepoPolicy | None:
-        if slug in self._repo_policies or not self._client.allow_single_file_config_read:
+        return (self._shadow_status_context if (self._shadow_status_context and ((rc := getattr(self._client, "_repo_status_contexts", None)) is None or rc.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app") else publish_context
+    def _resolve_repo_policy(self, slug: str, default_branch: str, *, repo_private: bool | None = None) -> policy_parity.RepoPolicy | None:
+        if slug in self._repo_policies or not getattr(self._client, "allow_single_file_config_read", False):
             return self._repo_policies.get(slug)
         if not default_branch:
             return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")
         try:
-            return policy_parity.parse_repo_policy_text(self._client.get_default_branch_config_text(slug, default_branch))
+            return policy_parity.parse_repo_policy_text(self._client.get_default_branch_config_text(slug, default_branch, repo_private=repo_private))
+        except PermissionProfileError:
+            return policy_parity.RepoPolicy(policy_error="repo_policy_private_config_required" if repo_private is not False else "repo_policy_invalid")
         except GitHubAPIError as exc:
             if exc.status in {403, 404}:
                 return policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden" if exc.status == 403 else "repo_policy_not_found")

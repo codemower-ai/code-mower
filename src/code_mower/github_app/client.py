@@ -378,7 +378,7 @@ class GitHubAppClient:
             else bool(actions_read_enabled)
         )
         self._allow_single_file_config_read = os.environ.get("CODE_MOWER_GITHUB_APP_ALLOW_CONFIG_READ", "").strip().lower() in {"1", "true", "yes"} if allow_single_file_config_read is None else bool(allow_single_file_config_read)
-        self._default_branch_lock = threading.Lock()
+        self._default_branch_lock, self._repo_private = threading.Lock(), {}
         self._repo_default_branches: dict[str, str] = {self._allowlist.assert_allowed(r): b for r, b in (repo_default_branches or {}).items() if _is_safe_default_branch_ref(b)}
         self._status_creator_lock = threading.Lock()
         self._status_creator_login: str | None = self._resolve_initial_status_creator(
@@ -505,15 +505,15 @@ class GitHubAppClient:
             retry_after_seconds=remaining,
         )
 
-    def _record_repo_default_branch(self, repo: str, default_branch: Any) -> None:
-        if isinstance(default_branch, str) and _is_safe_default_branch_ref(default_branch):
-            slug = self._allowlist.assert_allowed(repo)
-            with self._default_branch_lock:
-                self._repo_default_branches[slug] = default_branch
-
-    def _known_default_branch(self, slug: str) -> str | None:
+    def _record_repo_meta(self, repo: str, base_repo: Any) -> None:
+        slug = self._allowlist.assert_allowed(repo)
         with self._default_branch_lock:
-            return self._repo_default_branches.get(slug.lower())
+            if isinstance(base_repo, Mapping) and isinstance(br := base_repo.get("default_branch"), str) and _is_safe_default_branch_ref(br):
+                self._repo_default_branches[slug] = br
+            self._repo_private[slug] = priv if isinstance(base_repo, Mapping) and type(priv := base_repo.get("private")) is bool else None
+    def _known_repo_meta(self, slug: str) -> tuple[str | None, bool | None]:
+        with self._default_branch_lock:
+            return self._repo_default_branches.get(slug.lower()), self._repo_private.get(slug.lower())
 
     def _validate_request_policy(
         self,
@@ -551,12 +551,12 @@ class GitHubAppClient:
             raise RepositoryNotAllowedError(
                 f"GitHub API path {path!r} contains invalid repository segment"
             )
-        self._allowlist.assert_allowed(f"{owner}/{repo_name}")
+        slug = self._allowlist.assert_allowed(f"{owner}/{repo_name}")
 
         repo_subpath = tail_segments[3:]
         params = parse_qsl(_query, keep_blank_values=True) if (_query and not _ENCODED_TRAVERSAL_RE.search(_query)) else []
-        expected_branch = self._known_default_branch(f"{owner}/{repo_name}")
-        allow_cfg = self._allow_single_file_config_read and upper_method == "GET" and repo_subpath == ["contents", "code-mower.yml"] and expected_branch is not None and params == [("ref", expected_branch)]
+        expected_branch, known_private = self._known_repo_meta(slug)
+        allow_cfg = self._allow_single_file_config_read and upper_method == "GET" and repo_subpath == ["contents", "code-mower.yml"] and expected_branch is not None and params == [("ref", expected_branch)] and (known_private is False or self._has_content_read_grant(allow_single_file=True))
         if not allow_cfg and repo_subpath and (
             repo_subpath[0] in _FORBIDDEN_CONTENT_RESOURCES
             or (
@@ -570,8 +570,8 @@ class GitHubAppClient:
             )
 
         if upper_method in {"GET", "HEAD"}:
-            if repo_subpath and repo_subpath[0] == "compare" and (len(repo_subpath) != 2 or not _COMPARE_SHA_PAIR_RE.fullmatch(repo_subpath[1])):
-                raise PermissionProfileError(f"GitHub compare endpoint {path!r} must use exact 40-hex SHA...SHA bounds")
+            if repo_subpath and repo_subpath[0] == "compare" and (len(repo_subpath) != 2 or not _COMPARE_SHA_PAIR_RE.fullmatch(repo_subpath[1]) or (known_private is not False and not self._has_content_read_grant())):
+                raise PermissionProfileError(f"GitHub compare endpoint {path!r} is forbidden or invalid")
             if repo_subpath and repo_subpath[0] == "commits":
                 is_allowed_commit_metadata = (
                     len(repo_subpath) == 3
@@ -903,7 +903,7 @@ class GitHubAppClient:
             items.extend(item for item in page_items if isinstance(item, dict))
             for item in page_items:
                 if isinstance(item, dict):
-                    self._record_repo_default_branch(repo, ((item.get("base") or {}).get("repo") or {}).get("default_branch"))
+                    self._record_repo_meta(repo, (item.get("base") or {}).get("repo"))
             if resp.has_next_page:
                 has_more = True
             elif resp.has_link_header:
@@ -950,7 +950,7 @@ class GitHubAppClient:
             return None
         if not isinstance(resp.payload, dict):
             raise GitHubAPIError("GET", f"{prefix}/pulls/{int(pr_number)}", resp.status)
-        self._record_repo_default_branch(repo, ((resp.payload.get("base") or {}).get("repo") or {}).get("default_branch"))
+        self._record_repo_meta(repo, (resp.payload.get("base") or {}).get("repo"))
         return resp.payload
 
     def list_pull_files_metadata(
@@ -1357,18 +1357,22 @@ class GitHubAppClient:
         run["publication_jobs"] = self.list_workflow_run_jobs(repo, run_id)
         return run
 
-    def get_default_branch_config_text(self, repo: str, default_branch: str, *, max_bytes: int = MAX_SINGLE_FILE_CONFIG_BYTES) -> str:
+    def _has_content_read_grant(self, *, allow_single_file: bool = False) -> bool:
+        return (p := {**self._profile.required_permissions, **self._profile.optional_permissions}).get("contents") in {"read", "write"} or (allow_single_file and p.get("single_file") in {"read", "write"})
+    def get_default_branch_config_text(self, repo: str, default_branch: str, *, max_bytes: int = MAX_SINGLE_FILE_CONFIG_BYTES, repo_private: bool | None = None) -> str:
         slug = self._allowlist.assert_allowed(repo)
-        if not self._allow_single_file_config_read or not _is_safe_default_branch_ref(default_branch) or self._known_default_branch(slug) != default_branch:
+        known_branch, known_private = self._known_repo_meta(slug)
+        if not self._allow_single_file_config_read or not _is_safe_default_branch_ref(default_branch) or known_branch != default_branch or ((repo_private is True or known_private is not False) and not self._has_content_read_grant(allow_single_file=True)):
             raise PermissionProfileError(f"default-branch config read denied for {slug!r} ref={default_branch!r}")
         pl = self.request("GET", f"{self._repo_prefix(repo)}/contents/code-mower.yml?ref={quote(default_branch, safe='/')}", halt_on_not_found=False, halt_on_forbidden=False).payload
         if not isinstance(pl, Mapping) or pl.get("type") != "file" or pl.get("path") != "code-mower.yml" or pl.get("encoding") != "base64" or not isinstance(pl.get("content"), str) or (type(pl.get("size")) is int and pl["size"] > max_bytes) or len(raw := base64.b64decode(pl["content"].encode("ascii"), validate=False)) > max_bytes:
             raise ValueError("invalid or oversized default-branch code-mower.yml payload")
         return raw.decode("utf-8")
-
-    def compare_commits_metadata(self, repo: str, base_sha: str, head_sha: str) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None:
+    def compare_commits_metadata(self, repo: str, base_sha: str, head_sha: str, *, repo_private: bool | None = None) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None:
         if not _SHA40_RE.match(str(base_sha or "")) or not _SHA40_RE.match(str(head_sha or "")):
             raise ValueError("base_sha and head_sha must be 40-char hex SHAs")
+        if (repo_private is True or self._known_repo_meta(self._allowlist.assert_allowed(repo))[1] is not False) and not self._has_content_read_grant():
+            return None
         data = self.request("GET", f"{self._repo_prefix(repo)}/compare/{base_sha.lower()}...{head_sha.lower()}", halt_on_not_found=False, halt_on_forbidden=False).payload
         if not isinstance(data, Mapping) or str(data.get("status") or "") not in {"ahead", "identical"} or not isinstance(files := data.get("files"), list) or len(files) >= _COMPARE_FILES_TRUNCATION_LIMIT:
             return None
