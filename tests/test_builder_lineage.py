@@ -144,7 +144,7 @@ class VendorFamiliesTests(unittest.TestCase):
         })
         raw_alias_dec = resolve(Chain.from_arrivals(Target("owner/repo", 8, "grok-build/topic", HEAD), []),
                                 raw_alias_id, "grok-build[bot]", ["builder:grok-build"])
-        self.assertEqual((raw_alias_dec.status, raw_alias_dec.current_writer, raw_alias_dec.contributors), ("ready", "cursor", ("cursor",)))
+        self.assertEqual((raw_alias_dec.status, raw_alias_dec.current_writer, raw_alias_dec.contributors), ("ready", "cursor", ("grok-bot",)))
         self.assertFalse(admit(raw_alias_dec, "cursor_bugbot") or admit(raw_alias_dec, "grok_build"))
         self.assertTrue(admit(raw_alias_dec, "codex"))
         floored = explicit.with_reviewer_floor("cursor", ("grok-build[bot]",))

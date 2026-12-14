@@ -27,7 +27,7 @@ BASE = "e818a3b639dfe903bdc16aff3674af98a5a08233"
 # prose), and #1291 adds vendor-family-aware `admit()` parity, so both mirrors
 # move together to the digest below while preserving all prior handoff,
 # continuation, and creation semantics verbatim.
-CORE_HASH = "3e6ea8ae14b3117e375298a384d86554fe685882fc9919e5ab9dc5c7ef968de1"
+CORE_HASH = "39bc5336665568a0c36470c4e420438d5c20d6b44074299e1bce218bc2eda1f7"
 ASSETS = ("workflows/builder-lineage-producer.yml.j2", "lanes/lineage-producer.sh")
 
 

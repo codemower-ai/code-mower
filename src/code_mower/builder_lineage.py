@@ -648,17 +648,23 @@ def _signals(identity: Identity, author: object, labels: object, branch: object,
     if not identity.enabled:
         return set(), None
     label_map, author_map, trailer_map = dict(identity.labels), dict(identity.authors), dict(identity.trailers)
-    if any((v := label_map.get(k)) and _canonical_lane(v) == "cursor" for k in ("builder:cursor", "builder:grok-bot")):
-        label_map.setdefault("builder:grok-build", "cursor")
-    if any((v := author_map.get(k)) and _canonical_lane(v) == "cursor" for k in ("cursor[bot]", "grok-bot[bot]")):
-        author_map.setdefault("grok-build[bot]", "cursor")
+    for target_map, sources, alias_key in (
+        (label_map, ("builder:cursor", "builder:grok-bot"), "builder:grok-build"),
+        (author_map, ("cursor[bot]", "grok-bot[bot]"), "grok-build[bot]"),
+    ):
+        for src in sources:
+            if (v := target_map.get(src)) and _canonical_lane(v) == "cursor":
+                target_map.setdefault(alias_key, v)
+                break
     lanes = {label_map[label] for label in label_keys if label in label_map}
     if account in author_map:
         lanes.add(author_map[account])
     lanes.update(commit_builder_lanes(messages, trailer_map=trailer_map))
     prefix_map = dict(identity.branch_prefixes)
-    if any((v := prefix_map.get(k)) and _canonical_lane(v) == "cursor" for k in ("cursor/", "grok-bot/")):
-        prefix_map.setdefault("grok-build/", "cursor")
+    for src in ("cursor/", "grok-bot/"):
+        if (v := prefix_map.get(src)) and _canonical_lane(v) == "cursor":
+            prefix_map.setdefault("grok-build/", v)
+            break
     prefixes = [(prefix, lane) for prefix, lane in prefix_map.items()
                 if branch.lower().startswith(prefix)] if identity.require_verified_lineage else []
     branch_lane = max(prefixes, key=lambda item: len(item[0]))[1] if prefixes else None

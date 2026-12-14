@@ -587,14 +587,18 @@ def builder_identity_matches(
     if not bool(config.get("enabled")):
         return ()
     label_map = _string_mapping(config.get("labels"))
-    if any(_canonical_author_lane(label_map.get(k)) == "cursor" for k in ("builder:cursor", "builder:grok-bot")):
-        label_map.setdefault("builder:grok-build", "cursor")
+    for src in ("builder:cursor", "builder:grok-bot"):
+        if (v := label_map.get(src)) and _canonical_author_lane(v) == "cursor":
+            label_map.setdefault("builder:grok-build", v)
+            break
     author_map = {
         key.lower(): value
         for key, value in _string_mapping(config.get("authors")).items()
     }
-    if any(_canonical_author_lane(author_map.get(k)) == "cursor" for k in ("cursor[bot]", "grok-bot[bot]")):
-        author_map.setdefault("grok-build[bot]", "cursor")
+    for src in ("cursor[bot]", "grok-bot[bot]"):
+        if (v := author_map.get(src)) and _canonical_author_lane(v) == "cursor":
+            author_map.setdefault("grok-build[bot]", v)
+            break
     matches: list[str] = []
 
     for label in labels:
