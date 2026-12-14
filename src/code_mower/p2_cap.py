@@ -549,6 +549,7 @@ def evaluate_p2_cap(
                         relocated_items.append((fid, fid, old_p, curr_fm[fid]))
                     elif fid not in curr_fm:
                         unmatched_touched.append((fid, old_p))
+                # codex:e83667417022d3a3ceba: Use _normalized_title maps (prev_tm/curr_tm) so redacted/placeholder titles never match across untouched files as relocations.
                 if unmatched_touched and prev_tm and curr_tm:
                     prev_touched_title_counts: dict[tuple[str, str], int] = {}
                     prev_untouched_title_counts: dict[tuple[str, str], int] = {}
@@ -602,9 +603,9 @@ def evaluate_p2_cap(
                         else:
                             rem_unmatched.append((pfid, old_p))
                     for pfid, old_p in rem_unmatched:
-                        ptitle, pct = prev_tm.get(pfid, ""), prev_ctm.get(pfid, "")
-                        if not pct or avail_src_title_drops.get((old_p, ptitle), 0) <= 0: continue  # noqa: E701
-                        sim_match = next(((ct, cpool) for ct, cpool in sorted(untouched_by_title.items()) if cpool and (cct := curr_ctm.get(cpool[0], "")) and _titles_similar(pct, cct)), None)
+                        ptitle = prev_tm.get(pfid, "")
+                        if len(ptitle.split()) < 2 or avail_src_title_drops.get((old_p, ptitle), 0) <= 0: continue  # noqa: E701
+                        sim_match = next(((ct, cpool) for ct, cpool in sorted(untouched_by_title.items()) if cpool and len(ct.split()) >= 2 and _titles_similar(ptitle, ct)), None)
                         if sim_match is not None:
                             cfid = sim_match[1].pop(0)
                             avail_src_title_drops[(old_p, ptitle)] -= 1
