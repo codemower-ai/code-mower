@@ -622,10 +622,10 @@ def _top_level_help(show_all: bool) -> str:
             "Common first run:",
             "  code-mower init --easy",
             "  code-mower doctor --adoption --repo OWNER/REPO",
-            "  code-mower preflight",
+            "  code-mower preflight --builder BUILDER",
             "  code-mower lanes status --repo OWNER/REPO",
             "  code-mower audit-findings --repo OWNER/REPO --pr NUMBER",
-            "  code-mower upgrade",
+            "  code-mower upgrade --dry-run",
         ]
     )
     return "\n".join(lines) + "\n"
