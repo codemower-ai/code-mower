@@ -238,7 +238,6 @@ _PUBLICATION_WORKFLOW_LINE_RE = re.compile(
     + r"`\s*at\s*`([0-9a-f]{40})`"
 )
 _MAX_PUBLICATION_RUNS_PER_PR = 5
-_MAX_HOUSEKEEPING_WORKFLOW_LOOKUPS_PER_PR = 15
 _MAX_WORKFLOW_META_CACHE_ENTRIES = 4096
 _DEFAULT_BRANCH_HOUSEKEEPING_EVENTS: frozenset[str] = frozenset(
     {"pull_request_target", "issue_comment", "pull_request_review", "schedule", "workflow_run", "repository_dispatch", "workflow_dispatch"}
@@ -2751,6 +2750,9 @@ class Reconciler:
             hk_run_ids: list[int] = []
             seen_hk_ids: set[int] = set()
             for run in check_runs:
+                run_sha = str(run.get("head_sha") or "").strip().lower()
+                if run_sha and run_sha != head_sha:
+                    continue
                 app_obj = run.get("app")
                 if not isinstance(app_obj, Mapping) or str(app_obj.get("slug") or "").strip().lower() != "github-actions":
                     continue
@@ -2768,12 +2770,6 @@ class Reconciler:
                 if rid not in seen_hk_ids:
                     seen_hk_ids.add(rid)
                     hk_run_ids.append(rid)
-            touched_workflow_paths = {
-                path.replace("\\", "/").lstrip("/").lower()
-                for entry in (changed_files or ())
-                for path in ((entry.filename, entry.previous_filename) if entry.previous_filename else (entry.filename,))
-            }
-            pr_base_ref = str(base_obj.get("ref") or "").strip()
             uncached_lookups = 0
             for rid in hk_run_ids:
                 wf: Mapping[str, Any] | None = publication_runs.get(rid)
@@ -2783,7 +2779,8 @@ class Reconciler:
                         if wf is not None:
                             self._workflow_meta_cache.move_to_end((slug, rid))
                 if wf is None:
-                    if uncached_lookups >= _MAX_HOUSEKEEPING_WORKFLOW_LOOKUPS_PER_PR:
+                    live_budget = self._compute_sweep_pr_budget()
+                    if uncached_lookups >= _MAX_PUBLICATION_RUNS_PER_PR or (live_budget is not None and live_budget <= 0):
                         continue
                     uncached_lookups += 1
                     try:
@@ -2798,35 +2795,19 @@ class Reconciler:
                         while len(self._workflow_meta_cache) > _MAX_WORKFLOW_META_CACHE_ENTRIES:
                             self._workflow_meta_cache.popitem(last=False)
                 wf_repo = wf.get("repository")
-                wf_head_repo = wf.get("head_repository")
                 wf_repo_ok = isinstance(wf_repo, Mapping) and (
                     str(wf_repo.get("full_name") or "").lower() == slug
                     and (repo_id is None or wf_repo.get("id") == repo_id)
                 )
-                wf_head_ok = not isinstance(wf_head_repo, Mapping) or (
-                    repo_id is None or wf_head_repo.get("id") == repo_id
-                )
                 wf_event = str(wf.get("event") or "").strip().lower()
                 wf_branch = str(wf.get("head_branch") or "").strip()
                 wf_path = str(wf.get("path") or "").strip()
-                wf_path_lower = wf_path.lower()
-                # Fail closed: require non-empty default_branch provenance. Allow pull_request
-                # ONLY for unmodified same-repo code-mower-agent-pr-labeler.yml targeting default_branch.
-                if wf_event == "pull_request":
-                    branch_ok = (
-                        bool(default_branch)
-                        and pr_base_ref == default_branch
-                        and wf_head_ok
-                        and wf_path_lower == ".github/workflows/code-mower-agent-pr-labeler.yml"
-                        and not changed_files_incomplete
-                        and changed_files is not None
-                        and wf_path_lower not in touched_workflow_paths
-                    )
-                elif wf_event in _DEFAULT_BRANCH_HOUSEKEEPING_EVENTS:
-                    branch_ok = bool(default_branch and wf_branch and wf_branch == default_branch)
-                else:
-                    branch_ok = False
-                if wf_repo_ok and wf_head_ok and branch_ok:
+                # Strictly require default-branch workflow provenance (never pull_request/push branch workflows).
+                branch_ok = (
+                    wf_event in _DEFAULT_BRANCH_HOUSEKEEPING_EVENTS
+                    and bool(default_branch and wf_branch and wf_branch == default_branch)
+                )
+                if wf_repo_ok and branch_ok:
                     verified_check_workflows[rid] = wf_path
 
         owner_approved = False
