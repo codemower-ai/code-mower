@@ -5384,18 +5384,18 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
     val_flags, targets = {"-f", "--raw-field", "-F", "--field", "-r", "--ref", "-R", "--repo"}, set()
     toks, sub_cmds, hd_bodies = _lex_shell_script(run_text)
     [targets.update(_extract_gh_workflow_run_targets(sub, _depth + 1)) for sub in sub_cmds]
-    cmd_stdin: list[str | None] = [None]
+    stdin_fds: dict[str, str | None] = {"0": None}
     pipe_fds: set[str] = {"1"}
     def _skip_redirs(pos: int, *, track_stdin: bool = False) -> int:
         while pos < len(toks) and toks[pos][1] in {"redir", "redir_self"}:
             rtk, rk = toks[pos][0], toks[pos][1]
             if track_stdin:
-                if rtk in {"<<", "<<-", "0<<", "0<<-"}: cmd_stdin[0] = hd_bodies.get(pos)  # noqa: E701
-                elif rtk in {"<<<", "0<<<"} and pos + 1 < len(toks) and toks[pos + 1][1] == "word": cmd_stdin[0] = toks[pos + 1][0]  # noqa: E701
-                elif rtk in {"<", "0<", "<>", "0<>"} or rtk.startswith(("<&", "0<&")): cmd_stdin[0] = None  # noqa: E701
                 if rtk in {"&>", "&>>"}: pipe_fds.discard("1"); pipe_fds.discard("2")  # noqa: E701, E702
                 elif (mr := _SHELL_REDIR_RE.match(rtk)):
                     lhs_fd, rop, tail = (mr.group(1) or ("0" if mr.group(2).startswith("<") else "1")), mr.group(2), rtk[mr.end() :]
+                    if rop in {"<<", "<<-"}: stdin_fds[lhs_fd] = hd_bodies.get(pos)  # noqa: E701
+                    elif rop == "<<<" and pos + 1 < len(toks) and toks[pos + 1][1] == "word": stdin_fds[lhs_fd] = toks[pos + 1][0]  # noqa: E701
+                    elif rop in {"<", "<>"}: stdin_fds[lhs_fd] = None  # noqa: E701
                     if rop in {">", ">>", ">|", "<>"}: pipe_fds.discard(lhs_fd)  # noqa: E701
                     elif rop in {">&", "<&"}:
                         tgt = tail if rk == "redir_self" else (toks[pos + 1][0] if (pos + 1 < len(toks) and toks[pos + 1][1] == "word") else "")
@@ -5403,7 +5403,8 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
                         src_fd = tgt[:-1] if mv else (tgt if tgt.isdigit() else "")
                         if src_fd and src_fd in pipe_fds: pipe_fds.add(lhs_fd)  # noqa: E701
                         else: pipe_fds.discard(lhs_fd)  # noqa: E701
-                        if mv: pipe_fds.discard(src_fd)  # noqa: E701
+                        stdin_fds[lhs_fd] = stdin_fds.get(src_fd) if src_fd else None
+                        if mv: pipe_fds.discard(src_fd); stdin_fds.pop(src_fd, None)  # noqa: E701, E702
             pos += 1 if rk == "redir_self" else (2 if (pos + 1 < len(toks) and toks[pos + 1][1] == "word") else 1)
         return pos
     def _consume_opt_arg(pos: int, *, track_stdin: bool = False) -> tuple[str | None, int]:
@@ -5423,7 +5424,7 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
             awaiting_pipe_cmd = tk in {"|", "|&"}
             pipe_stdin = next_pipe_stdin if awaiting_pipe_cmd else None
             next_pipe_stdin = None
-            cmd_stdin[0] = pipe_stdin
+            stdin_fds.clear(); stdin_fds["0"] = pipe_stdin  # noqa: E702
             pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
             cmd_pos, i = (tk in _SHELL_CMD_RESET_OPS), i + 1; continue  # noqa: E702
         if kind in {"redir", "redir_self"}: i = _skip_redirs(i, track_stdin=True); continue  # noqa: E701, E702
@@ -5480,7 +5481,7 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
                                 ai += 1
                         next_pipe_stdin = "".join(out_p)
                     else: next_pipe_stdin = fmt  # noqa: E701
-                elif wname == "cat" and (not p_args or p_args == ["-"]): next_pipe_stdin = cmd_stdin[0]  # noqa: E701
+                elif wname == "cat" and (not p_args or p_args == ["-"]): next_pipe_stdin = stdin_fds.get("0")  # noqa: E701
             cmd_pos, i = False, j; continue  # noqa: E702
         if wname in {"sh", "bash", "zsh", "dash", "ksh"}:
             j, saw_c, saw_s, sh_abort = i + 1, False, False, False
@@ -5508,7 +5509,9 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
                 if toks[ej][1] in {"redir", "redir_self"}: ej = _skip_redirs(ej, track_stdin=True)  # noqa: E701
                 else: ej += 1  # noqa: E701
             if not sh_abort and saw_c and pos_arg is not None: targets.update(_extract_gh_workflow_run_targets(pos_arg, _depth + 1))  # noqa: E701
-            elif not sh_abort and not saw_c and (saw_s or pos_arg is None or pos_arg in {"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}) and cmd_stdin[0]: targets.update(_extract_gh_workflow_run_targets(cmd_stdin[0], _depth + 1))  # noqa: E701
+            elif not sh_abort and not saw_c:
+                sh_fd = "0" if (saw_s or pos_arg is None or pos_arg == "/dev/stdin") else (pos_arg.rsplit("/", 1)[-1] if pos_arg.startswith(("/dev/fd/", "/proc/self/fd/")) and pos_arg.rsplit("/", 1)[-1].isdigit() else None)
+                if sh_fd is not None and (sh_src := stdin_fds.get(sh_fd)): targets.update(_extract_gh_workflow_run_targets(sh_src, _depth + 1))  # noqa: E701
             cmd_pos, i = False, ej; continue  # noqa: E702
         if wname in _SHELL_WRAPPER_FLAGS and (wname != "exec" or tk == wname):
             w_val, w_abort = _SHELL_WRAPPER_FLAGS[wname]
@@ -5714,12 +5717,15 @@ def _valid_reusable_input_value(val: Any, input_type: str, *, allowed_contexts: 
 
 
 def _valid_reusable_workflow_call_schema(wc: Mapping[str, Any]) -> bool:
-    if ("inputs" in wc and wc["inputs"] is not None and not isinstance(wc["inputs"], Mapping)) or ("secrets" in wc and wc["secrets"] is not None and not isinstance(wc["secrets"], Mapping)): return False  # noqa: E701
+    if not set(wc) <= {"inputs", "secrets", "outputs"}: return False  # noqa: E701
+    if ("inputs" in wc and wc["inputs"] is not None and not isinstance(wc["inputs"], Mapping)) or ("secrets" in wc and wc["secrets"] is not None and not isinstance(wc["secrets"], Mapping)) or ("outputs" in wc and wc["outputs"] is not None and not isinstance(wc["outputs"], Mapping)): return False  # noqa: E701
     for key, spec in (wc.get("inputs") or {}).items():
-        if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or not isinstance(spec, Mapping) or not isinstance(in_type := spec.get("type"), str) or in_type not in {"boolean", "number", "string"}: return False  # noqa: E701
+        if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or not isinstance(spec, Mapping) or not set(spec) <= {"description", "required", "default", "type"} or not isinstance(in_type := spec.get("type"), str) or in_type not in {"boolean", "number", "string"}: return False  # noqa: E701
         if ("required" in spec and not isinstance(spec["required"], bool)) or ("description" in spec and spec["description"] is not None and not isinstance(spec["description"], str)) or ("default" in spec and not _valid_reusable_input_value(spec["default"], in_type)): return False  # noqa: E701
     for key, spec in (wc.get("secrets") or {}).items():
-        if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or (spec is not None and (not isinstance(spec, Mapping) or ("required" in spec and not isinstance(spec["required"], bool)) or ("description" in spec and spec["description"] is not None and not isinstance(spec["description"], str)))): return False  # noqa: E701
+        if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or (spec is not None and (not isinstance(spec, Mapping) or not set(spec) <= {"description", "required"} or ("required" in spec and not isinstance(spec["required"], bool)) or ("description" in spec and spec["description"] is not None and not isinstance(spec["description"], str)))): return False  # noqa: E701
+    for key, spec in (wc.get("outputs") or {}).items():
+        if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or not isinstance(spec, Mapping) or not set(spec) <= {"description", "value"} or not isinstance(spec.get("value"), str) or ("description" in spec and spec["description"] is not None and not isinstance(spec["description"], str)): return False  # noqa: E701
     return True
 
 

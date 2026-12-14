@@ -864,7 +864,7 @@ def evaluate_p2_cap(
                 if cred_reappear_dst:
                     pools.append(_RelocPool(len(hist), {}, [{} for _ in range(len(hist))], 0, cred_reappear_origins, cred_reappear_dst, [], cred_reappear_fids, cred_reappear_dst_fids))
                 untouched_new_fids = {fid for fid in curr_new_fids if curr_fm[fid] not in touched}
-                if all(fid in curr_ctm for fid in untouched_new_fids) and untouched_new_fids.isdisjoint(lane_churn_fids):
+                if all(fid in curr_tm and fid in curr_ctm for fid in untouched_new_fids) and untouched_new_fids.isdisjoint(lane_churn_fids):
                     new_pt = {(curr_fm[fid], curr_ctm[fid]) for fid in curr_new_fids if fid in curr_ctm}
                     churn_fids: set[str] = set()
                     for p in sorted(touched):

@@ -152,7 +152,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             ('out=$(cat <<""\n)\n\ngh workflow run z3.yml)', {"z3.yml"}),
             ('FOO+=bar gh workflow run z4.yml && >/dev/null a["k=v"]=1 a[k=1]=2 a[0 + 1]=3 a[\'k]v\']=4 a[b[0]]+=5 a[0]\\\n=6 gh workflow run z5.yml && echo a[0 && gh workflow run z6.yml && b]=1', {"z4.yml", "z5.yml", "z6.yml"}),
             ('>&1.log gh workflow run z7.yml && bash -euo pipefail -c - "gh workflow run z8.yml" && eval "gh workflow run z9.yml" && builtin exec gh workflow run z10.yml && xargs -J {} gh workflow run z11.yml && /usr/bin/time -f "%e" flock -nE 1 --start 0 --length 16 /tmp/l gh workflow run z12.yml && taskset 0x1 sudo -nu >/dev/null root gh workflow run z13.yml && taskset -ca 0-1 env -iS >/dev/null "gh workflow" run z14.yml && flock -cn --fd >/dev/null 9 "gh workflow run z15.yml" && flock -- - -c "gh workflow run z16.yml" && flock - gh workflow run z17.yml', {"z7.yml", "z8.yml", "z9.yml", "z10.yml", "z11.yml", "z12.yml", "z13.yml", "z14.yml", "z15.yml", "z16.yml", "z17.yml"}),
-            ("bash <<'EOF'\ngh workflow run z18.yml\nEOF\nbash <<<'gh workflow run z19.yml'\necho 'gh workflow run z20.yml' >& 1 |\n  env FOO=1 sh -s arg1\nprintf 'gh workflow run %s\\n' z21.yml '%s' | cat | zsh -e\nbash /dev/stdin <<<'gh workflow run z22.yml'\ncat <<'EOF' |\ngh workflow run z23.yml\nEOF\nsh /dev/fd/0\necho 'gh workflow run z24.yml' 3>&1 >/dev/null 1>&3 | bash", {"z18.yml", "z19.yml", "z20.yml", "z21.yml", "%s", "z22.yml", "z23.yml", "z24.yml"}),
+            ("bash <<'EOF'\ngh workflow run z18.yml\nEOF\nbash <<<'gh workflow run z19.yml'\necho 'gh workflow run z20.yml' >& 1 |\n  env FOO=1 sh -s arg1\nprintf 'gh workflow run %s\\n' z21.yml '%s' | cat | zsh -e\nbash /dev/stdin <<<'gh workflow run z22.yml'\ncat <<'EOF' |\ngh workflow run z23.yml\nEOF\nsh /dev/fd/0\necho 'gh workflow run z24.yml' 3>&1 >/dev/null 1>&3 | bash 4<&0 </dev/null 0<&4", {"z18.yml", "z19.yml", "z20.yml", "z21.yml", "%s", "z22.yml", "z23.yml", "z24.yml"}),
         ):
             self.assertEqual(upgrade._extract_gh_workflow_run_targets(cmd), expected, msg=cmd)
         # 2. Require `gh` to be the command being executed (ignore args, comments, heredocs, single-quoted substs, query flags).
@@ -183,6 +183,10 @@ class ThinReusableUpgradeTests(unittest.TestCase):
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ startsWith(!) }}'}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ startsWith(vars.A &&) }}'}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ startsWith(vars.A) }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string, extra_key: 1}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n    secrets: {dispatch_token: {default: nope}}",
+                "lane_profile: {type: string}\n    unknown_wc: {}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n    secrets: {dispatch_token: {}}\n    outputs: {res: {description: ok}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ startsWith(, vars.A) }}'}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ startsWith(vars.A, , vars.B) }}'}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ bogus() }}'}\n    secrets: {dispatch_token: {}}",
