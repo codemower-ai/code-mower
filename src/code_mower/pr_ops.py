@@ -166,14 +166,14 @@ def evaluate_lane_freshness(*, repo: str, pr_number: int, head_sha: str, lane: L
         entries.extend(((str(c.get("completed_at") or c.get("started_at") or ("9999" if str(c.get("status") or "").lower() != "completed" else "")), str(c.get("started_at") or ""), key_id(c), i), "check_run", c) for i, c in enumerate(check_runs) if isinstance(c, Mapping))
     for _, kind, item in sorted(entries, key=lambda r: r[0], reverse=True):
         if kind == "check_run":
-            if (item.get("head_sha") and str(item["head_sha"]).strip().lower() != hsha) or (isinstance(prs := item.get("pull_requests"), list) and prs and not any(isinstance(p, Mapping) and p.get("number") == pr_number for p in prs)):
+            if str(item.get("head_sha") or "").strip().lower() != hsha or not any(isinstance(p, Mapping) and p.get("number") == pr_number for p in (item.get("pull_requests") if isinstance(item.get("pull_requests"), list) else ())):
                 continue
             cr_d, slug, cname = dict(item), str(((item.get("app") or {}).get("slug")) or "").strip().lower(), str(item.get("name") or "").strip().lower()
             if (not (adp.is_check_run_author(cr_d) and adp.is_check_run_name(cr_d))) if has_adp_cr else (not slug or not lane.check_run_names or cname not in lane.check_run_names or (slug not in lane.trusted_authors and f"{slug}[bot]" not in lane.trusted_authors)):
                 continue
             if str(item.get("status") or "").lower() != "completed":
                 return "deferred", "*"
-            verdict = adp.classify_verdict({"check_run": cr_d}, check_run=cr_d) if has_adp_cr else ("done" if str(item.get("conclusion") or "").lower() in _SUCCESS_CHECKS else ("blocked" if item.get("conclusion") else None))
+            verdict = adp.classify_verdict({"check_run": cr_d}, check_run=cr_d) if has_adp_cr else ("done" if str(item.get("conclusion") or "").lower() in _SUCCESS_CHECKS else ("blocked" if str(item.get("conclusion") or "").lower() in _FAILED_CONCLUSIONS else None))
             if has_adp_cr and verdict == "done" and adp.check_run_done_requires_absent_same_head_review and any(str(r.get("commit_id") or "").strip().lower() == hsha and adp.is_review_author(str(((r.get("user") or {}).get("login")) or "")) for r in active_reviews):
                 continue
             return ("fresh", lane.done) if verdict == "done" else (("fresh", lane.blocked) if verdict == "blocked" else ("stale", ""))
@@ -313,7 +313,7 @@ def reconcile_pr_ops(
                     drop_l.update(x.lower() for x in (lane.done, lane.blocked)); rm_stale.extend(rc_by_low[x.lower()] for x in (lane.done, lane.blocked) if x.lower() in rc_by_low)  # noqa: E702
                     if lineage_ready and explicit_needs is None and not lane.manual and lane.needs.lower() not in rc_by_low:
                         (recheck_adds if lane.driver == "local_cli" else (add_ext if has_trigger_token else deferred)).append(lane.needs); armed.append(lane.dispatch_lane) if lane.driver == "local_cli" else None  # noqa: E702
-                    elif lineage_ready and explicit_needs is None and lane.needs.lower() in rc_by_low and lane.driver == "local_cli":
+                    elif lineage_ready and explicit_needs is None and lane.needs.lower() in rc_by_low and lane.driver == "local_cli" and (not stale_ev or any(x.lower() in rc_by_low for x in (lane.done, lane.blocked))):
                         pending.append(lane.dispatch_lane)
             if drop_l or drop_d or recheck_adds:
                 add_q, add_ext, rm_rearm, armed, pending = [x for x in add_q if x.lower() not in drop_l] + recheck_adds, [x for x in add_ext if x.lower() not in drop_l], [x for x in rm_rearm if x.lower() not in drop_l], [d for d in armed if d not in drop_d], [d for d in pending if d not in drop_d]

@@ -83,7 +83,7 @@ class PrOpsTests(unittest.TestCase):
         cfg["lanes"]["codex"]["labels"] = {"needs": "custom-codex-needs", "done": "custom-codex-done", "blocked": "custom-codex-blocked"}
         cfg["lanes"]["greptile"], cfg["lanes"]["muse_cli"]["merge_authority"], cfg["lanes"]["gitar"]["merge_authority"] = {"type": "audit", "driver": "saas_event", "provider": "greptile", "adapter": "greptile", "merge_authority": True, "events": ["check_run"], "labels": {"needs": "needs-greptile-audit", "done": "greptile-audit-done", "blocked": "greptile-audit-blocked"}}, True, True
         cfg["profiles"]["recommended"]["lanes"] = ["codex", "claude_audit", "greptile", "gitar", "muse_cli"]
-        cr_ok = {"id": 1, "name": "Greptile Review", "head_sha": SHA1, "status": "completed", "conclusion": "success", "completed_at": "2026-12-13T18:00:00Z", "app": {"slug": "greptile-apps"}}
+        cr_ok = {"id": 1, "name": "Greptile Review", "head_sha": SHA1, "status": "completed", "conclusion": "success", "completed_at": "2026-12-13T18:00:00Z", "app": {"slug": "greptile-apps"}, "pull_requests": [{"number": 42}]}
         self.assertEqual(_run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "greptile-audit-done")), cfg=cfg, check_runs=[cr_ok])[2], [])
         self.assertEqual(_run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "greptile-audit-done")), cfg=cfg, check_runs=[{**cr_ok, "app": {"slug": "untrusted-app"}}])[2], ["greptile-audit-done"])
         gitar_c = {"id": 8, "user": {"login": "gitar-ai[bot]"}, "created_at": "2026-12-13T18:02:00Z", "body": f"<b>Code Review</b><kbd>Approved</kbd>\nReviewed {SHA1[:7]}"}
