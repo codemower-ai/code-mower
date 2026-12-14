@@ -250,9 +250,6 @@ _PUBLICATION_WORKFLOW_LINE_RE = re.compile(
 )
 _MAX_PUBLICATION_RUNS_PER_PR = 5
 _MAX_WORKFLOW_META_CACHE_ENTRIES = 4096
-_DEFAULT_BRANCH_HOUSEKEEPING_EVENTS: frozenset[str] = frozenset(
-    {"issue_comment", "pull_request_review", "schedule", "workflow_run", "repository_dispatch", "workflow_dispatch"}
-)
 GITHUB_PULL_FILES_API_CAP = 3000
 NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
 PASSING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -666,7 +663,7 @@ class PullRequestSnapshot:
     actions_read_enabled: bool = False
     owner_approved: bool = False
     invalid_gate_override_reason: str | None = None
-    verified_check_workflows: Mapping[int, str] = field(default_factory=dict)
+    verified_check_workflows: Mapping[tuple[int, int | None], str] = field(default_factory=dict)
     repo_private: bool | None = None
     additions: int | None = None
     deletions: int | None = None
@@ -1478,7 +1475,10 @@ def _evaluate_metadata_gate_core(
         app_obj = run.get("app")
         app_slug = str(app_obj.get("slug") or "") if isinstance(app_obj, Mapping) else None
         run_id = _extract_actions_run_id(run, snapshot.repo)
-        wf_path = snapshot.verified_check_workflows.get(run_id) if run_id is not None else None
+        suite_obj = run.get("check_suite")
+        raw_suite_id = suite_obj.get("id") if isinstance(suite_obj, Mapping) else None
+        run_suite_id = raw_suite_id if type(raw_suite_id) is int and raw_suite_id > 0 else None
+        wf_path = snapshot.verified_check_workflows.get((run_id, run_suite_id)) if run_id is not None else None
         if _is_internal_code_mower_check(
             name, app_slug=app_slug, is_check_run=True, verified_workflow_path=wf_path,
         ):
@@ -2756,9 +2756,9 @@ class Reconciler:
                         continue
                     raise
 
-        verified_check_workflows: dict[int, str] = {}
+        verified_check_workflows: dict[tuple[int, int | None], str] = {}
         base_branch = str(base_obj.get("ref") or "").strip()
-        if self._client.actions_read_enabled and repo_id is not None and default_branch:
+        if self._client.actions_read_enabled and repo_id is not None and default_branch and base_branch == default_branch:
             hk_run_ids: list[int] = []
             seen_hk_ids: set[int] = set()
             for run in check_runs:
@@ -2819,48 +2819,40 @@ class Reconciler:
                 if not wf_repo_ok or _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_path.lower()) is None:
                     continue
                 wf_event = str(wf.get("event") or "").strip().lower()
-                wf_branch = str(wf.get("head_branch") or "").strip()
                 wf_head_sha = str(wf.get("head_sha") or "").strip().lower()
-                wf_head_repo = wf.get("head_repository")
-                wf_head_repo_ok = isinstance(wf_head_repo, Mapping) and (
-                    wf_head_repo.get("id") == repo_id
-                    and (not wf_head_repo.get("full_name") or str(wf_head_repo.get("full_name") or "").lower() == slug)
+                raw_wf_suite = wf.get("check_suite_id")
+                wf_suite_id = raw_wf_suite if type(raw_wf_suite) is int and raw_wf_suite > 0 else None
+                # Only default-branch pull_request_target runs bound to this exact PR/HEAD can
+                # legitimately attach default-branch housekeeping check runs to a PR head SHA.
+                if wf_event != "pull_request_target" or wf_head_sha != head_sha:
+                    continue
+                wf_prs = wf.get("pull_requests")
+
+                def _prt_base_ok(entry: Any) -> bool:
+                    if not isinstance(entry, Mapping):
+                        return False
+                    b = entry.get("base")
+                    br = b.get("repo") if isinstance(b, Mapping) else None
+                    return (
+                        isinstance(b, Mapping)
+                        and isinstance(br, Mapping)
+                        and str(b.get("ref") or "").strip() == default_branch
+                        and br.get("id") == repo_id
+                    )
+
+                source_ok = (
+                    isinstance(wf_prs, list)
+                    and bool(wf_prs)
+                    and all(_prt_base_ok(entry) for entry in wf_prs)
+                    and any(
+                        entry.get("number") == pr_number
+                        and isinstance(entry.get("head"), Mapping)
+                        and str(entry["head"].get("sha") or "").strip().lower() == head_sha
+                        for entry in wf_prs
+                    )
                 )
-                # Strictly require verified default-branch workflow provenance (never PR/fork branch workflows).
-                if wf_event == "pull_request_target":
-                    wf_prs = wf.get("pull_requests")
-                    def _prt_base_ok(entry: Any) -> bool:
-                        if not isinstance(entry, Mapping):
-                            return False
-                        b = entry.get("base")
-                        br = b.get("repo") if isinstance(b, Mapping) else None
-                        return (
-                            isinstance(b, Mapping)
-                            and isinstance(br, Mapping)
-                            and str(b.get("ref") or "").strip() == default_branch
-                            and br.get("id") == repo_id
-                        )
-                    source_ok = (
-                        base_branch == default_branch
-                        and isinstance(wf_prs, list)
-                        and bool(wf_prs)
-                        and all(_prt_base_ok(entry) for entry in wf_prs)
-                        and any(
-                            entry.get("number") == pr_number
-                            and isinstance(entry.get("head"), Mapping)
-                            and str(entry["head"].get("sha") or "").strip().lower() == head_sha
-                            for entry in wf_prs
-                        )
-                    )
-                else:
-                    source_ok = (
-                        wf_event in _DEFAULT_BRANCH_HOUSEKEEPING_EVENTS
-                        and wf_head_repo_ok
-                        and wf_branch == default_branch
-                        and audit_publication.SHA.fullmatch(wf_head_sha) is not None
-                    )
                 if source_ok:
-                    verified_check_workflows[rid] = wf_path
+                    verified_check_workflows[(rid, wf_suite_id)] = wf_path
 
         owner_approved = False
         owner_changes_requested = False
@@ -3439,7 +3431,16 @@ class Reconciler:
         effective_remaining = rate_limit.remaining
         if initial_remaining is not None:
             effective_remaining = min(effective_remaining, initial_remaining - uncached_lookups)
-        return (effective_remaining - reserve) > ESTIMATED_REQUESTS_PER_PR
+        with self._checkpoint_lock:
+            open_pr_count = sum(
+                len(prs) for prs in self._checkpoint.open_prs_by_repo.values()
+            )
+        repo_count = max(1, len(self._client.allowlist.repositories))
+        reconciliation_reserve = max(
+            ESTIMATED_REQUESTS_PER_PR,
+            repo_count + max(1, open_pr_count) * ESTIMATED_REQUESTS_PER_PR,
+        )
+        return (effective_remaining - reserve) > reconciliation_reserve
 
     def poll_once(
         self,

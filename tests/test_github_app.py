@@ -9157,7 +9157,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
             )
             poll_status.record_sweep_report(partial_deferred_report)
             code_pd, body_pd = _get("/readyz")
-            self.assertEqual((code_pd, body_pd["status"]), (200, "degraded"))
+            self.assertEqual((code_pd, body_pd["status"], body_pd["poll_loop"]["last_sweep_status"]), (200, "degraded", "partial_deferred"))
             self.assertEqual(body_pd["repositories"][github_app_cli.repo_health_key("acme/ok-repo")]["status"], "degraded")
             self.assertEqual(body_pd["repositories"][github_app_cli.repo_health_key("acme/ok-repo")]["last_error"], "deferred_rate_limit")
             self.assertTrue(poll_status.is_healthy)
@@ -9260,23 +9260,29 @@ class CliServerAndPackagingTests(unittest.TestCase):
         ):
             server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "details_url": bad_url}])
             self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
-        # Tight polling quota (<= ESTIMATED_REQUESTS_PER_PR above reserve) skips uncached housekeeping lookups.
+        # Tight polling quota (<= sweep reconciliation reserve above webhook reserve) skips uncached housekeeping lookups.
         server.workflow_runs[("acme/widget", 781)] = {
-            "id": 781, "path": ".github/workflows/codex-clear-stale.yml", "event": "repository_dispatch",
-            "head_branch": "main", "head_sha": SHA_B, "repository": {"id": 101, "full_name": "acme/widget"},
+            "id": 781, "path": ".github/workflows/codex-clear-stale.yml", "event": "pull_request_target",
+            "head_branch": "feat/pr-880", "head_sha": SHA_A, "check_suite_id": 9001,
+            "repository": {"id": 101, "full_name": "acme/widget"},
             "head_repository": {"id": 101, "full_name": "acme/widget"},
+            "pull_requests": [{"number": 880, "base": {"ref": "main", "repo": {"id": 101}}, "head": {"ref": "feat/pr-880", "sha": SHA_A}}],
         }
         orig_tr = server.api_transport
         def _tight_rl_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
             resp = orig_tr(method, url, headers, body, timeout)
             hdrs = dict(resp.headers)
-            hdrs.update({"x-ratelimit-limit": "5000", "x-ratelimit-remaining": "508", "x-ratelimit-reset": str(int(server.clock() + 1800))})
+            hdrs.update({"x-ratelimit-limit": "5000", "x-ratelimit-remaining": "550", "x-ratelimit-reset": str(int(server.clock() + 1800))})
             return RawHttpResponse(status=resp.status, headers=hdrs, body=resp.body)
         cli_tight = GitHubAppClient(prov, transport=_tight_rl_transport, clock=server.clock, sleep=server.clock.sleep)
         rec_tight = Reconciler(cli_tight, clock=server.clock, owner_logins=("repo-owner",))
-        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/781/job/1"}])
+        rec_tight._checkpoint.open_prs_by_repo["acme/widget"] = list(range(1, 11))
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 9001}, "details_url": "https://github.com/acme/widget/actions/runs/781/job/1"}])
         self.assertEqual(rec_tight.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
         self.assertNotIn(("acme/widget", 781), rec_tight._workflow_meta_cache)
+        # Mismatched check_suite_id must NOT suppress failing CI even when run URL matches.
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 9999}, "details_url": "https://github.com/acme/widget/actions/runs/781/job/1"}])
+        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
         server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}, *internal_pending])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
         for bad_tl in (

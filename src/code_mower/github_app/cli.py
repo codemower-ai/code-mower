@@ -1092,7 +1092,13 @@ class BackgroundPollStatus:
     @property
     def is_healthy(self) -> bool:
         with self._lock:
-            return self._last_sweep_status == "ok" and self._consecutive_failures == 0
+            return self._consecutive_failures == 0 and (
+                self._last_sweep_status == "ok"
+                or (
+                    self._last_sweep_status == "partial_deferred"
+                    and not any(e.get("status") == "deferred" for e in self._repo_statuses.values())
+                )
+            )
 
     @property
     def is_ready(self) -> bool:
@@ -1138,7 +1144,7 @@ class BackgroundPollStatus:
     def record_sweep_report(self, report: PollSweepReport) -> tuple[str, int]:
         now = _utc_iso(self._clock())
         with self._lock:
-            ok_count = failed_count = deferred_count = 0
+            ok_count = failed_count = deferred_count = partial_deferred_count = 0
             any_rate_limited = False
             for r in report.repositories:
                 prev, err = self._repo_statuses.get(r.repo, {}), _repo_incomplete_error(r)
@@ -1155,7 +1161,7 @@ class BackgroundPollStatus:
                     deferred_count += 1
                 elif any_deferred:
                     st, err_cat = "degraded", "deferred_rate_limit"
-                    ok_count += 1
+                    partial_deferred_count += 1
                 else:
                     st, err_cat = "ok", None
                     ok_count += 1
@@ -1171,22 +1177,22 @@ class BackgroundPollStatus:
             if report.halted:
                 self._last_sweep_status = "halted"
                 return "halted", self._consecutive_failures
-            if failed_count == 0 and deferred_count == 0:
+            if failed_count == 0 and deferred_count == 0 and partial_deferred_count == 0:
                 self._last_sweep_status, self._last_success_at, self._last_error_type, self._consecutive_failures, self._last_error_is_rate_limit = "ok", now, None, 0, False
                 return "ok", 0
-            if failed_count == 0 and deferred_count > 0:
+            if failed_count == 0:
                 self._last_error_is_rate_limit = True
                 self._last_error_type = None
                 self._consecutive_failures = 0
-                if ok_count > 0:
+                if ok_count > 0 or partial_deferred_count > 0:
                     self._last_sweep_status, self._last_success_at = "partial_deferred", now
                 else:
                     self._last_sweep_status = "deferred"
                 return self._last_sweep_status, 0
             self._last_error_at, self._last_error_type, self._last_error_is_rate_limit = now, "PartialSweepError", any_rate_limited
             self._consecutive_failures += 1
-            self._last_sweep_status = "partial" if ok_count > 0 else "error"
-            self._last_success_at = now if ok_count > 0 else self._last_success_at
+            self._last_sweep_status = "partial" if (ok_count > 0 or partial_deferred_count > 0) else "error"
+            self._last_success_at = now if (ok_count > 0 or partial_deferred_count > 0) else self._last_success_at
             return self._last_sweep_status, self._consecutive_failures
 
     def to_dict(self, *, include_repositories: bool = False) -> dict[str, Any]:
