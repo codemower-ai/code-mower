@@ -63,11 +63,9 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             cfg = config.load_config(EXAMPLE_CONFIG)
             cfg["profiles"] = {k: cfg["profiles"][k] for k in ("recommended", "thin")}
             repo = _init_repo(Path(tmp), "macstudio", cfg_override=cfg, extra_workflows={"ci.yml": CUSTOM_CI_YML})
-            wf_dir = repo / ".github/workflows"
-            self.assertGreaterEqual(len(list(wf_dir.glob("*.yml"))), 14)
+            wf_dir = repo / ".github/workflows"; self.assertGreaterEqual(len(list(wf_dir.glob("*.yml"))), 14)  # noqa: E702
             report, rc = upgrade.run_upgrade(repo=repo, to_thin_reusable=True, reusable_ref="v1.14.0", apply=True, check_bot_authors=False)
-            self.assertEqual((rc, report["has_local_cli_lanes"], report["net_workflow_reduction"]), (0, True, 1))
-            self.assertIn(report["validation"]["actionlint"], {"passed", "skipped_not_installed"})
+            self.assertEqual((rc, report["has_local_cli_lanes"], report["net_workflow_reduction"]), (0, True, 1)); self.assertIn(report["validation"]["actionlint"], {"passed", "skipped_not_installed"})  # noqa: E702
             self.assertTrue(all((wf_dir / k).is_file() for k in ("code-mower-gate.yml", "code-mower-pr-ops.yml", "local-cli-audit.yml", "local-audit-publication.yml", "claude-audit-labeler.yml", "codex-audit-labeler.yml", "claude-clear-stale.yml", "codex-clear-stale.yml", "audit-label-cleanup.yml", "code-mower-gate-health.yml", "weekly-status.yml", "ci.yml")))
             self.assertTrue(all(not (wf_dir / g).exists() for g in ("code-mower-agent-pr-labeler.yml", "local-audit-request.yml")))
             self.assertTrue(all((repo / p).is_file() for p in ("tools/audit_publication.py", "tools/trailer_comment_labeler.py", "tools/audit_labeler_lib.py", "tools/status_report.py", "tools/run_codex_audit_pr.sh", "tools/code_mower")))
