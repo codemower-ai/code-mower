@@ -58,6 +58,7 @@ class FollowupIssueComment:
     body: str
     author: str = ""
     comment_id: int | None = None
+    created_at: str = ""
 
 
 class P2GraduationIO(Protocol):
@@ -150,18 +151,13 @@ def _format_owner_decision_comment(*, head_sha: str, evaluation: P2CapEvaluation
 
 
 def format_p2_owner_checkin_comment(*, repo_slug: str, pr_number: int, head_sha: str, evaluation: P2CapEvaluation, protected_paths: Sequence[str], owner_decision_label: str = "owner-decision", needs_owner_label: str = "needs-owner", gate_override_label: str = "gate:override") -> str:
-    """Format an idempotent protected-path Round-6 owner check-in PR comment."""
     slug, num, sha, safe_ids = _check_repo(repo_slug), _check_int(pr_number, "pr_number", min_value=1), _check_sha(head_sha), _normalize_finding_ids(evaluation.remaining_finding_ids)
-    limit_text = str(evaluation.limit) if evaluation.limit is not None else "unset"
     clean_paths = [f"`{_escape_md_cell(sanitize_finding_file(p))}`" for p in protected_paths if isinstance(p, str) and p.strip()]
     path_list = (", ".join(clean_paths[:20]) + (f" (+{len(clean_paths) - 20} more)" if len(clean_paths) > 20 else "")) or "`(protected path)`"
-    lines = [f"## Code Mower P2 cap owner check-in (`{sha[:12]}`)", "", f"- **Counted P2 rounds:** {evaluation.counted_rounds}/{limit_text} (resolved across rounds: {evaluation.resolved_progress_count})", "- **Safety floor:** `P0=0`, `P1=0`, required CI green", f"- **Protected path(s) modified (auto-graduation disabled):** {path_list}", f"- **Remaining P2 finding IDs:** {len(safe_ids)}", *(["", *(f"- `{fid}`" for fid in safe_ids[:25]), *([f"- *(+{len(safe_ids) - 25} more in latest audit comment)*"] if len(safe_ids) > 25 else [])] if safe_ids else [])]
+    lines = [f"## Code Mower P2 cap owner check-in (`{sha[:12]}`)", "", f"- **Counted P2 rounds:** {evaluation.counted_rounds}/{evaluation.limit if evaluation.limit is not None else 'unset'} (resolved across rounds: {evaluation.resolved_progress_count})", "- **Safety floor:** `P0=0`, `P1=0`, required CI green", f"- **Protected path(s) modified (auto-graduation disabled):** {path_list}", f"- **Remaining P2 finding IDs:** {len(safe_ids)}", *(["", *(f"- `{fid}`" for fid in safe_ids[:25]), *([f"- *(+{len(safe_ids) - 25} more in latest audit comment)*"] if len(safe_ids) > 25 else [])] if safe_ids else [])]
     decide_cmds = ([f"code-mower decide --id p2-pr-{num}-{i} --scope finding --finding-id {shlex.quote(fid)} --by owner --ref '#<followup-issue>' --note 'Deferred to follow-up' --post --repo {shlex.quote(slug)} --issue {num}" for i, fid in enumerate(safe_ids[:25], start=1)] + ([f"# ... plus {len(safe_ids) - 25} additional finding IDs from latest audit comment"] if len(safe_ids) > 25 else [])) or [f"code-mower decide --id p2-pr-{num}-1 --scope topic --resolves '<finding-topic>' --by owner --ref '#<followup-issue>' --note 'Deferred to follow-up' --post --repo {shlex.quote(slug)} --issue {num}"]
     rm_flags = "".join(f" --remove-label {shlex.quote(lbl)}" for lbl in dict.fromkeys((needs_owner_label, owner_decision_label)) if lbl)
-    clear_cmd = [f"gh pr edit {num} --repo {shlex.quote(slug)}{rm_flags}"] if rm_flags else []
-    lines.extend(["", "### Owner next steps", "1. File a follow-up issue if deferring remaining P2 findings, then post `CODE_MOWER_DECISION` waiver(s) (and clear check-in labels if present):", "```bash", *decide_cmds, *clear_cmd, "```"])
-    if gate_override_label:
-        lines.extend([f"2. Or apply `{_escape_md_cell(gate_override_label)}` on this head SHA to unblock merge:", "```bash", f"gh pr edit {num} --repo {shlex.quote(slug)} --add-label {shlex.quote(gate_override_label)}{rm_flags}", "```"])
+    lines.extend(["", "### Owner next steps", "1. File a follow-up issue if deferring remaining P2 findings, then post `CODE_MOWER_DECISION` waiver(s) (and clear check-in labels if present):", "```bash", *decide_cmds, *([f"gh pr edit {num} --repo {shlex.quote(slug)}{rm_flags}"] if rm_flags else []), "```", *([f"2. Or apply `{_escape_md_cell(gate_override_label)}` on this head SHA to unblock merge:", "```bash", f"gh pr edit {num} --repo {shlex.quote(slug)} --add-label {shlex.quote(gate_override_label)}{rm_flags}", "```"] if gate_override_label else [])])
     return "\n".join([*lines, "", f"{P2_OWNER_CHECKIN_MARKER_PREFIX} head_sha={sha} -->"]) + "\n"
 
 
@@ -311,7 +307,7 @@ class GhP2GraduationIO:
         if not isinstance(raw, list):
             raise RuntimeError("gh api issue comments returned non-list JSON")
         items = [e for page in raw for e in (page if isinstance(page, list) else [page])]
-        return tuple(FollowupIssueComment(item["body"], u["login"] if isinstance(u := item.get("user"), dict) and isinstance(u.get("login"), str) else "", cid if isinstance(cid := item.get("id"), int) and not isinstance(cid, bool) and cid >= 1 else None) for item in items if isinstance(item, dict) and isinstance(item.get("body"), str))
+        return tuple(FollowupIssueComment(item["body"], u["login"] if isinstance(u := item.get("user"), dict) and isinstance(u.get("login"), str) else "", cid if isinstance(cid := item.get("id"), int) and not isinstance(cid, bool) and cid >= 1 else None, str(item.get("created_at") or "")) for item in items if isinstance(item, dict) and isinstance(item.get("body"), str))
 
     def post_issue_comment(self, repo: str, issue_number: int, body: str) -> int | None:
         slug, num = _check_repo(repo), _check_int(issue_number, "issue_number", min_value=1)

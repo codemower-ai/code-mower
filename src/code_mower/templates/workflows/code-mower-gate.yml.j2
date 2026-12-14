@@ -259,7 +259,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
             echo "::notice::No PR head SHA available for Code Mower gate."
             exit 0
           fi
-          if ! python3 - "${events_file}" "${labels_file}" "${comments_file}" <<'PY'
+          if ! python3 - "${events_file}" "${labels_file}" "${comments_file:-}" <<'PY'
           import json, os, subprocess, sys
           from datetime import datetime
           repo, pr_raw, head_sha, override_label = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("PR_NUMBER", ""), os.environ.get("HEAD_SHA", ""), os.environ.get("CODE_MOWER_GATE_OVERRIDE_LABEL", "gate:override")
@@ -269,7 +269,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               live_labels = {str(it["name"]) for pg in (raw_labels if isinstance(raw_labels, list) else []) for it in (pg if isinstance(pg, list) else [pg]) if isinstance(it, dict) and it.get("name")}
           except Exception: raise SystemExit(1)
           need_override, (owner, name) = bool(override_label and override_label in live_labels), repo.split("/", 1)
-          need_checkin_ev = bool(os.environ.get("CODE_MOWER_P2_CAP_JSON", "").strip() and (os.environ.get("CODE_MOWER_OWNER_LABEL", "needs-owner") in live_labels or "CODE_MOWER_P2_OWNER_CHECKIN:" in open(sys.argv[3], encoding="utf-8").read()))
+          need_checkin_ev = bool(os.environ.get("CODE_MOWER_P2_CAP_JSON", "").strip() and (os.environ.get("CODE_MOWER_OWNER_LABEL", "needs-owner") in live_labels or (sys.argv[3] and os.path.isfile(sys.argv[3]) and "CODE_MOWER_P2_OWNER_CHECKIN:" in open(sys.argv[3], encoding="utf-8").read())))
           item_types = "[LABELED_EVENT, UNLABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT, PULL_REQUEST_COMMIT]" if (need_override or need_checkin_ev) else "[HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]"
           query = "query($owner: String!, $name: String!, $number: Int!, $before: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { timelineItems(last: 100, before: $before, itemTypes: " + item_types + ") { pageInfo { hasPreviousPage startCursor } nodes { __typename ... on LabeledEvent { createdAt actor { __typename login } label { name } } ... on UnlabeledEvent { createdAt actor { __typename login } label { name } } ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } ... on HeadRefRestoredEvent { createdAt } ... on PullRequestCommit { commit { oid } } } } } } }"
           pages, cursor, found_override, found_head_move, found_rewrite = [], "", not need_override, not need_override, False
@@ -813,6 +813,8 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                       p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=os.environ["GITHUB_REPOSITORY"], pr_number=int(pr_number), head_sha=head_sha, lanes=lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_comment_author, p2_cap_json=raw_p2, decision_authorities=tuple(decision_authorities), current_verdict_comment_ids=cids, gate_context=os.environ.get("CODE_MOWER_GATE_CONTEXT", "code-mower/gate"), needs_owner_label=owner_label, gate_override_label=gate_override_label, pr_base_sha=str(((pr_payload.get("base") or {}).get("sha")) or "") or None, pr_base_ref=str(((pr_payload.get("base") or {}).get("ref")) or "") or None, events=events)
                   except Exception:
                       p2_dec = None
+              if p2_dec is not None and p2_dec.action == "graduated":
+                  print("p2_graduated=true")
               emit(p2_dec.gate_state, p2_dec.gate_description) if p2_dec is not None else emit("failure", "blocked audit: " + ", ".join(blocked))
           else:
               excluded_builder = builder_matches[0] if builder_matches else ""
@@ -955,6 +957,11 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           fi
           # CODE_MOWER_GATE_AUTOMERGE_REVOKE_END
 
+          if [ "${gate_state}" = "success" ] && [ "${p2_graduated:-false}" = "true" ]; then
+            want_refs="$(jq -r '[.head.sha//"",.base.sha//"",.base.ref//""]|@tsv' "${pr_file}" 2>/dev/null || true)"
+            live_refs="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '[.head.sha//"",.base.sha//"",.base.ref//""]|@tsv' 2>/dev/null || true)"
+            [ -n "${live_refs}" ] && [ "${live_refs}" = "${want_refs}" ] || { gate_state="failure"; gate_description="PR head or base changed during P2 graduation"; }
+          fi
           target_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
             -f state="${gate_state}" \

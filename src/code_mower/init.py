@@ -1827,12 +1827,10 @@ def _extract_pr_branch_patterns(pr_cfg: Mapping[str, Any]) -> tuple[str, ...] | 
     has_b, has_bi = pr_cfg.get("branches") is not None, pr_cfg.get("branches-ignore") is not None
     if not has_b and not has_bi:
         return ()
-    raw = pr_cfg["branches"] if has_b else pr_cfg["branches-ignore"]
-    items = [raw] if isinstance(raw, str) else raw
+    items = [raw] if isinstance(raw := (pr_cfg["branches"] if has_b else pr_cfg["branches-ignore"]), str) else raw
     if (has_b and has_bi) or not isinstance(items, list) or not items or any(not isinstance(x, str) or not (p := x.strip()) or p == "!" or any(c in _UNSUPPORTED_BRANCH_GLOB_CHARS for c in p) for x in items):
         return None
-    pats = [x.strip() for x in items]
-    return tuple(pats) if has_b else ("**", *(p[1:] if p.startswith("!") else f"!{p}" for p in pats))
+    return tuple(x.strip() for x in items) if has_b else ("**", *((p := x.strip())[1:] if p.startswith("!") else f"!{p}" for x in items))
 
 def _is_unconditional_pr_trigger(on_val: Any, *, default_branches: Sequence[str] = ("main",)) -> bool:
     if on_val == "pull_request" or (isinstance(on_val, list) and "pull_request" in on_val):

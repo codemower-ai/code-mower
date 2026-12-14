@@ -643,7 +643,7 @@ class P2GateWiringTests(unittest.TestCase):
     def test_v114_default_fail_closed_ci_discovery_concurrency_and_protected_checkin(self) -> None:
         from code_mower import decisions as cm_decisions
         base_cfg = config.load_config(STARTER_CFG)
-        # 1. #1288 item 2: omitting ci_workflows defaults to None (omits key -> fail closed).
+        # 1-2. #1288 items 2 & 5 + #1284 item 2: default ci_workflows=None; branches:[main]/branches-ignore required; push/tags-ignore fails closed; tag-only stays [].
         self.assertNotIn("ci_workflows", json.loads(p2_gate_bridge.p2_cap_json_from_config(base_cfg)))
         with tempfile.TemporaryDirectory() as tmp:
             root, wf = Path(tmp), Path(tmp) / ".github/workflows"
@@ -653,9 +653,8 @@ class P2GateWiringTests(unittest.TestCase):
             for fn, txt in (("ci.yml", "name: Main CI\non:\n  pull_request:\n    branches: [main]\njobs: {}\n"), ("neg.yml", "name: Neg CI\non:\n  pull_request:\n    branches: ['*', '!main']\njobs: {}\n"), ("ign.yml", "name: Ign CI\non:\n  pull_request:\n    branches-ignore: [gh-pages]\njobs: {}\n")):
                 (wf / fn).write_text(txt, encoding="utf-8")
             p2_main = _gate_p2(base_cfg)
-            self.assertEqual((p2_main["ci_workflows"], p2_main["ci_default_branches"], p2_gate_bridge._gha_branches_match(["*", "!main", "*"], "main"), p2_gate_bridge._gha_branches_match(["*", "!main"], "main")), ([".github/workflows/ci.yml", ".github/workflows/ign.yml"], ["main"], True, False))
             (wf / "glob.yml").write_text("name: Glob CI\non:\n  pull_request:\n    branches: ['release/[0-9]*']\njobs: {}\n", encoding="utf-8")
-            self.assertEqual(_gate_p2(base_cfg)["ci_workflows"], [".github/workflows/ci.yml", ".github/workflows/ign.yml"])
+            self.assertEqual((p2_main["ci_workflows"], p2_main["ci_default_branches"], p2_gate_bridge._gha_branches_match(["*", "!main", "*"], "main"), p2_gate_bridge._gha_branches_match(["*", "!main"], "main"), _gate_p2(base_cfg)["ci_workflows"]), ([".github/workflows/ci.yml", ".github/workflows/ign.yml"], ["main"], True, False, [".github/workflows/ci.yml", ".github/workflows/ign.yml"]))
             [(wf / fn).unlink() for fn in ("glob.yml", "ign.yml")]
             self.assertEqual(_gate_p2({**base_cfg, "repositories": [{"slug": REPO, "default_branch": "master"}]})["ci_workflows"], [".github/workflows/neg.yml"])
             [(wf / fn).unlink() for fn in ("ci.yml", "neg.yml")]
@@ -689,16 +688,11 @@ class P2GateWiringTests(unittest.TestCase):
         self.assertEqual((p2_gate_bridge.is_bot_p2_checkin_hold(chk_cmt, bot_ev, head_sha=head, needs_owner_label="needs-owner", owner_decision_label="owner-decision", labels={"needs-owner", "owner-decision"}, trusted_authors=("github-actions[bot]",)), p2_gate_bridge.is_bot_p2_checkin_hold([*chk_cmt, {"id": 991, "user": {"login": "github-actions[bot]"}, "created_at": "2026-04-01T16:30:00Z", "body": body.replace(head, _sha(7))}], bot_ev, head_sha=_sha(7), needs_owner_label="needs-owner", owner_decision_label="owner-decision", labels={"needs-owner", "owner-decision"}, trusted_authors=("github-actions[bot]",)), p2_gate_bridge.is_bot_p2_checkin_hold(chk_cmt, [{"event": "labeled", "created_at": "2026-04-01T15:59:00Z", "label": {"name": "needs-owner"}, "actor": {"login": "github-actions[bot]"}}], head_sha=head, needs_owner_label="needs-owner", owner_decision_label="owner-decision", labels={"needs-owner", "owner-decision"}, trusted_authors=("github-actions[bot]",)), p2_gate_bridge.is_bot_p2_checkin_hold(chk_cmt, reused_ev, head_sha=head, needs_owner_label="needs-owner", owner_decision_label="owner-decision", labels={"needs-owner", "owner-decision"}, trusted_authors=("github-actions[bot]",))), ((True, True), (True, True), (False, False), (False, False)))
         br_cfg_json = p2_gate_bridge.p2_cap_json_from_config(base_cfg, owner_decision_label="owner-decision", ci_workflows=(".github/workflows/ci.yml",), ci_default_branches=("main",))
         self.assertIsNone(p2_gate_bridge.evaluate_and_graduate_from_gate(**{**gkw, "pr_number": 875, "p2_cap_json": br_cfg_json, "io": _FakeIO(open_issue=900, author="github-actions[bot]")}, post_pr_comment=lambda *_a: None, pr_changed_files=("src/app.py",), pr_base_ref="release/v1"))  # type: ignore[arg-type]
-        dec_prot2 = p2_gate_bridge.evaluate_and_graduate_from_gate(**{**gkw, "comments": [*comments, *chk_cmt], "labels": {"claude-audit-done", "owner-decision"}}, post_pr_comment=lambda _r, _p, b: chk_posts.append(b), add_pr_label=lambda _r, _p, lbl: rec_lbls.append(lbl), needs_owner_label="needs-owner", pr_changed_files=(".github/workflows/code-mower.yml",), events=[])  # type: ignore[arg-type]
+        dec_prot2 = p2_gate_bridge.evaluate_and_graduate_from_gate(**{**gkw, "labels": {"claude-audit-done", "owner-decision"}}, post_pr_comment=lambda _r, _p, b: chk_posts.append(b), list_pr_comments=lambda _r, _p: [p2_gate_bridge.FollowupIssueComment(body, "github-actions[bot]", 990, "2026-04-01T16:00:00Z")], add_pr_label=lambda _r, _p, lbl: rec_lbls.append(lbl), needs_owner_label="needs-owner", pr_changed_files=(".github/workflows/code-mower.yml",), events=[])  # type: ignore[arg-type]
         p2_gate_bridge.evaluate_and_graduate_from_gate(**{**gkw, "comments": [*comments, *chk_cmt]}, post_pr_comment=lambda *_a: None, add_pr_label=lambda _r, _p, lbl: rm_lbls.append(lbl), needs_owner_label="needs-owner", pr_changed_files=(".github/workflows/code-mower.yml",), events=reused_ev)  # type: ignore[arg-type]
         self.assertEqual((dec_prot2.gate_state if dec_prot2 else None, len(chk_posts), rec_lbls, rm_lbls, p2_gate_bridge.evaluate_and_graduate_from_gate(**gkw, fetch_pr_files=lambda _r, _p: None), p2_gate_bridge._gh_list_pr_files(REPO, 880, head_sha=head, base_sha=_sha(1), runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, json.dumps({"files": [{"filename": "src/new.py", "previous_filename": ".github/workflows/old.yml"}]}), ""))), ("pending", 1, ["needs-owner"], ["owner-decision"], None, (".github/workflows/old.yml", "src/new.py")))  # type: ignore[arg-type]
-        calls_base_drift = [0]
-        def _base_drift_runner(c: Sequence[str], _s: str | None, _t: float) -> subprocess.CompletedProcess[str]:
-            if "/pulls/880" in c[-1] and "/files" not in c[-1]:
-                calls_base_drift[0] += 1
-                return subprocess.CompletedProcess(c, 0, json.dumps({"head": {"sha": head}, "base": {"sha": _sha(1) if calls_base_drift[0] == 1 else _sha(2), "ref": "main"}}), "")
-            return subprocess.CompletedProcess(c, 0, json.dumps([[{"filename": "src/a.py"}]]), "")
-        self.assertEqual((p2_gate_bridge._gh_list_pr_files(REPO, 880, head_sha=head, runner=_base_drift_runner), p2_gate_bridge._gh_list_pr_files(REPO, 880, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, "", "")), p2_gate_bridge._gh_list_pr_files(REPO, 880, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, json.dumps([[{"filename": f"f{i}.py"} for i in range(3000)]]), ""))), (None, None, None))
+        bd = [0]
+        self.assertEqual((p2_gate_bridge._gh_list_pr_files(REPO, 880, head_sha=head, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, json.dumps({"head": {"sha": head}, "base": {"sha": _sha(1) if (bd.__setitem__(0, bd[0] + 1) or bd[0] == 1) else _sha(2), "ref": "main"}} if "/pulls/880" in c[-1] and "/files" not in c[-1] else [[{"filename": "src/a.py"}]]), "")), p2_gate_bridge._gh_list_pr_files(REPO, 880, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, "", "")), p2_gate_bridge._gh_list_pr_files(REPO, 880, runner=lambda c, _s, _t: subprocess.CompletedProcess(c, 0, json.dumps([[{"filename": f"f{i}.py"} for i in range(3000)]]), ""))), (None, None, None))
 
 
 if __name__ == "__main__":
