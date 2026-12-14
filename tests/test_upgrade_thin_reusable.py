@@ -142,6 +142,13 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             ("cat <<EOF\n$(\n  gh workflow run k.yml\n)\nEOF", {"k.yml"}), ("g\\\nh work\\\nflow >/dev/null 2>&1 run m.yml", {"m.yml"}),
             ('env -S "gh workflow" run n.yml && env "GH_TOKEN=tok" gh workflow run o.yml', {"n.yml", "o.yml"}),
             ("function run_it { gh workflow run p.yml; }; coproc bg { gh workflow run q.yml; }", {"p.yml", "q.yml"}),
+            ('out=$(case "$x" in run) gh workflow run r.yml;; esac)', {"r.yml"}),
+            ('out=$(echo case in); gh workflow run s.yml', {"s.yml"}),
+            ('out=$(echo a\\ #b) && gh workflow run t.yml', {"t.yml"}),
+            ('out=$( (case "$x" in a) gh workflow run u.yml;; esac) ) && gh workflow run v.yml', {"u.yml", "v.yml"}),
+            ('out=$(echo ${a:- #b} ${c:- )} && { case "$x" in [) gh workflow run w.yml;; esac; })', {"w.yml"}),
+            ('echo "${a:-\'$(gh workflow run x.yml)\'}" && out=$([[ -n "$y" && case == in ]] && gh workflow run y.yml)', {"x.yml", "y.yml"}),
+            ('out=$(coproc BG case "$x" in a) gh workflow run z.yml;; esac)\nout=$(cat <<\'EOF\'\n)\nEOF\n[[ $x =~ [a)] ]] && gh workflow run z2.yml)', {"z.yml", "z2.yml"}),
         ):
             self.assertEqual(upgrade._extract_gh_workflow_run_targets(cmd), expected, msg=cmd)
         # 2. Require `gh` to be the command being executed (ignore args, comments, heredocs, single-quoted substs, query flags).
@@ -155,9 +162,9 @@ class ThinReusableUpgradeTests(unittest.TestCase):
         ):
             self.assertEqual(upgrade._extract_gh_workflow_run_targets(non_cmd), set(), msg=non_cmd)
         # 3. Reject invalid reusable workflow input/secret declarations before pruning.
-        caller = [("p.yml", "permissions: {contents: read}\njobs:\n  pr-ops:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-pr-ops-reusable.yml@v1.14.0\n    with:\n      runtime_ref: v1.14.0\n      lane_profile: recommended\n    secrets:\n      dispatch_token: ${{ secrets.DISPATCH_TOKEN }}\n")]
+        caller = [("p.yml", "permissions: {contents: read}\njobs:\n  pr-ops:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-pr-ops-reusable.yml@v1.14.0\n    with:\n      runtime_ref: v1.14.0\n      lane_profile: ${{ needs.prep.outputs.profile }}\n    secrets:\n      dispatch_token: ${{ secrets.DISPATCH_TOKEN }}\n")]
         base_jobs = "permissions: {contents: read}\njobs:\n  pr-ops:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
-        valid_yaml = f"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {{required: true, type: string}}\n      lane_profile: {{type: string, default: recommended}}\n      yes: {{type: string, default: off}}\n      retries: {{type: number, default: 2}}\n      dry: {{type: boolean, default: '${{{{ vars.DRY }}}}'}}\n    secrets:\n      dispatch_token:\n{base_jobs}"
+        valid_yaml = f"on:\n  workflow_call:\n    inputs:\n      runtime_ref: {{required: true, type: string}}\n      lane_profile: {{type: string, default: recommended}}\n      yes: {{type: string, default: off}}\n      retries: {{type: number, default: '${{{{ 0x10 == 0o20 && .5 == +0.5 && 1. > -.5 }}}}'}}\n      dry: {{type: boolean, default: '${{{{ fromJSON(vars.DRY).a[*].b && startsWith(join(vars.X), ''a'') }}}}'}}\n    secrets:\n      dispatch_token:\n{base_jobs}"
         ok_in = "    inputs:\n      runtime_ref: {required: true, type: string}\n      "
         bad_yamls = tuple(
             f"on:\n  workflow_call:\n{ok_in}{frag}\n{base_jobs}"
@@ -167,6 +174,20 @@ class ThinReusableUpgradeTests(unittest.TestCase):
                 "lane_profile: {type: string, required: 'true'}\n    secrets: {dispatch_token: {}}", "lane_profile: {type: string, default: 42}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: 'false'}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ (vars.X }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ vars.X && }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ (vars[0) ] }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ startsWith(!) }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ startsWith(vars.A &&) }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ startsWith(vars.A) }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ bogus() }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ -0x10 }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ 0X10 }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ secrets.TOKEN }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ always() }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ vars.A[* == 1] }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ vars.a() }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: \"${{ 's'.x }}\"}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ * }}'}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: 'prefix ${{ vars.X }}'}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      count: {type: number, default: true}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n    secrets:\n      dispatch_token: invalid", "lane_profile: {type: string}\n    secrets:\n      dispatch_token: {required: 'yes'}",
@@ -194,7 +215,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             for rel, body in (
                 ("src/myapp/helper.py", "from tools import p2_cap\n"), ("tests/test_helper.py", "import tools.decisions\n"),
                 ("src/myapp/alias_use.py", "import tools as cm_tools\nX = cm_tools.safe_gh_comment\n"), (".github/scripts/dot_use.py", 'from pathlib import Path\nP = Path("tools") / "file_locks.py"\n'),
-                ("bin/check.sh", "#!/usr/bin/env bash\npython3 tools/p2_graduation.py\n"), ("src/myapp/local_rel.py", "from . import p2_gate_bridge\n"),
+                ("build/check.sh", "#!/usr/bin/env bash\npython3 tools/p2_graduation.py\n"), ("src/myapp/local_rel.py", "from . import p2_gate_bridge\n"),
                 ("src/myapp/unrelated_bare.py", "import p2_gate_bridge\n"),
             ):
                 (p := repo / rel).parent.mkdir(parents=True, exist_ok=True); p.write_text(body, encoding="utf-8")  # noqa: E702
