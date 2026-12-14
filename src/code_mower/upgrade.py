@@ -5385,6 +5385,7 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
     toks, sub_cmds, hd_bodies = _lex_shell_script(run_text)
     [targets.update(_extract_gh_workflow_run_targets(sub, _depth + 1)) for sub in sub_cmds]
     cmd_stdin: list[str | None] = [None]
+    cmd_stdout_redir: list[bool] = [False]
     def _skip_redirs(pos: int, *, track_stdin: bool = False) -> int:
         while pos < len(toks) and toks[pos][1] in {"redir", "redir_self"}:
             rtk, rk = toks[pos][0], toks[pos][1]
@@ -5392,6 +5393,7 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
                 if rtk in {"<<", "<<-", "0<<", "0<<-"}: cmd_stdin[0] = hd_bodies.get(pos)  # noqa: E701
                 elif rtk in {"<<<", "0<<<"} and pos + 1 < len(toks) and toks[pos + 1][1] == "word": cmd_stdin[0] = toks[pos + 1][0]  # noqa: E701
                 elif rtk in {"<", "0<", "<>", "0<>"} or rtk.startswith(("<&", "0<&")): cmd_stdin[0] = None  # noqa: E701
+                if rtk in {">", ">>", ">|", "1>", "1>>", "1>|", "&>", "&>>", ">&", "1>&"} or (rtk.startswith((">&", "1>&")) and rtk not in {">&1", "1>&1"}): cmd_stdout_redir[0] = True  # noqa: E701
             pos += 1 if rk == "redir_self" else (2 if (pos + 1 < len(toks) and toks[pos + 1][1] == "word") else 1)
         return pos
     def _consume_opt_arg(pos: int, *, track_stdin: bool = False) -> tuple[str | None, int]:
@@ -5403,16 +5405,19 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
         delta = len(rep) - (end - start)
         toks[start:end] = rep
         if delta and hd_bodies: hd_bodies = {(hk + delta if hk >= end else hk): hv for hk, hv in hd_bodies.items() if not (start <= hk < end)}  # noqa: E701
-    i, cmd_pos, pipe_stdin, next_pipe_stdin = 0, True, None, None
+    i, cmd_pos, pipe_stdin, next_pipe_stdin, awaiting_pipe_cmd = 0, True, None, None, False
     while i < len(toks):
         tk, kind, is_env, quoted = toks[i]
         if kind == "op":
-            pipe_stdin = next_pipe_stdin if tk in {"|", "|&"} else None
+            if tk == "\n" and awaiting_pipe_cmd: cmd_pos, i = True, i + 1; continue  # noqa: E701, E702
+            awaiting_pipe_cmd = tk in {"|", "|&"}
+            pipe_stdin = next_pipe_stdin if awaiting_pipe_cmd else None
             next_pipe_stdin = None
-            cmd_stdin[0] = pipe_stdin
+            cmd_stdin[0], cmd_stdout_redir[0] = pipe_stdin, False
             cmd_pos, i = (tk in _SHELL_CMD_RESET_OPS), i + 1; continue  # noqa: E702
         if kind in {"redir", "redir_self"}: i = _skip_redirs(i, track_stdin=True); continue  # noqa: E701, E702
         if not cmd_pos or (not quoted and tk in _SHELL_CMD_KEYWORDS): i += 1; continue  # noqa: E701, E702
+        awaiting_pipe_cmd = False
         if not quoted and tk in {"function", "coproc"}:
             i += 1
             if tk == "function" and i < len(toks) and toks[i][1] == "word":
@@ -5443,17 +5448,14 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
             if ev_args: targets.update(_extract_gh_workflow_run_targets(" ".join(ev_args), _depth + 1))  # noqa: E701
             cmd_pos, i = False, j; continue  # noqa: E702
         if wname in {"echo", "printf", "cat"}:
-            j, p_args, p_flags, stdout_redir = i + 1, [], (wname == "echo"), False
+            j, p_args, p_flags = i + 1, [], (wname == "echo")
             while j < len(toks) and toks[j][1] != "op":
-                if toks[j][1] in {"redir", "redir_self"}:
-                    rtk = toks[j][0]
-                    if rtk in {">", ">>", ">|", "1>", "1>>", "1>|", "&>", "&>>", ">&", "1>&"} or (rtk.startswith((">&", "1>&")) and rtk not in {">&1", "1>&1"}): stdout_redir = True  # noqa: E701
-                    j = _skip_redirs(j, track_stdin=True); continue  # noqa: E702
+                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j, track_stdin=True); continue  # noqa: E701, E702
                 wtk = toks[j][0]
                 if p_flags and wtk.startswith("-") and len(wtk) > 1 and set(wtk[1:]) <= {"n", "e", "E"}: j += 1; continue  # noqa: E701, E702
                 if wname == "printf" and not p_args and wtk == "--": j += 1; continue  # noqa: E701, E702
                 p_flags = False; p_args.append(wtk); j += 1  # noqa: E702
-            if not stdout_redir:
+            if not cmd_stdout_redir[0]:
                 if wname == "echo": next_pipe_stdin = " ".join(p_args)  # noqa: E701
                 elif wname == "printf" and p_args:
                     fmt, fargs = p_args[0].replace("\\n", "\n"), p_args[1:]
@@ -5494,7 +5496,7 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
                 if toks[ej][1] in {"redir", "redir_self"}: ej = _skip_redirs(ej, track_stdin=True)  # noqa: E701
                 else: ej += 1  # noqa: E701
             if not sh_abort and saw_c and pos_arg is not None: targets.update(_extract_gh_workflow_run_targets(pos_arg, _depth + 1))  # noqa: E701
-            elif not sh_abort and not saw_c and (saw_s or pos_arg is None) and cmd_stdin[0]: targets.update(_extract_gh_workflow_run_targets(cmd_stdin[0], _depth + 1))  # noqa: E701
+            elif not sh_abort and not saw_c and (saw_s or pos_arg is None or pos_arg in {"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}) and cmd_stdin[0]: targets.update(_extract_gh_workflow_run_targets(cmd_stdin[0], _depth + 1))  # noqa: E701
             cmd_pos, i = False, ej; continue  # noqa: E702
         if wname in _SHELL_WRAPPER_FLAGS and (wname != "exec" or tk == wname):
             w_val, w_abort = _SHELL_WRAPPER_FLAGS[wname]
