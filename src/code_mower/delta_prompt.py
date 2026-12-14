@@ -580,13 +580,15 @@ def _extract_comment_finding_details(body: str) -> dict[str, str]:
     return {fid: cleaned for fid, raw in raw_details.items() if (cleaned := sanitize_prior_finding_detail(raw))}
 
 
-def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str], *, allow_other_unresolved: bool = False) -> bool:
-    """Return True only when every prior blocking ID has an explicit RESOLVED line inside a Prior Blocker Dispositions heading and none is STILL_OPEN/UNVERIFIED."""
+def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str], *, allowed_still_open_ids: Iterable[str] = ()) -> bool:
+    """Return True only when every required prior ID is RESOLVED, allowed_still_open_ids are RESOLVED or STILL_OPEN, and none is UNVERIFIED or contradictory."""
     expected = {fid for fid in prior_finding_ids if isinstance(fid, str) and fid}
-    if not isinstance(review_text, str) or not review_text or not expected:
+    allowed_open = {fid for fid in allowed_still_open_ids if isinstance(fid, str) and fid} - expected
+    if not isinstance(review_text, str) or not review_text or not (expected | allowed_open):
         return False
     resolved: set[str] = set()
-    unresolved: set[str] = set()
+    still_open: set[str] = set()
+    unverified: set[str] = set()
     fence_char: str | None = None
     fence_len = 0
     in_section = False
@@ -615,9 +617,11 @@ def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: It
         status, fid = match.group(1), match.group(2)
         if status == "RESOLVED":
             resolved.add(fid)
+        elif status == "STILL_OPEN":
+            still_open.add(fid)
         else:
-            unresolved.add(fid)
-    return (not (unresolved & expected) if allow_other_unresolved else not unresolved) and expected.issubset(resolved)
+            unverified.add(fid)
+    return not unverified and not (resolved & still_open) and expected.issubset(resolved) and allowed_open.issubset(resolved | still_open) and still_open.issubset(allowed_open)
 
 
 def _has_submodule_delta(

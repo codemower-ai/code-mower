@@ -153,6 +153,13 @@ class DeltaLiveWiringTests(unittest.TestCase):
         self.assertNotIn("CODE_MOWER_DELTA_ENVELOPE", r2_cl_blk.comment_body)  # type: ignore[attr-defined]
         r2_cl_p2_drop, s2_cl_p2_drop = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [{**_blocker(), "severity": "P2"}]), dry_run=True)  # type: ignore[attr-defined]
         self.assertEqual((r2_cl_p2_drop.verdict, r2_cl_p2_drop.audit_mode, r2_cl_p2_drop.delta_reason_code, len(s2_cl_p2_drop)), ("BLOCKED", "full", "DELTA_DISPOSITION_INCOMPLETE", 2))  # type: ignore[attr-defined]
+        r1_cl_p2, _ = self._run("claude", self.head1, [], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [{**_blocker(), "severity": "P2"}]))
+        env1_p2 = de.parse_envelope_marker(r1_cl_p2.comment_body)  # type: ignore[attr-defined]
+        assert env1_p2 is not None
+        fid_p2 = env1_p2.finding_ids[0]
+        r2_p2_miss, _ = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl_p2.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [{**_blocker(), "severity": "P2"}]), dry_run=True)  # type: ignore[attr-defined]
+        r2_p2_open, _ = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl_p2.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "blocked", [{**_blocker(), "severity": "P2"}], summary=f"Still open.\n\n## Prior Blocker Dispositions\nSTILL_OPEN: {fid_p2}\n"), dry_run=True)  # type: ignore[attr-defined]
+        self.assertEqual((r2_p2_miss.audit_mode, r2_p2_miss.delta_reason_code, r2_p2_open.audit_mode, r2_p2_open.verdict), ("full", "DELTA_DISPOSITION_INCOMPLETE", "delta", "BLOCKED"))  # type: ignore[attr-defined]
         # Round 2 fix-round delta excludes unrelated Round 1 PR files (e.g., CLAUDE.md) from required_paths and reports omitted snapshot paths in the prompt.
         seen_req: list[tuple[str, ...]] = []
         def _fake_wt(_r: Path, _s: str, *, required_paths: tuple[str, ...] = (), omitted_out: list[str] | None = None) -> Path:
