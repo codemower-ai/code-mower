@@ -464,8 +464,8 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
                     tmp_stack.enter_context(_runners._venv_upgrade_lock(cli_venv, timeout_seconds=30.0))
                 except (file_locks.FileLockError, OSError) as exc:
                     return err_rep(f"unable to lock CLI venv for --sync-rules: {exc}")
-                if target_version and ((live_v := _verify_installed_version(post_install_info, run=runner_fn, env=probe_env)) is None or _parse_version(live_v) != _parse_version(target_version)):
-                    return err_rep(f"installed CLI version changed before --sync-rules (expected {target_version}, got {live_v or 'unknown'})")
+            if target_version and ((live_v := _verify_installed_version(post_install_info, run=runner_fn, env=probe_env)) is None or _parse_version(live_v) != _parse_version(target_version)):
+                return err_rep(f"installed CLI version changed before --sync-rules (expected {target_version}, got {live_v or 'unknown'})")
             if _pending_out is not None:
                 try:
                     tmp_cfg = str(Path(tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))).resolve())
