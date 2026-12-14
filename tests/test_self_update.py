@@ -314,6 +314,8 @@ class SelfUpdateTests(unittest.TestCase):
             [(base / d).mkdir(parents=True) for base, dirs in ((root, (".gemini", ".claude", ".codex", ".grok")), (repo_cwd, (".grok", ".cursor"))) for d in dirs]
 
             def fake_run(argv, **_kw):
+                if "--version" in argv:
+                    return subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", "")
                 ssh_calls.append(list(argv))
                 self.assertEqual(argv[0], "ssh")
                 before, remote_state["ver"] = remote_state["ver"], "1.9.0"
@@ -369,7 +371,7 @@ class SelfUpdateTests(unittest.TestCase):
             chk = self_update.run_self_update(current_version="1.9.0", check=True, install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example")
             (hosted_only := Path(tmp) / "hosted-only").mkdir()
             chk_hosted = self_update.run_self_update(current_version="1.9.0", check=True, skip_runner_venv=True, install_info=pip_info, opener=pypi_190, env={"HOME": str(hosted_only)}, home=hosted_only, sync_rules=True)
-            self_update.run_self_update(current_version="1.9.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_190, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True)
+            self_update.run_self_update(current_version="1.9.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", ""), env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True)
             remote_vers.update({"primary": "1.9.0", "r2": "1.9.0"})
             chk_clean, dr_clean = self_update.run_self_update(current_version="1.9.0", check=True, install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example"), self_update.run_self_update(current_version="1.9.0", dry_run=True, install_info=pip_info, opener=pypi_190, run=fake_run, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example")
             dr_local_ahead = self_update.run_self_update(current_version="1.9.0", dry_run=True, install_info=pip_info, opener=pypi_190, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", ""), env={"HOME": str(root)}, home=root)
@@ -409,7 +411,7 @@ class SelfUpdateTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             ((root := Path(tmp)) / ".claude").mkdir()
             (root / ".claude/CLAUDE.md").write_text("<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\nonly begin\n", encoding="utf-8")
-            ssh_ok, ssh_fail = (lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "status", "ok": True, "venv_path": "/opt/venv", "venv_exists": True, "venv_version": "1.8.0", "runners": [{"name": "r1", "code_mower_runner": True, "venv_version": "1.8.0"}], "issues": []} if "runners status" in argv[-1] else {"schema_version": runners.SCHEMA_VERSION, "action": "upgrade", "ok": True, "status": "updated", "venv_path": "/opt/venv", "target": "1.9.0", "dry_run": False, "before_version": "1.8.0", "after_version": "1.9.0", "affected_runners": ["r1"]}), "")), (lambda argv, **_kw: subprocess.CompletedProcess(argv, 255, "", "ssh: connection refused\n"))
+            ssh_ok, ssh_fail = (lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", "") if "--version" in argv else subprocess.CompletedProcess(argv, 0, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "status", "ok": True, "venv_path": "/opt/venv", "venv_exists": True, "venv_version": "1.8.0", "runners": [{"name": "r1", "code_mower_runner": True, "venv_version": "1.8.0"}], "issues": []} if "runners status" in argv[-1] else {"schema_version": runners.SCHEMA_VERSION, "action": "upgrade", "ok": True, "status": "updated", "venv_path": "/opt/venv", "target": "1.9.0", "dry_run": False, "before_version": "1.8.0", "after_version": "1.9.0", "affected_runners": ["r1"]}), "")), (lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n", "") if "--version" in argv else subprocess.CompletedProcess(argv, 255, "", "ssh: connection refused\n"))
             sr_fail, both_fail = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=ssh_ok, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example"), self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=ssh_fail, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example")
             (root / ".claude/CLAUDE.md").write_text("", encoding="utf-8")
             rh_fail = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=ssh_fail, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example")

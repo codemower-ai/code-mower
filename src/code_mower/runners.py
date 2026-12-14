@@ -723,12 +723,11 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
 @contextmanager
 def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float) -> Iterator[None]:
     lock_dir = bin_dir if (bin_dir := venv_path / ("Scripts" if os.name == "nt" else "bin")).is_dir() else venv_path
-    lock_path = lock_dir / ".code-mower-upgrade.lock"
+    lock_path, flags, created = lock_dir / ".code-mower-upgrade.lock", os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), False
     if os.name == "nt":
         with file_locks.exclusive_file_lock(lock_path, timeout_seconds=timeout_seconds):
             yield
         return
-    flags, created = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), False
     try:
         fd = os.open(lock_path, flags)
     except FileNotFoundError:
