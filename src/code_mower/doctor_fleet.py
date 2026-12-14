@@ -88,8 +88,7 @@ def _load_fleet_config(*, fleet_config: Path | None, env: Mapping[str, str], hom
     return (data, None) if isinstance(data, dict) else ({}, DoctorCheck("fleet.config", STATUS_FAIL, "fleet config root must be a JSON object"))
 def _parse_repo_list(raw_values: Sequence[str] | str | None) -> list[str]:
     items = [] if raw_values is None else ([raw_values] if isinstance(raw_values, str) else (list(raw_values) if isinstance(raw_values, Sequence) else None))
-    if items is None or any(not isinstance(it, str) for it in items):
-        raise ValueError("fleet repos must be owner/repo strings")
+    if items is None or any(not isinstance(it, str) for it in items): raise ValueError("fleet repos must be owner/repo strings")  # noqa: E701
     seen: dict[str, str] = {}
     return [seen.setdefault(s.lower(), s) for it in items for raw in it.split(",") if raw.strip() and (s := runners.validate_repo(raw.strip())).lower() not in seen]
 def _default_gh_api(endpoint: str, *, method: str = "GET", timeout: float = DEFAULT_TIMEOUT, hostname: str = "github.com", env: Mapping[str, str] | None = None) -> tuple[Any | None, int | None, str | None]:
@@ -100,8 +99,7 @@ def _default_gh_api(endpoint: str, *, method: str = "GET", timeout: float = DEFA
         return None, None, str(exc) if isinstance(exc, runners.RunnerError) else exc.__class__.__name__
     return (None, (st := _sanitized_http_status(proc.stderr or "", proc.stdout or "")), (f"HTTP {st}" if st is not None else f"gh api failed (exit {proc.returncode})")) if proc.returncode != 0 else (({}, (204 if method == "DELETE" else 200), None) if not (proc.stdout or "").strip() else ((parsed, 200, None) if (parsed := _json_or_none(proc.stdout)) is not None else (None, 200, "invalid JSON response")))
 def _default_prune_branch(repo: str, branch: str, expected_sha: str, timeout: float, gh_host: str = "github.com", *, env: Mapping[str, str] | None = None) -> str | None:
-    if not (git_path := shutil.which("git")) or not (gh_path := shutil.which("gh")) or not _safe_ref(branch) or not _SHA40_RE.fullmatch(expected_sha):
-        return "git and gh CLIs are required for atomic branch pruning" if (not shutil.which("git") or not shutil.which("gh")) else "invalid branch name or expected SHA"
+    if not (git_path := shutil.which("git")) or not (gh_path := shutil.which("gh")) or not _safe_ref(branch) or not _SHA40_RE.fullmatch(expected_sha): return "git and gh CLIs are required for atomic branch pruning" if (not shutil.which("git") or not shutil.which("gh")) else "invalid branch name or expected SHA"  # noqa: E701
     try:
         host, run_env = (h := runners.validate_host(gh_host)), {**(os.environ if env is None else env), "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GH_HOST": h}
         with tempfile.TemporaryDirectory(prefix="cm-prune-") as tmp:
@@ -125,20 +123,16 @@ def _default_http_probe(url: str, timeout: float) -> tuple[int | None, str, str 
     except (url_error.URLError, http.client.HTTPException, TimeoutError, OSError, ssl.SSLError) as exc:
         return None, "", exc.__class__.__name__
 def _default_runner_status(host: str, target_version: str, _timeout: float, *, env: Mapping[str, str], home: Path | None) -> Mapping[str, Any]:
-    try:
-        return runners.run_runners_status(host=(None if host == "local" else host), current_version=target_version, env=env, home=home)
-    except runners.RunnerError as exc:
-        return {"ok": False, "host": host, "error": str(exc)}
+    try: return runners.run_runners_status(host=(None if host == "local" else host), current_version=target_version, env=env, home=home)  # noqa: E701
+    except runners.RunnerError as exc: return {"ok": False, "host": host, "error": str(exc)}  # noqa: E701
 def _gh_paginated(gh_api: GhApiFn, endpoint: str, *, timeout: float, item_key: str | None = None, max_pages: int = MAX_API_PAGES) -> tuple[list[Any] | None, bool, str | None]:
     items, sep = [], ("&" if "?" in endpoint else "?")
     for page in range(1, max_pages + 1):
         payload, _, err = gh_api(f"{endpoint}{sep}per_page=100&page={page}", timeout=timeout)
         batch = payload.get(item_key) if (err is None and item_key and isinstance(payload, Mapping)) else payload
-        if err is not None or not isinstance(batch, list):
-            return None, False, err or "unexpected API payload shape"
+        if err is not None or not isinstance(batch, list): return None, False, err or "unexpected API payload shape"  # noqa: E701
         items.extend(batch)
-        if len(batch) < 100:
-            return items, False, None
+        if len(batch) < 100: return items, False, None  # noqa: E701
     return items, True, None
 def _fetch_file(gh_api: GhApiFn, repo: str, path: str, *, timeout: float) -> tuple[str | None, int | None, str | None]:
     payload, status, err = gh_api(f"repos/{repo}/contents/{url_parse.quote(path, safe='/')}", timeout=timeout)
@@ -158,10 +152,8 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
         return ver, (sha := None if offline else _tag_sha(f"v{ver}")), DoctorCheck("fleet.release_target", STATUS_PASS if (offline or sha) else STATUS_WARN, f"explicit target v{ver}" + (f" ({sha[:8]})" if sha else ("" if offline else " (release SHA lookup failed)")), detail={"source": "explicit", "target_version": ver, "target_sha": sha})
     if offline: return __version__, None, DoctorCheck("fleet.release_target", STATUS_PASS, f"offline mode using local CLI v{__version__}", detail={"source": "local", "target_version": __version__})  # noqa: E701
     def _get_pypi() -> tuple[str | None, str | None]:
-        try:
-            return _norm_ver((pypi_fetcher or (lambda t: self_update.fetch_pypi_version(timeout=t)))(timeout)), None
-        except Exception as exc:  # noqa: BLE001
-            return None, str(exc)
+        try: return _norm_ver((pypi_fetcher or (lambda t: self_update.fetch_pypi_version(timeout=t)))(timeout)), None  # noqa: E701
+        except Exception as exc: return None, str(exc)  # noqa: BLE001, E701
     def _get_gh() -> tuple[str | None, str | None, str | None]:
         rel, _, err = gh_api(f"repos/{UPSTREAM_REPO}/releases/latest", timeout=timeout)
         return (ver, _tag_sha(tag), None) if (ver := _norm_ver(tag := (str(rel.get("tag_name") or "").strip() if (err is None and isinstance(rel, Mapping)) else ""))) else (None, None, err or f"unrecognized release tag {tag!r}")
@@ -184,18 +176,12 @@ def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_err
         ref, src, comment, kind = str(pin.get("ref") or ""), str(pin.get("source") or ""), _norm_ver(pin.get("comment")), str(pin.get("kind") or "version")
         if _SHA40_RE.fullmatch(ref):
             shas_seen.add(ref.lower())
-            if target_sha and ref.lower() != target_sha.lower():
-                mismatches.append(f"{src}@{ref[:8]}" + (f" (# v{comment})" if comment else ""))
-            elif comment and not _vers_equal(comment, target_ver):
-                mismatches.append(f"{src}@{ref[:8]} (# v{comment} != v{target_ver})")
-            elif not target_sha:
-                unverified.append(f"{src}@{ref[:8]}")
-        elif kind == "git_ref":
-            (mismatches.append(f"{src}@{safe_ref(ref)} != v{target_ver}") if ref != f"v{target_ver}" else (unverified.append(f"{src}@{safe_ref(ref)}") if not target_sha else None))
-        elif not (ver := _norm_ver(ref)) or not _vers_equal(ver, target_ver):
-            mismatches.append(f"{src}@{safe_ref(ref)} != v{target_ver}")
-    if len(shas_seen) > 1 and not mismatches:
-        mismatches.append("conflicting commit SHA pins across files")
+            if target_sha and ref.lower() != target_sha.lower(): mismatches.append(f"{src}@{ref[:8]}" + (f" (# v{comment})" if comment else ""))  # noqa: E701
+            elif comment and not _vers_equal(comment, target_ver): mismatches.append(f"{src}@{ref[:8]} (# v{comment} != v{target_ver})")  # noqa: E701
+            elif not target_sha: unverified.append(f"{src}@{ref[:8]}")  # noqa: E701
+        elif kind == "git_ref": (mismatches.append(f"{src}@{safe_ref(ref)} != v{target_ver}") if ref != f"v{target_ver}" else (unverified.append(f"{src}@{safe_ref(ref)}") if not target_sha else None))  # noqa: E701
+        elif not (ver := _norm_ver(ref)) or not _vers_equal(ver, target_ver): mismatches.append(f"{src}@{safe_ref(ref)} != v{target_ver}")  # noqa: E701
+    if len(shas_seen) > 1 and not mismatches: mismatches.append("conflicting commit SHA pins across files")  # noqa: E701
     detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": safe_pins, "mismatches": mismatches}
     return DoctorCheck(cname, STATUS_FAIL, f"version/pin drift vs v{target_ver}: {', '.join(mismatches)}", detail=detail, remediation="Run `code-mower upgrade` in this repository to align pins.") if mismatches else (DoctorCheck(cname, STATUS_WARN, f"SHA pin unverified (target commit SHA unknown): {', '.join(unverified)}", detail=detail) if unverified else DoctorCheck(cname, STATUS_PASS, f"pins match v{target_ver}", detail=detail))
 def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout: float) -> DoctorCheck | None:
@@ -214,13 +200,11 @@ def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout:
         drifted.append("package.json codemower.publicClient.version missing")
     declared_rf, rf_clean = cm.get("releaseFactsPath"), (cm.get("releaseFactsPath").strip() if isinstance(cm.get("releaseFactsPath"), str) else "")
     rf_valid = bool(rf_clean) and _safe_ref(rf_clean) and not any(c in rf_clean for c in ("\\", "?", "#"))
-    if declared_rf is not None and not rf_valid:
-        drifted.append("invalid codemower.releaseFactsPath")
+    if declared_rf is not None and not rf_valid: drifted.append("invalid codemower.releaseFactsPath")  # noqa: E701
     rf_found = False
     for rf_path in dict.fromkeys(([rf_clean] if rf_valid else []) if declared_rf is not None else RELEASE_FACTS_CANDIDATES):
         rf_text, rf_status, rf_err = _fetch_file(gh_api, repo, rf_path, timeout=timeout)
-        if rf_err is not None and rf_status == 404 and declared_rf is None:
-            continue
+        if rf_err is not None and rf_status == 404 and declared_rf is None: continue  # noqa: E701
         rf_found = True
         if rf_err is not None or not isinstance(rf_data := _json_or_none(rf_text or ""), Mapping):
             drifted.append(f"{rf_path} {'missing (HTTP 404)' if rf_status == 404 else f'unreadable ({rf_err or "invalid JSON"})'}")
@@ -231,24 +215,47 @@ def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout:
     detail = {"repo": repo, "target_version": target_ver, "observed": observed, "drifted": drifted, "release_facts_found": rf_found}
     return DoctorCheck(cname, STATUS_FAIL, f"web metadata drift: {', '.join(drifted)}", detail=detail, remediation="Sync package.json codemower.publicClient.version and release-facts with the latest release.") if drifted else (DoctorCheck(cname, STATUS_PASS, f"web metadata aligned at v{target_ver}", detail=detail) if rf_found else DoctorCheck(cname, STATUS_WARN, f"package.json aligned at v{target_ver}, but no release-facts.json found", detail=detail))
 def _extract_pip_pins(text: str, _depth: int = 0) -> list[str]:
-    lines, hd_delim, hd_strip = [], None, False
-    for ln in text.splitlines():
-        if hd_delim is not None:
-            if (ln.lstrip("\t") if hd_strip else ln).rstrip("\r") == hd_delim: hd_delim = None  # noqa: E701
+    raw_lines = text.splitlines()
+    last_raw, last_tab = {ln.rstrip("\r"): i for i, ln in enumerate(raw_lines)}, {ln.lstrip("\t").rstrip("\r"): i for i, ln in enumerate(raw_lines)}
+    lines, hd_q, q, esc = [], [], "", False
+    for idx, ln in enumerate(raw_lines):
+        if hd_q and not q:
+            if (ln.lstrip("\t") if hd_q[0][0] else ln).rstrip("\r") == hd_q[0][1]: hd_q.pop(0)  # noqa: E701
             continue
         lines.append(ln)
-        if not ln.lstrip().startswith("#") and (hm := re.search(r"<<(-?)[ \t]*['\"]?([A-Za-z_][A-Za-z0-9_-]*)['\"]?", ln)): hd_strip, hd_delim = bool(hm.group(1)), hm.group(2)  # noqa: E701
-    src, out, q, esc, in_cmt = "\n".join(lines), [], "", False, False
+        i = 0
+        while i < len(ln):
+            ch = ln[i]
+            if esc: esc = False  # noqa: E701
+            elif ch == "\\" and q != "'": esc = True  # noqa: E701
+            elif q: q = "" if ch == q else q  # noqa: E701
+            elif ch in ('"', "'"): q = ch  # noqa: E701
+            elif ch == "#" and (i == 0 or ln[i - 1] in " \t\r\n;|&("): break  # noqa: E701
+            elif ln[i:i + 2] == "<<" and ln[i + 2:i + 3] != "<" and (i == 0 or ln[i - 1] != "<") and (hm := re.match(r"""<<(-?)[ \t]*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s;|&<>()#'"\\]+))""", ln[i:])):
+                strip, delim = bool(hm.group(1)), (hm.group(2) or hm.group(3) or hm.group(4))
+                if (last_tab if strip else last_raw).get(delim, -1) > idx: hd_q.append((strip, delim))  # noqa: E701
+                i += hm.end() - 1
+            i += 1
+        esc = False if (esc and q != "'") else esc
+    src, out, sub_buf, q, esc, in_cmt = "\n".join(lines), [], [], "", False, False
     for i, ch in enumerate(src):
         if in_cmt:
-            if ch == "\n": in_cmt = False; out.append(" ; ")  # noqa: E701, E702
-        elif esc: (out.__setitem__(-1, " ") if ch == "\n" else out.append(ch)); esc = False  # noqa: E701, E702
+            if ch == "\n": in_cmt = False; out.append(" ; "); sub_buf.append("\n")  # noqa: E701, E702
+        elif esc:
+            if ch == "\n": out[-1] = " "; sub_buf.append(" ")  # noqa: E701, E702
+            else:
+                out.append(ch)
+                if ch not in ("$", "`"): sub_buf.append(ch)  # noqa: E701
+            esc = False
         elif ch == "\\" and q != "'": out.append(ch); esc = True  # noqa: E701, E702
-        elif q: out.append(ch); q = "" if ch == q else q  # noqa: E701, E702
+        elif q:
+            out.append(ch)
+            if q == '"' and ch != '"': sub_buf.append(ch)  # noqa: E701
+            q = "" if ch == q else q
         elif ch in ('"', "'"): out.append(ch); q = ch  # noqa: E701, E702
         elif ch == "#" and (i == 0 or src[i - 1] in " \t\r\n;|&("): in_cmt = True  # noqa: E701
-        else: out.append(" ; " if ch == "\n" else ch)  # noqa: E701
-    clean = "".join(out)
+        else: out.append(" ; " if ch == "\n" else ch); sub_buf.append(ch)  # noqa: E701, E702
+    clean, sub_src = "".join(out), "".join(sub_buf)
     try: lx = shlex.shlex(clean, posix=True, punctuation_chars=True); lx.whitespace_split = True; lx.commenters = ""; toks = list(lx)  # noqa: E701, E702
     except ValueError: toks = clean.split()  # noqa: E701
     pins, seg = [], []
@@ -256,11 +263,10 @@ def _extract_pip_pins(text: str, _depth: int = 0) -> list[str]:
         if tok in {";", "&", "&&", "|", "||"}:
             if seg and seg[0].rsplit("/", 1)[-1] not in {"echo", "printf"} and any(t.rsplit("/", 1)[-1] in {"pip", "pip3", "uv", "pipx"} for t in seg) and any(t in {"install", "upgrade", "download"} for t in seg):
                 pins.extend(m.group("ver") for t in seg if (m := _PIP_PIN_RE.fullmatch(t)))
-            if _depth < 2 and seg:
-                if seg[0].rsplit("/", 1)[-1] in {"sh", "bash", "zsh"} and "-c" in seg and (ci := seg.index("-c") + 1) < len(seg): pins.extend(_extract_pip_pins(seg[ci], _depth + 1))  # noqa: E701
-                pins.extend(v for t in seg for g1, g2 in re.findall(r"\$\(([^()]+)\)|`([^`]+)`", t) for v in _extract_pip_pins(g1 or g2, _depth + 1))
+            if _depth < 2 and seg and seg[0].rsplit("/", 1)[-1] in {"sh", "bash", "zsh"} and "-c" in seg and (ci := seg.index("-c") + 1) < len(seg): pins.extend(_extract_pip_pins(seg[ci], _depth + 1))  # noqa: E701
             seg = []
         else: seg.append(tok)  # noqa: E701
+    if _depth < 2: pins.extend(v for g1, g2 in re.findall(r"\$\(([^()]+)\)|`([^`]+)`", sub_src) for v in _extract_pip_pins(g1 or g2, _depth + 1))  # noqa: E701
     return pins
 def _yaml_job_comments(text: str) -> dict[tuple[str, str], str]:
     root, lines = yaml.compose(text, Loader=yaml.BaseLoader), text.splitlines()
@@ -386,10 +392,8 @@ def _evaluate_fleet_vars(repo_results: Sequence[Mapping[str, Any]]) -> list[Doct
     checks.append(DoctorCheck("fleet.vars.retired", STATUS_FAIL, f"retired repo variable(s) still set: {', '.join(f'{r} ({', '.join(ns)})' for r, ns in retired_hits.items())}", detail={"retired": retired_hits}, remediation="Remove retired variables with `gh variable delete <NAME> --repo owner/repo`.") if retired_hits else DoctorCheck("fleet.vars.retired", STATUS_PASS, "no retired repo variables found", detail={"checked": list(RETIRED_REPO_VARS)}))
     return checks
 def _check_agent_rules(rules_check_fn: RulesCheckFn | None, *, env: Mapping[str, str], home: Path | None, cwd: Path | None) -> DoctorCheck:
-    try:
-        payload, rc = rules_check_fn() if rules_check_fn is not None else agent_sync_rules.run_sync_rules(check=True, env=env, home=home, cwd=cwd)
-    except agent_sync_rules.AgentSyncError as exc:
-        return DoctorCheck("fleet.agent_rules", STATUS_FAIL, f"agent rules check failed: {exc.message}", detail={"code": exc.code})
+    try: payload, rc = rules_check_fn() if rules_check_fn is not None else agent_sync_rules.run_sync_rules(check=True, env=env, home=home, cwd=cwd)  # noqa: E701
+    except agent_sync_rules.AgentSyncError as exc: return DoctorCheck("fleet.agent_rules", STATUS_FAIL, f"agent rules check failed: {exc.message}", detail={"code": exc.code})  # noqa: E701
     rows, drifted = (rs := [r for r in payload.get("results", []) if isinstance(r, Mapping)]), [f"{r.get('tool')}:{r.get('scope')}" for r in rs if r.get("drifted")]
     if rc != agent_sync_rules.EXIT_OK or drifted:
         return DoctorCheck("fleet.agent_rules", STATUS_FAIL, f"local AI client rules drifted ({', '.join(drifted) or f'exit {rc}'})", detail={"drifted_count": int(payload.get("drifted_count", len(drifted))), "drifted": drifted}, remediation="Run `code-mower agent sync-rules` to update local AI client rules.")
@@ -411,12 +415,9 @@ def _check_runners(runners_host: str | None, *, target_ver: str, timeout: float,
     non_cli = [str(i) for i in issues if "differs from CLI version" not in str(i)]
     return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} reported {len(non_cli) or 1} issue(s)", detail={"host": host, "venv_version": venv_ver, "issues": non_cli or issues}) if (non_cli or (payload.get("healthy") is False and not issues)) else DoctorCheck("fleet.runners", STATUS_PASS, f"runner host {host} healthy at v{venv_ver} ({payload.get('runner_count', 0)} runner(s))", detail={"host": host, "venv_version": venv_ver, "runner_count": payload.get("runner_count", 0)})
 def _check_cloud_gate(cloud_gate_url: str | None, *, timeout: float, offline: bool, http_probe: HttpProbeFn) -> list[DoctorCheck]:
-    if not cloud_gate_url or offline:
-        return [DoctorCheck("fleet.cloud_gate", STATUS_SKIP, "skipped Hosted Cloud Gate probe in --offline mode" if (cloud_gate_url and offline) else "skipped (pass --cloud-gate-url to probe Hosted Cloud Gate)")]
-    try:
-        base_url = _validate_cloud_gate_url(cloud_gate_url)
-    except ValueError as exc:
-        return [DoctorCheck("fleet.cloud_gate", STATUS_FAIL, str(exc))]
+    if not cloud_gate_url or offline: return [DoctorCheck("fleet.cloud_gate", STATUS_SKIP, "skipped Hosted Cloud Gate probe in --offline mode" if (cloud_gate_url and offline) else "skipped (pass --cloud-gate-url to probe Hosted Cloud Gate)")]  # noqa: E701
+    try: base_url = _validate_cloud_gate_url(cloud_gate_url)  # noqa: E701
+    except ValueError as exc: return [DoctorCheck("fleet.cloud_gate", STATUS_FAIL, str(exc))]  # noqa: E701
     checks: list[DoctorCheck] = []
     for path in ("livez", "readyz"):
         code, body, err = http_probe(url := f"{base_url}/{path}", timeout)
