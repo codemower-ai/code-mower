@@ -135,6 +135,8 @@ class VendorFamiliesTests(unittest.TestCase):
         )
         with self.assertRaises(ContractError):
             audit_labeler_lib.lineage_identity({"builder_identity": {"labels": {"builder:bad": "claude code"}}})
+        mixed_legacy = audit_labeler_lib.lineage_identity({"builder_identity": {"labels": {"builder:grok-bot": " Grok-Bot "}}})
+        self.assertEqual(dict(mixed_legacy.labels), {"builder:grok-bot": "cursor"})
         raw_alias_id = Identity({
             "enabled": True, "require_verified_lineage": True,
             "labels": {"builder:grok-bot": "grok-bot"}, "authors": {"grok-bot[bot]": "grok-bot"},

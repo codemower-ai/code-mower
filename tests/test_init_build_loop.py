@@ -177,6 +177,11 @@ class InitBuildLoopTests(unittest.TestCase):
             code_mower_init._builder_label_aliases({"labels": {"builder:cursor": "codex", "builder:grok-build": "cursor"}}, "cursor"),
             ("builder:grok-build", "builder:grok-bot"),
         )
+        pr_rules = code_mower_init._agent_pr_label_rules(
+            {"builder_identity": {"branch_prefixes": {"cursor/": "cursor"}}},
+            {"labels": {"builder:cursor": "codex"}},
+        )
+        self.assertEqual(pr_rules[0]["builder_label"], "")
         self.assertEqual(lanes["cursor"]["dispatch_label"], "dispatched:cursor")
         self.assertEqual(
             lanes["cursor"]["dispatch_labels"],
