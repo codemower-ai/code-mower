@@ -3845,7 +3845,7 @@ jobs:
             self.assertEqual(rules_by_lane["cursor"]["builder_label"], "builder:cursor")
             self.assertEqual(
                 rules_by_lane["cursor"]["builder_labels"],
-                ["builder:cursor", "builder:grok-bot"],
+                ["builder:cursor", "builder:grok-bot", "builder:grok-build"],
             )
             self.assertIn("secrets.DISPATCH_TOKEN", agent_labeler)
             self.assertIn("--remove-label", agent_labeler)
@@ -3889,7 +3889,7 @@ jobs:
             self.assertEqual(fix_rules[0]["builder_label"], "builder:cursor")
             self.assertEqual(
                 fix_rules[0]["builder_labels"],
-                ["builder:cursor", "builder:grok-bot"],
+                ["builder:cursor", "builder:grok-bot", "builder:grok-build"],
             )
             self.assertIn("CODE_MOWER_FIX_ROUND:", fix_round)
             self.assertIn("secrets.DISPATCH_TOKEN", fix_round)

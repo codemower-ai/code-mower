@@ -166,8 +166,22 @@ class InitBuildLoopTests(unittest.TestCase):
         self.assertEqual(lanes["cursor"]["builder_label"], "builder:cursor")
         self.assertEqual(
             lanes["cursor"]["builder_labels"],
-            ["builder:cursor", "builder:grok-bot"],
+            ["builder:cursor", "builder:grok-bot", "builder:grok-build"],
         )
+        # Explicitly remapping builder:grok-build or builder:cursor keeps cursor from claiming another lane's label.
+        self.assertEqual(
+            code_mower_init._builder_label_aliases({"labels": {"builder:cursor": "cursor", "builder:grok-build": "codex"}}, "cursor"),
+            ("builder:cursor", "builder:grok-bot"),
+        )
+        self.assertEqual(
+            code_mower_init._builder_label_aliases({"labels": {"builder:cursor": "codex", "builder:grok-build": "cursor"}}, "cursor"),
+            ("builder:grok-build", "builder:grok-bot"),
+        )
+        pr_rules = code_mower_init._agent_pr_label_rules(
+            {"builder_identity": {"branch_prefixes": {"cursor/": "cursor"}}},
+            {"labels": {"builder:cursor": "codex"}},
+        )
+        self.assertEqual(pr_rules[0]["builder_label"], "")
         self.assertEqual(lanes["cursor"]["dispatch_label"], "dispatched:cursor")
         self.assertEqual(
             lanes["cursor"]["dispatch_labels"],
@@ -284,7 +298,7 @@ class InitBuildLoopTests(unittest.TestCase):
             # the execution allowlist remains codex|claude.
             self.assertIn("cursor/", runner_text)
             self.assertIn(
-                """provenance_labels_json='{"builder:antigravity":"antigravity","builder:claude":"claude","builder:codex":"codex","builder:cursor":"cursor","builder:devin":"devin","builder:grok-bot":"cursor"}'""",
+                """provenance_labels_json='{"builder:antigravity":"antigravity","builder:claude":"claude","builder:codex":"codex","builder:cursor":"cursor","builder:devin":"devin","builder:grok-bot":"cursor","builder:grok-build":"cursor"}'""",
                 runner_text,
             )
             self.assertIn(

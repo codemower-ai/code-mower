@@ -1500,7 +1500,8 @@ exit 0
         self.assertEqual(
             json.loads(provenance[len("provenance_labels_json="):].strip("'")),
             {"builder:antigravity": "antigravity", "builder:claude": "claude", "builder:codex": "codex",
-             "builder:cursor": "cursor", "builder:devin": "devin", "builder:grok-bot": "cursor"},
+             "builder:cursor": "cursor", "builder:devin": "devin", "builder:grok-bot": "cursor",
+             "builder:grok-build": "cursor"},
         )
         authors = next(row for row in text.splitlines() if row.startswith("builder_authors_json="))
         self.assertEqual(

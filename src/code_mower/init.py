@@ -127,7 +127,7 @@ BUILDER_ALIAS_TO_LANE = {
     "grok-bot": "cursor",
 }
 BUILDER_LEGACY_BUILDER_LABELS = {
-    "cursor": ("builder:grok-bot",),
+    "cursor": ("builder:grok-bot", "builder:grok-build"),
 }
 BUILDER_LEGACY_DISPATCH_LABELS = {
     "cursor": ("dispatched:grok-bot",),
@@ -1604,6 +1604,7 @@ def _audit_rearm_entries(
 
 def _builder_labels_by_lane(author_exclusion: Mapping[str, Any]) -> dict[str, str]:
     labels = _identity_section(author_exclusion, "labels")
+    labels_lower = {key.strip().lower(): val for key, val in labels.items()}
     out: dict[str, str] = {}
     labels_by_lane: dict[str, list[str]] = {}
     for label, lane in sorted(labels.items()):
@@ -1616,8 +1617,26 @@ def _builder_labels_by_lane(author_exclusion: Mapping[str, Any]) -> dict[str, st
             out[lane] = default_label
             continue
         custom_labels = [label for label in lane_labels if label not in legacy_labels]
-        out[lane] = custom_labels[0] if custom_labels else default_label
+        if custom_labels:
+            out[lane] = custom_labels[0]
+        elif labels_lower.get(default_label) in {None, lane}:
+            out[lane] = default_label
+        else:
+            out[lane] = lane_labels[0]
     return out
+
+
+def _primary_builder_label(
+    author_exclusion: Mapping[str, Any],
+    builder_lane: str,
+    *,
+    labels_by_lane: Mapping[str, str] | None = None,
+) -> str:
+    labels = _identity_section(author_exclusion, "labels")
+    labels_lower = {key.strip().lower(): val for key, val in labels.items()}
+    resolved_by_lane = labels_by_lane if labels_by_lane is not None else _builder_labels_by_lane(author_exclusion)
+    selected = resolved_by_lane.get(builder_lane) or f"builder:{builder_lane}"
+    return selected if labels_lower.get(selected.strip().lower()) in {None, builder_lane} else ""
 
 
 def _builder_label_aliases(
@@ -1625,10 +1644,8 @@ def _builder_label_aliases(
     builder_lane: str,
 ) -> tuple[str, ...]:
     labels = _identity_section(author_exclusion, "labels")
-    primary_label = _builder_labels_by_lane(author_exclusion).get(
-        builder_lane,
-        f"builder:{builder_lane}",
-    )
+    labels_lower = {key.strip().lower(): val for key, val in labels.items()}
+    primary_label = _primary_builder_label(author_exclusion, builder_lane)
     aliases = [
         primary_label,
         *(
@@ -1636,7 +1653,11 @@ def _builder_label_aliases(
             for label, lane in sorted(labels.items())
             if lane == builder_lane and label.startswith("builder:")
         ),
-        *BUILDER_LEGACY_BUILDER_LABELS.get(builder_lane, ()),
+        *(
+            label
+            for label in BUILDER_LEGACY_BUILDER_LABELS.get(builder_lane, ())
+            if labels_lower.get(label) in {None, builder_lane}
+        ),
     ]
     return tuple(dict.fromkeys(label for label in aliases if label))
 
@@ -1657,6 +1678,7 @@ def _builder_identity_rule_warnings(
     rules: Sequence[Mapping[str, Any]],
 ) -> tuple[str, ...]:
     labels = _identity_section(author_exclusion, "labels")
+    labels_lower = {key.strip().lower(): val for key, val in labels.items()}
     labels_by_lane: dict[str, list[str]] = {}
     for label, lane in sorted(labels.items()):
         if label.startswith("builder:"):
@@ -1669,7 +1691,11 @@ def _builder_identity_rule_warnings(
             label
             for label in (
                 primary_label,
-                *BUILDER_LEGACY_BUILDER_LABELS.get(lane, ()),
+                *(
+                    alias
+                    for alias in BUILDER_LEGACY_BUILDER_LABELS.get(lane, ())
+                    if labels_lower.get(alias) in {None, lane}
+                ),
             )
             if label
         }
@@ -1699,7 +1725,7 @@ def _agent_pr_label_rules(
     labels_by_lane = _builder_labels_by_lane(author_exclusion)
     rules_by_lane: dict[str, dict[str, Any]] = {}
     for prefix, lane in sorted(prefixes.items()):
-        label = labels_by_lane.get(lane) or f"builder:{lane}"
+        label = _primary_builder_label(author_exclusion, lane, labels_by_lane=labels_by_lane)
         rule = rules_by_lane.setdefault(
             lane,
             {
@@ -1777,7 +1803,7 @@ def _fix_round_rules(
     rules_by_lane: dict[str, dict[str, Any]] = {}
     for raw_lane, mention in sorted(mentions.items()):
         lane = _canonical_builder_lane(raw_lane)
-        label = labels_by_lane.get(lane) or f"builder:{lane}"
+        label = _primary_builder_label(author_exclusion, lane, labels_by_lane=labels_by_lane)
         rules_by_lane[lane] = (
             {
                 "builder_lane": lane,

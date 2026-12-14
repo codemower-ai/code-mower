@@ -1,12 +1,19 @@
-"""Regression tests for CODE_MOWER_BUILDER commit trailer parsing (#1229)."""
+"""Regression tests for CODE_MOWER_BUILDER commit trailers (#1229, #1247) and vendor families (#1291)."""
 from __future__ import annotations
 
 from pathlib import Path
 import unittest
 
-from code_mower.builder_lineage import ContractError, commit_builder_lanes, extract_commit_builder_trailers
+from code_mower import audit_labeler_lib, builder_lineage, clear_stale, preflight, vendor_families
+from code_mower.adapters.cursor_bugbot import CursorBugBotAdapter
+from code_mower.builder_lineage import (
+    Chain, ContractError, Episode, Identity, Target,
+    admit, commit_builder_lanes, extract_commit_builder_trailers, resolve,
+)
+from code_mower.provider_registry import REFERENCE_PROVIDERS
 
 ROOT = Path(__file__).resolve().parents[1]
+HEAD = "b" * 40
 
 
 class BuilderLineageTrailerTests(unittest.TestCase):
@@ -30,10 +37,15 @@ class BuilderLineageTrailerTests(unittest.TestCase):
                 self.assertEqual(extract_commit_builder_trailers(msg), ("devin",))
                 self.assertEqual(commit_builder_lanes([msg]), frozenset({"devin"}))
 
-    def test_separated_dual_builder_folded_and_empty_fail_closed(self) -> None:
+    def test_separated_dual_builder_custom_trailer_folded_and_empty_fail_closed(self) -> None:
         dual = "fix: handoff\n\nCODE_MOWER_BUILDER:codex\n\nCODE_MOWER_BUILDER:claude\n\nCo-Authored-By: Bot <b@example.invalid>"
         self.assertEqual(extract_commit_builder_trailers(dual), ("codex", "claude"))
         self.assertEqual(commit_builder_lanes([dual]), frozenset({"codex", "claude"}))
+
+        custom_trailer = "fix: ticket\n\nBody.\n\nTicket: PROJ-123\nCODE_MOWER_BUILDER:codex"
+        self.assertEqual(extract_commit_builder_trailers(custom_trailer), ("codex",))
+        mixed_footer = "docs: example\n\nCODE_MOWER_BUILDER:claude\n\nNote: prose\nCo-Authored-By: Bot <b@example.invalid>"
+        self.assertEqual(extract_commit_builder_trailers(mixed_footer), ())
 
         folded = "fix: folded\n\nCODE_MOWER_BUILDER:\n  devin\n\nCo-Authored-By: Devin AI <d@example.invalid>"
         self.assertEqual(extract_commit_builder_trailers(folded), ("devin",))
@@ -43,7 +55,7 @@ class BuilderLineageTrailerTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             commit_builder_lanes([empty_sep])
 
-    def test_non_trailer_body_mentions_rejected_and_mirror_identical(self) -> None:
+    def test_non_trailer_body_mentions_rejected_and_mirrors_identical(self) -> None:
         for msg in (
             "feat: notes\n\nCODE_MOWER_BUILDER:claude\n\nMore prose.\n\nCo-Authored-By: Bot <b@example.invalid>",
             "feat: example\n\nNote: see below\nCODE_MOWER_BUILDER:claude\n\nCo-Authored-By: Bot <b@example.invalid>",
@@ -52,10 +64,123 @@ class BuilderLineageTrailerTests(unittest.TestCase):
         ):
             with self.subTest(msg=msg):
                 self.assertEqual(extract_commit_builder_trailers(msg), ())
+        for rel in ("builder_lineage.py", "audit_labeler_lib.py"):
+            self.assertEqual(
+                (ROOT / "src/code_mower" / rel).read_bytes(),
+                (ROOT / "tools" / rel).read_bytes(),
+                msg=f"tools/{rel} mirror must match src/code_mower/{rel}",
+            )
+
+
+class VendorFamiliesTests(unittest.TestCase):
+    XAI_TOKENS = (
+        "cursor", "cursor_cloud_agent", "cursor_bugbot", "cursor-grok-bot",
+        "grok-bot", "grok-build", "grok", "grok_build", "xai",
+    )
+
+    def test_cursor_and_grok_build_unify_under_xai_across_registries(self) -> None:
+        for token in self.XAI_TOKENS:
+            with self.subTest(token=token):
+                self.assertEqual(vendor_families.resolve_vendor(token), ("cursor", "xai"))
+                self.assertEqual(preflight.normalize_builder_vendor(token)[1], "xai")
+                self.assertEqual(commit_builder_lanes([f"feat: x\n\nCODE_MOWER_BUILDER:{token}"]), frozenset({"cursor"}))
+                self.assertTrue(vendor_families.same_vendor_family(token, "grok_build"))
+                self.assertTrue(vendor_families.same_vendor_family(token, "cursor_bugbot"))
+                self.assertFalse(vendor_families.same_vendor_family(token, "codex"))
+                self.assertFalse(vendor_families.same_vendor_family(token, "claude"))
+
+        for lane_id in ("cursor_cloud_agent", "cursor_bugbot", "grok_build"):
+            lane = REFERENCE_PROVIDERS[lane_id]
+            self.assertEqual((lane.lane_id, lane.provider, lane.vendor_family), (lane_id, lane_id, "xai"))
+        cfg = REFERENCE_PROVIDERS["cursor_cloud_agent"].provider_config
+        self.assertTrue({"cursor[bot]", "grok-build[bot]"} <= set(cfg["bot_authors"]))
+        self.assertNotIn("grok-build", cfg["bot_authors"])
+        self.assertTrue({"@Build", "@cursor"} <= set(vendor_families.GROK_BUILD_FIX_ROUND_MENTIONS))
+        self.assertEqual(builder_lineage._VENDOR_FAMILIES, dict(vendor_families.VENDOR_FAMILIES))
+        self.assertEqual(builder_lineage._CANONICAL_LANES, dict(vendor_families.CANONICAL_LANES))
+        with self.assertRaises(preflight.PreflightError):
+            preflight.normalize_builder_vendor("greptile")
+
+    def test_cross_vendor_exclusion_blocks_cursor_and_grok_build_self_audit(self) -> None:
+        for legacy_cfg in (
+            {"labels": {"builder:cursor": "cursor"}, "authors": {"cursor[bot]": "cursor"},
+             "branch_prefixes": {"cursor/": "cursor"}, "trailers": {"CODE_MOWER_BUILDER:cursor": "cursor"}},
+            {"labels": {"builder:grok-bot": "grok-bot"}, "authors": {"grok-bot[bot]": "grok-bot"},
+             "branch_prefixes": {"grok-bot/": "grok-bot"}, "trailers": {"CODE_MOWER_BUILDER:grok-bot": "grok-bot"}},
+        ):
+            identity = audit_labeler_lib.lineage_identity({"merge_authority_excludes_author": True, "builder_identity": legacy_cfg})
+            for author, labels, branch, msgs in (
+                ("grok-build[bot]", [], "feat/work", ()),
+                ("human", ["builder:grok-build"], "feat/work", ()),
+                ("human", [], "grok-build/topic", ()),
+                ("human", [], "feat/work", ("feat: x\n\nCODE_MOWER_BUILDER:grok-build",)),
+            ):
+                dec = resolve(Chain.from_arrivals(Target("owner/repo", 7, branch, HEAD), []),
+                              identity, author, labels, commit_messages=msgs)
+                self.assertEqual((dec.status, dec.contributors), ("ready", ("cursor",)))
+                for blocked in ("cursor", "cursor_bugbot", "grok_build", "grok-build", "grok"):
+                    self.assertFalse(admit(dec, blocked))
+                self.assertTrue(admit(dec, "codex") and admit(dec, "claude"))
+
+        explicit = audit_labeler_lib.lineage_identity({
+            "merge_authority_excludes_author": True,
+            "builder_identity": {
+                "labels": {"builder:grok-build": "grok_build"}, "authors": {"grok-build[bot]": "grok_build"},
+                "branch_prefixes": {"grok-build/": "grok_build"}, "trailers": {"CODE_MOWER_BUILDER:grok-build": "grok_build"},
+            },
+        })
         self.assertEqual(
-            (ROOT / "src/code_mower/builder_lineage.py").read_bytes(),
-            (ROOT / "tools/builder_lineage.py").read_bytes(),
+            (dict(explicit.labels), dict(explicit.authors), dict(explicit.branch_prefixes), dict(explicit.trailers)),
+            ({"builder:grok-build": "grok_build"}, {"grok-build[bot]": "grok_build"}, {"grok-build/": "grok_build"}, {"grok-build": "grok_build"}),
         )
+        with self.assertRaises(ContractError):
+            audit_labeler_lib.lineage_identity({"builder_identity": {"labels": {"builder:bad": "claude code"}}})
+        mixed_legacy = audit_labeler_lib.lineage_identity({"builder_identity": {"labels": {"builder:grok-bot": " Grok-Bot "}}})
+        self.assertEqual(dict(mixed_legacy.labels), {"builder:grok-bot": "cursor"})
+        raw_alias_id = Identity({
+            "enabled": True, "require_verified_lineage": True,
+            "labels": {"builder:grok-bot": "grok-bot"}, "authors": {"grok-bot[bot]": "grok-bot"},
+            "branch_prefixes": {"grok-bot/": "grok-bot"},
+        })
+        raw_alias_dec = resolve(Chain.from_arrivals(Target("owner/repo", 8, "grok-build/topic", HEAD), []),
+                                raw_alias_id, "grok-build[bot]", ["builder:grok-build"])
+        self.assertEqual((raw_alias_dec.status, raw_alias_dec.current_writer, raw_alias_dec.contributors), ("ready", "cursor", ("grok-bot",)))
+        self.assertFalse(admit(raw_alias_dec, "cursor_bugbot") or admit(raw_alias_dec, "grok_build"))
+        self.assertTrue(admit(raw_alias_dec, "codex"))
+        floored = explicit.with_reviewer_floor("cursor", ("grok-build[bot]",))
+        self.assertEqual(dict(floored.authors)["grok-build[bot]"], "grok_build")
+        with self.assertRaises(ContractError):
+            explicit.with_reviewer_floor("claude", ("grok-build[bot]",))
+        tgt = Target("owner/repo", 9, "grok-build/topic", HEAD)
+        chain = Chain.from_arrivals(tgt, [Episode(1, "owner/repo", 9, "grok-build/topic", "grok_build", "grok_build", "a" * 40, HEAD, "completed", "creation")])
+        verified = resolve(chain, explicit, "grok-build[bot]", ["builder:grok-build"], commit_messages=("feat: x\n\nCODE_MOWER_BUILDER:grok-build",))
+        self.assertEqual((verified.status, verified.reason), ("ready", "verified_lineage"))
+        self.assertFalse(admit(verified, "cursor_bugbot") or admit(verified, "grok_build"))
+        self.assertTrue(admit(verified, "codex"))
+        # Distinct recorded transport IDs (e.g. cursor vs grok_build) still require explicit lineage.
+        distinct_chain = Chain.from_arrivals(tgt, [Episode(1, "owner/repo", 9, "grok-build/topic", "cursor", "cursor", "a" * 40, HEAD, "completed", "creation")])
+        self.assertEqual(resolve(distinct_chain, explicit, "grok-build[bot]", ["builder:grok-build"]).reason, "unrecorded_contributor")
+
+        cfg = {"enabled": True, "labels": {"builder:cursor": "cursor"}, "authors": {"cursor[bot]": "cursor"}}
+        self.assertIsNotNone(audit_labeler_lib.author_exclusion_reason(lane_name="grok_build", labels=["builder:cursor"], author="human", text="", config=cfg))
+        self.assertIsNotNone(audit_labeler_lib.author_exclusion_reason(lane_name="cursor_bugbot", labels=["builder:grok-build"], author="human", text="", config=cfg))
+        self.assertIsNotNone(audit_labeler_lib.author_exclusion_reason(lane_name="grok_build", labels=[], author="grok-build[bot]", text="", config=cfg))
+        self.assertIsNone(audit_labeler_lib.author_exclusion_reason(lane_name="codex", labels=["builder:grok-build"], author="human", text="", config=cfg))
+
+        reconciler_map = vendor_families.reconciler_lane_aliases(REFERENCE_PROVIDERS)
+        self.assertTrue(all(reconciler_map[a] == "cursor" for a in ("grok-build", "grok", "grok-bot", "cursor-bugbot", "cursor-cloud-agent")))
+        self.assertEqual(CursorBugBotAdapter().bot_usernames, frozenset(vendor_families.GROK_BUILD_BOT_AUTHORS))
+        self.assertTrue(vendor_families.same_vendor_family("antigravity", "gemini"))
+        gem_dec = resolve(Chain.from_arrivals(Target("owner/repo", 10, "feat/g", HEAD), []),
+                          Identity({"enabled": True, "labels": {"builder:gemini": "gemini"}}), "human", ["builder:gemini"])
+        self.assertFalse(admit(gem_dec, "antigravity"))
+        self.assertTrue(admit(gem_dec, "codex"))
+        excluded, reason = clear_stale._evaluate_lineage_exclusion(
+            lane_name="antigravity", repo="owner/repo", issue_number=10, current_head_sha=HEAD,
+            pr_author="human", pr_branch="feat/g", labels=["builder:gemini"], comments=(), commit_messages=(),
+            author_exclusion_config={"enabled": True, "labels": {"builder:gemini": "gemini"}}, lineage_authorities=(), reviewer_accounts=(),
+        )
+        self.assertTrue(excluded and "antigravity lane excluded" in (reason or ""))
 
 
 if __name__ == "__main__":

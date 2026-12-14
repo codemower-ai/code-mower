@@ -38,10 +38,10 @@ _STANDARD_GIT_TRAILER_KEYS = frozenset({
 })
 _BUILDER_TRAILER_ALIASES: dict[str, str | None] = {
     alias: lane for lane, aliases in (
-        ("codex", ("codex", "codex-cli", "codex-audit", "openai", "openai-codex", "gpt", "chatgpt")),
+        ("codex", ("codex", "codex-cli", "codex-audit", "codex-review", "openai", "openai-codex", "gpt", "chatgpt")),
         ("claude", ("claude", "claude-code", "claude-cli", "claude-audit", "claude-review", "anthropic")),
         ("cursor", ("cursor", "cursor-agent", "cursor-cloud-agent", "cursor-bugbot", "cursor-grok-bot",
-                    "grok", "grok-build", "grok-bot", "xai")),
+                    "grok", "grok-build", "grok-bot", "grok-cli", "grok-audit", "grok-build-audit", "xai")),
         ("antigravity", ("antigravity", "agy", "antigravity-cli", "antigravity-audit", "google")),
         ("gemini", ("gemini", "gemini-cli", "gemini-audit", "google-gemini")),
         ("devin", ("devin", "devin-cli", "devin-cloud", "devin-api-v3", "devin-audit", "cognition")),
@@ -51,6 +51,26 @@ _BUILDER_TRAILER_ALIASES: dict[str, str | None] = {
         (None, ("human", "operator")),
     ) for alias in aliases
 }
+_EXTRA_CANONICAL_LANES: dict[str, str] = {
+    "greptile": "greptile", "qodo": "qodo", "coderabbit": "coderabbit", "coderabbit-cli": "coderabbit",
+    "acp": "acp", "acp-bridge": "acp", "local-llm": "local-llm", "openai-compatible": "local-llm", "aider": "aider",
+}
+_CANONICAL_LANES: dict[str, str | None] = {**_BUILDER_TRAILER_ALIASES, **_EXTRA_CANONICAL_LANES}
+_LANE_TO_FAMILY: dict[str | None, str] = {
+    "codex": "openai", "claude": "anthropic", "cursor": "xai", "antigravity": "google", "gemini": "google",
+    "devin": "cognition", "muse": "muse", "hermes": "hermes", "gitar": "gitar", "greptile": "greptile",
+    "qodo": "qodo", "coderabbit": "coderabbit", "acp": "acp", "local-llm": "local", "aider": "aider", None: "human",
+}
+_VENDOR_FAMILIES: dict[str, str] = {alias: _LANE_TO_FAMILY[lane] for alias, lane in _CANONICAL_LANES.items()}
+
+
+def _canonical_lane(lane: str) -> str:
+    mapped = _CANONICAL_LANES.get(re.sub(r"[\s_]+", "-", lane.strip().lower()))
+    return mapped if mapped is not None else lane
+
+
+def _vendor_family(lane: str) -> str | None:
+    return _VENDOR_FAMILIES.get(re.sub(r"[\s_]+", "-", lane.strip().lower()))
 
 
 class ContractError(ValueError):
@@ -297,6 +317,8 @@ class Identity:
             for key in keys:
                 previous = value[section].get(key)
                 if previous is not None and previous != lane:
+                    if _canonical_lane(previous) == _canonical_lane(lane):
+                        continue
                     raise ContractError("own-reviewer floor cannot remap a declared identity")
                 value[section][key] = lane
         return Identity(value)
@@ -626,11 +648,24 @@ def _signals(identity: Identity, author: object, labels: object, branch: object,
     if not identity.enabled:
         return set(), None
     label_map, author_map, trailer_map = dict(identity.labels), dict(identity.authors), dict(identity.trailers)
+    for target_map, sources, alias_key in (
+        (label_map, ("builder:cursor", "builder:grok-bot"), "builder:grok-build"),
+        (author_map, ("cursor[bot]", "grok-bot[bot]"), "grok-build[bot]"),
+    ):
+        for src in sources:
+            if (v := target_map.get(src)) and _canonical_lane(v) == "cursor":
+                target_map.setdefault(alias_key, v)
+                break
     lanes = {label_map[label] for label in label_keys if label in label_map}
     if account in author_map:
         lanes.add(author_map[account])
     lanes.update(commit_builder_lanes(messages, trailer_map=trailer_map))
-    prefixes = [(prefix, lane) for prefix, lane in identity.branch_prefixes
+    prefix_map = dict(identity.branch_prefixes)
+    for src in ("cursor/", "grok-bot/"):
+        if (v := prefix_map.get(src)) and _canonical_lane(v) == "cursor":
+            prefix_map.setdefault("grok-build/", v)
+            break
+    prefixes = [(prefix, lane) for prefix, lane in prefix_map.items()
                 if branch.lower().startswith(prefix)] if identity.require_verified_lineage else []
     branch_lane = max(prefixes, key=lambda item: len(item[0]))[1] if prefixes else None
     return lanes, branch_lane
@@ -643,10 +678,11 @@ def _identity_decision(target: Target | None, identity: Identity, author: object
                                   commit_messages=commit_messages)
     if branch_lane:
         lanes.add(branch_lane)
-    if len(lanes) > 1:
+    canonical_lanes = {_canonical_lane(lane) for lane in lanes}
+    if len(canonical_lanes) > 1:
         return _decision(target, lanes, None, "conflict", "identity_branch_conflict",
                          "Provide verified recorded lineage or correct identity metadata.")
-    writer = next(iter(lanes), None)
+    writer = next(iter(canonical_lanes), None)
     return _decision(target, lanes, writer, "ready", "identity_matched" if writer else "no_identity")
 
 
@@ -681,8 +717,14 @@ def resolve(chain: Chain, identity: Identity, author: object, labels: object,
 
 
 def admit(lineage: Lineage, reviewer: object) -> bool:
-    """Only a ready full decision permits a reviewer outside all contributors."""
+    """Only a ready full decision permits a reviewer outside all contributor families."""
     lane = _lane(reviewer)
     if not isinstance(lineage, Lineage):
         raise ContractError("admission requires a resolved Lineage decision")
-    return lineage.status == "ready" and lane not in lineage.contributors
+    if lineage.status != "ready" or lane in lineage.contributors:
+        return False
+    reviewer_family = _vendor_family(lane)
+    if reviewer_family is not None and reviewer_family != "human":
+        if any(_vendor_family(contributor) == reviewer_family for contributor in lineage.contributors):
+            return False
+    return True

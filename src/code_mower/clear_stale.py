@@ -183,7 +183,7 @@ class StaleClearResult:
 
 
 def _normalize_lane_name(lane_name: str) -> str:
-    return _LANE_ALIASES.get(lane_name.strip().lower(), lane_name.strip().lower())
+    return str(_lib._canonical_author_lane(lane_name))
 
 
 def _normalize_trailer_map(raw_trailers: Any) -> dict[str, str]:
@@ -386,7 +386,7 @@ def _evaluate_lineage_exclusion(
         return False, f"lineage contract error ({exc})"
     if _lib.lineage_core.admit(decision, lane):
         return False, None
-    if lane in decision.contributors:
+    if any(_lib._same_vendor_family(lane, contributor) for contributor in decision.contributors):
         return True, f"{lane} lane excluded for builder-authored PR ({decision.reason})"
     if decision.status == "waiting" and decision.reason == "lineage_head_pending":
         return False, None

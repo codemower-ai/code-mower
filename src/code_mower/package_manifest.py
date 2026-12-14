@@ -31,6 +31,7 @@ PACKAGE_FILES = (
     ("tools/audit_publication.py", "tools/audit_publication.py", "core"),
     ("src/code_mower/builder_lineage.py", "src/code_mower/builder_lineage.py", "core"),
     ("tools/builder_lineage.py", "tools/builder_lineage.py", "core"),
+    ("src/code_mower/vendor_families.py", "src/code_mower/vendor_families.py", "core"),
     ("LICENSE", "LICENSE", "package"),
     ("NOTICE", "NOTICE", "package"),
     ("src/code_mower/agent_rules.py", "src/code_mower/agent_rules.py", "core"),

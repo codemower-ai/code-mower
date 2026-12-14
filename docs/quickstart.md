@@ -63,7 +63,8 @@ exec "$SHELL" -l
 ```
 
 For the reference multi-agent adoption loop, the agent hosting the session is
-the default orchestrator. Codex, Claude Code, and Cursor are qualified session
+the default orchestrator. Codex, Claude Code, and Grok Build (formerly Cursor;
+legacy `cursor*` identifiers remain permanently supported) are qualified session
 hosts; the default builder and peer-review pair remains Claude Code plus Codex.
 Other providers are opt-in selections through `init --interactive` or
 `init --with`, and retain their existing calibration and promotion
@@ -180,9 +181,10 @@ has access to the target repo, then set `CLAUDE_AUDIT_BOT_AUTHORS` and
 
 Why this is required: comments, labels, and mentions posted by the built-in
 `GITHUB_TOKEN` are bot-authored. GitHub does not trigger downstream workflows
-from those events, and tools such as Cursor ignore bot-authored `@cursor`
-mentions. Code Mower uses the human-owned token for generated agent PR labels,
-fix-round comments, and audit rearming so the automation actually fires.
+from those events, and tools such as Grok Build (formerly Cursor) ignore
+bot-authored `@Build` / `@cursor` mentions. Code Mower uses the human-owned
+token for generated agent PR labels, fix-round comments, and audit rearming so
+the automation actually fires.
 
 Keep these per-lane names only as compatibility fallbacks when an existing
 install already uses separate credentials:
@@ -667,7 +669,7 @@ Read in this order when moving from a first reviewer gate to a real build loop:
 - [Orchestrator Prompt Pack](orchestrator-prompt-pack.md)
 - [Quickstart Reference](quickstart.md)
 - [Planning And Work Orders](planning-work-orders.md)
-- [Builder Providers: Grok And Cursor](builders-grok-cursor.md)
+- [Builder Providers: Grok Build (formerly Cursor)](builders-grok-cursor.md)
 - [Self-Hosted Mac Runner](self-hosted-mac-runner.md)
 - [Build Loop Operations](build-loop.md)
 - [Local Audit Runner](local-audit-runner.md)

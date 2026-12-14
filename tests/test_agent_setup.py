@@ -128,7 +128,7 @@ class AgentSetupTests(unittest.TestCase):
             rc_txt, txt_out, _ = _run_agent(["status"], env=env)
             self.assertEqual((rc_txt, "Builder: codex (source: config)" in txt_out, "Commit trailer: CODE_MOWER_BUILDER:codex" in txt_out), (0, True, True))
 
-            # `grok-build` preserves `("grok-bot", "xai")` across setup/agent.json/status/preflight while legacy `grok-bot` stays `cursor`.
+            # `grok-build` and legacy `grok-bot` both unify under vendor family `"xai"` while preserving distinct provider IDs.
             grok_env = {"CODE_MOWER_CONFIG_DIR": str(tmp_path / "cfg-grok")}
             grok_repo = _init_repo(tmp_path / "grok-repo")
             grok_setup = agent_setup.run_agent_setup(builder="grok-build", env=grok_env)
@@ -139,7 +139,7 @@ class AgentSetupTests(unittest.TestCase):
             legacy_id = preflight.resolve_builder_identities(repo_root=grok_repo, builder="grok-bot", env={})
             self.assertEqual((grok_setup["builder"], grok_status["builder"], grok_saved), ("grok-build", "grok-build", "grok-build"))
             self.assertEqual((grok_cfg_id[:2], grok_cfg_id[2]), (grok_flag_id[:2], "config"))
-            self.assertEqual((grok_cfg_id[:2], legacy_id[:2]), ((("grok-bot",), ("xai",)), (("cursor",), ("cursor",))))
+            self.assertEqual((grok_cfg_id[:2], legacy_id[:2]), ((("grok-build",), ("xai",)), (("cursor",), ("xai",))))
 
             # Non-directory config parent, unresolvable ~user expanduser(), and os.lstat PermissionError return structured CONFIG_ERROR JSON.
             blocker = tmp_path / "not-a-dir"
