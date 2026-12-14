@@ -18,7 +18,7 @@ import tempfile
 import time
 import xml.parsers.expat
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -704,22 +704,18 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
         return min(cap, rem)
 
     if not dry_run:
-        return _run_locked_venv_upgrade(resolved_venv, _rem_timeout, lambda: _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout), readonly_fallback=lambda: _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout))
+        return _run_locked_venv_upgrade(resolved_venv, _rem_timeout, lambda: _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout))
     return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
 
 
-def _run_locked_venv_upgrade(resolved_venv: Path, rem_timeout: Callable[[float], float], fn: Callable[[], dict[str, Any]], *, readonly_fallback: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-    try:
-        with file_locks.exclusive_file_lock(resolved_venv / ".code-mower-upgrade.lock", timeout_seconds=rem_timeout(UPGRADE_TIMEOUT)):
-            return fn()
-    except (file_locks.FileLockError, OSError) as exc:
-        if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
-            ro = readonly_fallback()
-            if ro.get("ok") is True and ro.get("update_available") is False:
-                return {**ro, "dry_run": False, "status": "up_to_date", "after_version": ro.get("before_version"), "command": None, "commands": []}
-            if ro.get("ok") is False and ro.get("status") in {"ahead_of_target", "probe_failed"} and ro.get("update_available") is not True:
-                return {**ro, "dry_run": False}
-        raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
+def _run_locked_venv_upgrade(resolved_venv: Path, rem_timeout: Callable[[float], float], fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    with ExitStack() as lock_stack:
+        try:
+            lock_stack.enter_context(file_locks.exclusive_file_lock(resolved_venv / ".code-mower-upgrade.lock", timeout_seconds=rem_timeout(UPGRADE_TIMEOUT)))
+        except (file_locks.FileLockError, OSError) as exc:
+            if not (isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}):
+                raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
+        return fn()
 
 
 def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | None, dry_run: bool, allow_downgrade: bool, affected: list[str], target_pys: list[Path], runner: RunFn, env_map: Mapping[str, str], _rem_timeout: Callable[[float], float]) -> dict[str, Any]:

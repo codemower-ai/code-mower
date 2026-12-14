@@ -534,9 +534,9 @@ def _run_runners_host_stage(*, host: str, target: str, check: bool, dry_run: boo
             if st.get("ok") is not True:
                 return {"ok": False, "status": str(st.get("status") or "error"), "host": st.get("host") or host, "target": target, "dry_run": dry_run, "error": str(st.get("error") or f"remote runner status failed on {host}")}
             r_list = [r for r in (st.get("runners") or ()) if isinstance(r, Mapping) and r.get("code_mower_runner", True) and not r.get("uses_different_venv")]
-            vers = (st.get("venv_version"), *(r.get("venv_version") for r in r_list))
+            vers = (st.get("venv_version"), *(r["venv_version"] for r in r_list if "venv_version" in r))
             try:
-                if any(r.get("invalid_code_mower_python") or r.get("env_read_error") for r in r_list) or any(not isinstance(v, str) or not v for v in vers):
+                if any(r.get("invalid_code_mower_python") or r.get("env_read_error") or ("venv_version" not in r and (r.get("venv_path") or r.get("venv_paths") or r.get("python_path"))) for r in r_list) or any(not isinstance(v, str) or not v for v in vers):
                     raise ValueError(f"remote runner status on {host} was inconclusive; unable to verify pinned version {eff_target}")
                 remote_avail = any(pv != tgt_v for pv in [_parse_version(v) for v in vers])
             except ValueError as exc:
