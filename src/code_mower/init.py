@@ -1625,9 +1625,10 @@ def _builder_label_aliases(
     builder_lane: str,
 ) -> tuple[str, ...]:
     labels = _identity_section(author_exclusion, "labels")
-    primary_label = _builder_labels_by_lane(author_exclusion).get(
-        builder_lane,
-        f"builder:{builder_lane}",
+    labels_lower = {key.strip().lower(): val for key, val in labels.items()}
+    default_primary = f"builder:{builder_lane}"
+    primary_label = _builder_labels_by_lane(author_exclusion).get(builder_lane) or (
+        default_primary if labels_lower.get(default_primary) in {None, builder_lane} else ""
     )
     aliases = [
         primary_label,
@@ -1636,7 +1637,11 @@ def _builder_label_aliases(
             for label, lane in sorted(labels.items())
             if lane == builder_lane and label.startswith("builder:")
         ),
-        *BUILDER_LEGACY_BUILDER_LABELS.get(builder_lane, ()),
+        *(
+            label
+            for label in BUILDER_LEGACY_BUILDER_LABELS.get(builder_lane, ())
+            if labels_lower.get(label) in {None, builder_lane}
+        ),
     ]
     return tuple(dict.fromkeys(label for label in aliases if label))
 
@@ -1657,6 +1662,7 @@ def _builder_identity_rule_warnings(
     rules: Sequence[Mapping[str, Any]],
 ) -> tuple[str, ...]:
     labels = _identity_section(author_exclusion, "labels")
+    labels_lower = {key.strip().lower(): val for key, val in labels.items()}
     labels_by_lane: dict[str, list[str]] = {}
     for label, lane in sorted(labels.items()):
         if label.startswith("builder:"):
@@ -1669,7 +1675,11 @@ def _builder_identity_rule_warnings(
             label
             for label in (
                 primary_label,
-                *BUILDER_LEGACY_BUILDER_LABELS.get(lane, ()),
+                *(
+                    alias
+                    for alias in BUILDER_LEGACY_BUILDER_LABELS.get(lane, ())
+                    if labels_lower.get(alias) in {None, lane}
+                ),
             )
             if label
         }

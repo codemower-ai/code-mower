@@ -168,6 +168,11 @@ class InitBuildLoopTests(unittest.TestCase):
             lanes["cursor"]["builder_labels"],
             ["builder:cursor", "builder:grok-bot", "builder:grok-build"],
         )
+        # Explicitly remapping builder:grok-build to another lane keeps cursor from claiming it.
+        self.assertEqual(
+            code_mower_init._builder_label_aliases({"labels": {"builder:cursor": "cursor", "builder:grok-build": "codex"}}, "cursor"),
+            ("builder:cursor", "builder:grok-bot"),
+        )
         self.assertEqual(lanes["cursor"]["dispatch_label"], "dispatched:cursor")
         self.assertEqual(
             lanes["cursor"]["dispatch_labels"],
