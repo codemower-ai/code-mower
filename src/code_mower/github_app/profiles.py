@@ -14,6 +14,7 @@ All profiles honor ``docs/operator-contract-v1.md`` (#1101) and ADR #1146
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -21,6 +22,12 @@ from typing import Any
 
 
 GATE_STATUS_CONTEXT = "code-mower/gate"
+GATE_SHADOW_STATUS_CONTEXT = "code-mower/gate-shadow"
+ALLOWED_GATE_STATUS_CONTEXTS: frozenset[str] = frozenset(
+    {GATE_STATUS_CONTEXT, GATE_SHADOW_STATUS_CONTEXT}
+)
+REPO_PUBLISH_MODES: frozenset[str] = frozenset({"shadow", "active"})
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
 # Operations unconditionally denied by docs/operator-contract-v1.md (#1101).
 DENIED_OPERATIONS: frozenset[str] = frozenset(
@@ -62,10 +69,11 @@ FORBIDDEN_PERMISSIONS: frozenset[str] = frozenset(
 DB_FREE_POST_BOUNDED_STATUS_ADDENDUM: Mapping[str, Any] = MappingProxyType(
     {
         "schema": "code_mower.operatorAddendum.v1",
-        "addendum_version": "1.7-db-free-post-bounded-status",
+        "addendum_version": "1.14-db-free-post-bounded-status",
         "parent_contract": "code_mower.operatorPolicy.v1",
         "adr_reference": "docs/adr-1096-operator-rescope.md",
         "exempted_mutations": ("post_bounded_status",),
+        "allowed_status_contexts": (GATE_STATUS_CONTEXT, GATE_SHADOW_STATUS_CONTEXT),
         "idempotency_key_fields": ("repo_id", "pr_number", "head_sha", "context"),
         "skip_unchanged_status": True,
         "contents_permission": "none",
@@ -210,8 +218,8 @@ PROFILE_ACTIVE = PermissionProfile(
     allowed_mutations=frozenset({"post_bounded_status"}),
     allows_merge=False,
     description=(
-        "Narrow bounded status publication (code-mower/gate commit status via "
-        "post_bounded_status under ADR #1146 addendum). Never requests contents "
+        "Narrow bounded status publication (code-mower/gate or optional code-mower/gate-shadow "
+        "commit status via post_bounded_status under ADR #1146 addendum). Never requests contents "
         "access and never holds merge authority."
     ),
 )
@@ -234,6 +242,64 @@ def get_profile(name: str) -> PermissionProfile:
             f"unknown GitHub App profile {name!r}; expected one of: {valid}"
         )
     return PROFILES[normalized]
+
+
+def validate_shadow_status_context(context: str | None) -> str | None:
+    cleaned = str(context or "").strip()
+    if not cleaned:
+        return None
+    if cleaned not in ALLOWED_GATE_STATUS_CONTEXTS or cleaned == GATE_STATUS_CONTEXT:
+        raise PermissionProfileError(f"shadow status context must be {GATE_SHADOW_STATUS_CONTEXT!r}, got {context!r}")
+    return cleaned
+
+
+def parse_repo_allowlist_modes(
+    raw_allowlist: str, *, profile: PermissionProfile,
+    active_repos_csv: str | None = None, shadow_context: str | None = None,
+) -> tuple[tuple[str, ...], dict[str, str], str | None]:
+    """Parse ``owner/repo[:shadow|:active]`` allowlist and per-repo active opt-in."""
+    validated_shadow_ctx = validate_shadow_status_context(shadow_context)
+    ordered_repos: list[str] = []
+    explicit_modes: dict[str, str | None] = {}
+    has_explicit_modes = False
+    for raw_item in str(raw_allowlist or "").split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if ":" in item:
+            parts = item.split(":")
+            if len(parts) != 2 or parts[1].strip().lower() not in REPO_PUBLISH_MODES:
+                raise PermissionProfileError(f"invalid repository mode entry: {item!r}")
+            slug, mode, has_explicit_modes = parts[0].strip().lower(), parts[1].strip().lower(), True
+        else:
+            slug, mode = item.lower(), None
+        if not _REPO_SLUG_RE.match(slug):
+            raise PermissionProfileError(f"invalid repository slug: {raw_item.strip()!r}")
+        if slug in explicit_modes:
+            prev = explicit_modes[slug]
+            if prev is not None and mode is not None and prev != mode:
+                raise PermissionProfileError(f"conflicting publish modes for {slug!r}")
+            explicit_modes[slug] = prev or mode
+        else:
+            ordered_repos.append(slug)
+            explicit_modes[slug] = mode
+    active_set: set[str] = set()
+    for raw_active in str(active_repos_csv or "").split(","):
+        active_slug = raw_active.strip().lower()
+        if not active_slug:
+            continue
+        if not _REPO_SLUG_RE.match(active_slug) or active_slug not in explicit_modes:
+            raise PermissionProfileError(f"active repository {active_slug!r} is invalid or outside allowlist")
+        if explicit_modes[active_slug] == "shadow":
+            raise PermissionProfileError(f"repository {active_slug!r} conflicts (:shadow vs active)")
+        active_set.add(active_slug)
+    default_mode = "shadow" if (has_explicit_modes or active_repos_csv is not None) else profile.name
+    repo_modes = {s: ("active" if s in active_set else (explicit_modes[s] or default_mode)) for s in ordered_repos}
+    if not profile.mutations_enabled and (validated_shadow_ctx is not None or any(m == "active" for m in repo_modes.values())):
+        raise PermissionProfileError("active per-repo mode or shadow publish context requires profile 'active'")
+    if validated_shadow_ctx is not None and ordered_repos and not any(m == "shadow" for m in repo_modes.values()):
+        raise PermissionProfileError("shadow publish context requires explicit per-repo shadow mode (set CODE_MOWER_GITHUB_APP_ACTIVE_REPOS or :shadow)")
+    return tuple(ordered_repos), repo_modes, validated_shadow_ctx
 
 
 @dataclass(frozen=True)

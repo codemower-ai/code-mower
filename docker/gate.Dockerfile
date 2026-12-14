@@ -44,7 +44,7 @@ WORKDIR /
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["python", "-m", "code_mower.github_app", "healthcheck"]
+    CMD ["python", "-m", "code_mower.github_app", "healthcheck", "--endpoint", "/livez"]
 
 ENTRYPOINT ["python", "-m", "code_mower.github_app"]
 CMD ["serve"]

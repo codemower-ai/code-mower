@@ -41,7 +41,13 @@ from .auth import (
     RepositoryNotAllowedError,
     _open_no_redirect,
 )
-from .profiles import GATE_STATUS_CONTEXT, PermissionProfile, PermissionProfileError
+from .profiles import (
+    ALLOWED_GATE_STATUS_CONTEXTS,
+    GATE_STATUS_CONTEXT,
+    PermissionProfile,
+    PermissionProfileError,
+    validate_shadow_status_context,
+)
 
 MAX_API_RESPONSE_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_ETAG_ENTRIES = 4096
@@ -333,10 +339,29 @@ class GitHubAppClient:
         timeout_seconds: float = 30.0,
         actions_read_enabled: bool | None = None,
         status_creator_login: str | None = None,
+        shadow_status_context: str | None = None,
+        repo_status_contexts: Mapping[str, str | None] | None = None,
     ) -> None:
         self._token_provider = token_provider
         self._allowlist = allowlist or token_provider.config.repository_allowlist
         self._profile = profile or token_provider.config.profile
+        validated_shadow = validate_shadow_status_context(shadow_status_context)
+        self._allowed_status_contexts: frozenset[str] = (
+            frozenset({GATE_STATUS_CONTEXT, validated_shadow}) if validated_shadow is not None else frozenset({GATE_STATUS_CONTEXT})
+        )
+        self._repo_status_contexts: dict[str, str | None] | None = None
+        if repo_status_contexts is not None:
+            normalized_map: dict[str, str | None] = {}
+            for raw_repo, raw_ctx in repo_status_contexts.items():
+                slug_key = self._allowlist.assert_allowed(raw_repo)
+                if raw_ctx is not None:
+                    ctx_val = str(raw_ctx).strip()
+                    if ctx_val not in self._allowed_status_contexts or ctx_val not in ALLOWED_GATE_STATUS_CONTEXTS:
+                        raise PermissionProfileError(f"forbidden status context {raw_ctx!r} for {slug_key!r}")
+                    normalized_map[slug_key] = ctx_val
+                else:
+                    normalized_map[slug_key] = None
+            self._repo_status_contexts = normalized_map
         self._actions_read_enabled = (
             token_provider.config.allow_actions_read
             if actions_read_enabled is None
@@ -564,10 +589,18 @@ class GitHubAppClient:
                     "is permitted under ADR #1146"
                 )
             self._profile.assert_mutation_allowed("post_bounded_status")
-            if not isinstance(body, Mapping) or str(body.get("context") or "").strip() != GATE_STATUS_CONTEXT:
+            posted_context = str(body.get("context") or "").strip() if isinstance(body, Mapping) else ""
+            if posted_context not in self._allowed_status_contexts or posted_context not in ALLOWED_GATE_STATUS_CONTEXTS:
+                allowed = ", ".join(sorted(self._allowed_status_contexts))
                 raise PermissionProfileError(
-                    f"POST {path!r} must publish strictly context={GATE_STATUS_CONTEXT!r}"
+                    f"POST {path!r} must publish strictly an allowed context ({allowed})"
                 )
+            if self._repo_status_contexts is not None:
+                expected_repo_ctx = self._repo_status_contexts.get(f"{owner}/{repo_name}".lower())
+                if expected_repo_ctx is None or posted_context != expected_repo_ctx:
+                    raise PermissionProfileError(
+                        f"POST {path!r} context {posted_context!r} violates single-writer policy for {owner}/{repo_name}"
+                    )
             return
         raise PermissionProfileError(
             f"HTTP method {upper_method!r} on {path!r} is forbidden by GitHub App policy"
@@ -1185,6 +1218,25 @@ class GitHubAppClient:
             )
         return reviews
 
+    def list_issue_timeline(
+        self, repo: str, pr_number: int, *, per_page: int = 100, max_pages: int = 20
+    ) -> list[dict[str, Any]]:
+        """List PR/issue timeline events with fail-closed pagination truncation detection."""
+        if type(pr_number) is not int or pr_number <= 0:
+            raise ValueError(f"pr_number must be a positive integer: {pr_number!r}")
+        prefix = self._repo_prefix(repo)
+        events: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            path = f"{prefix}/issues/{pr_number}/timeline?per_page={per_page}&page={page}"
+            resp = self.request("GET", path)
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, "issue timeline response was not a JSON array")
+            events.extend(item for item in resp.payload if isinstance(item, dict))
+            has_more = True if resp.has_next_page else (False if resp.has_link_header else len(resp.payload) >= per_page)
+            if not has_more:
+                return events
+        raise GitHubAPIError("GET", f"{prefix}/issues/{pr_number}/timeline", 502, f"issue timeline exceeded max_pages={max_pages}")
+
     def get_workflow_run(
         self,
         repo: str,
@@ -1295,11 +1347,18 @@ class GitHubAppClient:
             raise ValueError(f"invalid commit status state: {state!r}")
         bounded_description = str(description or "").strip()[:_MAX_DESCRIPTION_CHARS]
         cleaned_context = str(context or "").strip()
-        if cleaned_context != GATE_STATUS_CONTEXT:
+        if cleaned_context not in self._allowed_status_contexts or cleaned_context not in ALLOWED_GATE_STATUS_CONTEXTS:
+            allowed = ", ".join(sorted(self._allowed_status_contexts))
             raise PermissionProfileError(
                 f"commit status context {context!r} is forbidden; "
-                f"ADR #1146 authorizes only {GATE_STATUS_CONTEXT!r}"
+                f"ADR #1146 authorizes only: {allowed}"
             )
+        if self._repo_status_contexts is not None:
+            expected_repo_ctx = self._repo_status_contexts.get(slug)
+            if expected_repo_ctx is None or cleaned_context != expected_repo_ctx:
+                raise PermissionProfileError(
+                    f"commit status context {cleaned_context!r} violates single-writer policy for {slug}"
+                )
 
         latest_matching = self.find_latest_commit_status_for_context(
             slug, head_sha, cleaned_context
