@@ -39,6 +39,7 @@ from .github_human_token import (
 from .github_provider import check_private_repo_provider_surface
 from .github_repo import (
     check_commit_statuses_read,
+    check_gate_dual_writer,
     check_repo_auto_merge,
     check_repo_metadata,
     check_repo_permissions,
@@ -328,6 +329,8 @@ def check_github_setup(
                 check_trusted_bot_authors_human_owner(gh_path=gh_path, slug=slug, repo_payload=metadata.payload, config=config, http_timeout=http_timeout),
             ]
         )
+        if adoption:
+            checks.append(check_gate_dual_writer(gh_path=gh_path, slug=slug, default_branch=metadata.default_branch, config=config, http_timeout=http_timeout, repo_root=target_repo_root))
         checks.append(
             check_human_automation_token(
                 gh_path=gh_path,

@@ -3,6 +3,7 @@ import json
 from contextlib import redirect_stdout
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -21,7 +22,7 @@ from code_mower.doctor_checks.github_human_token import (
     check_human_automation_token,
     probe_github_app_secrets,
 )
-from code_mower.doctor_checks.github_repo import GitHubRepoMetadata, check_commit_statuses_read
+from code_mower.doctor_checks.github_repo import GitHubRepoMetadata, check_commit_statuses_read, check_gate_dual_writer
 from code_mower.doctor_checks.github_trusted_authors import check_trusted_bot_authors_human_owner
 from code_mower.doctor_checks.output import render_doctor_summary, render_doctor_text
 from code_mower.doctor_checks.share_safe import doctor_report_payload, share_safe_doctor_report
@@ -281,7 +282,7 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         dummy = doctor.DoctorCheck(name="github.dummy", status="pass", message="ok")
         with (
             mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
-            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_gate_automerge_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={"app_id_present": True, "private_key_present": True, "configured": True})),
+            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_gate_automerge_token=mock.Mock(return_value=dummy), check_gate_dual_writer=mock.Mock(return_value=doctor.DoctorCheck(name="github.gate.single_writer", status="pass", message="ok")), probe_github_app_secrets=mock.Mock(return_value={"app_id_present": True, "private_key_present": True, "configured": True})),
             mock.patch("code_mower.doctor_checks.github_repo._github_api_json", return_value=(None, {"http_status": 403, "http_403_reason": "token_scope"})),
             mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"checks": [{"context": "code-mower/gate", "app_id": 15368}]}}, {})),
             mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})),
@@ -296,7 +297,7 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         # Explicit gate_app_id elevates app_id=15368 to hard FAIL; invalid gate_app_id or missing metadata aborts repair.
         with (
             mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
-            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
+            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_gate_dual_writer=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
             mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"checks": [{"context": "code-mower/gate", "app_id": 15368}]}}, {})),
         ):
             explicit_fail = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "alice/repo", "default_branch": "main"}], "owner_surface": {"gate_app_id": 6160505}}, lanes=[], http_timeout=1, adoption=True)}
@@ -304,7 +305,7 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         # --adoption --fix-branch-protection --dry-run without App secrets or gate_app_id does not falsely claim github_app_deadlock.
         with (
             mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
-            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
+            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_gate_dual_writer=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
             mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"strict": True, "checks": [{"context": "code-mower/gate", "app_id": 15368}]}}, {})),
         ):
             no_app_dry = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "alice/repo", "default_branch": "main"}]}, lanes=[], http_timeout=1, adoption=True, fix_branch_protection=True, fix_branch_protection_dry_run=True)}
@@ -314,7 +315,7 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         for bad_id in ("not-an-id", 15368, 0, True):
             with (
                 mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
-                mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
+                mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_gate_dual_writer=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
                 mock.patch("code_mower.doctor_checks.github.check_branch_protection") as aborted_bp,
             ):
                 bad = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "alice/repo", "default_branch": "main"}], "owner_surface": {"gate_app_id": bad_id}}, lanes=[], http_timeout=1, fix_branch_protection=True)}
@@ -402,6 +403,36 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.assertEqual(retargeted["owner_surface"]["dispatch_token_env"], "DISPATCH_TOKEN")
         declared = config_with_repository_target(scoped_cfg, "alice/repo")
         self.assertEqual((declared["owner_surface"]["gate_app_id"], declared["owner_surface"]["owner_login"]), (999, "alice"))
+
+    def test_check_gate_dual_writer_adoption_failures_and_passes(self) -> None:
+        sha1, sha2 = "a" * 40, "b" * 40
+        def _st(login: str, *, ctx: str = "code-mower/gate", target_url: str = "", created_at: str | None = None) -> dict:
+            return {"context": ctx, "target_url": target_url, "creator": {"login": login, "type": "Bot"}, **({"created_at": created_at} if created_at else {})}
+        def _run(var_ret: object, list_se: object, *, cfg: dict | None = None, repo_root: Path | None = None) -> doctor.DoctorCheck:
+            with mock.patch("code_mower.doctor_checks.github_repo._github_api_json", return_value=var_ret), mock.patch("code_mower.doctor_checks.github_repo._github_api_list", side_effect=list_se):
+                return check_gate_dual_writer(gh_path="/usr/bin/gh", slug="owner/repo", default_branch="main", config=cfg or {}, http_timeout=1, repo_root=repo_root)
+        no_var = (None, {"http_status": 404})
+        # 1-2. Dual writers (distinct logins, same App mixing /actions/runs/ + non-Actions, or on a 2nd open PR) & inactive cloud_app fail red.
+        for prs, sts_list in (([{"head": {"sha": sha1}}], [[_st("code-mower-actions-gate[bot]"), _st("code-mower-gate[bot]")]]), ([{"head": {"sha": sha1}}], [[_st("code-mower-gate[bot]", target_url="https://github.com/owner/repo/actions/runs/9"), _st("code-mower-gate[bot]")]]), ([{"state": "open", "head": {"sha": sha1}}, {"state": "open", "head": {"sha": sha2}}], [[_st("code-mower-gate[bot]")], [_st("code-mower-actions-gate[bot]"), _st("code-mower-gate[bot]")]])):
+            d = _run(no_var, [(prs, {}), *((s, {}) for s in sts_list)], cfg={"gate": {"publisher": "cloud_app"}})
+            self.assertEqual((d.status, d.detail["dual_writer_detected"]), ("fail", True))
+        for sts in ([], [_st("code-mower-actions-gate[bot]")], [_st("code-mower-gate[bot]", target_url="https://github.com/owner/repo/actions/runs/99")], [_st("dependabot[bot]")]):
+            x = _run(no_var, [([{"head": {"sha": sha1}}], {}), (sts, {})], cfg={"gate": {"publisher": "cloud_app"}})
+            self.assertEqual((x.status, x.detail["cloud_gate_active"]), ("fail", False))
+        # 3-4. Latest open PR evaluated directly; actions mismatch/invalid/unreadable/standalone/workflow-input (and empty/equivalent default+explicit) checks.
+        ok_cloud = _run(({"value": "cloud_app"}, {}), [([{"state": "open", "head": {"sha": sha1}}, {"state": "closed", "head": {"sha": sha2}}], {}), ([_st("code-mower-gate[bot]")], {})])
+        self.assertEqual((ok_cloud.status, ok_cloud.detail["cloud_gate_active"], ok_cloud.detail["publisher_source"]), ("pass", True, "repo_variable"))
+        self.assertEqual((_run(no_var, [([{"state": "open", "head": {"sha": sha1}}, {"state": "closed", "head": {"sha": sha2}}], {}), ([], {}), ([_st("code-mower-gate[bot]")], {})], cfg={"gate": {"publisher": "cloud_app"}}).status, _run(no_var, [([{"state": "open", "head": {"sha": sha1}}, {"state": "closed", "head": {"sha": sha2}}], {}), (None, {"http_status": 500})], cfg={"gate": {"publisher": "cloud_app"}}).status, _run((None, {"http_status": 403}), []).status, _run(no_var, [([{"state": "open", "head": {"sha": sha1}}], {}), ([_st("code-mower-actions-gate[bot]")], {})], cfg={"gate": {"publisher": "actions"}}).status, _run(no_var, [([{"state": "open", "head": {"sha": sha1}}], {}), ([_st("code-mower-gate[bot]")], {})], cfg={"gate": {"publisher": "actions"}}).status, _run(({"value": "bogus"}, {}), []).status, _run(no_var, [(None, {"http_status": 403})]).status), ("fail", "warn", "warn", "pass", "fail", "fail", "warn"))
+        with tempfile.TemporaryDirectory() as td:
+            (wf_dir := Path(td) / ".github" / "workflows").mkdir(parents=True)
+            (wf_dir / "code-mower-gate.yml").write_text("name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n", encoding="utf-8")
+            sa_conflict = _run(no_var, [], cfg={"gate": {"publisher": "cloud_app"}}, repo_root=Path(td))
+            (wf_dir / "code-mower-gate.yml").unlink()
+            (wf_dir / "merge-gate.yml").write_text("jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14.0\n    with:\n      gate_publisher: cloud_app\n", encoding="utf-8")
+            wf_ov = _run(no_var, [([{"state": "open", "head": {"sha": sha1}}], {}), ([_st("code-mower-gate[bot]")], {})], cfg={"gate": {"publisher": "actions"}}, repo_root=Path(td))
+            (wf_dir / "merge-gate2.yml").write_text('jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14.0\n    with:\n      gate_publisher: ""\n', encoding="utf-8")
+            wf_equiv = _run(no_var, [([{"state": "open", "head": {"sha": sha1}}], {}), ([_st("code-mower-gate[bot]")], {})], cfg={"gate": {"publisher": "cloud_app"}}, repo_root=Path(td))
+            self.assertEqual((sa_conflict.status, sa_conflict.detail["standalone_actions_gate_active"], wf_ov.status, wf_ov.detail["publisher_source"], wf_equiv.status), ("fail", True, "pass", "workflow_input", "pass"))
 
 
 if __name__ == "__main__":

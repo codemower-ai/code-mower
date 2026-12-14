@@ -96,6 +96,7 @@ _ALLOWED_THIN_WITH_KEYS = frozenset(
         "policy_profile",
         "use_github_app_token",
         "enable_auto_merge",
+        "gate_publisher",
         "claude_audit_bot_authors",
         "codex_audit_bot_authors",
         "audit_bot_authors_json",
@@ -630,6 +631,7 @@ def render_thin_gate_caller_workflow(
     author_inputs: Mapping[str, str] | None = None,
     workflow_run_workflows: Sequence[str] = DEFAULT_WORKFLOW_RUN_WORKFLOWS,
     include_checks_token: bool = False,
+    gate_publisher: str | None = None,
 ) -> str:
     """Render a compact caller `.github/workflows/code-mower-gate.yml` delegating to `workflow_call`."""
     pinned_ref = validate_reusable_ref(reusable_ref)
@@ -643,6 +645,9 @@ def render_thin_gate_caller_workflow(
     use_app_yaml = ("true" if validated_app else "false") if type(validated_app) is bool else validated_app
     validated_am = _validate_bool_or_expr(enable_auto_merge, field="enable_auto_merge")
     enable_am_yaml = ("true" if validated_am else "false") if type(validated_am) is bool else validated_am
+    pub_line = f"      gate_publisher: {json.dumps(gate_publisher)}\n" if gate_publisher and (gate_publisher in {"actions", "cloud_app"} or (_GHA_EXPR_RE.fullmatch(gate_publisher) and not _NON_CALLER_CTX_RE.search(gate_publisher) and not _has_control_chars(gate_publisher))) else ""
+    if gate_publisher and not pub_line:
+        raise ValueError("gate_publisher must be 'actions', 'cloud_app', or a valid caller GitHub Actions expression")
     preserved_secrets = _validate_secrets_map(secrets_map) if secrets_map is not None else None
     preserved_authors = _validate_author_inputs(author_inputs) if author_inputs is not None else None
     authors_expr = _render_default_authors_expr(env_vars)
@@ -734,6 +739,7 @@ def render_thin_gate_caller_workflow(
         f"      policy_profile: \"{profile_name}\"\n"
         f"      use_github_app_token: {use_app_yaml}\n"
         f"      enable_auto_merge: {enable_am_yaml}\n"
+        f"{pub_line}"
         f"{author_lines}"
         f"{secrets_block}"
     )
@@ -852,6 +858,12 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             if "enable_auto_merge" in with_block
             else True
         )
+        detected_gate_pub: str | None = None
+        if "gate_publisher" in with_block and with_block["gate_publisher"] is not None:
+            raw_gp = with_block["gate_publisher"]
+            if not isinstance(raw_gp, str) or (raw_gp.strip() and raw_gp.strip() not in {"actions", "cloud_app"} and (not _GHA_EXPR_RE.fullmatch(raw_gp.strip()) or _NON_CALLER_CTX_RE.search(raw_gp.strip()))):
+                raise ValueError("existing thin gate workflow has invalid with.gate_publisher; reconcile manually")
+            detected_gate_pub = raw_gp.strip() or None
         raw_profile = with_block.get("lane_profile")
         lane_profile: str | None = None
         invalid_lane_profile = False
@@ -911,6 +923,7 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
             "runtime_ref": rt_ref,
             "use_github_app_token": detected_app,
             "enable_auto_merge": detected_enable_am,
+            "gate_publisher": detected_gate_pub,
             "lane_profile": lane_profile,
             "invalid_lane_profile": invalid_lane_profile,
             "policy_profile": policy_profile,

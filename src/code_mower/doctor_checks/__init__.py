@@ -67,7 +67,7 @@ from .github_branch import (
     check_branch_protection,
 )
 from .github_config import check_repository_posture
-from .github_repo import check_commit_statuses_read
+from .github_repo import check_commit_statuses_read, check_gate_dual_writer
 from .jira import (
     JIRA_CONFIG_CHECK,
     JIRA_CREDENTIALS_CHECK,
@@ -225,6 +225,7 @@ __all__ = [
     "build_required_status_checks_patch",
     "check_branch_protection",
     "check_commit_statuses_read",
+    "check_gate_dual_writer",
     "check_gate_automerge_token",
     "check_human_automation_token",
     "check_trusted_bot_authors_human_owner",

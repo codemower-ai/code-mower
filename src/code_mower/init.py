@@ -33,6 +33,7 @@ if __package__ in {None, "", "tools"}:
     from tools import code_mower_secrets
     from tools.code_mower_config import (
         ConfigError,
+        DEFAULT_FIX_ROUND_MENTIONS,
         RenderedPlan,
         _format_issues,
         _labels_for,
@@ -55,6 +56,7 @@ else:  # pragma: no cover - exercised after package extraction.
     from . import secrets as code_mower_secrets
     from .config import (
         ConfigError,
+        DEFAULT_FIX_ROUND_MENTIONS,
         RenderedPlan,
         _format_issues,
         _labels_for,
@@ -125,6 +127,7 @@ BUILDER_ALIAS_TO_LANE = {
     "devin-cloud": "devin",
     "grok": "cursor",
     "grok-bot": "cursor",
+    "grok-build": "cursor",
 }
 BUILDER_LEGACY_BUILDER_LABELS = {
     "cursor": ("builder:grok-bot", "builder:grok-build"),
@@ -135,7 +138,7 @@ BUILDER_LEGACY_DISPATCH_LABELS = {
 BUILDER_DEFAULT_MENTIONS = {
     "claude": "Claude lane -",
     "codex": "@codex",
-    "cursor": "@cursor",
+    **DEFAULT_FIX_ROUND_MENTIONS,
 }
 BUILDER_DEFAULT_DOC_SLUGS = {
     "claude": "claude",
@@ -1196,16 +1199,27 @@ def _parse_builder_lanes(raw_builders: str | None) -> tuple[str, ...]:
     return tuple(lanes)
 
 
+def _builder_mention_overrides(raw_builders: str | None) -> dict[str, str]:
+    overrides, seen = {}, set()
+    for item in (tok.strip() for chunk in (raw_builders or "").split(",") for tok in chunk.split() if tok.strip()):
+        raw_norm, lane = item.replace("_", "-").lower(), _canonical_builder_lane(item)
+        if lane not in seen:
+            seen.add(lane)
+            if raw_norm != lane and raw_norm in BUILDER_DEFAULT_MENTIONS:
+                overrides[lane] = BUILDER_DEFAULT_MENTIONS[raw_norm]
+    return overrides
+
+
 def _builder_doc_slug(builder_lane: str) -> str:
     return BUILDER_DEFAULT_DOC_SLUGS.get(builder_lane, builder_lane)
 
 
-def _builder_mention(builder_lane: str, fix_round_rules: Sequence[Mapping[str, Any]]) -> str:
+def _builder_mention(builder_lane: str, fix_round_rules: Sequence[Mapping[str, Any]], *, mention_overrides: Mapping[str, str] | None = None) -> str:
     for rule in fix_round_rules:
-        if str(rule.get("builder_lane") or "") == builder_lane:
-            mention = str(rule.get("mention") or "").strip()
-            if mention:
-                return mention
+        if str(rule.get("builder_lane") or "") == builder_lane and (mention := str(rule.get("mention") or "").strip()):
+            return mention_overrides[builder_lane] if mention_overrides and builder_lane in mention_overrides and mention == BUILDER_DEFAULT_MENTIONS.get(builder_lane) else mention
+    if mention_overrides and builder_lane in mention_overrides:
+        return mention_overrides[builder_lane]
     return BUILDER_DEFAULT_MENTIONS.get(builder_lane, f"{_display_name(builder_lane)} lane -")
 
 
@@ -1230,10 +1244,12 @@ def _builder_dispatch_lane_entries(
     audit_lanes: Sequence[Mapping[str, str]],
     author_exclusion: Mapping[str, Any],
     fix_round_rules: Sequence[Mapping[str, Any]],
+    *,
+    mention_overrides: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], ...]:
     labels_by_lane = _builder_labels_by_lane(author_exclusion)
     entries: list[dict[str, Any]] = []
-    for builder_lane in builder_lanes:
+    for builder_lane in dict.fromkeys(_canonical_builder_lane(str(b)) for b in builder_lanes):
         doc_slug = _builder_doc_slug(builder_lane)
         audit_labels = _builder_audit_need_labels(builder_lane, audit_lanes)
         doc_template_slug = (
@@ -1249,7 +1265,7 @@ def _builder_dispatch_lane_entries(
                 "builder_labels": list(_builder_label_aliases(author_exclusion, builder_lane)),
                 "dispatch_label": dispatch_label,
                 "dispatch_labels": list(_builder_dispatch_label_aliases(builder_lane)),
-                "mention": _builder_mention(builder_lane, fix_round_rules),
+                "mention": _builder_mention(builder_lane, fix_round_rules, mention_overrides=mention_overrides),
                 "doc": f"lanes/{doc_slug}.md",
                 "doc_target": f"docs/lanes/{doc_slug}.md",
                 "doc_template": f"templates/lanes/{doc_template_slug}.md",
@@ -1795,6 +1811,8 @@ def _reconcile_thin_workflow_run_workflows(
 def _fix_round_rules(
     config: Mapping[str, Any],
     author_exclusion: Mapping[str, Any],
+    *,
+    mention_overrides: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], ...]:
     identity = config.get("builder_identity")
     identity = identity if isinstance(identity, Mapping) else {}
@@ -1812,6 +1830,10 @@ def _fix_round_rules(
                 "mention": mention,
             }
         )
+    for raw_lane, mention in sorted((mention_overrides or {}).items()):
+        lane = _canonical_builder_lane(raw_lane)
+        if lane not in rules_by_lane or rules_by_lane[lane]["mention"] == BUILDER_DEFAULT_MENTIONS.get(lane):
+            rules_by_lane[lane] = {"builder_lane": lane, "builder_label": _primary_builder_label(author_exclusion, lane, labels_by_lane=labels_by_lane), "builder_labels": list(_builder_label_aliases(author_exclusion, lane)), "mention": mention}
     return tuple(rules_by_lane[lane] for lane in sorted(rules_by_lane))
 
 
@@ -3130,7 +3152,7 @@ def _ensure_thin_profile_in_config(config: Mapping[str, Any]) -> tuple[Mapping[s
 
 def _minimal_thin_config(config: Mapping[str, Any], profile: InitProfile, selected_lanes: Mapping[str, Mapping[str, Any]], *, policy_profile_name: str, decision_authority_list: Sequence[str]) -> dict[str, Any]:
     raw_audit, raw_owner = (config.get("audit") if isinstance(config.get("audit"), Mapping) else {}), (config.get("owner_surface") if isinstance(config.get("owner_surface"), Mapping) else {})
-    return {"version": 1, "project": copy.deepcopy(dict(config["project"])), "repositories": copy.deepcopy(list(config["repositories"])), "audit": {"policy_profile": policy_profile_name, "max_diff_bytes": str(raw_audit.get("max_diff_bytes") or "180000"), "max_diff_hard_limit_bytes": str(raw_audit.get("max_diff_hard_limit_bytes") or "1500000")}, "owner_surface": {k: raw_owner[k] if k in raw_owner else OWNER_SURFACE_DEFAULTS[k] for k in ("owner_login", "needs_owner_label", "owner_sitting_label", "gate_override_label", "auto_merge_label")}, "decisions": {"authorities": list(decision_authority_list)}, "merge_authority_excludes_author": bool(config.get("merge_authority_excludes_author", True)), **({k: copy.deepcopy(config[k]) for k in ("builder_identity", "tracker", "context", "publication", "session_defaults") if config.get(k) is not None and (k != "builder_identity" or isinstance(config[k], Mapping))}), "lanes": {lid: {k: copy.deepcopy(v) for k, v in selected_lanes[lid].items() if k != "review_hygiene"} for lid in profile.lanes}, "profiles": {profile.profile_id: {"description": profile.description, "lanes": list(profile.lanes)}}}
+    return {"version": 1, "project": copy.deepcopy(dict(config["project"])), "repositories": copy.deepcopy(list(config["repositories"])), "audit": {"policy_profile": policy_profile_name, "max_diff_bytes": str(raw_audit.get("max_diff_bytes") or "180000"), "max_diff_hard_limit_bytes": str(raw_audit.get("max_diff_hard_limit_bytes") or "1500000")}, "owner_surface": {k: raw_owner[k] if k in raw_owner else OWNER_SURFACE_DEFAULTS[k] for k in ("owner_login", "needs_owner_label", "owner_sitting_label", "gate_override_label", "auto_merge_label")}, "decisions": {"authorities": list(decision_authority_list)}, "merge_authority_excludes_author": bool(config.get("merge_authority_excludes_author", True)), **({k: copy.deepcopy(config[k]) for k in ("builder_identity", "gate", "tracker", "context", "publication", "session_defaults") if config.get(k) is not None and (k != "builder_identity" or isinstance(config[k], Mapping))}), "lanes": {lid: {k: copy.deepcopy(v) for k, v in selected_lanes[lid].items() if k != "review_hygiene"} for lid in profile.lanes}, "profiles": {profile.profile_id: {"description": profile.description, "lanes": list(profile.lanes)}}}
 
 
 def _detect_existing_reusable_gate(repo_root: str | Path | None) -> dict[str, Any] | None:
@@ -3173,6 +3195,7 @@ def render_init_plan(
     package_command: str | None = None,
     add_repositories: tuple[str, ...] = (),
     builders: tuple[str, ...] = (),
+    builder_mention_overrides: Mapping[str, str] | None = None,
     repo_root: str | Path | None = None,
     source_kind: str | None = None,
     participants: tuple[str, ...] | None = None,
@@ -3339,12 +3362,14 @@ def render_init_plan(
     audit_rearm_entries = _audit_rearm_entries(selected_lanes)
     agent_pr_rules = _agent_pr_label_rules(config, author_exclusion)
     agent_pr_authors = _agent_pr_authors_map(config)
-    fix_round_rules = _fix_round_rules(config, author_exclusion)
+    effective_mention_overrides = {**_builder_mention_overrides(",".join(builders)), **(builder_mention_overrides or {})}
+    fix_round_rules = _fix_round_rules(config, author_exclusion, mention_overrides=effective_mention_overrides)
     builder_entries = _builder_dispatch_lane_entries(
         builders,
         audit_rearm_entries,
         author_exclusion,
         fix_round_rules,
+        mention_overrides=effective_mention_overrides,
     )
     warnings.extend(
         _builder_identity_rule_warnings(
@@ -3429,8 +3454,11 @@ def render_init_plan(
         fill_default_app = use_github_app_token not in (None, False) or detected_gate is None
         try:
             pinned_ref, v_app, v_am = code_mower_agent_rules.validate_reusable_ref(eff_ref), code_mower_agent_rules._validate_bool_or_expr(eff_app, field="use_github_app_token"), code_mower_agent_rules._validate_bool_or_expr(eff_am, field="enable_auto_merge")
+            from .config import gate_publisher_from_config as _gate_pub
+            if ((detected_gate.get("gate_publisher") if detected_gate is not None else None) or _gate_pub(config)) == "cloud_app" and (m := re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", pinned_ref)) and (int(m.group(1)), int(m.group(2))) < (1, 14):
+                raise ValueError(f"gate.publisher=cloud_app requires reusable_gate_ref >= v1.14.0 (got {pinned_ref!r})")
             v_wf_runs, v_auths = code_mower_agent_rules._validate_workflow_run_workflows(wf_runs), code_mower_agent_rules._validate_decision_authorities(decision_authority_list)
-            ref_caller = code_mower_agent_rules.render_thin_gate_caller_workflow(reusable_ref=pinned_ref, use_github_app_token=v_app, enable_auto_merge=v_am, policy_profile=policy_profile_name, lane_profile=profile.profile_id, author_env_vars=gate_author_vars, decision_authorities=decision_authority_list, secrets_map=preserved_secrets, fill_default_app_secrets=fill_default_app, author_inputs=preserved_authors, workflow_run_workflows=v_wf_runs, include_checks_token=thin_p2_enabled)
+            ref_caller = code_mower_agent_rules.render_thin_gate_caller_workflow(reusable_ref=pinned_ref, use_github_app_token=v_app, enable_auto_merge=v_am, policy_profile=policy_profile_name, lane_profile=profile.profile_id, author_env_vars=gate_author_vars, decision_authorities=decision_authority_list, secrets_map=preserved_secrets, fill_default_app_secrets=fill_default_app, author_inputs=preserved_authors, workflow_run_workflows=v_wf_runs, include_checks_token=thin_p2_enabled, gate_publisher=detected_gate.get("gate_publisher") if detected_gate is not None else None)
             rules_text = code_mower_agent_rules.render_agent_rules_markdown(builders=builders, policy_profile=policy_profile_name) if include_agent_rules else ""
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
@@ -3886,6 +3914,9 @@ def render_init_plan(
                 target_ci_wfs=reusable_ci_wfs,
             )
             try:
+                from .config import gate_publisher_from_config as _gate_pub
+                if ((detected_gate.get("gate_publisher") if detected_gate is not None else None) or _gate_pub(config)) == "cloud_app" and (m := re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", effective_reusable_ref)) and (int(m.group(1)), int(m.group(2))) < (1, 14):
+                    raise ValueError(f"gate.publisher=cloud_app requires reusable_gate_ref >= v1.14.0 (got {effective_reusable_ref!r})")
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
                     reusable_ref=effective_reusable_ref, use_github_app_token=effective_use_app_token,
                     enable_auto_merge=effective_enable_auto_merge,
@@ -3895,6 +3926,7 @@ def render_init_plan(
                     author_inputs=preserved_authors,
                     workflow_run_workflows=merged_wf_runs,
                     include_checks_token=reusable_p2_enabled,
+                    gate_publisher=detected_gate.get("gate_publisher") if detected_gate is not None else None,
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
@@ -4611,6 +4643,7 @@ def main(argv: list[str] | None = None) -> int:
             _normalize_repo_slug(args.repo, option="--repo") if args.repo else None
         )
         builder_lanes = _parse_builder_lanes(args.builders)
+        builder_mention_overrides = _builder_mention_overrides(args.builders)
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -4678,6 +4711,7 @@ def main(argv: list[str] | None = None) -> int:
             config_path=rendered_config_path,
             add_repositories=added_repos,
             builders=builder_lanes,
+            builder_mention_overrides=builder_mention_overrides,
             repo_root=Path.cwd(),
             source_kind="packaged_starter" if packaged_fallback else "explicit_repository_config",
             participants=selected_participants,

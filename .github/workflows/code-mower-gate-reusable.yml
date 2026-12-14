@@ -52,6 +52,11 @@ on:
         required: false
         type: string
         default: ""
+      gate_publisher:
+        description: "Optional gate publisher override ('actions' or 'cloud_app'; defaults to code-mower.yml gate.publisher or 'actions')"
+        required: false
+        type: string
+        default: ""
     secrets:
       CODE_MOWER_APP_ID:
         description: "Optional GitHub App ID for status attribution"
@@ -164,6 +169,8 @@ jobs:
           INPUT_CLAUDE_AUDIT_BOT_AUTHORS: ${{ inputs.claude_audit_bot_authors }}
           INPUT_CODEX_AUDIT_BOT_AUTHORS: ${{ inputs.codex_audit_bot_authors }}
           INPUT_AUDIT_BOT_AUTHORS_JSON: ${{ inputs.audit_bot_authors_json }}
+          INPUT_GATE_PUBLISHER: ${{ inputs.gate_publisher }}
+          CODE_MOWER_GATE_PUBLISHER: ${{ vars.CODE_MOWER_GATE_PUBLISHER || '' }}
           OWNER_LOGIN_OVERRIDE: ${{ vars.CODE_MOWER_OWNER_LOGIN || '' }}
           DECISION_AUTHORITIES_OVERRIDE: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}
           EVENT_NAME: ${{ github.event_name }}
@@ -224,6 +231,29 @@ jobs:
               if not isinstance(raw_lbls, list): raise ValueError("malformed PR labels response")
               return {str(i.get("name") or "") for i in lib.flatten_paginated_items(raw_lbls) if isinstance(i, dict)}
 
+          cfg_path = Path(os.environ["CALLER_CONFIG_PATH"])
+          cfg, owner_surface, override_clear_failed = None, {}, False
+          if not cfg_path.is_symlink() and cfg_path.is_file():
+              try:
+                  cfg = cm_config.load_config(cfg_path)
+                  owner_surface = cm_init._owner_surface_config(cfg)
+              except Exception: cfg = None
+          raw_pub = os.environ.get("INPUT_GATE_PUBLISHER", "").strip() or os.environ.get("CODE_MOWER_GATE_PUBLISHER", "").strip()
+          gate_publisher, gate_pub_err = "actions", ""
+          try:
+              if raw_pub:
+                  gate_publisher = cm_config.parse_gate_publisher(raw_pub, field_name="gate_publisher") if hasattr(cm_config, "parse_gate_publisher") else (raw_pub if raw_pub in {"actions", "cloud_app"} else (_ for _ in ()).throw(ValueError("gate_publisher must be one of actions, cloud_app")))
+              elif hasattr(cm_config, "gate_publisher_from_config"):
+                  gate_publisher = cm_config.gate_publisher_from_config(cfg)
+              else:
+                  raw_gate = cfg.get("gate") if isinstance(cfg, dict) else None
+                  if raw_gate is not None:
+                      if not isinstance(raw_gate, dict) or set(raw_gate) - {"publisher"}: raise ValueError("invalid gate configuration")
+                      gate_publisher = raw_gate.get("publisher", "actions")
+                      if not isinstance(gate_publisher, str) or gate_publisher not in {"actions", "cloud_app"}: raise ValueError("gate.publisher must be one of actions, cloud_app")
+          except ValueError as exc:
+              gate_pub_err = str(exc)
+
           raw_pr = (os.environ.get("INPUT_PR_NUMBER") or os.environ.get("EVENT_PR_NUMBER") or "").strip()
           run_sha = os.environ.get("WORKFLOW_RUN_HEAD_SHA", "").strip()
           if not raw_pr and re.fullmatch(r"[0-9a-f]{40}", run_sha):
@@ -240,17 +270,13 @@ jobs:
                   pulls = gh_json(f"repos/{repo}/pulls", "--method", "GET", "-f", "state=open", "-f", f"head={head_owner}:{run_branch}", "-F", "per_page=10")
                   raw_pr = str(pulls[0].get("number") or "") if isinstance(pulls, list) and pulls and isinstance(pulls[0], dict) else ""
               except Exception: raw_pr = ""
-          if not raw_pr: print("::notice::No PR number available for Code Mower reusable gate."); raise SystemExit(0)
+          if not raw_pr:
+              if gate_pub_err: print(f"::error::Invalid gate publisher configuration: {gate_pub_err}", file=sys.stderr); raise SystemExit(1)
+              if gate_publisher == "cloud_app": print("Deferred to Hosted Cloud Gate"); raise SystemExit(0)
+              print("::notice::No PR number available for Code Mower reusable gate."); raise SystemExit(0)
           if not re.fullmatch(r"[1-9][0-9]*", raw_pr): print("::error::Invalid pr_number input; expected a positive integer.", file=sys.stderr); raise SystemExit(1)
           pr_num = int(raw_pr)
 
-          cfg_path = Path(os.environ["CALLER_CONFIG_PATH"])
-          cfg, owner_surface, override_clear_failed = None, {}, False
-          if not cfg_path.is_symlink() and cfg_path.is_file():
-              try:
-                  cfg = cm_config.load_config(cfg_path)
-                  owner_surface = cm_init._owner_surface_config(cfg)
-              except Exception: cfg = None
           gate_override_label = owner_surface.get("gate_override_label", "gate:override")
           auto_merge_label = owner_surface.get("auto_merge_label", "code-mower:auto-merge")
           if os.environ.get("EVENT_NAME") == "pull_request_target" and os.environ.get("EVENT_ACTION") == "synchronize" and gate_override_label:
@@ -258,6 +284,16 @@ jobs:
               if rm.returncode != 0:
                   try: override_clear_failed = gate_override_label in live_label_names(pr_num)
                   except Exception: override_clear_failed = True
+          if not gate_pub_err and gate_publisher == "cloud_app":
+              # Explicit single-writer cutover (#1288): Hosted Cloud Gate owns code-mower/gate evaluation; defer without writing status unless emergency revocation fails.
+              if override_clear_failed or enable_auto_merge:
+                  pr_payload = gh_json(f"repos/{repo}/pulls/{pr_num}")
+                  defer_sha = str(((pr_payload.get("head") or {}).get("sha")) or "") if isinstance(pr_payload, dict) else ""
+                  if override_clear_failed:
+                      publish(defer_sha, "failure", f"Failed to remove stale {gate_override_label} label before deferring to Hosted Cloud Gate", code=1)
+                  am_state, am_desc = check_and_revoke_automerge("success", "")
+                  if am_state != "success": post_status(defer_sha, "failure", am_desc); raise SystemExit(1)
+              print("Deferred to Hosted Cloud Gate"); raise SystemExit(0)
 
           pr_payload = gh_json(f"repos/{repo}/pulls/{pr_num}")
           head_sha = str(((pr_payload.get("head") or {}).get("sha")) or "") if isinstance(pr_payload, dict) else ""
@@ -266,6 +302,7 @@ jobs:
           if expected_sha:
               if not re.fullmatch(r"[0-9a-f]{40}", expected_sha): print("::error::Invalid head_sha input; expected 40-hex SHA.", file=sys.stderr); raise SystemExit(1)
               if expected_sha != head_sha: publish(expected_sha, "failure", "workflow head_sha does not match PR head")
+          if gate_pub_err: publish(head_sha, "failure", f"invalid gate publisher: {gate_pub_err}", code=1)
           try: profile = policy_profiles.resolve_policy_profile(os.environ.get("INPUT_POLICY_PROFILE") or None)
           except ValueError as exc: publish(head_sha, "failure", f"invalid policy_profile: {exc}", code=1)
           if cfg is None or cfg_path.is_symlink() or not cfg_path.is_file(): publish(head_sha, "failure", "code-mower.yml missing or invalid on default branch")

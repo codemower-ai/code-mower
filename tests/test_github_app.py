@@ -5720,6 +5720,13 @@ class ReconciliationFixturesTests(unittest.TestCase):
             ("builder:antigravity", "antigravity_cli"),
             ("builder:grok", "grok_build"),
             ("builder:grok-build", "grok"),
+            ("builder:grok-build", "cursor_bugbot"),
+            ("builder:grok-build", "cursor_cloud_agent"),
+            ("builder:cursor", "grok_build"),
+            ("builder:grok-bot", "grok_build"),
+            ("builder:xai", "cursor_bugbot"),
+            ("builder:gemini", "antigravity_cli"),
+            ("builder:antigravity", "gemini_cli"),
             ("builder:claude-code", "claude_audit"),
             ("builder:claude", "claude_review"),
             ("builder:cursor", "cursor_bugbot"),
@@ -5764,7 +5771,12 @@ class ReconciliationFixturesTests(unittest.TestCase):
             )
             self.assertEqual(verdict.reasons, ("independent_review_required",))
 
-        # Cross-provider review (builder:gemini + claude_audit) still passes!
+        # Cross-provider review passes; passing cursor_bugbot never masks blocked grok_build or satisfies needs-grok-build-audit; renamed alias (claude_audit -> claude) recovers.
+        masked_snap = PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=598, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:codex",), head_ref="feat/xai-mask", base_ref="main", updated_at="2026-12-07T00:00:00Z", default_branch="main", changed_files=(ChangedFileMetadata("src/app.py", "modified", 2, 1),), check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"}, {"id": 6001, "name": "code-mower/audit/grok_build", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "started_at": "2026-12-07T00:00:00Z", "app": {"slug": "dedicated-reviewer-app"}}, {"id": 6002, "name": "code-mower/audit/cursor_bugbot", "head_sha": SHA_A, "status": "completed", "conclusion": "success", "started_at": "2026-12-07T00:01:00Z", "app": {"slug": "dedicated-reviewer-app"}}))
+        req_gb_snap = PullRequestSnapshot(**{**vars(masked_snap), "labels": ("builder:codex", "needs-grok-build-audit"), "check_runs": (masked_snap.check_runs[0], masked_snap.check_runs[2])})
+        rec_snap = PullRequestSnapshot(**{**vars(masked_snap), "check_runs": (masked_snap.check_runs[0], {**masked_snap.check_runs[1], "name": "code-mower/audit/claude_audit"}, {**masked_snap.check_runs[2], "name": "code-mower/audit/claude"})})
+        cur_pair = PullRequestSnapshot(**{**vars(masked_snap), "check_runs": (masked_snap.check_runs[0], {**masked_snap.check_runs[1], "name": "code-mower/audit/cursor_bugbot"}, {**masked_snap.check_runs[2], "name": "code-mower/audit/cursor_cloud_agent"})})
+        self.assertEqual((default_metadata_gate_evaluator(masked_snap, trusted_audit_app_slugs=("dedicated-reviewer-app",)).state, default_metadata_gate_evaluator(req_gb_snap, trusted_audit_app_slugs=("dedicated-reviewer-app",)).state, default_metadata_gate_evaluator(rec_snap, trusted_audit_app_slugs=("dedicated-reviewer-app",)).state, default_metadata_gate_evaluator(cur_pair, trusted_audit_app_slugs=("dedicated-reviewer-app",)).state), ("failure", "pending", "success", "failure"))
         cross_snap = PullRequestSnapshot(
             repo="acme/widget",
             repo_id=101,
