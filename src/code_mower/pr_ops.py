@@ -281,7 +281,7 @@ def reconcile_pr_ops(
             continue
         if explicit_needs is not None:
             pending.append(lane.dispatch_lane) if (lane.driver == "local_cli" and lane.needs.lower() in live_by_low) else None
-        elif lane.needs.lower() not in live_by_low and not lane.manual:
+        elif lane.needs.lower() not in live_by_low and not lane.manual and not stale_ev:
             (add_q if lane.driver == "local_cli" else (add_ext if has_trigger_token else deferred)).append(lane.needs); armed.append(lane.dispatch_lane) if lane.driver == "local_cli" else None  # noqa: E702
         elif lane.needs.lower() in live_by_low and lane.driver == "local_cli" and not stale_ev:
             pending.append(lane.dispatch_lane)
@@ -310,7 +310,7 @@ def reconcile_pr_ops(
                         recheck_adds.append(desired) if (lineage_ready and desired.lower() not in rc_by_low) else None
                 else:
                     drop_l.update(x.lower() for x in (lane.done, lane.blocked)); rm_stale.extend(rc_by_low[x.lower()] for x in (lane.done, lane.blocked) if x.lower() in rc_by_low)  # noqa: E702
-                    if lineage_ready and explicit_needs is None and not lane.manual and lane.needs.lower() not in rc_by_low:
+                    if lineage_ready and explicit_needs is None and not lane.manual and not stale_ev and lane.needs.lower() not in rc_by_low:
                         (recheck_adds if lane.driver == "local_cli" else (add_ext if has_trigger_token else deferred)).append(lane.needs); armed.append(lane.dispatch_lane) if lane.driver == "local_cli" else None  # noqa: E702
                     elif lineage_ready and explicit_needs is None and lane.needs.lower() in rc_by_low and lane.driver == "local_cli" and not stale_ev:
                         pending.append(lane.dispatch_lane)
@@ -358,7 +358,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fetch_pr=lambda r, n: lib.fetch_pull_request(r, n, tokens=read_t), fetch_labels=lambda r, n: lib.fetch_issue_labels(r, n, tokens=read_t),
             fetch_comments=lambda r, n: lib.lineage_history(lambda p, s: lib.github_request_with_fallback("GET", f"/repos/{r}/issues/{n}/comments?per_page={s}&page={p}", tokens=read_t, maximum_bytes=lib.GITHUB_COMMENT_RESPONSE_BYTES, include_response_bytes=True), return_raw=True),
             fetch_reviews=lambda r, n: _fetch_paginated(f"/repos/{r}/pulls/{n}/reviews", tokens=read_t), fetch_commits=lambda r, n, p: lib.fetch_pr_commit_messages(r, n, pr_payload=p, tokens=read_t),
-            fetch_check_runs=lambda r, s: _fetch_paginated(f"/repos/{r}/commits/{s}/check-runs?filter=latest", tokens=read_t, key="check_runs"), fetch_review_comments=lambda r, n, rid: _fetch_paginated(f"/repos/{r}/pulls/{n}/reviews/{rid}/comments", tokens=read_t), attestation_cache=lib.GitHubActionsAttestationCache(repo=repo, tokens=read_t),
+            fetch_check_runs=lambda r, s: _fetch_paginated(f"/repos/{r}/commits/{s}/check-runs?filter=all", tokens=read_t, key="check_runs"), fetch_review_comments=lambda r, n, rid: _fetch_paginated(f"/repos/{r}/pulls/{n}/reviews/{rid}/comments", tokens=read_t), attestation_cache=lib.GitHubActionsAttestationCache(repo=repo, tokens=read_t),
             add_labels_fn=lambda r, n, lbls, ext: lib.github_request_with_fallback("POST", f"/repos/{r}/issues/{n}/labels", tokens=trig_t if ext else quiet_t, body={"labels": list(lbls)}),
             remove_label_fn=lambda r, n, lbl: lib.github_request_with_fallback("DELETE", f"/repos/{r}/issues/{n}/labels/{quote(lbl, safe='')}", tokens=quiet_t, allow_missing=True),
             dispatch_fn=lambda r, ev, pl: lib.github_request_with_fallback("POST", f"/repos/{r}/dispatches", tokens=disp_t, body={"event_type": ev, "client_payload": pl}, allow_empty=True),
