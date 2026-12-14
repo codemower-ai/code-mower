@@ -21,8 +21,7 @@ def _run_cli(argv: list[str], *, env: dict[str, str]) -> tuple[int, str, str]:
 class AgentSyncRulesTests(unittest.TestCase):
     def test_fresh_sync_idempotent_codex_home_and_evergreen_guardrails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            home, repo, claude_cfg, codex_home = root / "home", root / "repo", root / "custom-claude", root / "custom-codex"
+            home, repo, claude_cfg, codex_home = (root := Path(tmp)) / "home", root / "repo", root / "custom-claude", root / "custom-codex"
             [d.mkdir(parents=True) for d in (home / ".gemini", claude_cfg, codex_home, home / ".grok", repo / ".grok")]
             env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(claude_cfg), "CODEX_HOME": str(codex_home), "XDG_CONFIG_HOME": str(root / "xdg")}
             payload, rc = agent_sync_rules.run_sync_rules(env=env, home=home, cwd=repo)
@@ -59,16 +58,14 @@ class AgentSyncRulesTests(unittest.TestCase):
                 agent_sync_rules.run_sync_rules(tools="claude", env={"HOME": str(home)}, home=home, cwd=home)
             self.assertEqual((big.exception.code, claude_md.read_text(encoding="utf-8")), ("FILE_TOO_LARGE", "short\n"))
             for bad in ("<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\nonly\n", "<!-- END CODE_MOWER_GLOBAL_RULES -->\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\n", "x <!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\n<!-- END CODE_MOWER_GLOBAL_RULES -->\n"):
-                agy_before = agy_md.read_text(encoding="utf-8")
-                claude_md.write_text(bad, encoding="utf-8")
+                agy_before, _ = agy_md.read_text(encoding="utf-8"), claude_md.write_text(bad, encoding="utf-8")
                 with self.assertRaises(agent_sync_rules.AgentSyncError) as exc:
                     agent_sync_rules.run_sync_rules(tools="antigravity,claude", env={"HOME": str(home)}, home=home, cwd=home)
                 self.assertEqual((exc.exception.code, agy_md.read_text(encoding="utf-8")), ("MALFORMED_MARKERS", agy_before))
 
     def test_missing_dirs_cursor_alias_legacy_project_and_dry_run_check(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            home, repo, env = root / "home", root / "repo", {"HOME": str(root / "home")}
+            home, repo, env = (root := Path(tmp)) / "home", root / "repo", {"HOME": str(root / "home")}
             [d.mkdir(parents=True) for d in (home / ".cursor", repo / ".cursor")]
             (p_dry, rc_dry), (p_chk, rc_chk) = agent_sync_rules.run_sync_rules(dry_run=True, env=env, home=home, cwd=repo), agent_sync_rules.run_sync_rules(tools="cursor", check=True, env=env, home=home, cwd=repo)
             proj_dry = next(r for r in p_dry["results"] if r["kind"] == "local" and r["scope"] == "project_legacy")
@@ -101,8 +98,7 @@ class AgentSyncRulesTests(unittest.TestCase):
 
     def test_symlink_concurrent_edit_hosted_merge_lazy_state_and_cli_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            home, outside, env = root / "home", root / "outside.md", {"HOME": str(root / "home"), "CODE_MOWER_CONFIG_DIR": str(root / "cfg")}
+            home, outside, env = (root := Path(tmp)) / "home", root / "outside.md", {"HOME": str(root / "home"), "CODE_MOWER_CONFIG_DIR": str(root / "cfg")}
             [d.mkdir(parents=True) for d in (home / ".claude", home / ".gemini", root / "cfg")]
             outside.write_text("victim\n", encoding="utf-8")
             (home / ".claude/CLAUDE.md").symlink_to(outside)

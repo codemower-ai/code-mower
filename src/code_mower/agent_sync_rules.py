@@ -15,7 +15,7 @@ import stat
 import sys
 from collections import namedtuple
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
@@ -301,31 +301,32 @@ def parse_tools_arg(raw_tools: Sequence[str] | str | None) -> tuple[list[str], s
     ordered = list(dict.fromkeys(TOOL_ALIASES.get(t, t) for t in tokens))
     return ordered, set(ordered), set(tokens)
 
-def _read_hosted_state(state_root: Path, state_path: Path) -> dict[str, str]:
-    if (raw := _read_pinned(state_root, state_path, max_bytes=MAX_STATE_BYTES, label=STATE_FILENAME)[1]) is None:
-        return {}
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-        raise AgentSyncError("INVALID_STATE", "agent-rules-state.json is unreadable or invalid JSON") from exc
-    if not isinstance(data, dict) or data.get("schema") != SYNC_STATE_SCHEMA or not isinstance(data.get("hosted_hashes"), dict):
-        raise AgentSyncError("INVALID_STATE", f"agent-rules-state.json must have schema {SYNC_STATE_SCHEMA!r}")
-    return {k: v for k, v in data["hosted_hashes"].items() if isinstance(k, str) and isinstance(v, str)}
+def _read_hosted_state(state_root: Path, state_path: Path, *, lock: bool = False) -> dict[str, str]:
+    with (_sync_lock(state_root, state_path.parent / LOCK_FILENAME) if lock else nullcontext()):
+        if (raw := _read_pinned(state_root, state_path, max_bytes=MAX_STATE_BYTES, label=STATE_FILENAME)[1]) is None:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise AgentSyncError("INVALID_STATE", "agent-rules-state.json is unreadable or invalid JSON") from exc
+        if not isinstance(data, dict) or data.get("schema") != SYNC_STATE_SCHEMA or not isinstance(data.get("hosted_hashes"), dict):
+            raise AgentSyncError("INVALID_STATE", f"agent-rules-state.json must have schema {SYNC_STATE_SCHEMA!r}")
+        return {k: v for k, v in data["hosted_hashes"].items() if isinstance(k, str) and isinstance(v, str)}
 
 def _write_state_json(state_root: Path, state_path: Path, hashes: Mapping[str, str], *, before_replace: Callable[[], None] | None = None) -> None:
     _atomic_write_text(state_root, state_path, json.dumps({"schema": SYNC_STATE_SCHEMA, "hosted_hashes": dict(sorted(hashes.items()))}, indent=2, sort_keys=True) + "\n", default_mode=0o600, dir_mode=0o700, label=STATE_FILENAME, max_bytes=MAX_STATE_BYTES, before_replace=before_replace)
 
-def _persist_hosted_updates(state_root: Path, state_path: Path, updates: Mapping[str, str], *, before_commit: Callable[[], None] | None = None) -> tuple[bool, dict[str, str]]:
+def _persist_hosted_updates(state_root: Path, state_path: Path, updates: Mapping[str, str], *, before_commit: Callable[[], None] | None = None, _locked: bool = False) -> tuple[bool, dict[str, str]]:
     if not updates:
         return False, {}
-    with _sync_lock(state_root, state_path.parent / LOCK_FILENAME):
+    with (nullcontext() if _locked else _sync_lock(state_root, state_path.parent / LOCK_FILENAME)):
         existed = _inspect_path_under(state_root, state_path, max_bytes=MAX_STATE_BYTES, label=STATE_FILENAME) is not None
         prev = _read_hosted_state(state_root, state_path) if existed else {}
         _write_state_json(state_root, state_path, {**prev, **updates}, before_replace=before_commit)
         return existed, prev
 
-def _rollback_hosted_state(state_root: Path, state_path: Path, existed: bool, prev: Mapping[str, str], written: Mapping[str, str]) -> None:
-    with _sync_lock(state_root, state_path.parent / LOCK_FILENAME):
+def _rollback_hosted_state(state_root: Path, state_path: Path, existed: bool, prev: Mapping[str, str], written: Mapping[str, str], *, _locked: bool = False) -> None:
+    with (nullcontext() if _locked else _sync_lock(state_root, state_path.parent / LOCK_FILENAME)):
         cur = _read_hosted_state(state_root, state_path)
         restored = {k: v for k, v in {**cur, **{k: prev.get(k) for k in written if cur.get(k) == written[k]}}.items() if v is not None}
         if not existed and not restored:
@@ -380,7 +381,7 @@ def run_sync_rules(*, tools: Sequence[str] | str | None = None, dry_run: bool = 
         elif blocked_explicit:
             results.append({"tool": spec.tool_id, "display_name": spec.display_name, "kind": "hosted", "status": "skipped", "reason": "aborted_audit_runner_guard", "changed": False, "printed": False} if spec.hosted else _skip_entry(spec, "user", local_cfgs[tool_id][2] if tool_id in local_cfgs else (resolved_home / ".grok/RULES.md"), status="skipped", reason="aborted_audit_runner_guard"))
         elif spec.hosted:
-            hosted_hashes = _read_hosted_state(state_root, state_path) if hosted_hashes is None else hosted_hashes
+            hosted_hashes = _read_hosted_state(state_root, state_path, lock=not dry_run and not check) if hosted_hashes is None else hosted_hashes
             results.append(_process_hosted(tool_id=tool_id, state_key=tool_id, display_name=spec.display_name, snippet=render_evergreen_rules(spec), hosted_hashes=hosted_hashes, pending_updates=pending_updates, print_hosted=print_hosted, dry_run=dry_run, check=check))
         elif tool_id in local_cfgs:
             root, cfg_dir, target = local_cfgs[tool_id]
@@ -394,7 +395,7 @@ def run_sync_rules(*, tools: Sequence[str] | str | None = None, dry_run: bool = 
                 elif _inspect_dir_chain(project_root, project_root / ".cursor", label="grok-build:project-legacy"):
                     _add_local(spec, "project_legacy", project_root, project_root / ".cursor" / ("RULES.md" if (_lstat_or_none(project_root / ".cursor/AGENT.md") is None and _lstat_or_none(project_root / ".cursor/RULES.md") is not None) else "AGENT.md"))
             if not has_user_grok and not explicit_grok:
-                hosted_hashes = _read_hosted_state(state_root, state_path) if hosted_hashes is None else hosted_hashes
+                hosted_hashes = _read_hosted_state(state_root, state_path, lock=not dry_run and not check) if hosted_hashes is None else hosted_hashes
                 results.append(_process_hosted(tool_id="grok-build", state_key="cursor-ui", display_name="Grok Build (formerly Cursor) — Legacy Cursor User Rules UI", snippet=render_evergreen_rules(spec, hosted_heading="Code Mower Global Builder Rules (Grok Build / Legacy Cursor User Rules)"), hosted_hashes=hosted_hashes, pending_updates=pending_updates, print_hosted=print_hosted, dry_run=dry_run, check=check))
     if not dry_run and not check and not blocked_explicit:
         if write_jobs:
@@ -422,16 +423,19 @@ def run_sync_rules_cli(args: argparse.Namespace, *, env: Mapping[str, str] | Non
     state_root, sp = _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))
     if args.json:
         existed, prev, persisted = False, {}, False
-        try:
-            (existed, prev), persisted = _persist_hosted_updates(state_root, sp, pending), bool(pending)
-        except AgentSyncError as exc:
-            payload, rc = {**payload, "ok": False, "error_code": exc.code, "message": exc.message}, EXIT_ERROR
-        try:
-            print(json.dumps(payload, indent=2, sort_keys=True), flush=True)
-        except OSError:
-            with suppress(AgentSyncError):
-                _rollback_hosted_state(state_root, sp, existed, prev, pending) if persisted else None
-            raise
+        with ExitStack() as stack:
+            try:
+                if pending:
+                    stack.enter_context(_sync_lock(state_root, sp.parent / LOCK_FILENAME))
+                    (existed, prev), persisted = _persist_hosted_updates(state_root, sp, pending, _locked=True), True
+            except AgentSyncError as exc:
+                payload, rc = {**payload, "ok": False, "error_code": exc.code, "message": exc.message}, EXIT_ERROR
+            try:
+                print(json.dumps(payload, indent=2, sort_keys=True), flush=True)
+            except OSError:
+                with suppress(AgentSyncError):
+                    _rollback_hosted_state(state_root, sp, existed, prev, pending, _locked=True) if persisted else None
+                raise
         return rc
     def _emit_text() -> None:
         nonlocal emitted
