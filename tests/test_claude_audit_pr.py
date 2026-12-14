@@ -983,6 +983,14 @@ class ClaudeAuditPrTests(unittest.TestCase):
             _git("commit", "-m", "ws-sym")
             with self.assertRaises(ValueError):
                 cap._create_temp_worktree(repo, _git("rev-parse", "HEAD"), required_paths=("src/ws.py ",))
+            blob_sha = _git("hash-object", "-w", str(repo / "src" / "caller.py"))
+            for alias_path in ("SRC/a.py", "caf\u00e9/a.py", "cafe\u0301/b.py"):
+                _git("update-index", "--add", "--cacheinfo", f"100644,{blob_sha},{alias_path}")
+            _git("commit", "-m", "dir-aliases")
+            alias_sha = _git("rev-parse", "HEAD")
+            real_mkdir = Path.mkdir
+            with mock.patch.object(Path, "mkdir", autospec=True, side_effect=lambda self_p, *a, **kw: (_ for _ in ()).throw(FileExistsError("alias")) if self_p.name == "cafe\u0301" else real_mkdir(self_p, *a, **kw)), self.assertRaises(ValueError):
+                cap._create_temp_worktree(repo, alias_sha)
             (wt / "src").mkdir(parents=True)
             (wt / "src" / "caller.py").write_text("x = 1\n", encoding="utf-8")
             full_help = "--restricted confines the file tools to the working directories --safe-mode --tools --allowed-tools --permission-mode --permission-prompts"

@@ -1052,16 +1052,6 @@ _SNAPSHOT_SKIP_FILES = frozenset({"agents.md", "claude.md", "claude.local.md", "
 _SNAPSHOT_SKIP_DIRS = frozenset({".claude", ".mcp", ".gemini", ".agent", ".agents", ".cursor", ".grok", ".codex", ".git"})
 
 
-def _is_case_insensitive_dir(dest_dir: Path) -> bool:
-    probe = dest_dir / ".cm-case-probe-a"
-    try:
-        probe.write_bytes(b"")
-        return (dest_dir / ".cm-case-probe-A").exists()
-    finally:
-        with contextlib.suppress(OSError):
-            probe.unlink()
-
-
 def materialize_readonly_repo_snapshot(repo_root: str | os.PathLike[str], head_sha: str, dest_dir: Path, *, max_bytes: int = 64 * 1024 * 1024, timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, required_paths: Collection[str] = (), omitted_out: list[str] | None = None) -> dict[str, int]:
     """Materialize a sanitized, read-only PR tree snapshot via ls-tree/cat-file and return text line counts."""
     sha_norm = _require_match(head_sha.strip().lower() if isinstance(head_sha, str) else head_sha, delta_envelope.SHA_RE, "invalid snapshot head_sha")
@@ -1072,7 +1062,7 @@ def materialize_readonly_repo_snapshot(repo_root: str | os.PathLike[str], head_s
         raise ValueError("readonly repo snapshot git ls-tree failed") from exc
     if to or tr or rc != 0:
         raise ValueError("readonly repo snapshot ls-tree failed or exceeded size cap")
-    entries, written, seen_dirs, has_case_dir_variant = [], 0, {}, False
+    entries, written, unique_dirs = [], 0, set()
     for rec in raw_tree.split(b"\x00"):
         if not rec:
             continue
@@ -1100,14 +1090,16 @@ def materialize_readonly_repo_snapshot(repo_root: str | os.PathLike[str], head_s
                 omitted_out.append(f"{rel} (agent-config)")
             continue
         for i in range(1, len(parts)):
-            if seen_dirs.setdefault(tuple(p.casefold() for p in parts[:i]), parts[:i]) != parts[:i]:
-                has_case_dir_variant = True
+            unique_dirs.add(parts[:i])
         if (written := written + (sz := int(meta[3]))) > max_bytes:
             raise ValueError("readonly repo snapshot exceeded size cap")
         entries.append((meta[2], sz, rel))
     dest_dir.mkdir(parents=True, exist_ok=True)
-    if has_case_dir_variant and _is_case_insensitive_dir(dest_dir):
-        raise ValueError("readonly repo snapshot encountered case-colliding directories on case-insensitive filesystem")
+    for dir_parts in sorted(unique_dirs, key=lambda t: (len(t), t)):
+        try:
+            dest_dir.joinpath(*dir_parts).mkdir(exist_ok=False)
+        except FileExistsError as exc:
+            raise ValueError(f"readonly repo snapshot encountered colliding directory alias: {'/'.join(dir_parts)}") from exc
     if not entries:
         return {}
     rem = deadline - time.monotonic()
@@ -1125,8 +1117,11 @@ def materialize_readonly_repo_snapshot(repo_root: str | os.PathLike[str], head_s
         if nl < 0 or raw[pos:nl].decode("ascii", errors="ignore") != f"{sha} blob {sz}" or nl + 1 + sz >= len(raw) or raw[nl + 1 + sz : nl + 2 + sz] != b"\n" or not target.is_relative_to(root) or target.exists():
             raise ValueError(f"readonly repo snapshot extraction mismatch for {rel}")
         blob = raw[nl + 1 : nl + 1 + sz]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(blob)
+        try:
+            with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
+                handle.write(blob)
+        except FileExistsError as exc:
+            raise ValueError(f"readonly repo snapshot encountered colliding file alias: {rel}") from exc
         os.chmod(target, 0o444)
         line_counts[rel] = 0 if b"\x00" in blob else len(blob.splitlines())
         pos = nl + 2 + sz
