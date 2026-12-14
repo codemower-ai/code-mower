@@ -22,11 +22,11 @@ _REUSABLE_REF_RE = re.compile(r"(?:[0-9a-f]{40}|v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0
 _SAFE_CFG_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+\Z")
 _DECLARED_SHA_RE = re.compile(r"(?im)^\s*(?:head\s+sha|reviewed\s+sha|revision|commit(?:\s+sha)?)\s*[:=]\s*`?([0-9a-f]{7,40})`?(?![0-9a-f])")
 _TRUNC_FOOTER_RE = re.compile(r"^\[([a-z0-9][a-z0-9 _-]{0,40})\s+audit\s+comment\s+truncated\s+to\s+stay\s+under\s+github's\s+comment-size\s+limit\.\]$")
-_FAILED_CONCLUSIONS, _SUCCESS_CHECKS, _IGNORED_REVIEW_STATES = frozenset({"failure", "cancelled", "timed_out", "action_required"}), frozenset({"success", "neutral", "skipped"}), frozenset({"DISMISSED", "PENDING"})
+_FAILED_CONCLUSIONS, _SUCCESS_CHECKS, _IGNORED_REVIEW_STATES = frozenset({"failure", "cancelled", "timed_out", "action_required"}), frozenset({"success"}), frozenset({"DISMISSED", "PENDING"})
 _norm_lane = lambda v: vendor_families.canonicalize_lane_alias(str(v or "").strip().lower().replace("_", "-"))  # noqa: E731
 @dataclass(frozen=True)
 class LaneSpec:
-    id: str; author_lane: str; dispatch_lane: str; driver: str; needs: str; done: str; blocked: str; trusted_authors: frozenset[str]; lane_tokens: frozenset[str]; github_actions_workflows: tuple[str, ...] = (); events: frozenset[str] = frozenset(); adapter: str = ""; manual: bool = False  # noqa: E702
+    id: str; author_lane: str; dispatch_lane: str; driver: str; needs: str; done: str; blocked: str; trusted_authors: frozenset[str]; lane_tokens: frozenset[str]; github_actions_workflows: tuple[str, ...] = (); events: frozenset[str] = frozenset(); adapter: str = ""; manual: bool = False; check_run_names: frozenset[str] = frozenset()  # noqa: E702
 @dataclass(frozen=True)
 class PrOpsResult:
     status: str; repo: str; pr_number: int; head_sha: str; event_action: str; lineage_status: str = ""; lineage_reason: str = ""; current_writer: str = ""; contributors: tuple[str, ...] = (); added_labels: tuple[str, ...] = (); removed_labels: tuple[str, ...] = (); deferred_labels: tuple[str, ...] = (); dispatched_events: tuple[dict[str, Any], ...] = (); reason: str = ""  # noqa: E702
@@ -75,9 +75,9 @@ def extract_lane_specs(cfg: Mapping[str, Any], *, lane_profile: str = "", env: M
             except ValueError:
                 continue
         pc = lane.get("provider_config") if isinstance(lane.get("provider_config"), Mapping) else {}
-        trusted.update(str(a).strip().lower() for a in (pc.get("bot_authors") if isinstance(pc.get("bot_authors"), list) else ()) if str(a).strip())
+        trusted.update(str(a).strip().lower() for a in (pc.get("bot_authors") if isinstance(pc.get("bot_authors"), list) else ()) if str(a).strip()); cr_names = frozenset(str(n).strip().lower() for n in (pc.get("check_run_names") if isinstance(pc.get("check_run_names"), list) else ()) if str(n).strip())  # noqa: E702
         wfs, events, toks = ((pub.WORKFLOW, pub.SOURCE_WORKFLOW, f".github/workflows/{dlane}-audit.yml") if driver in {"local_cli", "api_model"} else ()), ({str(e).strip().lower() for e in (lane.get("events") if isinstance(lane.get("events"), list) else ()) if str(e).strip()} | (set(adp.supported_event_types) if adp else set())), {str(r).strip().lower().replace("_", "-") for r in (lid, alane, dlane, adapter_name) if str(r).strip()}
-        specs.append(LaneSpec(lid, alane, dlane, driver, needs, done, blocked, frozenset(trusted), frozenset(toks | {t[:-6] for t in toks if t.endswith("-audit")}), wfs, frozenset(events), adapter_name, str(lane.get("trigger_policy") or "").strip().lower() == "manual" or bool(adp and adp.opt_in_required)))
+        specs.append(LaneSpec(lid, alane, dlane, driver, needs, done, blocked, frozenset(trusted), frozenset(toks | {t[:-6] for t in toks if t.endswith("-audit")}), wfs, frozenset(events), adapter_name, str(lane.get("trigger_policy") or "").strip().lower() == "manual" or bool(adp and adp.opt_in_required), cr_names))
     return tuple(specs)
 def _strip_and_header(text_low: str) -> tuple[str, bool, str]:
     unquoted, header, fence, in_hdr, seen_h = [], [], None, True, False
@@ -166,10 +166,10 @@ def evaluate_lane_freshness(*, repo: str, pr_number: int, head_sha: str, lane: L
         entries.extend(((str(c.get("completed_at") or c.get("started_at") or ("9999" if str(c.get("status") or "").lower() != "completed" else "")), str(c.get("started_at") or ""), key_id(c), i), "check_run", c) for i, c in enumerate(check_runs) if isinstance(c, Mapping))
     for _, kind, item in sorted(entries, key=lambda r: r[0], reverse=True):
         if kind == "check_run":
-            if item.get("head_sha") and str(item["head_sha"]).strip().lower() != hsha:
+            if (item.get("head_sha") and str(item["head_sha"]).strip().lower() != hsha) or (isinstance(prs := item.get("pull_requests"), list) and prs and not any(isinstance(p, Mapping) and p.get("number") == pr_number for p in prs)):
                 continue
-            cr_d, slug, cname = dict(item), str(((item.get("app") or {}).get("slug")) or "").strip().lower(), re.sub(r"[\s_]+", "-", str(item.get("name") or "").strip().lower())
-            if (not (adp.is_check_run_author(cr_d) and adp.is_check_run_name(cr_d))) if has_adp_cr else (not slug or (slug not in lane.trusted_authors and f"{slug}[bot]" not in lane.trusted_authors) or not any(tok in cname for tok in lane.lane_tokens)):
+            cr_d, slug, cname = dict(item), str(((item.get("app") or {}).get("slug")) or "").strip().lower(), str(item.get("name") or "").strip().lower()
+            if (not (adp.is_check_run_author(cr_d) and adp.is_check_run_name(cr_d))) if has_adp_cr else (not slug or not lane.check_run_names or cname not in lane.check_run_names or (slug not in lane.trusted_authors and f"{slug}[bot]" not in lane.trusted_authors)):
                 continue
             if str(item.get("status") or "").lower() != "completed":
                 return "deferred", "*"
@@ -236,7 +236,7 @@ def reconcile_pr_ops(
         return PrOpsResult("skipped", repo, pr_number, head_sha, action, reason="PR not open or fork")
     if not _FULL_SHA_RE.fullmatch(head_sha):
         raise ValueError("PR head SHA unavailable or invalid")
-    lanes, identity = extract_lane_specs(cfg, lane_profile=lane_profile, env=env), lib.lineage_identity(cfg)
+    stale_ev, lanes, identity = bool(expected_head_sha and action in {"opened", "reopened", "synchronize"} and expected_head_sha.strip().lower() != head_sha), extract_lane_specs(cfg, lane_profile=lane_profile, env=env), lib.lineage_identity(cfg)
     needs_by_lbl, is_builder = {ln.needs.lower(): ln for ln in lanes}, lambda lbl: bool(n := lbl.strip().lower()) and (n.startswith("builder:") or any(k == n for k, _ in identity.labels))  # noqa: E731
     if (action == "unlabeled" and not is_builder(removed_label)) or (action == "labeled" and not is_builder(added_label) and added_label.strip().lower() not in needs_by_lbl):
         return PrOpsResult("skipped", repo, pr_number, head_sha, action, reason="unrelated label event")
@@ -284,9 +284,9 @@ def reconcile_pr_ops(
             pending.append(lane.dispatch_lane) if (lane.driver == "local_cli" and lane.needs.lower() in live_by_low) else None
         elif lane.needs.lower() not in live_by_low and not lane.manual:
             (add_q if lane.driver == "local_cli" else (add_ext if has_trigger_token else deferred)).append(lane.needs); armed.append(lane.dispatch_lane) if lane.driver == "local_cli" else None  # noqa: E702
-        elif lane.needs.lower() in live_by_low and lane.driver == "local_cli":
+        elif lane.needs.lower() in live_by_low and lane.driver == "local_cli" and (cleared or not stale_ev):
             pending.append(lane.dispatch_lane)
-        elif lane.needs.lower() in live_by_low and lane.driver != "local_cli" and (cleared or action in {"reopened", "synchronize", "labeled", "unlabeled"}):
+        elif lane.needs.lower() in live_by_low and lane.driver != "local_cli" and (cleared or (not stale_ev and action in {"reopened", "synchronize", "labeled", "unlabeled"})):
             (rm_rearm.append(live_by_low[lane.needs.lower()]), add_ext.append(lane.needs)) if has_trigger_token else deferred.append(live_by_low[lane.needs.lower()])
     rm_stale = [term for _, term in rm_stale_entries]
     if (rm_excl or rm_stale_entries or rm_rearm or add_q or add_ext or armed or pending) and not dry_run:
