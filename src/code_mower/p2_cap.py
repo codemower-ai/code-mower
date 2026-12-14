@@ -378,8 +378,9 @@ def _min_hist_sum(
                     if cfid in pool.fid_origins:
                         dp, srcs = pool.fid_origins[cfid]
                         if surv_by_path and cfid in surv_by_path.get(dp, ()) and idx < len(srcs):
-                            k_p = (srcs[idx], dp)
-                            surv_cred_pair[k_p] = surv_cred_pair.get(k_p, 0) + 1
+                            if not (dp in first and idx < first[dp][0] < len(srcs) and srcs[first[dp][0]] == dp):
+                                k_p = (srcs[idx], dp)
+                                surv_cred_pair[k_p] = surv_cred_pair.get(k_p, 0) + 1
                 pool_add = 0
                 pool_surv_add = 0
                 pool_sub = 0
@@ -391,7 +392,7 @@ def _min_hist_sum(
                         if overlap > 0:
                             src_rem[src_p] -= overlap
                         uncounted = cnt - overlap
-                        surv_c = surv_cred_pair.get((src_p, dst_p), 0) if idx >= first[dst_p][0] else 0
+                        surv_c = surv_cred_pair.get((src_p, dst_p), 0)
                         surv_add = min(uncounted, surv_c)
                         pool_surv_add += surv_add
                         pool_add += uncounted - surv_add

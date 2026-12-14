@@ -5240,8 +5240,8 @@ def _read_shell_subst(script: str, start: int, *, kind: str, in_dq: bool = False
     return script[start : k - 1 if depth == 0 else k], k
 
 
-def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], list[str]]:
-    toks, sub_cmds, heredocs, n, k, pending_hd, lex_cmd_pos, skip_redir_w = [], [], [], len(script), 0, None, True, False
+def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], list[str], dict[int, str]]:
+    toks, sub_cmds, heredocs, hd_bodies, n, k, pending_hd, lex_cmd_pos, skip_redir_w = [], [], [], {}, len(script), 0, None, True, False
     def _cont(pos: int) -> int:
         return (pos + 3 if (script[pos + 1] == "\r" and pos + 2 < n and script[pos + 2] == "\n") else pos + 2) if (script[pos] == "\\" and pos + 1 < n and script[pos + 1] in "\r\n") else pos
     while k < n:
@@ -5253,22 +5253,24 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
         if script[k] == "\n":
             toks.append(("\n", "op", False, False)); k += 1; pending_hd, lex_cmd_pos, skip_redir_w = None, True, False  # noqa: E702
             while heredocs and k < n:
-                delim, strip_tabs, delim_quoted = heredocs.pop(0)
+                delim, strip_tabs, delim_quoted, hd_idx = heredocs.pop(0)
                 hd_lines: list[str] = []
                 while k < n:
                     nl = script.find("\n", k)
                     body_ln = (script[k:nl] if nl >= 0 else script[k:]).rstrip("\r")
                     k = nl + 1 if nl >= 0 else n
                     if (body_ln.lstrip("\t") if strip_tabs else body_ln) == delim: break  # noqa: E701
-                    hd_lines.append(body_ln)
-                if not delim_quoted and hd_lines:
+                    hd_lines.append(body_ln.lstrip("\t") if strip_tabs else body_ln)
+                if hd_lines:
                     hd_body = "\n".join(hd_lines)
-                    h_k, h_n = 0, len(hd_body)
-                    while h_k < h_n:
-                        if hd_body[h_k] == "\\" and h_k + 1 < h_n: h_k += 2  # noqa: E701
-                        elif hd_body[h_k : h_k + 2] == "$(": inner, h_k = _read_shell_subst(hd_body, h_k + 2, kind="$("); sub_cmds.append(inner)  # noqa: E701, E702
-                        elif hd_body[h_k] == "`": inner, h_k = _read_shell_subst(hd_body, h_k + 1, kind="`", in_dq=True); sub_cmds.append(inner)  # noqa: E701, E702
-                        else: h_k += 1  # noqa: E701
+                    hd_bodies[hd_idx] = hd_body
+                    if not delim_quoted:
+                        h_k, h_n = 0, len(hd_body)
+                        while h_k < h_n:
+                            if hd_body[h_k] == "\\" and h_k + 1 < h_n: h_k += 2  # noqa: E701
+                            elif hd_body[h_k : h_k + 2] == "$(": inner, h_k = _read_shell_subst(hd_body, h_k + 2, kind="$("); sub_cmds.append(inner)  # noqa: E701, E702
+                            elif hd_body[h_k] == "`": inner, h_k = _read_shell_subst(hd_body, h_k + 1, kind="`", in_dq=True); sub_cmds.append(inner)  # noqa: E701, E702
+                            else: h_k += 1  # noqa: E701
             continue
         ch = script[k]
         if ch in ";|&()":
@@ -5292,7 +5294,7 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
             else:
                 toks.append((m_red.group(0), "redir", False, False))
                 skip_redir_w = True
-                if op in {"<<", "<<-"}: pending_hd = op == "<<-"  # noqa: E701
+                if op in {"<<", "<<-"}: pending_hd = (op == "<<-", len(toks) - 1)  # noqa: E701
             continue
         buf, eq_assign, quoted, br_d, br_ok, br_closed = [], None, False, 0, False, False
         while k < n and (br_d > 0 or script[k] not in " \t\r\n;|&()<>"):
@@ -5373,27 +5375,43 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
         toks.append((word, "word", bool(eq_assign), quoted))
         if skip_redir_w: skip_redir_w = False  # noqa: E701
         elif lex_cmd_pos and not eq_assign and (quoted or word not in _SHELL_CMD_KEYWORDS): lex_cmd_pos = False  # noqa: E701
-        if pending_hd is not None: heredocs.append((word, pending_hd, quoted)); pending_hd = None  # noqa: E701, E702
-    return toks, sub_cmds
+        if pending_hd is not None: heredocs.append((word, pending_hd[0], quoted, pending_hd[1])); pending_hd = None  # noqa: E701, E702
+    return toks, sub_cmds, hd_bodies
 
 
 def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]:
     if _depth >= 8: return set()  # noqa: E701
     val_flags, targets = {"-f", "--raw-field", "-F", "--field", "-r", "--ref", "-R", "--repo"}, set()
-    toks, sub_cmds = _lex_shell_script(run_text)
+    toks, sub_cmds, hd_bodies = _lex_shell_script(run_text)
     [targets.update(_extract_gh_workflow_run_targets(sub, _depth + 1)) for sub in sub_cmds]
-    def _skip_redirs(pos: int) -> int:
+    cmd_stdin: list[str | None] = [None]
+    def _skip_redirs(pos: int, *, track_stdin: bool = False) -> int:
         while pos < len(toks) and toks[pos][1] in {"redir", "redir_self"}:
-            pos += 1 if toks[pos][1] == "redir_self" else (2 if (pos + 1 < len(toks) and toks[pos + 1][1] == "word") else 1)
+            rtk, rk = toks[pos][0], toks[pos][1]
+            if track_stdin:
+                if rtk in {"<<", "<<-", "0<<", "0<<-"}: cmd_stdin[0] = hd_bodies.get(pos)  # noqa: E701
+                elif rtk in {"<<<", "0<<<"} and pos + 1 < len(toks) and toks[pos + 1][1] == "word": cmd_stdin[0] = toks[pos + 1][0]  # noqa: E701
+                elif rtk in {"<", "0<", "<>", "0<>"} or rtk.startswith(("<&", "0<&")): cmd_stdin[0] = None  # noqa: E701
+            pos += 1 if rk == "redir_self" else (2 if (pos + 1 < len(toks) and toks[pos + 1][1] == "word") else 1)
         return pos
-    def _consume_opt_arg(pos: int) -> tuple[str | None, int]:
-        aj = _skip_redirs(pos)
+    def _consume_opt_arg(pos: int, *, track_stdin: bool = False) -> tuple[str | None, int]:
+        aj = _skip_redirs(pos, track_stdin=track_stdin)
         return (toks[aj][0], aj + 1) if (aj < len(toks) and toks[aj][1] == "word") else (None, aj)
-    i, cmd_pos = 0, True
+    def _splice_env_split(start: int, end: int, raw_s: str) -> None:
+        nonlocal hd_bodies
+        rep = [(t, "word", e, q) for t, knd, e, q in _lex_shell_script(raw_s)[0] if not (knd == "op" and t == "\n")]
+        delta = len(rep) - (end - start)
+        toks[start:end] = rep
+        if delta and hd_bodies: hd_bodies = {(hk + delta if hk >= end else hk): hv for hk, hv in hd_bodies.items() if not (start <= hk < end)}  # noqa: E701
+    i, cmd_pos, pipe_stdin, next_pipe_stdin = 0, True, None, None
     while i < len(toks):
         tk, kind, is_env, quoted = toks[i]
-        if kind == "op": cmd_pos, i = (tk in _SHELL_CMD_RESET_OPS), i + 1; continue  # noqa: E701, E702
-        if kind in {"redir", "redir_self"}: i = _skip_redirs(i); continue  # noqa: E701, E702
+        if kind == "op":
+            pipe_stdin = next_pipe_stdin if tk in {"|", "|&"} else None
+            next_pipe_stdin = None
+            cmd_stdin[0] = pipe_stdin
+            cmd_pos, i = (tk in _SHELL_CMD_RESET_OPS), i + 1; continue  # noqa: E702
+        if kind in {"redir", "redir_self"}: i = _skip_redirs(i, track_stdin=True); continue  # noqa: E701, E702
         if not cmd_pos or (not quoted and tk in _SHELL_CMD_KEYWORDS): i += 1; continue  # noqa: E701, E702
         if not quoted and tk in {"function", "coproc"}:
             i += 1
@@ -5424,28 +5442,66 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
                 ev_args.append(toks[j][0]); j += 1  # noqa: E702
             if ev_args: targets.update(_extract_gh_workflow_run_targets(" ".join(ev_args), _depth + 1))  # noqa: E701
             cmd_pos, i = False, j; continue  # noqa: E702
-        if wname in {"sh", "bash", "zsh", "dash", "ksh"}:
-            j, saw_c, sh_abort = i + 1, False, False
+        if wname in {"echo", "printf", "cat"}:
+            j, p_args, p_flags, stdout_redir = i + 1, [], (wname == "echo"), False
             while j < len(toks) and toks[j][1] != "op":
-                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j); continue  # noqa: E701, E702
+                if toks[j][1] in {"redir", "redir_self"}:
+                    rtk = toks[j][0]
+                    if rtk in {">", ">>", ">|", "1>", "1>>", "1>|", "&>", "&>>", ">&", "1>&"} or (rtk.startswith((">&", "1>&")) and rtk not in {">&1", "1>&1"}): stdout_redir = True  # noqa: E701
+                    j = _skip_redirs(j, track_stdin=True); continue  # noqa: E702
+                wtk = toks[j][0]
+                if p_flags and wtk.startswith("-") and len(wtk) > 1 and set(wtk[1:]) <= {"n", "e", "E"}: j += 1; continue  # noqa: E701, E702
+                if wname == "printf" and not p_args and wtk == "--": j += 1; continue  # noqa: E701, E702
+                p_flags = False; p_args.append(wtk); j += 1  # noqa: E702
+            if not stdout_redir:
+                if wname == "echo": next_pipe_stdin = " ".join(p_args)  # noqa: E701
+                elif wname == "printf" and p_args:
+                    fmt, fargs = p_args[0].replace("\\n", "\n"), p_args[1:]
+                    if not fargs: next_pipe_stdin = fmt  # noqa: E701
+                    elif "%s" in fmt:
+                        out_p, ai = [], 0
+                        while ai < len(fargs):
+                            seg = fmt
+                            while "%s" in seg: seg, ai = seg.replace("%s", fargs[ai] if ai < len(fargs) else "", 1), ai + 1  # noqa: E701
+                            out_p.append(seg)
+                        next_pipe_stdin = "".join(out_p)
+                    else: next_pipe_stdin = fmt  # noqa: E701
+                elif wname == "cat" and (not p_args or p_args == ["-"]): next_pipe_stdin = cmd_stdin[0]  # noqa: E701
+            cmd_pos, i = False, j; continue  # noqa: E702
+        if wname in {"sh", "bash", "zsh", "dash", "ksh"}:
+            j, saw_c, saw_s, sh_abort = i + 1, False, False, False
+            while j < len(toks) and toks[j][1] != "op":
+                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j, track_stdin=True); continue  # noqa: E701, E702
                 wtk = toks[j][0]
                 if wtk in {"--", "-"}: j += 1; break  # noqa: E701, E702
                 if wtk in {"--help", "--version"}: sh_abort = True; j += 1; break  # noqa: E701, E702
-                if wtk in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}: _, j = _consume_opt_arg(j + 1)  # noqa: E701
+                if wtk in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}:
+                    oval, j = _consume_opt_arg(j + 1, track_stdin=True)
+                    if wtk == "-o" and oval == "noexec": sh_abort = True  # noqa: E701
                 elif wtk.startswith("-") and not wtk.startswith("--") and len(wtk) > 1:
                     if "c" in wtk[1:]: saw_c = True  # noqa: E701
-                    _, j = _consume_opt_arg(j + 1) if wtk[-1] in {"o", "O"} else (None, j + 1)
+                    if "s" in wtk[1:]: saw_s = True  # noqa: E701
+                    if "n" in wtk[1:]: sh_abort = True  # noqa: E701
+                    oval, j = _consume_opt_arg(j + 1, track_stdin=True) if wtk[-1] in {"o", "O"} else (None, j + 1)
+                    if wtk[-1] == "o" and oval == "noexec": sh_abort = True  # noqa: E701
                 elif wtk.startswith("+") and len(wtk) > 1: j += 1  # noqa: E701
                 elif wtk.startswith("--"): j += 1  # noqa: E701
                 else: break  # noqa: E701
-            if not sh_abort and saw_c and (j := _skip_redirs(j)) < len(toks) and toks[j][1] == "word": targets.update(_extract_gh_workflow_run_targets(toks[j][0], _depth + 1))  # noqa: E701
-            cmd_pos, i = False, j + int(j < len(toks) and toks[j][1] != "op"); continue  # noqa: E702
+            j = _skip_redirs(j, track_stdin=True)
+            pos_arg = toks[j][0] if (j < len(toks) and toks[j][1] == "word") else None
+            ej = j + int(pos_arg is not None)
+            while ej < len(toks) and toks[ej][1] != "op":
+                if toks[ej][1] in {"redir", "redir_self"}: ej = _skip_redirs(ej, track_stdin=True)  # noqa: E701
+                else: ej += 1  # noqa: E701
+            if not sh_abort and saw_c and pos_arg is not None: targets.update(_extract_gh_workflow_run_targets(pos_arg, _depth + 1))  # noqa: E701
+            elif not sh_abort and not saw_c and (saw_s or pos_arg is None) and cmd_stdin[0]: targets.update(_extract_gh_workflow_run_targets(cmd_stdin[0], _depth + 1))  # noqa: E701
+            cmd_pos, i = False, ej; continue  # noqa: E702
         if wname in _SHELL_WRAPPER_FLAGS and (wname != "exec" or tk == wname):
             w_val, w_abort = _SHELL_WRAPPER_FLAGS[wname]
             s_val, s_abort = {f[1] for f in w_val if len(f) == 2 and f[0] == "-"}, {f[1] for f in w_abort if len(f) == 2 and f[0] == "-"}
             j, aborted, split_used, flock_fd, flock_c_opt, flock_nf, flock_cl = i + 1, False, False, False, False, False, False
             while j < len(toks) and toks[j][1] != "op":
-                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j); continue  # noqa: E701, E702
+                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j, track_stdin=True); continue  # noqa: E701, E702
                 wtk, _, wenv, _ = toks[j]
                 if wtk == "--": j += 1; break  # noqa: E701, E702
                 if wtk.startswith("--"):
@@ -5456,18 +5512,16 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
                         if wtk == "--fd" or wtk.startswith("--fd="):
                             flock_fd = True
                             if wtk == "--fd":
-                                fd_v, j = _consume_opt_arg(j + 1)
+                                fd_v, j = _consume_opt_arg(j + 1, track_stdin=True)
                                 if fd_v is None: aborted = True; break  # noqa: E701, E702
                             else: j += 1  # noqa: E701
                             continue
                         if wtk == "--command": flock_c_opt, j = True, j + 1; continue  # noqa: E701, E702
                         if wtk.startswith("--command="): aborted, j = True, j + 1; break  # noqa: E701, E702
                     if wname == "env" and not split_used and (wtk == "--split-string" or wtk.startswith("--split-string=")):
-                        raw_s, end_j = _consume_opt_arg(j + 1) if wtk == "--split-string" else (wtk[15:], j + 1)
-                        if raw_s is not None:
-                            toks[j:end_j] = [(t, "word", e, q) for t, knd, e, q in _lex_shell_script(raw_s)[0] if not (knd == "op" and t == "\n")]
-                            split_used = True; continue  # noqa: E702
-                    _, j = _consume_opt_arg(j + 1) if wtk in w_val else (None, j + 1); continue  # noqa: E702
+                        raw_s, end_j = _consume_opt_arg(j + 1, track_stdin=True) if wtk == "--split-string" else (wtk[15:], j + 1)
+                        if raw_s is not None: _splice_env_split(j, end_j, raw_s); split_used = True; continue  # noqa: E701, E702
+                    _, j = _consume_opt_arg(j + 1, track_stdin=True) if wtk in w_val else (None, j + 1); continue  # noqa: E702
                 if wtk.startswith("-") and len(wtk) > 1:
                     needs_arg, split_now = False, False
                     for ci, ch in enumerate(wtk[1:]):
@@ -5477,26 +5531,24 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
                         if wname == "flock" and ch == "c": flock_c_opt = True; continue  # noqa: E701, E702
                         if ch in s_val:
                             if wname == "env" and ch == "S" and not split_used:
-                                raw_s, end_j = (wtk[ci + 2 :], j + 1) if ci + 2 < len(wtk) else _consume_opt_arg(j + 1)
-                                if raw_s is not None:
-                                    toks[j:end_j] = [(t, "word", e, q) for t, knd, e, q in _lex_shell_script(raw_s)[0] if not (knd == "op" and t == "\n")]
-                                    split_used = split_now = True; break  # noqa: E702
+                                raw_s, end_j = (wtk[ci + 2 :], j + 1) if ci + 2 < len(wtk) else _consume_opt_arg(j + 1, track_stdin=True)
+                                if raw_s is not None: _splice_env_split(j, end_j, raw_s); split_used = split_now = True; break  # noqa: E701, E702
                             needs_arg = (ci + 2 == len(wtk)); break  # noqa: E702
                     if aborted: j += 1; break  # noqa: E701, E702
                     if split_now: continue  # noqa: E701
-                    _, j = _consume_opt_arg(j + 1) if needs_arg else (None, j + 1); continue  # noqa: E702
+                    _, j = _consume_opt_arg(j + 1, track_stdin=True) if needs_arg else (None, j + 1); continue  # noqa: E702
                 if (wname == "env" and wtk == "-") or (wname in {"env", "sudo"} and (wenv or ("=" in wtk and bool(_SHELL_ENV_ASSIGN_RE.fullmatch(wtk.split("=", 1)[0]))))): j += 1  # noqa: E701
                 else: break  # noqa: E701
             if wname == "flock" and flock_nf and flock_cl: aborted = True  # noqa: E701
             if not aborted and wname == "flock" and flock_c_opt:
-                fc, pj = _consume_opt_arg(j)
-                pj2 = _skip_redirs(pj)
+                fc, pj = _consume_opt_arg(j, track_stdin=True)
+                pj2 = _skip_redirs(pj, track_stdin=True)
                 if flock_fd and fc is not None and (pj2 >= len(toks) or toks[pj2][1] != "word"): targets.update(_extract_gh_workflow_run_targets(fc, _depth + 1))  # noqa: E701
                 cmd_pos, i = False, pj; continue  # noqa: E702
-            if not aborted and (wname in {"timeout", "taskset"} or (wname == "flock" and not flock_fd)) and (j := _skip_redirs(j)) < len(toks) and toks[j][1] == "word": j += 1  # noqa: E701
-            if not aborted and wname == "flock" and not flock_fd and (j := _skip_redirs(j)) < len(toks) and toks[j][:2] in {("-c", "word"), ("--command", "word")}:
-                fc, j = _consume_opt_arg(j + 1)
-                pj = _skip_redirs(j)
+            if not aborted and (wname in {"timeout", "taskset"} or (wname == "flock" and not flock_fd)) and (j := _skip_redirs(j, track_stdin=True)) < len(toks) and toks[j][1] == "word": j += 1  # noqa: E701
+            if not aborted and wname == "flock" and not flock_fd and (j := _skip_redirs(j, track_stdin=True)) < len(toks) and toks[j][:2] in {("-c", "word"), ("--command", "word")}:
+                fc, j = _consume_opt_arg(j + 1, track_stdin=True)
+                pj = _skip_redirs(j, track_stdin=True)
                 if fc is not None and (pj >= len(toks) or toks[pj][1] != "word"): targets.update(_extract_gh_workflow_run_targets(fc, _depth + 1))  # noqa: E701
                 cmd_pos, i = False, j; continue  # noqa: E702
             cmd_pos, i = (not aborted), j; continue  # noqa: E702
