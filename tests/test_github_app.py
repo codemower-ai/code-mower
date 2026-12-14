@@ -9312,14 +9312,32 @@ class CliServerAndPackagingTests(unittest.TestCase):
         server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 9001}, "details_url": "https://github.com/acme/widget/actions/runs/781/job/1"}])
         self.assertEqual(rec_multi.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
         self.assertNotIn(("acme/widget", 781), rec_multi._workflow_meta_cache)
-        # Earlier 404 workflow run lookups must not starve verification of a live housekeeping run.
+        # Earlier 404 workflow run lookups must not starve verification of a live housekeeping run,
+        # are negative-cached with TTL so eventual consistency retries succeed, and transient 502s do not abort reconciliation.
         missing_404_checks = [
             {"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}, "check_suite": {"id": 8900 + i}, "details_url": f"https://github.com/acme/widget/actions/runs/{990 + i}/job/1"}
             for i in range(5)
         ]
         server.set_checks("acme/widget", SHA_A, [*missing_404_checks, {"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 7770}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}, *internal_pending])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
-        self.assertIsNone(rec._workflow_meta_cache.get(("acme/widget", 990)))
+        self.assertIn(("acme/widget", 990), rec._workflow_meta_cache)
+        self.assertIsNone(rec._workflow_meta_cache[("acme/widget", 990)][0])
+        server.workflow_runs[("acme/widget", 990)] = {
+            "id": 990, "path": ".github/workflows/ci.yml", "event": "pull_request",
+            "head_branch": "feat/pr-880", "head_sha": SHA_A, "check_suite_id": 8900,
+            "repository": {"id": 101, "full_name": "acme/widget"},
+        }
+        server.clock.advance(65.0)
+        server.set_checks("acme/widget", SHA_A, [{"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}, "check_suite": {"id": 8900}, "details_url": "https://github.com/acme/widget/actions/runs/990/job/1"}])
+        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
+        def _err_wf_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
+            if "/actions/runs/995" in url:
+                return RawHttpResponse(status=502, headers={}, body=b'{"message":"bad gateway"}')
+            return orig_tr(method, url, headers, body, timeout)
+        rec_wf_err = Reconciler(GitHubAppClient(prov, transport=_err_wf_transport, clock=server.clock, sleep=server.clock.sleep), clock=server.clock, owner_logins=("repo-owner",))
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 8995}, "details_url": "https://github.com/acme/widget/actions/runs/995/job/1"}])
+        self.assertEqual(rec_wf_err.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 7770}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}, *internal_pending])
         for bad_tl in (
             [{"event": "committed", "sha": SHA_A}, {"event": "committed", "sha": SHA_B}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}],
             [{"event": "committed", "sha": SHA_A}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "intruder"}}],

@@ -250,6 +250,7 @@ _PUBLICATION_WORKFLOW_LINE_RE = re.compile(
 )
 _MAX_PUBLICATION_RUNS_PER_PR = 5
 _MAX_WORKFLOW_META_CACHE_ENTRIES = 4096
+_WORKFLOW_META_404_TTL_SECONDS = 60.0
 GITHUB_PULL_FILES_API_CAP = 3000
 NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
 PASSING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -664,7 +665,7 @@ class PullRequestSnapshot:
     owner_approved: bool = False
     invalid_gate_override_reason: str | None = None
     verified_check_workflows: Mapping[tuple[int, int], str] = field(default_factory=dict)
-    verified_non_housekeeping_workflows: frozenset[tuple[int, int]] = frozenset()
+    verified_non_housekeeping_workflows: Mapping[int, int | None] = field(default_factory=dict)
     repo_private: bool | None = None
     additions: int | None = None
     deletions: int | None = None
@@ -1499,13 +1500,16 @@ def _evaluate_metadata_gate_core(
             failing_checks.append(name or "check")
         elif conclusion in PASSING_CHECK_CONCLUSIONS:
             slug_l = str(app_slug or "").strip().lower()
-            is_verified_non_hk = (
-                run_id is not None
-                and run_suite_id is not None
-                and (run_id, run_suite_id) in snapshot.verified_non_housekeeping_workflows
-            )
+            is_verified_non_hk = False
+            if run_id is not None and run_id in snapshot.verified_non_housekeeping_workflows:
+                expected_non_hk_suite = snapshot.verified_non_housekeeping_workflows[run_id]
+                is_verified_non_hk = (
+                    expected_non_hk_suite is None
+                    or run_suite_id is None
+                    or run_suite_id == expected_non_hk_suite
+                )
             if is_verified_non_hk or not (
-                (not slug_l or slug_l == "github-actions")
+                slug_l == "github-actions"
                 and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None
             ):
                 passing_checks.append(name or "check")
@@ -2050,7 +2054,7 @@ class Reconciler:
         self._repo_inventory_locks: dict[str, threading.Lock] = {}
         self._open_pulls_cache: dict[str, tuple[str, tuple[Mapping[str, Any], ...]]] = {}
         self._workflow_meta_lock = threading.Lock()
-        self._workflow_meta_cache: OrderedDict[tuple[str, int], Mapping[str, Any] | None] = OrderedDict()
+        self._workflow_meta_cache: OrderedDict[tuple[str, int], tuple[Mapping[str, Any] | None, float | None]] = OrderedDict()
         with self._checkpoint_lock:
             self._prune_checkpoint_bounds_locked()
             if self._checkpoint.etags:
@@ -2767,7 +2771,7 @@ class Reconciler:
                     raise
 
         verified_check_workflows: dict[tuple[int, int], str] = {}
-        verified_non_housekeeping_workflows: set[tuple[int, int]] = set()
+        verified_non_housekeeping_workflows: dict[int, int | None] = {}
         base_branch = str(base_obj.get("ref") or "").strip()
         if self._client.actions_read_enabled and repo_id is not None:
             hk_run_ids: list[int] = []
@@ -2781,18 +2785,24 @@ class Reconciler:
                     continue
                 if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(str(run.get("name") or "").strip().lower()) is None:
                     continue
+                rid = _extract_actions_run_id(run, slug)
+                if rid is None:
+                    continue
                 suite_obj = run.get("check_suite")
                 raw_run_suite = suite_obj.get("id") if isinstance(suite_obj, Mapping) else None
-                if type(raw_run_suite) is not int or raw_run_suite <= 0:
+                run_st = str(run.get("status") or "").lower()
+                run_conc = str(run.get("conclusion") or "").lower()
+                is_passing = run_st == "completed" and run_conc in PASSING_CHECK_CONCLUSIONS
+                if not is_passing and (type(raw_run_suite) is not int or raw_run_suite <= 0):
                     continue
-                rid = _extract_actions_run_id(run, slug)
-                if rid is not None and rid not in seen_hk_ids:
+                if rid not in seen_hk_ids:
                     seen_hk_ids.add(rid)
                     hk_run_ids.append(rid)
             # Check newest workflow runs first so older deleted/404 runs cannot starve live ones.
             hk_run_ids.sort(reverse=True)
             resolved_lookups = 0
             http_lookups = 0
+            now_wf_ts = self._clock()
             initial_rl = self._client.last_rate_limit
             initial_remaining = (
                 initial_rl.remaining if initial_rl is not None and initial_rl.remaining is not None else None
@@ -2802,10 +2812,15 @@ class Reconciler:
                 cached = wf is not None
                 if not cached:
                     with self._workflow_meta_lock:
-                        if (slug, rid) in self._workflow_meta_cache:
-                            wf = self._workflow_meta_cache[(slug, rid)]
-                            self._workflow_meta_cache.move_to_end((slug, rid))
-                            cached = True
+                        entry = self._workflow_meta_cache.get((slug, rid))
+                        if entry is not None:
+                            cached_wf, expires_at = entry
+                            if expires_at is not None and now_wf_ts >= expires_at:
+                                self._workflow_meta_cache.pop((slug, rid), None)
+                            else:
+                                wf = cached_wf
+                                self._workflow_meta_cache.move_to_end((slug, rid))
+                                cached = True
                 if not cached:
                     if (
                         resolved_lookups >= _MAX_PUBLICATION_RUNS_PER_PR
@@ -2818,18 +2833,22 @@ class Reconciler:
                     http_lookups += 1
                     try:
                         wf = self._client.get_workflow_run(slug, rid)
-                    except GitHubAPIError as exc:
-                        if exc.status == 404:
+                    except _FATAL_AUTH_ERRORS:
+                        raise
+                    except (GitHubAPIError, GitHubAppAuthError) as exc:
+                        if isinstance(exc, GitHubAPIError) and exc.status == 404:
                             with self._workflow_meta_lock:
-                                self._workflow_meta_cache[(slug, rid)] = None
+                                self._workflow_meta_cache[(slug, rid)] = (
+                                    None,
+                                    self._clock() + _WORKFLOW_META_404_TTL_SECONDS,
+                                )
                                 self._workflow_meta_cache.move_to_end((slug, rid))
                                 while len(self._workflow_meta_cache) > _MAX_WORKFLOW_META_CACHE_ENTRIES:
                                     self._workflow_meta_cache.popitem(last=False)
-                            continue
-                        raise
+                        continue
                     resolved_lookups += 1
                     with self._workflow_meta_lock:
-                        self._workflow_meta_cache[(slug, rid)] = wf
+                        self._workflow_meta_cache[(slug, rid)] = (wf, None)
                         self._workflow_meta_cache.move_to_end((slug, rid))
                         while len(self._workflow_meta_cache) > _MAX_WORKFLOW_META_CACHE_ENTRIES:
                             self._workflow_meta_cache.popitem(last=False)
@@ -2844,16 +2863,22 @@ class Reconciler:
                 wf_head_sha = str(wf.get("head_sha") or "").strip().lower()
                 raw_wf_suite = wf.get("check_suite_id")
                 wf_suite_id = raw_wf_suite if type(raw_wf_suite) is int and raw_wf_suite > 0 else None
-                if not wf_repo_ok or wf_suite_id is None or wf_head_sha != head_sha or not wf_path:
+                if not wf_repo_ok or not wf_path:
                     continue
                 if _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_path.lower()) is None:
                     # Verified user CI workflow unrelated to Code Mower; preserve passing checks.
-                    verified_non_housekeeping_workflows.add((rid, wf_suite_id))
+                    verified_non_housekeeping_workflows[rid] = wf_suite_id
                     continue
                 wf_event = str(wf.get("event") or "").strip().lower()
                 # Only default-branch pull_request_target runs with a positive check_suite_id bound
                 # to this exact PR/HEAD can suppress pending/failing housekeeping check runs.
-                if not default_branch or base_branch != default_branch or wf_event != "pull_request_target":
+                if (
+                    wf_suite_id is None
+                    or wf_head_sha != head_sha
+                    or not default_branch
+                    or base_branch != default_branch
+                    or wf_event != "pull_request_target"
+                ):
                     continue
                 wf_prs = wf.get("pull_requests")
 
@@ -2929,7 +2954,7 @@ class Reconciler:
             owner_approved=owner_approved,
             invalid_gate_override_reason=invalid_gate_override_reason,
             verified_check_workflows=verified_check_workflows,
-            verified_non_housekeeping_workflows=frozenset(verified_non_housekeeping_workflows),
+            verified_non_housekeeping_workflows=verified_non_housekeeping_workflows,
             repo_private=repo_private,
             additions=raw_additions if type(raw_additions) is int and raw_additions >= 0 else None,
             deletions=raw_deletions if type(raw_deletions) is int and raw_deletions >= 0 else None,
