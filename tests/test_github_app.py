@@ -29,6 +29,7 @@ from code_mower.github_app import (
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
     DENIED_OPERATIONS,
     FORBIDDEN_PERMISSIONS,
+    GATE_SHADOW_STATUS_CONTEXT,
     GATE_STATUS_CONTEXT,
     PROFILE_ACTIVE,
     PROFILE_SHADOW,
@@ -63,7 +64,9 @@ from code_mower.github_app import (
     extract_exact_head_audit_verdicts,
     get_profile,
     has_exact_head_owner_approval,
+    has_exact_head_owner_gate_override,
     mint_app_jwt,
+    parse_repo_allowlist_modes,
     parse_webhook_event,
     strip_disallowed_fields,
     validate_granted_permissions,
@@ -2029,6 +2032,7 @@ class FakeGitHubServer:
         self.files: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.reviews: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.timelines: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.workflow_runs: dict[tuple[str, int], dict[str, Any]] = {}
         self.workflow_run_jobs: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.pr_error_status: dict[tuple[str, int], int] = {}
@@ -2280,6 +2284,10 @@ class FakeGitHubServer:
         if method == "GET" and len(tail) == 3 and tail[0] == "issues" and tail[2] == "comments":
             pr_num = int(tail[1])
             return _json_response(200, list(self.comments.get((slug, pr_num), [])))
+
+        if method == "GET" and len(tail) == 3 and tail[0] == "issues" and tail[2] == "timeline":
+            pr_num = int(tail[1])
+            return _json_response(200, list(self.timelines.get((slug, pr_num), [])))
 
         if method == "GET" and len(tail) == 3 and tail[0] == "pulls" and tail[2] == "files":
             pr_num = int(tail[1])
@@ -7354,7 +7362,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
         self.assertIn('ENTRYPOINT ["python", "-m", "code_mower.github_app"]', dockerfile)
         self.assertIn('CMD ["serve"]', dockerfile)
         self.assertNotIn('CMD ["serve", "--host"', dockerfile)
-        self.assertIn('CMD ["python", "-m", "code_mower.github_app", "healthcheck"]', dockerfile)
+        self.assertIn('CMD ["python", "-m", "code_mower.github_app", "healthcheck", "--endpoint", "/livez"]', dockerfile)
         self.assertIn("PYTHONDONTWRITEBYTECODE=1", dockerfile)
         self.assertIn(".[github-app]", dockerfile)
 
@@ -9083,6 +9091,131 @@ class CliServerAndPackagingTests(unittest.TestCase):
             self.assertEqual(observed["probe_kwargs"]["host"], "fe80::1%4")
             self.assertEqual(observed["probe_kwargs"]["port"], 9090)
             self.assertFalse(state_file.exists())
+
+    def test_livez_readyz_per_repo_isolation_and_boot_retry_backoff(self) -> None:
+        server = FakeGitHubServer(profile_name="shadow")
+        server.set_pr("acme/ok-repo", 1, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_pr("acme/bad-repo", 2, head_sha=SHA_B, labels=("builder:codex",))
+        server.repo_list_error_status["acme/bad-repo"] = 502
+        cfg = _make_config(profile_name="shadow", repos=("acme/ok-repo", "acme/bad-repo"))
+        prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
+        cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
+        rec = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+        poll_status = github_app_cli.BackgroundPollStatus(clock=server.clock)
+        http_server = github_app_cli.create_webhook_http_server(rec, host="127.0.0.1", port=0, poll_status=poll_status)
+        port = http_server.server_address[1]
+        thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def _get(path: str) -> tuple[int, dict[str, Any]]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", path)
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            self.assertEqual(_get("/livez")[0], 200)
+            self.assertEqual(github_app_cli.main(["healthcheck", "--port", str(port)], env={}), 0)
+            self.assertEqual(_get("/readyz")[0], 503)
+            self.assertEqual(github_app_cli.main(["healthcheck", "--port", str(port), "--endpoint", "/readyz"], env={}), 1)
+            err_buf = io.StringIO()
+            for expected_delay in (5, 15, 30, 120):
+                github_app_cli.run_background_poll_cycle(rec, poll_status, err_stream=err_buf)
+                self.assertEqual(poll_status.next_retry_delay_seconds(120), expected_delay)
+            code_r, body_r = _get("/readyz")
+            self.assertEqual((code_r, body_r["status"]), (200, "degraded"))
+            self.assertEqual(_get("/healthz")[0], 503)
+            self.assertNotIn("acme/ok-repo", json.dumps(body_r))
+            self.assertEqual(body_r["repositories"][github_app_cli.repo_health_key("acme/ok-repo")]["status"], "ok")
+            self.assertEqual(body_r["repositories"][github_app_cli.repo_health_key("acme/bad-repo")]["status"], "degraded")
+            self.assertEqual(poll_status.next_retry_delay_seconds(120, rate_limit_interval_seconds=600), 600)
+            poll_status.record_error("GitHubAppRateLimitError", rate_limited=True)
+            self.assertEqual(poll_status.next_retry_delay_seconds(120), 120)
+            server.repo_list_error_status.pop("acme/bad-repo")
+            github_app_cli.run_background_poll_cycle(rec, poll_status, err_stream=err_buf)
+            self.assertNotIn("repositories", _get("/livez")[1])
+            self.assertNotIn("repositories", _get("/healthz")[1])
+            self.assertEqual((_get("/readyz")[1]["status"], poll_status.next_retry_delay_seconds(120)), ("ok", 120))
+            prov.record_auth_failure(403, endpoint="/app/installations/789012/access_tokens")
+            self.assertEqual(_get("/livez")[0], 503)
+            self.assertEqual(github_app_cli.main(["healthcheck", "--port", str(port)], env={}), 1)
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            thread.join(timeout=5.0)
+
+    def test_per_repo_publish_mode_and_shadow_context_single_writer(self) -> None:
+        self.assertEqual(parse_repo_allowlist_modes("acme/a,acme/b", profile=PROFILE_ACTIVE)[1], {"acme/a": "active", "acme/b": "active"})
+        self.assertEqual(parse_repo_allowlist_modes("acme/a:active,acme/b", profile=PROFILE_ACTIVE)[1], {"acme/a": "active", "acme/b": "shadow"})
+        for bad in (
+            {"raw_allowlist": "acme/a:active", "profile": PROFILE_SHADOW},
+            {"raw_allowlist": "acme/a", "profile": PROFILE_SHADOW, "shadow_context": GATE_SHADOW_STATUS_CONTEXT},
+            {"raw_allowlist": "acme/a", "profile": PROFILE_ACTIVE, "shadow_context": GATE_SHADOW_STATUS_CONTEXT},
+            {"raw_allowlist": "acme/a", "profile": PROFILE_ACTIVE, "shadow_context": GATE_STATUS_CONTEXT},
+            {"raw_allowlist": "acme/a", "profile": PROFILE_ACTIVE, "shadow_context": "ci/custom"},
+            {"raw_allowlist": "acme/a", "profile": PROFILE_ACTIVE, "active_repos_csv": "acme/other"},
+            {"raw_allowlist": "acme/a:shadow", "profile": PROFILE_ACTIVE, "active_repos_csv": "acme/a"},
+        ):
+            self.assertRaises(PermissionProfileError, parse_repo_allowlist_modes, **bad)
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
+        for repo, pr_num in (("acme/live", 10), ("acme/obs", 11)):
+            server.set_pr(repo, pr_num, head_sha=SHA_A, labels=("builder:codex",))
+            server.set_checks(repo, SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}])
+            server.add_attested_audit(repo, SHA_A, lane="claude")
+        cfg = _make_config(profile_name="active", repos=("acme/live", "acme/obs"), allow_actions_read=True, app_slug="code-mower-app")
+        prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
+        cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
+        for bad_ctx in ("ci/other", GATE_SHADOW_STATUS_CONTEXT):
+            self.assertRaises(PermissionProfileError, cli.publish_commit_status_idempotent, "acme/live", SHA_A, state="success", description="x", context=bad_ctx)
+        rec_ro = Reconciler(cli, clock=server.clock, repo_modes={"acme/live": "active", "acme/obs": "shadow"})
+        self.assertEqual(rec_ro.reconcile_pr("acme/obs", 11).status, "shadow_observed")
+        self.assertEqual(server.posted_statuses, [])
+        self.assertEqual(rec_ro.reconcile_pr("acme/live", 10).publish_result.context, GATE_STATUS_CONTEXT)
+        cli_sc = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep, shadow_status_context=GATE_SHADOW_STATUS_CONTEXT)
+        rec_sc = Reconciler(cli_sc, clock=server.clock, repo_modes={"acme/live": "active", "acme/obs": "shadow"}, shadow_status_context=GATE_SHADOW_STATUS_CONTEXT)
+        res_s = rec_sc.reconcile_pr("acme/obs", 11)
+        self.assertEqual((res_s.status, res_s.publish_result.context), ("published", GATE_SHADOW_STATUS_CONTEXT))
+        self.assertEqual(rec_sc.reconcile_pr("acme/obs", 11).status, "skipped_unchanged")
+        rec_cli = github_app_cli._build_reconciler_from_args(github_app_cli.build_parser().parse_args(["reconcile", "--once"]), env={
+            github_app_cli.ENV_APP_ID: "123", github_app_cli.ENV_INSTALLATION_ID: "456", github_app_cli.ENV_PRIVATE_KEY: "dummy-pem",
+            github_app_cli.ENV_APP_SLUG: "cm-gate", github_app_cli.ENV_PROFILE: "active", github_app_cli.ENV_REPO_ALLOWLIST: "acme/live,acme/obs",
+            github_app_cli.ENV_ACTIVE_REPOS: "acme/live", github_app_cli.ENV_SHADOW_CONTEXT: GATE_SHADOW_STATUS_CONTEXT,
+        })
+        self.assertEqual((rec_cli.repo_modes, rec_cli.shadow_status_context), ({"acme/live": "active", "acme/obs": "shadow"}, GATE_SHADOW_STATUS_CONTEXT))
+
+    def test_policy_parity_internal_checks_filter_and_exact_head_gate_override(self) -> None:
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
+        server.set_pr("acme/widget", 880, head_sha=SHA_A, labels=("builder:codex",))
+        server.files[("acme/widget", 880)] = [{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 2, "deletions": 1}]
+        internal_pending = [
+            {"name": n, "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}}
+            for n in ("clear-stale", "clear-stale-on-push", "audit-label-cleanup", "gate-health", "antigravity-shadow", "prepare shadow audit", "shadow audit (antigravity)", "code-mower-agent-pr-labeler", "codex-clear-stale", "publish Code Mower gate status")
+        ]
+        server.set_checks("acme/widget", SHA_A, [{"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
+        cfg = _make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=True, app_slug="code-mower-app")
+        prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
+        cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
+        rec = Reconciler(cli, clock=server.clock, owner_logins=("repo-owner",))
+        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_missing",))
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure"}])
+        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, *internal_pending])
+        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
+        for bad_tl in (
+            [{"event": "committed", "sha": SHA_A}, {"event": "committed", "sha": SHA_B}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}],
+            [{"event": "committed", "sha": SHA_A}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "intruder"}}],
+            [{"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}, {"event": "committed", "sha": SHA_A}],
+        ):
+            self.assertFalse(has_exact_head_owner_gate_override(bad_tl, labels=("gate:override",), head_sha=SHA_A, owner_logins=("repo-owner",)))
+        self.assertTrue(has_exact_head_owner_gate_override([{"event": "committed", "sha": SHA_A}, {"event": "head_ref_restored"}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}], labels=("gate:override",), head_sha=SHA_A, owner_logins=("repo-owner",)))
+        server.set_pr("acme/widget", 880, head_sha=SHA_A, labels=("builder:codex", "gate:override"))
+        server.timelines[("acme/widget", 880)] = [{"event": "committed", "sha": SHA_A}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "intruder"}}]
+        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.state, "failure")
+        server.timelines[("acme/widget", 880)] = [{"event": "committed", "sha": SHA_A}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}]
+        self.assertEqual((rec.reconcile_pr("acme/widget", 880).verdict.state, rec.reconcile_pr("acme/widget", 880).verdict.reasons), ("success", ("gate_passed",)))
 
 
 if __name__ == "__main__":

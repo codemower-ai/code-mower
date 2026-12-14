@@ -58,7 +58,13 @@ from .dispatcher import (
     TaskDispatcher,
     TaskDispatchError,
 )
-from .profiles import GATE_STATUS_CONTEXT
+from .profiles import (
+    ALLOWED_GATE_STATUS_CONTEXTS,
+    GATE_STATUS_CONTEXT,
+    REPO_PUBLISH_MODES,
+    PermissionProfileError,
+    validate_shadow_status_context,
+)
 from .webhook import (
     INSTALLATION_LIFECYCLE_EVENTS,
     SUPPORTED_RECONCILE_EVENTS,
@@ -104,6 +110,27 @@ DEFAULT_PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
     "CODEOWNERS",
     ".code-mower/",
 )
+DEFAULT_GATE_OVERRIDE_LABEL = "gate:override"
+_INTERNAL_HOUSEKEEPING_CHECK_RE = re.compile(
+    r"^(?:(?:codex|claude|devin|cursor|gitar|gemini|antigravity|grok|hermes|muse|aider|coderabbit)-(?:clear-stale|audit-labeler)"
+    r"|clear-stale(?:-on-push)?|audit-label(?:-cleanup|er)?|gate-health|code-mower-gate-health(?:\s*/\s*health)?"
+    r"|antigravity-shadow(?:-audit)?|prepare shadow audit|shadow audit \(antigravity\)"
+    r"|code-mower-agent-pr-labeler(?:\s*/\s*label)?|publish code mower gate status)$"
+)
+
+
+def _is_internal_code_mower_check(name: str, *, app_slug: str | None = None, is_check_run: bool = True) -> bool:
+    cleaned = str(name or "").strip()
+    lowered = cleaned.lower()
+    if lowered in ALLOWED_GATE_STATUS_CONTEXTS or lowered.startswith(AUDIT_STATUS_PREFIX):
+        return True
+    if not is_check_run:
+        return False
+    if audit_publication.RECEIPT.fullmatch(cleaned) is not None:
+        return True
+    if str(app_slug or "").strip().lower() != "github-actions":
+        return False
+    return _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(lowered) is not None
 RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
     {
         "human",
@@ -613,6 +640,7 @@ class PullRequestSnapshot:
     publication_runs: Mapping[int, Mapping[str, Any]] = field(default_factory=dict)
     actions_read_enabled: bool = False
     owner_approved: bool = False
+    invalid_gate_override_reason: str | None = None
     repo_private: bool | None = None
     additions: int | None = None
     deletions: int | None = None
@@ -1123,6 +1151,56 @@ def has_exact_head_owner_approval(
     )
 
 
+def has_exact_head_owner_gate_override(
+    timeline_events: Sequence[Mapping[str, Any]],
+    *,
+    labels: Sequence[str],
+    head_sha: str,
+    owner_logins: Sequence[str] | frozenset[str],
+    override_label: str = DEFAULT_GATE_OVERRIDE_LABEL,
+) -> bool:
+    """Return True iff a configured owner applied ``override_label`` strictly for exact ``head_sha``."""
+    target_sha = str(head_sha or "").strip().lower()
+    target_label = str(override_label or "").strip().lower()
+    owners_lower = frozenset(str(u).strip().lower() for u in owner_logins if str(u).strip())
+    if not target_sha or not target_label or not owners_lower:
+        return False
+    if not any(str(lbl).strip().lower() == target_label for lbl in labels):
+        return False
+    override_actor, override_index, head_move_index, latest_head_matches = "", None, None, False
+    for index, event in enumerate(timeline_events):
+        if not isinstance(event, Mapping):
+            continue
+        ev = str(event.get("event") or "").strip().lower()
+        if ev == "committed":
+            sha = str(event.get("sha") or "").strip().lower()
+            if sha:
+                head_move_index, latest_head_matches = index, sha == target_sha
+        elif ev == "head_ref_force_pushed":
+            after = event.get("after_commit")
+            after_sha = str(after.get("sha") or after.get("id") or "").strip().lower() if isinstance(after, Mapping) else str(after or "").strip().lower()
+            cid = str(event.get("commit_id") or "").strip().lower()
+            head_move_index, latest_head_matches = index, (after_sha == target_sha or cid == target_sha)
+        elif ev == "head_ref_restored":
+            cid = str(event.get("commit_id") or "").strip().lower()
+            head_move_index, latest_head_matches = index, (cid == target_sha if cid else latest_head_matches)
+        elif ev in {"labeled", "unlabeled"}:
+            lbl_obj = event.get("label")
+            lbl_name = str(lbl_obj.get("name") or "").strip().lower() if isinstance(lbl_obj, Mapping) else ""
+            if lbl_name != target_label:
+                continue
+            if ev == "unlabeled":
+                override_actor, override_index = "", None
+            else:
+                actor_obj = event.get("actor")
+                override_actor = str(actor_obj.get("login") or "").strip().lower() if isinstance(actor_obj, Mapping) else ""
+                override_index = index
+    return (
+        override_index is not None and latest_head_matches and head_move_index is not None
+        and override_index > head_move_index and override_actor in owners_lower
+    )
+
+
 def extract_exact_head_audit_verdicts(
     snapshot: PullRequestSnapshot,
     *,
@@ -1335,6 +1413,8 @@ def _evaluate_metadata_gate_core(
             description="PR is in draft; waiting until ready for review.",
             reasons=("pr_draft",),
         )
+    if snapshot.invalid_gate_override_reason:
+        return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="failure", description=f"Owner gate override label is invalid or stale for {snapshot.head_sha[:7]}.", reasons=(snapshot.invalid_gate_override_reason,))
 
     failing_checks: list[str] = []
     pending_checks: list[str] = []
@@ -1343,11 +1423,9 @@ def _evaluate_metadata_gate_core(
 
     for run in snapshot.check_runs:
         name = str(run.get("name") or "").strip()
-        if (
-            name == GATE_STATUS_CONTEXT
-            or name.startswith(AUDIT_STATUS_PREFIX)
-            or audit_publication.RECEIPT.fullmatch(name) is not None
-        ):
+        app_obj = run.get("app")
+        app_slug = str(app_obj.get("slug") or "") if isinstance(app_obj, Mapping) else None
+        if _is_internal_code_mower_check(name, app_slug=app_slug, is_check_run=True):
             continue
         run_sha = str(run.get("head_sha") or "").strip().lower()
         if run_sha and run_sha != target_sha:
@@ -1368,11 +1446,7 @@ def _evaluate_metadata_gate_core(
     seen_ci_contexts: set[str] = set()
     for st in snapshot.commit_statuses:
         ctx = str(st.get("context") or "").strip()
-        if (
-            ctx == GATE_STATUS_CONTEXT
-            or ctx.startswith(AUDIT_STATUS_PREFIX)
-            or ctx in seen_ci_contexts
-        ):
+        if _is_internal_code_mower_check(ctx, is_check_run=False) or ctx in seen_ci_contexts:
             continue
         seen_ci_contexts.add(ctx)
         state = str(st.get("state") or "").lower()
@@ -1832,6 +1906,9 @@ class Reconciler:
         trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
         owner_logins: Sequence[str] | frozenset[str] = (),
         budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
+        repo_modes: Mapping[str, str] | None = None,
+        shadow_status_context: str | None = None,
+        gate_override_label: str = DEFAULT_GATE_OVERRIDE_LABEL,
     ) -> None:
         if budget_thresholds is not None and not isinstance(budget_thresholds, pr_budget.PrBudgetThresholds):
             raise TypeError("budget_thresholds must be a PrBudgetThresholds instance")
@@ -1844,8 +1921,22 @@ class Reconciler:
         self._owner_logins = tuple(
             sorted({str(login).strip().lower() for login in owner_logins if str(login).strip()})
         )
+        self._gate_override_label = str(gate_override_label or DEFAULT_GATE_OVERRIDE_LABEL).strip().lower()
         self._budget_thresholds = budget_thresholds
         self._client = client
+        self._shadow_status_context = validate_shadow_status_context(shadow_status_context)
+        if self._shadow_status_context is not None and not client.profile.mutations_enabled:
+            raise PermissionProfileError("shadow_status_context requires profile 'active'")
+        resolved_repo_modes: dict[str, str] = {}
+        for raw_repo, raw_mode in (repo_modes or {}).items():
+            slug_key, mode_val = client.allowlist.assert_allowed(raw_repo), str(raw_mode or "").strip().lower()
+            if mode_val not in REPO_PUBLISH_MODES or (mode_val == "active" and not client.profile.mutations_enabled):
+                raise PermissionProfileError(f"invalid publish mode {raw_mode!r} for {slug_key!r}")
+            resolved_repo_modes[slug_key] = mode_val
+        default_mode = "shadow" if repo_modes is not None else client.profile.name
+        self._repo_modes = {slug: resolved_repo_modes.get(slug, default_mode) for slug in client.allowlist.repositories}
+        if self._shadow_status_context is not None and not any(m == "shadow" for m in self._repo_modes.values()):
+            raise PermissionProfileError("shadow_status_context requires at least one repo in shadow mode")
         self._webhook_secret = webhook_secret
         if evaluator is not None:
             self._evaluator: GateEvaluator = evaluator
@@ -2248,6 +2339,22 @@ class Reconciler:
     def owner_logins(self) -> tuple[str, ...]:
         return self._owner_logins
 
+    @property
+    def repo_modes(self) -> dict[str, str]:
+        return dict(self._repo_modes)
+
+    @property
+    def shadow_status_context(self) -> str | None:
+        return self._shadow_status_context
+
+    def repo_publish_mode(self, repo: str) -> str:
+        return self._repo_modes.get(normalize_repo_slug(repo), "shadow")
+
+    def publish_context_for_repo(self, repo: str) -> str | None:
+        if not self._client.profile.mutations_enabled:
+            return None
+        return GATE_STATUS_CONTEXT if self.repo_publish_mode(repo) == "active" else self._shadow_status_context
+
     def handle_webhook(
         self,
         headers: Mapping[str, str],
@@ -2567,6 +2674,7 @@ class Reconciler:
                     raise
 
         owner_approved = False
+        invalid_gate_override_reason: str | None = None
         if self._owner_logins:
             reviews = self._client.list_pull_reviews(slug, pr_number)
             owner_approved = has_exact_head_owner_approval(
@@ -2574,6 +2682,13 @@ class Reconciler:
                 head_sha=head_sha,
                 owner_logins=self._owner_logins,
             )
+        if self._gate_override_label and any(lbl.strip().lower() == self._gate_override_label for lbl in labels):
+            if not self._owner_logins:
+                invalid_gate_override_reason = "gate_override_owner_unconfigured"
+            elif has_exact_head_owner_gate_override(self._client.list_issue_timeline(slug, pr_number), labels=labels, head_sha=head_sha, owner_logins=self._owner_logins, override_label=self._gate_override_label):
+                owner_approved = True
+            else:
+                invalid_gate_override_reason = "gate_override_invalid_or_stale"
 
         raw_additions = pr_payload.get("additions")
         raw_deletions = pr_payload.get("deletions")
@@ -2599,6 +2714,7 @@ class Reconciler:
             publication_runs=publication_runs,
             actions_read_enabled=self._client.actions_read_enabled,
             owner_approved=owner_approved,
+            invalid_gate_override_reason=invalid_gate_override_reason,
             repo_private=repo_private,
             additions=raw_additions if type(raw_additions) is int and raw_additions >= 0 else None,
             deletions=raw_deletions if type(raw_deletions) is int and raw_deletions >= 0 else None,
@@ -2619,6 +2735,8 @@ class Reconciler:
 
         del delivery_id  # Used for tracing/dedupe only; never gates live evaluation.
         slug = self._client.allowlist.assert_allowed(repo)
+        repo_mode = self.repo_publish_mode(slug)
+        publish_context = self.publish_context_for_repo(slug)
 
         try:
             self._client.token_provider.assert_not_halted()
@@ -2729,6 +2847,7 @@ class Reconciler:
                             pr_number=pr_number,
                             head_sha=expected_lock_head,
                             state="pending",
+                            context=publish_context or GATE_STATUS_CONTEXT,
                             description=(
                                 f"Withheld gate status for {expected_lock_head[:7]}: "
                                 f"primary evaluation incomplete ({err_label})"
@@ -2737,7 +2856,7 @@ class Reconciler:
                         )
                         pub_err: StatusPublishResult | None = None
                         if (
-                            self._client.profile.mutations_enabled
+                            publish_context is not None
                             and not self._client.token_provider.is_halted
                             and expected_lock_head
                         ):
@@ -2825,6 +2944,7 @@ class Reconciler:
                             pr_number=pr_number,
                             head_sha=snapshot.head_sha,
                             state="error",
+                            context=publish_context or GATE_STATUS_CONTEXT,
                             description=(
                                 f"Withheld gate status for {snapshot.head_sha[:7]}: "
                                 f"incomplete peer evaluation ({details})"
@@ -2833,7 +2953,7 @@ class Reconciler:
                         )
                         pub_err: StatusPublishResult | None = None
                         if (
-                            self._client.profile.mutations_enabled
+                            publish_context is not None
                             and not self._client.token_provider.is_halted
                         ):
                             try:
@@ -2866,7 +2986,7 @@ class Reconciler:
                     effective_verdict = aggregate_shared_head_verdict(
                         [verdict, *peer_verdicts]
                     )
-                    if not self._client.profile.mutations_enabled:
+                    if publish_context is None:
                         with self._checkpoint_lock:
                             self._record_pr_freshness_locked(
                                 slug,
@@ -2880,12 +3000,13 @@ class Reconciler:
                             pr_number=pr_number,
                             head_sha=snapshot.head_sha,
                             source=source,
-                            profile=self._client.profile.name,
+                            profile=repo_mode,
                             status="shadow_observed",
                             verdict=effective_verdict,
                             stale_expected_head=is_stale_expected,
                         )
 
+                    effective_verdict = replace(effective_verdict, context=publish_context)
                     pub = self._client.publish_commit_status_idempotent(
                         slug,
                         snapshot.head_sha,
@@ -2907,7 +3028,7 @@ class Reconciler:
                         pr_number=pr_number,
                         head_sha=snapshot.head_sha,
                         source=source,
-                        profile=self._client.profile.name,
+                        profile=repo_mode,
                         status=pub.action,
                         verdict=effective_verdict,
                         publish_result=pub,
@@ -2974,12 +3095,13 @@ class Reconciler:
             pr_number=pr_number,
             head_sha=locked_head,
             state="pending",
+            context=publish_context or GATE_STATUS_CONTEXT,
             description=drift_desc,
             reasons=(last_drift_reason,),
         )
         pub_drift: StatusPublishResult | None = None
         if (
-            self._client.profile.mutations_enabled
+            publish_context is not None
             and not self._client.token_provider.is_halted
             and locked_head
         ):

@@ -49,11 +49,14 @@ from .profiles import (
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
     PermissionProfileError,
     get_profile,
+    parse_repo_allowlist_modes,
 )
 from .reconciler import (
+    DEFAULT_GATE_OVERRIDE_LABEL,
     PollSweepReport,
     Reconciler,
     ReconciliationCheckpoint,
+    RepoPollResult,
     validate_trusted_audit_identities,
 )
 from .webhook import MAX_WEBHOOK_BYTES, WebhookPayloadError, WebhookVerificationError
@@ -66,6 +69,12 @@ ENV_PRIVATE_KEY_FILE = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE"
 ENV_WEBHOOK_SIGNING_KEY = "CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET"
 ENV_PROFILE = "CODE_MOWER_GITHUB_APP_PROFILE"
 ENV_REPO_ALLOWLIST = "CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST"
+ENV_ACTIVE_REPOS = "CODE_MOWER_GITHUB_APP_ACTIVE_REPOS"
+ENV_SHADOW_CONTEXT = "CODE_MOWER_GATE_SHADOW_CONTEXT"
+ENV_GATE_OVERRIDE_LABEL = "CODE_MOWER_GATE_OVERRIDE_LABEL"
+DEFAULT_HEALTHCHECK_ENDPOINT = "/livez"
+HEALTHCHECK_ENDPOINTS: tuple[str, ...] = ("/livez", "/healthz", "/readyz")
+BOOT_RETRY_BACKOFF_SECONDS: tuple[int, ...] = (5, 15, 30)
 ENV_API_BASE_URL = "CODE_MOWER_GITHUB_APP_API_BASE_URL"
 ENV_POLL_INTERVAL = "CODE_MOWER_GITHUB_APP_POLL_INTERVAL_SECONDS"
 ENV_HOST = "CODE_MOWER_GITHUB_APP_HOST"
@@ -842,13 +851,16 @@ def run_healthcheck_probe(
     host: str = "127.0.0.1",
     port: int,
     timeout: float = 3.0,
+    endpoint: str = DEFAULT_HEALTHCHECK_ENDPOINT,
 ) -> bool:
-    """Probe ``GET /healthz`` on the local serving host/port; return True iff HTTP 200."""
+    """Probe ``GET <endpoint>`` on the local serving host/port; return True iff HTTP 200."""
 
+    if endpoint not in HEALTHCHECK_ENDPOINTS:
+        raise ValueError(f"invalid healthcheck endpoint: {endpoint!r}")
     probe_host = normalize_healthcheck_host(host)
     conn = http.client.HTTPConnection(probe_host, port, timeout=timeout)
     try:
-        conn.request("GET", "/healthz")
+        conn.request("GET", endpoint)
         resp = conn.getresponse()
         resp.read()
         return resp.status == 200
@@ -928,6 +940,17 @@ def _load_private_key_pem(
     )
 
 
+def _resolve_repo_allowlist_and_modes(
+    *, source: Mapping[str, str], profile: Any,
+    repo_allowlist_csv: str | None = None, active_repos_csv: str | None = None, shadow_context: str | None = None,
+) -> tuple[RepositoryAllowlist, dict[str, str], str | None]:
+    raw_allowlist = repo_allowlist_csv if repo_allowlist_csv is not None else source.get(ENV_REPO_ALLOWLIST, "")
+    resolved_active = active_repos_csv if active_repos_csv is not None else (source.get(ENV_ACTIVE_REPOS) if ENV_ACTIVE_REPOS in source else None)
+    resolved_shadow = shadow_context if shadow_context is not None else source.get(ENV_SHADOW_CONTEXT)
+    repos, repo_modes, validated_shadow = parse_repo_allowlist_modes(raw_allowlist, profile=profile, active_repos_csv=resolved_active, shadow_context=resolved_shadow)
+    return RepositoryAllowlist(repos), repo_modes, validated_shadow
+
+
 def build_config_from_env(
     *,
     env: Mapping[str, str] | None = None,
@@ -937,6 +960,8 @@ def build_config_from_env(
     private_key_file: str | None = None,
     profile_name: str | None = None,
     repo_allowlist_csv: str | None = None,
+    active_repos_csv: str | None = None,
+    shadow_context: str | None = None,
     api_base_url: str | None = None,
     allow_checks_write: bool = False,
     allow_actions_read: bool | None = None,
@@ -962,12 +987,13 @@ def build_config_from_env(
     resolved_profile_name = (profile_name or source.get(ENV_PROFILE, "shadow")).strip()
     profile = get_profile(resolved_profile_name)
 
-    raw_allowlist = (
-        repo_allowlist_csv
-        if repo_allowlist_csv is not None
-        else source.get(ENV_REPO_ALLOWLIST, "")
+    allowlist, _repo_modes, _shadow_ctx = _resolve_repo_allowlist_and_modes(
+        source=source,
+        profile=profile,
+        repo_allowlist_csv=repo_allowlist_csv,
+        active_repos_csv=active_repos_csv,
+        shadow_context=shadow_context,
     )
-    allowlist = RepositoryAllowlist.from_csv(raw_allowlist)
 
     private_key_pem = _load_private_key_pem(env=source, private_key_file=private_key_file)
     resolved_api_base = (
@@ -1009,6 +1035,11 @@ def _utc_iso(ts: float) -> str:
     )
 
 
+def repo_health_key(repo: str) -> str:
+    """Return a deterministic anonymized repo identifier for unauthenticated health probes."""
+    return "repo:" + hashlib.sha256(str(repo or "").strip().lower().encode("utf-8")).hexdigest()[:12]
+
+
 class BackgroundPollStatus:
     """Thread-safe metadata-only health state for the resident polling loop."""
 
@@ -1021,6 +1052,8 @@ class BackgroundPollStatus:
         self._last_error_at: str | None = None
         self._last_error_type: str | None = None
         self._consecutive_failures: int = 0
+        self._last_error_is_rate_limit: bool = False
+        self._repo_statuses: dict[str, dict[str, Any]] = {}
 
     @property
     def is_initializing(self) -> bool:
@@ -1030,12 +1063,27 @@ class BackgroundPollStatus:
     @property
     def is_degraded(self) -> bool:
         with self._lock:
-            return self._consecutive_failures > 0
+            return self._consecutive_failures > 0 or any(
+                entry.get("status") == "degraded" for entry in self._repo_statuses.values()
+            )
 
     @property
     def is_healthy(self) -> bool:
         with self._lock:
             return self._last_sweep_status == "ok" and self._consecutive_failures == 0
+
+    @property
+    def is_ready(self) -> bool:
+        with self._lock:
+            return self._last_sweep_status in {"ok", "partial"}
+
+    def next_retry_delay_seconds(self, base_interval_seconds: int, *, rate_limit_interval_seconds: int | None = None) -> int:
+        if rate_limit_interval_seconds is not None and rate_limit_interval_seconds > base_interval_seconds:
+            return rate_limit_interval_seconds
+        with self._lock:
+            if self._last_sweep_status in {"error", "partial"} and not self._last_error_is_rate_limit and 1 <= self._consecutive_failures <= len(BOOT_RETRY_BACKOFF_SECONDS):
+                return min(BOOT_RETRY_BACKOFF_SECONDS[self._consecutive_failures - 1], base_interval_seconds)
+        return base_interval_seconds
 
     def record_success(self) -> None:
         now = _utc_iso(self._clock())
@@ -1045,6 +1093,7 @@ class BackgroundPollStatus:
             self._last_success_at = now
             self._last_error_type = None
             self._consecutive_failures = 0
+            self._last_error_is_rate_limit = False
 
     def record_halted(self) -> None:
         now = _utc_iso(self._clock())
@@ -1052,7 +1101,7 @@ class BackgroundPollStatus:
             self._last_sweep_status = "halted"
             self._last_attempt_at = now
 
-    def record_error(self, error_type: str) -> int:
+    def record_error(self, error_type: str, *, rate_limited: bool = False) -> int:
         now = _utc_iso(self._clock())
         cleaned = str(error_type or "UnknownError").strip()[:64]
         with self._lock:
@@ -1061,11 +1110,42 @@ class BackgroundPollStatus:
             self._last_error_at = now
             self._last_error_type = cleaned
             self._consecutive_failures += 1
+            self._last_error_is_rate_limit = rate_limited
             return self._consecutive_failures
 
-    def to_dict(self) -> dict[str, Any]:
+    def record_sweep_report(self, report: PollSweepReport) -> tuple[str, int]:
+        now = _utc_iso(self._clock())
         with self._lock:
-            return {
+            ok_count = failed_count = 0
+            any_rate_limited = False
+            for r in report.repositories:
+                prev, err = self._repo_statuses.get(r.repo, {}), _repo_incomplete_error(r)
+                any_rate_limited = any_rate_limited or err in {"deferred_rate_limit", "HTTP 429", "HTTP 403"} or any(pr.status == "deferred_rate_limit" for pr in r.pr_results)
+                st = "halted" if r.status == "halted" else ("degraded" if err is not None else "ok")
+                failed_count, ok_count = failed_count + int(st == "degraded"), ok_count + int(st == "ok")
+                self._repo_statuses[r.repo] = {
+                    "status": st, "last_attempt_at": now,
+                    "last_success_at": now if st == "ok" else prev.get("last_success_at"),
+                    "last_error_at": prev.get("last_error_at") if st == "ok" else now,
+                    "last_error": None if st == "ok" else ("halted" if st == "halted" else err),
+                    "consecutive_failures": 0 if st == "ok" else int(prev.get("consecutive_failures", 0)) + 1,
+                }
+            self._last_attempt_at = now
+            if report.halted:
+                self._last_sweep_status = "halted"
+                return "halted", self._consecutive_failures
+            if failed_count == 0:
+                self._last_sweep_status, self._last_success_at, self._last_error_type, self._consecutive_failures, self._last_error_is_rate_limit = "ok", now, None, 0, False
+                return "ok", 0
+            self._last_error_at, self._last_error_type, self._last_error_is_rate_limit = now, "PartialSweepError", any_rate_limited
+            self._consecutive_failures += 1
+            self._last_sweep_status = "partial" if ok_count > 0 else "error"
+            self._last_success_at = now if ok_count > 0 else self._last_success_at
+            return self._last_sweep_status, self._consecutive_failures
+
+    def to_dict(self, *, include_repositories: bool = False) -> dict[str, Any]:
+        with self._lock:
+            out: dict[str, Any] = {
                 "last_sweep_status": self._last_sweep_status,
                 "last_attempt_at": self._last_attempt_at,
                 "last_success_at": self._last_success_at,
@@ -1073,10 +1153,21 @@ class BackgroundPollStatus:
                 "last_error_type": self._last_error_type,
                 "consecutive_failures": self._consecutive_failures,
             }
+            if include_repositories:
+                out["repositories"] = {repo_health_key(k): dict(v) for k, v in sorted(self._repo_statuses.items())}
+            return out
 
 
 _INCOMPLETE_PR_STATUSES = frozenset({"error", "head_moving"})
 _ONE_SHOT_INCOMPLETE_PR_STATUSES = _INCOMPLETE_PR_STATUSES | frozenset({"deferred_rate_limit"})
+
+
+def _repo_incomplete_error(repo: RepoPollResult, *, include_deferred: bool = False) -> str | None:
+    incomplete_statuses = _ONE_SHOT_INCOMPLETE_PR_STATUSES if include_deferred else _INCOMPLETE_PR_STATUSES
+    if repo.status == "error":
+        return repo.error or "repo_error"
+    err = next((pr.error or pr.status for pr in repo.pr_results if pr.status in incomplete_statuses), None)
+    return err or ("deferred_rate_limit" if repo.pr_results and all(pr.status == "deferred_rate_limit" for pr in repo.pr_results) else None)
 
 
 def _report_is_incomplete(
@@ -1084,14 +1175,7 @@ def _report_is_incomplete(
     *,
     include_deferred: bool = False,
 ) -> bool:
-    incomplete_statuses = (
-        _ONE_SHOT_INCOMPLETE_PR_STATUSES if include_deferred else _INCOMPLETE_PR_STATUSES
-    )
-    return any(
-        repo.status == "error"
-        or any(pr.status in incomplete_statuses for pr in repo.pr_results)
-        for repo in report.repositories
-    )
+    return any(_repo_incomplete_error(repo, include_deferred=include_deferred) is not None for repo in report.repositories)
 
 
 def run_background_poll_cycle(
@@ -1107,7 +1191,10 @@ def run_background_poll_cycle(
         report = reconciler.poll_once()
     except Exception as exc:
         error_type = type(exc).__name__
-        failures = poll_status.record_error(error_type)
+        failures = poll_status.record_error(
+            error_type,
+            rate_limited=isinstance(exc, (GitHubAppRateLimitError, RateLimitExceededError)),
+        )
         print(
             json.dumps(
                 {
@@ -1122,17 +1209,14 @@ def run_background_poll_cycle(
         )
         return
 
-    if report.halted:
-        poll_status.record_halted()
-        return
-
-    if _report_is_incomplete(report):
-        failures = poll_status.record_error("PartialSweepError")
+    outcome, failures = poll_status.record_sweep_report(report)
+    if outcome in {"partial", "error"}:
         print(
             json.dumps(
                 {
                     "event": "github_app_poll_partial_error",
                     "error_type": "PartialSweepError",
+                    "outcome": outcome,
                     "consecutive_failures": failures,
                 },
                 sort_keys=True,
@@ -1140,9 +1224,6 @@ def run_background_poll_cycle(
             ),
             file=target_err,
         )
-        return
-
-    poll_status.record_success()
 
 
 DEFAULT_WEBHOOK_REQUEST_TIMEOUT_SECONDS = 15.0
@@ -1210,20 +1291,22 @@ def create_webhook_http_server(
             self.wfile.write(encoded)
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/healthz":
+            if self.path in HEALTHCHECK_ENDPOINTS:
                 halted = reconciler.client.token_provider.is_halted
                 owner_action = reconciler.client.token_provider.owner_action
                 if halted:
                     health_status = "halted"
                     http_status = 503
+                elif self.path == "/livez":
+                    health_status, http_status = "ok", 200
                 elif poll_status is not None and poll_status.is_initializing:
                     health_status = "initializing"
                     http_status = 503
-                elif poll_status is not None and (
-                    poll_status.is_degraded or not poll_status.is_healthy
-                ):
+                elif poll_status is not None and (not poll_status.is_ready or (self.path == "/healthz" and (poll_status.is_degraded or not poll_status.is_healthy))):
                     health_status = "degraded"
                     http_status = 503
+                elif poll_status is not None and poll_status.is_degraded:
+                    health_status, http_status = "degraded", 200
                 else:
                     health_status = "ok"
                     http_status = 200
@@ -1234,8 +1317,12 @@ def create_webhook_http_server(
                     "allowlist_count": len(reconciler.client.allowlist.repositories),
                     "owner_action": owner_action.to_dict() if owner_action else None,
                 }
-                if poll_status is not None:
-                    body["poll_loop"] = poll_status.to_dict()
+                if self.path != "/livez" and poll_status is not None:
+                    poll_dict = poll_status.to_dict(include_repositories=(self.path == "/readyz"))
+                    body["poll_loop"] = poll_dict
+                    if self.path == "/readyz":
+                        body["repositories"] = poll_dict["repositories"]
+                        body["shadow_status_context"] = reconciler.shadow_status_context
                 self._send_json(http_status, body)
                 return
             self._send_json(404, {"error": "not_found"})
@@ -1373,8 +1460,11 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--repo-allowlist",
         default=None,
-        help=f"Comma-separated owner/repo allowlist (env: {ENV_REPO_ALLOWLIST})",
+        help=f"Comma-separated owner/repo[:shadow|:active] allowlist (env: {ENV_REPO_ALLOWLIST})",
     )
+    parser.add_argument("--active-repos", default=None, help=f"Allowlisted active repos (env: {ENV_ACTIVE_REPOS})")
+    parser.add_argument("--shadow-context", default=None, help=f"Shadow publish context (env: {ENV_SHADOW_CONTEXT})")
+    parser.add_argument("--gate-override-label", default=None, help=f"Owner gate override label (env: {ENV_GATE_OVERRIDE_LABEL})")
     parser.add_argument(
         "--api-base-url",
         default=None,
@@ -1516,7 +1606,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     health_parser = subparsers.add_parser(
         "healthcheck",
-        help="Probe the local /healthz endpoint on the active serving host and port.",
+        help="Probe the local health endpoint (default: /livez) on the active serving host and port.",
     )
     health_parser.add_argument(
         "--host",
@@ -1541,6 +1631,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=3.0,
         help="Probe timeout in seconds (default: 3.0).",
     )
+    health_parser.add_argument("--endpoint", choices=HEALTHCHECK_ENDPOINTS, default=DEFAULT_HEALTHCHECK_ENDPOINT, help="Health endpoint to probe.")
 
     return parser
 
@@ -1560,8 +1651,17 @@ def _build_reconciler_from_args(
         private_key_file=args.private_key_file,
         profile_name=args.profile,
         repo_allowlist_csv=args.repo_allowlist,
+        active_repos_csv=args.active_repos,
+        shadow_context=args.shadow_context,
         api_base_url=args.api_base_url,
         allow_actions_read=True if args.actions_read else None,
+    )
+    _allowlist, repo_modes, shadow_status_context = _resolve_repo_allowlist_and_modes(
+        source=source,
+        profile=config.profile,
+        repo_allowlist_csv=args.repo_allowlist,
+        active_repos_csv=args.active_repos,
+        shadow_context=args.shadow_context,
     )
     trusted_app_slugs, trusted_creators, owner_logins = resolve_reconciler_identities(
         env=source,
@@ -1570,7 +1670,7 @@ def _build_reconciler_from_args(
         owner_logins=args.owner_login,
     )
     token_provider = InstallationTokenProvider(config)
-    client = GitHubAppClient(token_provider)
+    client = GitHubAppClient(token_provider, shadow_status_context=shadow_status_context)
     checkpoint = (
         ReconciliationCheckpoint.load(Path(args.checkpoint_file))
         if args.checkpoint_file
@@ -1585,6 +1685,7 @@ def _build_reconciler_from_args(
         max_loc=args.max_loc,
         max_files=args.max_files,
     )
+    gate_override_label = (args.gate_override_label or source.get(ENV_GATE_OVERRIDE_LABEL) or DEFAULT_GATE_OVERRIDE_LABEL).strip()
     return Reconciler(
         client,
         webhook_secret=webhook_secret,
@@ -1594,6 +1695,9 @@ def _build_reconciler_from_args(
         trusted_audit_creators=trusted_creators,
         owner_logins=owner_logins,
         budget_thresholds=budget_thresholds,
+        repo_modes=repo_modes,
+        shadow_status_context=shadow_status_context,
+        gate_override_label=gate_override_label,
     )
 
 
@@ -1621,6 +1725,7 @@ def main(
             host=probe_host,
             port=probe_port,
             timeout=max(0.1, float(args.timeout)),
+            endpoint=args.endpoint,
         )
         return 0 if healthy else 1
 
@@ -1761,8 +1866,8 @@ def main(
         def _poll_loop() -> None:
             while not stop_event.is_set():
                 run_background_poll_cycle(active_reconciler, poll_status)
-                next_wait = active_reconciler.recommended_poll_interval_seconds(poll_interval)
-                stop_event.wait(next_wait)
+                recommended = active_reconciler.recommended_poll_interval_seconds(poll_interval)
+                stop_event.wait(poll_status.next_retry_delay_seconds(poll_interval, rate_limit_interval_seconds=recommended))
 
         poller = threading.Thread(target=_poll_loop, name="github-app-poller", daemon=True)
         poller.start()
