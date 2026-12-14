@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Consolidated PR label and audit-lifecycle reconciliation for Code Mower."""
 from __future__ import annotations
-
 import argparse
 from dataclasses import asdict, dataclass
 import json
@@ -12,7 +11,6 @@ import sys
 import time
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote
-
 from . import adapters, audit_labeler_lib as lib, audit_publication as pub, builder_lineage as lineage_core
 from . import config as cm_config, decisions as cm_decisions, lane_configs, provider_capabilities, vendor_families
 SUPPORTED_ACTIONS = frozenset({"opened", "reopened", "synchronize", "labeled", "unlabeled", "closed"})
@@ -20,7 +18,7 @@ DEFAULT_DISPATCH_EVENT, DEFAULT_MIN_TRUNCATED_CHARS, DEFAULT_DEFER_RETRY_DELAYS 
 _FULL_SHA_RE, _SHORT_SHA_RE = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9a-f]{7,40}")
 _REUSABLE_REF_RE = re.compile(r"(?:[0-9a-f]{40}|v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\Z")
 _SAFE_CFG_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+\Z")
-_DECLARED_SHA_RE = re.compile(r"(?im)^\s*(?:head\s+sha|reviewed\s+sha|revision|commit(?:\s+sha)?)\s*[:=]\s*`?([0-9a-f]{7,40})`?(?![0-9a-f])")
+_DECLARED_SHA_RE = re.compile(r"(?im)^\s*(?:head\s+sha|reviewed(?:\s+(?:sha|commit))?|revision|commit(?:\s+sha)?)\s*(?:[:=]\s*|\s+)`?([0-9a-f]{7,40})`?(?![0-9a-f])")
 _TRUNC_FOOTER_RE = re.compile(r"^\[([a-z0-9][a-z0-9 _-]{0,40})\s+audit\s+comment\s+truncated\s+to\s+stay\s+under\s+github's\s+comment-size\s+limit\.\]$")
 _FAILED_CONCLUSIONS, _SUCCESS_CHECKS, _IGNORED_REVIEW_STATES = frozenset({"failure", "cancelled", "timed_out", "action_required"}), frozenset({"success"}), frozenset({"DISMISSED", "PENDING"})
 _norm_lane = lambda v: vendor_families.canonicalize_lane_alias(str(v or "").strip().lower().replace("_", "-"))  # noqa: E731
@@ -172,18 +170,19 @@ def evaluate_lane_freshness(*, repo: str, pr_number: int, head_sha: str, lane: L
             if (not (adp.is_check_run_author(cr_d) and adp.is_check_run_name(cr_d))) if has_adp_cr else (not slug or not lane.check_run_names or cname not in lane.check_run_names or (slug not in lane.trusted_authors and f"{slug}[bot]" not in lane.trusted_authors)):
                 continue
             if str(item.get("status") or "").lower() != "completed":
-                return "deferred", "*"
+                continue
             verdict = adp.classify_verdict({"check_run": cr_d}, check_run=cr_d) if has_adp_cr else ("done" if str(item.get("conclusion") or "").lower() in _SUCCESS_CHECKS else ("blocked" if str(item.get("conclusion") or "").lower() in _FAILED_CONCLUSIONS else None))
             if has_adp_cr and verdict == "done" and adp.check_run_done_requires_absent_same_head_review and any(str(r.get("commit_id") or "").strip().lower() == hsha and adp.is_review_author(str(((r.get("user") or {}).get("login")) or "")) for r in active_reviews):
                 continue
-            return ("fresh", lane.done) if verdict == "done" else (("fresh", lane.blocked) if verdict == "blocked" else ("stale", ""))
+            if verdict in {"done", "blocked", "needs"}:
+                return ("fresh", lane.done) if verdict == "done" else (("fresh", lane.blocked) if verdict == "blocked" else ("stale", ""))
+            continue
         author, body = str(((item.get("user") or {}).get("login")) or "").strip().lower(), str(item.get("body") or "")
         if not author or author not in lane.trusted_authors:
             continue
         if author == "github-actions[bot]":
             st, v = _check_attested_actions_freshness(repo=repo, pr_number=pr_number, head_sha=hsha, lane=lane, comment_id=str(item.get("id") or "").strip(), body=body, cache=attestation_cache, min_truncated_chars=min_truncated_chars) if kind == "comment" else ("", "")
-            lbl = lane.done if v == "PASS" else (lane.blocked if v == "BLOCKED" else "")
-            if st in {"fresh", "deferred"} and lbl:
+            if st in {"fresh", "deferred"} and (lbl := (lane.done if v == "PASS" else (lane.blocked if v == "BLOCKED" else ""))):
                 return st, lbl
             continue
         cid = "" if kind == "comment" else str(item.get("commit_id") or "").strip().lower()
@@ -191,7 +190,7 @@ def evaluate_lane_freshness(*, repo: str, pr_number: int, head_sha: str, lane: L
             if _matches_direct_trusted_verdict(body=body, head_sha=hsha, pr_number=pr_number, lane=lane, target_label=lbl, expected_verdict=v, review_commit_id=cid, min_truncated_chars=min_truncated_chars):
                 return "fresh", lbl
         if adp is not None and adp.is_review_author(author):
-            v_adp = (adp.classify_verdict({"comment": dict(item)}, comment_body=body) if (adp.event_type == "issue_comment" and kind == "comment" and re.search(rf"(?<![0-9a-f]){re.escape(hsha[:7])}(?:{re.escape(hsha[7:])})?(?![0-9a-f])", _strip_and_header(body.lower())[0])) else (adp.classify_verdict({"review": dict(item)}, review_comments=fetch_review_comments(repo, pr_number, rid)) if (adp.event_type == "pull_request_review" and kind == "review" and cid and hsha.startswith(cid) and fetch_review_comments is not None and (rid := key_id(item))) else None))
+            v_adp = (adp.classify_verdict({"comment": dict(item)}, comment_body=body) if (adp.event_type == "issue_comment" and kind == "comment" and (adp_shas := [m.group(1) for m in _DECLARED_SHA_RE.finditer(_strip_and_header(body.lower())[2])]) and all(hsha.startswith(s) for s in adp_shas)) else (adp.classify_verdict({"review": dict(item)}, review_comments=fetch_review_comments(repo, pr_number, rid)) if (adp.event_type == "pull_request_review" and kind == "review" and cid and hsha.startswith(cid) and fetch_review_comments is not None and (rid := key_id(item))) else None))
             if v_adp in {"done", "blocked", "needs"}:
                 return ("fresh", lane.done) if v_adp == "done" else (("fresh", lane.blocked) if v_adp == "blocked" else ("stale", ""))
     return "stale", ""
@@ -270,7 +269,7 @@ def reconcile_pr_ops(
                 checks_cache = fetch_check_runs(repo, head_sha) if ("check_run" in lane.events and fetch_check_runs is not None) else checks_cache
                 st, desired = eval_fn(lane, comments, reviews_cache, checks_cache or ())
             if st == "deferred":
-                keep = True; deferred.extend(present_terms or [desired if desired != "*" else lane.done])  # noqa: E702
+                keep = True; deferred.extend(present_terms or [desired])  # noqa: E702
             elif st == "fresh" and explicit_needs is None:
                 keep = True
                 rm_stale_entries.extend((lane, t) for t in present_terms if t.lower() != desired.lower())
@@ -284,9 +283,9 @@ def reconcile_pr_ops(
             pending.append(lane.dispatch_lane) if (lane.driver == "local_cli" and lane.needs.lower() in live_by_low) else None
         elif lane.needs.lower() not in live_by_low and not lane.manual:
             (add_q if lane.driver == "local_cli" else (add_ext if has_trigger_token else deferred)).append(lane.needs); armed.append(lane.dispatch_lane) if lane.driver == "local_cli" else None  # noqa: E702
-        elif lane.needs.lower() in live_by_low and lane.driver == "local_cli" and (cleared or not stale_ev):
+        elif lane.needs.lower() in live_by_low and lane.driver == "local_cli" and not stale_ev:
             pending.append(lane.dispatch_lane)
-        elif lane.needs.lower() in live_by_low and lane.driver != "local_cli" and (cleared or (not stale_ev and action in {"reopened", "synchronize", "labeled", "unlabeled"})):
+        elif lane.needs.lower() in live_by_low and lane.driver != "local_cli" and not stale_ev and (cleared or action in {"reopened", "synchronize", "labeled", "unlabeled"}):
             (rm_rearm.append(live_by_low[lane.needs.lower()]), add_ext.append(lane.needs)) if has_trigger_token else deferred.append(live_by_low[lane.needs.lower()])
     rm_stale = [term for _, term in rm_stale_entries]
     if (rm_excl or rm_stale_entries or rm_rearm or add_q or add_ext or armed or pending) and not dry_run:
@@ -303,9 +302,9 @@ def reconcile_pr_ops(
                 st, desired = eval_fn(lane, fresh_c, fresh_r, fresh_cr)
                 req_lows = {lane.needs.lower(), f"{lane.dispatch_lane}-audit-dispatch-pending".lower()}
                 if st in {"fresh", "deferred"}:
-                    drop_l.update(x.lower() for x in (lane.needs, lane.done, lane.blocked)); drop_d.add(lane.dispatch_lane)  # noqa: E702
+                    drop_l.update(x.lower() for x in (lane.needs, lane.done, lane.blocked)); (explicit_needs is None or st == "deferred") and drop_d.add(lane.dispatch_lane)  # noqa: E702
                     if st == "deferred":
-                        deferred.append((term if term and term.lower() not in req_lows else "") or (desired if desired != "*" else lane.done))
+                        deferred.append((term if term and term.lower() not in req_lows else "") or desired)
                     elif explicit_needs is None:
                         rm_stale.extend([*(rc_by_low[x.lower()] for x in (lane.done, lane.blocked) if x.lower() != desired.lower() and x.lower() in rc_by_low), *(rc_by_low[r] for r in req_lows if lineage_ready and r in live_by_low and r in rc_by_low)])
                         recheck_adds.append(desired) if (lineage_ready and desired.lower() not in rc_by_low) else None
@@ -313,20 +312,20 @@ def reconcile_pr_ops(
                     drop_l.update(x.lower() for x in (lane.done, lane.blocked)); rm_stale.extend(rc_by_low[x.lower()] for x in (lane.done, lane.blocked) if x.lower() in rc_by_low)  # noqa: E702
                     if lineage_ready and explicit_needs is None and not lane.manual and lane.needs.lower() not in rc_by_low:
                         (recheck_adds if lane.driver == "local_cli" else (add_ext if has_trigger_token else deferred)).append(lane.needs); armed.append(lane.dispatch_lane) if lane.driver == "local_cli" else None  # noqa: E702
-                    elif lineage_ready and explicit_needs is None and lane.needs.lower() in rc_by_low and lane.driver == "local_cli" and (not stale_ev or any(x.lower() in rc_by_low for x in (lane.done, lane.blocked))):
+                    elif lineage_ready and explicit_needs is None and lane.needs.lower() in rc_by_low and lane.driver == "local_cli" and not stale_ev:
                         pending.append(lane.dispatch_lane)
             if drop_l or drop_d or recheck_adds:
                 add_q, add_ext, rm_rearm, armed, pending = [x for x in add_q if x.lower() not in drop_l] + recheck_adds, [x for x in add_ext if x.lower() not in drop_l], [x for x in rm_rearm if x.lower() not in drop_l], [d for d in armed if d not in drop_d], [d for d in pending if d not in drop_d]
-    all_rm, q_adds, e_adds = tuple(dict.fromkeys([*rm_excl, *rm_stale, *rm_rearm])), tuple(dict.fromkeys(add_q)), tuple(dict.fromkeys(add_ext))
+    base_rm, rearm_rm, q_adds, e_adds, removed_rearm = tuple(dict.fromkeys([*rm_excl, *rm_stale])), tuple(dict.fromkeys(rm_rearm)), tuple(dict.fromkeys(add_q)), tuple(dict.fromkeys(add_ext)), []
     if not dry_run:
-        [remove_label_fn(repo, pr_number, lbl) for lbl in all_rm]
+        [remove_label_fn(repo, pr_number, lbl) for lbl in base_rm]
         q_adds and add_labels_fn(repo, pr_number, q_adds, False)
         if e_adds:
             try:
-                add_labels_fn(repo, pr_number, e_adds, True)
+                [(remove_label_fn(repo, pr_number, lbl), removed_rearm.append(lbl)) for lbl in rearm_rm]; add_labels_fn(repo, pr_number, e_adds, True)  # noqa: E702
             except Exception:
-                rm_rearm and add_labels_fn(repo, pr_number, tuple(dict.fromkeys(rm_rearm)), False); raise  # noqa: E702
-    def_t, dispatched, targets, base_ref, def_branch = tuple(dict.fromkeys(deferred)), [], tuple(dict.fromkeys(pending if quiet_adds_trigger_events else [*armed, *pending])), str(base.get("ref") or ""), str(((base.get("repo") or {}).get("default_branch")) or "")
+                removed_rearm and add_labels_fn(repo, pr_number, tuple(removed_rearm), False); raise  # noqa: E702
+    all_rm, def_t, dispatched, targets, base_ref, def_branch = tuple(dict.fromkeys([*base_rm, *rearm_rm])), tuple(dict.fromkeys(deferred)), [], tuple(dict.fromkeys(pending if quiet_adds_trigger_events else [*armed, *pending])), str(base.get("ref") or ""), str(((base.get("repo") or {}).get("default_branch")) or "")
     if not lineage_ready:
         return PrOpsResult("skipped_lineage", repo, pr_number, head_sha, action, lineage.status, lineage.reason, contributors=lineage.contributors, removed_labels=all_rm, deferred_labels=def_t, reason=f"lineage {lineage.status}: {lineage.reason}")
     if local_audit_runner_enabled and targets and base_ref and base_ref == def_branch:
