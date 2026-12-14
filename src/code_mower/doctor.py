@@ -286,9 +286,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return slack_setup.main(["doctor", *raw_args])
     if "--container" in raw_args:
         return _container_doctor_main(raw_args)
+    if "--fleet" in raw_args:
+        from code_mower import doctor_fleet
+
+        return doctor_fleet.main(raw_args)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--slack", action="store_true", help="Run only the optional redacted Slack doctor; use --slack --help for probe options.")
     parser.add_argument("--container", action="store_true", help="Run privacy-safe Linux container runtime diagnostics; use --container --help for container options.")
+    parser.add_argument("--fleet", action="store_true", help="Run a deterministic fleet consistency audit across repos, rules, runners, and Cloud Gate; use --fleet --help for options.")
     parser.add_argument('--context-online', action='store_true', help='Deliberately verify selected context authorization; never searches')
     parser.add_argument('--context-state-dir', type=Path, help='Private context store outside repositories')
     # Defaulted after parsing so that an explicit positional selection stays

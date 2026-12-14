@@ -1,0 +1,455 @@
+"""Deterministic fleet consistency audit for `code-mower doctor --fleet` (#1159)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib import error as url_error, parse as url_parse, request as url_request
+import argparse
+import base64
+import http.client
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+from . import __version__, agent_sync_rules, runners, self_update
+from .doctor_checks import detect_repo_slug
+from .doctor_checks.github_api import _sanitized_http_status
+from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
+from .self_update import _parse_version, validate_version
+
+SCHEMA_VERSION, UPSTREAM_REPO = "code_mower.doctor_fleet.v1", "codemower-ai/code-mower"
+DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_API_PAGES, MAX_COMPARE_CHECKS, MAX_WORKFLOW_FILES = 5.0, 60.0, 128 * 1024, 512 * 1024, 512 * 1024, 5, 20, 25
+CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
+STANDALONE_PIN_PATH = "tools/code_mower_standalone_pin.env"
+RELEASE_FACTS_CANDIDATES = ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json")
+_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
+_WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)uses\s*:\s*(?P<q>['"]?)codemower-ai/code-mower/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
+_RUNTIME_REF_RE = re.compile(r"""(?m)^\s*runtime_ref\s*:\s*(?P<q>['"]?)(?P<ref>[^\s'"#]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?[ \t]*$""")
+_STANDALONE_REF_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REF\s*[:=]\s*(?P<q>['"]?)(?P<ref>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
+_STANDALONE_URL_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REPO_URL\s*[:=]\s*(?P<q>['"]?)(?P<url>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
+_UPSTREAM_URLS = frozenset({"https://github.com/codemower-ai/code-mower", "https://github.com/codemower-ai/code-mower.git", "git@github.com:codemower-ai/code-mower.git", "git@github.com:codemower-ai/code-mower"})
+_PIP_PIN_RE = re.compile(r"""(?<![A-Za-z0-9._/:@=-])(?i:code[-_.]+mower)(?:\[[A-Za-z0-9._,-]*\])?==(?P<ver>[^\s'",;#\\]+)""")
+_PYPROJECT_NAME_RE, _PYPROJECT_VER_RE = re.compile(r"""(?m)^\s*name\s*=\s*["']code-mower["']"""), re.compile(r"""(?m)^\s*version\s*=\s*["']([^"']+)["']""")
+_LOOPBACK_HOSTS, CLOUD_GATE_HEALTH_SCHEMA = frozenset({"localhost", "127.0.0.1", "::1"}), "code_mower.githubAppHealth.v1"
+GhApiFn, HttpProbeFn, RulesCheckFn, RunnerStatusFn, PruneBranchFn = Callable[..., tuple[Any | None, int | None, str | None]], Callable[[str, float], tuple[int | None, str, str | None]], Callable[[], tuple[Mapping[str, Any], int]], Callable[[str, str, float], Mapping[str, Any]], Callable[[str, str, str, float, str], str | None]
+
+@dataclass(frozen=True)
+class FleetReport:
+    target_version: str
+    target_sha: str | None
+    repos: tuple[str, ...]
+    checks: tuple[DoctorCheck, ...]
+    elapsed_ms: int
+    failures, warnings, passed, skipped = property(lambda self: sum(c.status == STATUS_FAIL for c in self.checks)), property(lambda self: sum(c.status == STATUS_WARN for c in self.checks)), property(lambda self: sum(c.status == STATUS_PASS for c in self.checks)), property(lambda self: sum(c.status == STATUS_SKIP for c in self.checks))
+    status = property(lambda self: STATUS_FAIL if self.failures else (STATUS_WARN if self.warnings else STATUS_PASS))
+    def as_dict(self) -> dict[str, Any]:
+        return {"schema_version": SCHEMA_VERSION, "mode": "doctor-fleet", "status": self.status, "target_version": self.target_version, "target_sha": self.target_sha, "repos": list(self.repos), "elapsed_ms": self.elapsed_ms, "summary": {"checks": len(self.checks), "passed": self.passed, "warnings": self.warnings, "failures": self.failures, "skipped": self.skipped}, "checks": [c.as_dict() for c in self.checks]}
+
+def _json_or_none(text: str) -> Any:
+    with suppress(json.JSONDecodeError): return json.loads(text)  # noqa: E701
+def _norm_ver(raw: str | None) -> str | None:
+    if isinstance(raw, str) and (cleaned := raw.strip().lstrip("vV")):
+        with suppress(ValueError): return validate_version(cleaned)  # noqa: E701
+    return None
+def _vers_equal(left: str, right: str) -> bool:
+    with suppress(ValueError): return _parse_version(left) == _parse_version(right)  # noqa: E701
+    return left == right
+def _safe_ref(name: str) -> bool:
+    return bool(name) and len(name) <= 255 and not name.startswith("/") and not name.endswith("/") and ".." not in name and "//" not in name and "@{" not in name and not any(c in ":~^?*[\\" or c.isspace() or ord(c) < 32 for c in name)
+def _validate_cloud_gate_url(raw: str) -> str:
+    text, parts = (t := raw.strip().rstrip("/")), url_parse.urlsplit(t)
+    if parts.username or parts.password:
+        raise ValueError("--cloud-gate-url must not contain embedded credentials")
+    if not text or any(c.isspace() or ord(c) < 32 for c in text) or parts.query or parts.fragment or not (host := (parts.hostname or "").lower()) or not (parts.scheme == "https" or (parts.scheme == "http" and host in _LOOPBACK_HOSTS)):
+        raise ValueError("--cloud-gate-url must be a clean https:// (or http://localhost) base URL")
+    return text
+def _load_fleet_config(*, fleet_config: Path | None, env: Mapping[str, str], home: Path | None) -> tuple[dict[str, Any], DoctorCheck | None]:
+    path = fleet_config if fleet_config is not None else ((Path(r).expanduser() / "fleet.json") if (r := str(env.get("CODE_MOWER_CONFIG_DIR") or "").strip()) else ((Path(x).expanduser() / "code-mower" / "fleet.json") if (x := str(env.get("XDG_CONFIG_HOME") or "").strip()) else ((home if home is not None else Path.home()) / ".config" / "code-mower" / "fleet.json")))
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CONFIG_BYTES:
+            return {}, DoctorCheck("fleet.config", STATUS_FAIL, "fleet config must be a regular non-symlink file <= 128KB")
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, (DoctorCheck("fleet.config", STATUS_FAIL, f"fleet config not found: {path.name}") if fleet_config is not None else None)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {}, DoctorCheck("fleet.config", STATUS_FAIL, f"invalid fleet config: {exc}")
+    return (data, None) if isinstance(data, dict) else ({}, DoctorCheck("fleet.config", STATUS_FAIL, "fleet config root must be a JSON object"))
+def _parse_repo_list(raw_values: Sequence[str] | str | None) -> list[str]:
+    items = [] if raw_values is None else ([raw_values] if isinstance(raw_values, str) else (list(raw_values) if isinstance(raw_values, Sequence) else None))
+    if items is None or any(not isinstance(it, str) for it in items):
+        raise ValueError("fleet repos must be owner/repo strings")
+    return list(dict.fromkeys(runners.validate_repo(tok) for it in items for raw in it.split(",") if (tok := raw.strip())))
+def _default_gh_api(endpoint: str, *, method: str = "GET", timeout: float = DEFAULT_TIMEOUT, hostname: str = "github.com", env: Mapping[str, str] | None = None) -> tuple[Any | None, int | None, str | None]:
+    if not (gh_path := shutil.which("gh")):
+        return None, None, "gh CLI not found on PATH"
+    try:
+        proc = subprocess.run([gh_path, "api", "--hostname", runners.validate_host(hostname), *(["-X", method] if method != "GET" else ()), endpoint], shell=False, capture_output=True, text=True, check=False, timeout=timeout, env=dict(env) if env is not None else None)
+    except (runners.RunnerError, OSError, subprocess.TimeoutExpired) as exc:
+        return None, None, str(exc) if isinstance(exc, runners.RunnerError) else exc.__class__.__name__
+    if proc.returncode != 0:
+        return None, (st := _sanitized_http_status(proc.stderr or "", proc.stdout or "")), (f"HTTP {st}" if st is not None else f"gh api failed (exit {proc.returncode})")
+    return ({}, (204 if method == "DELETE" else 200), None) if not (proc.stdout or "").strip() else ((parsed, 200, None) if (parsed := _json_or_none(proc.stdout)) is not None else (None, 200, "invalid JSON response"))
+def _default_prune_branch(repo: str, branch: str, expected_sha: str, timeout: float, gh_host: str = "github.com", *, env: Mapping[str, str] | None = None) -> str | None:
+    if not (git_path := shutil.which("git")) or not (gh_path := shutil.which("gh")):
+        return "git and gh CLIs are required for atomic branch pruning"
+    if not _safe_ref(branch) or not _SHA40_RE.fullmatch(expected_sha):
+        return "invalid branch name or expected SHA"
+    try:
+        host = runners.validate_host(gh_host)
+        run_env = {**(os.environ if env is None else env), "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GH_HOST": host}
+        with tempfile.TemporaryDirectory(prefix="cm-prune-") as tmp:
+            subprocess.run([git_path, "init", "-q", tmp], shell=False, capture_output=True, check=True, timeout=timeout, env=run_env)
+            proc = subprocess.run([git_path, "-C", tmp, "-c", "credential.helper=", "-c", f"credential.https://{host}.helper=!{shlex.quote(gh_path)} auth git-credential", "push", f"--force-with-lease=refs/heads/{branch}:{expected_sha}", f"https://{host}/{repo}.git", f":refs/heads/{branch}"], shell=False, capture_output=True, text=True, check=False, timeout=timeout, env=run_env)
+    except (runners.RunnerError, OSError, subprocess.SubprocessError) as exc:
+        return str(exc) if isinstance(exc, runners.RunnerError) else f"atomic branch delete failed: {exc.__class__.__name__}"
+    return None if proc.returncode == 0 else ("ref moved after inspection" if "stale info" in (proc.stderr or "").lower() else f"atomic git push delete failed (exit {proc.returncode})")
+class _NoRedirect(url_request.HTTPRedirectHandler):
+    def redirect_request(self, *_a: Any, **_k: Any) -> None: return None  # noqa: E701
+def _default_http_probe(url: str, timeout: float) -> tuple[int | None, str, str | None]:
+    req, opener = url_request.Request(url, headers={"Accept": "application/json", "User-Agent": f"code-mower/{__version__}"}), url_request.build_opener(_NoRedirect(), url_request.HTTPSHandler(context=ssl.create_default_context()))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return int(getattr(resp, "status", None) or resp.getcode() or 200), resp.read(MAX_HTTP_BYTES).decode("utf-8", errors="replace"), None
+    except url_error.HTTPError as exc:
+        body = ""
+        with closing(exc), suppress(OSError, http.client.HTTPException, TimeoutError, ssl.SSLError):
+            body = exc.read(MAX_HTTP_BYTES).decode("utf-8", errors="replace")
+        return exc.code, body, f"HTTP {exc.code}"
+    except (url_error.URLError, http.client.HTTPException, TimeoutError, OSError, ssl.SSLError) as exc:
+        return None, "", exc.__class__.__name__
+def _default_runner_status(host: str, target_version: str, _timeout: float, *, env: Mapping[str, str], home: Path | None) -> Mapping[str, Any]:
+    try:
+        return runners.run_runners_status(host=(None if host == "local" else host), current_version=target_version, env=env, home=home)
+    except runners.RunnerError as exc:
+        return {"ok": False, "host": host, "error": str(exc)}
+def _gh_paginated(gh_api: GhApiFn, endpoint: str, *, timeout: float, item_key: str | None = None, max_pages: int = MAX_API_PAGES) -> tuple[list[Any] | None, bool, str | None]:
+    items, sep = [], ("&" if "?" in endpoint else "?")
+    for page in range(1, max_pages + 1):
+        payload, _, err = gh_api(f"{endpoint}{sep}per_page=100&page={page}", timeout=timeout)
+        batch = payload.get(item_key) if (err is None and item_key and isinstance(payload, Mapping)) else payload
+        if err is not None or not isinstance(batch, list):
+            return None, False, err or "unexpected API payload shape"
+        items.extend(batch)
+        if len(batch) < 100:
+            return items, False, None
+    return items, True, None
+def _fetch_file(gh_api: GhApiFn, repo: str, path: str, *, timeout: float) -> tuple[str | None, int | None, str | None]:
+    payload, status, err = gh_api(f"repos/{repo}/contents/{url_parse.quote(path, safe='/')}", timeout=timeout)
+    if err is not None or isinstance(payload, str):
+        return (payload[:MAX_FILE_BYTES], 200, None) if err is None else (None, status, err)
+    if not isinstance(payload, Mapping) or not isinstance(raw := payload.get("content"), str):
+        return None, status, "missing or invalid file content"
+    if payload.get("encoding") != "base64":
+        return raw[:MAX_FILE_BYTES], 200, None
+    with suppress(ValueError, UnicodeEncodeError):
+        decoded = base64.b64decode(raw.encode("ascii"), validate=False)
+        return (None, status, "file exceeds size limit") if len(decoded) > MAX_FILE_BYTES else (decoded.decode("utf-8", errors="replace"), 200, None)
+    return None, status, "invalid base64 content"
+def _resolve_target_release(*, target_version: str | None, offline: bool, timeout: float, gh_api: GhApiFn, pypi_fetcher: Callable[[float], str] | None) -> tuple[str, str | None, DoctorCheck]:
+    def _tag_sha(tag: str) -> str | None:
+        c, _, _ = gh_api(f"repos/{UPSTREAM_REPO}/commits/refs/tags/{url_parse.quote(tag, safe='')}", timeout=timeout)
+        return c["sha"] if isinstance(c, Mapping) and isinstance(c.get("sha"), str) and _SHA40_RE.fullmatch(c["sha"]) else None
+    if target_version is not None:
+        if not (ver := _norm_ver(target_version)):
+            raise ValueError(f"invalid --target-version: {target_version!r}")
+        sha = None if offline else _tag_sha(f"v{ver}")
+        return ver, sha, DoctorCheck("fleet.release_target", STATUS_PASS if (offline or sha) else STATUS_WARN, f"explicit target v{ver}" + (f" ({sha[:8]})" if sha else ("" if offline else " (release SHA lookup failed)")), detail={"source": "explicit", "target_version": ver, "target_sha": sha})
+    if offline:
+        return __version__, None, DoctorCheck("fleet.release_target", STATUS_PASS, f"offline mode using local CLI v{__version__}", detail={"source": "local", "target_version": __version__})
+    def _get_pypi() -> tuple[str | None, str | None]:
+        try:
+            return _norm_ver((pypi_fetcher or (lambda t: self_update.fetch_pypi_version(timeout=t)))(timeout)), None
+        except Exception as exc:  # noqa: BLE001
+            return None, str(exc)
+    def _get_gh() -> tuple[str | None, str | None, str | None]:
+        rel, _, err = gh_api(f"repos/{UPSTREAM_REPO}/releases/latest", timeout=timeout)
+        tag = str(rel.get("tag_name") or "").strip() if (err is None and isinstance(rel, Mapping)) else ""
+        return (ver, _tag_sha(tag), None) if (ver := _norm_ver(tag)) else (None, None, err or f"unrecognized release tag {tag!r}")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_p, f_g = pool.submit(_get_pypi), pool.submit(_get_gh)
+        (pypi_ver, pypi_err), (gh_ver, gh_sha, gh_err) = f_p.result(), f_g.result()
+    if pypi_ver and gh_ver:
+        chosen, aligned = (pypi_ver if _parse_version(pypi_ver) >= _parse_version(gh_ver) else gh_ver), _vers_equal(pypi_ver, gh_ver)
+        chosen_sha, ok_all = (gh_sha if (aligned or chosen == gh_ver) else None), (aligned and bool(gh_sha))
+        msg = f"PyPI and GitHub Release aligned at v{pypi_ver} ({gh_sha[:8]})" if ok_all else (f"PyPI and GitHub Release aligned at v{pypi_ver}, but release SHA lookup failed" if aligned else f"PyPI (v{pypi_ver}) and GitHub Release (v{gh_ver}) differ; auditing against v{chosen}")
+        return chosen, chosen_sha, DoctorCheck("fleet.release_target", STATUS_PASS if ok_all else STATUS_WARN, msg, detail={"pypi_version": pypi_ver, "github_version": gh_ver, "target_sha": chosen_sha})
+    ver, src = (pypi_ver or gh_ver or __version__), ("pypi" if pypi_ver else ("github_release" if gh_ver else "local_fallback"))
+    return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
+def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_errors: Mapping[str, str], target_ver: str, target_sha: str | None) -> DoctorCheck:
+    cname = f"fleet.repo.{repo}.version_pin"
+    if read_errors:
+        return DoctorCheck(cname, STATUS_FAIL, f"unreadable pin file(s): {', '.join(f'{k} ({v})' for k, v in read_errors.items())}", detail={"repo": repo, "read_errors": dict(read_errors), "pins": list(pins)})
+    if not pins:
+        return DoctorCheck(cname, STATUS_WARN, "no Code Mower workflow or standalone pin found", detail={"repo": repo, "pins": []})
+    mismatches, unverified, shas_seen = [], [], set()
+    for pin in pins:
+        ref, src, comment, kind = str(pin.get("ref") or ""), str(pin.get("source") or ""), _norm_ver(pin.get("comment")), str(pin.get("kind") or "version")
+        if _SHA40_RE.fullmatch(ref):
+            shas_seen.add(ref.lower())
+            if target_sha and ref.lower() != target_sha.lower():
+                mismatches.append(f"{src}@{ref[:8]}" + (f" (# v{comment})" if comment else ""))
+            elif comment and not _vers_equal(comment, target_ver):
+                mismatches.append(f"{src}@{ref[:8]} (# v{comment} != v{target_ver})")
+            elif not target_sha:
+                unverified.append(f"{src}@{ref[:8]}")
+        elif kind == "git_ref":
+            (mismatches.append(f"{src}@{ref} != v{target_ver}") if ref != f"v{target_ver}" else (unverified.append(f"{src}@{ref}") if not target_sha else None))
+        elif not (ver := _norm_ver(ref)) or not _vers_equal(ver, target_ver):
+            mismatches.append(f"{src}@{ref} != v{target_ver}")
+    if len(shas_seen) > 1 and not mismatches:
+        mismatches.append("conflicting commit SHA pins across files")
+    detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": list(pins), "mismatches": mismatches}
+    return DoctorCheck(cname, STATUS_FAIL, f"version/pin drift vs v{target_ver}: {', '.join(mismatches)}", detail=detail, remediation="Run `code-mower upgrade` in this repository to align pins.") if mismatches else (DoctorCheck(cname, STATUS_WARN, f"SHA pin unverified (target commit SHA unknown): {', '.join(unverified)}", detail=detail) if unverified else DoctorCheck(cname, STATUS_PASS, f"pins match v{target_ver}", detail=detail))
+def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout: float) -> DoctorCheck | None:
+    cname = f"fleet.repo.{repo}.web_metadata"
+    pkg_text, status, err = _fetch_file(gh_api, repo, "package.json", timeout=timeout)
+    if err is not None:
+        return None if status == 404 else DoctorCheck(cname, STATUS_WARN, f"could not read package.json: {err}", detail={"repo": repo})
+    if not isinstance(pkg := _json_or_none(pkg_text or ""), Mapping) or ("codemower" in pkg and not isinstance(pkg.get("codemower"), Mapping)):
+        return DoctorCheck(cname, STATUS_FAIL, "package.json is invalid JSON or invalid codemower block", detail={"repo": repo})
+    if not isinstance(cm := pkg.get("codemower"), Mapping):
+        return None
+    observed, drifted, pub = {}, [], cm.get("publicClient")
+    raw_pub = pub.get("version") if isinstance(pub, Mapping) else cm.get("version")
+    if isinstance(raw_pub, str) and (rp := raw_pub.strip()):
+        observed["package.json:codemower.publicClient.version"] = rp
+        if not (norm := _norm_ver(rp)) or not _vers_equal(norm, target_ver):
+            drifted.append(f"package.json ({rp} != v{target_ver})")
+    else:
+        drifted.append("package.json codemower.publicClient.version missing")
+    declared_rf, rf_clean = cm.get("releaseFactsPath"), (cm.get("releaseFactsPath").strip() if isinstance(cm.get("releaseFactsPath"), str) else "")
+    rf_valid = bool(rf_clean) and _safe_ref(rf_clean) and not any(c in rf_clean for c in ("\\", "?", "#"))
+    if declared_rf is not None and not rf_valid:
+        drifted.append("invalid codemower.releaseFactsPath")
+    rf_found = False
+    for rf_path in dict.fromkeys(([rf_clean] if rf_valid else []) if declared_rf is not None else RELEASE_FACTS_CANDIDATES):
+        rf_text, rf_status, rf_err = _fetch_file(gh_api, repo, rf_path, timeout=timeout)
+        if rf_err is not None and rf_status == 404 and declared_rf is None:
+            continue
+        rf_found = True
+        if rf_err is not None or not isinstance(rf_data := _json_or_none(rf_text or ""), Mapping):
+            drifted.append(f"{rf_path} {'missing (HTTP 404)' if rf_status == 404 else f'unreadable ({rf_err or "invalid JSON"})'}")
+            break
+        rf_items = [(f"{rf_path}:{k}", v.strip()) for k in ("version", "latestVersion", "latest_version", "cliVersion", "publicClientVersion", "release") if isinstance(v := rf_data.get(k), str) and v.strip()] + ([(f"{rf_path}:publicClient.version", rf_pub["version"].strip())] if isinstance(rf_pub := rf_data.get("publicClient"), Mapping) and isinstance(rf_pub.get("version"), str) and rf_pub["version"].strip() else [])
+        drifted.extend([f"{rf_path} missing version field"] if not rf_items else [f"{lb} ({v} != v{target_ver})" for lb, v in rf_items if (observed.__setitem__(lb, v) or not (n := _norm_ver(v)) or not _vers_equal(n, target_ver))])
+        break
+    detail = {"repo": repo, "target_version": target_ver, "observed": observed, "drifted": drifted, "release_facts_found": rf_found}
+    return DoctorCheck(cname, STATUS_FAIL, f"web metadata drift: {', '.join(drifted)}", detail=detail, remediation="Sync package.json codemower.publicClient.version and release-facts with the latest release.") if drifted else (DoctorCheck(cname, STATUS_PASS, f"web metadata aligned at v{target_ver}", detail=detail) if rf_found else DoctorCheck(cname, STATUS_WARN, f"package.json aligned at v{target_ver}, but no release-facts.json found", detail=detail))
+def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_merged_branches: bool, timeout: float, gh_host: str, gh_api: GhApiFn, prune_branch: PruneBranchFn) -> dict[str, Any]:
+    checks: list[DoctorCheck] = []
+    def _add(suffix: str, st: str, msg: str, **kw: Any) -> None:
+        checks.append(DoctorCheck(f"fleet.repo.{repo}.{suffix}", st, msg, **kw))
+    meta, _, meta_err = gh_api(f"repos/{repo}", timeout=timeout)
+    if meta_err is not None or not isinstance(meta, Mapping):
+        _add("access", STATUS_FAIL, f"cannot inspect {repo}: {meta_err or 'invalid response'}", detail={"repo": repo})
+        return {"repo": repo, "checks": checks, "vars": None, "vars_error": meta_err or "repo metadata unavailable"}
+    default_branch, owner_login, is_fork, pins, pin_errs = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], bool(meta.get("fork")), [], {}
+    clone_host = (url_parse.urlsplit(str(meta.get("clone_url") or meta.get("html_url") or "")).hostname or "").lower()
+    wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows", timeout=timeout)
+    all_wf = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if (wf_err is None and isinstance(wf_entries, list)) else []
+    if (wf_err is not None and wf_st != 404) or len(all_wf) > MAX_WORKFLOW_FILES:
+        pin_errs[".github/workflows"] = wf_err if (wf_err is not None and wf_st != 404) else f"workflow count ({len(all_wf)}) exceeds scan limit ({MAX_WORKFLOW_FILES})"
+    for path in [*all_wf[:MAX_WORKFLOW_FILES], STANDALONE_PIN_PATH]:
+        text, st_code, err = _fetch_file(gh_api, repo, path, timeout=timeout)
+        if err is not None and (st_code != 404 or path != STANDALONE_PIN_PATH):
+            pin_errs[path] = err
+        elif err is None and text is not None:
+            if any(um.group("url").rstrip("/").lower() not in _UPSTREAM_URLS for um in _STANDALONE_URL_RE.finditer(text)):
+                pin_errs[f"{path}:source_url"] = "unexpected standalone repo URL"
+            standalone = [{"source": path, "ref": m.group("ref"), "comment": None, "kind": "git_ref"} for m in _STANDALONE_REF_RE.finditer(text)]
+            uncommented = "\n".join(ln.split("#", 1)[0] for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+            if path.endswith(".env"):
+                pins.extend(standalone)
+            else:
+                wf_uses = [{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _WORKFLOW_USES_RE.finditer("\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#")))]
+                pins.extend(wf_uses + ([{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _RUNTIME_REF_RE.finditer(text)] if wf_uses else []) + standalone + [{"source": path, "ref": m.group("ver"), "comment": None, "kind": "version"} for m in _PIP_PIN_RE.finditer(uncommented)])
+    if not pins and not pin_errs:
+        py_text, py_st, py_err = _fetch_file(gh_api, repo, "pyproject.toml", timeout=timeout)
+        if py_err is not None and py_st != 404:
+            pin_errs["pyproject.toml"] = py_err
+        elif py_err is None and py_text and _PYPROJECT_NAME_RE.search(py_text) and (m := _PYPROJECT_VER_RE.search(py_text)):
+            pins.append({"source": "pyproject.toml", "ref": m.group(1), "comment": None})
+    checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
+    raw_vars, vars_trunc, vars_err = _gh_paginated(gh_api, f"repos/{repo}/actions/variables", timeout=timeout, item_key="variables")
+    vars_err, repo_vars = ("repo variables list truncated", None) if vars_trunc else (vars_err, ({str(v["name"]): str(v.get("value", "")).strip() for v in raw_vars if isinstance(v, Mapping) and isinstance(v.get("name"), str)} if (vars_err is None and raw_vars is not None) else None))
+    open_prs, open_trunc, open_err = _gh_paginated(gh_api, f"repos/{repo}/pulls?state=open", timeout=timeout)
+    open_refs, open_items = set(), []
+    if open_err is not None or open_prs is None:
+        _add("open_prs", STATUS_FAIL, f"failed to list open PRs: {open_err}", detail={"repo": repo})
+    else:
+        for pr in (p for p in open_prs if isinstance(p, Mapping)):
+            h_ref, b_ref = (str((pr.get("head") or {}).get("ref") or "") if isinstance(pr.get("head"), Mapping) else ""), (str((pr.get("base") or {}).get("ref") or "") if isinstance(pr.get("base"), Mapping) else "")
+            open_refs.update(r for r in (h_ref, b_ref) if r)
+            open_items.append({"number": pr.get("number"), "head_ref": h_ref, "base_ref": b_ref, "draft": bool(pr.get("draft", False))})
+        pr_nums = ", ".join(f"#{p['number']}" for p in open_items[:5] if p.get("number") is not None)
+        _add("open_prs", STATUS_WARN if open_items else STATUS_PASS, (f"{len(open_items)} open PR(s): {pr_nums}" + ("..." if len(open_items) > 5 else "")) if open_items else "0 open PRs", detail={"repo": repo, "count": len(open_items), "truncated": open_trunc, "pull_requests": open_items})
+    branches, br_trunc, br_err = _gh_paginated(gh_api, f"repos/{repo}/branches", timeout=timeout)
+    closed_prs, closed_trunc, closed_err = _gh_paginated(gh_api, f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc", timeout=timeout, max_pages=1)
+    if br_err is not None or branches is None or open_err is not None:
+        _add("orphan_branches", STATUS_FAIL, f"cannot inspect branches safely: {br_err or open_err}", detail={"repo": repo})
+    else:
+        merged_commits: dict[tuple[str, str], str] = {}
+        for pr in (closed_prs or []) if closed_err is None else []:
+            if isinstance(pr, Mapping) and pr.get("merged_at") and isinstance(head := pr.get("head"), Mapping) and isinstance(base := pr.get("base"), Mapping) and str(base.get("ref") or "") == default_branch and isinstance(hrepo := head.get("repo"), Mapping) and str(hrepo.get("full_name") or "").lower() == repo.lower():
+                href, hsha, msha = str(head.get("ref") or ""), str(head.get("sha") or "").lower(), str(pr.get("merge_commit_sha") or "").lower()
+                if href and _SHA40_RE.fullmatch(hsha) and _SHA40_RE.fullmatch(msha):
+                    merged_commits[(href, hsha)] = msha
+        confirmed: list[tuple[str, str]] = []
+        squash_only, cmp_calls, cmp_errors, cmp_skipped, unconfirmed = [], 0, 0, 0, 0
+        cand_branches = sorted(((str(b.get("name") or ""), str((b.get("commit") or {}).get("sha") or "").lower() if isinstance(b.get("commit"), Mapping) else "") for b in branches if isinstance(b, Mapping) and not bool(b.get("protected"))), key=lambda pair: pair[0])
+        for name, sha in cand_branches:
+            if not _safe_ref(name) or name == default_branch or name in open_refs or not _SHA40_RE.fullmatch(sha):
+                continue
+            if (msha := merged_commits.get((name, sha))) is None:
+                unconfirmed += 1
+                continue
+            if cmp_calls >= MAX_COMPARE_CHECKS or not _safe_ref(default_branch):
+                cmp_skipped += 1
+                continue
+            cmp_calls += 1
+            cd, _, ce = gh_api(f"repos/{repo}/compare/{url_parse.quote(default_branch, safe='/')}...{sha}", timeout=timeout)
+            if ce is not None or not isinstance(cd, Mapping):
+                cmp_errors += 1
+            elif cd.get("status") in {"behind", "identical"} and cd.get("ahead_by") == 0:
+                confirmed.append((name, sha))
+            elif cmp_calls >= MAX_COMPARE_CHECKS:
+                cmp_skipped += 1
+            else:
+                cmp_calls += 1
+                mcd, _, mce = gh_api(f"repos/{repo}/compare/{url_parse.quote(default_branch, safe='/')}...{msha}", timeout=timeout)
+                if mce is not None or not isinstance(mcd, Mapping):
+                    cmp_errors += 1
+                elif mcd.get("status") in {"behind", "identical"} and mcd.get("ahead_by") == 0:
+                    squash_only.append(name)
+        incomplete = [*([f"closed PR lookup failed ({closed_err})"] if closed_err else []), *(["branch list truncated"] if br_trunc else []), *([f"{cmp_errors} compare call(s) failed"] if cmp_errors else []), *([f"{cmp_skipped} branch(es) exceeded compare cap"] if cmp_skipped else []), *(["closed PR history truncated"] if (closed_trunc and unconfirmed > 0) else [])]
+        conf_names = [n for n, _ in confirmed]
+        if prune_merged_branches and confirmed and open_trunc:
+            _add("orphan_branches", STATUS_FAIL, "refusing to prune branches because open PR list was truncated", detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only})
+        elif prune_merged_branches and confirmed:
+            pruned, prune_errors, eff_host = [], {}, (clone_host or gh_host)
+            for bname, exp_sha in confirmed:
+                err_msg: str | None = (f"host mismatch ({clone_host} != {gh_host})" if (clone_host and clone_host != gh_host.lower()) else ("automatic pruning disabled on forks (may back cross-fork PRs)" if is_fork else None))
+                if err_msg is None:
+                    live_meta, _, lm_err = gh_api(f"repos/{repo}", timeout=timeout)
+                    ok_m = lm_err is None and isinstance(live_meta, Mapping)
+                    live_def, live_full, live_owner = (str(live_meta.get("default_branch") or ""), str(live_meta.get("full_name") or ""), str((live_meta.get("owner") or {}).get("login") or owner_login) if isinstance(live_meta.get("owner"), Mapping) else owner_login) if ok_m else ("", "", owner_login)
+                    if not ok_m or not live_def or live_def != default_branch or bname == live_def or bool(live_meta.get("fork")) or (live_full and live_full.lower() != repo.lower()):
+                        err_msg = lm_err or "repo metadata changed before prune"
+                    else:
+                        (live_br, _, lb_err), (live_cmp, _, lc_err) = gh_api(f"repos/{repo}/branches/{url_parse.quote(bname, safe='')}", timeout=timeout), gh_api(f"repos/{repo}/compare/{url_parse.quote(live_def, safe='/')}...{exp_sha}", timeout=timeout)
+                        if lb_err is not None or not isinstance(live_br, Mapping) or bool(live_br.get("protected")) or str((live_br.get("commit") or {}).get("sha") or "").lower() != exp_sha or lc_err is not None or not isinstance(live_cmp, Mapping) or live_cmp.get("status") not in {"behind", "identical"} or live_cmp.get("ahead_by") != 0:
+                            err_msg = lb_err or lc_err or "branch state changed before prune"
+                        else:
+                            q_h, q_b = url_parse.quote(f"{live_owner}:{bname}", safe=""), url_parse.quote(bname, safe="")
+                            (oh, _, ohe), (ob, _, obe) = gh_api(f"repos/{repo}/pulls?state=open&head={q_h}&per_page=1", timeout=timeout), gh_api(f"repos/{repo}/pulls?state=open&base={q_b}&per_page=1", timeout=timeout)
+                            err_msg = (ohe or obe or "open PR recheck failed") if (ohe is not None or obe is not None or not isinstance(oh, list) or not isinstance(ob, list)) else ("branch referenced by open PR" if (oh or ob) else prune_branch(repo, bname, exp_sha, timeout, eff_host))
+                (prune_errors.__setitem__(bname, err_msg) if err_msg else pruned.append(bname))
+            _add("orphan_branches", STATUS_FAIL if (prune_errors or closed_err or cmp_errors) else (STATUS_WARN if (incomplete or squash_only) else STATUS_PASS), f"pruned {len(pruned)} merged branch(es); {len(prune_errors)} failed" if prune_errors else f"pruned {len(pruned)} confirmed already-merged branch(es)" + (f" ({len(squash_only)} squash-merged retained for manual review)" if squash_only else ""), detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": pruned, "prune_errors": prune_errors, "incomplete": incomplete})
+        else:
+            st, found = (STATUS_FAIL if (closed_err or cmp_errors) else (STATUS_WARN if (confirmed or squash_only or incomplete) else STATUS_PASS)), (conf_names + squash_only)
+            msg = f"{len(found)} merged orphan branch(es): {', '.join(found[:5])}" if found else (f"incomplete branch scan: {', '.join(incomplete)}" if incomplete else "no confirmed already-merged orphan branches")
+            _add("orphan_branches", st, msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": [], "incomplete": incomplete}, remediation="Rerun with --prune-merged-branches to delete ancestor-verified merged branches." if confirmed else None)
+    return {"repo": repo, "checks": checks, "vars": repo_vars, "vars_error": vars_err}
+def _evaluate_fleet_vars(repo_results: Sequence[Mapping[str, Any]]) -> list[DoctorCheck]:
+    valid, failed = [(r["repo"], r["vars"]) for r in repo_results if isinstance(r.get("vars"), Mapping)], {r["repo"]: r.get("vars_error") or "failed" for r in repo_results if r.get("vars") is None}
+    checks = [DoctorCheck("fleet.vars.fetch", STATUS_FAIL, f"failed to inspect repo variables for: {', '.join(sorted(failed))}", detail={"errors": failed})] if failed else []
+    if not valid:
+        return checks
+    for var_name in CONSISTENT_REPO_VARS:
+        per_repo = {repo: (",".join(sorted({t.strip().lower() for t in (vmap.get(var_name) or "").split(",") if t.strip()})) if var_name == "CODE_MOWER_DECISION_AUTHORITIES" else (vmap.get(var_name) or "").strip().lower()) for repo, vmap in valid}
+        distinct = set(per_repo.values())
+        st, msg, rem = (STATUS_WARN, f"{var_name} is unset across all inspected repos", None) if distinct == {""} else ((STATUS_PASS, f"{var_name} is consistent across {len(per_repo)} repo(s)", None) if len(distinct) == 1 else (STATUS_FAIL, f"{var_name} diverges across fleet repos", f"Align {var_name} across fleet repos with `gh variable set {var_name} --repo owner/repo`."))
+        checks.append(DoctorCheck(f"fleet.vars.{var_name}", st, msg, detail={"values": per_repo}, remediation=rem))
+    retired_hits = {repo: [rv for rv in RETIRED_REPO_VARS if rv in vmap] for repo, vmap in valid if any(rv in vmap for rv in RETIRED_REPO_VARS)}
+    checks.append(DoctorCheck("fleet.vars.retired", STATUS_FAIL, f"retired repo variable(s) still set: {', '.join(f'{r} ({', '.join(ns)})' for r, ns in retired_hits.items())}", detail={"retired": retired_hits}, remediation="Remove retired variables with `gh variable delete <NAME> --repo owner/repo`.") if retired_hits else DoctorCheck("fleet.vars.retired", STATUS_PASS, "no retired repo variables found", detail={"checked": list(RETIRED_REPO_VARS)}))
+    return checks
+def _check_agent_rules(rules_check_fn: RulesCheckFn | None, *, env: Mapping[str, str], home: Path | None, cwd: Path | None) -> DoctorCheck:
+    try:
+        payload, rc = rules_check_fn() if rules_check_fn is not None else agent_sync_rules.run_sync_rules(check=True, env=env, home=home, cwd=cwd)
+    except agent_sync_rules.AgentSyncError as exc:
+        return DoctorCheck("fleet.agent_rules", STATUS_FAIL, f"agent rules check failed: {exc.message}", detail={"code": exc.code})
+    rows = [r for r in payload.get("results", []) if isinstance(r, Mapping)]
+    drifted = [f"{r.get('tool')}:{r.get('scope')}" for r in rows if r.get("drifted")]
+    if rc != agent_sync_rules.EXIT_OK or drifted:
+        return DoctorCheck("fleet.agent_rules", STATUS_FAIL, f"local AI client rules drifted ({', '.join(drifted) or f'exit {rc}'})", detail={"drifted_count": int(payload.get("drifted_count", len(drifted))), "drifted": drifted}, remediation="Run `code-mower agent sync-rules` to update local AI client rules.")
+    local_rows = [r for r in rows if r.get("kind") != "hosted"]
+    skipped_n = sum(r.get("status") in {"skipped", "blocked_audit_runner"} for r in local_rows)
+    return DoctorCheck("fleet.agent_rules", STATUS_WARN, f"no local AI client rules verified ({skipped_n} skipped)", detail={"drifted_count": 0, "skipped_count": skipped_n}) if (rows and (not local_rows or skipped_n == len(local_rows))) else DoctorCheck("fleet.agent_rules", STATUS_PASS, f"local AI client rules in sync ({len(local_rows) - skipped_n} checked, {skipped_n} skipped)" if skipped_n else "local AI client rules are in sync", detail={"drifted_count": 0, "skipped_count": skipped_n})
+def _check_runners(runners_host: str | None, *, target_ver: str, timeout: float, offline: bool, runner_status_fn: RunnerStatusFn | None, env: Mapping[str, str], home: Path | None) -> DoctorCheck:
+    if not runners_host or (offline and runners_host != "local"):
+        return DoctorCheck("fleet.runners", STATUS_SKIP, f"skipped remote runner host {runners_host} in --offline mode" if (runners_host and offline) else "skipped (pass --runners-host to audit self-hosted runners)")
+    try:
+        host = "local" if runners_host == "local" else runners.validate_host(runners_host)
+        payload = runner_status_fn(host, target_ver, timeout) if runner_status_fn is not None else _default_runner_status(host, target_ver, timeout, env=env, home=home)
+    except runners.RunnerError as exc:
+        return DoctorCheck("fleet.runners", STATUS_FAIL, str(exc), detail={"host": runners_host})
+    if payload.get("ok") is False:
+        return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} probe failed: {payload.get('error', 'unknown error')}", detail={"host": host})
+    venv_ver, issues = _norm_ver(payload.get("venv_version")), list(payload.get("issues") or [])
+    drifted = [f"{r.get('name', 'runner')}={rv}" for r in (payload.get("runners") or []) if isinstance(r, Mapping) and (rv := _norm_ver(r.get("venv_version"))) and not _vers_equal(rv, target_ver)]
+    if not venv_ver or not _vers_equal(venv_ver, target_ver) or drifted:
+        return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} " + (f"venv version ({venv_ver or 'missing'}) != v{target_ver}" if (not venv_ver or not _vers_equal(venv_ver, target_ver)) else f"per-runner drift: {', '.join(drifted)}"), detail={"host": host, "venv_version": venv_ver, "target_version": target_ver, "drifted_runners": drifted, "issues": issues}, remediation=f"Run `code-mower runners upgrade --host {host} --target {target_ver}`.")
+    non_cli = [str(i) for i in issues if "differs from CLI version" not in str(i)]
+    return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} reported {len(non_cli) or 1} issue(s)", detail={"host": host, "venv_version": venv_ver, "issues": non_cli or issues}) if (non_cli or (payload.get("healthy") is False and not issues)) else DoctorCheck("fleet.runners", STATUS_PASS, f"runner host {host} healthy at v{venv_ver} ({payload.get('runner_count', 0)} runner(s))", detail={"host": host, "venv_version": venv_ver, "runner_count": payload.get("runner_count", 0)})
+def _check_cloud_gate(cloud_gate_url: str | None, *, timeout: float, offline: bool, http_probe: HttpProbeFn) -> list[DoctorCheck]:
+    if not cloud_gate_url or offline:
+        return [DoctorCheck("fleet.cloud_gate", STATUS_SKIP, "skipped Hosted Cloud Gate probe in --offline mode" if (cloud_gate_url and offline) else "skipped (pass --cloud-gate-url to probe Hosted Cloud Gate)")]
+    try:
+        base_url = _validate_cloud_gate_url(cloud_gate_url)
+    except ValueError as exc:
+        return [DoctorCheck("fleet.cloud_gate", STATUS_FAIL, str(exc))]
+    checks: list[DoctorCheck] = []
+    for path in ("livez", "readyz"):
+        code, body, err = http_probe(url := f"{base_url}/{path}", timeout)
+        parsed = _json_or_none(body)
+        healthy = err is None and code == 200 and isinstance(parsed, Mapping) and parsed.get("schema") == CLOUD_GATE_HEALTH_SCHEMA and str(parsed.get("status") or "").strip().lower() == "ok" and not parsed.get("owner_action")
+        checks.append(DoctorCheck(f"fleet.cloud_gate.{path}", STATUS_PASS, f"/{path} healthy (HTTP 200)", detail={"url": url, "http_status": code}) if healthy else DoctorCheck(f"fleet.cloud_gate.{path}", STATUS_FAIL, f"/{path} unhealthy ({err or (f'HTTP {code}' if code != 200 else ('invalid Cloud Gate health payload' if (not isinstance(parsed, Mapping) or parsed.get('schema') != CLOUD_GATE_HEALTH_SCHEMA) else f'status={parsed.get("status") or "unhealthy"}'))})", detail={"url": url, "http_status": code}))
+    return checks
+def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, prune_merged_branches: bool = False, runners_host: str | None = None, cloud_gate_url: str | None = None, target_version: str | None = None, offline: bool = False, timeout: float = DEFAULT_TIMEOUT, gh_api: GhApiFn | None = None, http_probe: HttpProbeFn | None = None, pypi_fetcher: Callable[[float], str] | None = None, rules_check_fn: RulesCheckFn | None = None, runner_status_fn: RunnerStatusFn | None = None, prune_branch_fn: PruneBranchFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> FleetReport:
+    started, eff_env, eff_http, gh_host = time.monotonic(), (os.environ if env is None else env), (_default_http_probe if http_probe is None else http_probe), runners.validate_host(str((os.environ if env is None else env).get("GH_HOST") or "github.com").strip() or "github.com")
+    eff_gh, upstream_gh, eff_prune_fn = ((lambda ep, *, method="GET", timeout=DEFAULT_TIMEOUT: _default_gh_api(ep, method=method, timeout=timeout, hostname=gh_host, env=eff_env)) if gh_api is None else gh_api), ((lambda ep, *, method="GET", timeout=DEFAULT_TIMEOUT: _default_gh_api(ep, method=method, timeout=timeout, hostname="github.com", env={**eff_env, "GH_HOST": "github.com"})) if gh_api is None else gh_api), ((lambda r, b, s, t, h: _default_prune_branch(r, b, s, t, h, env=eff_env)) if prune_branch_fn is None else prune_branch_fn)
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > MAX_TIMEOUT or (offline and prune_merged_branches):
+        raise ValueError("--prune-merged-branches cannot be combined with --offline" if (offline and prune_merged_branches) else f"--timeout must be a finite number between 0 and {int(MAX_TIMEOUT)} seconds")
+    cfg, cfg_err = _load_fleet_config(fleet_config=fleet_config, env=eff_env, home=home)
+    env_set = "CODE_MOWER_FLEET_REPOS" in eff_env
+    explicit_empty, repos = (("repos" in cfg) or (fleet_repos is not None) or env_set), (_parse_repo_list(fleet_repos) if fleet_repos is not None else (_parse_repo_list(str(eff_env.get("CODE_MOWER_FLEET_REPOS") or "").strip()) if env_set else _parse_repo_list(cfg.get("repos"))))
+    if not repos and not explicit_empty and cfg_err is None and not prune_merged_branches and (detected := detect_repo_slug(cwd or Path.cwd())):
+        repos = [detected]
+    eff_runners, eff_gate = (runners_host if runners_host is not None else (str(eff_env.get("CODE_MOWER_FLEET_RUNNERS_HOST") or cfg.get("runners_host") or "").strip() or None)), (cloud_gate_url if cloud_gate_url is not None else (str(eff_env.get("CODE_MOWER_CLOUD_GATE_URL") or cfg.get("cloud_gate_url") or "").strip() or None))
+    target_ver, target_sha, target_check = _resolve_target_release(target_version=target_version, offline=offline, timeout=timeout, gh_api=upstream_gh, pypi_fetcher=pypi_fetcher)
+    checks: list[DoctorCheck] = [*([cfg_err] if cfg_err else []), target_check]
+    with ThreadPoolExecutor(max_workers=min(8, max(3, len(repos) + 3))) as pool:
+        repo_futs = [] if offline else [pool.submit(_inspect_repo, repo, target_ver=target_ver, target_sha=target_sha, prune_merged_branches=(prune_merged_branches and cfg_err is None), timeout=timeout, gh_host=gh_host, gh_api=eff_gh, prune_branch=eff_prune_fn) for repo in repos]
+        rules_fut, runners_fut, gate_fut = pool.submit(_check_agent_rules, rules_check_fn, env=eff_env, home=home, cwd=cwd), pool.submit(_check_runners, eff_runners, target_ver=target_ver, timeout=timeout, offline=offline, runner_status_fn=runner_status_fn, env=eff_env, home=home), pool.submit(_check_cloud_gate, eff_gate, timeout=timeout, offline=offline, http_probe=eff_http)
+        repo_results = [f.result() for f in repo_futs]
+        checks.extend(([DoctorCheck("fleet.repos", STATUS_SKIP, f"skipped {len(repos)} repo check(s) in --offline mode")] if (offline and repos) else ([DoctorCheck("fleet.repos", STATUS_WARN, "no fleet repos configured", remediation="Pass --fleet-repos owner/repo,owner/other-repo or configure fleet.json.")] if (not repos and cfg_err is None) else [])) + [c for res in repo_results for c in res["checks"]] + _evaluate_fleet_vars(repo_results) + [rules_fut.result(), runners_fut.result(), *gate_fut.result()])
+    return FleetReport(target_ver, target_sha, tuple(repos), tuple(checks), int((time.monotonic() - started) * 1000))
+def render_fleet_text(report: FleetReport) -> str:
+    return "\n".join(["Code Mower doctor --fleet", f"Status: {report.status} (target: v{report.target_version}, repos: {len(report.repos)}, elapsed: {report.elapsed_ms / 1000:.2f}s)", f"Checks: {len(report.checks)} total, {report.passed} passed, {report.warnings} warnings, {report.failures} failed, {report.skipped} skipped", *(ln for c in report.checks for ln in (f"- {c.status.upper()} {c.name}: {c.message}", *([f"  remediation: {c.remediation}"] if c.remediation else [])))]) + "\n"
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="code-mower doctor --fleet", description="Run a deterministic fleet consistency audit across repos, rules, runners, and Cloud Gate.")
+    for flags, kw in ((("--fleet",), {"action": "store_true"}), (("--fleet-repos",), {"action": "append", "default": None}), (("--fleet-config",), {"type": Path, "default": None}), (("--prune-merged-branches",), {"action": "store_true"}), (("--runners-host",), {"default": None}), (("--cloud-gate-url",), {"default": None}), (("--target-version",), {"default": None}), (("--offline",), {"action": "store_true"}), (("--strict",), {"action": "store_true"}), (("--json",), {"action": "store_true"}), (("--timeout", "--http-timeout"), {"dest": "timeout", "type": float, "default": DEFAULT_TIMEOUT})):
+        p.add_argument(*flags, **kw)
+    args = p.parse_args(argv)
+    try:
+        report = run_fleet_doctor(fleet_repos=args.fleet_repos, fleet_config=args.fleet_config, prune_merged_branches=bool(args.prune_merged_branches), runners_host=args.runners_host, cloud_gate_url=args.cloud_gate_url, target_version=args.target_version, offline=bool(args.offline), timeout=float(args.timeout))
+    except (ValueError, runners.RunnerError) as exc:
+        print(json.dumps({"schema_version": SCHEMA_VERSION, "mode": "doctor-fleet", "status": STATUS_FAIL, "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
+        return 1
+    print(json.dumps(report.as_dict(), indent=2, sort_keys=True) if args.json else render_fleet_text(report), end="\n" if args.json else "")
+    return 1 if (report.failures or (args.strict and report.warnings)) else 0

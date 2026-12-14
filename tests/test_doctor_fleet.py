@@ -1,0 +1,127 @@
+"""Offline unit tests for `code-mower doctor --fleet` (#1159)."""
+
+from __future__ import annotations
+
+import base64
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib import error as url_error, parse as url_parse
+
+from code_mower import doctor, doctor_fleet
+from code_mower.doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
+
+SHA_LATEST, SHA_OLD, SHA_MERGE = "a" * 40, "b" * 40, "c" * 40
+_OK_RULES = lambda: ({"drifted_count": 0, "results": []}, 0)  # noqa: E731
+def _b64(text: str) -> dict[str, str]:
+    return {"encoding": "base64", "content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
+def _cmap(report: doctor_fleet.FleetReport) -> dict[str, doctor_fleet.DoctorCheck]:
+    return {c.name: c for c in report.checks}
+
+class FakeFleetEnv:
+    def __init__(self, *, latest_ver: str = "1.14.0", latest_sha: str | None = SHA_LATEST, gh_host: str = "github.com") -> None:
+        self.latest_ver, self.latest_sha, self.gh_host, self.repos, self.pruned, self.calls, self.open_prs_truncated, self.vars_truncated, self.prune_errors, self.file_errors, self.live_open_prs = latest_ver, latest_sha, gh_host, {}, [], [], set(), set(), {}, {}, {}
+    def add_repo(self, slug: str, *, default_branch: str = "main", files: dict[str, str] | None = None, variables: dict[str, str] | None = None, branches: list[dict] | None = None, open_prs: list[dict] | None = None, closed_prs: list[dict] | None = None, compares: dict[str, dict | tuple[int, str]] | None = None, clone_host: str | None = None, parent: str | None = None) -> None:
+        self.repos[slug] = {"default_branch": default_branch, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": list(closed_prs or []), "compares": dict(compares or {})}
+    def prune_branch(self, repo: str, branch: str, expected_sha: str, _timeout: float, gh_host: str) -> str | None:
+        return err if (err := self.prune_errors.get((repo, branch))) else (self.pruned.append((repo, branch, expected_sha, gh_host)) or None)
+    def gh_api(self, endpoint: str, *, method: str = "GET", _timeout: float = 5.0, **_kw):
+        self.calls.append((method, endpoint))
+        if endpoint == f"repos/{doctor_fleet.UPSTREAM_REPO}/releases/latest":
+            return {"tag_name": f"v{self.latest_ver}"}, 200, None
+        if endpoint.startswith(f"repos/{doctor_fleet.UPSTREAM_REPO}/commits/refs/tags/"):
+            return ({"sha": self.latest_sha}, 200, None) if self.latest_sha else (None, 500, "HTTP 500")
+        parts = endpoint.split("?", 1)[0].split("/")
+        if len(parts) < 3 or parts[0] != "repos" or (slug := f"{parts[1]}/{parts[2]}") not in self.repos:
+            return None, 404, "HTTP 404"
+        repo, tail = self.repos[slug], "/".join(parts[3:])
+        if tail == "":
+            return {"default_branch": repo["default_branch"], "clone_url": repo["clone_url"], "fork": repo["fork"], "parent": repo["parent"]}, 200, None
+        if tail.startswith("contents/"):
+            fpath = tail[len("contents/"):]
+            if fpath == ".github/workflows":
+                return (wfs, 200, None) if (wfs := [{"type": "file", "path": p} for p in sorted(repo["files"]) if p.startswith(".github/workflows/")]) else (None, 404, "HTTP 404")
+            return (None, *self.file_errors[(slug, fpath)]) if (slug, fpath) in self.file_errors else ((_b64(repo["files"][fpath]), 200, None) if fpath in repo["files"] else (None, 404, "HTTP 404"))
+        if tail == "actions/variables":
+            return ({"variables": [{"name": f"V{i}", "value": "x"} for i in range(100)]} if slug in self.vars_truncated else {"variables": [{"name": k, "value": v} for k, v in repo["variables"].items()]}), 200, None
+        if tail == "branches" or tail.startswith("branches/"):
+            return (repo["branches"], 200, None) if tail == "branches" else ((m, 200, None) if (m := next((b for b in repo["branches"] if b.get("name") == url_parse.unquote(tail[len("branches/"):])), None)) else (None, 404, "HTTP 404"))
+        if tail == "pulls":
+            if "head=" in endpoint or "base=" in endpoint:
+                return self.live_open_prs.get((slug, endpoint.split("?", 1)[1]), []), 200, None
+            return ([{"number": i, "head": {"ref": f"pr-{i}"}, "base": {"ref": "main"}} for i in range(100)] if slug in self.open_prs_truncated else repo["open_prs"]) if "state=open" in endpoint else repo["closed_prs"], 200, None
+        if tail.startswith("compare/"):
+            val = repo["compares"].get(tail[len("compare/"):], {"status": "ahead", "ahead_by": 1, "behind_by": 0})
+            return (None, *val) if isinstance(val, tuple) else (val, 200, None)
+        return None, 404, "HTTP 404"
+
+class DoctorFleetTests(unittest.TestCase):
+    def test_clean_fleet_all_pass_and_json_shape(self) -> None:
+        env = FakeFleetEnv()
+        thin_wf = f"  uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST} # v1.14.0 release pin\n  runtime_ref: \"v1.14.0\"\n  # pip install code-mower==1.10.0\n"
+        env.add_repo("owner/repo-a", files={".github/workflows/code-mower.yml": thin_wf, ".github/workflows/other.yml": "  runtime_ref: \"main\"\n"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice, bob", "CODE_MOWER_OWNER_LOGIN": "alice"})
+        env.add_repo("owner/web-repo", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.14.0"}}}), "src/data/release-facts.json": json.dumps({"latestVersion": "1.14.0"})}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "bob,alice", "CODE_MOWER_OWNER_LOGIN": "ALICE"})
+        rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-a,owner/web-repo"], runners_host="runner.example.internal", cloud_gate_url="https://gate.example.com", gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, runner_status_fn=lambda h, _v, _t: {"ok": True, "healthy": False, "host": h, "venv_version": "1.14.0", "runner_count": 2, "issues": ["runner venv version (1.14.0) differs from CLI version (1.13.0)"]}, http_probe=lambda _u, _t: (200, json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok"}), None), env={})
+        self.assertEqual((rep.status, rep.failures, rep.warnings), (STATUS_PASS, 0, 0))
+        cm = _cmap(rep)
+        for name in ("fleet.repo.owner/repo-a.version_pin", "fleet.repo.owner/web-repo.web_metadata", "fleet.vars.CODE_MOWER_DECISION_AUTHORITIES", "fleet.vars.CODE_MOWER_OWNER_LOGIN", "fleet.vars.retired", "fleet.agent_rules", "fleet.runners", "fleet.cloud_gate.livez", "fleet.cloud_gate.readyz"):
+            self.assertEqual(cm[name].status, STATUS_PASS, name)
+        self.assertIn("PASS fleet.cloud_gate.readyz", doctor_fleet.render_fleet_text(rep))
+
+    def test_pin_pip_malformed_pkg_missing_sha_and_truncated_vars(self) -> None:
+        env = FakeFleetEnv()
+        env.add_repo("owner/repo-a", files={".github/workflows/custom-caller.yml": f"  uses: codemower-ai/code-mower/.github/workflows/code-mower-pr-ops-reusable.yml@{SHA_LATEST}\n  run: pip install code-mower==1.12.0\n", "package.json": "{bad json"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice", "CODE_MOWER_CANDIDATE_RUN_ID": "999"})
+        env.add_repo("owner/repo-b", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REPO_URL=https://user:s3cr3t@other.example/fork.git\nCODE_MOWER_STANDALONE_REF=v1.14.0\n", "package.json": json.dumps({"codemower": {}})})
+        env.vars_truncated.add("owner/repo-b")
+        cm = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-a", "owner/repo-b"], gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=lambda: ({"drifted_count": 0, "results": [{"tool": "claude", "kind": "local", "status": "skipped"}, {"tool": "devin", "kind": "hosted", "status": "unchanged"}]}, 0), env={}))
+        self.assertEqual((cm["fleet.repo.owner/repo-a.version_pin"].status, cm["fleet.repo.owner/repo-a.web_metadata"].status, cm["fleet.repo.owner/repo-b.version_pin"].status, cm["fleet.repo.owner/repo-b.web_metadata"].status, cm["fleet.vars.fetch"].status, cm["fleet.vars.retired"].status, cm["fleet.agent_rules"].status), (STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_WARN))
+        self.assertNotIn("s3cr3t", cm["fleet.repo.owner/repo-b.version_pin"].message)
+        env_nosha = FakeFleetEnv(latest_sha=None)
+        env_nosha.add_repo("owner/repo-c", files={".github/workflows/code-mower.yml": f"  uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_OLD} # v1.14.0\n"})
+        cm_ns = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-c"], gh_api=env_nosha.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={}))
+        self.assertEqual((cm_ns["fleet.release_target"].status, cm_ns["fleet.repo.owner/repo-c.version_pin"].status), (STATUS_WARN, STATUS_WARN))
+
+    def test_orphan_branch_ancestor_only_prune_squash_report_and_fork_refusal(self) -> None:
+        env = FakeFleetEnv()
+        env.add_repo(
+            "owner/repo-a", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"},
+            branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "staging", "protected": False, "commit": {"sha": "2" * 40}}, {"name": "feat/squash", "protected": False, "commit": {"sha": "3" * 40}}, {"name": "feat/merged-anc", "protected": False, "commit": {"sha": "4" * 40}}, {"name": "feat/live-pr", "protected": False, "commit": {"sha": "7" * 40}}],
+            closed_prs=[{"number": 10, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": SHA_MERGE, "base": {"ref": "main"}, "head": {"ref": "feat/squash", "sha": "3" * 40, "repo": {"full_name": "owner/repo-a"}}}, {"number": 11, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "4" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/merged-anc", "sha": "4" * 40, "repo": {"full_name": "owner/repo-a"}}}, {"number": 12, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "7" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/live-pr", "sha": "7" * 40, "repo": {"full_name": "owner/repo-a"}}}],
+            compares={f"main...{'2' * 40}": {"status": "behind", "ahead_by": 0}, f"main...{SHA_MERGE}": {"status": "behind", "ahead_by": 0}, f"main...{'4' * 40}": {"status": "identical", "ahead_by": 0}, f"main...{'7' * 40}": {"status": "behind", "ahead_by": 0}},
+        )
+        env.add_repo("owner/fork-a", parent="upstream/repo-a", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"}, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/fork-br", "protected": False, "commit": {"sha": "8" * 40}}], closed_prs=[{"number": 1, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "8" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/fork-br", "sha": "8" * 40, "repo": {"full_name": "owner/fork-a"}}}], compares={f"main...{'8' * 40}": {"status": "behind", "ahead_by": 0}})
+        env.live_open_prs[("owner/repo-a", "state=open&head=owner%3Afeat%2Flive-pr&per_page=1")] = [{"number": 99}]
+        cm = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-a", "owner/fork-a"], prune_merged_branches=True, gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={}))
+        self.assertEqual((env.pruned, cm["fleet.repo.owner/repo-a.orphan_branches"].detail["squash_merged"], set(cm["fleet.repo.owner/repo-a.orphan_branches"].detail["prune_errors"]), set(cm["fleet.repo.owner/fork-a.orphan_branches"].detail["prune_errors"])), ([("owner/repo-a", "feat/merged-anc", "4" * 40, "github.com")], ["feat/squash"], {"feat/live-pr"}, {"feat/fork-br"}))
+
+    def test_offline_nan_creds_schema_empty_fleet_and_cli(self) -> None:
+        env = FakeFleetEnv()
+        with self.assertRaises(ValueError):
+            doctor_fleet.run_fleet_doctor(timeout=float("nan"), offline=True, rules_check_fn=_OK_RULES, env={})
+        off = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-a"], offline=True, runners_host="runner.example.internal", cloud_gate_url="https://gate.example.com", gh_api=env.gh_api, rules_check_fn=_OK_RULES, env={}))
+        self.assertEqual((env.calls, off["fleet.repos"].status, off["fleet.runners"].status, off["fleet.cloud_gate"].status), ([], STATUS_SKIP, STATUS_SKIP, STATUS_SKIP))
+        cred = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", cloud_gate_url="https://user:s3cr3t@gate.example.com", gh_api=env.gh_api, rules_check_fn=_OK_RULES, env={}))["fleet.cloud_gate"]
+        self.assertTrue(cred.status == STATUS_FAIL and "s3cr3t" not in cred.message)
+        wrong_svc = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", cloud_gate_url="https://gate.example.com", gh_api=env.gh_api, rules_check_fn=_OK_RULES, http_probe=lambda _u, _t: (200, '{"status":"ok"}', None), env={}))
+        self.assertEqual((wrong_svc["fleet.cloud_gate.livez"].status, wrong_svc["fleet.cloud_gate.readyz"].status), (STATUS_FAIL, STATUS_FAIL))
+        self.assertIsNone(doctor_fleet._NoRedirect().redirect_request(None, None, 302, "", {}, "https://other.example"))
+        broken_fp = type("_BrokenFp", (), {"read": lambda self, _n=-1: (_ for _ in ()).throw(TimeoutError("boom")), "close": lambda self: None})()
+        opener = type("_Opener", (), {"open": lambda self, _r, timeout=1.0: (_ for _ in ()).throw(url_error.HTTPError("https://gate.example.com/readyz", 503, "err", {}, broken_fp))})()  # type: ignore[arg-type]
+        with patch.object(doctor_fleet.url_request, "build_opener", return_value=opener):
+            self.assertEqual(doctor_fleet._default_http_probe("https://gate.example.com/readyz", 1.0)[0], 503)
+        with tempfile.TemporaryDirectory() as tmp:
+            (cfg := Path(tmp) / "fleet.json").write_text('{"repos":["owner/repo-a"]}', encoding="utf-8")
+            with patch.object(doctor_fleet, "detect_repo_slug", return_value="owner/cwd-repo"):
+                rep = doctor_fleet.run_fleet_doctor(fleet_config=cfg, prune_merged_branches=True, target_version="1.14.0", gh_api=env.gh_api, prune_branch_fn=env.prune_branch, rules_check_fn=_OK_RULES, env={"CODE_MOWER_FLEET_REPOS": ""}, cwd=Path(tmp))
+            self.assertEqual((rep.repos, env.pruned), ((), []))
+        fake = doctor_fleet.FleetReport("1.14.0", SHA_LATEST, ("owner/repo-a",), (doctor_fleet.DoctorCheck("fleet.repos", STATUS_WARN, "warn"),), 12)
+        with patch.object(doctor_fleet, "run_fleet_doctor", return_value=fake), redirect_stdout(buf := io.StringIO()):
+            self.assertEqual((doctor.main(["--fleet", "--json"]), doctor.main(["--fleet", "--strict", "--json"])), (0, 1))
+        self.assertIn('"mode": "doctor-fleet"', buf.getvalue())
+
+if __name__ == "__main__":
+    unittest.main()
