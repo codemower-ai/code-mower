@@ -127,7 +127,7 @@ BUILDER_ALIAS_TO_LANE = {
     "grok-bot": "cursor",
 }
 BUILDER_LEGACY_BUILDER_LABELS = {
-    "cursor": ("builder:grok-bot",),
+    "cursor": ("builder:grok-bot", "builder:grok-build"),
 }
 BUILDER_LEGACY_DISPATCH_LABELS = {
     "cursor": ("dispatched:grok-bot",),

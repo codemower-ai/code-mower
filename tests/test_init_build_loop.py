@@ -166,7 +166,7 @@ class InitBuildLoopTests(unittest.TestCase):
         self.assertEqual(lanes["cursor"]["builder_label"], "builder:cursor")
         self.assertEqual(
             lanes["cursor"]["builder_labels"],
-            ["builder:cursor", "builder:grok-bot"],
+            ["builder:cursor", "builder:grok-bot", "builder:grok-build"],
         )
         self.assertEqual(lanes["cursor"]["dispatch_label"], "dispatched:cursor")
         self.assertEqual(
@@ -284,7 +284,7 @@ class InitBuildLoopTests(unittest.TestCase):
             # the execution allowlist remains codex|claude.
             self.assertIn("cursor/", runner_text)
             self.assertIn(
-                """provenance_labels_json='{"builder:antigravity":"antigravity","builder:claude":"claude","builder:codex":"codex","builder:cursor":"cursor","builder:devin":"devin","builder:grok-bot":"cursor"}'""",
+                """provenance_labels_json='{"builder:antigravity":"antigravity","builder:claude":"claude","builder:codex":"codex","builder:cursor":"cursor","builder:devin":"devin","builder:grok-bot":"cursor","builder:grok-build":"cursor"}'""",
                 runner_text,
             )
             self.assertIn(

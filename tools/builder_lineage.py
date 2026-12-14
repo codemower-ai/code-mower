@@ -701,8 +701,7 @@ def resolve(chain: Chain, identity: Identity, author: object, labels: object,
     if branch_lane:
         lanes.add(branch_lane)
     writer = chain.episodes[-1].destination_lane
-    recorded_canonical = {_canonical_lane(lane) for lane in contributors}
-    if any(_canonical_lane(lane) not in recorded_canonical for lane in lanes):
+    if lanes - contributors:
         return _decision(chain.target, contributors | lanes, writer, "conflict",
                          "unrecorded_contributor", "Provide verified lineage for every contributor.")
     if chain.episodes[-1].resulting_head != chain.target.head_sha:

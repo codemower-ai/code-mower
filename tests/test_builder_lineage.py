@@ -150,11 +150,14 @@ class VendorFamiliesTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             explicit.with_reviewer_floor("claude", ("grok-build[bot]",))
         tgt = Target("owner/repo", 9, "grok-build/topic", HEAD)
-        chain = Chain.from_arrivals(tgt, [Episode(1, "owner/repo", 9, "grok-build/topic", "grok_build", "grok_build", "a" * 40, HEAD, "completed", "creation")])
-        verified = resolve(chain, explicit, "grok-build[bot]", ["builder:grok-build"], commit_messages=("feat: x\n\nCODE_MOWER_BUILDER:cursor",))
+        chain = Chain.from_arrivals(tgt, [Episode(1, "owner/repo", 9, "grok-build/topic", "cursor", "cursor", "a" * 40, HEAD, "completed", "creation")])
+        verified = resolve(chain, explicit, "grok-build[bot]", ["builder:grok-build"], commit_messages=("feat: x\n\nCODE_MOWER_BUILDER:grok-build",))
         self.assertEqual((verified.status, verified.reason), ("ready", "verified_lineage"))
         self.assertFalse(admit(verified, "cursor_bugbot") or admit(verified, "grok_build"))
         self.assertTrue(admit(verified, "codex"))
+        # Distinct recorded transport IDs (e.g. grok_build vs cursor) still require explicit lineage.
+        distinct_chain = Chain.from_arrivals(tgt, [Episode(1, "owner/repo", 9, "grok-build/topic", "grok_build", "grok_build", "a" * 40, HEAD, "completed", "creation")])
+        self.assertEqual(resolve(distinct_chain, explicit, "grok-build[bot]", ["builder:grok-build"]).reason, "unrecorded_contributor")
 
         cfg = {"enabled": True, "labels": {"builder:cursor": "cursor"}, "authors": {"cursor[bot]": "cursor"}}
         self.assertIsNotNone(audit_labeler_lib.author_exclusion_reason(lane_name="grok_build", labels=["builder:cursor"], author="human", text="", config=cfg))
