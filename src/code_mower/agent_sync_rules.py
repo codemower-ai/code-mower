@@ -58,16 +58,13 @@ def _expand_env_dir(raw: str, home: Path) -> Path:
 def _resolve_state_location(*, env: Mapping[str, str], home: Path) -> Path:
     if raw := str(env.get("CODE_MOWER_CONFIG_DIR") or "").strip():
         return _expand_env_dir(raw, home) / STATE_FILENAME
-    if (raw := str(env.get("XDG_CONFIG_HOME") or "").strip()) and (raw == "~" or raw.startswith(("~/", "~\\")) or Path(raw).is_absolute()):
-        return _expand_env_dir(raw, home) / "code-mower" / STATE_FILENAME
-    return home / ".config/code-mower" / STATE_FILENAME
+    return (_expand_env_dir(raw, home) / "code-mower" / STATE_FILENAME) if ((raw := str(env.get("XDG_CONFIG_HOME") or "").strip()) and (raw == "~" or raw.startswith(("~/", "~\\")) or Path(raw).is_absolute())) else (home / ".config/code-mower" / STATE_FILENAME)
 def resolve_state_path(*, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
     return _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))
 def _inspect_dir_chain(directory: Path, *, label: str) -> bool:
     if ".." in (d := _norm_sys_root(directory)).parts:
         raise AgentSyncError("UNSAFE_PATH", f"invalid directory for {label}")
-    anc = Path(d.anchor)
-    for node in ([anc.joinpath(*rel[:i]) for i in range(1, len(rel) + 1)] if (rel := d.relative_to(anc).parts if d.is_relative_to(anc) else ()) else [d]):
+    for node in ([Path(d.anchor).joinpath(*rel[:i]) for i in range(1, len(rel) + 1)] if (rel := d.relative_to(Path(d.anchor)).parts if d.is_relative_to(Path(d.anchor)) else ()) else [d]):
         if (st := _lstat_or_none(node)) is None:
             return False
         if (is_link := stat.S_ISLNK(st.st_mode) or os.path.isjunction(node)) or not stat.S_ISDIR(st.st_mode):
@@ -84,24 +81,39 @@ def _pinned_dir(directory: Path, *, create: bool, dir_mode: int, label: str) -> 
     if ".." in (d := _norm_sys_root(directory)).parts:
         raise AgentSyncError("UNSAFE_PATH", f"invalid directory for {label}")
     if sys.platform == "win32" or not hasattr(os, "O_DIRECTORY") or os.open not in os.supports_dir_fd or os.rename not in os.supports_dir_fd:
-        anc = Path(d.anchor)
-        for node in ([anc.joinpath(*rel[:i]) for i in range(1, len(rel) + 1)] if (rel := d.relative_to(anc).parts if d.is_relative_to(anc) else ()) else [d]):
-            if (st := _lstat_or_none(node)) is None:
-                if not create:
-                    raise AgentSyncError("FS_ERROR", f"invalid directory for {label}")
-                try:
-                    with suppress(FileExistsError):
-                        node.mkdir(mode=dir_mode)
-                except OSError as exc:
-                    raise AgentSyncError("FS_ERROR", f"invalid directory for {label}") from exc
-                st = _lstat_or_none(node)
-            if st is None or (is_link := stat.S_ISLNK(st.st_mode) or os.path.isjunction(node)) or not stat.S_ISDIR(st.st_mode):
-                raise AgentSyncError("UNSAFE_PATH" if (st is not None and is_link) else "CONFIG_ERROR", f"invalid directory for {label}")
-        yield None
+        anc, handles, k32, invalid_h = Path(d.anchor), [], None, -1
+        if sys.platform == "win32":
+            import ctypes
+            if (windll := getattr(ctypes, "windll", None)) is not None:
+                k32, invalid_h = windll.kernel32, ctypes.c_void_p(-1).value
+                k32.CreateFileW.restype, k32.CreateFileW.argtypes, k32.CloseHandle.argtypes, k32.GetFileInformationByHandle.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p], [ctypes.c_void_p], [ctypes.c_void_p, ctypes.c_void_p]
+        try:
+            for node in ([anc.joinpath(*rel[:i]) for i in range(1, len(rel) + 1)] if (rel := d.relative_to(anc).parts if d.is_relative_to(anc) else ()) else [d]):
+                if (st := _lstat_or_none(node)) is None:
+                    if not create:
+                        raise AgentSyncError("FS_ERROR", f"invalid directory for {label}")
+                    try:
+                        with suppress(FileExistsError):
+                            node.mkdir(mode=dir_mode)
+                    except OSError as exc:
+                        raise AgentSyncError("FS_ERROR", f"invalid directory for {label}") from exc
+                    st = _lstat_or_none(node)
+                if k32 is not None:
+                    if (h := k32.CreateFileW(str(node), 0x80, 0x03, None, 3, 0x02200000, None)) in (None, 0, invalid_h):
+                        raise AgentSyncError("FS_ERROR", f"invalid directory for {label}")
+                    handles.append(h)
+                    if not k32.GetFileInformationByHandle(h, ctypes.byref(info := (ctypes.c_uint32 * 13)())):
+                        raise AgentSyncError("FS_ERROR", f"invalid directory for {label}")
+                    if (info[0] & 0x400) or not (info[0] & 0x10):
+                        raise AgentSyncError("UNSAFE_PATH" if (info[0] & 0x400) else "CONFIG_ERROR", f"invalid directory for {label}")
+                elif st is None or (is_link := stat.S_ISLNK(st.st_mode) or os.path.isjunction(node)) or not stat.S_ISDIR(st.st_mode):
+                    raise AgentSyncError("UNSAFE_PATH" if (st is not None and is_link) else "CONFIG_ERROR", f"invalid directory for {label}")
+            yield None
+        finally:
+            [k32.CloseHandle(h) for h in reversed(handles)] if k32 is not None else None
         return
-    walk_flag = getattr(os, "O_SEARCH", getattr(os, "O_EXEC", 0x40000000)) if sys.platform == "darwin" else getattr(os, "O_PATH", getattr(os, "O_SEARCH", getattr(os, "O_EXEC", os.O_RDONLY)))
-    nofollow, cur_fd, base = getattr(os, "O_NOFOLLOW", 0), None, (d if sys.platform == "darwin" else Path(d.anchor))
-    flags = walk_flag | os.O_DIRECTORY | nofollow
+    walk_flag, nofollow, cur_fd = (getattr(os, "O_SEARCH", getattr(os, "O_EXEC", 0x40000000)) if sys.platform == "darwin" else getattr(os, "O_PATH", getattr(os, "O_SEARCH", getattr(os, "O_EXEC", os.O_RDONLY)))), getattr(os, "O_NOFOLLOW", 0), None
+    flags, base = (walk_flag | os.O_DIRECTORY | nofollow), (d if sys.platform == "darwin" else Path(d.anchor))
     try:
         if sys.platform == "darwin":
             while create and base != base.parent and _lstat_or_none(base) is None:
@@ -181,8 +193,7 @@ def _safe_unlink(ref: str, dfd: dict[str, int]) -> None:
         os.unlink(ref, **dfd)
 def _write_fd(fd: int, data: bytes, mode: int, chmod_path: str | None = None) -> None:
     with os.fdopen(fd, "wb") as fh:
-        os.fchmod(fh.fileno(), mode) if hasattr(os, "fchmod") else (os.chmod(chmod_path, mode) if chmod_path else None)
-        fh.write(data), fh.flush(), os.fsync(fh.fileno())
+        (os.fchmod(fh.fileno(), mode) if hasattr(os, "fchmod") else (os.chmod(chmod_path, mode) if chmod_path else None)), fh.write(data), fh.flush(), os.fsync(fh.fileno())
 def _atomic_write_text(target: Path, content: str, *, default_mode: int, dir_mode: int = 0o755, label: str, max_bytes: int, expected_fp: tuple[int, int, int, int] | None = None, expected_bytes: bytes | None = None, check_concurrent: bool = False, before_replace: Callable[[], None] | None = None) -> None:
     if len(encoded := content.encode("utf-8")) > max_bytes:
         raise AgentSyncError("FILE_TOO_LARGE", f"rendered content exceeds size limit for {label}")
@@ -197,8 +208,8 @@ def _atomic_write_text(target: Path, content: str, *, default_mode: int, dir_mod
             if dir_fd is None and (not _inspect_dir_chain(target.parent, label=label) or (cs := _lstat_or_none(target.parent)) is None or (cs.st_dev, cs.st_ino) != dir_id):
                 raise AgentSyncError("UNSAFE_PATH", f"invalid directory for {label}")
         try:
-            _pin_check()
-            tmp_ref = cand_tmp if (fd := os.open(cand_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode, **dfd)) is not None else None
+            _pin_check(), (fd := os.open(cand_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode, **dfd))
+            tmp_ref = cand_tmp
             _write_fd(fd, encoded, mode, None if dir_fd is not None else cand_tmp)
             if check_concurrent and expected_fp is not None:
                 with os.fdopen(os.open(tgt_ref, os.O_RDWR | nofollow | getattr(os, "O_NONBLOCK", 0), **dfd), "r+b") as lock_fh, file_locks.exclusive_handle_lock(lock_fh, timeout_seconds=LOCK_TIMEOUT_SECONDS):
@@ -233,8 +244,7 @@ def _atomic_write_text(target: Path, content: str, *, default_mode: int, dir_mod
                     in_cb = True
                     before_replace()
                     in_cb = False
-                _pin_check()
-                os.replace(tmp_ref, tgt_ref, **sdfd)
+                _pin_check(), os.replace(tmp_ref, tgt_ref, **sdfd)
             tmp_ref = None
         except BaseException as exc:
             _safe_unlink(tmp_ref, dfd) if tmp_ref is not None else None
@@ -370,9 +380,7 @@ def run_sync_rules(*, tools: Sequence[str] | str | None = None, dry_run: bool = 
         lock_stack = _lock_stack if _lock_stack is not None else local_stack
         def _ensure_lock() -> None:
             nonlocal locked
-            if not locked:
-                lock_stack.enter_context(_sync_lock(state_path.parent / LOCK_FILENAME))
-                locked = True
+            locked = (lock_stack.enter_context(_sync_lock(state_path.parent / LOCK_FILENAME)), True)[1] if not locked else True
         def _load_hosted() -> dict[str, str]:
             nonlocal hosted_hashes
             if hosted_hashes is None:
@@ -385,8 +393,7 @@ def run_sync_rules(*, tools: Sequence[str] | str | None = None, dry_run: bool = 
                 seen_paths.add(key)
                 entry, job = _plan_local_target(spec=spec, scope=scope, target=target, dry_run=dry_run, check=check)
                 drifted_count += int(bool(entry["drifted"]))
-                results.append(entry)
-                write_jobs.append(job) if job is not None else None
+                results.append(entry), (write_jobs.append(job) if job is not None else None)
         for tool_id in selected_tools:
             spec, is_explicit = TOOL_SPECS[tool_id], tool_id in explicit_canonical
             if tool_id in AUDIT_RUNNER_GUARDED_TOOLS and audit_reasons and not force:
