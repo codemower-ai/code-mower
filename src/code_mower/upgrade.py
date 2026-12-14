@@ -5148,6 +5148,7 @@ def _read_shell_subst(script: str, start: int, *, kind: str, in_dq: bool = False
         if in_sq: in_sq, k = (sc != "'"), k + 1  # noqa: E701
         elif sub_dq:
             if sc == "\\" and k + 1 < n: k += 2  # noqa: E701
+            elif script[k : k + 3] == "$((": k = _skip_shell_arith(script, k + 3)  # noqa: E701
             elif script[k : k + 2] == "$(": _, k = _read_shell_subst(script, k + 2, kind="$(")  # noqa: E701
             elif sc == "`": _, k = _read_shell_subst(script, k + 1, kind="`", in_dq=True)  # noqa: E701
             elif script[k : k + 2] == "${": k = _skip_shell_param_exp(script, k + 2, outer_dq=True)  # noqa: E701
@@ -5157,6 +5158,8 @@ def _read_shell_subst(script: str, start: int, *, kind: str, in_dq: bool = False
             else: word.clear(); word_dirty, in_word, k = True, True, k + 2  # noqa: E701, E702
         elif sc == "#" and not in_word:
             nl = script.find("\n", k); k = nl if nl >= 0 else n  # noqa: E702
+        elif script[k : k + 3] == "$((":
+            _flush(end_word=False); k = _skip_shell_arith(script, k + 3); in_word = True  # noqa: E702
         elif script[k : k + 2] == "$(":
             _flush(end_word=False); _, k = _read_shell_subst(script, k + 2, kind="$("); in_word = True  # noqa: E702
         elif script[k : k + 2] == "${":
@@ -5225,6 +5228,8 @@ def _read_shell_subst(script: str, start: int, *, kind: str, in_dq: bool = False
                     case_stack[-1][1], case_stack[-1][2], cmd_pos = "pat", True, False
                     k += 2 if script[k : k + 3] == ";;&" else 1
             elif sc == "(":
+                if not in_cond and cmd_pos and not in_word and script[k : k + 2] == "((":
+                    k = _skip_shell_arith(script, k + 2); cmd_pos, after_coproc, in_word = False, False, False; continue  # noqa: E702
                 if not in_cond and case_stack and case_stack[-1][0] == depth and case_stack[-1][1] == "pat" and case_stack[-1][2] and not in_word:
                     case_stack[-1][2], cmd_pos = False, False
                 else: depth, cmd_pos, after_coproc = depth + 1, (False if in_cond else True), False  # noqa: E701
@@ -5236,6 +5241,34 @@ def _read_shell_subst(script: str, start: int, *, kind: str, in_dq: bool = False
             else: in_word = True  # noqa: E701
             k += 1
     return script[start : k - 1 if depth == 0 else k], k
+
+
+def _skip_shell_arith(script: str, start: int, sub_cmds: list[str] | None = None) -> int:
+    k, n, depth, in_sq, in_dq = start, len(script), 0, False, False
+    while k < n:
+        c = script[k]
+        if in_sq: in_sq, k = (c != "'"), k + 1  # noqa: E701
+        elif in_dq:
+            if c == "\\" and k + 1 < n: k += 2  # noqa: E701
+            elif script[k : k + 3] == "$((": k = _skip_shell_arith(script, k + 3, sub_cmds)  # noqa: E701
+            elif script[k : k + 2] == "$(": inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds is not None and sub_cmds.append(inner)  # noqa: E701, E702
+            elif script[k : k + 2] == "${": k = _skip_shell_param_exp(script, k + 2, sub_cmds, outer_dq=True)  # noqa: E701
+            elif c == "`": inner, k = _read_shell_subst(script, k + 1, kind="`", in_dq=True); sub_cmds is not None and sub_cmds.append(inner)  # noqa: E701, E702
+            else: in_dq, k = (c != '"'), k + 1  # noqa: E701
+        elif c == "\\" and k + 1 < n: k += 2  # noqa: E701
+        elif c == "'": in_sq, k = True, k + 1  # noqa: E701
+        elif c == '"': in_dq, k = True, k + 1  # noqa: E701
+        elif script[k : k + 3] == "$((": k = _skip_shell_arith(script, k + 3, sub_cmds)  # noqa: E701
+        elif script[k : k + 2] == "$(": inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds is not None and sub_cmds.append(inner)  # noqa: E701, E702
+        elif script[k : k + 2] == "${": k = _skip_shell_param_exp(script, k + 2, sub_cmds)  # noqa: E701
+        elif c == "`": inner, k = _read_shell_subst(script, k + 1, kind="`"); sub_cmds is not None and sub_cmds.append(inner)  # noqa: E701, E702
+        elif c == "(": depth, k = depth + 1, k + 1  # noqa: E701
+        elif c == ")":
+            if depth > 0: depth, k = depth - 1, k + 1  # noqa: E701
+            elif script[k : k + 2] == "))": return k + 2  # noqa: E701
+            else: k += 1  # noqa: E701
+        else: k += 1  # noqa: E701
+    return k
 
 
 def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], list[str], dict[int, str]]:
@@ -5266,6 +5299,7 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
                         h_k, h_n = 0, len(hd_body)
                         while h_k < h_n:
                             if hd_body[h_k] == "\\" and h_k + 1 < h_n: h_k += 2  # noqa: E701
+                            elif hd_body[h_k : h_k + 3] == "$((": h_k = _skip_shell_arith(hd_body, h_k + 3, sub_cmds)  # noqa: E701
                             elif hd_body[h_k : h_k + 2] == "$(": inner, h_k = _read_shell_subst(hd_body, h_k + 2, kind="$("); sub_cmds.append(inner)  # noqa: E701, E702
                             elif hd_body[h_k] == "`": inner, h_k = _read_shell_subst(hd_body, h_k + 1, kind="`", in_dq=True); sub_cmds.append(inner)  # noqa: E701, E702
                             else: h_k += 1  # noqa: E701
@@ -5273,7 +5307,9 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
         ch = script[k]
         if ch in ";|&()":
             pending_hd = None
-            if ch == "&" and k + 1 < n and script[k + 1] == ">":
+            if script[k : k + 2] == "((" and (lex_cmd_pos or (toks and toks[-1][:4] == ("for", "word", False, False))):
+                k = _skip_shell_arith(script, k + 2, sub_cmds); toks.append(("((", "word", False, False)); lex_cmd_pos, skip_redir_w = False, False  # noqa: E702
+            elif ch == "&" and k + 1 < n and script[k + 1] == ">":
                 end = k + 3 if (k + 2 < n and script[k + 2] == ">") else k + 2
                 toks.append((script[k:end], "redir", False, False)); skip_redir_w = True; k = end  # noqa: E702
             elif script[k : k + 2] in {"&&", "||", ";;", "|&"}: toks.append((script[k : k + 2], "op", False, False)); lex_cmd_pos, skip_redir_w = True, False; k += 2  # noqa: E701, E702
@@ -5308,6 +5344,7 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
                 while k < n and script[k] != '"':
                     if (nk := _cont(k)) > k: k = nk  # noqa: E701
                     elif script[k] == "\\" and k + 1 < n and script[k + 1] in {'"', "\\", "$", "`"}: buf.append(script[k + 1]); k += 2  # noqa: E701, E702
+                    elif script[k : k + 3] == "$((": end_a = _skip_shell_arith(script, k + 3, sub_cmds); buf.append(script[k:end_a]); k = end_a  # noqa: E701, E702
                     elif script[k : k + 2] == "$(": inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds.append(inner); buf.append(f"$({inner})")  # noqa: E701, E702
                     elif script[k : k + 2] == "${": end_p = _skip_shell_param_exp(script, k + 2, sub_cmds, outer_dq=True); buf.append(script[k:end_p]); k = end_p  # noqa: E701, E702
                     elif script[k] == "`": inner, k = _read_shell_subst(script, k + 1, kind="`", in_dq=True); sub_cmds.append(inner); buf.append(f"`{inner}`")  # noqa: E701, E702
@@ -5319,6 +5356,9 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
                     quoted, eq_assign = True, (False if (eq_assign is None and br_d == 0) else eq_assign)
                     if br_d > 0: br_ok = True  # noqa: E701
                     buf.append(script[k + 1] if k + 1 < n else "\\"); k += 2 if k + 1 < n else 1  # noqa: E702
+            elif script[k : k + 3] == "$((":
+                end_a = _skip_shell_arith(script, k + 3, sub_cmds); buf.append(script[k:end_a]); k = end_a  # noqa: E702
+                if br_d > 0: br_ok = True  # noqa: E701
             elif script[k : k + 2] == "$(":
                 inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds.append(inner); buf.append(f"$({inner})")  # noqa: E702
                 if br_d > 0: br_ok = True  # noqa: E701
@@ -5409,11 +5449,57 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
         aj = _skip_redirs(pos, track_stdin=track_stdin)
         return (toks[aj][0], aj + 1) if (aj < len(toks) and toks[aj][1] == "word") else (None, aj)
     def _splice_env_split(start: int, end: int, raw_s: str) -> None:
-        nonlocal hd_bodies
+        nonlocal hd_bodies, group_trailing_stdin
         rep = [(t, "word", e, q) for t, knd, e, q in _lex_shell_script(raw_s)[0] if not (knd == "op" and t == "\n")]
         delta = len(rep) - (end - start)
         toks[start:end] = rep
         if delta and hd_bodies: hd_bodies = {(hk + delta if hk >= end else hk): hv for hk, hv in hd_bodies.items() if not (start <= hk < end)}  # noqa: E701
+        if delta and group_trailing_stdin: group_trailing_stdin = {(gk + delta if gk >= end else gk): gv for gk, gv in group_trailing_stdin.items() if not (start <= gk < end)}  # noqa: E701
+    def _scan_group_stdin(start_pos: int) -> tuple[bool, str | None]:
+        tmp_in: dict[str, str | None] = {}
+        has_in, rp = False, start_pos
+        while rp < len(toks) and toks[rp][1] in {"redir", "redir_self"}:
+            rtk, rk = toks[rp][0], toks[rp][1]
+            if (mr := _SHELL_REDIR_RE.match(rtk)):
+                lfd, rop, tail = (mr.group(1) or ("0" if mr.group(2).startswith("<") else "1")), mr.group(2), rtk[mr.end() :]
+                if rop in {"<<", "<<-"}: tmp_in[lfd] = hd_bodies.get(rp); has_in = has_in or lfd == "0"  # noqa: E701, E702
+                elif rop == "<<<" and rp + 1 < len(toks) and toks[rp + 1][1] == "word": tmp_in[lfd] = toks[rp + 1][0]; has_in = has_in or lfd == "0"  # noqa: E701, E702
+                elif rop in {"<", "<>"}: tmp_in[lfd] = None; has_in = has_in or lfd == "0"  # noqa: E701, E702
+                elif rop in {">&", "<&"}:
+                    tgt = tail if rk == "redir_self" else (toks[rp + 1][0] if (rp + 1 < len(toks) and toks[rp + 1][1] == "word") else "")
+                    mv = tgt.endswith("-") and tgt[:-1].isdigit()
+                    sfd = tgt[:-1] if mv else (tgt if tgt.isdigit() else "")
+                    tmp_in[lfd] = tmp_in.get(sfd) if sfd else None
+                    if lfd == "0": has_in = True  # noqa: E701
+                    if mv: tmp_in.pop(sfd, None)  # noqa: E701
+            rp += 1 if rk == "redir_self" else (2 if (rp + 1 < len(toks) and toks[rp + 1][1] == "word") else 1)
+        return has_in, tmp_in.get("0")
+    group_trailing_stdin: dict[int, str | None] = {}
+    g_stk: list[tuple[str, int]] = []
+    g_cpos, gi = True, 0
+    while gi < len(toks):
+        gtk, gkind, _, gq = toks[gi]
+        if gkind == "op":
+            if gtk == "(" and g_cpos: g_stk.append(("(", gi)); g_cpos = True  # noqa: E701, E702
+            elif gtk == ")":
+                if g_stk and g_stk[-1][0] == "(":
+                    _, op_i = g_stk.pop()
+                    has_in, g_val = _scan_group_stdin(gi + 1)
+                    if has_in: group_trailing_stdin[op_i] = g_val  # noqa: E701
+                g_cpos = True
+            else: g_cpos = gtk in _SHELL_CMD_RESET_OPS  # noqa: E701
+            gi += 1; continue  # noqa: E702
+        if gkind in {"redir", "redir_self"}: gi += 1 if gkind == "redir_self" else (2 if (gi + 1 < len(toks) and toks[gi + 1][1] == "word") else 1); continue  # noqa: E701, E702
+        if not gq and gtk == "case" and g_cpos: g_stk.append(("case", -1)); g_cpos = False  # noqa: E701, E702
+        elif not gq and gtk == "esac" and g_stk and g_stk[-1][0] == "case": g_stk.pop(); g_cpos = False  # noqa: E701, E702
+        elif not gq and gtk == "{" and g_cpos: g_stk.append(("{", gi)); g_cpos = True  # noqa: E701, E702
+        elif not gq and gtk == "}" and g_stk and g_stk[-1][0] == "{":
+            _, op_i = g_stk.pop()
+            has_in, g_val = _scan_group_stdin(gi + 1)
+            if has_in: group_trailing_stdin[op_i] = g_val  # noqa: E701
+            g_cpos = False
+        elif g_cpos and (gq or gtk not in _SHELL_CMD_KEYWORDS): g_cpos = False  # noqa: E701
+        gi += 1
     i, cmd_pos, pipe_stdin, next_pipe_stdin, awaiting_pipe_cmd, group_outs, group_ins = 0, True, None, None, False, [], []
     while i < len(toks):
         tk, kind, is_env, quoted = toks[i]
@@ -5421,6 +5507,7 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
             if tk == "\n" and awaiting_pipe_cmd: cmd_pos, i = True, i + 1; continue  # noqa: E701, E702
             if tk == "(":
                 if not awaiting_pipe_cmd: pipe_stdin, stdin_fds["0"] = (group_ins[-1] if group_ins else None), (group_ins[-1] if group_ins else None)  # noqa: E701
+                if i in group_trailing_stdin: pipe_stdin, stdin_fds["0"] = group_trailing_stdin[i], group_trailing_stdin[i]  # noqa: E701
                 group_outs.append([]); group_ins.append(stdin_fds.get("0"))  # noqa: E702
                 next_pipe_stdin = None
                 pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
@@ -5454,7 +5541,9 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
             if group_outs and next_pipe_stdin: group_outs[-1].append(next_pipe_stdin)  # noqa: E701
             cmd_pos = False; continue  # noqa: E702
         if not cmd_pos or (not quoted and tk in _SHELL_CMD_KEYWORDS):
-            if not quoted and tk == "{": group_outs.append([]); group_ins.append(stdin_fds.get("0"))  # noqa: E701, E702
+            if not quoted and tk == "{":
+                if i in group_trailing_stdin: pipe_stdin, stdin_fds["0"] = group_trailing_stdin[i], group_trailing_stdin[i]  # noqa: E701
+                group_outs.append([]); group_ins.append(stdin_fds.get("0"))  # noqa: E702
             i += 1; continue  # noqa: E702
         awaiting_pipe_cmd = False
         if not quoted and tk in {"function", "coproc"}:
