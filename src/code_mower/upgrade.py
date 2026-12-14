@@ -5056,6 +5056,8 @@ _SHELL_WRAPPER_FLAGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "stdbuf": (frozenset({"-i", "--input", "-o", "--output", "-e", "--error"}), frozenset()),
     "time": (frozenset(), frozenset()),
     "timeout": (frozenset({"-k", "--kill-after", "-s", "--signal"}), frozenset()),
+    "doas": (frozenset({"-u"}), frozenset({"-C"})),
+    "xargs": (frozenset({"-a", "--arg-file", "-d", "--delimiter", "-E", "--eof", "-I", "-J", "-L", "--max-lines", "-n", "--max-args", "-P", "--max-procs", "-R", "-S", "-s", "--max-chars"}), frozenset({"--help", "--version"})),
     "sudo": (frozenset({"-u", "--user", "-g", "--group", "-C", "--close-from", "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type", "-T", "--command-timeout", "-U", "--other-user"}), frozenset({"-l", "--list", "-v", "--validate", "-V", "--version", "--help"})),
 }
 _GHA_CALL_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
@@ -5272,10 +5274,14 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
             continue
         if (m_red := _SHELL_REDIR_RE.match(script, k)):
             op, k, pending_hd = m_red.group(2), m_red.end(), None
-            if op in {">&", "<&"} and k < n and (script[k].isdigit() or script[k] == "-"):
-                s = k
-                while k < n and (script[k].isdigit() or script[k] == "-"): k += 1  # noqa: E701
-                toks.append((m_red.group(0) + script[s:k], "redir_self", False, False))
+            s = k
+            if op in {">&", "<&"} and s < n:
+                if script[s] == "-": s += 1  # noqa: E701
+                else:
+                    while s < n and script[s].isdigit(): s += 1  # noqa: E701
+                    if s > k and s < n and script[s] == "-": s += 1  # noqa: E701
+            if op in {">&", "<&"} and s > k and (s == n or script[s] in " \t\r\n;|&()<>"):
+                toks.append((m_red.group(0) + script[k:s], "redir_self", False, False)); k = s  # noqa: E702
             else:
                 toks.append((m_red.group(0), "redir", False, False))
                 skip_redir_w = True
@@ -5364,10 +5370,11 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
     return toks, sub_cmds
 
 
-def _extract_gh_workflow_run_targets(run_text: str) -> set[str]:
+def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]:
+    if _depth >= 8: return set()  # noqa: E701
     val_flags, targets = {"-f", "--raw-field", "-F", "--field", "-r", "--ref", "-R", "--repo"}, set()
     toks, sub_cmds = _lex_shell_script(run_text)
-    [targets.update(_extract_gh_workflow_run_targets(sub)) for sub in sub_cmds]
+    [targets.update(_extract_gh_workflow_run_targets(sub, _depth + 1)) for sub in sub_cmds]
     def _skip_redirs(pos: int) -> int:
         while pos < len(toks) and toks[pos][1] in {"redir", "redir_self"}:
             pos += 1 if toks[pos][1] == "redir_self" else (2 if (pos + 1 < len(toks) and toks[pos + 1][1] == "word") else 1)
@@ -5394,8 +5401,36 @@ def _extract_gh_workflow_run_targets(run_text: str) -> set[str]:
                     i += 1
                 continue
             i += 1; continue  # noqa: E702
-        wname = tk if tk in {"command", "exec"} else (tk.rsplit("/", 1)[-1] if "/" in tk else tk)
-        if wname in _SHELL_WRAPPER_FLAGS and (wname not in {"command", "exec"} or tk == wname):
+        wname = tk if tk in {"exec", "builtin", "eval"} else (tk.rsplit("/", 1)[-1] if "/" in tk else tk)
+        if tk == "builtin":
+            j = _skip_redirs(i + 1)
+            if j < len(toks) and toks[j][:2] == ("--", "word"): j = _skip_redirs(j + 1)  # noqa: E701
+            cmd_pos, i = (j < len(toks) and toks[j][1] == "word" and toks[j][0] in {"builtin", "command", "exec", "eval"}), j; continue  # noqa: E702
+        if tk == "eval":
+            j, ev_args, end_opt = i + 1, [], False
+            while j < len(toks) and toks[j][1] != "op":
+                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j); continue  # noqa: E701, E702
+                if not ev_args and not end_opt and toks[j][0] == "--": end_opt = True; j += 1; continue  # noqa: E701, E702
+                ev_args.append(toks[j][0]); j += 1  # noqa: E702
+            if ev_args: targets.update(_extract_gh_workflow_run_targets(" ".join(ev_args), _depth + 1))  # noqa: E701
+            cmd_pos, i = False, j; continue  # noqa: E702
+        if wname in {"sh", "bash", "zsh", "dash", "ksh"}:
+            j, saw_c, sh_abort = i + 1, False, False
+            while j < len(toks) and toks[j][1] != "op":
+                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j); continue  # noqa: E701, E702
+                wtk = toks[j][0]
+                if wtk in {"--", "-"}: j += 1; break  # noqa: E701, E702
+                if wtk in {"--help", "--version"}: sh_abort = True; j += 1; break  # noqa: E701, E702
+                if wtk in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}: j += 2 if (j + 1 < len(toks) and toks[j + 1][1] == "word") else 1  # noqa: E701
+                elif wtk.startswith("-") and not wtk.startswith("--") and len(wtk) > 1:
+                    if "c" in wtk[1:]: saw_c = True  # noqa: E701
+                    j += 2 if (wtk[-1] in {"o", "O"} and j + 1 < len(toks) and toks[j + 1][1] == "word") else 1
+                elif wtk.startswith("+") and len(wtk) > 1: j += 1  # noqa: E701
+                elif wtk.startswith("--"): j += 1  # noqa: E701
+                else: break  # noqa: E701
+            if not sh_abort and saw_c and (j := _skip_redirs(j)) < len(toks) and toks[j][1] == "word": targets.update(_extract_gh_workflow_run_targets(toks[j][0], _depth + 1))  # noqa: E701
+            cmd_pos, i = False, j + int(j < len(toks) and toks[j][1] != "op"); continue  # noqa: E702
+        if wname in _SHELL_WRAPPER_FLAGS and (wname != "exec" or tk == wname):
             w_val, w_abort = _SHELL_WRAPPER_FLAGS[wname]
             j, aborted, split_used = i + 1, False, False
             while j < len(toks) and toks[j][1] != "op":

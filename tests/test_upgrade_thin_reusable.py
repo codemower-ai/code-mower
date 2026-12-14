@@ -151,6 +151,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             ('out=$(coproc BG case "$x" in a) gh workflow run z.yml;; esac)\nout=$(cat <<\'EOF\'\n)\nEOF\n[[ $x =~ [a)] ]] && gh workflow run z2.yml)', {"z.yml", "z2.yml"}),
             ('out=$(cat <<""\n)\n\ngh workflow run z3.yml)', {"z3.yml"}),
             ('FOO+=bar gh workflow run z4.yml && >/dev/null a["k=v"]=1 a[k=1]=2 a[0 + 1]=3 a[\'k]v\']=4 a[b[0]]+=5 a[0]\\\n=6 gh workflow run z5.yml && echo a[0 && gh workflow run z6.yml && b]=1', {"z4.yml", "z5.yml", "z6.yml"}),
+            ('>&1.log gh workflow run z7.yml && bash -euo pipefail -c - "gh workflow run z8.yml" && eval "gh workflow run z9.yml" && builtin exec gh workflow run z10.yml && xargs -J {} gh workflow run z11.yml', {"z7.yml", "z8.yml", "z9.yml", "z10.yml", "z11.yml"}),
         ):
             self.assertEqual(upgrade._extract_gh_workflow_run_targets(cmd), expected, msg=cmd)
         # 2. Require `gh` to be the command being executed (ignore args, comments, heredocs, single-quoted substs, query flags).
@@ -160,7 +161,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             '"if" gh workflow run local-cli-audit.yml', "# gh workflow run local-cli-audit.yml",
             "cat <<'EOF'\n$(gh workflow run local-cli-audit.yml)\nEOF", "cat <<EOF\n\\$(gh workflow run local-cli-audit.yml)\nEOF",
             'echo "\ngh workflow run local-cli-audit.yml\n"', 'env -S "echo ; gh workflow run local-cli-audit.yml"',
-            "args=(gh workflow run local-cli-audit.yml)", "args+=(gh workflow run local-cli-audit.yml)", "echo '$(gh workflow run local-cli-audit.yml)'",
+            "args=(gh workflow run local-cli-audit.yml)", "args+=(gh workflow run local-cli-audit.yml)", "echo '$(gh workflow run local-cli-audit.yml)'", 'bash -c "echo gh workflow run local-cli-audit.yml"', 'eval "echo gh workflow run local-cli-audit.yml"', 'bash --help -c "gh workflow run local-cli-audit.yml"', "doas -C /etc/doas.conf gh workflow run local-cli-audit.yml", "builtin gh workflow run local-cli-audit.yml",
         ):
             self.assertEqual(upgrade._extract_gh_workflow_run_targets(non_cmd), set(), msg=non_cmd)
         # 3. Reject invalid reusable workflow input/secret declarations before pruning.
