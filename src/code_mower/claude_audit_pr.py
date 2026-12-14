@@ -1890,10 +1890,11 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                     prior_blockers_fallback = prior_blockers_text
                     delta_plan = code_mower_delta_prompt.full_fallback_plan(reason_code="DELTA_WORKTREE_UNAVAILABLE", reason="could not create sanitized read-only PR snapshot for Claude delta review; running full audit", lane="claude", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
                 if delta_plan.is_delta and delta_worktree_path is not None and omitted_snap_paths:
-                    omitted_block = "\n".join(f"- `{code_mower_delta_prompt._sanitize_inline_path(p)}`" for p in omitted_snap_paths)
-                    if len(omitted_block.encode("utf-8")) > 8000:
+                    omitted_clean = [code_mower_delta_prompt._sanitize_inline_path(p) for p in omitted_snap_paths]
+                    omitted_block = "\n".join(f"- `{c}`" for c in omitted_clean)
+                    if omitted_clean != omitted_snap_paths or len(omitted_block.encode("utf-8")) > 8000:
                         prior_blockers_fallback = prior_blockers_text
-                        delta_plan = code_mower_delta_prompt.full_fallback_plan(reason_code="DELTA_WORKTREE_UNAVAILABLE", reason="omitted read-only snapshot path inventory exceeded prompt budget; running full audit", lane="claude", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
+                        delta_plan = code_mower_delta_prompt.full_fallback_plan(reason_code="DELTA_WORKTREE_UNAVAILABLE", reason="omitted read-only snapshot path inventory could not be represented verbatim within prompt budget; running full audit", lane="claude", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
                 if delta_plan.is_delta and delta_worktree_path is not None:
                     print(f"  delta review mode: {delta_plan.mode} ({delta_plan.reason_code}: {delta_plan.reason})", file=sys.stderr, flush=True)
                     delta_section_text = delta_plan.prompt_section if not omitted_snap_paths else f"{delta_plan.prompt_section.rstrip()}\n\n### Omitted Read-Only Snapshot Paths\nThe sanitized read-only PR snapshot intentionally excluded these non-regular or agent-config paths (not missing from Git):\n{omitted_block}\n"

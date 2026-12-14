@@ -621,7 +621,8 @@ def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: It
             still_open.add(fid)
         else:
             unverified.add(fid)
-    return not unverified and not (resolved & still_open) and expected.issubset(resolved) and allowed_open.issubset(resolved | still_open) and still_open.issubset(allowed_open) and (published_still_open_ids is None or still_open.issubset(set(published_still_open_ids)))
+    published = set(published_still_open_ids) if published_still_open_ids is not None else None
+    return not unverified and not (resolved & still_open) and expected.issubset(resolved) and allowed_open.issubset(resolved | still_open) and still_open.issubset(allowed_open) and (published is None or (still_open.issubset(published) and not (resolved & published)))
 
 
 def _has_submodule_delta(
