@@ -4,17 +4,11 @@ from __future__ import annotations
 from pathlib import Path
 import unittest
 
-from code_mower import audit_labeler_lib, builder_lineage, preflight, vendor_families
+from code_mower import audit_labeler_lib, builder_lineage, clear_stale, preflight, vendor_families
+from code_mower.adapters.cursor_bugbot import CursorBugBotAdapter
 from code_mower.builder_lineage import (
-    Chain,
-    ContractError,
-    Episode,
-    Identity,
-    Target,
-    admit,
-    commit_builder_lanes,
-    extract_commit_builder_trailers,
-    resolve,
+    Chain, ContractError, Episode, Identity, Target,
+    admit, commit_builder_lanes, extract_commit_builder_trailers, resolve,
 )
 from code_mower.provider_registry import REFERENCE_PROVIDERS
 
@@ -148,10 +142,9 @@ class VendorFamiliesTests(unittest.TestCase):
         })
         raw_alias_dec = resolve(Chain.from_arrivals(Target("owner/repo", 8, "grok-build/topic", HEAD), []),
                                 raw_alias_id, "grok-build[bot]", ["builder:grok-build"])
-        self.assertEqual((raw_alias_dec.status, raw_alias_dec.contributors), ("ready", ("cursor",)))
+        self.assertEqual((raw_alias_dec.status, raw_alias_dec.current_writer, raw_alias_dec.contributors), ("ready", "cursor", ("cursor",)))
         self.assertFalse(admit(raw_alias_dec, "cursor_bugbot") or admit(raw_alias_dec, "grok_build"))
         self.assertTrue(admit(raw_alias_dec, "codex"))
-        # Equivalent xAI identities work with reviewer floors and verified lineage chains.
         floored = explicit.with_reviewer_floor("grok_build", ("grok-build[bot]",))
         self.assertEqual(dict(floored.authors)["grok-build[bot]"], "cursor")
         with self.assertRaises(ContractError):
@@ -164,18 +157,25 @@ class VendorFamiliesTests(unittest.TestCase):
         self.assertTrue(admit(verified, "codex"))
 
         cfg = {"enabled": True, "labels": {"builder:cursor": "cursor"}, "authors": {"cursor[bot]": "cursor"}}
-        self.assertIsNotNone(audit_labeler_lib.author_exclusion_reason(
-            lane_name="grok_build", labels=["builder:cursor"], author="human", text="", config=cfg))
-        self.assertIsNotNone(audit_labeler_lib.author_exclusion_reason(
-            lane_name="cursor_bugbot", labels=["builder:grok-build"], author="human", text="", config=cfg))
-        self.assertIsNotNone(audit_labeler_lib.author_exclusion_reason(
-            lane_name="grok_build", labels=[], author="grok-build[bot]", text="", config=cfg))
-        self.assertIsNone(audit_labeler_lib.author_exclusion_reason(
-            lane_name="codex", labels=["builder:grok-build"], author="human", text="", config=cfg))
+        self.assertIsNotNone(audit_labeler_lib.author_exclusion_reason(lane_name="grok_build", labels=["builder:cursor"], author="human", text="", config=cfg))
+        self.assertIsNotNone(audit_labeler_lib.author_exclusion_reason(lane_name="cursor_bugbot", labels=["builder:grok-build"], author="human", text="", config=cfg))
+        self.assertIsNotNone(audit_labeler_lib.author_exclusion_reason(lane_name="grok_build", labels=[], author="grok-build[bot]", text="", config=cfg))
+        self.assertIsNone(audit_labeler_lib.author_exclusion_reason(lane_name="codex", labels=["builder:grok-build"], author="human", text="", config=cfg))
 
         reconciler_map = vendor_families.reconciler_lane_aliases(REFERENCE_PROVIDERS)
-        for alias in ("grok-build", "grok", "grok-bot", "cursor-bugbot", "cursor-cloud-agent"):
-            self.assertEqual(reconciler_map[alias], "cursor")
+        self.assertTrue(all(reconciler_map[a] == "cursor" for a in ("grok-build", "grok", "grok-bot", "cursor-bugbot", "cursor-cloud-agent")))
+        self.assertEqual(CursorBugBotAdapter().bot_usernames, frozenset(vendor_families.GROK_BUILD_BOT_AUTHORS))
+        self.assertTrue(vendor_families.same_vendor_family("antigravity", "gemini"))
+        gem_dec = resolve(Chain.from_arrivals(Target("owner/repo", 10, "feat/g", HEAD), []),
+                          Identity({"enabled": True, "labels": {"builder:gemini": "gemini"}}), "human", ["builder:gemini"])
+        self.assertFalse(admit(gem_dec, "antigravity"))
+        self.assertTrue(admit(gem_dec, "codex"))
+        excluded, reason = clear_stale._evaluate_lineage_exclusion(
+            lane_name="antigravity", repo="owner/repo", issue_number=10, current_head_sha=HEAD,
+            pr_author="human", pr_branch="feat/g", labels=["builder:gemini"], comments=(), commit_messages=(),
+            author_exclusion_config={"enabled": True, "labels": {"builder:gemini": "gemini"}}, lineage_authorities=(), reviewer_accounts=(),
+        )
+        self.assertTrue(excluded and "antigravity lane excluded" in (reason or ""))
 
 
 if __name__ == "__main__":

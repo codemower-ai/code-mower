@@ -20,6 +20,11 @@ except ImportError:  # pragma: no cover - direct `python tools/foo.py` execution
     except ImportError:
         from adapters._base import SaaSReviewerAdapter
 
+try:
+    from ..vendor_families import GROK_BUILD_BOT_AUTHORS
+except ImportError:  # pragma: no cover - direct `python tools/foo.py` execution
+    GROK_BUILD_BOT_AUTHORS = ("cursor[bot]", "cursor", "grok-build[bot]")
+
 
 _DISABLED_RE = re.compile(r"\bBugbot is disabled for this repository\b", re.IGNORECASE)
 _NO_BUGS_RE = re.compile(
@@ -55,7 +60,7 @@ class CursorBugBotAdapter(SaaSReviewerAdapter):
 
     @property
     def bot_usernames(self) -> frozenset[str]:
-        return frozenset({"cursor[bot]", "cursor"})
+        return frozenset(GROK_BUILD_BOT_AUTHORS)
 
     @property
     def bot_authors_env_var(self) -> str:

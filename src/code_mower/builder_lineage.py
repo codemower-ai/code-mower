@@ -672,10 +672,11 @@ def _identity_decision(target: Target | None, identity: Identity, author: object
                                   commit_messages=commit_messages)
     if branch_lane:
         lanes.add(branch_lane)
-    if len({_canonical_lane(lane) for lane in lanes}) > 1:
+    canonical_lanes = {_canonical_lane(lane) for lane in lanes}
+    if len(canonical_lanes) > 1:
         return _decision(target, lanes, None, "conflict", "identity_branch_conflict",
                          "Provide verified recorded lineage or correct identity metadata.")
-    writer = next(iter(sorted(lanes)), None)
+    writer = next(iter(canonical_lanes), None)
     return _decision(target, lanes, writer, "ready", "identity_matched" if writer else "no_identity")
 
 
