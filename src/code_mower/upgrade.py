@@ -5068,8 +5068,6 @@ _SHELL_WRAPPER_FLAGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "sudo": (frozenset({"-u", "--user", "-g", "--group", "-C", "--close-from", "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type", "-T", "--command-timeout", "-U", "--other-user"}), frozenset({"-l", "--list", "-v", "--validate", "-V", "--version", "--help"})),
 }
 _GHA_CALL_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
-_GHA_EXPR_FULL_RE = re.compile(r"^\s*\$\{\{((?:(?!\$\{\{|\}\}).)*)\}\}\s*$", re.DOTALL)
-_GHA_EXPR_SEG_RE = re.compile(r"\$\{\{((?:(?!\$\{\{|\}\}).)*)\}\}", re.DOTALL)
 _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 _YAML12_LOADERS: dict[type[Any], type[Any]] = {}
 _REPO_CODE_SKIP_DIRS = frozenset({".git", ".hg", ".svn", ".venv", "venv", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "__pycache__", "node_modules", ".next", ".nuxt", ".eggs", ".cache", ".idea", ".vscode"})
@@ -5416,21 +5414,22 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
         delta = len(rep) - (end - start)
         toks[start:end] = rep
         if delta and hd_bodies: hd_bodies = {(hk + delta if hk >= end else hk): hv for hk, hv in hd_bodies.items() if not (start <= hk < end)}  # noqa: E701
-    i, cmd_pos, pipe_stdin, next_pipe_stdin, awaiting_pipe_cmd, group_outs = 0, True, None, None, False, []
+    i, cmd_pos, pipe_stdin, next_pipe_stdin, awaiting_pipe_cmd, group_outs, group_ins = 0, True, None, None, False, [], []
     while i < len(toks):
         tk, kind, is_env, quoted = toks[i]
         if kind == "op":
             if tk == "\n" and awaiting_pipe_cmd: cmd_pos, i = True, i + 1; continue  # noqa: E701, E702
             if tk == "(":
-                group_outs.append([])
-                if not awaiting_pipe_cmd: pipe_stdin, stdin_fds["0"] = None, None  # noqa: E701
+                if not awaiting_pipe_cmd: pipe_stdin, stdin_fds["0"] = (group_ins[-1] if group_ins else None), (group_ins[-1] if group_ins else None)  # noqa: E701
+                group_outs.append([]); group_ins.append(stdin_fds.get("0"))  # noqa: E702
                 next_pipe_stdin = None
                 pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
                 cmd_pos, i = True, i + 1; continue  # noqa: E702
             if tk == ")":
                 g_out = group_outs.pop() if group_outs else []
-                awaiting_pipe_cmd, pipe_stdin = False, None
-                stdin_fds.clear(); stdin_fds["0"] = None  # noqa: E702
+                if group_ins: group_ins.pop()  # noqa: E701
+                awaiting_pipe_cmd, pipe_stdin = False, (group_ins[-1] if group_ins else None)
+                stdin_fds.clear(); stdin_fds["0"] = pipe_stdin  # noqa: E702
                 pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
                 i = _skip_redirs(i + 1, track_stdin=True)
                 next_pipe_stdin = "\n".join(g_out) if (g_out and "1" in pipe_fds) else None
@@ -5438,7 +5437,7 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
                 cmd_pos = True; continue  # noqa: E702
             awaiting_pipe_cmd = tk in {"|", "|&"}
             if awaiting_pipe_cmd and group_outs and group_outs[-1] and next_pipe_stdin == group_outs[-1][-1]: group_outs[-1].pop()  # noqa: E701
-            pipe_stdin = next_pipe_stdin if (awaiting_pipe_cmd and "1" in pipe_fds) else None
+            pipe_stdin = (next_pipe_stdin if "1" in pipe_fds else None) if awaiting_pipe_cmd else (group_ins[-1] if group_ins else None)
             next_pipe_stdin = None
             stdin_fds.clear(); stdin_fds["0"] = pipe_stdin  # noqa: E702
             pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
@@ -5446,14 +5445,16 @@ def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]
         if kind in {"redir", "redir_self"}: i = _skip_redirs(i, track_stdin=True); continue  # noqa: E701, E702
         if not quoted and tk == "}" and group_outs:
             g_out = group_outs.pop()
-            awaiting_pipe_cmd = False
+            if group_ins: group_ins.pop()  # noqa: E701
+            awaiting_pipe_cmd, pipe_stdin = False, (group_ins[-1] if group_ins else None)
+            stdin_fds.clear(); stdin_fds["0"] = pipe_stdin  # noqa: E702
             pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
             i = _skip_redirs(i + 1, track_stdin=True)
             next_pipe_stdin = "\n".join(g_out) if (g_out and "1" in pipe_fds) else None
             if group_outs and next_pipe_stdin: group_outs[-1].append(next_pipe_stdin)  # noqa: E701
             cmd_pos = False; continue  # noqa: E702
         if not cmd_pos or (not quoted and tk in _SHELL_CMD_KEYWORDS):
-            if not quoted and tk == "{": group_outs.append([])  # noqa: E701
+            if not quoted and tk == "{": group_outs.append([]); group_ins.append(stdin_fds.get("0"))  # noqa: E701, E702
             i += 1; continue  # noqa: E702
         awaiting_pipe_cmd = False
         if not quoted and tk in {"function", "coproc"}:
@@ -5737,11 +5738,33 @@ def _valid_gha_expr_body(body: str, *, allowed_contexts: frozenset[str] = _GHA_I
     return _parse_expr(0) and idx == nt
 
 
+def _extract_gha_expr_segments(val: str) -> tuple[list[str], bool] | None:
+    segs, k, n, full_bounds = [], 0, len(val), None
+    while (pos := val.find("${{", k)) >= 0:
+        p, in_sq, found = pos + 3, False, False
+        while p < n:
+            if in_sq:
+                if val[p : p + 2] == "''": p += 2  # noqa: E701
+                elif val[p] == "'": in_sq, p = False, p + 1  # noqa: E701
+                else: p += 1  # noqa: E701
+            elif val[p] == "'": in_sq, p = True, p + 1  # noqa: E701
+            elif val[p : p + 2] == "}}": segs.append(val[pos + 3 : p]); full_bounds = (pos, p + 2); k, found = p + 2, True; break  # noqa: E701, E702
+            else: p += 1  # noqa: E701
+        if not found: return None  # noqa: E701
+    is_full = len(segs) == 1 and full_bounds is not None and not val[: full_bounds[0]].strip() and not val[full_bounds[1] :].strip()
+    return segs, is_full
+
+
 def _valid_reusable_input_value(val: Any, input_type: str, *, allowed_contexts: frozenset[str] = _GHA_INPUT_DEFAULT_CONTEXTS) -> bool:
-    if isinstance(val, str) and (m := _GHA_EXPR_FULL_RE.fullmatch(val)): return _valid_gha_expr_body(m.group(1), allowed_contexts=allowed_contexts)  # noqa: E701
+    if isinstance(val, str):
+        parsed = _extract_gha_expr_segments(val)
+        if parsed is None: return False  # noqa: E701
+        segs, is_full = parsed
+        if is_full: return _valid_gha_expr_body(segs[0], allowed_contexts=allowed_contexts)  # noqa: E701
+        return input_type == "string" and all(_valid_gha_expr_body(s, allowed_contexts=allowed_contexts) for s in segs)
     if input_type == "boolean": return isinstance(val, bool)  # noqa: E701
     if input_type == "number": return (isinstance(val, int) and not isinstance(val, bool)) or (isinstance(val, float) and val == val and abs(val) != float("inf"))  # noqa: E701
-    return (isinstance(val, str) and all(_valid_gha_expr_body(m.group(1), allowed_contexts=allowed_contexts) for m in _GHA_EXPR_SEG_RE.finditer(val)) and "${{" not in _GHA_EXPR_SEG_RE.sub("", val)) if input_type == "string" else False
+    return False
 
 
 def _valid_reusable_workflow_call_schema(wc: Mapping[str, Any]) -> bool:
