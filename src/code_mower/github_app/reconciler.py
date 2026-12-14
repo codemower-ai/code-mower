@@ -663,7 +663,7 @@ class PullRequestSnapshot:
     actions_read_enabled: bool = False
     owner_approved: bool = False
     invalid_gate_override_reason: str | None = None
-    verified_check_workflows: Mapping[tuple[int, int | None], str] = field(default_factory=dict)
+    verified_check_workflows: Mapping[tuple[int, int], str] = field(default_factory=dict)
     repo_private: bool | None = None
     additions: int | None = None
     deletions: int | None = None
@@ -1478,7 +1478,11 @@ def _evaluate_metadata_gate_core(
         suite_obj = run.get("check_suite")
         raw_suite_id = suite_obj.get("id") if isinstance(suite_obj, Mapping) else None
         run_suite_id = raw_suite_id if type(raw_suite_id) is int and raw_suite_id > 0 else None
-        wf_path = snapshot.verified_check_workflows.get((run_id, run_suite_id)) if run_id is not None else None
+        wf_path = (
+            snapshot.verified_check_workflows.get((run_id, run_suite_id))
+            if run_id is not None and run_suite_id is not None
+            else None
+        )
         if _is_internal_code_mower_check(
             name, app_slug=app_slug, is_check_run=True, verified_workflow_path=wf_path,
         ):
@@ -2756,7 +2760,7 @@ class Reconciler:
                         continue
                     raise
 
-        verified_check_workflows: dict[tuple[int, int | None], str] = {}
+        verified_check_workflows: dict[tuple[int, int], str] = {}
         base_branch = str(base_obj.get("ref") or "").strip()
         if self._client.actions_read_enabled and repo_id is not None and default_branch and base_branch == default_branch:
             hk_run_ids: list[int] = []
@@ -2774,6 +2778,10 @@ class Reconciler:
                 run_st = str(run.get("status") or "").lower()
                 run_conc = str(run.get("conclusion") or "").lower()
                 if run_st == "completed" and run_conc in PASSING_CHECK_CONCLUSIONS:
+                    continue
+                suite_obj = run.get("check_suite")
+                raw_run_suite = suite_obj.get("id") if isinstance(suite_obj, Mapping) else None
+                if type(raw_run_suite) is not int or raw_run_suite <= 0:
                     continue
                 rid = _extract_actions_run_id(run, slug)
                 if rid is not None and rid not in seen_hk_ids:
@@ -2822,9 +2830,9 @@ class Reconciler:
                 wf_head_sha = str(wf.get("head_sha") or "").strip().lower()
                 raw_wf_suite = wf.get("check_suite_id")
                 wf_suite_id = raw_wf_suite if type(raw_wf_suite) is int and raw_wf_suite > 0 else None
-                # Only default-branch pull_request_target runs bound to this exact PR/HEAD can
-                # legitimately attach default-branch housekeeping check runs to a PR head SHA.
-                if wf_event != "pull_request_target" or wf_head_sha != head_sha:
+                # Only default-branch pull_request_target runs with a positive check_suite_id bound
+                # to this exact PR/HEAD can suppress pending/failing housekeeping check runs.
+                if wf_suite_id is None or wf_event != "pull_request_target" or wf_head_sha != head_sha:
                     continue
                 wf_prs = wf.get("pull_requests")
 
@@ -3432,13 +3440,29 @@ class Reconciler:
         if initial_remaining is not None:
             effective_remaining = min(effective_remaining, initial_remaining - uncached_lookups)
         with self._checkpoint_lock:
-            open_pr_count = sum(
-                len(prs) for prs in self._checkpoint.open_prs_by_repo.values()
+            allowlisted = self._client.allowlist.repositories
+            inventoried_repos = sum(
+                1 for r in allowlisted if r in self._checkpoint.open_prs_by_repo
             )
-        repo_count = max(1, len(self._client.allowlist.repositories))
+            inventoried_pr_count = sum(
+                len(self._checkpoint.open_prs_by_repo[r])
+                for r in allowlisted
+                if r in self._checkpoint.open_prs_by_repo
+            )
+            uninventoried_repos = len(allowlisted) - inventoried_repos
+        repo_count = max(1, len(allowlisted))
+        est_prs_per_uninventoried = (
+            max(1, math.ceil(inventoried_pr_count / inventoried_repos))
+            if inventoried_repos > 0
+            else 1
+        )
+        estimated_pr_count = max(
+            1,
+            inventoried_pr_count + uninventoried_repos * est_prs_per_uninventoried,
+        )
         reconciliation_reserve = max(
             ESTIMATED_REQUESTS_PER_PR,
-            repo_count + max(1, open_pr_count) * ESTIMATED_REQUESTS_PER_PR,
+            repo_count + estimated_pr_count * ESTIMATED_REQUESTS_PER_PR,
         )
         return (effective_remaining - reserve) > reconciliation_reserve
 

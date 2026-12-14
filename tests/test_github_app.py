@@ -9217,12 +9217,13 @@ class CliServerAndPackagingTests(unittest.TestCase):
         server.files[("acme/widget", 880)] = [{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 2, "deletions": 1}]
         server.workflow_runs[("acme/widget", 777)] = {
             "id": 777, "path": ".github/workflows/codex-clear-stale.yml", "event": "pull_request_target",
-            "head_branch": "feat/pr-880", "head_sha": SHA_A, "repository": {"id": 101, "full_name": "acme/widget"},
+            "head_branch": "feat/pr-880", "head_sha": SHA_A, "check_suite_id": 7770,
+            "repository": {"id": 101, "full_name": "acme/widget"},
             "head_repository": {"id": 101, "full_name": "acme/widget"},
             "pull_requests": [{"number": 880, "base": {"ref": "main", "repo": {"id": 101}}, "head": {"ref": "feat/pr-880", "sha": SHA_A}}],
         }
         internal_pending = [
-            {"name": n, "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}
+            {"name": n, "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}, "check_suite": {"id": 7770}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}
             for n in ("clear-stale", "clear-stale-on-push", "audit-label-cleanup", "gate-health", "antigravity-shadow", "prepare shadow audit", "shadow audit (antigravity)", "code-mower-agent-pr-labeler", "codex-clear-stale", "publish Code Mower gate status")
         ]
         server.set_checks("acme/widget", SHA_A, [{"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
@@ -9280,10 +9281,27 @@ class CliServerAndPackagingTests(unittest.TestCase):
         server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 9001}, "details_url": "https://github.com/acme/widget/actions/runs/781/job/1"}])
         self.assertEqual(rec_tight.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
         self.assertNotIn(("acme/widget", 781), rec_tight._workflow_meta_cache)
-        # Mismatched check_suite_id must NOT suppress failing CI even when run URL matches.
-        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 9999}, "details_url": "https://github.com/acme/widget/actions/runs/781/job/1"}])
-        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
-        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}, *internal_pending])
+        # Mismatched or missing check_suite_id must NOT suppress failing CI even when run URL matches.
+        for bad_suite in ({"id": 9999}, None):
+            chk = {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/781/job/1"}
+            if bad_suite is not None:
+                chk["check_suite"] = bad_suite
+            server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, chk])
+            self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
+        # Uninventoried allowlisted repos also reserve quota so cold sweeps don't starve later repos.
+        cfg_multi = _make_config(profile_name="active", repos=("acme/widget", "acme/uninventoried-a", "acme/uninventoried-b"), allow_actions_read=True, app_slug="code-mower-app")
+        prov_multi = InstallationTokenProvider(cfg_multi, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
+        def _multi_tight_rl(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
+            resp = orig_tr(method, url, headers, body, timeout)
+            hdrs = dict(resp.headers)
+            hdrs.update({"x-ratelimit-limit": "5000", "x-ratelimit-remaining": "520", "x-ratelimit-reset": str(int(server.clock() + 1800))})
+            return RawHttpResponse(status=resp.status, headers=hdrs, body=resp.body)
+        rec_multi = Reconciler(GitHubAppClient(prov_multi, transport=_multi_tight_rl, clock=server.clock, sleep=server.clock.sleep), clock=server.clock, owner_logins=("repo-owner",))
+        rec_multi._checkpoint.open_prs_by_repo["acme/widget"] = [880]
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 9001}, "details_url": "https://github.com/acme/widget/actions/runs/781/job/1"}])
+        self.assertEqual(rec_multi.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_failed",))
+        self.assertNotIn(("acme/widget", 781), rec_multi._workflow_meta_cache)
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, {"name": "clear-stale", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}, "check_suite": {"id": 7770}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}, *internal_pending])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
         for bad_tl in (
             [{"event": "committed", "sha": SHA_A}, {"event": "committed", "sha": SHA_B}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}],
