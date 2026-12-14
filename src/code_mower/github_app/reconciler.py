@@ -126,8 +126,7 @@ _ACTIONS_RUN_URL_RE = re.compile(r"/actions/runs/([1-9][0-9]*)(?:/|$)")
 
 def _is_internal_code_mower_check(
     name: str, *, app_slug: str | None = None, is_check_run: bool = True,
-    conclusion: str = "", verified_workflow_path: str | None = None,
-    has_actions_run_url: bool = False, actions_read_enabled: bool = False,
+    verified_workflow_path: str | None = None,
 ) -> bool:
     cleaned = str(name or "").strip()
     lowered = cleaned.lower()
@@ -139,14 +138,9 @@ def _is_internal_code_mower_check(
         return True
     if str(app_slug or "").strip().lower() != "github-actions":
         return False
-    if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(lowered) is None:
+    if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(lowered) is None or verified_workflow_path is None:
         return False
-    if verified_workflow_path is not None:
-        return _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(verified_workflow_path.strip().lower()) is not None
-    if actions_read_enabled and has_actions_run_url:
-        return False
-    # Without actions:read workflow provenance, never suppress a failing CI check run.
-    return conclusion.lower() not in FAILING_CHECK_CONCLUSIONS
+    return _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(verified_workflow_path.strip().lower()) is not None
 RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
     {
         "human",
@@ -244,7 +238,7 @@ _PUBLICATION_WORKFLOW_LINE_RE = re.compile(
     + r"`\s*at\s*`([0-9a-f]{40})`"
 )
 _MAX_PUBLICATION_RUNS_PER_PR = 5
-_MAX_HOUSEKEEPING_WORKFLOW_RUNS_PER_PR = 20
+_MAX_HOUSEKEEPING_WORKFLOW_RUNS_PER_PR = 50
 GITHUB_PULL_FILES_API_CAP = 3000
 NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
 PASSING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -1472,9 +1466,7 @@ def _evaluate_metadata_gate_core(
         run_match = _ACTIONS_RUN_URL_RE.search(str(run.get("details_url") or run.get("html_url") or ""))
         wf_path = snapshot.verified_check_workflows.get(int(run_match.group(1))) if run_match else None
         if _is_internal_code_mower_check(
-            name, app_slug=app_slug, is_check_run=True, conclusion=str(run.get("conclusion") or ""),
-            verified_workflow_path=wf_path, has_actions_run_url=run_match is not None,
-            actions_read_enabled=snapshot.actions_read_enabled,
+            name, app_slug=app_slug, is_check_run=True, verified_workflow_path=wf_path,
         ):
             continue
         run_sha = str(run.get("head_sha") or "").strip().lower()
@@ -2731,7 +2723,7 @@ class Reconciler:
 
         verified_check_workflows: dict[int, str] = {}
         if self._client.actions_read_enabled:
-            hk_candidates: list[tuple[int, int]] = []
+            hk_run_ids: list[int] = []
             seen_hk_ids: set[int] = set()
             for run in check_runs:
                 app_obj = run.get("app")
@@ -2743,14 +2735,20 @@ class Reconciler:
                 if not m:
                     continue
                 rid = int(m.group(1))
-                if rid in seen_hk_ids:
-                    continue
-                seen_hk_ids.add(rid)
-                # Prioritize failing/pending housekeeping runs first so they never miss the cap.
-                priority = 0 if (str(run.get("status") or "").lower() != "completed" or str(run.get("conclusion") or "").lower() in FAILING_CHECK_CONCLUSIONS) else 1
-                hk_candidates.append((priority, rid))
-            hk_candidates.sort()
-            for _prio, rid in hk_candidates[:_MAX_HOUSEKEEPING_WORKFLOW_RUNS_PER_PR]:
+                if rid not in seen_hk_ids:
+                    seen_hk_ids.add(rid)
+                    hk_run_ids.append(rid)
+            if len(hk_run_ids) > _MAX_HOUSEKEEPING_WORKFLOW_RUNS_PER_PR:
+                raise GitHubAPIError(
+                    "GET", f"/repos/{slug}/actions/runs", 502,
+                    f"housekeeping workflow run count exceeded cap ({_MAX_HOUSEKEEPING_WORKFLOW_RUNS_PER_PR})",
+                )
+            touched_workflow_paths = {
+                path.replace("\\", "/").lstrip("/").lower()
+                for entry in (changed_files or ())
+                for path in ((entry.filename, entry.previous_filename) if entry.previous_filename else (entry.filename,))
+            }
+            for rid in hk_run_ids:
                 try:
                     wf = self._client.get_workflow_run(slug, rid)
                 except GitHubAPIError as exc:
@@ -2768,10 +2766,22 @@ class Reconciler:
                 )
                 wf_event = str(wf.get("event") or "").strip().lower()
                 wf_branch = str(wf.get("head_branch") or "").strip()
-                # Strictly require default-branch non-pull_request provenance so PR-branch edits cannot spoof housekeeping workflows.
-                branch_ok = wf_event != "pull_request" and (not default_branch or not wf_branch or wf_branch == default_branch)
+                wf_path = str(wf.get("path") or "").strip()
+                wf_path_lower = wf_path.lower()
+                # Require default-branch provenance for pull_request_target/schedule/etc.; allow
+                # unmodified same-repo code-mower-agent-pr-labeler.yml on pull_request when files are complete.
+                if wf_event == "pull_request":
+                    branch_ok = (
+                        wf_head_ok
+                        and wf_path_lower == ".github/workflows/code-mower-agent-pr-labeler.yml"
+                        and not changed_files_incomplete
+                        and changed_files is not None
+                        and wf_path_lower not in touched_workflow_paths
+                    )
+                else:
+                    branch_ok = not default_branch or not wf_branch or wf_branch == default_branch
                 if wf_repo_ok and wf_head_ok and branch_ok:
-                    verified_check_workflows[rid] = str(wf.get("path") or "")
+                    verified_check_workflows[rid] = wf_path
 
         owner_approved = False
         owner_changes_requested = False
@@ -2934,12 +2944,26 @@ class Reconciler:
                         # this stale lock and re-coordinate under the actual snapshot HEAD.
                         return _HeadMoved(head_sha=fresh_head, repo_id=fresh_repo_id)
 
+                    override_recheck_failed = False
                     try:
                         snapshot = self._build_snapshot(slug, fresh_pr)
                         # Revalidate PR state and head.sha AFTER collecting checks, statuses,
                         # comments, and changed-file metadata so a push racing with
                         # /pulls/{n}/files cannot publish a verdict from mixed-HEAD metadata.
                         confirmed_pr = self._client.get_pull_request(slug, pr_number)
+                        if (
+                            snapshot.invalid_gate_override_reason is None
+                            and self._gate_override_label
+                            and self._owner_logins
+                            and any(lbl.strip().lower() == self._gate_override_label for lbl in snapshot.labels)
+                        ):
+                            override_recheck_failed = not has_exact_head_owner_gate_override(
+                                self._client.list_issue_timeline(slug, pr_number),
+                                labels=snapshot.labels,
+                                head_sha=snapshot.head_sha,
+                                owner_logins=self._owner_logins,
+                                override_label=self._gate_override_label,
+                            )
                     except _FATAL_AUTH_ERRORS:
                         raise
                     except (GitHubAPIError, GitHubAppAuthError) as exc:
@@ -3018,30 +3042,12 @@ class Reconciler:
                             repo_id=confirmed_repo_id,
                             reason="head_moving",
                         )
-                    if _pr_metadata_fingerprint(confirmed_pr) != _pr_metadata_fingerprint(fresh_pr):
+                    if override_recheck_failed or _pr_metadata_fingerprint(confirmed_pr) != _pr_metadata_fingerprint(fresh_pr):
                         return _HeadMoved(
                             head_sha=confirmed_head or snapshot.head_sha,
                             repo_id=confirmed_repo_id,
                             reason="pr_metadata_drifted",
                         )
-                    if (
-                        self._gate_override_label
-                        and self._owner_logins
-                        and snapshot.owner_approved
-                        and any(lbl.strip().lower() == self._gate_override_label for lbl in snapshot.labels)
-                    ):
-                        if not has_exact_head_owner_gate_override(
-                            self._client.list_issue_timeline(slug, pr_number),
-                            labels=snapshot.labels,
-                            head_sha=snapshot.head_sha,
-                            owner_logins=self._owner_logins,
-                            override_label=self._gate_override_label,
-                        ):
-                            return _HeadMoved(
-                                head_sha=confirmed_head or snapshot.head_sha,
-                                repo_id=confirmed_repo_id,
-                                reason="pr_metadata_drifted",
-                            )
 
                     verdict = self._evaluator(snapshot)
                     with self._checkpoint_lock:
