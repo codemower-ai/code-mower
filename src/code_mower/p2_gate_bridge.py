@@ -510,17 +510,18 @@ def _workflow_matches_any(wf: str, runs: Sequence[Mapping[str, Any]]) -> bool:
     return any(str(r.get("_resolved_path") or "") == wf for r in runs) if wf.startswith(".github/workflows/") else any(wf.lower() in {str(r.get("name") or "").strip().lower(), str(r.get("_resolved_path") or "").lower()} for r in runs)
 
 
-def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", shadow_gate_context: str | None = _GATE_SHADOW_CONTEXT, ci_workflows: Sequence[str] | None = None, expected_base_ref: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> str:
+def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", shadow_gate_context: str | None = _GATE_SHADOW_CONTEXT, ci_workflows: Sequence[str] | None = None, watched_ci_workflows: Sequence[str] | None = None, expected_base_ref: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> str:
     """Return 'passed', 'pending', or 'failed' for CI checks/runs/statuses on a PR commit."""
     slug, target_sha = _check_repo(repo), _check_sha(sha)
     if pr_number is None:
         return "failed"
     expected_wfs: tuple[str, ...] | None = None
-    if ci_workflows is not None:
-        try:
+    try:
+        if ci_workflows is not None:
             expected_wfs = _normalize_ci_workflows(ci_workflows)
-        except ValueError:
-            return "failed"
+        watched_wfs = _normalize_ci_workflows(watched_ci_workflows) if watched_ci_workflows is not None else expected_wfs
+    except ValueError:
+        return "failed"
     target_pr = _check_int(pr_number, "pr_number", min_value=1)
     gh_token = os.environ.get("GITHUB_TOKEN") or None
     checks_token = os.environ.get("CODE_MOWER_CHECKS_READ_TOKEN") or gh_token
@@ -627,7 +628,7 @@ def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gat
         and sid in success_actions_suites
     ]
     pr_pending_runs = [r for r in pr_latest.values() if str(r.get("status") or "").lower() in _CI_ACTIVE_PENDING_STATUSES]
-    # Only surface 'pending' when an active PR CI workflow subscribed by workflow_run is still in progress and no unsubscribed/waiting/external check is pending.
+    # Only surface 'pending' when every active pending PR workflow is in watched_wfs (guaranteed workflow_run re-trigger) and no external/waiting check is pending.
     pr_pending_ids = {id(r) for r in pr_pending_runs}
     pr_pending_suites = {sid for r in pr_pending_runs if (sid := _non_bool_int(r.get("check_suite_id"))) is not None}
     other_pending = (
@@ -635,19 +636,20 @@ def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gat
         or any(str(r.get("status") or "").lower() in _CI_PENDING_STATUSES and id(r) not in pr_pending_ids for r in latest_runs.values())
         or any(str(c.get("status") or "").lower() in _CI_PENDING_STATUSES and not (str(c.get("status") or "").lower() in _CI_ACTIVE_PENDING_STATUSES and _check_run_app_identity(c)[1] == "github-actions" and isinstance(cs := c.get("check_suite"), Mapping) and _non_bool_int(cs.get("id")) in pr_pending_suites) for c in latest_chks.values())
     )
+    all_pending_watched = bool(watched_wfs) and bool(pr_pending_runs) and all(any(_workflow_matches_any(wf, (r,)) for wf in watched_wfs) for r in pr_pending_runs)
     if expected_wfs is None:
         if not has_actions_pending and not has_external_pending:
             return "passed" if pr_ok_runs else "failed"
-        return "pending" if (bool(pr_pending_runs) and not other_pending) else "failed"
+        return "pending" if (not other_pending and all_pending_watched) else "failed"
     if not has_actions_pending and not has_external_pending and all(_workflow_matches_any(wf, pr_ok_runs) for wf in expected_wfs):
         return "passed"
-    if not other_pending and bool(pr_pending_runs) and all(any(_workflow_matches_any(wf, (r,)) for wf in expected_wfs) for r in pr_pending_runs) and all(_workflow_matches_any(wf, (*pr_ok_runs, *pr_pending_runs)) for wf in expected_wfs):
+    if not other_pending and all_pending_watched and all(_workflow_matches_any(wf, (*pr_ok_runs, *pr_pending_runs)) for wf in expected_wfs):
         return "pending"
     return "failed"
 
 
-def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", shadow_gate_context: str | None = _GATE_SHADOW_CONTEXT, ci_workflows: Sequence[str] | None = None, expected_base_ref: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
-    return _gh_check_ci_state(repo, sha, pr_number=pr_number, gate_context=gate_context, shadow_gate_context=shadow_gate_context, ci_workflows=ci_workflows, expected_base_ref=expected_base_ref, gh_bin=gh_bin, runner=runner, timeout=timeout) == "passed"
+def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", shadow_gate_context: str | None = _GATE_SHADOW_CONTEXT, ci_workflows: Sequence[str] | None = None, watched_ci_workflows: Sequence[str] | None = None, expected_base_ref: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
+    return _gh_check_ci_state(repo, sha, pr_number=pr_number, gate_context=gate_context, shadow_gate_context=shadow_gate_context, ci_workflows=ci_workflows, watched_ci_workflows=watched_ci_workflows, expected_base_ref=expected_base_ref, gh_bin=gh_bin, runner=runner, timeout=timeout) == "passed"
 
 
 def _resolve_posting_actor_login(*, app_token_active: bool = False, app_slug: str | None = None, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> str | None:
@@ -692,20 +694,31 @@ def _gh_fetch_pr_refs(repo: str, pr_number: int, *, gh_bin: str = "gh", runner: 
     h_sha, b_sha, b_ref = str(((hd.get("head") or {}).get("sha")) or "").strip().lower(), str(((hd.get("base") or {}).get("sha")) or "").strip().lower(), str(((hd.get("base") or {}).get("ref")) or "").strip()
     return (h_sha, b_sha, b_ref) if _FULL_SHA_RE.fullmatch(h_sha) and _FULL_SHA_RE.fullmatch(b_sha) else None
 
-def _gh_list_pr_files(repo: str, pr_number: int, *, head_sha: str | None = None, base_sha: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> tuple[str, ...] | None:
+def _gh_list_pr_files_with_merge_base(repo: str, pr_number: int, *, head_sha: str | None = None, base_sha: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> tuple[tuple[str, ...], str] | None:
     slug, num, target_sha, b_sha = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), (_check_sha(head_sha) if head_sha else None), (_check_sha(base_sha, name="base_sha") if base_sha else None)
     run_cmd = runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None)
-    if b_sha and target_sha and (cmp_p := run_cmd([gh_bin, "api", f"repos/{slug}/compare/{b_sha}...{target_sha}"], None, timeout)).returncode == 0 and isinstance(cmp_d := _json_or_none(cmp_p.stdout), Mapping) and isinstance(files := cmp_d.get("files"), list) and len(files) < _COMPARE_FILES_TRUNCATION_LIMIT:
-        return _extract_file_paths(files)
+    merge_base_sha = ""
+    if b_sha and target_sha and (cmp_p := run_cmd([gh_bin, "api", f"repos/{slug}/compare/{b_sha}...{target_sha}"], None, timeout)).returncode == 0 and isinstance(cmp_d := _json_or_none(cmp_p.stdout), Mapping):
+        raw_mb = str(((cmp_d.get("merge_base_commit") or {}).get("sha")) or "").strip().lower() if isinstance(cmp_d.get("merge_base_commit"), Mapping) else ""
+        merge_base_sha = raw_mb if _FULL_SHA_RE.fullmatch(raw_mb) else ""
+        if isinstance(files := cmp_d.get("files"), list) and len(files) < _COMPARE_FILES_TRUNCATION_LIMIT:
+            return None if (extracted := _extract_file_paths(files)) is None else (extracted, merge_base_sha)
     pre_refs = _gh_fetch_pr_refs(slug, num, gh_bin=gh_bin, runner=run_cmd, timeout=timeout) if target_sha else None
     if (target_sha and (pre_refs is None or pre_refs[0] != target_sha or (b_sha and pre_refs[1] != b_sha))) or (proc := run_cmd([gh_bin, "api", "--paginate", "--slurp", f"repos/{slug}/pulls/{num}/files?per_page=100"], None, timeout)).returncode != 0 or not isinstance(raw := _json_or_none(proc.stdout), list):
         return None
     items = [e for page in raw for e in (page if isinstance(page, list) else [page])]
-    return None if len(items) >= _PR_FILES_TRUNCATION_LIMIT or (target_sha and ((post_refs := _gh_fetch_pr_refs(slug, num, gh_bin=gh_bin, runner=run_cmd, timeout=timeout)) is None or post_refs != pre_refs)) else _extract_file_paths(items)  # type: ignore[index]
+    if len(items) >= _PR_FILES_TRUNCATION_LIMIT or (target_sha and ((post_refs := _gh_fetch_pr_refs(slug, num, gh_bin=gh_bin, runner=run_cmd, timeout=timeout)) is None or post_refs != pre_refs)) or (extracted := _extract_file_paths(items)) is None:  # type: ignore[index]
+        return None
+    return extracted, merge_base_sha
 
 
-def _checkin_scope_token(*, head_sha: str, base_ref: str | None, protected_paths: Sequence[str], base_change_count: int = 0) -> str:
-    payload = json.dumps({"base_changes": base_change_count, "base_ref": (base_ref or "").strip(), "head_sha": head_sha, "protected_paths": sorted(protected_paths)}, sort_keys=True, separators=(",", ":"))
+def _gh_list_pr_files(repo: str, pr_number: int, *, head_sha: str | None = None, base_sha: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> tuple[str, ...] | None:
+    res = _gh_list_pr_files_with_merge_base(repo, pr_number, head_sha=head_sha, base_sha=base_sha, gh_bin=gh_bin, runner=runner, timeout=timeout)
+    return res[0] if res is not None else None
+
+
+def _checkin_scope_token(*, head_sha: str, base_ref: str | None, protected_paths: Sequence[str], base_change_count: int = 0, merge_base_sha: str = "") -> str:
+    payload = json.dumps({"base_changes": base_change_count, "base_ref": (base_ref or "").strip(), "head_sha": head_sha, "merge_base_sha": merge_base_sha.strip().lower(), "protected_paths": sorted(protected_paths)}, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -722,10 +735,8 @@ def _comment_matches_checkin(body: str, *, head_sha: str, checkin_scope: str | N
         return True
     if P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX in body:
         return f"{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={head_sha} scope={checkin_scope} -->" in body
-    # Legacy pre-scope check-in comments match only when <=20 paths are rendered verbatim on an exact line.
-    if not protected_paths or len(protected_paths) > 20:
-        return False
-    return _legacy_checkin_paths_line(protected_paths) in body.splitlines()
+    # Legacy pre-scope check-in comments match when the exact rendered protected-paths line matches (preserving owner label removals across upgrades).
+    return bool(protected_paths) and _legacy_checkin_paths_line(protected_paths) in body.splitlines()
 
 
 _BASE_CHANGE_EVENTS = frozenset({"base_ref_changed", "automatic_base_change_succeeded"})
@@ -884,7 +895,7 @@ def evaluate_and_graduate_from_gate(
     needs_owner_label: str | None = None, gate_override_label: str | None = None, pr_changed_files: Sequence[str] | None = None,
     fetch_pr_files: Callable[[str, int], Sequence[str] | None] | None = None, list_pr_comments: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None,
     delete_pr_comment: Callable[[str, int], None] | None = None, pr_base_sha: str | None = None, pr_base_ref: str | None = None, events: Sequence[Mapping[str, Any]] | None = None,
-    fetch_pr_refs: Callable[[str, int], tuple[str, str, str] | None] | None = None,
+    fetch_pr_refs: Callable[[str, int], tuple[str, str, str] | None] | None = None, watched_ci_workflows: Sequence[str] | None = None,
 ) -> P2GateDecision | None:
     """Evaluate P2-cap eligibility from live gate state and execute graduation fail-closed."""
     if (parsed := parse_p2_cap_json(p2_cap_json)) is None or parsed[0].p2_round_limit is None:
@@ -952,7 +963,7 @@ def evaluate_and_graduate_from_gate(
     if target_sha not in ordered_shas or len(ordered_shas := ordered_shas[: ordered_shas.index(target_sha) + 1]) < cfg.p2_round_limit:
         return None
     compare_fn = compare_heads or _gh_compare_heads
-    ci_state_fn = (lambda r, s: _normalize_ci_result(check_ci_passed(r, s))) if check_ci_passed is not None else (lambda r, s: _gh_check_ci_state(r, s, pr_number=pr_num, gate_context=gate_context, shadow_gate_context=shadow_gate_context, ci_workflows=ci_workflows, expected_base_ref=resolved_base_ref))
+    ci_state_fn = (lambda r, s: _normalize_ci_result(check_ci_passed(r, s))) if check_ci_passed is not None else (lambda r, s: _gh_check_ci_state(r, s, pr_number=pr_num, gate_context=gate_context, shadow_gate_context=shadow_gate_context, ci_workflows=ci_workflows, watched_ci_workflows=watched_ci_workflows, expected_base_ref=resolved_base_ref))
     diff_by_sha: dict[str, tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = {ordered_shas[0]: ((), ())}
     reset_idx = 0
     for idx in range(1, len(ordered_shas)):
@@ -1018,13 +1029,13 @@ def evaluate_and_graduate_from_gate(
     label_fn = add_pr_label or _gh_add_pr_label
     stale_dec = P2GateDecision("skip", "PR head or base changed", "stale_refs", None, evaluation.counted_rounds, evaluation.limit)
 
-    pr_files = (
-        pr_changed_files
-        if pr_changed_files is not None
-        else (fetch_pr_files(repo_slug, pr_num) if fetch_pr_files is not None else _gh_list_pr_files(repo_slug, pr_num, head_sha=target_sha, base_sha=resolved_base_sha))
-        if cfg.protected_paths
-        else ()
-    )
+    evaluated_merge_base = ""
+    if not cfg.protected_paths:
+        pr_files: Sequence[str] | None = ()
+    elif pr_changed_files is not None or fetch_pr_files is not None:
+        pr_files = pr_changed_files if pr_changed_files is not None else fetch_pr_files(repo_slug, pr_num)  # type: ignore[misc]
+    else:
+        pr_files, evaluated_merge_base = mb_res if (mb_res := _gh_list_pr_files_with_merge_base(repo_slug, pr_num, head_sha=target_sha, base_sha=resolved_base_sha)) is not None else (None, "")
     if cfg.protected_paths and pr_files is None:
         return stale_dec if _refs_state() == "stale" else None
     try:
@@ -1046,7 +1057,7 @@ def evaluate_and_graduate_from_gate(
         bad_bc, bc_ts, bc_count = _base_change_info(eff_events)
         if bad_bc:
             return None
-        scope_token = _checkin_scope_token(head_sha=target_sha, base_ref=resolved_base_ref, protected_paths=matched_protected, base_change_count=bc_count)
+        scope_token = _checkin_scope_token(head_sha=target_sha, base_ref=resolved_base_ref, protected_paths=matched_protected, base_change_count=bc_count, merge_base_sha=evaluated_merge_base)
         checkin_body = (
             format_p2_owner_checkin_comment(repo_slug=repo_slug, pr_number=pr_num, head_sha=target_sha, evaluation=evaluation, protected_paths=matched_protected, owner_decision_label=od_lbl, needs_owner_label=no_lbl, gate_override_label=ov_lbl).rstrip()
             + f"\n{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={target_sha} scope={scope_token} -->\n"
