@@ -120,4 +120,4 @@ class AgentSyncRulesTests(unittest.TestCase):
             lk.chmod(0o600)
             with self.assertRaises(SystemExit) as help_exc, redirect_stdout(StringIO()):
                 cli.main(["agent", "sync-rules", "--help"])
-            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", 0, True, True, 0))
+            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code, agent_sync_rules.resolve_state_path(env={"HOME": str(home), "XDG_CONFIG_HOME": "rel/xdg"}), json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": "rel/cfg"})[1])["error_code"]), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", 0, True, True, 0, home / ".config/code-mower/agent-rules-state.json", "CONFIG_ERROR"))

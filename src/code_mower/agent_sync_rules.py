@@ -50,21 +50,25 @@ def _lstat_or_none(path: Path) -> os.stat_result | None:
         raise AgentSyncError("FS_ERROR", f"unable to inspect path: {path.name}") from exc
 def _resolve_home(home: Path | None, env: Mapping[str, str]) -> Path:
     try:
-        return home if home is not None else (Path(raw) if (raw := str(env.get("HOME") or env.get("USERPROFILE") or "").strip()) else Path.home())
+        resolved = home if home is not None else (Path(raw) if (raw := str(env.get("HOME") or env.get("USERPROFILE") or "").strip()) else Path.home())
     except (RuntimeError, OSError) as exc:
         raise AgentSyncError("CONFIG_ERROR", "unable to resolve home directory") from exc
+    if not resolved.is_absolute():
+        raise AgentSyncError("CONFIG_ERROR", "home directory path must be absolute")
+    return resolved
 def _expand_env_dir(raw: str, home: Path) -> tuple[Path, Path]:
     d = home if raw == "~" else ((home / raw[2:]) if raw.startswith(("~/", "~\\")) else Path(raw))
+    if not d.is_absolute():
+        raise AgentSyncError("CONFIG_ERROR", "configured directory path must be absolute")
     return (home if d.is_relative_to(home) else d.parent), d
 def _resolve_state_location(*, env: Mapping[str, str], home: Path) -> tuple[Path, Path]:
-    for key, sub in (("CODE_MOWER_CONFIG_DIR", ""), ("XDG_CONFIG_HOME", "code-mower")):
-        if raw := str(env.get(key) or "").strip():
-            root, base = _expand_env_dir(raw, home)
-            return root, ((base / sub) if sub else base) / STATE_FILENAME
+    if raw := str(env.get("CODE_MOWER_CONFIG_DIR") or "").strip():
+        return (rb := _expand_env_dir(raw, home))[0], rb[1] / STATE_FILENAME
+    if (raw := str(env.get("XDG_CONFIG_HOME") or "").strip()) and (raw == "~" or raw.startswith(("~/", "~\\")) or Path(raw).is_absolute()):
+        return (rb := _expand_env_dir(raw, home))[0], rb[1] / "code-mower" / STATE_FILENAME
     return home, home / ".config/code-mower" / STATE_FILENAME
 def resolve_state_path(*, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
     return _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))[1]
-
 def _inspect_dir_chain(root: Path, directory: Path, *, label: str) -> bool:
     anc = root if directory.is_relative_to(root) else directory
     while _lstat_or_none(anc) is None and anc != anc.parent:
@@ -346,15 +350,12 @@ def _plan_local_target(*, spec: ToolSpec, scope: str, root: Path, target: Path, 
     diff = (list(difflib.unified_diff((existing_text or "").splitlines(), desired.splitlines(), fromfile=str(target), tofile=str(target), lineterm="")) or [f"--- {target}", f"+++ {target}", "@@ -1 +1 @@", "# Line-ending or trailing-newline difference only"]) if (changed and dry_run) else []
     status = "up_to_date" if not changed else (("drifted" if check else ("would_create" if existing_text is None else "would_update")) if (check or dry_run) else ("created" if existing_text is None else "updated"))
     return {"tool": spec.tool_id, "display_name": spec.display_name, "kind": "local", "scope": scope, "path": str(target), "status": status, "changed": changed, "drifted": changed if check else False, **({"diff": "\n".join(diff) + "\n"} if diff else {})}, ((root, target, desired, label, _fp(existing_st) if existing_st is not None else None, existing_bytes) if (changed and not check and not dry_run) else None)
-
 def _process_hosted(*, tool_id: str, state_key: str, display_name: str, snippet: str, hosted_hashes: dict[str, str], pending_updates: dict[str, str], print_hosted: bool, dry_run: bool, check: bool) -> dict[str, Any]:
     changed, should_print = (c := hosted_hashes.get(state_key) != (digest := hashlib.sha256(snippet.encode("utf-8")).hexdigest())), (c or print_hosted)
     pending_updates.__setitem__(state_key, digest) if (not dry_run and not check and changed) else None
     return {"tool": tool_id, "display_name": display_name, "kind": "hosted", "state_key": state_key, "sha256": digest, "status": "changed" if changed else ("printed" if should_print else "unchanged"), "changed": changed, "printed": should_print, **({"snippet": snippet} if should_print else {})}
-
 def _skip_entry(spec: ToolSpec, scope: str, target: Path, *, status: str, reason: str, guard_reasons: list[str] | None = None) -> dict[str, Any]:
     return {"tool": spec.tool_id, "display_name": spec.display_name, "kind": "local", "scope": scope, "path": str(target), "status": status, "reason": reason, "changed": False, "drifted": False, **({"guard_reasons": list(guard_reasons)} if guard_reasons is not None else {})}
-
 def run_sync_rules(*, tools: Sequence[str] | str | None = None, dry_run: bool = False, check: bool = False, print_hosted: bool = False, force: bool = False, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None, _pending_out: dict[str, str] | None = None, _lock_stack: ExitStack | None = None) -> tuple[dict[str, Any], int]:
     effective_env, project_root = (os.environ if env is None else env), (Path.cwd() if cwd is None else cwd)
     resolved_home, (selected_tools, explicit_canonical, explicit_raw) = _resolve_home(home, effective_env), parse_tools_arg(tools)
