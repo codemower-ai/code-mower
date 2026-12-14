@@ -58,14 +58,12 @@ def _resolve_home(home: Path | None, env: Mapping[str, str]) -> Path:
 def _expand_env_dir(raw: str, home: Path) -> tuple[Path, Path]:
     d = home if raw == "~" else ((home / raw[2:]) if raw.startswith(("~/", "~\\")) else Path(raw))
     return (home if d.is_relative_to(home) else d.parent), d
-
 def _resolve_state_location(*, env: Mapping[str, str], home: Path) -> tuple[Path, Path]:
     for key, sub in (("CODE_MOWER_CONFIG_DIR", ""), ("XDG_CONFIG_HOME", "code-mower")):
         if raw := str(env.get(key) or "").strip():
             root, base = _expand_env_dir(raw, home)
             return root, ((base / sub) if sub else base) / STATE_FILENAME
     return home, home / ".config/code-mower" / STATE_FILENAME
-
 def resolve_state_path(*, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
     return _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))[1]
 
@@ -136,25 +134,27 @@ def _read_pinned(root: Path, target: Path, *, max_bytes: int, label: str) -> tup
         raise AgentSyncError("UNSAFE_PATH" if exc.errno == errno.ELOOP else "FS_ERROR", f"unable to read {label}") from exc
 
 @contextmanager
-def _sync_lock(state_root: Path, lock_path: Path) -> Iterator[None]:
+def _sync_lock(state_root: Path, lock_path: Path, *, readonly: bool = False) -> Iterator[None]:
     _inspect_path_under(state_root, lock_path, max_bytes=4096, label=LOCK_FILENAME)
+    ro_posix = readonly and sys.platform != "win32"
     with ExitStack() as stack:
         try:
-            dir_fd = stack.enter_context(_pinned_dir(state_root, lock_path.parent, create=True, dir_mode=0o700, label=LOCK_FILENAME))
+            dir_fd = stack.enter_context(_pinned_dir(state_root, lock_path.parent, create=not readonly, dir_mode=0o700, label=LOCK_FILENAME))
             ref, dfd = (lock_path.name, {"dir_fd": dir_fd}) if dir_fd is not None else (str(lock_path), {})
-            fh = stack.enter_context(os.fdopen(os.open(ref, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600, **dfd), "r+", encoding="utf-8"))
+            flags = ((os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)) if ro_posix else (os.O_RDWR if readonly else (os.O_CREAT | os.O_RDWR))) | getattr(os, "O_NOFOLLOW", 0)
+            fh = stack.enter_context(os.fdopen(os.open(ref, flags, 0o600, **dfd), "r" if ro_posix else "r+", encoding="utf-8"))
             stack.enter_context(file_locks.exclusive_handle_lock(fh, timeout_seconds=LOCK_TIMEOUT_SECONDS))
         except (file_locks.FileLockError, OSError) as exc:
+            if readonly and isinstance(exc, (FileNotFoundError, PermissionError)):
+                yield
+                return
             raise AgentSyncError("LOCK_TIMEOUT" if isinstance(exc, file_locks.FileLockError) else "FS_ERROR", f"unable to lock {LOCK_FILENAME}") from exc
         yield
-
 def _fp(st: os.stat_result) -> tuple[int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-
 def _safe_unlink(ref: str, dfd: dict[str, int]) -> None:
     with suppress(OSError):
         os.unlink(ref, **dfd)
-
 def _write_fd(fd: int, data: bytes, mode: int, chmod_path: str | None = None) -> None:
     with os.fdopen(fd, "wb") as fh:
         os.fchmod(fh.fileno(), mode) if hasattr(os, "fchmod") else (os.chmod(chmod_path, mode) if chmod_path else None)
@@ -302,7 +302,7 @@ def parse_tools_arg(raw_tools: Sequence[str] | str | None) -> tuple[list[str], s
     return ordered, set(ordered), set(tokens)
 
 def _read_hosted_state(state_root: Path, state_path: Path, *, lock: bool = False) -> dict[str, str]:
-    with (_sync_lock(state_root, state_path.parent / LOCK_FILENAME) if lock else nullcontext()):
+    with (_sync_lock(state_root, state_path.parent / LOCK_FILENAME, readonly=True) if lock else nullcontext()):
         if (raw := _read_pinned(state_root, state_path, max_bytes=MAX_STATE_BYTES, label=STATE_FILENAME)[1]) is None:
             return {}
         try:
@@ -315,7 +315,6 @@ def _read_hosted_state(state_root: Path, state_path: Path, *, lock: bool = False
 
 def _write_state_json(state_root: Path, state_path: Path, hashes: Mapping[str, str], *, before_replace: Callable[[], None] | None = None) -> None:
     _atomic_write_text(state_root, state_path, json.dumps({"schema": SYNC_STATE_SCHEMA, "hosted_hashes": dict(sorted(hashes.items()))}, indent=2, sort_keys=True) + "\n", default_mode=0o600, dir_mode=0o700, label=STATE_FILENAME, max_bytes=MAX_STATE_BYTES, before_replace=before_replace)
-
 def _persist_hosted_updates(state_root: Path, state_path: Path, updates: Mapping[str, str], *, before_commit: Callable[[], None] | None = None, _locked: bool = False) -> tuple[bool, dict[str, str]]:
     if not updates:
         return False, {}
@@ -324,7 +323,6 @@ def _persist_hosted_updates(state_root: Path, state_path: Path, updates: Mapping
         prev = _read_hosted_state(state_root, state_path) if existed else {}
         _write_state_json(state_root, state_path, {**prev, **updates}, before_replace=before_commit)
         return existed, prev
-
 def _rollback_hosted_state(state_root: Path, state_path: Path, existed: bool, prev: Mapping[str, str], written: Mapping[str, str], *, _locked: bool = False) -> None:
     with (nullcontext() if _locked else _sync_lock(state_root, state_path.parent / LOCK_FILENAME)):
         cur = _read_hosted_state(state_root, state_path)
@@ -440,7 +438,7 @@ def run_sync_rules_cli(args: argparse.Namespace, *, env: Mapping[str, str] | Non
                 payload, rc = {**payload, "ok": False, "error_code": exc.code, "message": exc.message}, EXIT_ERROR
             try:
                 print(json.dumps(payload, indent=2, sort_keys=True), flush=True)
-            except OSError:
+            except BaseException:
                 with suppress(AgentSyncError):
                     _rollback_hosted_state(state_root, sp, existed, prev, pending, _locked=True) if persisted else None
                 raise

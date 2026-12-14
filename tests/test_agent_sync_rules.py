@@ -111,9 +111,13 @@ class AgentSyncRulesTests(unittest.TestCase):
             st_file.unlink()
             with mock.patch.object(agent_sync_rules, "_persist_hosted_updates", side_effect=agent_sync_rules.AgentSyncError("FS_ERROR", "disk full")):
                 rc_jerr, out_jerr, _ = _run_cli(["--tools", "grok-bot", "--json"], env=env)
-            with mock.patch("builtins.print", side_effect=BrokenPipeError("closed")), self.assertRaises(BrokenPipeError):
-                agent_setup.main(["sync-rules", "--tools", "grok-bot", "--json"], env=env)
+            for err_cls in (BrokenPipeError, KeyboardInterrupt):
+                with mock.patch("builtins.print", side_effect=err_cls("stop")), self.assertRaises(err_cls):
+                    agent_setup.main(["sync-rules", "--tools", "grok-bot", "--json"], env=env)
+                self.assertFalse(st_file.exists())
+            (lk := root / "cfg/.agent-sync-rules.lock").chmod(0o444) or None
             rc_txt, txt, _ = _run_cli(["--tools", "grok-bot", "--dry-run"], env=env)
+            lk.chmod(0o600)
             with self.assertRaises(SystemExit) as help_exc, redirect_stdout(StringIO()):
                 cli.main(["agent", "sync-rules", "--help"])
-            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], st_file.exists(), rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", False, 0, True, True, 0))
+            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", 0, True, True, 0))
