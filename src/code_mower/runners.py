@@ -700,9 +700,9 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
         return min(cap, rem)
 
     with ExitStack() as lock_stack:
-        if not dry_run and _is_tool_venv(resolved_venv, env_map) and resolved_venv.parent.is_dir():
+        if not dry_run and resolved_venv.parent.is_dir() and (resolved_venv.exists() or _venv_lock_path(resolved_venv).exists()):
             try:
-                pre_key = (lock_stack.enter_context(_venv_upgrade_lock(resolved_venv, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT), env=env_map)), os.path.realpath(str(resolved_venv)))[1]
+                pre_key = (lock_stack.enter_context(_venv_upgrade_lock(resolved_venv, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT))), os.path.realpath(str(resolved_venv)))[1]
             except (file_locks.FileLockError, OSError) as exc:
                 if not (isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}):
                     raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
@@ -712,9 +712,9 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
         affected, configured_pys, target_pys = _collect_venv_interpreters(resolved_venv, py_bin, discovered, env_map=env_map, base_home=base_home, include_runners=include_runners, runners_dir=exp_runners_dir)
         if dry_run:
             return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
-        lock_roots = sorted({os.path.realpath(str(v)): v for v in (resolved_venv, *(p.parent.parent for p in target_pys)) if v == resolved_venv or (v / "pyvenv.cfg").is_file() or _is_tool_venv(v, env_map)}.items())
+        lock_roots = sorted({os.path.realpath(str(v)): v for v in (resolved_venv, *(p.parent.parent for p in target_pys))}.items())
         try:
-            [lock_stack.enter_context(_venv_upgrade_lock(lroot, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT), env=env_map)) for lkey, lroot in lock_roots if lkey != pre_key]
+            [lock_stack.enter_context(_venv_upgrade_lock(lroot, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT))) for lkey, lroot in lock_roots if lkey != pre_key]
         except (file_locks.FileLockError, OSError) as exc:
             if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS} and (ro := _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)).get("update_available") is not True:
                 if ro.get("ok") is True and ro.get("update_available") is False:
@@ -725,18 +725,17 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
         return _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
 
 
-def _is_tool_venv(venv_path: Path, env: Mapping[str, str] | None = None) -> bool:
-    real_p, env_map = Path(os.path.realpath(str(venv_path.parent))) / venv_path.name, (os.environ if env is None else env)
-    parts = tuple(p.lower() for p in real_p.parts)
-    if (set(zip(parts, parts[1:], strict=False)) & {("uv", "tools"), ("pipx", "venvs")}) or (venv_path / "uv-receipt.toml").is_file() or (venv_path / "pipx_metadata.json").is_file():
-        return True
-    v_parents = {os.path.dirname(os.path.abspath(str(venv_path))), str(real_p.parent)}
-    return any(r and (v_parents & {os.path.abspath(r), os.path.realpath(r)}) for r in (env_map.get("UV_TOOL_DIR"), env_map.get("PIPX_LOCAL_VENVS"), *(str(Path(env_map[k]) / "venvs") for k in ("PIPX_HOME", "PIPX_GLOBAL_HOME") if env_map.get(k))))
+def _venv_lock_path(venv_path: Path) -> Path:
+    real_v = Path(os.path.realpath(str(venv_path)))
+    if not real_v.name:
+        raise OSError(errno.EINVAL, "invalid runner venv path for locking")
+    return real_v.parent / f".{real_v.name}.code-mower-upgrade.lock"
+
+
 @contextmanager
-def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float, env: Mapping[str, str] | None = None, tool_lock: bool = False) -> Iterator[None]:
-    use_tool = tool_lock or _is_tool_venv(venv_path, env)
-    lock_dir = Path(os.path.realpath(str(venv_path.parent))) if use_tool else (bin_dir if (bin_dir := venv_path / ("Scripts" if os.name == "nt" else "bin")).is_dir() else venv_path)
-    lock_path, flags, created = lock_dir / (f".{venv_path.name}.code-mower-upgrade.lock" if use_tool else ".code-mower-upgrade.lock"), os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), False
+def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float) -> Iterator[None]:
+    lock_path = _venv_lock_path(venv_path)
+    lock_dir, flags, created = lock_path.parent, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), False
     if os.name == "nt":
         with file_locks.exclusive_file_lock(lock_path, timeout_seconds=timeout_seconds):
             yield
