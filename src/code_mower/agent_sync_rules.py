@@ -27,14 +27,7 @@ MAX_RULE_BYTES, MAX_STATE_BYTES, LOCK_TIMEOUT_SECONDS, SYSTEM_SYSTEMD_DIR = 2 * 
 DEFAULT_TOOLS: tuple[str, ...] = ("antigravity", "claude", "codex", "grok-build", "grok-bot", "muse")
 TOOL_ALIASES, AUDIT_RUNNER_GUARDED_TOOLS, _FALSY_ENV, SUPPORTED_TOOLS = {"cursor": "grok-build"}, frozenset({"claude", "codex"}), frozenset({"", "0", "false"}), frozenset((*DEFAULT_TOOLS, "cursor"))
 ToolSpec = namedtuple("ToolSpec", "tool_id display_name builder_token pr_label hosted frontmatter extra_note", defaults=(False, None, None))
-TOOL_SPECS: Mapping[str, ToolSpec] = {
-    "antigravity": ToolSpec("antigravity", "Antigravity", "antigravity", "builder:antigravity", frontmatter="---\ntrigger: always_on\n---\n"),
-    "claude": ToolSpec("claude", "Claude Code", "claude", "builder:claude"),
-    "codex": ToolSpec("codex", "Codex", "codex", "builder:codex"),
-    "grok-build": ToolSpec("grok-build", "Grok Build (formerly Cursor)", "cursor", "builder:cursor", extra_note="If the repo's `code-mower.yml` maps `grok-build` directly, `CODE_MOWER_BUILDER:grok-build` / `builder:grok-build` may also be used."),
-    "grok-bot": ToolSpec("grok-bot", "Grok Bot", "grok-bot", "builder:grok-bot", hosted=True, extra_note="If a `Co-Authored-By:` trailer is present, place `CODE_MOWER_BUILDER:grok-bot` directly above it with no blank line."),
-    "muse": ToolSpec("muse", "Muse", "muse", "builder:muse", hosted=True),
-}
+TOOL_SPECS: Mapping[str, ToolSpec] = {"antigravity": ToolSpec("antigravity", "Antigravity", "antigravity", "builder:antigravity", frontmatter="---\ntrigger: always_on\n---\n"), "claude": ToolSpec("claude", "Claude Code", "claude", "builder:claude"), "codex": ToolSpec("codex", "Codex", "codex", "builder:codex"), "grok-build": ToolSpec("grok-build", "Grok Build (formerly Cursor)", "cursor", "builder:cursor", extra_note="If the repo's `code-mower.yml` maps `grok-build` directly, `CODE_MOWER_BUILDER:grok-build` / `builder:grok-build` may also be used."), "grok-bot": ToolSpec("grok-bot", "Grok Bot", "grok-bot", "builder:grok-bot", hosted=True, extra_note="If a `Co-Authored-By:` trailer is present, place `CODE_MOWER_BUILDER:grok-bot` directly above it with no blank line."), "muse": ToolSpec("muse", "Muse", "muse", "builder:muse", hosted=True)}
 
 class AgentSyncError(ValueError):
     def __init__(self, code: str, message: str) -> None:
@@ -46,7 +39,7 @@ def _lstat_or_none(path: Path) -> os.stat_result | None:
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise AgentSyncError("FS_ERROR", f"unable to inspect path: {path.name}") from exc
+        raise AgentSyncError("UNSAFE_PATH" if exc.errno in {errno.ELOOP, errno.ENOTDIR} else "FS_ERROR", f"unable to inspect path: {path.name}") from exc
 def _resolve_home(home: Path | None, env: Mapping[str, str]) -> Path:
     try:
         resolved = home if home is not None else (Path(raw) if (raw := str(env.get("HOME") or env.get("USERPROFILE") or "").strip()) else Path.home())
@@ -75,14 +68,14 @@ def _inspect_dir_chain(directory: Path, *, label: str) -> bool:
     for node in ([anc.joinpath(*rel[:i]) for i in range(1, len(rel) + 1)] if (rel := d.relative_to(anc).parts if d.is_relative_to(anc) else ()) else [d]):
         if (st := _lstat_or_none(node)) is None:
             return False
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise AgentSyncError("UNSAFE_PATH" if stat.S_ISLNK(st.st_mode) else "CONFIG_ERROR", f"invalid directory for {label}")
+        if (is_link := stat.S_ISLNK(st.st_mode) or os.path.isjunction(node)) or not stat.S_ISDIR(st.st_mode):
+            raise AgentSyncError("UNSAFE_PATH" if is_link else "CONFIG_ERROR", f"invalid directory for {label}")
     return True
 def _inspect_path_under(target: Path, *, max_bytes: int, label: str) -> os.stat_result | None:
     if not _inspect_dir_chain(target.parent, label=label) or (st := _lstat_or_none(target)) is None:
         return None
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-        raise AgentSyncError("FILE_TOO_LARGE" if (not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode)) else "UNSAFE_PATH", f"invalid target file for {label}")
+    if stat.S_ISLNK(st.st_mode) or os.path.isjunction(target) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        raise AgentSyncError("FILE_TOO_LARGE" if (not stat.S_ISLNK(st.st_mode) and not os.path.isjunction(target) and stat.S_ISREG(st.st_mode)) else "UNSAFE_PATH", f"invalid target file for {label}")
     return st
 @contextmanager
 def _pinned_dir(directory: Path, *, create: bool, dir_mode: int, label: str) -> Iterator[int | None]:
@@ -97,9 +90,21 @@ def _pinned_dir(directory: Path, *, create: bool, dir_mode: int, label: str) -> 
             _inspect_dir_chain(d, label=label)
         yield None
         return
-    flags, cur_fd, base = (getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY)) | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)), None, Path(d.anchor)
+    walk_flag, nofollow, cur_fd = getattr(os, "O_PATH", getattr(os, "O_SEARCH", getattr(os, "O_EXEC", os.O_RDONLY))), getattr(os, "O_NOFOLLOW", 0), None
+    flags, base = (walk_flag | os.O_DIRECTORY | nofollow), (d if sys.platform == "darwin" else Path(d.anchor))
     try:
-        cur_fd = os.open(str(base), flags)
+        if sys.platform == "darwin":
+            while create and base != base.parent and _lstat_or_none(base) is None:
+                base = base.parent
+            nfa = getattr(os, "O_NOFOLLOW_ANY", 0x20000000)
+            try:
+                cur_fd = os.open(str(base), walk_flag | os.O_DIRECTORY | nfa)
+            except OSError as exc:
+                if exc.errno != errno.EINVAL or walk_flag == os.O_RDONLY:
+                    raise
+                flags, cur_fd = (os.O_RDONLY | os.O_DIRECTORY | nofollow), os.open(str(base), os.O_RDONLY | os.O_DIRECTORY | nfa)
+        else:
+            cur_fd = os.open(str(base), flags)
         for part in (d.relative_to(base).parts if d.is_relative_to(base) else ()):
             try:
                 nxt = os.open(part, flags, dir_fd=cur_fd)
@@ -109,8 +114,7 @@ def _pinned_dir(directory: Path, *, create: bool, dir_mode: int, label: str) -> 
                 with suppress(FileExistsError):
                     os.mkdir(part, dir_mode, dir_fd=cur_fd)
                 nxt = os.open(part, flags, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = nxt
+            cur_fd, _ = nxt, os.close(cur_fd)
     except OSError as exc:
         os.close(cur_fd) if cur_fd is not None else None
         raise AgentSyncError("UNSAFE_PATH" if exc.errno in {errno.ELOOP, errno.ENOTDIR} else "FS_ERROR", f"invalid directory for {label}") from exc
@@ -169,9 +173,7 @@ def _safe_unlink(ref: str, dfd: dict[str, int]) -> None:
 def _write_fd(fd: int, data: bytes, mode: int, chmod_path: str | None = None) -> None:
     with os.fdopen(fd, "wb") as fh:
         os.fchmod(fh.fileno(), mode) if hasattr(os, "fchmod") else (os.chmod(chmod_path, mode) if chmod_path else None)
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
+        fh.write(data), fh.flush(), os.fsync(fh.fileno())
 def _atomic_write_text(target: Path, content: str, *, default_mode: int, dir_mode: int = 0o755, label: str, max_bytes: int, expected_fp: tuple[int, int, int, int] | None = None, expected_bytes: bytes | None = None, check_concurrent: bool = False, before_replace: Callable[[], None] | None = None) -> None:
     if len(encoded := content.encode("utf-8")) > max_bytes:
         raise AgentSyncError("FILE_TOO_LARGE", f"rendered content exceeds size limit for {label}")
@@ -234,18 +236,14 @@ def _service_is_audit_runner(entry: os.DirEntry[str], suffix: str) -> bool:
 def detect_audit_runner_host(*, home: Path, env: Mapping[str, str]) -> list[str]:
     reasons = [r for cond, r in ((str(env.get("CODE_MOWER_LOCAL_AUDIT_LANE") or "").strip().lower() not in _FALSY_ENV, "env:CODE_MOWER_LOCAL_AUDIT_LANE"), (_lstat_or_none(home / "code-mower-audit-runners") is not None, "dir:code-mower-audit-runners")) if cond]
     for svc_dir, suffix, tag in ((home / "Library/LaunchAgents", ".plist", "launch_agent:actions.runner.*audit*"), (home / ".config/systemd/user", ".service", "systemd_unit:actions.runner.*audit*"), (SYSTEM_SYSTEMD_DIR, ".service", "systemd_unit:actions.runner.*audit*")):
-        if tag not in reasons and (st := _lstat_or_none(svc_dir)) is not None and stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        if tag not in reasons and (st := _lstat_or_none(svc_dir)) is not None and stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and not os.path.isjunction(svc_dir):
             with suppress(OSError):
                 if any(_service_is_audit_runner(e, suffix) for e in os.scandir(svc_dir)):
                     reasons.append(tag)
     return reasons
 def render_evergreen_rules(spec: ToolSpec, *, hosted_heading: str | None = None) -> str:
     title, extra = (hosted_heading or f"Code Mower Global Builder Rules ({spec.display_name})"), (f" {spec.extra_note}" if spec.extra_note else "")
-    return (
-        f"# {title}\n\nApplies in any repo configured with Code Mower (`code-mower.yml`, `.code-mower/AGENT_RULES.md`, or `.github/workflows/code-mower-gate.yml`).\n\n"
-        f"1. **Repo truth first:** Read `.code-mower/AGENT_RULES.md` and `code-mower.yml` for active `blocker_severities`, `p2_round_limit`, `protected_paths`, and lane profiles; use the installed `code-mower` CLI and never hardcode stale template versions.\n2. **Builder provenance (strict):** End every commit with a blank line followed by `CODE_MOWER_BUILDER:{spec.builder_token}`, preserving it across amends, rebases, and squashes.{extra} Apply `{spec.pr_label}` on PRs and never self-audit your own PR or strip/mislabel provenance to evade independent cross-vendor review.\n3. **PR sizing & local preflight:** Keep PRs `<= 600` changed lines and `<= 15` files; commit first, run focused tests/linters, then run `code-mower preflight --builder {spec.builder_token}` before every push (pass `--base <target-ref>` when targeting a non-default base branch; advisory only, never replaces peer audits or `code-mower/gate`).\n"
-        "4. **Merge authorization clarity:** Squash-merge only when explicitly asked by the repo owner or covered by a standing repo/user merge-authority contract — and only when required CI checks and `code-mower/gate` report `SUCCESS` on the exact current head SHA. Never use `gh pr merge --admin` or bypass branch protection.\n5. **Owner-only merges on protected paths:** Any PR touching `.github/workflows/`, `code-mower.yml`, `CODEOWNERS`, or gate code must be approved and merged by the repo owner (never silently self-merged by a builder), matching the Hosted Cloud Gate's protected-path hold.\n6. **Never hand-edit verdict or override labels:** Never manually add or remove `*-audit-done`, `*-audit-blocked`, or `gate:override` labels; always route Code Mower workflow upgrades through `code-mower upgrade` (never hand-edit managed workflows or open per-agent workflow upgrade PRs).\n"
-    )
+    return f"# {title}\n\nApplies in any repo configured with Code Mower (`code-mower.yml`, `.code-mower/AGENT_RULES.md`, or `.github/workflows/code-mower-gate.yml`).\n\n1. **Repo truth first:** Read `.code-mower/AGENT_RULES.md` and `code-mower.yml` for active `blocker_severities`, `p2_round_limit`, `protected_paths`, and lane profiles; use the installed `code-mower` CLI and never hardcode stale template versions.\n2. **Builder provenance (strict):** End every commit with a blank line followed by `CODE_MOWER_BUILDER:{spec.builder_token}`, preserving it across amends, rebases, and squashes.{extra} Apply `{spec.pr_label}` on PRs and never self-audit your own PR or strip/mislabel provenance to evade independent cross-vendor review.\n3. **PR sizing & local preflight:** Keep PRs `<= 600` changed lines and `<= 15` files; commit first, run focused tests/linters, then run `code-mower preflight --builder {spec.builder_token}` before every push (pass `--base <target-ref>` when targeting a non-default base branch; advisory only, never replaces peer audits or `code-mower/gate`).\n4. **Merge authorization clarity:** Squash-merge only when explicitly asked by the repo owner or covered by a standing repo/user merge-authority contract — and only when required CI checks and `code-mower/gate` report `SUCCESS` on the exact current head SHA. Never use `gh pr merge --admin` or bypass branch protection.\n5. **Owner-only merges on protected paths:** Any PR touching `.github/workflows/`, `code-mower.yml`, `CODEOWNERS`, or gate code must be approved and merged by the repo owner (never silently self-merged by a builder), matching the Hosted Cloud Gate's protected-path hold.\n6. **Never hand-edit verdict or override labels:** Never manually add or remove `*-audit-done`, `*-audit-blocked`, or `gate:override` labels; always route Code Mower workflow upgrades through `code-mower upgrade` (never hand-edit managed workflows or open per-agent workflow upgrade PRs).\n"
 def _ensure_frontmatter(text: str, frontmatter: str, nl: str, *, label: str) -> str:
     lines = text.splitlines(keepends=True)
     if not lines or lines[0].rstrip("\r\n") != "---":
@@ -319,8 +317,7 @@ def _persist_hosted_updates(state_path: Path, updates: Mapping[str, str], *, bef
     if not updates:
         return False, {}
     with (nullcontext() if _locked else _sync_lock(state_path.parent / LOCK_FILENAME)):
-        existed = _inspect_path_under(state_path, max_bytes=MAX_STATE_BYTES, label=STATE_FILENAME) is not None
-        prev = _read_hosted_state(state_path) if existed else {}
+        prev = _read_hosted_state(state_path) if (existed := _inspect_path_under(state_path, max_bytes=MAX_STATE_BYTES, label=STATE_FILENAME) is not None) else {}
         _write_state_json(state_path, {**prev, **updates}, before_replace=before_commit)
         return existed, prev
 def _rollback_hosted_state(state_path: Path, existed: bool, prev: Mapping[str, str], written: Mapping[str, str], *, _locked: bool = False) -> None:
@@ -340,8 +337,7 @@ def _plan_local_target(*, spec: ToolSpec, scope: str, target: Path, dry_run: boo
         raise AgentSyncError("FS_ERROR", f"unable to read {label} as UTF-8") from exc
     if len((desired := merge_delimited_block(existing_text, render_evergreen_rules(spec), label=label, frontmatter=spec.frontmatter)).encode("utf-8")) > MAX_RULE_BYTES:
         raise AgentSyncError("FILE_TOO_LARGE", f"rendered content exceeds size limit for {label}")
-    changed = existing_text != desired
-    diff = (list(difflib.unified_diff((existing_text or "").splitlines(), desired.splitlines(), fromfile=str(target), tofile=str(target), lineterm="")) or [f"--- {target}", f"+++ {target}", "@@ -1 +1 @@", "# Line-ending or trailing-newline difference only"]) if (changed and dry_run) else []
+    diff = (list(difflib.unified_diff((existing_text or "").splitlines(), desired.splitlines(), fromfile=str(target), tofile=str(target), lineterm="")) or [f"--- {target}", f"+++ {target}", "@@ -1 +1 @@", "# Line-ending or trailing-newline difference only"]) if ((changed := existing_text != desired) and dry_run) else []
     status = "up_to_date" if not changed else (("drifted" if check else ("would_create" if existing_text is None else "would_update")) if (check or dry_run) else ("created" if existing_text is None else "updated"))
     return {"tool": spec.tool_id, "display_name": spec.display_name, "kind": "local", "scope": scope, "path": str(target), "status": status, "changed": changed, "drifted": changed if check else False, **({"diff": "\n".join(diff) + "\n"} if diff else {})}, ((target, desired, label, _fp(existing_st) if existing_st is not None else None, existing_bytes) if (changed and not check and not dry_run) else None)
 def _process_hosted(*, tool_id: str, state_key: str, display_name: str, snippet: str, hosted_hashes: dict[str, str], pending_updates: dict[str, str], print_hosted: bool, dry_run: bool, check: bool) -> dict[str, Any]:

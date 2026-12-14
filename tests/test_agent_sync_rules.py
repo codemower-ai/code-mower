@@ -117,13 +117,16 @@ class AgentSyncRulesTests(unittest.TestCase):
                 self.assertFalse(st_file.exists())
             (lk := root / "cfg/.agent-sync-rules.lock").chmod(0o444) or None
             rc_txt, txt, _ = _run_cli(["--tools", "grok-bot", "--dry-run"], env=env)
-            lk.chmod(0o600)
+            lk.chmod(0o600) or (root / "real-dir/sub").mkdir(parents=True) or (root / "link-anc").symlink_to(root / "real-dir")
             with self.assertRaises(SystemExit) as help_exc, redirect_stdout(StringIO()):
                 cli.main(["agent", "sync-rules", "--help"])
-            (root / "real-dir/sub").mkdir(parents=True) or (root / "link-anc").symlink_to(root / "real-dir")
             (so := root / "so").joinpath("sub").mkdir(parents=True) or (so.chmod(0o111) if agent_sync_rules.sys.platform != "win32" else None)
             try:
-                so_rc = _run_cli(["--tools", "claude,grok-bot", "--json"], env={"HOME": str(home), "CLAUDE_CONFIG_DIR": str(so / "sub/claude"), "CODE_MOWER_CONFIG_DIR": str(so / "sub/cfg")})[0]
+                with mock.patch.object(agent_sync_rules.os, "O_SEARCH", create=True), mock.patch.object(agent_sync_rules.os, "O_EXEC", create=True):
+                    (delattr(agent_sync_rules.os, "O_SEARCH"), delattr(agent_sync_rules.os, "O_EXEC")) if agent_sync_rules.sys.platform == "darwin" else None
+                    so_rc = _run_cli(["--tools", "claude,grok-bot", "--json"], env={"HOME": str(home), "CLAUDE_CONFIG_DIR": str(so / "sub/claude"), "CODE_MOWER_CONFIG_DIR": str(so / "sub/cfg")})[0]
             finally:
                 so.chmod(0o700) if agent_sync_rules.sys.platform != "win32" else None
-            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code, agent_sync_rules.resolve_state_path(env={"HOME": str(home), "XDG_CONFIG_HOME": "rel/xdg"}), json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": "rel/cfg"})[1])["error_code"], json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": str(root / "link-anc/sub/cfg")})[1])["error_code"], json.loads(_run_cli(["--tools", "antigravity", "--json"], env={"HOME": str(root / "link-anc/sub/home")})[1])["error_code"], _run_cli(["--tools", "antigravity", "--json"], env={"HOME": str(home), "CODEX_HOME": "rel/codex"})[0], so_rc, (so / "sub/claude/CLAUDE.md").is_file()), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", 0, True, True, 0, home / ".config/code-mower/agent-rules-state.json", "CONFIG_ERROR", "UNSAFE_PATH", "UNSAFE_PATH", 0, 0, True))
+            with mock.patch.object(agent_sync_rules.os.path, "isjunction", side_effect=lambda p: Path(p).name == "real-dir"):
+                junc_err = json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": str(root / "real-dir/sub/cfg")})[1])["error_code"]
+            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code, agent_sync_rules.resolve_state_path(env={"HOME": str(home), "XDG_CONFIG_HOME": "rel/xdg"}), json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": "rel/cfg"})[1])["error_code"], json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": str(root / "link-anc/sub/cfg")})[1])["error_code"], json.loads(_run_cli(["--tools", "antigravity", "--json"], env={"HOME": str(root / "link-anc/sub/home")})[1])["error_code"], junc_err, _run_cli(["--tools", "antigravity", "--json"], env={"HOME": str(home), "CODEX_HOME": "rel/codex"})[0], so_rc, (so / "sub/claude/CLAUDE.md").is_file()), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", 0, True, True, 0, home / ".config/code-mower/agent-rules-state.json", "CONFIG_ERROR", "UNSAFE_PATH", "UNSAFE_PATH", "UNSAFE_PATH", 0, 0, True))
