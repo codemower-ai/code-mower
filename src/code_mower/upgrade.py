@@ -5158,8 +5158,9 @@ def _read_shell_subst(script: str, start: int, *, kind: str, in_dq: bool = False
         elif not in_cond and script[k : k + 2] == "<<" and script[k : k + 3] != "<<<":
             _flush(end_word=True); strip_tabs = script[k : k + 3] == "<<-"; k += 3 if strip_tabs else 2  # noqa: E702
             while k < n and script[k] in " \t": k += 1  # noqa: E701
-            dl: list[str] = []
+            dl, had_delim = [], False
             while k < n and script[k] not in " \t\r\n;|&()<>":
+                had_delim = True
                 if script[k] == "'":
                     k += 1
                     while k < n and script[k] != "'": dl.append(script[k]); k += 1  # noqa: E701, E702
@@ -5172,7 +5173,7 @@ def _read_shell_subst(script: str, start: int, *, kind: str, in_dq: bool = False
                     k += int(k < n)
                 elif script[k] == "\\" and k + 1 < n: dl.append(script[k + 1]); k += 2  # noqa: E701, E702
                 else: dl.append(script[k]); k += 1  # noqa: E701, E702
-            if dl: sub_heredocs.append(("".join(dl), strip_tabs))  # noqa: E701
+            if had_delim: sub_heredocs.append(("".join(dl), strip_tabs))  # noqa: E701
             in_word = False
         elif not in_word and cmd_pos and not in_cond and script[k : k + 2] == "[[" and (k + 2 == n or script[k + 2] in " \t\r\n"):
             in_cond, cond_re, cmd_pos, after_coproc, k = True, False, False, False, k + 2
@@ -5377,7 +5378,16 @@ def _extract_gh_workflow_run_targets(run_text: str) -> set[str]:
 def _yaml12_safe_load(yaml_mod: Any, text: str) -> Any:
     base = _no_date_loader_cls(getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader))
     if (loader := _YAML12_LOADERS.get(base)) is None:
-        class _Yaml12Loader(base): pass  # noqa: E701
+        class _Yaml12Loader(base):
+            def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+                seen: set[tuple[type[Any], Any]] = set()
+                for k_node, _ in node.value:
+                    key = self.construct_object(k_node, deep=deep)
+                    try: tag = (type(key), key); dup = tag in seen  # noqa: E701, E702
+                    except TypeError as exc: raise yaml_mod.constructor.ConstructorError(None, None, "unhashable key", k_node.start_mark) from exc  # noqa: E701
+                    if dup: raise yaml_mod.constructor.ConstructorError(None, None, f"duplicate key {key!r}", k_node.start_mark)  # noqa: E701
+                    seen.add(tag)
+                return super().construct_mapping(node, deep=deep)
         res = {ch: [(tag, rx) for tag, rx in ents if tag != "tag:yaml.org,2002:bool"] for ch, ents in base.yaml_implicit_resolvers.items()}
         for ch in ("t", "T", "f", "F"): res.setdefault(ch, []).append(("tag:yaml.org,2002:bool", _YAML12_BOOL_RE))  # noqa: E701
         _Yaml12Loader.yaml_implicit_resolvers = res
@@ -5508,7 +5518,8 @@ def _verify_thin_reusable_ref(pinned_ref: str, *, caller_workflows: Sequence[tup
     if (gh_path := shutil.which("gh")) and (yaml_mod := _load_yaml_module()):
         ok_all = True
         for _rel, caller_text in caller_workflows:
-            c_doc = _yaml12_safe_load(yaml_mod, caller_text)
+            try: c_doc = _yaml12_safe_load(yaml_mod, caller_text)  # noqa: E701
+            except yaml_mod.YAMLError as exc: raise UpgradeError(f"rendered caller workflow {_rel} is not valid YAML: {exc}", config_valid=True) from exc  # noqa: E701
             c_job = next((j for j in (c_doc.get("jobs") or {}).values() if isinstance(j, Mapping) and str(j.get("uses") or "").startswith("codemower-ai/code-mower/.github/workflows/")), None) if isinstance(c_doc, Mapping) else None
             if not isinstance(c_job, Mapping): continue  # noqa: E701
             wf = str(c_job["uses"]).split("codemower-ai/code-mower/", 1)[1].split("@", 1)[0]
@@ -5517,8 +5528,10 @@ def _verify_thin_reusable_ref(pinned_ref: str, *, caller_workflows: Sequence[tup
             if res.returncode != 0:
                 if any(tok in ((res.stderr or b"").decode("utf-8", errors="replace") + (res.stdout or b"").decode("utf-8", errors="replace")) for tok in ("404", "Not Found", "No commit found")): raise UpgradeError(f"reusable ref {pinned_ref!r} is missing required reusable workflow {wf} on codemower-ai/code-mower", config_valid=True)  # noqa: E701
                 ok_all = False; break  # noqa: E702
-            try: wf_doc = _yaml12_safe_load(yaml_mod, base64.b64decode(json.loads((res.stdout or b"{}").decode("utf-8")).get("content", "")).decode("utf-8"))  # noqa: E701
-            except (ValueError, KeyError, UnicodeDecodeError, yaml_mod.YAMLError): ok_all = False; break  # noqa: E701, E702
+            try: raw_wf = base64.b64decode(json.loads((res.stdout or b"{}").decode("utf-8")).get("content", "")).decode("utf-8")  # noqa: E701
+            except (ValueError, KeyError, UnicodeDecodeError): ok_all = False; break  # noqa: E701, E702
+            try: wf_doc = _yaml12_safe_load(yaml_mod, raw_wf)  # noqa: E701
+            except yaml_mod.YAMLError as exc: raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} is not valid YAML: {exc}", config_valid=True) from exc  # noqa: E701
             wc_on = wf_doc.get("on", wf_doc.get(True)) if isinstance(wf_doc, Mapping) else None
             wc = wc_on.get("workflow_call") if isinstance(wc_on, Mapping) else None
             if not isinstance(wc, Mapping) or not isinstance(wf_doc.get("jobs"), Mapping) or not wf_doc["jobs"] or not all(isinstance(k, str) and bool(k.strip()) and _valid_reusable_job(v) for k, v in wf_doc["jobs"].items()): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} lacks valid workflow_call trigger or jobs", config_valid=True)  # noqa: E701

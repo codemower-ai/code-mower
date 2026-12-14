@@ -149,6 +149,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             ('out=$(echo ${a:- #b} ${c:- )} && { case "$x" in [) gh workflow run w.yml;; esac; })', {"w.yml"}),
             ('echo "${a:-\'$(gh workflow run x.yml)\'}" && out=$([[ -n "$y" && case == in ]] && gh workflow run y.yml)', {"x.yml", "y.yml"}),
             ('out=$(coproc BG case "$x" in a) gh workflow run z.yml;; esac)\nout=$(cat <<\'EOF\'\n)\nEOF\n[[ $x =~ [a)] ]] && gh workflow run z2.yml)', {"z.yml", "z2.yml"}),
+            ('out=$(cat <<""\n)\n\ngh workflow run z3.yml)', {"z3.yml"}),
         ):
             self.assertEqual(upgrade._extract_gh_workflow_run_targets(cmd), expected, msg=cmd)
         # 2. Require `gh` to be the command being executed (ignore args, comments, heredocs, single-quoted substs, query flags).
@@ -185,6 +186,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ secrets.TOKEN }}'}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ always() }}'}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ vars.A[* == 1] }}'}\n    secrets: {dispatch_token: {}}",
+                "lane_profile: {type: string}\n      lane_profile: {type: string}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ vars.a() }}'}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: \"${{ 's'.x }}\"}\n    secrets: {dispatch_token: {}}",
                 "lane_profile: {type: string}\n      flag: {type: boolean, default: '${{ * }}'}\n    secrets: {dispatch_token: {}}",
