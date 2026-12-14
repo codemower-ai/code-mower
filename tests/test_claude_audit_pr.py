@@ -973,7 +973,7 @@ class ClaudeAuditPrTests(unittest.TestCase):
             omitted_sym: list[str] = []
             snap_sym = cap._create_temp_worktree(repo, sym_sha, omitted_out=omitted_sym)
             try:
-                self.assertTrue((snap_sym / "src" / "caller.py").is_file() and not (snap_sym / "src" / "sym.py").exists() and "src/sym.py" in omitted_sym and "CLAUDE.md" in omitted_sym)
+                self.assertTrue((snap_sym / "src" / "caller.py").is_file() and not (snap_sym / "src" / "sym.py").exists() and "src/sym.py (non-regular)" in omitted_sym and "CLAUDE.md (agent-config)" in omitted_sym)
             finally:
                 cap._remove_worktree(repo, snap_sym)
             with self.assertRaises(ValueError):

@@ -161,7 +161,7 @@ class DeltaLiveWiringTests(unittest.TestCase):
                 omitted_out.append("CLAUDE.md")
             return self.repo
         r2_cl_om, s2_cl_om = self._run("claude", self.head2, [{"user": {"login": "claude-audit-bot[bot]"}, "body": r1_cl.comment_body}], _payload(claude_audit_pr.CLAUDE_AUDIT_SCHEMA_ID, "pass", [], summary=f"Verified.\n\n## Prior Blocker Dispositions\nRESOLVED: {fid_cl}\n"), changed_files=("src/app.py", "CLAUDE.md"), dry_run=True, wt_side_effect=_fake_wt)  # type: ignore[attr-defined]
-        self.assertTrue(r2_cl_om.verdict == "PASS" and r2_cl_om.audit_mode == "delta" and "CLAUDE.md" not in seen_req[0] and "### Omitted Read-Only Snapshot Paths" in s2_cl_om[0] and "`CLAUDE.md`" in s2_cl_om[0])  # type: ignore[attr-defined]
+        self.assertTrue(r2_cl_om.verdict == "PASS" and r2_cl_om.audit_mode == "delta" and "CLAUDE.md" not in seen_req[0] and "Trusted snapshot notice: 1 non-regular or agent-config path(s)" in s2_cl_om[0] and "### Omitted Read-Only Snapshot Paths" in s2_cl_om[0] and "`CLAUDE.md`" in s2_cl_om[0])  # type: ignore[attr-defined]
         wt_calls: list[bool] = []
         pr_s = complete_pr({"head": {"sha": self.head2, "ref": "codex/fix"}, "title": "PR"}, number=42, base_sha=self.base_sha)
         pr_e = complete_pr({"head": {"sha": self.head2, "ref": "codex/fix"}, "title": "PR"}, number=42, base_sha=self.base_sha)

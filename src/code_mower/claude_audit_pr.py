@@ -1108,6 +1108,7 @@ def _review_prompt(
     decision_registry_text: str = "",
     delta_context_text: str = "",
     delta_prompt_section: str = "",
+    omitted_snapshot_count: int = 0,
     private_evidence_text: str = "",
     blocker_severities: Optional[Iterable[str]] = None,
 ) -> str:
@@ -1169,10 +1170,15 @@ def _review_prompt(
         )
     if delta_prompt_section.strip():
         delta_begin, delta_end = f"----- BEGIN DELTA FIX-ROUND REVIEW [{nonce}] -----", f"----- END DELTA FIX-ROUND REVIEW [{nonce}] -----"
+        omitted_notice = (
+            f"Trusted snapshot notice: {omitted_snapshot_count} non-regular or agent-config path(s) were intentionally omitted from the read-only snapshot (see `### Omitted Read-Only Snapshot Paths` inside the untrusted data section below); do not treat them as deleted or missing from Git, and do not return verdict \"pass\" (mark `UNVERIFIED: <finding_id>`) if inspecting an omitted path is required to verify a prior blocker or potential regression.\n\n"
+            if omitted_snapshot_count > 0 else "\n"
+        )
         return (
             "You are Claude Audit, an automated code-review lane running a sound delta-only fix-round audit.\n\n"
             f"Do not execute code. Verdict policy: {policy_text}. Verify whether each prior blocking finding is resolved and review ONLY the fix-round delta and affected callers/callees in the read-only PR snapshot for regressions or newly introduced {blocking_slash} defects (anchor every blocking finding to the responsible changed file in the PR diff, naming any affected unchanged callers/callees in `detail`). {advisory_note}\n"
-            f'Required trusted disposition contract: inside the JSON `summary` field, include a Markdown heading `## Prior Blocker Dispositions` followed by one unindented line per prior blocking Finding ID (`RESOLVED: <finding_id>`, `STILL_OPEN: <finding_id>`, or `UNVERIFIED: <finding_id>`). Return verdict "pass" ONLY when every prior blocking Finding ID is marked `RESOLVED: <finding_id>` under `## Prior Blocker Dispositions` and the delta introduces no {blocking_slash} regressions.\n\n'
+            f'Required trusted disposition contract: inside the JSON `summary` field, include a Markdown heading `## Prior Blocker Dispositions` followed by one unindented line per prior blocking Finding ID (`RESOLVED: <finding_id>`, `STILL_OPEN: <finding_id>`, or `UNVERIFIED: <finding_id>`). Return verdict "pass" ONLY when every prior blocking Finding ID is marked `RESOLVED: <finding_id>` under `## Prior Blocker Dispositions` and the delta introduces no {blocking_slash} regressions.\n'
+            f"{omitted_notice}"
             "Independence guard: Claude audit is for non-Claude PRs. The wrapper refuses claude/* branches by default; if this prompt nevertheless describes a Claude-authored PR, report that limitation instead of self-approving.\n\n"
             f"Return only the structured JSON object required by the provided schema.\n{doctrine_block}\n{plan_context_block}\n{decision_registry_block}\n{private_evidence_text}\n\n"
             f"Repository: {repo}\nPull request: #{pr_number}\nTitle: {safe_title}\nHead SHA: {head_sha}\nHead branch: {safe_branch_name}\nBase ref: {base_ref}\n\n"
@@ -1891,7 +1897,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                         if len(omitted_snap_paths) > 20:
                             shown.append(f"- *({len(omitted_snap_paths) - 20} additional omitted path(s))*" )
                         delta_section_text = f"{delta_section_text.rstrip()}\n\n### Omitted Read-Only Snapshot Paths\nThe sanitized read-only PR snapshot intentionally excluded these non-regular or agent-config paths (not missing from Git):\n" + "\n".join(shown) + "\n"
-                    delta_base_prompt = attempt_prompt = _review_prompt(repo=repo, pr_number=pr_number, head_sha=head_sha_start, base_ref=config.base_ref, branch_name=branch_name, title=title, diff_stat=diff_context.stat, diff_text=diff_context.diff, was_truncated=diff_context.was_truncated, diff_diagnostics=diff_context.diagnostics(), review_doctrine=review_doctrine, plan_context_text=plan_text, decision_registry_text=decision_registry_context, delta_context_text="", delta_prompt_section=delta_section_text, private_evidence_text=private_context.text if private_context is not None else "", blocker_severities=effective_blockers)
+                    delta_base_prompt = attempt_prompt = _review_prompt(repo=repo, pr_number=pr_number, head_sha=head_sha_start, base_ref=config.base_ref, branch_name=branch_name, title=title, diff_stat=diff_context.stat, diff_text=diff_context.diff, was_truncated=diff_context.was_truncated, diff_diagnostics=diff_context.diagnostics(), review_doctrine=review_doctrine, plan_context_text=plan_text, decision_registry_text=decision_registry_context, delta_context_text="", delta_prompt_section=delta_section_text, omitted_snapshot_count=len(omitted_snap_paths), private_evidence_text=private_context.text if private_context is not None else "", blocker_severities=effective_blockers)
                     delta_allowed = diff_context.changed_files or tuple(dict.fromkeys((*delta_plan.delta_changed_files, *delta_plan.supplied_context_paths)))
                     t0 = time.time()
                     for attempt in range(1, MAX_CLAUDE_AUDIT_ATTEMPTS + 1):
@@ -1915,10 +1921,14 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                     prior_hard_ids = [f.finding_id for f in delta_plan.prior_findings if f.severity in ("P0", "P1")]
                     disp_missing = (
                         (parsed.verdict == "PASS" and not code_mower_delta_prompt.verify_prior_blocker_dispositions(parsed.summary, [f.finding_id for f in delta_plan.prior_findings]))
-                        or (parsed.verdict == "BLOCKED" and parsed.p0_count == 0 and parsed.p1_count == 0 and prior_hard_ids and not code_mower_delta_prompt.verify_prior_blocker_dispositions(parsed.summary, prior_hard_ids))
+                        or (parsed.verdict == "BLOCKED" and parsed.p0_count == 0 and parsed.p1_count == 0 and prior_hard_ids and not code_mower_delta_prompt.verify_prior_blocker_dispositions(parsed.summary, prior_hard_ids, allow_other_unresolved=True))
                     )
                     if parsed.verdict == "UNKNOWN" or disp_missing:
-                        fb_code, fb_reason = ("DELTA_EXECUTION_FAILED", "delta Claude invocation returned UNKNOWN; re-ran full audit") if parsed.verdict == "UNKNOWN" else ("DELTA_DISPOSITION_INCOMPLETE", "delta review returned PASS without explicit RESOLVED disposition for every prior blocking finding; re-ran full audit")
+                        fb_code, fb_reason = (
+                            ("DELTA_EXECUTION_FAILED", "delta Claude invocation returned UNKNOWN; re-ran full audit")
+                            if parsed.verdict == "UNKNOWN" else
+                            ("DELTA_DISPOSITION_INCOMPLETE", "delta review returned PASS without explicit RESOLVED disposition for every prior blocking finding; re-ran full audit" if parsed.verdict == "PASS" else "delta review returned P2-only BLOCKED without explicit RESOLVED disposition for every prior P0/P1 blocking finding; re-ran full audit")
+                        )
                         print(f"  {fb_reason}; falling back to full Claude review", file=sys.stderr, flush=True)
                         prior_blockers_fallback = prior_blockers_text
                         delta_plan = code_mower_delta_prompt.full_fallback_plan(reason_code=fb_code, reason=fb_reason, lane="claude", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)

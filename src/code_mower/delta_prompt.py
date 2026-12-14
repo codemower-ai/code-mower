@@ -580,7 +580,7 @@ def _extract_comment_finding_details(body: str) -> dict[str, str]:
     return {fid: cleaned for fid, raw in raw_details.items() if (cleaned := sanitize_prior_finding_detail(raw))}
 
 
-def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str]) -> bool:
+def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: Iterable[str], *, allow_other_unresolved: bool = False) -> bool:
     """Return True only when every prior blocking ID has an explicit RESOLVED line inside a Prior Blocker Dispositions heading and none is STILL_OPEN/UNVERIFIED."""
     expected = {fid for fid in prior_finding_ids if isinstance(fid, str) and fid}
     if not isinstance(review_text, str) or not review_text or not expected:
@@ -617,7 +617,7 @@ def verify_prior_blocker_dispositions(review_text: object, prior_finding_ids: It
             resolved.add(fid)
         else:
             unresolved.add(fid)
-    return not unresolved and expected.issubset(resolved)
+    return (not (unresolved & expected) if allow_other_unresolved else not unresolved) and expected.issubset(resolved)
 
 
 def _has_submodule_delta(
@@ -1047,6 +1047,16 @@ _SNAPSHOT_SKIP_FILES = frozenset({"agents.md", "claude.md", "claude.local.md", "
 _SNAPSHOT_SKIP_DIRS = frozenset({".claude", ".mcp", ".gemini", ".agent", ".agents", ".cursor", ".grok", ".codex", ".git"})
 
 
+def _is_case_insensitive_dir(dest_dir: Path) -> bool:
+    probe = dest_dir / ".cm-case-probe-a"
+    try:
+        probe.write_bytes(b"")
+        return (dest_dir / ".cm-case-probe-A").exists()
+    finally:
+        with contextlib.suppress(OSError):
+            probe.unlink()
+
+
 def materialize_readonly_repo_snapshot(repo_root: str | os.PathLike[str], head_sha: str, dest_dir: Path, *, max_bytes: int = 64 * 1024 * 1024, timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, required_paths: Collection[str] = (), omitted_out: list[str] | None = None) -> dict[str, int]:
     """Materialize a sanitized, read-only PR tree snapshot via ls-tree/cat-file and return text line counts."""
     sha_norm = _require_match(head_sha.strip().lower() if isinstance(head_sha, str) else head_sha, delta_envelope.SHA_RE, "invalid snapshot head_sha")
@@ -1057,7 +1067,7 @@ def materialize_readonly_repo_snapshot(repo_root: str | os.PathLike[str], head_s
         raise ValueError("readonly repo snapshot git ls-tree failed") from exc
     if to or tr or rc != 0:
         raise ValueError("readonly repo snapshot ls-tree failed or exceeded size cap")
-    entries, written, seen_dirs = [], 0, {}
+    entries, written, seen_dirs, has_case_dir_variant = [], 0, {}, False
     for rec in raw_tree.split(b"\x00"):
         if not rec:
             continue
@@ -1076,21 +1086,23 @@ def materialize_readonly_repo_snapshot(repo_root: str | os.PathLike[str], head_s
             if rel in req_set:
                 raise ValueError(f"readonly repo snapshot does not support non-regular required path: {rel}")
             if omitted_out is not None:
-                omitted_out.append(rel)
+                omitted_out.append(f"{rel} (non-regular)")
             continue
         if Path(rel).name.lower() in _SNAPSHOT_SKIP_FILES or any(p.lower() in _SNAPSHOT_SKIP_DIRS for p in parts):
             if rel in req_set:
                 raise ValueError(f"readonly repo snapshot cannot include omitted config path: {rel}")
             if omitted_out is not None:
-                omitted_out.append(rel)
+                omitted_out.append(f"{rel} (agent-config)")
             continue
         for i in range(1, len(parts)):
             if seen_dirs.setdefault(tuple(p.casefold() for p in parts[:i]), parts[:i]) != parts[:i]:
-                raise ValueError(f"readonly repo snapshot encountered case-colliding directory: {rel}")
+                has_case_dir_variant = True
         if (written := written + (sz := int(meta[3]))) > max_bytes:
             raise ValueError("readonly repo snapshot exceeded size cap")
         entries.append((meta[2], sz, rel))
     dest_dir.mkdir(parents=True, exist_ok=True)
+    if has_case_dir_variant and _is_case_insensitive_dir(dest_dir):
+        raise ValueError("readonly repo snapshot encountered case-colliding directories on case-insensitive filesystem")
     if not entries:
         return {}
     rem = deadline - time.monotonic()
