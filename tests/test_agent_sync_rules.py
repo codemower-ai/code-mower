@@ -45,7 +45,7 @@ class AgentSyncRulesTests(unittest.TestCase):
             self.assertEqual((agent_sync_rules.run_sync_rules(tools="antigravity", env={"HOME": str(home)}, home=home, cwd=home)[1], "trigger: always_on\n" in agy_md.read_text(encoding="utf-8")), (0, True))
             (home / ".codex/AGENTS.override.md").write_text("# Override\n", encoding="utf-8")
             with mock.patch.object(agent_sync_rules.sys, "platform", "win32"):
-                self.assertEqual(agent_sync_rules.run_sync_rules(tools="codex", env={"HOME": str(home)}, home=home, cwd=home)[1], 0)
+                self.assertEqual(agent_sync_rules.run_sync_rules(tools="codex", env={"HOME": str(home.resolve())}, home=home.resolve(), cwd=home.resolve())[1], 0)
             self.assertTrue("<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->" in (home / ".codex/AGENTS.override.md").read_text(encoding="utf-8") and claude_md.read_text(encoding="utf-8").startswith("# My Claude Notes\nKeep this untouched.\n\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\n") and x_raw.startswith("Header\r\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\r\n") and x_raw.endswith("<!-- END CODE_MOWER_GLOBAL_RULES -->\r\nFooter\r\n") and "OLD_BLOCK" not in x_raw)
             claude_md.write_bytes(claude_md.read_bytes().rstrip(b"\n"))
             self.assertIn("Line-ending or trailing-newline", agent_sync_rules.run_sync_rules(tools="claude", dry_run=True, env={"HOME": str(home)}, home=home, cwd=home)[0]["results"][0]["diff"])
@@ -98,15 +98,15 @@ class AgentSyncRulesTests(unittest.TestCase):
             (root / "cfg/agent-rules-state.json").write_text("{bad json", encoding="utf-8")
             rc_st, out_st, _ = _run_cli(["--tools", "muse", "--json"], env=env)
             self.assertEqual((_run_cli(["--tools", "antigravity", "--json"], env=env)[0], rc_st, json.loads(out_st)["error_code"]), (0, 2, "INVALID_STATE"))
-            with agent_sync_rules._pinned_dir(root, home / ".claude", create=False, dir_mode=0o755, label="test") as dfd:
+            with agent_sync_rules._pinned_dir(home / ".claude", create=False, dir_mode=0o755, label="test") as dfd:
                 self.assertTrue(dfd is None if agent_sync_rules.sys.platform == "win32" else isinstance(dfd, int))
             (home / ".claude/CLAUDE.md").unlink() or (home / ".claude/CLAUDE.md").write_text("v1\n", encoding="utf-8")
             orig_write = agent_sync_rules._atomic_write_text
-            with mock.patch.object(agent_sync_rules, "_atomic_write_text", side_effect=lambda r, t, c, **kw: (t.write_text("race\n", encoding="utf-8"), orig_write(r, t, c, **kw))[1]), self.assertRaises(agent_sync_rules.AgentSyncError) as ce:
+            with mock.patch.object(agent_sync_rules, "_atomic_write_text", side_effect=lambda t, c, **kw: (t.write_text("race\n", encoding="utf-8"), orig_write(t, c, **kw))[1]), self.assertRaises(agent_sync_rules.AgentSyncError) as ce:
                 agent_sync_rules.run_sync_rules(tools="claude", env=env, home=home, cwd=home)
             self.assertEqual((ce.exception.code, (home / ".claude/CLAUDE.md").read_text(encoding="utf-8")), ("CONCURRENT_MODIFICATION", "race\n"))
             (st_file := root / "cfg/agent-rules-state.json").unlink()
-            [agent_sync_rules._persist_hosted_updates(root / "cfg", st_file, upd) for upd in ({"muse": "aaa"}, {"grok-bot": "bbb"})]
+            [agent_sync_rules._persist_hosted_updates(st_file, upd) for upd in ({"muse": "aaa"}, {"grok-bot": "bbb"})]
             self.assertEqual(json.loads(st_file.read_text(encoding="utf-8"))["hosted_hashes"], {"grok-bot": "bbb", "muse": "aaa"})
             st_file.unlink()
             with mock.patch.object(agent_sync_rules, "_persist_hosted_updates", side_effect=agent_sync_rules.AgentSyncError("FS_ERROR", "disk full")):
@@ -121,4 +121,9 @@ class AgentSyncRulesTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as help_exc, redirect_stdout(StringIO()):
                 cli.main(["agent", "sync-rules", "--help"])
             (root / "real-dir/sub").mkdir(parents=True) or (root / "link-anc").symlink_to(root / "real-dir")
-            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code, agent_sync_rules.resolve_state_path(env={"HOME": str(home), "XDG_CONFIG_HOME": "rel/xdg"}), json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": "rel/cfg"})[1])["error_code"], json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": str(root / "link-anc/sub/cfg")})[1])["error_code"], _run_cli(["--tools", "antigravity", "--json"], env={"HOME": str(home), "CODEX_HOME": "rel/codex"})[0]), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", 0, True, True, 0, home / ".config/code-mower/agent-rules-state.json", "CONFIG_ERROR", "UNSAFE_PATH", 0))
+            (so := root / "so").joinpath("sub").mkdir(parents=True) or (so.chmod(0o111) if agent_sync_rules.sys.platform != "win32" else None)
+            try:
+                so_rc = _run_cli(["--tools", "claude,grok-bot", "--json"], env={"HOME": str(home), "CLAUDE_CONFIG_DIR": str(so / "sub/claude"), "CODE_MOWER_CONFIG_DIR": str(so / "sub/cfg")})[0]
+            finally:
+                so.chmod(0o700) if agent_sync_rules.sys.platform != "win32" else None
+            self.assertEqual((rc_jerr, (jerr := json.loads(out_jerr))["schema"], jerr["ok"], jerr["error_code"], rc_txt, "Grok Bot" in txt, "CODE_MOWER_BUILDER:grok-bot" in txt, help_exc.exception.code, agent_sync_rules.resolve_state_path(env={"HOME": str(home), "XDG_CONFIG_HOME": "rel/xdg"}), json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": "rel/cfg"})[1])["error_code"], json.loads(_run_cli(["--tools", "grok-bot", "--json"], env={"HOME": str(home), "CODE_MOWER_CONFIG_DIR": str(root / "link-anc/sub/cfg")})[1])["error_code"], json.loads(_run_cli(["--tools", "antigravity", "--json"], env={"HOME": str(root / "link-anc/sub/home")})[1])["error_code"], _run_cli(["--tools", "antigravity", "--json"], env={"HOME": str(home), "CODEX_HOME": "rel/codex"})[0], so_rc, (so / "sub/claude/CLAUDE.md").is_file()), (2, agent_sync_rules.SYNC_RULES_SCHEMA, False, "FS_ERROR", 0, True, True, 0, home / ".config/code-mower/agent-rules-state.json", "CONFIG_ERROR", "UNSAFE_PATH", "UNSAFE_PATH", 0, 0, True))
