@@ -61,10 +61,12 @@ def _resolve_state_location(*, env: Mapping[str, str], home: Path) -> Path:
     return (_expand_env_dir(raw, home) / "code-mower" / STATE_FILENAME) if ((raw := str(env.get("XDG_CONFIG_HOME") or "").strip()) and (raw == "~" or raw.startswith(("~/", "~\\")) or Path(raw).is_absolute())) else (home / ".config/code-mower" / STATE_FILENAME)
 def resolve_state_path(*, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
     return _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))
+def _dir_nodes(d: Path) -> list[Path]:
+    return [Path(d.anchor).joinpath(*rel[:i]) for i in range(1, len(rel) + 1)] if (rel := d.relative_to(Path(d.anchor)).parts if d.is_relative_to(Path(d.anchor)) else ()) else [d]
 def _inspect_dir_chain(directory: Path, *, label: str) -> bool:
     if ".." in (d := _norm_sys_root(directory)).parts:
         raise AgentSyncError("UNSAFE_PATH", f"invalid directory for {label}")
-    for node in ([Path(d.anchor).joinpath(*rel[:i]) for i in range(1, len(rel) + 1)] if (rel := d.relative_to(Path(d.anchor)).parts if d.is_relative_to(Path(d.anchor)) else ()) else [d]):
+    for node in _dir_nodes(d):
         if (st := _lstat_or_none(node)) is None:
             return False
         if (is_link := stat.S_ISLNK(st.st_mode) or os.path.isjunction(node)) or not stat.S_ISDIR(st.st_mode):
@@ -76,19 +78,21 @@ def _inspect_path_under(target: Path, *, max_bytes: int, label: str) -> os.stat_
     if stat.S_ISLNK(st.st_mode) or os.path.isjunction(target) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
         raise AgentSyncError("FILE_TOO_LARGE" if (not stat.S_ISLNK(st.st_mode) and not os.path.isjunction(target) and stat.S_ISREG(st.st_mode)) else "UNSAFE_PATH", f"invalid target file for {label}")
     return st
+def _win_k32() -> tuple[Any, Any, int]:
+    import ctypes
+    if (windll := getattr(ctypes, "windll", None)) is None:
+        return ctypes, None, -1
+    k32 = windll.kernel32
+    k32.CreateFileW.restype, k32.CreateFileW.argtypes, k32.CloseHandle.argtypes, k32.GetFileInformationByHandle.argtypes, k32.SetFileInformationByHandle.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p], [ctypes.c_void_p], [ctypes.c_void_p, ctypes.c_void_p], [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
+    return ctypes, k32, ctypes.c_void_p(-1).value
 @contextmanager
 def _pinned_dir(directory: Path, *, create: bool, dir_mode: int, label: str) -> Iterator[int | None]:
     if ".." in (d := _norm_sys_root(directory)).parts:
         raise AgentSyncError("UNSAFE_PATH", f"invalid directory for {label}")
     if sys.platform == "win32" or not hasattr(os, "O_DIRECTORY") or os.open not in os.supports_dir_fd or os.rename not in os.supports_dir_fd:
-        anc, handles, k32, invalid_h = Path(d.anchor), [], None, -1
-        if sys.platform == "win32":
-            import ctypes
-            if (windll := getattr(ctypes, "windll", None)) is not None:
-                k32, invalid_h = windll.kernel32, ctypes.c_void_p(-1).value
-                k32.CreateFileW.restype, k32.CreateFileW.argtypes, k32.CloseHandle.argtypes, k32.GetFileInformationByHandle.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p], [ctypes.c_void_p], [ctypes.c_void_p, ctypes.c_void_p]
+        handles, (ctypes_mod, k32, invalid_h) = [], (_win_k32() if sys.platform == "win32" else (None, None, -1))
         try:
-            for node in ([anc.joinpath(*rel[:i]) for i in range(1, len(rel) + 1)] if (rel := d.relative_to(anc).parts if d.is_relative_to(anc) else ()) else [d]):
+            for node in _dir_nodes(d):
                 if (st := _lstat_or_none(node)) is None:
                     if not create:
                         raise AgentSyncError("FS_ERROR", f"invalid directory for {label}")
@@ -99,10 +103,7 @@ def _pinned_dir(directory: Path, *, create: bool, dir_mode: int, label: str) -> 
                         raise AgentSyncError("FS_ERROR", f"invalid directory for {label}") from exc
                     st = _lstat_or_none(node)
                 if k32 is not None:
-                    if (h := k32.CreateFileW(str(node), 0x81, 0x03, None, 3, 0x02200000, None)) in (None, 0, invalid_h):
-                        raise AgentSyncError("FS_ERROR", f"invalid directory for {label}")
-                    handles.append(h)
-                    if not k32.GetFileInformationByHandle(h, ctypes.byref(info := (ctypes.c_uint32 * 13)())):
+                    if (h := k32.CreateFileW(str(node), 0x81, 0x03, None, 3, 0x02200000, None)) in (None, 0, invalid_h) or (handles.append(h) or not k32.GetFileInformationByHandle(h, ctypes_mod.byref(info := (ctypes_mod.c_uint32 * 13)()))):
                         raise AgentSyncError("FS_ERROR", f"invalid directory for {label}")
                     if (info[0] & 0x400) or not (info[0] & 0x10):
                         raise AgentSyncError("UNSAFE_PATH" if (info[0] & 0x400) else "CONFIG_ERROR", f"invalid directory for {label}")
@@ -148,21 +149,17 @@ def _read_pinned(target: Path, *, max_bytes: int, label: str) -> tuple[os.stat_r
     if _inspect_path_under(target, max_bytes=max_bytes, label=label) is None:
         return None, None
     try:
-        with _pinned_dir(target.parent, create=False, dir_mode=0o755, label=label) as dir_fd:
-            ref, dfd = (target.name, {"dir_fd": dir_fd}) if dir_fd is not None else (str(target), {})
-            with os.fdopen(os.open(ref, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), **dfd), "rb") as fh:
-                st = os.fstat(fh.fileno())
-                if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes or len(data := fh.read(max_bytes + 1)) > max_bytes:
-                    raise AgentSyncError("FILE_TOO_LARGE" if stat.S_ISREG(st.st_mode) else "UNSAFE_PATH", f"invalid target file for {label}")
-                return st, data
+        with _pinned_dir(target.parent, create=False, dir_mode=0o755, label=label) as dir_fd, os.fdopen(os.open(target.name if dir_fd is not None else str(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), **({"dir_fd": dir_fd} if dir_fd is not None else {})), "rb") as fh:
+            if not stat.S_ISREG((st := os.fstat(fh.fileno())).st_mode) or st.st_size > max_bytes or len(data := fh.read(max_bytes + 1)) > max_bytes:
+                raise AgentSyncError("FILE_TOO_LARGE" if stat.S_ISREG(st.st_mode) else "UNSAFE_PATH", f"invalid target file for {label}")
+            return st, data
     except OSError as exc:
         raise AgentSyncError("UNSAFE_PATH" if exc.errno == errno.ELOOP else "FS_ERROR", f"unable to read {label}") from exc
 @contextmanager
 def _sync_lock(lock_path: Path, *, readonly: bool = False) -> Iterator[None]:
     _inspect_path_under(lock_path, max_bytes=4096, label=LOCK_FILENAME)
     if readonly and (sys.platform == "win32" or file_locks.fcntl is None):
-        yield
-        return
+        return (yield)
     with ExitStack() as stack:
         try:
             dir_fd = stack.enter_context(_pinned_dir(lock_path.parent, create=not readonly, dir_mode=0o700, label=LOCK_FILENAME))
@@ -182,8 +179,7 @@ def _sync_lock(lock_path: Path, *, readonly: bool = False) -> Iterator[None]:
                 stack.enter_context(file_locks.exclusive_handle_lock(fh, timeout_seconds=LOCK_TIMEOUT_SECONDS))
         except (file_locks.FileLockError, OSError) as exc:
             if readonly and isinstance(exc, (FileNotFoundError, PermissionError)):
-                yield
-                return
+                return (yield)
             raise AgentSyncError("LOCK_TIMEOUT" if isinstance(exc, file_locks.FileLockError) else "FS_ERROR", f"unable to lock {LOCK_FILENAME}") from exc
         yield
 def _fp(st: os.stat_result) -> tuple[int, int, int, int]:
@@ -194,6 +190,26 @@ def _safe_unlink(ref: str, dfd: dict[str, int]) -> None:
 def _write_fd(fd: int, data: bytes, mode: int, chmod_path: str | None = None) -> None:
     with os.fdopen(fd, "wb") as fh:
         (os.fchmod(fh.fileno(), mode) if hasattr(os, "fchmod") else (os.chmod(chmod_path, mode) if chmod_path else None)), fh.write(data), fh.flush(), os.fsync(fh.fileno())
+def _rename_noreplace(tmp_ref: str, tgt_ref: str, dir_fd: int | None) -> None:
+    if sys.platform == "win32":
+        return os.rename(tmp_ref, tgt_ref)
+    import ctypes
+    lib, sym, flag = (("libSystem.B.dylib", "renameatx_np", 4) if sys.platform == "darwin" else ((None, "renameat2", 1) if sys.platform.startswith("linux") else (None, "", 0)))
+    if not sym or dir_fd is None or not hasattr(cdll := ctypes.CDLL(lib, use_errno=True), sym):
+        raise OSError(errno.ENOTSUP, "atomic no-clobber rename unavailable")
+    (fn := getattr(cdll, sym)).argtypes, fn.restype = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
+    if fn(dir_fd, os.fsencode(tmp_ref), dir_fd, os.fsencode(tgt_ref), flag) != 0:
+        raise (FileExistsError if (err := ctypes.get_errno()) == errno.EEXIST else OSError)(err, os.strerror(err), tgt_ref)
+def _win_replace_posix(ctypes_mod: Any, k32: Any, invalid_h: int, tmp_ref: str, tgt_ref: str) -> None:
+    class _RI(ctypes_mod.Structure):
+        _fields_ = [("Flags", ctypes_mod.c_uint32), ("RootDirectory", ctypes_mod.c_void_p), ("FileNameLength", ctypes_mod.c_uint32), ("FileName", ctypes_mod.c_wchar * (len(tgt_ref) + 1))]
+    if (ht := k32.CreateFileW(tmp_ref, 0x10000, 0x07, None, 3, 0, None)) in (None, 0, invalid_h):
+        raise OSError(errno.EACCES, "unable to open temp file for rename", tmp_ref)
+    try:
+        if not k32.SetFileInformationByHandle(ht, 22, ctypes_mod.byref(ri := _RI(0x03, None, len(tgt_ref.encode("utf-16-le")), tgt_ref)), ctypes_mod.sizeof(ri)):
+            raise OSError(errno.EACCES, "atomic replace failed", tgt_ref)
+    finally:
+        k32.CloseHandle(ht)
 def _atomic_write_text(target: Path, content: str, *, default_mode: int, dir_mode: int = 0o755, label: str, max_bytes: int, expected_fp: tuple[int, int, int, int] | None = None, expected_bytes: bytes | None = None, check_concurrent: bool = False, before_replace: Callable[[], None] | None = None) -> None:
     if len(encoded := content.encode("utf-8")) > max_bytes:
         raise AgentSyncError("FILE_TOO_LARGE", f"rendered content exceeds size limit for {label}")
@@ -212,31 +228,31 @@ def _atomic_write_text(target: Path, content: str, *, default_mode: int, dir_mod
             tmp_ref = cand_tmp
             _write_fd(fd, encoded, mode, None if dir_fd is not None else cand_tmp)
             if check_concurrent and expected_fp is not None:
-                with os.fdopen(os.open(tgt_ref, os.O_RDWR | nofollow | getattr(os, "O_NONBLOCK", 0), **dfd), "r+b") as lock_fh, file_locks.exclusive_handle_lock(lock_fh, timeout_seconds=LOCK_TIMEOUT_SECONDS):
+                (ctypes_mod, k32, invalid_h), msvcrt_mod = (_win_k32() if sys.platform == "win32" else (None, None, -1)), None
+                if sys.platform == "win32":
+                    with suppress(ImportError):
+                        import msvcrt as msvcrt_mod  # type: ignore[import-not-found]
+                if sys.platform == "win32" and k32 is not None and msvcrt_mod is not None:
+                    if (ht := k32.CreateFileW(tgt_ref, 0x80000000, 0x05, None, 3, 0x00200000, None)) in (None, 0, invalid_h):
+                        raise (FileNotFoundError if k32.GetLastError() == 2 else file_locks.FileLockError)("unable to lock target")
+                    lock_ctx, lk_mgr = os.fdopen(msvcrt_mod.open_osfhandle(ht, os.O_RDONLY), "rb"), nullcontext()
+                else:
+                    lock_ctx, lk_mgr = (lf := os.fdopen(os.open(tgt_ref, os.O_RDWR | nofollow | getattr(os, "O_NONBLOCK", 0), **dfd), "r+b")), file_locks.exclusive_handle_lock(lf, timeout_seconds=LOCK_TIMEOUT_SECONDS)
+                with lock_ctx as lock_fh, lk_mgr:
                     cur_st, fd_st = os.lstat(tgt_ref, **dfd), os.fstat(lock_fh.fileno())
                     if stat.S_ISLNK(cur_st.st_mode) or not stat.S_ISREG(cur_st.st_mode):
                         raise AgentSyncError("UNSAFE_PATH", f"invalid target file for {label}")
                     if _fp(cur_st) != expected_fp or (fd_st.st_dev, fd_st.st_ino) != (cur_st.st_dev, cur_st.st_ino) or (expected_bytes is not None and lock_fh.read() != expected_bytes):
                         raise AgentSyncError("CONCURRENT_MODIFICATION", f"target modified concurrently during sync for {label}; rerun safely")
-                    if sys.platform != "win32":
-                        os.replace(tmp_ref, tgt_ref, **sdfd)
-                    else:
-                        lock_fh.seek(0), lock_fh.write(encoded), lock_fh.truncate(), lock_fh.flush(), os.fsync(lock_fh.fileno())
-                _safe_unlink(tmp_ref, dfd) if sys.platform == "win32" else None
+                    _win_replace_posix(ctypes_mod, k32, invalid_h, tmp_ref, tgt_ref) if (sys.platform == "win32" and k32 is not None) else os.replace(tmp_ref, tgt_ref, **sdfd)
             elif check_concurrent:
                 _pin_check()
                 try:
-                    os.link(tmp_ref, tgt_ref, **sdfd)
-                    _safe_unlink(tmp_ref, dfd)
-                except OSError as exc:
-                    if isinstance(exc, FileExistsError):
-                        raise
-                    try:
-                        os.lstat(tgt_ref, **dfd)
-                    except FileNotFoundError:
-                        os.replace(tmp_ref, tgt_ref, **sdfd)
-                    else:
-                        raise FileExistsError(tgt_ref) from None
+                    os.link(tmp_ref, tgt_ref, **sdfd), _safe_unlink(tmp_ref, dfd)
+                except FileExistsError:
+                    raise
+                except OSError:
+                    _rename_noreplace(tmp_ref, tgt_ref, dir_fd)
             else:
                 if before_replace is not None:
                     in_cb = True
@@ -337,8 +353,7 @@ def _persist_hosted_updates(state_path: Path, updates: Mapping[str, str], *, bef
         return False, {}
     with (nullcontext() if _locked else _sync_lock(state_path.parent / LOCK_FILENAME)):
         prev = _read_hosted_state(state_path) if (existed := _inspect_path_under(state_path, max_bytes=MAX_STATE_BYTES, label=STATE_FILENAME) is not None) else {}
-        _write_state_json(state_path, {**prev, **updates}, before_replace=before_commit)
-        return existed, prev
+        return (_write_state_json(state_path, {**prev, **updates}, before_replace=before_commit), existed, prev)[1:]
 def _rollback_hosted_state(state_path: Path, existed: bool, prev: Mapping[str, str], written: Mapping[str, str], *, _locked: bool = False) -> None:
     with (nullcontext() if _locked else _sync_lock(state_path.parent / LOCK_FILENAME)):
         cur = _read_hosted_state(state_path)
@@ -407,29 +422,20 @@ def run_sync_rules(*, tools: Sequence[str] | str | None = None, dry_run: bool = 
                 has_user_grok, explicit_grok = _inspect_dir_chain(user_grok := resolved_home / ".grok", label="grok-build"), "grok-build" in explicit_raw
                 _add_local(spec, "user", user_grok / "RULES.md") if (has_user_grok or explicit_grok) else results.append(_skip_entry(spec, "user", user_grok / "RULES.md", status="skipped", reason="config_dir_missing"))
                 if os.path.abspath(str(project_root)) != os.path.abspath(str(resolved_home)):
-                    if _inspect_dir_chain(project_root / ".grok", label="grok-build:project"):
-                        _add_local(spec, "project", project_root / ".grok/RULES.md")
-                    elif _inspect_dir_chain(project_root / ".cursor", label="grok-build:project-legacy"):
-                        _add_local(spec, "project_legacy", project_root / ".cursor" / ("RULES.md" if (_lstat_or_none(project_root / ".cursor/AGENT.md") is None and _lstat_or_none(project_root / ".cursor/RULES.md") is not None) else "AGENT.md"))
-                if not has_user_grok and not explicit_grok:
-                    results.append(_process_hosted(tool_id="grok-build", state_key="cursor-ui", display_name="Grok Build (formerly Cursor) — Legacy Cursor User Rules UI", snippet=render_evergreen_rules(spec, hosted_heading="Code Mower Global Builder Rules (Grok Build / Legacy Cursor User Rules)"), hosted_hashes=_load_hosted(), pending_updates=pending_updates, print_hosted=print_hosted, dry_run=dry_run, check=check))
+                    _add_local(spec, "project", project_root / ".grok/RULES.md") if _inspect_dir_chain(project_root / ".grok", label="grok-build:project") else (_add_local(spec, "project_legacy", project_root / ".cursor" / ("RULES.md" if (_lstat_or_none(project_root / ".cursor/AGENT.md") is None and _lstat_or_none(project_root / ".cursor/RULES.md") is not None) else "AGENT.md")) if _inspect_dir_chain(project_root / ".cursor", label="grok-build:project-legacy") else None)
+                results.append(_process_hosted(tool_id="grok-build", state_key="cursor-ui", display_name="Grok Build (formerly Cursor) — Legacy Cursor User Rules UI", snippet=render_evergreen_rules(spec, hosted_heading="Code Mower Global Builder Rules (Grok Build / Legacy Cursor User Rules)"), hosted_hashes=_load_hosted(), pending_updates=pending_updates, print_hosted=print_hosted, dry_run=dry_run, check=check)) if (not has_user_grok and not explicit_grok) else None
         if not dry_run and not check and not blocked_explicit:
-            if write_jobs:
-                _ensure_lock()
-                for target, desired, label, fp, existing_bytes in write_jobs:
-                    _atomic_write_text(target, desired, default_mode=0o644, label=label, max_bytes=MAX_RULE_BYTES, expected_fp=fp, expected_bytes=existing_bytes, check_concurrent=True)
+            (_ensure_lock(), [_atomic_write_text(t, d, default_mode=0o644, label=lb, max_bytes=MAX_RULE_BYTES, expected_fp=fp, expected_bytes=eb, check_concurrent=True) for t, d, lb, fp, eb in write_jobs]) if write_jobs else None
             (_pending_out.update(pending_updates) if _pending_out is not None else _persist_hosted_updates(state_path, pending_updates, _locked=locked)) if pending_updates else None
     rc = EXIT_ERROR if blocked_explicit else (EXIT_DRIFT if (check and drifted_count > 0) else EXIT_OK)
     return {"schema": SYNC_RULES_SCHEMA, "ok": rc == EXIT_OK, "dry_run": dry_run, "check": check, "force": force, "audit_runner_detected": bool(audit_reasons), "audit_runner_reasons": audit_reasons, "state_path": str(state_path), "drifted_count": drifted_count, "results": results}, rc
 def render_sync_summary(payload: Mapping[str, Any]) -> str:
     lines = [f"Notice: self-hosted audit runner detected ({', '.join(payload['audit_runner_reasons'])}); {'overridden via --force' if payload.get('force') else 'guard active (pass --force to override)'}."] if payload.get("audit_runner_detected") else []
     for item in payload.get("results", []):
-        detail = f" ({item['reason']})" if item.get("reason") else ""
-        lines.extend([f"[{item['status']}] {item['display_name']} ({item['scope']}): {item['path']}{detail}", *([item["diff"].rstrip("\n")] if item.get("diff") else [])] if item["kind"] == "local" else [f"[{item['status']}] {item['display_name']} (hosted{(', sha256=' + item['sha256'][:12]) if item.get('sha256') else ''}){detail}", *([f"--- Copy into {item['display_name']} ---", item["snippet"].rstrip("\n"), "--- End snippet ---"] if (item.get("printed") and item.get("snippet")) else [])])
+        lines.extend([f"[{item['status']}] {item['display_name']} ({item['scope']}): {item['path']}{(' (' + item['reason'] + ')') if item.get('reason') else ''}", *([item["diff"].rstrip("\n")] if item.get("diff") else [])] if item["kind"] == "local" else [f"[{item['status']}] {item['display_name']} (hosted{(', sha256=' + item['sha256'][:12]) if item.get('sha256') else ''}){(' (' + item['reason'] + ')') if item.get('reason') else ''}", *([f"--- Copy into {item['display_name']} ---", item["snippet"].rstrip("\n"), "--- End snippet ---"] if (item.get("printed") and item.get("snippet")) else [])])
     return "\n".join(lines) + ("\n" if lines else "")
 def add_sync_rules_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--tools", action="append", default=None, help="Comma-separated tools (antigravity,claude,codex,grok-build,cursor,grok-bot,muse).")
-    [parser.add_argument(flag, action="store_true", help=help_txt) for flag, help_txt in (("--dry-run", "Print unified diffs without modifying files or state."), ("--check", "Exit non-zero if any managed local rule file has drifted."), ("--json", "Emit structured JSON output."), ("--print-hosted", "Print copy-paste snippets for hosted/GUI tools even if unchanged."), ("--force", "Override the headless audit-runner safety guard for Claude/Codex."))]
+    parser.add_argument("--tools", action="append", default=None, help="Comma-separated tools (antigravity,claude,codex,grok-build,cursor,grok-bot,muse)."), [parser.add_argument(flag, action="store_true", help=help_txt) for flag, help_txt in (("--dry-run", "Print unified diffs without modifying files or state."), ("--check", "Exit non-zero if any managed local rule file has drifted."), ("--json", "Emit structured JSON output."), ("--print-hosted", "Print copy-paste snippets for hosted/GUI tools even if unchanged."), ("--force", "Override the headless audit-runner safety guard for Claude/Codex."))]
 def run_sync_rules_cli(args: argparse.Namespace, *, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> int:
     pending, emitted, sp = {}, [False], _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))
     with ExitStack() as lock_stack:
@@ -441,17 +447,13 @@ def run_sync_rules_cli(args: argparse.Namespace, *, env: Mapping[str, str] | Non
             except AgentSyncError as exc:
                 payload, rc = {**payload, "ok": False, "error_code": exc.code, "message": exc.message}, EXIT_ERROR
             try:
-                print(json.dumps(payload, indent=2, sort_keys=True), flush=True)
+                return (print(json.dumps(payload, indent=2, sort_keys=True), flush=True), rc)[1]
             except BaseException:
                 with suppress(AgentSyncError):
                     _rollback_hosted_state(sp, existed, prev, pending, _locked=True) if persisted else None
                 raise
-            return rc
         emit_text = lambda: (emitted.__setitem__(0, True), print(render_sync_summary(payload), end="", flush=True))  # noqa: E731
         try:
-            _persist_hosted_updates(sp, pending, before_commit=emit_text, _locked=True) if pending else emit_text()
+            return (_persist_hosted_updates(sp, pending, before_commit=emit_text, _locked=True) if pending else emit_text(), rc)[1]
         except AgentSyncError as exc:
-            emit_text() if not emitted[0] else None
-            print(f"agent error [{exc.code}]: {exc.message}", file=sys.stderr)
-            return EXIT_ERROR
-        return rc
+            return (emit_text() if not emitted[0] else None, print(f"agent error [{exc.code}]: {exc.message}", file=sys.stderr), EXIT_ERROR)[2]
