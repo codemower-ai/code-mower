@@ -68,6 +68,7 @@ builder_identity:
     builder:antigravity: antigravity
     builder:gitar: gitar
     builder:grok-bot: cursor
+    builder:grok-build: cursor
     builder:muse: muse
   authors:
     chatgpt-codex-connector[bot]: codex
@@ -76,8 +77,10 @@ builder_identity:
     devin-ai-integration: devin
     devin-ai-integration[bot]: devin
     grok-bot[bot]: cursor
+    grok-build[bot]: cursor
   branch_prefixes:
     cursor/: cursor
+    grok-build/: cursor
     devin/: devin
     antigravity/: antigravity
   fix_round_mentions:
@@ -89,6 +92,7 @@ builder_identity:
     CODE_MOWER_BUILDER:devin: devin
     CODE_MOWER_BUILDER:antigravity: antigravity
     CODE_MOWER_BUILDER:grok-bot: cursor
+    CODE_MOWER_BUILDER:grok-build: cursor
     CODE_MOWER_BUILDER:muse: muse
 
 lanes:

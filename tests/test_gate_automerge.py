@@ -388,7 +388,7 @@ class GateAutomergeBehaviorTests(unittest.TestCase):
             self.assertLess(disable_idx, status_idx, calls)
             self.assertIn("state=success", calls[status_idx], calls)
 
-            # 2. Failed --disable-auto fails closed: NEVER publishes state=success.
+            # 2. Failed --disable-auto fails closed with actionable status: NEVER publishes state=success.
             order_log.unlink(missing_ok=True)
             env["FAKE_REVOKE_SCENARIO"] = "disable-error"
             proc_fail = subprocess.run(
@@ -403,7 +403,15 @@ class GateAutomergeBehaviorTests(unittest.TestCase):
             fail_status = next(c for c in fail_calls if f"statuses/{HEAD_SHA}" in c)
             self.assertIn("state=failure", fail_status, fail_calls)
             self.assertNotIn("state=success", fail_status, fail_calls)
-            self.assertIn("Failed to revoke queued auto-merge", fail_status, fail_calls)
+            self.assertIn("Auto-merge requires label code-mower:auto-merge", fail_status, fail_calls)
+            # 2b. Unset CODE_MOWER_GATE_AUTOMERGE_TOKEN holds pending (never red on green PR, never downgrades failure).
+            for cur_state, want_state, want_desc in (("success", "state=pending", "Auto-merge requires label code-mower:auto-merge"), ("failure", "state=failure", "blocked audit: Codex")):
+                order_log.unlink(missing_ok=True)
+                no_tok_script = script.replace('CODE_MOWER_GATE_AUTOMERGE_TOKEN="merge-token"', 'CODE_MOWER_GATE_AUTOMERGE_TOKEN=""').replace('gate_state="success"', f'gate_state="{cur_state}"').replace('gate_description="Code Mower merge gate passed"', f'gate_description="{want_desc}"')
+                proc_nt = subprocess.run(["bash", "-c", no_tok_script], env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(proc_nt.returncode, 0, proc_nt.stdout + proc_nt.stderr)
+                nt_status = next(c for c in order_log.read_text(encoding="utf-8").splitlines() if f"statuses/{HEAD_SHA}" in c)
+                self.assertTrue(want_state in nt_status and want_desc in nt_status, nt_status)
 
             # 3. Failed label verification while auto_merge is queued also fails closed.
             order_log.unlink(missing_ok=True)
