@@ -1199,8 +1199,9 @@ class BackgroundPollStatus:
                 return self._last_sweep_status, 0
             self._last_error_at, self._last_error_type, self._last_error_is_rate_limit = now, "PartialSweepError", any_rate_limited
             self._consecutive_failures += 1
-            self._last_sweep_status = "partial" if (ok_count > 0 or partial_deferred_count > 0) else "error"
-            self._last_success_at = now if (ok_count > 0 or partial_deferred_count > 0) else self._last_success_at
+            has_progress = reconciled_pr_count > 0
+            self._last_sweep_status = "partial" if has_progress else "error"
+            self._last_success_at = now if has_progress else self._last_success_at
             return self._last_sweep_status, self._consecutive_failures
 
     def to_dict(self, *, include_repositories: bool = False) -> dict[str, Any]:

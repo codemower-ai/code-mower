@@ -9165,6 +9165,16 @@ class CliServerAndPackagingTests(unittest.TestCase):
             self.assertEqual(body_pd["repositories"][github_app_cli.repo_health_key("acme/ok-repo")]["last_error"], "deferred_rate_limit")
             self.assertTrue(poll_status.is_healthy)
             self.assertFalse(poll_status.is_degraded)
+            # Empty 0-PR repo alongside failed repo work must NOT mask readiness as 200.
+            all_failed_report = PollSweepReport(
+                schema="code_mower.githubAppPollSweep.v1", profile="shadow", observed_at="2026-12-14T00:00:00Z", halted=False,
+                repositories=(
+                    RepoPollResult(repo="acme/empty-repo", status="reconciled", not_modified=False, etag=None, open_pr_count=0, pr_results=()),
+                    RepoPollResult(repo="acme/bad-repo", status="error", not_modified=False, etag=None, open_pr_count=0, error="HTTP 502"),
+                ),
+            )
+            poll_status.record_sweep_report(all_failed_report)
+            self.assertEqual((_get("/readyz")[0], _get("/readyz")[1]["poll_loop"]["last_sweep_status"]), (503, "error"))
             # Revocation halt flips /livez, /healthz, /readyz to 503.
             prov.record_auth_failure(403, endpoint="/app/installations/789012/access_tokens")
             self.assertEqual(_get("/livez")[0], 503)
@@ -9229,15 +9239,17 @@ class CliServerAndPackagingTests(unittest.TestCase):
             {"name": n, "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}, "check_suite": {"id": 7770}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}
             for n in ("clear-stale", "clear-stale-on-push", "audit-label-cleanup", "gate-health", "antigravity-shadow", "prepare shadow audit", "shadow audit (antigravity)", "code-mower-agent-pr-labeler", "codex-clear-stale", "publish Code Mower gate status")
         ]
-        server.set_checks("acme/widget", SHA_A, [{"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
+        server.set_checks("acme/widget", SHA_A, [{"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}, "check_suite": {"id": 7770}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}])
         server.add_attested_audit("acme/widget", SHA_A, lane="claude")
         cfg = _make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=True, app_slug="code-mower-app")
         prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
         cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
         rec = Reconciler(cli, clock=server.clock, owner_logins=("repo-owner",))
-        # Unverified passing housekeeping check must NEVER satisfy affirmative CI evidence,
-        # while a verified non-Code-Mower CI workflow with a colliding name IS preserved.
+        # Verified passing housekeeping check must NEVER satisfy affirmative CI evidence,
+        # while a non-Code-Mower CI workflow or unavailable Actions metadata preserves passing CI.
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_missing",))
+        server.set_checks("acme/widget", SHA_A, [{"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
+        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
         server.workflow_runs[("acme/widget", 776)] = {
             "id": 776, "path": ".github/workflows/ci.yml", "event": "pull_request",
             "head_branch": "feat/pr-880", "head_sha": SHA_A, "check_suite_id": 7760,
@@ -9344,7 +9356,8 @@ class CliServerAndPackagingTests(unittest.TestCase):
             [{"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}, {"event": "committed", "sha": SHA_A}],
         ):
             self.assertFalse(has_exact_head_owner_gate_override(bad_tl, labels=("gate:override",), head_sha=SHA_A, owner_logins=("repo-owner",)))
-        self.assertTrue(has_exact_head_owner_gate_override([{"event": "committed", "sha": SHA_A}, {"event": "head_ref_restored"}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}], labels=("gate:override",), head_sha=SHA_A, owner_logins=("repo-owner",)))
+        self.assertTrue(has_exact_head_owner_gate_override([{"event": "committed", "sha": SHA_A}, {"event": "head_ref_restored"}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}], labels=("gate:override",), head_sha=SHA_A, owner_logins=("repo-owner",), pr_author="other-dev"))
+        self.assertFalse(has_exact_head_owner_gate_override([{"event": "committed", "sha": SHA_A}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}], labels=("gate:override",), head_sha=SHA_A, owner_logins=("repo-owner",), pr_author="repo-owner"))
         server.set_pr("acme/widget", 880, head_sha=SHA_A, labels=("builder:codex", "gate:override"))
         server.reviews[("acme/widget", 880)] = [{"id": 1, "user": {"login": "repo-owner"}, "state": "APPROVED", "commit_id": SHA_A, "submitted_at": "2026-12-07T00:01:00Z"}]
         server.timelines[("acme/widget", 880)] = [{"event": "committed", "sha": SHA_A}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "intruder"}}]

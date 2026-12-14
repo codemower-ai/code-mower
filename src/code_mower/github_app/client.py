@@ -1353,6 +1353,12 @@ class GitHubAppClient:
                 f"commit status context {context!r} is forbidden; "
                 f"ADR #1146 authorizes only: {allowed}"
             )
+        if self._repo_status_contexts is not None:
+            expected_repo_ctx = self._repo_status_contexts.get(slug)
+            if expected_repo_ctx is None or cleaned_context != expected_repo_ctx:
+                raise PermissionProfileError(
+                    f"commit status context {cleaned_context!r} violates single-writer policy for {slug}"
+                )
 
         latest_matching = self.find_latest_commit_status_for_context(
             slug, head_sha, cleaned_context

@@ -665,7 +665,7 @@ class PullRequestSnapshot:
     owner_approved: bool = False
     invalid_gate_override_reason: str | None = None
     verified_check_workflows: Mapping[tuple[int, int], str] = field(default_factory=dict)
-    verified_non_housekeeping_workflows: Mapping[int, int | None] = field(default_factory=dict)
+    verified_housekeeping_passing_workflows: Mapping[int, int | None] = field(default_factory=dict)
     repo_private: bool | None = None
     additions: int | None = None
     deletions: int | None = None
@@ -1206,11 +1206,17 @@ def has_exact_head_owner_gate_override(
     head_sha: str,
     owner_logins: Sequence[str] | frozenset[str],
     override_label: str = DEFAULT_GATE_OVERRIDE_LABEL,
+    pr_author: str | None = None,
 ) -> bool:
-    """Return True iff a configured owner applied ``override_label`` strictly for exact ``head_sha``."""
+    """Return True iff a configured non-author owner applied ``override_label`` strictly for exact ``head_sha``."""
     target_sha = str(head_sha or "").strip().lower()
     target_label = str(override_label or "").strip().lower()
-    owners_lower = frozenset(str(u).strip().lower() for u in owner_logins if str(u).strip())
+    author_lower = str(pr_author or "").strip().lower()
+    owners_lower = frozenset(
+        str(u).strip().lower()
+        for u in owner_logins
+        if str(u).strip() and (not author_lower or str(u).strip().lower() != author_lower)
+    )
     if not target_sha or not target_label or not owners_lower:
         return False
     if not any(str(lbl).strip().lower() == target_label for lbl in labels):
@@ -1500,18 +1506,20 @@ def _evaluate_metadata_gate_core(
             failing_checks.append(name or "check")
         elif conclusion in PASSING_CHECK_CONCLUSIONS:
             slug_l = str(app_slug or "").strip().lower()
-            is_verified_non_hk = False
-            if run_id is not None and run_id in snapshot.verified_non_housekeeping_workflows:
-                expected_non_hk_suite = snapshot.verified_non_housekeeping_workflows[run_id]
-                is_verified_non_hk = (
-                    expected_non_hk_suite is None
-                    or run_suite_id is None
-                    or run_suite_id == expected_non_hk_suite
-                )
-            if is_verified_non_hk or not (
+            is_verified_hk_passing = False
+            if (
                 slug_l == "github-actions"
                 and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None
+                and run_id is not None
+                and run_id in snapshot.verified_housekeeping_passing_workflows
             ):
+                expected_hk_suite = snapshot.verified_housekeeping_passing_workflows[run_id]
+                is_verified_hk_passing = (
+                    expected_hk_suite is None
+                    or run_suite_id is None
+                    or run_suite_id == expected_hk_suite
+                )
+            if not is_verified_hk_passing:
                 passing_checks.append(name or "check")
         else:
             # Fail closed on unrecognized/missing conclusions rather than treating as green.
@@ -2365,6 +2373,7 @@ class Reconciler:
                             head_sha=peer_snapshot.head_sha,
                             owner_logins=self._owner_logins,
                             override_label=self._gate_override_label,
+                            pr_author=peer_snapshot.author,
                         )
                 except _FATAL_AUTH_ERRORS:
                     raise
@@ -2771,7 +2780,7 @@ class Reconciler:
                     raise
 
         verified_check_workflows: dict[tuple[int, int], str] = {}
-        verified_non_housekeeping_workflows: dict[int, int | None] = {}
+        verified_housekeeping_passing_workflows: dict[int, int | None] = {}
         base_branch = str(base_obj.get("ref") or "").strip()
         if self._client.actions_read_enabled and repo_id is not None:
             hk_run_ids: list[int] = []
@@ -2866,9 +2875,9 @@ class Reconciler:
                 if not wf_repo_ok or not wf_path:
                     continue
                 if _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_path.lower()) is None:
-                    # Verified user CI workflow unrelated to Code Mower; preserve passing checks.
-                    verified_non_housekeeping_workflows[rid] = wf_suite_id
                     continue
+                # Verified Code Mower housekeeping workflow: exclude passing checks from affirmative CI.
+                verified_housekeeping_passing_workflows[rid] = wf_suite_id
                 wf_event = str(wf.get("event") or "").strip().lower()
                 # Only default-branch pull_request_target runs with a positive check_suite_id bound
                 # to this exact PR/HEAD can suppress pending/failing housekeeping check runs.
@@ -2908,6 +2917,7 @@ class Reconciler:
                 if source_ok:
                     verified_check_workflows[(rid, wf_suite_id)] = wf_path
 
+        pr_author = str((pr_payload.get("user") or {}).get("login") or "")
         owner_approved = False
         owner_changes_requested = False
         invalid_gate_override_reason: str | None = None
@@ -2922,7 +2932,7 @@ class Reconciler:
         if self._gate_override_label and any(lbl.strip().lower() == self._gate_override_label for lbl in labels):
             if not self._owner_logins:
                 invalid_gate_override_reason = "gate_override_owner_unconfigured"
-            elif has_exact_head_owner_gate_override(self._client.list_issue_timeline(slug, pr_number), labels=labels, head_sha=head_sha, owner_logins=self._owner_logins, override_label=self._gate_override_label):
+            elif has_exact_head_owner_gate_override(self._client.list_issue_timeline(slug, pr_number), labels=labels, head_sha=head_sha, owner_logins=self._owner_logins, override_label=self._gate_override_label, pr_author=pr_author):
                 if not owner_changes_requested:
                     owner_approved = True
             else:
@@ -2954,7 +2964,7 @@ class Reconciler:
             owner_approved=owner_approved,
             invalid_gate_override_reason=invalid_gate_override_reason,
             verified_check_workflows=verified_check_workflows,
-            verified_non_housekeeping_workflows=verified_non_housekeeping_workflows,
+            verified_housekeeping_passing_workflows=verified_housekeeping_passing_workflows,
             repo_private=repo_private,
             additions=raw_additions if type(raw_additions) is int and raw_additions >= 0 else None,
             deletions=raw_deletions if type(raw_deletions) is int and raw_deletions >= 0 else None,
@@ -3089,6 +3099,7 @@ class Reconciler:
                                 head_sha=snapshot.head_sha,
                                 owner_logins=self._owner_logins,
                                 override_label=self._gate_override_label,
+                                pr_author=snapshot.author,
                             )
                     except _FATAL_AUTH_ERRORS:
                         raise
