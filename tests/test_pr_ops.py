@@ -64,8 +64,9 @@ class PrOpsTests(unittest.TestCase):
         blk_c, blk_d, blk_run = _attested_pub_comment(verdict="BLOCKED", comment_id=7011)
         res_pdef, _, rm_pdef, _ = _run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "codex-audit-done")), comments=[comment, {**blk_c, "created_at": "2026-12-13T18:05:00Z", "updated_at": "2026-12-13T18:05:00Z"}], run_payload={**blk_run, "status": "in_progress", "conclusion": None})
         self.assertEqual((res_pdef.status, res_pdef.deferred_labels, rm_pdef), ("deferred", ("codex-audit-done",), []))
-        res_rep, _, rm_rep, d_rep = _run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "codex-audit-done", "needs-codex-audit")), comments=[blk_c], run_payload={**blk_run, "status": "completed", "conclusion": "success"}, jobs_payload=[{"run_id": 9001, "name": f"Local audit pr=42 comment=7011 digest={blk_d}", "status": "completed", "conclusion": "success"}])
-        self.assertEqual((sorted(rm_rep), sorted(res_rep.added_labels), d_rep), (["codex-audit-done", "needs-codex-audit"], ["codex-audit-blocked", "needs-claude-audit"], [("code-mower-local-review", {"pr_number": 42, "head_sha": SHA1, "lane": "claude"})]))
+        res_rep, _, rm_rep, d_rep = _run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "codex-audit-done", "needs-codex-audit", "codex-audit-dispatch-pending")), comments=[blk_c], run_payload={**blk_run, "status": "completed", "conclusion": "success"}, jobs_payload=[{"run_id": 9001, "name": f"Local audit pr=42 comment=7011 digest={blk_d}", "status": "completed", "conclusion": "success"}])
+        self.assertEqual((sorted(rm_rep), sorted(res_rep.added_labels), d_rep), (["codex-audit-dispatch-pending", "codex-audit-done", "needs-codex-audit"], ["codex-audit-blocked", "needs-claude-audit"], [("code-mower-local-review", {"pr_number": 42, "head_sha": SHA1, "lane": "claude"})]))
+        self.assertNotIn("needs-codex-audit", _run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "codex-audit-done")), recheck_pr=_make_pr(labels=("builder:antigravity", "codex-audit-done", "needs-codex-audit")), comments=[blk_c], run_payload={**blk_run, "status": "completed", "conclusion": "success"}, jobs_payload=[{"run_id": 9001, "name": f"Local audit pr=42 comment=7011 digest={blk_d}", "status": "completed", "conclusion": "success"}])[2])
         self.assertEqual(_run_ops(action="labeled", pr=_make_pr(labels=("builder:antigravity", "codex-audit-done", "needs-codex-audit")), added_label="needs-codex-audit", comments=[blk_c], run_payload={**blk_run, "status": "completed", "conclusion": "success"}, jobs_payload=[{"run_id": 9001, "name": f"Local audit pr=42 comment=7011 digest={blk_d}", "status": "completed", "conclusion": "success"}])[1:], ([], [], [("code-mower-local-review", {"pr_number": 42, "head_sha": SHA1, "lane": "codex"})]))
         res_obs = _run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity",)), comments=[blk_c], recheck_comments=[], run_payload={**blk_run, "status": "completed", "conclusion": "success"}, jobs_payload=[{"run_id": 9001, "name": f"Local audit pr=42 comment=7011 digest={blk_d}", "status": "completed", "conclusion": "success"}])[0]
         self.assertEqual(("codex-audit-blocked" in res_obs.added_labels, "needs-codex-audit" in res_obs.added_labels), (False, True))
@@ -87,7 +88,7 @@ class PrOpsTests(unittest.TestCase):
         self.assertEqual(_run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "greptile-audit-done")), cfg=cfg, check_runs=[{**cr_ok, "app": {"slug": "untrusted-app"}}])[2], ["greptile-audit-done"])
         gitar_c = {"id": 8, "user": {"login": "gitar-ai[bot]"}, "created_at": "2026-12-13T18:02:00Z", "body": f"<b>Code Review</b><kbd>Approved</kbd>\nReviewed {SHA1[:7]}"}
         self.assertEqual(_run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "gitar-audit-done")), cfg=cfg, comments=[gitar_c])[2], [])
-        newer_rev = {"id": 9, "state": "COMMENTED", "commit_id": SHA1, "submitted_at": "2026-12-13T18:05:00Z", "user": {"login": "greptile-apps[bot]"}, "body": "Greptile summary"}
+        newer_rev = {"id": 9, "state": "COMMENTED", "commit_id": SHA1, "submitted_at": "2026-12-13T18:05:00Z", "user": {"login": "greptile-apps[bot]"}, "body": None}
         res_ov, _, rm_ov, _ = _run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "greptile-audit-done")), cfg=cfg, check_runs=[cr_ok], reviews=[newer_rev], review_comments={9: [{"body": '<img alt="P1"> bug'}]})
         self.assertEqual((rm_ov, "greptile-audit-blocked" in res_ov.added_labels, "needs-muse-audit" in res_ov.added_labels), (["greptile-audit-done"], True, False))
         self.assertEqual(_run_ops(action="synchronize", pr=_make_pr(labels=("builder:antigravity", "greptile-audit-blocked")), cfg=cfg, reviews=[{**newer_rev, "state": "DISMISSED"}], review_comments={9: [{"body": '<img alt="P1"> bug'}]})[2], ["greptile-audit-blocked"])
@@ -111,7 +112,6 @@ class PrOpsTests(unittest.TestCase):
             self.assertTrue((parsed_wf.get("on") or parsed_wf[True])["workflow_call"]["inputs"]["runtime_ref"]["required"]); self.assertIn("-{0}-{1}", str(parsed_wf["jobs"]["pr-ops"]["concurrency"]["group"]))  # noqa: E702
             if actionlint_bin := shutil.which("actionlint"):
                 for wf in (reusable, rendered):
-                    proc = subprocess.run([actionlint_bin, str(wf)], capture_output=True, text=True, check=False)
-                    self.assertEqual(proc.returncode, 0, f"{wf}: {proc.stdout}\n{proc.stderr}")
+                    proc = subprocess.run([actionlint_bin, str(wf)], capture_output=True, text=True, check=False); self.assertEqual(proc.returncode, 0, f"{wf}: {proc.stdout}\n{proc.stderr}")  # noqa: E702
 if __name__ == "__main__":
     unittest.main()

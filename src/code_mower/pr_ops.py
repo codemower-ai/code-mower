@@ -161,7 +161,7 @@ def evaluate_lane_freshness(*, repo: str, pr_number: int, head_sha: str, lane: L
     hsha, adp = head_sha.lower(), _load_optional_adapter(lane.adapter)
     has_adp_cr, key_id = bool(adp and (adp.check_run_app_slugs or adp.check_run_names)), lambda it: int(it["id"]) if isinstance(it.get("id"), int) or str(it.get("id") or "").isdigit() else 0  # noqa: E731
     active_reviews = [r for r in reviews if isinstance(r, Mapping) and str(r.get("state") or "").upper() not in _IGNORED_REVIEW_STATES]
-    entries: list[tuple[tuple[str, str, int, int], str, Mapping[str, Any]]] = [((str(it.get("updated_at") or it.get("submitted_at") or it.get("created_at") or ""), str(it.get("created_at") or it.get("submitted_at") or ""), key_id(it), i), kind, it) for kind, seq in (("comment", comments), ("review", active_reviews)) for i, it in enumerate(seq) if isinstance(it, Mapping) and isinstance(it.get("body"), str)]
+    entries: list[tuple[tuple[str, str, int, int], str, Mapping[str, Any]]] = [((str(it.get("updated_at") or it.get("submitted_at") or it.get("created_at") or ""), str(it.get("created_at") or it.get("submitted_at") or ""), key_id(it), i), kind, it) for kind, seq in (("comment", comments), ("review", active_reviews)) for i, it in enumerate(seq) if isinstance(it, Mapping) and (kind == "review" or isinstance(it.get("body"), str))]
     if "check_run" in lane.events:
         entries.extend(((str(c.get("completed_at") or c.get("started_at") or ("9999" if str(c.get("status") or "").lower() != "completed" else "")), str(c.get("started_at") or ""), key_id(c), i), "check_run", c) for i, c in enumerate(check_runs) if isinstance(c, Mapping))
     for _, kind, item in sorted(entries, key=lambda r: r[0], reverse=True):
@@ -177,21 +177,21 @@ def evaluate_lane_freshness(*, repo: str, pr_number: int, head_sha: str, lane: L
             if has_adp_cr and verdict == "done" and adp.check_run_done_requires_absent_same_head_review and any(str(r.get("commit_id") or "").strip().lower() == hsha and adp.is_review_author(str(((r.get("user") or {}).get("login")) or "")) for r in active_reviews):
                 continue
             return ("fresh", lane.done) if verdict == "done" else (("fresh", lane.blocked) if verdict == "blocked" else ("stale", ""))
-        author = str(((item.get("user") or {}).get("login")) or "").strip().lower()
+        author, body = str(((item.get("user") or {}).get("login")) or "").strip().lower(), str(item.get("body") or "")
         if not author or author not in lane.trusted_authors:
             continue
         if author == "github-actions[bot]":
-            st, v = _check_attested_actions_freshness(repo=repo, pr_number=pr_number, head_sha=hsha, lane=lane, comment_id=str(item.get("id") or "").strip(), body=item["body"], cache=attestation_cache, min_truncated_chars=min_truncated_chars) if kind == "comment" else ("", "")
+            st, v = _check_attested_actions_freshness(repo=repo, pr_number=pr_number, head_sha=hsha, lane=lane, comment_id=str(item.get("id") or "").strip(), body=body, cache=attestation_cache, min_truncated_chars=min_truncated_chars) if kind == "comment" else ("", "")
             lbl = lane.done if v == "PASS" else (lane.blocked if v == "BLOCKED" else "")
             if st in {"fresh", "deferred"} and lbl:
                 return st, lbl
             continue
         cid = "" if kind == "comment" else str(item.get("commit_id") or "").strip().lower()
         for v, lbl in (("PASS", lane.done), ("BLOCKED", lane.blocked)):
-            if _matches_direct_trusted_verdict(body=item["body"], head_sha=hsha, pr_number=pr_number, lane=lane, target_label=lbl, expected_verdict=v, review_commit_id=cid, min_truncated_chars=min_truncated_chars):
+            if _matches_direct_trusted_verdict(body=body, head_sha=hsha, pr_number=pr_number, lane=lane, target_label=lbl, expected_verdict=v, review_commit_id=cid, min_truncated_chars=min_truncated_chars):
                 return "fresh", lbl
         if adp is not None and adp.is_review_author(author):
-            v_adp = (adp.classify_verdict({"comment": dict(item)}, comment_body=item["body"]) if (adp.event_type == "issue_comment" and kind == "comment" and re.search(rf"(?<![0-9a-f]){re.escape(hsha[:7])}(?:{re.escape(hsha[7:])})?(?![0-9a-f])", _strip_and_header(item["body"].lower())[0])) else (adp.classify_verdict({"review": dict(item)}, review_comments=fetch_review_comments(repo, pr_number, rid)) if (adp.event_type == "pull_request_review" and kind == "review" and cid and hsha.startswith(cid) and fetch_review_comments is not None and (rid := key_id(item))) else None))
+            v_adp = (adp.classify_verdict({"comment": dict(item)}, comment_body=body) if (adp.event_type == "issue_comment" and kind == "comment" and re.search(rf"(?<![0-9a-f]){re.escape(hsha[:7])}(?:{re.escape(hsha[7:])})?(?![0-9a-f])", _strip_and_header(body.lower())[0])) else (adp.classify_verdict({"review": dict(item)}, review_comments=fetch_review_comments(repo, pr_number, rid)) if (adp.event_type == "pull_request_review" and kind == "review" and cid and hsha.startswith(cid) and fetch_review_comments is not None and (rid := key_id(item))) else None))
             if v_adp in {"done", "blocked", "needs"}:
                 return ("fresh", lane.done) if v_adp == "done" else (("fresh", lane.blocked) if v_adp == "blocked" else ("stale", ""))
     return "stale", ""
@@ -275,7 +275,7 @@ def reconcile_pr_ops(
                 keep = True
                 rm_stale_entries.extend((lane, t) for t in present_terms if t.lower() != desired.lower())
                 add_q.append(desired) if (lineage_ready and desired.lower() not in live_by_low) else None
-                rm_stale_entries.append((lane, live_by_low[lane.needs.lower()])) if (lineage_ready and lane.needs.lower() in live_by_low) else None
+                rm_stale_entries.extend((lane, live_by_low[r.lower()]) for r in (lane.needs, f"{lane.dispatch_lane}-audit-dispatch-pending") if lineage_ready and r.lower() in live_by_low)
             elif st == "stale" and present_terms:
                 rm_stale_entries.extend((lane, term) for term in present_terms); cleared = True  # noqa: E702
         if not lineage_ready or keep:
@@ -301,16 +301,16 @@ def reconcile_pr_ops(
             rm_stale, drop_l, drop_d, recheck_adds = [], set(), set(), []
             for lane, term in rc_entries:
                 st, desired = eval_fn(lane, fresh_c, fresh_r, fresh_cr)
+                req_lows = {lane.needs.lower(), f"{lane.dispatch_lane}-audit-dispatch-pending".lower()}
                 if st in {"fresh", "deferred"}:
                     drop_l.update(x.lower() for x in (lane.needs, lane.done, lane.blocked)); drop_d.add(lane.dispatch_lane)  # noqa: E702
                     if st == "deferred":
-                        deferred.append((term if term and term.lower() != lane.needs.lower() else "") or (desired if desired != "*" else lane.done))
+                        deferred.append((term if term and term.lower() not in req_lows else "") or (desired if desired != "*" else lane.done))
                     elif explicit_needs is None:
-                        rm_stale.extend(rc_by_low[x.lower()] for x in (lane.done, lane.blocked) if x.lower() != desired.lower() and x.lower() in rc_by_low)
-                        rm_stale.append(rc_by_low[lane.needs.lower()]) if (lineage_ready and lane.needs.lower() in rc_by_low) else None
+                        rm_stale.extend([*(rc_by_low[x.lower()] for x in (lane.done, lane.blocked) if x.lower() != desired.lower() and x.lower() in rc_by_low), *(rc_by_low[r] for r in req_lows if lineage_ready and r in live_by_low and r in rc_by_low)])
                         recheck_adds.append(desired) if (lineage_ready and desired.lower() not in rc_by_low) else None
                 else:
-                    drop_l.update(x.lower() for x in (lane.done, lane.blocked)); rm_stale.append(term) if (term and term.lower() != lane.needs.lower()) else None  # noqa: E702
+                    drop_l.update(x.lower() for x in (lane.done, lane.blocked)); rm_stale.extend(rc_by_low[x.lower()] for x in (lane.done, lane.blocked) if x.lower() in rc_by_low)  # noqa: E702
                     if lineage_ready and explicit_needs is None and not lane.manual and lane.needs.lower() not in rc_by_low:
                         (recheck_adds if lane.driver == "local_cli" else add_ext).append(lane.needs); armed.append(lane.dispatch_lane) if lane.driver == "local_cli" else None  # noqa: E702
                     elif lineage_ready and explicit_needs is None and lane.needs.lower() in rc_by_low and lane.driver == "local_cli":
