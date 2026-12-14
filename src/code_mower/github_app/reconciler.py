@@ -40,6 +40,7 @@ from typing import Any
 from .. import audit_publication, pr_budget, vendor_families
 from ..participants import ALIASES as PARTICIPANT_ALIASES
 from ..provider_registry import REFERENCE_PROVIDERS
+from . import policy_parity
 from .auth import (
     GitHubAppAuthError,
     GitHubAppRateLimitError,
@@ -116,11 +117,12 @@ _INTERNAL_HOUSEKEEPING_CHECK_RE = re.compile(
     r"^(?:(?:codex|claude|devin|cursor|gitar|gemini|antigravity|grok|hermes|muse|aider|coderabbit)-(?:clear-stale|audit-labeler)"
     r"|clear-stale(?:-on-push)?|audit-label(?:-cleanup|er)?|gate-health|code-mower-gate-health(?:\s*/\s*health)?"
     r"|antigravity-shadow(?:-audit)?|prepare shadow audit|shadow audit \(antigravity\)"
-    r"|code-mower-agent-pr-labeler(?:\s*/\s*label)?|publish code mower gate status)$"
+    r"|(?:code-mower-)?agent-pr-labeler(?:\s*/\s*label)?|code mower agent pr labeler(?:\s*/\s*label)?|label|publish code mower gate status)$"
 )
 _INTERNAL_HOUSEKEEPING_WORKFLOW_RE = re.compile(
-    r"^\.github/workflows/(?:(?:[a-z0-9-]+-)?(?:clear-stale|audit-labeler|audit-label-cleanup)|code-mower-(?:gate(?:-health)?|agent-pr-labeler)|antigravity-shadow-audit)\.ya?ml$"
+    r"^\.github/workflows/(?:(?:[a-z0-9-]+-)?(?:clear-stale|audit-labeler|audit-label-cleanup)|code-mower-(?:gate(?:-health)?|agent-pr-labeler)|agent-pr-labeler|antigravity-shadow-audit)\.ya?ml$"
 )
+_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE = re.compile(r"^\.github/workflows/(?:code-mower-)?agent-pr-labeler\.ya?ml$")
 _ACTIONS_RUN_URL_RE = re.compile(
     r"^https://github\.com/([^/\s]+/[^/\s]+)/actions/runs/([1-9][0-9]*)(?:/|$)",
     re.IGNORECASE,
@@ -540,7 +542,7 @@ def _matches_protected_path(filename: str, prefixes: Sequence[str]) -> bool:
         if not prefix:
             continue
         if prefix.endswith("/"):
-            if normalized.startswith(prefix):
+            if normalized == prefix[:-1] or normalized.startswith(prefix):
                 return True
         elif normalized == prefix or normalized.startswith(prefix + "/"):
             return True
@@ -617,6 +619,15 @@ class PullRequestSnapshot:
     deletions: int | None = None
     changed_files_count: int | None = None
     diff_bytes: int | None = None
+    repo_policy: policy_parity.RepoPolicy | None = None
+    decision_authorities: tuple[str, ...] = ()
+    owner_logins: tuple[str, ...] = ()
+    owner_changes_requested: bool = False
+    base_sha: str = ""
+    latest_base_change_at: str = ""
+    app_bot_login: str = ""
+    p2_round_diffs: Mapping[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = field(default_factory=dict)
+    p2_round_ci_passed: Mapping[str, bool] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -824,7 +835,7 @@ def _parse_publication_comment_binding(
     *,
     repo_id: int | None,
     pr_number: int,
-    head_sha: str,
+    head_sha: str | None,
 ) -> tuple[dict[str, Any], int, int, str] | None:
     """Parse and strictly validate canonical ``CODE_MOWER_AUDIT_PUBLICATION`` comment bindings."""
 
@@ -840,12 +851,11 @@ def _parse_publication_comment_binding(
         value = audit_publication.metadata(body)
     except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
         return None
-    target_sha = head_sha.lower()
     if (
         value["repository_id"] != repo_id
         or value["pr_number"] != pr_number
-        or str(value["head_sha_start"]).lower() != target_sha
-        or str(value["head_sha_end"]).lower() != target_sha
+        or str(value["head_sha_start"]).lower() != str(value["head_sha_end"]).lower()
+        or (head_sha is not None and str(value["head_sha_start"]).lower() != head_sha.lower())
     ):
         return None
 
@@ -882,6 +892,7 @@ def _is_publication_comment_attested(
     body: str,
     run_id: int,
     comment_id: int,
+    target_head_sha: str | None = None,
 ) -> bool:
     """Verify completed-success publication workflow attestation via real Actions run data.
 
@@ -919,7 +930,7 @@ def _is_publication_comment_attested(
             comment_id=comment_id,
             repo=run_repo_name,
             issue_number=snapshot.pr_number,
-            head_sha=snapshot.head_sha.lower(),
+            head_sha=(target_head_sha or snapshot.head_sha).lower(),
             run=dict(run),
             repository=repository,
         )
@@ -1192,7 +1203,7 @@ def has_exact_head_owner_gate_override(
             after_sha = str(after.get("sha") or after.get("id") or "").strip().lower() if isinstance(after, Mapping) else str(after or "").strip().lower()
             cid = str(event.get("commit_id") or "").strip().lower()
             head_move_index, latest_head_matches = index, (after_sha == target_sha or cid == target_sha)
-        elif ev == "head_ref_restored":
+        elif ev in {"head_ref_restored", "base_ref_changed", "automatic_base_change_succeeded"}:
             cid = str(event.get("commit_id") or "").strip().lower()
             head_move_index, latest_head_matches = index, (cid == target_sha if cid else latest_head_matches)
         elif ev in {"labeled", "unlabeled"}:
@@ -1323,6 +1334,10 @@ def extract_exact_head_audit_verdicts(
         verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
 
     # 3. Attested canonical CODE_MOWER_AUDIT_PUBLICATION comments bound to exact HEAD.
+    eff_owners = policy_parity.merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
+    eff_auth = policy_parity.merge_decision_authorities(snapshot.repo_policy.decision_authorities if snapshot.repo_policy is not None else (), snapshot.decision_authorities, eff_owners)
+    decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
+    p3_blk = bool(snapshot.repo_policy and snapshot.repo_policy.p3_is_blocker)
     trusted_lower = {author.lower() for author in trusted_audit_authors}
     latest_comment_by_lane: dict[str, tuple[tuple[int, int, int], str]] = {}
     for index, comment in enumerate(snapshot.comments):
@@ -1346,13 +1361,15 @@ def extract_exact_head_audit_verdicts(
             comment_id=comment_id,
         ):
             continue
-        lane = _normalize_audit_product_lane(str(marker.get("lane") or ""))
+        raw_lane = str(marker.get("lane") or "")
+        lane = _normalize_audit_product_lane(raw_lane)
         verdict_val = str(marker.get("verdict") or "").strip().upper()
         if not lane or verdict_val not in {"PASS", "BLOCKED"}:
             continue
         created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
         sort_key = (created_at, comment_id, index)
-        mapped = "pass" if verdict_val == "PASS" else "blocked"
+        waived = verdict_val == "BLOCKED" and policy_parity.is_blocked_publication_decision_covered(body, lane=raw_lane, decision_records=decision_records, p3_is_blocker=p3_blk)
+        mapped = "pass" if (verdict_val == "PASS" or waived) else "blocked"
         prev = latest_comment_by_lane.get(lane)
         if prev is None or sort_key >= prev[0]:
             latest_comment_by_lane[lane] = (sort_key, mapped)
@@ -1429,6 +1446,8 @@ def _evaluate_metadata_gate_core(
         return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="pending", description=f"{owner_holds[0]}: waiting on owner", reasons=("owner_hold_label",))
     if snapshot.invalid_gate_override_reason:
         return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="failure", description=f"Owner gate override label is invalid or stale for {snapshot.head_sha[:7]}.", reasons=(snapshot.invalid_gate_override_reason,))
+    if snapshot.repo_policy is not None and snapshot.repo_policy.policy_error:
+        return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="pending", description=f"Default-branch code-mower.yml policy unavailable ({snapshot.repo_policy.policy_error})."[:140], reasons=(snapshot.repo_policy.policy_error,))
 
     failing_checks: list[str] = []
     pending_checks: list[str] = []
@@ -1525,20 +1544,26 @@ def _evaluate_metadata_gate_core(
         )
 
     label_set = set(snapshot.labels)
+    effective_protected_paths = snapshot.repo_policy.protected_paths if snapshot.repo_policy is not None else protected_path_prefixes
     exact_head_verdicts = extract_exact_head_audit_verdicts(
         snapshot,
         trusted_audit_authors=trusted_audit_authors,
         trusted_audit_app_slugs=trusted_audit_app_slugs,
         trusted_audit_creators=trusted_audit_creators,
     )
-
+    p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
+    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane)
     blocked_labels = sorted(
         label for label in label_set if label.endswith(("-audit-blocked", "-review-blocked"))
+        and _normalize_audit_product_lane(label.removesuffix("-audit-blocked").removesuffix("-review-blocked")) not in decision_waived_lanes
     )
     blocked_head_lanes = sorted(
         lane for lane, state in exact_head_verdicts.items() if state == "blocked"
     )
     if blocked_labels or blocked_head_lanes:
+        non_pub_blocked = {ln for ln, st in extract_exact_head_audit_verdicts(replace(snapshot, comments=()), trusted_audit_authors=trusted_audit_authors, trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators).items() if st == "blocked"}
+        if p2_enabled and snapshot.repo_policy is not None and passing_checks and not non_pub_blocked and set(blocked_head_lanes).issubset(pub_blocked_lanes) and (p2_v := _evaluate_p2_cap_override(snapshot, label_set=label_set, blocked_head_lanes=blocked_head_lanes, exact_head_verdicts=exact_head_verdicts, p2_entries=p2_entries, require_changed_files=require_changed_files, protected_paths=effective_protected_paths, has_test_integrity_approval=snapshot.owner_approved or bool(owner_approval_labels and (label_set & owner_approval_labels)), trusted_audit_creators=trusted_audit_creators)) is not None:
+            return p2_v
         details = sorted(set(blocked_labels + [f"{lane}:blocked" for lane in blocked_head_lanes]))
         return GateVerdict(
             repo=snapshot.repo,
@@ -1716,10 +1741,11 @@ def _evaluate_metadata_gate_core(
             for raw in snapshot.changed_files
             if (entry := _normalize_changed_file_entry(raw)) is not None
         ]
-        has_owner_approval = snapshot.owner_approved or bool(
+        has_test_approval = snapshot.owner_approved or bool(
             owner_approval_labels and (label_set & owner_approval_labels)
         )
-        if not has_owner_approval:
+        has_prot_approval = has_test_approval or (protected_path_waived and not snapshot.owner_changes_requested)
+        if not has_prot_approval:
             protected_hits = sorted(
                 {
                     path
@@ -1729,7 +1755,7 @@ def _evaluate_metadata_gate_core(
                         if entry.previous_filename
                         else (entry.filename,)
                     )
-                    if _matches_protected_path(path, protected_path_prefixes)
+                    if _matches_protected_path(path, effective_protected_paths)
                 }
             )
             if protected_hits:
@@ -1744,6 +1770,7 @@ def _evaluate_metadata_gate_core(
                     )[:140],
                     reasons=("protected_path_owner_approval_required",),
                 )
+        if not has_test_approval:
             test_integrity_hits = sorted(
                 {
                     (
@@ -1778,6 +1805,24 @@ def _evaluate_metadata_gate_core(
         description=f"Independent exact-HEAD gate passed ({', '.join(independent_passed)}).",
         reasons=("gate_passed",),
     )
+
+
+def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[str], blocked_head_lanes: Sequence[str], exact_head_verdicts: Mapping[str, str], p2_entries: Sequence[policy_parity.P2RoundEntry], require_changed_files: bool, protected_paths: Sequence[str], has_test_integrity_approval: bool, trusted_audit_creators: frozenset[str]) -> GateVerdict | None:
+    if snapshot.repo_policy is None or (req_info := policy_parity.required_p2_lanes(label_set, blocked_head_lanes=blocked_head_lanes, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES)) is None:
+        return None
+    req_p2, b_lanes = req_info
+    excl = lambda ln: ln in b_lanes or any(vendor_families.same_vendor_family(ln, b) for b in b_lanes)  # noqa: E731
+    if (p2_eval := policy_parity.evaluate_p2_history(p2_entries, current_head_sha=snapshot.head_sha, repo_policy=snapshot.repo_policy, required_lanes=req_p2, current_ci_passed=True, round_diffs=snapshot.p2_round_diffs, round_ci_passed=snapshot.p2_round_ci_passed)) is None or not (p2_eval.eligible or p2_eval.owner_decision_required):
+        return None
+    if require_changed_files and (snapshot.changed_files_incomplete or snapshot.changed_files is None):
+        return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "pending", f"Policy evidence unavailable for P2 graduation on {snapshot.head_sha[:7]}.", reasons=("changed_file_metadata_incomplete" if snapshot.changed_files_incomplete else "policy_evidence_unavailable",))
+    nfiles = [e for r in (snapshot.changed_files or ()) if (e := _normalize_changed_file_entry(r)) is not None]
+    prot_hits = sorted({p for e in nfiles for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if _matches_protected_path(p, protected_paths)})
+    test_hits = sorted({(e.previous_filename if e.previous_filename and _is_test_file_path(e.previous_filename) and not _is_test_file_path(e.filename) else e.filename) for e in nfiles if _triggers_test_integrity_guard(e)})
+    if test_hits and not has_test_integrity_approval:
+        return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "failure", f"Owner action required: test integrity guard triggered ({', '.join(test_hits[:2])})."[:140], reasons=("test_integrity_guard_triggered",))
+    out = policy_parity.resolve_p2_cap_verdict(p2_eval, comments=snapshot.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=prot_hits, independent_passed=sorted(ln for ln, st in exact_head_verdicts.items() if st == "pass" and not excl(ln)), trusted_authors=(*trusted_audit_creators, snapshot.app_bot_login, *snapshot.owner_logins, *(snapshot.repo_policy.owner_logins if snapshot.repo_policy else ())), base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
+    return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, out[0], out[1], reasons=out[2]) if out else None
 
 
 @dataclass(frozen=True)
@@ -1960,6 +2005,8 @@ class Reconciler:
         trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
         trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
         owner_logins: Sequence[str] | frozenset[str] = (),
+        decision_authorities: Sequence[str] | frozenset[str] | None = None,
+        repo_policies: Mapping[str, policy_parity.RepoPolicy] | None = None,
         budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
         repo_modes: Mapping[str, str] | None = None,
         shadow_status_context: str | None = None,
@@ -1976,6 +2023,9 @@ class Reconciler:
         self._owner_logins = tuple(
             sorted({str(login).strip().lower() for login in owner_logins if str(login).strip()})
         )
+        self._decision_authorities_override = decision_authorities is None and bool(os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip())
+        self._decision_authorities = policy_parity.merge_decision_authorities(self._owner_logins, include_env=True) if decision_authorities is None else policy_parity.merge_decision_authorities(self._owner_logins, decision_authorities)
+        self._repo_policies = {normalize_repo_slug(k): v for k, v in (policy_parity.load_repo_policies_from_env() if repo_policies is None else repo_policies).items()}
         self._gate_override_label = (
             DEFAULT_GATE_OVERRIDE_LABEL if gate_override_label is None else str(gate_override_label).strip().lower()
         )
@@ -2336,14 +2386,14 @@ class Reconciler:
                     if (
                         peer_snapshot.invalid_gate_override_reason is None
                         and self._gate_override_label
-                        and self._owner_logins
+                        and peer_snapshot.owner_logins
                         and any(lbl.strip().lower() == self._gate_override_label for lbl in peer_snapshot.labels)
                     ):
                         peer_override_drifted = not has_exact_head_owner_gate_override(
                             self._client.list_issue_timeline(slug, peer_num),
                             labels=peer_snapshot.labels,
                             head_sha=peer_snapshot.head_sha,
-                            owner_logins=self._owner_logins,
+                            owner_logins=peer_snapshot.owner_logins,
                             override_label=self._gate_override_label,
                             pr_author=peer_snapshot.author,
                         )
@@ -2853,6 +2903,7 @@ class Reconciler:
                 # Verified Code Mower housekeeping workflow: exclude passing checks from affirmative CI.
                 verified_housekeeping_passing_workflows[rid] = wf_suite_id
                 wf_event = str(wf.get("event") or "").strip().lower()
+                event_ok = wf_event == "pull_request_target" or (wf_event == "pull_request" and _PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_path.lower()) is not None and isinstance(wf.get("head_repository"), Mapping) and wf["head_repository"].get("id") == repo_id and changed_files is not None and not changed_files_incomplete and not any(e.filename.strip().lower() == wf_path.lower() or (e.previous_filename or "").strip().lower() == wf_path.lower() for e in changed_files))
                 # Only default-branch pull_request_target runs with a positive check_suite_id bound
                 # to this exact PR/HEAD can suppress pending/failing housekeeping check runs.
                 if (
@@ -2860,7 +2911,7 @@ class Reconciler:
                     or wf_head_sha != head_sha
                     or not default_branch
                     or base_branch != default_branch
-                    or wf_event != "pull_request_target"
+                    or not event_ok
                 ):
                     continue
                 wf_prs = wf.get("pull_requests")
@@ -2891,26 +2942,46 @@ class Reconciler:
                 if source_ok:
                     verified_check_workflows[(rid, wf_suite_id)] = wf_path
 
+        base_sha = str(base_obj.get("sha") or "").strip().lower()
+        repo_policy = self._resolve_repo_policy(slug, default_branch)
+        eff_owners = policy_parity.merge_decision_authorities(self._owner_logins, repo_policy.owner_logins if repo_policy is not None else ())
+        eff_auth = policy_parity.merge_decision_authorities(self._decision_authorities, eff_owners) if self._decision_authorities_override else policy_parity.merge_decision_authorities(repo_policy.decision_authorities if repo_policy is not None else (), self._decision_authorities, eff_owners)
+        base_touched = None if (changed_files is None or changed_files_incomplete) else frozenset(p.strip().lower() for e in changed_files for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if p.strip())
+
+        def _verify_hist_hk(run_obj: Mapping[str, Any], target_sha: str, touched: frozenset[str] | None) -> tuple[str | None, bool, bool]:
+            if repo_id is None or (rid := _extract_actions_run_id(run_obj, slug)) is None:
+                return None, False, False
+            sid = run_obj["check_suite"].get("id") if isinstance(run_obj.get("check_suite"), Mapping) else None
+            wf = self._fetch_cached_workflow_run(slug, rid, publication_runs)
+            return (None, False, False) if (wf is None or wf.get("id") != rid) else policy_parity.classify_housekeeping_workflow(wf, slug=slug, repo_id=repo_id, pr_number=pr_number, target_sha=target_sha, default_branch=default_branch, base_branch=base_branch, run_suite_id=sid if type(sid) is int and sid > 0 else None, touched_paths=touched, hk_wf_re=_INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE)
+
+        p2_round_diffs, p2_round_ci_passed = policy_parity.collect_p2_history_evidence(self._client, slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, default_branch=default_branch, base_branch=base_branch, repo_private=repo_private, labels=labels, comments=comments, publication_runs=publication_runs, repo_policy=repo_policy, parse_binding=_parse_publication_comment_binding, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk, base_touched_paths=base_touched)
         pr_author = str((pr_payload.get("user") or {}).get("login") or "")
         owner_approved = False
         owner_changes_requested = False
         invalid_gate_override_reason: str | None = None
-        if self._owner_logins:
+        if eff_owners:
             reviews = self._client.list_pull_reviews(slug, pr_number)
             owner_approved = has_exact_head_owner_approval(
                 reviews,
                 head_sha=head_sha,
-                owner_logins=self._owner_logins,
+                owner_logins=eff_owners,
             )
-            owner_changes_requested = _has_owner_changes_requested(reviews, owner_logins=self._owner_logins)
+            owner_changes_requested = _has_owner_changes_requested(reviews, owner_logins=eff_owners)
+        timeline: Sequence[Mapping[str, Any]] = ()
         if self._gate_override_label and any(lbl.strip().lower() == self._gate_override_label for lbl in labels):
-            if not self._owner_logins:
+            if not eff_owners:
                 invalid_gate_override_reason = "gate_override_owner_unconfigured"
-            elif has_exact_head_owner_gate_override(self._client.list_issue_timeline(slug, pr_number), labels=labels, head_sha=head_sha, owner_logins=self._owner_logins, override_label=self._gate_override_label, pr_author=pr_author):
-                if not owner_changes_requested:
-                    owner_approved = True
             else:
-                invalid_gate_override_reason = "gate_override_invalid_or_stale"
+                timeline = self._client.list_issue_timeline(slug, pr_number)
+                if has_exact_head_owner_gate_override(timeline, labels=labels, head_sha=head_sha, owner_logins=eff_owners, override_label=self._gate_override_label, pr_author=pr_author):
+                    if not owner_changes_requested:
+                        owner_approved = True
+                else:
+                    invalid_gate_override_reason = "gate_override_invalid_or_stale"
+        elif (eff_owners and any("CODE_MOWER_DECISION:" in str(c.get("body") or "") for c in comments if isinstance(c, Mapping))) or any("CODE_MOWER_P2_CAP_GRADUATED:" in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)):
+            timeline = self._client.list_issue_timeline(slug, pr_number)
+        latest_base_change_at = policy_parity.latest_base_change_timestamp(timeline) if timeline else ""
 
         raw_additions = pr_payload.get("additions")
         raw_deletions = pr_payload.get("deletions")
@@ -2944,7 +3015,38 @@ class Reconciler:
             additions=raw_additions if type(raw_additions) is int and raw_additions >= 0 else None,
             deletions=raw_deletions if type(raw_deletions) is int and raw_deletions >= 0 else None,
             changed_files_count=raw_changed_count if type(raw_changed_count) is int and raw_changed_count >= 0 else None,
+            repo_policy=repo_policy, decision_authorities=eff_auth, owner_logins=eff_owners, owner_changes_requested=owner_changes_requested,
+            base_sha=base_sha, latest_base_change_at=latest_base_change_at, app_bot_login=self._client.status_creator_login or "", p2_round_diffs=p2_round_diffs, p2_round_ci_passed=p2_round_ci_passed,
         )
+
+    def _fetch_cached_workflow_run(self, slug: str, rid: int, pub_runs: Mapping[int, Mapping[str, Any]]) -> Mapping[str, Any] | None:
+        if (wf := pub_runs.get(rid)) is not None:
+            return wf
+        with self._workflow_meta_lock:
+            if (ent := self._workflow_meta_cache.get((slug, rid))) is not None and (ent[1] is None or self._clock() < ent[1]):
+                return ent[0]
+        if (wf := policy_parity._safe_api(self._client.get_workflow_run, slug, rid)) is not None:
+            with self._workflow_meta_lock:
+                self._workflow_meta_cache[(slug, rid)] = (wf, None)
+                self._workflow_meta_cache.move_to_end((slug, rid))
+                if len(self._workflow_meta_cache) > _MAX_WORKFLOW_META_CACHE_ENTRIES:
+                    self._workflow_meta_cache.popitem(last=False)
+        return wf
+    def _effective_publish_context(self, slug: str, publish_context: str | None, repo_policy: policy_parity.RepoPolicy | None) -> str | None:
+        return (self._shadow_status_context if (self._shadow_status_context and (self._client._repo_status_contexts is None or self._client._repo_status_contexts.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app") else publish_context
+    def _resolve_repo_policy(self, slug: str, default_branch: str) -> policy_parity.RepoPolicy | None:
+        if slug in self._repo_policies or not self._client.allow_single_file_config_read:
+            return self._repo_policies.get(slug)
+        if not default_branch:
+            return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")
+        try:
+            return policy_parity.parse_repo_policy_text(self._client.get_default_branch_config_text(slug, default_branch))
+        except GitHubAPIError as exc:
+            if exc.status in {403, 404}:
+                return policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden" if exc.status == 403 else "repo_policy_not_found")
+            raise
+        except (ValueError, UnicodeError):
+            return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")
 
     def reconcile_pr(
         self,
@@ -2961,7 +3063,8 @@ class Reconciler:
         del delivery_id  # Used for tracing/dedupe only; never gates live evaluation.
         slug = self._client.allowlist.assert_allowed(repo)
         repo_mode = self.repo_publish_mode(slug)
-        publish_context = self.publish_context_for_repo(slug)
+        publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), self._repo_policies.get(slug))
+        last_policy: list[policy_parity.RepoPolicy | None] = [self._repo_policies.get(slug)]
 
         try:
             self._client.token_provider.assert_not_halted()
@@ -3027,6 +3130,7 @@ class Reconciler:
                 expected_lock_head: str = current_locked_head,
                 expected_repo_id: int | None = locked_repo_id,
                 is_stale_expected: bool = stale_expected,
+                publish_context: str | None = publish_context,
             ) -> PrReconcileResult | _HeadMoved:
                 # Hold a SINGLE per-(repo, head_sha) coordination lock continuously across
                 # live PR + peer evaluation AND bounded commit-status publication.
@@ -3058,6 +3162,8 @@ class Reconciler:
                     override_recheck_failed = False
                     try:
                         snapshot = self._build_snapshot(slug, fresh_pr)
+                        last_policy[0] = snapshot.repo_policy
+                        publish_context = self._effective_publish_context(slug, publish_context, snapshot.repo_policy)
                         # Revalidate PR state and head.sha AFTER collecting checks, statuses,
                         # comments, and changed-file metadata so a push racing with
                         # /pulls/{n}/files cannot publish a verdict from mixed-HEAD metadata.
@@ -3065,14 +3171,14 @@ class Reconciler:
                         if (
                             snapshot.invalid_gate_override_reason is None
                             and self._gate_override_label
-                            and self._owner_logins
+                            and snapshot.owner_logins
                             and any(lbl.strip().lower() == self._gate_override_label for lbl in snapshot.labels)
                         ):
                             override_recheck_failed = not has_exact_head_owner_gate_override(
                                 self._client.list_issue_timeline(slug, pr_number),
                                 labels=snapshot.labels,
                                 head_sha=snapshot.head_sha,
-                                owner_logins=self._owner_logins,
+                                owner_logins=snapshot.owner_logins,
                                 override_label=self._gate_override_label,
                                 pr_author=snapshot.author,
                             )
@@ -3325,6 +3431,7 @@ class Reconciler:
                 error=raw_result.error,
             )
 
+        publish_context = self._effective_publish_context(slug, publish_context, last_policy[0])
         drift_desc = (
             f"Withheld gate status for {locked_head[:7]}: PR metadata drifted during evaluation"
             if last_drift_reason == "pr_metadata_drifted"
