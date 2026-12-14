@@ -451,7 +451,7 @@ CommandHandler = Callable[[list[str]], int]
 
 
 COMMAND_DESCRIPTIONS: dict[str, str] = {
-    "agent": "Configure default AI builder identity for preflight and status.",
+    "agent": "Configure default AI builder identity and sync global builder rules.",
     "session": "Prepare session briefs and manage private remote work.",
     "slack": "Prepare optional private Slack setup and inspect redacted readiness.",
     "antigravity-cli": "Run an Antigravity/Gemini CLI structured audit lane.",

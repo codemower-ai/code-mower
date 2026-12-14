@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, NoReturn
 
-from . import builder_lineage
+from . import agent_sync_rules, builder_lineage
 
 AGENT_CONFIG_SCHEMA = "code_mower.agent_config.v1"
 AGENT_SETUP_SCHEMA = "code_mower.agent_setup.v1"
@@ -221,13 +221,18 @@ class _AgentArgumentParser(argparse.ArgumentParser):
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = _AgentArgumentParser(prog="code-mower agent", description="Configure default AI builder identity.")
+    parser = _AgentArgumentParser(
+        prog="code-mower agent",
+        description="Configure default AI builder identity and sync global builder rules.",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     setup_p = sub.add_parser("setup", help="Save default AI builder vendor in user config.")
     setup_p.add_argument("--builder", default=None, help="Canonical AI builder vendor (auto-detected if omitted).")
     setup_p.add_argument("--json", action="store_true", help="Emit structured JSON output.")
     status_p = sub.add_parser("status", help="Show detected builder, source, config path, and commit trailer.")
     status_p.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+    sync_p = sub.add_parser("sync-rules", help="Sync evergreen Code Mower global builder rules across local AI tools.")
+    agent_sync_rules.add_sync_rules_arguments(sync_p)
     return parser
 
 
@@ -237,8 +242,10 @@ def main(argv: list[str] | None = None, *, env: Mapping[str, str] | None = None)
     try:
         args = _build_parser().parse_args(raw_argv)
         want_json = bool(args.json)
+        if args.command == "sync-rules":
+            return agent_sync_rules.run_sync_rules_cli(args, env=env)
         payload = run_agent_setup(builder=args.builder, env=env) if args.command == "setup" else run_agent_status(env=env)
-    except AgentSetupError as exc:
+    except (AgentSetupError, agent_sync_rules.AgentSyncError) as exc:
         out_msg = (
             json.dumps({"schema": AGENT_ERROR_SCHEMA, "error_code": exc.code, "message": exc.message}, indent=2, sort_keys=True)
             if want_json
