@@ -564,14 +564,14 @@ def evaluate_p2_cap(
                 raw_already_churn = {fid for fid in resolved_now if fid in lane_churn_fids or (fid in prev_ctm and any(cp == (prev_fm or {}).get(fid) and _titles_similar(prev_ctm[fid], crt) for cp, crt in lane_churn_titles))}
                 rehashed_prev_fids: set[str] = set()
                 rehashed_curr_fids: set[str] = set()
-                for p in sorted(touched):
-                    cand_new = sorted(nfid for nfid, fp in curr_fm.items() if fp == p and nfid not in (prev_fm or ()))
-                    p_prev_fids = sorted((fid for fid in resolved_now if (prev_fm or {}).get(fid) == p), key=lambda f: (1 if f in raw_already_churn else 0, f))
-                    for exact_only in (True, False):
-                        for pfid in p_prev_fids:
+                rehash_groups = [(sorted((fid for fid in resolved_now if (prev_fm or {}).get(fid) == p), key=lambda f: (1 if f in raw_already_churn else 0, f)), sorted(nfid for nfid, fp in curr_fm.items() if fp == p and nfid not in (prev_fm or ()))) for p in sorted(touched)]
+                rehash_groups.append((sorted(resolved_now, key=lambda f: (1 if f in raw_already_churn else 0, f)), sorted(nfid for nfid, fp in curr_fm.items() if fp in touched and nfid not in (prev_fm or ()))))
+                for exact_only in (True, False):
+                    for p_fids, c_fids in rehash_groups:
+                        for pfid in p_fids:
                             if pfid in rehashed_prev_fids: continue  # noqa: E701
                             pt_c, pt_n = prev_ctm.get(pfid), prev_tm.get(pfid)
-                            for nfid in cand_new:
+                            for nfid in c_fids:
                                 if nfid in rehashed_curr_fids: continue  # noqa: E701
                                 matched = (bool(pt_n) and pt_n == curr_tm.get(nfid)) if exact_only else (bool(pt_c) and nfid in curr_ctm and _titles_similar(pt_c, curr_ctm[nfid]))
                                 if matched: rehashed_prev_fids.add(pfid); rehashed_curr_fids.add(nfid); break  # noqa: E701, E702

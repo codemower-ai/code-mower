@@ -5232,7 +5232,7 @@ def _read_shell_subst(script: str, start: int, *, kind: str, in_dq: bool = False
 
 
 def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], list[str]]:
-    toks, sub_cmds, heredocs, n, k, pending_hd = [], [], [], len(script), 0, None
+    toks, sub_cmds, heredocs, n, k, pending_hd, lex_cmd_pos = [], [], [], len(script), 0, None, True
     def _cont(pos: int) -> int:
         return (pos + 3 if (script[pos + 1] == "\r" and pos + 2 < n and script[pos + 2] == "\n") else pos + 2) if (script[pos] == "\\" and pos + 1 < n and script[pos + 1] in "\r\n") else pos
     while k < n:
@@ -5242,7 +5242,7 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
         if script[k] == "#":
             nl = script.find("\n", k); k = nl if nl >= 0 else n; continue  # noqa: E702
         if script[k] == "\n":
-            toks.append(("\n", "op", False, False)); k += 1; pending_hd = None  # noqa: E702
+            toks.append(("\n", "op", False, False)); k += 1; pending_hd, lex_cmd_pos = None, True  # noqa: E702
             while heredocs and k < n:
                 delim, strip_tabs, delim_quoted = heredocs.pop(0)
                 hd_lines: list[str] = []
@@ -5267,8 +5267,8 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
             if ch == "&" and k + 1 < n and script[k + 1] == ">":
                 end = k + 3 if (k + 2 < n and script[k + 2] == ">") else k + 2
                 toks.append((script[k:end], "redir", False, False)); k = end  # noqa: E702
-            elif script[k : k + 2] in {"&&", "||", ";;", "|&"}: toks.append((script[k : k + 2], "op", False, False)); k += 2  # noqa: E701, E702
-            else: toks.append((ch, "op", False, False)); k += 1  # noqa: E701, E702
+            elif script[k : k + 2] in {"&&", "||", ";;", "|&"}: toks.append((script[k : k + 2], "op", False, False)); lex_cmd_pos = True; k += 2  # noqa: E701, E702
+            else: toks.append((ch, "op", False, False)); lex_cmd_pos = ch in _SHELL_CMD_RESET_OPS; k += 1  # noqa: E701, E702
             continue
         if (m_red := _SHELL_REDIR_RE.match(script, k)):
             op, k, pending_hd = m_red.group(2), m_red.end(), None
@@ -5280,15 +5280,17 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
                 toks.append((m_red.group(0), "redir", False, False))
                 if op in {"<<", "<<-"}: pending_hd = op == "<<-"  # noqa: E701
             continue
-        buf, eq_assign, quoted, br_d = [], None, False, 0
-        while k < n and script[k] not in " \t\r\n;|&()<>":
+        buf, eq_assign, quoted, br_d, br_ok, br_closed = [], None, False, 0, False, False
+        while k < n and (br_d > 0 or script[k] not in " \t\r\n;|&()<>"):
             c = script[k]
             if c == "'":
                 quoted, eq_assign, k = True, (False if (eq_assign is None and br_d == 0) else eq_assign), k + 1
+                if br_d > 0: br_ok = True  # noqa: E701
                 while k < n and script[k] != "'": buf.append(script[k]); k += 1  # noqa: E701, E702
                 k += int(k < n)
             elif c == '"':
                 quoted, eq_assign, k = True, (False if (eq_assign is None and br_d == 0) else eq_assign), k + 1
+                if br_d > 0: br_ok = True  # noqa: E701
                 while k < n and script[k] != '"':
                     if (nk := _cont(k)) > k: k = nk  # noqa: E701
                     elif script[k] == "\\" and k + 1 < n and script[k + 1] in {'"', "\\", "$", "`"}: buf.append(script[k + 1]); k += 2  # noqa: E701, E702
@@ -5299,17 +5301,63 @@ def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], l
                 k += int(k < n)
             elif c == "\\":
                 if (nk := _cont(k)) > k: k = nk  # noqa: E701
-                else: quoted, eq_assign = True, (False if (eq_assign is None and br_d == 0) else eq_assign); buf.append(script[k + 1] if k + 1 < n else "\\"); k += 2 if k + 1 < n else 1  # noqa: E701, E702
-            elif script[k : k + 2] == "$(": inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds.append(inner); buf.append(f"$({inner})")  # noqa: E701, E702
-            elif script[k : k + 2] == "${": end_p = _skip_shell_param_exp(script, k + 2, sub_cmds); buf.append(script[k:end_p]); k = end_p  # noqa: E701, E702
-            elif c == "`": inner, k = _read_shell_subst(script, k + 1, kind="`"); sub_cmds.append(inner); buf.append(f"`{inner}`")  # noqa: E701, E702
+                else:
+                    quoted, eq_assign = True, (False if (eq_assign is None and br_d == 0) else eq_assign)
+                    if br_d > 0: br_ok = True  # noqa: E701
+                    buf.append(script[k + 1] if k + 1 < n else "\\"); k += 2 if k + 1 < n else 1  # noqa: E702
+            elif script[k : k + 2] == "$(":
+                inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds.append(inner); buf.append(f"$({inner})")  # noqa: E702
+                if br_d > 0: br_ok = True  # noqa: E701
+            elif script[k : k + 2] == "${":
+                end_p = _skip_shell_param_exp(script, k + 2, sub_cmds); buf.append(script[k:end_p]); k = end_p  # noqa: E702
+                if br_d > 0: br_ok = True  # noqa: E701
+            elif c == "`":
+                inner, k = _read_shell_subst(script, k + 1, kind="`"); sub_cmds.append(inner); buf.append(f"`{inner}`")  # noqa: E702
+                if br_d > 0: br_ok = True  # noqa: E701
             else:
-                if eq_assign is None and c == "[" and (br_d > 0 or bool(_SHELL_ENV_ASSIGN_RE.fullmatch("".join(buf)))): br_d += 1  # noqa: E701
-                elif eq_assign is None and c == "]" and br_d > 0: br_d -= 1  # noqa: E701
-                elif c == "=" and eq_assign is None and br_d == 0: eq_assign = bool(_SHELL_ASSIGN_LHS_RE.fullmatch("".join(buf)))  # noqa: E701
+                if eq_assign is None and c == "[" and not br_closed and (br_d > 0 or (lex_cmd_pos and bool(_SHELL_ENV_ASSIGN_RE.fullmatch("".join(buf))))):
+                    if br_d > 0: br_ok, br_d = True, br_d + 1  # noqa: E701
+                    else:
+                        sk, sd, s_sq, s_dq = k + 1, 1, False, False
+                        while sk < n and sd > 0:
+                            sc2 = script[sk]
+                            if s_sq: s_sq, sk = (sc2 != "'"), sk + 1  # noqa: E701
+                            elif (nsk := _cont(sk)) > sk: sk = nsk  # noqa: E701
+                            elif sc2 == "\\" and sk + 1 < n: sk += 2  # noqa: E701
+                            elif s_dq:
+                                if script[sk : sk + 2] == "$(": _, sk = _read_shell_subst(script, sk + 2, kind="$(")  # noqa: E701
+                                elif script[sk : sk + 2] == "${": sk = _skip_shell_param_exp(script, sk + 2, outer_dq=True)  # noqa: E701
+                                elif sc2 == "`": _, sk = _read_shell_subst(script, sk + 1, kind="`", in_dq=True)  # noqa: E701
+                                else: s_dq, sk = (sc2 != '"'), sk + 1  # noqa: E701
+                            elif sc2 == "'": s_sq, sk = True, sk + 1  # noqa: E701
+                            elif sc2 == '"': s_dq, sk = True, sk + 1  # noqa: E701
+                            elif script[sk : sk + 2] == "$(": _, sk = _read_shell_subst(script, sk + 2, kind="$(")  # noqa: E701
+                            elif script[sk : sk + 2] == "${": sk = _skip_shell_param_exp(script, sk + 2)  # noqa: E701
+                            elif sc2 == "`": _, sk = _read_shell_subst(script, sk + 1, kind="`")  # noqa: E701
+                            elif sc2 == "[": sd, sk = sd + 1, sk + 1  # noqa: E701
+                            elif sc2 == "]": sd, sk = sd - 1, sk + 1  # noqa: E701
+                            elif sc2 in ";\n": break  # noqa: E701
+                            else: sk += 1  # noqa: E701
+                        if sd == 0 and sk > k + 2:
+                            while sk < n and (nsk := _cont(sk)) > sk: sk = nsk  # noqa: E701
+                            if sk < n and script[sk] == "+":
+                                sk += 1
+                                while sk < n and (nsk := _cont(sk)) > sk: sk = nsk  # noqa: E701
+                            if sk < n and script[sk] == "=": br_d = 1  # noqa: E701
+                elif eq_assign is None and c == "]" and br_d > 0:
+                    br_d -= 1
+                    if br_d == 0: br_closed = br_ok  # noqa: E701
+                    else: br_ok = True  # noqa: E701
+                elif eq_assign is None and br_d > 0:
+                    br_ok = True
+                elif c == "=" and eq_assign is None and br_d == 0:
+                    eq_assign = br_closed or bool(_SHELL_ASSIGN_LHS_RE.fullmatch("".join(buf)))
+                elif eq_assign is None and br_closed and c != "+":
+                    br_closed = False
                 buf.append(c); k += 1  # noqa: E702
         word = "".join(buf)
         toks.append((word, "word", bool(eq_assign), quoted))
+        if lex_cmd_pos and not eq_assign and (quoted or word not in _SHELL_CMD_KEYWORDS): lex_cmd_pos = False  # noqa: E701
         if pending_hd is not None: heredocs.append((word, pending_hd, quoted)); pending_hd = None  # noqa: E701, E702
     return toks, sub_cmds
 
@@ -5416,88 +5464,91 @@ def _is_gha_number(tok: str) -> bool:
 
 def _valid_gha_expr_body(body: str, *, allowed_contexts: frozenset[str] = _GHA_INPUT_DEFAULT_CONTEXTS) -> bool:
     if len(body) > 21000: return False  # noqa: E701
-    pos, n, expect_val, stack, can_call, can_deref, after_dot, after_lbrack, expect_rbrack, last_ident = 0, len(body), True, [], False, False, False, False, False, ""
+    toks: list[tuple[str, str]] = []
+    pos, n = 0, len(body)
     while pos < n:
         while pos < n and body[pos].isspace(): pos += 1  # noqa: E701
         if pos >= n: break  # noqa: E701
         ch = body[pos]
+        expect_num_dot = not toks or toks[-1][0] in {"op", "not"} or toks[-1][1] in {"(", "[", ","}
         if ch == "'":
             if not (m := _GHA_STR_RE.match(body, pos)): return False  # noqa: E701
-            tok, kind, pos = m.group(0), "lit", m.end()
-        elif ch in "()[].,*" and not (ch == "." and expect_val):
-            tok, kind, pos = ch, "sym", pos + 1
+            toks.append(("lit", m.group(0))); pos = m.end()  # noqa: E702
+        elif ch in "()[].,*" and not (ch == "." and expect_num_dot):
+            toks.append(("sym", ch)); pos += 1  # noqa: E702
         elif ch in "!><=&|":
-            if body[pos : pos + 2] in {"==", "!=", "<=", ">=", "&&", "||"}: tok, kind, pos = body[pos : pos + 2], "op", pos + 2  # noqa: E701
-            elif ch in "!<>": tok, kind, pos = ch, "op", pos + 1  # noqa: E701
+            if body[pos : pos + 2] in {"==", "!=", "<=", ">=", "&&", "||"}: toks.append(("op", body[pos : pos + 2])); pos += 2  # noqa: E701, E702
+            elif ch == "!": toks.append(("not", "!")); pos += 1  # noqa: E701, E702
+            elif ch in "<>": toks.append(("op", ch)); pos += 1  # noqa: E701, E702
             else: return False  # noqa: E701
-        elif ch in "+-0123456789" or (ch == "." and expect_val):
+        elif ch in "+-0123456789" or (ch == "." and expect_num_dot):
             end = pos + 1
             while end < n and body[end] not in "()[],!><=&|" and not body[end].isspace(): end += 1  # noqa: E701
-            tok, pos = body[pos:end], end
-            if not _is_gha_number(tok): return False  # noqa: E701
-            kind = "lit"
+            num = body[pos:end]
+            if not _is_gha_number(num): return False  # noqa: E701
+            toks.append(("lit", num)); pos = end  # noqa: E702
         else:
             end = pos + 1
             while end < n and body[end] not in "()[],.!><=&|" and not body[end].isspace(): end += 1  # noqa: E701
-            tok, pos = body[pos:end], end
-            if not _GHA_CALL_ID_RE.fullmatch(tok): return False  # noqa: E701
-            kind = "word"
-        if expect_rbrack and not (tok == "]" and kind == "sym"): return False  # noqa: E701
-        expect_rbrack = False
-        if tok != ")" and stack and stack[-1][0] == "call" and stack[-1][1] == 0: stack[-1][1] = 1  # noqa: E701
-        if after_dot:
-            if kind != "word" and tok != "*": return False  # noqa: E701
-            expect_val, can_call, can_deref, after_dot, after_lbrack = False, False, True, False, False; continue  # noqa: E702
-        if tok == "(" and kind == "sym":
-            if can_call:
-                if last_ident.lower() not in _GHA_FN_ARITY: return False  # noqa: E701
-                stack.append(["call", 0, last_ident.lower()])
-            elif expect_val: stack.append(["grp"])  # noqa: E701
-            else: return False  # noqa: E701
-            if len(stack) > 50: return False  # noqa: E701
-            expect_val, can_call, can_deref, after_lbrack = True, False, False, False
-        elif tok == ")" and kind == "sym":
-            if not stack or stack[-1][0] not in {"call", "grp"}: return False  # noqa: E701
-            frame = stack.pop()
-            if frame[0] == "grp":
-                if expect_val: return False  # noqa: E701
-            else:
-                argc, fn = frame[1], frame[2]
+            w = body[pos:end]
+            if not _GHA_CALL_ID_RE.fullmatch(w): return False  # noqa: E701
+            toks.append(("word", w)); pos = end  # noqa: E702
+    if not toks: return False  # noqa: E701
+    idx, nt = 0, len(toks)
+    def _parse_expr(depth: int) -> bool:
+        nonlocal idx
+        if depth > 50 or not _parse_unary(depth): return False  # noqa: E701
+        while idx < nt and toks[idx][0] == "op":
+            idx += 1
+            if not _parse_unary(depth): return False  # noqa: E701
+        return True
+    def _parse_unary(depth: int) -> bool:
+        nonlocal idx
+        while idx < nt and toks[idx][0] == "not": idx += 1  # noqa: E701
+        return _parse_postfix(depth)
+    def _parse_postfix(depth: int) -> bool:
+        nonlocal idx
+        if idx >= nt: return False  # noqa: E701
+        knd, val = toks[idx]
+        if knd == "lit" or (knd == "word" and val in _GHA_LITERAL_WORDS):
+            idx += 1; return True  # noqa: E702
+        if knd == "sym" and val == "(":
+            idx += 1
+            if not _parse_expr(depth + 1) or idx >= nt or toks[idx] != ("sym", ")"): return False  # noqa: E701
+            idx += 1
+        elif knd == "word":
+            idx += 1
+            if idx < nt and toks[idx] == ("sym", "("):
+                fn = val.lower()
+                if fn not in _GHA_FN_ARITY: return False  # noqa: E701
+                idx += 1
+                argc = 0
+                if idx < nt and toks[idx] != ("sym", ")"):
+                    if not _parse_expr(depth + 1): return False  # noqa: E701
+                    argc = 1
+                    while idx < nt and toks[idx] == ("sym", ","):
+                        idx += 1
+                        if not _parse_expr(depth + 1): return False  # noqa: E701
+                        argc += 1
                 lo, hi = _GHA_FN_ARITY[fn]
-                if (argc > 0 and expect_val) or not (lo <= argc <= hi) or (fn == "case" and argc % 2 == 0): return False  # noqa: E701
-            expect_val, can_call, can_deref, after_lbrack = False, False, True, False
-        elif tok == "[" and kind == "sym":
-            if expect_val or not can_deref or len(stack) >= 50: return False  # noqa: E701
-            stack.append(["idx"]); expect_val, can_call, can_deref, after_lbrack = True, False, False, True  # noqa: E702
-        elif tok == "]" and kind == "sym":
-            if expect_val or not stack or stack[-1][0] != "idx": return False  # noqa: E701
-            stack.pop(); expect_val, can_call, can_deref, after_lbrack = False, False, True, False  # noqa: E702
-        elif tok == "," and kind == "sym":
-            if expect_val or not stack or stack[-1][0] != "call": return False  # noqa: E701
-            stack[-1][1] += 1; expect_val, can_call, can_deref, after_lbrack = True, False, False, False  # noqa: E702
-        elif tok == "." and kind == "sym":
-            if expect_val or not can_deref: return False  # noqa: E701
-            expect_val, can_call, can_deref, after_dot, after_lbrack = True, False, False, True, False
-        elif tok == "*" and kind == "sym":
-            if not after_lbrack: return False  # noqa: E701
-            expect_val, can_call, can_deref, after_lbrack, expect_rbrack = False, False, False, False, True
-        elif tok == "!" and kind == "op":
-            if not expect_val: return False  # noqa: E701
-            can_call, can_deref, after_lbrack = False, False, False
-        elif kind == "op":
-            if expect_val: return False  # noqa: E701
-            expect_val, can_call, can_deref, after_lbrack = True, False, False, False
-        else:
-            if not expect_val: return False  # noqa: E701
-            is_ident = kind == "word" and tok not in _GHA_LITERAL_WORDS
-            if is_ident:
-                nxt = pos
-                while nxt < n and body[nxt].isspace(): nxt += 1  # noqa: E701
-                is_call = nxt < n and body[nxt] == "("
-                if (is_call and tok.lower() not in _GHA_FN_ARITY) or (not is_call and tok.lower() not in allowed_contexts): return False  # noqa: E701
-            last_ident = tok if is_ident else ""
-            expect_val, can_call, can_deref, after_lbrack = False, is_ident, is_ident, False
-    return not expect_val and not stack and not after_dot and not expect_rbrack
+                if idx >= nt or toks[idx] != ("sym", ")") or not (lo <= argc <= hi) or (fn == "case" and argc % 2 == 0): return False  # noqa: E701
+                idx += 1
+            elif val.lower() not in allowed_contexts: return False  # noqa: E701
+        else: return False  # noqa: E701
+        while idx < nt and toks[idx][0] == "sym" and toks[idx][1] in {".", "["}:
+            if toks[idx][1] == ".":
+                idx += 1
+                if idx >= nt or not (toks[idx][0] == "word" or toks[idx] == ("sym", "*")): return False  # noqa: E701
+                idx += 1
+            else:
+                if depth >= 50: return False  # noqa: E701
+                idx += 1
+                if idx < nt and toks[idx] == ("sym", "*"): idx += 1  # noqa: E701
+                elif not _parse_expr(depth + 1): return False  # noqa: E701
+                if idx >= nt or toks[idx] != ("sym", "]"): return False  # noqa: E701
+                idx += 1
+        return True
+    return _parse_expr(0) and idx == nt
 
 
 def _valid_reusable_input_value(val: Any, input_type: str, *, allowed_contexts: frozenset[str] = _GHA_INPUT_DEFAULT_CONTEXTS) -> bool:
