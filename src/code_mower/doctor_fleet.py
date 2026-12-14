@@ -36,7 +36,7 @@ SCHEMA_VERSION, UPSTREAM_REPO = "code_mower.doctor_fleet.v1", "codemower-ai/code
 DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_API_PAGES, MAX_COMPARE_CHECKS, MAX_WORKFLOW_FILES = 5.0, 60.0, 128 * 1024, 512 * 1024, 512 * 1024, 5, 20, 25
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
 STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json")
-_SHA40_RE, _PIP_PIN_RE = re.compile(r"^[0-9a-fA-F]{40}\Z"), re.compile(r"""^(?i:code[-_.]+mower)(?:\[[A-Za-z0-9._,-]*\])?==(?P<ver>[^\s'",;#\\]+)\Z""")
+_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
 _WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)['"]?uses['"]?\s*:\s*(?P<q>['"]?)codemower-ai/code-mower/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
 _RUNTIME_REF_RE = re.compile(r"""(?m)(?:^\s*|[{,]\s*)['"]?runtime_ref['"]?\s*:\s*(?P<q>['"]?)(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
 _STANDALONE_REF_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REF\s*[:=]\s*(?P<q>['"]?)(?P<ref>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
@@ -214,60 +214,6 @@ def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout:
         break
     detail = {"repo": repo, "target_version": target_ver, "observed": observed, "drifted": drifted, "release_facts_found": rf_found}
     return DoctorCheck(cname, STATUS_FAIL, f"web metadata drift: {', '.join(drifted)}", detail=detail, remediation="Sync package.json codemower.publicClient.version and release-facts with the latest release.") if drifted else (DoctorCheck(cname, STATUS_PASS, f"web metadata aligned at v{target_ver}", detail=detail) if rf_found else DoctorCheck(cname, STATUS_WARN, f"package.json aligned at v{target_ver}, but no release-facts.json found", detail=detail))
-def _extract_pip_pins(text: str, _depth: int = 0) -> list[str]:
-    raw_lines = text.splitlines()
-    last_raw, last_tab = {ln.rstrip("\r"): i for i, ln in enumerate(raw_lines)}, {ln.lstrip("\t").rstrip("\r"): i for i, ln in enumerate(raw_lines)}
-    lines, hd_q, q, esc = [], [], "", False
-    for idx, ln in enumerate(raw_lines):
-        if hd_q and not q:
-            if (ln.lstrip("\t") if hd_q[0][0] else ln).rstrip("\r") == hd_q[0][1]: hd_q.pop(0)  # noqa: E701
-            continue
-        lines.append(ln)
-        i = 0
-        while i < len(ln):
-            ch = ln[i]
-            if esc: esc = False  # noqa: E701
-            elif ch == "\\" and q != "'": esc = True  # noqa: E701
-            elif q: q = "" if ch == q else q  # noqa: E701
-            elif ch in ('"', "'"): q = ch  # noqa: E701
-            elif ch == "#" and (i == 0 or ln[i - 1] in " \t\r\n;|&("): break  # noqa: E701
-            elif ln[i:i + 2] == "<<" and ln[i + 2:i + 3] != "<" and (i == 0 or ln[i - 1] != "<") and (hm := re.match(r"""<<(-?)[ \t]*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s;|&<>()#'"\\]+))""", ln[i:])):
-                strip, delim = bool(hm.group(1)), (hm.group(2) or hm.group(3) or hm.group(4))
-                if (last_tab if strip else last_raw).get(delim, -1) > idx: hd_q.append((strip, delim))  # noqa: E701
-                i += hm.end() - 1
-            i += 1
-        esc = False if (esc and q != "'") else esc
-    src, out, sub_buf, q, esc, in_cmt = "\n".join(lines), [], [], "", False, False
-    for i, ch in enumerate(src):
-        if in_cmt:
-            if ch == "\n": in_cmt = False; out.append(" ; "); sub_buf.append("\n")  # noqa: E701, E702
-        elif esc:
-            if ch == "\n": out[-1] = " "; sub_buf.append(" ")  # noqa: E701, E702
-            else:
-                out.append(ch)
-                if ch not in ("$", "`"): sub_buf.append(ch)  # noqa: E701
-            esc = False
-        elif ch == "\\" and q != "'": out.append(ch); esc = True  # noqa: E701, E702
-        elif q:
-            out.append(ch)
-            if q == '"' and ch != '"': sub_buf.append(ch)  # noqa: E701
-            q = "" if ch == q else q
-        elif ch in ('"', "'"): out.append(ch); q = ch  # noqa: E701, E702
-        elif ch == "#" and (i == 0 or src[i - 1] in " \t\r\n;|&("): in_cmt = True  # noqa: E701
-        else: out.append(" ; " if ch == "\n" else ch); sub_buf.append(ch)  # noqa: E701, E702
-    clean, sub_src = "".join(out), "".join(sub_buf)
-    try: lx = shlex.shlex(clean, posix=True, punctuation_chars=True); lx.whitespace_split = True; lx.commenters = ""; toks = list(lx)  # noqa: E701, E702
-    except ValueError: toks = clean.split()  # noqa: E701
-    pins, seg = [], []
-    for tok in (*toks, ";"):
-        if tok in {";", "&", "&&", "|", "||"}:
-            if seg and seg[0].rsplit("/", 1)[-1] not in {"echo", "printf"} and any(t.rsplit("/", 1)[-1] in {"pip", "pip3", "uv", "pipx"} for t in seg) and any(t in {"install", "upgrade", "download"} for t in seg):
-                pins.extend(m.group("ver") for t in seg if (m := _PIP_PIN_RE.fullmatch(t)))
-            if _depth < 2 and seg and seg[0].rsplit("/", 1)[-1] in {"sh", "bash", "zsh"} and "-c" in seg and (ci := seg.index("-c") + 1) < len(seg): pins.extend(_extract_pip_pins(seg[ci], _depth + 1))  # noqa: E701
-            seg = []
-        else: seg.append(tok)  # noqa: E701
-    if _depth < 2: pins.extend(v for g1, g2 in re.findall(r"\$\(([^()]+)\)|`([^`]+)`", sub_src) for v in _extract_pip_pins(g1 or g2, _depth + 1))  # noqa: E701
-    return pins
 def _yaml_job_comments(text: str) -> dict[tuple[str, str], str]:
     root, lines = yaml.compose(text, Loader=yaml.BaseLoader), text.splitlines()
     mget = lambda n, k: next((v for kn, v in n.value if isinstance(kn, yaml.ScalarNode) and kn.value == k), None) if isinstance(n, yaml.MappingNode) else None  # noqa: E731
@@ -305,12 +251,10 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     continue
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
                     wf_pins = [p for jn, j in jobs.items() if isinstance(j, Mapping) and isinstance(u := j.get("uses"), str) and u.startswith("codemower-ai/code-mower/.github/workflows/") and "@" in u and (r := u.rsplit("@", 1)[1].strip()) is not None and (rr := (str(j["with"]["runtime_ref"]).strip() if isinstance(j.get("with"), Mapping) and j["with"].get("runtime_ref") is not None else "")) is not None for p in ({"source": path, "ref": r, "comment": job_cmts.get((str(jn), "uses")), "kind": "git_ref"}, *([{"source": path, "ref": rr, "comment": job_cmts.get((str(jn), "runtime_ref")), "kind": "git_ref"}] if rr else []))]
-                    is_lp = path.lower() == ".github/workflows/builder-lineage-producer.yml" and isinstance(attr := jobs.get("attribute"), Mapping) and isinstance(attr.get("steps"), list) and any(isinstance(s, Mapping) and "installed_record" in str(s.get("run") or "") for s in attr["steps"])
-                    pip_src = "\n".join(s["run"] for jn, j in jobs.items() if isinstance(j, Mapping) and isinstance(j.get("steps"), list) for s in j["steps"] if isinstance(s, Mapping) and isinstance(s.get("run"), str) and not (is_lp and jn == "attribute" and str(s.get("name") or "") == "Install released Code Mower" and re.fullmatch(r"python(?:\d+(?:\.\d+)*)?\s+-m\s+pip\s+install\s+['\"]?code-mower==1\.4\.1['\"]?", s["run"].strip())))
                 else:
                     wf_uses = [{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _WORKFLOW_USES_RE.finditer(non_cmt)]
-                    wf_pins, pip_src = (wf_uses + ([{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _RUNTIME_REF_RE.finditer(non_cmt)] if wf_uses else [])), text
-                pins.extend(wf_pins + standalone + [{"source": path, "ref": v, "comment": None, "kind": "version"} for v in _extract_pip_pins(pip_src)])
+                    wf_pins = wf_uses + ([{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _RUNTIME_REF_RE.finditer(non_cmt)] if wf_uses else [])
+                pins.extend(wf_pins + standalone)
     if not pins and not pin_errs:
         py_text, py_st, py_err = _fetch_file(gh_api, repo, "pyproject.toml", timeout=timeout)
         if py_err is not None and py_st != 404:
