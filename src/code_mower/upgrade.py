@@ -5003,7 +5003,7 @@ THIN_REUSABLE_SUPERSEDED_WORKFLOW_STEMS = frozenset({"code-mower-agent-pr-labele
 THIN_REUSABLE_TOOL_MIRRORS: tuple[str, ...] = ("tools/audit_publication.py", "tools/trailer_comment_labeler.py", "tools/audit_labeler_lib.py", "tools/builder_lineage.py", "tools/decisions.py", "tools/context_review.py", "tools/yaml_subset.py", "tools/file_locks.py", "tools/p2_cap.py", "tools/p2_graduation.py", "tools/p2_gate_bridge.py", "tools/safe_gh_comment.py", "tools/status_report.py", "tools/lane_configs/__init__.py")
 TOOLS_PATH_ANY_RE = re.compile(r"(?<![A-Za-z0-9_./-])tools/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)")
 TOOLS_PY_MODULE_RE = re.compile(r"\btools\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)")
-TOOLS_FROM_IMPORT_RE = re.compile(r"\bfrom\s+tools\s+import\s+([A-Za-z0-9_,\s]+)")
+TOOLS_FROM_IMPORT_RE = re.compile(r"\bfrom\s+tools(?:\.([A-Za-z_][A-Za-z0-9_.]*))?\s+import\s+\(?([A-Za-z0-9_,\s]+)\)?")
 SCRIPT_DIR_TOOL_RE = re.compile(r"""\$\{?script_dir\}?/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)""")
 ACTION_PATH_REL_RE = re.compile(r"""(?:\$\{\{\s*github\.action_path\s*\}\}|\$\{?GITHUB_ACTION_PATH\}?)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)""")
 TOOLS_WD_RE = re.compile(r"""(?m)(?:working-directory\s*:\s*['"]?|\bcd\s+['"]?)(?:\./)?(tools(?:/[A-Za-z0-9_.-]+)*)['"]?""")
@@ -5055,11 +5055,13 @@ def _verify_thin_reusable_ref(pinned_ref: str, *, caller_workflows: Sequence[tup
             wc_on = wf_doc.get("on", wf_doc.get(True)) if isinstance(wf_doc, Mapping) else None
             wc = wc_on.get("workflow_call") if isinstance(wc_on, Mapping) else None
             if not isinstance(wc, Mapping): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} lacks workflow_call trigger", config_valid=True)  # noqa: E701
-            up_in, up_sec = (wc.get("inputs") if isinstance(wc.get("inputs"), Mapping) else {}), (wc.get("secrets") if isinstance(wc.get("secrets"), Mapping) else {})
-            p_in, p_sec = (set(c_job.get("with") or ()) if isinstance(c_job.get("with"), Mapping) else set()), c_job.get("secrets")
-            req_in = {k for k, v in up_in.items() if isinstance(v, Mapping) and v.get("required") is True}
-            req_sec = {k for k, v in up_sec.items() if isinstance(v, Mapping) and v.get("required") is True}
-            if (p_in - set(up_in)) or (req_in - p_in) or (isinstance(p_sec, Mapping) and (set(p_sec) - set(up_sec))) or (p_sec != "inherit" and (req_sec - (set(p_sec) if isinstance(p_sec, Mapping) else set()))):
+            if ("inputs" in wc and wc["inputs"] is not None and not isinstance(wc["inputs"], Mapping)) or ("secrets" in wc and wc["secrets"] is not None and not isinstance(wc["secrets"], Mapping)):
+                raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} has invalid workflow_call schema", config_valid=True)
+            up_in, up_sec = (wc.get("inputs") or {}), (wc.get("secrets") or {})
+            p_with, p_sec = (c_job.get("with") if isinstance(c_job.get("with"), Mapping) else {}), c_job.get("secrets")
+            p_in, req_in, req_sec = set(p_with), {k for k, v in up_in.items() if isinstance(v, Mapping) and v.get("required") is True}, {k for k, v in up_sec.items() if isinstance(v, Mapping) and v.get("required") is True}
+            bad_type = any((ut := str(up_in[k].get("type") or "").strip().lower() if isinstance(up_in.get(k), Mapping) else "") and not (isinstance(v, str) and "${{" in v) and ((ut == "boolean" and not isinstance(v, bool)) or (ut == "number" and (isinstance(v, bool) or not isinstance(v, (int, float)))) or (ut == "string" and not isinstance(v, str))) for k, v in p_with.items() if k in up_in)
+            if bad_type or (p_in - set(up_in)) or (req_in - p_in) or (isinstance(p_sec, Mapping) and (set(p_sec) - set(up_sec))) or (p_sec != "inherit" and (req_sec - (set(p_sec) if isinstance(p_sec, Mapping) else set()))):
                 raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} contract mismatch with rendered caller", config_valid=True)
         if ok_all: return None  # noqa: E701
     msg = f"could not verify upstream codemower-ai/code-mower@{pinned_ref} reusable caller contract (GitHub API unavailable)"
@@ -5151,12 +5153,16 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
     def _scan_text_refs(text: str, wf_rel: str, *, base_dir: str | None = None) -> None:
         [_add_ref(f"tools/{m.group(1)}", wf_rel) for m in TOOLS_PATH_ANY_RE.finditer(text)]
         [_add_mod(m.group(1), wf_rel) for m in TOOLS_PY_MODULE_RE.finditer(text)]
-        [_add_mod(nm, wf_rel) for m in TOOLS_FROM_IMPORT_RE.finditer(text) for tok in m.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
+        [_add_mod(f"{m.group(1)}.{nm}" if m.group(1) else nm, wf_rel) for m in TOOLS_FROM_IMPORT_RE.finditer(text) for tok in m.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
         if base_dir is not None:
             [_add_ref(f"{base_dir}/{m.group(1)}", wf_rel) for rx in (ACTION_PATH_REL_RE, SCRIPT_DIR_TOOL_RE) for m in rx.finditer(text)]
         if wd_dirs := ({m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(text)} | ({"tools"} if re.search(r"PYTHONPATH[^\n]*\btools\b", text) else set())):
             [_add_ref(f"{wd}/{bm.group(1)}", wf_rel) for wd in wd_dirs for bm in BARE_SCRIPT_RE.finditer(text) if (c := _safe_rel(f"{wd}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
-            [_add_mod(mm.group(1), wf_rel) for mm in re.finditer(r"(?:\bpython(?:3(?:\.\d+)?)?\s+-m\s+|\bimport\s+|\bfrom\s+)([A-Za-z_][A-Za-z0-9_.]*)", text)]
+            [_add_mod(mm.group(1), wf_rel) for mm in re.finditer(r"\bpython(?:3(?:\.\d+)?)?\s+-m\s+([A-Za-z_][A-Za-z0-9_.]*)", text)]
+            [_add_mod(nm, wf_rel) for mm in re.finditer(r"(?<!from\s)\bimport\s+([A-Za-z0-9_.,\s]+)", text) for tok in mm.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", nm)]
+            for mm in re.finditer(r"\bfrom\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+\(?([A-Za-z0-9_,\s]+)\)?", text):
+                _add_mod(mm.group(1), wf_rel)
+                [_add_mod(f"{mm.group(1)}.{nm}", wf_rel) for tok in mm.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
     def _scan_yaml(text: str, wf_rel: str, *, action_dir: str | None = None) -> None:
         nonlocal scan_ok
         _scan_text_refs(text, wf_rel, base_dir=action_dir)
@@ -5306,8 +5312,9 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
         if std_prof and cfg_cand is not None:
             with contextlib.suppress(cm_config.ConfigError):
                 for e in init_mod.render_init_plan(cfg_cand, profile_id=std_prof, config_path=portable_config_path, package_command="code-mower", builders=(), repo_root=repo_root, source_kind="explicit_repository_config").data["generated_files"]:
-                    if (ep := str(e["path"])) and _is_github_workflow_path(ep) and (only_paths is None or ep in only_paths) and ep not in std_entries:
-                        std_entries[ep] = e
+                    if (ep := str(e["path"])) and _is_github_workflow_path(ep) and (only_paths is None or ep in only_paths) and ep not in std_entries: std_entries[ep] = e  # noqa: E701
+    if existing_gate is not None and cm_agent_rules.detect_thin_gate_caller(existing_gate) is None and not _is_verified_unmodified_managed_workflow(THIN_REUSABLE_GATE_PATH, existing_gate, entries=std_entries, init_mod=init_mod, source_root=source_root, pkg_root=pkg_root, baselines=baselines, default_env_vals=default_env_vals, default_crons=default_crons):
+        raise UpgradeError(f"existing {THIN_REUSABLE_GATE_PATH} has local customizations; reconcile manually before --to-thin-reusable", config_valid=True)
 
     planned_files, writes, removals, warnings, files_written, files_removed, files_retained = [], [], [], [], [], [], []
     counts = {"created": 0, "updated": 0, "removed": 0, "unchanged": 0, "preserved": 0, "retained": 0, "written": 0}
