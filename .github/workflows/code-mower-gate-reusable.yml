@@ -473,7 +473,6 @@ jobs:
                               cids = {lid: det.comment_id for lid, det in v_details.items() if det is not None}
                               p2_dec = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=repo, pr_number=pr_num, head_sha=head_sha, lanes=gate_lanes, required_lanes=required, comments=comments, labels=labels, trusted_comment_author=trusted_author, p2_cap_json=p2_cfg_json, decision_authorities=tuple(authorities), current_verdict_comment_ids=cids, gate_context=ctx, needs_owner_label=owner_surface.get("needs_owner_label", "needs-owner"), gate_override_label=gate_override_label, pr_base_sha=pr_base_sha or None, pr_base_ref=pr_base_ref or None, events=events)
                       except Exception: p2_dec = None
-                  if p2_dec is not None and p2_dec.action == "stale_refs": print("::notice::PR head or base changed during P2 evaluation; skipping stale gate status publish."); raise SystemExit(0)
                   gate_state, gate_desc = (p2_dec.gate_state, p2_dec.gate_description) if p2_dec is not None else ("failure", "blocked audit: " + ", ".join(blocked))
               elif not required: gate_state, gate_desc = "failure", "no independent Code Mower audit lane remains"
               elif in_flight: gate_state, gate_desc = "pending", "audit in flight: " + ", ".join(in_flight)
@@ -493,6 +492,7 @@ jobs:
                   break
 
           gate_state, gate_desc = check_and_revoke_automerge(gate_state, gate_desc)
+          if gate_state == "skip" and p2_dec and p2_dec.action == "stale_refs": print("::notice::PR head or base changed during P2 evaluation; skipping stale gate status publish."); raise SystemExit(0)
           if gate_state == "success" and p2_dec and p2_dec.action == "graduated":
               live_r = p2_gate_bridge._gh_fetch_pr_refs(repo, pr_num)
               if live_r is None: gate_state, gate_desc = "failure", "Could not verify PR refs before publishing P2 graduation"

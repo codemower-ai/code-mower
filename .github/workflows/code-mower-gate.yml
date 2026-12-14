@@ -960,7 +960,7 @@ jobs:
           fi
           # CODE_MOWER_GATE_AUTOMERGE_REVOKE_END
 
-          if [ "${p2_stale_refs:-false}" = "true" ]; then echo "::notice::PR head or base changed during P2 evaluation; skipping stale gate status publish."; exit 0; fi
+          if [ "${gate_state}" = "skip" ] && [ "${p2_stale_refs:-false}" = "true" ]; then echo "::notice::PR head or base changed during P2 evaluation; skipping stale gate status publish."; exit 0; fi
           if [ "${gate_state}" = "success" ] && [ "${p2_graduated:-false}" = "true" ]; then
             want_refs="$(jq -r '[.head.sha//"",.base.sha//"",.base.ref//""]|@tsv' "${pr_file}" 2>/dev/null || true)"
             live_refs="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '[.head.sha//"",.base.sha//"",.base.ref//""]|@tsv' 2>/dev/null || true)"
