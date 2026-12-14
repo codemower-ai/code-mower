@@ -31,13 +31,13 @@ jobs:
           case "${PR_NUMBER}" in ''|*[!0-9]*) echo "::error::Invalid PR number"; exit 1 ;; esac
           case "${INPUT_LANE}" in ''|codex|claude) ;; *) echo "::error::Invalid lane input"; exit 1 ;; esac
           requested_lane="${INPUT_LANE}"
-          if [ "${EVENT_NAME}" = "pull_request_target" ] && [ "${PR_ACTION}" = "labeled" ]; then requested_lane="$(jq -r --arg lbl "${PR_EVENT_LABEL}" '.[$lbl] // ""' <<< "${CLOUD_AUDIT_LANE_LABELS_JSON}")"; [ -n "${requested_lane}" ] || exit 0; fi
+          if [ "${EVENT_NAME}" = "pull_request_target" ] && [ "${PR_ACTION}" = "labeled" ]; then requested_lane="$(jq -r --arg lbl "${PR_EVENT_LABEL}" 'if has($lbl) then .[$lbl] else "!none" end' <<< "${CLOUD_AUDIT_LANE_LABELS_JSON}")"; [ "${requested_lane}" != "!none" ] || exit 0; fi
           pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
           [ "$(jq -r '.head.repo.full_name // ""' <<< "${pr_json}")" = "${GITHUB_REPOSITORY}" ] && [ "$(jq -r '.base.ref // ""' <<< "${pr_json}")" = "${DEFAULT_BRANCH}" ] || exit 0
-          jq -e --argjson m "${CLOUD_AUDIT_LANE_LABELS_JSON}" --arg l "${requested_lane}" 'any(.labels[]?.name; ($m[.] // "") != "" and ($l == "" or $m[.] == $l))' <<< "${pr_json}" >/dev/null || exit 0
+          jq -e --argjson m "${CLOUD_AUDIT_LANE_LABELS_JSON}" --arg l "${requested_lane}" 'any(.labels[]?.name; . as $n | ($m | has($n)) and ($l == "" or $m[$n] == $l or $m[$n] == ""))' <<< "${pr_json}" >/dev/null || exit 0
           live_sha="$(jq -r '.head.sha // ""' <<< "${pr_json}")"; head_sha="${PR_HEAD_SHA:-${live_sha}}"; [ "${head_sha}" = "${live_sha}" ] || exit 0
           rerun=false
-          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then rerun=true; elif [ "${EVENT_NAME}" = "pull_request_target" ] && [ "${PR_ACTION}" = "labeled" ]; then gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" | jq -e --arg h "${head_sha}" --arg l "${requested_lane}" 'add | any(.[]; .user.login == "github-actions[bot]" and (.body | contains("CODE_MOWER_AUDIT_PUBLICATION:") and contains("\"head_sha_start\":\"" + $h + "\"") and contains("\"lane\":\"" + $l + "\"")))' >/dev/null && rerun=true || true; fi
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then rerun=true; elif [ "${EVENT_NAME}" = "pull_request_target" ] && [ "${PR_ACTION}" = "labeled" ]; then gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" | jq -e --arg h "${head_sha}" --arg l "${requested_lane}" 'add | any(.[]; .user.login == "github-actions[bot]" and (.body | contains("CODE_MOWER_AUDIT_PUBLICATION:") and contains("\"head_sha_start\":\"" + $h + "\"") and ($l == "" or contains("\"lane\":\"" + $l + "\""))))' >/dev/null && rerun=true || true; fi
           jq -n --argjson n "${PR_NUMBER}" --arg h "${head_sha}" --arg l "${requested_lane}" --argjson r "${rerun}" '{event_type:"code-mower-cloud-review",client_payload:({pr_number:$n,head_sha:$h} + (if $l != "" then {lane:$l} else {} end) + (if $r then {rerun:true} else {} end))}' | gh api "repos/${GITHUB_REPOSITORY}/dispatches" --input -
 
   prepare:

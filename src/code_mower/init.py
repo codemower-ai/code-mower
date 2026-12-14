@@ -3489,7 +3489,7 @@ def render_init_plan(
                 raise ValueError(f"gate.publisher=cloud_app requires reusable_gate_ref >= v1.14.0 (got {pinned_ref!r})")
             if cloud_audit_ubuntu and (m := re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", pinned_ref)) and (int(m.group(1)), int(m.group(2))) < (1, 15):
                 raise ValueError(f"--cloud-audit-ubuntu requires reusable_gate_ref >= v1.15.0 or pinned commit SHA (got {pinned_ref!r})")
-            wf_runs = tuple(w for w in wf_runs if w != "Code Mower Cloud Audits (Ubuntu)") or ("Code Mower Local CLI Audits",)
+            wf_runs = (tuple(w for w in wf_runs if w != "Code Mower Cloud Audits (Ubuntu)") or ("Code Mower Local CLI Audits",)) if cloud_audit_ubuntu else wf_runs
             v_wf_runs, v_auths = code_mower_agent_rules._validate_workflow_run_workflows(wf_runs), code_mower_agent_rules._validate_decision_authorities(decision_authority_list)
             ref_caller = code_mower_agent_rules.render_thin_gate_caller_workflow(reusable_ref=pinned_ref, use_github_app_token=v_app, enable_auto_merge=v_am, policy_profile=policy_profile_name, lane_profile=profile.profile_id, author_env_vars=gate_author_vars, decision_authorities=decision_authority_list, secrets_map=preserved_secrets, fill_default_app_secrets=fill_default_app, author_inputs=preserved_authors, workflow_run_workflows=v_wf_runs, include_checks_token=thin_p2_enabled, gate_publisher=detected_gate.get("gate_publisher") if detected_gate is not None else None)
             rules_text = code_mower_agent_rules.render_agent_rules_markdown(builders=builders, policy_profile=policy_profile_name) if include_agent_rules else ""

@@ -28,7 +28,7 @@ class CloudAuditLaneTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not released yet"):
                 cloud_audit_lane.render_cloud_audit_workflow({"repositories": [{"slug": "owner/app"}]})
         with mock.patch.object(cloud_audit_lane, "__version__", "1.15.0"):
-            self.assertIn('CODE_MOWER_PACKAGE_SPEC: "code-mower==1.15.0"', cloud_audit_lane.render_cloud_audit_workflow(self.repo_config))
+            self.assertTrue('CODE_MOWER_PACKAGE_SPEC: "code-mower==1.15.0"' in cloud_audit_lane.render_cloud_audit_workflow(self.repo_config) and '"{\\"needs-audit\\":\\"\\"}"' in cloud_audit_lane.render_cloud_audit_workflow({"lanes": {"codex": {"type": "audit", "provider": "codex", "labels": {"needs": "needs-audit"}}, "claude": {"type": "audit", "provider": "claude", "labels": {"needs": "needs-audit"}}}}))
         parsed = yaml.safe_load(yml)
         on_cfg = parsed.get("on", parsed.get(True))
         self.assertTrue({"pull_request_target", "repository_dispatch", "workflow_dispatch"} <= set(on_cfg) and {"code-mower-cloud-review", "code-mower-local-audit-published"} <= set(on_cfg["repository_dispatch"]["types"]))
