@@ -23,15 +23,13 @@ class AgentSyncRulesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home, repo, claude_cfg, codex_home = root / "home", root / "repo", root / "custom-claude", root / "custom-codex"
-            for d in (home / ".gemini", claude_cfg, codex_home, home / ".grok", repo / ".grok"):
-                d.mkdir(parents=True)
+            [d.mkdir(parents=True) for d in (home / ".gemini", claude_cfg, codex_home, home / ".grok", repo / ".grok")]
             env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(claude_cfg), "CODEX_HOME": str(codex_home), "XDG_CONFIG_HOME": str(root / "xdg")}
             payload, rc = agent_sync_rules.run_sync_rules(env=env, home=home, cwd=repo)
             local = {(r["tool"], r["scope"]): r["status"] for r in payload["results"] if r["kind"] == "local"}
             self.assertEqual((rc, payload["ok"], payload["schema"], payload["drifted_count"], local), (0, True, agent_sync_rules.SYNC_RULES_SCHEMA, 0, {("antigravity", "user"): "created", ("claude", "user"): "created", ("codex", "user"): "created", ("grok-build", "user"): "created", ("grok-build", "project"): "created"}))
             self.assertTrue((claude_cfg / "CLAUDE.md").is_file() and (codex_home / "AGENTS.md").is_file() and not (home / ".claude/CLAUDE.md").exists() and not (home / ".codex/AGENTS.md").exists() and (home / ".gemini/config/rules/code-mower-builder.md").read_text(encoding="utf-8").startswith("---\ntrigger: always_on\n---\n") and "builder:cursor" in (home / ".grok/RULES.md").read_text(encoding="utf-8"))
-            for path in (home / ".gemini/config/rules/code-mower-builder.md", claude_cfg / "CLAUDE.md", codex_home / "AGENTS.md", home / ".grok/RULES.md", repo / ".grok/RULES.md"):
-                self.assertTrue(all(n in path.read_text(encoding="utf-8") for n in (".code-mower/AGENT_RULES.md", "code-mower.yml", "--base <target-ref>", "Merge authorization clarity", "Owner-only merges on protected paths", "Never hand-edit verdict or override labels", "*-audit-done", "*-audit-blocked", "gate:override", "code-mower upgrade")), str(path))
+            self.assertTrue(all(all(n in p.read_text(encoding="utf-8") for n in (".code-mower/AGENT_RULES.md", "code-mower.yml", "--base <target-ref>", "Merge authorization clarity", "Owner-only merges on protected paths", "Never hand-edit verdict or override labels", "*-audit-done", "*-audit-blocked", "gate:override", "code-mower upgrade")) for p in (home / ".gemini/config/rules/code-mower-builder.md", claude_cfg / "CLAUDE.md", codex_home / "AGENTS.md", home / ".grok/RULES.md", repo / ".grok/RULES.md")))
             (payload2, rc2), (payload3, rc3) = agent_sync_rules.run_sync_rules(env=env, home=home, cwd=repo), agent_sync_rules.run_sync_rules(print_hosted=True, env=env, home=home, cwd=repo)
             hosted2 = [r for r in payload2["results"] if r["kind"] == "hosted"]
             self.assertEqual((rc2, {r["tool"] for r in hosted2}, rc3, stat.S_IMODE((root / "xdg/code-mower/agent-rules-state.json").stat().st_mode)), (0, {"grok-bot", "muse"}, 0, 0o600))
@@ -40,8 +38,7 @@ class AgentSyncRulesTests(unittest.TestCase):
     def test_delimited_frontmatter_crlf_size_limit_and_malformed_markers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
-            for d in (".gemini/config/rules", ".claude", ".codex"):
-                (home / d).mkdir(parents=True)
+            [(home / d).mkdir(parents=True) for d in (".gemini/config/rules", ".claude", ".codex")]
             agy_md, claude_md, codex_md = home / ".gemini/config/rules/code-mower-builder.md", home / ".claude/CLAUDE.md", home / ".codex/AGENTS.md"
             agy_md.write_text("---\ndefs: &d\n  k: v\ntrigger: manual\nref: *d\ndesc: |\n  keep\n  <!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\n  ---\n  <!-- END CODE_MOWER_GLOBAL_RULES -->\n---\n\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\nOLD\n<!-- END CODE_MOWER_GLOBAL_RULES -->\n\n# User Note\n", encoding="utf-8")
             claude_md.write_text("# My Claude Notes\nKeep this untouched.\n", encoding="utf-8")
@@ -54,9 +51,7 @@ class AgentSyncRulesTests(unittest.TestCase):
             (home / ".codex/AGENTS.override.md").write_text("# Override\n", encoding="utf-8")
             with mock.patch.object(agent_sync_rules.sys, "platform", "win32"):
                 self.assertEqual(agent_sync_rules.run_sync_rules(tools="codex", env={"HOME": str(home)}, home=home, cwd=home)[1], 0)
-            self.assertIn("<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->", (home / ".codex/AGENTS.override.md").read_text(encoding="utf-8"))
-            self.assertTrue(claude_md.read_text(encoding="utf-8").startswith("# My Claude Notes\nKeep this untouched.\n\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\n"))
-            self.assertTrue(x_raw.startswith("Header\r\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\r\n") and x_raw.endswith("<!-- END CODE_MOWER_GLOBAL_RULES -->\r\nFooter\r\n") and "OLD_BLOCK" not in x_raw)
+            self.assertTrue("<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->" in (home / ".codex/AGENTS.override.md").read_text(encoding="utf-8") and claude_md.read_text(encoding="utf-8").startswith("# My Claude Notes\nKeep this untouched.\n\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\n") and x_raw.startswith("Header\r\n<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\r\n") and x_raw.endswith("<!-- END CODE_MOWER_GLOBAL_RULES -->\r\nFooter\r\n") and "OLD_BLOCK" not in x_raw)
             claude_md.write_bytes(claude_md.read_bytes().rstrip(b"\n"))
             self.assertIn("Line-ending or trailing-newline", agent_sync_rules.run_sync_rules(tools="claude", dry_run=True, env={"HOME": str(home)}, home=home, cwd=home)[0]["results"][0]["diff"])
             with mock.patch.object(agent_sync_rules, "MAX_RULE_BYTES", 512), self.assertRaises(agent_sync_rules.AgentSyncError) as big:
@@ -74,8 +69,7 @@ class AgentSyncRulesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home, repo, env = root / "home", root / "repo", {"HOME": str(root / "home")}
-            for d in (home / ".cursor", repo / ".cursor"):
-                d.mkdir(parents=True)
+            [d.mkdir(parents=True) for d in (home / ".cursor", repo / ".cursor")]
             (p_dry, rc_dry), (p_chk, rc_chk) = agent_sync_rules.run_sync_rules(dry_run=True, env=env, home=home, cwd=repo), agent_sync_rules.run_sync_rules(tools="cursor", check=True, env=env, home=home, cwd=repo)
             proj_dry = next(r for r in p_dry["results"] if r["kind"] == "local" and r["scope"] == "project_legacy")
             self.assertEqual((rc_dry, (repo / ".cursor/AGENT.md").exists(), (home / ".config/code-mower/agent-rules-state.json").exists(), proj_dry["status"], proj_dry["display_name"], "+++ " in proj_dry["diff"], rc_chk, p_chk["ok"], p_chk["drifted_count"], (home / ".grok").exists(), any(r["kind"] == "hosted" and r["state_key"] == "cursor-ui" for r in p_chk["results"])), (0, False, False, "would_create", "Grok Build (formerly Cursor)", True, 1, False, 1, False, True))
@@ -89,8 +83,7 @@ class AgentSyncRulesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             for trigger in ("dir", "env", "launch_agent", "systemd_link"):
                 home = Path(tmp) / f"host-{trigger}"
-                for d in (".gemini", ".claude", ".codex"):
-                    (home / d).mkdir(parents=True)
+                [(home / d).mkdir(parents=True) for d in (".gemini", ".claude", ".codex")]
                 env = {"HOME": str(home), **({"CODE_MOWER_LOCAL_AUDIT_LANE": "claude"} if trigger == "env" else {})}
                 if trigger == "dir":
                     (home / "code-mower-audit-runners").mkdir()
@@ -109,15 +102,12 @@ class AgentSyncRulesTests(unittest.TestCase):
     def test_symlink_concurrent_edit_hosted_merge_lazy_state_and_cli_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            home, outside = root / "home", root / "outside.md"
-            for d in (home / ".claude", home / ".gemini"):
-                d.mkdir(parents=True)
+            home, outside, env = root / "home", root / "outside.md", {"HOME": str(root / "home"), "CODE_MOWER_CONFIG_DIR": str(root / "cfg")}
+            [d.mkdir(parents=True) for d in (home / ".claude", home / ".gemini", root / "cfg")]
             outside.write_text("victim\n", encoding="utf-8")
             (home / ".claude/CLAUDE.md").symlink_to(outside)
-            env = {"HOME": str(home), "CODE_MOWER_CONFIG_DIR": str(root / "cfg")}
             (rc_sym, out_sym, _), (rc_unk, out_unk, _) = _run_cli(["--tools", "claude", "--json"], env=env), _run_cli(["--tools", "unknown-tool", "--json"], env=env)
             self.assertEqual((rc_sym, json.loads(out_sym)["error_code"], outside.read_text(encoding="utf-8"), rc_unk, json.loads(out_unk)["error_code"]), (2, "UNSAFE_PATH", "victim\n", 2, "UNKNOWN_TOOL"))
-            (root / "cfg").mkdir(exist_ok=True)
             (root / "cfg/agent-rules-state.json").write_text("{bad json", encoding="utf-8")
             rc_st, out_st, _ = _run_cli(["--tools", "muse", "--json"], env=env)
             self.assertEqual((_run_cli(["--tools", "antigravity", "--json"], env=env)[0], rc_st, json.loads(out_st)["error_code"]), (0, 2, "INVALID_STATE"))
@@ -130,8 +120,7 @@ class AgentSyncRulesTests(unittest.TestCase):
                 agent_sync_rules.run_sync_rules(tools="claude", env=env, home=home, cwd=home)
             self.assertEqual((ce.exception.code, (home / ".claude/CLAUDE.md").read_text(encoding="utf-8")), ("CONCURRENT_MODIFICATION", "race\n"))
             (root / "cfg/agent-rules-state.json").unlink()
-            for upd in ({"muse": "aaa"}, {"grok-bot": "bbb"}):
-                agent_sync_rules._persist_hosted_updates(root / "cfg", root / "cfg/agent-rules-state.json", upd)
+            [agent_sync_rules._persist_hosted_updates(root / "cfg", root / "cfg/agent-rules-state.json", upd) for upd in ({"muse": "aaa"}, {"grok-bot": "bbb"})]
             self.assertEqual(json.loads((root / "cfg/agent-rules-state.json").read_text(encoding="utf-8"))["hosted_hashes"], {"grok-bot": "bbb", "muse": "aaa"})
             (root / "cfg/agent-rules-state.json").unlink()
             with mock.patch.object(agent_sync_rules, "_persist_hosted_updates", side_effect=agent_sync_rules.AgentSyncError("FS_ERROR", "disk full")):

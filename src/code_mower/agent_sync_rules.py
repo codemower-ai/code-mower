@@ -41,7 +41,6 @@ class AgentSyncError(ValueError):
         super().__init__(message)
         self.code, self.message = code, message
 
-
 def _lstat_or_none(path: Path) -> os.stat_result | None:
     try:
         return os.lstat(path)
@@ -239,12 +238,8 @@ def render_evergreen_rules(spec: ToolSpec, *, hosted_heading: str | None = None)
     title, extra = (hosted_heading or f"Code Mower Global Builder Rules ({spec.display_name})"), (f" {spec.extra_note}" if spec.extra_note else "")
     return (
         f"# {title}\n\nApplies in any repo configured with Code Mower (`code-mower.yml`, `.code-mower/AGENT_RULES.md`, or `.github/workflows/code-mower-gate.yml`).\n\n"
-        "1. **Repo truth first:** Read `.code-mower/AGENT_RULES.md` and `code-mower.yml` for active `blocker_severities`, `p2_round_limit`, `protected_paths`, and lane profiles; use the installed `code-mower` CLI and never hardcode stale template versions.\n"
-        f"2. **Builder provenance (strict):** End every commit with a blank line followed by `CODE_MOWER_BUILDER:{spec.builder_token}`, preserving it across amends, rebases, and squashes.{extra} Apply `{spec.pr_label}` on PRs and never self-audit your own PR or strip/mislabel provenance to evade independent cross-vendor review.\n"
-        f"3. **PR sizing & local preflight:** Keep PRs `<= 600` changed lines and `<= 15` files; commit first, run focused tests/linters, then run `code-mower preflight --builder {spec.builder_token}` before every push (pass `--base <target-ref>` when targeting a non-default base branch; advisory only, never replaces peer audits or `code-mower/gate`).\n"
-        "4. **Merge authorization clarity:** Squash-merge only when explicitly asked by the repo owner or covered by a standing repo/user merge-authority contract — and only when required CI checks and `code-mower/gate` report `SUCCESS` on the exact current head SHA. Never use `gh pr merge --admin` or bypass branch protection.\n"
-        "5. **Owner-only merges on protected paths:** Any PR touching `.github/workflows/`, `code-mower.yml`, `CODEOWNERS`, or gate code must be approved and merged by the repo owner (never silently self-merged by a builder), matching the Hosted Cloud Gate's protected-path hold.\n"
-        "6. **Never hand-edit verdict or override labels:** Never manually add or remove `*-audit-done`, `*-audit-blocked`, or `gate:override` labels; always route Code Mower workflow upgrades through `code-mower upgrade` (never hand-edit managed workflows or open per-agent workflow upgrade PRs).\n"
+        f"1. **Repo truth first:** Read `.code-mower/AGENT_RULES.md` and `code-mower.yml` for active `blocker_severities`, `p2_round_limit`, `protected_paths`, and lane profiles; use the installed `code-mower` CLI and never hardcode stale template versions.\n2. **Builder provenance (strict):** End every commit with a blank line followed by `CODE_MOWER_BUILDER:{spec.builder_token}`, preserving it across amends, rebases, and squashes.{extra} Apply `{spec.pr_label}` on PRs and never self-audit your own PR or strip/mislabel provenance to evade independent cross-vendor review.\n3. **PR sizing & local preflight:** Keep PRs `<= 600` changed lines and `<= 15` files; commit first, run focused tests/linters, then run `code-mower preflight --builder {spec.builder_token}` before every push (pass `--base <target-ref>` when targeting a non-default base branch; advisory only, never replaces peer audits or `code-mower/gate`).\n"
+        "4. **Merge authorization clarity:** Squash-merge only when explicitly asked by the repo owner or covered by a standing repo/user merge-authority contract — and only when required CI checks and `code-mower/gate` report `SUCCESS` on the exact current head SHA. Never use `gh pr merge --admin` or bypass branch protection.\n5. **Owner-only merges on protected paths:** Any PR touching `.github/workflows/`, `code-mower.yml`, `CODEOWNERS`, or gate code must be approved and merged by the repo owner (never silently self-merged by a builder), matching the Hosted Cloud Gate's protected-path hold.\n6. **Never hand-edit verdict or override labels:** Never manually add or remove `*-audit-done`, `*-audit-blocked`, or `gate:override` labels; always route Code Mower workflow upgrades through `code-mower upgrade` (never hand-edit managed workflows or open per-agent workflow upgrade PRs).\n"
     )
 
 def _ensure_frontmatter(text: str, frontmatter: str, nl: str, *, label: str) -> str:
@@ -317,10 +312,27 @@ def _read_hosted_state(state_root: Path, state_path: Path) -> dict[str, str]:
         raise AgentSyncError("INVALID_STATE", f"agent-rules-state.json must have schema {SYNC_STATE_SCHEMA!r}")
     return {k: v for k, v in data["hosted_hashes"].items() if isinstance(k, str) and isinstance(v, str)}
 
-def _persist_hosted_updates(state_root: Path, state_path: Path, updates: Mapping[str, str], *, before_commit: Callable[[], None] | None = None) -> None:
-    if updates:
-        with _sync_lock(state_root, state_path.parent / LOCK_FILENAME):
-            _atomic_write_text(state_root, state_path, json.dumps({"schema": SYNC_STATE_SCHEMA, "hosted_hashes": dict(sorted({**_read_hosted_state(state_root, state_path), **updates}.items()))}, indent=2, sort_keys=True) + "\n", default_mode=0o600, dir_mode=0o700, label=STATE_FILENAME, max_bytes=MAX_STATE_BYTES, before_replace=before_commit)
+def _write_state_json(state_root: Path, state_path: Path, hashes: Mapping[str, str], *, before_replace: Callable[[], None] | None = None) -> None:
+    _atomic_write_text(state_root, state_path, json.dumps({"schema": SYNC_STATE_SCHEMA, "hosted_hashes": dict(sorted(hashes.items()))}, indent=2, sort_keys=True) + "\n", default_mode=0o600, dir_mode=0o700, label=STATE_FILENAME, max_bytes=MAX_STATE_BYTES, before_replace=before_replace)
+
+def _persist_hosted_updates(state_root: Path, state_path: Path, updates: Mapping[str, str], *, before_commit: Callable[[], None] | None = None) -> tuple[bool, dict[str, str]]:
+    if not updates:
+        return False, {}
+    with _sync_lock(state_root, state_path.parent / LOCK_FILENAME):
+        existed = _inspect_path_under(state_root, state_path, max_bytes=MAX_STATE_BYTES, label=STATE_FILENAME) is not None
+        prev = _read_hosted_state(state_root, state_path) if existed else {}
+        _write_state_json(state_root, state_path, {**prev, **updates}, before_replace=before_commit)
+        return existed, prev
+
+def _rollback_hosted_state(state_root: Path, state_path: Path, existed: bool, prev: Mapping[str, str], written: Mapping[str, str]) -> None:
+    with _sync_lock(state_root, state_path.parent / LOCK_FILENAME):
+        cur = _read_hosted_state(state_root, state_path)
+        restored = {k: v for k, v in {**cur, **{k: prev.get(k) for k in written if cur.get(k) == written[k]}}.items() if v is not None}
+        if not existed and not restored:
+            with _pinned_dir(state_root, state_path.parent, create=False, dir_mode=0o700, label=STATE_FILENAME) as dir_fd:
+                _safe_unlink(state_path.name if dir_fd is not None else str(state_path), {"dir_fd": dir_fd} if dir_fd is not None else {})
+        else:
+            _write_state_json(state_root, state_path, restored)
 
 def _plan_local_target(*, spec: ToolSpec, scope: str, root: Path, target: Path, dry_run: bool, check: bool) -> tuple[dict[str, Any], tuple[Path, Path, str, str, tuple[int, int, int, int] | None, bytes | None] | None]:
     existing_st, existing_bytes = _read_pinned(root, target, max_bytes=MAX_RULE_BYTES, label=(label := f"{spec.tool_id}:{target.name}"))
@@ -328,19 +340,16 @@ def _plan_local_target(*, spec: ToolSpec, scope: str, root: Path, target: Path, 
         existing_text = existing_bytes.decode("utf-8") if existing_bytes is not None else None
     except UnicodeDecodeError as exc:
         raise AgentSyncError("FS_ERROR", f"unable to read {label} as UTF-8") from exc
-    desired = merge_delimited_block(existing_text, render_evergreen_rules(spec), label=label, frontmatter=spec.frontmatter)
-    if len(desired.encode("utf-8")) > MAX_RULE_BYTES:
+    if len((desired := merge_delimited_block(existing_text, render_evergreen_rules(spec), label=label, frontmatter=spec.frontmatter)).encode("utf-8")) > MAX_RULE_BYTES:
         raise AgentSyncError("FILE_TOO_LARGE", f"rendered content exceeds size limit for {label}")
     changed = existing_text != desired
     diff = (list(difflib.unified_diff((existing_text or "").splitlines(), desired.splitlines(), fromfile=str(target), tofile=str(target), lineterm="")) or [f"--- {target}", f"+++ {target}", "@@ -1 +1 @@", "# Line-ending or trailing-newline difference only"]) if (changed and dry_run) else []
     status = "up_to_date" if not changed else (("drifted" if check else ("would_create" if existing_text is None else "would_update")) if (check or dry_run) else ("created" if existing_text is None else "updated"))
-    write_job = (root, target, desired, label, _fp(existing_st) if existing_st is not None else None, existing_bytes) if (changed and not check and not dry_run) else None
-    return {"tool": spec.tool_id, "display_name": spec.display_name, "kind": "local", "scope": scope, "path": str(target), "status": status, "changed": changed, "drifted": changed if check else False, **({"diff": "\n".join(diff) + "\n"} if diff else {})}, write_job
+    return {"tool": spec.tool_id, "display_name": spec.display_name, "kind": "local", "scope": scope, "path": str(target), "status": status, "changed": changed, "drifted": changed if check else False, **({"diff": "\n".join(diff) + "\n"} if diff else {})}, ((root, target, desired, label, _fp(existing_st) if existing_st is not None else None, existing_bytes) if (changed and not check and not dry_run) else None)
 
 def _process_hosted(*, tool_id: str, state_key: str, display_name: str, snippet: str, hosted_hashes: dict[str, str], pending_updates: dict[str, str], print_hosted: bool, dry_run: bool, check: bool) -> dict[str, Any]:
-    changed = hosted_hashes.get(state_key) != (digest := hashlib.sha256(snippet.encode("utf-8")).hexdigest())
+    changed, should_print = (c := hosted_hashes.get(state_key) != (digest := hashlib.sha256(snippet.encode("utf-8")).hexdigest())), (c or print_hosted)
     pending_updates.__setitem__(state_key, digest) if (not dry_run and not check and changed) else None
-    should_print = changed or print_hosted
     return {"tool": tool_id, "display_name": display_name, "kind": "hosted", "state_key": state_key, "sha256": digest, "status": "changed" if changed else ("printed" if should_print else "unchanged"), "changed": changed, "printed": should_print, **({"snippet": snippet} if should_print else {})}
 
 def _skip_entry(spec: ToolSpec, scope: str, target: Path, *, status: str, reason: str, guard_reasons: list[str] | None = None) -> dict[str, Any]:
@@ -364,7 +373,6 @@ def run_sync_rules(*, tools: Sequence[str] | str | None = None, dry_run: bool = 
             drifted_count += int(bool(entry["drifted"]))
             results.append(entry)
             write_jobs.append(job) if job is not None else None
-
     for tool_id in selected_tools:
         spec, is_explicit = TOOL_SPECS[tool_id], tool_id in explicit_canonical
         if tool_id in AUDIT_RUNNER_GUARDED_TOOLS and audit_reasons and not force:
@@ -406,27 +414,33 @@ def render_sync_summary(payload: Mapping[str, Any]) -> str:
 
 def add_sync_rules_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--tools", action="append", default=None, help="Comma-separated tools (antigravity,claude,codex,grok-build,cursor,grok-bot,muse).")
-    for flag, help_txt in (("--dry-run", "Print unified diffs without modifying files or state."), ("--check", "Exit non-zero if any managed local rule file has drifted."), ("--json", "Emit structured JSON output."), ("--print-hosted", "Print copy-paste snippets for hosted/GUI tools even if unchanged."), ("--force", "Override the headless audit-runner safety guard for Claude/Codex.")):
-        parser.add_argument(flag, action="store_true", help=help_txt)
+    [parser.add_argument(flag, action="store_true", help=help_txt) for flag, help_txt in (("--dry-run", "Print unified diffs without modifying files or state."), ("--check", "Exit non-zero if any managed local rule file has drifted."), ("--json", "Emit structured JSON output."), ("--print-hosted", "Print copy-paste snippets for hosted/GUI tools even if unchanged."), ("--force", "Override the headless audit-runner safety guard for Claude/Codex."))]
 
 def run_sync_rules_cli(args: argparse.Namespace, *, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> int:
     pending, emitted = {}, False
     payload, rc = run_sync_rules(tools=args.tools, dry_run=bool(args.dry_run), check=bool(args.check), print_hosted=bool(args.print_hosted), force=bool(args.force), env=env, home=home, cwd=cwd, _pending_out=pending)
     state_root, sp = _resolve_state_location(env=(eff := os.environ if env is None else env), home=_resolve_home(home, eff))
-    def _emit(out: Mapping[str, Any]) -> None:
-        nonlocal emitted
-        print(json.dumps(out, indent=2, sort_keys=True) if args.json else render_sync_summary(out), end="\n" if args.json else "", flush=True)
-        emitted = True
-    if not pending:
-        _emit(payload)
+    if args.json:
+        existed, prev, persisted = False, {}, False
+        try:
+            (existed, prev), persisted = _persist_hosted_updates(state_root, sp, pending), bool(pending)
+        except AgentSyncError as exc:
+            payload, rc = {**payload, "ok": False, "error_code": exc.code, "message": exc.message}, EXIT_ERROR
+        try:
+            print(json.dumps(payload, indent=2, sort_keys=True), flush=True)
+        except OSError:
+            with suppress(AgentSyncError):
+                _rollback_hosted_state(state_root, sp, existed, prev, pending) if persisted else None
+            raise
         return rc
+    def _emit_text() -> None:
+        nonlocal emitted
+        emitted = True
+        print(render_sync_summary(payload), end="", flush=True)
     try:
-        _persist_hosted_updates(state_root, sp, pending, before_commit=lambda: _emit(payload))
+        _persist_hosted_updates(state_root, sp, pending, before_commit=_emit_text) if pending else _emit_text()
     except AgentSyncError as exc:
-        if not emitted and args.json:
-            _emit({**payload, "ok": False, "error_code": exc.code, "message": exc.message})
-        else:
-            _emit(payload) if not emitted else None
-            print(f"agent error [{exc.code}]: {exc.message}", file=sys.stderr)
+        _emit_text() if not emitted else None
+        print(f"agent error [{exc.code}]: {exc.message}", file=sys.stderr)
         return EXIT_ERROR
     return rc
