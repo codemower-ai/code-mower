@@ -3036,7 +3036,18 @@ def _ensure_app_token_step_env_proxy(
             raise UpgradeError(proxy_err, config_valid=True)
         if env_idx < 0:
             raise UpgradeError(env_err, config_valid=True)
-        env_body = re.sub(r"^&[^\s{}\[\],]+\s*", "", env_after)
+
+        def _reject_aliased_anchor(anchor_name: str) -> None:
+            if ex_lines is None:
+                raise UpgradeError(env_err, config_valid=True)
+            alias_rx = re.compile(rf"(?:^|[\s\[{{:,])\*{re.escape(anchor_name)}(?=$|[\s,}}\]])")
+            if any(alias_rx.search(_strip_yaml_comment(ln)) for ln in ex_lines):
+                raise UpgradeError(env_err, config_valid=True)
+
+        env_body = env_after
+        if m_anc := re.match(r"^&([^\s{}\[\],]+)\s*(.*)$", env_after):
+            _reject_aliased_anchor(m_anc.group(1))
+            env_body = m_anc.group(2)
         if not env_body:
             first_child = -1
             for j in range(env_idx + 1, len(preserved_blk)):
@@ -3048,8 +3059,17 @@ def _ensure_app_token_step_env_proxy(
                 break
             if first_child >= 0:
                 child_ind = len(preserved_blk[first_child]) - len(preserved_blk[first_child].lstrip(" "))
-                if _strip_yaml_comment(preserved_blk[first_child])[child_ind:].startswith("{"):
-                    out = _splice_flow_env_proxy(preserved_blk, first_child, child_ind, is_empty=not step_env)
+                first_clean = _strip_yaml_comment(preserved_blk[first_child])[child_ind:]
+                if m_c_anc := re.match(r"^&([^\s{}\[\],]+)\s*(.*)$", first_clean):
+                    _reject_aliased_anchor(m_c_anc.group(1))
+                    first_clean = m_c_anc.group(2)
+                if first_clean.startswith("{"):
+                    open_col = _strip_yaml_comment(preserved_blk[first_child]).find("{")
+                    if open_col < 0:
+                        raise UpgradeError(env_err, config_valid=True)
+                    out = _splice_flow_env_proxy(preserved_blk, first_child, open_col, is_empty=not step_env)
+                elif m_c_anc:
+                    raise UpgradeError(env_err, config_valid=True)
                 else:
                     out = list(preserved_blk)
                     out.insert(env_idx + 1, f'{" " * child_ind}NODE_USE_ENV_PROXY: "1"')

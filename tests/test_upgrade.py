@@ -3165,6 +3165,12 @@ class UpgradeTests(unittest.TestCase):
         ma, _ = upgrade._preserve_github_app_token_step(ex_alias, gen_alias, ".github/workflows/code-mower-gate.yml")
         self.assertIn(f"- uses: {new_pin} # v2", ma)
         self.assertEqual(yaml.safe_load(ma)["jobs"]["gate"]["steps"][0]["env"], {"NODE_USE_ENV_PROXY": "1"})
+        # Aliased env anchor must fail closed rather than leaking NODE_USE_ENV_PROXY to other steps.
+        ex_shared_anchor = ex_no_env.replace(
+            "        with:\n", '        env: &ae\n          CUSTOM_FLAG: "yes"\n        with:\n', 1
+        ).replace("        run: echo ok\n", "        run: echo ok\n      - name: Other\n        env: *ae\n        run: echo other\n", 1)
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_github_app_token_step(ex_shared_anchor, gen_wf, ".github/workflows/code-mower-gate.yml")
 
         # (4) Unmergeable env expressions and v3-incompatible NODE_USE_ENV_PROXY values fail closed.
         for bad_env in (
