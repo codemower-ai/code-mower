@@ -2,7 +2,7 @@
 from __future__ import annotations
 import json, os, re, shlex  # noqa: E401
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import make_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -11,17 +11,7 @@ from .auth import GitHubAppAuthError, InstallationPermissionError, InstallationR
 from .client import GitHubAPIError
 _FULL_SHA_RE, _PROTECTED_PATH_TARGETS, _FORBIDDEN_GRAD_AUTHORS, _FAIL_CLOSED_FINDINGS, _FATAL_ERRORS = re.compile(r"^[0-9a-f]{40}$"), frozenset({"protected_path", "protected-path", "protected_paths", "protected-paths"}), frozenset({"github-actions", "github-actions[bot]"}), (1, 0, 0, (), (), ()), (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError, RepositoryNotAllowedError)
 P2RoundEntry = NamedTuple("P2RoundEntry", [("head_sha", str), ("lane", str), ("verdict", str), ("p0", int), ("p1", int), ("p2", int), ("finding_ids", tuple[str, ...]), ("finding_files", tuple[tuple[str, str], ...]), ("finding_titles", tuple[tuple[str, str], ...]), ("timestamp", str), ("comment_id", int), ("order_index", int)])
-@dataclass(frozen=True)
-class RepoPolicy:
-    p2_round_limit: int | None = None
-    p2_limit_require_owner: bool = False
-    protected_paths: tuple[str, ...] = cm_config.DEFAULT_PROTECTED_PATHS
-    decision_authorities: tuple[str, ...] = ()
-    owner_logins: tuple[str, ...] = ()
-    gate_publisher: str = cm_config.DEFAULT_GATE_PUBLISHER
-    from_default_branch_config: bool = False
-    policy_error: str | None = None
-    p3_is_blocker: bool = False
+RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None), ("p3_is_blocker", bool, False)], frozen=True)
 def _safe_api(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     try:
         return fn(*args, **kwargs)
@@ -41,7 +31,7 @@ def parse_repo_policy_text(text: str | None) -> RepoPolicy:
         owners = cm_decisions._configured_owner_login(parsed["owner_surface"].get("owner_login")) if isinstance(parsed.get("owner_surface"), Mapping) else ()
     except (cm_config.ConfigError, ValueError, TypeError):
         return RepoPolicy(policy_error="repo_policy_invalid")
-    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, True, None, "P3" in bsevs)
+    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, "P3" in bsevs)
 def load_repo_policies_from_env(env: Mapping[str, str] | None = None) -> dict[str, RepoPolicy]:
     src = os.environ if env is None else env
     raw, fp = str(src.get("CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON") or "").strip(), str(src.get("CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE") or "").strip()
@@ -78,9 +68,11 @@ def latest_base_change_timestamp(timeline: Sequence[Mapping[str, Any]]) -> str:
 def _after_base_change(comment: Mapping[str, Any], latest_base_change_at: str) -> bool:
     return not latest_base_change_at or (latest_base_change_at != "__unknown__" and (b_ts := p2_cap._parse_timestamp(latest_base_change_at))[0] == 1 and (c_ts := p2_cap._parse_timestamp(str(comment.get("created_at") or "")))[0] == 1 and c_ts[1] > b_ts[1])
 def is_blocked_publication_decision_covered(body: str, *, lane: str, decision_records: Sequence[cm_decisions.DecisionRecord], p3_is_blocker: bool = False) -> bool:
-    if p3_is_blocker and decision_records and (findings := cm_decisions.extract_audit_findings(body, lane=lane)):
-        return bool(req := [f for f in findings if f.blocking or f.severity == "P3"]) and all(any(r.scope == "finding" and r.finding_id == f.finding_id for r in decision_records) for f in req)
-    return bool(decision_records) and cm_decisions.audit_blockers_are_decision_covered(body, decision_records, lane=lane)
+    if not decision_records:
+        return False
+    if not p3_is_blocker:
+        return cm_decisions.audit_blockers_are_decision_covered(body, decision_records, lane=lane)
+    return len(ms := list(cm_decisions.AUDIT_PUBLICATION_MARKER_RE.finditer(body or ""))) == 1 and isinstance(pl := _strict_json_obj(ms[0].group(1)), Mapping) and pl.get("findings_truncated") is False and isinstance(rf := pl.get("findings"), list) and type(pl.get("findings_total")) is int and pl["findings_total"] == len(rf) and bool(findings := cm_decisions.extract_audit_findings(body, lane=lane)) and bool(req := [f for f in findings if f.blocking or f.severity == "P3"]) and all(cm_decisions.AUDIT_PUBLICATION_STABLE_ID_RE.fullmatch(f.finding_id) is not None and any(r.scope == "finding" and r.finding_id == f.finding_id for r in decision_records) for f in req)
 def utc_iso_from_epoch(epoch: Any, fallback: str = "") -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z") if type(epoch) is int and epoch > 0 else str(fallback or "")
 def _order_shas_to_head(items: Iterable[tuple[str, Any]], target_sha: str) -> list[str]:
@@ -157,16 +149,18 @@ def resolve_p2_cap_verdict(evaluation: p2_cap.P2CapEvaluation | None, *, comment
         if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() in trusted and _after_base_change(c, latest_base_change_at) and p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX in (body := str(c.get("body") or "")) and (pl := _strict_json_obj(body.split(p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX, 1)[1].split(" -->", 1)[0])) and str(pl.get("head_sha") or "").lower() == target and ("base_ref" not in pl or str(pl.get("base_ref") or "").strip() == base_ref) and ("base_sha" not in pl or _exact_sha(pl.get("base_sha"), base_sha.lower())) and type(pl.get("counted_rounds")) is int and pl["counted_rounds"] == evaluation.counted_rounds and type(pl.get("limit")) is int and pl["limit"] == evaluation.limit and ("pr_number" not in pl or (type(pl["pr_number"]) is int and pl["pr_number"] == pr_number)) and isinstance(fids := pl.get("remaining_finding_ids"), list) and need.issubset(str(x) for x in fids) and ((type(ref := pl.get("followup_issue")) is int and ref > 0) or (isinstance(ref, str) and p2_cap._SAFE_ISSUE_REF_RE.fullmatch(ref.strip()))):
             return ("success", f"P0/P1 clean; P2 cap {evaluation.counted_rounds}/{evaluation.limit} graduated (logged to {f'#{ref}' if type(ref) is int else ref.strip()})."[:140], ("p2_round_limit_graduated",))
     return ("pending", f"P2 cap {evaluation.counted_rounds}/{evaluation.limit} eligible on {head_sha[:7]}; waiting for follow-up issue log."[:140], ("p2_cap_followup_logging_required",))
-def _prs_match(prs: Any, pr_number: int, base_branch: str) -> bool:
-    return not (isinstance(prs, list) and prs) or any(isinstance(e, Mapping) and e.get("number") == pr_number and (not base_branch or not isinstance(b := e.get("base"), Mapping) or not str(b.get("ref") or "").strip() or str(b.get("ref") or "").strip() == base_branch) for e in prs)
+def _prs_match(prs: Any, pr_number: int, base_branch: str, *, require_present: bool = False) -> bool:
+    return (not require_present and not (isinstance(prs, list) and prs)) or (isinstance(prs, list) and any(isinstance(e, Mapping) and e.get("number") == pr_number and (not base_branch or (isinstance(b := e.get("base"), Mapping) and str(b.get("ref") or "").strip() == base_branch)) for e in prs))
+def _norm_diff_pair(raw: Any) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None:
+    return (tuple(sorted({s for x in raw[0] if isinstance(x, str) and (s := x.strip())})), tuple(sorted({(a.strip(), b.strip()) for p in raw[1] if isinstance(p, (tuple, list)) and len(p) == 2 and isinstance(a := p[0], str) and isinstance(b := p[1], str) and a.strip() and b.strip()}))) if (isinstance(raw, tuple) and len(raw) == 2 and isinstance(raw[0], (tuple, list)) and isinstance(raw[1], (tuple, list)) and len(raw[0]) < 300 and len(raw[1]) < 300 and all(isinstance(x, str) and x.strip() for x in raw[0]) and all(isinstance(p, (tuple, list)) and len(p) == 2 and isinstance(p[0], str) and isinstance(p[1], str) and p[0].strip() and p[1].strip() for p in raw[1])) else None
 def classify_housekeeping_workflow(wf: Mapping[str, Any] | None, *, slug: str, repo_id: int, pr_number: int, target_sha: str, default_branch: str, base_branch: str, run_suite_id: int | None, touched_paths: frozenset[str] | None, hk_wf_re: re.Pattern[str], pr_hk_wf_re: re.Pattern[str]) -> tuple[str | None, bool, bool]:
     if not isinstance(wf, Mapping) or not isinstance(wfr := wf.get("repository"), Mapping) or str(wfr.get("full_name") or "").lower() != slug or wfr.get("id") != repo_id or not (wfp := str(wf.get("path") or "").strip()):
         return None, False, False
-    wfs, wf_sha, prs = (wf.get("check_suite_id") if type(wf.get("check_suite_id")) is int and wf.get("check_suite_id") > 0 else None), str(wf.get("head_sha") or "").strip().lower(), wf.get("pull_requests")
+    wfs, wf_sha, prs, ev = (wf.get("check_suite_id") if type(wf.get("check_suite_id")) is int and wf.get("check_suite_id") > 0 else None), str(wf.get("head_sha") or "").strip().lower(), wf.get("pull_requests"), str(wf.get("event") or "").strip().lower()
     suite_match = wfs is None or run_suite_id is None or run_suite_id == wfs
     if hk_wf_re.fullmatch(wfp.lower()) is None:
-        return None, False, (suite_match and (not wf_sha or wf_sha == target_sha) and _prs_match(prs, pr_number, base_branch))
-    ev_ok = (ev := str(wf.get("event") or "").strip().lower()) == "pull_request_target" or (ev == "pull_request" and pr_hk_wf_re.fullmatch(wfp.lower()) is not None and isinstance(wf.get("head_repository"), Mapping) and wf["head_repository"].get("id") == repo_id and touched_paths is not None and wfp.lower() not in touched_paths)
+        return None, False, (suite_match and (not wf_sha or wf_sha == target_sha) and _prs_match(prs, pr_number, base_branch, require_present=True))
+    ev_ok = ev == "pull_request_target" or (ev == "pull_request" and pr_hk_wf_re.fullmatch(wfp.lower()) is not None and isinstance(wf.get("head_repository"), Mapping) and wf["head_repository"].get("id") == repo_id and touched_paths is not None and wfp.lower() not in touched_paths)
     src_ok = isinstance(prs, list) and bool(prs) and all(isinstance(e, Mapping) and isinstance(b := e.get("base"), Mapping) and isinstance(br := b.get("repo"), Mapping) and str(b.get("ref") or "").strip() == default_branch and br.get("id") == repo_id for e in prs) and any(e.get("number") == pr_number and isinstance(e.get("head"), Mapping) and str(e["head"].get("sha") or "").strip().lower() == target_sha for e in prs)
     return (wfp if (wfs is not None and run_suite_id == wfs and wf_sha == target_sha and default_branch and base_branch == default_branch and ev_ok and src_ok) else None), suite_match, False
 def _check_historical_ci_passed(client: Any, slug: str, sha: str, *, pr_number: int, base_branch: str, is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None, touched_paths: frozenset[str] | None) -> bool:
@@ -176,20 +170,21 @@ def _check_historical_ci_passed(client: Any, slug: str, sha: str, *, pr_number: 
     for run in runs:
         name, app_slug = str(run.get("name") or "").strip(), (str(run["app"].get("slug") or "") if isinstance(run.get("app"), Mapping) else None)
         if not ((rsha := str(run.get("head_sha") or "").strip().lower()) and rsha != sha):
-            is_ga_hk = str(app_slug or "").strip().lower() == "github-actions" and housekeeping_re.fullmatch(name.lower()) is not None
-            wf_path, is_hk_pass, is_non_hk = verify_hk(run, sha, touched_paths) if (verify_hk and is_ga_hk) else (None, False, False)
+            is_ga = str(app_slug or "").strip().lower() == "github-actions"
+            is_ga_hk = is_ga and housekeeping_re.fullmatch(name.lower()) is not None
+            wf_path, is_hk_pass, is_non_hk = verify_hk(run, sha, touched_paths) if (verify_hk and (is_ga_hk or (is_ga and run.get("details_url")))) else (None, False, False)
             if not is_internal_check(name, app_slug=app_slug, is_check_run=True, verified_workflow_path=wf_path):
                 if str(run.get("status") or "").lower() != "completed" or (conc := str(run.get("conclusion") or "").lower()) not in passing_conclusions:
                     return False
-                passing = passing or (conc == "success" and (is_non_hk or not (is_hk_pass or is_ga_hk)))
+                passing = passing or (conc == "success" and _prs_match(run.get("pull_requests"), pr_number, base_branch, require_present=is_ga and not verify_hk) and (not is_ga or (is_non_hk if verify_hk else True)) and (is_non_hk or not (is_hk_pass or is_ga_hk)))
     for st in statuses:
         if not is_internal_check(ctx := str(st.get("context") or "").strip(), is_check_run=False) and ctx not in seen_ctx:
             if (seen_ctx.add(ctx) or str(st.get("state") or "").lower()) != "success":
                 return False
             passing = True
     return passing
-def collect_p2_history_evidence(client: Any, slug: str, *, repo_id: int | None, pr_number: int, head_sha: str, default_branch: str, base_branch: str, repo_private: bool | None, labels: Sequence[str], comments: Sequence[Mapping[str, Any]], publication_runs: dict[int, Mapping[str, Any]], repo_policy: RepoPolicy | None, parse_binding: Callable[..., Any], is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], norm_builder: Callable[[str], str], norm_product: Callable[[str], str], recognized_builders: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None = None, base_touched_paths: frozenset[str] | None = None) -> tuple[dict[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]], dict[str, bool]]:
-    if repo_policy is None or repo_policy.p2_round_limit is None or not client.actions_read_enabled or repo_id is None or not comments or repo_private is not False:
+def collect_p2_history_evidence(client: Any, slug: str, *, repo_id: int | None, pr_number: int, head_sha: str, default_branch: str, base_branch: str, repo_private: bool | None, labels: Sequence[str], comments: Sequence[Mapping[str, Any]], publication_runs: dict[int, Mapping[str, Any]], repo_policy: RepoPolicy | None, parse_binding: Callable[..., Any], is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], norm_builder: Callable[[str], str], norm_product: Callable[[str], str], recognized_builders: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None = None, base_touched_paths: frozenset[str] | None = None, diff_provider: Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None = None) -> tuple[dict[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]], dict[str, bool]]:
+    if repo_policy is None or repo_policy.p2_round_limit is None or not client.actions_read_enabled or repo_id is None or not comments or (repo_private is not False and diff_provider is None):
         return {}, {}
     _ok = lambda body, rid, cid, rsha: isinstance(run := publication_runs.get(rid), Mapping) and run.get("id") == rid and isinstance(rr := run.get("repository"), Mapping) and str(rr.get("full_name") or slug).lower() == slug.lower() and bool(audit_publication.attested(body=body, comment_id=cid, repo=str(rr.get("full_name") or slug), issue_number=pr_number, head_sha=rsha, run=dict(run), repository={"id": repo_id, "full_name": str(rr.get("full_name") or slug), "default_branch": default_branch, **({"private": True} if (repo_private is True or rr.get("private") is True) else ({"private": False} if (repo_private is False or rr.get("private") is False) else {}))}))  # noqa: E731
     raw_cands, latest_head_v = [(str(m.get("head_sha_start") or "").lower(), norm_product(str(m.get("lane") or "")), rid, cid, idx, m, str(c.get("body") or ""), utc_iso_from_epoch(m.get("created_at"), str(c.get("created_at") or ""))) for idx, c in enumerate(comments) if str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and (p := parse_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=None)) is not None for m, rid, cid, _ in (p,)], {}
@@ -208,7 +203,8 @@ def collect_p2_history_evidence(client: Any, slug: str, *, repo_id: int | None, 
         return {}, {}
     diffs, reset_idx = {}, 0
     for idx in range(1, len(ordered)):
-        reset_idx = idx if (cmp_res := _safe_api(client.compare_commits_metadata, slug, ordered[idx - 1], ordered[idx], repo_private=repo_private)) is None else reset_idx
+        cmp_res = _norm_diff_pair(_safe_api(diff_provider, slug, ordered[idx - 1], ordered[idx])) if diff_provider is not None else _safe_api(client.compare_commits_metadata, slug, ordered[idx - 1], ordered[idx], repo_private=repo_private)
+        reset_idx = idx if cmp_res is None else reset_idx
         if cmp_res is not None:
             diffs[(ordered[idx - 1], ordered[idx])] = cmp_res
     return (diffs, {}) if len(verified := ordered[reset_idx:]) < repo_policy.p2_round_limit else (diffs, {sha: _check_historical_ci_passed(client, slug, sha, pr_number=pr_number, base_branch=base_branch, is_internal_check=is_internal_check, housekeeping_re=housekeeping_re, passing_conclusions=passing_conclusions, verify_hk=verify_hk, touched_paths=None if base_touched_paths is None else (base_touched_paths | frozenset(p.lower() for cf, _ in diffs.values() for p in cf))) for sha in verified if sha != head_sha})
