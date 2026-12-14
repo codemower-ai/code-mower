@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 1.12.0
-previous_version: 1.11.2
-previous_wheel_sha256: 7512fede335749b99e8bdbacbb4232d45055111b9d2ed2c749ed5e286d6359f2
-tag: v1.12.0
-package_spec: code-mower==1.12.0
+version: 1.14.0
+previous_version: 1.12.0
+previous_wheel_sha256: 28bd967b07ca80cd044ebda30f6711e6f248508af7328052ef810c227adbd19d
+tag: v1.14.0
+package_spec: code-mower==1.14.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v1120-release-notes.md
-  qualification: docs/v1120-qualification.md
-  runbook: docs/v1120-release-runbook.md
+  notes: docs/v1140-release-notes.md
+  qualification: docs/v1140-qualification.md
+  runbook: docs/v1140-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -29,10 +29,13 @@ required_modules:
   - preflight.py
   - self_update.py
   - agent_setup.py
+  - agent_sync_rules.py
   - audit_findings.py
   - runners.py
   - upgrade.py
   - agent_rules.py
+  - vendor_families.py
+  - pr_ops.py
   - delta_audit.py
   - delta_envelope.py
   - delta_prompt.py
@@ -69,10 +72,11 @@ required_modules:
   - templates/slack/hosted-app-manifest.json
   - templates/upgrade_workflow_baselines.json
   - templates/workflows/code-mower-thin.yml.j2
+  - templates/workflows/code-mower-pr-ops-caller.yml.j2
 required_docs:
-  - docs/v1120-release-notes.md
-  - docs/v1120-qualification.md
-  - docs/v1120-release-runbook.md
+  - docs/v1140-release-notes.md
+  - docs/v1140-qualification.md
+  - docs/v1140-release-runbook.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md
   - docs/github-app-setup.md

@@ -7,6 +7,73 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 1.14.0 — Unified thin reusable PR ops, `--to-thin-reusable` fleet migration, `agent sync-rules`, unified Cursor/Grok Build vendor family, Cloud Gate single-writer modes, P2 cap hardening, and bounded-snapshot delta audits
+
+Code Mower 1.14.0 (intentionally skipping `v1.13`) adds unified reusable PR
+operations (`pr_ops.py`, `.github/workflows/code-mower-pr-ops-reusable.yml`,
+and a 22-line caller) with `code-mower upgrade --to-thin-reusable` for thin
+reusable workflow migration, introduces `code-mower agent sync-rules`
+for local and hosted builder rules, unifies the Cursor -> Grok Build vendor
+family in `vendor_families.py` and `github_app/reconciler.py`, hardens Hosted
+Cloud Gate `/livez` boot resilience, per-repo `shadow`/`active` single-writer
+modes, `gate.publisher` deferral, `decisions.extract_audit_findings()` JSON
+waiver parsing, and `doctor` dual-writer detection, hardens P2 cap CI
+discovery, serialized graduation, and `audit.protected_paths` Round-6 owner
+check-in, enables Claude bounded-snapshot delta mode and Antigravity
+`--effort` / `--delta-context-file` hooks, adds the non-blocking Mac Studio
+Antigravity shadow audit workflow, curates CLI front-door commands and prunes
+4 dead workflow templates, and makes `AGENTS.md` and `CONTRIBUTING.md`
+vendor-agnostic on top of v1.12.0. See the
+[release notes](docs/v1140-release-notes.md) and the
+[qualification contract](docs/v1140-qualification.md).
+
+- Add `src/code_mower/pr_ops.py`, `.github/workflows/code-mower-pr-ops-reusable.yml`,
+  and `src/code_mower/templates/workflows/code-mower-pr-ops-caller.yml.j2`
+  (22-line caller; #1297, supersedes #1283, #1270) and add
+  `code-mower upgrade --to-thin-reusable` (`--reusable-ref`, `--apply`) in
+  `src/code_mower/upgrade.py` to write `code-mower-gate.yml` +
+  `code-mower-pr-ops.yml`, remove unmodified superseded dispatchers
+  (`code-mower-agent-pr-labeler.yml` and `local-audit-request.yml` when not
+  needed for non-merge-authority advisory `local_cli` lanes, plus
+  `local-cli-audit.yml` and `local-audit-publication.yml` on zero-`local_cli`
+  repos) and unreferenced verified `tools/` mirrors, retain workflows handling
+  other automated events and custom repo workflows, and enforce the `v1.14.0+`
+  SemVer / 40-hex SHA ref floor, full `workflow_call` input/secret/permission
+  contract checks, unmodified baseline verification, `tools/` reference
+  scanning, and fail-closed dispatcher/profile overlap guards (#1304, Ref
+  #1288; follow-up #1305 for `v1.15.0`).
+- Add `code-mower agent sync-rules` (`src/code_mower/agent_sync_rules.py`)
+  with `~/.grok/` support, headless audit-runner safety guard, and Grok Bot
+  guardrails (#1296, Closes #1290).
+- Add `src/code_mower/vendor_families.py` to unify Cursor -> Grok Build author
+  exclusion across `audit_labeler_lib.py`, `builder_lineage.py`,
+  `clear_stale.py`, `init.py`, `preflight.py`, `provider_registry.py`,
+  `adapters/cursor_bugbot.py`, and `github_app/reconciler.py`, add `@Build`
+  mentions, and refresh `docs/builders-grok-cursor.md`,
+  `docs/provider-matrix.md`, and `docs/quickstart.md` (#1294, #1303, Closes
+  #1247, #1291).
+- Harden Hosted Cloud Gate with `/livez` boot resilience, per-repo
+  `shadow`/`active` single-writer modes, `code-mower/gate-shadow`, housekeeping
+  check filtering, and `gate:override` parity (#1293), and add
+  `decisions.extract_audit_findings()` JSON waiver parsing, `gate.publisher`
+  deferral, and a `doctor` dual-writer check (#1303, Ref #1288).
+- Harden `p2_cap.py` and `p2_gate_bridge.py` CI discovery and finding
+  relocation, deduplicate/serialize graduation in `p2_graduation.py`, wire
+  `checks: read` on thin callers, and add `audit.protected_paths` with
+  Round-6 owner check-in (#1295, Ref #1288, #1284).
+- Enable Claude sanitized read-only snapshot delta rounds in
+  `claude_audit_pr.py` / `delta_prompt.py` and add Antigravity `--effort` /
+  `--delta-context-file` hooks in `antigravity_cli_audit_pr.py` /
+  `preflight.py` (#1298).
+- Add the non-blocking Antigravity (`gemini-4-neon-high`) shadow audit
+  workflow on Mac Studio (`.github/workflows/antigravity-shadow-audit.yml`,
+  `tools/antigravity_shadow_helper.py`, `tools/run_antigravity_audit_pr.sh`)
+  with clean-HOME ambient checks, token-isolated probes, and `scripts/dev-python`
+  execution on macOS runners (#1285, #1287).
+- Curate `FIRST_USER_COMMANDS` (12 daily commands) in `cli.py`, remove 4 dead
+  workflow templates (`-407` net LOC; #1292), and make `AGENTS.md` and
+  `CONTRIBUTING.md` vendor-agnostic across all builders (#1302).
+
 ## 1.12.0 — Antigravity agy 1.5.30 runner and preflight/replay lane, delta-context workflow wiring, clear-stale bot-author diagnostics, workflow hardening, and P2 gate hardening
 
 Code Mower 1.12.0 upgrades the Antigravity CLI audit runner to `agy 1.5.30`

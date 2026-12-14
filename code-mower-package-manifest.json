@@ -399,6 +399,21 @@
     },
     {
       "kind": "doc",
+      "source": "docs/v1140-qualification.md",
+      "target": "docs/v1140-qualification.md"
+    },
+    {
+      "kind": "doc",
+      "source": "docs/v1140-release-notes.md",
+      "target": "docs/v1140-release-notes.md"
+    },
+    {
+      "kind": "doc",
+      "source": "docs/v1140-release-runbook.md",
+      "target": "docs/v1140-release-runbook.md"
+    },
+    {
+      "kind": "doc",
       "source": "docs/v130-context-qualification.md",
       "target": "docs/v130-context-qualification.md"
     },
@@ -2880,6 +2895,6 @@
     "module": "code_mower",
     "name": "code-mower",
     "source_layout": "src/code_mower",
-    "version": "1.12.0"
+    "version": "1.14.0"
   }
 }

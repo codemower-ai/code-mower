@@ -44,7 +44,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             [(wf_dir / x).unlink(missing_ok=True) for x in ("builder-lineage-producer.yml", "code-mower-fix-round-dispatch.yml", "code-mower-gate-health.yml", "needs-owner-notify.yml", "weekly-status.yml", "claude-audit-labeler.yml", "codex-audit-labeler.yml", "codex-audit-bridge.yml", "claude-audit-bridge.yml", "audit-label-cleanup.yml", "claude-clear-stale.yml", "codex-clear-stale.yml")]
             (repo / "tools/my_app_helper.py").write_text("VALUE = 1\n", encoding="utf-8")
             before_wfs = sorted(p.name for p in wf_dir.glob("*.yml")); self.assertEqual(len(before_wfs), 6)  # noqa: E702
-            with self.assertRaises(upgrade.UpgradeError): upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, no_actionlint=True, check_bot_authors=False)  # noqa: E701
+            with mock.patch.object(init, "_default_thin_reusable_ref", return_value="v1.12.0"), self.assertRaises(upgrade.UpgradeError): upgrade.run_upgrade(repo=repo, profile="recommended", to_thin_reusable=True, no_actionlint=True, check_bot_authors=False)  # noqa: E701
             buf = io.StringIO()
             with redirect_stdout(buf): rc = upgrade.main(["--repo", str(repo), "--profile", "recommended", "--to-thin-reusable", "--reusable-ref", "v1.14.0", "--json", "--no-actionlint"])  # noqa: E701
             dry = json.loads(buf.getvalue())
