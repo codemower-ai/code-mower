@@ -44,9 +44,11 @@ from .dispatcher import (
     TaskDispatchError,
 )
 from .profiles import (
+    ALLOWED_GATE_STATUS_CONTEXTS,
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
     DENIED_OPERATIONS,
     FORBIDDEN_PERMISSIONS,
+    GATE_SHADOW_STATUS_CONTEXT,
     GATE_STATUS_CONTEXT,
     PROFILE_ACTIVE,
     PROFILE_SHADOW,
@@ -55,6 +57,7 @@ from .profiles import (
     PermissionProfileError,
     PermissionValidationResult,
     get_profile,
+    parse_repo_allowlist_modes,
     validate_granted_permissions,
 )
 from .reconciler import (
@@ -80,6 +83,7 @@ from .reconciler import (
     default_metadata_gate_evaluator,
     extract_exact_head_audit_verdicts,
     has_exact_head_owner_approval,
+    has_exact_head_owner_gate_override,
     validate_trusted_audit_identities,
 )
 from .webhook import (
@@ -93,6 +97,7 @@ from .webhook import (
 )
 
 __all__ = [
+    "ALLOWED_GATE_STATUS_CONTEXTS",
     "AUDIT_STATUS_PREFIX",
     "ChangedFileMetadata",
     "DB_FREE_POST_BOUNDED_STATUS_ADDENDUM",
@@ -110,6 +115,7 @@ __all__ = [
     "FORBIDDEN_PERMISSIONS",
     "FORBIDDEN_TRUSTED_AUDIT_APP_SLUGS",
     "FORBIDDEN_TRUSTED_AUDIT_CREATORS",
+    "GATE_SHADOW_STATUS_CONTEXT",
     "GATE_STATUS_CONTEXT",
     "GateVerdict",
     "GitHubAPIError",
@@ -160,10 +166,12 @@ __all__ = [
     "extract_exact_head_audit_verdicts",
     "get_profile",
     "has_exact_head_owner_approval",
+    "has_exact_head_owner_gate_override",
     "is_rate_limit_response",
     "mint_app_jwt",
     "normalize_repo_slug",
     "parse_rate_limit_headers",
+    "parse_repo_allowlist_modes",
     "parse_webhook_event",
     "sign_rs256",
     "strip_disallowed_fields",
