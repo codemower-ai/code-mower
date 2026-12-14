@@ -69,7 +69,7 @@ FORBIDDEN_PERMISSIONS: frozenset[str] = frozenset(
 DB_FREE_POST_BOUNDED_STATUS_ADDENDUM: Mapping[str, Any] = MappingProxyType(
     {
         "schema": "code_mower.operatorAddendum.v1",
-        "addendum_version": "1.7-db-free-post-bounded-status",
+        "addendum_version": "1.14-db-free-post-bounded-status",
         "parent_contract": "code_mower.operatorPolicy.v1",
         "adr_reference": "docs/adr-1096-operator-rescope.md",
         "exempted_mutations": ("post_bounded_status",),

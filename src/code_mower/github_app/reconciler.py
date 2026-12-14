@@ -244,6 +244,7 @@ _PUBLICATION_WORKFLOW_LINE_RE = re.compile(
     + r"`\s*at\s*`([0-9a-f]{40})`"
 )
 _MAX_PUBLICATION_RUNS_PER_PR = 5
+_MAX_HOUSEKEEPING_WORKFLOW_RUNS_PER_PR = 20
 GITHUB_PULL_FILES_API_CAP = 3000
 NON_TERMINAL_CHECK_STATUSES = frozenset({"queued", "requested", "waiting", "pending", "in_progress"})
 PASSING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -2730,6 +2731,8 @@ class Reconciler:
 
         verified_check_workflows: dict[int, str] = {}
         if self._client.actions_read_enabled:
+            hk_candidates: list[tuple[int, int]] = []
+            seen_hk_ids: set[int] = set()
             for run in check_runs:
                 app_obj = run.get("app")
                 if not isinstance(app_obj, Mapping) or str(app_obj.get("slug") or "").strip().lower() != "github-actions":
@@ -2737,10 +2740,19 @@ class Reconciler:
                 if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(str(run.get("name") or "").strip().lower()) is None:
                     continue
                 m = _ACTIONS_RUN_URL_RE.search(str(run.get("details_url") or run.get("html_url") or ""))
-                if not m or int(m.group(1)) in verified_check_workflows or len(verified_check_workflows) >= _MAX_PUBLICATION_RUNS_PER_PR:
+                if not m:
                     continue
+                rid = int(m.group(1))
+                if rid in seen_hk_ids:
+                    continue
+                seen_hk_ids.add(rid)
+                # Prioritize failing/pending housekeeping runs first so they never miss the cap.
+                priority = 0 if (str(run.get("status") or "").lower() != "completed" or str(run.get("conclusion") or "").lower() in FAILING_CHECK_CONCLUSIONS) else 1
+                hk_candidates.append((priority, rid))
+            hk_candidates.sort()
+            for _prio, rid in hk_candidates[:_MAX_HOUSEKEEPING_WORKFLOW_RUNS_PER_PR]:
                 try:
-                    wf = self._client.get_workflow_run(slug, int(m.group(1)))
+                    wf = self._client.get_workflow_run(slug, rid)
                 except GitHubAPIError as exc:
                     if exc.status == 404:
                         continue
@@ -2756,13 +2768,10 @@ class Reconciler:
                 )
                 wf_event = str(wf.get("event") or "").strip().lower()
                 wf_branch = str(wf.get("head_branch") or "").strip()
-                branch_ok = (
-                    (not default_branch or not wf_branch or wf_branch == default_branch)
-                    if wf_event != "pull_request"
-                    else wf_head_ok
-                )
+                # Strictly require default-branch non-pull_request provenance so PR-branch edits cannot spoof housekeeping workflows.
+                branch_ok = wf_event != "pull_request" and (not default_branch or not wf_branch or wf_branch == default_branch)
                 if wf_repo_ok and wf_head_ok and branch_ok:
-                    verified_check_workflows[int(m.group(1))] = str(wf.get("path") or "")
+                    verified_check_workflows[rid] = str(wf.get("path") or "")
 
         owner_approved = False
         owner_changes_requested = False

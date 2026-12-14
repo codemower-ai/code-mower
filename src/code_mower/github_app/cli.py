@@ -1179,8 +1179,7 @@ def _repo_incomplete_error(repo: RepoPollResult, *, include_deferred: bool = Fal
     incomplete_statuses = _ONE_SHOT_INCOMPLETE_PR_STATUSES if include_deferred else _INCOMPLETE_PR_STATUSES
     if repo.status == "error":
         return repo.error or "repo_error"
-    err = next((pr.error or pr.status for pr in repo.pr_results if pr.status in incomplete_statuses), None)
-    return err or ("deferred_rate_limit" if repo.pr_results and all(pr.status == "deferred_rate_limit" for pr in repo.pr_results) else None)
+    return next((pr.error or pr.status for pr in repo.pr_results if pr.status in incomplete_statuses), None)
 
 
 def _report_is_incomplete(
@@ -1683,7 +1682,19 @@ def _build_reconciler_from_args(
         owner_logins=args.owner_login,
     )
     token_provider = InstallationTokenProvider(config)
-    client = GitHubAppClient(token_provider, shadow_status_context=shadow_status_context)
+    repo_status_contexts = (
+        {
+            slug: ("code-mower/gate" if mode == "active" else shadow_status_context)
+            for slug, mode in repo_modes.items()
+        }
+        if config.profile.mutations_enabled
+        else None
+    )
+    client = GitHubAppClient(
+        token_provider,
+        shadow_status_context=shadow_status_context,
+        repo_status_contexts=repo_status_contexts,
+    )
     checkpoint = (
         ReconciliationCheckpoint.load(Path(args.checkpoint_file))
         if args.checkpoint_file

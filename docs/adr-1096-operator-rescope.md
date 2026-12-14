@@ -116,7 +116,7 @@ Re-open `#1087` / `#1089` / `#1090` / `#1091` in Phase 2A only when `v1.7` pilot
 
 Owner Checkpoint 0 sign-off was approved on 2026-12-07 ([PR #1146](https://github.com/codemower-ai/code-mower/pull/1146)), putting this ADR (including the Section 2.4 wrapper freeze) into effect:
 
-- [x] Keeping [Operator contract v1](operator-contract-v1.md) (`#1101`) as the normative schema contract, with a mandatory Wave 1A versioned contract addendum defining the narrow DB-free exception solely for idempotent `code-mower/gate` commit-status publication (`post_bounded_status`) before `#1088` implementation begins;
+- [x] Keeping [Operator contract v1](operator-contract-v1.md) (`#1101`) as the normative schema contract, with a mandatory Wave 1A versioned contract addendum defining the narrow DB-free exception solely for idempotent `code-mower/gate` (and v1.14 opt-in `code-mower/gate-shadow` cutover) commit-status publication (`post_bounded_status`) before `#1088` implementation begins;
 - [x] Splitting `#1096` so `#1088` (DB-free resident GitHub App webhook + mandatory periodic polling reconciliation acting as an idempotent `code-mower/gate` commit-status evaluator with minimal permissions—never `contents: read` or `contents: write`—enforcing client-boundary `patch` stripping and keeping human-approved/human-performed merges mandatory in the `v1.7` pilot), thin MCP server, owner-initiated cloud lanes, and one auth-scoped Linux ACP container (`#1086`, `#1115`–`#1116`) ship first in `v1.7`;
 - [x] Deferring Check Run migration and `#1087` / `#1089` / `#1090` / `#1091` to `v1.8` behind explicit contract revisions and `v1.7` pilot evidence;
 - [x] Freezing new bespoke per-provider local CLI bash wrappers; and
