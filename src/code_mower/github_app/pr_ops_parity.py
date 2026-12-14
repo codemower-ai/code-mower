@@ -16,7 +16,7 @@ SUPPORTED_PR_OPS_ACTIONS: frozenset[str] = frozenset({"opened", "reopened", "syn
 MAX_P2_CHECKIN_COMMENT_CHARS = 16_384
 _FULL_SHA_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _CHECKIN_MARKER_RE = re.compile(rf"{re.escape(P2_OWNER_CHECKIN_MARKER_PREFIX)} head_sha=([0-9a-f]{{40}}) -->")
-_CHECKIN_SCOPE_MARKER_RE = re.compile(rf"{re.escape(p2_bridge.P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX)} head_sha=([0-9a-f]{{40}}) ((?:bc=[0-9]+ )?scope=[0-9a-f]{{16}}) -->")
+_CHECKIN_SCOPE_MARKER_RE = re.compile(rf"{re.escape(p2_bridge.P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX)} head_sha=([0-9a-f]{{40}}) (bc=[0-9]+ scope=[0-9a-f]{{16}}) -->")
 _SCOPE_BC_RE = re.compile(r"\Abc=([0-9]+) scope=[0-9a-f]{16}\Z")
 _DECISION_LINE_RE = re.compile(r"(?im)^\s*code_mower_decision\b")
 _OWNER_HOLD_NAMES = frozenset({"needs-owner", "owner-decision"})
@@ -38,28 +38,19 @@ def _assert_bounded_p2_checkin_comment(body: object, *, expected_head_sha: str =
     if not (isinstance(body, str) and body.strip() and len(body) <= MAX_P2_CHECKIN_COMMENT_CHARS):
         raise PermissionProfileError(f"P2 check-in comment must be non-empty and <= {MAX_P2_CHECKIN_COMMENT_CHARS} chars")
     marker_shas, scope_matches = [m.group(1).lower() for m in _CHECKIN_MARKER_RE.finditer(body)], list(_CHECKIN_SCOPE_MARKER_RE.finditer(body))
-    if len(marker_shas) != 1 or (expected_head_sha and marker_shas[0] != expected_head_sha.lower()) or len(scope_matches) > 1 or (scope_matches and scope_matches[0].group(1).lower() != marker_shas[0]):
-        raise PermissionProfileError("P2 check-in comment must contain one exact current-head check-in marker")
-    extracted_scope = " ".join(scope_matches[0].group(2).lower().split()) if scope_matches else ""
+    if len(marker_shas) != 1 or len(scope_matches) != 1 or (expected_head_sha and marker_shas[0] != expected_head_sha.lower()) or scope_matches[0].group(1).lower() != marker_shas[0]:
+        raise PermissionProfileError("P2 check-in comment must contain one exact current-head check-in marker and one base-scoped marker")
+    extracted_scope = scope_matches[0].group(2).lower()
     if expected_scope and not p2_bridge._comment_matches_checkin(body, head_sha=marker_shas[0], checkin_scope=expected_scope):
         raise PermissionProfileError("P2 check-in comment does not match expected base scope")
-    expected_html = 1 + len(scope_matches)
-    if body.count("<!--") != expected_html or body.count("-->") != expected_html or _DECISION_LINE_RE.search(body):
+    if body.count("<!--") != 2 or body.count("-->") != 2 or _DECISION_LINE_RE.search(body):
         raise PermissionProfileError("P2 check-in comment must not contain extra HTML comments or decision directives")
     return body, extracted_scope
 
 def _has_existing_p2_checkin(comments: Sequence[Mapping[str, Any]], *, head_sha: str, trusted_authors: Sequence[str], checkin_scope: str = "", events: Sequence[Mapping[str, Any]] | None = None) -> bool:
     trusted, target_sha = {str(a).strip().lower() for a in trusted_authors if str(a).strip()}, head_sha.lower()
     bad_bc, bc_ts, _ = p2_bridge._base_change_info(events)
-    if bad_bc:
-        return False
-    for it in comments:
-        if not isinstance(it, Mapping):
-            continue
-        author, body = str(((it.get("user") if isinstance(it.get("user"), Mapping) else {}).get("login")) or "").strip().lower(), str(it.get("body") or "")
-        if author in trusted and p2_bridge._comment_matches_checkin(body, head_sha=target_sha, checkin_scope=checkin_scope or None) and (bc_ts is None or ((ts := p2_cap._parse_timestamp(str(it.get("created_at") or it.get("createdAt") or "")))[0] == 1 and p2_bridge._checkin_ts_after_floor(body, ts[1], bc_ts))):
-            return True
-    return False
+    return (not bad_bc) and any(isinstance(it, Mapping) and str(((it.get("user") if isinstance(it.get("user"), Mapping) else {}).get("login")) or "").strip().lower() in trusted and p2_bridge._comment_matches_checkin(body := str(it.get("body") or ""), head_sha=target_sha, checkin_scope=checkin_scope or None) and (bc_ts is None or ((ts := p2_cap._parse_timestamp(str(it.get("created_at") or it.get("createdAt") or "")))[0] == 1 and p2_bridge._checkin_ts_after_floor(body, ts[1], bc_ts))) for it in comments)
 
 @dataclass(frozen=True)
 class PrOpsPlan:
@@ -81,11 +72,9 @@ class PrOpsPlan:
     def has_mutations(self) -> bool:
         return bool(self.labels_to_add or self.labels_to_remove or self.labels_to_rearm or self.p2_checkin_labels_to_add or self.p2_checkin_comment is not None)
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["has_p2_checkin_comment"] = data.pop("p2_checkin_comment") is not None
-        for k in ("labels_to_add", "labels_to_remove", "labels_to_rearm", "p2_checkin_labels_to_add", "observed_managed_labels", "skipped_unmanaged_labels", "trusted_checkin_authors", "contributors"):
-            data[k] = list(data[k])
-        return data
+        d = asdict(self)
+        d["has_p2_checkin_comment"] = d.pop("p2_checkin_comment") is not None
+        return {k: list(v) if isinstance(v, tuple) else v for k, v in d.items()}
 
 def _resolve_lane_verdicts(lanes: Sequence[pr_ops.LaneSpec], raw: Mapping[str, str] | None) -> dict[str, str]:
     normalized: dict[str, str] = {}
@@ -99,9 +88,7 @@ def _resolve_lane_verdicts(lanes: Sequence[pr_ops.LaneSpec], raw: Mapping[str, s
         nid, d = ln.id.strip().lower().replace("_", "-"), ln.dispatch_lane.strip().lower().replace("_", "-")
         id_counts[nid], d_counts[d] = id_counts.get(nid, 0) + 1, d_counts.get(d, 0) + 1
     key_to_lane = {ln.id.strip().lower().replace("_", "-"): ln.id for ln in lanes if id_counts[ln.id.strip().lower().replace("_", "-")] == 1}
-    for ln in lanes:
-        if d_counts[d := ln.dispatch_lane.strip().lower().replace("_", "-")] == 1 and d not in id_counts:
-            key_to_lane[d] = ln.id
+    key_to_lane.update({d: ln.id for ln in lanes if d_counts[d := ln.dispatch_lane.strip().lower().replace("_", "-")] == 1 and d not in id_counts})
     resolved: dict[str, str] = {}
     for token, verdict in normalized.items():
         if (tid := key_to_lane.get(token)) is not None:
@@ -116,26 +103,38 @@ def _label_bot_attributed(label: str, events: Sequence[Mapping[str, Any]], trust
     return bool(last_actor and last_actor in trusted)
 
 def _scope_bc_mismatch(scope: str, live_events: Sequence[Mapping[str, Any]] | None) -> tuple[bool, float | None]:
-    bad_bc, bc_ts, live_bc = p2_bridge._base_change_info(live_events)
-    if bad_bc:
+    m = _SCOPE_BC_RE.fullmatch(str(scope or "").strip().lower())
+    if m is None or live_events is None:
         return True, None
-    if live_events is not None and (m := _SCOPE_BC_RE.fullmatch(scope)) is not None and int(m.group(1)) != live_bc:
-        return True, bc_ts
-    return False, bc_ts
+    bad_bc, bc_ts, live_bc = p2_bridge._base_change_info(live_events)
+    return (True, None) if bad_bc or int(m.group(1)) != live_bc else (False, bc_ts)
+
+def _owner_removed_in_scope(events: Sequence[Mapping[str, Any]] | None, trusted_authors: Sequence[str]) -> frozenset[str]:
+    if not events:
+        return frozenset()
+    trusted = {str(a).strip().lower() for a in trusted_authors if str(a).strip()}
+    start = max((i for i, ev in enumerate(events) if isinstance(ev, Mapping) and str(ev.get("event") or "") in (*p2_bridge._BASE_CHANGE_EVENTS, "head_ref_force_pushed", "committed")), default=-1)
+    last_ev: dict[str, tuple[str, str]] = {}
+    for ev in events[start + 1 :]:
+        if isinstance(ev, Mapping) and (en := str(ev.get("event") or "")) in {"labeled", "unlabeled"} and (lname := str(((ev.get("label") if isinstance(ev.get("label"), Mapping) else {}).get("name")) or "").lower()):
+            last_ev[lname] = (en, str(((ev.get("actor") if isinstance(ev.get("actor"), Mapping) else {}).get("login")) or "").strip().lower())
+    return frozenset(lbl for lbl, (en, act) in last_ev.items() if en == "unlabeled" and act not in trusted)
+
+def _has_fresh_scoped_checkin(comments: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, Any]], *, head_sha: str, trusted_authors: Sequence[str]) -> bool:
+    bad_bc, bc_ts, live_bc = p2_bridge._base_change_info(events)
+    if bad_bc:
+        return True
+    trusted, h_low = {str(a).strip().lower() for a in trusted_authors if str(a).strip()}, head_sha.lower()
+    return any(isinstance(it, Mapping) and str(((it.get("user") if isinstance(it.get("user"), Mapping) else {}).get("login")) or "").strip().lower() in trusted and any(m.group(1).lower() == h_low and m.group(2).startswith(f"bc={live_bc} ") for m in _CHECKIN_SCOPE_MARKER_RE.finditer(str(it.get("body") or ""))) and (bc_ts is None or ((ts := p2_cap._parse_timestamp(str(it.get("created_at") or it.get("createdAt") or "")))[0] == 1 and ts[1] >= bc_ts)) for it in comments)
 
 def _owner_surface_labels(cfg: Mapping[str, Any]) -> tuple[str, str, str]:
     oc = cfg.get("owner_surface") if isinstance(cfg.get("owner_surface"), Mapping) else {}
     return str(oc.get("needs_owner_label") or "needs-owner").strip(), str(oc.get("owner_decision_label") or "owner-decision").strip(), str(oc.get("gate_override_label") or "gate:override").strip().lower()
 
 def _extract_live_pr_fields(payload: Mapping[str, Any]) -> tuple[str, str, str, frozenset[str] | None, Sequence[Mapping[str, Any]] | None, Sequence[Mapping[str, Any]] | None]:
-    state = str(payload.get("state") or "").strip().lower()
     head, base = (payload.get("head") if isinstance(payload.get("head"), Mapping) else {}), (payload.get("base") if isinstance(payload.get("base"), Mapping) else {})
-    head_sha, base_ref = str(payload.get("head_sha") or head.get("sha") or "").strip().lower(), str(payload.get("base_ref") or base.get("ref") or "").strip()
-    live_managed: frozenset[str] | None = None
-    if "labels" in payload and isinstance(payload["labels"], (list, tuple, set, frozenset)):
-        names = [item["name"] if isinstance(item, Mapping) and isinstance(item.get("name"), str) else item for item in payload["labels"]]
-        live_managed = frozenset(n.lower() for n in names if isinstance(n, str) and is_managed_pr_ops_label(n))
-    return state, head_sha, base_ref, live_managed, (payload["comments"] if isinstance(payload.get("comments"), (list, tuple)) else None), (payload["events"] if isinstance(payload.get("events"), (list, tuple)) else None)
+    live_managed = frozenset(n.lower() for item in payload["labels"] for n in [item["name"] if isinstance(item, Mapping) and isinstance(item.get("name"), str) else item] if isinstance(n, str) and is_managed_pr_ops_label(n)) if isinstance(payload.get("labels"), (list, tuple, set, frozenset)) else None
+    return str(payload.get("state") or "").strip().lower(), str(payload.get("head_sha") or head.get("sha") or "").strip().lower(), str(payload.get("base_ref") or base.get("ref") or "").strip(), live_managed, (payload["comments"] if isinstance(payload.get("comments"), (list, tuple)) else None), (payload["events"] if isinstance(payload.get("events"), (list, tuple)) else None)
 
 def plan_pr_ops(
     *, repo: str, pr_number: int, event_action: str, head_sha: str, head_ref: str, base_ref: str, pr_author: str,
@@ -161,25 +160,20 @@ def plan_pr_ops(
     if state_low == "closed":
         if base_repo and normalize_repo_slug(base_repo) != repo_slug:
             return PrOpsPlan("skipped", repo_slug, pr_number, sha_low, action, base_ref=cur_base, expected_pr_state="closed", reason="closed PR repository mismatch")
-        all_lanes = pr_ops.extract_lane_specs(cfg, include_non_authority=True, all_configured=True)
-        to_rm = tuple(dict.fromkeys(live_by_low[lbl.lower()] for ln in all_lanes for lbl in (ln.needs, ln.done, ln.blocked) if lbl.lower() in live_by_low and _is_safe(live_by_low[lbl.lower()])))
+        to_rm = tuple(dict.fromkeys(live_by_low[lbl.lower()] for ln in pr_ops.extract_lane_specs(cfg, include_non_authority=True, all_configured=True) for lbl in (ln.needs, ln.done, ln.blocked) if lbl.lower() in live_by_low and _is_safe(live_by_low[lbl.lower()])))
         return PrOpsPlan("ok", repo_slug, pr_number, sha_low, action, base_ref=cur_base, expected_pr_state="closed", labels_to_remove=to_rm, observed_managed_labels=obs_managed, reason="cleaned audit labels on close")
     if action == "closed" or state_low != "open" or is_fork or (head_repo and normalize_repo_slug(head_repo) != repo_slug) or (base_repo and normalize_repo_slug(base_repo) != repo_slug):
         return PrOpsPlan("skipped", repo_slug, pr_number, sha_low, action, base_ref=cur_base, reason="PR not open or fork")
-    if not _FULL_SHA_RE.fullmatch(sha_low):
-        raise ValueError("PR head SHA unavailable or invalid")
     prev_sha, prev_base = str(previous_head_sha or "").strip().lower(), str(previous_base_ref or "").strip()
-    if prev_sha and not _FULL_SHA_RE.fullmatch(prev_sha):
-        raise ValueError("previous_head_sha must be a 40-character hex SHA")
+    if not _FULL_SHA_RE.fullmatch(sha_low) or (prev_sha and not _FULL_SHA_RE.fullmatch(prev_sha)):
+        raise ValueError("PR head SHA or previous_head_sha invalid")
     head_changed, base_changed = (action == "synchronize") or bool(prev_sha and prev_sha != sha_low), bool(base_ref_changed) or bool(prev_base and prev_base != cur_base)
     stale_trigger = head_changed or base_changed
     if action == "edited" and not base_changed:
         return PrOpsPlan("skipped", repo_slug, pr_number, sha_low, action, base_ref=cur_base, reason="edited without base branch change")
     lanes, all_lanes, identity = pr_ops.extract_lane_specs(cfg, lane_profile=lane_profile), pr_ops.extract_lane_specs(cfg, include_non_authority=True, all_configured=True), lib.lineage_identity(cfg)
-    if action in {"labeled", "unlabeled"} and changed_label.strip():
-        cl = changed_label.strip().lower()
-        if not (cl.startswith("builder:") or any(k == cl for k, _ in identity.labels) or any(cl in {ln.needs.lower(), ln.done.lower(), ln.blocked.lower()} for ln in all_lanes)):
-            return PrOpsPlan("skipped", repo_slug, pr_number, sha_low, action, base_ref=cur_base, reason="unrelated label event")
+    if action in {"labeled", "unlabeled"} and (cl := changed_label.strip().lower()) and not (cl.startswith("builder:") or any(k == cl for k, _ in identity.labels) or any(cl in {ln.needs.lower(), ln.done.lower(), ln.blocked.lower()} for ln in all_lanes)):
+        return PrOpsPlan("skipped", repo_slug, pr_number, sha_low, action, base_ref=cur_base, reason="unrelated label event")
     auths = tuple(decision_authorities) if decision_authorities is not None else cm_decisions.decision_authorities_from_config(cfg)
     _, lineage = lib.lineage_decision(lineage_core.Target(repo_slug, pr_number, head_ref, sha_low), identity, lineage_core.Authorities(auths), lineage_core.History(list(comments)), author=pr_author, labels=tuple(live_by_low.values()), commit_messages=tuple(commit_messages) if identity.enabled else ())
     lineage_ready, verdicts_evaluated = lineage.status == "ready", (fresh_verdicts is not None) and (not base_changed)
@@ -187,15 +181,15 @@ def plan_pr_ops(
     all_trusted = tuple(dict.fromkeys([*trusted_checkin_authors, *([_norm_bot_login(app_bot_login)] if _norm_bot_login(app_bot_login) else [])]))
     owner_labels = tuple(dict.fromkeys(lbl for lbl in (needs_owner_lbl, owner_decision_lbl) if _is_safe(lbl)))
     adds, removes, rearms, skipped_unmanaged = [], [], [], []
-    def _q_add(lbl: str) -> None: (adds if _is_safe(lbl) else skipped_unmanaged).append(lbl)  # noqa: E701
-    def _q_rm(lbl: str) -> None: (removes if _is_safe(lbl) else skipped_unmanaged).append(lbl)  # noqa: E701
+    _q_add = lambda lbl: (adds if _is_safe(lbl) else skipped_unmanaged).append(lbl)  # noqa: E731
+    _q_rm = lambda lbl: (removes if _is_safe(lbl) else skipped_unmanaged).append(lbl)  # noqa: E731
     if lineage_ready and (writer := lineage.current_writer):
         lbl_map, def_lbl = dict(identity.labels), f"builder:{writer}"
         if not ({lbl for lbl, ln in identity.labels if ln == writer} | ({def_lbl} if lbl_map.get(def_lbl, writer) == writer else set())).intersection(live_by_low):
             if chosen := (def_lbl if lbl_map.get(def_lbl, writer) == writer else next((lbl for lbl, ln in identity.labels if ln == writer and lbl.startswith("builder:")), "")):
                 _q_add(chosen)
     if stale_trigger:
-        if events is not None and needs_owner_lbl and owner_decision_lbl:
+        if events is not None and needs_owner_lbl and owner_decision_lbl and not _has_fresh_scoped_checkin(comments, events, head_sha=sha_low, trusted_authors=all_trusted):
             is_bot_hold, is_fresh_hold = p2_bridge.is_bot_p2_checkin_hold(comments, events, head_sha=sha_low, needs_owner_label=needs_owner_lbl, owner_decision_label=owner_decision_lbl, labels=tuple(live_by_low.values()), trusted_authors=all_trusted)
             if is_bot_hold and not is_fresh_hold:
                 [_q_rm(live_by_low[lbl.lower()]) for lbl in owner_labels if lbl.lower() in live_by_low and _label_bot_attributed(live_by_low[lbl.lower()], events, all_trusted)]
@@ -229,12 +223,14 @@ def plan_pr_ops(
         validated_checkin_labels.append(checked)
     validated_checkin_body, extracted_scope = (_assert_bounded_p2_checkin_comment(p2_checkin_comment, expected_head_sha=sha_low, expected_scope=p2_checkin_scope) if p2_checkin_comment is not None else (None, ""))
     eff_scope, planned_comment, checkin_adds = (p2_checkin_scope.strip().lower() or extracted_scope), None, []
-    if lineage_ready and not stale_trigger:
+    if lineage_ready and not stale_trigger and (validated_checkin_body is not None or validated_checkin_labels):
+        bc_invalid = (events is not None) and _scope_bc_mismatch(eff_scope, events)[0]
+        owner_removed = _owner_removed_in_scope(events, all_trusted)
         already_posted = _has_existing_p2_checkin(comments, head_sha=sha_low, trusted_authors=all_trusted, checkin_scope=eff_scope, events=events)
-        missing_checkin = [lbl for lbl in validated_checkin_labels if lbl.lower() not in live_by_low]
-        if validated_checkin_body is not None and not already_posted:
+        missing_checkin = [lbl for lbl in validated_checkin_labels if lbl.lower() not in live_by_low and lbl.lower() not in owner_removed]
+        if not bc_invalid and validated_checkin_body is not None and not already_posted:
             planned_comment, checkin_adds = validated_checkin_body, missing_checkin
-        elif already_posted and missing_checkin and events is not None and not (bc := p2_bridge._base_change_info(events))[0]:
+        elif not bc_invalid and already_posted and missing_checkin and events is not None and not (bc := p2_bridge._base_change_info(events))[0]:
             checkin_adds = p2_bridge._unapplied_checkin_labels(missing_checkin, comments=comments, events=events, head_sha=sha_low, trusted_authors=all_trusted, checkin_scope=eff_scope or None, min_created_at=bc[1])
     dedup_rm, dedup_rearm = tuple(dict.fromkeys(removes)), tuple(dict.fromkeys(rearms))
     rm_lows = {lbl.lower() for lbl in (*dedup_rm, *dedup_rearm)}
@@ -258,10 +254,8 @@ def execute_pr_ops_plan(
     """Execute ``plan`` ONLY when ``profile`` opts into PR ops, allowlist + repo_modes authorize repo, and live PR matches."""
     if allowlist is not None:
         allowlist.assert_allowed(plan.repo)
-    for lbl in (*plan.labels_to_add, *plan.labels_to_remove, *plan.labels_to_rearm, *plan.p2_checkin_labels_to_add):
-        assert_managed_pr_ops_label(lbl)
-    if plan.p2_checkin_comment is not None:
-        _assert_bounded_p2_checkin_comment(plan.p2_checkin_comment, expected_head_sha=plan.head_sha, expected_scope=plan.p2_checkin_scope)
+    [assert_managed_pr_ops_label(lbl) for lbl in (*plan.labels_to_add, *plan.labels_to_remove, *plan.labels_to_rearm, *plan.p2_checkin_labels_to_add)]
+    plan.p2_checkin_comment is not None and _assert_bounded_p2_checkin_comment(plan.p2_checkin_comment, expected_head_sha=plan.head_sha, expected_scope=plan.p2_checkin_scope)
     repo_mode = str(repo_modes.get(plan.repo) or "shadow").strip().lower() if repo_modes is not None else "active"
     if dry_run or not profile.allows_pr_ops or repo_mode != "active":
         note = "dry_run" if dry_run else ("per-repo shadow mode" if repo_mode != "active" else f"profile {profile.name!r} does not opt in to pr_ops mutations")
@@ -278,10 +272,14 @@ def execute_pr_ops_plan(
     if live_state != plan.expected_pr_state or live_managed is None or live_managed != frozenset(plan.observed_managed_labels) or (plan.expected_pr_state == "open" and (live_sha != plan.head_sha or (plan.base_ref and live_base != plan.base_ref))):
         return replace(plan, status="skipped", applied=False, dry_run=False, profile=profile.name, reason="live PR state, head, base, or managed labels changed or unavailable before mutation")
     trusted = plan.trusted_checkin_authors or tuple(dict.fromkeys(["github-actions[bot]", *([_norm_bot_login(getattr(client, "app_bot_login", ""))] if _norm_bot_login(getattr(client, "app_bot_login", "")) else [])]))
-    owner_rms = [lbl for lbl in plan.labels_to_remove if lbl.lower() in _OWNER_HOLD_NAMES]
-    if owner_rms and (live_events is None or not all(_label_bot_attributed(lbl, live_events, trusted) for lbl in owner_rms)):
-        return replace(plan, status="skipped", applied=False, dry_run=False, profile=profile.name, reason="live owner-label attribution changed or unavailable before removal")
-    for lbl in plan.labels_to_remove:
+    effective_removes = list(plan.labels_to_remove)
+    owner_rms = [lbl for lbl in effective_removes if lbl.lower() in _OWNER_HOLD_NAMES]
+    if owner_rms:
+        live_comments = client.list_comments(plan.repo, plan.pr_number) if (live_comments is None and hasattr(client, "list_comments")) else live_comments
+        live_by_low = {lbl.lower(): lbl for lbl in (*plan.labels_to_remove, *plan.observed_managed_labels)}
+        hold_still_stale = bool(live_events is not None and live_comments is not None and not _has_fresh_scoped_checkin(live_comments, live_events, head_sha=plan.head_sha, trusted_authors=trusted) and (hold := p2_bridge.is_bot_p2_checkin_hold(live_comments, live_events, head_sha=plan.head_sha, needs_owner_label=live_by_low.get("needs-owner", "needs-owner"), owner_decision_label=live_by_low.get("owner-decision", "owner-decision"), labels=tuple(live_by_low.values()), trusted_authors=trusted))[0] and not hold[1])
+        effective_removes = [lbl for lbl in effective_removes if lbl.lower() not in _OWNER_HOLD_NAMES or (hold_still_stale and live_events is not None and _label_bot_attributed(lbl, live_events, trusted))]
+    for lbl in effective_removes:
         profile.assert_mutation_allowed("remove_managed_label"); client.remove_label(plan.repo, plan.pr_number, assert_managed_pr_ops_label(lbl))  # noqa: E702
     if plan.labels_to_add:
         profile.assert_mutation_allowed("add_managed_label"); client.add_labels(plan.repo, plan.pr_number, tuple(assert_managed_pr_ops_label(lbl) for lbl in plan.labels_to_add))  # noqa: E702
@@ -302,6 +300,8 @@ def execute_pr_ops_plan(
         if live_comments is None:
             raise ValueError("live PR comments are required before applying P2 check-in mutations")
         bc_invalid, bc_ts = _scope_bc_mismatch(plan.p2_checkin_scope, live_events)
+        owner_removed = _owner_removed_in_scope(live_events, trusted)
+        checkin_labels_applied = tuple(lbl for lbl in checkin_labels_applied if lbl.lower() not in owner_removed)
         unapplied = lambda: tuple(p2_bridge._unapplied_checkin_labels(checkin_labels_applied, comments=live_comments, events=live_events, head_sha=plan.head_sha, trusted_authors=trusted, checkin_scope=plan.p2_checkin_scope or None, min_created_at=bc_ts)) if live_events is not None else ()  # noqa: E731
         if bc_invalid:
             comment_to_post, checkin_labels_applied = None, ()
@@ -314,7 +314,7 @@ def execute_pr_ops_plan(
             checkin_labels_applied = unapplied()
     if checkin_labels_applied:
         profile.assert_mutation_allowed("add_managed_label"); client.add_labels(plan.repo, plan.pr_number, tuple(assert_managed_pr_ops_label(lbl) for lbl in checkin_labels_applied))  # noqa: E702
-    return replace(plan, p2_checkin_comment=comment_to_post, p2_checkin_labels_to_add=checkin_labels_applied, applied=bool(plan.labels_to_remove or plan.labels_to_add or plan.labels_to_rearm or checkin_labels_applied or comment_to_post is not None), dry_run=False, profile=profile.name)
+    return replace(plan, labels_to_remove=tuple(effective_removes), p2_checkin_comment=comment_to_post, p2_checkin_labels_to_add=checkin_labels_applied, applied=bool(effective_removes or plan.labels_to_add or plan.labels_to_rearm or checkin_labels_applied or comment_to_post is not None), dry_run=False, profile=profile.name)
 
 def reconcile_cloud_gate_pr_ops(
     *, profile: PermissionProfile, client: PrOpsClient | None = None,

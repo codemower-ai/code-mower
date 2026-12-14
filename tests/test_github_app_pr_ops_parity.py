@@ -19,9 +19,7 @@ from code_mower.github_app import (  # noqa: E402
 )
 from code_mower.p2_gate_bridge import P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX  # noqa: E402
 from code_mower.p2_graduation import P2_OWNER_CHECKIN_MARKER_PREFIX  # noqa: E402
-
-SHA_A, SHA_B = "a" * 40, "b" * 40
-SCOPE_1, SCOPE_2 = "bc=0 scope=1111111111111111", "bc=1 scope=2222222222222222"
+SHA_A, SHA_B, SCOPE_1, SCOPE_2 = "a" * 40, "b" * 40, "bc=0 scope=1111111111111111", "bc=1 scope=2222222222222222"
 
 def _sample_cfg(*, include_gemini: bool = False, extra_lanes: dict[str, Any] | None = None, override_lbl: str = "gate:override") -> dict[str, Any]:
     lanes: dict[str, Any] = {
@@ -49,8 +47,7 @@ def _sample_cfg(*, include_gemini: bool = False, extra_lanes: dict[str, Any] | N
     }
 
 def _checkin_md(sha: str, scope: str = "") -> str:
-    extra = f"\n{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={sha} {scope} -->" if scope else ""
-    return f"## Check-in\n{P2_OWNER_CHECKIN_MARKER_PREFIX} head_sha={sha} -->{extra}"
+    return f"## Check-in\n{P2_OWNER_CHECKIN_MARKER_PREFIX} head_sha={sha} -->" + (f"\n{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={sha} {scope} -->" if scope else "")
 
 class RecordingPrOpsClient:
     def __init__(self, *, state: str = "open", head_sha: str = SHA_A, base_ref: str = "main", labels: Sequence[str] = (), comments: list[dict[str, Any]] | None = None, events: list[dict[str, Any]] | None = None, app_bot_login: str = "code-mower-app[bot]") -> None:
@@ -80,12 +77,9 @@ class PrOpsProfileAndAllowlistTests(unittest.TestCase):
         self.assertFalse(validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**PROFILE_ACTIVE_PR_OPS.required_permissions, "issues": "read"}).valid)
         for base in (PROFILE_SHADOW, PROFILE_ACTIVE):
             self.assertFalse(validate_granted_permissions(base, {**base.required_permissions, "issues": "write"}).valid)
-            for op in ("add_managed_label", "remove_managed_label", "post_p2_checkin_comment"):
-                self.assertRaises(PermissionProfileError, base.assert_mutation_allowed, op)
-        for op in ("post_bounded_status", "add_managed_label", "remove_managed_label", "post_p2_checkin_comment"):
-            PROFILE_ACTIVE_PR_OPS.assert_mutation_allowed(op)
-        for denied in (*DENIED_OPERATIONS, "apply_gate_override", "push_commit"):
-            self.assertRaises(PermissionProfileError, PROFILE_ACTIVE_PR_OPS.assert_mutation_allowed, denied)
+            [self.assertRaises(PermissionProfileError, base.assert_mutation_allowed, op) for op in ("add_managed_label", "remove_managed_label", "post_p2_checkin_comment")]
+        [PROFILE_ACTIVE_PR_OPS.assert_mutation_allowed(op) for op in ("post_bounded_status", "add_managed_label", "remove_managed_label", "post_p2_checkin_comment")]
+        [self.assertRaises(PermissionProfileError, PROFILE_ACTIVE_PR_OPS.assert_mutation_allowed, denied) for denied in (*DENIED_OPERATIONS, "apply_gate_override", "push_commit")]
         self.assertEqual((DB_FREE_PR_OPS_ADDENDUM["opt_in_required"], DB_FREE_PR_OPS_ADDENDUM["status"], DB_FREE_PR_OPS_ADDENDUM["operator_merge"], DB_FREE_PR_OPS_ADDENDUM["forbidden_labels"]), (True, "opt_in_addendum", False, ("gate:override",)))
         self.assertEqual((DB_FREE_PR_OPS_ADDENDUM["contents_permission"], DB_FREE_PR_OPS_ADDENDUM["workflows_permission"], DB_FREE_PR_OPS_ADDENDUM["administration_permission"]), ("none", "none", "none"))
         self.assertEqual(parse_repo_allowlist_modes("owner/repo", profile=PROFILE_ACTIVE_PR_OPS)[1], {"owner/repo": "active"})
@@ -93,12 +87,9 @@ class PrOpsProfileAndAllowlistTests(unittest.TestCase):
         self.assertRaises(PermissionProfileError, PermissionProfile, "bad2", True, MappingProxyType({"workflows": "read", "issues": "write"}), MappingProxyType({}), frozenset({"add_managed_label"}))
 
     def test_managed_label_allowlist_strictly_blocks_arbitrary_and_gate_override(self) -> None:
-        for ok in ("builder:antigravity", "builder:grok-bot", "needs-codex-audit", "codex-audit-done", "claude-audit-blocked", "needs-owner", "owner-decision", "Codex-Audit-Done"):
-            self.assertTrue(is_managed_pr_ops_label(ok), ok)
-            self.assertEqual(assert_managed_pr_ops_label(ok), ok)
+        [self.assertEqual((is_managed_pr_ops_label(ok), assert_managed_pr_ops_label(ok)), (True, ok)) for ok in ("builder:antigravity", "builder:grok-bot", "needs-codex-audit", "codex-audit-done", "claude-audit-blocked", "needs-owner", "owner-decision", "Codex-Audit-Done")]
         for bad in ("gate:override", "GATE:OVERRIDE", "bug", "tier:R", "owner-sitting", "code-mower:auto-merge", "builder:", "needs--audit", "-audit-done", "builder:a:b", " needs-owner ", "builder:antigravity\n", "../gate:override", "codex-audit-dispatch-pending", "", "a" * 65, None):
-            self.assertFalse(is_managed_pr_ops_label(bad), repr(bad))
-            self.assertRaises(PermissionProfileError, assert_managed_pr_ops_label, bad)
+            self.assertFalse(is_managed_pr_ops_label(bad), repr(bad)); self.assertRaises(PermissionProfileError, assert_managed_pr_ops_label, bad)  # noqa: E702
 
 class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
     def test_builder_detection_exclusion_custom_labels_remapped_fallback_and_idempotency(self) -> None:
@@ -120,9 +111,13 @@ class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
         self.assertEqual((set(sync_bot.labels_to_remove), sync_bot.labels_to_add, sync_bot.labels_to_rearm), ({"needs-owner", "owner-decision", "codex-audit-done", "claude-audit-blocked"}, ("needs-claude-audit",), ("needs-gitar-audit",)))
         sync_human = plan_pr_ops(repo="owner/repo", pr_number=20, event_action="synchronize", head_sha=SHA_B, previous_head_sha=SHA_A, head_ref="feat/fix", base_ref="main", pr_author="chatgpt-codex-connector[bot]", current_labels=sync_lbls, comments=bot_comments, events=human_events, cfg=ext_cfg)
         self.assertEqual(set(sync_human.labels_to_remove), {"codex-audit-done", "claude-audit-blocked"})
-        rearm_client = RecordingPrOpsClient(head_sha=SHA_B, labels=sync_lbls, events=bot_events)
+        rearm_client = RecordingPrOpsClient(head_sha=SHA_B, labels=sync_lbls, comments=bot_comments, events=bot_events)
         rearm_res = execute_pr_ops_plan(sync_bot, profile=PROFILE_ACTIVE_PR_OPS, client=rearm_client, allowlist=RepositoryAllowlist(("owner/repo",)))
         self.assertTrue(rearm_res.applied and ("owner/repo", 20, "needs-gitar-audit") in rearm_client.removed and ("owner/repo", 20, ("needs-gitar-audit",)) in rearm_client.added)
+        # If a fresh hold for SHA_B appeared live before execution, owner-hold labels are preserved while audit-label cleanup still runs!
+        fresh_hold_client = RecordingPrOpsClient(head_sha=SHA_B, labels=sync_lbls, comments=[*bot_comments, {"user": {"login": "github-actions[bot]"}, "body": _checkin_md(SHA_B, SCOPE_1), "created_at": "2026-12-14T10:00:00Z"}], events=bot_events)
+        fresh_res = execute_pr_ops_plan(sync_bot, profile=PROFILE_ACTIVE_PR_OPS, client=fresh_hold_client, allowlist=RepositoryAllowlist(("owner/repo",)))
+        self.assertTrue(fresh_res.applied and "needs-owner" not in fresh_res.labels_to_remove and "codex-audit-done" in fresh_res.labels_to_remove)
         poll_recover = plan_pr_ops(repo="owner/repo", pr_number=20, event_action="poll", head_sha=SHA_B, head_ref="feat/fix", base_ref="main", pr_author="octocat", current_labels=("codex-audit-done", "claude-audit-blocked"), fresh_verdicts={}, cfg=_sample_cfg())
         self.assertEqual((set(poll_recover.labels_to_remove), poll_recover.labels_to_add), ({"codex-audit-done", "claude-audit-blocked"}, ("needs-codex-audit", "needs-claude-audit")))
         collision_cfg = _sample_cfg(extra_lanes={"claude": {"type": "audit", "driver": "local_cli", "provider": "claude", "trailer_lane": "claude-primary", "merge_authority": True, "labels": {"needs": "needs-claude-primary-audit", "done": "claude-primary-audit-done", "blocked": "claude-primary-audit-blocked"}}})
@@ -160,12 +155,16 @@ class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
         self.assertTrue(applied.applied and applied.to_dict()["applied"] and client.ops.index("comment") < client.ops.index("add:needs-owner,owner-decision"))
         replay = execute_pr_ops_plan(plan, profile=PROFILE_ACTIVE_PR_OPS, client=client, allowlist=RepositoryAllowlist(("owner/repo",)))
         self.assertEqual((replay.p2_checkin_comment, replay.p2_checkin_labels_to_add, len(client.comments)), (None, (), 1))
-        # Owner-removed needs-owner is NOT restored; never-applied owner-decision IS still returned as unapplied!
-        owner_cleared = plan_pr_ops(app_bot_login=client.app_bot_login, **{**common, "comments": list(client.live_comments), "events": [{"event": "labeled", "label": {"name": "needs-owner"}, "actor": {"login": client.app_bot_login}, "created_at": "2026-12-14T12:00:01Z"}, {"event": "unlabeled", "label": {"name": "needs-owner"}, "actor": {"login": "owner"}, "created_at": "2026-12-14T12:05:00Z"}]})
+        # Owner-removed needs-owner is NOT restored even if original check-in comment is missing; never-applied owner-decision IS applied!
+        rm_evs = [{"event": "labeled", "label": {"name": "needs-owner"}, "actor": {"login": client.app_bot_login}, "created_at": "2026-12-14T12:00:01Z"}, {"event": "unlabeled", "label": {"name": "needs-owner"}, "actor": {"login": "owner"}, "created_at": "2026-12-14T12:05:00Z"}]
+        owner_cleared = plan_pr_ops(app_bot_login=client.app_bot_login, **{**common, "comments": list(client.live_comments), "events": rm_evs})
         self.assertEqual((owner_cleared.p2_checkin_comment, owner_cleared.p2_checkin_labels_to_add), (None, ("owner-decision",)))
+        missing_cmt_client = RecordingPrOpsClient(labels=(), comments=[], events=rm_evs)
+        missing_res = execute_pr_ops_plan(plan, profile=PROFILE_ACTIVE_PR_OPS, client=missing_cmt_client, allowlist=RepositoryAllowlist(("owner/repo",)))
+        self.assertEqual(missing_res.p2_checkin_labels_to_add, ("owner-decision",))
         new_scope_plan = plan_pr_ops(app_bot_login=client.app_bot_login, **{**common, "comments": list(client.live_comments), "p2_checkin_comment": checkin_s2, "p2_checkin_scope": SCOPE_2})
         self.assertEqual((new_scope_plan.p2_checkin_comment, new_scope_plan.p2_checkin_labels_to_add), (checkin_s2, ("needs-owner", "owner-decision")))
-        for bad_kwargs in ({"p2_checkin_labels": ("gate:override",)}, {"p2_checkin_labels": ("codex-audit-done",)}, {"p2_checkin_comment": "missing marker"}, {"p2_checkin_comment": _checkin_md(SHA_B, SCOPE_1)}, {"p2_checkin_comment": checkin_s1, "p2_checkin_scope": SCOPE_2}, {"p2_checkin_comment": f"{checkin_s1}\n<!--CODE_MOWER_DECISION:x-->"}, {"p2_checkin_comment": f"{checkin_s1}\nCODE_MOWER_DECISION: waive"}):
+        for bad_kwargs in ({"p2_checkin_labels": ("gate:override",)}, {"p2_checkin_labels": ("codex-audit-done",)}, {"p2_checkin_comment": "missing marker"}, {"p2_checkin_comment": _checkin_md(SHA_A)}, {"p2_checkin_comment": _checkin_md(SHA_B, SCOPE_1)}, {"p2_checkin_comment": checkin_s1, "p2_checkin_scope": SCOPE_2}, {"p2_checkin_comment": f"{checkin_s1}\n<!--CODE_MOWER_DECISION:x-->"}, {"p2_checkin_comment": f"{checkin_s1}\nCODE_MOWER_DECISION: waive"}):
             self.assertRaises(PermissionProfileError, plan_pr_ops, **{**common, **bad_kwargs})
         self.assertRaises(PermissionProfileError, PrOpsPlan, "ok", "owner/repo", 1, SHA_A, "opened", labels_to_add=("gate:override",))
         partial = PermissionProfile("partial", True, MappingProxyType({"issues": "write", "statuses": "write"}), MappingProxyType({}), frozenset({"add_managed_label"}))
