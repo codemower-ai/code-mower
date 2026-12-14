@@ -46,21 +46,45 @@ class AgentSetupTests(unittest.TestCase):
             self.assertEqual(agent_setup.resolve_default_builder(env={}), (None, "none"))
             self.assertEqual(
                 agent_setup.resolve_default_builder(
-                    env={"CLAUDECODE": "", "CODEX_CI": "0", "CURSOR_AGENT": "false", "CLAUDE_CODE_OAUTH_TOKEN": "tok", "CLAUDE_CODE_USE_BEDROCK": "1", "DEVIN_API_KEY": "key"}
+                    env={
+                        "CLAUDECODE": "",
+                        "CODEX_CI": "0",
+                        "CURSOR_AGENT": "false",
+                        "ANTIGRAVITY_AGENT": "false",
+                        "ANTIGRAVITY_CONVERSATION_ID": "off",
+                        "ANTIGRAVITY_SESSION_ID": "no",
+                        "AGY_SESSION_ID": "",
+                        "CLAUDE_CODE_OAUTH_TOKEN": "tok",
+                        "CLAUDE_CODE_USE_BEDROCK": "1",
+                        "DEVIN_API_KEY": "key",
+                    }
                 ),
                 (None, "none"),
             )
             for key, expected in (
                 ("CLAUDECODE", "claude"), ("CLAUDE_CODE_ENTRYPOINT", "claude"), ("CODEX_SANDBOX", "codex"),
                 ("CODEX_CI", "codex"), ("CODEX_THREAD_ID", "codex"), ("CURSOR_AGENT", "cursor"), ("CURSOR_TRACE_ID", "cursor"),
-                ("DEVIN_SESSION_ID", "devin"), ("ANTIGRAVITY_SESSION_ID", "antigravity"), ("AGY_SESSION_ID", "antigravity"),
+                ("DEVIN_SESSION_ID", "devin"), ("ANTIGRAVITY_AGENT", "antigravity"),
+                ("ANTIGRAVITY_CONVERSATION_ID", "antigravity"), ("ANTIGRAVITY_SESSION_ID", "antigravity"),
+                ("AGY_SESSION_ID", "antigravity"),
             ):
                 self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, key: "1"}), (expected, "heuristic"))
+            self.assertEqual(
+                agent_setup.resolve_default_builder(
+                    env={**env_base, "ANTIGRAVITY_AGENT": "1", "ANTIGRAVITY_CONVERSATION_ID": "conv-123"}
+                ),
+                ("antigravity", "heuristic"),
+            )
             agent_setup.write_agent_config("claude-code", env=env_base)
             with self.assertRaises(agent_setup.AgentSetupError) as amb:
                 agent_setup.resolve_default_builder(env={**env_base, "CLAUDECODE": "1", "CODEX_SANDBOX": "seatbelt"})
             self.assertEqual((amb.exception.code, "seatbelt" not in amb.exception.message), ("AMBIGUOUS_BUILDER", True))
+            with self.assertRaises(agent_setup.AgentSetupError) as amb_agy:
+                agent_setup.resolve_default_builder(env={**env_base, "ANTIGRAVITY_AGENT": "1", "CLAUDECODE": "1"})
+            self.assertEqual(amb_agy.exception.code, "AMBIGUOUS_BUILDER")
             self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, "DEVIN_API_KEY": "key"}), ("claude", "config"))
+            self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, "ANTIGRAVITY_AGENT": "1"}), ("antigravity", "heuristic"))
+            self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, "ANTIGRAVITY_CONVERSATION_ID": "conv-123"}), ("antigravity", "heuristic"))
             self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, "CODEX_SANDBOX": "1"}), ("codex", "heuristic"))
             self.assertEqual(agent_setup.resolve_default_builder(env={**env_base, "CODE_MOWER_BUILDER": "agy", "CODEX_SANDBOX": "1"}), ("antigravity", "env"))
             for bad_text in ("{bad json", "[" * 2000 + "]" * 2000):
@@ -97,6 +121,7 @@ class AgentSetupTests(unittest.TestCase):
             for repo, env, expected in (
                 (repo_trailer, {**env_cfg, "ANTIGRAVITY_SESSION_ID": "1"}, (0, "claude", "trailer", ["codex"])),
                 (repo_plain, {**env_cfg, "CLAUDECODE": "1"}, (0, "claude", "heuristic", ["codex"])),
+                (repo_plain, {**env_cfg, "ANTIGRAVITY_AGENT": "1"}, (0, "antigravity", "heuristic", ["codex", "claude"])),
                 (repo_plain, {**env_cfg, "DEVIN_API_KEY": "tok"}, (0, "codex", "config", ["claude"])),
                 (repo_plain, {"CLAUDECODE": "1"}, (0, "claude", "heuristic", ["codex"])),
             ):
@@ -126,7 +151,88 @@ class AgentSetupTests(unittest.TestCase):
             st = json.loads(out_st)
             self.assertEqual((rc_st, st["builder"], st["source"], st["config_exists"], st["commit_trailer"]), (0, "codex", "config", True, "CODE_MOWER_BUILDER:codex"))
             rc_txt, txt_out, _ = _run_agent(["status"], env=env)
-            self.assertEqual((rc_txt, "Builder: codex (source: config)" in txt_out, "Commit trailer: CODE_MOWER_BUILDER:codex" in txt_out), (0, True, True))
+            self.assertEqual(
+                (
+                    rc_txt,
+                    "Builder: codex (source: config)" in txt_out,
+                    f"Fallback config: {cfg_dir / 'agent.json'} (present)" in txt_out,
+                    "Commit trailer: CODE_MOWER_BUILDER:codex" in txt_out,
+                ),
+                (0, True, True, True),
+            )
+
+            # Live session env with unset fallback config renders clear non-baiting human output while keeping JSON backward-compatible.
+            unset_cfg_dir = tmp_path / "unset-cfg"
+            live_env = {"CODE_MOWER_CONFIG_DIR": str(unset_cfg_dir), "ANTIGRAVITY_AGENT": "1", "ANTIGRAVITY_CONVERSATION_ID": "conv-42"}
+            rc_live_json, live_json_out, _ = _run_agent(["status", "--json"], env=live_env)
+            live_payload = json.loads(live_json_out)
+            self.assertEqual(
+                (
+                    rc_live_json,
+                    set(live_payload.keys()),
+                    live_payload["schema"],
+                    live_payload["builder"],
+                    live_payload["source"],
+                    live_payload["config_exists"],
+                    live_payload["commit_trailer"],
+                ),
+                (
+                    0,
+                    {"schema", "builder", "source", "config_path", "config_exists", "commit_trailer"},
+                    agent_setup.AGENT_STATUS_SCHEMA,
+                    "antigravity",
+                    "heuristic",
+                    False,
+                    "CODE_MOWER_BUILDER:antigravity",
+                ),
+            )
+            rc_live_txt, live_txt_out, _ = _run_agent(["status"], env=live_env)
+            self.assertEqual(
+                (
+                    rc_live_txt,
+                    "Builder: antigravity (source: live session env)" in live_txt_out,
+                    "(source: heuristic)" in live_txt_out,
+                    f"Fallback config: {unset_cfg_dir / 'agent.json'} (not set - optional when live session is detected)" in live_txt_out,
+                    "(missing)" in live_txt_out,
+                    "Commit trailer: CODE_MOWER_BUILDER:antigravity" in live_txt_out,
+                    live_txt_out.isascii(),
+                ),
+                (0, True, False, True, False, True, True),
+            )
+            rc_none_txt, none_txt_out, _ = _run_agent(["status"], env={"CODE_MOWER_CONFIG_DIR": str(unset_cfg_dir)})
+            rc_env_txt, env_txt_out, _ = _run_agent(
+                ["status"], env={"CODE_MOWER_CONFIG_DIR": str(unset_cfg_dir), "CODE_MOWER_BUILDER": "codex"}
+            )
+            self.assertEqual(
+                (
+                    rc_none_txt,
+                    "Builder: none (source: none)" in none_txt_out,
+                    f"Fallback config: {unset_cfg_dir / 'agent.json'} (not set - optional when live session is detected)" in none_txt_out,
+                    rc_env_txt,
+                    "Builder: codex (source: env)" in env_txt_out,
+                ),
+                (0, True, True, 0, True),
+            )
+            rc_live_setup, live_setup_txt, _ = _run_agent(["setup"], env=live_env)
+            self.assertEqual(
+                (rc_live_setup, "Configured default builder: antigravity (source: live session env)" in live_setup_txt),
+                (0, True),
+            )
+
+            # `agent setup --help` clarifies single-agent fallback vs multi-agent workstation usage.
+            help_buf = StringIO()
+            with mock.patch.dict(os.environ, {"COLUMNS": "120"}), self.assertRaises(SystemExit) as setup_help_exc, redirect_stdout(help_buf):
+                agent_setup.main(["setup", "--help"], env=env)
+            setup_help = " ".join(help_buf.getvalue().split())
+            self.assertEqual(
+                (
+                    setup_help_exc.exception.code,
+                    "single-agent fallback" in setup_help,
+                    "multi-agent workstations" in setup_help,
+                    "directly to preflight/other commands" in setup_help,
+                ),
+                (0, True, True, True),
+            )
 
             # `grok-build` and legacy `grok-bot` both unify under vendor family `"xai"` while preserving distinct provider IDs.
             grok_env = {"CODE_MOWER_CONFIG_DIR": str(tmp_path / "cfg-grok")}
