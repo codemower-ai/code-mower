@@ -112,12 +112,6 @@ DEFAULT_PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
 )
 DEFAULT_GATE_OVERRIDE_LABEL = "gate:override"
 _OWNER_HOLD_LABELS: frozenset[str] = frozenset({"needs-owner", "owner-sitting"})
-_UNAMBIGUOUS_HOUSEKEEPING_CHECK_RE = re.compile(
-    r"^(?:(?:codex|claude|devin|cursor|gitar|gemini|antigravity|grok|hermes|muse|aider|coderabbit)-(?:clear-stale|audit-labeler)"
-    r"|clear-stale(?:-on-push)?|audit-label(?:-cleanup|er)?|code-mower-gate-health(?:\s*/\s*health)?"
-    r"|antigravity-shadow(?:-audit)?|prepare shadow audit|shadow audit \(antigravity\)"
-    r"|code-mower-agent-pr-labeler(?:\s*/\s*label)?|publish code mower gate status)$"
-)
 _INTERNAL_HOUSEKEEPING_CHECK_RE = re.compile(
     r"^(?:(?:codex|claude|devin|cursor|gitar|gemini|antigravity|grok|hermes|muse|aider|coderabbit)-(?:clear-stale|audit-labeler)"
     r"|clear-stale(?:-on-push)?|audit-label(?:-cleanup|er)?|gate-health|code-mower-gate-health(?:\s*/\s*health)?"
@@ -1530,8 +1524,8 @@ def _evaluate_metadata_gate_core(
                         or run_suite_id is None
                         or run_suite_id == expected_non_hk_suite
                     )
-                elif _UNAMBIGUOUS_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None:
-                    # Fail closed for unambiguous Code Mower housekeeping names when Actions
+                else:
+                    # Fail closed for housekeeping-named github-actions checks when Actions
                     # metadata is unavailable so housekeeping success never satisfies CI.
                     is_verified_hk_passing = True
             if is_verified_non_hk or not is_verified_hk_passing:

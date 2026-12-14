@@ -1145,14 +1145,16 @@ class BackgroundPollStatus:
         now = _utc_iso(self._clock())
         with self._lock:
             ok_count = failed_count = deferred_count = partial_deferred_count = 0
-            reconciled_pr_count = deferred_pr_count = 0
+            live_reconciled_pr_count = deferred_pr_count = 0
             any_rate_limited = False
             for r in report.repositories:
                 prev, err = self._repo_statuses.get(r.repo, {}), _repo_incomplete_error(r)
                 repo_deferred_prs = sum(1 for pr in r.pr_results if pr.status == "deferred_rate_limit")
                 deferred_pr_count += repo_deferred_prs
-                reconciled_pr_count += sum(
-                    1 for pr in r.pr_results if pr.status not in _ONE_SHOT_INCOMPLETE_PR_STATUSES
+                live_reconciled_pr_count += sum(
+                    1
+                    for pr in r.pr_results
+                    if pr.status not in _ONE_SHOT_INCOMPLETE_PR_STATUSES and pr.status != "skipped_fresh"
                 )
                 any_deferred = repo_deferred_prs > 0
                 all_deferred = bool(r.pr_results) and repo_deferred_prs == len(r.pr_results)
@@ -1190,7 +1192,7 @@ class BackgroundPollStatus:
                 self._last_error_is_rate_limit = True
                 self._last_error_type = None
                 self._consecutive_failures = 0
-                if deferred_pr_count > 0 and reconciled_pr_count == 0:
+                if deferred_pr_count > 0 and live_reconciled_pr_count == 0:
                     self._last_sweep_status = "deferred"
                 elif ok_count > 0 or partial_deferred_count > 0:
                     self._last_sweep_status, self._last_success_at = "partial_deferred", now
@@ -1199,7 +1201,7 @@ class BackgroundPollStatus:
                 return self._last_sweep_status, 0
             self._last_error_at, self._last_error_type, self._last_error_is_rate_limit = now, "PartialSweepError", any_rate_limited
             self._consecutive_failures += 1
-            has_progress = reconciled_pr_count > 0
+            has_progress = live_reconciled_pr_count > 0
             self._last_sweep_status = "partial" if has_progress else "error"
             self._last_success_at = now if has_progress else self._last_success_at
             return self._last_sweep_status, self._consecutive_failures

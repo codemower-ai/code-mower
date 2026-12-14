@@ -9165,11 +9165,12 @@ class CliServerAndPackagingTests(unittest.TestCase):
             self.assertEqual(body_pd["repositories"][github_app_cli.repo_health_key("acme/ok-repo")]["last_error"], "deferred_rate_limit")
             self.assertTrue(poll_status.is_healthy)
             self.assertFalse(poll_status.is_degraded)
-            # Empty 0-PR repo alongside failed repo work must NOT mask readiness as 200.
+            # Empty 0-PR repo or cached-only skipped_fresh repo alongside failed work must NOT mask readiness as 200.
             all_failed_report = PollSweepReport(
                 schema="code_mower.githubAppPollSweep.v1", profile="shadow", observed_at="2026-12-14T00:00:00Z", halted=False,
                 repositories=(
                     RepoPollResult(repo="acme/empty-repo", status="reconciled", not_modified=False, etag=None, open_pr_count=0, pr_results=()),
+                    RepoPollResult(repo="acme/cached-repo", status="reconciled", not_modified=True, etag=None, open_pr_count=1, pr_results=(PrReconcileResult(repo="acme/cached-repo", pr_number=9, head_sha=SHA_A, source="poll", profile="shadow", status="skipped_fresh"),)),
                     RepoPollResult(repo="acme/bad-repo", status="error", not_modified=False, etag=None, open_pr_count=0, error="HTTP 502"),
                 ),
             )
@@ -9245,13 +9246,13 @@ class CliServerAndPackagingTests(unittest.TestCase):
         prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
         cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
         rec = Reconciler(cli, clock=server.clock, owner_logins=("repo-owner",))
-        # Unambiguous Code Mower housekeeping checks (verified or without Actions metadata) must NEVER
-        # satisfy affirmative CI, while generic/non-Code-Mower CI workflows preserve passing CI.
+        # Housekeeping-named github-actions checks (verified or without Actions metadata) must NEVER
+        # satisfy affirmative CI, while verified non-Code-Mower CI workflows preserve passing CI.
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_missing",))
         server.set_checks("acme/widget", SHA_A, [{"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_missing",))
         server.set_checks("acme/widget", SHA_A, [{"name": "gate-health", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
-        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("protected_path_owner_approval_required",))
+        self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_missing",))
         server.workflow_runs[("acme/widget", 776)] = {
             "id": 776, "path": ".github/workflows/ci.yml", "event": "pull_request",
             "head_branch": "feat/pr-880", "head_sha": SHA_A, "check_suite_id": 7760,
