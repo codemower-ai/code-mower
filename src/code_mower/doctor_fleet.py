@@ -142,10 +142,8 @@ def _gh_paginated(gh_api: GhApiFn, endpoint: str, *, timeout: float, item_key: s
     return items, True, None
 def _fetch_file(gh_api: GhApiFn, repo: str, path: str, *, timeout: float) -> tuple[str | None, int | None, str | None]:
     payload, status, err = gh_api(f"repos/{repo}/contents/{url_parse.quote(path, safe='/')}", timeout=timeout)
-    if err is not None or isinstance(payload, str):
-        return (payload[:MAX_FILE_BYTES], 200, None) if err is None else (None, status, err)
-    if not isinstance(payload, Mapping) or not isinstance(raw := payload.get("content"), str):
-        return None, status, "missing or invalid file content"
+    if err is not None or isinstance(payload, str): return (payload[:MAX_FILE_BYTES], 200, None) if err is None else (None, status, err)  # noqa: E701
+    if not isinstance(payload, Mapping) or not isinstance(raw := payload.get("content"), str): return None, status, "missing or invalid file content"  # noqa: E701
     if payload.get("encoding") != "base64": return raw[:MAX_FILE_BYTES], 200, None  # noqa: E701
     with suppress(ValueError, UnicodeEncodeError):
         decoded = base64.b64decode(raw.encode("ascii"), validate=False)
@@ -179,10 +177,8 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
 def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_errors: Mapping[str, str], target_ver: str, target_sha: str | None) -> DoctorCheck:
     cname, safe_ref = f"fleet.repo.{repo}.version_pin", (lambda r: r if (_SHA40_RE.fullmatch(r) or _norm_ver(r) is not None) else "<redacted>")
     safe_pins = [{"source": str(p.get("source") or ""), "ref": safe_ref(str(p.get("ref") or "")), "comment": _norm_ver(p.get("comment")), "kind": str(p.get("kind") or "version")} for p in pins]
-    if read_errors:
-        return DoctorCheck(cname, STATUS_FAIL, f"unreadable pin file(s): {', '.join(f'{k} ({v})' for k, v in read_errors.items())}", detail={"repo": repo, "read_errors": dict(read_errors), "pins": safe_pins})
-    if not pins:
-        return DoctorCheck(cname, STATUS_WARN, "no Code Mower workflow or standalone pin found", detail={"repo": repo, "pins": []})
+    if read_errors: return DoctorCheck(cname, STATUS_FAIL, f"unreadable pin file(s): {', '.join(f'{k} ({v})' for k, v in read_errors.items())}", detail={"repo": repo, "read_errors": dict(read_errors), "pins": safe_pins})  # noqa: E701
+    if not pins: return DoctorCheck(cname, STATUS_WARN, "no Code Mower workflow or standalone pin found", detail={"repo": repo, "pins": []})  # noqa: E701
     mismatches, unverified, shas_seen = [], [], set()
     for pin in pins:
         ref, src, comment, kind = str(pin.get("ref") or ""), str(pin.get("source") or ""), _norm_ver(pin.get("comment")), str(pin.get("kind") or "version")
@@ -205,12 +201,9 @@ def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_err
 def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout: float) -> DoctorCheck | None:
     cname = f"fleet.repo.{repo}.web_metadata"
     pkg_text, status, err = _fetch_file(gh_api, repo, "package.json", timeout=timeout)
-    if err is not None:
-        return None if status == 404 else DoctorCheck(cname, STATUS_WARN, f"could not read package.json: {err}", detail={"repo": repo})
-    if not isinstance(pkg := _json_or_none(pkg_text or ""), Mapping) or ("codemower" in pkg and not isinstance(pkg.get("codemower"), Mapping)):
-        return DoctorCheck(cname, STATUS_FAIL, "package.json is invalid JSON or invalid codemower block", detail={"repo": repo})
-    if not isinstance(cm := pkg.get("codemower"), Mapping):
-        return None
+    if err is not None: return None if status == 404 else DoctorCheck(cname, STATUS_WARN, f"could not read package.json: {err}", detail={"repo": repo})  # noqa: E701
+    if not isinstance(pkg := _json_or_none(pkg_text or ""), Mapping) or ("codemower" in pkg and not isinstance(pkg.get("codemower"), Mapping)): return DoctorCheck(cname, STATUS_FAIL, "package.json is invalid JSON or invalid codemower block", detail={"repo": repo})  # noqa: E701
+    if not isinstance(cm := pkg.get("codemower"), Mapping): return None  # noqa: E701
     observed, drifted, pub = {}, [], cm.get("publicClient")
     raw_pub = pub.get("version") if isinstance(pub, Mapping) else cm.get("version")
     if isinstance(raw_pub, str) and (rp := raw_pub.strip()):
@@ -237,30 +230,40 @@ def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout:
         break
     detail = {"repo": repo, "target_version": target_ver, "observed": observed, "drifted": drifted, "release_facts_found": rf_found}
     return DoctorCheck(cname, STATUS_FAIL, f"web metadata drift: {', '.join(drifted)}", detail=detail, remediation="Sync package.json codemower.publicClient.version and release-facts with the latest release.") if drifted else (DoctorCheck(cname, STATUS_PASS, f"web metadata aligned at v{target_ver}", detail=detail) if rf_found else DoctorCheck(cname, STATUS_WARN, f"package.json aligned at v{target_ver}, but no release-facts.json found", detail=detail))
-def _extract_pip_pins(text: str) -> list[str]:
-    pins: list[str] = []
-    for ln in re.sub(r"\\\r?\n", " ", text).splitlines():
-        out, q, esc = [], "", False
-        for i, ch in enumerate(ln):
-            if esc: out.append(ch); esc = False  # noqa: E701, E702
-            elif ch == "\\" and q != "'": out.append(ch); esc = True  # noqa: E701, E702
-            elif q: out.append(ch); q = "" if ch == q else q  # noqa: E701, E702
-            elif ch in ('"', "'"): out.append(ch); q = ch  # noqa: E701, E702
-            elif ch == "#" and (i == 0 or ln[i - 1] in " \t\r\n;|&("): break  # noqa: E701
-            else: out.append(ch)  # noqa: E701
-        clean = "".join(out)
-        try: lx = shlex.shlex(clean, posix=True, punctuation_chars=True); lx.commenters = ""; toks = list(lx)  # noqa: E701, E702
-        except ValueError: toks = clean.split()  # noqa: E701
-        seg: list[str] = []
-        for tok in (*toks, ";"):
-            if tok in {";", "&", "&&", "|", "||"}:
-                if seg and seg[0].rsplit("/", 1)[-1] not in {"echo", "printf"} and any(t.rsplit("/", 1)[-1] in {"pip", "pip3", "uv", "pipx"} for t in seg) and any(t in {"install", "upgrade", "download"} for t in seg):
-                    pins.extend(m.group("ver") for t in seg if (m := _PIP_PIN_RE.fullmatch(t)))
-                seg = []
-            else: seg.append(tok)  # noqa: E701
+def _extract_pip_pins(text: str, _depth: int = 0) -> list[str]:
+    lines, hd_delim, hd_strip = [], None, False
+    for ln in text.splitlines():
+        if hd_delim is not None:
+            if (ln.lstrip("\t") if hd_strip else ln).rstrip("\r") == hd_delim: hd_delim = None  # noqa: E701
+            continue
+        lines.append(ln)
+        if not ln.lstrip().startswith("#") and (hm := re.search(r"<<(-?)[ \t]*['\"]?([A-Za-z_][A-Za-z0-9_-]*)['\"]?", ln)): hd_strip, hd_delim = bool(hm.group(1)), hm.group(2)  # noqa: E701
+    src, out, q, esc, in_cmt = "\n".join(lines), [], "", False, False
+    for i, ch in enumerate(src):
+        if in_cmt:
+            if ch == "\n": in_cmt = False; out.append(" ; ")  # noqa: E701, E702
+        elif esc: (out.__setitem__(-1, " ") if ch == "\n" else out.append(ch)); esc = False  # noqa: E701, E702
+        elif ch == "\\" and q != "'": out.append(ch); esc = True  # noqa: E701, E702
+        elif q: out.append(ch); q = "" if ch == q else q  # noqa: E701, E702
+        elif ch in ('"', "'"): out.append(ch); q = ch  # noqa: E701, E702
+        elif ch == "#" and (i == 0 or src[i - 1] in " \t\r\n;|&("): in_cmt = True  # noqa: E701
+        else: out.append(" ; " if ch == "\n" else ch)  # noqa: E701
+    clean = "".join(out)
+    try: lx = shlex.shlex(clean, posix=True, punctuation_chars=True); lx.whitespace_split = True; lx.commenters = ""; toks = list(lx)  # noqa: E701, E702
+    except ValueError: toks = clean.split()  # noqa: E701
+    pins, seg = [], []
+    for tok in (*toks, ";"):
+        if tok in {";", "&", "&&", "|", "||"}:
+            if seg and seg[0].rsplit("/", 1)[-1] not in {"echo", "printf"} and any(t.rsplit("/", 1)[-1] in {"pip", "pip3", "uv", "pipx"} for t in seg) and any(t in {"install", "upgrade", "download"} for t in seg):
+                pins.extend(m.group("ver") for t in seg if (m := _PIP_PIN_RE.fullmatch(t)))
+            if _depth < 2 and seg:
+                if seg[0].rsplit("/", 1)[-1] in {"sh", "bash", "zsh"} and "-c" in seg and (ci := seg.index("-c") + 1) < len(seg): pins.extend(_extract_pip_pins(seg[ci], _depth + 1))  # noqa: E701
+                pins.extend(v for t in seg for g1, g2 in re.findall(r"\$\(([^()]+)\)|`([^`]+)`", t) for v in _extract_pip_pins(g1 or g2, _depth + 1))
+            seg = []
+        else: seg.append(tok)  # noqa: E701
     return pins
 def _yaml_job_comments(text: str) -> dict[tuple[str, str], str]:
-    root, lines = yaml.compose(text, Loader=yaml.SafeLoader), text.splitlines()
+    root, lines = yaml.compose(text, Loader=yaml.BaseLoader), text.splitlines()
     mget = lambda n, k: next((v for kn, v in n.value if isinstance(kn, yaml.ScalarNode) and kn.value == k), None) if isinstance(n, yaml.MappingNode) else None  # noqa: E731
     jobs = mget(root, "jobs")
     return {(jk.value, fld): m.group(1) for jk, jv in (jobs.value if isinstance(jobs, yaml.MappingNode) else ()) if isinstance(jk, yaml.ScalarNode) for fld, nd in (("uses", mget(jv, "uses")), ("runtime_ref", mget(mget(jv, "with"), "runtime_ref"))) if isinstance(nd, yaml.ScalarNode) and nd.end_mark.line < len(lines) and (m := re.match(r"^[ \t]*#[ \t]*(\S+)", lines[nd.end_mark.line][nd.end_mark.column:]))}
@@ -290,7 +293,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             else:
                 non_cmt = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
                 try:
-                    parsed_wf, job_cmts = yaml.safe_load(text), _yaml_job_comments(text)
+                    parsed_wf, job_cmts = yaml.load(text, Loader=yaml.BaseLoader), _yaml_job_comments(text)
                 except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
                     pin_errs[path] = f"YAML parse error ({exc.__class__.__name__})"
                     continue
@@ -393,8 +396,7 @@ def _check_agent_rules(rules_check_fn: RulesCheckFn | None, *, env: Mapping[str,
     local_rows, skipped_n = (lr := [r for r in rows if r.get("kind") != "hosted"]), sum(r.get("status") in {"skipped", "blocked_audit_runner"} for r in lr)
     return DoctorCheck("fleet.agent_rules", STATUS_WARN, f"no local AI client rules verified ({skipped_n} skipped)", detail={"drifted_count": 0, "skipped_count": skipped_n}) if (rows and (not local_rows or skipped_n == len(local_rows))) else DoctorCheck("fleet.agent_rules", STATUS_PASS, f"local AI client rules in sync ({len(local_rows) - skipped_n} checked, {skipped_n} skipped)" if skipped_n else "local AI client rules are in sync", detail={"drifted_count": 0, "skipped_count": skipped_n})
 def _check_runners(runners_host: str | None, *, target_ver: str, timeout: float, offline: bool, runner_status_fn: RunnerStatusFn | None, env: Mapping[str, str], home: Path | None) -> DoctorCheck:
-    if not runners_host or (offline and runners_host != "local"):
-        return DoctorCheck("fleet.runners", STATUS_SKIP, f"skipped remote runner host {runners_host} in --offline mode" if (runners_host and offline) else "skipped (pass --runners-host to audit self-hosted runners)")
+    if not runners_host or (offline and runners_host != "local"): return DoctorCheck("fleet.runners", STATUS_SKIP, f"skipped remote runner host {runners_host} in --offline mode" if (runners_host and offline) else "skipped (pass --runners-host to audit self-hosted runners)")  # noqa: E701
     try:
         host = "local" if runners_host == "local" else runners.validate_host(runners_host)
         payload = runner_status_fn(host, target_ver, timeout) if runner_status_fn is not None else _default_runner_status(host, target_ver, timeout, env=env, home=home)
