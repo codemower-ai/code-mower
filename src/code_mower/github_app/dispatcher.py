@@ -264,7 +264,7 @@ class QueuedTaskDispatcher:
                     self._pending_deliveries.setdefault(key, set()).add(task.delivery_id)
                     self._tracked_delivery_count += 1
             self._pending[key] = task
-            self._cond.notify()
+            self._cond.notify_all()
         return DispatchReceipt(accepted=True, mode="queued", task_id=task.task_id)
 
     def wait_idle(self, timeout: float | None = None) -> bool:

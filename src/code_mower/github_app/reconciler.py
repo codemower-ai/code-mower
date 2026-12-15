@@ -158,17 +158,15 @@ def _is_internal_code_mower_check(
         return True
     if str(app_slug or "").strip().lower() != "github-actions":
         return False
-    if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(lowered) is None or verified_workflow_path is None or lowered == "resolve":
+    if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(lowered) is None or verified_workflow_path is None:
         return False
     wf_lower = verified_workflow_path.strip().lower()
-    if _THIN_GATE_WORKFLOW_RE.fullmatch(wf_lower) is not None:
-        return _GATE_STATUS_CHECK_RE.fullmatch(lowered) is not None
+    if lowered == "resolve" or _GATE_STATUS_CHECK_RE.fullmatch(lowered) is not None:
+        return wf_lower in {".github/workflows/code-mower.yml", ".github/workflows/code-mower.yaml", ".github/workflows/code-mower-gate.yml", ".github/workflows/code-mower-gate.yaml"}
     if _PR_OPS_WORKFLOW_RE.fullmatch(wf_lower) is not None:
         return _PR_OPS_CHECK_RE.fullmatch(lowered) is not None
-    if _PR_OPS_CHECK_RE.fullmatch(lowered) is not None:
+    if _THIN_GATE_WORKFLOW_RE.fullmatch(wf_lower) is not None or _PR_OPS_CHECK_RE.fullmatch(lowered) is not None:
         return False
-    if _GATE_STATUS_CHECK_RE.fullmatch(lowered) is not None:
-        return wf_lower in {".github/workflows/code-mower-gate.yml", ".github/workflows/code-mower-gate.yaml"}
     return _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_lower) is not None
 RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
     {
@@ -2843,7 +2841,7 @@ class Reconciler:
         verified_check_workflows: dict[tuple[int, int], str] = {}
         verified_housekeeping_passing_workflows: dict[int, int | None] = {}
         verified_non_housekeeping_workflows: dict[int, int | None] = {}
-        base_branch = str(base_obj.get("ref") or "").strip()
+        base_branch, pr_created_at = str(base_obj.get("ref") or "").strip(), str(pr_payload.get("created_at") or "").strip()
         pr_head_ref = str(head_obj.get("ref") or "").strip()
         pr_head_repo = head_obj.get("repo")
         pr_head_repo_ok = isinstance(pr_head_repo, Mapping) and pr_head_repo.get("id") == repo_id
@@ -2983,7 +2981,7 @@ class Reconciler:
                         hk_timeline_cache.append(policy_parity._safe_api(self._client.list_issue_timeline, slug, pr_number) if can_tl else None)
                     hk_bc = "__unknown__" if (not hk_timeline_cache or hk_timeline_cache[0] is None) else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])
                     ep = commit_pulls_cache[0]
-                    source_ok = isinstance(ep, list) and len(ep) == 1 and _prt_base_ok(ep[0]) and ep[0].get("number") == pr_number and isinstance(ep[0].get("head"), Mapping) and str(ep[0]["head"].get("sha") or "").strip().lower() == head_sha and policy_parity._after_base_change({"created_at": str(wf.get("created_at") or "")}, hk_bc)
+                    source_ok = isinstance(ep, list) and len(ep) == 1 and _prt_base_ok(ep[0]) and ep[0].get("number") == pr_number and isinstance(ep[0].get("head"), Mapping) and str(ep[0]["head"].get("sha") or "").strip().lower() == head_sha and policy_parity._wf_not_before_pr(wf.get("created_at"), pr_created_at) and policy_parity._after_base_change({"created_at": str(wf.get("created_at") or "")}, hk_bc)
                 else:
                     source_ok = (
                         isinstance(wf_prs, list)
@@ -3025,7 +3023,7 @@ class Reconciler:
                 hist_lookups[0] += int(can_tl)
                 hk_timeline_cache.append(policy_parity._safe_api(self._client.list_issue_timeline, slug, pr_number) if can_tl else None)
             hk_bc = ("__unknown__" if (not hk_timeline_cache or hk_timeline_cache[0] is None) else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])) if is_empty_prt else ""
-            return policy_parity.classify_housekeeping_workflow(wf, slug=slug, repo_id=repo_id, pr_number=pr_number, target_sha=target_sha, default_branch=default_branch, base_branch=base_branch, run_suite_id=sid if type(sid) is int and sid > 0 else None, touched_paths=touched, hk_wf_re=_INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref=pr_head_ref if pr_head_repo_ok else "", commit_pulls=cp, latest_base_change_at=hk_bc)
+            return policy_parity.classify_housekeeping_workflow(wf, slug=slug, repo_id=repo_id, pr_number=pr_number, target_sha=target_sha, default_branch=default_branch, base_branch=base_branch, run_suite_id=sid if type(sid) is int and sid > 0 else None, touched_paths=touched, hk_wf_re=_INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref=pr_head_ref if pr_head_repo_ok else "", commit_pulls=cp, latest_base_change_at=hk_bc, pr_created_at=pr_created_at)
 
         pr_author = str((pr_payload.get("user") or {}).get("login") or "")
         owner_approved = False

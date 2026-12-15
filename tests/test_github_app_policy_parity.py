@@ -134,6 +134,7 @@ class PolicyParityTests(unittest.TestCase):
         server, head = _PolicyFakeServer(profile_name="active", allow_actions_read=True), SHAS[0]
         server.set_pr("acme/widget", 888, head_sha=head, labels=("builder:antigravity",))
         server.prs[("acme/widget", 888)]["user"] = {"login": "solo-owner"}
+        server.prs[("acme/widget", 888)]["created_at"] = "2026-12-14T00:00:00Z"
         server.prs[("acme/widget", 888)]["head"]["repo"] = {"id": 101, "full_name": "acme/widget"}
         server.files[("acme/widget", 888)] = [{"filename": "src/app.py", "status": "modified", "additions": 3, "deletions": 1}]
         server.add_attested_audit("acme/widget", head, lane="claude")
@@ -152,13 +153,14 @@ class PolicyParityTests(unittest.TestCase):
             ("acme/widget", 907): _prt(907, ".github/workflows/code-mower.yml", 9070, sha=SHAS[1]),
             ("acme/widget", 908): _prt(908, ".github/workflows/code-mower.yml", 9080, branch="feat/other"),
             ("acme/widget", 909): _prt(909, ".github/workflows/code-mower.yml", 9090, head_repo_id=999),
+            ("acme/widget", 910): _prt(910, ".github/workflows/code-mower.yml", 9100, created_at="2026-12-13T23:59:00Z"),
         })
         for chk in (_hk_chk("gate / publish Code Mower gate status", 901, 9010, "cancelled"), _hk_chk("code-mower-gate / publish Code Mower gate status", 902, 9020, "cancelled"), _hk_chk("pr-ops / reconcile Code Mower PR ops", 903, 9030, "failure"), _hk_chk("label", 904, 9040, "failure")):
             server.set_checks("acme/widget", head, [CI_OK, chk])
             self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.state, "success")
         server.set_checks("acme/widget", head, [_hk_chk("gate / publish Code Mower gate status", 901, 9010, "success"), _hk_chk("resolve", 901, 9010, "success")])
         self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.reasons, ("ci_missing",))
-        for bad_chk in (_hk_chk("label", 901, 9010), _hk_chk("label", 903, 9030), _hk_chk("gate / publish Code Mower gate status", 904, 9040), _hk_chk("pr-ops / reconcile Code Mower PR ops", 904, 9040), _hk_chk("label", 905, 9050), _hk_chk("gate / publish Code Mower gate status", 906, 9060), _hk_chk("gate / publish Code Mower gate status", 907, 9070), _hk_chk("gate / publish Code Mower gate status", 908, 9080), _hk_chk("gate / publish Code Mower gate status", 909, 9090), _hk_chk("gate / publish Code Mower gate status", 901, 9999)):
+        for bad_chk in (_hk_chk("label", 901, 9010), _hk_chk("label", 903, 9030), _hk_chk("gate / publish Code Mower gate status", 904, 9040), _hk_chk("pr-ops / reconcile Code Mower PR ops", 904, 9040), _hk_chk("label", 905, 9050), _hk_chk("gate / publish Code Mower gate status", 906, 9060), _hk_chk("gate / publish Code Mower gate status", 907, 9070), _hk_chk("gate / publish Code Mower gate status", 908, 9080), _hk_chk("gate / publish Code Mower gate status", 909, 9090), _hk_chk("gate / publish Code Mower gate status", 910, 9100), _hk_chk("gate / publish Code Mower gate status", 901, 9999)):
             server.set_checks("acme/widget", head, [CI_OK, bad_chk])
             self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.reasons, ("ci_failed",))
         # Retargeted PR (pre-base-change run), missing head.repo, and shared-HEAD sibling PR all fail closed.
@@ -177,10 +179,11 @@ class PolicyParityTests(unittest.TestCase):
         from code_mower.github_app import reconciler as cm_rec
         ok_cp = [server.prs[("acme/widget", 888)]]
         bad_cp = [server.prs[("acme/widget", 888)], {"number": 889, "base": {"ref": "release/1.0", "repo": {"id": 101}}, "head": {"sha": head}}]
-        self.assertEqual(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 901)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9010, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=ok_cp, latest_base_change_at="")[0], ".github/workflows/code-mower.yml")
-        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 901)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9010, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=ok_cp, latest_base_change_at="2026-12-14T00:06:00Z")[0])
-        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 901)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9010, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=bad_cp, latest_base_change_at="")[0])
-        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 905)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9050, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=ok_cp, latest_base_change_at="")[0])
+        self.assertEqual(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 901)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9010, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=ok_cp, latest_base_change_at="", pr_created_at="2026-12-14T00:00:00Z")[0], ".github/workflows/code-mower.yml")
+        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 910)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9100, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=ok_cp, latest_base_change_at="", pr_created_at="2026-12-14T00:00:00Z")[0])
+        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 901)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9010, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=ok_cp, latest_base_change_at="2026-12-14T00:06:00Z", pr_created_at="2026-12-14T00:00:00Z")[0])
+        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 901)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9010, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=bad_cp, latest_base_change_at="", pr_created_at="2026-12-14T00:00:00Z")[0])
+        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 905)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9050, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=ok_cp, latest_base_change_at="", pr_created_at="2026-12-14T00:00:00Z")[0])
         tl_solo = [{"event": "committed", "sha": head}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "solo-owner"}}]
         self.assertTrue(has_exact_head_owner_gate_override(tl_solo, labels=("builder:claude", "gate:override"), head_sha=head, owner_logins=("solo-owner",), pr_author="solo-owner", repo="solo-owner/widget"))
         self.assertFalse(has_exact_head_owner_gate_override(tl_solo, labels=("builder:claude", "gate:override"), head_sha=head, owner_logins=("solo-owner",), pr_author="solo-owner", repo="acme/widget"))
@@ -254,8 +257,7 @@ class PolicyParityTests(unittest.TestCase):
             self.assertTrue(second_done.wait(timeout=3.0) and qd.wait_idle(timeout=3.0))
             github_app_cli.run_background_poll_cycle(rec, github_app_cli.BackgroundPollStatus(), out_stream=out_buf, err_stream=err_buf)
             events = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
-            self.assertTrue(any(e["event"] == "github_app_verdict" and e["source"] == "webhook" and e["status"] == "shadow_observed" and e["reasons"] == ["protected_path_owner_approval_required"] for e in events))
-            self.assertTrue(any(e["event"] == "github_app_poll_sweep" and e["outcome"] == "ok" and e["evaluated_prs"] == 1 for e in events))
+            self.assertTrue(any(e["event"] == "github_app_verdict" and e["source"] == "webhook" and e["status"] == "shadow_observed" and e["reasons"] == ["protected_path_owner_approval_required"] for e in events) and any(e["event"] == "github_app_poll_sweep" and e["outcome"] == "ok" and e["evaluated_prs"] == 1 for e in events))
             self.assertNotIn("secret-internal.yml", out_buf.getvalue())
             self.assertEqual(err_buf.getvalue(), "")
             rec.invalidate_poll_freshness("acme/widget", 15)
@@ -269,7 +271,4 @@ class PolicyParityTests(unittest.TestCase):
             self.assertEqual(resp_closed.status, 503)
             self.assertNotIn("async-d3", rec.deduplicator._seen)
         finally:
-            http_srv.shutdown()
-            http_srv.server_close()
-            qd.close(timeout=2.0)
-            srv_t.join(timeout=3.0)
+            http_srv.shutdown(), http_srv.server_close(), qd.close(timeout=2.0), srv_t.join(timeout=3.0)
