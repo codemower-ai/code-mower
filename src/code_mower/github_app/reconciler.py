@@ -400,6 +400,7 @@ class ReconciliationCheckpoint:
     pr_heads: dict[str, str] = field(default_factory=dict)
     pr_ops_last_heads: dict[str, str] = field(default_factory=dict)
     pr_ops_last_bases: dict[str, str] = field(default_factory=dict)
+    pr_ops_last_base_events: dict[str, str] = field(default_factory=dict)
     pr_ops_base_floors: dict[str, str] = field(default_factory=dict)
     open_prs_by_repo: dict[str, list[int]] = field(default_factory=dict)
     last_verdicts: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -414,6 +415,7 @@ class ReconciliationCheckpoint:
             "pr_heads": dict(sorted(self.pr_heads.items())),
             "pr_ops_last_heads": dict(sorted(self.pr_ops_last_heads.items())),
             "pr_ops_last_bases": dict(sorted(self.pr_ops_last_bases.items())),
+            "pr_ops_last_base_events": dict(sorted(self.pr_ops_last_base_events.items())),
             "pr_ops_base_floors": dict(sorted(self.pr_ops_base_floors.items())),
             "open_prs_by_repo": {
                 k: sorted(set(v)) for k, v in sorted(self.open_prs_by_repo.items())
@@ -430,7 +432,7 @@ class ReconciliationCheckpoint:
         raw = json.loads(resolved.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return checkpoint
-        for field_name in ("etags", "last_poll_at", "last_seen_updated_at", "pr_heads", "pr_ops_last_heads", "pr_ops_last_bases", "pr_ops_base_floors"):
+        for field_name in ("etags", "last_poll_at", "last_seen_updated_at", "pr_heads", "pr_ops_last_heads", "pr_ops_last_bases", "pr_ops_last_base_events", "pr_ops_base_floors"):
             mapping = raw.get(field_name)
             if isinstance(mapping, dict):
                 setattr(
@@ -2118,6 +2120,7 @@ class Reconciler:
         self._pr_poll_freshness: OrderedDict[str, tuple[str, str, str, float]] = OrderedDict()
         self._pr_ops_last_heads: OrderedDict[str, str] = OrderedDict(self._checkpoint.pr_ops_last_heads)
         self._pr_ops_last_bases: OrderedDict[str, str] = OrderedDict(self._checkpoint.pr_ops_last_bases)
+        self._pr_ops_last_base_events: OrderedDict[str, str] = OrderedDict(self._checkpoint.pr_ops_last_base_events)
         self._pr_ops_base_floors: OrderedDict[tuple[str, str], str] = OrderedDict(
             ((k.rsplit("@", 1)[0], k.rsplit("@", 1)[1]), v)
             for k, v in self._checkpoint.pr_ops_base_floors.items()
@@ -2443,7 +2446,14 @@ class Reconciler:
                                 peer_lineage_verdict = GateVerdict(repo=slug, pr_number=peer_num, head_sha=peer_snapshot.head_sha, state="pending", context=GATE_STATUS_CONTEXT, description=f"Withheld gate status for {peer_snapshot.head_sha[:7]}: PR ops config missing."[:140], reasons=("pr_ops_config_missing",))
                         else:
                             peer_commits, peer_full_comments = self._extract_verified_commit_messages(slug, peer_num, peer_pr, peer_snapshot.head_sha, peer_cfg_holder[0]), peer_snapshot.comments
-                            peer_snapshot = self._filter_stale_audits_after_base_change(slug, peer_num, peer_snapshot)
+                            peer_key = f"{slug}#{peer_num}"
+                            with self._checkpoint_lock:
+                                peer_prev_base = str(self._pr_ops_last_bases.get(peer_key) or "").strip()
+                            peer_bc = bool(peer_prev_base and peer_snapshot.base_ref and peer_prev_base != peer_snapshot.base_ref)
+                            peer_events = self._client.list_issue_timeline(slug, peer_num) if peer_bc else None
+                            if peer_bc:
+                                self._record_base_change_floor(slug, peer_num, peer_snapshot, peer_events, ckpt_base=peer_prev_base)
+                            peer_snapshot = self._filter_stale_audits_after_base_change(slug, peer_num, peer_snapshot, events=peer_events, base_changed=peer_bc)
                             peer_snapshot, peer_lineage_verdict = self._apply_verified_lineage(slug, peer_num, snapshot=peer_snapshot, full_comments=peer_full_comments, repo_cfg=peer_cfg_holder[0], commit_messages=peer_commits, publish_context=GATE_STATUS_CONTEXT)
                     confirmed_peer = self._client.get_pull_request(slug, peer_num)
                     if (
@@ -3193,8 +3203,45 @@ class Reconciler:
     def _persist_pr_ops_checkpoint_locked(self) -> None:
         self._checkpoint.pr_ops_last_heads = dict(self._pr_ops_last_heads)
         self._checkpoint.pr_ops_last_bases = dict(self._pr_ops_last_bases)
+        self._checkpoint.pr_ops_last_base_events = dict(self._pr_ops_last_base_events)
         self._checkpoint.pr_ops_base_floors = {f"{pk}@{sha}": v for (pk, sha), v in self._pr_ops_base_floors.items()}
         self._checkpoint.save()
+
+    def _record_base_change_floor(
+        self, slug: str, pr_number: int, snapshot: PullRequestSnapshot, events: Sequence[Mapping[str, Any]] | None, *, ckpt_base: str, explicit_bc: bool = False
+    ) -> tuple[bool, bool]:
+        pr_key, head_sha, base_ref = f"{slug}#{pr_number}", snapshot.head_sha, snapshot.base_ref
+        tl_bc, now_iso = policy_parity.latest_base_change_timestamp(events or ()), _utc_iso(self._clock())
+        with self._checkpoint_lock:
+            prev_fl = self._pr_ops_base_floors.get((pr_key, head_sha), "")
+            seen_tl = self._pr_ops_last_base_events.get(pr_key, "")
+            if ckpt_base and ckpt_base == base_ref and prev_fl and tl_bc != "__unknown__" and (not tl_bc or not policy_parity._after_base_change({"created_at": tl_bc}, prev_fl)):
+                return False, False
+            if not explicit_bc and ckpt_base and tl_bc and tl_bc != "__unknown__" and prev_fl == tl_bc:
+                return True, True
+            is_fresh_tl = bool(not explicit_bc and ckpt_base and tl_bc and tl_bc != "__unknown__" and (not seen_tl or policy_parity._after_base_change({"created_at": tl_bc}, seen_tl)) and (not prev_fl or (prev_fl != "__unknown__" and policy_parity._after_base_change({"created_at": tl_bc}, prev_fl))))
+            if is_fresh_tl:
+                fl_val = tl_bc
+            elif tl_bc == "__unknown__" or prev_fl == "__unknown__":
+                fl_val = "__unknown__"
+            else:
+                cands = (
+                    now_iso, prev_fl, tl_bc,
+                    *(str(s.get("created_at") or s.get("updated_at") or "") for s in snapshot.commit_statuses if str(s.get("context") or "").strip().startswith(AUDIT_STATUS_PREFIX)),
+                    *(str(r.get("started_at") or "") for r in snapshot.check_runs if str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX)),
+                    *(str(c.get("created_at") or "") for c in snapshot.comments),
+                )
+                fl_val = max(((ts[1], raw) for raw in cands if raw and raw != "__unknown__" and (ts := policy_parity.p2_cap._parse_timestamp(raw))[0] == 1), default=(0.0, now_iso))[1]
+            self._pr_ops_base_floors[(pr_key, head_sha)] = fl_val
+            self._pr_ops_base_floors.move_to_end((pr_key, head_sha))
+            if tl_bc and tl_bc != "__unknown__":
+                self._pr_ops_last_base_events[pr_key] = tl_bc
+                self._pr_ops_last_base_events.move_to_end(pr_key)
+            for cache in (self._pr_ops_base_floors, self._pr_ops_last_base_events):
+                while len(cache) > self._max_checkpoint_pr_entries:
+                    cache.popitem(last=False)
+            self._persist_pr_ops_checkpoint_locked()
+        return True, is_fresh_tl
 
     def _merge_pr_ops_transition_locked(
         self, pr_key: str, *, event_action: str | None, previous_head_sha: str | None, previous_base_ref: str | None, base_ref_changed: bool, label_name: str | None
@@ -3238,6 +3285,14 @@ class Reconciler:
         if not base_changed and not floor_at and not has_trusted:
             return snapshot
         bc_at = policy_parity.latest_base_change_timestamp(self._client.list_issue_timeline(slug, pr_number) if events is None else events)
+        if bc_at and bc_at != "__unknown__":
+            with self._checkpoint_lock:
+                prev_seen = self._pr_ops_last_base_events.get(pr_key, "")
+                if not prev_seen or policy_parity._after_base_change({"created_at": bc_at}, prev_seen):
+                    self._pr_ops_last_base_events[pr_key] = bc_at
+                    self._pr_ops_last_base_events.move_to_end(pr_key)
+                    while len(self._pr_ops_last_base_events) > self._max_checkpoint_pr_entries:
+                        self._pr_ops_last_base_events.popitem(last=False)
         if floor_at == "__unknown__":
             bc_at = "__unknown__"
         elif bc_at != "__unknown__" and floor_at and (not bc_at or policy_parity._after_base_change({"created_at": floor_at}, bc_at)):
@@ -3343,34 +3398,30 @@ class Reconciler:
         oc = repo_cfg.get("owner_surface") if isinstance(repo_cfg.get("owner_surface"), Mapping) else {}
         hold_lows = {(str(oc.get("needs_owner_label") or "").strip() or "needs-owner").lower(), (str(oc.get("owner_decision_label") or "").strip() or "owner-decision").lower()}
         events: Sequence[Mapping[str, Any]] | None = self._client.list_issue_timeline(slug, pr_number) if (stale_trigger and any(lbl.lower() in hold_lows for lbl in current_labels)) else None
+        fresh_tl_bc = False
         if eff_base_changed:
             events = self._client.list_issue_timeline(slug, pr_number) if events is None else events
-            tl_bc, now_iso = policy_parity.latest_base_change_timestamp(events), _utc_iso(self._clock())
-            with self._checkpoint_lock:
-                prev_fl = self._pr_ops_base_floors.get((pr_key, head_sha), "")
-                if ckpt_base and ckpt_base == base_ref and prev_fl and tl_bc != "__unknown__" and (not tl_bc or not policy_parity._after_base_change({"created_at": tl_bc}, prev_fl)):
-                    eff_base_changed, prev_base = False, ""
-                else:
-                    cands = (
-                        now_iso, prev_fl, tl_bc,
-                        *(str(s.get("created_at") or s.get("updated_at") or "") for s in snapshot.commit_statuses if str(s.get("context") or "").strip().startswith(AUDIT_STATUS_PREFIX)),
-                        *(str(r.get("started_at") or "") for r in snapshot.check_runs if str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX)),
-                        *(str(c.get("created_at") or "") for c in snapshot.comments),
-                    )
-                    fl_val = "__unknown__" if (tl_bc == "__unknown__" or prev_fl == "__unknown__") else max(((ts[1], raw) for raw in cands if raw and raw != "__unknown__" and (ts := policy_parity.p2_cap._parse_timestamp(raw))[0] == 1), default=(0.0, now_iso))[1]
-                    self._pr_ops_base_floors[(pr_key, head_sha)] = fl_val
-                    self._pr_ops_base_floors.move_to_end((pr_key, head_sha))
-                    while len(self._pr_ops_base_floors) > self._max_checkpoint_pr_entries:
-                        self._pr_ops_base_floors.popitem(last=False)
-                    self._persist_pr_ops_checkpoint_locked()
+            eff_base_changed, fresh_tl_bc = self._record_base_change_floor(slug, pr_number, snapshot, events, ckpt_base=ckpt_base, explicit_bc=bool(base_ref_changed))
+            if not eff_base_changed:
+                prev_base = ""
+        elif not ckpt_base and base_ref:
+            events = self._client.list_issue_timeline(slug, pr_number) if events is None else events
+            init_tl = policy_parity.latest_base_change_timestamp(events)
+            if init_tl and init_tl != "__unknown__":
+                with self._checkpoint_lock:
+                    self._pr_ops_last_base_events[pr_key] = init_tl
+                    self._pr_ops_last_base_events.move_to_end(pr_key)
+                    while len(self._pr_ops_last_base_events) > self._max_checkpoint_pr_entries:
+                        self._pr_ops_last_base_events.popitem(last=False)
         effective_snapshot = self._filter_stale_audits_after_base_change(slug, pr_number, snapshot, events=events, base_changed=eff_base_changed)
-        fresh_verdicts = ({ln: val.upper() for ln, val in extract_exact_head_audit_verdicts(effective_snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators).items() if val in {"pass", "blocked"}} if not eff_base_changed else {}) if (self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators) else None
+        fresh_verdicts = ({ln: val.upper() for ln, val in extract_exact_head_audit_verdicts(effective_snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators).items() if val in {"pass", "blocked"}} if (not eff_base_changed or fresh_tl_bc) else {}) if (self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators) else None
         p2_body, p2_scope, p2_labels = None, "", ()
-        if not eff_base_changed:
+        if not eff_base_changed or fresh_tl_bc:
             pre_snap, pre_verdict = self._apply_verified_lineage(slug, pr_number, snapshot=effective_snapshot, full_comments=snapshot.comments, repo_cfg=repo_cfg, commit_messages=commit_messages, publish_context=publish_context)
             if pre_verdict is None:
                 p2_body, p2_scope, p2_labels, events = self._p2_owner_checkin_payload(slug, pr_number, snapshot=pre_snap, repo_cfg=repo_cfg, events=events)
-        plan = reconcile_cloud_gate_pr_ops(**common, pr_state="open", is_fork=is_fork, head_repo=head_repo_name, commit_messages=commit_messages, comments=snapshot.comments, events=events, decision_authorities=snapshot.decision_authorities, previous_head_sha=prev_sha, previous_base_ref=prev_base, base_ref_changed=eff_base_changed, changed_label=str(label_name or "").strip(), fresh_verdicts=fresh_verdicts, p2_checkin_comment=p2_body, p2_checkin_scope=p2_scope, p2_checkin_labels=p2_labels)
+        plan_bc = eff_base_changed and not (fresh_tl_bc and bool(fresh_verdicts))
+        plan = reconcile_cloud_gate_pr_ops(**common, pr_state="open", is_fork=is_fork, head_repo=head_repo_name, commit_messages=commit_messages, comments=snapshot.comments, events=events, decision_authorities=snapshot.decision_authorities, previous_head_sha=prev_sha, previous_base_ref="" if not plan_bc else prev_base, base_ref_changed=plan_bc, changed_label=str(label_name or "").strip(), fresh_verdicts=fresh_verdicts, p2_checkin_comment=p2_body, p2_checkin_scope=p2_scope, p2_checkin_labels=p2_labels)
         post_live_labels = effective_snapshot.labels
         if plan.applied:
             rm_low = {lbl.lower() for lbl in plan.labels_to_remove}

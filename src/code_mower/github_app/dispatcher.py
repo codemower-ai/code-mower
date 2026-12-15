@@ -296,8 +296,10 @@ class QueuedTaskDispatcher:
                 merged_base = task.previous_base_ref or prev_task.previous_base_ref
                 if "synchronize" in {prev_task.event_action, task.event_action}:
                     merged_action, merged_label = "synchronize", None
-                elif merged_head or merged_base or prev_task.event_action in {"opened", "reopened", "closed"}:
-                    merged_action = task.event_action if task.event_action in {"opened", "reopened", "closed"} else None
+                elif merged_head or merged_base:
+                    merged_action, merged_label = ("edited" if merged_base else None), None
+                elif task.event_action in {"opened", "reopened", "closed"} or prev_task.event_action in {"opened", "reopened", "closed"}:
+                    merged_action = task.event_action if task.event_action in {"opened", "reopened", "closed"} else prev_task.event_action
                     merged_label = None
                 elif prev_task.event_action != task.event_action or prev_task.label_name != task.label_name:
                     merged_action, merged_label = None, None

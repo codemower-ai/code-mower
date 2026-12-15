@@ -197,11 +197,15 @@ class PrOpsWiringTests(unittest.TestCase):
             with q._cond: q._active_keys.add(("acme/widget", 10, ""))  # noqa: E701
             q.dispatch(ReconciliationTask.create(repo="acme/widget", pr_number=10, head_sha=SHA_B, source="webhook", delivery_id="d1", event_action="synchronize", previous_head_sha=SHA_A))
             q.dispatch(ReconciliationTask.create(repo="acme/widget", pr_number=10, head_sha=SHA_B, source="webhook", delivery_id="d2", event_action="labeled", label_name="bug"))
-            with q._cond: q._active_keys.discard(("acme/widget", 10, "")); q._cond.notify_all()  # noqa: E701,E702
+            with q._cond: q._active_keys.add(("acme/widget", 13, ""))  # noqa: E701
+            q.dispatch(ReconciliationTask.create(repo="acme/widget", pr_number=13, head_sha=SHA_B, source="webhook", delivery_id="d3", event_action="opened"))
+            q.dispatch(ReconciliationTask.create(repo="acme/widget", pr_number=13, head_sha=SHA_B, source="webhook", delivery_id="d4", event_action="labeled", label_name="bug"))
+            with q._cond: q._active_keys.discard(("acme/widget", 10, "")); q._active_keys.discard(("acme/widget", 13, "")); q._cond.notify_all()  # noqa: E701,E702
             self.assertTrue(q.wait_idle(2.0))
         finally:
             q.close(timeout=2.0)
-        self.assertEqual((seen_tasks[0].event_action, seen_tasks[0].previous_head_sha, seen_tasks[0].label_name), ("synchronize", SHA_A, None))
+        by_pr = {t.pr_number: t for t in seen_tasks}
+        self.assertEqual((by_pr[10].event_action, by_pr[10].previous_head_sha, by_pr[10].label_name, by_pr[13].event_action), ("synchronize", SHA_A, None, "opened"))
         for prof in ("shadow", "active"):
             s_ro = FakePrOpsServer(prof); s_ro.set_pr("acme/widget", 20, head_sha=SHA_A, labels=("codex-audit-done",), head_ref="antigravity/no-ops")  # noqa: E702
             r_ro = Reconciler(_make_client(s_ro, profile_name=prof), fetch_files_metadata=False, repo_configs={"acme/widget": _sample_cfg()})
@@ -238,7 +242,7 @@ class PrOpsWiringTests(unittest.TestCase):
             srv.prs[("acme/widget", 30)]["labels"] = [{"name": "builder:antigravity"}]
             srv.commits[("acme/widget", 30)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
             srv.prs[("acme/widget", 31)]["state"] = "closed"
-            # 5. Checkpoint restart preserves base-change audit floor, filters delayed publications, and ignores duplicate base-change redeliveries.
+            # 5. Checkpoint restart preserves base-change audit floor, filters delayed publications, ignores duplicate base-change redeliveries, preserves valid post-base-change audits before polling, and rejects stale audits on base-changed shared-head peers.
             srv.prs[("acme/widget", 30)]["base"]["ref"] = "release/v3"
             srv.timeline[("acme/widget", 30)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:00:00Z"}]
             srv.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:05:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:05:00Z"}]
@@ -246,13 +250,29 @@ class PrOpsWiringTests(unittest.TestCase):
             c_del, r_del, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=30, head_sha=SHA_A, lane="codex", verdict="PASS", run_id=810, comment_id=510, created_at=int(datetime(2026, 12, 15, 10, 5, tzinfo=timezone.utc).timestamp()))
             c_del["created_at"] = "2026-12-15T10:25:00Z"
             srv.comments[("acme/widget", 30)], srv.runs[810] = [c_del], r_del
+            srv.statuses[("acme/widget", SHA_A)].append({"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"})
             srv.files[("acme/widget", 30)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
             srv.prs[("acme/widget", 30)]["changed_files"] = 1
             rec_restarted = Reconciler(_make_client(srv, profile_name="active_pr_ops", actions_read_enabled=True), fetch_files_metadata=True, fetch_comments_metadata=False, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, checkpoint=ReconciliationCheckpoint.load(ckpt_path), clock=lambda: fixed_now + 600)
-            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "pending")
-            srv.statuses[("acme/widget", SHA_A)].extend([{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"}])
+            del_res = rec_restarted.reconcile_pr("acme/widget", 30, source="poll")
+            self.assertEqual((del_res.verdict.state, "audit_pending" in del_res.verdict.reasons, "codex" in del_res.verdict.description), ("pending", True, True))
+            srv.statuses[("acme/widget", SHA_A)].append({"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"})
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, event_action="edited", previous_base_ref="main", base_ref_changed=True).verdict.state, "success")
             srv.comments[("acme/widget", 30)] = []
+            # Poll discovering a genuinely newer base_ref_changed keeps valid audits completed after tl_bc before polling.
+            srv.prs[("acme/widget", 30)]["base"]["ref"] = "release/v4"
+            srv.timeline[("acme/widget", 30)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:27:00Z"}]
+            srv.statuses[("acme/widget", SHA_A)].extend([{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:28:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:28:00Z"}])
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "success")
+            # Base-changed shared-head peer rejects stale audits even if peer timeline lags.
+            srv.set_pr("acme/widget", 32, head_sha=SHA_A, labels=("builder:antigravity",), base_ref="main", commits=1)
+            srv.prs[("acme/widget", 32)]["changed_files"] = 1
+            srv.files[("acme/widget", 32)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+            srv.commits[("acme/widget", 32)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 32, source="poll").verdict.state, "success")
+            srv.prs[("acme/widget", 32)]["base"]["ref"] = "release/v5"
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "pending")
+            srv.prs[("acme/widget", 32)]["state"] = "closed"
             # 6. Post-PR-ops metadata drift forces retry before publishing gate status.
             srv.prs[("acme/widget", 30)]["labels"] = [{"name": "builder:antigravity"}]
             drifted = [False]
