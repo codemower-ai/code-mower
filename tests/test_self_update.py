@@ -434,36 +434,24 @@ class SelfUpdateTests(unittest.TestCase):
 
     def test_pipx_benign_metadata_handling_and_safety_guards(self) -> None:
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pipx_home = root / "pipx"
+            pipx_home = Path(tmp) / "pipx"
             venv_root = pipx_home / "venvs/code-mower"
             (venv_root / "bin").mkdir(parents=True)
             (venv_root / "bin/python").write_text("", encoding="utf-8")
-            info = self_update.InstallInfo("pipx", str(venv_root / "bin/python"), "detected pipx environment")
-            env_map = {"PIPX_HOME": str(pipx_home)}
-            benign_cases = (
-                {"backend": "uv", "main_package": {"package": "code-mower", "package_or_url": "code-mower == 1.15.0", "pip_args": ["", "  "], "include_dependencies": False, "pinned": False}, "injected_packages": {}, "venv_args": ["--without-pip", ""]},
-                {"main_package": {"package": "code-mower", "package_or_url": "code_mower", "pip_args": ""}, "injected_packages": {}, "venv_args": ""},
-                {"main_package": {"package": "code-mower", "package_or_url": "code-mower [coworker] == 1.15.0", "pip_args": None}, "injected_packages": {}, "venv_args": None},
-            )
-            for meta in benign_cases:
+            info, env_map = self_update.InstallInfo("pipx", str(venv_root / "bin/python"), "detected pipx environment"), {"PIPX_HOME": str(pipx_home)}
+            for meta, exp_spec in (
+                ({"backend": "uv", "main_package": {"package": "code-mower", "package_or_url": "code-mower == 1.15.0", "pip_args": ["", "  "], "include_dependencies": False, "pinned": False}, "injected_packages": {}, "venv_args": ["--without-pip", ""]}, "code-mower==1.16.0"),
+                ({"main_package": {"package": "code-mower", "package_or_url": "code_mower", "pip_args": ""}, "injected_packages": {}, "venv_args": ""}, "code-mower==1.16.0"),
+                ({"main_package": {"package": "code-mower", "package_or_url": "code-mower [coworker] == 1.15.0", "pip_args": None}, "injected_packages": {}, "venv_args": None}, "code-mower[coworker]==1.16.0"),
+            ):
                 (venv_root / "pipx_metadata.json").write_text(json.dumps(meta), encoding="utf-8")
                 cmd = self_update.build_update_command(info, "1.16.0", which=lambda n: f"/usr/bin/{n}", env=env_map)
-                self.assertEqual(cmd[:3], ["pipx", "install", "--force"])
-                if "coworker" in str(meta["main_package"].get("package_or_url")):
-                    self.assertEqual(cmd[-1], "code-mower[coworker]==1.16.0")
-                else:
-                    self.assertEqual(cmd[-1], "code-mower==1.16.0")
-            unsafe_cases = (
-                {"main_package": {"package": "code-mower", "pinned": True}},
-                {"main_package": {"package": "code-mower"}, "pinned": True},
-                {"main_package": {"package": "code-mower"}, "venv_args": ["--system-site-packages"]},
-                {"main_package": {"package": "code-mower"}, "venv_args": ["--without-pip", "--system-site-packages"]},
-                {"main_package": {"package": "code-mower", "package_or_url": "code-mower >= 1.14.0, < 2.0"}},
-                {"main_package": {"package": "code-mower", "package_or_url": "code-mower==1.15.0+local"}},
-                {"main_package": {"package": "code-mower", "package_or_url": "code-mower==1.15.0; python_version >= '3.12'"}},
-                {"main_package": {"package": "code-mower", "package_or_url": 123}},
-            )
-            for meta in unsafe_cases:
+                self.assertEqual((cmd[:3], cmd[-1]), (["pipx", "install", "--force"], exp_spec))
+            for meta in (
+                {"main_package": {"package": "code-mower", "pinned": True}}, {"main_package": {"package": "code-mower"}, "pinned": True},
+                {"main_package": {"package": "code-mower"}, "venv_args": ["--system-site-packages"]}, {"main_package": {"package": "code-mower"}, "venv_args": ["--without-pip", "--system-site-packages"]},
+                {"main_package": {"package": "code-mower", "package_or_url": "code-mower >= 1.14.0, < 2.0"}}, {"main_package": {"package": "code-mower", "package_or_url": "code-mower==1.15.0+local"}},
+                {"main_package": {"package": "code-mower", "package_or_url": "code-mower==1.15.0; python_version >= '3.12'"}}, {"main_package": {"package": "code-mower", "package_or_url": 123}},
+            ):
                 (venv_root / "pipx_metadata.json").write_text(json.dumps(meta), encoding="utf-8")
                 self.assertRaises(self_update.SelfUpdateError, self_update.build_update_command, info, "1.16.0", which=lambda n: f"/usr/bin/{n}", env=env_map)
