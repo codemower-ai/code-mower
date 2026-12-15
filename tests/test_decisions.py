@@ -4,7 +4,7 @@ import io
 import json
 import os
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -509,6 +509,54 @@ Findings:
         adv_f2 = f'<!-- CODE_MOWER_AUDIT_PUBLICATION: {json.dumps({**base_pub, "findings": [base_pub["findings"][0], {**base_pub["findings"][1], "finding_id": "F2"}]})} -->'
         solo_body = f'<!-- CODE_MOWER_AUDIT_PUBLICATION: {json.dumps({**base_pub, "delta_envelope": _env({"lane": "codex", "verdict": "BLOCKED", "findings_complete": True, "blocker_severities": ["P0", "P1"], "finding_ids": [fid1]}), "findings": [{**base_pub["findings"][0], "severity": "P1"}, {**base_pub["findings"][1], "severity": "P2", "finding_id": "F2"}]})} -->'
         self.assertEqual((decisions.audit_blockers_are_decision_covered(body, (topic_sanitized,), lane="codex"), decisions.extract_audit_findings(dup_key, lane="codex"), decisions.extract_audit_findings(body + _structured_audit_body(lane="codex", title="Other", file_path="src/x.py"), lane="codex"), decisions.audit_blockers_are_decision_covered(adv_f2, (rec,), lane="codex"), decisions.audit_blockers_are_decision_covered(solo_body, (rec,), lane="codex")), (False, (), (), True, True))
+
+    def test_decide_approve_protected_path_and_waive_roundtrip_with_policy_parity(self) -> None:
+        from code_mower.github_app import policy_parity
+
+        fid, out_p, out_pj, out_w, post_out = "codex:1234567890abcdef1234", io.StringIO(), io.StringIO(), io.StringIO(), io.StringIO()
+        with redirect_stdout(out_p):
+            self.assertEqual(decisions.main(["--pr", "42", "--approve-protected-path", "--head-sha", HEAD_SHA.upper(), "--dry-run"]), 0)
+        body_p = out_p.getvalue()
+        parsed_p = decisions.parse_decision_markers(body_p)
+        self.assertEqual((len(parsed_p), parsed_p[0].id, parsed_p[0].scope, parsed_p[0].resolves, parsed_p[0].by, parsed_p[0].head_sha, parsed_p[0].ref), (1, f"D-PROT-42-{HEAD_SHA[:7]}", "topic", "protected_path", "owner", HEAD_SHA, HEAD_SHA))
+        comment_p = {"id": 501, "user": {"login": "repo-owner"}, "body": body_p}
+        recs_ok, prot_ok = policy_parity.collect_trusted_decisions([comment_p], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot")
+        _, prot_wrong_sha = policy_parity.collect_trusted_decisions([comment_p], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha="f" * 40, pr_author="builder-bot")
+        self.assertEqual((len(recs_ok), prot_ok, prot_wrong_sha), (1, True, False))
+        with redirect_stdout(out_pj):
+            self.assertEqual(decisions.main(["--pr", "42", "--approve-protected-path", "--head-sha", HEAD_SHA, "--json"]), 0)
+        self.assertEqual(json.loads(out_pj.getvalue())["decision"]["head_sha"], HEAD_SHA)
+        with redirect_stdout(out_w):
+            self.assertEqual(decisions.main(["--pr", "42", "--waive", fid, "--head-sha", HEAD_SHA]), 0)
+        body_w = out_w.getvalue()
+        parsed_w = decisions.parse_decision_markers(body_w)
+        self.assertEqual((len(parsed_w), parsed_w[0].id, parsed_w[0].scope, parsed_w[0].finding_id, parsed_w[0].by, parsed_w[0].head_sha), (1, f"D-WAIVE-42-{fid[:12]}", "finding", fid, "owner", HEAD_SHA))
+        recs_w, prot_w = policy_parity.collect_trusted_decisions([{"id": 502, "user": {"login": "repo-owner"}, "body": body_w}], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot")
+        self.assertEqual((len(recs_w), recs_w[0].finding_id, prot_w), (1, fid, False))
+        # Actions gate SHA-bound waiver matches exact head and fails closed on later/missing head SHAs.
+        pub_same = f"<!-- CODE_MOWER_AUDIT_PUBLICATION: {json.dumps({'schema': 'code_mower.auditPublication.v1', 'lane': 'codex', 'verdict': 'BLOCKED', 'head_sha_start': HEAD_SHA, 'head_sha_end': HEAD_SHA, 'findings_total': 1, 'findings_truncated': False, 'findings': [{'finding_id': fid, 'severity': 'P2', 'file': 'src/a.py', 'line': 1, 'title': 'T'}]}, sort_keys=True)} -->"
+        pub_next = pub_same.replace(HEAD_SHA, "f" * 40)
+        pub_none = f"<!-- CODE_MOWER_AUDIT_PUBLICATION: {json.dumps({'schema': 'code_mower.auditPublication.v1', 'lane': 'codex', 'verdict': 'BLOCKED', 'findings_total': 1, 'findings_truncated': False, 'findings': [{'finding_id': fid, 'severity': 'P2', 'file': 'src/a.py', 'line': 1, 'title': 'T'}]}, sort_keys=True)} -->"
+        self.assertEqual((decisions.audit_blockers_are_decision_covered(pub_same, parsed_w, lane="codex"), decisions.audit_blockers_are_decision_covered(pub_next, parsed_w, lane="codex"), decisions.audit_blockers_are_decision_covered(pub_none, parsed_w, lane="codex"), decisions.parse_decision_markers(f"<!-- CODE_MOWER_DECISION: id=D1 scope=finding finding_id={fid} by=owner head_sha=bad -->")), (True, False, False, ()))
+        self.assertIn(f"head_sha={HEAD_SHA}", decisions.render_decision_registry_context(parsed_w))
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", "GITHUB_REPOSITORY": "acme/widget"}, clear=False), mock.patch.object(decisions, "_detect_repo_slug", return_value="acme/widget"), mock.patch.object(decisions, "_fetch_pr_head_sha", return_value=HEAD_SHA) as m_sha, mock.patch.object(decisions, "_post_issue_comment", return_value="https://example.test/c/1") as m_post, redirect_stdout(post_out):
+            self.assertEqual(decisions.main(["--pr", "42", "--approve-protected-path", "--post"]), 0)
+        m_sha.assert_called_once_with("acme/widget", 42, token="tok")
+        self.assertEqual((m_post.call_args.args[:2], "https://example.test/c/1" in post_out.getvalue()), (("acme/widget", 42), True))
+        # Conflicting GITHUB_REPOSITORY vs git origin fails closed to empty slug.
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "other/repo"}, clear=False):
+            self.assertEqual(decisions._detect_repo_slug(), "")
+        # Failed head lookup during --waive --post must fail closed (never post an unrestricted waiver).
+        err_fail = io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), mock.patch.object(decisions, "_detect_repo_slug", return_value="acme/widget"), mock.patch.object(decisions, "_fetch_pr_head_sha", side_effect=RuntimeError("boom")), mock.patch.object(decisions, "_post_issue_comment") as m_no_post, redirect_stderr(err_fail):
+            self.assertEqual(decisions.main(["--pr", "42", "--waive", fid, "--post"]), 1)
+        m_no_post.assert_not_called()
+        self.assertIn("failed to resolve PR head SHA", err_fail.getvalue())
+        for bad_argv in (["--pr", "42", "--approve-protected-path", "--head-sha", "not-a-sha"], ["--pr", "42", "--issue", "43", "--waive", fid], ["--pr", "42", "--waive", fid, "--dry-run", "--post"], ["--pr", "42", "--approve-protected-path", "--waive", fid, "--head-sha", HEAD_SHA], ["--pr", "42", "--approve-protected-path", "--head-sha", HEAD_SHA, "--by", "orchestrator"], ["--approve-protected-path"], ["--pr", "42", "--waive", "   "]):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(decisions.main(bad_argv), 1, msg=str(bad_argv))
+            self.assertIn("error:", err.getvalue())
 
 
 if __name__ == "__main__":

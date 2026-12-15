@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -37,6 +38,10 @@ DEFAULT_DECISION_COMMENT_PAGE_CAP = 10
 MAX_DECISION_FIELD_CHARS = 500
 MAX_DECISION_RENDERED = 50
 FINDING_ID_DIGEST_CHARS = 20
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEAD_SHA_LINE_RE = re.compile(r"(?im)^\s*Head\s+SHA:\s*`?([0-9a-f]{40})`?\s*$")
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+_REMOTE_REPO_RE = re.compile(r"^(?:https?://(?:[^/@\s]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)(?P<slug>[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.git)?/?$")
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,7 @@ class DecisionRecord:
     ref: str = ""
     source: str = ""
     author: str = ""
+    head_sha: str = ""
 
 
 @dataclass(frozen=True)
@@ -67,6 +73,7 @@ class AuditFinding:
     finding_id: str = ""
     title_is_sanitized: bool = False
     blocking: bool | None = None
+    head_sha: str = ""
 
     @property
     def blocker(self) -> bool:
@@ -110,6 +117,8 @@ def render_decision_marker(record: DecisionRecord) -> str:
         fields.insert(2, ("resolves", record.resolves))
     if record.finding_id:
         fields.append(("finding_id", record.finding_id))
+    if record.head_sha:
+        fields.append(("head_sha", record.head_sha))
     if record.ref:
         fields.append(("ref", record.ref))
     payload = " ".join(f"{key}={_marker_value(value)}" for key, value in fields)
@@ -139,6 +148,9 @@ def _record_from_fields(fields: Mapping[str, str]) -> DecisionRecord | None:
     by = _compact(fields.get("by")).lower()
     finding_id = _compact(fields.get("finding_id"))
     ref = _compact(fields.get("ref"))
+    head_sha = _compact(fields.get("head_sha")).lower()
+    if "head_sha" in fields and not _FULL_SHA_RE.fullmatch(head_sha):
+        return None
     if not decision_id or (not resolves and not finding_id):
         return None
     if scope not in VALID_DECISION_SCOPES:
@@ -152,6 +164,7 @@ def _record_from_fields(fields: Mapping[str, str]) -> DecisionRecord | None:
         by=by,
         finding_id=finding_id,
         ref=ref,
+        head_sha=head_sha,
     )
 
 
@@ -272,9 +285,11 @@ def collect_decision_records_from_comments(
     *,
     trusted_only: bool = True,
     authorities: Iterable[str] | None = None,
+    head_sha: str = "",
 ) -> tuple[DecisionRecord, ...]:
+    target_sha = _compact(head_sha).lower()
     records: list[DecisionRecord] = []
-    seen: set[tuple[str, str, str, str, str, str]] = set()
+    seen: set[tuple[str, str, str, str, str, str, str]] = set()
     for comment in comments:
         author = _login_from_comment(comment)
         if trusted_only and not decision_comment_is_trusted(
@@ -289,6 +304,8 @@ def collect_decision_records_from_comments(
             or (f"comment:{comment.get('id')}" if comment.get("id") else "")
         )
         for record in parse_decision_markers(body):
+            if target_sha and record.head_sha and record.head_sha != target_sha:
+                continue
             sourced = replace(record, source=source, author=author)
             key = (
                 sourced.id,
@@ -297,6 +314,7 @@ def collect_decision_records_from_comments(
                 sourced.by,
                 sourced.finding_id,
                 sourced.ref,
+                sourced.head_sha,
             )
             if key in seen:
                 continue
@@ -340,7 +358,8 @@ def render_decision_registry_context(
         "Recorded CODE_MOWER_DECISION markers from configured decision authorities:",
         "Coverage matching is exact. A marker covers a blocker only when "
         "`finding_id` equals the audit lane's stable finding fingerprint, "
-        "or when `scope=topic` and `resolves` equals the finding title verbatim.",
+        "or when `scope=topic` and `resolves` equals the finding title verbatim. "
+        "When `head_sha` is set (not `any`), the marker applies ONLY to that exact commit SHA.",
         "",
     ]
     if decisions:
@@ -349,6 +368,7 @@ def render_decision_registry_context(
             source = decision.source or "unknown"
             finding_id = decision.finding_id or "none"
             author = decision.author or "unknown"
+            head_sha_text = decision.head_sha or "any"
             lines.append(
                 "- "
                 f"id={decision.id}; "
@@ -357,6 +377,7 @@ def render_decision_registry_context(
                 f"finding_id={finding_id!r}; "
                 f"by={decision.by}; "
                 f"author={author}; "
+                f"head_sha={head_sha_text}; "
                 f"ref={ref}; "
                 f"source={source}"
             )
@@ -497,7 +518,7 @@ def _extract_publication_audit_findings(raw_payload: str, *, expected_lane: str)
         if sev not in {"P0", "P1", "P2", "P3"} or not title or not fpath or not fid or fid in seen or (line is not None and (isinstance(line, bool) or not isinstance(line, int) or line < 0)) or (env_info is not None and (sev in {"P0", "P1"} or sev in env_blockers) and fid not in env_fids) or (not (AUDIT_PUBLICATION_STABLE_ID_RE.fullmatch(fid) is not None and fid.split(":", 1)[0] == lane) and (is_blocker or AUDIT_PUBLICATION_DISPLAY_ID_RE.fullmatch(fid) is None)):
             return ()
         seen.add(fid)
-        findings.append(AuditFinding(severity=sev, title=title, location=f"{fpath}:{line}" if isinstance(line, int) and line >= 1 else fpath, detail="", lane=lane, finding_id=fid, title_is_sanitized=True, blocking=is_blocker))
+        findings.append(AuditFinding(severity=sev, title=title, location=f"{fpath}:{line}" if isinstance(line, int) and line >= 1 else fpath, detail="", lane=lane, finding_id=fid, title_is_sanitized=True, blocking=is_blocker, head_sha=p_sha if _FULL_SHA_RE.fullmatch(p_sha) else ""))
     return () if env_fids is not None and not env_fids.issubset(seen) else tuple(findings)
 
 
@@ -527,6 +548,8 @@ def extract_audit_findings(body: str, *, lane: str = "") -> tuple[AuditFinding, 
     if not isinstance(raw_findings, list):
         return ()
 
+    head_matches = _HEAD_SHA_LINE_RE.findall(text)
+    body_head_sha = head_matches[0].lower() if len(set(m.lower() for m in head_matches)) == 1 else ""
     findings: list[AuditFinding] = []
     for raw_finding in raw_findings:
         if not isinstance(raw_finding, Mapping):
@@ -558,6 +581,7 @@ def extract_audit_findings(body: str, *, lane: str = "") -> tuple[AuditFinding, 
                 detail="",
                 lane=marker_lane,
                 finding_id=finding_id,
+                head_sha=body_head_sha,
             )
         )
     return tuple(findings)
@@ -591,6 +615,10 @@ def primary_file_path_from_location(location: str) -> str:
 
 
 def decision_matches_finding(decision: DecisionRecord, finding: AuditFinding) -> bool:
+    if decision.head_sha:
+        d_sha = decision.head_sha.strip().lower()
+        if not _FULL_SHA_RE.fullmatch(d_sha) or not finding.head_sha or finding.head_sha.strip().lower() != d_sha:
+            return False
     if decision.finding_id and decision.finding_id == finding.stable_finding_id:
         return True
     if finding.title_is_sanitized:
@@ -678,16 +706,57 @@ def _post_issue_comment(repo: str, issue_number: int, body: str, *, token: str) 
     return str((posted or {}).get("html_url") or "")
 
 
+def _validate_head_sha(raw: str) -> str:
+    if not _FULL_SHA_RE.fullmatch(sha := _compact(raw).lower()):
+        raise ValueError("--head-sha must be a 40-character hexadecimal commit SHA")
+    return sha
+
+
+def _validate_repo_slug(raw: str) -> str:
+    if not _REPO_SLUG_RE.fullmatch(slug := _compact(raw)) or any(p in {".", ".."} or ".." in p for p in slug.split("/", 1)):
+        raise ValueError(f"invalid repository slug {raw!r}; expected owner/repo")
+    return slug
+
+
+def _detect_repo_slug() -> str:
+    env_slug, git_slug = "", ""
+    if raw_env := os.environ.get("GITHUB_REPOSITORY", "").strip():
+        try:
+            env_slug = _validate_repo_slug(raw_env)
+        except ValueError:
+            env_slug = ""
+    try:
+        proc = subprocess.run(["git", "remote", "get-url", "origin"], check=False, text=True, capture_output=True, timeout=5)
+        match = _REMOTE_REPO_RE.fullmatch(proc.stdout.strip()) if proc.returncode == 0 else None
+        git_slug = _validate_repo_slug(match.group("slug")) if match else ""
+    except (OSError, subprocess.SubprocessError, ValueError):
+        git_slug = ""
+    if env_slug and git_slug and env_slug.lower() != git_slug.lower():
+        return ""
+    return git_slug or env_slug
+
+
+def _fetch_pr_head_sha(repo: str, pr_number: int, *, token: str = "") -> str:
+    if token:
+        pr_obj = _github_request("GET", f"/repos/{repo}/pulls/{pr_number}", token=token)
+        head = pr_obj.get("head") if isinstance(pr_obj, Mapping) else None
+        return _validate_head_sha(str(head.get("sha") if isinstance(head, Mapping) else ""))
+    proc = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{pr_number}", "--jq", ".head.sha"], check=False, text=True, capture_output=True, timeout=20)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"gh api exited {proc.returncode}")
+    return _validate_head_sha(proc.stdout.strip())
+
+
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="code-mower decide",
         description="Render or post a Code Mower decision marker comment.",
     )
-    parser.add_argument("--id", required=True, help="Decision id, for example ADR-007.")
+    parser.add_argument("--id", default="", help="Decision id, for example ADR-007 (auto-generated for shortcuts).")
     parser.add_argument(
         "--scope",
         choices=sorted(VALID_DECISION_SCOPES),
-        default="finding",
+        default=None,
         help="Whether the decision resolves a finding id/title or broader topic.",
     )
     parser.add_argument(
@@ -713,7 +782,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--note", default="", help="Optional visible context paragraph.")
     parser.add_argument("--json", action="store_true", help="Print JSON instead of Markdown.")
     parser.add_argument("--post", action="store_true", help="Post the comment to GitHub.")
+    parser.add_argument("--dry-run", action="store_true", help="Render without posting to GitHub.")
+    parser.add_argument("--approve-protected-path", action="store_true", help="Shortcut: SHA-bound owner approval for protected paths.")
+    parser.add_argument("--waive", default="", metavar="FINDING_ID", help="Shortcut: waive a blocking finding_id as owner.")
+    parser.add_argument("--head-sha", default="", help="Exact 40-char PR head commit SHA to bind this decision to.")
     parser.add_argument("--repo", default="", help="owner/repo for --post.")
+    parser.add_argument("--pr", type=int, default=0, help="Pull request number (alias for --issue).")
     parser.add_argument("--issue", type=int, default=0, help="Issue or PR number for --post.")
     parser.add_argument(
         "--token-env",
@@ -725,14 +799,59 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    record = DecisionRecord(
-        id=_compact(args.id),
-        scope=args.scope,
-        resolves=_compact(args.resolves),
-        by=args.by,
-        finding_id=_compact(args.finding_id),
-        ref=_compact(args.ref),
-    )
+    if args.pr < 0 or args.issue < 0 or (args.pr and args.issue and args.pr != args.issue):
+        print("error: --pr and --issue must be positive integers and must agree when both are set", file=sys.stderr)
+        return 1
+    if (args.dry_run and args.post) or (args.approve_protected_path and args.waive):
+        print("error: conflicting flags (--dry-run/--post or --approve-protected-path/--waive)", file=sys.stderr)
+        return 1
+    issue_number, token = args.pr or args.issue, os.environ.get(args.token_env, "").strip()
+    if args.post and not args.json and not token:
+        print(f"error: {args.token_env} is required with --post", file=sys.stderr)
+        return 1
+    try:
+        head_sha = _validate_head_sha(args.head_sha) if args.head_sha else ""
+        repo = _validate_repo_slug(args.repo) if args.repo else ""
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.approve_protected_path:
+        if args.finding_id or (args.scope is not None and args.scope != "topic") or (args.resolves and _compact(args.resolves).lower() != "protected_path") or args.by != "owner":
+            print("error: --approve-protected-path requires scope=topic, resolves=protected_path, by=owner, and no --finding-id", file=sys.stderr)
+            return 1
+        if not head_sha:
+            repo = repo or _detect_repo_slug()
+            if not issue_number or not repo:
+                print("error: --approve-protected-path requires --head-sha <40-hex> or a resolvable --pr and --repo", file=sys.stderr)
+                return 1
+            try:
+                head_sha = _fetch_pr_head_sha(repo, issue_number, token=token)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, urllib.error.URLError) as exc:
+                print(f"error: failed to resolve PR head SHA for --approve-protected-path: {exc}", file=sys.stderr)
+                return 1
+        decision_id = _compact(args.id) or (f"D-PROT-{issue_number}-{head_sha[:7]}" if issue_number else f"D-PROT-{head_sha[:7]}")
+        scope, resolves, finding_id, by, ref = "topic", "protected_path", "", "owner", _compact(args.ref) or head_sha
+    elif args.waive:
+        waive_id = _compact(args.waive)
+        if not waive_id or (args.finding_id and _compact(args.finding_id) != waive_id) or (args.scope is not None and args.scope != "finding"):
+            print("error: --waive requires a non-empty finding_id, scope=finding, and no conflicting --finding-id", file=sys.stderr)
+            return 1
+        if not head_sha and args.post:
+            repo = repo or _detect_repo_slug()
+            if not issue_number or not repo:
+                print("error: --repo and --pr/--issue are required to bind PR head SHA for --waive --post", file=sys.stderr)
+                return 1
+            try:
+                head_sha = _fetch_pr_head_sha(repo, issue_number, token=token)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, urllib.error.URLError) as exc:
+                print(f"error: failed to resolve PR head SHA for --waive: {exc}", file=sys.stderr)
+                return 1
+        fid_slug = re.sub(r"[^A-Za-z0-9._:-]+", "-", waive_id)[:12].strip("-") or "finding"
+        decision_id = _compact(args.id) or (f"D-WAIVE-{issue_number}-{fid_slug}" if issue_number else f"D-WAIVE-{fid_slug}")
+        scope, resolves, finding_id, by, ref = "finding", _compact(args.resolves), waive_id, args.by, _compact(args.ref) or head_sha
+    else:
+        decision_id, scope, resolves, finding_id, by, ref = _compact(args.id), args.scope or "finding", _compact(args.resolves), _compact(args.finding_id), args.by, _compact(args.ref) or head_sha
+    record = DecisionRecord(id=decision_id, scope=scope, resolves=resolves, by=by, finding_id=finding_id, ref=ref, head_sha=head_sha)
     if not record.id or (not record.resolves and not record.finding_id):
         print(
             "error: --id and either --resolves or --finding-id must be non-empty",
@@ -754,15 +873,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
     if args.post:
-        if not args.repo or not args.issue:
-            print("error: --repo and --issue are required with --post", file=sys.stderr)
+        post_repo = repo or _detect_repo_slug()
+        if not post_repo or not issue_number:
+            print("error: --repo and --pr/--issue are required with --post", file=sys.stderr)
             return 1
-        token = os.environ.get(args.token_env, "").strip()
         if not token:
             print(f"error: {args.token_env} is required with --post", file=sys.stderr)
             return 1
         try:
-            url = _post_issue_comment(args.repo, args.issue, body, token=token)
+            url = _post_issue_comment(post_repo, issue_number, body, token=token)
         except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
             print(f"error: failed to post decision comment: {exc}", file=sys.stderr)
             return 1

@@ -83,6 +83,7 @@ from . import migration as code_mower_migration
 from . import muse_cli_audit_pr
 from . import next_steps as code_mower_next_steps
 from . import package as code_mower_package
+from . import policy_profiles as code_mower_policy_profiles
 from . import preflight as code_mower_preflight
 from . import productivity_report as code_mower_productivity_report
 from . import prompts as code_mower_prompts
@@ -481,6 +482,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "devin-cli-audit": "Run a Devin CLI structured audit lane.",
     "doctor": "Check runtime, GitHub, providers, privacy, and cloud setup.",
     "gemini-cli": "Run a Gemini CLI structured audit lane.",
+    "gate": "Explain a PR's current gate verdict and 1-step unblock command.",
     "gate-health": "Alert when audit gate infrastructure stalls.",
     "github-app": "Run DB-free GitHub App polling/webhook reconciliation and profile checks.",
     "grok-build": "Run a Grok Build informational audit lane.",
@@ -496,6 +498,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "next-steps": "Print the recommended next actions after setup.",
     "package": "Build or inspect package extraction artifacts.",
     "plan": "Create local issue-derived planning artifacts.",
+    "policy": "Inspect the effective 6 control knobs from code-mower.yml.",
     "preflight": "Run local cross-vendor pre-flight audit (non-merge-authority).",
     "project-context": "Create editable local project-context doctrine docs.",
     "prompts": "Inspect prompt/lens customization artifacts.",
@@ -660,6 +663,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "devin-cli-audit": devin_cli_audit_pr.main,
     "doctor": code_mower_doctor.main,
     "gemini-cli": gemini_cli_audit_pr.main,
+    "gate": code_mower_policy_profiles.main_gate,
     "gate-health": code_mower_gate_health.main,
     "github-app": code_mower_github_app.main,
     "grok-build": grok_build_audit_pr.main,
@@ -675,6 +679,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "next-steps": code_mower_next_steps.main,
     "package": _package_main,
     "plan": code_mower_work_orders.plan_main,
+    "policy": code_mower_policy_profiles.main_policy,
     "preflight": code_mower_preflight.main,
     "project-context": code_mower_work_orders.project_context_main,
     "prompts": code_mower_prompts.main,
