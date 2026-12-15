@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 
+from code_mower import cli as code_mower_cli
 from code_mower import config as code_mower_config
 from code_mower import policy_profiles, preflight
 
@@ -257,6 +258,94 @@ class PolicyProfilesTests(unittest.TestCase):
             )
             self.assertEqual(rc_invalid, 2)
             self.assertEqual(json.loads(out_invalid)["error_code"], "INVALID_POLICY_PROFILE")
+
+    def test_policy_show_control_knobs_text_and_json_across_configs(self) -> None:
+        root_cfg = Path(__file__).resolve().parents[1] / "code-mower.yml"
+        out, err, out_j = StringIO(), StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = code_mower_cli.main(["policy", "show", "--config", str(root_cfg)])
+        self.assertEqual((rc, err.getvalue()), (0, ""))
+        self.assertLessEqual(len(out.getvalue().strip().splitlines()), 15)
+        self.assertIn("1. Profile:         team (default)", out.getvalue())
+        self.assertIn("merge_authority=codex, claude_audit | info=gitar", out.getvalue())
+        self.assertIn("builder_wip_cap=5", out.getvalue())
+        with redirect_stdout(out_j):
+            self.assertEqual(code_mower_cli.main(["policy", "show", "--config", str(root_cfg), "--json"]), 0)
+        data = json.loads(out_j.getvalue())
+        self.assertEqual((data["profile"]["name"], data["severities"]["blocking"], data["severities"]["p2_round_limit"], data["gate"]["publisher"], data["budgets"]["builder_wip_cap"], data["reviewer_lanes"]["merge_authority"], data["reviewer_lanes"]["informational"]), ("team", ["P0", "P1", "P2"], 6, "actions", 5, ["codex", "claude_audit"], ["gitar"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, yml, want in (
+                ("solo", "version: 1\naudit:\n  policy_profile: solo\n  budget_usd: '3.50'\n", ("solo", ["P0", "P1"], "actions")),
+                ("regulated", "version: 1\naudit:\n  policy_profile: regulated\n  p2_round_limit: 4\n  p2_limit_require_owner: true\n  protected_paths:\n    - security/\ngate:\n  publisher: cloud_app\nowner_surface:\n  owner_login: repo-owner\ndecisions:\n  authorities:\n    - triage-bot\nmerge_authority_excludes_author: false\n", ("regulated", ["P0", "P1", "P2"], "cloud_app")),
+            ):
+                p, buf = Path(tmp) / f"{name}.yml", StringIO()
+                p.write_text(yml, encoding="utf-8")
+                with redirect_stdout(buf):
+                    self.assertEqual(policy_profiles.main_policy(["show", "--config", str(p), "--json"]), 0)
+                v = json.loads(buf.getvalue())
+                self.assertEqual((v["profile"]["name"], v["severities"]["blocking"], v["gate"]["publisher"]), want)
+                self.assertLessEqual(len(policy_profiles.render_control_knobs_text(v).strip().splitlines()), 15)
+                if name == "solo":
+                    self.assertEqual((v["severities"]["critical_paths_blocking"], v["budgets"]["builder_wip_cap"]), (["P0", "P1", "P2"], 5))
+                    self.assertIn("critical_paths=P0, P1, P2", policy_profiles.render_control_knobs_text(v))
+                if name == "regulated":
+                    self.assertEqual((v["protected_paths"]["paths"], v["protected_paths"]["is_default"], v["gate"]["owner_login"], v["gate"]["decision_authorities"], v["reviewer_lanes"]["merge_authority_excludes_author"]), ([".github/workflows/", ".github/CODEOWNERS", "CODEOWNERS", ".code-mower/", "security/"], False, ["repo-owner"], ["repo-owner", "triage-bot"], False))
+            bad, err_b = Path(tmp) / "bad.yml", StringIO()
+            bad.write_text("audit:\n  policy_profile: bogus\n", encoding="utf-8")
+            with redirect_stderr(err_b):
+                self.assertEqual(policy_profiles.main_policy(["show", "--config", str(bad)]), 1)
+            self.assertIn("error:", err_b.getvalue())
+
+    def test_gate_explain_verdict_receipt_and_unblock_commands(self) -> None:
+        sha = "abcdef0123456789abcdef0123456789abcdef01"
+        with tempfile.TemporaryDirectory() as tmp:
+            prot_path, out, out_j, err_c = Path(tmp) / "prot.json", StringIO(), StringIO(), StringIO()
+            prot_path.write_text(json.dumps({"pr": 42, "repo": "acme/widget", "head_sha": sha, "verdict": "BLOCKED", "publisher": "cloud_app", "builder": "antigravity", "lanes": {"codex": "pass", "claude": {"verdict": "blocked", "p2": 2}}, "holds": ["protected_path_owner_approval_required"], "p2_round_limit": {"counted": 3, "limit": 6}, "ci_status": "pass"}), encoding="utf-8")
+            with redirect_stdout(out):
+                self.assertEqual(code_mower_cli.main(["gate", "explain", "--verdict-json", str(prot_path)]), 0)
+            lines = out.getvalue().strip().splitlines()
+            want_prot = f"code-mower decide --pr 42 --approve-protected-path --repo acme/widget --head-sha {sha} --post"
+            self.assertEqual((len(lines), "PR #42 (abcdef0) - BLOCKED [cloud_app]" in lines[0], "codex: pass, claude: blocked (2 P2), builder: antigravity" in lines[1], "protected_path_owner_approval_required | p2_round_limit: 3/6 | CI: pass" in lines[2], want_prot in lines[3]), (4, True, True, True, True))
+            with redirect_stdout(out_j):
+                self.assertEqual(code_mower_cli.main(["gate", "explain", "--verdict-json", str(prot_path), "--json"]), 0)
+            self.assertEqual(json.loads(out_j.getvalue())["unblock_command"], want_prot)
+            for bad_args in (["explain", "--pr", "99", "--verdict-json", str(prot_path)], ["explain", "--repo", "other/repo", "--verdict-json", str(prot_path)]):
+                err_c = StringIO()
+                with redirect_stderr(err_c):
+                    self.assertEqual(policy_profiles.main_gate(bad_args), 1)
+                self.assertIn("conflicts", err_c.getvalue())
+        blk_lines = policy_profiles.render_verdict_receipt(policy_profiles.build_verdict_receipt({"pr": 18, "repo": "acme/widget", "head_sha": sha, "verdict": "BLOCKED", "publisher": "actions", "labels": ["builder:codex", "claude-audit-blocked"], "blocking_findings": [{"finding_id": "claude:11111111111111111111"}], "ci_status": "pass"})).strip().splitlines()
+        self.assertEqual((len(blk_lines), "Fix blocking findings and push" in blk_lines[3], f"code-mower decide --pr 18 --waive claude:11111111111111111111 --repo acme/widget --head-sha {sha} --post" in blk_lines[4]), (5, True, True))
+        self.assertIn("Ready to merge", policy_profiles.render_verdict_receipt(policy_profiles.build_verdict_receipt({"pr": 19, "head_sha": sha, "state": "success", "publisher": "cloud_app", "labels": ["builder:antigravity", "codex-audit-done"], "ci_status": "pass"})))
+        # Regressions: PASS with fail/pending/unknown CI never recommends merge; P2 protected-path check-in != protected_path approval; non-audit hold gets hold remediation.
+        self.assertEqual(policy_profiles.build_verdict_receipt({"pr": 20, "head_sha": sha, "verdict": "PASS", "ci_status": "fail"})["unblock_command"], "Fix failing CI checks and push")
+        self.assertEqual(policy_profiles.build_verdict_receipt({"pr": 20, "head_sha": sha, "verdict": "PASS", "ci_status": "pending"})["unblock_command"], "Wait for pending CI checks to complete")
+        self.assertEqual(policy_profiles.build_verdict_receipt({"pr": 20, "head_sha": sha, "verdict": "PASS", "ci_status": "unknown"})["unblock_command"], "Verify required CI checks before merging")
+        self.assertEqual(policy_profiles.build_verdict_receipt({"pr": 21, "head_sha": sha, "state": "pending", "reasons": ["p2_round_limit_protected_path_owner_checkin"], "ci_status": "pass"})["unblock_command"], "Resolve gate hold(s): p2_round_limit_protected_path_owner_checkin")
+        self.assertNotIn("--approve-protected-path", policy_profiles.build_verdict_receipt({"pr": 21, "head_sha": sha, "state": "pending", "gate_description": "P2 cap 6/6 reached on protected path (.github/workflows/ci.yml); owner check-in required.", "ci_status": "pass"})["unblock_command"])
+        self.assertEqual(policy_profiles.build_verdict_receipt({"pr": 21, "head_sha": sha, "verdict": "BLOCKED", "holds": ["test_integrity_guard_triggered"], "ci_status": "pass"})["unblock_command"], "Resolve gate hold(s): test_integrity_guard_triggered")
+        self.assertRaises(ValueError, policy_profiles.build_verdict_receipt, {"pr": 22, "head_sha": "not-a-sha", "holds": ["protected_path_owner_approval_required"], "ci_status": "pass"})
+        self.assertNotIn("--approve-protected-path", policy_profiles.build_verdict_receipt({"pr": 22, "holds": ["protected_path_owner_approval_required"], "ci_status": "pass"})["unblock_command"])
+        # PASS gate never generates owner approval/waive commands; P3 advisory findings are never blockers.
+        pass_prot = policy_profiles.build_verdict_receipt({"pr": 23, "head_sha": sha, "verdict": "PASS", "gate_description": "Protected path approved by owner", "ci_status": "pass", "lanes": {"codex": {"verdict": "pass", "finding_ids": ["codex:99999999999999999999"]}}, "blocking_findings": [{"finding_id": "codex:88888888888888888888", "severity": "P3"}]})
+        self.assertEqual((pass_prot["unblock_command"], pass_prot["waive_command"], pass_prot["blocking_finding_ids"]), ("Ready to merge (code-mower/gate PASS)", "", []))
+        adv_only = policy_profiles.build_verdict_receipt({"pr": 24, "head_sha": sha, "lanes": {"codex": {"verdict": "pass", "finding_ids": ["codex:77777777777777777777"]}}, "blocking_findings": [{"finding_id": "codex:66666666666666666666", "severity": "P3"}], "ci_status": "pass"})
+        self.assertEqual((adv_only["verdict"], adv_only["blocking_finding_ids"], adv_only["waive_command"]), ("PENDING", [], ""))
+        # Live gh /statuses (with creator) + unrelated CI check containing "code-mower" is NOT ignored + timeout fails closed.
+        def fake_gh(ep: str) -> object:
+            if ep.endswith("/pulls/42"):
+                return {"head": {"sha": sha}, "labels": [{"name": "builder:antigravity"}, {"name": "codex-audit-done"}]}
+            if "/statuses" in ep:
+                return [[{"context": "code-mower/gate", "state": "success", "description": "ok", "creator": {"login": "code-mower-app[bot]"}}]]
+            return [{"check_runs": [{"name": "code-mower-smoke", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}]}]
+        live_out, err_to = StringIO(), StringIO()
+        with redirect_stdout(live_out):
+            self.assertEqual(policy_profiles.main_gate(["explain", "--pr", "42", "--repo", "acme/widget", "--json"], gh_runner=fake_gh), 0)
+        live = json.loads(live_out.getvalue())
+        self.assertEqual((live["publisher"], live["ci_status"], live["blocking_finding_ids"], live["unblock_command"]), ("cloud_app", "fail", [], "Fix failing CI checks and push"))
+        with redirect_stderr(err_to):
+            self.assertEqual(policy_profiles.main_gate(["explain", "--pr", "42", "--repo", "acme/widget"], gh_runner=lambda _ep: (_ for _ in ()).throw(subprocess.TimeoutExpired(["gh"], 20))), 1)
+        self.assertIn("error:", err_to.getvalue())
 
 
 if __name__ == "__main__":

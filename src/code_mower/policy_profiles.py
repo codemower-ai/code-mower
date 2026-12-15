@@ -6,8 +6,12 @@ import argparse
 import json
 import os
 import re
+import shlex
+import subprocess
+import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -425,3 +429,266 @@ def resolve_effective_profile_for_paths(
         effective = path_profile if effective is None else _strictest_profile(effective, path_profile)
     assert effective is not None
     return PathProfileResolution(effective, base_profile, tuple(matched_rules), reason=f"matched {len(matched_rules)} path rule(s)" if matched_rules else "default profile")
+
+
+_CONTROL_KNOBS_SCHEMA, _VERDICT_RECEIPT_SCHEMA = "code_mower.policyControlKnobs.v1", "code_mower.gateVerdictReceipt.v1"
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _seq_items(raw: Any) -> tuple[Any, ...]:
+    return tuple(raw) if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)) else ()
+
+
+def _clean_line(raw: Any) -> str:
+    return _CONTROL_CHARS_RE.sub("", str(raw or "").strip())
+
+
+def build_control_knobs_view(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Build the structured 6-control-knob effective policy view from a parsed `code-mower.yml`."""
+    if not isinstance(config, Mapping):
+        raise ValueError("config must be a mapping")
+    from . import audit_limits, config as cm_config, decisions as cm_decisions
+    from .github_app.reconciler import DEFAULT_PROTECTED_PATH_PREFIXES
+
+    raw_audit, raw_lanes, raw_owner = config.get("audit"), config.get("lanes"), config.get("owner_surface")
+    for name, val in (("audit", raw_audit), ("lanes", raw_lanes), ("owner_surface", raw_owner)):
+        if val is not None and not isinstance(val, Mapping):
+            raise ValueError(f"{name} must be a mapping")
+    excludes_author = config.get("merge_authority_excludes_author", True)
+    if not isinstance(excludes_author, bool):
+        raise ValueError("merge_authority_excludes_author must be true or false")
+    profile = policy_profile_from_config(config)
+    eff_blk = cm_config.effective_blocker_severities_from_config(config, include_path_escalations=False)
+    esc_blk = cm_config.effective_blocker_severities_from_config(config, include_path_escalations=True)
+    p2_cfg, limits = cm_config.p2_cap_config_from_config(config), audit_limits.audit_limits_from_config(config)
+    publisher = cm_config.gate_publisher_from_config(config)
+    eff_prot = tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *p2_cfg.protected_paths))) if publisher == "cloud_app" else p2_cfg.protected_paths
+    active = [(str(k), v) for k, v in (raw_lanes or {}).items() if isinstance(v, Mapping) and v.get("enabled_by_default", True) is not False]
+    raw_wip = raw_owner.get("builder_wip_cap") if isinstance(raw_owner, Mapping) else None
+    wip_cap = audit_limits.parse_positive_int(raw_wip, field_name="owner_surface.builder_wip_cap") if (raw_wip is not None and raw_wip != "") else 5
+    owners = list(cm_decisions._configured_owner_login(raw_owner.get("owner_login"))) if isinstance(raw_owner, Mapping) else []
+    return {
+        "schema": _CONTROL_KNOBS_SCHEMA,
+        "profile": {"name": profile.name, "explicit": isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit, "description": profile.description},
+        "severities": {"blocking": [s for s in VALID_SEVERITIES if s in eff_blk], "advisory": [s for s in VALID_SEVERITIES if s not in eff_blk], "critical_paths_blocking": [s for s in VALID_SEVERITIES if s in esc_blk], "p2_round_limit": p2_cfg.p2_round_limit, "p2_limit_require_owner": p2_cfg.p2_limit_require_owner},
+        "reviewer_lanes": {"merge_authority": [k for k, v in active if v.get("merge_authority") is True], "informational": [k for k, v in active if v.get("merge_authority") is not True and v.get("informational") is True], "merge_authority_excludes_author": excludes_author},
+        "gate": {"publisher": publisher, "owner_login": owners, "decision_authorities": list(cm_decisions.decision_authorities_from_config(config))},
+        "protected_paths": {"paths": list(eff_prot), "is_default": not (isinstance(raw_audit, Mapping) and "protected_paths" in raw_audit)},
+        "budgets": {"max_diff_bytes": limits.max_diff_bytes, "max_diff_hard_limit_bytes": limits.max_diff_hard_limit_bytes, "budget_usd": limits.budget_usd, "builder_wip_cap": wip_cap},
+    }
+
+
+def render_control_knobs_text(view: Mapping[str, Any]) -> str:
+    """Render a crisp <=15-line 6-control-knob summary from `build_control_knobs_view`."""
+    prof, sev, lanes, gate, prot, bud = view["profile"], view["severities"], view["reviewer_lanes"], view["gate"], view["protected_paths"], view["budgets"]
+    p2_lim = "off" if sev["p2_round_limit"] is None else str(sev["p2_round_limit"])
+    crit = sev.get("critical_paths_blocking") or []
+    crit_note = f" | critical_paths={', '.join(crit)}" if crit and crit != sev["blocking"] else ""
+    budget_txt = f"${bud['budget_usd']}" if bud.get("budget_usd") else "auto"
+    wip_txt = str(bud["builder_wip_cap"]) if bud.get("builder_wip_cap") is not None else "unset"
+    return "\n".join([
+        "Code Mower Policy - 6 Control Knobs",
+        f"1. Profile:         {prof['name']} ({'configured' if prof.get('explicit') else 'default'})",
+        f"2. Severities / P2: block={', '.join(sev['blocking'])} | advisory={', '.join(sev['advisory']) or 'none'}{crit_note} | p2_round_limit={p2_lim} (require_owner={str(bool(sev['p2_limit_require_owner'])).lower()})",
+        f"3. Reviewer lanes:  merge_authority={', '.join(lanes['merge_authority']) or 'none'} | info={', '.join(lanes['informational']) or 'none'} | exclude_author={str(bool(lanes['merge_authority_excludes_author'])).lower()}",
+        f"4. Gate publisher:  {gate['publisher']} | owner={', '.join(gate['owner_login']) or 'unset'} | authorities={', '.join(gate['decision_authorities']) or 'none'}",
+        f"5. Protected paths: {', '.join(prot['paths']) or 'none'}{' (default)' if prot.get('is_default') else ''}",
+        f"6. Size & budgets:  max_diff={bud['max_diff_bytes']}B (hard={bud['max_diff_hard_limit_bytes']}B) | budget_usd={budget_txt} | builder_wip_cap={wip_txt}",
+    ]) + "\n"
+
+
+def build_verdict_receipt(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a compact PR verdict receipt with an exact 1-step unblock command."""
+    if not isinstance(state, Mapping):
+        raise ValueError("verdict state must be a mapping")
+    raw_pr = state.get("pr", state.get("pr_number"))
+    if isinstance(raw_pr, bool) or not isinstance(raw_pr, int) or raw_pr < 1:
+        raise ValueError("pr must be a positive integer")
+    repo, head_sha = _clean_line(state.get("repo")), _clean_line(state.get("head_sha")).lower()
+    if head_sha and not _FULL_SHA_RE.fullmatch(head_sha):
+        raise ValueError("head_sha must be a 40-character hexadecimal commit SHA")
+    labels = [_clean_line(n) for it in _seq_items(state.get("labels")) if isinstance((n := it.get("name") if isinstance(it, Mapping) else it), str) and _clean_line(n)]
+    builder = _clean_line(state.get("builder")) or next((lbl.split(":", 1)[1].strip() for lbl in labels if lbl.lower().startswith("builder:") and lbl.split(":", 1)[1].strip()), "")
+    vmap = {"pass": "PASS", "success": "PASS", "blocked": "BLOCKED", "failure": "BLOCKED", "error": "BLOCKED", "pending": "PENDING"}
+    raw_v = next((c for key in ("verdict", "gate_state", "state") if (c := _clean_line(state.get(key)).lower()) in vmap), "")
+    blocker_sevs = {str(s).strip().upper() for s in _seq_items(state.get("blocker_severities")) if str(s or "").strip()} or {"P0", "P1", "P2"}
+    finding_ids: list[str] = []
+    for it in _seq_items(state.get("blocking_findings")):
+        if isinstance(it, Mapping):
+            sev = _clean_line(it.get("severity")).upper()
+            if it.get("blocking") is False or (sev and sev not in blocker_sevs) or (not sev and vmap.get(raw_v) == "PASS"):
+                continue
+            fid = _clean_line(it.get("finding_id"))
+        else:
+            if vmap.get(raw_v) == "PASS":
+                continue
+            fid = _clean_line(it)
+        if fid and fid not in finding_ids:
+            finding_ids.append(fid)
+    lanes_out: dict[str, str] = {}
+    if isinstance(raw_lanes := state.get("lanes"), Mapping):
+        for name, info in raw_lanes.items():
+            if isinstance(info, Mapping):
+                lv = _clean_line(info.get("verdict") or info.get("status") or "pending").lower()
+                cnts = [f"{info[k]} {k.upper()}" for k in ("p0", "p1", "p2") if type(info.get(k)) is int and info[k] > 0]
+                lanes_out[_clean_line(name)] = f"{lv} ({', '.join(cnts)})" if cnts else lv
+                if lv.startswith("blocked"):
+                    finding_ids.extend(f for raw_f in _seq_items(info.get("finding_ids")) if isinstance(raw_f, str) and (f := _clean_line(raw_f)) and f not in finding_ids)
+            else:
+                lanes_out[_clean_line(name)] = _clean_line(info).lower() or "pending"
+    else:
+        for lbl in labels:
+            for suf, st in (("-audit-blocked", "blocked"), ("-review-blocked", "blocked"), ("-audit-done", "pass"), ("-review-done", "pass")):
+                if lbl.lower().endswith(suf):
+                    lanes_out[lbl.lower()[: -len(suf)]] = st
+        for lbl in labels:
+            if (low := lbl.lower()).startswith("needs-") and low.endswith(("-audit", "-review")):
+                lanes_out.setdefault(low[6:].removesuffix("-audit").removesuffix("-review"), "pending")
+    holds = list(dict.fromkeys(s for key in ("holds", "reasons", "blockers") for h in _seq_items(state.get(key)) if (s := _clean_line(h))))
+    desc_low = _clean_line(state.get("gate_description") or state.get("description")).lower()
+    if vmap.get(raw_v) != "PASS" and "protected path" in desc_low and not any("protected_path" in h.lower() for h in holds):
+        holds.append("p2_round_limit_protected_path_owner_checkin" if ("p2 cap" in desc_low or "owner check-in" in desc_low) else "protected_path_owner_approval_required")
+    ci_status = _clean_line(state.get("ci_status") or "unknown").lower()
+    audit_blocked = any(v.startswith("blocked") for v in lanes_out.values()) or "audit_blocked" in holds or bool(finding_ids)
+    verdict = vmap[raw_v] if raw_v else ("BLOCKED" if (ci_status == "fail" or audit_blocked) else "PENDING")
+    raw_p2 = state.get("p2_round_limit")
+    p2_text = f"{raw_p2['counted']}/{raw_p2['limit']}" if isinstance(raw_p2, Mapping) and type(raw_p2.get("counted")) is int and type(raw_p2.get("limit")) is int else _clean_line(raw_p2)
+    tail = "".join([f" --repo {shlex.quote(repo)}" if repo else "", f" --head-sha {head_sha}" if head_sha else ""])
+    waive_cmd = ""
+    if ci_status == "fail" or "ci_failed" in holds:
+        unblock_cmd = "Fix failing CI checks and push"
+    elif verdict == "PASS":
+        unblock_cmd = f"Resolve gate hold(s): {', '.join(holds)}" if holds else ("Ready to merge (code-mower/gate PASS)" if ci_status == "pass" else ("Wait for pending CI checks to complete" if ci_status == "pending" else "Verify required CI checks before merging"))
+    elif any(h.lower() in {"protected_path_owner_approval_required", "protected_path_approval_required"} for h in holds):
+        unblock_cmd = f"code-mower decide --pr {raw_pr} --approve-protected-path{tail} --post" if head_sha else "Confirm exact PR head SHA before approving protected paths"
+    elif audit_blocked:
+        unblock_cmd = "Fix blocking findings and push"
+        waive_cmd = f"code-mower decide --pr {raw_pr} --waive {shlex.quote(finding_ids[0])}{tail} --post" if (finding_ids and head_sha) else (f"code-mower audit-findings --repo {shlex.quote(repo)} --pr {raw_pr}" if repo else "")
+    elif verdict == "BLOCKED":
+        unblock_cmd = f"Resolve gate hold(s): {', '.join(holds)}" if holds else "Inspect code-mower/gate status details and push a fix"
+    elif holds:
+        unblock_cmd = f"Resolve gate hold(s): {', '.join(holds)}"
+    else:
+        unblock_cmd = "Wait for pending CI and audit lanes to complete"
+    return {
+        "schema": _VERDICT_RECEIPT_SCHEMA, "pr": raw_pr, "repo": repo, "head_sha": head_sha,
+        "head_short": head_sha[:7] if head_sha else "unknown", "verdict": verdict, "publisher": _clean_line(state.get("publisher") or "unknown").lower() or "unknown",
+        "builder": builder, "lanes": lanes_out, "holds": holds, "p2_round_limit": p2_text, "ci_status": ci_status,
+        "blocking_finding_ids": finding_ids, "unblock_command": unblock_cmd, "waive_command": waive_cmd,
+    }
+
+
+def render_verdict_receipt(receipt: Mapping[str, Any]) -> str:
+    """Render a compact 4-5 line PR Verdict Receipt."""
+    lane_parts = [f"{k}: {v}" for k, v in (receipt.get("lanes") or {}).items()] + ([f"builder: {receipt['builder']}"] if receipt.get("builder") else [])
+    hold_parts = ([", ".join(receipt["holds"])] if receipt.get("holds") else []) + ([f"p2_round_limit: {receipt['p2_round_limit']}"] if receipt.get("p2_round_limit") else []) + [f"CI: {receipt.get('ci_status') or 'unknown'}"]
+    lines = [f"PR #{receipt['pr']} ({receipt['head_short']}) - {receipt['verdict']} [{receipt['publisher']}]", f"Lanes: {', '.join(lane_parts) or 'none'}", f"Holds: {' | '.join(hold_parts)}", f"Unblock: {receipt['unblock_command']}"]
+    if receipt.get("waive_command"):
+        lines.append(f"Waive:   {receipt['waive_command']}")
+    return "\n".join(lines) + "\n"
+
+
+def _run_gh_api_json(endpoint: str, *, paginate: bool = False) -> Any:
+    cmd = ["gh", "api", *(["--paginate", "--slurp"] if paginate else []), endpoint]
+    proc = subprocess.run(cmd, check=False, text=True, capture_output=True, timeout=20)
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh api {endpoint} failed: {proc.stderr.strip() or f'exit {proc.returncode}'}")
+    return json.loads(proc.stdout or "null")
+
+
+def _collect_paginated(payload: Any, key: str | None = None) -> list[Any]:
+    if key is None:
+        items = list(_seq_items(payload))
+        return [it for page in items for it in _seq_items(page)] if items and all(isinstance(p, list) for p in items) else items
+    if isinstance(payload, Mapping):
+        return list(_seq_items(payload.get(key)))
+    return [it for page in _seq_items(payload) if isinstance(page, Mapping) for it in _seq_items(page.get(key))]
+
+
+def _fetch_pr_gate_state(repo: str, pr: int, *, gh_runner: Callable[[str], Any] | None = None) -> dict[str, Any]:
+    from .github_app.reconciler import _is_internal_code_mower_check
+
+    call = (lambda ep, pag=False: _run_gh_api_json(ep, paginate=pag)) if gh_runner is None else (lambda ep, pag=False: gh_runner(ep))
+    pr_obj = call(f"repos/{repo}/pulls/{pr}")
+    if not isinstance(pr_obj, Mapping):
+        raise ValueError("unexpected GitHub PR payload")
+    head_sha = _clean_line(pr_obj["head"].get("sha") if isinstance(pr_obj.get("head"), Mapping) else "").lower()
+    labels = [_clean_line(n) for it in _seq_items(pr_obj.get("labels")) if isinstance((n := it.get("name") if isinstance(it, Mapping) else it), str) and _clean_line(n)]
+    raw_st = call(f"repos/{repo}/commits/{head_sha}/statuses?per_page=100", True) if head_sha else []
+    statuses = _collect_paginated(raw_st, "statuses") if isinstance(raw_st, Mapping) else _collect_paginated(raw_st)
+    gate_st = next((s for s in statuses if isinstance(s, Mapping) and str(s.get("context") or "").strip() == "code-mower/gate"), None) or {}
+    gate_state, gate_desc = _clean_line(gate_st.get("state") or "pending").lower(), _clean_line(gate_st.get("description"))
+    creator = _clean_line(gate_st["creator"].get("login") if isinstance(gate_st.get("creator"), Mapping) else "").lower()
+    publisher = "actions" if creator == "github-actions[bot]" else ("cloud_app" if "code-mower" in creator else "unknown")
+    ci_status, seen_ctx = "unknown", set()
+    for st in statuses:
+        ctx = str(st.get("context") or "").strip() if isinstance(st, Mapping) else ""
+        if not ctx or _is_internal_code_mower_check(ctx, is_check_run=False) or ctx in seen_ctx:
+            continue
+        seen_ctx.add(ctx)
+        sval = str(st.get("state") or "").lower()
+        ci_status = "fail" if sval in {"failure", "error"} else ("pending" if sval == "pending" and ci_status != "fail" else ("pass" if sval == "success" and ci_status == "unknown" else ci_status))
+    for run in (_collect_paginated(call(f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100", True), "check_runs") if head_sha else []):
+        if not isinstance(run, Mapping):
+            continue
+        app_slug = str(run["app"].get("slug") or "") if isinstance(run.get("app"), Mapping) else None
+        if _is_internal_code_mower_check(str(run.get("name") or ""), app_slug=app_slug, is_check_run=True):
+            continue
+        conc = str(run.get("conclusion") or "").lower()
+        ci_status = ("pending" if ci_status != "fail" else ci_status) if str(run.get("status") or "").lower() != "completed" else ("fail" if conc in {"failure", "timed_out", "cancelled", "action_required", "stale"} else ("pass" if conc == "success" and ci_status == "unknown" else ci_status))
+    return {"pr": pr, "repo": repo, "head_sha": head_sha, "gate_state": gate_state, "gate_description": gate_desc, "publisher": publisher, "labels": labels, "holds": [gate_desc] if (gate_desc and gate_state != "success") else [], "ci_status": ci_status, "blocking_findings": []}
+
+
+def main_policy(argv: Sequence[str] | None = None) -> int:
+    """Entrypoint for `code-mower policy show`."""
+    from . import config as cm_config
+
+    parser = argparse.ArgumentParser(prog="code-mower policy", description="Inspect effective Code Mower policy.")
+    show = parser.add_subparsers(dest="command", required=True).add_parser("show", help="Show the 6 effective control knobs from code-mower.yml.")
+    show.add_argument("--config", default="code-mower.yml"), show.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        view = build_control_knobs_view(cm_config.load_config(Path(args.config)))
+    except (cm_config.ConfigError, ValueError, TypeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(view, indent=2, sort_keys=True) if args.json else render_control_knobs_text(view), end="\n" if args.json else "")
+    return 0
+
+
+def main_gate(argv: Sequence[str] | None = None, *, gh_runner: Callable[[str], Any] | None = None) -> int:
+    """Entrypoint for `code-mower gate explain`."""
+    from . import decisions as cm_decisions
+
+    parser = argparse.ArgumentParser(prog="code-mower gate", description="Inspect PR gate verdict receipts.")
+    ex = parser.add_subparsers(dest="command", required=True).add_parser("explain", help="Print a compact 4-5 line PR Verdict Receipt and 1-step unblock command.")
+    ex.add_argument("--pr", type=int, default=0), ex.add_argument("--repo", default=""), ex.add_argument("--verdict-json", default=""), ex.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.verdict_json:
+            raw_obj = json.loads(Path(args.verdict_json).read_text(encoding="utf-8"))
+            if not isinstance(raw_obj, Mapping):
+                raise ValueError("--verdict-json must contain a JSON object")
+            state = dict(raw_obj)
+            if args.pr > 0:
+                if (existing_pr := state.get("pr", state.get("pr_number"))) is not None and existing_pr != args.pr:
+                    raise ValueError(f"--pr {args.pr} conflicts with verdict-json pr {existing_pr}")
+                state["pr"] = args.pr
+            if args.repo:
+                cli_repo = cm_decisions._validate_repo_slug(args.repo)
+                if (existing_repo := _clean_line(state.get("repo"))) and existing_repo.lower() != cli_repo.lower():
+                    raise ValueError(f"--repo {cli_repo} conflicts with verdict-json repo {existing_repo}")
+                state["repo"] = cli_repo
+        else:
+            if args.pr < 1:
+                raise ValueError("--pr must be a positive integer")
+            repo = cm_decisions._validate_repo_slug(args.repo) if args.repo else cm_decisions._detect_repo_slug()
+            if not repo:
+                raise ValueError("--repo is required when origin repository cannot be auto-detected")
+            state = _fetch_pr_gate_state(repo, args.pr, gh_runner=gh_runner)
+        receipt = build_verdict_receipt(state)
+    except (OSError, json.JSONDecodeError, RuntimeError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(receipt, indent=2, sort_keys=True) if args.json else render_verdict_receipt(receipt), end="\n" if args.json else "")
+    return 0
