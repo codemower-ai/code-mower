@@ -887,12 +887,17 @@ class ReadOnlyMcpExpandedToolsTests(unittest.TestCase):
             # Author exclusion: codex-authored PR excludes codex so claude PASS satisfies gate.
             ex = self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "builder": "codex"})["result"]["structuredContent"]
             self.assertEqual((ex["overall_verdict"], ex["excluded_lanes"], ex["passing_lanes"], ex["missing_lanes"]), ("PASS", ["codex"], ["claude"], []))
-            # Invalid config fails closed rather than returning PASS.
+            # Invalid config, mismatched repo, and context-required config fail closed.
             self.assertEqual(self._err_code(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "invalid.yml"}), "INVALID_CONFIG")
-            # Mismatched repo config and context-required config fail closed.
             self.assertEqual(self._err_code(server, "gate", {"repo": "other/repo", "pr": 42, "head_sha": HEAD, "config_path": "code-mower.yml"}), "INVALID_CONFIG")
             (ws / "ctx.yml").write_text(valid_cfg + "context:\n  schema: code_mower.contextPolicy.v1\n  connection: docs\n  policy_version: v1\n  required: true\n", encoding="utf-8")
             self.assertEqual(self._err_code(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "ctx.yml"}), "CONTEXT_BOUND_ARTIFACT")
+            # Active profile retains opt-in (enabled_by_default: false) merge-authority lane; author_lane drives builder exclusion.
+            (ws / "prof.yml").write_text(valid_cfg + "  muse_cli:\n    type: audit\n    driver: local_cli\n    provider: muse\n    author_lane: antigravity\n    merge_authority: true\n    enabled_by_default: false\n    labels:\n      needs: needs-muse-audit\n      done: muse-audit-done\n      blocked: muse-audit-blocked\n    token_env:\n      - GITHUB_TOKEN\nprofiles:\n  recommended:\n    description: opt-in profile\n    lanes:\n      - claude_audit\n      - muse_cli\n", encoding="utf-8")
+            opt_in = self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "prof.yml"})["result"]["structuredContent"]
+            self.assertEqual((opt_in["overall_verdict"], opt_in["passing_lanes"], opt_in["missing_lanes"]), ("PENDING", ["claude"], ["muse-cli"]))
+            opt_ex = self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "prof.yml", "builder": "antigravity"})["result"]["structuredContent"]
+            self.assertEqual((opt_ex["overall_verdict"], opt_ex["excluded_lanes"], opt_ex["passing_lanes"], opt_ex["missing_lanes"]), ("PASS", ["muse-cli"], ["claude"], []))
             _write_fixture_artifact(verdicts, lane_id="codex-audit", verdict="BLOCKED", findings=[{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 3, "title": "Blocker"}])
             blocked = self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "code-mower.yml"})["result"]["structuredContent"]
             self.assertEqual((blocked["overall_verdict"], blocked["blocking_lanes"], blocked["passing_lanes"]), ("BLOCKED", ["codex"], ["claude"]))
@@ -953,14 +958,13 @@ class ReadOnlyMcpExpandedToolsTests(unittest.TestCase):
             ws.mkdir()
             outside.mkdir()
             secret_cmd = "ghp_" + "S3cr3tT0k3nValu31234567890"
-            (ws / "code-mower.yml").write_text(f"version: 1\nlanes:\n  codex:\n    type: audit\n    driver: local_cli\n    provider: codex\n    provider_config:\n      command: {secret_cmd}\n", encoding="utf-8")
+            (ws / "code-mower.yml").write_text(f"version: 1\nlanes:\n  codex:\n    type: audit\n    driver: local_cli\n    provider: codex\n    merge_authority: true\n    provider_config:\n      command: {secret_cmd}\n  custom_lane:\n    type: audit\n    driver: local_cli\n    provider: claude\n    merge_authority: true\n    provider_config:\n      command: my-claude-bin\n", encoding="utf-8")
             server = mcp_server.ReadOnlyMcpServer(cache_root=missing_cache, workspace_dir=ws)
-            with patch.object(mcp_server.shutil, "which", lambda cmd: "/usr/bin/codex" if cmd in {"git", "codex"} else None):
+            with patch.object(mcp_server.shutil, "which", lambda cmd: f"/bin/{cmd}" if cmd in {"git", "my-claude-bin"} else None):
                 doc = self._call(server, "doctor", {})["result"]["structuredContent"]
             self.assertTrue(doc["read_only"])
-            self.assertEqual((doc["cli_version"], doc["config"]["present"]), (mcp_server.__version__, True))
+            self.assertEqual((doc["cli_version"], doc["config"]["present"], doc["providers"]["custom_lane"]["available"], doc["providers"]["codex"]["available"]), (mcp_server.__version__, True, True, False))
             self.assertFalse(missing_cache.exists())  # Strictly zero mutations.
-            # Missing required claude binary still yields warn even when codex+git are present.
             self.assertEqual(next(c["status"] for c in doc["checks"] if c["name"] == "provider_binaries"), "warn")
             dumped = json.dumps(doc)
             for forbidden in (str(ws), str(missing_cache), secret_cmd):

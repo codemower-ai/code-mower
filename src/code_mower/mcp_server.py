@@ -44,9 +44,7 @@ MCP_GATE_SCHEMA, MCP_CALIBRATION_SCHEMA, MCP_DOCTOR_SCHEMA = (
 )
 TOOL_NAME = "audit_verdict_get"
 MAX_REQUEST_LINE_BYTES, MAX_ARTIFACT_BYTES, MAX_SCAN_FILES, MAX_REL_PATH_CHARS = 64 * 1024, 1024 * 1024, 200, 256
-DEFAULT_PROVIDER_COMMANDS = ("codex", "claude")
-ALLOWED_PROVIDER_COMMANDS = frozenset({"codex", "claude", "devin", "gemini", "muse", "coderabbit", "gitar", "hermes", "antigravity"})
-DEFAULT_GATE_LANES = ("claude", "codex")
+DEFAULT_PROVIDER_COMMANDS, DEFAULT_GATE_LANES = ("codex", "claude"), ("claude", "codex")
 READ_ONLY_ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 
 REPO_SLUG_RE = re.compile(
@@ -635,11 +633,18 @@ def _load_contained_config(resolved_ws: Path, *, config_path: str | None = None)
         os.close(dir_fd)
 
 
+def _is_active_merge_lane(k: str, v: Mapping[str, Any], profile_lanes: set[str] | None) -> bool:
+    return v.get("merge_authority") is True and v.get("informational") is not True and (k in profile_lanes if profile_lanes is not None else v.get("enabled_by_default", True) is not False)
+
+
+def _lane_author_lane(k: str, v: Mapping[str, Any], canon: str | None = None) -> str:
+    return next((x.strip() for x in (v.get("author_lane"), v.get("trailer_lane"), v.get("provider"), k, canon) if isinstance(x, str) and x.strip()), canon or k)
+
+
 def gate_status(repo: str, pr: int, head_sha: str, *, config_path: str | None = None, builder: str | None = None, cache_root: Path | str | None = None, workspace_dir: Path | str | None = None) -> dict[str, Any]:
     """Read-only gate status & policy summary from local config and cached verdicts."""
     repo, pr, head_sha, _, _ = validate_verdict_lookup_args(repo=repo, pr=pr, head_sha=head_sha, lane="claude")
-    builder_canonical: str | None = None
-    builder_family: str | None = None
+    builder_canonical, builder_family = (None, None)
     if builder is not None:
         resolved_builder = vendor_families.resolve_vendor(builder)
         if resolved_builder is None:
@@ -652,7 +657,8 @@ def gate_status(repo: str, pr: int, head_sha: str, *, config_path: str | None = 
             if config_path is not None:
                 raise VerdictLookupError("INVALID_CONFIG", "config does not match requested repository")
             cfg, cfg_issue_count = None, 0
-    unmapped_required: list[str] = []
+    unmapped_required: list[tuple[str, str]] = []
+    lane_authors: dict[str, set[str]] = {}
     if cfg is not None:
         if cfg_issue_count:
             raise VerdictLookupError("INVALID_CONFIG", "config file failed validation")
@@ -663,35 +669,36 @@ def gate_status(repo: str, pr: int, head_sha: str, *, config_path: str | None = 
         if ctx_pol is not None and ctx_pol.get("required") is True:
             raise VerdictLookupError("CONTEXT_BOUND_ARTIFACT", "context-required repository requires the authorized context path")
         raw_lanes, profile_lanes = (cfg.get("lanes") if isinstance(cfg.get("lanes"), Mapping) else {}), _active_profile_lanes(cfg)
-        req_set_raw: set[str] = set()
         for k, v in raw_lanes.items():
-            if not (isinstance(k, str) and isinstance(v, Mapping) and v.get("merge_authority") is True and v.get("enabled_by_default", True) is not False):
-                continue
-            if profile_lanes is not None and k not in profile_lanes:
+            if not (isinstance(k, str) and isinstance(v, Mapping) and _is_active_merge_lane(k, v, profile_lanes)):
                 continue
             cand = next((x for x in (v.get("trailer_lane"), k, k.replace("_", "-"), v.get("provider")) if isinstance(x, str) and x in ALLOWED_LANES), None)
             if cand is not None:
-                req_set_raw.add(ALLOWED_LANES[cand][0])
+                canon = ALLOWED_LANES[cand][0]
+                lane_authors.setdefault(canon, set()).add(_lane_author_lane(k, v, canon))
             else:
-                unmapped_required.append(_sanitize_text(k, max_chars=48) or "unmapped-lane")
-        required_lanes = sorted(req_set_raw)
+                unmapped_required.append((_sanitize_text(k, max_chars=48) or "unmapped-lane", _lane_author_lane(k, v)))
+        required_lanes = sorted(lane_authors)
         try:
-            blockers = sorted(code_mower_config.effective_blocker_severities_from_config(cfg, include_path_escalations=False))
-            p2_limit = code_mower_config.p2_cap_config_from_config(cfg).p2_round_limit
+            blockers, p2_limit = sorted(code_mower_config.effective_blocker_severities_from_config(cfg, include_path_escalations=False)), code_mower_config.p2_cap_config_from_config(cfg).p2_round_limit
         except ValueError:
             raise VerdictLookupError("INVALID_CONFIG", "config audit policy failed validation") from None
         excludes_author = bool(cfg.get("merge_authority_excludes_author", True))
         policy: dict[str, Any] = {"config_loaded": True, "config_valid": True, "blocker_severities": blockers, "p2_round_limit": p2_limit, "merge_authority_excludes_author": excludes_author}
     else:
-        excludes_author = True
-        required_lanes, policy = list(DEFAULT_GATE_LANES), {"config_loaded": False, "config_valid": None, "blocker_severities": list(code_mower_config.DEFAULT_BLOCKER_SEVERITIES), "p2_round_limit": code_mower_config.DEFAULT_P2_ROUND_LIMIT, "merge_authority_excludes_author": True}
+        excludes_author, required_lanes = True, list(DEFAULT_GATE_LANES)
+        lane_authors = {c: {c} for c in required_lanes}
+        policy = {"config_loaded": False, "config_valid": None, "blocker_severities": list(code_mower_config.DEFAULT_BLOCKER_SEVERITIES), "p2_round_limit": code_mower_config.DEFAULT_P2_ROUND_LIMIT, "merge_authority_excludes_author": True}
     excluded_lanes: list[str] = []
-    if excludes_author and builder_family and builder_family != "human":
+    if excludes_author and builder is not None and builder_family != "human":
         kept: list[str] = []
         for canon in required_lanes:
-            (excluded_lanes if vendor_families.resolve_vendor_family(canon) == builder_family else kept).append(canon)
+            (excluded_lanes if all(vendor_families.same_vendor_family(builder, tok) for tok in lane_authors.get(canon, {canon})) else kept).append(canon)
         required_lanes = kept
-    req_set, lanes_out, blocking, passing, missing = set(required_lanes), {}, [], [], sorted(unmapped_required)
+        unmapped_names = sorted(name for name, auth in unmapped_required if not vendor_families.same_vendor_family(builder, auth))
+    else:
+        unmapped_names = sorted(name for name, _ in unmapped_required)
+    req_set, lanes_out, blocking, passing, missing = set(required_lanes), {}, [], [], unmapped_names
     for canon in sorted({c for c, _ in ALLOWED_LANES.values()}):
         res, is_req = audit_verdict_get(repo, pr, head_sha, canon, cache_root=cache_root), canon in req_set
         if not res["found"] and not is_req:
@@ -700,20 +707,9 @@ def gate_status(repo: str, pr: int, head_sha: str, *, config_path: str | None = 
         lanes_out[canon] = {"found": res["found"], "required": is_req, "verdict": verdict, "lane_id": res.get("lane_id") if res["found"] else None, "created_at": res.get("created_at") if res["found"] else None, "finding_count": res.get("finding_count", 0) if res["found"] else 0}
         if is_req:
             v_low = verdict.lower()
-            if not res["found"]:
-                missing.append(canon)
-            elif v_low in AUDIT_PASS_VERDICT_VALUES:
-                passing.append(canon)
-            elif v_low in AUDIT_BLOCKED_VERDICT_VALUES:
-                blocking.append(canon)
-            else:
-                missing.append(canon)
-    unverified_single_family = (
-        excludes_author
-        and builder_family is None
-        and len({vendor_families.resolve_vendor_family(c) or c for c in required_lanes}) < 2
-    )
-    overall = "BLOCKED" if blocking else ("PENDING" if (missing or not required_lanes or unverified_single_family) else "PASS")
+            (missing if not res["found"] else passing if v_low in AUDIT_PASS_VERDICT_VALUES else blocking if v_low in AUDIT_BLOCKED_VERDICT_VALUES else missing).append(canon)
+    eff_families = {vendor_families.resolve_vendor_family(tok) or tok for c in required_lanes for tok in lane_authors.get(c, {c})}
+    overall = "BLOCKED" if blocking else ("PENDING" if (missing or not required_lanes or (excludes_author and builder_family is None and len(eff_families) < 2)) else "PASS")
     return {"schema": MCP_GATE_SCHEMA, "read_only": True, "repo": repo, "pr": pr, "head_sha": head_sha, "builder": builder_canonical, "excluded_lanes": excluded_lanes, "lanes": lanes_out, "overall_verdict": overall, "blocking_lanes": blocking, "passing_lanes": passing, "missing_lanes": missing, "policy": policy}
 
 
@@ -793,13 +789,16 @@ def _open_doctor_cwd_fd(cwd: Any, *, workspace_dir: Path | str | None) -> int:
     return _open_contained_dir_fd(root, segs, label="cwd", missing_code="INVALID_INPUT")
 
 
+def _probe_safe_command(cmd: Any) -> bool:
+    return bool(isinstance(cmd, str) and cmd and cmd not in {".", ".."} and not any(c in cmd for c in ("/", "\\", "\x00")) and not any(c.isspace() for c in cmd) and shutil.which(cmd) is not None)
+
+
 def doctor_summary(*, cwd: str | None = None, cache_root: Path | str | None = None, workspace_dir: Path | str | None = None) -> dict[str, Any]:
     """Read-only local environment, config, verdict cache, and provider readiness summary."""
     cwd_fd = _open_doctor_cwd_fd(cwd, workspace_dir=workspace_dir)
     try:
-        resolved_cache = _resolve_cache_root(cache_root)
-        checks = [{"name": "cli_version", "status": "pass", "detail": f"code-mower {__version__}"}]
-        cfg_present, cfg_valid, cfg_issue_count, configured_lanes, commands, req_cmds = False, None, 0, [], list(DEFAULT_PROVIDER_COMMANDS), []
+        resolved_cache, checks = _resolve_cache_root(cache_root), [{"name": "cli_version", "status": "pass", "detail": f"code-mower {__version__}"}]
+        cfg_present, cfg_valid, cfg_issue_count, configured_lanes, providers, req_keys = False, None, 0, [], {}, []
         try:
             cfg, issue_count = _load_config_from_dir_fd(cwd_fd, optional=True)
         except VerdictLookupError as exc:
@@ -811,27 +810,29 @@ def doctor_summary(*, cwd: str | None = None, cache_root: Path | str | None = No
             if cfg is None:
                 checks.append({"name": "config", "status": "warn", "detail": "code-mower.yml not found"})
             else:
-                cfg_present, cfg_issue_count, cfg_valid = True, issue_count, issue_count == 0
-                profile_lanes = _active_profile_lanes(cfg)
+                cfg_present, cfg_issue_count, cfg_valid, profile_lanes = True, issue_count, issue_count == 0, _active_profile_lanes(cfg)
                 for k, v in sorted((cfg.get("lanes") if isinstance(cfg.get("lanes"), Mapping) else {}).items()):
                     if isinstance(k, str) and isinstance(v, Mapping):
-                        configured_lanes.append(_sanitize_text(k, max_chars=48))
-                        cmd = v.get("provider_config", {}).get("command") if isinstance(v.get("provider_config"), Mapping) else None
-                        if isinstance(cmd, str) and cmd in ALLOWED_PROVIDER_COMMANDS:
-                            if cmd not in commands:
-                                commands.append(cmd)
-                            if v.get("merge_authority") is True and v.get("enabled_by_default", True) is not False and (profile_lanes is None or k in profile_lanes) and cmd not in req_cmds:
-                                req_cmds.append(cmd)
+                        safe_k = _sanitize_text(k, max_chars=48) or "lane"
+                        configured_lanes.append(safe_k)
+                        if v.get("driver") == "local_cli":
+                            pcfg = v.get("provider_config")
+                            raw_cmd = pcfg.get("command") if isinstance(pcfg, Mapping) and isinstance(pcfg.get("command"), str) and pcfg.get("command") else v.get("provider")
+                            providers[safe_k] = {"available": _probe_safe_command(raw_cmd)}
+                            if _is_active_merge_lane(k, v, profile_lanes) and safe_k not in req_keys:
+                                req_keys.append(safe_k)
                 checks.append({"name": "config", "status": "pass" if cfg_valid else "fail", "detail": "code-mower.yml is valid" if cfg_valid else f"code-mower.yml has {cfg_issue_count} validation issue(s)"})
     finally:
         os.close(cwd_fd)
     cache_exists, cache_is_dir = resolved_cache.exists(), resolved_cache.exists() and resolved_cache.is_dir()
     cache_readable = cache_is_dir and os.access(resolved_cache, os.R_OK)
     checks.append({"name": "verdict_cache", "status": "pass" if cache_readable else ("warn" if not cache_exists else "fail"), "detail": "verdict cache directory is readable" if cache_readable else ("verdict cache directory does not exist yet" if not cache_exists else "verdict cache path is not a readable directory")})
-    providers = {cmd: {"available": shutil.which(cmd) is not None} for cmd in commands}
-    expected_cmds = req_cmds if req_cmds else list(DEFAULT_PROVIDER_COMMANDS)
-    avail_req = sum(1 for cmd in expected_cmds if providers.get(cmd, {}).get("available"))
-    checks.append({"name": "provider_binaries", "status": "pass" if (expected_cmds and avail_req == len(expected_cmds)) else "warn", "detail": f"{avail_req}/{len(expected_cmds)} required reviewer provider binaries available on PATH"})
+    if not providers and not cfg_present:
+        providers, expected_keys = {cmd: {"available": _probe_safe_command(cmd)} for cmd in DEFAULT_PROVIDER_COMMANDS}, list(DEFAULT_PROVIDER_COMMANDS)
+    else:
+        expected_keys = req_keys if req_keys else list(providers)
+    avail_req = sum(1 for k in expected_keys if providers.get(k, {}).get("available"))
+    checks.append({"name": "provider_binaries", "status": "pass" if (not expected_keys or avail_req == len(expected_keys)) else "warn", "detail": f"{avail_req}/{len(expected_keys)} required reviewer provider binaries available on PATH"})
     statuses = {c["status"] for c in checks}
     return {"schema": MCP_DOCTOR_SCHEMA, "read_only": True, "cli_version": __version__, "status": "fail" if "fail" in statuses else ("warn" if "warn" in statuses else "pass"), "checks": checks, "config": {"present": cfg_present, "valid": cfg_valid, "issue_count": cfg_issue_count, "lanes": configured_lanes}, "verdict_cache": {"exists": cache_exists, "is_dir": cache_is_dir, "readable": cache_readable}, "providers": providers}
 
