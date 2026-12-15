@@ -193,12 +193,13 @@ def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_err
     if len(shas_seen) > 1 and not mismatches: mismatches.append("conflicting commit SHA pins across files")  # noqa: E701
     detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": safe_pins, "mismatches": mismatches}
     return DoctorCheck(cname, STATUS_FAIL, f"version/pin drift vs v{target_ver}: {', '.join(mismatches)}", detail=detail, remediation="Run `code-mower upgrade` in this repository to align pins.") if mismatches else (DoctorCheck(cname, STATUS_WARN, f"SHA pin unverified (target commit SHA unknown): {', '.join(unverified)}", detail=detail) if unverified else DoctorCheck(cname, STATUS_PASS, f"pins match v{target_ver}", detail=detail))
-_JS_REGEX_PREV = frozenset({("punct", "="), ("punct", ":"), ("punct", ","), ("punct", ";"), ("punct", "{"), ("punct", "("), ("punct", "["), ("ident", "return"), ("ident", "case"), ("ident", "typeof"), ("ident", "void"), ("ident", "in"), ("ident", "of"), ("ident", "yield"), ("ident", "await")})
+_JS_REGEX_PREV = frozenset({("punct", "="), ("punct", ":"), ("punct", ","), ("punct", ";"), ("punct", "{"), ("punct", "("), ("punct", "["), ("ctrl_rparen", ")"), ("ident", "return"), ("ident", "case"), ("ident", "default"), ("ident", "else"), ("ident", "do"), ("ident", "throw"), ("ident", "new"), ("ident", "delete"), ("ident", "typeof"), ("ident", "void"), ("ident", "in"), ("ident", "instanceof"), ("ident", "of"), ("ident", "yield"), ("ident", "await")})
+_JS_CTRL_PAREN_KW = frozenset({"if", "while", "for", "with"})
 
 
 def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    tokens, i, n = [], 0, len(text)
+    tokens, paren_ctrl, i, n = [], [], 0, len(text)
     while i < n:
         ch = text[i]
         if ch.isspace(): i += 1  # noqa: E701
@@ -206,10 +207,12 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
         elif ch == "/" and i + 1 < n and text[i + 1] == "*":
             if (end := text.find("*/", i + 2)) == -1: return None  # noqa: E701
             i = end + 2
-        elif ch == "/" and (not tokens or tokens[-1][0] == "other" or tokens[-1] in _JS_REGEX_PREV):
+        elif ch == "/" and (not tokens or tokens[-1][0] == "op" or tokens[-1] in _JS_REGEX_PREV):
             j, in_cls = i + 1, False
             while j < n:
-                if text[j] == "\\": j += 2  # noqa: E701
+                if text[j] == "\\":
+                    if j + 1 >= n or text[j + 1] == "\n": return None  # noqa: E701
+                    j += 2
                 elif text[j] == "\n": return None  # noqa: E701
                 elif text[j] == "[" and not in_cls: in_cls, j = True, j + 1  # noqa: E701
                 elif text[j] == "]" and in_cls: in_cls, j = False, j + 1  # noqa: E701
@@ -225,7 +228,7 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
             while j < n:
                 if text[j] == "\\": j += 2  # noqa: E701
                 elif text[j] == ch: break  # noqa: E701
-                elif ch != "`" and text[j] in {"\r", "\n"}: return None  # noqa: E701
+                elif ch != "`" and text[j] == "\n": return None  # noqa: E701
                 else: j += 1  # noqa: E701
             if j >= n: return None  # noqa: E701
             tokens.append(("template" if ch == "`" else "string", text[i : j + 1]))
@@ -240,8 +243,20 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
             while j < n and (text[j].isalnum() or text[j] in {"_", "$"}): j += 1  # noqa: E701
             tokens.append(("ident", text[i:j]))
             i = j
+        elif ch in {"+", "-"} and i + 1 < n and text[i + 1] == ch:
+            prev = tokens[-1] if tokens else ("", "")
+            is_val = prev[0] in {"number", "string", "template", "regex"} or prev in {("punct", ")"), ("punct", "]")} or (prev[0] == "ident" and prev not in _JS_REGEX_PREV)
+            tokens.append(("postfix" if is_val else "op", ch + ch))
+            i += 2
+        elif ch == "(":
+            paren_ctrl.append(bool(tokens) and tokens[-1][0] == "ident" and tokens[-1][1] in _JS_CTRL_PAREN_KW)
+            tokens.append(("punct", "("))
+            i += 1
+        elif ch == ")":
+            tokens.append(("ctrl_rparen" if (paren_ctrl and paren_ctrl.pop()) else "punct", ")"))
+            i += 1
         else:
-            tokens.append(("punct" if ch in "=:,;{}()[]." else "other", ch))
+            tokens.append(("punct" if ch in "=:,;{}[]." else "op", ch))
             i += 1
     return tokens
 
