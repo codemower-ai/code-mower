@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from code_mower import cli as code_mower_cli, config as cm_config, policy_profiles, policy_spec
+from code_mower.github_app import policy_parity
 
 
 def _run_policy(argv: list[str]) -> tuple[int, str, str]:
@@ -34,7 +35,10 @@ class PolicySpecTests(unittest.TestCase):
             view = policy_profiles.build_control_knobs_view(compiled)
             self.assertEqual((view["profile"]["name"], view["reviewer_lanes"]["merge_authority"], view["reviewer_lanes"]["merge_authority_excludes_author"], view["gate"]["publisher"], view["budgets"]["max_pr_lines_advisory"]), (preset, lanes, True, want_pub, want_lines))
             self.assertIn(f"max_pr_lines={want_lines} (advisory)", policy_profiles.render_control_knobs_text(view))
+            parsed_proj = policy_parity.parse_repo_policy_projection(policy_spec.export_cloud_gate_projection(spec))
+            self.assertEqual((parsed_proj.policy_error, parsed_proj.gate_publisher, parsed_proj.p2_limit_require_owner), (None, want_pub, want_owner))
         self.assertEqual(policy_spec.parse_policy_spec({"version": 2, "preset": "solo", "blocking": {"severities": ["P0", "P1", "P2"]}}).blocking_severities, ("P0", "P1", "P2"))
+        self.assertTrue({"null", "true", "false"}.issubset(policy_spec.load_policy_spec_text(policy_spec.render_policy_yml("team", protected_paths=["null", "true", "false"])).protected_paths))
 
     def test_protected_paths_non_weakening_invariant(self) -> None:
         empty_team = policy_spec.parse_policy_spec({"version": 2, "preset": "team", "protected_paths": []})
@@ -104,6 +108,7 @@ class PolicySpecTests(unittest.TestCase):
                 cm_config.load_repo_config(root)
             solo_yml = policy_spec.render_policy_yml("solo")
             self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a: (f"100644 blob 11111111 {len(solo_yml)}\t.code-mower/policy.yml" if a[0] == "ls-tree" else solo_yml)), (frozenset({"P0", "P1"}), "solo"))
+            self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a: (f"100644 blob 11111111 {len(solo_yml)}\tcode-mower.yml" if a[0] == "ls-tree" else solo_yml)), (frozenset({"P0", "P1"}), "solo"))
 
     def test_translate_existing_governance_codeowners_and_claude_approvals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,8 +142,9 @@ class PolicySpecTests(unittest.TestCase):
             p2.write_text(policy_spec.render_policy_yml("regulated", protected_paths=["payments/"]), encoding="utf-8")
             (root / "CODEOWNERS").write_text("/payments/ @org/secops\n", encoding="utf-8")
             rc_show, out_show, err_show = _run_policy(["show", "--repo-root", str(root), "--json"])
-            shown = json.loads(out_show)
-            self.assertEqual((rc_show, err_show, shown["profile"]["name"], shown["gate"]["publisher"], "payments/" in shown["protected_paths"]["paths"]), (0, "", "regulated", "cloud_app", True))
+            rc_proj, out_proj, err_proj = _run_policy(["show", "--repo-root", str(root), "--cloud-projection"])
+            shown, proj_parsed = json.loads(out_show), policy_parity.parse_repo_policy_projection(json.loads(out_proj))
+            self.assertEqual((rc_show, err_show, rc_proj, err_proj, proj_parsed.policy_error, proj_parsed.gate_publisher, shown["profile"]["name"], "payments/" in shown["protected_paths"]["paths"]), (0, "", 0, "", None, "cloud_app", "regulated", True))
             rc_val, out_val, err_val = _run_policy(["validate", "--repo-root", str(root), "--json"])
             rc_tr, out_tr, err_tr = _run_policy(["preview-translate", "--repo-root", str(root), "--json"])
             self.assertEqual((rc_val, err_val, json.loads(out_val)["ok"], json.loads(out_val)["format"], rc_tr, err_tr, json.loads(out_tr)["merge_authority_excludes_author"], "payments/" in json.loads(out_tr)["discovered_protected_paths"]), (0, "", True, "policy_v2", 0, "", True, True))

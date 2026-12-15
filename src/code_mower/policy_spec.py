@@ -204,6 +204,12 @@ def compile_policy_spec_to_config(spec_or_mapping: PolicySpec | Mapping[str, Any
     }
 
 
+def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]) -> dict[str, Any]:
+    """Export a zero-content-read JSON projection consumed by Hosted Cloud Gate (`parse_repo_policy_projection`)."""
+    spec = spec_or_mapping if isinstance(spec_or_mapping, PolicySpec) else parse_policy_spec(spec_or_mapping)
+    return {"p2_round_limit": None if "P2" not in spec.blocking_severities else spec.p2_round_limit, "p2_limit_require_owner": spec.preset == "regulated", "protected_paths": list(spec.protected_paths), "decision_authorities": [], "owner_logins": [], "gate_publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"}
+
+
 def render_policy_yml(
     preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None,
     p2_round_limit: int | None = cm_config.DEFAULT_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES,
@@ -221,7 +227,7 @@ def render_policy_yml(
     return "\n".join([
         f"version: {spec.version}", f"preset: {spec.preset}", "blocking:", f"  severities: [{', '.join(spec.blocking_severities)}]",
         f"  p2_round_limit: {'null' if spec.p2_round_limit is None else spec.p2_round_limit}", f"lanes: [{', '.join(spec.lanes)}]", f"gate_publisher: {spec.gate_publisher}",
-        *(["protected_paths:", *(f"  - {p}" for p in custom)] if custom else ["protected_paths: []"]),
+        *(["protected_paths:", *(f'  - "{p}"' for p in custom)] if custom else ["protected_paths: []"]),
         "budgets:", f"  max_diff_bytes: {spec.max_diff_bytes}", f"  max_pr_lines: {spec.max_pr_lines}",
         *([f'  max_budget_usd: "{spec.max_budget_usd}"'] if spec.max_budget_usd else []),
     ]) + "\n"
@@ -239,27 +245,20 @@ def _normalize_gov_pattern(raw_pattern: str, *, allow_unanchored: bool) -> tuple
 
 
 def _extract_claude_approvals(text: str, paths: list[str], approvers: list[str], unmapped: list[dict[str, str]]) -> None:
-    if not isinstance(parsed := _parse_strict_yaml(text, label=CLAUDE_APPROVALS_PATH), Mapping):
-        raise PolicySpecError(f"{CLAUDE_APPROVALS_PATH}: top-level document must be a mapping")
-
+    if not isinstance(parsed := _parse_strict_yaml(text, label=CLAUDE_APPROVALS_PATH), Mapping): raise PolicySpecError(f"{CLAUDE_APPROVALS_PATH}: top-level document must be a mapping")  # noqa: E701
     def _scan(obj: Mapping[str, Any], allowed: frozenset[str], prefix: str = "") -> None:
         unmapped.extend({"source": CLAUDE_APPROVALS_PATH, "pattern": f"{prefix}{k}", "reason": "unsupported .claude/approvals.yml key not translated"} for k in sorted(set(obj) - allowed))
         for is_path, keys in ((True, ("path", "paths", "protected_paths")), (False, ("approvers", "owners", "reviewers"))):
             for key in keys:
-                if (val := obj.get(key)) is None:
-                    continue
+                if (val := obj.get(key)) is None: continue  # noqa: E701
                 seq = (val,) if isinstance(val, str) else (val if isinstance(val, list) else None)
-                if seq is None or any(not isinstance(it, str) or not it.strip() for it in seq):
-                    raise PolicySpecError(f"{CLAUDE_APPROVALS_PATH}: {prefix}{key} must be a non-empty string or list of strings")
+                if seq is None or any(not isinstance(it, str) or not it.strip() for it in seq): raise PolicySpecError(f"{CLAUDE_APPROVALS_PATH}: {prefix}{key} must be a non-empty string or list of strings")  # noqa: E701
                 for tok in (it.strip() for it in seq):
                     if is_path:
                         norm, reason = _normalize_gov_pattern(tok, allow_unanchored=True)
                         paths.append(norm) if norm is not None else unmapped.append({"source": CLAUDE_APPROVALS_PATH, "pattern": tok, "reason": reason})
-                    elif _EMAIL_OWNER_RE.fullmatch(tok) or _APPROVER_PLAIN_RE.fullmatch(tok):
-                        approvers.append(tok if ("@" in tok) else f"@{tok}")
-                    else:
-                        raise PolicySpecError(f"{CLAUDE_APPROVALS_PATH}: invalid approver {tok!r} in {prefix}{key}")
-
+                    elif _EMAIL_OWNER_RE.fullmatch(tok) or _APPROVER_PLAIN_RE.fullmatch(tok): approvers.append(tok if ("@" in tok) else f"@{tok}")  # noqa: E701
+                    else: raise PolicySpecError(f"{CLAUDE_APPROVALS_PATH}: invalid approver {tok!r} in {prefix}{key}")  # noqa: E701
     _scan(parsed, _CLAUDE_TOP_KEYS)
     if (rules := parsed.get("rules")) is not None:
         if not isinstance(rules, list) or any(not isinstance(r, Mapping) for r in rules): raise PolicySpecError(f"{CLAUDE_APPROVALS_PATH}: rules must be a list of mappings")  # noqa: E701
@@ -268,37 +267,25 @@ def _extract_claude_approvals(text: str, paths: list[str], approvers: list[str],
 
 def translate_existing_governance(repo_root: Path | str) -> dict[str, Any]:
     """Preview translation of active `CODEOWNERS` and `.claude/approvals.yml` into `.code-mower/policy.yml`."""
-    if not (root := Path(repo_root)).is_dir():
-        raise PolicySpecError(f"repository root does not exist or is not a directory: {root}")
+    if not (root := Path(repo_root)).is_dir(): raise PolicySpecError(f"repository root does not exist or is not a directory: {root}")  # noqa: E701
     sources, inactive_co, raw_paths, raw_approvers, unmapped, active_co = [], [], [], [], [], None
     for rel in CODEOWNERS_CANDIDATES:
-        if not (cand := root / rel).exists() and not cand.is_symlink():
-            continue
-        if active_co is not None:
-            inactive_co.append(rel)
-            continue
+        if not (cand := root / rel).exists() and not cand.is_symlink(): continue  # noqa: E701
+        if active_co is not None: inactive_co.append(rel); continue  # noqa: E701, E702
         active_co = rel; sources.append(rel)  # noqa: E702
         for raw_line in _read_bounded_file(cand, label=rel, repo_root=root).splitlines():
-            if not (stripped := raw_line.strip()) or stripped.startswith("#") or not (tokens := _INLINE_COMMENT_RE.split(stripped, maxsplit=1)[0].strip().split()):
-                continue
-            if len(tokens) < 2:
-                unmapped.append({"source": rel, "pattern": tokens[0], "reason": "no owners assigned (unassigns ownership in CODEOWNERS)"})
-                continue
+            if not (stripped := raw_line.strip()) or stripped.startswith("#") or not (tokens := _INLINE_COMMENT_RE.split(stripped, maxsplit=1)[0].strip().split()): continue  # noqa: E701
+            if len(tokens) < 2: unmapped.append({"source": rel, "pattern": tokens[0], "reason": "no owners assigned (unassigns ownership in CODEOWNERS)"}); continue  # noqa: E701, E702
             norm, reason = _normalize_gov_pattern(tokens[0], allow_unanchored=False)
             raw_paths.append(norm) if norm is not None else unmapped.append({"source": rel, "pattern": tokens[0], "reason": reason})
-            for tok in tokens[1:]:
-                raw_approvers.append(tok) if (_OWNER_TOKEN_RE.fullmatch(tok) or _EMAIL_OWNER_RE.fullmatch(tok)) else unmapped.append({"source": rel, "pattern": tok, "reason": "unrecognized CODEOWNERS owner token"})
+            for tok in tokens[1:]: raw_approvers.append(tok) if (_OWNER_TOKEN_RE.fullmatch(tok) or _EMAIL_OWNER_RE.fullmatch(tok)) else unmapped.append({"source": rel, "pattern": tok, "reason": "unrecognized CODEOWNERS owner token"})  # noqa: E701
     if (approvals_path := root / CLAUDE_APPROVALS_PATH).exists() or approvals_path.is_symlink():
         sources.append(CLAUDE_APPROVALS_PATH)
         _extract_claude_approvals(_read_bounded_file(approvals_path, label=CLAUDE_APPROVALS_PATH, repo_root=root), raw_paths, raw_approvers, unmapped)
     paths, approvers = list(_dedupe_ci(raw_paths)), list(_dedupe_ci(raw_approvers))
     suggested_yml = render_policy_yml(preset=policy_profiles.DEFAULT_POLICY_PROFILE, protected_paths=paths)
     notes = [_AUTHOR_EXCLUSION_NOTICE, *([f"Ignored inactive CODEOWNERS file(s) {', '.join(inactive_co)} (GitHub uses only {active_co})."] if inactive_co else []), *(["Human CODEOWNERS/approvers govern owner overrides and protected-path approval; automated merge-authority review runs on independent cross-vendor AI lanes."] if approvers else [])]
-    return {
-        "schema": TRANSLATE_PREVIEW_SCHEMA, "sources": sources, "discovered_protected_paths": paths, "effective_protected_paths": list(_dedupe_ci((*_baseline_protected_paths(policy_profiles.DEFAULT_POLICY_PROFILE), *paths))),
-        "discovered_approvers": approvers, "unmapped_patterns": unmapped, "merge_authority_excludes_author": True, "semantic_differences": notes,
-        "suggested_spec": load_policy_spec_text(suggested_yml).to_dict(), "suggested_policy_yml": suggested_yml,
-    }
+    return {"schema": TRANSLATE_PREVIEW_SCHEMA, "sources": sources, "discovered_protected_paths": paths, "effective_protected_paths": list(_dedupe_ci((*_baseline_protected_paths(policy_profiles.DEFAULT_POLICY_PROFILE), *paths))), "discovered_approvers": approvers, "unmapped_patterns": unmapped, "merge_authority_excludes_author": True, "semantic_differences": notes, "suggested_spec": load_policy_spec_text(suggested_yml).to_dict(), "suggested_policy_yml": suggested_yml}
 
 
 def render_translate_preview_text(preview: Mapping[str, Any]) -> str:

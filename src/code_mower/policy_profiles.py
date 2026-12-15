@@ -650,15 +650,14 @@ def main_policy(argv: Sequence[str] | None = None) -> int:
     for name, help_text in (("show", "Show the 6 effective control knobs."), ("validate", "Validate .code-mower/policy.yml or code-mower.yml fail-closed.")):
         cmd = sub.add_parser(name, help=help_text)
         cmd.add_argument("--config", default=None), cmd.add_argument("--repo-root", default="."), cmd.add_argument("--json", action="store_true")
+        if name == "show":
+            cmd.add_argument("--cloud-projection", action="store_true", help="Emit zero-content-read Cloud Gate JSON policy projection.")
     pt = sub.add_parser("preview-translate", help="Preview translating CODEOWNERS and .claude/approvals.yml into .code-mower/policy.yml.")
     pt.add_argument("--repo-root", default="."), pt.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "preview-translate":
-        try:
-            preview = policy_spec.translate_existing_governance(Path(args.repo_root))
-        except (cm_config.ConfigError, OSError, ValueError, TypeError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
+        try: preview = policy_spec.translate_existing_governance(Path(args.repo_root))  # noqa: E701
+        except (cm_config.ConfigError, OSError, ValueError, TypeError) as exc: print(f"error: {exc}", file=sys.stderr); return 1  # noqa: E701, E702
         print(json.dumps(preview, indent=2, sort_keys=True) if args.json else policy_spec.render_translate_preview_text(preview), end="\n" if args.json else "")
         return 0
     if args.command == "validate":
@@ -666,24 +665,20 @@ def main_policy(argv: Sequence[str] | None = None) -> int:
         try:
             cfg, target, fmt = cm_config.load_repo_config_with_source(Path(args.repo_root), config_path=args.config)
             target_label = str(target)
-            if fmt == "config_v1":
-                errors.extend(f"{i.path}: {i.message}" for i in cm_config.validate_config(cfg))
-            if not errors:
-                build_control_knobs_view(cfg)
-        except (cm_config.ConfigError, OSError, ValueError, TypeError) as exc:
-            errors.append(str(exc))
-        if args.json:
-            print(json.dumps({"ok": not errors, "path": target_label, "format": fmt, "errors": errors}, indent=2, sort_keys=True))
-        elif not errors:
-            print(f"Policy OK ({target_label}, {fmt})")
-        else:
-            print("\n".join(f"error: {err}" for err in errors), file=sys.stderr)
+            if fmt == "config_v1": errors.extend(f"{i.path}: {i.message}" for i in cm_config.validate_config(cfg))  # noqa: E701
+            if not errors: build_control_knobs_view(cfg)  # noqa: E701
+        except (cm_config.ConfigError, OSError, ValueError, TypeError) as exc: errors.append(str(exc))  # noqa: E701
+        if args.json: print(json.dumps({"ok": not errors, "path": target_label, "format": fmt, "errors": errors}, indent=2, sort_keys=True))  # noqa: E701
+        elif not errors: print(f"Policy OK ({target_label}, {fmt})")  # noqa: E701
+        else: print("\n".join(f"error: {err}" for err in errors), file=sys.stderr)  # noqa: E701
         return 0 if not errors else 1
     try:
         view = build_control_knobs_view(cm_config.load_repo_config(Path(args.repo_root), config_path=args.config))
-    except (cm_config.ConfigError, OSError, ValueError, TypeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+        if args.cloud_projection:
+            sev, gate, prot = view["severities"], view["gate"], view["protected_paths"]
+            print(json.dumps({"p2_round_limit": None if "P2" not in sev["blocking"] else sev["p2_round_limit"], "p2_limit_require_owner": bool(sev["p2_limit_require_owner"]), "protected_paths": list(prot["paths"]), "decision_authorities": list(gate["decision_authorities"]), "owner_logins": list(gate["owner_login"]), "gate_publisher": gate["publisher"]}, indent=2, sort_keys=True))
+            return 0
+    except (cm_config.ConfigError, OSError, ValueError, TypeError) as exc: print(f"error: {exc}", file=sys.stderr); return 1  # noqa: E701, E702
     print(json.dumps(view, indent=2, sort_keys=True) if args.json else render_control_knobs_text(view), end="\n" if args.json else "")
     return 0
 
