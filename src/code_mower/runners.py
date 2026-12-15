@@ -1407,8 +1407,14 @@ def _validate_remote_smoke_payload(payload: dict[str, Any], expected_providers: 
         if not isinstance(item, Mapping) or not isinstance(p := item.get("provider"), str) or not isinstance(item.get("status"), str) or not isinstance(item.get("ok"), bool):
             raise RunnerError(f"remote smoke response from {host} has malformed check entries")
         seen_providers.add(p)
-    if payload.get("ok") is True and (seen_providers != set(expected_providers) or any(c["ok"] is not True or c["status"] != "ok" for c in checks)):
-        raise RunnerError(f"remote smoke response from {host} reported ok without passing all requested providers ({', '.join(expected_providers)})")
+    if payload.get("ok") is True and (
+        payload.get("status") != "ok"
+        or payload.get("error")
+        or seen_providers != set(expected_providers)
+        or any(c["ok"] is not True or c["status"] != "ok" for c in checks)
+        or (summary is not None and (summary.get("total") != len(checks) or summary.get("passed") != len(checks) or summary.get("failed") != 0))
+    ):
+        raise RunnerError(f"remote smoke response from {host} reported ok with incomplete or contradictory results ({', '.join(expected_providers)})")
     return payload
 
 
@@ -1422,12 +1428,19 @@ def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None
     exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
     runners, _, plist_errors = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
     unit_errors: list[str] = []
-    if (user_sd := systemd_dir if systemd_dir is not None else (base_home / ".config/systemd/user" if base_home is not None else None)) is not None and user_sd.is_dir():
-        for unit in sorted(user_sd.glob("actions.runner.*.service")):
+    user_sd = systemd_dir if systemd_dir is not None else (base_home / ".config/systemd/user" if base_home is not None else None)
+    cur_uid = os.geteuid() if hasattr(os, "geteuid") else None
+    allowed_sd_users = {u for u in (_current_username(), str(cur_uid) if cur_uid is not None else "") if u}
+    for sd_dir in dict.fromkeys(d for d in (user_sd, SYSTEM_SYSTEMD_DIR) if d is not None):
+        if not sd_dir.is_dir(): continue  # noqa: E701
+        for unit in sorted(sd_dir.glob("actions.runner.*.service")):
             try:
-                if not stat.S_ISREG(os.stat(unit).st_mode): unit_errors.append(f"unreadable systemd unit ({unit}): not a regular file")  # noqa: E701
-                else: unit.read_text(encoding="utf-8")  # noqa: E701
-            except (OSError, UnicodeDecodeError) as exc: unit_errors.append(f"unreadable systemd unit ({unit}): {exc}")  # noqa: E701
+                if not stat.S_ISREG(os.stat(unit).st_mode): unit_errors.append(f"unreadable systemd unit ({unit}): not a regular file"); continue  # noqa: E701, E702
+                u_text = unit.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc: unit_errors.append(f"unreadable systemd unit ({unit}): {exc}"); continue  # noqa: E701, E702
+            u_wd, u_user = _parse_systemd_service(u_text)
+            if sd_dir == SYSTEM_SYSTEMD_DIR and cur_uid != 0 and (u_user if u_user is not None else "root") not in allowed_sd_users: continue  # noqa: E701
+            if u_wd and ("%" in u_wd or not os.path.isabs(u_wd)): unit_errors.append(f"unsupported systemd WorkingDirectory in {unit}")  # noqa: E701
     discovery_errors = [*plist_errors, *unit_errors]
     cm_runners = [r for r in runners if _is_code_mower_runner(r, home=base_home, runners_dir=exp_runners_dir) and (r.get("configured") or r.get("service_type") != "directory")]
     safe_runners: list[tuple[Mapping[str, Any], dict[str, str], str]] = []
