@@ -25,17 +25,73 @@ from itertools import chain as chain_arrivals
 
 if __package__:
     try:
-        from . import decisions as code_mower_decisions
         from . import context_review as code_mower_context_review
         from . import builder_lineage as lineage_core
     except ImportError:  # pragma: no cover - copied tools fallback
-        import decisions as code_mower_decisions  # type: ignore
         import context_review as code_mower_context_review  # type: ignore
         import builder_lineage as lineage_core  # type: ignore
 else:  # pragma: no cover - direct helper execution
-    import decisions as code_mower_decisions  # type: ignore
     import context_review as code_mower_context_review  # type: ignore
     import builder_lineage as lineage_core  # type: ignore
+
+
+class _FallbackDecisions:  # pragma: no cover - fail-closed fallback without installed code_mower
+    """Fail-closed decisions shim when code_mower is not installed in a consumer repo."""
+
+    DecisionRecord = Any
+
+    @staticmethod
+    def decision_authorities_from_env(raw: str | None = None) -> tuple[str, ...]:
+        text = raw if raw is not None else (os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip() or os.environ.get("CODE_MOWER_DECISION_AUTHORITIES", ""))
+        return tuple(item.strip() for item in text.split(",") if item.strip())
+
+    @staticmethod
+    def decision_authorities_from_config(config: Mapping[str, Any]) -> tuple[str, ...]:
+        authorities: list[str] = []
+        if isinstance(owner_surface := config.get("owner_surface"), Mapping) and (raw_owner := owner_surface.get("owner_login")) is not None:
+            cands = [p.strip() for p in raw_owner.split(",")] if isinstance(raw_owner, str) else ([str(p).strip() for p in raw_owner] if isinstance(raw_owner, Sequence) and not isinstance(raw_owner, (bytes, bytearray)) else [str(raw_owner).strip()])
+            authorities.extend(c for c in cands if c and c.lower() != "todo_owner_login")
+        if isinstance(decisions_cfg := config.get("decisions"), Mapping):
+            raw_auth = decisions_cfg.get("authorities")
+            if isinstance(raw_auth, str):
+                authorities.extend(item.strip() for item in raw_auth.split(",") if item.strip())
+            elif isinstance(raw_auth, Sequence) and not isinstance(raw_auth, (bytes, bytearray)):
+                authorities.extend(str(item).strip() for item in raw_auth if str(item).strip())
+        return tuple(dict.fromkeys(authorities))
+
+    @staticmethod
+    def collect_decision_records_from_comments(comments: Sequence[Mapping[str, Any]] = (), *_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+        if any(isinstance(c, Mapping) and "CODE_MOWER_DECISION" in str(c.get("body") or "") for c in comments):
+            print("warning: code_mower.decisions is unavailable; skipping CODE_MOWER_DECISION reconciliation (fail closed)", file=sys.stderr)
+        return ()
+
+    @staticmethod
+    def audit_blockers_are_decision_covered(*_args: Any, **_kwargs: Any) -> bool:
+        return False
+
+
+def _load_code_mower_decisions() -> Any:
+    try:
+        from code_mower import decisions as mod
+        return mod
+    except ImportError:
+        pass
+    src_mod = Path(__file__).resolve().parent.parent / "src/code_mower/decisions.py"
+    if not src_mod.parent.parent.is_symlink() and not src_mod.parent.is_symlink() and not src_mod.is_symlink() and src_mod.is_file():
+        src_dir = str(src_mod.parent.parent)
+        added = src_dir not in sys.path
+        if added:
+            sys.path.append(src_dir)
+        try:
+            from code_mower import decisions as mod
+            return mod
+        except ImportError:
+            if added and src_dir in sys.path:
+                sys.path.remove(src_dir)
+    return _FallbackDecisions
+
+
+code_mower_decisions: Any = _load_code_mower_decisions()
 
 try:
     if __package__:

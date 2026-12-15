@@ -117,6 +117,37 @@ jobs:
           fi
           echo "::notice::${CODE_MOWER_GATE_OVERRIDE_LABEL} was already absent."
 
+      - name: Ensure Code Mower runtime package
+        run: |
+          set -euo pipefail
+          if [ ! -L src/code_mower/p2_gate_bridge.py ] && [ -f src/code_mower/p2_gate_bridge.py ]; then
+            echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
+            exit 0
+          fi
+          if python3 -c 'import code_mower.decisions, code_mower.p2_gate_bridge' 2>/dev/null; then
+            echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
+            exit 0
+          fi
+          if [ -x tools/code_mower ]; then
+            venv_dir="${PWD}/.code-mower/standalone-venvs/gate"
+            if CODE_MOWER_STANDALONE_VENV="${venv_dir}" tools/code_mower --version >/dev/null; then
+              if [ -x "${venv_dir}/bin/python3" ]; then
+                printf '%s\n' "${venv_dir}/bin" >> "${GITHUB_PATH}"
+                echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
+                exit 0
+              elif [ -x "${venv_dir}/bin/python" ]; then
+                ln -sf "${venv_dir}/bin/python" "${venv_dir}/bin/python3"
+                printf '%s\n' "${venv_dir}/bin" >> "${GITHUB_PATH}"
+                echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
+                exit 0
+              elif python3 -c 'import code_mower.decisions, code_mower.p2_gate_bridge' 2>/dev/null; then
+                echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
+                exit 0
+              fi
+            fi
+          fi
+          echo "CODE_MOWER_RUNTIME_READY=false" >> "${GITHUB_ENV}"
+
       - name: Publish Code Mower gate status
         env:
           GH_TOKEN: {% raw %}${{ steps.app-token.outputs.token || github.token }}{% endraw %}
@@ -162,6 +193,19 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           if [ -z "${PR_NUMBER:-}" ]; then
             echo "::notice::No PR number available for Code Mower gate."
             exit 0
+          fi
+          if [ "${CODE_MOWER_RUNTIME_READY:-true}" != "true" ]; then
+            if [ -z "${HEAD_SHA:-}" ]; then
+              HEAD_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha // ""' 2>/dev/null || true)"
+            fi
+            if [ -n "${HEAD_SHA:-}" ]; then
+              gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+                -f state="failure" \
+                -f context="${CODE_MOWER_GATE_CONTEXT}" \
+                -f description="Code Mower runtime package unavailable" >/dev/null
+            fi
+            echo "::error::Code Mower runtime package unavailable; published gate failure status." >&2
+            exit 1
           fi
 
           labels_file="$(mktemp)"
@@ -822,7 +866,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           raw_p2, bot_checkin_hold = os.environ.get("CODE_MOWER_P2_CAP_JSON", "").strip(), False
           if raw_p2 and owner_label in labels:
               try:
-                  try: from tools import p2_gate_bridge as _p2b
+                  try: from code_mower import p2_gate_bridge as _p2b
                   except ImportError:
                       if not os.path.islink("src/code_mower/p2_gate_bridge.py") and os.path.isfile("src/code_mower/p2_gate_bridge.py") and "src" not in sys.path: sys.path.append("src")
                       from code_mower import p2_gate_bridge as _p2b
@@ -851,7 +895,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               if raw_p2 and required and not in_flight and not audit_runs_failed and not (((bf | bt) & {_lid(ln) for ln in grad_lanes}) | bfb) and not missing_nb:
                   try:
                       try:
-                          from tools import p2_gate_bridge
+                          from code_mower import p2_gate_bridge
                       except ImportError:
                           if not os.path.islink("src/code_mower/p2_gate_bridge.py") and os.path.isfile("src/code_mower/p2_gate_bridge.py") and "src" not in sys.path:
                               sys.path.append("src")

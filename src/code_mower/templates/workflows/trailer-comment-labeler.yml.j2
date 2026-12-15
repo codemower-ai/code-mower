@@ -116,7 +116,22 @@ jobs:
           CODE_MOWER_GITHUB_ACTIONS_WORKFLOWS: "__GITHUB_ACTIONS_WORKFLOWS__"
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "repository_dispatch" ]; then
-            python3 -m tools.trailer_comment_labeler --lane "${TRAILER_LANE}" --event-path "${PUBLICATION_EVENT_PATH}"
+            label_py="python3"
+            if [ ! -f src/code_mower/decisions.py ] && ! python3 -c 'import code_mower.decisions' 2>/dev/null; then
+              if [ ! -x tools/code_mower ]; then
+                echo "::error::Code Mower package is not installed and tools/code_mower is unavailable." >&2
+                exit 1
+              fi
+              venv_dir="${PWD}/.code-mower/standalone-venvs/labeler"
+              CODE_MOWER_STANDALONE_VENV="${venv_dir}" tools/code_mower --version >/dev/null
+              if [ -x "${venv_dir}/bin/python" ]; then
+                label_py="${venv_dir}/bin/python"
+              elif ! python3 -c 'import code_mower.decisions' 2>/dev/null; then
+                echo "::error::tools/code_mower did not provide an importable code_mower.decisions runtime." >&2
+                exit 1
+              fi
+            fi
+            "${label_py}" -m tools.trailer_comment_labeler --lane "${TRAILER_LANE}" --event-path "${PUBLICATION_EVENT_PATH}"
           else
             tools/code_mower trailer-comment-labeler --lane "${TRAILER_LANE}"
           fi

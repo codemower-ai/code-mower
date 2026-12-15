@@ -4182,5 +4182,87 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual((skip_code, skip_rep["warnings"]), (upgrade.EXIT_OK, []))
                 helper_mock.assert_not_called()
 
+    def test_upgrade_prunes_retired_vendored_decisions_and_p2_tools_safely(self) -> None:
+        retired = [rel for rel, _ in init.RETIRED_PRODUCT_SUPPORT_FILES]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp), "prune_retired")
+            # Fresh init never vendors retired decisions/p2 helpers.
+            for rel in retired:
+                self.assertFalse((repo / rel).exists(), rel)
+            # Seed unmodified legacy copies + an unrelated custom user helper.
+            for rel, src_name in init.RETIRED_PRODUCT_SUPPORT_FILES:
+                shutil.copy2(ROOT / "src" / "code_mower" / src_name, repo / rel)
+            custom_user = repo / "tools" / "my_custom_helper.py"
+            custom_user.write_text("CUSTOM = 1\n", encoding="utf-8")
+
+            chk_rep, chk_rc = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((chk_rc, chk_rep["status"], chk_rep["summary"]["removed"], chk_rep["files_removed"]), (upgrade.EXIT_DRIFT, "drift", 4, sorted(retired)))
+            self.assertIn("4 removed", upgrade.render_upgrade_text(chk_rep))
+            self.assertTrue(all((repo / rel).is_file() for rel in retired))
+
+            dry_rep, dry_rc = upgrade.run_upgrade(repo=repo, profile="recommended", dry_run=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((dry_rc, dry_rep["summary"]["removed"], dry_rep["files_removed"]), (upgrade.EXIT_OK, 4, sorted(retired)))
+            self.assertTrue(all((repo / rel).is_file() for rel in retired))
+
+            app_rep, app_rc = upgrade.run_upgrade(repo=repo, profile="recommended", apply=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((app_rc, app_rep["summary"]["removed"], app_rep["files_removed"]), (upgrade.EXIT_OK, 4, sorted(retired)))
+            for rel in retired:
+                self.assertFalse((repo / rel).exists(), rel)
+            self.assertTrue(custom_user.is_file())
+
+            clean_rep, clean_rc = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((clean_rc, clean_rep["summary"]["removed"], clean_rep["files_removed"]), (upgrade.EXIT_OK, 0, []))
+
+            # Locally modified, symlinked, or referenced retired tools fail closed and are never deleted.
+            shutil.copy2(ROOT / "src" / "code_mower" / "decisions.py", repo / "tools" / "decisions.py")
+            (repo / "tools" / "decisions.py").write_text((repo / "tools" / "decisions.py").read_text(encoding="utf-8") + "\n# local edit\n", encoding="utf-8")
+            shutil.copy2(ROOT / "src" / "code_mower" / "p2_cap.py", repo / "tools" / "p2_cap.py")
+            (repo / "scripts").mkdir(exist_ok=True)
+            (repo / "scripts" / "use_p2.py").write_text("from tools import p2_cap\n", encoding="utf-8")
+            (repo / "tools" / "p2_graduation.py").symlink_to(custom_user)
+            shutil.copy2(ROOT / "src" / "code_mower" / "p2_gate_bridge.py", repo / "tools" / "p2_gate_bridge.py")
+
+            guard_rep, guard_rc = upgrade.run_upgrade(repo=repo, profile="recommended", apply=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((guard_rc, guard_rep["files_removed"]), (upgrade.EXIT_OK, ["tools/p2_gate_bridge.py"]))
+            self.assertTrue((repo / "tools" / "decisions.py").is_file())
+            self.assertTrue((repo / "tools" / "p2_cap.py").is_file())
+            self.assertTrue((repo / "tools" / "p2_graduation.py").is_symlink())
+            self.assertFalse((repo / "tools" / "p2_gate_bridge.py").exists())
+            self.assertTrue(any("tools/decisions.py" in w and "refused to delete" in w for w in guard_rep["warnings"]))
+            self.assertTrue(any("tools/p2_graduation.py" in w and "symlink" in w for w in guard_rep["warnings"]))
+
+            # Locally customized shell wrappers are scanned for references (preventing broken pruning),
+            # and unreadable retired helpers fail closed without crashing upgrade.
+            (repo / "tools" / "decisions.py").unlink()
+            (repo / "tools" / "p2_graduation.py").unlink()
+            shutil.copy2(ROOT / "src" / "code_mower" / "decisions.py", repo / "tools" / "decisions.py")
+            shutil.copy2(ROOT / "src" / "code_mower" / "p2_gate_bridge.py", repo / "tools" / "p2_gate_bridge.py")
+            wrapper = repo / "tools" / "run_codex_audit_pr.sh"
+            wrapper.write_text(wrapper.read_text(encoding="utf-8") + "\npython3 tools/decisions.py --help\n", encoding="utf-8")
+            sh_rep, sh_rc = upgrade.run_upgrade(repo=repo, profile="recommended", apply=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((sh_rc, sh_rep["files_removed"]), (upgrade.EXIT_OK, ["tools/p2_gate_bridge.py"]))
+            self.assertTrue((repo / "tools" / "decisions.py").is_file())
+
+            unreadable = (repo / "tools" / "p2_graduation.py").resolve()
+            shutil.copy2(ROOT / "src" / "code_mower" / "p2_graduation.py", unreadable)
+            orig_read_bytes = Path.read_bytes
+            def _deny_unreadable(path_obj: Path) -> bytes:
+                if path_obj.resolve() == unreadable:
+                    raise PermissionError("denied")
+                return orig_read_bytes(path_obj)
+            with patch.object(Path, "read_bytes", autospec=True, side_effect=_deny_unreadable):
+                unr_rep, unr_rc = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((unr_rc, unr_rep["files_removed"]), (upgrade.EXIT_OK, []))
+            self.assertTrue(any("tools/p2_graduation.py" in w and "unreadable" in w for w in unr_rep["warnings"]))
+
+            # Extensionless shebang scripts protect referenced helpers, while .code-mower/standalone caches do not block pruning.
+            (repo / "scripts" / "check-p2").write_text("#!/usr/bin/env bash\npython3 tools/p2_graduation.py\n", encoding="utf-8")
+            (repo / ".code-mower" / "standalone" / "cached").mkdir(parents=True)
+            (repo / ".code-mower" / "standalone" / "cached" / "ref.py").write_text("from tools import p2_gate_bridge\n", encoding="utf-8")
+            shutil.copy2(ROOT / "src" / "code_mower" / "p2_gate_bridge.py", repo / "tools" / "p2_gate_bridge.py")
+            ext_rep, ext_rc = upgrade.run_upgrade(repo=repo, profile="recommended", apply=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((ext_rc, ext_rep["files_removed"]), (upgrade.EXIT_OK, ["tools/p2_gate_bridge.py"]))
+            self.assertTrue((repo / "tools" / "p2_graduation.py").is_file())
+
 if __name__ == "__main__":
     unittest.main()

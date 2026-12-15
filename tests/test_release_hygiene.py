@@ -3441,7 +3441,7 @@ jobs:
         self.assertEqual(payload["status"], "mirrors_removed")
         self.assertEqual(payload["mirrored_file_count"], 0)
         self.assertIn("tools/audit_labeler_lib.py", payload["product_support_files"])
-        self.assertIn("tools/decisions.py", payload["product_support_files"])
+        self.assertNotIn("tools/decisions.py", payload["product_support_files"])
         self.assertIn("tools/run_codex_audit_pr.sh", payload["product_support_files"])
         self.assertIn("tools/safe_gh_comment.py", payload["product_support_files"])
 
@@ -4914,9 +4914,14 @@ fi
                 "tools/run_claude_audit_pr.sh",
                 "tools/run_devin_cli_audit_pr.sh",
                 "tools/audit_labeler_lib.py",
-                "tools/decisions.py",
                 "tools/safe_gh_comment.py",
                 "tools/status_report.py",
+            }
+            retired = {
+                "tools/decisions.py",
+                "tools/p2_cap.py",
+                "tools/p2_graduation.py",
+                "tools/p2_gate_bridge.py",
             }
             written = {
                 str(Path(path).relative_to(output_dir))
@@ -4924,6 +4929,7 @@ fi
                 if Path(path).is_relative_to(output_dir)
             }
             self.assertTrue(generated.issubset(written))
+            self.assertTrue(retired.isdisjoint(written))
             placeholder_files = {
                 str(Path(path).relative_to(output_dir))
                 for path in result["placeholder_files"]
@@ -4933,7 +4939,6 @@ fi
             non_executable_generated = {
                 "reviewer-value-report.example.md",
                 "tools/audit_labeler_lib.py",
-                "tools/decisions.py",
                 "tools/code_mower_standalone_pin.env",
             }
             for rel_path in generated - non_executable_generated:

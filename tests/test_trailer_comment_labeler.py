@@ -511,7 +511,7 @@ def test_github_actions_bot_rejects_empty_run_prs_without_commit_match(monkeypat
 
 def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeypatch) -> None:
     from pathlib import Path
-    from tools import decisions as code_mower_decisions
+    from code_mower import decisions as code_mower_decisions
 
     monkeypatch.delenv("CODEX_BOT_AUTHORS", raising=False)
     config = load_lane_config("codex")
@@ -1321,3 +1321,25 @@ class TestStaleDecisionReconciliation(unittest.TestCase):
             )
             self.assertIsNone(requeue_decision)
             self.assertIn("requeue", requeue_reason)
+
+    def test_fallback_decisions_shim_fails_closed_without_vendored_decisions(self) -> None:
+        from code_mower import audit_labeler_lib
+
+        shim = audit_labeler_lib._FallbackDecisions
+        self.assertEqual(
+            shim.decision_authorities_from_env("alice, bob"),
+            ("alice", "bob"),
+        )
+        self.assertEqual(
+            shim.decision_authorities_from_config(
+                {"owner_surface": {"owner_login": "owner1"}, "decisions": {"authorities": ["auth1"]}}
+            ),
+            ("owner1", "auth1"),
+        )
+        self.assertEqual(
+            shim.decision_authorities_from_config({"owner_surface": {"owner_login": "TODO_OWNER_LOGIN"}}),
+            (),
+        )
+        self.assertEqual(shim.collect_decision_records_from_comments([{"body": "<!-- CODE_MOWER_DECISION: id=D1 -->"}]), ())
+        self.assertFalse(shim.audit_blockers_are_decision_covered("blocked", (), lane="codex"))
+        self.assertIs(trailer_comment_labeler.code_mower_decisions, audit_labeler_lib.code_mower_decisions)

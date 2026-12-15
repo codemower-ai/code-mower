@@ -30,6 +30,13 @@ def _init_repo(parent: Path, name: str, *, cfg_override: dict | None = None, pro
     return repo
 
 
+def _seed_retired_tools(repo: Path) -> None:
+    for rel, src_name in init.RETIRED_PRODUCT_SUPPORT_FILES:
+        dst = repo / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "src" / "code_mower" / src_name, dst)
+
+
 class ThinReusableUpgradeTests(unittest.TestCase):
     @mock.patch.object(upgrade, "_verify_thin_reusable_ref", return_value=None)
     def test_zero_local_cli_cloud_repo_dry_run_apply_idempotency_and_regular_upgrade_guard(self, _mock_v: mock.MagicMock) -> None:
@@ -63,6 +70,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             cfg = config.load_config(EXAMPLE_CONFIG)
             cfg["profiles"] = {k: cfg["profiles"][k] for k in ("recommended", "thin")}
             repo = _init_repo(Path(tmp), "macstudio", cfg_override=cfg, extra_workflows={"ci.yml": CUSTOM_CI_YML})
+            _seed_retired_tools(repo)
             wf_dir = repo / ".github/workflows"; self.assertGreaterEqual(len(list(wf_dir.glob("*.yml"))), 14)  # noqa: E702
             report, rc = upgrade.run_upgrade(repo=repo, to_thin_reusable=True, reusable_ref="v1.14.0", apply=True, check_bot_authors=False)
             self.assertEqual((rc, report["has_local_cli_lanes"], report["net_workflow_reduction"]), (0, True, 1)); self.assertIn(report["validation"]["actionlint"], {"passed", "skipped_not_installed"})  # noqa: E702
@@ -78,6 +86,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             comp_ci = "name: Comp CI\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/check-p2\n      - run: python3 ${{ github.workspace }}/tools/my_runner.py && gh workflow run -f \"note=a;b\" \"Code Mower Local Audit Request\"\n      - working-directory: ${{ github.workspace }}/tools\n        run: |\n          python3 ./p2_gate_bridge.py && python3 -W ignore -m p2_\\\n          cap\n"
             benign_prt = "name: Benign PRT\non:\n  pull_request_target:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gh workflow run other.yml -f \"note=local-cli-audit.yml\"\n"
             repo = _init_repo(Path(tmp), "guarded", extra_workflows={"ci.yml": comp_ci, "benign-prt.yml": benign_prt})
+            _seed_retired_tools(repo)
             wf_dir = repo / ".github/workflows"
             (repo / ".github/actions/check-p2").mkdir(parents=True)
             (repo / ".github/actions/check-p2/action.yml").write_text("name: Check\nruns:\n  using: composite\n  steps:\n    - run: ${{ github.action_path }}/run.sh\n      shell: bash\n", encoding="utf-8")
@@ -223,6 +232,7 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             echo_prt = 'name: Echo PRT\non:\n  pull_request_target:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gh workflow run local-cli-audit.yml\n'
             quoted_disp = 'name: Quoted Disp\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gh workflow run -f ";" "Code Mower Local Audit Request"\n'
             repo = _init_repo(Path(tmp), "repo_imports", cfg_override=cfg, extra_workflows={"echo-prt.yml": echo_prt, "quoted-disp.yml": quoted_disp})
+            _seed_retired_tools(repo)
             local_seed = _init_repo(Path(tmp), "seed_imp")
             shutil.copy2(local_seed / ".github/workflows/local-audit-request.yml", repo / ".github/workflows/local-audit-request.yml")
             for rel, body in (

@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
 if __package__ and __package__.startswith("code_mower"):
-    from . import decisions as code_mower_decisions
     from .audit_labeler_lib import (
         GitHubActionsAttestationCache,
         LaneConfig,
@@ -26,6 +25,7 @@ if __package__ and __package__.startswith("code_mower"):
         LabelDecision,
         apply_label_decision,
         author_exclusion_reason,
+        code_mower_decisions,
         lineage_from_environment,
         lineage_core,
         extract_reviewed_sha,
@@ -41,7 +41,6 @@ if __package__ and __package__.startswith("code_mower"):
     from .lane_configs import load_lane_config
 else:
     try:
-        from tools import decisions as code_mower_decisions
         from tools.audit_labeler_lib import (
             GitHubActionsAttestationCache,
             LaneConfig,
@@ -49,8 +48,9 @@ else:
             LabelDecision,
             apply_label_decision,
             author_exclusion_reason,
-        lineage_from_environment,
-        lineage_core,
+            code_mower_decisions,
+            lineage_from_environment,
+            lineage_core,
             extract_reviewed_sha,
             fetch_pr_commit_messages,
             fetch_pull_request,
@@ -63,7 +63,6 @@ else:
         )
         from tools.lane_configs import load_lane_config
     except ImportError:  # pragma: no cover - direct `python tools/foo.py` execution
-        import decisions as code_mower_decisions  # type: ignore
         from audit_labeler_lib import (
             GitHubActionsAttestationCache,
             LaneConfig,
@@ -71,8 +70,9 @@ else:
             LabelDecision,
             apply_label_decision,
             author_exclusion_reason,
-        lineage_from_environment,
-        lineage_core,
+            code_mower_decisions,
+            lineage_from_environment,
+            lineage_core,
             extract_reviewed_sha,
             fetch_pr_commit_messages,
             fetch_pull_request,
