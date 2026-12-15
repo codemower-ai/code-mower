@@ -326,6 +326,11 @@ class PolicyProfilesTests(unittest.TestCase):
         self.assertEqual(policy_profiles.build_verdict_receipt({"pr": 21, "head_sha": sha, "verdict": "BLOCKED", "holds": ["test_integrity_guard_triggered"], "ci_status": "pass"})["unblock_command"], "Resolve gate hold(s): test_integrity_guard_triggered")
         self.assertRaises(ValueError, policy_profiles.build_verdict_receipt, {"pr": 22, "head_sha": "not-a-sha", "holds": ["protected_path_owner_approval_required"], "ci_status": "pass"})
         self.assertNotIn("--approve-protected-path", policy_profiles.build_verdict_receipt({"pr": 22, "holds": ["protected_path_owner_approval_required"], "ci_status": "pass"})["unblock_command"])
+        # PASS gate never generates owner approval/waive commands; P3 advisory findings are never blockers.
+        pass_prot = policy_profiles.build_verdict_receipt({"pr": 23, "head_sha": sha, "verdict": "PASS", "gate_description": "Protected path approved by owner", "ci_status": "pass", "lanes": {"codex": {"verdict": "pass", "finding_ids": ["codex:99999999999999999999"]}}, "blocking_findings": [{"finding_id": "codex:88888888888888888888", "severity": "P3"}]})
+        self.assertEqual((pass_prot["unblock_command"], pass_prot["waive_command"], pass_prot["blocking_finding_ids"]), ("Ready to merge (code-mower/gate PASS)", "", []))
+        adv_only = policy_profiles.build_verdict_receipt({"pr": 24, "head_sha": sha, "lanes": {"codex": {"verdict": "pass", "finding_ids": ["codex:77777777777777777777"]}}, "blocking_findings": [{"finding_id": "codex:66666666666666666666", "severity": "P3"}], "ci_status": "pass"})
+        self.assertEqual((adv_only["verdict"], adv_only["blocking_finding_ids"], adv_only["waive_command"]), ("PENDING", [], ""))
         # Live gh /statuses (with creator) + unrelated CI check containing "code-mower" is NOT ignored + timeout fails closed.
         def fake_gh(ep: str) -> object:
             if ep.endswith("/pulls/42"):

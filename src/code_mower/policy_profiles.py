@@ -509,7 +509,22 @@ def build_verdict_receipt(state: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("head_sha must be a 40-character hexadecimal commit SHA")
     labels = [_clean_line(n) for it in _seq_items(state.get("labels")) if isinstance((n := it.get("name") if isinstance(it, Mapping) else it), str) and _clean_line(n)]
     builder = _clean_line(state.get("builder")) or next((lbl.split(":", 1)[1].strip() for lbl in labels if lbl.lower().startswith("builder:") and lbl.split(":", 1)[1].strip()), "")
-    finding_ids = list(dict.fromkeys(fid for it in _seq_items(state.get("blocking_findings")) if (fid := _clean_line(it.get("finding_id") if isinstance(it, Mapping) else it))))
+    vmap = {"pass": "PASS", "success": "PASS", "blocked": "BLOCKED", "failure": "BLOCKED", "error": "BLOCKED", "pending": "PENDING"}
+    raw_v = next((c for key in ("verdict", "gate_state", "state") if (c := _clean_line(state.get(key)).lower()) in vmap), "")
+    blocker_sevs = {str(s).strip().upper() for s in _seq_items(state.get("blocker_severities")) if str(s or "").strip()} or {"P0", "P1", "P2"}
+    finding_ids: list[str] = []
+    for it in _seq_items(state.get("blocking_findings")):
+        if isinstance(it, Mapping):
+            sev = _clean_line(it.get("severity")).upper()
+            if it.get("blocking") is False or (sev and sev not in blocker_sevs) or (not sev and vmap.get(raw_v) == "PASS"):
+                continue
+            fid = _clean_line(it.get("finding_id"))
+        else:
+            if vmap.get(raw_v) == "PASS":
+                continue
+            fid = _clean_line(it)
+        if fid and fid not in finding_ids:
+            finding_ids.append(fid)
     lanes_out: dict[str, str] = {}
     if isinstance(raw_lanes := state.get("lanes"), Mapping):
         for name, info in raw_lanes.items():
@@ -517,7 +532,8 @@ def build_verdict_receipt(state: Mapping[str, Any]) -> dict[str, Any]:
                 lv = _clean_line(info.get("verdict") or info.get("status") or "pending").lower()
                 cnts = [f"{info[k]} {k.upper()}" for k in ("p0", "p1", "p2") if type(info.get(k)) is int and info[k] > 0]
                 lanes_out[_clean_line(name)] = f"{lv} ({', '.join(cnts)})" if cnts else lv
-                finding_ids.extend(f for raw_f in _seq_items(info.get("finding_ids")) if isinstance(raw_f, str) and (f := _clean_line(raw_f)) and f not in finding_ids)
+                if lv.startswith("blocked"):
+                    finding_ids.extend(f for raw_f in _seq_items(info.get("finding_ids")) if isinstance(raw_f, str) and (f := _clean_line(raw_f)) and f not in finding_ids)
             else:
                 lanes_out[_clean_line(name)] = _clean_line(info).lower() or "pending"
     else:
@@ -530,11 +546,9 @@ def build_verdict_receipt(state: Mapping[str, Any]) -> dict[str, Any]:
                 lanes_out.setdefault(low[6:].removesuffix("-audit").removesuffix("-review"), "pending")
     holds = list(dict.fromkeys(s for key in ("holds", "reasons", "blockers") for h in _seq_items(state.get(key)) if (s := _clean_line(h))))
     desc_low = _clean_line(state.get("gate_description") or state.get("description")).lower()
-    if "protected path" in desc_low and not any("protected_path" in h.lower() for h in holds):
+    if vmap.get(raw_v) != "PASS" and "protected path" in desc_low and not any("protected_path" in h.lower() for h in holds):
         holds.append("p2_round_limit_protected_path_owner_checkin" if ("p2 cap" in desc_low or "owner check-in" in desc_low) else "protected_path_owner_approval_required")
     ci_status = _clean_line(state.get("ci_status") or "unknown").lower()
-    vmap = {"pass": "PASS", "success": "PASS", "blocked": "BLOCKED", "failure": "BLOCKED", "error": "BLOCKED", "pending": "PENDING"}
-    raw_v = next((c for key in ("verdict", "gate_state", "state") if (c := _clean_line(state.get(key)).lower()) in vmap), "")
     audit_blocked = any(v.startswith("blocked") for v in lanes_out.values()) or "audit_blocked" in holds or bool(finding_ids)
     verdict = vmap[raw_v] if raw_v else ("BLOCKED" if (ci_status == "fail" or audit_blocked) else "PENDING")
     raw_p2 = state.get("p2_round_limit")
@@ -543,6 +557,8 @@ def build_verdict_receipt(state: Mapping[str, Any]) -> dict[str, Any]:
     waive_cmd = ""
     if ci_status == "fail" or "ci_failed" in holds:
         unblock_cmd = "Fix failing CI checks and push"
+    elif verdict == "PASS":
+        unblock_cmd = f"Resolve gate hold(s): {', '.join(holds)}" if holds else ("Ready to merge (code-mower/gate PASS)" if ci_status == "pass" else ("Wait for pending CI checks to complete" if ci_status == "pending" else "Verify required CI checks before merging"))
     elif any(h.lower() in {"protected_path_owner_approval_required", "protected_path_approval_required"} for h in holds):
         unblock_cmd = f"code-mower decide --pr {raw_pr} --approve-protected-path{tail} --post" if head_sha else "Confirm exact PR head SHA before approving protected paths"
     elif audit_blocked:
@@ -550,12 +566,6 @@ def build_verdict_receipt(state: Mapping[str, Any]) -> dict[str, Any]:
         waive_cmd = f"code-mower decide --pr {raw_pr} --waive {shlex.quote(finding_ids[0])}{tail} --post" if (finding_ids and head_sha) else (f"code-mower audit-findings --repo {shlex.quote(repo)} --pr {raw_pr}" if repo else "")
     elif verdict == "BLOCKED":
         unblock_cmd = f"Resolve gate hold(s): {', '.join(holds)}" if holds else "Inspect code-mower/gate status details and push a fix"
-    elif verdict == "PASS" and not holds and ci_status == "pass":
-        unblock_cmd = "Ready to merge (code-mower/gate PASS)"
-    elif verdict == "PASS" and not holds and ci_status == "pending":
-        unblock_cmd = "Wait for pending CI checks to complete"
-    elif verdict == "PASS" and not holds:
-        unblock_cmd = "Verify required CI checks before merging"
     elif holds:
         unblock_cmd = f"Resolve gate hold(s): {', '.join(holds)}"
     else:
