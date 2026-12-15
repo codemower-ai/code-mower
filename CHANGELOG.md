@@ -7,6 +7,50 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 1.16.0 — 2-stage branch protection bootstrap, gate & P2 hardening, Hosted Cloud Gate parity & async webhook ack, and Fleet/CLI DX
+
+Code Mower 1.16.0 adds core 2-stage branch protection bootstrap and fleet
+branch-protection visibility (`branch_protection:` schema in `code-mower.yml`,
+`code-mower doctor --fix-branch-protection --branch-protection-stage auto|ci|gate --dry-run`,
+and `fleet.repo.<repo>.branch_protection`), hardens gate and P2 edge cases
+(source-run base-change cutoff, replacement audit control-comment preservation,
+live base force-push P2 check-in scopes, and 64KB shellcheck compliance), fixes
+Hosted Cloud Gate shadow parity blockers while decoupling webhook
+reconciliation into a bounded async queue (`HTTP 202`) with structured NDJSON
+logging, and ships Fleet/CLI DX fixes (`code-mower runners add` sibling env
+sync, non-interactive SSH `PATH` fallback, `pipx_metadata.json` `self-update`
+backend preservation, and `doctor --fleet` fail-closed JS release-facts parsing
+and bounded orphan-branch scans) on top of v1.15.0. See the
+[release notes](docs/v1160-release-notes.md) and the
+[qualification contract](docs/v1160-qualification.md).
+
+- Add optional `branch_protection:` schema in `src/code_mower/config.py`,
+  extend `code-mower doctor --fix-branch-protection` with
+  `--branch-protection-stage auto|ci|gate` and `--dry-run` in
+  `src/code_mower/doctor_checks/github_branch.py`, and surface
+  `fleet.repo.<repo>.branch_protection` visibility in `doctor --fleet` across
+  classic protection and repository rulesets (#1326, Closes #1322, Ref #1323).
+- Harden source-run base-change cutoff, replacement audit control-comment
+  preservation, live base force-push P2 check-in scopes, and keep gate workflow
+  shell steps under actionlint/shellcheck's 64KB pipe limit across
+  `audit_labeler_lib.py`, `p2_gate_bridge.py`, and gate workflow templates
+  (#1328, Closes #1321, Ref #1323).
+- Fix Hosted Cloud Gate shadow parity blockers (thin reusable caller regex,
+  `pull_request_target` empty `pull_requests: []` verification, personal
+  solo-owner parity) and decouple webhook reconciliation into a bounded async
+  queue (`HTTP 202`) with structured NDJSON logging in
+  `src/code_mower/github_app/dispatcher.py`, `reconciler.py`,
+  `policy_parity.py`, `auth.py`, and `cli.py` (#1327, Ref #1323).
+- Ship Fleet and CLI DX improvements: `code-mower runners add` shared sibling
+  env sync and non-interactive SSH `PATH` fallback (`runners.py`), benign
+  `pipx_metadata.json` handling and `--backend` preservation in
+  `code-mower self-update` (`self_update.py`), and fail-closed
+  `src/lib/release-facts.generated.js` parsing plus bounded closed-PR orphan
+  branch scans in `code-mower doctor --fleet` (`doctor_fleet.py`) (#1325,
+  Ref #1323).
+- Record published `v1.15.0` baseline and `v1.16.0` Epic `#1323` roadmap
+  documentation (#1324).
+
 ## 1.15.0 — Hosted Cloud Gate full policy & PR-ops parity, `self-update --sync-rules --runners-host`, `doctor --fleet`, opt-in `ubuntu-latest` cloud audit lane, `#1178` calibration suite, and Wave 0 hardening
 
 Code Mower 1.15.0 brings Hosted Cloud Gate to full policy and PR-ops parity

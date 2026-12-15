@@ -1,6 +1,6 @@
 # Code Mower v2 Strategy Synthesis And Roadmap
 
-**Baseline and live status (Dec 14, 2026):** Latest published release is `v1.14.0` (`#1306`, PR `#1307` at `b6b3c48b`) until `v1.15.0` publication completes (tracked in Epic `#1159`; next planned major milestone is `v2.0.0`, Epic `#1160`). On `main`, the `v1.15.0` minor release line (`#1308`–`#1319`: Hosted Cloud Gate full policy & ADR-1096 v2 PR-ops parity, `code-mower self-update --sync-rules --runners-host`, `code-mower doctor --fleet`, opt-in `ubuntu-latest` cloud audit lane, `#1178` calibration benchmark suite & `replay --benchmark`, and Wave 0 hardening) builds on `v1.14.0`.
+**Baseline and live status (Dec 15, 2026):** Latest published release is `v1.15.0` (`#1159`, PR `#1320` at `cb9fcca2`) until `v1.16.0` publication completes (tracked in Epic `#1323`; next planned major milestone is `v2.0.0`, Epic `#1160`). On `main`, the `v1.16.0` minor release line (`#1324`–`#1328`: core 2-stage branch protection bootstrap and fleet visibility, gate and P2 edge-case hardening, Hosted Cloud Gate shadow parity fixes and bounded async webhook ack, and Fleet/CLI DX improvements) builds on `v1.15.0`.
 
 **Controlling document note:** Where this synthesis and the accepted ADR ([ADR-1096](adr-1096-operator-rescope.md)) differ on `v1.7` Operator or merge-authority semantics, **the accepted ADR controls**.
 

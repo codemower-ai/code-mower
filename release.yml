@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 1.15.0
-previous_version: 1.14.0
-previous_wheel_sha256: 1db9f1e39971c4600196b861c235ee503ee21565b50db5d6a0514c89ef6dba5e
-tag: v1.15.0
-package_spec: code-mower==1.15.0
+version: 1.16.0
+previous_version: 1.15.0
+previous_wheel_sha256: ef5c653828a4ab6e5472d8da0e34fa523f5d64f1da9c2532366ab37a15e5388b
+tag: v1.16.0
+package_spec: code-mower==1.16.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v1150-release-notes.md
-  qualification: docs/v1150-qualification.md
-  runbook: docs/v1150-release-runbook.md
+  notes: docs/v1160-release-notes.md
+  qualification: docs/v1160-qualification.md
+  runbook: docs/v1160-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -25,6 +25,7 @@ required_modules:
   - lane_status.py
   - doctor.py
   - doctor_fleet.py
+  - doctor_checks/github_branch.py
   - doctor_checks/share_safe.py
   - doctor_checks/container.py
   - preflight.py
@@ -56,6 +57,7 @@ required_modules:
   - shadow_operator.py
   - container_entrypoint.py
   - github_app/cli.py
+  - github_app/dispatcher.py
   - github_app/reconciler.py
   - github_app/policy_parity.py
   - github_app/pr_ops_parity.py
@@ -80,9 +82,9 @@ required_modules:
   - templates/workflows/code-mower-pr-ops-caller.yml.j2
   - templates/workflows/cloud-audit-ubuntu.yml.j2
 required_docs:
-  - docs/v1150-release-notes.md
-  - docs/v1150-qualification.md
-  - docs/v1150-release-runbook.md
+  - docs/v1160-release-notes.md
+  - docs/v1160-qualification.md
+  - docs/v1160-release-runbook.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md
   - docs/github-app-setup.md

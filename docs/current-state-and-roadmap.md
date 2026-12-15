@@ -22,20 +22,20 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v1.15.0`, with package spec
-`code-mower==1.15.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v1.16.0`, with package spec
+`code-mower==1.16.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
-version and publication state are separate facts. `v1.15.0` (`cb9fcca2`) is published on canonical PyPI and GitHub Releases; observed
-evidence is recorded on the
+version and publication state are separate facts. `v1.15.0` remains the latest
+published baseline on canonical PyPI and GitHub until `v1.16.0` publication
+completes. Observed `v1.15.0` evidence (`cb9fcca2`) is recorded on the
 [v1.15.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.15.0),
 [PR #1320](https://github.com/codemower-ai/code-mower/pull/1320), and closed
-[Epic #1159](https://github.com/codemower-ai/code-mower/issues/1159). The immutable
-[v1.15.0 release notes](v1150-release-notes.md),
-[qualification contract](v1150-qualification.md), and
-[release runbook](v1150-release-runbook.md) record its acceptance contract.
-Near-term follow-up work is tracked in
-[Epic #1323 (`v1.16.0`)](https://github.com/codemower-ai/code-mower/issues/1323),
-ahead of `v2.0.0` (Epic [#1160](https://github.com/codemower-ai/code-mower/issues/1160)).
+[Epic #1159](https://github.com/codemower-ai/code-mower/issues/1159).
+The immutable [v1.16.0 release notes](v1160-release-notes.md),
+[qualification contract](v1160-qualification.md), and
+[release runbook](v1160-release-runbook.md) define the `v1.16.0` acceptance
+contract tracked in [Epic #1323](https://github.com/codemower-ai/code-mower/issues/1323).
+The next planned major milestone after `v1.16.x` is `v2.0.0` (Epic [#1160](https://github.com/codemower-ai/code-mower/issues/1160)).
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
 `v1.4.0`, `v1.4.1` and `v1.4.2` have all shipped, and the v1.4.0 and v1.4.1
@@ -138,7 +138,7 @@ future hosted-service work.
 - Graphify's bounded provider foundation shipped in v1.4.0; its complete
   qualified integration, scorecard and query behavior shipped in v1.4.1. It
   remains optional and has no default dependency.
-- Slack in v1.15.0 retains one private workspace with explicit member, repository
+- Slack in v1.16.0 retains one private workspace with explicit member, repository
   and private-channel mappings plus private start, status, answer and
   confirmed-cancel interactions. Metadata-only lifecycle summaries remain
   disabled until the hosted service advertises the exact accepted contract.
@@ -152,44 +152,46 @@ future hosted-service work.
 - Broad unattended rollout and uncalibrated merge gates are outside the current
   product posture.
 
-## Current Published Release (`v1.15.0`)
+## Current Release And `v1.16.0`
 
-`v1.15.0` (`cb9fcca2`) is the current published package on canonical PyPI and GitHub
-([PR #1320](https://github.com/codemower-ai/code-mower/pull/1320),
+`v1.15.0` (`cb9fcca2`) is released and remains the current published package on
+canonical PyPI and GitHub until `v1.16.0` completes qualification and
+publication ([PR #1320](https://github.com/codemower-ai/code-mower/pull/1320),
 closed [Epic #1159](https://github.com/codemower-ai/code-mower/issues/1159),
 [v1.15.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v1.15.0)).
-
-The `v1.15.0` minor source line delivers Hosted Cloud Gate policy parity and
-the opt-in ADR-1096 v2 PR-ops parity module
-([PR #1312](https://github.com/codemower-ai/code-mower/pull/1312) at `e93683bc`,
-[PR #1314](https://github.com/codemower-ai/code-mower/pull/1314) at `d733334e`,
-[PR #1319](https://github.com/codemower-ai/code-mower/pull/1319) at `7c01f286`),
-one-command fleet upgrades via `code-mower self-update --sync-rules --runners-host`
-([PR #1311](https://github.com/codemower-ai/code-mower/pull/1311) at `1c794632`),
-deterministic fleet consistency auditing via `code-mower doctor --fleet`
-([PR #1313](https://github.com/codemower-ai/code-mower/pull/1313) at `8945922b`),
-the opt-in GitHub-hosted `ubuntu-latest` cloud audit lane
-([PR #1317](https://github.com/codemower-ai/code-mower/pull/1317) at `f609f39e`),
-the `#1178` cross-vendor calibration benchmark suite and `code-mower replay --benchmark`
-([PR #1315](https://github.com/codemower-ai/code-mower/pull/1315) at `c8bb80ae`),
-and Wave 0 hardening across `agent_setup.py`, `agent_sync_rules.py`,
-`p2_gate_bridge.py`, `builder_lineage.py`, `p2_cap.py`, `upgrade.py`, gate
-workflows, and `actions/create-github-app-token` v3.4.0
-([#1308](https://github.com/codemower-ai/code-mower/pull/1308),
-[#1309](https://github.com/codemower-ai/code-mower/pull/1309),
-[#1310](https://github.com/codemower-ai/code-mower/pull/1310),
-[#1316](https://github.com/codemower-ai/code-mower/pull/1316),
-[#1318](https://github.com/codemower-ai/code-mower/pull/1318)).
-
 Closed [Epic #1159](https://github.com/codemower-ai/code-mower/issues/1159)
 records the `v1.15.0` immutable candidate build (`49458414831`), PyPI
 publication (`49458656770`), GitHub Release (`49458839235`), and byte-identical
-artifact digests. The
-`v1.6.x`/`v1.7.0`/`v1.8.0`/`v1.9.0`/`v1.10.0`/`v1.11.x`/`v1.12.0`/`v1.14.0`
-hosted and Slack evidence is revalidated because `v1.15.0` does not change
-those contracts. Near-term follow-up work is tracked in
-[Epic #1323 (`v1.16.0`)](https://github.com/codemower-ai/code-mower/issues/1323),
-followed by `v2.0.0` (Epic [#1160](https://github.com/codemower-ai/code-mower/issues/1160)).
+artifact digests.
+
+The `v1.16.0` minor source line delivers core 2-stage branch protection
+bootstrap and fleet branch-protection visibility
+([PR #1326](https://github.com/codemower-ai/code-mower/pull/1326) at `e1126267`,
+Closes [#1322](https://github.com/codemower-ai/code-mower/issues/1322)),
+gate and P2 edge-case hardening across source-run base-change cutoffs,
+replacement audit control-comment preservation, live base force-push check-in
+scopes, and shellcheck 64KB compliance
+([PR #1328](https://github.com/codemower-ai/code-mower/pull/1328) at `1443996f`,
+Closes [#1321](https://github.com/codemower-ai/code-mower/issues/1321)),
+Hosted Cloud Gate shadow parity fixes and bounded async webhook dispatch
+(`HTTP 202` with structured NDJSON logging)
+([PR #1327](https://github.com/codemower-ai/code-mower/pull/1327) at `6ea7bf22`),
+Fleet and CLI DX improvements (`runners add` sibling env sync, SSH `PATH`
+fallback, `pipx_metadata.json` `self-update` backend preservation, and
+`doctor --fleet` fail-closed JS release-facts parsing and bounded orphan-branch
+scans)
+([PR #1325](https://github.com/codemower-ai/code-mower/pull/1325) at `a94a158a`),
+and published-baseline roadmap documentation
+([PR #1324](https://github.com/codemower-ai/code-mower/pull/1324) at `e02e8c82`).
+
+[Epic #1323](https://github.com/codemower-ai/code-mower/issues/1323)
+is the live tracker for `v1.16.0`. After the release PR merges, `#1323`
+serializes one immutable candidate build, qualification, soak decision,
+publication, and canonical reinstall. The
+`v1.6.x`/`v1.7.0`/`v1.8.0`/`v1.9.0`/`v1.10.0`/`v1.11.x`/`v1.12.0`/`v1.14.0`/`v1.15.0`
+hosted and Slack evidence is revalidated because `v1.16.0` does not change
+those contracts. The next planned major milestone after `v1.16.x` is `v2.0.0`
+(Epic [#1160](https://github.com/codemower-ai/code-mower/issues/1160)).
 
 ## Near-Term Roadmap
 
@@ -197,16 +199,16 @@ For the multi-model `v1.6.2` through `v2.0` strategy synthesis, `#1096` re-scope
 direction, and phased execution plan, see
 [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
 
-### Active `v1.16.0` And `v2.0`+ Epics
+### Active `v1.16.0` And Post-`v1.16.0` (`v2.0`+) Epics
 
-1. **`v1.16.0` — 2-Stage Branch Protection, Gate Hardening, Single-Writer Cloud Gate & Fleet DX ([#1323](https://github.com/codemower-ai/code-mower/issues/1323)):**
-   Core 2-stage branch protection bootstrap ([#1322](https://github.com/codemower-ai/code-mower/issues/1322)),
-   gate & P2 edge-case hardening ([#1321](https://github.com/codemower-ai/code-mower/issues/1321),
-   [#1284](https://github.com/codemower-ai/code-mower/issues/1284)),
-   fleet & CLI DX fixes (`self-update` pipx handling, SSH `PATH`, `runners add`
-   env sync, `doctor --fleet` JS release-facts detection), single-writer Hosted
-   Cloud Gate cutover, and Antigravity 3rd-vendor shadow telemetry review.
-2. **`v2.0.0` — Open Merge-Bar Standard, Zero-CLI Onboarding & Earned Auto-Approve ([#1160](https://github.com/codemower-ai/code-mower/issues/1160)).**
+1. **`v1.16.0` minor release preparation and qualification ([#1323](https://github.com/codemower-ai/code-mower/issues/1323)):**
+   Core 2-stage branch protection bootstrap and fleet visibility (`#1326`,
+   Closes `#1322`), gate and P2 edge-case hardening (`#1328`, Closes `#1321`),
+   Hosted Cloud Gate parity and bounded async webhook ack (`#1327`), and Fleet
+   and CLI DX improvements (`#1325`) are tracked for qualification and
+   publication in [#1323](https://github.com/codemower-ai/code-mower/issues/1323).
+   The next planned major milestone after `v1.16.x` is `v2.0.0` (Epic
+   [#1160](https://github.com/codemower-ai/code-mower/issues/1160)).
 2. **`v1.7.0` Single-Tenant Operator Epic ([#1096](https://github.com/codemower-ai/code-mower/issues/1096), open):**
    - **Contract frozen (`#1085` closed / [PR #1101](https://github.com/codemower-ai/code-mower/pull/1101) merged):**
      [Operator contract v1](operator-contract-v1.md) freezes the authority,

@@ -1,10 +1,10 @@
 # Code Mower Public Release Checklist
 
-v1.15.0 uses the exact install pin `code-mower==1.15.0`. Verify the command path
-and version after installing. Use the [v1.15.0 qualification contract](v1150-qualification.md)
-for required observations and the [candidate runbook](v1150-release-runbook.md)
+v1.16.0 uses the exact install pin `code-mower==1.16.0`. Verify the command path
+and version after installing. Use the [v1.16.0 qualification contract](v1160-qualification.md)
+for required observations and the [candidate runbook](v1160-release-runbook.md)
 for prepublication local-wheel rehearsals and publication. Sanitized observed
-results belong on #1159 and the GitHub Release. Index commands select the release
+results belong on #1323 and the GitHub Release. Index commands select the release
 after publication; offline preparation does not establish live Slack readiness.
 
 
@@ -19,8 +19,8 @@ not know the original reference repos.
 - Apache-2.0 `LICENSE` and `NOTICE` are present.
 - The package has public releases and reports its version with
   `code-mower --version`.
-- The v1.15.0 source defines package-index entrypoint `code-mower==1.15.0`
-  (GitHub tag `v1.15.0`). Confirm that the tag and package version are published
+- The v1.16.0 source defines package-index entrypoint `code-mower==1.16.0`
+  (GitHub tag `v1.16.0`). Confirm that the tag and package version are published
   before using the index command. Its first-run setup diagnostic is
   `code-mower doctor --adoption --repo OWNER/REPO`, and
   `code-mower lanes status --repo OWNER/REPO`
@@ -29,7 +29,7 @@ not know the original reference repos.
   [#952](https://github.com/codemower-ai/code-mower/issues/952) closed;
   `doctor --preflight` and `doctor --v05` remain compatibility presets for
   scripts.
-- The v1.15.0 supervised-pilot source includes Python 3.12+ install hardening,
+- The v1.16.0 supervised-pilot source includes Python 3.12+ install hardening,
   hosted-builder doctor postures, non-expiring token diagnostics, native
   redacted lane status, local Board, Board history, spend/verdict timelines,
   owner queue, optional metadata-only agent cards, Board doctor, Board reset,
@@ -143,13 +143,10 @@ Before tagging a public release, run these from a clean standalone checkout:
 
 First finalize the README opening release statement and the matching CHANGELOG
 entry, release notes, qualification contract and publication instructions in
-the reviewed final release preparation PR. For v1.15.0 that head must include
-#1308 (`e270b8e7`, Closes #1299), #1309 (`f8448229`, Closes #1300), #1315
-(`c8bb80ae`, Closes #1178), #1316 (`4b9a3d2b`, Closes #1301), #1314
-(`d733334e`), #1317 (`f609f39e`), #1318 (`7a03c63a`, Supersedes #1289), #1311
-(`1c794632`), #1312 (`e93683bc`), #1313 (`8945922b`), #1310 (`845c53e1`, Closes
-#1305), and #1319 (`7c01f286`) while retaining #1063/#1109, #1104/#1107,
-#1119/#1120, and v1.14.0 (#1307, `b6b3c48b`) as ancestors.
+the reviewed final release preparation PR. For v1.16.0 that head must include
+#1324 (`e02e8c82`), #1327 (`6ea7bf22`), #1326 (`e1126267`, Closes #1322), #1325
+(`a94a158a`), and #1328 (`1443996f`, Closes #1321) while retaining #1063/#1109,
+#1104/#1107, #1119/#1120, and v1.15.0 (#1320, `cb9fcca2`) as ancestors.
 Recheck the completed hosted entry evidence before
 building: PR #542 at `bcddaa25c633f2dcf8fa2077d6ecb8004c1d8f88`, GitHub
 deployment `6581697672`, Ready production deployment
