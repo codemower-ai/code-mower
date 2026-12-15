@@ -4659,9 +4659,10 @@ class CommandTests(TemporaryWorkspace):
         self.assertEqual(json.loads(output)["status"], "skip")
 
     def test_command_is_registered_on_the_cli(self) -> None:
-        from code_mower import cli
+        from code_mower import cli, integration_plugins
 
-        self.assertIs(cli.COMMAND_HANDLERS["context-graph"], command.main)
+        self.assertTrue(callable(cli.COMMAND_HANDLERS["context-graph"]))
+        self.assertIs(integration_plugins.load_integration_handler("context-graph"), command.main)
         self.assertIn("context-graph", cli.COMMAND_DESCRIPTIONS)
 
 
