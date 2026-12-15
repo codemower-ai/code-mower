@@ -193,13 +193,13 @@ def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_err
     if len(shas_seen) > 1 and not mismatches: mismatches.append("conflicting commit SHA pins across files")  # noqa: E701
     detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": safe_pins, "mismatches": mismatches}
     return DoctorCheck(cname, STATUS_FAIL, f"version/pin drift vs v{target_ver}: {', '.join(mismatches)}", detail=detail, remediation="Run `code-mower upgrade` in this repository to align pins.") if mismatches else (DoctorCheck(cname, STATUS_WARN, f"SHA pin unverified (target commit SHA unknown): {', '.join(unverified)}", detail=detail) if unverified else DoctorCheck(cname, STATUS_PASS, f"pins match v{target_ver}", detail=detail))
-_JS_OBJ_PREV = frozenset({("punct", "="), ("punct", ","), ("punct", "("), ("punct", "["), ("ident", "return"), ("ident", "default"), ("ident", "throw"), ("ident", "yield"), ("ident", "await")})
-_JS_REGEX_PREV = _JS_OBJ_PREV | frozenset({("punct", ":"), ("punct", ";"), ("punct", "{"), ("ctrl_rparen", ")"), ("block_rbrace", "}"), ("ident", "case"), ("ident", "else"), ("ident", "do"), ("ident", "new"), ("ident", "delete"), ("ident", "typeof"), ("ident", "void"), ("ident", "in"), ("ident", "instanceof"), ("ident", "of")})
+_JS_OBJ_PREV = frozenset({("punct", "="), ("punct", ","), ("punct", "("), ("punct", "["), ("ternary_colon", ":"), ("ident", "return"), ("ident", "default"), ("ident", "throw"), ("ident", "yield"), ("ident", "await")})
+_JS_REGEX_PREV = _JS_OBJ_PREV | frozenset({("punct", ":"), ("punct", ";"), ("punct", "{"), ("ctrl_rparen", ")"), ("block_rbrace", "}"), ("arrow", "=>"), ("ident", "case"), ("ident", "else"), ("ident", "do"), ("ident", "new"), ("ident", "delete"), ("ident", "typeof"), ("ident", "void"), ("ident", "in"), ("ident", "instanceof"), ("ident", "of")})
 _JS_CTRL_PAREN_KW = frozenset({"if", "while", "for", "with"})
 
 
 def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
-    text, tokens, paren_kind, brace_obj, pending_fn_expr, i = text.replace("\r\n", "\n").replace("\r", "\n"), [], [], [], False, 0
+    text, tokens, paren_kind, brace_obj, pending_fn_expr, ternary_depth, i = text.replace("\r\n", "\n").replace("\r", "\n"), [], [], [], False, 0, 0
     n = len(text)
     while i < n:
         ch = text[i]
@@ -242,7 +242,7 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
         elif ch.isalpha() or ch in {"_", "$"}:
             j = i + 1
             while j < n and (text[j].isalnum() or text[j] in {"_", "$"}): j += 1  # noqa: E701
-            word, is_prop = text[i:j], bool(tokens) and tokens[-1] == ("punct", ".")
+            word, is_prop = text[i:j], bool(tokens) and tokens[-1] in {("punct", "."), ("punct", "?.")}
             if not is_prop and word == "function":
                 prev = tokens[-1] if tokens else ("", "")
                 pending_fn_expr = prev[0] == "op" or prev in _JS_OBJ_PREV or (prev == ("punct", ":") and bool(brace_obj) and brace_obj[-1])
@@ -276,10 +276,13 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
             pending_fn_expr = False
             tokens.append(("punct" if (brace_obj and brace_obj.pop()) else "block_rbrace", "}"))
             i += 1
+        elif ch == "?":
+            if i + 1 < n and text[i + 1] in {"?", "."}: tokens.append(("op" if text[i + 1] == "?" else "punct", text[i : i + 2])); i += 2  # noqa: E701, E702
+            else: ternary_depth += 1; tokens.append(("op", "?")); i += 1  # noqa: E701, E702
+        elif ch == ":" and ternary_depth > 0 and not (brace_obj and brace_obj[-1]): ternary_depth -= 1; tokens.append(("ternary_colon", ":")); i += 1  # noqa: E701, E702
         else:
             if ch == ";": pending_fn_expr = False  # noqa: E701
-            tokens.append(("punct" if ch in "=:,;[]." else "op", ch))
-            i += 1
+            tokens.append(("punct" if ch in "=:,;[]." else "op", ch)); i += 1  # noqa: E702
     return tokens
 
 

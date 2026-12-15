@@ -142,7 +142,7 @@ class DoctorFleetTests(unittest.TestCase):
             '/* export const CODE_MOWER_CLIENT_VERSION = "0.1.0"; */\r\n'
             '// export const CODE_MOWER_CLIENT_RELEASE_TAG = "v0.1.0";\r\n'
             'export const GLOB_PATTERN = "dist/*";\r\n'
-            'export const STRIP_QUOTES = /["\']/g; if (ok) /["\']/g.test("a"); lbl: { let x = 1; } /["\']/g.test("b"); const fn = function() {} / 2 / 3; let n = 1; const RATIO = (n++ / 2) + (obj.default / 5);\r\n'
+            'export const STRIP_QUOTES = /["\']/g; const arrowRe = () => /["\']/g; if (ok) /["\']/g.test("a"); lbl: { let x = 1; } /["\']/g.test("b"); const fn = function() {} / 2 / 3; const tern = ok ? 1 : {} / 2 / 3; let n = 1; const RATIO = (n++ / 2) + (obj.default / 5);\r\n'
             'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";   \r\n'
             'export const GLOB_END = "*/";\r\n'
             'export const\r\n  CODE_MOWER_CLIENT_RELEASE_TAG\r\n  = "v1.15.0" as const;  \r\n'
