@@ -628,7 +628,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               if (ev_ts := ev_ts if ev_ts is not None else (_parse_iso_ts(pr_payload.get("updated_at") or pr_payload.get("updatedAt")) if last_base_change_ts is None else None)) is not None: last_base_change_ts = max(last_base_change_ts, ev_ts) if last_base_change_ts is not None else ev_ts
               elif last_base_change_ts is None: base_change_unparseable = True
           audit_runs = [e for e in audit_runs if isinstance(e, dict) and not base_change_unparseable and (last_base_change_ts is None or ((rt := _parse_iso_ts((e.get("run") or {}).get("created_at"))) is not None and rt > last_base_change_ts))]
-          ctm, stale_base_verdicts, bf, bt, _DE_RE, bc_ts, bc_unp = {c["id"]: _ts(c.get("created_at") or c.get("createdAt")) for c in comments if type(c) is dict and c.get("id") is not None}, set(), set(), set(), re.compile(r"<!--\s*CODE_MOWER_DELTA_ENVELOPE:\s*([A-Za-z0-9_\-=]+\.[0-9a-f]{64})\s*-->"), last_base_change_ts, base_change_unparseable
+          ctm, stale_base_verdicts, bf, bt, bfb, _DE_RE, bc_ts, bc_unp = {c["id"]: _ts(c.get("created_at") or c.get("createdAt")) for c in comments if type(c) is dict and c.get("id") is not None}, set(), set(), set(), set(), re.compile(r"<!--\s*CODE_MOWER_DELTA_ENVELOPE:\s*([A-Za-z0-9_\-=]+\.[0-9a-f]{64})\s*-->"), last_base_change_ts, base_change_unparseable
           _lid, _pre_c, _sh = (lambda l: str(l.get("id") or lane_display(l))), (lambda cid: bc_unp or (bc_ts is not None and not ((ct := ctm.get(cid)) and ct > bc_ts))), re.compile(r"[0-9a-f]{40}").fullmatch
           def _bs_ok(db, ef=None):
             db, ok = str(db or "").strip().lower(), bool(_sh(cb_sha))
@@ -659,10 +659,10 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                   if "delta_envelope" in pub: dt.append(pub["delta_envelope"])
               return any(not _de_ok(t, ef) for t in dt) or (gha and _rp(parse_audit_run_id(bd) or "", ef=ef))
           def trusted_verdict_author(lane, au, bd, cid, eh=None):
-            ch, ef, lid = (eh is None or eh == head_sha), [0], _lid(lane)
-            if not trusted_comment_author(lane, au, bd, cid, eh=eh, ef=(ef if (ch and bc_ts and not _pre_c(cid)) else None)): (bf.add(lid) if ef[0] == 2 else None); return False
+            ch, ef, lid = (eh is None or eh == head_sha), [0], _lid(lane); _fb = lambda: (bf.add(lid) if ef[0] == 2 else (bt.add(lid) if ef[0] == 1 else None), bfb.add(lid) if ef[0] and (bl := str(lane.get("blocked") or "")) and bd.rfind(f": {bl} -->") > max(-1, bd.rfind(f": {dn} -->") if (dn := str(lane.get("done") or "")) else -1) else None)
+            if not trusted_comment_author(lane, au, bd, cid, eh=eh, ef=(ef if (ch and bc_ts and not _pre_c(cid)) else None)): _fb(); return False
             if not (ch and _v_pre(au, bd, cid, ef)): return True
-            (bf.add(lid) if ef[0] == 2 else (bt.add(lid) if ef[0] == 1 else None, stale_base_verdicts.add(lane_display(lane)))); return False
+            _fb(); (stale_base_verdicts.add(lane_display(lane)) if ef[0] != 2 else None); return False
 
           context_required = required_for_checkout(
               'code-mower.yml', fallback=os.environ.get('CODE_MOWER_CONTEXT_REQUIRED') == 'true'
@@ -848,7 +848,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               audit_runs_failed = os.environ.get("AUDIT_RUNS_FETCH_FAILED", "").lower() == "true"
               missing_nb = [ln for ln in required if latest_current_verdict(ln) != "blocked" and (str(ln.get("done") or "") not in labels or latest_current_verdict(ln) != "done")]
               p2_dec, raw_p2 = None, os.environ.get("CODE_MOWER_P2_CAP_JSON", "").strip()
-              if raw_p2 and required and not in_flight and not audit_runs_failed and not ((bf | bt) & {_lid(ln) for ln in grad_lanes}) and not missing_nb:
+              if raw_p2 and required and not in_flight and not audit_runs_failed and not (((bf | bt) & {_lid(ln) for ln in grad_lanes}) | bfb) and not missing_nb:
                   try:
                       try:
                           from tools import p2_gate_bridge
@@ -887,7 +887,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               elif in_flight:
                   emit("pending", "audit in flight: " + ", ".join(in_flight))
               elif _arf: emit("pending", "unable to verify in-flight audit runs")
-              elif bf & {_lid(ln) for ln in required}: emit("pending", "unable to verify audit run after base change")
+              elif (bf & (rq := {_lid(ln) for ln in required})) or (bfb - rq): emit("pending", "unable to verify audit run after base change")
               elif missing:
                   emit("pending", ("base branch changed; waiting for audit: " if (event_base_changed or stale_base_verdicts) else "waiting for audit: ") + ", ".join(missing))
               elif bot_checkin_hold: emit("pending", owner_label + ": waiting on owner")
@@ -1104,7 +1104,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
             er[0] = 0
             vd = _al.latest_current_audit_verdict_detail(ln, lc, head_sha=hs, trusted_comment_author=_trust, decision_authorities=m["auth"], context_required=m["ctx_req"]) if lc else None
             if er[0] == 2 or (er[0] == 0 and vd and vd.verdict in ("done", "blocked")): continue
-            rm, nf = [l for l in (ln.get("done"), None if er[0] == 1 and vd and vd.verdict == "blocked" else ln.get("blocked")) if l and l in cur], not ln.get("in_flight")
+            rm, nf = [l for l in (ln.get("done"), None if er[0] == 1 else ln.get("blocked")) if l and l in cur], not ln.get("in_flight")
             if (rf := [l for l in rm if _ed("--remove-label", l)]) or (er[0] == 0 and vd): (print(f"::warning::rm {rf}") if rf else None); continue
             if (nd := (ln.get("needs") or "")) and nd in cur and nf and _ns(nd, ev_bc or bool(rm)): cur.discard(nd) if _ed("--remove-label", nd) == 0 else print(f"::warning::rm {nd}")
             if nd and nd not in cur and nf and _ed("--add-label", nd): print(f"::warning::add {nd}")
