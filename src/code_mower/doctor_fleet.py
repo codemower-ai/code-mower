@@ -266,7 +266,7 @@ def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout:
         if rf_parse_err is not None:
             drifted.append(f"{rf_path} unreadable ({rf_parse_err})")
             break
-        drifted.extend([f"{rf_path} missing version field"] if not rf_items else [f"{lb} ({safe_ver(v)} != v{target_ver})" for lb, v in rf_items if (observed.__setitem__(lb, safe_ver(v)) or not (n := _norm_ver(v)) or not _vers_equal(n, target_ver))])
+        drifted.extend([f"{rf_path} missing version field"] if not rf_items else [f"{lb} ({safe_ver(v)} != v{target_ver})" for lb, v in rf_items if (observed.__setitem__(lb, safe_ver(v)) or (v != f"v{target_ver}" if lb.endswith(":CODE_MOWER_CLIENT_RELEASE_TAG") else (not (n := _norm_ver(v)) or not _vers_equal(n, target_ver))))])
         break
     detail = {"repo": repo, "target_version": target_ver, "observed": observed, "drifted": drifted, "release_facts_found": rf_found, **({"release_facts_path": rf_found_path} if rf_found_path else {})}
     return DoctorCheck(cname, STATUS_FAIL, f"web metadata drift: {', '.join(drifted)}", detail=detail, remediation="Sync package.json codemower.publicClient.version and release-facts with the latest release.") if drifted else (DoctorCheck(cname, STATUS_PASS, f"web metadata aligned at v{target_ver}", detail=detail) if rf_found else DoctorCheck(cname, STATUS_WARN, f"package.json aligned at v{target_ver}, but no release-facts file found", detail=detail))

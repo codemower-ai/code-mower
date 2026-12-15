@@ -975,6 +975,8 @@ def _select_sibling_sync_env(runners_list: Sequence[Mapping[str, Any]], *, targe
             if sib_host != "github.com" or not sib_owner or sib_owner != target_owner: continue  # noqa: E701
             same_repo = sib_repo == target_repo_norm
             vals = {k: v for k, v in _read_syncable_env_file(Path(r_dir) / ".env", include_repo_flags=same_repo, runners_root_real=root_real).items() if k not in eff_exclude}
+            if "CLAUDE_AUDIT_MAX_DIFF_BYTES" in vals and "CLAUDE_AUDIT_MAX_DIFF_HARD_LIMIT_BYTES" in vals and int(vals["CLAUDE_AUDIT_MAX_DIFF_BYTES"]) > int(vals["CLAUDE_AUDIT_MAX_DIFF_HARD_LIMIT_BYTES"]):
+                vals.pop("CLAUDE_AUDIT_MAX_DIFF_BYTES", None); vals.pop("CLAUDE_AUDIT_MAX_DIFF_HARD_LIMIT_BYTES", None)  # noqa: E702
             if "LANE_CLAUDE_EXTRA_FLAGS" in vals and (("CLAUDE_AUDIT_MAX_BUDGET_USD" in eff_exclude and "--max-budget-usd" in vals["LANE_CLAUDE_EXTRA_FLAGS"]) or ("CLAUDE_AUDIT_MAX_TURNS" in eff_exclude and "--max-turns" in vals["LANE_CLAUDE_EXTRA_FLAGS"])): vals.pop("LANE_CLAUDE_EXTRA_FLAGS", None)  # noqa: E701
             if vals: candidates.append(((0 if same_repo else 1, -len(vals), r_name := str(r.get("name") or Path(r_dir).name), r_dir), r_name, vals))  # noqa: E701
         except (RunnerError, OSError): continue  # noqa: E701
