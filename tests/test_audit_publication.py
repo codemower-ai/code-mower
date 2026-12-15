@@ -953,6 +953,20 @@ class ContractTests(unittest.TestCase):
         replay_api.runs = [prior_skipped]
         pub.publish(event_for(value), environment() | {"GITHUB_RUN_ID": "801"}, replay_api, now=NOW, sleep=lambda _: None)
 
+        # submit_value retries transient missing step receipts after a 1-job run completes.
+        fresh_val = artifact(created_at=int(time.time()) - 5)
+        fresh_step = dict(name=pub.receipt_name(fresh_val, 91), status="completed", conclusion="success")
+        fresh_job = dict(completed_job, steps=[fresh_step])
+        sub_api = MemoryGitHub(fresh_val)
+        sub_api.auto_publish = True
+        sub_api.run["publication_jobs"] = [dict(fresh_job, steps=[])]
+        sub_sleeps = []
+        def sub_propagate(delay):
+            sub_sleeps.append(delay)
+            sub_api.run["publication_jobs"] = [deepcopy(fresh_job)]
+        submitted = pub.submit_value(fresh_val, io=sub_api, timeout=30, clock=lambda: 0, sleep=sub_propagate)
+        self.assertEqual((sub_sleeps, submitted["id"]), ([pub.SEAL_PROPAGATION_RETRY_DELAYS[0]], 91))
+
 
 class WrapperTests(unittest.TestCase):
     def test_metadata_upload_imports_support_package_from_job_workspace(self):

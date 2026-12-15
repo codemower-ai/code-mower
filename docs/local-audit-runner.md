@@ -260,8 +260,8 @@ receipt; a copied or edited comment cannot acquire that binding. Reservations
 and successful run receipts reject a second publication of the same metadata.
 Deleting a comment does not make its receipt reusable. Re-running a workflow
 attempt is refused. Keep receipts and reservations for at least the 24-hour
-artifact lifetime. The global publication concurrency group serializes claims;
-GitHub may cancel an older queued dispatch, which requires inspecting its result.
+artifact lifetime. The per-digest publication concurrency group serializes
+duplicate claims with `cancel-in-progress: false`.
 
 The source job stages the metadata with its exact GitHub Actions job ID,
 independently validates it, and completes a

@@ -1826,6 +1826,11 @@ def submit_value(value, *, io, timeout=900, clock=time.monotonic, sleep=time.sle
             run = load_run(io, marker[1])
             if run.get("status") == "completed":
                 verify_run(run, repository, terminal=True)
+                if not receipts(run):
+                    run, _, _ = _load_earlier_run_receipts(
+                        io, marker[1], expect_success=True, sleep=sleep
+                    )
+                    verify_run(run, repository, terminal=True)
                 comment = matching[0]
                 require(
                     attested(
