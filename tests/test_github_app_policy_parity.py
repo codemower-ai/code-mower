@@ -84,8 +84,9 @@ class PolicyParityTests(unittest.TestCase):
     def test_p2_round_limit_auto_graduation_and_protected_path_checkin_e2e(self) -> None:
         server, comments, head = _PolicyFakeServer(profile_name="active", allow_actions_read=True), [], SHAS[5]
         server.config_by_ref[("acme/widget", "main")], ci_pr42 = (200, "version: 1\naudit:\n  p2_round_limit: 6\ngate:\n  publisher: cloud_app\n"), {**CI_OK, "pull_requests": [{"number": 42, "base": {"ref": "main"}}]}
+        round_titles = ("Validate auth token expiry", "Bound retry queue depth", "Normalize cache key casing", "Guard null webhook payload", "Escape branch ref query", "Close idle socket handle")
         for idx in range(6):
-            sha, rf = SHAS[idx], [{"finding_id": f"codex:{(idx + 1):020x}", "severity": "P2", "file": f"src/mod_{idx}.py", "line": 10 + idx, "title": f"Refine check {idx}"}] + ([{"finding_id": FID_B, "severity": "P2", "file": "src/init.py", "line": 3, "title": "Init check"}] if idx == 0 else [])
+            sha, rf = SHAS[idx], [{"finding_id": f"codex:{(idx + 1):020x}", "severity": "P2", "file": f"src/mod_{idx}.py", "line": 10 + idx, "title": round_titles[idx]}] + ([{"finding_id": FID_B, "severity": "P2", "file": "src/init.py", "line": 3, "title": "Init check"}] if idx == 0 else [])
             for lane, verd, fnds, off in (("codex", "BLOCKED", rf, 0), ("claude", "PASS", [], 1)):
                 c, r, j = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=42, head_sha=sha, lane=lane, verdict=verd, run_id=600 + idx * 2 + off, comment_id=1000 + idx * 2 + off, created_at=1_700_000_000 + idx * 120 + off * 10, findings=fnds)
                 comments.append(c), server.workflow_runs.__setitem__(("acme/widget", r["id"]), r), server.workflow_run_jobs.__setitem__(("acme/widget", r["id"]), j)
