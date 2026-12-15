@@ -4,13 +4,13 @@
 Code Mower users install from PyPI. For the current release, build the immutable
 merge-SHA candidate first, qualify those retained bytes, then tag and publish the
 unchanged SHA. The release workflow retrieves and verifies the candidate without
-rebuilding. Follow the [v1.16.0 runbook](v1160-release-runbook.md) and
-[qualification contract](v1160-qualification.md); observed evidence belongs on the release
+rebuilding. Follow the [v1.17.0 runbook](v1170-release-runbook.md) and
+[qualification contract](v1170-qualification.md); observed evidence belongs on the release
 issue and GitHub Release.
 
 ```bash
 CODE_MOWER_PYTHON="$(command -v python3.12)"
-pipx install --python "$CODE_MOWER_PYTHON" code-mower==1.16.0
+pipx install --python "$CODE_MOWER_PYTHON" code-mower==1.17.0
 ```
 <!-- code-mower:release-facts:end -->
 
@@ -27,14 +27,14 @@ source candidate with publication pending #915 even after publication finished.
 Editing `main` cannot repair that tagged README or the README embedded in its
 package. Never rewrite a published tag to correct the wording.
 
-1. Choose the exact release tag, such as `v1.16.0`. Set both the project version
-   in `pyproject.toml` and `src/code_mower/__init__.py` to `1.16.0`.
-2. Add exactly one matching `## 1.16.0` (or `## v1.16.0`) CHANGELOG heading as
+1. Choose the exact release tag, such as `v1.17.0`. Set both the project version
+   in `pyproject.toml` and `src/code_mower/__init__.py` to `1.17.0`.
+2. Add exactly one matching `## 1.17.0` (or `## v1.17.0`) CHANGELOG heading as
    the first versioned entry; an `Unreleased` section may precede it. Describe
-   what the release contains. A neutral heading such as `## 1.16.0 — release`
+   what the release contains. A neutral heading such as `## 1.17.0 — release`
    works before publication and remains true afterward.
 3. Set the README's opening source identity statement to
-   `This source defines Code Mower v1.16.0, with package spec code-mower==1.16.0.`
+   `This source defines Code Mower v1.17.0, with package spec code-mower==1.17.0.`
    Markdown backticks and line wrapping are supported. Keep this statement
    before the first `##` heading and keep its tag and install spec exact.
    Follow it with the durable instruction to confirm the release tag on GitHub
@@ -50,23 +50,25 @@ package. Never rewrite a published tag to correct the wording.
    name (the tag does not need to exist):
 
    ```bash
-   .venv/bin/python src/code_mower/release_identity.py --tag v1.16.0
+   .venv/bin/python src/code_mower/release_identity.py --tag v1.17.0
    .venv/bin/python -m code_mower.migration release-readiness --json
    ```
 
 5. Obtain independent review on the exact final preparation PR head, green CI,
-   and the authoritative Code Mower gate before merge. For v1.16.0, require
-   #1324 (`e02e8c82`), #1327 (`6ea7bf22`), #1326 (`e1126267`, Closes #1322),
-   #1325 (`a94a158a`), and #1328 (`1443996f`, Closes #1321) on that head, with
-   #1063/#1109, #1104/#1107, #1119/#1120, and v1.15.0 (#1320, `cb9fcca2`)
-   retained as ancestors. Recheck the
+   and the authoritative Code Mower gate before merge. For v1.17.0, require
+   #1330 (`46455fe4`), #1333 (`5d7a76d8`), #1335 (`ab3b40c8`), #1334
+   (`5ca5e060`), #1339 (`6c7c6947`), #1336 (`a1bf0d33`), #1340 (`25d59728`),
+   #1341 (`edfdbe59`), #1343 (`e7618e40`), #1342 (`bb97e555`), #1337
+   (`dc6cd36b`), and #1338 (`4df5427f`) on that head, with #1063/#1109,
+   #1104/#1107, #1119/#1120, and v1.16.0 (#1331, `26361d94`) retained as
+   ancestors. Recheck the
    completed hosted entry evidence: PR #542 at
    `bcddaa25c633f2dcf8fa2077d6ecb8004c1d8f88`, GitHub deployment `6581697672`,
    Ready production deployment `dpl_HxhK4CHrYPkCCzjxS9rGjSuBG8C8`, and the exact
    accepting capability and tenant-isolated acceptance probe recorded in #978
    comment `5770184083`. Any changed schema, version, digest, or accepting state
    reopens the gate. Bind the actual merge SHA and build the candidate once.
-   Complete #1323's soak, two independent installation or upgrade passes, and
+   Complete #1332's soak, two independent installation or upgrade passes, and
    exact-candidate audits before the owner release decision, tag, or
    publication. Re-run identity on that exact checkout; publish the retained
    pair with the same SHA and candidate workflow run ID.
@@ -99,7 +101,7 @@ always requires final-state text, including TestPyPI rehearsals and GitHub
 releases marked prerelease. Neither the index nor that flag bypasses the gate.
 
 The executed v1.4.2 commands below remain a historical record. Do not mechanically
-substitute v1.16.0: its candidate-before-tag procedure is in the current runbook.
+substitute v1.17.0: its candidate-before-tag procedure is in the current runbook.
 
 ## Current Status
 
@@ -222,7 +224,7 @@ should be the `/releases/latest` result, and exact-version installs should
 resolve from PyPI.
 
 ```bash
-RELEASE_VERSION="${RELEASE_VERSION:-1.16.0}"
+RELEASE_VERSION="${RELEASE_VERSION:-1.17.0}"
 RELEASE_TAG="v$RELEASE_VERSION"
 gh release view "$RELEASE_TAG" \
   --repo codemower-ai/code-mower \
@@ -2194,7 +2196,7 @@ being verified instead of copying an older version pin through this reusable
 section:
 
 ```bash
-export RELEASE_VERSION="${RELEASE_VERSION:-1.16.0}"
+export RELEASE_VERSION="${RELEASE_VERSION:-1.17.0}"
 export RELEASE_TAG="v$RELEASE_VERSION"
 export RELEASE_SPEC="code-mower==$RELEASE_VERSION"
 export RELEASE_WHEEL_STEM="code_mower-${RELEASE_VERSION}"
@@ -2344,7 +2346,7 @@ The primary README command stays on the exact current release so an adopter,
 an agent, and the release rehearsal all install the same artifact:
 
 ```bash
-RELEASE_VERSION="${RELEASE_VERSION:-1.16.0}"
+RELEASE_VERSION="${RELEASE_VERSION:-1.17.0}"
 RELEASE_SPEC="code-mower==$RELEASE_VERSION"
 CODE_MOWER_PYTHON="$(command -v python3.12)"
 pipx install --python "$CODE_MOWER_PYTHON" "$RELEASE_SPEC"

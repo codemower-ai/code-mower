@@ -1,6 +1,6 @@
 # Code Mower v2 Strategy Synthesis And Roadmap
 
-**Baseline and live status (Dec 15, 2026):** Latest published release is `v1.16.0` (closed Epic `#1323`, PR `#1331` at `26361d94`, rolled out across fleet repositories and dedicated runners with an active single-writer Hosted Cloud Gate pilot live on a pilot repository; post-release PR `#1330` at `46455fe4` is also merged on `main`). Next planned minor milestone is `v1.17.0` (Epic `#1332`: Fleet Cloud Gate Cutover, Calibration Tuning & Zero-Friction Ops), bridging to `v2.0.0` (Epic `#1160`).
+**Baseline and live status (Dec 15, 2026):** Latest published release is `v1.16.0` (closed Epic `#1323`, PR `#1331` at `26361d94`) until `v1.17.0` publication completes (tracked in Epic `#1332`; next planned major milestone is `v2.0.0`, Epic `#1160`). On `main`, the `v1.17.0` minor release line (`#1330`, `#1333`–`#1343`: Hosted Cloud Gate housekeeping parity and zero-content-read policy projections, zero-PAT GitHub App labeler fallback and fail-closed ephemeral runner isolation, reviewer calibration tuning, Round-2 anti-ratchet nudges, replay `reviewer_usd` cost extraction, `policy show`/`gate explain`/1-command `decide` shortcuts, read-only MCP server expansion, and `doctor --fleet` credential readiness / `--fix-orphans` / `fleet init-config` / `fleet upgrade`) builds on `v1.16.0`.
 
 **Controlling document note:** Where this synthesis and the accepted ADR ([ADR-1096](adr-1096-operator-rescope.md)) differ on `v1.7` Operator or merge-authority semantics, **the accepted ADR controls**.
 
