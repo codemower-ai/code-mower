@@ -9,7 +9,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from code_mower import antigravity_cli_audit_pr
+from code_mower import antigravity_cli_audit_pr, gemini_cli_audit_pr
+from code_mower.provider_runners.process import EPHEMERAL_AUTH_RELPATHS
 
 
 class AntigravityCliAuditPrTests(unittest.TestCase):
@@ -680,6 +681,122 @@ Usage of agy:
             with mock.patch.dict("os.environ", {"ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "GITHUB_TOKEN": "tok"}, clear=False), mock.patch.object(antigravity_cli_audit_pr, "run_antigravity_cli_audit", return_value={"verdict": {"verdict": "pass"}, "returncode": 0}) as m_run, redirect_stdout(buf):
                 rc = antigravity_cli_audit_pr.main(["--repo", "owner/repo", "--pr", "42", "--effort", "low", "--delta-context-file", str(advisory_file), "--json"])
             self.assertEqual((rc, m_run.call_args.kwargs["effort"], m_run.call_args.kwargs["delta_context_file"]), (0, "low", advisory_file))
+
+    def _assert_audit_home(
+        self, home: str | None, *, platform: str = "darwin", source_home: Path | None = None,
+        fallback: bool = False, auth_relpath: str | None = None,
+    ) -> None:
+        def fake_run(args, *, cwd, env, **kwargs):
+            root = Path(cwd).resolve().parent
+            self.assertEqual(env["HOME"], home if fallback else str(root / "home"))
+            for key, relpath in {
+                "XDG_CONFIG_HOME": "home/.config",
+                "XDG_CACHE_HOME": "home/.cache",
+                "XDG_STATE_HOME": "home/.local/state",
+                "TMPDIR": "tmp", "TEMP": "tmp", "TMP": "tmp",
+            }.items():
+                self.assertEqual(Path(env[key]), root / relpath, key)
+            if "--help" in args:
+                help_text = " ".join(antigravity_cli_audit_pr.ANTIGRAVITY_HELP_SENTINELS)
+                return subprocess.CompletedProcess(args, 0, stdout=help_text, stderr="")
+
+            settings = Path(args[args.index("--settings") + 1])
+            self.assertEqual(settings.parent, root)
+            self.assertEqual(
+                json.loads(settings.read_text(encoding="utf-8")),
+                antigravity_cli_audit_pr.ANTIGRAVITY_SESSION_SETTINGS_OBJECT,
+            )
+            for subdir in (".gemini", ".gemini/antigravity-cli"):
+                self.assertEqual((Path(env["HOME"]) / subdir / "settings.json").is_file(), not fallback)
+            if auth_relpath:
+                self.assertTrue((Path(env["HOME"]) / auth_relpath).is_file())
+            verdict = {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}
+            output = json.dumps({"status": "SUCCESS", "structured_output": verdict})
+            return subprocess.CompletedProcess(args, 0, stdout=output, stderr="")
+
+        with (
+            mock.patch("sys.platform", platform),
+            mock.patch.dict("os.environ", {"HOME": home} if home is not None else {}, clear=True),
+            mock.patch.object(gemini_cli_audit_pr, "fetch_pull_request", return_value={"head": {"sha": "abc123"}}),
+            mock.patch.object(gemini_cli_audit_pr, "fetch_pull_request_diff", return_value="diff --git a/a.py b/a.py\n+x\n"),
+            mock.patch.object(subprocess, "run", side_effect=fake_run),
+            mock.patch.object(
+                gemini_cli_audit_pr, "write_google_cli_safety_settings",
+                wraps=gemini_cli_audit_pr.write_google_cli_safety_settings,
+            ) as write_settings,
+        ):
+            result = antigravity_cli_audit_pr.run_antigravity_cli_audit(
+                repo="owner/repo", pr_number=42, github_token="tok",
+                allow_ambient_home=True, isolate_home=True, source_home=source_home,
+            )
+        self.assertEqual(result["verdict"]["verdict"], "pass")
+        self.assertEqual(write_settings.call_count, 0 if fallback else 1)
+        diagnostics = result["diagnostics"]
+        self.assertIs(diagnostics["preserve_ambient_home"], fallback)
+        self.assertIs(diagnostics["ephemeral_home"], not fallback)
+        self.assertIs(diagnostics["macos_keychain_home_fallback"], fallback)
+
+    def test_macos_keychain_preserves_only_home_and_uses_session_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            self._assert_audit_home(home, fallback=True)
+            self.assertFalse((Path(home) / ".gemini").exists())
+
+    def test_macos_any_allowlisted_auth_file_keeps_home_isolated(self) -> None:
+        for relpath in EPHEMERAL_AUTH_RELPATHS["antigravity"]:
+            with self.subTest(relpath=relpath), tempfile.TemporaryDirectory() as home:
+                auth = Path(home) / relpath
+                auth.parent.mkdir(parents=True)
+                auth.write_text("{}\n", encoding="utf-8")
+                self._assert_audit_home(home, auth_relpath=relpath)
+
+    def test_keychain_fallback_requires_macos_and_valid_implicit_home(self) -> None:
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as other:
+            for source in (Path(home), Path(other)):
+                with self.subTest(source=source):
+                    self._assert_audit_home(home, source_home=source)
+            for invalid in (str(Path(home) / "missing"), ".", "", None):
+                with self.subTest(home=invalid):
+                    self._assert_audit_home(invalid)
+            self._assert_audit_home(home, platform="linux")
+
+    def test_gemini_keychain_fallback_requires_opt_in_and_default_auth(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as home,
+            tempfile.TemporaryDirectory() as other,
+            mock.patch("sys.platform", "darwin"),
+            mock.patch.dict("os.environ", {"HOME": home}, clear=True),
+            mock.patch.object(gemini_cli_audit_pr, "fetch_pull_request", return_value={"head": {"sha": "abc123"}}),
+            mock.patch.object(gemini_cli_audit_pr, "fetch_pull_request_diff", return_value="diff --git a/a.py b/a.py\n+x\n"),
+            mock.patch.object(subprocess, "run") as run,
+        ):
+            opted_in = {"allow_macos_keychain_home_fallback": True, "ephemeral_home_source": Path(home)}
+            for options in (
+                {"ephemeral_home_source": Path(home)},
+                {**opted_in, "gemini_api_key": "explicit"},
+                {**opted_in, "ephemeral_auth_relpaths": ()},
+                {**opted_in, "ephemeral_home_source": Path(other)},
+                {**opted_in, "ephemeral_home_source": None},
+            ):
+                with self.subTest(options=options):
+                    run.side_effect = [
+                        subprocess.CompletedProcess([], 0, gemini_cli_audit_pr.GEMINI_STDIN_HELP_SENTINEL, ""),
+                        subprocess.CompletedProcess([], 0, '{"verdict":"pass","summary":"ok","findings":[]}', ""),
+                    ]
+                    result = gemini_cli_audit_pr.run_gemini_cli_audit(
+                        repo="owner/repo", pr_number=42, github_token="tok", **options,
+                    )
+                    self.assertFalse(result["diagnostics"]["macos_keychain_home_fallback"])
+                    self.assertTrue(result["diagnostics"]["ephemeral_home"])
+                    self.assertNotEqual(run.call_args.kwargs["env"]["HOME"], home)
+
+    def test_keychain_fallback_rejects_preserve_ambient_home(self) -> None:
+        with mock.patch.object(gemini_cli_audit_pr, "fetch_pull_request") as fetch:
+            with self.assertRaisesRegex(ValueError, "preserve_ambient_home"):
+                gemini_cli_audit_pr.run_gemini_cli_audit(
+                    repo="owner/repo", pr_number=42, github_token="tok",
+                    preserve_ambient_home=True, allow_macos_keychain_home_fallback=True,
+                )
+            fetch.assert_not_called()
 
     def test_ephemeral_home_isolation_default_and_raw_ambient_escape_hatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

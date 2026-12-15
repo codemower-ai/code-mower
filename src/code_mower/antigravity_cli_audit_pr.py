@@ -903,6 +903,7 @@ def run_antigravity_cli_audit(
         child_env_exclude=("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_MODEL"),
         cli_transport="prompt_file",
         preserve_ambient_home=not use_ephemeral_home,
+        allow_macos_keychain_home_fallback=(use_ephemeral_home and source_home is None),
         ephemeral_home_provider="antigravity" if use_ephemeral_home else None,
         ephemeral_home_source=resolved_source_home if use_ephemeral_home else None,
         context_pack_text=combined_context_text,
