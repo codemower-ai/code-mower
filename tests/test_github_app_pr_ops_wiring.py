@@ -253,7 +253,7 @@ class PrOpsWiringTests(unittest.TestCase):
             srv.statuses[("acme/widget", SHA_A)].append({"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"})
             srv.files[("acme/widget", 30)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
             srv.prs[("acme/widget", 30)]["changed_files"] = 1
-            rec_restarted = Reconciler(_make_client(srv, profile_name="active_pr_ops", actions_read_enabled=True), fetch_files_metadata=True, fetch_comments_metadata=False, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, checkpoint=ReconciliationCheckpoint.load(ckpt_path), clock=lambda: fixed_now + 600)
+            rec_restarted = Reconciler(_make_client(srv, profile_name="active_pr_ops", actions_read_enabled=True), webhook_secret=WEBHOOK_SECRET, fetch_files_metadata=True, fetch_comments_metadata=False, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, checkpoint=ReconciliationCheckpoint.load(ckpt_path), clock=lambda: fixed_now + 600)
             del_res = rec_restarted.reconcile_pr("acme/widget", 30, source="poll")
             self.assertEqual((del_res.verdict.state, "audit_pending" in del_res.verdict.reasons, "codex" in del_res.verdict.description), ("pending", True, True))
             srv.statuses[("acme/widget", SHA_A)].append({"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"})
@@ -270,7 +270,7 @@ class PrOpsWiringTests(unittest.TestCase):
             srv.timeline[("acme/widget", 30)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:31:00Z"}]
             srv.statuses[("acme/widget", SHA_A)].extend([{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:32:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:32:00Z"}])
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "success")
-            # Base-changed shared-head peer rejects stale audits even if peer timeline lags.
+            # Base-changed shared-head peer rejects stale audits when peer timeline lags, and preserves fresh timeline events for primary reconciliation; reordered webhooks cannot mask checkpointed base changes.
             srv.set_pr("acme/widget", 32, head_sha=SHA_A, labels=("builder:antigravity",), base_ref="main", commits=1)
             srv.prs[("acme/widget", 32)]["changed_files"] = 1
             srv.files[("acme/widget", 32)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
@@ -278,6 +278,11 @@ class PrOpsWiringTests(unittest.TestCase):
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 32, source="poll").verdict.state, "success")
             srv.prs[("acme/widget", 32)]["base"]["ref"] = "release/v5"
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "pending")
+            srv.timeline[("acme/widget", 32)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:31:00Z"}]
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "success")
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 32, source="poll").verdict.state, "success")
+            srv.prs[("acme/widget", 32)]["base"]["ref"] = "release/v6"
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 32, event_action="edited", previous_base_ref="release/v6").verdict.state, "pending")
             srv.prs[("acme/widget", 32)]["state"] = "closed"
             # 6. Post-PR-ops metadata drift forces retry before publishing gate status.
             srv.prs[("acme/widget", 30)]["labels"] = [{"name": "builder:antigravity"}]
@@ -289,10 +294,11 @@ class PrOpsWiringTests(unittest.TestCase):
             drift_res = rec_restarted.reconcile_pr("acme/widget", 30, source="poll")
             srv.on_call = None
             self.assertEqual((drifted[0], drift_res.verdict.state, "pr_draft" in drift_res.verdict.reasons), (True, "pending", True))
-            # 7. Concurrent coalescing preserves incoming webhook base-change transition (statuses postdate timeline so losing transition would pass).
+            # 7. Concurrent coalescing preserves incoming signed edited webhook through handle_webhook -> execute_task -> reconcile_pr.
             srv.prs[("acme/widget", 30)]["draft"] = False
             srv.prs[("acme/widget", 30)]["head"]["sha"] = SHA_B
             srv.commits[("acme/widget", 30)] = [{"sha": SHA_B, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv.timeline[("acme/widget", 30)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:31:30Z"}]
             srv.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:32:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:32:00Z"}]
             entered, release = threading.Event(), threading.Event()
             def _pause_once(m: str, p: str, _pl: Any) -> None:
@@ -303,8 +309,10 @@ class PrOpsWiringTests(unittest.TestCase):
             t_a = threading.Thread(target=lambda: out_a.append(rec_restarted.reconcile_pr("acme/widget", 30, source="poll")))
             t_a.start()
             self.assertTrue(entered.wait(2.0))
+            srv.prs[("acme/widget", 30)]["base"]["ref"] = "release/v5"
+            wh_edit = json.dumps({"action": "edited", "changes": {"base": {"ref": {"from": "release/v4"}}}, "pull_request": {"number": 30, "head": {"sha": SHA_B}}, "repository": {"id": 101, "full_name": "acme/widget"}}).encode("utf-8")
             out_b: list[Any] = []
-            t_b = threading.Thread(target=lambda: out_b.append(rec_restarted.reconcile_pr("acme/widget", 30, event_action="edited", previous_base_ref="release/v4", base_ref_changed=True)))
+            t_b = threading.Thread(target=lambda: out_b.append(rec_restarted.handle_webhook({"X-GitHub-Delivery": "deliv-conc-edit", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(wh_edit, WEBHOOK_SECRET)}, wh_edit)))
             t_b.start()
             for _ in range(100):
                 with rec_restarted._coordinator._lock:
@@ -314,7 +322,7 @@ class PrOpsWiringTests(unittest.TestCase):
             release.set()
             t_a.join(3.0); t_b.join(3.0)  # noqa: E702
             srv.on_call = None
-            self.assertEqual((out_b[0].coalesced, out_a[0].verdict.state, rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state), (True, "pending", "pending"))
+            self.assertEqual((out_b[0].status, out_a[0].verdict.state, rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state), ("dispatched", "pending", "pending"))
             # 8. P2 owner check-in comment and hold labels are requested on protected-path P2 cap.
             srv_p2 = FakePrOpsServer("active_pr_ops")
             srv_p2.set_pr("acme/widget", 40, head_sha=SHA_A, labels=("builder:antigravity", "needs-codex-audit", "needs-claude-audit"), commits=1)

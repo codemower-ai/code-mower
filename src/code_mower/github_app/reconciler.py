@@ -2458,7 +2458,7 @@ class Reconciler:
                                 peer_tl = policy_parity.latest_base_change_timestamp(peer_events or ())
                                 peer_fresh_tl = bool(peer_tl and peer_tl != "__unknown__" and (not peer_seen_tl or policy_parity._after_base_change({"created_at": peer_tl}, peer_seen_tl)) and (not peer_prev_fl or (peer_prev_fl != "__unknown__" and policy_parity._after_base_change({"created_at": peer_tl}, peer_prev_fl))))
                                 peer_force_drop = not peer_fresh_tl
-                            peer_snapshot = self._filter_stale_audits_after_base_change(slug, peer_num, peer_snapshot, events=peer_events, base_changed=peer_bc, force_drop=peer_force_drop)
+                            peer_snapshot = self._filter_stale_audits_after_base_change(slug, peer_num, peer_snapshot, events=peer_events, base_changed=peer_bc, force_drop=peer_force_drop, record_seen=False)
                             peer_snapshot, peer_lineage_verdict = self._apply_verified_lineage(slug, peer_num, snapshot=peer_snapshot, full_comments=peer_full_comments, repo_cfg=peer_cfg_holder[0], commit_messages=peer_commits, publish_context=GATE_STATUS_CONTEXT)
                     confirmed_peer = self._client.get_pull_request(slug, peer_num)
                     if (
@@ -2754,6 +2754,7 @@ class Reconciler:
                 event_action=task.event_action,
                 previous_head_sha=task.previous_head_sha,
                 previous_base_ref=task.previous_base_ref,
+                base_ref_changed=bool(task.previous_base_ref),
                 label_name=task.label_name,
             )
             return [result]
@@ -3277,7 +3278,7 @@ class Reconciler:
         return tuple(c["commit"]["message"] for c in commits)
 
     def _filter_stale_audits_after_base_change(
-        self, slug: str, pr_number: int, snapshot: PullRequestSnapshot, *, events: Sequence[Mapping[str, Any]] | None = None, base_changed: bool = False, force_drop: bool = False
+        self, slug: str, pr_number: int, snapshot: PullRequestSnapshot, *, events: Sequence[Mapping[str, Any]] | None = None, base_changed: bool = False, force_drop: bool = False, record_seen: bool = True
     ) -> PullRequestSnapshot:
         pr_key = f"{slug}#{pr_number}"
         with self._checkpoint_lock:
@@ -3288,7 +3289,7 @@ class Reconciler:
         if not base_changed and not floor_at and not has_trusted and not force_drop:
             return snapshot
         bc_at = policy_parity.latest_base_change_timestamp(self._client.list_issue_timeline(slug, pr_number) if events is None else events)
-        if bc_at and bc_at != "__unknown__" and not force_drop:
+        if record_seen and bc_at and bc_at != "__unknown__" and not force_drop:
             with self._checkpoint_lock:
                 prev_seen = self._pr_ops_last_base_events.get(pr_key, "")
                 if not prev_seen or policy_parity._after_base_change({"created_at": bc_at}, prev_seen):
@@ -3393,7 +3394,7 @@ class Reconciler:
             ckpt_prev, ckpt_base = str(self._pr_ops_last_heads.get(pr_key) or "").strip().lower(), str(self._pr_ops_last_bases.get(pr_key) or "").strip()
         if not policy_parity._FULL_SHA_RE.fullmatch(prev_sha) or prev_sha == head_sha:
             prev_sha = ckpt_prev if (policy_parity._FULL_SHA_RE.fullmatch(ckpt_prev) and ckpt_prev != head_sha) else ""
-        if not prev_base:
+        if not prev_base or prev_base == base_ref:
             prev_base = ckpt_base if (ckpt_base and ckpt_base != base_ref) else ""
         eff_base_changed = bool(base_ref_changed) or bool(prev_base and prev_base != base_ref)
         commit_messages = self._extract_verified_commit_messages(slug, pr_number, pr_payload, head_sha, repo_cfg)
@@ -3404,7 +3405,8 @@ class Reconciler:
         fresh_tl_bc = False
         if eff_base_changed:
             events = self._client.list_issue_timeline(slug, pr_number) if events is None else events
-            eff_base_changed, fresh_tl_bc = self._record_base_change_floor(slug, pr_number, snapshot, events, ckpt_base=ckpt_base, explicit_bc=bool(base_ref_changed))
+            explicit_bc = bool(base_ref_changed) or bool(str(previous_base_ref or "").strip() and str(previous_base_ref or "").strip() != base_ref)
+            eff_base_changed, fresh_tl_bc = self._record_base_change_floor(slug, pr_number, snapshot, events, ckpt_base=ckpt_base, explicit_bc=explicit_bc)
             if not eff_base_changed:
                 prev_base = ""
         elif not ckpt_base and base_ref:
