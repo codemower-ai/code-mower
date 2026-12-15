@@ -962,11 +962,11 @@ def _select_sibling_sync_env(runners_list: Sequence[Mapping[str, Any]], *, targe
     if runners_dir is None: return None, {}  # noqa: E701
     try: venv_real, root_real, target_repo_norm = os.path.realpath(str(resolved_venv)), Path(os.path.realpath(str(runners_dir))), target_repo.lower()  # noqa: E701
     except OSError: return None, {}  # noqa: E701
-    target_owner, candidates = target_repo_norm.split("/", 1)[0], []
+    target_owner, candidates, euid = target_repo_norm.split("/", 1)[0], [], (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) if os.name == "posix" else 0
     for r in runners_list:
         try:
             r_dir = r.get("directory")
-            if not isinstance(r_dir, str) or not r_dir or not _lstat(Path(r_dir), "dir") or not _lstat(Path(r_dir) / ".runner", "reg") or (r_real := os.path.realpath(r_dir)) == target_dir_real or Path(r_real).parent != root_real or not _is_code_mower_runner(r, home=home, runners_dir=runners_dir): continue  # noqa: E701
+            if not isinstance(r_dir, str) or not r_dir or not (r_st := _lstat(Path(r_dir), "dir")) or not (rn_st := _lstat(Path(r_dir) / ".runner", "reg")) or (os.name == "posix" and any(st.st_uid != euid or (st.st_mode & 0o022) for st in (r_st, rn_st))) or (r_real := os.path.realpath(r_dir)) == target_dir_real or Path(r_real).parent != root_real or not _is_code_mower_runner(r, home=home, runners_dir=runners_dir): continue  # noqa: E701
             if not r.get("configured") or not r.get("python_path") or not r.get("venv_path") or os.path.realpath(str(r["venv_path"])) != venv_real or r.get("env_read_error") or r.get("invalid_code_mower_python") or r.get("missing_required_env") or r.get("session_create"): continue  # noqa: E701
             sib_repo, sib_host = str(r.get("repo") or "").strip().lower(), str(r.get("github_host") or "").strip().lower()
             sib_owner = sib_repo.split("/", 1)[0] if sib_repo else ""

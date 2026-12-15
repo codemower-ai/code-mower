@@ -328,7 +328,7 @@ def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str,
     for i, (kind, raw_tok) in enumerate(tokens):
         prev, nxt = (tokens[i - 1] if i > 0 else ("", "")), (tokens[i + 1] if i + 1 < n else ("", ""))
         if kind in {"ident", "prop"} and raw_tok in _JS_TRACKED_KEYS:
-            if destr[i] or prev in {("ident", "as"), ("ident", "function"), ("ident", "class"), ("op", "++"), ("op", "--")} or _is_js_compound_assign(tokens, i + 1) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}): return [], f"unparsed {raw_tok} declaration"  # noqa: E701
+            if destr[i] or (prev == ("punct", ",") and nxt == ("punct", ";")) or prev in {("ident", "as"), ("ident", "function"), ("ident", "class"), ("op", "++"), ("op", "--")} or _is_js_compound_assign(tokens, i + 1) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}): return [], f"unparsed {raw_tok} declaration"  # noqa: E701
             key, is_decl_kw, j = raw_tok, prev in {("ident", "const"), ("ident", "let"), ("ident", "var")}, i + 1
             is_assign = nxt == ("punct", "=") and (i + 2 >= n or tokens[i + 2] != ("punct", "="))
             if not (is_decl_kw or is_assign or (nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")})):
@@ -337,7 +337,7 @@ def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str,
                     shorthand_keys.add(raw_tok)
                 continue
         elif kind in {"string", "template"} and (inner := _unescape_js_str(raw_tok[1:-1])) in _JS_TRACKED_KEYS:
-            if (kind == "string" and (prev == ("ident", "as") or (from_brace[i] and prev in {("punct", "{"), ("punct", ",")} and nxt in {("punct", "}"), ("block_rbrace", "}"), ("punct", ",")}))) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}): return [], f"unparsed {inner} declaration"  # noqa: E701
+            if (kind == "string" and (prev == ("ident", "as") or (from_brace[i] and prev in {("punct", "{"), ("punct", ",")} and nxt in {("punct", "}"), ("block_rbrace", "}"), ("punct", ",")}))) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}) or (prev == ("punct", ",") and nxt == ("punct", ",")) or (prev == ("punct", "[") and nxt != ("punct", "]")): return [], f"unparsed {inner} declaration"  # noqa: E701
             if nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")}:
                 key, is_decl_kw, j = inner, False, i + 1
             elif prev == ("punct", "[") and nxt == ("punct", "]") and i + 2 < n:
