@@ -39,7 +39,7 @@ ALLOWED_LANE_TYPES = {"audit", "review"}
 ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_model"}
 ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
 ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
-ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "policy_profile", "blocker_severities", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths"}
+ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines", "policy_profile", "blocker_severities", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths"}
 DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = 6, False, "auto"
 DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".github/workflows/", "code-mower.yml", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".code-mower/")
 _POSITIVE_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
@@ -117,6 +117,50 @@ def load_config(path: Path) -> Mapping[str, Any]:
     except (OSError, UnicodeDecodeError) as exc:
         raise ConfigError(f"unable to read {path}: {exc}") from exc
     return load_config_text(text)
+
+
+POLICY_SPEC_REL_PATH, LEGACY_CONFIG_REL_PATH = ".code-mower/policy.yml", "code-mower.yml"
+
+
+def resolve_repo_config_path(repo_root: Path | str = ".") -> Path:
+    """Resolve `.code-mower/policy.yml` or legacy `code-mower.yml`, failing closed if ambiguous or escaping repo root."""
+    root = Path(repo_root)
+    policy_path, legacy_path = root / POLICY_SPEC_REL_PATH, root / LEGACY_CONFIG_REL_PATH
+    has_policy, has_legacy = (policy_path.exists() or policy_path.is_symlink()), (legacy_path.exists() or legacy_path.is_symlink())
+    if has_policy and has_legacy:
+        raise ConfigError(f"ambiguous repo configuration: both {POLICY_SPEC_REL_PATH} and {LEGACY_CONFIG_REL_PATH} exist; remove one or pass --config explicitly")
+    if not (has_policy or has_legacy):
+        raise ConfigError(f"no Code Mower config found in {root} (expected {POLICY_SPEC_REL_PATH} or {LEGACY_CONFIG_REL_PATH})")
+    chosen = policy_path if has_policy else legacy_path
+    try:
+        resolved = chosen.resolve()
+        resolved.relative_to(root.resolve())
+    except ValueError as exc:
+        raise ConfigError(f"{chosen} escapes repository root") from exc
+    if not resolved.is_file():
+        raise ConfigError(f"{chosen} must be a regular file")
+    return chosen
+
+
+def load_repo_config_with_source(repo_root: Path | str = ".", *, config_path: Path | str | None = None) -> tuple[Mapping[str, Any], Path, str]:
+    """Load `.code-mower/policy.yml` (compiled to internal config) or legacy `code-mower.yml`."""
+    from . import policy_spec
+
+    target = Path(config_path) if config_path is not None else resolve_repo_config_path(repo_root)
+    if target.name == "policy.yml" and (target.parent.name == ".code-mower" or target.resolve().parent.name == ".code-mower"):
+        return policy_spec.compile_policy_spec_to_config(policy_spec.load_policy_spec(target)), target, "policy_v2"
+    text = policy_spec._read_bounded_file(target, label=str(target))
+    raw = policy_spec._parse_strict_yaml(text, label=str(target))
+    if not isinstance(raw, Mapping):
+        raise ConfigError("top-level config must be a mapping")
+    if not isinstance(ver := raw.get("version"), bool) and ver in {policy_spec.POLICY_SPEC_VERSION, str(policy_spec.POLICY_SPEC_VERSION)}:
+        return policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)), target, "policy_v2"
+    return raw, target, "config_v1"
+
+
+def load_repo_config(repo_root: Path | str = ".", *, config_path: Path | str | None = None) -> Mapping[str, Any]:
+    """Load repository policy/config mapping from `.code-mower/policy.yml` or `code-mower.yml`."""
+    return load_repo_config_with_source(repo_root, config_path=config_path)[0]
 
 
 def parse_blocker_severities(raw: Any, *, allow_csv: bool = False, field_name: str = "audit.blocker_severities") -> frozenset[str]:
@@ -268,33 +312,39 @@ def effective_blocker_severities_from_config(
     return frozenset(escalated)
 
 
-def parse_trusted_config_blob_size(listing: str, *, max_bytes: int = MAX_TRUSTED_CONFIG_BYTES) -> int | None:
+def parse_trusted_config_blob_size(listing: str, *, expected_path: str = LEGACY_CONFIG_REL_PATH, max_bytes: int = MAX_TRUSTED_CONFIG_BYTES) -> int | None:
     text = str(listing or "").strip()
     if not text:
         return None
     parts = text.split(None, 4)
-    if len(text.splitlines()) != 1 or len(parts) != 5 or not parts[0].startswith("100") or parts[1] != "blob" or parts[4] != "code-mower.yml":
-        raise ValueError("repository code-mower.yml must be a regular file")
+    if len(text.splitlines()) != 1 or len(parts) != 5 or not parts[0].startswith("100") or parts[1] != "blob" or parts[4] != expected_path:
+        raise ValueError(f"repository {expected_path} must be a regular file")
     if not (0 <= (size := int(parts[3])) <= max_bytes):
-        raise ValueError("repository code-mower.yml exceeds maximum config size")
+        raise ValueError(f"repository {expected_path} exceeds maximum config size")
     return size
 
 
 def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) -> tuple[frozenset[str] | None, str | None]:
     try:
-        if parse_trusted_config_blob_size(run_git(local_repo, ["ls-tree", "-l", "--full-tree", trusted_ref, "--", "code-mower.yml"])) is None:
+        from . import policy_spec
+
+        lines = [ln for ln in str(run_git(local_repo, ["ls-tree", "-l", "--full-tree", trusted_ref, "--", LEGACY_CONFIG_REL_PATH, POLICY_SPEC_REL_PATH]) or "").splitlines() if ln.strip()]
+        if not lines:
             return None, None
-        raw_text = str(run_git(local_repo, ["show", f"{trusted_ref}:code-mower.yml"]) or "")
+        if len(lines) > 1:
+            raise ValueError("ambiguous base config")
+        rel = POLICY_SPEC_REL_PATH if lines[0].endswith(f"\t{POLICY_SPEC_REL_PATH}") else LEGACY_CONFIG_REL_PATH
+        if parse_trusted_config_blob_size(lines[0], expected_path=rel) is None:
+            return None, None
+        raw_text = str(run_git(local_repo, ["show", f"{trusted_ref}:{rel}"]) or "")
         if len(raw_text.encode("utf-8")) > MAX_TRUSTED_CONFIG_BYTES:
             raise ValueError("base config exceeds max size")
-        cfg = load_config_text(raw_text)
+        cfg = policy_spec.compile_policy_spec_to_config(policy_spec.load_policy_spec_text(raw_text)) if rel == POLICY_SPEC_REL_PATH else load_config_text(raw_text)
         blockers, raw_audit = configured_blocker_severities(cfg), cfg.get("audit")
         profile_obj = policy_profiles.policy_profile_from_config(cfg) if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit else None
-        if profile_obj is not None:
-            blockers = (blockers or frozenset()) | frozenset(profile_obj.blocking_severities)
-        return blockers, (profile_obj.name if profile_obj is not None else None)
+        return ((blockers or frozenset()) | frozenset(profile_obj.blocking_severities) if profile_obj else blockers), (profile_obj.name if profile_obj else None)
     except Exception:
-        print("  blocker policy: invalid audit policy config in base code-mower.yml; failing closed to P0/P1/P2", file=sys.stderr, flush=True)
+        print("  blocker policy: invalid audit policy config in base config; failing closed to P0/P1/P2", file=sys.stderr, flush=True)
         return frozenset(DEFAULT_BLOCKER_SEVERITIES), None
 
 
@@ -1163,7 +1213,7 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 )
             except ValueError as exc:
                 issues.append(ConfigIssue("audit.budget_usd", str(exc)))
-        for key in ("max_diff_bytes", "max_diff_hard_limit_bytes"):
+        for key in ("max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines"):
             if key not in audit_map:
                 continue
             try:
