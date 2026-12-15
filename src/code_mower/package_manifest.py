@@ -447,6 +447,7 @@ PACKAGE_FILES = (
     ("src/code_mower/operator_contract_v1.py", "src/code_mower/operator_contract_v1.py", "core"),
     ("src/code_mower/operator_store.py", "src/code_mower/operator_store.py", "core"),
     ("src/code_mower/operator_store_ops.py", "src/code_mower/operator_store_ops.py", "core"),
+    ("src/code_mower/shadow_graduation.py", "src/code_mower/shadow_graduation.py", "core"),
     ("src/code_mower/shadow_operator.py", "src/code_mower/shadow_operator.py", "core"),
     ("src/code_mower/operator_policy_v1.schema.json", "src/code_mower/operator_policy_v1.schema.json", "schema"),
     ("src/code_mower/operator_state_v1.schema.json", "src/code_mower/operator_state_v1.schema.json", "schema"),
