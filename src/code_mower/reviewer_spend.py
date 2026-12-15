@@ -191,15 +191,9 @@ def extract_reviewer_cost_from_envelope(payload_or_text: Any, *extra: Any, deriv
     """Extract sanitized reviewer USD cost and token counts; missing cost is always ``None``."""
     metrics: dict[str, float | int] = {}
     partial_keys: set[str] = set()
-    queue: list[Any] = []
-    for item in (payload_or_text, *extra):
-        queue.extend(item if isinstance(item, (list, tuple)) else (item,))
-    for item in queue:
-        if isinstance(item, str):
-            for parsed in _json_payloads(item):
-                _apply_parsed_usage_object(parsed, metrics, partial_keys=partial_keys)
-        elif isinstance(item, Mapping):
-            _apply_parsed_usage_object(item, metrics, partial_keys=partial_keys)
+    for item in [sub for x in (payload_or_text, *extra) for sub in (x if isinstance(x, (list, tuple)) else (x,))]:
+        for parsed in (_json_payloads(item) if isinstance(item, str) else ((item,) if isinstance(item, Mapping) else ())):
+            _apply_parsed_usage_object(parsed, metrics, partial_keys=partial_keys)
     in_t = int(metrics["input_tokens"]) if "input_tokens" in metrics else None
     out_t = int(metrics["output_tokens"]) if "output_tokens" in metrics else None
     cached_t = int(metrics["cached_input_tokens"]) if "cached_input_tokens" in metrics else (int(metrics["cache_read_input_tokens"]) if "cache_read_input_tokens" in metrics else None)
@@ -210,13 +204,7 @@ def extract_reviewer_cost_from_envelope(payload_or_text: Any, *extra: Any, deriv
         total_t = in_t + out_t + extra_cache
     else:
         total_t = None
-    return {
-        "reviewer_usd": round(float(metrics["cost_usd"]), 6) + 0.0 if "cost_usd" in metrics else None,
-        "input_tokens": in_t,
-        "output_tokens": out_t,
-        "cached_input_tokens": cached_t,
-        "total_tokens": total_t,
-    }
+    return {"reviewer_usd": round(float(metrics["cost_usd"]), 6) + 0.0 if "cost_usd" in metrics else None, "input_tokens": in_t, "output_tokens": out_t, "cached_input_tokens": cached_t, "total_tokens": total_t}
 
 
 def model_from_env(names: Iterable[str], default: str = "") -> str:

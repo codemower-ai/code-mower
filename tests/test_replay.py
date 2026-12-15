@@ -586,16 +586,17 @@ class ReplayTests(unittest.TestCase):
             bare_stub.write_text(f"#!{sys.executable}\nimport json, sys\nbare = {{'schema': 'codeMower.codexAudit.v1', 'verdict': 'pass', 'summary': 'ok', 'findings': [], 'cost_usd': 99.0}}\nprint(json.dumps(bare))\nprint(json.dumps(bare), file=sys.stderr)\n", encoding="utf-8")
             bare_stub.chmod(0o700)
             nz_stub = tmp_path / "nz_cli.py"
-            nz_stub.write_text(f"#!{sys.executable}\nimport json, sys\nif '--output-last-message' in sys.argv:\n    print(json.dumps({{'type': 'turn.completed', 'usage': {{'input_tokens': 300, 'output_tokens': 50}}}}))\n    sys.exit(1)\nprint('not-json')\nprint(json.dumps({{'total_cost_usd': 0.019}}), file=sys.stderr)\n", encoding="utf-8")
+            nz_stub.write_text(f"#!{sys.executable}\nimport json, os, sys\nif '--output-last-message' in sys.argv:\n    print(json.dumps({{'type': 'turn.completed', 'usage': {{'input_tokens': 300, 'output_tokens': 50}}}}))\n    sys.exit(1)\nprint('not-json')\nprint(json.dumps({{'total_cost_usd': 0.019}}), file=sys.stderr)\nsys.exit(int(os.environ.get('CM_TEST_RC', '1')))\n", encoding="utf-8")
             nz_stub.chmod(0o700)
             with mock.patch.dict(os.environ, {"CLAUDE_CLI_PATH": str(bare_stub)}):
                 rep_bare = replay.run_replay(repo, last=1, lanes=("claude",))
             self.assertNotIn("cost", rep_bare.commits[0]["lanes"][0])
             self.assertNotIn("usage_metrics", rep_bare.commits[0]["lanes"][0])
-            with mock.patch.dict(os.environ, {"CLAUDE_CLI_PATH": str(nz_stub), "CODEX_CLI_PATH": str(nz_stub)}):
-                rep_nz = replay.run_replay(repo, last=1, lanes=("claude", "codex"))
-            nz_by_ln = {ln["lane"]: ln for ln in rep_nz.commits[0]["lanes"]}
-            self.assertEqual((nz_by_ln["claude"]["status"], nz_by_ln["claude"]["cost"], nz_by_ln["codex"]["status"], nz_by_ln["codex"]["usage_metrics"]["total_tokens"]), ("error", {"reviewer_usd": 0.019}, "error", 350))
+            for claude_rc in ("1", "0"):
+                with mock.patch.dict(os.environ, {"CLAUDE_CLI_PATH": str(nz_stub), "CODEX_CLI_PATH": str(nz_stub), "CM_TEST_RC": claude_rc}):
+                    rep_nz = replay.run_replay(repo, last=1, lanes=("claude", "codex"))
+                nz_by_ln = {ln["lane"]: ln for ln in rep_nz.commits[0]["lanes"]}
+                self.assertEqual((nz_by_ln["claude"]["status"], nz_by_ln["claude"]["cost"], nz_by_ln["codex"]["status"], nz_by_ln["codex"]["usage_metrics"]["total_tokens"]), ("error", {"reviewer_usd": 0.019}, "error", 350))
 
 
 if __name__ == "__main__":

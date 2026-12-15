@@ -445,18 +445,26 @@ def extract_lane_usage_cost(raw_result: Mapping[str, Any]) -> tuple[dict[str, An
     ci = _opt_non_negative_usd(cost_obj.get("ci_infra_usd"), "ci_infra_usd") if isinstance(cost_obj, Mapping) else None
     if isinstance(cost_obj, Mapping) and "reviewer_usd" in cost_obj:
         _opt_non_negative_usd(cost_obj["reviewer_usd"], "reviewer_usd")
-    direct = {k: raw_result[k] for k in ("reviewer_usd", "cost_usd", "total_cost_usd", "usage", "stats") if k in raw_result}
+    direct = {k: v for k, v in raw_result.items() if reviewer_spend._normalize_metric_key(str(k)) in (reviewer_spend.COST_KEYS | {"usage", "stats", "model_usage"})}
     sources = [s for s in (usage_obj, cost_obj, direct) if isinstance(s, Mapping) and s]
     seen_revs: set[float] = set()
+    def _scan_costs(obj: Mapping[str, Any], out: set[float]) -> None:
+        for rk, rv in obj.items():
+            nk = reviewer_spend._normalize_metric_key(str(rk))
+            if nk in reviewer_spend.COST_KEYS and (val := _opt_non_negative_usd(rv, nk)) is not None:
+                out.add(val)
+            elif nk in {"model_usage", "stats"} and isinstance(rv, Mapping):
+                models = rv.get("models") if nk == "stats" else rv
+                for me in (e for e in (models.values() if isinstance(models, Mapping) else ()) if isinstance(e, Mapping)):
+                    _scan_costs(me, m_seen := set())
+                    if len(m_seen) > 1:
+                        raise ValueError("conflicting reviewer_usd values in model entry")
+                if (nv := extract_cli_usage_cost({nk: rv})["reviewer_usd"]) is not None:
+                    out.add(nv)
+            elif isinstance(rv, Mapping):
+                _scan_costs(rv, out)
     for s in sources:
-        for sub in (s, s.get("usage"), s.get("cost"), s.get("usage_metrics")):
-            if isinstance(sub, Mapping):
-                for rk, rv in sub.items():
-                    if (nk := reviewer_spend._normalize_metric_key(str(rk))) in reviewer_spend.COST_KEYS and (val := _opt_non_negative_usd(rv, nk)) is not None:
-                        seen_revs.add(val)
-        for nested_k in ("stats", "modelUsage", "model_usage"):
-            if nested_k in s and (nv := extract_cli_usage_cost({nested_k: s[nested_k]})["reviewer_usd"]) is not None:
-                seen_revs.add(nv)
+        _scan_costs(s, seen_revs)
     if len(seen_revs) > 1:
         raise ValueError("conflicting reviewer_usd values in lane result")
     has_null_total = any("total_tokens" in m and m["total_tokens"] is None for s in sources for m in (s, s.get("usage")) if isinstance(m, Mapping))
