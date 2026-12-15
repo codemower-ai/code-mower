@@ -2309,6 +2309,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/smoke.py",
+      "target": "src/code_mower/smoke.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/supervisor.py",
       "target": "src/code_mower/supervisor.py"
     },
