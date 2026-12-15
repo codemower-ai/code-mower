@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import os
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 
 CLAUDE_AUTH_OVERRIDE_ENV = (
@@ -56,6 +58,31 @@ def clean_claude_cli_env(
     return env, tuple(removed)
 
 
+def isolated_claude_cli_env(
+    base_dir: Path,
+    base_env: Mapping[str, str] | None = None,
+    *,
+    source_home: Path | None = None,
+    auth_relpaths: Sequence[str] | None = None,
+    unset_github_tokens: bool = True,
+    scrub_auth_overrides: bool = True,
+    extra_unset: tuple[str, ...] = (),
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Return a clean Claude CLI child env with an isolated ephemeral HOME/TMPDIR."""
+    from code_mower.provider_runners.process import prepare_ephemeral_audit_home
+
+    resolved = os.environ if base_env is None else base_env
+    if not scrub_auth_overrides and resolved.get("CLAUDE_CONFIG_DIR", "").strip():
+        raise ValueError("Cannot preserve CLAUDE_CONFIG_DIR with isolated Claude HOME; unset CLAUDE_CONFIG_DIR or disable CODE_MOWER_EPHEMERAL_RUNNER_HOME")
+    env, removed = clean_claude_cli_env(resolved, unset_github_tokens=unset_github_tokens, scrub_auth_overrides=scrub_auth_overrides, extra_unset=("CLAUDE_CONFIG_DIR", *extra_unset))
+    has_override = not scrub_auth_overrides and any(env.get(k, "").strip() for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY"))
+    effective_relpaths = () if (has_override and auth_relpaths is None) else auth_relpaths
+    raw_home = resolved.get("HOME", "").strip() or resolved.get("USERPROFILE", "").strip()
+    src = source_home if source_home is not None else (Path(raw_home) if raw_home else None)
+    env.update(prepare_ephemeral_audit_home(base_dir, provider="claude", source_home=src, auth_relpaths=effective_relpaths))
+    return env, removed
+
+
 def render_claude_env_unset_snippet(
     *,
     include_comments: bool = True,
@@ -80,5 +107,6 @@ __all__ = (
     "GITHUB_TOKEN_ENV",
     "clean_claude_cli_env",
     "env_flag",
+    "isolated_claude_cli_env",
     "render_claude_env_unset_snippet",
 )

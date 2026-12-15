@@ -1091,6 +1091,37 @@ class ClaudeAuditPrTests(unittest.TestCase):
             ),
         )
 
+    def test_run_claude_audit_isolates_ephemeral_home_and_supports_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dirty_home = Path(tmp) / "dirty-home"
+            (dirty_home / ".claude").mkdir(parents=True)
+            (dirty_home / ".claude/.credentials.json").write_text('{"oauth":"ok"}\n', encoding="utf-8")
+            (dirty_home / ".claude.json").write_text('{"mcpServers":{"bad":{}}}\n', encoding="utf-8")
+            (dirty_home / ".claude/settings.json").write_text('{"hooks":{"PreToolUse":[]}}\n', encoding="utf-8")
+            captured: dict[str, object] = {}
+            def _fake(_cmd: list[str], **kw: object) -> SimpleNamespace:
+                env = dict(kw["env"])  # type: ignore[arg-type]
+                iso = Path(env["HOME"])
+                captured.update(env=env, creds=(iso / ".claude/.credentials.json").is_file(), mcp=(iso / ".claude.json").exists(), settings=(iso / ".claude/settings.json").exists())
+                return SimpleNamespace(returncode=0, stdout=json.dumps(_payload(verdict="pass", summary="OK.", findings=[])), stderr="")
+            base_env = {"PATH": "/usr/bin", "HOME": str(dirty_home), "ANTHROPIC_API_KEY": "stale", "CLAUDE_CONFIG_DIR": str(dirty_home / ".claude"), "CLAUDE_CODE_OAUTH_TOKEN": "keep-oauth", "GITHUB_TOKEN": "gh-secret"}
+            with mock.patch.dict("os.environ", base_env, clear=True), mock.patch.object(cap.shutil, "which", return_value="/usr/bin/claude"), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake):
+                parsed, _, _ = cap.run_claude_audit(cap.ClaudeAuditConfig("tok", {"owner/repo": Path(tmp)}), "prompt")
+            env_used = captured["env"]
+            assert isinstance(env_used, dict)
+            self.assertEqual((parsed.verdict, captured["creds"], captured["mcp"], captured["settings"]), ("PASS", True, False, False))
+            self.assertNotEqual(env_used["HOME"], str(dirty_home))
+            self.assertEqual((env_used["CLAUDE_CODE_OAUTH_TOKEN"], "ANTHROPIC_API_KEY" in env_used, "CLAUDE_CONFIG_DIR" in env_used, "GITHUB_TOKEN" in env_used), ("keep-oauth", False, False, False))
+            self.assertFalse(Path(env_used["HOME"]).exists())
+            with mock.patch.dict("os.environ", {**base_env, "CODE_MOWER_EPHEMERAL_RUNNER_HOME": "0"}, clear=True), mock.patch.object(cap.shutil, "which", return_value="/usr/bin/claude"), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake):
+                cap.run_claude_audit(cap.ClaudeAuditConfig("tok", {"owner/repo": Path(tmp)}), "prompt")
+            self.assertEqual(captured["env"]["HOME"], str(dirty_home))  # type: ignore[index]
+            with mock.patch.dict("os.environ", {**base_env, "CODE_MOWER_EPHEMERAL_RUNNER_HOME": "bogus"}, clear=True):
+                with self.assertRaises(ValueError):
+                    cap._claude_env(ephemeral_base_dir=Path(tmp) / "unused")
+                with mock.patch.object(cap.shutil, "which", return_value="/usr/bin/claude"):
+                    self.assertFalse(cap._claude_supports_readonly_worktree("claude"))
+
 
 if __name__ == "__main__":
     unittest.main()

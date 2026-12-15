@@ -13,7 +13,7 @@ import tempfile
 import time
 import urllib.error
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 if __package__ in {None, ""}:
     module_dir = Path(__file__).resolve().parent
@@ -29,6 +29,7 @@ if __package__ in {None, ""}:
             local_head_sha as _local_head_sha,
             resolve_github_token_from_env_or_gh,
         )
+        from code_mower.provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
     else:
         from tools import code_mower_prompts, code_mower_secrets
         from tools.provider_runners import (
@@ -39,6 +40,7 @@ if __package__ in {None, ""}:
             local_head_sha as _local_head_sha,
             resolve_github_token_from_env_or_gh,
         )
+        from tools.provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
 elif __package__ == "tools":
     from tools import code_mower_prompts, code_mower_secrets
     from tools.provider_runners import (
@@ -49,6 +51,7 @@ elif __package__ == "tools":
         local_head_sha as _local_head_sha,
         resolve_github_token_from_env_or_gh,
     )
+    from tools.provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
 else:  # pragma: no cover - exercised after package extraction.
     from . import prompts as code_mower_prompts
     from . import secrets as code_mower_secrets
@@ -60,6 +63,7 @@ else:  # pragma: no cover - exercised after package extraction.
         local_head_sha as _local_head_sha,
         resolve_github_token_from_env_or_gh,
     )
+    from .provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
 
 
 DEFAULT_GEMINI_COMMAND = "gemini"
@@ -155,21 +159,23 @@ def build_gemini_child_env(
     gemini_api_key: str | None = None,
     exclude_env: tuple[str, ...] = (),
     preserve_ambient_home: bool = False,
+    home_env: Mapping[str, object] | None = None,
 ) -> dict[str, str]:
     extra_env = {}
     if gemini_api_key:
         extra_env["GEMINI_API_KEY"] = gemini_api_key
         extra_env["GOOGLE_API_KEY"] = gemini_api_key
+    resolved_home_env: Mapping[str, object] = home_env if home_env is not None else {
+        "HOME": home_dir,
+        "XDG_CONFIG_HOME": home_dir / ".config",
+        "XDG_CACHE_HOME": home_dir / ".cache",
+        "XDG_STATE_HOME": home_dir / ".local" / "state",
+    }
     return build_allowlisted_child_env(
         GEMINI_ENV_ALLOWLIST,
         exclude_env=exclude_env,
         extra_env=extra_env,
-        home_env={
-            "HOME": home_dir,
-            "XDG_CONFIG_HOME": home_dir / ".config",
-            "XDG_CACHE_HOME": home_dir / ".cache",
-            "XDG_STATE_HOME": home_dir / ".local" / "state",
-        },
+        home_env=resolved_home_env,
         preserve_ambient_home=preserve_ambient_home,
     )
 
@@ -587,6 +593,9 @@ def run_gemini_cli_audit(
     child_env_exclude: tuple[str, ...] = (),
     cli_transport: str = "stdin_json",
     preserve_ambient_home: bool = False,
+    ephemeral_home_provider: str | None = None,
+    ephemeral_home_source: Path | None = None,
+    ephemeral_auth_relpaths: Sequence[str] | None = None,
     context_pack_text: str = "",
     extra_args: tuple[str, ...] = (),
     required_help_sentinels: tuple[str, ...] | None = None,
@@ -648,21 +657,29 @@ def run_gemini_cli_audit(
         context_pack_text=context_pack_text,
         schema_name=schema_name,
     )
+    if preserve_ambient_home and any(v is not None for v in (ephemeral_home_provider, ephemeral_home_source, ephemeral_auth_relpaths)):
+        raise ValueError("Cannot combine preserve_ambient_home=True with ephemeral home isolation options")
     diagnostics["diff_source"] = diff_source
     diagnostics["base_ref"] = base_ref if repo_path is not None else None
     diagnostics["cli_transport"] = cli_transport
     diagnostics["preserve_ambient_home"] = preserve_ambient_home
+    diagnostics["ephemeral_home"] = not preserve_ambient_home
 
     started = time.monotonic()
     gemini_model = (
         model.strip() if model is not None else os.environ.get(model_env, "").strip()
     )
-    with tempfile.TemporaryDirectory(prefix="code-mower-gemini-") as temp_dir_name:
-        temp_dir = Path(temp_dir_name)
-        home_dir = temp_dir / "home"
+    temp_dir = Path(tempfile.mkdtemp(prefix="code-mower-gemini-"))
+    try:
         workspace_dir = temp_dir / "workspace"
-        home_dir.mkdir()
-        workspace_dir.mkdir()
+        workspace_dir.mkdir(mode=0o700)
+        ephemeral_env: dict[str, str] | None = None
+        if preserve_ambient_home:
+            home_dir = temp_dir / "home"
+            home_dir.mkdir(mode=0o700)
+        else:
+            ephemeral_env = prepare_ephemeral_audit_home(temp_dir, provider=ephemeral_home_provider or "gemini", source_home=ephemeral_home_source, auth_relpaths=ephemeral_auth_relpaths)
+            home_dir = Path(ephemeral_env["HOME"])
         write_google_cli_safety_settings(
             home_dir,
             settings_subdirs=settings_subdirs,
@@ -672,6 +689,7 @@ def run_gemini_cli_audit(
             gemini_api_key=gemini_api_key,
             exclude_env=child_env_exclude,
             preserve_ambient_home=preserve_ambient_home,
+            home_env=ephemeral_env,
         )
         if cli_transport == "stdin_json":
             gemini_args = [
@@ -749,6 +767,8 @@ def run_gemini_cli_audit(
             )
         else:
             raise ValueError(f"unsupported CLI transport: {cli_transport}")
+    finally:
+        cleanup_ephemeral_audit_home(temp_dir)
     duration_seconds = time.monotonic() - started
 
     raw_payload: dict[str, Any] | None = None

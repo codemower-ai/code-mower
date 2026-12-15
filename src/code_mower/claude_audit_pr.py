@@ -37,7 +37,8 @@ if __package__ in {None, "", "tools"}:
         from tools import plan_context as code_mower_plan_context
         from tools import reviewer_spend
         from tools.audit_progress import AuditProgress, run_subprocess_with_progress
-        from tools.claude_cli_environment import clean_claude_cli_env, env_flag
+        from tools.claude_cli_environment import clean_claude_cli_env, env_flag, isolated_claude_cli_env
+        from tools.provider_runners.process import cleanup_ephemeral_audit_home
         from tools.provider_runners import (
             audit_runtime_quarantine_reason as _audit_runtime_quarantine_reason,
             audit_exit_code as _audit_exit_code,
@@ -81,7 +82,8 @@ if __package__ in {None, "", "tools"}:
         import plan_context as code_mower_plan_context  # type: ignore
         import reviewer_spend  # type: ignore
         from audit_progress import AuditProgress, run_subprocess_with_progress  # type: ignore
-        from claude_cli_environment import clean_claude_cli_env, env_flag  # type: ignore
+        from claude_cli_environment import clean_claude_cli_env, env_flag, isolated_claude_cli_env  # type: ignore
+        from provider_runners.process import cleanup_ephemeral_audit_home  # type: ignore
         from provider_runners import (  # type: ignore
             audit_runtime_quarantine_reason as _audit_runtime_quarantine_reason,
             audit_exit_code as _audit_exit_code,
@@ -119,7 +121,8 @@ else:  # pragma: no cover - exercised after package extraction.
     from . import plan_context as code_mower_plan_context
     from . import reviewer_spend
     from .audit_progress import AuditProgress, run_subprocess_with_progress
-    from .claude_cli_environment import clean_claude_cli_env, env_flag
+    from .claude_cli_environment import clean_claude_cli_env, env_flag, isolated_claude_cli_env
+    from .provider_runners.process import cleanup_ephemeral_audit_home
     from .provider_runners import (
         FetchedHeadMismatch,
         audit_runtime_quarantine_reason as _audit_runtime_quarantine_reason,
@@ -851,13 +854,21 @@ def _record_posted_comment_url(
         )
 
 
-def _claude_env() -> Dict[str, str]:
+def _ephemeral_home_enabled() -> bool:
+    raw = os.environ.get("CODE_MOWER_EPHEMERAL_RUNNER_HOME", "").strip().lower()
+    if not raw or raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean value for CODE_MOWER_EPHEMERAL_RUNNER_HOME: {raw!r}")
+
+
+def _claude_env(*, ephemeral_base_dir: Optional[Path] = None, auth_relpaths: Optional[Tuple[str, ...]] = None) -> Dict[str, str]:
     preserve_auth_overrides = env_flag(os.environ.get("CODE_MOWER_CLAUDE_KEEP_AUTH_ENV"))
-    env, _removed = clean_claude_cli_env(
-        os.environ,
-        unset_github_tokens=True,
-        scrub_auth_overrides=not preserve_auth_overrides,
-    )
+    if ephemeral_base_dir is not None and _ephemeral_home_enabled():
+        env, _removed = isolated_claude_cli_env(ephemeral_base_dir, os.environ, auth_relpaths=auth_relpaths, unset_github_tokens=True, scrub_auth_overrides=not preserve_auth_overrides)
+        return env
+    env, _removed = clean_claude_cli_env(os.environ, unset_github_tokens=True, scrub_auth_overrides=not preserve_auth_overrides)
     return env
 
 
@@ -1405,10 +1416,13 @@ def _claude_supports_readonly_worktree(claude_cli_path: str) -> bool:
     resolved_cli = shutil.which(claude_cli_path) or (str(Path(claude_cli_path).expanduser().resolve()) if Path(claude_cli_path).expanduser().exists() else None)
     if resolved_cli is None:
         return False
+    probe_home = Path(tempfile.mkdtemp(prefix="claude-probe-home-"))
     try:
-        completed = subprocess.run([str(Path(resolved_cli).expanduser().resolve()), "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, env=_claude_env(), check=False)
-    except (OSError, subprocess.TimeoutExpired):
+        completed = subprocess.run([str(Path(resolved_cli).expanduser().resolve()), "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, env=_claude_env(ephemeral_base_dir=probe_home, auth_relpaths=()), check=False)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
+    finally:
+        cleanup_ephemeral_audit_home(probe_home)
     help_text = f"{completed.stdout}\n{completed.stderr}"
     return completed.returncode == 0 and all(f in help_text for f in CLAUDE_READONLY_WORKTREE_REQUIRED_HELP_FLAGS) and CLAUDE_RESTRICTED_CONFINEMENT_HELP_SENTINEL in " ".join(help_text.split()).lower()
 
@@ -1460,8 +1474,10 @@ def run_claude_audit(
         scoped_allowed_tools = ",".join((f"{t}({p})" for p in ("./**", f"/{wt_posix}/**") for t in ("Read", "Glob", "Grep")))
         command = [resolved_cli, "--print", "--output-format", "json", "--no-session-persistence", "--restricted", "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--tools", CLAUDE_READONLY_WORKTREE_TOOLS, "--allowed-tools", scoped_allowed_tools, "--permission-mode", "dontAsk", "--permission-prompts", "none", "--model", config.model, "--max-budget-usd", max_budget_usd, "--json-schema", json.dumps(CLAUDE_VERDICT_SCHEMA, separators=(",", ":"))]
     tmp_dir = Path(tempfile.mkdtemp(prefix="claude-audit-")) if worktree_path is None else None
+    ephemeral_home_root = Path(tempfile.mkdtemp(prefix="claude-audit-home-"))
     run_cwd = str(worktree_path if worktree_path is not None else tmp_dir)
     try:
+        child_env = _claude_env(ephemeral_base_dir=ephemeral_home_root)
         try:
             result = run_subprocess_with_progress(
                 command,
@@ -1473,7 +1489,7 @@ def run_claude_audit(
                 text=True,
                 capture_output=True,
                 timeout=config.timeout,
-                env=_claude_env(),
+                env=child_env,
             )
         except subprocess.TimeoutExpired as exc:
             return (
@@ -1484,6 +1500,7 @@ def run_claude_audit(
     finally:
         if tmp_dir is not None:
             shutil.rmtree(str(tmp_dir), ignore_errors=True)
+        cleanup_ephemeral_audit_home(ephemeral_home_root)
 
     if result.returncode != 0:
         return (
