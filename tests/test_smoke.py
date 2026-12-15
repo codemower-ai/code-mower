@@ -32,7 +32,7 @@ def _mock_live_runner(*, red_states: list[tuple[str, str]], green_states: list[t
                 return _cp(argv, rc=1, stderr="api error")
             is_red = ("a" * 40) in argv[-1]
             q = red_q if is_red else green_q
-            st, desc = q.pop(0) if q else (("failure", "Audit blocked: codex") if is_red else ("success", "passed"))
+            st, desc = q.pop(0) if q else (("failure", "Audit blocked: codex") if is_red else ("success", "Code Mower merge gate passed"))
             entry = {"context": smoke.GATE_CONTEXT, "state": st, "description": desc}
             body = [{"statuses": [{"context": "ci/lint", "state": "success"}]}, {"statuses": [entry]}] if paginated else {"state": st, "statuses": [entry]}
             return _cp(argv, stdout=json.dumps(body))
@@ -54,7 +54,7 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(report["steps"][0]["cited_findings"][0]["file"], smoke.SMOKE_TARGET_PATH)
         self.assertTrue(report["cleanup"]["temp_dir_removed"] and len(created) == 1 and not created[0].exists())
     def test_local_smoke_fails_on_silent_unrelated_or_noisy_reviewers(self) -> None:
-        for fn, exp_step in ((lambda _r: {"verdict": "PASS", "findings": []}, "red"), (lambda _r: {"verdict": "BLOCKED", "findings": [{"severity": "P1", "title": "Unrelated", "file": "other.py", "line": 1}]}, "red"), (lambda _r: {"verdict": "BLOCKED", "findings": [{"severity": "P1", "title": "Always blocks", "file": smoke.SMOKE_TARGET_PATH, "line": 1}]}, "green")):
+        for fn, exp_step in ((lambda _r: {"verdict": "PASS", "findings": []}, "red"), (lambda _r: {"verdict": "BLOCKED", "findings": [{"severity": "P1", "title": "Unrelated line", "file": smoke.SMOKE_TARGET_PATH, "line": 1}]}, "red"), (lambda _r: {"verdict": "BLOCKED", "findings": [{"severity": "P1", "title": "Always blocks", "file": smoke.SMOKE_TARGET_PATH, "line": smoke.SMOKE_DEFECT_LINE}]}, "green")):
             rep = smoke.run_local_smoke(runner_mode="preflight", lane="codex", preflight_runner=fn)
             self.assertEqual((rep["ok"], rep["exit_code"], rep["failed_step"], rep["cleanup"]["temp_dir_removed"]), (False, 1, exp_step, True))
     def test_live_dry_run_plan_and_symlink_escape_refusal(self) -> None:
@@ -75,21 +75,21 @@ class SmokeTests(unittest.TestCase):
                 smoke._safe_write_repo_file(repo_dir, ".code-mower-smoke/smoke_1.py", "x = 1\n")
             self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
     def test_live_mocked_paginated_lifecycle_and_error_cleanup(self) -> None:
-        runner, calls = _mock_live_runner(red_states=[("pending", "waiting"), ("failure", "Audit blocked: codex")], green_states=[("pending", "waiting"), ("success", "passed")], paginated=True)
+        runner, calls = _mock_live_runner(red_states=[("pending", "waiting"), ("failure", "Audit blocked: codex")], green_states=[("failure", "Audit blocked: stale"), ("success", "Code Mower merge gate passed")], paginated=True)
         report = smoke.run_live_smoke(repo="owner/repo", base="main", cmd_runner=runner, sleep_fn=lambda _: None)
         self.assertEqual((report["ok"], report["exit_code"], report["pr_number"], report["transition"]), (True, 0, 77, "red -> fixed -> green"))
         self.assertEqual((report["cleanup"]["pr_closed"], report["cleanup"]["branch_deleted"], report["cleanup"]["temp_dir_removed"]), (True, True, True))
         self.assertTrue(any(c[:4] == ["gh", "pr", "close", "77"] for c in calls) and any(c[:4] == ["gh", "api", "-X", "DELETE"] and "/git/refs/heads/code-mower-smoke-" in c[4] for c in calls))
 
-        for fail_on, red_st, exp_code, exp_step in (("status_api", [("failure", "Audit blocked: codex")], 2, "red"), ("fix_push", [("failure", "Audit blocked: codex")], 2, "fixed"), ("pr_create", [("failure", "Audit blocked: codex")], 2, "red"), (None, [("failure", "CI checks failed: lint")], 1, "red"), (None, [("success", "passed")], 1, "red")):
-            with self.subTest(fail_on=fail_on, red_st=red_st):
-                r2, c2 = _mock_live_runner(red_states=red_st, fail_on=fail_on)
+        for fail_on, red_st, green_st, exp_code, exp_step in (("status_api", [("failure", "Audit blocked: codex")], None, 2, "red"), ("fix_push", [("failure", "Audit blocked: codex")], None, 2, "fixed"), ("pr_create", [("failure", "Audit blocked: codex")], None, 2, "red"), (None, [("failure", "CI checks failed: lint")], None, 1, "red"), (None, [("failure", "Audit blocked: codex")], [("success", "owner gate override")], 1, "green"), (None, [("success", "Code Mower merge gate passed")], None, 1, "red")):
+            with self.subTest(fail_on=fail_on, red_st=red_st, green_st=green_st):
+                r2, c2 = _mock_live_runner(red_states=red_st, green_states=green_st, fail_on=fail_on)
                 rep = smoke.run_live_smoke(repo="owner/repo", cmd_runner=r2, sleep_fn=lambda _: None)
                 self.assertEqual((rep["ok"], rep["exit_code"], rep["failed_step"]), (False, exp_code, exp_step))
                 self.assertEqual((rep["cleanup"]["pr_closed"], rep["cleanup"]["branch_deleted"], rep["cleanup"]["temp_dir_removed"]), (True, True, True))
                 self.assertTrue(any(c[:4] == ["gh", "pr", "close", "77"] for c in c2) and any(c[:4] == ["gh", "api", "-X", "DELETE"] for c in c2))
 
-        rk, ck = _mock_live_runner(red_states=[("failure", "blocked audit: codex")], green_states=[("success", "passed")])
+        rk, ck = _mock_live_runner(red_states=[("failure", "blocked audit: codex")], green_states=[("success", "Independent exact-HEAD gate passed (codex).")])
         rep_k = smoke.run_live_smoke(repo="owner/repo", keep_pr=True, cmd_runner=rk, sleep_fn=lambda _: None)
         self.assertEqual((rep_k["ok"], rep_k["cleanup"]["kept_pr"], any(c[:3] == ["gh", "pr", "close"] for c in ck)), (True, True, False))
     def test_cli_dispatch_json_text_and_structured_errors(self) -> None:
