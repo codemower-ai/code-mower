@@ -205,7 +205,7 @@ def extract_reviewer_cost_from_envelope(payload_or_text: Any, *extra: Any, deriv
     cached_t = int(metrics["cached_input_tokens"]) if "cached_input_tokens" in metrics else (int(metrics["cache_read_input_tokens"]) if "cache_read_input_tokens" in metrics else None)
     if "total_tokens" in metrics:
         total_t: int | None = int(metrics["total_tokens"])
-    elif derive_total and in_t is not None and out_t is not None and not (partial_keys & {"cached_input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"}):
+    elif derive_total and in_t is not None and out_t is not None and not partial_keys:
         extra_cache = (int(metrics.get("cache_read_input_tokens", 0)) + int(metrics.get("cache_creation_input_tokens", 0))) if ("cache_read_input_tokens" in metrics or "cache_creation_input_tokens" in metrics) else 0
         total_t = in_t + out_t + extra_cache
     else:
