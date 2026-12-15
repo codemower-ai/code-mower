@@ -25,6 +25,28 @@ class PromptDoctrineTests(unittest.TestCase):
         self.assertIn("read existing resources before create", normalized_prompt)
         self.assertIn("idempotency keys", normalized_prompt)
 
+    def test_base_audit_lens_defines_p2_vs_advisory_p3_and_recall_floor(self) -> None:
+        prompt = prompts.load_review_prompt(("base-audit",))
+        normalized_prompt = " ".join(prompt.split())
+
+        self.assertIn("P0/P1 (BLOCKER): security or auth bypass", normalized_prompt)
+        self.assertIn("data loss or corruption", normalized_prompt)
+        self.assertIn("crash or broken core invariant", normalized_prompt)
+        self.assertIn("CI/build break", normalized_prompt)
+        self.assertIn("P2 (BLOCKER by default): concrete, reproducible defect or behavioral regression", normalized_prompt)
+        self.assertIn("missing fail-closed check on untrusted input", normalized_prompt)
+        self.assertIn("test that fails to verify the claimed fix", normalized_prompt)
+        self.assertIn("concrete failure scenario grounded in the diff", normalized_prompt)
+        self.assertIn("P3 (CONCERN, advisory/non-blocking): speculative or theoretical edge cases", normalized_prompt)
+        self.assertIn("style/naming/readability nits", normalized_prompt)
+        self.assertIn("minor doc wording", normalized_prompt)
+        self.assertIn("defensive hardening beyond the PR's stated contract", normalized_prompt)
+        self.assertIn("Recall floor: do not wave through concrete P0-P2 defects", normalized_prompt)
+        self.assertIn("silent fail-open paths", normalized_prompt)
+        self.assertIn("off-by-one or wrong-condition bugs", normalized_prompt)
+        self.assertIn("shell/SQL/command injection", normalized_prompt)
+        self.assertIn("exact file and line", normalized_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
