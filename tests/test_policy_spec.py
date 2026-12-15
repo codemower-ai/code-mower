@@ -38,7 +38,7 @@ class PolicySpecTests(unittest.TestCase):
             self.assertEqual((view["profile"]["name"], view["reviewer_lanes"]["merge_authority"], view["reviewer_lanes"]["merge_authority_excludes_author"], view["gate"]["publisher"], view["budgets"]["max_pr_lines_advisory"]), (preset, lanes, True, want_pub, want_lines))
             self.assertIn(f"max_pr_lines={want_lines} (advisory)", policy_profiles.render_control_knobs_text(view))
             parsed_proj = policy_parity.parse_repo_policy_projection(policy_spec.export_cloud_gate_projection(spec))
-            self.assertEqual((parsed_proj.policy_error, parsed_proj.gate_publisher, parsed_proj.p2_limit_require_owner), (None, want_pub, want_owner))
+            self.assertEqual((parsed_proj.policy_error, parsed_proj.gate_publisher, parsed_proj.p2_limit_require_owner, parsed_proj.p2_round_limit), (None, want_pub, want_owner, spec.p2_round_limit))
         self.assertEqual(policy_spec.parse_policy_spec({"version": 2, "preset": "solo", "blocking": {"severities": ["P0", "P1", "P2"]}}).blocking_severities, ("P0", "P1", "P2"))
         self.assertTrue({"null", "true", "false"}.issubset(policy_spec.load_policy_spec_text(policy_spec.render_policy_yml("team", protected_paths=["null", "true", "false"])).protected_paths))
 
@@ -80,7 +80,9 @@ class PolicySpecTests(unittest.TestCase):
             with self.assertRaisesRegex(cm_config.ConfigError, "no Code Mower config found"): cm_config.resolve_repo_config_path(root)  # noqa: E701
             p2 = root / ".code-mower" / "policy.yml"; p2.parent.mkdir(parents=True); p2.symlink_to(outside)  # noqa: E702
             with self.assertRaisesRegex(cm_config.ConfigError, "escapes repository root"): cm_config.resolve_repo_config_path(root)  # noqa: E701
-            p2.unlink(); big_alt = Path(tmp) / "custom-v2.yml"  # noqa: E702
+            p2.unlink(); in_repo = root / "target.yml"; in_repo.write_text(policy_spec.render_policy_yml("solo"), encoding="utf-8"); p2.symlink_to(in_repo)  # noqa: E702
+            with self.assertRaisesRegex(cm_config.ConfigError, "regular file"): cm_config.resolve_repo_config_path(root)  # noqa: E701
+            p2.unlink(); in_repo.unlink(); big_alt = Path(tmp) / "custom-v2.yml"  # noqa: E702
             big_alt.write_text("version: 2\n" + ("# " + "x" * 1000 + "\n") * 150, encoding="utf-8")
             with self.assertRaisesRegex(cm_config.ConfigError, "regular file <="): cm_config.load_repo_config(root, config_path=big_alt)  # noqa: E701
             big_alt.write_text("version: 2\npreset: regulated\npreset: solo\n", encoding="utf-8")
@@ -93,9 +95,9 @@ class PolicySpecTests(unittest.TestCase):
             p2.unlink(); legacy.write_text("version: 1\nproject:\n  name: [Bob's repo]\n  tag: on\n  date: 2026-12-15\naudit:\n  policy_profile: solo\n", encoding="utf-8")  # noqa: E702
             loaded_v1 = cm_config.load_repo_config(root)
             self.assertEqual((cm_config.resolve_repo_config_path(root), loaded_v1["audit"]["policy_profile"], loaded_v1["project"]["tag"], loaded_v1["project"]["date"]), (legacy, "solo", "on", "2026-12-15"))
-            for bad_v1_txt, pat in (("version: 1\naudit:\n  policy_profile: regulated\n  policy_profile: solo\n", "duplicate YAML key"), ('version: 1\naudit:\n  policy_profile: "solo\n', "quoted scalar")):
+            for bad_v1_txt, pat in (("version: 1\naudit:\n  policy_profile: regulated\n  policy_profile: solo\n", "duplicate YAML key"), ('version: 1\naudit:\n  policy_profile: "solo\n', "quoted scalar"), ("version: true\naudit:\n  policy_profile: solo\n", "boolean")):
                 legacy.write_text(bad_v1_txt, encoding="utf-8")
-                with self.assertRaisesRegex(policy_spec.PolicySpecError, pat): cm_config.load_repo_config(root)  # noqa: E701
+                with self.assertRaisesRegex(cm_config.ConfigError, pat): cm_config.load_repo_config(root)  # noqa: E701
             solo_yml = policy_spec.render_policy_yml("solo")
             for rel in (".code-mower/policy.yml", "code-mower.yml"):
                 self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a, rel=rel: (f"100644 blob 11111111 {len(solo_yml)}\t{rel}" if a[0] == "ls-tree" else solo_yml)), (frozenset({"P0", "P1"}), "solo"))

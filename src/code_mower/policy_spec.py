@@ -74,7 +74,7 @@ def _read_bounded_file(path: Path, *, label: str, repo_root: Path | None = None)
     except ValueError as exc: raise PolicySpecError(f"{label} escapes repository root") from exc  # noqa: E701
     except OSError as exc: raise PolicySpecError(f"unable to read {label}: {exc}") from None  # noqa: E701
     try:
-        if not resolved.is_file() or resolved.stat().st_size > cm_config.MAX_TRUSTED_CONFIG_BYTES:
+        if path.is_symlink() or not resolved.is_file() or resolved.stat().st_size > cm_config.MAX_TRUSTED_CONFIG_BYTES:
             raise PolicySpecError(f"{label} must be a regular file <= {cm_config.MAX_TRUSTED_CONFIG_BYTES}B")
         return resolved.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc: raise PolicySpecError(f"unable to read {label}: {exc}") from None  # noqa: E701
@@ -195,7 +195,7 @@ def compile_policy_spec_to_config(spec_or_mapping: PolicySpec | Mapping[str, Any
 def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]) -> dict[str, Any]:
     """Export a zero-content-read JSON projection consumed by Hosted Cloud Gate (`parse_repo_policy_projection`)."""
     spec = spec_or_mapping if isinstance(spec_or_mapping, PolicySpec) else parse_policy_spec(spec_or_mapping)
-    return {"p2_round_limit": None if "P2" not in spec.blocking_severities else spec.p2_round_limit, "p2_limit_require_owner": spec.preset == "regulated", "protected_paths": list(spec.protected_paths), "decision_authorities": [], "owner_logins": [], "gate_publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"}
+    return {"p2_round_limit": spec.p2_round_limit, "p2_limit_require_owner": spec.preset == "regulated", "protected_paths": list(spec.protected_paths), "decision_authorities": [], "owner_logins": [], "gate_publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"}
 
 
 def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None, p2_round_limit: int | None = cm_config.DEFAULT_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER, protected_paths: Sequence[str] = (), max_diff_bytes: int = audit_limits.DEFAULT_MAX_DIFF_BYTES, max_pr_lines: int = DEFAULT_MAX_PR_LINES, max_budget_usd: str = "") -> str:

@@ -137,7 +137,7 @@ def resolve_repo_config_path(repo_root: Path | str = ".") -> Path:
         resolved.relative_to(root.resolve())
     except ValueError as exc:
         raise ConfigError(f"{chosen} escapes repository root") from exc
-    if not resolved.is_file():
+    if chosen.is_symlink() or (chosen.parent != root and chosen.parent.is_symlink()) or not resolved.is_file():
         raise ConfigError(f"{chosen} must be a regular file")
     return chosen
 
@@ -157,6 +157,8 @@ def load_repo_config_with_source(repo_root: Path | str = ".", *, config_path: Pa
     raw = policy_spec._parse_strict_yaml(policy_spec._read_bounded_file(target, label=str(target)), label=str(target))
     if not isinstance(raw, Mapping):
         raise ConfigError("top-level config must be a mapping")
+    if isinstance(raw.get("version"), bool):
+        raise ConfigError("config version must not be a boolean")
     if (target.name == "policy.yml" and (target.parent.name == ".code-mower" or target.resolve().parent.name == ".code-mower")) or policy_spec._is_v2_version(raw.get("version")):
         return policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)), target, "policy_v2"
     return raw, target, "config_v1"
@@ -891,7 +893,7 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
     except ConfigError as exc:
         issues.append(ConfigIssue("session_defaults", str(exc)))
         transports_valid = False
-    if config.get("version") not in {1, "1"}:
+    if isinstance(config.get("version"), bool) or config.get("version") not in {1, "1"}:
         issues.append(ConfigIssue("version", "must be 1"))
 
     project = _as_mapping(config.get("project"), "project", issues)
