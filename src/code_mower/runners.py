@@ -1339,6 +1339,7 @@ def _load_systemd_service_env(unit_path: Path, runner_name: str) -> tuple[dict[s
             try: toks = shlex.split(v)  # noqa: E701
             except ValueError: return None, f"runner {runner_name} systemd unit has malformed Environment="  # noqa: E701
             for tok in toks:
+                if "%" in tok: return None, f"runner {runner_name} systemd Environment= specifiers (%) are unsupported"  # noqa: E701
                 if "=" in tok and (ek := tok.split("=", 1)[0]): env_inline[ek] = tok.split("=", 1)[1]  # noqa: E701
         elif k == "EnvironmentFile":
             if not v: env_files.clear(); continue  # noqa: E701, E702
@@ -1396,7 +1397,7 @@ def _load_runner_service_env(runner: Mapping[str, Any], *, base_home: Path | Non
 def _validate_remote_smoke_payload(payload: dict[str, Any], expected_providers: Sequence[str], host: str) -> dict[str, Any]:
     if payload.get("action") != "smoke" or not isinstance(payload.get("ok"), bool):
         raise RunnerError(f"remote smoke response from {host} has unexpected action or ok status")
-    if payload.get("ok") is False and (payload.get("status") == "error" or payload.get("error")):
+    if payload.get("ok") is False and payload.get("status") == "error" and isinstance(payload.get("error"), str) and payload["error"]:
         return payload
     checks, summary, issues = payload.get("checks"), payload.get("summary"), payload.get("venv_issues")
     if not isinstance(checks, list) or (summary is not None and not isinstance(summary, Mapping)) or (issues is not None and (not isinstance(issues, list) or any(not isinstance(i, str) for i in issues))):
@@ -1420,6 +1421,14 @@ def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
     runners, _, plist_errors = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
+    unit_errors: list[str] = []
+    if (user_sd := systemd_dir if systemd_dir is not None else (base_home / ".config/systemd/user" if base_home is not None else None)) is not None and user_sd.is_dir():
+        for unit in sorted(user_sd.glob("actions.runner.*.service")):
+            try:
+                if not stat.S_ISREG(os.stat(unit).st_mode): unit_errors.append(f"unreadable systemd unit ({unit}): not a regular file")  # noqa: E701
+                else: unit.read_text(encoding="utf-8")  # noqa: E701
+            except (OSError, UnicodeDecodeError) as exc: unit_errors.append(f"unreadable systemd unit ({unit}): {exc}")  # noqa: E701
+    discovery_errors = [*plist_errors, *unit_errors]
     cm_runners = [r for r in runners if _is_code_mower_runner(r, home=base_home, runners_dir=exp_runners_dir) and (r.get("configured") or r.get("service_type") != "directory")]
     safe_runners: list[tuple[Mapping[str, Any], dict[str, str], str]] = []
     bad_runner_envs: list[tuple[str, str]] = []
@@ -1427,7 +1436,7 @@ def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None
         r_name = str(r.get("name") or Path(str(r.get("directory") or "")).name)
         svc_env, svc_err = _load_runner_service_env(r, base_home=base_home, runners_dir=exp_runners_dir)
         bad_runner_envs.append((r_name, svc_err or f"runner {r_name} .env error")) if (svc_err or svc_env is None) else safe_runners.append((r, svc_env, r_name))
-    venv_issues, resolved_venv_str, venv_ok, venv_version = [*plist_errors, *(err for _, err in bad_runner_envs)], None, False, None
+    venv_issues, resolved_venv_str, venv_ok, venv_version = [*discovery_errors, *(err for _, err in bad_runner_envs)], None, False, None
     try:
         resolved_venv, conflicting_venvs, invalid_py = _resolve_discovered_venv([r for r, _, _ in safe_runners], venv_path=venv_path, env_map=env_map, base_home=base_home, runners_dir=exp_runners_dir)
         resolved_venv_str = str(resolved_venv)
@@ -1441,9 +1450,9 @@ def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None
         if venv_path is not None: raise  # noqa: E701
         venv_issues.append(str(exc))
     checks: list[dict[str, Any]] = []
-    if plist_errors:
+    if discovery_errors:
         env_source = "runner_env"
-        checks = [_smoke_result(p, "error", f"LaunchAgent discovery failed ({len(plist_errors)} unreadable/malformed plist(s))", time.monotonic(), isolated_home="runner_env") for p in valid_providers]
+        checks = [_smoke_result(p, "error", f"runner service discovery failed ({len(discovery_errors)} unreadable/malformed unit or plist(s))", time.monotonic(), isolated_home="runner_env") for p in valid_providers]
     elif cm_runners:
         env_source, req_smoke_keys = "runner_env", _SMOKE_BASE_ENV_KEYS | {k for p in valid_providers for k in _SMOKE_PROVIDER_ENV_KEYS[p]}
         grouped: dict[tuple[tuple[str, str], ...], tuple[dict[str, str], list[str]]] = {}
@@ -1490,11 +1499,13 @@ def render_runners_text(report: Mapping[str, Any]) -> str:
             lines.extend([f"Next manual steps{host_note}:", *(f"  {i}. {s}" for i, s in enumerate(report["manual_follow_up"], start=1))])
     elif action == "smoke":
         summary = report.get("summary") if isinstance(report.get("summary"), Mapping) else {}
+        chk_list = report.get("checks") if isinstance(report.get("checks"), list) else []
+        iss_list = report.get("venv_issues") if isinstance(report.get("venv_issues"), list) else []
         lines.extend([
             f"Status: {'ok' if report.get('ok') else 'failed'} ({summary.get('passed', 0)}/{summary.get('total', 0)} passed)",
             f"Shared venv: {report.get('venv_path') or 'unknown'} (version: {report.get('venv_version') or 'missing'})",
-            *(f"- {c.get('provider', 'unknown')}{f' [{chr(44).join(str(x) for x in r_list)}]' if isinstance(r_list := c.get('runners'), list) and r_list else ''}: {c.get('status', 'error')} ({c.get('duration_ms', 0)}ms) - {c.get('detail', '')}" for c in (report.get("checks") or []) if isinstance(c, Mapping)),
-            *(f"warning: {i}" for i in (report.get("venv_issues") or [])),
+            *(f"- {c.get('provider', 'unknown')}{f' [{chr(44).join(str(x) for x in r_list)}]' if isinstance(r_list := c.get('runners'), list) and r_list else ''}: {c.get('status', 'error')} ({c.get('duration_ms', 0)}ms) - {c.get('detail', '')}" for c in chk_list if isinstance(c, Mapping)),
+            *(f"warning: {i}" for i in iss_list),
         ])
     return "\n".join(lines) + "\n"
 

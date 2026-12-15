@@ -523,7 +523,7 @@ class RunnersTests(unittest.TestCase):
         self.assertTrue("code-mower runners smoke --json --providers claude --timeout 20 --runners-dir '~/runners' --venv-path '~/venv'" in ssh_seen[0][0][7] and (ssh_seen[0][2] or 0) >= 90.0)
         rem_fail = runners.run_runners_smoke(host="ops@mac-studio.local", providers="claude,codex", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "smoke", "ok": False, "status": "failed", "venv_version": "2.0.0", "checks": [{"provider": "claude", "ok": False, "status": "auth_error", "detail": "claude authentication or keychain failure (exit 1)", "duration_ms": 5}], "summary": {"total": 1, "passed": 0, "failed": 1, "by_status": {"auth_error": 1}}}), ""))
         self.assertEqual((rem_fail["ok"], rem_fail["host"], rem_fail["checks"][0]["status"]), (False, "ops@mac-studio.local", "auth_error"))
-        for bad_remote in ({"action": "status", "ok": True}, {"action": "smoke", "ok": True}, {"action": "smoke", "ok": True, "checks": [{"provider": "claude", "ok": True, "status": "ok"}]}, {"action": "smoke", "ok": True, "checks": [{"provider": "claude", "ok": True, "status": "ok"}, {"provider": "codex", "ok": False, "status": "auth_error"}]}, {"action": "smoke", "ok": False, "checks": [{"provider": "claude"}]}, {"action": "smoke", "ok": False, "checks": [], "summary": "bad"}):
+        for bad_remote in ({"action": "status", "ok": True}, {"action": "smoke", "ok": True}, {"action": "smoke", "ok": True, "checks": [{"provider": "claude", "ok": True, "status": "ok"}]}, {"action": "smoke", "ok": True, "checks": [{"provider": "claude", "ok": True, "status": "ok"}, {"provider": "codex", "ok": False, "status": "auth_error"}]}, {"action": "smoke", "ok": False, "checks": [{"provider": "claude"}]}, {"action": "smoke", "ok": False, "checks": [], "summary": "bad"}, {"action": "smoke", "ok": False, "status": "failed", "error": "x", "checks": 123}):
             with self.assertRaises(runners.RunnerError):
                 runners.run_runners_smoke(host="ops@mac-studio.local", providers="claude,codex", run=lambda argv, _p=bad_remote, **_kw: subprocess.CompletedProcess(argv, 0 if _p.get("ok") else 1, json.dumps(_p), ""))
         with TemporaryDirectory() as tmp:
@@ -609,7 +609,11 @@ class RunnersTests(unittest.TestCase):
             (sd_dropin / "override.conf").unlink(); sd_dropin.rmdir()  # noqa: E702
             sd_unit.write_text(f"[Service]\nWorkingDirectory={svc_r1}\nEnvironmentFile=-{home}/*.env\n", encoding="utf-8")
             glob_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="codex", run=_svc_run)
-            self.assertEqual((glob_rep["ok"], "literal absolute path" in glob_rep["checks"][0]["detail"]), (False, True))
+            sd_unit.write_text(f"[Service]\nWorkingDirectory={svc_r1}\nEnvironment=HOME=%h\n", encoding="utf-8")
+            spec_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="codex", run=_svc_run)
+            sd_unit.write_bytes(b"\xff\xfe[Service]\n")
+            bad_sd_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="codex", run=_svc_run)
+            self.assertEqual((glob_rep["ok"], "literal absolute path" in glob_rep["checks"][0]["detail"], spec_rep["ok"], "specifiers" in spec_rep["checks"][0]["detail"], bad_sd_rep["ok"], "runner service discovery failed" in bad_sd_rep["checks"][0]["detail"]), (False, True, False, True, False, True))
             sd_unit.unlink()
             (svc_r2 := home / "code-mower-audit-runners/svc-r2").mkdir(parents=True)
             (svc_r2 / ".runner").write_text(json.dumps({"agentName": "svc-r2"}), encoding="utf-8")
@@ -621,7 +625,7 @@ class RunnersTests(unittest.TestCase):
             (la_dir := home / "Library/LaunchAgents").mkdir(parents=True, exist_ok=True)
             (bad_pl := la_dir / "actions.runner.bad.plist").write_text("<plist><broken", encoding="utf-8")
             pl_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="claude", run=_svc_run)
-            self.assertEqual((pl_rep["ok"], "LaunchAgent discovery failed" in pl_rep["checks"][0]["detail"]), (False, True))
+            self.assertEqual((pl_rep["ok"], "runner service discovery failed" in pl_rep["checks"][0]["detail"]), (False, True))
             bad_pl.unlink()
             if os.name == "posix":
                 (svc_r1 / ".env").write_text(f"PATH={world_bin}:/usr/bin:/bin\n", encoding="utf-8"); os.chmod(svc_r1 / ".env", 0o600)  # noqa: E702
