@@ -488,8 +488,8 @@ jobs:
               if r_ts <= last_base_change_ts: return True
               cur_br, prs = str(b_ref or current_base_ref).strip(), ro.get("pull_requests")
               if prs is None: return False
-              if not isinstance(prs, list) or any(not isinstance(p, dict) or not str(p.get("number") or "").isdigit() or (str(p.get("number")) == str(pr_num) and not (cur_br and isinstance(pb := p.get("base"), dict) and isinstance(pb.get("ref"), str) and pb["ref"].strip() and isinstance(pb.get("sha"), str) and re.fullmatch(r"[0-9a-f]{40}", pb["sha"].strip().lower()))) for p in prs): (err_flag.__setitem__(0, 2) if err_flag is not None else None); return True
-              return bool(prs) and (not (mp := [p for p in prs if str(p["number"]) == str(pr_num)]) or any(p["base"]["ref"].strip() != cur_br or not _base_sha_ok(p["base"]["sha"], b_sha, err_flag=err_flag) for p in mp))
+              if not isinstance(prs, list) or any(not isinstance(p, dict) or not str(p.get("number") or "").isdigit() or (str(p.get("number")) == str(pr_num) and not (cur_br and all(isinstance(d := p.get(k), dict) and isinstance(d.get("sha"), str) and re.fullmatch(r"[0-9a-f]{40}", d["sha"].strip().lower()) for k in ("head", "base")) and isinstance(p["base"].get("ref"), str) and p["base"]["ref"].strip())) for p in prs): (err_flag.__setitem__(0, 2) if err_flag is not None else None); return True
+              return bool(prs) and (not (mp := [p for p in prs if str(p["number"]) == str(pr_num)]) or any(p["head"]["sha"].strip().lower() != head_sha.lower() or p["base"]["ref"].strip() != cur_br or not _base_sha_ok(p["base"]["sha"], b_sha, err_flag=err_flag) for p in mp))
           def _verdict_predates_base_change(author, body, cid, *, ts_map=None, b_sha=None, b_ref=None, err_flag=None, att_cache=None):
               if base_change_unparseable or (last_base_change_ts is not None and ((c_ts := (ts_map if ts_map is not None else comment_created_ts).get(cid)) is None or c_ts <= last_base_change_ts)): return True
               if last_base_change_ts is None: return False
@@ -645,12 +645,12 @@ jobs:
                   if cur_h and (base_change_unparseable or (last_base_change_ts is not None and ((ct := live_ts.get(cid)) is None or ct <= last_base_change_ts))): return False
                   return trusted_author(lane, a, b, cid, expected_head_sha=expected_head_sha, err_flag=(rearm_err if cur_h else None), att_cache=rearm_cache) and (not cur_h or not _verdict_predates_base_change(a, b, cid, ts_map=live_ts, b_sha=live_b, b_ref=live_r[2], err_flag=rearm_err, att_cache=rearm_cache))
               _ed, post_lbls_cache = (lambda flag, lbl: subprocess.run(["gh", "issue", "edit", str(pr_num), "--repo", repo, flag, lbl], env=am_env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode), [None]
-              def _needs_stale(n):
+              def _needs_stale(n, fb):
                   if last_base_change_ts is None or base_change_unparseable: return False
                   if post_lbls_cache[0] is None:
                       try: post_lbls_cache[0] = {nm: lt for lt, nm in sorted(((_parse_iso_ts(e.get("created_at")), str(((e.get("label") or {}).get("name")) or "")) for e in lib.flatten_paginated_items(gh_json(f"repos/{repo}/issues/{pr_num}/events?per_page=100", paginate=True)) if isinstance(e, dict) and e.get("event") == "labeled"), key=lambda x: x[0] or -1.0) if nm and lt is not None}
                       except Exception: post_lbls_cache[0] = False
-                  return isinstance(post_lbls_cache[0], dict) and n in post_lbls_cache[0] and post_lbls_cache[0][n] <= last_base_change_ts
+                  return isinstance(post_lbls_cache[0], dict) and (post_lbls_cache[0][n] <= last_base_change_ts if n in post_lbls_cache[0] else fb)
               for ln in rearm_lanes:
                   rearm_err[0] = 0
                   vd = lib.latest_current_audit_verdict_detail(ln, live_cmts, head_sha=head_sha, trusted_comment_author=_lt, decision_authorities=tuple(authorities), context_required=ctx_req) if live_cmts else None
@@ -658,7 +658,7 @@ jobs:
                   if rearm_err[0] == 0 and vd is not None and vd.verdict in ("done", "blocked"): continue
                   rm = [lbl for lbl in ((ln.get("done"),) if (rearm_err[0] == 1 and vd is not None and vd.verdict == "blocked") else (ln.get("done"), ln.get("blocked"))) if lbl and lbl in cur_lbls]
                   if (rm_fail := [lbl for lbl in rm if _ed("--remove-label", lbl)]) or (rearm_err[0] == 0 and vd is not None): (failed := True, print(f"::warning::Failed to remove stale label(s) {', '.join(rm_fail)}; skipping audit re-arm")) if rm_fail else None; continue
-                  if (needs := str(ln.get("needs") or "")) and needs in cur_lbls and not ln.get("in_flight") and (event_base_changed or rm or _needs_stale(needs)): cur_lbls.discard(needs) if _ed("--remove-label", needs) == 0 else print(f"::warning::Failed to remove {needs} before re-arming")
+                  if (needs := str(ln.get("needs") or "")) and needs in cur_lbls and not ln.get("in_flight") and _needs_stale(needs, event_base_changed or bool(rm)): cur_lbls.discard(needs) if _ed("--remove-label", needs) == 0 else print(f"::warning::Failed to remove {needs} before re-arming")
                   if needs and needs not in cur_lbls and not ln.get("in_flight") and _ed("--add-label", needs): print(f"::warning::Failed to add replacement audit label {needs}")
               return failed
           if defer_cloud:
