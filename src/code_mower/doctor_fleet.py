@@ -337,7 +337,7 @@ def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str,
                     shorthand_keys.add(raw_tok)
                 continue
         elif kind in {"string", "template"} and (inner := _unescape_js_str(raw_tok[1:-1])) in _JS_TRACKED_KEYS:
-            if (kind == "string" and (prev == ("ident", "as") or (from_brace[i] and prev in {("punct", "{"), ("punct", ",")} and nxt in {("punct", "}"), ("block_rbrace", "}"), ("punct", ",")}))) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}) or (prev == ("punct", ",") and nxt == ("punct", ",")) or (prev == ("punct", "[") and nxt != ("punct", "]")): return [], f"unparsed {inner} declaration"  # noqa: E701
+            if (kind == "string" and (prev == ("ident", "as") or (from_brace[i] and prev in {("punct", "{"), ("punct", ",")} and nxt in {("punct", "}"), ("block_rbrace", "}"), ("punct", ",")}))) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}) or (prev == ("punct", ",") and nxt == ("punct", ",")) or ((prev == ("punct", "[")) != (nxt == ("punct", "]"))): return [], f"unparsed {inner} declaration"  # noqa: E701
             if nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")}:
                 key, is_decl_kw, j = inner, False, i + 1
             elif prev == ("punct", "[") and nxt == ("punct", "]") and i + 2 < n:

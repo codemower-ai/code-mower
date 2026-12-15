@@ -864,8 +864,8 @@ def _safe_dir_stat(path: Path, *, is_target: bool) -> bool:
     except OSError: return False  # noqa: E701
     if not stat.S_ISDIR(st.st_mode): return False  # noqa: E701
     if os.name == "posix":
-        euid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
-        if st.st_uid not in {0, euid} or ((st.st_mode & stat.S_IWGRP) and st.st_gid != 0): return False  # noqa: E701
+        euid, safe_gids = (os.geteuid() if hasattr(os, "geteuid") else os.getuid()), ({0, 80} if sys.platform == "darwin" else {0})
+        if st.st_uid not in {0, euid} or ((st.st_mode & stat.S_IWGRP) and st.st_gid not in safe_gids): return False  # noqa: E701
         if (st.st_mode & stat.S_IWOTH) and (is_target or not (st.st_mode & stat.S_ISVTX)): return False  # noqa: E701
     return True
 
@@ -895,7 +895,7 @@ def _resolve_safe_sync_path(raw: str, *, runners_root_real: Path, expect_dir: bo
     except OSError: return None, False  # noqa: E701
     if expect_dir:
         if not _safe_dir_stat(cur, is_target=True): return None, False  # noqa: E701
-    elif not _safe_dir_stat(cur.parent, is_target=True) or not stat.S_ISREG(final_st.st_mode) or (os.name == "posix" and (final_st.st_uid not in {0, euid} or (final_st.st_mode & stat.S_IWOTH) or ((final_st.st_mode & stat.S_IWGRP) and final_st.st_gid != 0))): return None, False  # noqa: E701
+    elif not _safe_dir_stat(cur.parent, is_target=True) or not stat.S_ISREG(final_st.st_mode) or (os.name == "posix" and (final_st.st_uid not in {0, euid} or (final_st.st_mode & stat.S_IWOTH) or ((final_st.st_mode & stat.S_IWGRP) and final_st.st_gid not in ({0, 80} if sys.platform == "darwin" else {0})))): return None, False  # noqa: E701
     real_s = str(cur)
     if not real_s or real_s != real_s.strip() or any(c in real_s for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")) or real_s != os.path.realpath(raw): return None, False  # noqa: E701
     with suppress(OSError, ValueError):
@@ -962,6 +962,7 @@ def _select_sibling_sync_env(runners_list: Sequence[Mapping[str, Any]], *, targe
     if runners_dir is None: return None, {}  # noqa: E701
     try: venv_real, root_real, target_repo_norm = os.path.realpath(str(resolved_venv)), Path(os.path.realpath(str(runners_dir))), target_repo.lower()  # noqa: E701
     except OSError: return None, {}  # noqa: E701
+    eff_exclude = set(exclude_keys) | ({"CLAUDE_AUDIT_MAX_DIFF_BYTES", "CLAUDE_AUDIT_MAX_DIFF_HARD_LIMIT_BYTES"} if exclude_keys & {"CLAUDE_AUDIT_MAX_DIFF_BYTES", "CLAUDE_AUDIT_MAX_DIFF_HARD_LIMIT_BYTES"} else set())
     target_owner, candidates, euid = target_repo_norm.split("/", 1)[0], [], (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) if os.name == "posix" else 0
     for r in runners_list:
         try:
@@ -972,8 +973,9 @@ def _select_sibling_sync_env(runners_list: Sequence[Mapping[str, Any]], *, targe
             sib_owner = sib_repo.split("/", 1)[0] if sib_repo else ""
             if sib_host != "github.com" or not sib_owner or sib_owner != target_owner: continue  # noqa: E701
             same_repo = sib_repo == target_repo_norm
-            if vals := {k: v for k, v in _read_syncable_env_file(Path(r_dir) / ".env", include_repo_flags=same_repo, runners_root_real=root_real).items() if k not in exclude_keys}:
-                candidates.append(((0 if same_repo else 1, -len(vals), r_name := str(r.get("name") or Path(r_dir).name), r_dir), r_name, vals))
+            vals = {k: v for k, v in _read_syncable_env_file(Path(r_dir) / ".env", include_repo_flags=same_repo, runners_root_real=root_real).items() if k not in eff_exclude}
+            if "LANE_CLAUDE_EXTRA_FLAGS" in vals and (("CLAUDE_AUDIT_MAX_BUDGET_USD" in eff_exclude and "--max-budget-usd" in vals["LANE_CLAUDE_EXTRA_FLAGS"]) or ("CLAUDE_AUDIT_MAX_TURNS" in eff_exclude and "--max-turns" in vals["LANE_CLAUDE_EXTRA_FLAGS"])): vals.pop("LANE_CLAUDE_EXTRA_FLAGS", None)  # noqa: E701
+            if vals: candidates.append(((0 if same_repo else 1, -len(vals), r_name := str(r.get("name") or Path(r_dir).name), r_dir), r_name, vals))  # noqa: E701
         except (RunnerError, OSError): continue  # noqa: E701
     return (min(candidates, key=lambda item: item[0])[1:]) if candidates else (None, {})
 
@@ -1003,13 +1005,10 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
     runner_dir_abs = str(runner_dir.resolve())
     runner_dir_real = os.path.realpath(str(runner_dir))
     env_file_abs = str(runner_dir.resolve() / ".env")
-    if venv_path is None:
-        discovered_all = _discover_local_runners(home=base_home, runners_dir=root_dir)[0]
-    else:
-        try:
-            discovered_all = _discover_local_runners(home=base_home, runners_dir=root_dir)[0]
-        except RunnerError:
-            discovered_all = []
+    try: discovered_all = _discover_local_runners(home=base_home, runners_dir=root_dir)[0]  # noqa: E701
+    except RunnerError:
+        if venv_path is None: raise  # noqa: E701
+        discovered_all = []
     existing_runners = [
         r for r in (discovered_all if venv_path is None else [])
         if os.path.realpath(r["directory"]) != runner_dir_real and _is_code_mower_runner(r, home=base_home, runners_dir=root_dir) and (r.get("configured") or r.get("venv_paths") or r.get("invalid_code_mower_python") or r.get("env_read_error"))
@@ -1029,7 +1028,7 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
     venv_ok, py_bin, venv_err = _validate_venv_dir(resolved_venv)
     venv_python = os.path.abspath(str(py_bin)) if py_bin is not None else os.path.abspath(str(resolved_venv / "bin/python"))
     is_macos = sys.platform == "darwin"
-    sync_note = f", synced shared env ({', '.join(planned_sync_keys)}) from sibling {synced_env_from}" if synced_env_from else ""
+    sync_note = f", sync shared env ({', '.join(planned_sync_keys)}) from sibling {synced_env_from}" if synced_env_from else ""
     auto_steps = [
         f"gh api -X POST repos/{valid_repo}/actions/runners/registration-token  # ACTIONS_RUNNER_INPUT_TOKEN env, never argv",
         f"cd {shlex.quote(runner_dir_abs)} && {shlex.join(config_argv)}",
@@ -1135,7 +1134,7 @@ def render_runners_text(report: Mapping[str, Any]) -> str:
     elif action == "add":
         lines.extend([f"Status: {report['status']}", f"Repo: {report['repo']}  Runner: {report['name']}", f"Directory: {report['runner_dir']}  Venv: {report['venv_path']}"])
         if report.get("synced_env_from") and report.get("synced_env_keys"):
-            lines.append(f"Synced env keys from {report['synced_env_from']}: {', '.join(report['synced_env_keys'])}")
+            lines.append(f"{'Planned sync env keys' if report.get('dry_run') else 'Synced env keys'} from {report['synced_env_from']}: {', '.join(report['synced_env_keys'])}")
         if report.get("executed_steps"):
             lines.extend(["Executed:", *(f"  {i}. {s}" for i, s in enumerate(report["executed_steps"], start=1))])
         elif report.get("steps"):
