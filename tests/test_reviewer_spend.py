@@ -465,6 +465,8 @@ def test_extract_reviewer_cost_from_envelopes_and_missing_cost_never_zero() -> N
     assert reviewer_spend.extract_reviewer_cost_from_envelope(partial_model_claude) == {"reviewer_usd": None, "input_tokens": None, "output_tokens": None, "cached_input_tokens": None, "total_tokens": None}
     assert reviewer_spend.extract_reviewer_cost_from_envelope({"modelUsage": {"m1": {"costUSD": 0.0000004}, "m2": {"costUSD": 0.0000004}}})["reviewer_usd"] == 0.000001
     assert reviewer_spend.extract_reviewer_cost_from_envelope({"total_cost_usd": 0.03, "modelUsage": {"m1": {"costUSD": 0.01}, "m2": None}})["reviewer_usd"] == 0.03
+    partial_cache = {"modelUsage": {"m1": {"inputTokens": 100, "outputTokens": 20, "cacheReadInputTokens": 500}, "m2": {"inputTokens": 200, "outputTokens": 30}}}
+    assert reviewer_spend.extract_reviewer_cost_from_envelope(partial_cache) == {"reviewer_usd": None, "input_tokens": 300, "output_tokens": 50, "cached_input_tokens": None, "total_tokens": None}
     assert reviewer_spend.extract_reviewer_cost_from_envelope({"cost_usd": 0.0})["reviewer_usd"] == 0.0
     agy_env = {
         "status": "SUCCESS",

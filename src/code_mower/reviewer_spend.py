@@ -113,7 +113,7 @@ def _json_payloads(text: str) -> Iterable[Any]:
             continue
 
 
-def _sum_model_map(models: Any, metrics: dict[str, float | int], *, gemini_tokens: bool) -> None:
+def _sum_model_map(models: Any, metrics: dict[str, float | int], *, gemini_tokens: bool, partial_keys: set[str] | None = None) -> None:
     if not isinstance(models, Mapping) or not models:
         return
     token_sums: dict[str, int] = {}
@@ -139,37 +139,43 @@ def _sum_model_map(models: Any, metrics: dict[str, float | int], *, gemini_token
     for k, total in token_sums.items():
         if token_counts[k] == len(models):
             metrics[k] = total
+            if partial_keys is not None:
+                partial_keys.discard(k)
+        elif partial_keys is not None:
+            partial_keys.add(k)
     if cost_count == len(models):
         metrics["cost_usd"] = round(cost_sum, 6) + 0.0
 
 
-def _apply_flat_section(section: Mapping[str, Any], metrics: dict[str, float | int]) -> None:
+def _apply_flat_section(section: Mapping[str, Any], metrics: dict[str, float | int], *, partial_keys: set[str] | None = None) -> None:
     norm = {_normalize_metric_key(str(k)): v for k, v in section.items()}
     for k, v in norm.items():
         if k in TOKEN_KEYS and (tval := _non_negative_int(v)) is not None:
             metrics[k] = tval
+            if partial_keys is not None:
+                partial_keys.discard(k)
     if (cost := next((v for k in ("reviewer_usd", "total_cost_usd", "cost_usd", "usd") if (v := _non_negative_float(norm.get(k))) is not None), None)) is not None:
         metrics["cost_usd"] = cost
 
 
-def _apply_parsed_usage_object(parsed: Any, metrics: dict[str, float | int]) -> None:
+def _apply_parsed_usage_object(parsed: Any, metrics: dict[str, float | int], *, partial_keys: set[str] | None = None) -> None:
     if isinstance(parsed, list):
         for item in parsed:
-            _apply_parsed_usage_object(item, metrics)
+            _apply_parsed_usage_object(item, metrics, partial_keys=partial_keys)
         return
-    if not isinstance(parsed, Mapping):
+    if not isinstance(parsed, Mapping) or ("verdict" in parsed and "findings" in parsed):
         return
     ev_type = parsed.get("type")
     if isinstance(ev_type, str) and ev_type.strip().lower() in _IGNORED_EVENT_TYPES:
         return
     norm_top = {_normalize_metric_key(str(k)): v for k, v in parsed.items()}
-    _sum_model_map(norm_top.get("model_usage"), metrics, gemini_tokens=False)
+    _sum_model_map(norm_top.get("model_usage"), metrics, gemini_tokens=False, partial_keys=partial_keys)
     stats = norm_top.get("stats")
     if isinstance(stats, Mapping):
-        _sum_model_map(stats.get("models"), metrics, gemini_tokens=True)
+        _sum_model_map(stats.get("models"), metrics, gemini_tokens=True, partial_keys=partial_keys)
     if isinstance(usage := norm_top.get("usage"), Mapping):
-        _apply_flat_section(usage, metrics)
-    _apply_flat_section(parsed, metrics)
+        _apply_flat_section(usage, metrics, partial_keys=partial_keys)
+    _apply_flat_section(parsed, metrics, partial_keys=partial_keys)
 
 
 def extract_usage_metrics(*texts: str) -> dict[str, float | int]:
@@ -184,21 +190,22 @@ def extract_usage_metrics(*texts: str) -> dict[str, float | int]:
 def extract_reviewer_cost_from_envelope(payload_or_text: Any, *extra: Any) -> dict[str, Any]:
     """Extract sanitized reviewer USD cost and token counts; missing cost is always ``None``."""
     metrics: dict[str, float | int] = {}
+    partial_keys: set[str] = set()
     queue: list[Any] = []
     for item in (payload_or_text, *extra):
         queue.extend(item if isinstance(item, (list, tuple)) else (item,))
     for item in queue:
         if isinstance(item, str):
             for parsed in _json_payloads(item):
-                _apply_parsed_usage_object(parsed, metrics)
+                _apply_parsed_usage_object(parsed, metrics, partial_keys=partial_keys)
         elif isinstance(item, Mapping):
-            _apply_parsed_usage_object(item, metrics)
+            _apply_parsed_usage_object(item, metrics, partial_keys=partial_keys)
     in_t = int(metrics["input_tokens"]) if "input_tokens" in metrics else None
     out_t = int(metrics["output_tokens"]) if "output_tokens" in metrics else None
     cached_t = int(metrics["cached_input_tokens"]) if "cached_input_tokens" in metrics else (int(metrics["cache_read_input_tokens"]) if "cache_read_input_tokens" in metrics else None)
     if "total_tokens" in metrics:
         total_t: int | None = int(metrics["total_tokens"])
-    elif in_t is not None and out_t is not None:
+    elif in_t is not None and out_t is not None and not (partial_keys & {"cached_input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"}):
         extra_cache = (int(metrics.get("cache_read_input_tokens", 0)) + int(metrics.get("cache_creation_input_tokens", 0))) if ("cache_read_input_tokens" in metrics or "cache_creation_input_tokens" in metrics) else 0
         total_t = in_t + out_t + extra_cache
     else:

@@ -583,7 +583,7 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual((err_ln["status"], err_ln["cost"], err_ln["usage_metrics"]["total_tokens"]), ("error", {"reviewer_usd": 0.03}, 550))
             # Bare Claude verdict cannot forge billing; nonzero Claude/Codex exits preserve envelope/JSONL billing.
             bare_stub = tmp_path / "bare_claude.py"
-            bare_stub.write_text(f"#!{sys.executable}\nimport json\nprint(json.dumps({{'schema': 'codeMower.codexAudit.v1', 'verdict': 'pass', 'summary': 'ok', 'findings': [], 'cost_usd': 99.0}}))\n", encoding="utf-8")
+            bare_stub.write_text(f"#!{sys.executable}\nimport json, sys\nbare = {{'schema': 'codeMower.codexAudit.v1', 'verdict': 'pass', 'summary': 'ok', 'findings': [], 'cost_usd': 99.0}}\nprint(json.dumps(bare))\nprint(json.dumps(bare), file=sys.stderr)\n", encoding="utf-8")
             bare_stub.chmod(0o700)
             nz_stub = tmp_path / "nz_cli.py"
             nz_stub.write_text(f"#!{sys.executable}\nimport json, sys\nif '--output-last-message' in sys.argv:\n    print(json.dumps({{'type': 'turn.completed', 'usage': {{'input_tokens': 300, 'output_tokens': 50}}}}))\nelse:\n    print(json.dumps({{'type': 'result', 'is_error': True, 'total_cost_usd': 0.019}}))\nsys.exit(1)\n", encoding="utf-8")

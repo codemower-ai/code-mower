@@ -362,13 +362,13 @@ def _run_antigravity_replay_subprocess(
     if res.stdout_exceeded or res.stderr_exceeded:
         raise preflight.PreflightError("INVALID_RUNNER_OUTPUT", "replay lane antigravity output exceeded size limit")
     if res.returncode != 0:
-        err_usage = calibration_suite.cb.extract_cli_usage_cost(res.stderr.decode("utf-8", errors="replace"), _trusted_envelope_obj(res.stdout.decode("utf-8", errors="replace"), lane="antigravity"))
+        err_usage = _extract_replay_usage("antigravity", stdout=res.stdout.decode("utf-8", errors="replace"), stderr=res.stderr.decode("utf-8", errors="replace"))
         raise _ReplayLaneError("RUNNER_FAILED", f"antigravity replay lane exited {res.returncode}", usage_metrics=err_usage)
     try:
         stdout = res.stdout.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise preflight.PreflightError("INVALID_RUNNER_OUTPUT", "replay lane antigravity emitted invalid UTF-8 output") from exc
-    usage_cost = calibration_suite.cb.extract_cli_usage_cost(res.stderr.decode("utf-8", errors="replace"), _trusted_envelope_obj(stdout, lane="antigravity"))
+    usage_cost = _extract_replay_usage("antigravity", stdout=stdout, stderr=res.stderr.decode("utf-8", errors="replace"))
     try:
         parsed = agy.parse_antigravity_json_envelope(stdout, allow_insufficient_context=True)
         agy.validate_antigravity_diff_citations(parsed, request.diff_text)
@@ -398,6 +398,15 @@ def _trusted_envelope_obj(raw_text: str, *, lane: str) -> Mapping[str, Any] | No
     return parsed if _is_trusted_cli_envelope(parsed, lane=lane) else None
 
 
+def _extract_replay_usage(lane: str, *, stdout: str, stderr: str, parsed_stdout: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    stderr_objs = [o for o in calibration_suite.cb.reviewer_spend._json_payloads(stderr) if isinstance(o, Mapping) and not ("verdict" in o and "findings" in o)]
+    if lane in {"claude", "antigravity"}:
+        out_obj = (parsed_stdout if _is_trusted_cli_envelope(parsed_stdout, lane=lane) else None) if parsed_stdout is not None else _trusted_envelope_obj(stdout, lane=lane)
+        return calibration_suite.cb.extract_cli_usage_cost(stderr_objs, out_obj)
+    stdout_objs = [o for o in calibration_suite.cb.reviewer_spend._json_payloads(stdout) if isinstance(o, Mapping) and not ("verdict" in o and "findings" in o)]
+    return calibration_suite.cb.extract_cli_usage_cost(stderr_objs, stdout_objs)
+
+
 def _exec_replay_subprocess(lane: str, cmd: Sequence[str], *, cwd: Path, prompt: str, timeout: int, env: Mapping[str, str]) -> tuple[str, str]:
     try:
         res = preflight._run_bounded_subprocess(cmd, cwd=cwd, timeout=timeout, max_stdout_bytes=preflight.MAX_RUNNER_OUTPUT_BYTES, max_stderr_bytes=preflight.MAX_RUNNER_OUTPUT_BYTES, env=env, stdin_bytes=prompt.encode("utf-8"))
@@ -409,8 +418,7 @@ def _exec_replay_subprocess(lane: str, cmd: Sequence[str], *, cwd: Path, prompt:
         raise preflight.PreflightError("INVALID_RUNNER_OUTPUT", f"replay lane {lane} output exceeded size limit")
     stderr = res.stderr.decode("utf-8", errors="replace")
     if res.returncode != 0:
-        out_txt = res.stdout.decode("utf-8", errors="replace")
-        err_usage = calibration_suite.cb.extract_cli_usage_cost(stderr, _trusted_envelope_obj(out_txt, lane="claude") if lane == "claude" else out_txt)
+        err_usage = _extract_replay_usage(lane, stdout=res.stdout.decode("utf-8", errors="replace"), stderr=stderr)
         raise _ReplayLaneError("RUNNER_FAILED", f"{lane} replay lane exited {res.returncode}", usage_metrics=err_usage)
     try:
         return res.stdout.decode("utf-8"), stderr
@@ -435,7 +443,7 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest, *, model
             out_path = tmp_path / "verdict.json"
             cmd = [cli, "exec", "--ignore-user-config", *(["--model", model] if model else ()), "--sandbox", "read-only", "--skip-git-repo-check", "--json", "--output-schema", str(preflight.VERDICT_SCHEMA_PATH), "--output-last-message", str(out_path), "-"]
             stdout, stderr = _exec_replay_subprocess("codex", cmd, cwd=workspace, prompt=request.prompt, timeout=request.timeout_seconds, env=env)
-            usage_cost = calibration_suite.cb.extract_cli_usage_cost(stderr, stdout)
+            usage_cost = _extract_replay_usage("codex", stdout=stdout, stderr=stderr)
             if out_path.is_symlink() or not out_path.is_file():
                 raise _ReplayLaneError("RUNNER_FAILED", "codex replay lane produced no regular output file", usage_metrics=usage_cost)
             if out_path.stat().st_size > preflight.MAX_RUNNER_OUTPUT_BYTES:
@@ -461,7 +469,7 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest, *, model
             cmd = [cli, "--print", *(["--model", model] if model else ()), "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--permission-mode", "plan", "--tools", "", "--json-schema", compact]
             stdout, stderr = _exec_replay_subprocess("claude", cmd, cwd=workspace, prompt=request.prompt, timeout=request.timeout_seconds, env=env)
             env_obj = preflight._parse_json_object(stdout, lane="claude")
-            usage_cost = calibration_suite.cb.extract_cli_usage_cost(stderr, env_obj if _is_trusted_cli_envelope(env_obj, lane="claude") else None)
+            usage_cost = _extract_replay_usage("claude", stdout=stdout, stderr=stderr, parsed_stdout=env_obj)
             if env_obj.get("is_error"):
                 raise _ReplayLaneError("RUNNER_FAILED", "claude replay lane reported an error envelope", usage_metrics=usage_cost)
             try:
