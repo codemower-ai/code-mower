@@ -59,7 +59,7 @@ class PolicySpecTests(unittest.TestCase):
             ({"version": 2, "preset": "team", "blocking": {"severities": ["P0", "P1"]}}, "cannot weaken preset"), ({"version": 2, "preset": "regulated", "blocking": {"severities": ["P0", "P1"]}}, "cannot weaken preset"),
             ({"version": 2, "blocking": {"p2_round_limit": 0}}, "blocking.p2_round_limit"), ({"version": 2, "blocking": {"p2_round_limit": True}}, "blocking.p2_round_limit"),
             ({"version": 2, "lanes": []}, "non-empty list"), ({"version": 2, "lanes": "codex"}, "non-empty list"), ({"version": 2, "lanes": ["codex", "gitar"]}, "merge-authority CLI reviewer lane"),
-            ({"version": 2, "lanes": ["codex", "devin"]}, "merge-authority CLI reviewer lane"), ({"version": 2, "lanes": ["codex", "codex"]}, "duplicates reviewer lane"), ({"version": 2, "preset": "team", "lanes": ["antigravity", "gemini"]}, "independent vendor families"),
+            ({"version": 2, "lanes": ["codex", "gemini"]}, "merge-authority CLI reviewer lane"), ({"version": 2, "lanes": ["codex", "codex"]}, "duplicates reviewer lane"), ({"version": 2, "preset": "team", "lanes": ["codex"]}, "independent vendor families"),
             ({"version": 2, "gate_publisher": "actions"}, "gate_publisher"), ({"version": 2, "protected_paths": "auth/"}, "protected_paths"), ({"version": 2, "protected_paths": ["../etc/passwd"]}, "protected_paths"),
             ({"version": 2, "protected_paths": ["auth/**"]}, "protected_paths"), ({"version": 2, "protected_paths": ["dir: a/"]}, "safe POSIX"), ({"version": 2, "budgets": None}, "budgets must be a mapping"),
             ({"version": 2, "budgets": {"unknown": 1}}, "unknown budgets key"), ({"version": 2, "budgets": {"max_diff_bytes": 0}}, "budgets.max_diff_bytes"), ({"version": 2, "budgets": {"max_pr_lines": True}}, "budgets.max_pr_lines"),
@@ -98,8 +98,9 @@ class PolicySpecTests(unittest.TestCase):
             for bad_v1_txt, pat in (("version: 1\naudit:\n  policy_profile: regulated\n  policy_profile: solo\n", "duplicate YAML key"), ('version: 1\naudit:\n  policy_profile: "solo\n', "quoted scalar"), ("version: true\naudit:\n  policy_profile: solo\n", "unsupported config version"), ("version: 3\naudit:\n  policy_profile: solo\n", "unsupported config version")):
                 legacy.write_text(bad_v1_txt, encoding="utf-8")
                 with self.assertRaisesRegex(cm_config.ConfigError, pat): cm_config.load_repo_config(root)  # noqa: E701
-            bad_ver = "version: 3\naudit:\n  policy_profile: solo\n"
-            self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a: (f"100644 blob 11111111 {len(bad_ver)}\tcode-mower.yml" if a[0] == "ls-tree" else bad_ver)), (frozenset({"P0", "P1", "P2"}), None))
+            for bad_ver in ("version: true\naudit:\n  policy_profile: solo\n", "version: 3\naudit:\n  policy_profile: solo\n"):
+                with self.assertRaisesRegex(cm_config.ConfigError, "unsupported config version"): cm_config.read_trusted_repo_config(root, "origin/main", lambda _r, a, bv=bad_ver: (f"100644 blob 11111111 {len(bv)}\tcode-mower.yml" if a[0] == "ls-tree" else bv))  # noqa: E701
+                self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a, bv=bad_ver: (f"100644 blob 11111111 {len(bv)}\tcode-mower.yml" if a[0] == "ls-tree" else bv)), (frozenset({"P0", "P1", "P2"}), None))
             solo_yml = policy_spec.render_policy_yml("solo")
             for rel in (".code-mower/policy.yml", "code-mower.yml"):
                 self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a, rel=rel: (f"100644 blob 11111111 {len(solo_yml)}\t{rel}" if a[0] == "ls-tree" else solo_yml)), (frozenset({"P0", "P1"}), "solo"))

@@ -26,7 +26,7 @@ ALLOWED_POLICY_GATE_PUBLISHERS, DEFAULT_POLICY_GATE_PUBLISHER = frozenset({"clou
 DEFAULT_POLICY_LANES, DEFAULT_MAX_PR_LINES = ("codex", "claude"), 600
 CODEOWNERS_CANDIDATES, CLAUDE_APPROVALS_PATH = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"), ".claude/approvals.yml"
 
-_ALLOWED_REVIEWER_LANES, _CLAUDE_RULE_KEYS = frozenset({"codex", "claude", "antigravity", "gemini", "cursor"}), frozenset({"path", "paths", "protected_paths", "approvers", "owners", "reviewers"})
+_ALLOWED_REVIEWER_LANES, _CLAUDE_RULE_KEYS = frozenset({"codex", "claude", "antigravity"}), frozenset({"path", "paths", "protected_paths", "approvers", "owners", "reviewers"})
 _CLAUDE_TOP_KEYS = _CLAUDE_RULE_KEYS | {"rules"}
 _OWNER_TOKEN_RE, _EMAIL_OWNER_RE = re.compile(r"^@[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$"), re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 _APPROVER_PLAIN_RE, _SAFE_POLICY_PATH_RE, _INLINE_COMMENT_RE = re.compile(r"^@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$"), re.compile(r"^[A-Za-z0-9._/+-]+$"), re.compile(r"\s+#")
@@ -257,7 +257,7 @@ def translate_existing_governance(repo_root: Path | str) -> dict[str, Any]:
         _extract_claude_approvals(_read_bounded_file(approvals_path, label=CLAUDE_APPROVALS_PATH, repo_root=root), raw_paths, raw_approvers, unmapped)
     paths, approvers = list(_dedupe_ci(raw_paths)), list(_dedupe_ci(raw_approvers))
     suggested_yml = render_policy_yml(preset=policy_profiles.DEFAULT_POLICY_PROFILE, protected_paths=paths)
-    notes = [_AUTHOR_EXCLUSION_NOTICE, *([f"Ignored inactive CODEOWNERS file(s) {', '.join(inactive_co)} (GitHub uses only {active_co})."] if inactive_co else []), *(["Human CODEOWNERS/approvers govern owner overrides and protected-path approval; automated merge-authority review runs on independent cross-vendor AI lanes."] if approvers else [])]
+    notes = [_AUTHOR_EXCLUSION_NOTICE, *([f"Ignored inactive CODEOWNERS file(s) {', '.join(inactive_co)} (GitHub uses only {active_co})."] if inactive_co else []), *(["Human CODEOWNERS/approvers are advisory in this preview (configure owner_surface.owner_login or decisions.authorities for owner overrides); automated merge-authority review runs on independent cross-vendor AI lanes."] if approvers else [])]
     return {"schema": TRANSLATE_PREVIEW_SCHEMA, "sources": sources, "discovered_protected_paths": paths, "effective_protected_paths": list(_dedupe_ci((*_baseline_protected_paths(policy_profiles.DEFAULT_POLICY_PROFILE), *paths))), "discovered_approvers": approvers, "unmapped_patterns": unmapped, "merge_authority_excludes_author": True, "semantic_differences": notes, "suggested_spec": load_policy_spec_text(suggested_yml).to_dict(), "suggested_policy_yml": suggested_yml}
 
 
