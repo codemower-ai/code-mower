@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 import io, json, sys, unittest  # noqa: E401
 from pathlib import Path
 from typing import Any
@@ -119,7 +120,8 @@ class PrOpsWiringTests(unittest.TestCase):
         srv = FakePrOpsServer("active_pr_ops")
         srv.set_pr("acme/widget", 10, head_sha=SHA_A, labels=("bug",), head_ref="feat/new-wiring", commits=1)
         srv.commits[("acme/widget", 10)] = [{"sha": SHA_A, "commit": {"message": "feat: wire\n\nCODE_MOWER_BUILDER:antigravity"}}]
-        rec = Reconciler(_make_client(srv, profile_name="active_pr_ops"), webhook_secret=WEBHOOK_SECRET, fetch_files_metadata=False, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()})
+        fixed_now = datetime(2026, 12, 15, 10, 20, tzinfo=timezone.utc).timestamp()
+        rec = Reconciler(_make_client(srv, profile_name="active_pr_ops"), webhook_secret=WEBHOOK_SECRET, fetch_files_metadata=False, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: fixed_now)
         labels = lambda num: {it["name"] for it in srv.prs[("acme/widget", num)]["labels"]}  # noqa: E731
         self.assertTrue(rec.reconcile_pr("acme/widget", 10, event_action="opened").pr_ops_plan.applied)
         self.assertEqual(labels(10), {"bug", "builder:antigravity", "needs-codex-audit", "needs-claude-audit"})
@@ -134,6 +136,7 @@ class PrOpsWiringTests(unittest.TestCase):
         sync_body = json.dumps({"action": "synchronize", "before": SHA_A, "pull_request": {"number": 10, "head": {"sha": SHA_B}}, "repository": {"id": 101, "full_name": "acme/widget"}}).encode("utf-8")
         wh_res = rec.handle_webhook({"X-GitHub-Delivery": "deliv-sync-1", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(sync_body, WEBHOOK_SECRET)}, sync_body)
         self.assertEqual((wh_res.status, labels(10)), ("dispatched", {"bug", "builder:antigravity", "needs-codex-audit", "needs-claude-audit"}))
+        srv.timeline[("acme/widget", 10)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:00:00Z"}]
         srv.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "failure", "created_at": "2026-12-15T10:00:00Z"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:05:00Z"}]
         rec.reconcile_pr("acme/widget", 10, source="poll")
         self.assertIn("codex-audit-done", labels(10))
@@ -142,7 +145,14 @@ class PrOpsWiringTests(unittest.TestCase):
         self.assertEqual(rec.handle_webhook({"X-GitHub-Delivery": "deliv-edit-1", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(edit_body, WEBHOOK_SECRET)}, edit_body).status, "dispatched")
         after_bc = rec.reconcile_pr("acme/widget", 10, source="poll")
         self.assertEqual((labels(10), after_bc.verdict.state, "ci_failed" in after_bc.verdict.reasons), ({"bug", "builder:antigravity", "needs-codex-audit", "needs-claude-audit"}, "failure", True))
-        srv.prs[("acme/widget", 10)]["labels"].append({"name": "codex-audit-done"})
+        srv.prs[("acme/widget", 10)]["state"] = "closed"
+        rec.reconcile_pr("acme/widget", 10, event_action="closed")
+        srv.prs[("acme/widget", 10)]["state"] = "open"
+        rec.reconcile_pr("acme/widget", 10, event_action="reopened")
+        self.assertEqual(labels(10), {"bug", "builder:antigravity", "needs-codex-audit", "needs-claude-audit"})
+        srv.statuses[("acme/widget", SHA_B)].append({"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"})
+        rec.reconcile_pr("acme/widget", 10, source="poll")
+        self.assertIn("codex-audit-done", labels(10))
         srv.prs[("acme/widget", 10)]["head"]["sha"] = SHA_C
         srv.commits[("acme/widget", 10)] = [{"sha": SHA_C, "commit": {"message": "feat: c\n\nCODE_MOWER_BUILDER:antigravity"}}]
         rec.reconcile_pr("acme/widget", 10, event_action="labeled", label_name="bug")
@@ -153,7 +163,7 @@ class PrOpsWiringTests(unittest.TestCase):
         srv.prs[("acme/widget", 10)]["commits"] = 2
         srv.commits[("acme/widget", 10)] = [{"sha": SHA_B, "commit": {"message": "a\n\nCODE_MOWER_BUILDER:codex"}}, {"sha": SHA_C, "commit": {"message": "b\n\nCODE_MOWER_BUILDER:claude"}}]
         res_skip_c, res_poll_c = rec.reconcile_pr("acme/widget", 10, event_action="labeled", label_name="bug"), rec.reconcile_pr("acme/widget", 10, source="poll")
-        self.assertEqual((res_skip_c.verdict.state, res_poll_c.verdict.state, "pr_ops_lineage_conflict" in res_skip_c.verdict.reasons), ("failure", "failure", True))
+        self.assertEqual((res_skip_c.verdict.state, res_poll_c.verdict.state, "pr_ops_lineage_conflict" in res_skip_c.verdict.reasons, "pr_ops_lineage_conflict" in res_poll_c.verdict.reasons), ("failure", "failure", True, True))
         srv.set_pr("acme/widget", 11, head_sha=SHA_C, labels=("builder:antigravity",), head_ref="antigravity/peer", commits=1)
         srv.commits[("acme/widget", 11)] = [{"sha": SHA_C, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
         srv.statuses[("acme/widget", SHA_C)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}}]

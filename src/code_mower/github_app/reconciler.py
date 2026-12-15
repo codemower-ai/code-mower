@@ -2112,7 +2112,7 @@ class Reconciler:
         self._pr_poll_freshness: OrderedDict[str, tuple[str, str, str, float]] = OrderedDict()
         self._pr_ops_last_heads: OrderedDict[str, str] = OrderedDict(self._checkpoint.pr_heads)
         self._pr_ops_last_bases: OrderedDict[str, str] = OrderedDict()
-        self._pr_ops_base_floors: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        self._pr_ops_base_floors: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._repo_poll_cursor = 0
         self._clock = clock if clock is not None else time.time
         self._fetch_files_metadata = fetch_files_metadata
@@ -3186,16 +3186,18 @@ class Reconciler:
     def _filter_stale_audits_after_base_change(
         self, slug: str, pr_number: int, snapshot: PullRequestSnapshot, *, events: Sequence[Mapping[str, Any]] | None = None, base_changed: bool = False
     ) -> PullRequestSnapshot:
-        if not (self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators):
-            return snapshot
         pr_key = f"{slug}#{pr_number}"
         with self._checkpoint_lock:
-            fl_entry = self._pr_ops_base_floors.get(pr_key)
-        floor_at = fl_entry[1] if (fl_entry is not None and fl_entry[0] == snapshot.head_sha) else ""
-        if not base_changed and not floor_at and not extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators):
+            floor_at = self._pr_ops_base_floors.get((pr_key, snapshot.head_sha), "")
+            if floor_at:
+                self._pr_ops_base_floors.move_to_end((pr_key, snapshot.head_sha))
+        has_trusted = bool(self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators) and bool(extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators))
+        if not base_changed and not floor_at and not has_trusted:
             return snapshot
         bc_at = policy_parity.latest_base_change_timestamp(self._client.list_issue_timeline(slug, pr_number) if events is None else events)
-        if bc_at != "__unknown__" and floor_at and (not bc_at or policy_parity._after_base_change({"created_at": floor_at}, bc_at)):
+        if floor_at == "__unknown__":
+            bc_at = "__unknown__"
+        elif bc_at != "__unknown__" and floor_at and (not bc_at or policy_parity._after_base_change({"created_at": floor_at}, bc_at)):
             bc_at = floor_at
         drop_all = bc_at == "__unknown__" or (base_changed and not bc_at)
         if not drop_all and not bc_at:
@@ -3255,12 +3257,18 @@ class Reconciler:
         events: Sequence[Mapping[str, Any]] | None = self._client.list_issue_timeline(slug, pr_number) if (stale_trigger and any(lbl.lower() in hold_lows for lbl in current_labels)) else None
         if eff_base_changed:
             events = self._client.list_issue_timeline(slug, pr_number) if events is None else events
-            tl_bc = policy_parity.latest_base_change_timestamp(events)
+            tl_bc, now_iso = policy_parity.latest_base_change_timestamp(events), _utc_iso(self._clock())
             with self._checkpoint_lock:
-                prev_fl = self._pr_ops_base_floors.get(pr_key)
-                fl_val = tl_bc if (tl_bc and tl_bc != "__unknown__" and (prev_fl is None or prev_fl[1] != tl_bc)) else _utc_iso(self._clock())
-                self._pr_ops_base_floors[pr_key] = (head_sha, fl_val)
-                self._pr_ops_base_floors.move_to_end(pr_key)
+                prev_fl = self._pr_ops_base_floors.get((pr_key, head_sha), "")
+                cands = (
+                    now_iso, prev_fl, tl_bc,
+                    *(str(s.get("created_at") or s.get("updated_at") or "") for s in snapshot.commit_statuses if str(s.get("context") or "").strip().startswith(AUDIT_STATUS_PREFIX)),
+                    *(str(r.get("started_at") or "") for r in snapshot.check_runs if str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX)),
+                    *(str(c.get("created_at") or "") for c in snapshot.comments),
+                )
+                fl_val = "__unknown__" if (tl_bc == "__unknown__" or prev_fl == "__unknown__") else max(((ts[1], raw) for raw in cands if raw and raw != "__unknown__" and (ts := policy_parity.p2_cap._parse_timestamp(raw))[0] == 1), default=(0.0, now_iso))[1]
+                self._pr_ops_base_floors[(pr_key, head_sha)] = fl_val
+                self._pr_ops_base_floors.move_to_end((pr_key, head_sha))
                 while len(self._pr_ops_base_floors) > self._max_checkpoint_pr_entries:
                     self._pr_ops_base_floors.popitem(last=False)
         effective_snapshot = self._filter_stale_audits_after_base_change(slug, pr_number, snapshot, events=events, base_changed=eff_base_changed)
@@ -3773,9 +3781,6 @@ class Reconciler:
             self._checkpoint.open_prs_by_repo[slug] = updated
             self._checkpoint.pr_heads.pop(pr_key, None)
             self._checkpoint.last_verdicts.pop(pr_key, None)
-            self._pr_ops_last_heads.pop(pr_key, None)
-            self._pr_ops_last_bases.pop(pr_key, None)
-            self._pr_ops_base_floors.pop(pr_key, None)
             self._pr_poll_freshness.pop(pr_key, None)
 
     def recommended_poll_interval_seconds(self, base_interval_seconds: int = 120) -> int:
