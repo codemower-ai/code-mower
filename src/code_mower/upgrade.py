@@ -6479,7 +6479,6 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             if rel_posix in managed_tool_paths: continue  # noqa: E701
             is_build = fname in _REPO_CODE_FILENAMES or fname.startswith("Dockerfile.")
             if not (is_build or p.suffix in _REPO_CODE_SUFFIXES):
-                if p.suffix: continue  # noqa: E701
                 try:
                     with p.open("rb") as fh:
                         if fh.read(2) != b"#!": continue  # noqa: E701

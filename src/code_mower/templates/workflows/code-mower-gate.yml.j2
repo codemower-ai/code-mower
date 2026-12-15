@@ -121,7 +121,7 @@ jobs:
         run: |
           set -euo pipefail
           probe='import inspect, code_mower.decisions as d, code_mower.p2_gate_bridge as p; assert "head_sha" in inspect.signature(d.collect_decision_records_from_comments).parameters and hasattr(p, "is_bot_p2_checkin_hold") and hasattr(p, "evaluate_and_graduate_from_gate")'
-          if [ ! -L src/code_mower/p2_gate_bridge.py ] && [ -f src/code_mower/p2_gate_bridge.py ]; then
+          if [ ! -L src ] && [ ! -L src/code_mower ] && [ ! -L src/code_mower/p2_gate_bridge.py ] && [ -f src/code_mower/p2_gate_bridge.py ] && PYTHONPATH="src${PYTHONPATH:+:${PYTHONPATH}}" python3 -c "${probe}" 2>/dev/null; then
             echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
             exit 0
           fi

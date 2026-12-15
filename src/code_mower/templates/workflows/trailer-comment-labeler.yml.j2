@@ -125,7 +125,7 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "repository_dispatch" ]; then
             label_py="python3"
             probe='import inspect, code_mower.decisions as d; assert "head_sha" in inspect.signature(d.collect_decision_records_from_comments).parameters'
-            if [ ! -f src/code_mower/decisions.py ] && ! python3 -c "${probe}" 2>/dev/null; then
+            if ! { [ ! -L src ] && [ ! -L src/code_mower ] && [ ! -L src/code_mower/decisions.py ] && [ -f src/code_mower/decisions.py ] && PYTHONPATH="src${PYTHONPATH:+:${PYTHONPATH}}" python3 -c "${probe}" 2>/dev/null; } && ! python3 -c "${probe}" 2>/dev/null; then
               if [ ! -x tools/code_mower ]; then
                 echo "::error::Code Mower package is not installed and tools/code_mower is unavailable." >&2
                 exit 1
