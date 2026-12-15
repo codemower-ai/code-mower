@@ -470,9 +470,9 @@ jobs:
               if not db or (db == tgt_b and re.fullmatch(r"[0-9a-f]{40}", tgt_b)): return True
               if not re.fullmatch(r"[0-9a-f]{40}", tgt_b) or (event_prev_base_sha and db == event_prev_base_sha) or not re.fullmatch(r"[0-9a-f]{40}", db): (err_flag.__setitem__(0, 2) if err_flag is not None and not re.fullmatch(r"[0-9a-f]{40}", tgt_b) else None); return False
               if (ck := (db, tgt_b)) not in _base_cmp:
-                  r = subprocess.run(["gh", "api", f"repos/{repo}/compare/{db}...{tgt_b}", "--jq", '[.status,(.commits[0].commit.committer.date//""),((.ahead_by|numbers)//-1),((.commits|arrays|length)//-1)]|@tsv'], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-                  p = o.split("\t") if r.returncode == 0 and "\n" not in (o := r.stdout.rstrip("\r\n")) else []; st = p[0] if len(p) == 4 and p[2].isdigit() and p[3].isdigit() else ""; ah_ok = st == "ahead" and int(p[2]) > 0
-                  ah_ts = _parse_iso_ts(p[1]) if ah_ok and p[2] == p[3] else None; _base_cmp[ck] = (True, 0) if ((st == "identical" and p[1:] == ["", "0", "0"]) or (ah_ts is not None and ah_ts > last_base_change_ts)) else ((False, 0) if (st in ("behind", "diverged") or ah_ts is not None) else ((False, 1) if (ah_ok and int(p[3]) < int(p[2])) else (False, 2)))
+                  r = subprocess.run(["gh", "api", f"repos/{repo}/compare/{db}...{tgt_b}", "--jq", '[.status,(.commits[0].commit.committer.date//""),((.ahead_by|numbers)//-1),((.commits|arrays|length)//-1),((.behind_by|numbers)//-1)]|@tsv'], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                  p = o.split("\t") if r.returncode == 0 and "\n" not in (o := r.stdout.rstrip("\r\n")) else []; st, (a, n, b) = (p[0], map(int, p[2:])) if len(p) == 5 and all(x.isdigit() for x in p[2:]) else ("", (0, 0, 0)); at = _parse_iso_ts(p[1]) if st in ("ahead", "diverged") and 0 < n <= a else None
+                  _base_cmp[ck] = (True, 0) if ((st == "identical" and p[1:] == ["", "0", "0", "0"]) or (st == "ahead" and b == 0 and n == a and at is not None and at > last_base_change_ts)) else ((False, 0) if ((st == "behind" and p[1:4] == ["", "0", "0"] and b > 0) or (st == "diverged" and b > 0 and at is not None) or (st == "ahead" and b == 0 and n == a and at is not None)) else ((False, 1) if (st == "ahead" and b == 0 and n < a and at is not None) else (False, 2)))
               if _base_cmp[ck][1] and err_flag is not None: err_flag[0] = max(err_flag[0], _base_cmp[ck][1])
               return _base_cmp[ck][0]
           def _de_ok(raw, b_sha=None, err_flag=None):
@@ -480,16 +480,7 @@ jobs:
                   try: tok, dig = raw.split(".", 1); b = base64.urlsafe_b64decode(tok.encode("ascii")); raw = json.loads(b.decode("utf-8")) if hashlib.sha256(b).hexdigest() == dig else None
                   except Exception: raw = None
               return isinstance(raw, dict) and (not raw.get("created_at") or ((d_ts := _parse_iso_ts(raw.get("created_at"))) is not None and d_ts > last_base_change_ts)) and _base_sha_ok(raw.get("base_sha"), b_sha, err_flag=err_flag)
-          def _run_predates_base_change(run_id, *, expected_id=None, b_sha=None, b_ref=None, err_flag=None, att_cache=None):
-              if not run_id: return True
-              try: ro = (att_cache or cache).actions_run(str(run_id))
-              except Exception: ro = None
-              if not isinstance(ro, dict) or (expected_id is not None and str(ro.get("id") or "") != str(expected_id)) or (r_ts := _parse_iso_ts(ro.get("created_at"))) is None: (err_flag.__setitem__(0, 2) if err_flag is not None else None); return True
-              if r_ts <= last_base_change_ts: return True
-              cur_br, prs = str(b_ref or current_base_ref).strip(), ro.get("pull_requests")
-              if prs is None: return False
-              if not isinstance(prs, list) or any(not isinstance(p, dict) or not str(p.get("number") or "").isdigit() or (str(p.get("number")) == str(pr_num) and not (cur_br and all(isinstance(d := p.get(k), dict) and isinstance(d.get("sha"), str) and re.fullmatch(r"[0-9a-f]{40}", d["sha"].strip().lower()) for k in ("head", "base")) and isinstance(p["base"].get("ref"), str) and p["base"]["ref"].strip())) for p in prs): (err_flag.__setitem__(0, 2) if err_flag is not None else None); return True
-              return bool(prs) and (not (mp := [p for p in prs if str(p["number"]) == str(pr_num)]) or any(p["head"]["sha"].strip().lower() != head_sha.lower() or p["base"]["ref"].strip() != cur_br or not _base_sha_ok(p["base"]["sha"], b_sha, err_flag=err_flag) for p in mp))
+          _run_predates_base_change = lambda run_id, *, expected_id=None, b_sha=None, b_ref=None, err_flag=None, att_cache=None: (att_cache or cache).run_predates_base_change(run_id, cutoff_ts=last_base_change_ts, pr_number=pr_num, head_sha=head_sha, base_ref=str(b_ref or current_base_ref).strip(), base_sha_ok=lambda s: _base_sha_ok(s, b_sha, err_flag=err_flag), expected_id=expected_id, err_flag=err_flag)
           def _verdict_predates_base_change(author, body, cid, *, ts_map=None, b_sha=None, b_ref=None, err_flag=None, att_cache=None):
               if base_change_unparseable or (last_base_change_ts is not None and ((c_ts := (ts_map if ts_map is not None else comment_created_ts).get(cid)) is None or c_ts <= last_base_change_ts)): return True
               if last_base_change_ts is None: return False

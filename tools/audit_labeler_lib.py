@@ -1254,7 +1254,7 @@ def fetch_actions_run_jobs(
             f"actions run {run_id} jobs exceeded limit or returned invalid payload"
         )
     jobs = result.get("jobs")
-    if not isinstance(jobs, list) or len(jobs) != tc or not all(isinstance(j, dict) and isinstance(j.get("name"), str) and j["name"].strip() and type(j.get("run_id")) is int and j["run_id"] > 0 and str(j["run_id"]) == str(run_id) and isinstance(j.get("status"), str) and j["status"].strip() and (j.get("conclusion") is None if j["status"] != "completed" else isinstance(j.get("conclusion"), str) and bool(j["conclusion"].strip())) for j in jobs):
+    if not isinstance(jobs, list) or len(jobs) != tc or not all(isinstance(j, dict) and isinstance(j.get("name"), str) and j["name"].strip() and type(j.get("run_id")) is int and j["run_id"] > 0 and str(j["run_id"]) == str(run_id) and j.get("status") == "completed" and isinstance(j.get("conclusion"), str) and bool(j["conclusion"].strip()) for j in jobs):
         raise RuntimeError(f"actions run {run_id} jobs payload missing jobs list")
     return list(jobs)
 
@@ -1355,6 +1355,25 @@ class GitHubActionsAttestationCache:
                 raise ValueError("unexpected pull request payload")
             self._pull_requests[key] = dict(raw)
         return dict(self._pull_requests[key])
+
+    def run_predates_base_change(self, run_id: object, *, cutoff_ts: float, pr_number: object, head_sha: str, base_ref: str, base_sha_ok: Callable[[object], bool], expected_id: Optional[int] = None, err_flag: Optional[list[int]] = None) -> bool:
+        from datetime import datetime
+        if not run_id:
+            return True
+        try:
+            ro = self.actions_run(str(run_id))
+            rt = dt.timestamp() if isinstance(ro, Mapping) and (dt := datetime.fromisoformat(str(ro.get("created_at") or "").strip().replace("Z", "+00:00"))).tzinfo is not None else None
+        except Exception:
+            ro, rt = None, None
+        prs, ev, sh = (ro.get("pull_requests"), str(ro.get("event") or "").strip(), re.compile(r"[0-9a-f]{40}").fullmatch) if isinstance(ro, Mapping) else (None, "", None)
+        if not isinstance(ro, Mapping) or (expected_id is not None and str(ro.get("id")) != str(expected_id)) or rt is None or (rt > cutoff_ts and ((prs is not None and not isinstance(prs, list)) or (bool(prs) and any(not isinstance(p, Mapping) or not str(p.get("number") or "").isdigit() or (str(p.get("number")) == str(pr_number) and not (base_ref and all(isinstance(d := p.get(k), Mapping) and isinstance(s := d.get("sha"), str) and sh(s.strip().lower()) for k in ("head", "base")) and isinstance(r := p["base"].get("ref"), str) and r.strip())) for p in prs)) or (not prs and not (isinstance(rs := ro.get("head_sha"), str) and sh(rs.strip().lower()))))):
+            if err_flag is not None:
+                err_flag[0] = 2
+            return True
+        if rt <= cutoff_ts or not prs:
+            return rt <= cutoff_ts or (ev != "repository_dispatch" and ro["head_sha"].strip().lower() != head_sha.lower())
+        mp = [p for p in prs if str(p["number"]) == str(pr_number)]
+        return not mp or any(p["head"]["sha"].strip().lower() != head_sha.lower() or p["base"]["ref"].strip() != base_ref or not base_sha_ok(p["base"]["sha"]) for p in mp)
 
     def lookup_kwargs(self) -> dict[str, Any]:
         return {

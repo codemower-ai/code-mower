@@ -635,9 +635,9 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
             if not db or (db == cb_sha and ok): return True
             if not ok or (pb_sha and db == pb_sha) or not _sh(db): (ef.__setitem__(0, 2) if ef and not ok else None); return False
             if db not in _bc:
-              r = subprocess.run(["gh", "api", f"repos/{_gr}/compare/{db}...{cb_sha}", "--jq", '[.status,(.commits[0].commit.committer.date//""),((.ahead_by|numbers)//-1),((.commits|arrays|length)//-1)]|@tsv'], capture_output=True, text=True)
-              p = o.split("\t") if r.returncode == 0 and "\n" not in (o := r.stdout.rstrip("\r\n")) else []; st = p[0] if len(p) == 4 and p[2].isdigit() and p[3].isdigit() else ""; ah_ok = st == "ahead" and int(p[2]) > 0
-              ah_ts = _ts(p[1]) if ah_ok and p[2] == p[3] else None; _bc[db] = (True, 0) if ((st == "identical" and p[1:] == ["", "0", "0"]) or (ah_ts and ah_ts > bc_ts)) else ((False, 0) if (st in ("behind", "diverged") or ah_ts) else ((False, 1) if (ah_ok and int(p[3]) < int(p[2])) else (False, 2)))
+              r = subprocess.run(["gh", "api", f"repos/{_gr}/compare/{db}...{cb_sha}", "--jq", '[.status,(.commits[0].commit.committer.date//""),((.ahead_by|numbers)//-1),((.commits|arrays|length)//-1),((.behind_by|numbers)//-1)]|@tsv'], capture_output=True, text=True)
+              p = o.split("\t") if r.returncode == 0 and "\n" not in (o := r.stdout.rstrip("\r\n")) else []; st, (a, n, b) = (p[0], map(int, p[2:])) if len(p) == 5 and all(x.isdigit() for x in p[2:]) else ("", (0, 0, 0)); at = _ts(p[1]) if st in ("ahead", "diverged") and 0 < n <= a else None
+              _bc[db] = (True, 0) if ((st == "identical" and p[1:] == ["", "0", "0", "0"]) or (st == "ahead" and b == 0 and n == a and at is not None and at > bc_ts)) else ((False, 0) if ((st == "behind" and p[1:4] == ["", "0", "0"] and b > 0) or (st == "diverged" and b > 0 and at is not None) or (st == "ahead" and b == 0 and n == a and at is not None)) else ((False, 1) if (st == "ahead" and b == 0 and n < a and at is not None) else (False, 2)))
             if _bc[db][1] and ef: ef[0] = max(ef[0], _bc[db][1])
             return _bc[db][0]
           def _de_ok(raw, ef=None):
@@ -645,14 +645,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                   try: tok, dig = raw.split(".", 1); b = base64.urlsafe_b64decode(tok.encode("ascii")); raw = json.loads(b.decode("utf-8")) if hashlib.sha256(b).hexdigest() == dig else None
                   except Exception: raw = None
               return type(raw) is dict and (not (dc := raw.get("created_at")) or ((d_ts := _ts(dc)) and d_ts > bc_ts)) and _bs_ok(raw.get("base_sha"), ef)
-          def _rp(rid, exp=None, ef=None):
-            if not rid: return True
-            try: ro = attestation_cache.actions_run(str(rid))
-            except Exception: ro = None
-            if type(ro) is not dict or (exp and str(ro.get("id")) != str(exp)) or (rt := _ts(ro.get("created_at"))) is None: ef[0] = 2; return True
-            if rt <= bc_ts or (prs := ro.get("pull_requests")) is None: return rt <= bc_ts
-            if type(prs) is not list or any(type(p) is not dict or not str(p.get("number") or "").isdigit() or (str(p.get("number")) == str(pr_number) and not (cb_ref and all(type(d := p.get(k)) is dict and type(s := d.get("sha")) is str and _sh(s.strip().lower()) for k in ("head", "base")) and type(r := p["base"].get("ref")) is str and r.strip())) for p in prs): ef[0] = 2; return True
-            return bool(prs) and (not (mp := [p for p in prs if str(p["number"]) == str(pr_number)]) or any(p["head"]["sha"].strip().lower() != head_sha.lower() or (b := p["base"])["ref"].strip() != cb_ref or not _bs_ok(b["sha"], ef) for p in mp))
+          _rp = lambda rid, exp=None, ef=None: attestation_cache.run_predates_base_change(rid, cutoff_ts=bc_ts, pr_number=pr_number, head_sha=head_sha, base_ref=cb_ref, base_sha_ok=lambda s: _bs_ok(s, ef), expected_id=exp, err_flag=ef)
           def _v_pre(au, bd, cid, ef=None):
               if _pre_c(cid) or not bc_ts: return _pre_c(cid)
               dt, gha, pm = _DE_RE.findall(bd), au.strip().lower() == "github-actions[bot]", "<!-- CODE_MOWER_AUDIT_PUBLICATION: "
@@ -1070,9 +1063,9 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
             if not db or (db == bs and ok): return True
             if not ok or (pbs and db == pbs) or not _sh(db): (er.__setitem__(0, 2) if not ok else None); return False
             if db not in _bc:
-              r = _gh("api", f"repos/{repo}/compare/{db}...{bs}", "--jq", '[.status,(.commits[0].commit.committer.date//""),((.ahead_by|numbers)//-1),((.commits|arrays|length)//-1)]|@tsv')
-              p = o.split("\t") if r.returncode == 0 and "\n" not in (o := r.stdout.rstrip("\r\n")) else []; st = p[0] if len(p) == 4 and p[2].isdigit() and p[3].isdigit() else ""; ah = st == "ahead" and int(p[2]) > 0
-              at = _ts(p[1]) if ah and p[2] == p[3] else None; _bc[db] = (True, 0) if ((st == "identical" and p[1:] == ["", "0", "0"]) or (at and at > co)) else ((False, 0) if (st in ("behind", "diverged") or at) else ((False, 1) if (ah and int(p[3]) < int(p[2])) else (False, 2)))
+              r = _gh("api", f"repos/{repo}/compare/{db}...{bs}", "--jq", '[.status,(.commits[0].commit.committer.date//""),((.ahead_by|numbers)//-1),((.commits|arrays|length)//-1),((.behind_by|numbers)//-1)]|@tsv')
+              p = o.split("\t") if r.returncode == 0 and "\n" not in (o := r.stdout.rstrip("\r\n")) else []; st, (a, n, b) = (p[0], map(int, p[2:])) if len(p) == 5 and all(x.isdigit() for x in p[2:]) else ("", (0, 0, 0)); at = _ts(p[1]) if st in ("ahead", "diverged") and 0 < n <= a else None
+              _bc[db] = (True, 0) if ((st == "identical" and p[1:] == ["", "0", "0", "0"]) or (st == "ahead" and b == 0 and n == a and at is not None and at > co)) else ((False, 0) if ((st == "behind" and p[1:4] == ["", "0", "0"] and b > 0) or (st == "diverged" and b > 0 and at is not None) or (st == "ahead" and b == 0 and n == a and at is not None)) else ((False, 1) if (st == "ahead" and b == 0 and n < a and at is not None) else (False, 2)))
             if _bc[db][1]: er[0] = max(er[0], _bc[db][1])
             return _bc[db][0]
           def _de_ok(raw):
@@ -1085,14 +1078,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               try: return fn(*a, **k)
               except Exception: er[0] = 2; raise
             return _f
-          def _rp(rid, exp=None):
-            if not rid: return True
-            try: ro = ca.actions_run(str(rid))
-            except Exception: ro = None
-            if type(ro) is not dict or (exp and str(ro.get("id")) != str(exp)) or (rt := _ts(ro.get("created_at"))) is None: er[0] = 2; return True
-            if rt <= co or (prs := ro.get("pull_requests")) is None: return rt <= co
-            if type(prs) is not list or any(type(p) is not dict or not str(p.get("number") or "").isdigit() or (str(p.get("number")) == str(pr) and not (all(type(d := p.get(k)) is dict and type(s := d.get("sha")) is str and _sh(s.strip().lower()) for k in ("head", "base")) and type(r := p["base"].get("ref")) is str and r.strip())) for p in prs): er[0] = 2; return True
-            return bool(prs) and (not (mp := [p for p in prs if str(p["number"]) == str(pr)]) or any(p["head"]["sha"].strip().lower() != hs.lower() or (b := p["base"])["ref"].strip() != br or not _bo(b["sha"]) for p in mp))
+          _rp = lambda rid, exp=None: ca.run_predates_base_change(rid, cutoff_ts=co, pr_number=pr, head_sha=hs, base_ref=br, base_sha_ok=_bo, expected_id=exp, err_flag=er)
           def _trust(ln, au, bd, cid, eh=None):
               lg, dt, ch, pm = au.strip().lower(), _de_re.findall(bd), (eh is None or eh == hs), "<!-- CODE_MOWER_AUDIT_PUBLICATION: "; ga = lg == "github-actions[bot]"
               if ch and not ((ct := lts.get(cid)) and ct > co): return False
