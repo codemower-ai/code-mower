@@ -19,12 +19,42 @@ def _safe_api(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         raise
     except (GitHubAPIError, GitHubAppAuthError, ValueError):
         return None
+def _validate_github_login_str(raw: Any, *, field_name: str, allow_placeholder: bool = False) -> str:
+    if not isinstance(raw, str) or raw != raw.strip():
+        raise ValueError(f"{field_name} entries must be trimmed GitHub login strings")
+    if allow_placeholder and raw.lower() == "todo_owner_login":
+        return raw.lower()
+    if not cm_config.SAFE_GITHUB_LOGIN_RE.fullmatch(raw):
+        raise ValueError(f"{field_name} contains an invalid GitHub login")
+    return raw.lower()
+
+
+def _validate_yaml_policy_identities(parsed: Mapping[str, Any]) -> None:
+    owner_surface = parsed.get("owner_surface")
+    if owner_surface is not None:
+        if not isinstance(owner_surface, Mapping):
+            raise ValueError("owner_surface must be a mapping")
+        if "owner_login" in owner_surface and owner_surface["owner_login"] not in (None, ""):
+            _validate_github_login_str(owner_surface["owner_login"], field_name="owner_surface.owner_login", allow_placeholder=True)
+    decisions_cfg = parsed.get("decisions")
+    if decisions_cfg is not None:
+        if not isinstance(decisions_cfg, Mapping):
+            raise ValueError("decisions must be a mapping")
+        if "authorities" in decisions_cfg and decisions_cfg["authorities"] is not None:
+            raw_auth = decisions_cfg["authorities"]
+            if not isinstance(raw_auth, (list, tuple)):
+                raise ValueError("decisions.authorities must be a list of GitHub logins")
+            for item in raw_auth:
+                _validate_github_login_str(item, field_name="decisions.authorities")
+
+
 def parse_repo_policy_text(text: str | None) -> RepoPolicy:
     if text is None or not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > cm_config.MAX_TRUSTED_CONFIG_BYTES:
         return RepoPolicy() if text is None else RepoPolicy(policy_error="repo_policy_invalid")
     try:
         if (parsed := cm_config.load_config_text(text)).get("version") not in {1, "1"}:
             return RepoPolicy(policy_error="repo_policy_invalid")
+        _validate_yaml_policy_identities(parsed)
         p2_cfg, bsevs, pub, auth, owners = cm_config.p2_cap_config_from_config(parsed), cm_config.effective_blocker_severities_from_config(parsed), cm_config.gate_publisher_from_config(parsed), cm_decisions.decision_authorities_from_config(parsed), (cm_decisions._configured_owner_login(parsed["owner_surface"].get("owner_login")) if isinstance(parsed.get("owner_surface"), Mapping) else ())
     except (cm_config.ConfigError, ValueError, TypeError):
         return RepoPolicy(policy_error="repo_policy_invalid")
@@ -39,9 +69,112 @@ def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not isinstance(pl := _strict_json_obj(raw), Mapping) or any(not str(k).strip() for k in pl) or len(norm := {str(k).strip().lower(): v for k, v in pl.items()}) != len(pl):
         raise ValueError("config must be a JSON object with unique non-empty repo keys")
     return norm
+_POLICY_PROJECTION_KEYS = frozenset({
+    "p2_round_limit",
+    "p2_limit_require_owner",
+    "protected_paths",
+    "decision_authorities",
+    "owner_logins",
+    "gate_publisher",
+})
+
+
+def _parse_projection_logins(raw: Any, *, field_name: str) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"{field_name} must be a list of GitHub logins")
+    return tuple(dict.fromkeys(_validate_github_login_str(item, field_name=field_name) for item in raw))
+
+
+def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
+    """Strictly parse a minimal zero-content-read JSON policy projection (fail closed)."""
+    if not isinstance(data, Mapping) or any(not isinstance(k, str) or k not in _POLICY_PROJECTION_KEYS for k in data):
+        return RepoPolicy(policy_error="repo_policy_invalid")
+    try:
+        if "p2_round_limit" in data:
+            raw_limit = data["p2_round_limit"]
+            if raw_limit is None:
+                p2_round_limit = None
+            elif type(raw_limit) is int and raw_limit >= 1:
+                p2_round_limit = raw_limit
+            else:
+                raise ValueError("p2_round_limit must be null or an integer >= 1")
+        else:
+            p2_round_limit = None
+        if "p2_limit_require_owner" in data:
+            raw_req_owner = data["p2_limit_require_owner"]
+            if type(raw_req_owner) is not bool:
+                raise ValueError("p2_limit_require_owner must be a boolean")
+            p2_limit_require_owner = raw_req_owner
+        else:
+            p2_limit_require_owner = False
+        protected_paths = (
+            cm_config.parse_protected_paths(data["protected_paths"], field_name="protected_paths")
+            if "protected_paths" in data
+            else cm_config.DEFAULT_PROTECTED_PATHS
+        )
+        decision_authorities = (
+            _parse_projection_logins(data["decision_authorities"], field_name="decision_authorities")
+            if "decision_authorities" in data
+            else ()
+        )
+        owner_logins = (
+            _parse_projection_logins(data["owner_logins"], field_name="owner_logins")
+            if "owner_logins" in data
+            else ()
+        )
+        gate_publisher_explicit = "gate_publisher" in data
+        gate_publisher = (
+            cm_config.parse_gate_publisher(data["gate_publisher"], field_name="gate_publisher")
+            if gate_publisher_explicit
+            else cm_config.DEFAULT_GATE_PUBLISHER
+        )
+    except (cm_config.ConfigError, ValueError, TypeError):
+        return RepoPolicy(policy_error="repo_policy_invalid")
+    return RepoPolicy(
+        p2_round_limit,
+        p2_limit_require_owner,
+        protected_paths,
+        decision_authorities,
+        owner_logins,
+        gate_publisher,
+        gate_publisher_explicit,
+        True,
+        None,
+    )
+
+
+def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
+    """Export a minimal zero-content-read JSON policy projection from ``code-mower.yml`` text."""
+    if not isinstance(config_text, str):
+        raise ValueError("repo_policy_invalid")
+    policy = parse_repo_policy_text(config_text)
+    if policy.policy_error is not None:
+        raise ValueError(policy.policy_error)
+    projection: dict[str, Any] = {
+        "p2_round_limit": policy.p2_round_limit,
+        "p2_limit_require_owner": policy.p2_limit_require_owner,
+        "protected_paths": list(policy.protected_paths),
+        "decision_authorities": list(policy.decision_authorities),
+        "owner_logins": list(policy.owner_logins),
+    }
+    if policy.gate_publisher_explicit:
+        projection["gate_publisher"] = policy.gate_publisher
+    if parse_repo_policy_projection(projection).policy_error is not None:
+        raise ValueError("repo_policy_invalid")
+    return projection
+
+
+def _parse_repo_policy_entry(value: Any) -> RepoPolicy:
+    if isinstance(value, str):
+        return parse_repo_policy_text(value)
+    if isinstance(value, Mapping):
+        return parse_repo_policy_projection(value)
+    return RepoPolicy(policy_error="repo_policy_invalid")
+
+
 def load_repo_policies_from_env(env: Mapping[str, str] | None = None) -> dict[str, RepoPolicy]:
     raw, fp = str((src := os.environ if env is None else env).get("CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON") or "").strip(), str(src.get("CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE") or "").strip()
-    return {} if (not raw and not fp) else {k: parse_repo_policy_text(v if isinstance(v, str) else "") for k, v in _read_strict_json_map(raw, fp).items()}
+    return {} if (not raw and not fp) else {k: _parse_repo_policy_entry(v) for k, v in _read_strict_json_map(raw, fp).items()}
 def load_p2_diff_provider_from_env(env: Mapping[str, str] | None = None) -> Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None:
     raw, fp = str((src := os.environ if env is None else env).get("CODE_MOWER_GITHUB_APP_P2_DIFFS_JSON") or "").strip(), str(src.get("CODE_MOWER_GITHUB_APP_P2_DIFFS_FILE") or "").strip()
     return None if (not raw and not fp) else (lambda cached: lambda repo, base_sha, head_sha: _norm_diff_pair((rec.get("changed"), rec.get("renamed", ()))) if (isinstance(data := cached if raw else _safe_api(_read_strict_json_map, "", fp), Mapping) and isinstance(ent := data.get(repo.strip().lower()), Mapping) and isinstance(rec := ent.get(f"{base_sha.lower()}...{head_sha.lower()}"), Mapping) and str(rec.get("status") or "") in {"ahead", "identical"} and rec.get("truncated") is False) else None)(_read_strict_json_map(raw, fp))
