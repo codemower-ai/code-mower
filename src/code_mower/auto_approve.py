@@ -257,23 +257,18 @@ def _eval_scorecard(policy: AutoApprovePolicy, scorecard: Any, repo: str | None,
         sc_m, sc_h = _opt(_clean_meta, d_row.get("model"), "scorecard.model"), _opt(_clean_meta, d_row.get("harness_version"), "scorecard.harness_version")
         am, vm, vh = act_models.get(lane), v_models.get(lane), v_harnesses.get(lane)
         rm, rh = (am if am is not None else vm), (act_h if act_h is not None else vh)
-        tp, fn, fp, bfp = (v_row.get(k) for k in ("true_positives", "false_negatives", "false_positives", "blocking_false_positives"))
+        tp, fn, fp, bfp, ctrl_fp = (v_row.get(k) for k in ("true_positives", "false_negatives", "false_positives", "blocking_false_positives", "clean_control_false_positives"))
         rec, fpr = _opt(_parse_ratio, v_row.get("recall"), "recall", allow_zero=True), _opt(_parse_ratio, v_row.get("clean_control_fpr"), "clean_control_fpr", allow_zero=True)
-        counts_ok = all(type(x) is int and 0 <= x <= cb.MAX_LINE for x in (tp, fn, fp, bfp)) and tp + fn == def_tot and bfp <= fp and ("precision" not in v_row or (type(v_row["precision"]) is not bool and v_row["precision"] == cb._ratio(tp, tp + fp)))
-        has_ccfp = "clean_control_false_positives" in v_row
-        raw_ccfp = v_row.get("clean_control_false_positives") if has_ccfp else None
-        ccfp_ok = (not has_ccfp) or (type(raw_ccfp) is int and 0 <= raw_ccfp <= ctrl_tot)
-        ctrl_fp = raw_ccfp if (has_ccfp and ccfp_ok) else (round(fpr * ctrl_tot) if fpr is not None else -1)
-        eff_ctrl_fp = ctrl_fp if has_ccfp else max(ctrl_fp, min(ctrl_tot, bfp) if counts_ok else ctrl_tot)
+        counts_ok = all(type(x) is int and 0 <= x <= cb.MAX_LINE for x in (tp, fn, fp, bfp, ctrl_fp)) and tp + fn == def_tot and bfp <= fp and ctrl_fp <= ctrl_tot and ("precision" not in v_row or (type(v_row["precision"]) is not bool and v_row["precision"] == cb._ratio(tp, tp + fp)))
         d_max_fpr = None if "max_clean_control_fpr" not in drift else _opt(_parse_ratio, drift.get("max_clean_control_fpr"), "drift.max_clean_control_fpr", allow_zero=True)
-        ratios_ok = counts_ok and ccfp_ok and rec is not None and fpr is not None and rec == cb._ratio(tp, def_tot) and 0 <= ctrl_fp <= ctrl_tot and fpr == cb._ratio(ctrl_fp, ctrl_tot) and ("max_clean_control_fpr" not in drift or (d_max_fpr is not None and (fpr <= d_max_fpr or d_row["drift_detected"])))
+        ratios_ok = counts_ok and rec is not None and fpr is not None and rec == cb._ratio(tp, def_tot) and fpr == cb._ratio(ctrl_fp, ctrl_tot) and ("max_clean_control_fpr" not in drift or (d_max_fpr is not None and (fpr <= d_max_fpr or d_row["drift_detected"])))
         for cond, code in (
             (any(type(v_row.get(k)) is not int for k in ("cases_evaluated", "defective_cases", "total_seeded_defects", "clean_control_cases")) or v_row["cases_evaluated"] != cases_tot or v_row["defective_cases"] != def_cases_tot or v_row["total_seeded_defects"] != def_tot or v_row["clean_control_cases"] != ctrl_tot, "calibration_drift_detected"),
             (not ratios_ok, "invalid_calibration_scorecard"),
             (d_row.get("invalidated") is True or d_status == "invalidated" or (d_reasons is not None and any(isinstance(r, str) and r in _INVALIDATION_REASONS for r in d_reasons)), "uncalibrated_model_or_harness"),
             (d_row.get("drift_detected") is not False or (d_status != "invalidated" and (d_status != "calibrated" or d_row.get("invalidated") is not False or d_reasons is None or bool(d_reasons))), "calibration_drift_detected"),
             (rec is None or rec < policy.min_recall or (counts_ok and (tp / def_tot) < policy.min_recall), "calibration_recall_below_bar"),
-            (fpr is None or fpr > policy.max_fpr or (ratios_ok and (eff_ctrl_fp / ctrl_tot) > policy.max_fpr), "calibration_fpr_above_bar"),
+            (fpr is None or fpr > policy.max_fpr or (counts_ok and (ctrl_fp / ctrl_tot) > policy.max_fpr), "calibration_fpr_above_bar"),
             (not sc_m or not sc_h or (am is not None and vm is not None and am != vm) or (act_h is not None and vh is not None and act_h != vh) or rm != sc_m or rh != sc_h or (policy.pinned_models and policy.pinned_models.get(lane) != rm) or (policy.pinned_harness_version and policy.pinned_harness_version != rh), "uncalibrated_model_or_harness"),
         ):
             if cond: add(code)  # noqa: E701

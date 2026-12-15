@@ -127,10 +127,14 @@ class AutoApproveTests(unittest.TestCase):
         self.assertIn("calibration_stale", _eval(now=datetime(2026, 6, 15, 12, 0, 0)).demotion_reasons)
         self.assertIn("calibration_recall_below_bar", _eval(scorecard=_calibrated_scorecard(miss_defects={"codex": 2})).demotion_reasons)
         self.assertIn("calibration_fpr_above_bar", _eval(scorecard=_calibrated_scorecard(fp_controls={"codex": 1})).demotion_reasons)
-        for mutate, expected in ((lambda r: r.update({"true_positives": 0, "false_negatives": 6, "recall": 1.0}), "invalid_calibration_scorecard"), (lambda r: r.update({"precision": True}), "invalid_calibration_scorecard"), (lambda r: r.update({"recall": 10**400}), "calibration_recall_below_bar"), (lambda r: r.update({"recall": 0.7999996}), "calibration_recall_below_bar"), (lambda r: r.update({"clean_control_fpr": 0.1000004}), "calibration_fpr_above_bar"), (lambda r: r.update({"false_positives": 1, "blocking_false_positives": 1, "precision": cb._ratio(6, 7), "clean_control_fpr": 0.0}), "calibration_fpr_above_bar"), (lambda r: r.update({"clean_control_false_positives": 1, "clean_control_fpr": 0.0}), "invalid_calibration_scorecard")):
+        for mutate, expected in ((lambda r: r.update({"true_positives": 0, "false_negatives": 6, "recall": 1.0}), "invalid_calibration_scorecard"), (lambda r: r.update({"precision": True}), "invalid_calibration_scorecard"), (lambda r: r.update({"recall": 10**400}), "calibration_recall_below_bar"), (lambda r: r.update({"recall": 0.7999996}), "calibration_recall_below_bar"), (lambda r: r.update({"clean_control_fpr": 0.1000004}), "calibration_fpr_above_bar"), (lambda r: r.pop("clean_control_false_positives"), "invalid_calibration_scorecard"), (lambda r: r.update({"clean_control_false_positives": 1, "clean_control_fpr": 0.0}), "invalid_calibration_scorecard")):
             sc_m = _calibrated_scorecard().to_dict()
             mutate(next(r for r in sc_m["vendors"] if r["vendor_id"] == "codex"))
             self.assertIn(expected, _eval(scorecard=sc_m).demotion_reasons)
+        # Blocking FP on a defective case does not falsely inflate clean-control FPR when clean_control_false_positives == 0.
+        sc_def_bfp = _calibrated_scorecard().to_dict()
+        next(r for r in sc_def_bfp["vendors"] if r["vendor_id"] == "codex").update({"false_positives": 1, "blocking_false_positives": 1, "precision": cb._ratio(6, 7), "clean_control_false_positives": 0, "clean_control_fpr": 0.0})
+        self.assertTrue(_eval(scorecard=sc_def_bfp).eligible)
         drifted = _calibrated_scorecard(miss_defects={"codex": 1}, baseline=[cs.VendorBaseline("codex", "gpt-5.4", "1.17.0", 1.0, 0.0), cs.VendorBaseline("claude", "claude-sonnet-4", "1.17.0", 1.0, 0.0)])
         self.assertIn("calibration_drift_detected", _eval(scorecard=drifted).demotion_reasons)
         inval = _calibrated_scorecard(models={"codex": "gpt-5.5", "claude": "claude-sonnet-4"}, baseline=[cs.VendorBaseline("codex", "gpt-5.4", "1.17.0", 1.0, 0.0), cs.VendorBaseline("claude", "claude-sonnet-4", "1.17.0", 1.0, 0.0)])

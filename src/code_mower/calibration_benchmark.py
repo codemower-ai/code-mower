@@ -231,6 +231,7 @@ class VendorCalibrationMetrics:
     severity_exact_match_rate: float | None
     severity_under_rate: float | None
     severity_over_rate: float | None
+    clean_control_false_positives: int = 0
     def to_dict(self) -> dict[str, Any]: return _to_jsonable(asdict(self))
 
 
@@ -391,7 +392,7 @@ def evaluate_calibration_benchmark(
         vendor_metrics.append(VendorCalibrationMetrics(
             vid, len(vc), def_c, ctrl_c, tot_def, tp, tot_def - tp, fp, blk_fp,
             _ratio(tp, tot_def), wilson_95_interval(tp, tot_def), _ratio(tp, tp + fp),
-            _ratio(ctrl_fp, ctrl_c), _ratio(exact, tp), _ratio(under, tp), _ratio(over, tp),
+            _ratio(ctrl_fp, ctrl_c), _ratio(exact, tp), _ratio(under, tp), _ratio(over, tp), ctrl_fp,
         ))
 
     orthogonality: list[OrthogonalitySummary] = []
