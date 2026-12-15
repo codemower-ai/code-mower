@@ -927,57 +927,43 @@ def _normalize_sync_env_value(key: str, raw: str, *, runners_root_real: Path) ->
 
 def _read_syncable_env_file(env_path: Path, *, include_repo_flags: bool = True, runners_root_real: Path) -> dict[str, str]:
     st = _lstat(env_path, "reg")
-    if not st or (os.name == "posix" and (st.st_uid != (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) or (st.st_mode & 0o022))):
-        return {}
-    try:
-        lines = env_path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return {}
+    if not st or (os.name == "posix" and (st.st_uid != (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) or (st.st_mode & 0o022))): return {}  # noqa: E701
+    try: lines = env_path.read_text(encoding="utf-8").splitlines()  # noqa: E701
+    except (OSError, UnicodeDecodeError): return {}  # noqa: E701
     synced: dict[str, str] = {}
     for ln in (x.strip() for x in lines):
-        if not ln or ln.startswith("#") or "=" not in ln:
-            continue
+        if not ln or ln.startswith("#") or "=" not in ln: continue  # noqa: E701
         k, v = (p.strip() for p in ln.split("=", 1))
         if _is_syncable_env_key(k, include_repo_flags=include_repo_flags):
-            if (norm_v := _normalize_sync_env_value(k, v, runners_root_real=runners_root_real)) is not None:
-                synced[k] = norm_v
-            else:
-                synced.pop(k, None)
+            if (norm_v := _normalize_sync_env_value(k, v, runners_root_real=runners_root_real)) is not None: synced[k] = norm_v  # noqa: E701
+            else: synced.pop(k, None)  # noqa: E701
     return synced
 
 
 def _select_sibling_sync_env(runners_list: Sequence[Mapping[str, Any]], *, target_repo: str, target_dir_real: str, resolved_venv: Path, home: Path | None, runners_dir: Path | None, exclude_keys: set[str] | frozenset[str] = frozenset()) -> tuple[str | None, dict[str, str]]:
-    if runners_dir is None:
-        return None, {}
+    if runners_dir is None: return None, {}  # noqa: E701
     venv_real, root_real, target_repo_norm = os.path.realpath(str(resolved_venv)), Path(os.path.realpath(str(runners_dir))), target_repo.lower()
     target_owner, candidates = target_repo_norm.split("/", 1)[0], []
     for r in runners_list:
         r_dir = r.get("directory")
-        if not isinstance(r_dir, str) or not r_dir or (r_real := os.path.realpath(r_dir)) == target_dir_real or Path(r_real).parent != root_real or not _is_code_mower_runner(r, home=home, runners_dir=runners_dir):
-            continue
-        if not r.get("configured") or not r.get("python_path") or not r.get("venv_path") or os.path.realpath(str(r["venv_path"])) != venv_real or r.get("env_read_error") or r.get("invalid_code_mower_python") or r.get("missing_required_env") or r.get("session_create"):
-            continue
+        if not isinstance(r_dir, str) or not r_dir or (r_real := os.path.realpath(r_dir)) == target_dir_real or Path(r_real).parent != root_real or not _is_code_mower_runner(r, home=home, runners_dir=runners_dir): continue  # noqa: E701
+        if not r.get("configured") or not r.get("python_path") or not r.get("venv_path") or os.path.realpath(str(r["venv_path"])) != venv_real or r.get("env_read_error") or r.get("invalid_code_mower_python") or r.get("missing_required_env") or r.get("session_create"): continue  # noqa: E701
         sib_repo, sib_host = str(r.get("repo") or "").strip().lower(), str(r.get("github_host") or "").strip().lower()
         sib_owner = sib_repo.split("/", 1)[0] if sib_repo else ""
-        if sib_host != "github.com" or not sib_owner or sib_owner != target_owner:
-            continue
+        if sib_host != "github.com" or not sib_owner or sib_owner != target_owner: continue  # noqa: E701
         same_repo = sib_repo == target_repo_norm
         if vals := {k: v for k, v in _read_syncable_env_file(Path(r_dir) / ".env", include_repo_flags=same_repo, runners_root_real=root_real).items() if k not in exclude_keys}:
             r_name = str(r.get("name") or Path(r_dir).name)
             candidates.append(((0 if same_repo else 1, -len(vals), r_name, r_dir), r_name, vals))
-    if not candidates:
-        return None, {}
+    if not candidates: return None, {}  # noqa: E701
     candidates.sort(key=lambda item: item[0])
     return candidates[0][1], candidates[0][2]
 
 
 def _existing_env_keys(env_path: Path) -> set[str]:
-    if not _lstat(env_path, "reg"):
-        return set()
-    try:
-        lines = env_path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return set()
+    if not _lstat(env_path, "reg"): return set()  # noqa: E701
+    try: lines = env_path.read_text(encoding="utf-8").splitlines()  # noqa: E701
+    except (OSError, UnicodeDecodeError): return set()  # noqa: E701
     return {k for ln in (x.strip() for x in lines) if ln and not ln.startswith("#") and "=" in ln and (k := ln.split("=", 1)[0].strip())}
 
 

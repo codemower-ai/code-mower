@@ -193,13 +193,14 @@ def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_err
     if len(shas_seen) > 1 and not mismatches: mismatches.append("conflicting commit SHA pins across files")  # noqa: E701
     detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": safe_pins, "mismatches": mismatches}
     return DoctorCheck(cname, STATUS_FAIL, f"version/pin drift vs v{target_ver}: {', '.join(mismatches)}", detail=detail, remediation="Run `code-mower upgrade` in this repository to align pins.") if mismatches else (DoctorCheck(cname, STATUS_WARN, f"SHA pin unverified (target commit SHA unknown): {', '.join(unverified)}", detail=detail) if unverified else DoctorCheck(cname, STATUS_PASS, f"pins match v{target_ver}", detail=detail))
-_JS_REGEX_PREV = frozenset({("punct", "="), ("punct", ":"), ("punct", ","), ("punct", ";"), ("punct", "{"), ("punct", "("), ("punct", "["), ("ctrl_rparen", ")"), ("ident", "return"), ("ident", "case"), ("ident", "default"), ("ident", "else"), ("ident", "do"), ("ident", "throw"), ("ident", "new"), ("ident", "delete"), ("ident", "typeof"), ("ident", "void"), ("ident", "in"), ("ident", "instanceof"), ("ident", "of"), ("ident", "yield"), ("ident", "await")})
+_JS_OBJ_PREV = frozenset({("punct", "="), ("punct", ":"), ("punct", ","), ("punct", "("), ("punct", "["), ("ident", "return"), ("ident", "default"), ("ident", "throw"), ("ident", "yield"), ("ident", "await")})
+_JS_REGEX_PREV = _JS_OBJ_PREV | frozenset({("punct", ";"), ("punct", "{"), ("ctrl_rparen", ")"), ("block_rbrace", "}"), ("ident", "case"), ("ident", "else"), ("ident", "do"), ("ident", "new"), ("ident", "delete"), ("ident", "typeof"), ("ident", "void"), ("ident", "in"), ("ident", "instanceof"), ("ident", "of")})
 _JS_CTRL_PAREN_KW = frozenset({"if", "while", "for", "with"})
 
 
 def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    tokens, paren_ctrl, i, n = [], [], 0, len(text)
+    text, tokens, paren_ctrl, brace_obj, i = text.replace("\r\n", "\n").replace("\r", "\n"), [], [], [], 0
+    n = len(text)
     while i < n:
         ch = text[i]
         if ch.isspace(): i += 1  # noqa: E701
@@ -241,11 +242,11 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
         elif ch.isalpha() or ch in {"_", "$"}:
             j = i + 1
             while j < n and (text[j].isalnum() or text[j] in {"_", "$"}): j += 1  # noqa: E701
-            tokens.append(("ident", text[i:j]))
+            tokens.append(("prop" if (tokens and tokens[-1] == ("punct", ".")) else "ident", text[i:j]))
             i = j
         elif ch in {"+", "-"} and i + 1 < n and text[i + 1] == ch:
             prev = tokens[-1] if tokens else ("", "")
-            is_val = prev[0] in {"number", "string", "template", "regex"} or prev in {("punct", ")"), ("punct", "]")} or (prev[0] == "ident" and prev not in _JS_REGEX_PREV)
+            is_val = prev[0] in {"number", "string", "template", "regex", "prop"} or prev in {("punct", ")"), ("punct", "]")} or (prev[0] == "ident" and prev not in _JS_REGEX_PREV)
             tokens.append(("postfix" if is_val else "op", ch + ch))
             i += 2
         elif ch == "(":
@@ -255,8 +256,15 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
         elif ch == ")":
             tokens.append(("ctrl_rparen" if (paren_ctrl and paren_ctrl.pop()) else "punct", ")"))
             i += 1
+        elif ch == "{":
+            brace_obj.append(bool(tokens) and (tokens[-1][0] == "op" or tokens[-1] in _JS_OBJ_PREV))
+            tokens.append(("punct", "{"))
+            i += 1
+        elif ch == "}":
+            tokens.append(("punct" if (brace_obj and brace_obj.pop()) else "block_rbrace", "}"))
+            i += 1
         else:
-            tokens.append(("punct" if ch in "=:,;{}[]." else "op", ch))
+            tokens.append(("punct" if ch in "=:,;[]." else "op", ch))
             i += 1
     return tokens
 
@@ -267,7 +275,7 @@ def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str,
     items, n = [], len(tokens)
     for i, (kind, raw_tok) in enumerate(tokens):
         prev, nxt = (tokens[i - 1] if i > 0 else ("", "")), (tokens[i + 1] if i + 1 < n else ("", ""))
-        if kind == "ident" and raw_tok in _JS_TRACKED_KEYS:
+        if kind in {"ident", "prop"} and raw_tok in _JS_TRACKED_KEYS:
             key, is_decl_kw, j = raw_tok, prev in {("ident", "const"), ("ident", "let"), ("ident", "var")}, i + 1
             is_assign = nxt == ("punct", "=") and (i + 2 >= n or tokens[i + 2] != ("punct", "="))
             if not (is_decl_kw or is_assign or (nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")})): continue  # noqa: E701
@@ -283,7 +291,7 @@ def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str,
         if j >= n or tokens[j] not in {("punct", "="), ("punct", ":")} or j + 1 >= n or tokens[j + 1][0] != "string":
             return [], f"unparsed {key} declaration"
         after = j + 2 + (2 if (j + 3 < n and tokens[j + 2] == ("ident", "as") and tokens[j + 3] == ("ident", "const")) else 0)
-        if after < n and tokens[after] not in {("punct", ";"), ("punct", ","), ("punct", "}"), ("ident", "export"), ("ident", "const"), ("ident", "let"), ("ident", "var")}:
+        if after < n and tokens[after] not in {("punct", ";"), ("punct", ","), ("punct", "}"), ("block_rbrace", "}"), ("ident", "export"), ("ident", "const"), ("ident", "let"), ("ident", "var")}:
             return [], f"unparsed {key} declaration"
         val = tokens[j + 1][1][1:-1].strip()
         if key == "CODE_MOWER_CLIENT_PACKAGE_SPEC":
