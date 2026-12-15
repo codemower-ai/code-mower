@@ -606,13 +606,23 @@ class RunnersTests(unittest.TestCase):
             (sd_dropin := Path(f"{sd_unit}.d")).mkdir(); (sd_dropin / "override.conf").write_text("[Service]\nEnvironment=OPENAI_API_KEY=dropin\n", encoding="utf-8")  # noqa: E702
             dropin_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="codex", run=_svc_run)
             self.assertEqual((dropin_rep["ok"], dropin_rep["checks"][0]["status"], "drop-in overrides" in dropin_rep["checks"][0]["detail"]), (False, "error", True))
-            (sd_dropin / "override.conf").unlink(); sd_dropin.rmdir(); sd_unit.unlink()  # noqa: E702
+            (sd_dropin / "override.conf").unlink(); sd_dropin.rmdir()  # noqa: E702
+            sd_unit.write_text(f"[Service]\nWorkingDirectory={svc_r1}\nEnvironmentFile=-{home}/*.env\n", encoding="utf-8")
+            glob_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="codex", run=_svc_run)
+            self.assertEqual((glob_rep["ok"], "literal absolute path" in glob_rep["checks"][0]["detail"]), (False, True))
+            sd_unit.unlink()
             (svc_r2 := home / "code-mower-audit-runners/svc-r2").mkdir(parents=True)
             (svc_r2 / ".runner").write_text(json.dumps({"agentName": "svc-r2"}), encoding="utf-8")
             (svc_r2 / ".env").write_text(f"USER=runner\nLOGNAME=runner\nSHELL=/bin/bash\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nOPENAI_API_KEY=other-runner-val\n", encoding="utf-8"); os.chmod(svc_r2 / ".env", 0o600)  # noqa: E702
-            conflict_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="codex", run=_svc_run)
-            self.assertEqual((conflict_rep["ok"], conflict_rep["checks"][0]["status"], "conflicting runner service environments" in conflict_rep["checks"][0]["detail"]), (False, "error", True))
+            conflict_rep, claude_only_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="codex", run=_svc_run), runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="claude", run=_svc_run)
+            self.assertEqual((conflict_rep["ok"], "conflicting runner service environments" in conflict_rep["checks"][0]["detail"], claude_only_rep["ok"]), (False, True, True))
             (svc_r2 / ".runner").unlink(); (svc_r2 / ".env").unlink()  # noqa: E702
+            # Malformed LaunchAgent plist fails closed rather than silently falling back
+            (la_dir := home / "Library/LaunchAgents").mkdir(parents=True, exist_ok=True)
+            (bad_pl := la_dir / "actions.runner.bad.plist").write_text("<plist><broken", encoding="utf-8")
+            pl_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="claude", run=_svc_run)
+            self.assertEqual((pl_rep["ok"], "LaunchAgent discovery failed" in pl_rep["checks"][0]["detail"]), (False, True))
+            bad_pl.unlink()
             if os.name == "posix":
                 (svc_r1 / ".env").write_text(f"PATH={world_bin}:/usr/bin:/bin\n", encoding="utf-8"); os.chmod(svc_r1 / ".env", 0o600)  # noqa: E702
                 bad_path = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="claude", run=_svc_run)

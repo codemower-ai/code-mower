@@ -1344,7 +1344,7 @@ def _load_systemd_service_env(unit_path: Path, runner_name: str) -> tuple[dict[s
             if not v: env_files.clear(); continue  # noqa: E701, E702
             opt, raw_f = v.startswith("-"), (v[1:].strip() if v.startswith("-") else v)
             raw_f = raw_f[1:-1] if (len(raw_f) >= 2 and raw_f[0] == raw_f[-1] and raw_f[0] in {'"', "'"}) else raw_f
-            if not raw_f or not os.path.isabs(raw_f): return None, f"runner {runner_name} systemd EnvironmentFile must be an absolute path"  # noqa: E701
+            if not raw_f or not os.path.isabs(raw_f) or any(c in raw_f for c in ("*", "?", "[", "%")): return None, f"runner {runner_name} systemd EnvironmentFile must be a literal absolute path"  # noqa: E701
             env_files.append((Path(raw_f), opt))
     # Per systemd.exec(5), Environment= is applied first, then EnvironmentFile= overrides it.
     env_out = dict(env_inline)
@@ -1419,7 +1419,7 @@ def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None
         return _validate_remote_smoke_payload(payload, valid_providers, payload["host"])
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
-    runners, _, _ = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
+    runners, _, plist_errors = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
     cm_runners = [r for r in runners if _is_code_mower_runner(r, home=base_home, runners_dir=exp_runners_dir) and (r.get("configured") or r.get("service_type") != "directory")]
     safe_runners: list[tuple[Mapping[str, Any], dict[str, str], str]] = []
     bad_runner_envs: list[tuple[str, str]] = []
@@ -1427,7 +1427,7 @@ def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None
         r_name = str(r.get("name") or Path(str(r.get("directory") or "")).name)
         svc_env, svc_err = _load_runner_service_env(r, base_home=base_home, runners_dir=exp_runners_dir)
         bad_runner_envs.append((r_name, svc_err or f"runner {r_name} .env error")) if (svc_err or svc_env is None) else safe_runners.append((r, svc_env, r_name))
-    venv_issues, resolved_venv_str, venv_ok, venv_version = [err for _, err in bad_runner_envs], None, False, None
+    venv_issues, resolved_venv_str, venv_ok, venv_version = [*plist_errors, *(err for _, err in bad_runner_envs)], None, False, None
     try:
         resolved_venv, conflicting_venvs, invalid_py = _resolve_discovered_venv([r for r, _, _ in safe_runners], venv_path=venv_path, env_map=env_map, base_home=base_home, runners_dir=exp_runners_dir)
         resolved_venv_str = str(resolved_venv)
@@ -1441,13 +1441,16 @@ def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None
         if venv_path is not None: raise  # noqa: E701
         venv_issues.append(str(exc))
     checks: list[dict[str, Any]] = []
-    if cm_runners:
-        env_source, all_smoke_keys = "runner_env", _SMOKE_BASE_ENV_KEYS | {k for ks in _SMOKE_PROVIDER_ENV_KEYS.values() for k in ks}
+    if plist_errors:
+        env_source = "runner_env"
+        checks = [_smoke_result(p, "error", f"LaunchAgent discovery failed ({len(plist_errors)} unreadable/malformed plist(s))", time.monotonic(), isolated_home="runner_env") for p in valid_providers]
+    elif cm_runners:
+        env_source, req_smoke_keys = "runner_env", _SMOKE_BASE_ENV_KEYS | {k for p in valid_providers for k in _SMOKE_PROVIDER_ENV_KEYS[p]}
         grouped: dict[tuple[tuple[str, str], ...], tuple[dict[str, str], list[str]]] = {}
         for r_name, svc_err in bad_runner_envs:
             checks.extend({**_smoke_result(p, "error", svc_err, time.monotonic(), isolated_home="runner_env"), "runners": [r_name]} for p in valid_providers)
         for _, svc_env, r_name in safe_runners:
-            grouped.setdefault(tuple(sorted((k, v) for k, v in svc_env.items() if k in all_smoke_keys)), (svc_env, []))[1].append(r_name)
+            grouped.setdefault(tuple(sorted((k, v) for k, v in svc_env.items() if k in req_smoke_keys)), (svc_env, []))[1].append(r_name)
         if len(grouped) > 1:
             all_names = [n for _, names in grouped.values() for n in names]
             checks.extend({**_smoke_result(p, "error", f"multiple conflicting runner service environments discovered ({', '.join(all_names)}); align runner .env files", time.monotonic(), isolated_home="runner_env"), "runners": all_names} for p in valid_providers)
