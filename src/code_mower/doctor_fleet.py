@@ -296,10 +296,15 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
             elif i + 1 < n and text[i + 1] == ":": tokens.append(("punct", "?")); i += 1  # noqa: E701, E702
             else: tern_stack[-1][0] += 1; tokens.append(("op", "?")); i += 1  # noqa: E701, E702
         elif ch == ":" and tern_stack[-1][0] > 0: tern_stack[-1][0] -= 1; tokens.append(("ternary_colon", ":")); i += 1  # noqa: E701, E702
+        elif ch == "\\": return None  # noqa: E701
         else:
             if ch == ";": pending_fn_expr, tern_stack[-1][0] = False, 0  # noqa: E701
             tokens.append(("punct" if ch in "=:,;." else "op", ch)); i += 1  # noqa: E702
     return None if (tpl_braces or paren_kind or brace_obj or len(tern_stack) > 1) else tokens
+
+
+def _unescape_js_str(inner: str) -> str:
+    return inner if "\\" not in inner else re.sub(r"\\(?:u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(\n)|(.))", lambda m: "" if m.group(4) else (chr(int(h, 16)) if (h := m.group(1) or m.group(2) or m.group(3)) and int(h, 16) <= 0x10FFFF else {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}.get(m.group(5) or "", m.group(5) or "")), inner)
 
 
 def _is_js_compound_assign(tokens: list[tuple[str, str]], pos: int) -> bool:
@@ -323,7 +328,7 @@ def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str,
     for i, (kind, raw_tok) in enumerate(tokens):
         prev, nxt = (tokens[i - 1] if i > 0 else ("", "")), (tokens[i + 1] if i + 1 < n else ("", ""))
         if kind in {"ident", "prop"} and raw_tok in _JS_TRACKED_KEYS:
-            if destr[i] or prev in {("ident", "as"), ("op", "++"), ("op", "--")} or _is_js_compound_assign(tokens, i + 1) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}): return [], f"unparsed {raw_tok} declaration"  # noqa: E701
+            if destr[i] or prev in {("ident", "as"), ("ident", "function"), ("ident", "class"), ("op", "++"), ("op", "--")} or _is_js_compound_assign(tokens, i + 1) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}): return [], f"unparsed {raw_tok} declaration"  # noqa: E701
             key, is_decl_kw, j = raw_tok, prev in {("ident", "const"), ("ident", "let"), ("ident", "var")}, i + 1
             is_assign = nxt == ("punct", "=") and (i + 2 >= n or tokens[i + 2] != ("punct", "="))
             if not (is_decl_kw or is_assign or (nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")})):
@@ -331,7 +336,7 @@ def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str,
                     if from_brace[i]: return [], f"unparsed {raw_tok} declaration"  # noqa: E701
                     shorthand_keys.add(raw_tok)
                 continue
-        elif kind in {"string", "template"} and (inner := raw_tok[1:-1]) in _JS_TRACKED_KEYS:
+        elif kind in {"string", "template"} and (inner := _unescape_js_str(raw_tok[1:-1])) in _JS_TRACKED_KEYS:
             if (kind == "string" and (prev == ("ident", "as") or (from_brace[i] and prev in {("punct", "{"), ("punct", ",")} and nxt in {("punct", "}"), ("block_rbrace", "}"), ("punct", ",")}))) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}): return [], f"unparsed {inner} declaration"  # noqa: E701
             if nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")}:
                 key, is_decl_kw, j = inner, False, i + 1
@@ -348,7 +353,7 @@ def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str,
         after = j + 2 + (2 if (j + 3 < n and tokens[j + 2] == ("ident", "as") and tokens[j + 3] == ("ident", "const")) else 0)
         if after < n and tokens[after] not in {("punct", ";"), ("punct", ","), ("punct", "}"), ("block_rbrace", "}"), ("ident", "export"), ("ident", "const"), ("ident", "let"), ("ident", "var")}:
             return [], f"unparsed {key} declaration"
-        val = tokens[j + 1][1][1:-1].strip()
+        val = _unescape_js_str(tokens[j + 1][1][1:-1]).strip()
         if key == "CODE_MOWER_CLIENT_PACKAGE_SPEC":
             val = pm.group(1) if (pm := _JS_PKG_SPEC_RE.fullmatch(val)) else ""
         items.append((f"{rf_path}:{key}", val)); parsed_keys.add(key)  # noqa: E702

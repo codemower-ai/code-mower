@@ -277,13 +277,9 @@ def _tool_python(info: InstallInfo, *, which: Callable[[str], str | None]) -> st
 
 
 def _nonempty_pipx_args(raw: Any) -> list[str]:
-    if raw is None:
-        return []
-    if isinstance(raw, str):
-        return [raw.strip()] if raw.strip() else []
-    if isinstance(raw, Sequence):
-        return [item.strip() if isinstance(item, str) else str(item) for item in raw if (not isinstance(item, str) or item.strip())]
-    return [str(raw)]
+    if raw is None: return []  # noqa: E701
+    if isinstance(raw, str): return [raw.strip()] if raw.strip() else []  # noqa: E701
+    return [item.strip() if isinstance(item, str) else str(item) for item in raw if (not isinstance(item, str) or item.strip())] if isinstance(raw, Sequence) else [str(raw)]
 
 
 def build_update_command(

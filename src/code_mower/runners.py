@@ -874,7 +874,6 @@ def _resolve_safe_sync_path(raw: str, *, runners_root_real: Path, expect_dir: bo
     if not raw or raw != raw.strip() or any(c in raw for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")) or not os.path.isabs(raw) or ".." in Path(raw).parts: return None, False  # noqa: E701
     if allow_missing and not os.path.lexists(raw): return None, True  # noqa: E701
     euid, queue, cur, hops = (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) if os.name == "posix" else 0, list(Path(raw).parts[1:]), Path("/"), 0
-    if not queue and (not expect_dir or not _safe_dir_stat(cur, is_target=True)): return None, False  # noqa: E701
     while queue:
         part = queue.pop(0)
         if part in {"", "."}: continue  # noqa: E701
@@ -889,15 +888,14 @@ def _resolve_safe_sync_path(raw: str, *, runners_root_real: Path, expect_dir: bo
             except OSError: return None, False  # noqa: E701
             if os.path.isabs(tgt): cur = Path("/")  # noqa: E701
             queue = [p for p in Path(tgt).parts if p not in {"/", "", "."}] + queue
-        elif queue:
-            if not _safe_dir_stat(nxt, is_target=False): return None, False  # noqa: E701
-            cur = nxt
-        elif expect_dir:
-            if not _safe_dir_stat(nxt, is_target=True): return None, False  # noqa: E701
-            cur = nxt
         else:
-            if not _safe_dir_stat(cur, is_target=True) or not stat.S_ISREG(lst.st_mode) or (os.name == "posix" and (lst.st_uid not in {0, euid} or (lst.st_mode & stat.S_IWOTH) or ((lst.st_mode & stat.S_IWGRP) and lst.st_gid != 0))): return None, False  # noqa: E701
+            if queue and not _safe_dir_stat(nxt, is_target=False): return None, False  # noqa: E701
             cur = nxt
+    try: final_st = os.lstat(cur)  # noqa: E701
+    except OSError: return None, False  # noqa: E701
+    if expect_dir:
+        if not _safe_dir_stat(cur, is_target=True): return None, False  # noqa: E701
+    elif not _safe_dir_stat(cur.parent, is_target=True) or not stat.S_ISREG(final_st.st_mode) or (os.name == "posix" and (final_st.st_uid not in {0, euid} or (final_st.st_mode & stat.S_IWOTH) or ((final_st.st_mode & stat.S_IWGRP) and final_st.st_gid != 0))): return None, False  # noqa: E701
     real_s = str(cur)
     if not real_s or real_s != real_s.strip() or any(c in real_s for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")) or real_s != os.path.realpath(raw): return None, False  # noqa: E701
     with suppress(OSError, ValueError):
