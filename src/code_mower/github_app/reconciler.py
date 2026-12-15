@@ -52,7 +52,7 @@ from .auth import (
     normalize_repo_slug,
 )
 from .client import GitHubAPIError, GitHubAppClient, GitHubAppPrOpsClient, RateLimitExceededError, StatusPublishResult
-from .pr_ops_parity import SUPPORTED_PR_OPS_ACTIONS, PrOpsPlan, lib as pr_ops_lib, reconcile_cloud_gate_pr_ops
+from .pr_ops_parity import SUPPORTED_PR_OPS_ACTIONS, PrOpsPlan, lib as pr_ops_lib, lineage_core as pr_ops_lineage, reconcile_cloud_gate_pr_ops
 from .dispatcher import (
     DispatchReceipt,
     InlineTaskDispatcher,
@@ -2422,7 +2422,8 @@ class Reconciler:
                 peer_drifted = False
                 peer_override_drifted = False
                 try:
-                    peer_snapshot = self._build_snapshot(slug, peer_pr)
+                    peer_cfg_holder: list[Mapping[str, Any] | None] = [None]
+                    peer_snapshot = self._build_snapshot(slug, peer_pr, out_repo_config=peer_cfg_holder)
                     confirmed_peer = self._client.get_pull_request(slug, peer_num)
                     if (
                         peer_snapshot.invalid_gate_override_reason is None
@@ -2439,10 +2440,15 @@ class Reconciler:
                             pr_author=peer_snapshot.author,
                             repo=peer_snapshot.repo,
                         )
+                    peer_lineage_verdict: GateVerdict | None = None
+                    if self._client.profile.allows_pr_ops and self.repo_publish_mode(slug) == "active" and peer_cfg_holder[0] is not None and not (peer_snapshot.repo_policy is not None and peer_snapshot.repo_policy.gate_publisher_explicit and peer_snapshot.repo_policy.gate_publisher != "cloud_app"):
+                        peer_commits, peer_full_comments = self._extract_verified_commit_messages(slug, peer_num, peer_pr, peer_snapshot.head_sha, peer_cfg_holder[0]), peer_snapshot.comments
+                        peer_snapshot = self._filter_stale_audits_after_base_change(slug, peer_num, peer_snapshot)
+                        peer_snapshot, peer_lineage_verdict = self._apply_verified_lineage(slug, peer_num, snapshot=peer_snapshot, full_comments=peer_full_comments, repo_cfg=peer_cfg_holder[0], commit_messages=peer_commits, publish_context=GATE_STATUS_CONTEXT)
                 except _FATAL_AUTH_ERRORS:
                     raise
-                except (GitHubAPIError, GitHubAppAuthError) as exc:
-                    incomplete_peers.append(f"#{peer_num}: {_transient_error_label(exc)}")
+                except (GitHubAPIError, GitHubAppAuthError, ValueError) as exc:
+                    incomplete_peers.append(f"#{peer_num}: {_transient_error_label(exc) if isinstance(exc, (GitHubAPIError, GitHubAppAuthError)) else 'pr_ops_error'}")
                     peer_verdict = None
                     break
                 if confirmed_peer is None:
@@ -2469,7 +2475,7 @@ class Reconciler:
                     peer_pr = confirmed_peer
                     peer_drifted = True
                     continue
-                peer_verdict = self._evaluator(peer_snapshot)
+                peer_verdict = peer_lineage_verdict if peer_lineage_verdict is not None else self._evaluator(peer_snapshot)
                 break
             if peer_drifted:
                 incomplete_peers.append(f"#{peer_num}: metadata_drifted")
@@ -3168,14 +3174,46 @@ class Reconciler:
     def _resolve_repo_policy(self, slug: str, default_branch: str, *, repo_private: bool | None = None) -> policy_parity.RepoPolicy | None:
         return self._resolve_repo_policy_and_config(slug, default_branch, repo_private=repo_private)[0]
 
+    def _extract_verified_commit_messages(self, slug: str, pr_number: int, pr_payload: Mapping[str, Any], head_sha: str, repo_cfg: Mapping[str, Any]) -> tuple[str, ...]:
+        if not pr_ops_lib.lineage_identity(repo_cfg).enabled:
+            return ()
+        declared, commits = pr_payload.get("commits"), self._client.list_pull_commits(slug, pr_number)
+        if not (type(declared) is int and 0 <= declared <= 250 and len(commits) == declared and all(isinstance(c, Mapping) and isinstance(c.get("commit"), Mapping) for c in commits) and (declared == 0 or str(commits[-1].get("sha") or "").strip().lower() == head_sha)):
+            raise GitHubAPIError("GET", f"/repos/{slug}/pulls/{pr_number}/commits", 502, "incomplete or drifted pull commit history")
+        return tuple(str(c["commit"].get("message") or "") for c in commits)
+
+    def _filter_stale_audits_after_base_change(
+        self, slug: str, pr_number: int, snapshot: PullRequestSnapshot, *, events: Sequence[Mapping[str, Any]] | None = None, base_changed: bool = False
+    ) -> PullRequestSnapshot:
+        if not (self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators) or (not base_changed and not extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)):
+            return snapshot
+        bc_at = policy_parity.latest_base_change_timestamp(self._client.list_issue_timeline(slug, pr_number) if events is None else events)
+        drop_all = bc_at == "__unknown__" or (base_changed and not bc_at)
+        if not drop_all and not bc_at:
+            return snapshot
+        keep_st = tuple(s for s in snapshot.commit_statuses if not str(s.get("context") or "").strip().startswith(AUDIT_STATUS_PREFIX) or (not drop_all and policy_parity._after_base_change({"created_at": str(s.get("created_at") or s.get("updated_at") or "")}, bc_at)))
+        keep_cr = tuple(r for r in snapshot.check_runs if not str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX) or (not drop_all and policy_parity._after_base_change({"created_at": str(r.get("started_at") or "")}, bc_at)))
+        return replace(snapshot, latest_base_change_at=bc_at or "__unknown__", commit_statuses=keep_st, check_runs=keep_cr, comments=() if drop_all else tuple(c for c in snapshot.comments if policy_parity._after_base_change(c, bc_at)))
+
+    def _apply_verified_lineage(
+        self, slug: str, pr_number: int, *, snapshot: PullRequestSnapshot, full_comments: Sequence[Mapping[str, Any]], repo_cfg: Mapping[str, Any], commit_messages: Sequence[str], publish_context: str | None
+    ) -> tuple[PullRequestSnapshot, GateVerdict | None]:
+        identity = pr_ops_lib.lineage_identity(repo_cfg)
+        _, lineage = pr_ops_lib.lineage_decision(pr_ops_lineage.Target(slug, pr_number, snapshot.head_ref, snapshot.head_sha), identity, pr_ops_lineage.Authorities(tuple(snapshot.decision_authorities)), pr_ops_lineage.History(list(full_comments)), author=snapshot.author, labels=snapshot.labels, commit_messages=tuple(commit_messages) if identity.enabled else ())
+        if lineage.status != "ready":
+            return snapshot, GateVerdict(repo=slug, pr_number=pr_number, head_sha=snapshot.head_sha, state="failure" if lineage.status == "conflict" else "pending", context=publish_context or GATE_STATUS_CONTEXT, description=f"Blocked: builder lineage {lineage.status} on {snapshot.head_sha[:7]} ({lineage.reason})"[:140], reasons=(f"pr_ops_lineage_{lineage.status or 'blocked'}",))
+        present = {_normalize_audit_lane(lbl.split(":", 1)[1].strip()) for lbl in snapshot.labels if lbl.lower().startswith("builder:")}
+        extra = tuple(f"builder:{_normalize_audit_lane(c) if _normalize_audit_lane(c) in RECOGNIZED_BUILDER_LANES else c}" for c in lineage.contributors if _normalize_audit_lane(c) not in present)
+        return (replace(snapshot, labels=(*snapshot.labels, *extra)) if extra else snapshot), None
+
     def _reconcile_pr_ops(
         self, slug: str, pr_number: int, *, pr_payload: Mapping[str, Any], repo_cfg: Mapping[str, Any] | None,
         snapshot: PullRequestSnapshot | None = None, event_action: str | None = None,
         previous_head_sha: str | None = None, previous_base_ref: str | None = None,
-        base_ref_changed: bool = False, label_name: str | None = None,
-    ) -> tuple[PrOpsPlan | None, PullRequestSnapshot | None]:
+        base_ref_changed: bool = False, label_name: str | None = None, publish_context: str | None = None,
+    ) -> tuple[PrOpsPlan | None, PullRequestSnapshot | None, GateVerdict | None]:
         if not self._client.profile.allows_pr_ops or self.repo_publish_mode(slug) != "active" or not isinstance(repo_cfg, Mapping):
-            return None, snapshot
+            return None, snapshot, None
         head_obj = pr_payload.get("head") if isinstance(pr_payload.get("head"), Mapping) else {}
         base_obj = pr_payload.get("base") if isinstance(pr_payload.get("base"), Mapping) else {}
         head_repo_obj = head_obj.get("repo") if isinstance(head_obj.get("repo"), Mapping) else None
@@ -3183,60 +3221,37 @@ class Reconciler:
         head_repo_name = str(head_repo_obj.get("full_name") or "").strip().lower() if head_repo_obj is not None else ""
         base_repo_name = str(base_repo_obj.get("full_name") or "").strip().lower() if base_repo_obj is not None else ""
         is_fork = ("repo" in head_obj and head_repo_obj is None) or bool(head_repo_name and base_repo_name and head_repo_name != base_repo_name) or bool(head_repo_obj and base_repo_obj and head_repo_obj.get("id") is not None and base_repo_obj.get("id") is not None and head_repo_obj.get("id") != base_repo_obj.get("id"))
-        pr_state = str(pr_payload.get("state") or "open").strip().lower()
-        head_sha = (snapshot.head_sha if snapshot is not None else str(head_obj.get("sha") or "")).strip().lower()
-        head_ref = snapshot.head_ref if snapshot is not None else str(head_obj.get("ref") or "").strip()
-        base_ref = snapshot.base_ref if snapshot is not None else str(base_obj.get("ref") or "").strip()
+        pr_state, head_sha = str(pr_payload.get("state") or "open").strip().lower(), (snapshot.head_sha if snapshot is not None else str(head_obj.get("sha") or "")).strip().lower()
+        head_ref, base_ref = (snapshot.head_ref, snapshot.base_ref) if snapshot is not None else (str(head_obj.get("ref") or "").strip(), str(base_obj.get("ref") or "").strip())
         pr_author = snapshot.author if snapshot is not None else str((pr_payload.get("user") or {}).get("login") or "")
         current_labels = snapshot.labels if snapshot is not None else tuple(str(it.get("name") or "") for it in (pr_payload.get("labels") or []) if isinstance(it, Mapping) and it.get("name"))
         action = event_action if event_action in SUPPORTED_PR_OPS_ACTIONS else ("closed" if pr_state == "closed" else "poll")
         common: dict[str, Any] = dict(profile=self._client.profile, client=GitHubAppPrOpsClient(self._client), allowlist=self._client.allowlist, repo_modes=self._repo_modes, repo=slug, pr_number=pr_number, event_action=action, head_sha=head_sha, head_ref=head_ref, base_ref=base_ref, pr_author=pr_author, current_labels=current_labels, cfg=repo_cfg, base_repo=base_repo_name)
         if pr_state == "closed":
-            return reconcile_cloud_gate_pr_ops(**common, pr_state="closed"), snapshot
+            return reconcile_cloud_gate_pr_ops(**common, pr_state="closed"), snapshot, None
         if snapshot is None or pr_state != "open":
-            return None, snapshot
-        pr_key = f"{slug}#{pr_number}"
-        prev_sha = str(previous_head_sha or "").strip().lower()
+            return None, snapshot, None
+        pr_key, prev_sha, prev_base = f"{slug}#{pr_number}", str(previous_head_sha or "").strip().lower(), str(previous_base_ref or "").strip()
+        with self._checkpoint_lock:
+            ckpt_prev, ckpt_base = str(self._pr_ops_last_heads.get(pr_key) or "").strip().lower(), str(self._pr_ops_last_bases.get(pr_key) or "").strip()
         if not policy_parity._FULL_SHA_RE.fullmatch(prev_sha) or prev_sha == head_sha:
-            with self._checkpoint_lock:
-                ckpt_prev = str(self._pr_ops_last_heads.get(pr_key) or "").strip().lower()
             prev_sha = ckpt_prev if (policy_parity._FULL_SHA_RE.fullmatch(ckpt_prev) and ckpt_prev != head_sha) else ""
-        prev_base = str(previous_base_ref or "").strip()
         if not prev_base:
-            with self._checkpoint_lock:
-                ckpt_base = str(self._pr_ops_last_bases.get(pr_key) or "").strip()
             prev_base = ckpt_base if (ckpt_base and ckpt_base != base_ref) else ""
         eff_base_changed = bool(base_ref_changed) or bool(prev_base and prev_base != base_ref)
-        commit_messages: list[str] = []
-        if pr_ops_lib.lineage_identity(repo_cfg).enabled:
-            declared_commits, commits = pr_payload.get("commits"), self._client.list_pull_commits(slug, pr_number)
-            if not (type(declared_commits) is int and 0 <= declared_commits <= 250 and len(commits) == declared_commits and all(isinstance(c, Mapping) and isinstance(c.get("commit"), Mapping) for c in commits) and (declared_commits == 0 or str(commits[-1].get("sha") or "").strip().lower() == head_sha)):
-                raise GitHubAPIError("GET", f"/repos/{slug}/pulls/{pr_number}/commits", 502, "incomplete or drifted pull commit history")
-            commit_messages = [str(c["commit"].get("message") or "") for c in commits]
+        commit_messages = self._extract_verified_commit_messages(slug, pr_number, pr_payload, head_sha, repo_cfg)
         stale_trigger = (action == "synchronize") or bool(prev_sha and prev_sha != head_sha) or eff_base_changed
         oc = repo_cfg.get("owner_surface") if isinstance(repo_cfg.get("owner_surface"), Mapping) else {}
         hold_lows = {(str(oc.get("needs_owner_label") or "").strip() or "needs-owner").lower(), (str(oc.get("owner_decision_label") or "").strip() or "owner-decision").lower()}
         events: Sequence[Mapping[str, Any]] | None = self._client.list_issue_timeline(slug, pr_number) if (stale_trigger and any(lbl.lower() in hold_lows for lbl in current_labels)) else None
-        effective_snapshot, fresh_verdicts = snapshot, None
-        if self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators:
-            raw_v = extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
-            if raw_v:
-                events = self._client.list_issue_timeline(slug, pr_number) if events is None else events
-                bc_at = policy_parity.latest_base_change_timestamp(events)
-                if bc_at == "__unknown__" or (eff_base_changed and not bc_at):
-                    effective_snapshot, raw_v = replace(snapshot, latest_base_change_at=bc_at or "__unknown__", commit_statuses=(), check_runs=(), comments=()), {}
-                elif bc_at:
-                    effective_snapshot = replace(snapshot, latest_base_change_at=bc_at, commit_statuses=tuple(s for s in snapshot.commit_statuses if policy_parity._after_base_change({"created_at": str(s.get("created_at") or s.get("updated_at") or "")}, bc_at)), check_runs=tuple(r for r in snapshot.check_runs if policy_parity._after_base_change({"created_at": str(r.get("started_at") or "")}, bc_at)), comments=tuple(c for c in snapshot.comments if policy_parity._after_base_change(c, bc_at)))
-                    raw_v = {} if eff_base_changed else extract_exact_head_audit_verdicts(effective_snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
-            fresh_verdicts = {ln: val.upper() for ln, val in raw_v.items() if val in {"pass", "blocked"}}
+        effective_snapshot = self._filter_stale_audits_after_base_change(slug, pr_number, snapshot, events=events, base_changed=eff_base_changed)
+        fresh_verdicts = ({ln: val.upper() for ln, val in extract_exact_head_audit_verdicts(effective_snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators).items() if val in {"pass", "blocked"}} if not eff_base_changed else {}) if (self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators) else None
         plan = reconcile_cloud_gate_pr_ops(**common, pr_state="open", is_fork=is_fork, head_repo=head_repo_name, commit_messages=commit_messages, comments=snapshot.comments, events=events, decision_authorities=snapshot.decision_authorities, previous_head_sha=prev_sha, previous_base_ref=prev_base, base_ref_changed=eff_base_changed, changed_label=str(label_name or "").strip(), fresh_verdicts=fresh_verdicts)
         if plan.status == "ok":
             with self._checkpoint_lock:
-                self._pr_ops_last_heads[pr_key] = head_sha
-                self._pr_ops_last_heads.move_to_end(pr_key)
+                self._pr_ops_last_heads[pr_key] = head_sha; self._pr_ops_last_heads.move_to_end(pr_key)  # noqa: E702
                 if base_ref:
-                    self._pr_ops_last_bases[pr_key] = base_ref
-                    self._pr_ops_last_bases.move_to_end(pr_key)
+                    self._pr_ops_last_bases[pr_key] = base_ref; self._pr_ops_last_bases.move_to_end(pr_key)  # noqa: E702
                 for cache in (self._pr_ops_last_heads, self._pr_ops_last_bases):
                     while len(cache) > self._max_checkpoint_pr_entries:
                         cache.popitem(last=False)
@@ -3246,7 +3261,8 @@ class Reconciler:
             seen_low = {lbl.lower() for lbl in updated}
             updated.extend(lbl for lbl in (*plan.labels_to_add, *plan.p2_checkin_labels_to_add) if lbl.lower() not in seen_low and not seen_low.add(lbl.lower()))
             effective_snapshot = replace(effective_snapshot, labels=tuple(updated))
-        return plan, effective_snapshot
+        effective_snapshot, lineage_verdict = self._apply_verified_lineage(slug, pr_number, snapshot=effective_snapshot, full_comments=snapshot.comments, repo_cfg=repo_cfg, commit_messages=commit_messages, publish_context=publish_context)
+        return plan, effective_snapshot, lineage_verdict
 
     def reconcile_pr(
         self,
@@ -3313,7 +3329,7 @@ class Reconciler:
                 closed_pol, closed_cfg = self._resolve_repo_policy_and_config(slug, str(base_repo.get("default_branch") or ""), repo_private=base_repo.get("private") if type(base_repo.get("private")) is bool else None)
                 if closed_cfg is not None and not (closed_pol is not None and closed_pol.gate_publisher_explicit and closed_pol.gate_publisher != "cloud_app"):
                     try:
-                        closed_pr_ops, _ = self._reconcile_pr_ops(slug, pr_number, pr_payload=initial_pr, repo_cfg=closed_cfg, event_action=event_action)
+                        closed_pr_ops, _, _ = self._reconcile_pr_ops(slug, pr_number, pr_payload=initial_pr, repo_cfg=closed_cfg, event_action=event_action)
                     except (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError) as exc:
                         return PrReconcileResult(repo=slug, pr_number=pr_number, head_sha=live_head, source=source, profile=self._client.profile.name, status="halted", stale_expected_head=stale_expected, owner_action=exc.diagnostic)
                     except (RepositoryNotAllowedError, GitHubAppRateLimitError, RateLimitExceededError, PermissionProfileError):
@@ -3481,10 +3497,10 @@ class Reconciler:
                             reason="pr_metadata_drifted",
                         )
 
-                    pr_ops_plan: PrOpsPlan | None = None
+                    pr_ops_plan, lineage_verdict = None, None
                     if self._client.profile.allows_pr_ops and repo_mode == "active" and publish_context == GATE_STATUS_CONTEXT and resolved_repo_cfg_holder[0] is not None:
                         try:
-                            pr_ops_plan, updated_snap = self._reconcile_pr_ops(slug, pr_number, pr_payload=fresh_pr, repo_cfg=resolved_repo_cfg_holder[0], snapshot=snapshot, event_action=event_action, previous_head_sha=previous_head_sha, previous_base_ref=previous_base_ref, base_ref_changed=base_ref_changed, label_name=label_name)
+                            pr_ops_plan, updated_snap, lineage_verdict = self._reconcile_pr_ops(slug, pr_number, pr_payload=fresh_pr, repo_cfg=resolved_repo_cfg_holder[0], snapshot=snapshot, event_action=event_action, previous_head_sha=previous_head_sha, previous_base_ref=previous_base_ref, base_ref_changed=base_ref_changed, label_name=label_name, publish_context=publish_context)
                         except (*_FATAL_AUTH_ERRORS, GitHubAppRateLimitError, RateLimitExceededError, PermissionProfileError):
                             raise
                         except (GitHubAPIError, GitHubAppAuthError, ValueError) as exc:
@@ -3497,10 +3513,7 @@ class Reconciler:
                         if updated_snap is not None:
                             snapshot = updated_snap
 
-                    if pr_ops_plan is not None and pr_ops_plan.status == "skipped_lineage":
-                        verdict = GateVerdict(repo=slug, pr_number=pr_number, head_sha=snapshot.head_sha, state="failure" if pr_ops_plan.lineage_status == "conflict" else "pending", context=publish_context or GATE_STATUS_CONTEXT, description=f"Blocked: builder lineage {pr_ops_plan.lineage_status} on {snapshot.head_sha[:7]} ({pr_ops_plan.lineage_reason})"[:140], reasons=(f"pr_ops_lineage_{pr_ops_plan.lineage_status or 'blocked'}",))
-                    else:
-                        verdict = self._evaluator(snapshot)
+                    verdict = lineage_verdict if lineage_verdict is not None else self._evaluator(snapshot)
                     with self._checkpoint_lock:
                         self._set_pr_head_locked(slug, pr_number, snapshot.head_sha)
                         self._set_pr_verdict_locked(slug, pr_number, verdict)

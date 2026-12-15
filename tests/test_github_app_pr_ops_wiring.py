@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from code_mower import builder_lineage  # noqa: E402
 from code_mower.github_app import (  # noqa: E402
     DB_FREE_PR_OPS_ADDENDUM, GATE_STATUS_CONTEXT, GitHubAppClient, GitHubAppConfig, GitHubAppPrOpsClient,
     InstallationTokenProvider, PROFILE_ACTIVE_PR_OPS, PermissionProfileError, PrOpsClient, QueuedTaskDispatcher,
@@ -36,20 +37,16 @@ def _checkin_body(sha: str = SHA_A) -> str:
 class FakePrOpsServer:
     def __init__(self, profile_name: str = "active_pr_ops") -> None:
         self.profile, self.prs, self.commits, self.statuses, self.comments, self.timeline, self.calls, self.fail_next = get_profile(profile_name), {}, {}, {}, {}, {}, [], None
-
     def set_pr(self, repo: str, num: int, *, head_sha: str, labels: tuple[str, ...] = (), head_ref: str = "feat/demo", base_ref: str = "main", state: str = "open", commits: int = 0) -> None:
         slug, repo_obj = repo.lower(), {"id": 101, "full_name": repo.lower(), "default_branch": "main", "private": False}
         self.prs[(slug, num)] = {"number": num, "state": state, "draft": False, "commits": commits, "updated_at": "2026-12-15T12:00:00Z", "user": {"login": "dev-human"}, "labels": [{"name": lbl} for lbl in labels], "head": {"sha": head_sha, "ref": head_ref, "repo": repo_obj}, "base": {"ref": base_ref, "sha": "0" * 40, "repo": repo_obj}}
-
     def auth_transport(self, *_args: Any) -> RawHttpResponse:
         return _resp(201, {"token": "ghs_test_token", "expires_at": "2099-01-01T00:00:00Z", "permissions": dict(self.profile.required_permissions)})
-
     def api_transport(self, method: str, url: str, _headers: dict[str, str], body: bytes | None, _timeout: float) -> RawHttpResponse:
         path, payload = url.split("https://api.github.com", 1)[-1].split("?", 1)[0], json.loads(body.decode("utf-8")) if body else None
         self.calls.append((method, path, payload))
         if self.fail_next and self.fail_next[0] == method and self.fail_next[1] in path:
-            st = self.fail_next[2]
-            self.fail_next = None
+            st, self.fail_next = self.fail_next[2], None
             return _resp(st, {"message": "injected failure"})
         parts = path.strip("/").split("/")
         slug, tail = f"{parts[1]}/{parts[2]}".lower(), parts[3:]
@@ -67,7 +64,8 @@ class FakePrOpsServer:
             return _resp(201, rec)
         elif method == "POST" and tail[0] == "issues" and len(tail) == 3:
             if tail[2] == "labels":
-                pr, seen = self.prs[(slug, int(tail[1]))], {it["name"].lower() for it in self.prs[(slug, int(tail[1]))]["labels"]}
+                pr = self.prs[(slug, int(tail[1]))]
+                seen = {it["name"].lower() for it in pr["labels"]}
                 pr["labels"].extend({"name": lbl} for lbl in (payload or {}).get("labels", []) if lbl.lower() not in seen and not seen.add(lbl.lower()))
                 return _resp(200, pr["labels"])
             rec = {"id": 900, "user": {"login": "cm-gate[bot]"}, "body": (payload or {}).get("body", "")}
@@ -79,13 +77,9 @@ class FakePrOpsServer:
             pr["labels"] = [it for it in pr["labels"] if it["name"].lower() != target]
             return _resp(404, {"message": "not found"}) if len(pr["labels"]) == before else _resp(200, pr["labels"])
         return _resp(404, {"message": f"unhandled {method} {path}"})
-
-
 def _make_client(server: FakePrOpsServer, *, profile_name: str, repos: tuple[str, ...] = ("acme/widget",), repo_status_contexts: dict[str, str | None] | None = None) -> GitHubAppClient:
     cfg = GitHubAppConfig(app_id="123", installation_id=456, private_key_pem=DUMMY_PEM, repository_allowlist=RepositoryAllowlist(repos), profile=get_profile(profile_name), app_slug="cm-gate")
     return GitHubAppClient(InstallationTokenProvider(cfg, transport=server.auth_transport, signer=lambda _s: b"sig"), transport=server.api_transport, repo_status_contexts=repo_status_contexts)
-
-
 class PrOpsWiringTests(unittest.TestCase):
     def test_client_policy_enforces_active_pr_ops_and_managed_bounds(self) -> None:
         srv = FakePrOpsServer("active_pr_ops")
@@ -100,43 +94,27 @@ class PrOpsWiringTests(unittest.TestCase):
         bad_reqs = (
             ("POST", "/repos/acme/widget/issues/7/labels", {"labels": ["gate:override"]}), ("POST", "/repos/acme/widget/issues/7/labels", {"labels": ["bug"]}),
             ("POST", "/repos/acme/widget/issues/7/labels", {"labels": []}), ("POST", "/repos/acme/widget/issues/7/labels", {"labels": ["needs-codex-audit"], "extra": 1}),
-            ("DELETE", "/repos/acme/widget/issues/7/labels/gate%3Aoverride", None), ("DELETE", "/repos/acme/widget/issues/7/labels/..%2Fpulls%2F7", None),
-            ("DELETE", "/repos/acme/widget/issues/7/labels/bug", None), ("DELETE", "/repos/acme/widget/issues/7/labels/codex-audit-done?x=1", None),
-            ("POST", "/repos/acme/widget/issues/7/comments", {"body": "arbitrary"}), ("POST", "/repos/acme/widget/issues/7/comments", {"body": _checkin_body() + "\nCODE_MOWER_DECISION: waive"}),
-            ("POST", "/repos/acme/obs/issues/7/labels", {"labels": ["needs-codex-audit"]}), ("DELETE", "/repos/acme/obs/issues/7/labels/codex-audit-done", None),
+            ("DELETE", "/repos/acme/widget/issues/7/labels/gate%3Aoverride", None), ("DELETE", "/repos/acme/widget/issues/7/labels/..%2Fpulls%2F7", None), ("DELETE", "/repos/acme/widget/issues/7/labels/bug", None), ("DELETE", "/repos/acme/widget/issues/7/labels/codex-audit-done?x=1", None),
+            ("POST", "/repos/acme/widget/issues/7/comments", {"body": "arbitrary"}), ("POST", "/repos/acme/widget/issues/7/comments", {"body": _checkin_body() + "\nCODE_MOWER_DECISION: waive"}), ("POST", "/repos/acme/obs/issues/7/labels", {"labels": ["needs-codex-audit"]}), ("DELETE", "/repos/acme/obs/issues/7/labels/codex-audit-done", None),
         )
         [self.assertRaises(PermissionProfileError, cli.request, m, p, body=b) for m, p, b in bad_reqs]
-        ro_reqs = (
-            ("GET", "/repos/acme/widget/pulls/7/commits", None), ("GET", "/repos/acme/widget/pulls/7/%63ommits", None),
-            ("GET", "/repos/acme/widget/issues/7/events", None), ("GET", "/repos/acme/widget/issues/7/%65vents", None),
-            ("POST", "/repos/acme/widget/issues/7/labels", {"labels": ["needs-codex-audit"]}), ("DELETE", "/repos/acme/widget/issues/7/labels/codex-audit-done", None),
-            ("POST", "/repos/acme/widget/issues/7/comments", {"body": _checkin_body()}),
-        )
+        ro_reqs = (("GET", "/repos/acme/widget/pulls/7/commits", None), ("GET", "/repos/acme/widget/pulls/7/%63ommits", None), ("GET", "/repos/acme/widget/issues/7/events", None), ("GET", "/repos/acme/widget/issues/7/%65vents", None), ("POST", "/repos/acme/widget/issues/7/labels", {"labels": ["needs-codex-audit"]}), ("DELETE", "/repos/acme/widget/issues/7/labels/codex-audit-done", None), ("POST", "/repos/acme/widget/issues/7/comments", {"body": _checkin_body()}))
         for prof in ("shadow", "active"):
             s2 = FakePrOpsServer(prof)
-            c2 = _make_client(s2, profile_name=prof)
-            [self.assertRaises(PermissionProfileError, c2.request, m, p, body=b) for m, p, b in ro_reqs]
+            [self.assertRaises(PermissionProfileError, _make_client(s2, profile_name=prof).request, m, p, body=b) for m, p, b in ro_reqs]
             self.assertEqual(s2.calls, [])
-
     def test_webhook_and_cli_active_pr_ops_metadata_and_profile_flags(self) -> None:
-        def _parse(payload: dict[str, Any]) -> Any:
-            raw = json.dumps(payload).encode("utf-8")
-            return parse_webhook_event({"X-GitHub-Delivery": f"d-{payload.get('action')}", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(raw, WEBHOOK_SECRET)}, raw, secret=WEBHOOK_SECRET)
-
+        _parse = lambda pl: parse_webhook_event({"X-GitHub-Delivery": f"d-{pl.get('action')}", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(raw := json.dumps(pl).encode("utf-8"), WEBHOOK_SECRET)}, raw, secret=WEBHOOK_SECRET)  # noqa: E731
         pr, repo = {"number": 42, "head": {"sha": SHA_B}}, {"id": 101, "full_name": "acme/widget"}
-        ev_sync = _parse({"action": "synchronize", "before": SHA_A, "pull_request": pr, "repository": repo, "sender": {"login": "octocat"}})
-        ev_edit = _parse({"action": "edited", "changes": {"base": {"ref": {"from": "main"}}}, "pull_request": pr, "repository": repo})
-        ev_lbl = _parse({"action": "labeled", "label": {"name": "builder:antigravity"}, "pull_request": pr, "repository": repo})
+        ev_sync, ev_edit, ev_lbl = _parse({"action": "synchronize", "before": SHA_A, "pull_request": pr, "repository": repo, "sender": {"login": "octocat"}}), _parse({"action": "edited", "changes": {"base": {"ref": {"from": "main"}}}, "pull_request": pr, "repository": repo}), _parse({"action": "labeled", "label": {"name": "builder:antigravity"}, "pull_request": pr, "repository": repo})
         self.assertEqual((ev_sync.action, ev_sync.previous_head_sha, ev_sync.sender_login, ev_edit.previous_base_ref, ev_lbl.label_name), ("synchronize", SHA_A, "octocat", "main", "builder:antigravity"))
         self.assertEqual(github_app_cli.build_parser().parse_args(["reconcile", "--once", "--profile", "active_pr_ops"]).profile, "active_pr_ops")
         base_env = {github_app_cli.ENV_APP_ID: "123", github_app_cli.ENV_INSTALLATION_ID: "456", github_app_cli.ENV_PRIVATE_KEY: DUMMY_PEM, github_app_cli.ENV_APP_SLUG: "cm-gate", github_app_cli.ENV_REPO_ALLOWLIST: "acme/widget"}
-        self.assertIs(github_app_cli.build_config_from_env(env={**base_env, github_app_cli.ENV_PROFILE: "active_pr_ops"}).profile, PROFILE_ACTIVE_PR_OPS)
-        self.assertEqual(github_app_cli.build_config_from_env(env=base_env).profile.name, "shadow")
+        self.assertTrue(github_app_cli.build_config_from_env(env={**base_env, github_app_cli.ENV_PROFILE: "active_pr_ops"}).profile is PROFILE_ACTIVE_PR_OPS and github_app_cli.build_config_from_env(env=base_env).profile.name == "shadow")
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = github_app_cli.main(["profile-check", "--profile", "active_pr_ops", "--json"])
         self.assertEqual((rc, json.loads(buf.getvalue())["addendum"]["addendum_version"]), (0, DB_FREE_PR_OPS_ADDENDUM["addendum_version"]))
-
     def test_reconciler_wires_pr_ops_end_to_end_and_stays_read_only_on_active_shadow(self) -> None:
         srv = FakePrOpsServer("active_pr_ops")
         srv.set_pr("acme/widget", 10, head_sha=SHA_A, labels=("bug",), head_ref="feat/new-wiring", commits=1)
@@ -153,11 +131,10 @@ class PrOpsWiringTests(unittest.TestCase):
         self.assertEqual(labels(10), {"bug", "builder:antigravity", "codex-audit-done", "claude-audit-blocked"})
         srv.prs[("acme/widget", 10)]["head"]["sha"] = SHA_B
         srv.commits[("acme/widget", 10)] = [{"sha": SHA_B, "commit": {"message": "feat: sync\n\nCODE_MOWER_BUILDER:antigravity"}}]
-        srv.prs[("acme/widget", 10)]["labels"].append({"name": "gate:override"})
         sync_body = json.dumps({"action": "synchronize", "before": SHA_A, "pull_request": {"number": 10, "head": {"sha": SHA_B}}, "repository": {"id": 101, "full_name": "acme/widget"}}).encode("utf-8")
         wh_res = rec.handle_webhook({"X-GitHub-Delivery": "deliv-sync-1", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(sync_body, WEBHOOK_SECRET)}, sync_body)
-        self.assertEqual((wh_res.status, labels(10)), ("dispatched", {"bug", "gate:override", "builder:antigravity", "needs-codex-audit", "needs-claude-audit"}))
-        srv.statuses[("acme/widget", SHA_B)] = [{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:05:00Z"}]
+        self.assertEqual((wh_res.status, labels(10)), ("dispatched", {"bug", "builder:antigravity", "needs-codex-audit", "needs-claude-audit"}))
+        srv.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "failure", "created_at": "2026-12-15T10:00:00Z"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:05:00Z"}]
         rec.reconcile_pr("acme/widget", 10, source="poll")
         self.assertIn("codex-audit-done", labels(10))
         srv.prs[("acme/widget", 10)]["base"]["ref"] = "release/v2"
@@ -165,9 +142,8 @@ class PrOpsWiringTests(unittest.TestCase):
         edit_body = json.dumps({"action": "edited", "changes": {"base": {"ref": {"from": "main"}}}, "pull_request": {"number": 10, "head": {"sha": SHA_B}}, "repository": {"id": 101, "full_name": "acme/widget"}}).encode("utf-8")
         self.assertEqual(rec.handle_webhook({"X-GitHub-Delivery": "deliv-edit-1", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(edit_body, WEBHOOK_SECRET)}, edit_body).status, "dispatched")
         after_bc = rec.reconcile_pr("acme/widget", 10, source="poll")
-        self.assertEqual(labels(10), {"bug", "gate:override", "builder:antigravity", "needs-codex-audit", "needs-claude-audit"})
-        self.assertNotEqual(after_bc.verdict.state, "success")
-        srv.prs[("acme/widget", 10)]["labels"].append({"name": "codex-audit-done"})
+        self.assertEqual((labels(10), after_bc.verdict.state, "ci_failed" in after_bc.verdict.reasons), ({"bug", "builder:antigravity", "needs-codex-audit", "needs-claude-audit"}, "failure", True))
+        srv.prs[("acme/widget", 10)]["labels"].extend([{"name": "gate:override"}, {"name": "codex-audit-done"}])
         srv.prs[("acme/widget", 10)]["head"]["sha"] = SHA_C
         srv.commits[("acme/widget", 10)] = [{"sha": SHA_C, "commit": {"message": "feat: c\n\nCODE_MOWER_BUILDER:antigravity"}}]
         rec.reconcile_pr("acme/widget", 10, event_action="labeled", label_name="bug")
@@ -177,10 +153,22 @@ class PrOpsWiringTests(unittest.TestCase):
         self.assertEqual(rec.reconcile_pr("acme/widget", 10, source="poll").status, "error")
         srv.prs[("acme/widget", 10)]["commits"] = 2
         srv.commits[("acme/widget", 10)] = [{"sha": SHA_B, "commit": {"message": "a\n\nCODE_MOWER_BUILDER:codex"}}, {"sha": SHA_C, "commit": {"message": "b\n\nCODE_MOWER_BUILDER:claude"}}]
-        self.assertEqual(rec.reconcile_pr("acme/widget", 10, source="poll").verdict.state, "failure")
+        self.assertEqual((rec.reconcile_pr("acme/widget", 10, event_action="labeled", label_name="bug").verdict.state, rec.reconcile_pr("acme/widget", 10, source="poll").verdict.state), ("failure", "failure"))
+        srv.set_pr("acme/widget", 11, head_sha=SHA_C, labels=("builder:antigravity",), head_ref="antigravity/peer", commits=1)
+        srv.commits[("acme/widget", 11)] = [{"sha": SHA_C, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+        srv.statuses[("acme/widget", SHA_C)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}}]
+        self.assertEqual(rec.reconcile_pr("acme/widget", 11, source="poll").verdict.state, "failure")
         srv.prs[("acme/widget", 10)]["state"] = "closed"
         srv.fail_next = ("DELETE", "/labels/", 502)
         self.assertEqual((rec.reconcile_pr("acme/widget", 10, event_action="closed").status, rec.reconcile_pr("acme/widget", 10, event_action="closed").status, labels(10)), ("error", "pr_closed", {"bug", "gate:override", "builder:antigravity"}))
+        srv.set_pr("acme/widget", 12, head_sha=SHA_A, labels=("builder:claude",), head_ref="feat/handoff", commits=2)
+        srv.commits[("acme/widget", 12)] = [{"sha": SHA_B, "commit": {"message": "a\n\nCODE_MOWER_BUILDER:codex"}}, {"sha": SHA_A, "commit": {"message": "b\n\nCODE_MOWER_BUILDER:claude"}}]
+        ep = builder_lineage.Episode(1, "acme/widget", 12, "feat/handoff", "codex", "claude", SHA_B, SHA_A, "completed", "handoff")
+        srv.comments[("acme/widget", 12)] = [{"user": {"login": "repo-owner"}, "body": builder_lineage.render(builder_lineage.Chain.from_arrivals(builder_lineage.Target("acme/widget", 12, "feat/handoff", SHA_A), (ep,)))}]
+        srv.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}}]
+        rec_ho = Reconciler(_make_client(srv, profile_name="active_pr_ops"), fetch_files_metadata=False, trusted_audit_creators=("audit-bot[bot]",), owner_logins=("repo-owner",), repo_configs={"acme/widget": _sample_cfg()})
+        ho_res = rec_ho.reconcile_pr("acme/widget", 12, source="poll")
+        self.assertEqual((ho_res.verdict.state, "independent_review_required" in ho_res.verdict.reasons), ("pending", True))
         seen_tasks: list[ReconciliationTask] = []
         q = QueuedTaskDispatcher(lambda t: seen_tasks.append(t), max_workers=1)
         try:
@@ -193,10 +181,7 @@ class PrOpsWiringTests(unittest.TestCase):
             q.close(timeout=2.0)
         self.assertEqual((seen_tasks[0].event_action, seen_tasks[0].previous_head_sha, seen_tasks[0].label_name), ("synchronize", SHA_A, None))
         for prof in ("shadow", "active"):
-            s_ro = FakePrOpsServer(prof)
-            s_ro.set_pr("acme/widget", 20, head_sha=SHA_A, labels=("codex-audit-done",), head_ref="antigravity/no-ops")
+            s_ro = FakePrOpsServer(prof); s_ro.set_pr("acme/widget", 20, head_sha=SHA_A, labels=("codex-audit-done",), head_ref="antigravity/no-ops")  # noqa: E702
             r_ro = Reconciler(_make_client(s_ro, profile_name=prof), fetch_files_metadata=False, repo_configs={"acme/widget": _sample_cfg()})
-            self.assertIsNone(r_ro.reconcile_pr("acme/widget", 20, event_action="synchronize", previous_head_sha=SHA_C).pr_ops_plan)
-            self.assertEqual(([it["name"] for it in s_ro.prs[("acme/widget", 20)]["labels"]], any("/labels" in p or p.endswith("/commits") for _m, p, _b in s_ro.calls)), (["codex-audit-done"], False))
-if __name__ == "__main__":
-    unittest.main()
+            self.assertEqual((r_ro.reconcile_pr("acme/widget", 20, event_action="synchronize", previous_head_sha=SHA_C).pr_ops_plan, [it["name"] for it in s_ro.prs[("acme/widget", 20)]["labels"]], any("/labels" in p or p.endswith("/commits") for _m, p, _b in s_ro.calls)), (None, ["codex-audit-done"], False))
+if __name__ == "__main__": unittest.main()  # noqa: E701
