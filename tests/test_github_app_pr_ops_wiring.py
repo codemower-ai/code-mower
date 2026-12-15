@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
-import io, json, sys, unittest  # noqa: E401
+import io, json, sys, tempfile, threading, unittest  # noqa: E401
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -12,9 +12,10 @@ from code_mower import builder_lineage  # noqa: E402
 from code_mower.github_app import (  # noqa: E402
     DB_FREE_PR_OPS_ADDENDUM, GATE_STATUS_CONTEXT, GitHubAppClient, GitHubAppConfig, GitHubAppPrOpsClient,
     InstallationTokenProvider, PROFILE_ACTIVE_PR_OPS, PermissionProfileError, PrOpsClient, QueuedTaskDispatcher,
-    RawHttpResponse, Reconciler, ReconciliationTask, RepositoryAllowlist, cli as github_app_cli,
-    compute_webhook_signature, get_profile, parse_webhook_event,
+    RawHttpResponse, Reconciler, ReconciliationCheckpoint, ReconciliationTask, RepositoryAllowlist,
+    cli as github_app_cli, compute_webhook_signature, get_profile, parse_webhook_event, policy_parity,
 )
+from tests.test_github_app_policy_parity import _make_pub_comment  # noqa: E402
 from code_mower.p2_gate_bridge import P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX  # noqa: E402
 from code_mower.p2_graduation import P2_OWNER_CHECKIN_MARKER_PREFIX  # noqa: E402
 SHA_A, SHA_B, SHA_C, SCOPE_1, WEBHOOK_SECRET, DUMMY_PEM = "a" * 40, "b" * 40, "c" * 40, "bc=0 scope=1111111111111111", "test-pr-ops-webhook-secret", "dummy-pem"
@@ -37,7 +38,7 @@ def _checkin_body(sha: str = SHA_A) -> str:
 
 class FakePrOpsServer:
     def __init__(self, profile_name: str = "active_pr_ops") -> None:
-        self.profile, self.prs, self.commits, self.statuses, self.comments, self.timeline, self.calls, self.fail_next = get_profile(profile_name), {}, {}, {}, {}, {}, [], None
+        self.profile, self.prs, self.commits, self.files, self.runs, self.statuses, self.comments, self.timeline, self.calls, self.fail_next, self.on_call = get_profile(profile_name), {}, {}, {}, {}, {}, {}, {}, [], None, None
     def set_pr(self, repo: str, num: int, *, head_sha: str, labels: tuple[str, ...] = (), head_ref: str = "feat/demo", base_ref: str = "main", state: str = "open", commits: int = 0) -> None:
         slug, repo_obj = repo.lower(), {"id": 101, "full_name": repo.lower(), "default_branch": "main", "private": False}
         self.prs[(slug, num)] = {"number": num, "state": state, "draft": False, "commits": commits, "updated_at": "2026-12-15T12:00:00Z", "user": {"login": "dev-human"}, "labels": [{"name": lbl} for lbl in labels], "head": {"sha": head_sha, "ref": head_ref, "repo": repo_obj}, "base": {"ref": base_ref, "sha": "0" * 40, "repo": repo_obj}}
@@ -46,6 +47,8 @@ class FakePrOpsServer:
     def api_transport(self, method: str, url: str, _headers: dict[str, str], body: bytes | None, _timeout: float) -> RawHttpResponse:
         path, payload = url.split("https://api.github.com", 1)[-1].split("?", 1)[0], json.loads(body.decode("utf-8")) if body else None
         self.calls.append((method, path, payload))
+        if self.on_call is not None:
+            self.on_call(method, path, payload)
         if self.fail_next and self.fail_next[0] == method and self.fail_next[1] in path:
             st, self.fail_next = self.fail_next[2], None
             return _resp(st, {"message": "injected failure"})
@@ -53,7 +56,14 @@ class FakePrOpsServer:
         slug, tail = f"{parts[1]}/{parts[2]}".lower(), parts[3:]
         if method == "GET":
             if tail[0] == "pulls":
-                return _resp(200, [p for (s, _), p in self.prs.items() if s == slug and p["state"] == "open"] if len(tail) == 1 else (self.prs[(slug, int(tail[1]))] if len(tail) == 2 else self.commits.get((slug, int(tail[1])), [])))
+                if len(tail) == 1:
+                    return _resp(200, [p for (s, _), p in self.prs.items() if s == slug and p["state"] == "open"])
+                if len(tail) == 2:
+                    return _resp(200, self.prs[(slug, int(tail[1]))])
+                return _resp(200, self.files.get((slug, int(tail[1])), []) if tail[2] == "files" else self.commits.get((slug, int(tail[1])), []))
+            if tail[0] == "actions" and tail[1] == "runs":
+                run_obj = self.runs[int(tail[2])]
+                return _resp(200, {"jobs": run_obj.get("publication_jobs", [])} if len(tail) == 4 and tail[3] == "jobs" else run_obj)
             if tail[0] == "commits" and len(tail) == 3:
                 sha = tail[1].lower()
                 return _resp(200, {"total_count": 0, "check_runs": []} if tail[2] == "check-runs" else (list(reversed(self.statuses.get((slug, sha), []))) if tail[2] == "statuses" else [p for (s, _), p in self.prs.items() if s == slug and p["head"]["sha"] == sha]))
@@ -78,9 +88,9 @@ class FakePrOpsServer:
             pr["labels"] = [it for it in pr["labels"] if it["name"].lower() != target]
             return _resp(404, {"message": "not found"}) if len(pr["labels"]) == before else _resp(200, pr["labels"])
         return _resp(404, {"message": f"unhandled {method} {path}"})
-def _make_client(server: FakePrOpsServer, *, profile_name: str, repos: tuple[str, ...] = ("acme/widget",), repo_status_contexts: dict[str, str | None] | None = None) -> GitHubAppClient:
+def _make_client(server: FakePrOpsServer, *, profile_name: str, repos: tuple[str, ...] = ("acme/widget",), repo_status_contexts: dict[str, str | None] | None = None, actions_read_enabled: bool = False) -> GitHubAppClient:
     cfg = GitHubAppConfig(app_id="123", installation_id=456, private_key_pem=DUMMY_PEM, repository_allowlist=RepositoryAllowlist(repos), profile=get_profile(profile_name), app_slug="cm-gate")
-    return GitHubAppClient(InstallationTokenProvider(cfg, transport=server.auth_transport, signer=lambda _s: b"sig"), transport=server.api_transport, repo_status_contexts=repo_status_contexts)
+    return GitHubAppClient(InstallationTokenProvider(cfg, transport=server.auth_transport, signer=lambda _s: b"sig"), transport=server.api_transport, repo_status_contexts=repo_status_contexts, actions_read_enabled=actions_read_enabled)
 class PrOpsWiringTests(unittest.TestCase):
     def test_client_policy_enforces_active_pr_ops_and_managed_bounds(self) -> None:
         srv = FakePrOpsServer("active_pr_ops")
@@ -196,4 +206,91 @@ class PrOpsWiringTests(unittest.TestCase):
             s_ro = FakePrOpsServer(prof); s_ro.set_pr("acme/widget", 20, head_sha=SHA_A, labels=("codex-audit-done",), head_ref="antigravity/no-ops")  # noqa: E702
             r_ro = Reconciler(_make_client(s_ro, profile_name=prof), fetch_files_metadata=False, repo_configs={"acme/widget": _sample_cfg()})
             self.assertEqual((r_ro.reconcile_pr("acme/widget", 20, event_action="synchronize", previous_head_sha=SHA_C).pr_ops_plan, [it["name"] for it in s_ro.prs[("acme/widget", 20)]["labels"]], any("/labels" in p or p.endswith("/commits") for _m, p, _b in s_ro.calls)), (None, ["codex-audit-done"], False))
+
+    def test_pr_ops_wiring_hardening_regressions(self) -> None:
+        fixed_now = datetime(2026, 12, 15, 10, 20, tzinfo=timezone.utc).timestamp()
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_path = Path(td) / "ckpt.json"
+            srv = FakePrOpsServer("active_pr_ops")
+            # 1. Missing repo_cfg fails closed (never publishes success).
+            srv.set_pr("acme/widget", 30, head_sha=SHA_A, labels=("builder:antigravity",), commits=1)
+            srv.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}}]
+            rec_nocfg = Reconciler(_make_client(srv, profile_name="active_pr_ops"), fetch_files_metadata=False, trusted_audit_creators=("audit-bot[bot]",))
+            nocfg_res = rec_nocfg.reconcile_pr("acme/widget", 30, source="poll")
+            self.assertEqual((nocfg_res.verdict.state, "pr_ops_config_missing" in nocfg_res.verdict.reasons), ("pending", True))
+            # 2. Duplicate/missing commit SHAs fail closed.
+            rec = Reconciler(_make_client(srv, profile_name="active_pr_ops"), fetch_files_metadata=False, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, checkpoint=ReconciliationCheckpoint.load(ckpt_path), clock=lambda: fixed_now)
+            srv.prs[("acme/widget", 30)]["commits"] = 2
+            srv.commits[("acme/widget", 30)] = [{"sha": SHA_A, "commit": {"message": "a\n\nCODE_MOWER_BUILDER:antigravity"}}, {"sha": SHA_A, "commit": {"message": "b\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            self.assertEqual(rec.reconcile_pr("acme/widget", 30, source="poll").status, "error")
+            # 3 & 4. Skipped label event and shared-head peer enforce all configured audit lanes.
+            srv.prs[("acme/widget", 30)]["commits"] = 1
+            srv.commits[("acme/widget", 30)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            skip_res = rec.reconcile_pr("acme/widget", 30, event_action="labeled", label_name="bug")
+            self.assertEqual((skip_res.verdict.state, "audit_pending" in skip_res.verdict.reasons), ("pending", True))
+            srv.prs[("acme/widget", 30)]["labels"] = [{"name": "builder:codex"}]
+            srv.commits[("acme/widget", 30)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:codex"}}]
+            srv.set_pr("acme/widget", 31, head_sha=SHA_A, labels=("builder:antigravity",), commits=1)
+            srv.commits[("acme/widget", 31)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}}]
+            peer_req = rec.reconcile_pr("acme/widget", 30, source="poll")
+            self.assertEqual((peer_req.verdict.state, "audit_pending" in peer_req.verdict.reasons), ("pending", True))
+            srv.prs[("acme/widget", 30)]["labels"] = [{"name": "builder:antigravity"}]
+            srv.commits[("acme/widget", 30)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv.prs[("acme/widget", 31)]["state"] = "closed"
+            # 5. Checkpoint restart preserves base-change audit floor.
+            srv.timeline[("acme/widget", 30)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:00:00Z"}]
+            srv.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:05:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:05:00Z"}]
+            rec.reconcile_pr("acme/widget", 30, event_action="edited", previous_base_ref="main", base_ref_changed=True)
+            rec_restarted = Reconciler(_make_client(srv, profile_name="active_pr_ops"), fetch_files_metadata=False, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, checkpoint=ReconciliationCheckpoint.load(ckpt_path), clock=lambda: fixed_now)
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "pending")
+            # 6. Post-PR-ops metadata drift forces retry before publishing gate status.
+            srv.prs[("acme/widget", 30)]["labels"] = [{"name": "builder:antigravity"}]
+            drifted = [False]
+            def _inject_drift(m: str, p: str, _pl: Any) -> None:
+                if not drifted[0] and m == "GET" and p.endswith("/pulls/30/commits"):
+                    drifted[0] = True; srv.prs[("acme/widget", 30)]["draft"] = True  # noqa: E702
+            srv.on_call = _inject_drift
+            drift_res = rec_restarted.reconcile_pr("acme/widget", 30, source="poll")
+            srv.on_call = None
+            self.assertEqual((drifted[0], drift_res.verdict.state, "pr_draft" in drift_res.verdict.reasons), (True, "pending", True))
+            # 7. Concurrent coalescing preserves incoming webhook base-change transition.
+            srv.prs[("acme/widget", 30)]["draft"] = False
+            srv.prs[("acme/widget", 30)]["head"]["sha"] = SHA_B
+            srv.commits[("acme/widget", 30)] = [{"sha": SHA_B, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}]
+            entered, release = threading.Event(), threading.Event()
+            def _pause_once(m: str, p: str, _pl: Any) -> None:
+                if not entered.is_set() and m == "GET" and p.endswith("/pulls/30/commits"):
+                    entered.set(); release.wait(2.0)  # noqa: E702
+            srv.on_call = _pause_once
+            out_a: list[Any] = []
+            t_a = threading.Thread(target=lambda: out_a.append(rec_restarted.reconcile_pr("acme/widget", 30, source="poll")))
+            t_a.start()
+            self.assertTrue(entered.wait(2.0))
+            out_b: list[Any] = []
+            t_b = threading.Thread(target=lambda: out_b.append(rec_restarted.reconcile_pr("acme/widget", 30, event_action="edited", previous_base_ref="main", base_ref_changed=True)))
+            t_b.start()
+            threading.Event().wait(0.05)
+            release.set()
+            t_a.join(3.0); t_b.join(3.0)  # noqa: E702
+            srv.on_call = None
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "pending")
+            # 8. P2 owner check-in comment and hold labels are requested on protected-path P2 cap.
+            srv_p2 = FakePrOpsServer("active_pr_ops")
+            srv_p2.set_pr("acme/widget", 40, head_sha=SHA_A, labels=("builder:antigravity", "needs-codex-audit", "needs-claude-audit"), commits=1)
+            srv_p2.prs[("acme/widget", 40)]["changed_files"] = 1
+            srv_p2.commits[("acme/widget", 40)] = [{"sha": SHA_A, "commit": {"message": "wf\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_p2.files[("acme/widget", 40)] = [{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 1, "deletions": 0}]
+            srv_p2.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}]
+            c_pass, r_pass, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=40, head_sha=SHA_A, lane="codex", verdict="PASS", run_id=801, comment_id=502, created_at=1797369301)
+            c_blk, r_blk, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=40, head_sha=SHA_A, lane="claude", verdict="BLOCKED", run_id=800, comment_id=501, created_at=1797369300, findings=[{"finding_id": "claude:11111111111111111111", "severity": "P2", "file": ".github/workflows/ci.yml", "line": 1, "title": "minor"}])
+            srv_p2.comments[("acme/widget", 40)], srv_p2.runs[800], srv_p2.runs[801] = [c_blk, c_pass], r_blk, r_pass
+            p2_cfg = {**_sample_cfg(), "audit": {"p2_round_limit": 1, "protected_paths": [".github/workflows/"]}}
+            p2_pol = policy_parity.RepoPolicy(p2_round_limit=1, protected_paths=(".github/workflows/",), from_default_branch_config=True)
+            rec_p2 = Reconciler(_make_client(srv_p2, profile_name="active_pr_ops", actions_read_enabled=True), fetch_files_metadata=True, trusted_audit_creators=("audit-bot[bot]",), repo_policies={"acme/widget": p2_pol}, repo_configs={"acme/widget": p2_cfg}, clock=lambda: fixed_now)
+            p2_res = rec_p2.reconcile_pr("acme/widget", 40, source="poll")
+            p2_lbls = {it["name"] for it in srv_p2.prs[("acme/widget", 40)]["labels"]}
+            p2_res2 = rec_p2.reconcile_pr("acme/widget", 40, source="poll")
+            self.assertEqual((p2_res.verdict.state, "owner_hold_label" in p2_res.verdict.reasons, p2_res.pr_ops_plan.p2_checkin_comment is not None, {"needs-owner", "owner-decision"}.issubset(p2_lbls), p2_res2.pr_ops_plan.p2_checkin_comment is None), ("pending", True, True, True, True))
 if __name__ == "__main__": unittest.main()  # noqa: E701
