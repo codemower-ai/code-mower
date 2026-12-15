@@ -39,7 +39,7 @@ CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "C
 STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json", "src/lib/release-facts.generated.js")
 MAX_CLOSED_PR_PAGES = MAX_API_PAGES
 _JS_TRACKED_KEYS = frozenset({"CODE_MOWER_CLIENT_VERSION", "CODE_MOWER_CLIENT_RELEASE_TAG", "CODE_MOWER_CLIENT_PACKAGE_SPEC"})
-_JS_PKG_SPEC_RE = re.compile(r"^[ \t]*code[-_]mower(?:\[[A-Za-z0-9._,-]+\])?[ \t]*==[ \t]*(\S+)[ \t]*\Z", re.IGNORECASE)
+_JS_PKG_SPEC_RE = re.compile(r"^[ \t]*code[-_]mower(?:\[[ \t]*[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:[ \t]*,[ \t]*[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)*[ \t]*\])?[ \t]*==[ \t]*(\S+)[ \t]*\Z", re.IGNORECASE)
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
 _WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)['"]?uses['"]?\s*:\s*(?P<q>['"]?)(?i:codemower-ai/code-mower)/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
 _RUNTIME_REF_RE = re.compile(r"""(?m)(?:^\s*|[{,]\s*)['"]?runtime_ref['"]?\s*:\s*(?P<q>['"]?)(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
@@ -301,29 +301,39 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
     return None if tpl_braces else tokens
 
 
+def _is_js_compound_assign(tokens: list[tuple[str, str]], pos: int) -> bool:
+    if pos >= (n := len(tokens)): return False  # noqa: E701
+    return tokens[pos][0] == "postfix" or (tokens[pos][0] == "op" and ((pos + 1 < n and tokens[pos + 1] == ("punct", "=") and tokens[pos][1] not in {"!", "<", ">"}) or (pos + 2 < n and tokens[pos + 1] == tokens[pos] and tokens[pos + 2] == ("punct", "="))))
+
+
 def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str, str]], str | None]:
     if (tokens := _tokenize_js(rf_text)) is None:
         return [], "unterminated or unsupported JS syntax"
     items, parsed_keys, shorthand_keys, n = [], set(), set(), len(tokens)
+    from_brace, in_from = [False] * n, False
+    for k in range(n - 1, -1, -1):
+        if tokens[k][1] == "}": in_from = k + 1 < n and tokens[k + 1] == ("ident", "from")  # noqa: E701
+        elif tokens[k] in {("punct", "{"), ("punct", ";")}: in_from = False  # noqa: E701
+        from_brace[k] = in_from
     for i, (kind, raw_tok) in enumerate(tokens):
         prev, nxt = (tokens[i - 1] if i > 0 else ("", "")), (tokens[i + 1] if i + 1 < n else ("", ""))
         if kind in {"ident", "prop"} and raw_tok in _JS_TRACKED_KEYS:
-            if prev == ("ident", "as"): return [], f"unparsed {raw_tok} declaration"  # noqa: E701
+            if prev in {("ident", "as"), ("op", "++"), ("op", "--")} or _is_js_compound_assign(tokens, i + 1): return [], f"unparsed {raw_tok} declaration"  # noqa: E701
             key, is_decl_kw, j = raw_tok, prev in {("ident", "const"), ("ident", "let"), ("ident", "var")}, i + 1
             is_assign = nxt == ("punct", "=") and (i + 2 >= n or tokens[i + 2] != ("punct", "="))
             if not (is_decl_kw or is_assign or (nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")})):
                 if prev in {("punct", "{"), ("punct", ",")} and nxt in {("punct", "}"), ("block_rbrace", "}"), ("punct", ",")}:
-                    k = i + 1
-                    while k < n and tokens[k] not in {("punct", "}"), ("block_rbrace", "}"), ("punct", ";")}: k += 1  # noqa: E701
-                    if k + 1 < n and tokens[k][1] == "}" and tokens[k + 1] == ("ident", "from"): return [], f"unparsed {raw_tok} declaration"  # noqa: E701
+                    if from_brace[i]: return [], f"unparsed {raw_tok} declaration"  # noqa: E701
                     shorthand_keys.add(raw_tok)
                 continue
         elif kind in {"string", "template"} and (inner := raw_tok[1:-1]) in _JS_TRACKED_KEYS:
-            if kind == "string" and prev == ("ident", "as"): return [], f"unparsed {inner} declaration"  # noqa: E701
+            if kind == "string" and (prev == ("ident", "as") or (from_brace[i] and prev in {("punct", "{"), ("punct", ",")} and nxt in {("punct", "}"), ("block_rbrace", "}"), ("punct", ",")})): return [], f"unparsed {inner} declaration"  # noqa: E701
             if nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")}:
                 key, is_decl_kw, j = inner, False, i + 1
-            elif prev == ("punct", "[") and nxt == ("punct", "]") and i + 2 < n and (tokens[i + 2] == ("punct", ":") or (tokens[i + 2] == ("punct", "=") and (i + 3 >= n or tokens[i + 3] != ("punct", "=")))):
-                key, is_decl_kw, j = inner, False, i + 2
+            elif prev == ("punct", "[") and nxt == ("punct", "]") and i + 2 < n:
+                if _is_js_compound_assign(tokens, i + 2): return [], f"unparsed {inner} declaration"  # noqa: E701
+                if tokens[i + 2] == ("punct", ":") or (tokens[i + 2] == ("punct", "=") and (i + 3 >= n or tokens[i + 3] != ("punct", "="))): key, is_decl_kw, j = inner, False, i + 2  # noqa: E701
+                else: continue  # noqa: E701
             else: continue  # noqa: E701
         else: continue  # noqa: E701
         if is_decl_kw and j < n and tokens[j] == ("punct", ":"):

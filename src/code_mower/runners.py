@@ -913,12 +913,18 @@ def _normalize_sync_env_value(key: str, raw: str, *, runners_root_real: Path) ->
         if not ok_v_dir or not safe_v: return None  # noqa: E701
         try: ok_v, py_bin, _ = _validate_venv_dir(Path(safe_v))  # noqa: E701
         except (RunnerError, OSError): return None  # noqa: E701
-        if not ok_v or py_bin is None or py_bin.name != "python" or not _resolve_safe_sync_dir(str(Path(safe_v) / "bin"), runners_root_real=runners_root_real)[0] or not _resolve_safe_sync_dir(str(Path(os.path.realpath(str(py_bin))).parent), runners_root_real=runners_root_real)[0]: return None  # noqa: E701
-        if os.name == "posix":
-            euid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
-            try: pst = os.stat(py_bin)  # noqa: E701
+        if not ok_v or py_bin is None or py_bin.name != "python": return None  # noqa: E701
+        euid, cur = (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) if os.name == "posix" else 0, py_bin
+        for _ in range(41):
+            if not _resolve_safe_sync_dir(str(cur.parent), runners_root_real=runners_root_real)[0]: return None  # noqa: E701
+            try: lst = os.lstat(cur)  # noqa: E701
             except OSError: return None  # noqa: E701
-            if pst.st_uid not in {0, euid} or (pst.st_mode & stat.S_IWOTH) or ((pst.st_mode & stat.S_IWGRP) and pst.st_gid != 0): return None  # noqa: E701
+            is_lnk = stat.S_ISLNK(lst.st_mode)
+            if os.name == "posix" and (lst.st_uid not in {0, euid} or (not is_lnk and ((lst.st_mode & stat.S_IWOTH) or ((lst.st_mode & stat.S_IWGRP) and lst.st_gid != 0)))): return None  # noqa: E701
+            if not is_lnk: break  # noqa: E701
+            try: cur = Path(os.path.normpath(str(Path(os.path.realpath(str(cur.parent))) / os.readlink(cur))))  # noqa: E701
+            except OSError: return None  # noqa: E701
+        else: return None  # noqa: E701
         return safe_v
     if _SYNC_ENV_HOST_PREFIX_RE.fullmatch(key):
         num = val[1:-1].strip() if (len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}) else val

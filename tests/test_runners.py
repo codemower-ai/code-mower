@@ -466,10 +466,11 @@ class RunnersTests(unittest.TestCase):
             (path_ovr_dir / "config.sh").write_text("#!/bin/sh\n", encoding="utf-8")
             ovr_res = runners.run_runners_add(repo="owner/demo", name="d-path-ovr", home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: (None if ("--version" in argv or argv[0] == "gh") else (path_ovr_dir / ".env").write_text(f"PATH={tool_bin}:/bin\n", encoding="utf-8"), subprocess.CompletedProcess(argv, 0, "code-mower 1.15.0\n" if "--version" in argv else (json.dumps({"token": "tok-456"}) if argv[0] == "gh" else "ok\n"), ""))[1])
             self.assertTrue(f"PATH={tool_bin}:/bin\n" in (path_ovr_dir / ".env").read_text(encoding="utf-8") and "PATH" not in ovr_res["synced_env_keys"])
-            (py3_only := home / "py3-only-venv/bin").mkdir(parents=True)
-            (py3_only.parent / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            (py3_only := home / "py3-only-venv/bin").mkdir(parents=True); (py3_only.parent / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")  # noqa: E702
             (py3_only / "python3").write_text("", encoding="utf-8"); os.chmod(py3_only / "python3", 0o755)  # noqa: E702
-            self.assertEqual([runners._normalize_sync_env_value(k, v, runners_root_real=home / "code-mower-audit-runners") for k, v in (("PATH", f"{world_bin}:/usr/bin"), ("CLAUDE_AUDIT_MAX_DIFF_BYTES", "250000.5"), ("LANE_CODEX_EXTRA_FLAGS", "--header X-Key:secret"), ("CODEX_AUDIT_VENV_PATH", str(py3_only.parent)))], [None] * 4)
+            (hop_venv := home / "hop-venv/bin").mkdir(parents=True); (hop_venv.parent / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")  # noqa: E702
+            os.symlink(review_venv / "bin/python", world_bin / "py-hop"); os.symlink(world_bin / "py-hop", hop_venv / "python")  # noqa: E702
+            self.assertEqual([runners._normalize_sync_env_value(k, v, runners_root_real=home / "code-mower-audit-runners") for k, v in (("PATH", f"{world_bin}:/usr/bin"), ("CLAUDE_AUDIT_MAX_DIFF_BYTES", "250000.5"), ("LANE_CODEX_EXTRA_FLAGS", "--header X-Key:secret"), ("CODEX_AUDIT_VENV_PATH", str(py3_only.parent)), ("CODEX_AUDIT_VENV_PATH", str(hop_venv.parent)))], [None] * 5)
             with mock.patch.object(runners, "_lstat", side_effect=runners.RunnerError("cannot inspect")):
                 self.assertEqual(runners._select_sibling_sync_env([{"name": "b-healthy", "directory": str(good_sib), "configured": True, "python_path": str(venv / "bin/python"), "venv_path": str(venv), "repo": "owner/demo", "github_host": "github.com"}], target_repo="owner/demo", target_dir_real=str(target_dir), resolved_venv=venv, home=home, runners_dir=home / "code-mower-audit-runners"), (None, {}))
             # Unrelated service, different venv, different GitHub host, or different owner/org never syncs; cross-repo same owner omits LANE_*_EXTRA_FLAGS
