@@ -950,7 +950,7 @@ def _select_sibling_sync_env(runners_list: Sequence[Mapping[str, Any]], *, targe
     for r in runners_list:
         try:
             r_dir = r.get("directory")
-            if not isinstance(r_dir, str) or not r_dir or (r_real := os.path.realpath(r_dir)) == target_dir_real or Path(r_real).parent != root_real or not _is_code_mower_runner(r, home=home, runners_dir=runners_dir): continue  # noqa: E701
+            if not isinstance(r_dir, str) or not r_dir or not _lstat(Path(r_dir), "dir") or not _lstat(Path(r_dir) / ".runner", "reg") or (r_real := os.path.realpath(r_dir)) == target_dir_real or Path(r_real).parent != root_real or not _is_code_mower_runner(r, home=home, runners_dir=runners_dir): continue  # noqa: E701
             if not r.get("configured") or not r.get("python_path") or not r.get("venv_path") or os.path.realpath(str(r["venv_path"])) != venv_real or r.get("env_read_error") or r.get("invalid_code_mower_python") or r.get("missing_required_env") or r.get("session_create"): continue  # noqa: E701
             sib_repo, sib_host = str(r.get("repo") or "").strip().lower(), str(r.get("github_host") or "").strip().lower()
             sib_owner = sib_repo.split("/", 1)[0] if sib_repo else ""
@@ -1090,7 +1090,9 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
             existing_keys.add(k)
         kept.append(ln)
     req_defaults = [f"{k}={v}" for k, v in _default_required_env(env_map).items() if k not in present_req]
-    actual_sync_from, actual_sync_env = _select_sibling_sync_env(discovered_all, target_repo=valid_repo, target_dir_real=runner_dir_real, resolved_venv=resolved_venv, home=base_home, runners_dir=root_dir, exclude_keys=existing_keys | target_pre_keys)
+    try: live_siblings = _discover_local_runners(home=base_home, runners_dir=root_dir)[0]  # noqa: E701
+    except (RunnerError, OSError): live_siblings = []  # noqa: E701
+    actual_sync_from, actual_sync_env = _select_sibling_sync_env(live_siblings, target_repo=valid_repo, target_dir_real=runner_dir_real, resolved_venv=resolved_venv, home=base_home, runners_dir=root_dir, exclude_keys=existing_keys | target_pre_keys)
     actual_sync_keys = sorted(actual_sync_env)
     synced_lines = [f"{k}={actual_sync_env[k]}" for k in actual_sync_keys]
     _atomic_write(env_path, ("\n".join([*kept, *req_defaults, *synced_lines, f"{RUNNER_PYTHON_ENV_KEY}={venv_python}", f"CODE_MOWER_RUNNER_LABELS={labels_csv}"]) + "\n").encode("utf-8"), 0o600)

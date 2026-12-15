@@ -301,7 +301,7 @@ def build_update_command(
     if info.method in {"uv", "pipx"}:
         if not resolve(info.method):
             raise SelfUpdateError(f"`{info.method}` executable not found on PATH")
-        meta_file = venv_root / ("uv-receipt.toml" if info.method == "uv" else "pipx_metadata.json")
+        meta_file, pipx_backend = venv_root / ("uv-receipt.toml" if info.method == "uv" else "pipx_metadata.json"), None
         if meta_file.is_file():
             if not _tool_owned(info.method, venv_root):
                 raise SelfUpdateError(f"cannot self-update: {info.method} environment is not owned by code-mower")
@@ -323,6 +323,10 @@ def build_update_command(
                     raise SelfUpdateError("cannot self-update: pipx package is pinned; unpin or upgrade manually with pipx")
                 custom_pip_args = _nonempty_pipx_args(main_pkg.get("pip_args"))
                 custom_venv_args = [arg for arg in _nonempty_pipx_args(tool.get("venv_args")) if arg not in _PIPX_BENIGN_VENV_ARGS]
+                if (raw_backend := tool.get("backend")) is not None:
+                    if not isinstance(raw_backend, str) or raw_backend not in {"pip", "uv"}:
+                        raise SelfUpdateError("cannot self-update: pipx environment uses unsupported backend; upgrade manually with pipx")
+                    pipx_backend = raw_backend
                 if custom_pip_args or main_pkg.get("include_dependencies") or custom_venv_args:
                     raise SelfUpdateError("cannot self-update: pipx environment has custom install settings (--pip-args / --include-deps / --venv-args) that `pipx install --force` would drop; upgrade manually with pipx")
                 pkg_or_url = main_pkg.get("package_or_url")
@@ -342,7 +346,7 @@ def build_update_command(
         if info.method == "uv":
             return ["uv", "tool", "install", "--python", _tool_python(info, which=resolve), "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
         suffix = _detect_pipx_suffix(info)
-        return ["pipx", "install", *(["--global"] if _detect_pipx_is_global(info, run=runner, env=env_map) else []), "--force", "--python", _tool_python(info, which=resolve), *([f"--suffix={suffix}"] if suffix else []), spec]
+        return ["pipx", "install", *(["--global"] if _detect_pipx_is_global(info, run=runner, env=env_map) else []), *(["--backend", pipx_backend] if pipx_backend else []), "--force", "--python", _tool_python(info, which=resolve), *([f"--suffix={suffix}"] if suffix else []), spec]
     if info.method == "pip":
         is_user = os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())
         return [info.executable, "-m", "pip", "install", *(["--user"] if is_user else []), "--upgrade", spec]
