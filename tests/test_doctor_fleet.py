@@ -12,7 +12,7 @@ from pathlib import Path
 import stat
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib import error as url_error, parse as url_parse
 
 from code_mower import cli, doctor, doctor_fleet
@@ -33,7 +33,7 @@ class FakeFleetEnv:
         self.repos[slug] = {"default_branch": default_branch, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "forks_count": forks_count, "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "secrets": ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"] if secrets is None else secrets, "org_secrets": (404, "HTTP 404") if org_secrets is None else org_secrets, "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": list(closed_prs or []), "compares": dict(compares or {}), "protection": protection if protection is not None else {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}, "rules": [] if rules is None else rules}
     def prune_branch(self, repo: str, branch: str, expected_sha: str, _timeout: float, gh_host: str) -> str | None:
         return err if (err := self.prune_errors.get((repo, branch))) else (self.pruned.append((repo, branch, expected_sha, gh_host)) or None)
-    def gh_api(self, endpoint: str, *, method: str = "GET", _timeout: float = 5.0, body=None, **_kw):
+    def gh_api(self, endpoint: str, *, method: str = "GET", timeout: float, body=None, **_kw):
         self.calls.append((method, endpoint))
         if method != "GET":
             self.mutations.append((method, endpoint, body))
@@ -172,6 +172,61 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual((doctor.main(["--fleet", "--json"]), doctor.main(["--fleet", "--strict", "--json"])), (0, 1))
         self.assertIn('"mode": "doctor-fleet"', buf.getvalue())
 
+    def test_default_gh_api_subprocess_timeout(self) -> None:
+        self.assertEqual((doctor_fleet.DEFAULT_TIMEOUT, doctor_fleet.MAX_TIMEOUT), (15.0, 60.0))
+        with patch.object(doctor_fleet.shutil, "which", return_value="gh"), patch.object(doctor_fleet.subprocess, "run") as run:
+            run.return_value = Mock(returncode=0, stdout="{}")
+            doctor_fleet._default_gh_api("repos/owner/repo")
+            doctor_fleet._default_gh_api("repos/owner/repo", timeout=7.5)
+            self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [15.0, 7.5])
+
+    def test_fleet_timeout_reaches_closed_pr_pages_and_compares(self) -> None:
+        env = FakeFleetEnv()
+        head = {"ref": "topic", "sha": SHA_OLD, "repo": {"full_name": "owner/repo"}}
+        merged = {"merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": SHA_MERGE, "base": {"ref": "main"}, "head": head}
+        env.add_repo("owner/repo", branches=[{"name": "topic", "commit": {"sha": SHA_OLD}}], closed_prs=[{}] * 499 + [merged])
+        for kwargs, expected in (({}, 15.0), ({"timeout": 7.5}, 7.5)):
+            with self.subTest(timeout=expected), tempfile.TemporaryDirectory() as home:
+                api = Mock(wraps=env.gh_api)
+                doctor_fleet.run_fleet_doctor(
+                    fleet_repos=["owner/repo"], target_version="1.14.0", gh_api=api,
+                    rules_check_fn=_OK_RULES, env={}, home=Path(home), **kwargs,
+                )
+                endpoints = [call.args[0] for call in api.call_args_list]
+                self.assertEqual(sum("/pulls?state=closed" in ep for ep in endpoints), 5)
+                self.assertIn(f"repos/owner/repo/compare/main...{SHA_OLD}", endpoints)
+                self.assertIn(f"repos/owner/repo/compare/main...{SHA_MERGE}", endpoints)
+                self.assertEqual({call.kwargs["timeout"] for call in api.call_args_list}, {expected})
+
+    def test_fleet_timeout_cli_and_upgrade(self) -> None:
+        env = FakeFleetEnv()
+        env.add_repo("owner/repo")
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(doctor_fleet, "_load_fleet_config", return_value=({}, None)),
+            patch.object(doctor_fleet.agent_sync_rules, "run_sync_rules", return_value=_OK_RULES()),
+            patch.object(doctor_fleet, "_default_gh_api", wraps=env.gh_api) as api,
+            redirect_stdout(io.StringIO()),
+        ):
+            doctor_fleet.run_fleet_upgrade(fleet_repos=["owner/repo"])
+            self.assertEqual({call.kwargs["timeout"] for call in api.call_args_list}, {15.0})
+            for flags, expected in (([], 15.0), (["--timeout", "7.5"], 7.5), (["--http-timeout", "60"], 60.0)):
+                with self.subTest(flags=flags):
+                    args = [*flags, "--fleet-repos", "owner/repo"]
+                    api.reset_mock()
+                    self.assertEqual(doctor_fleet.main([*args, "--target-version", "1.14.0"]), 0)
+                    self.assertEqual({call.kwargs["timeout"] for call in api.call_args_list}, {expected})
+                    api.reset_mock()
+                    self.assertEqual(doctor_fleet.main_fleet(["upgrade", *args]), 0)
+                    self.assertEqual({call.kwargs["timeout"] for call in api.call_args_list}, {expected})
+
+    def test_fleet_timeout_bounds(self) -> None:
+        for timeout in (0, -1, 61):
+            with self.subTest(timeout=timeout), redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "--timeout"):
+                    doctor_fleet.run_fleet_doctor(timeout=timeout, offline=True)
+                self.assertNotEqual(doctor_fleet.main(["--timeout", str(timeout), "--offline", "--json"]), 0)
+
     def test_js_release_facts_and_bounded_closed_pr_orphan_scan(self) -> None:
         env = FakeFleetEnv(latest_ver="1.15.0")
         js_aligned = (
@@ -242,6 +297,66 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual((cm[f"fleet.credentials.{slug}"].status, cm[f"fleet.credentials.{slug}"].detail["mode"]), (st, mode), slug)
         raw_json = json.dumps(rep.as_dict())
         self.assertTrue("UNRELATED_SECRET" not in raw_json and "OTHER_SECRET" not in raw_json)
+
+    def test_personal_repo_organization_secrets_unavailable(self) -> None:
+        app = ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"]
+        for secrets, legacy, status, mode in (
+            ([], False, STATUS_FAIL, "none"),
+            (app[:1], False, STATUS_FAIL, "partial_github_app"),
+            (["DISPATCH_TOKEN"], False, STATUS_PASS, "dispatch_token_pat"),
+            (app, False, STATUS_PASS, "github_app"),
+            (app, True, STATUS_FAIL, "incompatible_legacy_labeler"),
+        ):
+            with self.subTest(mode=mode):
+                env = FakeFleetEnv()
+                env.add_repo("owner/repo", secrets=secrets, org_secrets=(422, "HTTP 422"))
+                check = doctor_fleet._check_repo_credentials(env.gh_api, "owner/repo", timeout=15.0, legacy_pat_labeler=legacy)
+                self.assertEqual((check.status, check.detail["mode"]), (status, mode))
+
+    def test_only_org_secrets_allow_missing_first_page(self) -> None:
+        for status, error in ((422, "Unprocessable Entity"), (None, "HTTP 422"), (None, "HTTP 404")):
+            with self.subTest(error=error):
+                failure = (None, status, error)
+                api = Mock(side_effect=[failure, ({"secrets": []}, 200, None), failure])
+                repo = doctor_fleet._check_repo_credentials(api, "owner/repo", timeout=15.0)
+                org = doctor_fleet._check_repo_credentials(api, "owner/repo", timeout=15.0)
+                self.assertEqual((repo.status, repo.detail["mode"]), (STATUS_WARN, "unreadable"))
+                self.assertEqual((org.status, org.detail["mode"]), (STATUS_FAIL, "none"))
+
+    def test_org_secret_errors_are_unreadable(self) -> None:
+        for status, error in (
+            (403, "HTTP 403"), (500, "HTTP 500"), (None, "TimeoutExpired"),
+            (None, "HTTP 4220"), (None, "HTTP 4040"),
+        ):
+            with self.subTest(error=error):
+                api = Mock(side_effect=[({"secrets": []}, 200, None), (None, status, error)])
+                check = doctor_fleet._check_repo_credentials(api, "owner/repo", timeout=15.0)
+                self.assertEqual((check.status, check.detail["mode"]), (STATUS_WARN, "unreadable"))
+
+    def test_org_secret_403_preserves_repo_credential_readiness(self) -> None:
+        app = ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"]
+        for secrets, legacy, status, mode in (
+            (app, False, STATUS_PASS, "github_app"),
+            (["DISPATCH_TOKEN"], False, STATUS_PASS, "dispatch_token_pat"),
+            (app, True, STATUS_WARN, "unreadable"),
+            (["CODE_MOWER_APP_ID", "DISPATCH_TOKEN"], False, STATUS_WARN, "unreadable"),
+        ):
+            with self.subTest(secrets=secrets, legacy=legacy):
+                env = FakeFleetEnv()
+                env.add_repo("owner/repo", secrets=secrets, org_secrets=(403, "HTTP 403"))
+                check = doctor_fleet._check_repo_credentials(env.gh_api, "owner/repo", timeout=15.0, legacy_pat_labeler=legacy)
+                self.assertEqual((check.status, check.detail["mode"]), (status, mode))
+
+    def test_org_secret_errors_after_first_page_are_unreadable(self) -> None:
+        for status in (404, 422, 500):
+            with self.subTest(status=status):
+                api = Mock(side_effect=[
+                    ({"secrets": []}, 200, None),
+                    ({"secrets": [{}] * 100}, 200, None),
+                    (None, status, f"HTTP {status}"),
+                ])
+                check = doctor_fleet._check_repo_credentials(api, "owner/repo", timeout=15.0)
+                self.assertEqual((check.status, check.detail["mode"]), (STATUS_WARN, "unreadable"))
 
     def test_fix_orphans_alias_and_fleet_init_config_zero_flag_dx(self) -> None:
         env = FakeFleetEnv()
