@@ -158,7 +158,7 @@ class PolicyParityTests(unittest.TestCase):
             self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.state, "success")
         server.set_checks("acme/widget", head, [_hk_chk("gate / publish Code Mower gate status", 901, 9010, "success")])
         self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.reasons, ("ci_missing",))
-        for bad_chk in (_hk_chk("label", 905, 9050), _hk_chk("gate / publish Code Mower gate status", 906, 9060), _hk_chk("gate / publish Code Mower gate status", 907, 9070), _hk_chk("gate / publish Code Mower gate status", 908, 9080), _hk_chk("gate / publish Code Mower gate status", 909, 9090), _hk_chk("gate / publish Code Mower gate status", 901, 9999)):
+        for bad_chk in (_hk_chk("label", 901, 9010), _hk_chk("label", 903, 9030), _hk_chk("label", 905, 9050), _hk_chk("gate / publish Code Mower gate status", 906, 9060), _hk_chk("gate / publish Code Mower gate status", 907, 9070), _hk_chk("gate / publish Code Mower gate status", 908, 9080), _hk_chk("gate / publish Code Mower gate status", 909, 9090), _hk_chk("gate / publish Code Mower gate status", 901, 9999)):
             server.set_checks("acme/widget", head, [CI_OK, bad_chk])
             self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.reasons, ("ci_failed",))
         # Retargeted PR (pre-base-change run), missing head.repo, and shared-HEAD sibling PR all fail closed.
@@ -254,6 +254,8 @@ class PolicyParityTests(unittest.TestCase):
             self.assertTrue(any(e["event"] == "github_app_poll_sweep" and e["outcome"] == "ok" and e["evaluated_prs"] == 1 for e in events))
             self.assertNotIn("secret-internal.yml", out_buf.getvalue())
             self.assertEqual(err_buf.getvalue(), "")
+            rec.invalidate_poll_freshness("acme/widget", 15)
+            self.assertNotIn("acme/widget#15", rec._pr_poll_freshness)
             qd.close(timeout=2.0)
             conn_closed = http.client.HTTPConnection("127.0.0.1", http_srv.server_address[1], timeout=5)
             conn_closed.request("POST", "/webhook", body=body, headers={**hdrs, "X-GitHub-Delivery": "async-d3"})

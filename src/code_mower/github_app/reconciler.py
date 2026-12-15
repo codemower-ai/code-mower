@@ -113,6 +113,10 @@ DEFAULT_PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
 )
 DEFAULT_GATE_OVERRIDE_LABEL = "gate:override"
 _OWNER_HOLD_LABELS: frozenset[str] = frozenset({"needs-owner", "owner-sitting"})
+_GATE_STATUS_CHECK_RE = re.compile(r"^(?:[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s*/\s*)?publish code mower gate status$")
+_PR_OPS_CHECK_RE = re.compile(r"^(?:[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s*/\s*)?reconcile code mower pr ops$")
+_THIN_GATE_WORKFLOW_RE = re.compile(r"^\.github/workflows/code-mower\.ya?ml$")
+_PR_OPS_WORKFLOW_RE = re.compile(r"^\.github/workflows/code-mower-pr-ops\.ya?ml$")
 _INTERNAL_HOUSEKEEPING_CHECK_RE = re.compile(
     r"^(?:(?:codex|claude|devin|cursor|gitar|gemini|antigravity|grok|hermes|muse|aider|coderabbit)-(?:clear-stale|audit-labeler)"
     r"|clear-stale(?:-on-push)?|audit-label(?:-cleanup|er)?|gate-health|code-mower-gate-health(?:\s*/\s*health)?"
@@ -156,7 +160,12 @@ def _is_internal_code_mower_check(
         return False
     if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(lowered) is None or verified_workflow_path is None:
         return False
-    return _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(verified_workflow_path.strip().lower()) is not None
+    wf_lower = verified_workflow_path.strip().lower()
+    if _THIN_GATE_WORKFLOW_RE.fullmatch(wf_lower) is not None:
+        return _GATE_STATUS_CHECK_RE.fullmatch(lowered) is not None
+    if _PR_OPS_WORKFLOW_RE.fullmatch(wf_lower) is not None:
+        return _PR_OPS_CHECK_RE.fullmatch(lowered) is not None
+    return _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_lower) is not None
 RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
     {
         "human",
@@ -2489,6 +2498,16 @@ class Reconciler:
     def dispatcher(self) -> TaskDispatcher:
         return self._dispatcher
 
+    def invalidate_poll_freshness(self, repo: str, pr_number: int | None = None) -> None:
+        slug = normalize_repo_slug(repo)
+        with self._checkpoint_lock:
+            if pr_number is not None:
+                self._pr_poll_freshness.pop(f"{slug}#{pr_number}", None)
+            else:
+                prefix = f"{slug}#"
+                for key in [k for k in self._pr_poll_freshness if k.startswith(prefix)]:
+                    self._pr_poll_freshness.pop(key, None)
+
     @property
     def trusted_audit_app_slugs(self) -> tuple[str, ...]:
         return self._trusted_audit_app_slugs
@@ -2979,25 +2998,17 @@ class Reconciler:
                     and isinstance(wf_head_repo, Mapping)
                     and wf_head_repo.get("id") == repo_id
                 )
-                if empty_prt_meta_ok and not commit_pulls_cache:
-                    commit_pulls_cache.append(
-                        policy_parity._safe_api(self._client.list_pulls_for_commit, slug, head_sha)
-                    )
-                if empty_prt_meta_ok and not hk_timeline_cache:
-                    hk_timeline_cache.append(
-                        policy_parity._safe_api(self._client.list_issue_timeline, slug, pr_number)
-                    )
                 if empty_prt_meta_ok:
-                    hk_tl = hk_timeline_cache[0]
-                    hk_bc = "__unknown__" if hk_tl is None else policy_parity.latest_base_change_timestamp(hk_tl)
-                    effective_prs = commit_pulls_cache[0]
+                    if not commit_pulls_cache:
+                        commit_pulls_cache.append(policy_parity._safe_api(self._client.list_pulls_for_commit, slug, head_sha))
+                    if not hk_timeline_cache:
+                        hk_timeline_cache.append(policy_parity._safe_api(self._client.list_issue_timeline, slug, pr_number))
+                    hk_bc = "__unknown__" if hk_timeline_cache[0] is None else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])
+                    ep = commit_pulls_cache[0]
                     source_ok = (
-                        isinstance(effective_prs, list)
-                        and len(effective_prs) == 1
-                        and _prt_base_ok(effective_prs[0])
-                        and effective_prs[0].get("number") == pr_number
-                        and isinstance(effective_prs[0].get("head"), Mapping)
-                        and str(effective_prs[0]["head"].get("sha") or "").strip().lower() == head_sha
+                        isinstance(ep, list) and len(ep) == 1 and _prt_base_ok(ep[0])
+                        and ep[0].get("number") == pr_number and isinstance(ep[0].get("head"), Mapping)
+                        and str(ep[0]["head"].get("sha") or "").strip().lower() == head_sha
                         and policy_parity._after_base_change({"created_at": str(wf.get("created_at") or "")}, hk_bc)
                     )
                 else:

@@ -44,13 +44,7 @@ from .auth import (
     RepositoryNotAllowedError,
 )
 from .client import GitHubAPIError, GitHubAppClient, RateLimitExceededError
-from .dispatcher import (
-    HttpCallbackTaskDispatcher,
-    QueuedTaskDispatcher,
-    ReconciliationTask,
-    TaskDispatcher,
-    TaskDispatchError,
-)
+from .dispatcher import HttpCallbackTaskDispatcher, QueuedTaskDispatcher, ReconciliationTask, TaskDispatcher, TaskDispatchError
 from .profiles import (
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
     PermissionProfileError,
@@ -1268,31 +1262,18 @@ def _is_queued_result_incomplete(result: Any) -> bool:
 def _log_reconcile_verdict(result: PrReconcileResult, *, out_stream: TextIO | None = None) -> None:
     if result.verdict is None and result.status not in {"published", "skipped_unchanged", "shadow_observed", "error", "head_moving", "halted"}:
         return
-    verdict = result.verdict
-    _emit_structured_log(
-        out_stream if out_stream is not None else sys.stdout,
-        {
-            "event": "github_app_verdict", "repo": result.repo, "pr_number": result.pr_number,
-            "head_sha": result.head_sha[:12], "source": result.source, "profile": result.profile,
-            "status": result.status, "state": verdict.state if verdict is not None else None,
-            "context": verdict.context if verdict is not None else None,
-            "reasons": list(verdict.reasons) if verdict is not None else [],
-        },
-    )
+    v = result.verdict
+    _emit_structured_log(out_stream if out_stream is not None else sys.stdout, {"event": "github_app_verdict", "repo": result.repo, "pr_number": result.pr_number, "head_sha": result.head_sha[:12], "source": result.source, "profile": result.profile, "status": result.status, "state": v.state if v else None, "context": v.context if v else None, "reasons": list(v.reasons) if v else []})
 
 
 def _log_webhook_task_results(_task: ReconciliationTask, result: Any, *, out_stream: TextIO | None = None) -> None:
-    items = result if isinstance(result, list) else ([result] if isinstance(result, PrReconcileResult) else [])
-    for item in items:
+    for item in (result if isinstance(result, list) else ([result] if isinstance(result, PrReconcileResult) else [])):
         if isinstance(item, PrReconcileResult):
             _log_reconcile_verdict(item, out_stream=out_stream)
 
 
 def _log_webhook_task_error(task: ReconciliationTask, exc: Exception, *, err_stream: TextIO | None = None) -> None:
-    _emit_structured_log(
-        err_stream if err_stream is not None else sys.stderr,
-        {"event": "github_app_webhook_worker_error", "repo": task.repo, "pr_number": task.pr_number, "task_id": task.task_id, "error_type": type(exc).__name__},
-    )
+    _emit_structured_log(err_stream if err_stream is not None else sys.stderr, {"event": "github_app_webhook_worker_error", "repo": task.repo, "pr_number": task.pr_number, "task_id": task.task_id, "error_type": type(exc).__name__})
 
 
 def run_background_poll_cycle(
@@ -1336,16 +1317,7 @@ def run_background_poll_cycle(
                 evaluated_prs += 1
                 state_counts[pr_res.verdict.state] = state_counts.get(pr_res.verdict.state, 0) + 1
             _log_reconcile_verdict(pr_res, out_stream=target_out)
-    _emit_structured_log(
-        target_out,
-        {
-            "event": "github_app_poll_sweep", "profile": report.profile, "outcome": outcome,
-            "halted": report.halted, "repos_total": len(report.repositories),
-            "repos_not_modified": sum(1 for r in report.repositories if r.not_modified),
-            "open_prs": sum(r.open_pr_count for r in report.repositories),
-            "evaluated_prs": evaluated_prs, "verdict_states": state_counts,
-        },
-    )
+    _emit_structured_log(target_out, {"event": "github_app_poll_sweep", "profile": report.profile, "outcome": outcome, "halted": report.halted, "repos_total": len(report.repositories), "repos_not_modified": sum(1 for r in report.repositories if r.not_modified), "open_prs": sum(r.open_pr_count for r in report.repositories), "evaluated_prs": evaluated_prs, "verdict_states": state_counts})
     if outcome in {"partial", "error"}:
         print(
             json.dumps(
@@ -1867,11 +1839,20 @@ def _build_reconciler_from_args(
         gate_override_label=gate_override_label,
     )
     if async_webhooks and dispatcher is None:
+        def _on_res(task: ReconciliationTask, result: Any) -> None:
+            if _is_queued_result_incomplete(result):
+                reconciler.invalidate_poll_freshness(task.repo, task.pr_number)
+            _log_webhook_task_results(task, result)
+
+        def _on_err(task: ReconciliationTask, exc: Exception) -> None:
+            reconciler.invalidate_poll_freshness(task.repo, task.pr_number)
+            _log_webhook_task_error(task, exc)
+
         reconciler._dispatcher = QueuedTaskDispatcher(
             reconciler.execute_task,
             inline_sources=("poll",),
-            on_result=_log_webhook_task_results,
-            on_error=_log_webhook_task_error,
+            on_result=_on_res,
+            on_error=_on_err,
             forget_delivery=reconciler.deduplicator.forget,
             is_result_incomplete=_is_queued_result_incomplete,
         )

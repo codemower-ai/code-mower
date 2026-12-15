@@ -206,21 +206,17 @@ class QueuedTaskDispatcher:
             raise ValueError(f"max_queue_size must be a positive integer: {max_queue_size!r}")
         if type(max_workers) is not int or max_workers < 1:
             raise ValueError(f"max_workers must be a positive integer: {max_workers!r}")
-        self._handler = handler
-        self._max_queue_size = max_queue_size
+        self._handler, self._max_queue_size = handler, max_queue_size
         self._inline_sources = frozenset(str(s).strip() for s in inline_sources if str(s).strip())
         self._on_result, self._on_error = on_result, on_error
         self._forget_delivery, self._is_result_incomplete = forget_delivery, is_result_incomplete
         self._cond = threading.Condition()
         self._pending: OrderedDict[tuple[str, int | None, str], ReconciliationTask] = OrderedDict()
         self._pending_deliveries: dict[tuple[str, int | None, str], set[str]] = {}
-        self._max_tracked_deliveries = max(16, max_queue_size * 4)
-        self._tracked_delivery_count = 0
+        self._active_keys: set[tuple[str, int | None, str]] = set()
+        self._max_tracked_deliveries, self._tracked_delivery_count = max(16, max_queue_size * 4), 0
         self._in_flight, self._closed = 0, False
-        self._workers = tuple(
-            threading.Thread(target=self._worker_loop, name=f"github-app-worker-{i + 1}", daemon=True)
-            for i in range(max_workers)
-        )
+        self._workers = tuple(threading.Thread(target=self._worker_loop, name=f"github-app-worker-{i + 1}", daemon=True) for i in range(max_workers))
         for worker in self._workers:
             worker.start()
 
@@ -256,10 +252,9 @@ class QueuedTaskDispatcher:
                 return DispatchReceipt(accepted=False, mode="queued", task_id=task.task_id)
             if task.delivery_id:
                 dids = self._pending_deliveries.get(key)
-                is_new_did = dids is None or task.delivery_id not in dids
-                if is_new_did and self._tracked_delivery_count >= self._max_tracked_deliveries:
-                    return DispatchReceipt(accepted=False, mode="queued", task_id=task.task_id)
-                if is_new_did:
+                if dids is None or task.delivery_id not in dids:
+                    if self._tracked_delivery_count >= self._max_tracked_deliveries:
+                        return DispatchReceipt(accepted=False, mode="queued", task_id=task.task_id)
                     self._pending_deliveries.setdefault(key, set()).add(task.delivery_id)
                     self._tracked_delivery_count += 1
             self._pending[key] = task
@@ -270,13 +265,9 @@ class QueuedTaskDispatcher:
         deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
         with self._cond:
             while self._pending or self._in_flight > 0:
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return False
-                    self._cond.wait(timeout=remaining)
-                else:
-                    self._cond.wait()
+                if deadline is not None and (rem := deadline - time.monotonic()) <= 0:
+                    return False
+                self._cond.wait(timeout=None if deadline is None else rem)
             return True
 
     def close(self, *, timeout: float = 5.0, drain: bool = False) -> None:
@@ -304,14 +295,15 @@ class QueuedTaskDispatcher:
     def _worker_loop(self) -> None:
         while True:
             with self._cond:
-                while not self._pending and not self._closed:
+                while (next_key := next((k for k in self._pending if k not in self._active_keys), None)) is None:
+                    if self._closed and not self._pending:
+                        return
                     self._cond.wait()
-                if not self._pending and self._closed:
-                    return
-                key, task = self._pending.popitem(last=False)
-                popped_dids = self._pending_deliveries.pop(key, ())
+                task = self._pending.pop(next_key)
+                popped_dids = self._pending_deliveries.pop(next_key, ())
                 self._tracked_delivery_count = max(0, self._tracked_delivery_count - len(popped_dids))
                 deliveries = tuple(sorted(popped_dids))
+                self._active_keys.add(next_key)
                 self._in_flight += 1
             try:
                 result = self._handler(task)
@@ -338,9 +330,9 @@ class QueuedTaskDispatcher:
                         pass
             finally:
                 with self._cond:
+                    self._active_keys.discard(next_key)
                     self._in_flight -= 1
-                    if not self._pending and self._in_flight == 0:
-                        self._cond.notify_all()
+                    self._cond.notify_all()
 
 
 class HttpCallbackTaskDispatcher:
