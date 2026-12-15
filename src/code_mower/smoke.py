@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
-from . import audit_publication, policy_profiles, preflight
+from . import audit_findings, audit_publication, policy_profiles, preflight
 SMOKE_SCHEMA, SMOKE_ERROR_SCHEMA, SMOKE_TARGET_PATH, GATE_CONTEXT = "code_mower.smokeReport.v1", "code_mower.smokeError.v1", ".code-mower-smoke/smoke_target.py", "code-mower/gate"
 EXIT_PASS, EXIT_FAIL, EXIT_ERROR, DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, DEFAULT_POLL_INTERVAL_SECONDS, MAX_POLL_INTERVAL_SECONDS = 0, 1, 2, 180, 1800, 5.0, 60.0
 _REPO_SLUG_RE, _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_.-]{0,127}$")
@@ -182,20 +182,44 @@ def _poll_gate_status(repo: str, sha: str, expected_state: str, *, timeout_secon
         if (rem := deadline - time.monotonic()) <= 0:
             return _res(False, state, f"timed out waiting for {GATE_CONTEXT} to reach {expected_state!r}")
         sleep_fn(min(poll_interval_seconds, rem))
+def _verify_live_red_finding(slug: str, pr_number: str, red_sha: str, target_file: str, *, timeout_seconds: int, env: Mapping[str, str], cmd_runner: CommandRunner | None) -> tuple[bool, list[dict[str, Any]], str | None]:
+    proc = _exec(["gh", "api", "--paginate", "--slurp", f"repos/{slug}/issues/{pr_number}/comments?per_page=100"], cwd=None, timeout=min(timeout_seconds, 30), env=env, cmd_runner=cmd_runner, label="gh api pr comments")
+    try:
+        raw = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise SmokeError("INVALID_GH_RESPONSE", "gh api returned invalid JSON for PR comments") from exc
+    if not isinstance(raw, list):
+        raise SmokeError("INVALID_GH_RESPONSE", "gh api PR comments payload must be a JSON list")
+    comments = [item for entry in raw for item in (entry if isinstance(entry, list) else [entry]) if isinstance(item, Mapping)]
+    by_lane = audit_findings.extract_findings_from_pr_comments(comments, pr=int(pr_number), target_sha=red_sha, target_lanes=audit_findings.CANONICAL_LANES, env=env)
+    matched = [
+        dict(f)
+        for entry in by_lane.values()
+        if entry.get("verdict") == "BLOCKED"
+        for f in entry.get("findings") or ()
+        if isinstance(f, Mapping)
+        and audit_publication.FINDING_SEVERITY_RANK.get(str(f.get("severity", "")).upper(), 99) <= preflight.FAIL_ON_RANKS["P2"]
+        and f.get("file") == target_file
+        and type(f.get("line")) is int
+        and abs(f["line"] - SMOKE_DEFECT_LINE) <= 1
+    ]
+    return (True, matched[:3], None) if matched else (False, [], "live audit blocked without citing seeded smoke defect")
 def run_live_smoke(*, repo: str | None = None, base: str = "main", builder: str = "antigravity", timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS, poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS, keep_pr: bool = False, dry_run: bool = False, env: Mapping[str, str] | None = None, cmd_runner: CommandRunner | None = None, sleep_fn: Callable[[float], None] = time.sleep) -> dict[str, Any]:
     """Run live GitHub PR `red -> fixed -> green` smoke test with guaranteed cleanup."""
     _validate_limits(timeout_seconds, poll_interval_seconds)
     base_branch, (provider, _) = _validate_branch(base, label="base"), _resolve_builder_and_profile(builder)
     git_env = _clean_git_env(env)
     slug = _validate_repo(repo) if repo is not None else _infer_repo(git_env, cmd_runner=cmd_runner)
-    run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
-    branch, target_file = _validate_branch(f"code-mower-smoke-{run_id}", label="smoke"), f".code-mower-smoke/smoke_{run_id.replace('-', '_')}.py"
-    pr_title = f"test(smoke): verify code-mower/gate red->green ({run_id})"
+    now = datetime.now(timezone.utc)
+    run_id = f"{now.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
+    branch, target_file = _validate_branch(f"code-mower-smoke-{run_id}", label="smoke"), f".code-mower-smoke/smoke_{now.strftime('%Y%m%d_%H%M%S')}.py"
+    pr_title, builder_label = f"test(smoke): verify code-mower/gate red->green ({run_id})", f"builder:{provider}"
     if dry_run:
-        cleanup_cmds = [] if keep_pr else [["gh", "pr", "close", "<pr_number>", "--repo", slug, "--comment", "Closing disposable code-mower smoke PR."], ["gh", "api", "-X", "DELETE", f"repos/{slug}/git/refs/heads/{branch}"]]
-        return {"schema": SMOKE_SCHEMA, "mode": "live", "dry_run": True, "repo": slug, "base": base_branch, "branch": branch, "target_file": target_file, "builder": provider, "keep_pr": bool(keep_pr), "ok": True, "exit_code": EXIT_PASS, "transition": "red -> fixed -> green (dry-run)", "elapsed_seconds": 0.0, "planned_steps": [{"step": "clone_base", "command": ["gh", "repo", "clone", slug, "<tmp>/repo", "--", "--depth=1", "--single-branch", "--branch", base_branch]}, {"step": "seed_defect", "branch": branch, "target_file": target_file, "builder_trailer": f"CODE_MOWER_BUILDER:{provider}"}, {"step": "open_pr", "command": ["gh", "pr", "create", "--repo", slug, "--base", base_branch, "--head", branch, "--title", pr_title, "--body-file", "<tmp>/pr_body.md"]}, {"step": "wait_gate_red", "command": ["gh", "api", "--paginate", "--slurp", f"repos/{slug}/commits/<red_sha>/status?per_page=100"], "expected_context": GATE_CONTEXT, "expected_state": "failure"}, {"step": "push_fix", "branch": branch, "target_file": target_file, "builder_trailer": f"CODE_MOWER_BUILDER:{provider}"}, {"step": "wait_gate_green", "command": ["gh", "api", "--paginate", "--slurp", f"repos/{slug}/commits/<green_sha>/status?per_page=100"], "expected_context": GATE_CONTEXT, "expected_state": "success"}, {"step": "cleanup", "skip": bool(keep_pr), "commands": cleanup_cmds}], "cleanup": {"kept_pr": bool(keep_pr), "pr_closed": False, "branch_deleted": False, "temp_dir_removed": True, "errors": []}}
+        cleanup_cmds = [] if keep_pr else [["gh", "pr", "close", "<pr_number>", "--repo", slug, "--comment", "Closing disposable code-mower smoke PR."], ["gh", "api", f"repos/{slug}/git/ref/heads/{branch}", "--jq", ".object.sha"], ["gh", "api", "-X", "DELETE", f"repos/{slug}/git/refs/heads/{branch}"]]
+        return {"schema": SMOKE_SCHEMA, "mode": "live", "dry_run": True, "repo": slug, "base": base_branch, "branch": branch, "target_file": target_file, "builder": provider, "keep_pr": bool(keep_pr), "ok": True, "exit_code": EXIT_PASS, "transition": "red -> fixed -> green (dry-run)", "elapsed_seconds": 0.0, "planned_steps": [{"step": "clone_base", "command": ["gh", "repo", "clone", slug, "<tmp>/repo", "--", "--depth=1", "--single-branch", "--branch", base_branch]}, {"step": "seed_defect", "branch": branch, "target_file": target_file, "builder_trailer": f"CODE_MOWER_BUILDER:{provider}"}, {"step": "open_pr", "command": ["gh", "pr", "create", "--repo", slug, "--base", base_branch, "--head", branch, "--title", pr_title, "--label", builder_label, "--body-file", "<tmp>/pr_body.md"]}, {"step": "wait_gate_red", "command": ["gh", "api", "--paginate", "--slurp", f"repos/{slug}/commits/<red_sha>/status?per_page=100"], "expected_context": GATE_CONTEXT, "expected_state": "failure"}, {"step": "push_fix", "branch": branch, "target_file": target_file, "builder_trailer": f"CODE_MOWER_BUILDER:{provider}"}, {"step": "wait_gate_green", "command": ["gh", "api", "--paginate", "--slurp", f"repos/{slug}/commits/<green_sha>/status?per_page=100"], "expected_context": GATE_CONTEXT, "expected_state": "success"}, {"step": "cleanup", "skip": bool(keep_pr), "commands": cleanup_cmds}], "cleanup": {"kept_pr": bool(keep_pr), "pr_closed": False, "branch_deleted": False, "temp_dir_removed": True, "errors": []}}
     started, tmp_dir = time.monotonic(), _mkdtemp("code-mower-smoke-live-")
-    steps, pr_number, stage, push_attempted, branch_pushed, pr_attempted, passed, failed_step, error_info = [], None, "setup", False, False, False, False, None, None
+    steps, pr_number, stage, red_sha, green_sha = [], None, "setup", None, None
+    push_attempted, branch_pushed, pr_attempted, passed, failed_step, error_info = False, False, False, False, None, None
     pr_closed, branch_deleted, cleanup_errors = False, False, []
     try:
         repo_dir = tmp_dir / "repo"
@@ -210,13 +234,16 @@ def run_live_smoke(*, repo: str | None = None, base: str = "main", builder: str 
             body_file = tmp_dir / "pr_body.md"
             body_file.write_text(f"Disposable `code-mower smoke` verification PR (`{run_id}`).\n\nTouches only `{target_file}` and closes automatically.\n", encoding="utf-8")
             pr_attempted = True
-            pr_proc = _exec(["gh", "pr", "create", "--repo", slug, "--base", base_branch, "--head", branch, "--title", pr_title, "--body-file", str(body_file)], cwd=repo_dir, timeout=min(timeout_seconds, 60), env=git_env, cmd_runner=cmd_runner, label="gh pr create")
+            pr_proc = _exec(["gh", "pr", "create", "--repo", slug, "--base", base_branch, "--head", branch, "--title", pr_title, "--label", builder_label, "--body-file", str(body_file)], cwd=repo_dir, timeout=min(timeout_seconds, 60), env=git_env, cmd_runner=cmd_runner, label="gh pr create")
             if not (match := re.search(rf"https://github\.com/{re.escape(slug)}/pull/([0-9]+)(?:$|\s)", pr_proc.stdout, re.IGNORECASE | re.ASCII)):
                 raise SmokeError("PR_CREATE_FAILED", "gh pr create did not return a pull request URL for target repo")
             pr_number = match.group(1)
             red_p = _poll_gate_status(slug, red_sha, "failure", timeout_seconds=timeout_seconds, poll_interval_seconds=poll_interval_seconds, env=git_env, cmd_runner=cmd_runner, sleep_fn=sleep_fn)
-            steps.append({"step": "red", "expected": "failure", "actual": red_p["state"], "ok": red_p["ok"], "commit_sha": red_sha, "polls": red_p["polls"], "elapsed_seconds": round(time.monotonic() - t0, 3), **({"reason": red_p["reason"]} if "reason" in red_p else {})})
-            if not red_p["ok"]:
+            red_ok, red_cited, red_reason = bool(red_p["ok"]), [], red_p.get("reason")
+            if red_ok:
+                red_ok, red_cited, red_reason = _verify_live_red_finding(slug, pr_number, red_sha, target_file, timeout_seconds=timeout_seconds, env=git_env, cmd_runner=cmd_runner)
+            steps.append({"step": "red", "expected": "failure", "actual": red_p["state"], "ok": red_ok, "commit_sha": red_sha, "polls": red_p["polls"], "cited_findings": red_cited, "elapsed_seconds": round(time.monotonic() - t0, 3), **({"reason": red_reason} if red_reason else {})})
+            if not red_ok:
                 failed_step = "red"
             else:
                 stage, t1 = "fixed", time.monotonic()
@@ -241,16 +268,32 @@ def run_live_smoke(*, repo: str | None = None, base: str = "main", builder: str 
                         pr_number = lp.stdout.strip()
                 except SmokeError as exc:
                     cleanup_errors.append(exc.message)
-            for active, confirmed, cmd, lbl, kind in ((pr_number is not None, True, ["gh", "pr", "close", pr_number or "", "--repo", slug, "--comment", "Closing disposable code-mower smoke PR."], "gh pr close", "pr"), (branch_pushed or push_attempted, branch_pushed, ["gh", "api", "-X", "DELETE", f"repos/{slug}/git/refs/heads/{branch}"], "delete smoke branch", "branch")):
-                if active:
-                    try:
-                        cp = _exec(cmd, cwd=None, timeout=30, env=git_env, cmd_runner=cmd_runner, check=False, label=lbl)
-                        if cp.returncode == 0:
-                            pr_closed, branch_deleted = (True if kind == "pr" else pr_closed), (True if kind == "branch" else branch_deleted)
-                        elif confirmed or not any(tok in f"{cp.stdout} {cp.stderr}".lower() for tok in ("404", "422", "reference does not exist")):
-                            cleanup_errors.append(f"{lbl} failed with exit code {cp.returncode}")
-                    except SmokeError as exc:
-                        cleanup_errors.append(exc.message)
+            if pr_number is not None:
+                try:
+                    cp = _exec(["gh", "pr", "close", pr_number, "--repo", slug, "--comment", "Closing disposable code-mower smoke PR."], cwd=None, timeout=30, env=git_env, cmd_runner=cmd_runner, check=False, label="gh pr close")
+                    if cp.returncode == 0:
+                        pr_closed = True
+                    else:
+                        cleanup_errors.append(f"gh pr close failed with exit code {cp.returncode}")
+                except SmokeError as exc:
+                    cleanup_errors.append(exc.message)
+            if branch_pushed or push_attempted:
+                owned_shas = {s for s in (red_sha, green_sha) if s}
+                try:
+                    rp = _exec(["gh", "api", f"repos/{slug}/git/ref/heads/{branch}", "--jq", ".object.sha"], cwd=None, timeout=30, env=git_env, cmd_runner=cmd_runner, check=False, label="verify smoke branch ref")
+                    if rp.returncode != 0:
+                        if branch_pushed or "404" not in f"{rp.stdout} {rp.stderr}":
+                            cleanup_errors.append(f"verify smoke branch ref failed with exit code {rp.returncode}")
+                    elif rp.stdout.strip() not in owned_shas:
+                        cleanup_errors.append("refused to delete remote smoke branch: head SHA does not match owned smoke commits")
+                    else:
+                        dp = _exec(["gh", "api", "-X", "DELETE", f"repos/{slug}/git/refs/heads/{branch}"], cwd=None, timeout=30, env=git_env, cmd_runner=cmd_runner, check=False, label="delete smoke branch")
+                        if dp.returncode == 0:
+                            branch_deleted = True
+                        else:
+                            cleanup_errors.append(f"delete smoke branch failed with exit code {dp.returncode}")
+                except SmokeError as exc:
+                    cleanup_errors.append(exc.message)
         shutil.rmtree(tmp_dir, ignore_errors=True)
         temp_removed = not tmp_dir.exists()
     ok = passed and temp_removed and not cleanup_errors and error_info is None
@@ -262,6 +305,8 @@ def render_smoke_text(report: Mapping[str, Any]) -> str:
     for step in report.get("steps") or ():
         detail = f" expected={step['expected']} actual={step['actual']}" if "expected" in step else ""
         lines.append(f"  [{'OK' if step.get('ok') else 'FAIL'}] {step['step']}:{detail} ({step.get('elapsed_seconds', 0.0):.2f}s)")
+        if step.get("reason"):
+            lines.append(f"       reason: {step['reason']}")
         lines.extend(f"       - [{f['severity']}] {f['title']} ({f['file']}:{f['line']})" for f in step.get("cited_findings") or ())
     if isinstance(report.get("error"), Mapping):
         lines.append(f"Error [{report['error']['code']}]: {report['error']['message']}")

@@ -94,6 +94,7 @@ PACKAGE_FILES = (
     ("src/code_mower/pr_budget.py", "src/code_mower/pr_budget.py", "core"),
     ("src/code_mower/pr_ops.py", "src/code_mower/pr_ops.py", "core"),
     ("src/code_mower/preflight.py", "src/code_mower/preflight.py", "core"),
+    ("src/code_mower/smoke.py", "src/code_mower/smoke.py", "core"),
     ("src/code_mower/replay.py", "src/code_mower/replay.py", "core"),
     ("src/code_mower/coworker_retrieval.py", "src/code_mower/coworker_retrieval.py", "core"),
     ("src/code_mower/context_packets.py", "src/code_mower/context_packets.py", "core"),
