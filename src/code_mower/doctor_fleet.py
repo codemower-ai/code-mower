@@ -194,171 +194,36 @@ def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_err
     if len(shas_seen) > 1 and not mismatches: mismatches.append("conflicting commit SHA pins across files")  # noqa: E701
     detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": safe_pins, "mismatches": mismatches}
     return DoctorCheck(cname, STATUS_FAIL, f"version/pin drift vs v{target_ver}: {', '.join(mismatches)}", detail=detail, remediation="Run `code-mower upgrade` in this repository to align pins.") if mismatches else (DoctorCheck(cname, STATUS_WARN, f"SHA pin unverified (target commit SHA unknown): {', '.join(unverified)}", detail=detail) if unverified else DoctorCheck(cname, STATUS_PASS, f"pins match v{target_ver}", detail=detail))
-_JS_OBJ_PREV = frozenset({("punct", "="), ("punct", ","), ("punct", "("), ("punct", "["), ("ternary_colon", ":"), ("tpl_head", "${"), ("ident", "return"), ("ident", "default"), ("ident", "throw"), ("ident", "new"), ("ident", "delete"), ("ident", "typeof"), ("ident", "void"), ("ident", "in"), ("ident", "instanceof")})
-_JS_REGEX_PREV = _JS_OBJ_PREV | frozenset({("punct", ":"), ("punct", ";"), ("punct", "{"), ("ctrl_rparen", ")"), ("block_rbrace", "}"), ("arrow", "=>"), ("ident", "case"), ("ident", "else"), ("ident", "do")})
-_JS_CTRL_PAREN_KW = frozenset({"if", "while", "for", "with"})
-
-
-def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
-    text, tokens, paren_kind, brace_obj, tpl_braces, pending_fn_expr, tern_stack, i = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n"), [], [], [], [], False, [[0, ""]], 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch.isspace(): i += 1  # noqa: E701
-        elif ch == "/" and i + 1 < n and text[i + 1] == "/": i = n if (end := text.find("\n", i + 2)) == -1 else end + 1  # noqa: E701
-        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
-            if (end := text.find("*/", i + 2)) == -1: return None  # noqa: E701
-            i = end + 2
-        elif ch == "/" and tokens and tokens[-1] in {("ident", "await"), ("ident", "yield")}: return None  # noqa: E701
-        elif ch == "/" and (not tokens or tokens[-1][0] == "op" or tokens[-1] in _JS_REGEX_PREV or (len(tokens) >= 2 and tokens[-1] == ("ident", "of") and tern_stack[-1][1] == "for" and (tokens[-2][0] == "prop" or tokens[-2] in {("punct", "]"), ("punct", "}")} or (tokens[-2][0] == "ident" and tokens[-2] not in _JS_REGEX_PREV and tokens[-2][1] not in {"const", "let", "var"})))):
-            j, in_cls = i + 1, False
-            while j < n:
-                if text[j] == "\\":
-                    if j + 1 >= n or text[j + 1] == "\n": return None  # noqa: E701
-                    j += 2
-                elif text[j] == "\n": return None  # noqa: E701
-                elif text[j] == "[" and not in_cls: in_cls, j = True, j + 1  # noqa: E701
-                elif text[j] == "]" and in_cls: in_cls, j = False, j + 1  # noqa: E701
-                elif text[j] == "/" and not in_cls: break  # noqa: E701
-                else: j += 1  # noqa: E701
-            if j >= n: return None  # noqa: E701
-            j += 1
-            while j < n and text[j].isalpha(): j += 1  # noqa: E701
-            tokens.append(("regex", text[i:j]))
-            i = j
-        elif ch in {'"', "'"}:
-            j = i + 1
-            while j < n:
-                if text[j] == "\\": j += 2  # noqa: E701
-                elif text[j] == ch: break  # noqa: E701
-                elif text[j] == "\n": return None  # noqa: E701
-                else: j += 1  # noqa: E701
-            if j >= n: return None  # noqa: E701
-            tokens.append(("string", text[i : j + 1])); i = j + 1  # noqa: E702
-        elif ch == "`" or (ch == "}" and tpl_braces and len(brace_obj) - 1 == tpl_braces[-1]):
-            if ch == "}":
-                pending_fn_expr = False; tpl_braces.pop(); brace_obj.pop()  # noqa: E702
-                if len(tern_stack) > 1: tern_stack.pop()  # noqa: E701
-            j = i + 1
-            while j < n:
-                if text[j] == "\\": j += 2  # noqa: E701
-                elif text[j] == "`": tokens.append(("template" if ch == "`" else "template_part", text[i : j + 1])); i = j + 1; break  # noqa: E701, E702
-                elif text[j] == "$" and j + 1 < n and text[j + 1] == "{":
-                    tpl_braces.append(len(brace_obj)); brace_obj.append(False); tern_stack.append([0, "${"]); tokens.append(("tpl_head", "${")); i = j + 2; break  # noqa: E702
-                else: j += 1  # noqa: E701
-            else: return None  # noqa: E701
-        elif ch.isdigit():
-            j = i + 1
-            while j < n and (text[j].isalnum() or text[j] in {".", "_"}): j += 1  # noqa: E701
-            tokens.append(("number", text[i:j])); i = j  # noqa: E702
-        elif ch.isalpha() or ch in {"_", "$"}:
-            j = i + 1
-            while j < n and (text[j].isalnum() or text[j] in {"_", "$"}): j += 1  # noqa: E701
-            word, is_prop = text[i:j], bool(tokens) and tokens[-1] in {("punct", "."), ("punct", "?.")}
-            if not is_prop and word in {"function", "class"}:
-                prev = tokens[-2] if (word == "function" and len(tokens) >= 2 and tokens[-1] == ("ident", "async")) else (tokens[-1] if tokens else ("", ""))
-                pending_fn_expr = prev != ("ident", "default") and (prev[0] == "op" or prev in _JS_OBJ_PREV or (prev == ("punct", ":") and bool(brace_obj) and brace_obj[-1]))
-            tokens.append(("prop" if is_prop else "ident", word)); i = j  # noqa: E702
-        elif ch == "=" and i + 1 < n and text[i + 1] == ">": tokens.append(("arrow", "=>")); i += 2  # noqa: E701, E702
-        elif ch in {"+", "-"} and i + 1 < n and text[i + 1] == ch:
-            prev = tokens[-1] if tokens else ("", "")
-            is_val = prev[0] in {"number", "string", "template", "template_part", "regex", "prop"} or prev in {("punct", ")"), ("punct", "]")} or (prev[0] == "ident" and prev not in _JS_REGEX_PREV)
-            tokens.append(("postfix" if is_val else "op", ch + ch))
-            i += 2
-        elif ch == "(" or ch == ")":
-            if ch == "(":
-                is_for = bool(tokens) and (tokens[-1] == ("ident", "for") or (len(tokens) >= 2 and tokens[-2:] == [("ident", "for"), ("ident", "await")]))
-                pk = "fn_expr" if pending_fn_expr else ("for" if is_for else ("ctrl" if (tokens and tokens[-1][0] == "ident" and tokens[-1][1] in _JS_CTRL_PAREN_KW) else "expr"))
-                pending_fn_expr = False; paren_kind.append(pk); tern_stack.append([0, pk]); tokens.append(("punct", "("))  # noqa: E702
-            else:
-                if not paren_kind or tern_stack[-1][1] not in {"expr", "ctrl", "for", "fn_expr"}: return None  # noqa: E701
-                pk = paren_kind.pop(); tern_stack.pop()  # noqa: E702
-                tokens.append(("ctrl_rparen" if pk in {"ctrl", "for"} else ("fn_expr_rparen" if pk == "fn_expr" else "punct"), ")"))
-            i += 1
-        elif ch == "{" or ch == "}":
-            was_fn_expr, pending_fn_expr = pending_fn_expr, False
-            if ch == "{":
-                prev = tokens[-1] if tokens else ("", "")
-                if prev in {("ident", "await"), ("ident", "yield")}: return None  # noqa: E701
-                brace_obj.append(was_fn_expr or prev == ("fn_expr_rparen", ")") or prev[0] == "op" or prev in _JS_OBJ_PREV or (prev == ("punct", ":") and bool(brace_obj) and brace_obj[-1]))
-                tern_stack.append([0, "{"]); tokens.append(("punct", "{"))  # noqa: E702
-            else:
-                if not brace_obj or tern_stack[-1][1] != "{": return None  # noqa: E701
-                tern_stack.pop(); tokens.append(("punct" if brace_obj.pop() else "block_rbrace", "}"))  # noqa: E702
-            i += 1
-        elif ch == "[" or ch == "]":
-            if ch == "[": tern_stack.append([0, "["])  # noqa: E701
-            elif tern_stack[-1][1] == "[": tern_stack.pop()  # noqa: E701
-            else: return None  # noqa: E701
-            tokens.append(("punct", ch)); i += 1  # noqa: E702
-        elif ch == "?":
-            if i + 1 < n and (text[i + 1] == "?" or (text[i + 1] == "." and (i + 2 >= n or not text[i + 2].isdigit()))): tokens.append(("op" if text[i + 1] == "?" else "punct", text[i : i + 2])); i += 2  # noqa: E701, E702
-            elif i + 1 < n and text[i + 1] == ":": tokens.append(("punct", "?")); i += 1  # noqa: E701, E702
-            else: tern_stack[-1][0] += 1; tokens.append(("op", "?")); i += 1  # noqa: E701, E702
-        elif ch == ":" and tern_stack[-1][0] > 0: tern_stack[-1][0] -= 1; tokens.append(("ternary_colon", ":")); i += 1  # noqa: E701, E702
-        elif ch == "\\": return None  # noqa: E701
-        else:
-            if ch == ";": pending_fn_expr, tern_stack[-1][0] = False, 0  # noqa: E701
-            tokens.append(("punct" if ch in "=:,;." else "op", ch)); i += 1  # noqa: E702
-    return None if (tpl_braces or paren_kind or brace_obj or len(tern_stack) > 1) else tokens
-
-
-def _unescape_js_str(inner: str) -> str:
-    return inner if "\\" not in inner else re.sub(r"\\(?:u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(\n)|(.))", lambda m: "" if m.group(4) else (chr(int(h, 16)) if (h := m.group(1) or m.group(2) or m.group(3)) and int(h, 16) <= 0x10FFFF else {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}.get(m.group(5) or "", m.group(5) or "")), inner)
-
-
-def _is_js_compound_assign(tokens: list[tuple[str, str]], pos: int) -> bool:
-    if pos >= (n := len(tokens)): return False  # noqa: E701
-    return tokens[pos][0] == "postfix" or (tokens[pos][0] == "op" and ((pos + 1 < n and tokens[pos + 1] == ("punct", "=") and tokens[pos][1] not in {"!", "<", ">"}) or (pos + 2 < n and tokens[pos + 1] == tokens[pos] and tokens[pos + 2] == ("punct", "="))))
+_JS_EXPORT_LINE_RE = re.compile(r'^export[ \t]+const[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(".*")[ \t]*;\Z')
 
 
 def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str, str]], str | None]:
-    if (tokens := _tokenize_js(rf_text)) is None:
-        return [], "unterminated or unsupported JS syntax"
-    items, parsed_keys, shorthand_keys, n = [], set(), set(), len(tokens)
-    f_diff, d_diff, c_diff, bstack = [0] * (n + 1), [0] * (n + 1), [0] * (n + 1), []
-    for k, tok in enumerate(tokens):
-        if tok in {("punct", "{"), ("punct", "[")}: bstack.append(k)  # noqa: E701
-        elif tok in {("punct", "}"), ("block_rbrace", "}"), ("punct", "]")} and bstack:
-            s = bstack.pop()
-            if tok[1] == "}" and k + 1 < n and tokens[k + 1] == ("ident", "from"): f_diff[s] += 1; f_diff[k + 1] -= 1  # noqa: E701, E702
-            if tok[1] == "]" and k + 1 < n and (tokens[k + 1] in {("punct", ":"), ("punct", "(")} or (tokens[k + 1] == ("punct", "=") and (k + 2 >= n or tokens[k + 2] != ("punct", "="))) or _is_js_compound_assign(tokens, k + 1)): c_diff[s] += 1; c_diff[k + 1] -= 1  # noqa: E701, E702
-            if k + 1 < n and tokens[k + 1] == ("punct", "=") and (k + 2 >= n or tokens[k + 2] != ("punct", "=")) and (tok[1] == "}" or s == 0 or tokens[s - 1] in {("ident", "const"), ("ident", "let"), ("ident", "var"), ("punct", ";"), ("punct", "("), ("punct", ","), ("punct", "{"), ("punct", ":"), ("punct", "="), ("block_rbrace", "}")}): d_diff[s] += 1; d_diff[k + 1] -= 1  # noqa: E701, E702
-    from_brace, destr, comp_br, fc, dc, cc = [False] * n, [False] * n, [False] * n, 0, 0, 0
-    for k in range(n): fc += f_diff[k]; dc += d_diff[k]; cc += c_diff[k]; from_brace[k], destr[k], comp_br[k] = fc > 0, dc > 0, cc > 0  # noqa: E701, E702
-    for i, (kind, raw_tok) in enumerate(tokens):
-        prev, nxt = (tokens[i - 1] if i > 0 else ("", "")), (tokens[i + 1] if i + 1 < n else ("", ""))
-        if kind in {"ident", "prop"} and raw_tok in _JS_TRACKED_KEYS:
-            if destr[i] or comp_br[i] or (prev == ("punct", ",") and nxt == ("punct", ";")) or prev in {("ident", "as"), ("ident", "function"), ("ident", "class"), ("op", "++"), ("op", "--")} or _is_js_compound_assign(tokens, i + 1) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}): return [], f"unparsed {raw_tok} declaration"  # noqa: E701
-            key, is_decl_kw, j = raw_tok, prev in {("ident", "const"), ("ident", "let"), ("ident", "var")}, i + 1
-            is_assign = nxt == ("punct", "=") and (i + 2 >= n or tokens[i + 2] != ("punct", "="))
-            if not (is_decl_kw or is_assign or (nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")})):
-                if prev in {("punct", "{"), ("punct", ",")} and nxt in {("punct", "}"), ("block_rbrace", "}"), ("punct", ",")}:
-                    if from_brace[i]: return [], f"unparsed {raw_tok} declaration"  # noqa: E701
-                    shorthand_keys.add(raw_tok)
-                continue
-        elif kind in {"string", "template"} and (inner := _unescape_js_str(raw_tok[1:-1])) in _JS_TRACKED_KEYS:
-            if (kind == "string" and (prev == ("ident", "as") or (from_brace[i] and prev in {("punct", "{"), ("punct", ",")} and nxt in {("punct", "}"), ("block_rbrace", "}"), ("punct", ",")}))) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}) or (comp_br[i] and not (prev == ("punct", "[") and nxt == ("punct", "]"))): return [], f"unparsed {inner} declaration"  # noqa: E701
-            if nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")}:
-                key, is_decl_kw, j = inner, False, i + 1
-            elif prev == ("punct", "[") and nxt == ("punct", "]") and i + 2 < n:
-                if _is_js_compound_assign(tokens, i + 2) or tokens[i + 2] == ("punct", "("): return [], f"unparsed {inner} declaration"  # noqa: E701
-                if tokens[i + 2] == ("punct", ":") or (tokens[i + 2] == ("punct", "=") and (i + 3 >= n or tokens[i + 3] != ("punct", "="))): key, is_decl_kw, j = inner, False, i + 2  # noqa: E701
-                else: continue  # noqa: E701
-            else: continue  # noqa: E701
-        else: continue  # noqa: E701
-        if is_decl_kw and j < n and tokens[j] == ("punct", ":"):
-            while j < n and tokens[j] not in {("punct", "="), ("punct", ";"), ("punct", ",")}: j += 1  # noqa: E701
-        if j >= n or tokens[j] not in {("punct", "="), ("punct", ":")} or j + 1 >= n or tokens[j + 1][0] != "string":
+    if any(ch in rf_text for ch in ("\u2028", "\u2029", "\x00")):
+        return [], "unsupported JS release-facts syntax"
+    items: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in rf_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip(" \t")
+        if not line or line.startswith("//"):
+            continue
+        m = _JS_EXPORT_LINE_RE.fullmatch(line)
+        if not m:
+            return [], "unsupported JS release-facts syntax"
+        key, raw_lit = m.group(1), m.group(2)
+        if key in seen:
+            return [], f"duplicate JS export: {key}"
+        seen.add(key)
+        try:
+            val = json.loads(raw_lit)
+        except json.JSONDecodeError:
             return [], f"unparsed {key} declaration"
-        after = j + 2 + (2 if (j + 3 < n and tokens[j + 2] == ("ident", "as") and tokens[j + 3] == ("ident", "const")) else 0)
-        if after < n and tokens[after] not in {("punct", ";"), ("punct", ","), ("punct", "}"), ("block_rbrace", "}"), ("ident", "export"), ("ident", "const"), ("ident", "let"), ("ident", "var")}:
+        if not isinstance(val, str):
             return [], f"unparsed {key} declaration"
-        val = _unescape_js_str(tokens[j + 1][1][1:-1]).strip()
-        if key == "CODE_MOWER_CLIENT_PACKAGE_SPEC":
-            val = pm.group(1) if (pm := _JS_PKG_SPEC_RE.fullmatch(val)) else ""
-        items.append((f"{rf_path}:{key}", val)); parsed_keys.add(key)  # noqa: E702
-    if missing := sorted(shorthand_keys - parsed_keys): return [], f"unparsed {missing[0]} declaration"  # noqa: E701
+        if key in _JS_TRACKED_KEYS:
+            norm_val = val.strip()
+            if key == "CODE_MOWER_CLIENT_PACKAGE_SPEC":
+                norm_val = pm.group(1) if (pm := _JS_PKG_SPEC_RE.fullmatch(norm_val)) else ""
+            items.append((f"{rf_path}:{key}", norm_val))
     return items, None
 
 
