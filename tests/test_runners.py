@@ -213,7 +213,7 @@ class RunnersTests(unittest.TestCase):
             (r1 / ".runner").write_text(json.dumps({"agentName": "r1"}), encoding="utf-8")
             dry_calls, step, exec_calls = [], {"upgraded": False}, []
             dry = runners.upgrade_runner_venv(venv_path=venv, target="1.9.0", dry_run=True, home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: (dry_calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", ""))[1])
-            self.assertEqual((dry["ok"], dry["status"], dry["before_version"], dry["affected_runners"], dry["command"], len(dry_calls)), (True, "dry_run", "1.8.0", ["r1"], [str(venv / "bin/python"), "-P", "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"], 1))
+            self.assertEqual((dry["ok"], dry["status"], dry["before_version"], dry["affected_runners"], dry["command"], len(dry_calls)), (True, "dry_run", "1.8.0", ["r1"], [str(venv / "bin/python"), "-P", "-m", "pip", "install", "--no-cache-dir", "--upgrade", "code-mower==1.9.0"], 1))
             up = runners.upgrade_runner_venv(venv_path=venv, target="1.9.0", home=home, env={"HOME": str(home)}, run=lambda argv, shell=True, **_kw: (exec_calls.append((list(argv), shell)), subprocess.CompletedProcess(argv, 0, "code-mower 1.9.0\n" if step["upgraded"] else "code-mower 1.8.0\n", "") if "--version" in argv else (step.update(upgraded=True) or subprocess.CompletedProcess(argv, 0, "ok\n", "")))[1])
             self.assertEqual((up["ok"], up["status"], up["before_version"], up["after_version"], all(s is False for _, s in exec_calls)), (True, "updated", "1.8.0", "1.9.0", True))
             self.assertIn("1.8.0 -> 1.9.0", runners.render_runners_text(up))
@@ -344,7 +344,7 @@ class RunnersTests(unittest.TestCase):
             # `runners upgrade` probes, upgrades via `<interpreter> -m pip`, and verifies the exact configured interpreter (e.g. bin/python3.12 at 1.8.0 even when bin/python is already 1.9.0)
             py312_cmds, py312_state = [], {"upgraded": False}
             py312_fail = runners.upgrade_runner_venv(venv_path=custom_v1, target="1.9.0", home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: (py312_cmds.append(list(argv)), subprocess.CompletedProcess(argv, 0, ("code-mower 1.8.0\n" if argv[0].endswith("python3.12") else "code-mower 1.9.0\n") if "--version" in argv else "ok\n", ""))[1])
-            self.assertEqual((py312_fail["ok"], py312_fail["status"], [str(py312), "-P", "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"] in py312_cmds), (False, "verification_failed", True))
+            self.assertEqual((py312_fail["ok"], py312_fail["status"], [str(py312), "-P", "-m", "pip", "install", "--no-cache-dir", "--upgrade", "code-mower==1.9.0"] in py312_cmds), (False, "verification_failed", True))
             py312_ok = runners.upgrade_runner_venv(venv_path=custom_v1, target="1.9.0", home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, ("code-mower 1.9.0\n" if (py312_state["upgraded"] or not argv[0].endswith("python3.12")) else "code-mower 1.8.0\n"), "") if "--version" in argv else (py312_state.update(upgraded=True) or subprocess.CompletedProcess(argv, 0, "ok\n", "")))
             self.assertEqual((py312_ok["ok"], py312_ok["status"], py312_ok["before_version"], py312_ok["after_version"]), (True, "updated", "1.8.0", "1.9.0"))
             # Default bin/python (1.7.0) is checked, upgraded, and verified ALONGSIDE configured bin/python3.12 (1.8.0) when both differ from target
@@ -487,3 +487,160 @@ class RunnersTests(unittest.TestCase):
                 for base_path in ("/usr/bin:/bin", ""):
                     proc = subprocess.run(["/bin/sh", "-c", remote_cmd], shell=False, capture_output=True, text=True, check=False, env={"HOME": str(home / "ssh-home"), "PATH": base_path})
                     self.assertTrue(proc.returncode == 0 and "ARGS:runners status --json --runners-dir ~/my runners|" in proc.stdout and {str(local_bin), "/usr/bin", "/bin"}.issubset(p := proc.stdout.split("|PATH:", 1)[1].strip().split(":")) and "" not in p, proc.stderr)
+
+    def test_upgrade_no_cache_dir_default_and_allow_cache_toggle(self) -> None:
+        with TemporaryDirectory() as tmp:
+            home, venv = Path(tmp), _make_venv(Path(tmp))
+            fake_probe = lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.8.0\n", "")  # noqa: E731
+            default_up = runners.upgrade_runner_venv(venv_path=venv, target="2.0.0", dry_run=True, home=home, env={"HOME": str(home)}, run=fake_probe)
+            allow_up = runners.upgrade_runner_venv(venv_path=venv, target="2.0.0", dry_run=True, no_cache_dir=False, home=home, env={"HOME": str(home)}, run=fake_probe)
+            self.assertEqual((default_up["no_cache_dir"], "--no-cache-dir" in default_up["command"], allow_up["no_cache_dir"], "--no-cache-dir" in allow_up["command"]), (True, True, False, False))
+            ssh_cmds: list[str] = []
+            ssh_run = lambda argv, **_kw: (ssh_cmds.append(argv[-1]), subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "action": "upgrade", "status": "dry_run"}), ""))[1]  # noqa: E731
+            runners.upgrade_runner_venv(host="ops@mac-mini.local", target="2.0.0", dry_run=True, run=ssh_run)
+            runners.upgrade_runner_venv(host="ops@mac-mini.local", target="2.0.0", dry_run=True, no_cache_dir=False, run=ssh_run)
+            self.assertEqual(("--no-cache-dir" in ssh_cmds[0], "--allow-cache" in ssh_cmds[0], "--allow-cache" in ssh_cmds[1], "--no-cache-dir" in ssh_cmds[1]), (True, False, True, False))
+            with self.assertRaisesRegex(runners.RunnerError, "does not support --no-cache-dir"):
+                runners.upgrade_runner_venv(host="ops@mac-mini.local", target="2.0.0", dry_run=True, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, "", "error: unrecognized arguments: --no-cache-dir\n"))
+            for cli_argv, expect_no_cache in (
+                (["upgrade", "--venv-path", str(venv), "--target", "2.0.0", "--dry-run", "--json"], True),
+                (["upgrade", "--venv-path", str(venv), "--target", "2.0.0", "--dry-run", "--no-cache-dir", "--json"], True),
+                (["upgrade", "--venv-path", str(venv), "--target", "2.0.0", "--dry-run", "--allow-cache", "--json"], False),
+                (["upgrade", "--venv-path", str(venv), "--target", "2.0.0", "--dry-run", "--allow-cache", "--no-cache-dir", "--json"], True),
+            ):
+                with mock.patch.object(runners.subprocess, "run", side_effect=fake_probe), redirect_stdout(out := io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(runners.main(cli_argv), 0)
+                parsed = json.loads(out.getvalue())
+                self.assertEqual((parsed["no_cache_dir"], "--no-cache-dir" in parsed["command"]), (expect_no_cache, expect_no_cache))
+
+    def test_runners_smoke_validation_ssh_isolation_cleanup_and_redaction(self) -> None:
+        self.assertEqual((runners.validate_smoke_providers(None), runners.validate_smoke_providers("Codex, claude, codex"), runners.validate_smoke_timeout(15)), (["claude", "codex"], ["codex", "claude"], 15.0))
+        for bad_p in ("", "unknown", "claude;id", "claude,gemini", []):
+            self.assertRaises(runners.RunnerError, runners.validate_smoke_providers, bad_p)
+        for bad_t in (0, -5, True, False, float("nan"), float("inf"), runners.MAX_SMOKE_TIMEOUT + 1):
+            self.assertRaises(runners.RunnerError, runners.validate_smoke_timeout, bad_t)
+        # SSH forwarding uses allowlisted arguments only and preserves structured exit-1 JSON failures
+        ssh_seen: list[tuple[list[str], bool, float | None]] = []
+        ssh_ok = lambda argv, shell=True, timeout=None, **_kw: (ssh_seen.append((list(argv), shell, timeout)), subprocess.CompletedProcess(argv, 0, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "smoke", "ok": True, "status": "ok", "venv_version": "2.0.0", "checks": [{"provider": "claude", "ok": True, "status": "ok", "detail": "ok", "duration_ms": 12}], "summary": {"total": 1, "passed": 1, "failed": 0, "by_status": {"ok": 1}}}), ""))[1]  # noqa: E731
+        rem_ok = runners.run_runners_smoke(host="ops@mac-studio.local", runners_dir="~/runners", venv_path="~/venv", providers="claude", timeout=20, run=ssh_ok)
+        self.assertEqual((rem_ok["ok"], rem_ok["host"], ssh_seen[0][1], ssh_seen[0][0][:7]), (True, "ops@mac-studio.local", False, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "ops@mac-studio.local"]))
+        self.assertTrue("code-mower runners smoke --json --providers claude --timeout 20 --runners-dir '~/runners' --venv-path '~/venv'" in ssh_seen[0][0][7] and (ssh_seen[0][2] or 0) >= 90.0)
+        rem_fail = runners.run_runners_smoke(host="ops@mac-studio.local", providers="claude,codex", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "smoke", "ok": False, "status": "failed", "venv_version": "2.0.0", "checks": [{"provider": "claude", "ok": False, "status": "auth_error", "detail": "claude authentication or keychain failure (exit 1)", "duration_ms": 5}], "summary": {"total": 1, "passed": 0, "failed": 1, "by_status": {"auth_error": 1}}}), ""))
+        self.assertEqual((rem_fail["ok"], rem_fail["host"], rem_fail["checks"][0]["status"]), (False, "ops@mac-studio.local", "auth_error"))
+        for bad_remote in ({"action": "status", "ok": True}, {"action": "smoke", "ok": True}, {"action": "smoke", "ok": True, "checks": [{"provider": "claude", "ok": True, "status": "ok"}]}, {"action": "smoke", "ok": True, "checks": [{"provider": "claude", "ok": True, "status": "ok"}, {"provider": "codex", "ok": False, "status": "auth_error"}]}, {"action": "smoke", "ok": False, "checks": [{"provider": "claude"}]}, {"action": "smoke", "ok": False, "checks": [], "summary": "bad"}):
+            with self.assertRaises(runners.RunnerError):
+                runners.run_runners_smoke(host="ops@mac-studio.local", providers="claude,codex", run=lambda argv, _p=bad_remote, **_kw: subprocess.CompletedProcess(argv, 0 if _p.get("ok") else 1, json.dumps(_p), ""))
+        with TemporaryDirectory() as tmp:
+            home, venv = Path(tmp), _make_venv(Path(tmp))
+            (home / ".codex").mkdir(mode=0o700)
+            (home / ".codex/auth.json").write_text('{"token":"codex-fixture-cred"}\n', encoding="utf-8")
+            base_env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "GITHUB_TOKEN": "ghp_smoke_secret_1", "GH_TOKEN": "ghp_smoke_secret_2", "ANTHROPIC_API_KEY": "sk-ant-smoke-secret", "OPENAI_API_KEY": "sk-openai-smoke-secret", "CLAUDE_CONFIG_DIR": str(home / "alt-claude"), "CODEX_HOME": str(home / "alt-codex"), "UNRELATED_HOST_SECRET": "host-secret-val"}
+            calls: list[dict[str, object]] = []
+            seen_tmp_roots: list[Path] = []
+
+            def fake_ok_run(argv, *, env=None, cwd=None, shell=True, stdin=None, **_kw):
+                calls.append({"argv": list(argv), "env": dict(env or {}), "cwd": cwd, "shell": shell, "stdin": stdin})
+                if "--version" in argv and argv[0] != "codex":
+                    return subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", "")
+                if argv[0] == "claude":
+                    tmp_root = Path(str((env or {}).get("TMPDIR", ""))).parent
+                    seen_tmp_roots.append(tmp_root)
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"is_error": False, "result": "ok"}), "")
+                if argv[:2] == ["codex", "--version"]:
+                    tmp_root = Path(str((env or {}).get("TMPDIR", ""))).parent
+                    seen_tmp_roots.append(tmp_root)
+                    copied = Path(str((env or {}).get("HOME", ""))) / ".codex/auth.json"
+                    self.assertTrue(copied.is_file() and (stat.S_IMODE(copied.lstat().st_mode) == 0o400 if os.name == "posix" else True))
+                    return subprocess.CompletedProcess(argv, 0, "codex-cli 0.169.0\n", "")
+                if argv[:2] == ["codex", "exec"]:
+                    return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+                raise AssertionError(f"unexpected argv: {argv}")
+
+            with mock.patch("code_mower.claude_cli_environment.sys.platform", "darwin"):
+                rep = runners.run_runners_smoke(home=home, env=base_env, run=fake_ok_run)
+            by_p = {c["provider"]: c for c in rep["checks"]}
+            self.assertEqual((rep["ok"], rep["status"], rep["venv_path"], rep["venv_version"], rep["summary"], by_p["claude"]["status"], by_p["claude"]["isolated_home"], by_p["codex"]["status"], by_p["codex"]["version"], by_p["codex"]["isolated_home"]), (True, "ok", str(venv), "2.0.0", {"total": 2, "passed": 2, "failed": 0, "by_status": {"ok": 2}}, "ok", "macos_keychain_fallback", "ok", "0.169.0", "ephemeral"))
+            claude_call = next(c for c in calls if c["argv"][0] == "claude")
+            codex_call = next(c for c in calls if c["argv"][:2] == ["codex", "exec"])
+            self.assertEqual((claude_call["shell"], claude_call["stdin"], claude_call["env"]["CLAUDE_CODE_SAFE_MODE"], claude_call["env"]["HOME"], "--max-budget-usd" in claude_call["argv"], "0.05" in claude_call["argv"]), (False, subprocess.DEVNULL, "1", str(home), True, True))
+            for stripped in ("GITHUB_TOKEN", "GH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "OPENAI_API_KEY", "UNRELATED_HOST_SECRET"):
+                self.assertNotIn(stripped, claude_call["env"])
+            self.assertEqual((codex_call["shell"], codex_call["stdin"], codex_call["cwd"], codex_call["env"]["HOME"] != str(home), "--sandbox" in codex_call["argv"], "--skip-git-repo-check" in codex_call["argv"]), (False, subprocess.DEVNULL, codex_call["env"]["TMPDIR"], True, True, True))
+            for stripped in ("GITHUB_TOKEN", "GH_TOKEN", "CODEX_HOME", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "UNRELATED_HOST_SECRET"):
+                self.assertNotIn(stripped, codex_call["env"])
+            # All ephemeral temp directories are cleaned up after smoke finishes
+            self.assertTrue(len(seen_tmp_roots) == 2 and all(not p.exists() for p in seen_tmp_roots))
+            txt = runners.render_runners_text(rep)
+            self.assertTrue("Status: ok (2/2 passed)" in txt and "claude: ok" in txt and "codex: ok" in txt)
+            for secret in ("ghp_smoke_secret_1", "ghp_smoke_secret_2", "sk-ant-smoke-secret", "codex-fixture-cred"):
+                self.assertNotIn(secret, json.dumps(rep) + txt)
+            # Linux/non-darwin uses pure ephemeral HOME for claude
+            with mock.patch("code_mower.claude_cli_environment.sys.platform", "linux"):
+                lin_rep = runners.run_runners_smoke(home=home, env=base_env, providers="claude", run=fake_ok_run)
+            self.assertEqual((lin_rep["ok"], lin_rep["checks"][0]["isolated_home"]), (True, "ephemeral"))
+            # Failure classifications (auth_error, binary_missing, timeout, sentinel error) + secret redaction + cleanup
+            fail_roots: list[Path] = []
+            secret_leak = "sk-live-super-secret-999"
+
+            def _make_fail_run(mode: str):
+                def _run(argv, *, env=None, **_kw):
+                    if "--version" in argv and argv[0] != "codex":
+                        return subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", "")
+                    if env and env.get("TMPDIR"):
+                        fail_roots.append(Path(env["TMPDIR"]).parent)
+                    if mode == "auth_json" and argv[0] == "claude":
+                        return subprocess.CompletedProcess(argv, 1, json.dumps({"is_error": True, "api_error_status": 401, "result": f"Unauthorized {secret_leak}"}), "")
+                    if mode == "auth_keychain" and argv[0] == "claude":
+                        return subprocess.CompletedProcess(argv, 1, "", f"SecKeychainSearchCopyNext failed: {secret_leak}")
+                    if mode == "auth_codex" and argv[:2] == ["codex", "exec"]:
+                        return subprocess.CompletedProcess(argv, 1, "", f"HTTP 401 Unauthorized: Bearer {secret_leak}")
+                    if mode == "missing":
+                        raise FileNotFoundError(2, "No such file", argv[0])
+                    if mode == "timeout":
+                        raise subprocess.TimeoutExpired(argv, 5)
+                    if mode == "bad_sentinel" and argv[0] == "claude":
+                        return subprocess.CompletedProcess(argv, 0, json.dumps({"is_error": False, "result": f"nope {secret_leak}"}), "")
+                    if mode == "bad_sentinel" and argv[:2] == ["codex", "exec"]:
+                        return subprocess.CompletedProcess(argv, 0, f"unexpected {secret_leak}\n", "")
+                    return subprocess.CompletedProcess(argv, 0, "codex-cli 0.169.0\n", "")
+                return _run
+
+            for mode, prov, exp_status in (
+                ("auth_json", "claude", "auth_error"),
+                ("auth_keychain", "claude", "auth_error"),
+                ("auth_codex", "codex", "auth_error"),
+                ("missing", "claude", "binary_missing"),
+                ("missing", "codex", "binary_missing"),
+                ("timeout", "claude", "timeout"),
+                ("timeout", "codex", "timeout"),
+                ("bad_sentinel", "claude", "error"),
+                ("bad_sentinel", "codex", "error"),
+            ):
+                f_rep = runners.run_runners_smoke(home=home, env=base_env, providers=prov, timeout=5, run=_make_fail_run(mode))
+                blob = json.dumps(f_rep) + runners.render_runners_text(f_rep)
+                self.assertEqual((f_rep["ok"], f_rep["checks"][0]["status"], secret_leak in blob), (False, exp_status, False), f"mode={mode} prov={prov}")
+            self.assertTrue(fail_roots and all(not p.exists() for p in fail_roots))
+            # Codex --version timeout reports its actual 10s cap rather than the overall 25s provider budget
+            ver_to = runners.run_runners_smoke(home=home, env=base_env, providers="codex", timeout=25, run=_make_fail_run("timeout"))
+            self.assertEqual((ver_to["ok"], ver_to["checks"][0]["status"], "10s" in ver_to["checks"][0]["detail"]), (False, "timeout", True))
+            # Ephemeral credential cleanup failure fails closed (never silently reports ok) and cleans up inside tmp
+            orig_mkdtemp = runners.tempfile.mkdtemp
+            with mock.patch.object(runners.tempfile, "mkdtemp", side_effect=lambda *a, **kw: orig_mkdtemp(*a, dir=str(home), **kw)), mock.patch.object(runners, "cleanup_ephemeral_audit_home", side_effect=OSError("busy")):
+                c_ok = runners.run_runners_smoke(home=home, env=base_env, providers="claude", run=fake_ok_run)
+                c_bad = runners.run_runners_smoke(home=home, env=base_env, providers="claude", run=_make_fail_run("auth_json"))
+            self.assertEqual((c_ok["ok"], c_ok["checks"][0]["status"], "cleanup failed" in c_ok["checks"][0]["detail"], c_bad["ok"], c_bad["checks"][0].get("cleanup_failed")), (False, "error", True, False, True))
+            # Timeout kills entire child process group on POSIX (no leaked grandchild processes)
+            if os.name == "posix":
+                pid_file = home / "grandchild.pid"
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    runners._run_isolated_subprocess(["/bin/sh", "-c", f"sleep 30 & echo $! > {shlex.quote(str(pid_file))}; wait"], timeout=0.2, env={"PATH": "/usr/bin:/bin"}, cwd=str(home))
+                if pid_file.is_file() and (raw_pid := pid_file.read_text(encoding="utf-8").strip()).isdigit():
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int(raw_pid), 0)
+            # CLI dispatch returns 0 on pass and 1 on failure
+            with mock.patch.object(runners.subprocess, "run", side_effect=fake_ok_run), mock.patch.dict(os.environ, base_env, clear=False), redirect_stdout(out_ok := io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["runners", "smoke", "--providers", "claude,codex", "--json"]), 0)
+            self.assertTrue(json.loads(out_ok.getvalue())["ok"])
+            with mock.patch.object(runners.subprocess, "run", side_effect=_make_fail_run("auth_json")), mock.patch.dict(os.environ, base_env, clear=False), redirect_stdout(out_bad := io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["runners", "smoke", "--providers", "claude", "--json"]), 1)
+            self.assertEqual(json.loads(out_bad.getvalue())["checks"][0]["status"], "auth_error")

@@ -6,11 +6,13 @@ import argparse
 import errno
 import getpass
 import json
+import math
 import os
 import platform
 import plistlib
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -29,6 +31,10 @@ except ImportError:  # pragma: no cover - non-POSIX fallback.
     pwd = None  # type: ignore[assignment]
 
 from . import __version__, file_locks
+from .claude_cli_environment import isolated_claude_cli_env
+from .doctor_checks.common import STATUS_PASS
+from .doctor_checks.provider_probe_evaluation import evaluate_json_probe
+from .provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
 from .self_update import PACKAGE_NAME, VERSION_TOKEN_RE, _parse_version, validate_version
 
 SCHEMA_VERSION, DEFAULT_RUNNERS_DIR = "code_mower.runners.v1", "code-mower-audit-runners"
@@ -40,6 +46,38 @@ SSH_TIMEOUT, UPGRADE_TIMEOUT, VERIFY_TIMEOUT, GH_TIMEOUT = 30.0, 300.0, 15.0, 30
 MAX_LOCAL_STATUS_SECONDS, MAX_LOCAL_UPGRADE_SECONDS = 90.0, 600.0
 REMOTE_STATUS_SSH_TIMEOUT = MAX_LOCAL_STATUS_SECONDS + SSH_TIMEOUT + 30.0
 REMOTE_UPGRADE_SSH_TIMEOUT = MAX_LOCAL_UPGRADE_SECONDS + SSH_TIMEOUT + 60.0
+SMOKE_PROVIDERS = ("claude", "codex")
+DEFAULT_SMOKE_TIMEOUT, MAX_SMOKE_TIMEOUT = 25.0, 120.0
+_CLAUDE_SMOKE_ARGV = (
+    "claude", "--print", "--output-format", "json", "--no-session-persistence",
+    "--setting-sources", "local", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+    "--disable-slash-commands", "--tools", "", "--model", "sonnet", "--max-budget-usd", "0.05",
+    "Reply with exactly: ok",
+)
+_CODEX_SMOKE_ARGV = (
+    "codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check",
+    "-c", "project_doc_max_bytes=0", "Reply with exactly: ok",
+)
+_CLAUDE_SMOKE_PROBE_CFG: Mapping[str, Any] = {
+    "doctor_probe_expect_json": True,
+    "doctor_probe_expect_json_field": "result",
+    "doctor_probe_expect_json_value": "ok",
+    "doctor_probe_error_fields": ("is_error", "api_error_status"),
+    "doctor_probe_auth_status_fields": ("api_error_status",),
+}
+_AUTH_ERROR_RE = re.compile(
+    r"(?:(?:status|http|error|code)[:=\s]*(?:401|403)\b|\b(?:401|403)\s+(?:unauthorized|forbidden)\b|"
+    r"unauthorized|forbidden|unauthenticated|not authenticated|not logged in|logged out|"
+    r"authentication|invalid api key|missing api key|api key|auth token|oauth|keychain|"
+    r"token expired|session expired|login required|please log in|sign in|credentials)",
+    re.IGNORECASE,
+)
+_CLI_VERSION_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)\b")
+_SMOKE_BASE_ENV_KEYS = frozenset({"PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "HOME", "USERPROFILE", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"})
+_SMOKE_PROVIDER_ENV_KEYS: Mapping[str, frozenset[str]] = {
+    "claude": frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT", "CLAUDE_AUDIT_MODEL"}),
+    "codex": frozenset({"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT", "CODEX_MODEL", "OPENAI_MODEL", "CODE_MOWER_CODEX_MODEL"}),
+}
 _HOST_RE, _NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\Z")
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
@@ -55,6 +93,7 @@ _REMOTE_SSH_EXEC_SH = (
     'exec "$@"'
 )
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 
 class RunnerError(RuntimeError):
@@ -693,12 +732,17 @@ def check_runner_venv_update(venv_path: Path, *, target: str, allow_downgrade: b
     return {"venv_path": str(venv_path), "status": "update_available" if avail else "up_to_date", "current_version": cur_ver, "target_version": validated_target or target, "update_available": avail, **extra}
 
 
-def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None = None, target: str | None = "latest", dry_run: bool = False, runners_dir: str | Path | None = None, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None, include_runners: bool = True, allow_downgrade: bool = True) -> dict[str, Any]:
+def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None = None, target: str | None = "latest", dry_run: bool = False, runners_dir: str | Path | None = None, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None, include_runners: bool = True, allow_downgrade: bool = True, no_cache_dir: bool = True) -> dict[str, Any]:
     validated_target, runner = validate_target(target), (subprocess.run if run is None else run)
     if not allow_downgrade and validated_target is None:
         raise RunnerError("--no-downgrade requires an explicit --target version (not 'latest')")
     if host is not None:
-        return _run_ssh_json(host, ["code-mower", "runners", "upgrade", "--target", validated_target or "latest", "--json", *(["--dry-run"] if dry_run else []), *(["--no-downgrade"] if not allow_downgrade else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
+        try:
+            return _run_ssh_json(host, ["code-mower", "runners", "upgrade", "--target", validated_target or "latest", "--json", *(["--dry-run"] if dry_run else []), *(["--no-downgrade"] if not allow_downgrade else []), "--no-cache-dir" if no_cache_dir else "--allow-cache"], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
+        except RunnerError as exc:
+            if no_cache_dir and "unrecognized arguments" in str(exc) and "--no-cache-dir" in str(exc):
+                raise RunnerError(f"remote host {host} CLI does not support --no-cache-dir; upgrade the remote CLI first") from exc
+            raise
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
     raw_discovered = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir)[0] if (include_runners or venv_path is None or base_home is not None or runners_dir is not None) else []
@@ -728,18 +772,18 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
             raise RunnerError(venv_err or f"invalid runner venv: {resolved_venv}")
         affected, configured_pys, target_pys = _collect_venv_interpreters(resolved_venv, py_bin, discovered, env_map=env_map, base_home=base_home, include_runners=include_runners, runners_dir=exp_runners_dir)
         if dry_run:
-            return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
+            return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout, no_cache_dir=no_cache_dir)
         lock_roots = sorted({os.path.realpath(str(v)): v for v in (resolved_venv, *(p.parent.parent for p in target_pys))}.items())
         try:
             [lock_stack.enter_context(_venv_upgrade_lock(lroot, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT))) for lkey, lroot in lock_roots if lkey != pre_key]
         except (file_locks.FileLockError, OSError) as exc:
-            if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS} and (ro := _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)).get("update_available") is not True:
+            if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS} and (ro := _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout, no_cache_dir=no_cache_dir)).get("update_available") is not True:
                 if ro.get("ok") is True and ro.get("update_available") is False:
                     return {**ro, "dry_run": False, "status": "up_to_date", "after_version": ro.get("before_version"), "command": None, "commands": []}
                 if ro.get("ok") is False and ro.get("status") in {"ahead_of_target", "probe_failed"}:
                     return {**ro, "dry_run": False}
             raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
-        return _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
+        return _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout, no_cache_dir=no_cache_dir)
 
 
 def _venv_lock_path(venv_path: Path) -> Path:
@@ -777,7 +821,7 @@ def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float) -> Iterator[N
             yield
 
 
-def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | None, dry_run: bool, allow_downgrade: bool, affected: list[str], target_pys: list[Path], runner: RunFn, env_map: Mapping[str, str], _rem_timeout: Callable[[float], float]) -> dict[str, Any]:
+def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | None, dry_run: bool, allow_downgrade: bool, affected: list[str], target_pys: list[Path], runner: RunFn, env_map: Mapping[str, str], _rem_timeout: Callable[[float], float], *, no_cache_dir: bool = True) -> dict[str, Any]:
     before_probes = {str(p): _probe_python_version_checked(p, run=runner, env=env_map, timeout=_rem_timeout(VERIFY_TIMEOUT), venv_path=resolved_venv) for p in target_pys}
     before_versions = {k: v for k, (v, _) in before_probes.items()}
     probe_failed = [k for k, (v, ok_p) in before_probes.items() if v is None and not ok_p]
@@ -786,7 +830,7 @@ def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | Non
     spec = f"{PACKAGE_NAME}=={validated_target}" if validated_target else PACKAGE_NAME
 
     def _cmd_for_py(p: Path) -> list[str]:
-        return [str(p), "-P", "-m", "pip", "install", "--upgrade", spec]
+        return [str(p), "-P", "-m", "pip", "install", *(["--no-cache-dir"] if no_cache_dir else []), "--upgrade", spec]
 
     def _ver_ok(v: str | None) -> bool:
         return bool(validated_target and v is not None and (_parse_version(v) == _parse_version(validated_target) if allow_downgrade else _parse_version(v) >= _parse_version(validated_target)))
@@ -794,7 +838,7 @@ def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | Non
     need_upgrade = [p for p in target_pys if not _ver_ok(before_versions[str(p)])]
     ahead_before = {p_str: v for p_str, v in before_versions.items() if not allow_downgrade and validated_target and v is not None and _parse_version(v) > _parse_version(validated_target)}
     cmds = [_cmd_for_py(p) for p in (need_upgrade or target_pys)]
-    base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "upgrade", "host": "local", "venv_path": str(resolved_venv), "target": validated_target or "latest", "dry_run": dry_run, "before_version": before_version, "after_version": None, "command": cmds[0], "commands": cmds, "affected_runners": affected}
+    base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "upgrade", "host": "local", "venv_path": str(resolved_venv), "target": validated_target or "latest", "dry_run": dry_run, "no_cache_dir": no_cache_dir, "before_version": before_version, "after_version": None, "command": cmds[0], "commands": cmds, "affected_runners": affected}
     if not allow_downgrade and probe_failed:
         return {**base, "ok": False, "status": "probe_failed", "command": None, "commands": [], "error": f"unable to determine installed code-mower version for {', '.join(probe_failed)} under --no-downgrade; refusing to risk implicit downgrade"}
     already_satisfied = bool(validated_target and not need_upgrade)
@@ -1126,6 +1170,214 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
     return {**base, "ok": True, "status": "configured", "token_minted": True, "env_written": True, "synced_env_from": actual_sync_from, "synced_env_keys": actual_sync_keys, "config_executed": True, "session_create_stripped": stripped, "executed_steps": executed, "steps": executed}
 
 
+def validate_smoke_providers(raw: str | Sequence[str] | None) -> list[str]:
+    if raw is None:
+        return list(SMOKE_PROVIDERS)
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    if not items or any(not isinstance(item, str) for item in items):
+        raise RunnerError(f"invalid smoke providers: {raw!r}")
+    seen = list(dict.fromkeys(item.strip().lower() for item in items if item.strip()))
+    if not seen or any(p not in SMOKE_PROVIDERS for p in seen):
+        raise RunnerError(f"unsupported smoke provider(s) in {raw!r}; allowed: {', '.join(SMOKE_PROVIDERS)}")
+    return seen
+
+
+def validate_smoke_timeout(raw: float | int) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise RunnerError(f"invalid smoke timeout: {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0 or val > MAX_SMOKE_TIMEOUT:
+        raise RunnerError(f"smoke timeout must be between 0 and {int(MAX_SMOKE_TIMEOUT)}s: {raw!r}")
+    return val
+
+
+def _is_auth_error_text(text: str) -> bool:
+    return bool(text and _AUTH_ERROR_RE.search(text))
+
+
+def _codex_stdout_is_ok(stdout: str) -> bool:
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    return bool(lines) and lines[-1].rstrip(".!").lower() == "ok"
+
+
+def _run_isolated_subprocess(argv: Sequence[str], *, timeout: float, env: Mapping[str, str], cwd: str) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(list(argv), shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=dict(env), cwd=cwd, start_new_session=(os.name == "posix"))
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        if os.name == "posix":
+            with suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        with suppress(OSError):
+            proc.kill()
+        with suppress(OSError, subprocess.SubprocessError):
+            proc.communicate(timeout=5)
+        raise
+    return subprocess.CompletedProcess(list(argv), proc.returncode, stdout, stderr)
+
+
+def _exec_smoke_cmd(provider: str, argv: Sequence[str], *, run: RunFn, timeout: float, env: Mapping[str, str], cwd: str, started: float, isolated_home: str, timeout_label: float, version: str | None = None) -> tuple[subprocess.CompletedProcess[str] | None, dict[str, Any] | None]:
+    try:
+        proc = _run_isolated_subprocess(argv, timeout=timeout, env=env, cwd=cwd) if run is _REAL_SUBPROCESS_RUN else run(list(argv), shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=timeout, env=dict(env), cwd=cwd, stdin=subprocess.DEVNULL)
+        return proc, None
+    except FileNotFoundError:
+        return None, _smoke_result(provider, "binary_missing", f"{provider} binary not found on PATH", started, isolated_home=isolated_home, version=version)
+    except subprocess.TimeoutExpired:
+        return None, _smoke_result(provider, "timeout", f"{provider} smoke probe timed out after {timeout_label:g}s", started, isolated_home=isolated_home, version=version)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, _smoke_result(provider, "binary_missing", f"{provider} binary not found on PATH", started, isolated_home=isolated_home, version=version)
+        return None, _smoke_result(provider, "error", f"{provider} smoke probe failed to launch", started, isolated_home=isolated_home, version=version)
+    except subprocess.SubprocessError:
+        return None, _smoke_result(provider, "error", f"{provider} smoke probe subprocess failed", started, isolated_home=isolated_home, version=version)
+
+
+def _smoke_result(provider: str, status: str, detail: str, started: float, *, isolated_home: str, exit_code: int | None = None, version: str | None = None) -> dict[str, Any]:
+    return {"provider": provider, "ok": status == "ok", "status": status, "detail": detail, "duration_ms": max(0, int((time.monotonic() - started) * 1000)), "isolated_home": isolated_home, **({"version": version} if version else {}), **({"exit_code": exit_code} if exit_code is not None else {})}
+
+
+def _run_with_smoke_tmp(provider: str, fn: Callable[[Path, float], dict[str, Any]]) -> dict[str, Any]:
+    started = time.monotonic()
+    try:
+        tmp_root = Path(tempfile.mkdtemp(prefix=f"code-mower-smoke-{provider}-"))
+        if os.name == "posix":
+            os.chmod(tmp_root, 0o700)
+    except OSError:
+        return _smoke_result(provider, "error", f"{provider} isolated temp directory creation failed", started, isolated_home="ephemeral")
+    cleanup_err = False
+    try:
+        res = fn(tmp_root, started)
+    finally:
+        try:
+            cleanup_ephemeral_audit_home(tmp_root)
+        except OSError:
+            cleanup_err = True
+    if cleanup_err:
+        if res.get("ok"):
+            return _smoke_result(provider, "error", f"{provider} isolated temp directory cleanup failed", started, isolated_home=str(res.get("isolated_home") or "ephemeral"))
+        return {**res, "ok": False, "cleanup_failed": True, "detail": f"{res['detail']}; isolated temp directory cleanup failed"}
+    return res
+
+
+def _smoke_allowlisted_env(env_map: Mapping[str, str], provider: str) -> dict[str, str]:
+    allowed = _SMOKE_BASE_ENV_KEYS | _SMOKE_PROVIDER_ENV_KEYS[provider]
+    return {k: v for k, v in env_map.items() if k in allowed}
+
+
+def _smoke_check_claude(env_map: Mapping[str, str], *, run: RunFn, timeout: float) -> dict[str, Any]:
+    def _body(tmp_root: Path, started: float) -> dict[str, Any]:
+        try:
+            child_env, _ = isolated_claude_cli_env(tmp_root, _smoke_allowlisted_env(env_map, "claude"))
+        except (ValueError, OSError):
+            return _smoke_result("claude", "error", "claude isolated environment setup failed", started, isolated_home="ephemeral")
+        home_mode = "ephemeral" if os.path.realpath(child_env.get("HOME", "")) == os.path.realpath(str(tmp_root.resolve() / "home")) else "macos_keychain_fallback"
+        proc, err_res = _exec_smoke_cmd("claude", _CLAUDE_SMOKE_ARGV, run=run, timeout=timeout, env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home=home_mode, timeout_label=timeout)
+        if err_res is not None or proc is None:
+            return err_res or _smoke_result("claude", "error", "claude smoke probe failed", started, isolated_home=home_mode)
+        probe_status, reason, detail = evaluate_json_probe(_CLAUDE_SMOKE_PROBE_CFG, proc.stdout or "", returncode=proc.returncode)
+        if probe_status == STATUS_PASS:
+            return _smoke_result("claude", "ok", "claude isolated smoke probe succeeded", started, isolated_home=home_mode, exit_code=0)
+        if detail.get("auth_error_detected") or _is_auth_error_text(f"{proc.stdout or ''}\n{proc.stderr or ''}"):
+            return _smoke_result("claude", "auth_error", f"claude authentication or keychain failure (exit {proc.returncode})", started, isolated_home=home_mode, exit_code=proc.returncode)
+        return _smoke_result("claude", "error", f"claude smoke probe failed: {reason}", started, isolated_home=home_mode, exit_code=proc.returncode)
+
+    return _run_with_smoke_tmp("claude", _body)
+
+
+def _smoke_check_codex(env_map: Mapping[str, str], *, run: RunFn, timeout: float, source_home: Path | None) -> dict[str, Any]:
+    def _body(tmp_root: Path, started: float) -> dict[str, Any]:
+        deadline = started + timeout
+        try:
+            isolated_env = prepare_ephemeral_audit_home(tmp_root, provider="codex", source_home=source_home)
+        except (ValueError, OSError):
+            return _smoke_result("codex", "error", "codex isolated environment setup failed", started, isolated_home="ephemeral")
+        child_env = {**_smoke_allowlisted_env(env_map, "codex"), **isolated_env}
+        cwd, ver_timeout = child_env["TMPDIR"], min(10.0, timeout)
+        ver_proc, err_res = _exec_smoke_cmd("codex", ["codex", "--version"], run=run, timeout=ver_timeout, env=child_env, cwd=cwd, started=started, isolated_home="ephemeral", timeout_label=ver_timeout)
+        if err_res is not None or ver_proc is None:
+            return err_res or _smoke_result("codex", "error", "codex --version failed", started, isolated_home="ephemeral")
+        if ver_proc.returncode != 0:
+            if _is_auth_error_text(f"{ver_proc.stdout or ''}\n{ver_proc.stderr or ''}"):
+                return _smoke_result("codex", "auth_error", f"codex authentication failure (exit {ver_proc.returncode})", started, isolated_home="ephemeral", exit_code=ver_proc.returncode)
+            return _smoke_result("codex", "error", f"codex --version failed (exit {ver_proc.returncode})", started, isolated_home="ephemeral", exit_code=ver_proc.returncode)
+        cli_version = m.group(1) if (m := _CLI_VERSION_RE.search(ver_proc.stdout or "")) else None
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return _smoke_result("codex", "timeout", f"codex smoke probe timed out after {timeout:g}s", started, isolated_home="ephemeral", version=cli_version)
+        proc, err_res = _exec_smoke_cmd("codex", _CODEX_SMOKE_ARGV, run=run, timeout=rem, env=child_env, cwd=cwd, started=started, isolated_home="ephemeral", timeout_label=timeout, version=cli_version)
+        if err_res is not None or proc is None:
+            return err_res or _smoke_result("codex", "error", "codex smoke probe failed", started, isolated_home="ephemeral", version=cli_version)
+        if proc.returncode == 0 and _codex_stdout_is_ok(proc.stdout or ""):
+            return _smoke_result("codex", "ok", f"codex isolated smoke probe succeeded{f' (v{cli_version})' if cli_version else ''}", started, isolated_home="ephemeral", exit_code=0, version=cli_version)
+        if _is_auth_error_text(f"{proc.stdout or ''}\n{proc.stderr or ''}"):
+            return _smoke_result("codex", "auth_error", f"codex authentication failure (exit {proc.returncode})", started, isolated_home="ephemeral", exit_code=proc.returncode, version=cli_version)
+        detail_msg = "codex smoke probe response did not match expected sentinel" if proc.returncode == 0 else f"codex smoke probe failed (exit {proc.returncode})"
+        return _smoke_result("codex", "error", detail_msg, started, isolated_home="ephemeral", exit_code=proc.returncode, version=cli_version)
+
+    return _run_with_smoke_tmp("codex", _body)
+
+
+def _validate_remote_smoke_payload(payload: dict[str, Any], expected_providers: Sequence[str], host: str) -> dict[str, Any]:
+    if payload.get("action") != "smoke" or not isinstance(payload.get("ok"), bool):
+        raise RunnerError(f"remote smoke response from {host} has unexpected action or ok status")
+    if payload.get("ok") is False and (payload.get("status") == "error" or payload.get("error")):
+        return payload
+    checks, summary, issues = payload.get("checks"), payload.get("summary"), payload.get("venv_issues")
+    if not isinstance(checks, list) or (summary is not None and not isinstance(summary, Mapping)) or (issues is not None and (not isinstance(issues, list) or any(not isinstance(i, str) for i in issues))):
+        raise RunnerError(f"remote smoke response from {host} is malformed")
+    by_provider: dict[str, Mapping[str, Any]] = {}
+    for item in checks:
+        if not isinstance(item, Mapping) or not isinstance(p := item.get("provider"), str) or not isinstance(item.get("status"), str) or not isinstance(item.get("ok"), bool) or p in by_provider:
+            raise RunnerError(f"remote smoke response from {host} has malformed or duplicate check entries")
+        by_provider[p] = item
+    if payload.get("ok") is True and (set(by_provider) != set(expected_providers) or any(by_provider[p]["ok"] is not True or by_provider[p]["status"] != "ok" for p in expected_providers)):
+        raise RunnerError(f"remote smoke response from {host} reported ok without passing all requested providers ({', '.join(expected_providers)})")
+    return payload
+
+
+def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None = None, venv_path: str | Path | None = None, providers: str | Sequence[str] | None = None, timeout: float = DEFAULT_SMOKE_TIMEOUT, home: Path | None = None, systemd_dir: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    valid_providers, valid_timeout, runner = validate_smoke_providers(providers), validate_smoke_timeout(timeout), (subprocess.run if run is None else run)
+    if host is not None:
+        ssh_timeout = max(90.0, SSH_TIMEOUT + VERIFY_TIMEOUT + len(valid_providers) * valid_timeout + 30.0)
+        payload = _run_ssh_json(host, ["code-mower", "runners", "smoke", "--json", "--providers", ",".join(valid_providers), "--timeout", f"{valid_timeout:g}"], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=ssh_timeout)
+        return _validate_remote_smoke_payload(payload, valid_providers, payload["host"])
+    env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
+    exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
+    runners, _, _ = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
+    venv_issues: list[str] = []
+    resolved_venv_str: str | None = None
+    venv_ok = False
+    venv_version: str | None = None
+    try:
+        resolved_venv, conflicting_venvs, invalid_py = _resolve_discovered_venv(runners, venv_path=venv_path, env_map=env_map, base_home=base_home, runners_dir=exp_runners_dir)
+        resolved_venv_str = str(resolved_venv)
+        venv_issues.extend(invalid_py)
+        if conflicting_venvs:
+            venv_issues.append(f"multiple conflicting runner venv paths discovered ({', '.join(conflicting_venvs)})")
+        venv_ok, resolved_py, venv_err = _validate_venv_dir(resolved_venv)
+        if not venv_ok:
+            venv_issues.append(venv_err or f"shared runner venv missing: {resolved_venv}")
+        elif resolved_py is not None:
+            venv_version = _probe_python_version(resolved_py, run=runner, env=env_map, timeout=min(VERIFY_TIMEOUT, valid_timeout))
+            if venv_version is None:
+                venv_issues.append(f"code-mower not installed in runner venv: {resolved_venv}")
+    except RunnerError as exc:
+        if venv_path is not None:
+            raise
+        venv_issues.append(str(exc))
+    probe_env = dict(env_map)
+    if base_home is not None and (home is not None or not probe_env.get("HOME", "").strip()):
+        probe_env["HOME"] = str(base_home)
+    codex_source_home = Path(raw_h) if (raw_h := probe_env.get("HOME", "").strip()) else base_home
+    checks = [_smoke_check_claude(probe_env, run=runner, timeout=valid_timeout) if p == "claude" else _smoke_check_codex(probe_env, run=runner, timeout=valid_timeout, source_home=codex_source_home) for p in valid_providers]
+    passed = sum(1 for c in checks if c["ok"])
+    by_status: dict[str, int] = {}
+    for c in checks:
+        by_status[c["status"]] = by_status.get(c["status"], 0) + 1
+    all_ok = bool(checks) and passed == len(checks)
+    return {"schema_version": SCHEMA_VERSION, "action": "smoke", "ok": all_ok, "status": "ok" if all_ok else "failed", "host": "local", "venv_path": resolved_venv_str, "venv_exists": venv_ok, "venv_version": venv_version, "runner_count": len(runners), "providers": valid_providers, "checks": checks, "summary": {"total": len(checks), "passed": passed, "failed": len(checks) - passed, "by_status": by_status}, **({"venv_issues": venv_issues} if venv_issues else {})}
+
+
 def render_runners_text(report: Mapping[str, Any]) -> str:
     if report.get("status") == "error" and report.get("error"):
         return f"error ({report.get('host', 'local')}): {report['error']}\n"
@@ -1145,19 +1397,40 @@ def render_runners_text(report: Mapping[str, Any]) -> str:
         if report.get("manual_follow_up"):
             host_note = f" (remote host: {report['host']})" if report.get("host") and report.get("host") != "local" else ""
             lines.extend([f"Next manual steps{host_note}:", *(f"  {i}. {s}" for i, s in enumerate(report["manual_follow_up"], start=1))])
+    elif action == "smoke":
+        summary = report.get("summary") if isinstance(report.get("summary"), Mapping) else {}
+        lines.extend([
+            f"Status: {'ok' if report.get('ok') else 'failed'} ({summary.get('passed', 0)}/{summary.get('total', 0)} passed)",
+            f"Shared venv: {report.get('venv_path') or 'unknown'} (version: {report.get('venv_version') or 'missing'})",
+            *(f"- {c.get('provider', 'unknown')}: {c.get('status', 'error')} ({c.get('duration_ms', 0)}ms) - {c.get('detail', '')}" for c in (report.get("checks") or []) if isinstance(c, Mapping)),
+            *(f"warning: {i}" for i in (report.get("venv_issues") or [])),
+        ])
     return "\n".join(lines) + "\n"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="code-mower runners", description="Inspect, upgrade, and onboard self-hosted audit runners.")
+    parser = argparse.ArgumentParser(prog="code-mower runners", description="Inspect, upgrade, smoke-check, and onboard self-hosted audit runners.")
     sub = parser.add_subparsers(dest="command", required=True)
-    p_s, p_u, p_a = sub.add_parser("status"), sub.add_parser("upgrade"), sub.add_parser("add")
-    for p, specs in ((p_s, ()), (p_u, (("--target", {"default": "latest"}), ("--dry-run", {"action": "store_true"}), ("--no-downgrade", {"action": "store_true"}))), (p_a, (("--repo", {"required": True}), ("--name", {"required": True}), ("--labels", {"default": None, "help": "Comma-separated runner labels (default: derived from target host OS/arch plus self-hosted,code-mower-audit)"}), ("--enabled-var", {"default": DEFAULT_ENABLED_VAR, "help": "Repository Actions variable name to enable after runner onboarding"}), ("--replace", {"action": "store_true", "help": "Pass --replace to config.sh to replace an existing server-side runner name from an unconfigured directory"}), ("--dry-run", {"action": "store_true"})))):
+    p_s, p_u, p_a, p_k = sub.add_parser("status"), sub.add_parser("upgrade"), sub.add_parser("add"), sub.add_parser("smoke")
+    p_u.set_defaults(no_cache_dir=True)
+    for p, specs in (
+        (p_s, ()),
+        (p_u, (("--target", {"default": "latest"}), ("--dry-run", {"action": "store_true"}), ("--no-downgrade", {"action": "store_true"}), ("--no-cache-dir", {"dest": "no_cache_dir", "action": "store_true", "default": argparse.SUPPRESS, "help": "Pass --no-cache-dir to pip install (default: enabled)"}), ("--allow-cache", {"dest": "no_cache_dir", "action": "store_false", "default": argparse.SUPPRESS, "help": "Allow pip cache reuse instead of passing --no-cache-dir"}))),
+        (p_a, (("--repo", {"required": True}), ("--name", {"required": True}), ("--labels", {"default": None, "help": "Comma-separated runner labels (default: derived from target host OS/arch plus self-hosted,code-mower-audit)"}), ("--enabled-var", {"default": DEFAULT_ENABLED_VAR, "help": "Repository Actions variable name to enable after runner onboarding"}), ("--replace", {"action": "store_true", "help": "Pass --replace to config.sh to replace an existing server-side runner name from an unconfigured directory"}), ("--dry-run", {"action": "store_true"}))),
+        (p_k, (("--providers", {"default": ",".join(SMOKE_PROVIDERS), "help": "Comma-separated providers to smoke-check (default: claude,codex)"}), ("--timeout", {"type": float, "default": DEFAULT_SMOKE_TIMEOUT, "help": "Per-provider smoke check timeout in seconds (default: 25)"}))),
+    ):
         for flag, kw in (("--host", {}), ("--runners-dir", {}), ("--venv-path", {}), ("--json", {"action": "store_true"}), *specs):
             p.add_argument(flag, **kw)
     args = parser.parse_args(argv)
     try:
-        report = run_runners_status(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path) if args.command == "status" else (upgrade_runner_venv(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, target=args.target, dry_run=args.dry_run, allow_downgrade=not args.no_downgrade) if args.command == "upgrade" else run_runners_add(repo=args.repo, name=args.name, labels=args.labels, enabled_var=args.enabled_var, host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, replace=args.replace, dry_run=args.dry_run))
+        if args.command == "status":
+            report = run_runners_status(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path)
+        elif args.command == "upgrade":
+            report = upgrade_runner_venv(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, target=args.target, dry_run=args.dry_run, allow_downgrade=not args.no_downgrade, no_cache_dir=args.no_cache_dir)
+        elif args.command == "smoke":
+            report = run_runners_smoke(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, providers=args.providers, timeout=args.timeout)
+        else:
+            report = run_runners_add(repo=args.repo, name=args.name, labels=args.labels, enabled_var=args.enabled_var, host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, replace=args.replace, dry_run=args.dry_run)
     except (RunnerError, ValueError) as exc:
         print(json.dumps({"schema_version": SCHEMA_VERSION, "action": args.command, "ok": False, "status": "error", "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
         return 1
