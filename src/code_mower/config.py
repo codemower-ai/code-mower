@@ -127,27 +127,22 @@ def resolve_repo_config_path(repo_root: Path | str = ".") -> Path:
     root = Path(repo_root)
     policy_path, legacy_path = root / POLICY_SPEC_REL_PATH, root / LEGACY_CONFIG_REL_PATH
     has_policy, has_legacy = (policy_path.exists() or policy_path.is_symlink()), (legacy_path.exists() or legacy_path.is_symlink())
-    if has_policy and has_legacy:
-        raise ConfigError(f"ambiguous repo configuration: both {POLICY_SPEC_REL_PATH} and {LEGACY_CONFIG_REL_PATH} exist; remove one or pass --config explicitly")
-    if not (has_policy or has_legacy):
-        raise ConfigError(f"no Code Mower config found in {root} (expected {POLICY_SPEC_REL_PATH} or {LEGACY_CONFIG_REL_PATH})")
+    if has_policy and has_legacy: raise ConfigError(f"ambiguous repo configuration: both {POLICY_SPEC_REL_PATH} and {LEGACY_CONFIG_REL_PATH} exist; remove one or pass --config explicitly")  # noqa: E701
+    if not (has_policy or has_legacy): raise ConfigError(f"no Code Mower config found in {root} (expected {POLICY_SPEC_REL_PATH} or {LEGACY_CONFIG_REL_PATH})")  # noqa: E701
     chosen = policy_path if has_policy else legacy_path
-    try:
-        resolved = chosen.resolve()
-        resolved.relative_to(root.resolve())
-    except ValueError as exc:
-        raise ConfigError(f"{chosen} escapes repository root") from exc
-    if chosen.is_symlink() or (chosen.parent != root and chosen.parent.is_symlink()) or not resolved.is_file():
-        raise ConfigError(f"{chosen} must be a regular file")
+    try: resolved = chosen.resolve(); resolved.relative_to(root.resolve())  # noqa: E701, E702
+    except ValueError as exc: raise ConfigError(f"{chosen} escapes repository root") from exc  # noqa: E701
+    if chosen.is_symlink() or (chosen.parent != root and chosen.parent.is_symlink()) or not resolved.is_file(): raise ConfigError(f"{chosen} must be a regular file")  # noqa: E701
     return chosen
 
 
 def _import_policy_spec() -> Any:
-    if __package__ in {None, "", "tools"}:
-        import policy_spec  # type: ignore
-        return policy_spec
-    from . import policy_spec
-    return policy_spec
+    if __package__ in {None, "", "tools"}: import policy_spec; return policy_spec  # type: ignore  # noqa: E701, E702
+    from . import policy_spec; return policy_spec  # noqa: E702
+
+
+def _assert_v1_or_omitted_version(raw: Mapping[str, Any]) -> None:
+    if "version" in raw and (type(raw["version"]) not in {int, str} or raw["version"] not in {1, "1"}): raise ConfigError("unsupported config version; expected 1 or 2")  # noqa: E701
 
 
 def load_repo_config_with_source(repo_root: Path | str = ".", *, config_path: Path | str | None = None) -> tuple[Mapping[str, Any], Path, str]:
@@ -155,12 +150,10 @@ def load_repo_config_with_source(repo_root: Path | str = ".", *, config_path: Pa
     policy_spec = _import_policy_spec()
     target = Path(config_path) if config_path is not None else resolve_repo_config_path(repo_root)
     raw = policy_spec._parse_strict_yaml(policy_spec._read_bounded_file(target, label=str(target)), label=str(target))
-    if not isinstance(raw, Mapping):
-        raise ConfigError("top-level config must be a mapping")
-    if isinstance(raw.get("version"), bool):
-        raise ConfigError("config version must not be a boolean")
+    if not isinstance(raw, Mapping): raise ConfigError("top-level config must be a mapping")  # noqa: E701
     if (target.name == "policy.yml" and (target.parent.name == ".code-mower" or target.resolve().parent.name == ".code-mower")) or policy_spec._is_v2_version(raw.get("version")):
         return policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)), target, "policy_v2"
+    _assert_v1_or_omitted_version(raw)
     return raw, target, "config_v1"
 
 
@@ -341,8 +334,10 @@ def read_trusted_repo_config(local_repo: Path, trusted_ref: str, run_git: Any, *
     if len(raw_text.encode("utf-8")) > max_bytes: raise ConfigError(f"repository {rel} exceeds maximum config size")  # noqa: E701
     raw = policy_spec._parse_strict_yaml(raw_text, label=rel)
     if not isinstance(raw, Mapping): raise ConfigError("top-level config must be a mapping")  # noqa: E701
-    is_v2 = rel == POLICY_SPEC_REL_PATH or policy_spec._is_v2_version(raw.get("version"))
-    return (policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)) if is_v2 else raw), rel
+    if rel == POLICY_SPEC_REL_PATH or policy_spec._is_v2_version(raw.get("version")):
+        return policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)), rel
+    _assert_v1_or_omitted_version(raw)
+    return raw, rel
 
 
 def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) -> tuple[frozenset[str] | None, str | None]:
@@ -893,7 +888,7 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
     except ConfigError as exc:
         issues.append(ConfigIssue("session_defaults", str(exc)))
         transports_valid = False
-    if isinstance(config.get("version"), bool) or config.get("version") not in {1, "1"}:
+    if type(config.get("version")) not in {int, str} or config.get("version") not in {1, "1"}:
         issues.append(ConfigIssue("version", "must be 1"))
 
     project = _as_mapping(config.get("project"), "project", issues)

@@ -95,9 +95,11 @@ class PolicySpecTests(unittest.TestCase):
             p2.unlink(); legacy.write_text("version: 1\nproject:\n  name: [Bob's repo]\n  tag: on\n  date: 2026-12-15\naudit:\n  policy_profile: solo\n", encoding="utf-8")  # noqa: E702
             loaded_v1 = cm_config.load_repo_config(root)
             self.assertEqual((cm_config.resolve_repo_config_path(root), loaded_v1["audit"]["policy_profile"], loaded_v1["project"]["tag"], loaded_v1["project"]["date"]), (legacy, "solo", "on", "2026-12-15"))
-            for bad_v1_txt, pat in (("version: 1\naudit:\n  policy_profile: regulated\n  policy_profile: solo\n", "duplicate YAML key"), ('version: 1\naudit:\n  policy_profile: "solo\n', "quoted scalar"), ("version: true\naudit:\n  policy_profile: solo\n", "boolean")):
+            for bad_v1_txt, pat in (("version: 1\naudit:\n  policy_profile: regulated\n  policy_profile: solo\n", "duplicate YAML key"), ('version: 1\naudit:\n  policy_profile: "solo\n', "quoted scalar"), ("version: true\naudit:\n  policy_profile: solo\n", "unsupported config version"), ("version: 3\naudit:\n  policy_profile: solo\n", "unsupported config version")):
                 legacy.write_text(bad_v1_txt, encoding="utf-8")
                 with self.assertRaisesRegex(cm_config.ConfigError, pat): cm_config.load_repo_config(root)  # noqa: E701
+            bad_ver = "version: 3\naudit:\n  policy_profile: solo\n"
+            self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a: (f"100644 blob 11111111 {len(bad_ver)}\tcode-mower.yml" if a[0] == "ls-tree" else bad_ver)), (frozenset({"P0", "P1", "P2"}), None))
             solo_yml = policy_spec.render_policy_yml("solo")
             for rel in (".code-mower/policy.yml", "code-mower.yml"):
                 self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a, rel=rel: (f"100644 blob 11111111 {len(solo_yml)}\t{rel}" if a[0] == "ls-tree" else solo_yml)), (frozenset({"P0", "P1"}), "solo"))
