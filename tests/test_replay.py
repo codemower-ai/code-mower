@@ -402,6 +402,9 @@ class ReplayTests(unittest.TestCase):
                 return multi_runner(req)
             rep_insuff = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"), runner=insufficient_runner)
             self.assertIn("INSUFFICIENT_CONTEXT:", seen_prompts["antigravity"])
+            for non_agy in ("codex", "claude"):
+                self.assertNotIn("INSUFFICIENT_CONTEXT:", seen_prompts[non_agy])
+                self.assertIn(replay.DIFF_ONLY_REPLAY_INSTRUCTION, seen_prompts[non_agy])
             self.assertEqual(rep_insuff.cross_vendor["comparable_commits"], 0)
             self.assertEqual(rep_insuff.cross_vendor["pairs"]["antigravity_vs_claude"]["comparable_commits"], 0)
             self.assertEqual(rep_insuff.cross_vendor["pairs"]["antigravity_vs_codex"]["comparable_commits"], 0)
@@ -443,7 +446,7 @@ class ReplayTests(unittest.TestCase):
             _git(repo, "commit", "-m", "rename gitlink only")
             rep_gl_mv = replay.run_replay(repo, last=1, lanes=("claude", "codex"), runner=lambda _req: {"verdict": "pass", "findings": []})
             self.assertEqual((rep_gl_mv.commits_ok, rep_gl_mv.commits_incomplete, rep_gl_mv.cross_vendor["comparable_commits"]), (0, 1, 0))
-            # Explicit INSUFFICIENT_CONTEXT abstention on Claude/Codex diff-only replay marks lane incomplete and excludes from comparisons.
+            # On ordinary text diffs, INSUFFICIENT_CONTEXT: summary does NOT mark Codex/Claude incomplete (only Antigravity).
             (repo / "plain.py").write_text("x = 1\n", encoding="utf-8")
             _git(repo, "add", "plain.py")
             _git(repo, "commit", "-m", "add plain file")
@@ -451,11 +454,17 @@ class ReplayTests(unittest.TestCase):
                 repo,
                 last=1,
                 lanes=("claude", "codex"),
-                runner=lambda req: {"verdict": "blocked", "summary": "INSUFFICIENT_CONTEXT: need caller", "findings": []} if req.lane == "claude" else {"verdict": "pass", "findings": []},
+                runner=lambda req: {"verdict": "blocked", "summary": "INSUFFICIENT_CONTEXT: need caller", "findings": []} if req.lane == "codex" else {"verdict": "pass", "findings": []},
             )
-            self.assertEqual((rep_abstain.commits_ok, rep_abstain.commits_incomplete, rep_abstain.cross_vendor["comparable_commits"]), (0, 1, 0))
-            claude_abstain = next(ln for ln in rep_abstain.commits[0]["lanes"] if ln["lane"] == "claude")
-            self.assertEqual((claude_abstain["status"], claude_abstain["review_limitation"]), ("incomplete", "insufficient_context"))
+            self.assertEqual((rep_abstain.commits_ok, rep_abstain.commits_incomplete, rep_abstain.cross_vendor["comparable_commits"]), (1, 0, 1))
+            codex_abstain = next(ln for ln in rep_abstain.commits[0]["lanes"] if ln["lane"] == "codex")
+            self.assertEqual((codex_abstain["status"], codex_abstain.get("review_limitation")), ("ok", None))
+            # Structural binary diffs still fail closed as incomplete on Codex/Claude.
+            (repo / "blob.bin").write_bytes(b"\x00\x01\x02\x03binary\x00")
+            _git(repo, "add", "blob.bin")
+            _git(repo, "commit", "-m", "add binary blob")
+            rep_bin = replay.run_replay(repo, last=1, lanes=("codex",), runner=lambda _req: {"verdict": "pass", "findings": []})
+            self.assertEqual((rep_bin.commits_ok, rep_bin.commits_incomplete, rep_bin.commits[0]["lanes"][0]["status"]), (0, 1, "incomplete"))
             # Valid citation to a changed path that publication policy redacts (e.g., spaced filename) still validates before redaction.
             (repo / "my file.py").write_text("x = 1\n", encoding="utf-8")
             _git(repo, "add", "my file.py")
@@ -529,6 +538,66 @@ class ReplayTests(unittest.TestCase):
             _git(repo, "commit", "-m", "100% rename hides body")
             rep_opaq_rename = replay.run_replay(repo, last=1, lanes=("claude", "antigravity"), runner=lambda _req: {"verdict": "pass", "findings": []})
             self.assertEqual((rep_opaq_rename.commits_ok, rep_opaq_rename.commits_incomplete, rep_opaq_rename.cross_vendor["comparable_commits"]), (0, 1, 0))
+
+    def test_replay_extracts_real_cli_envelope_usage_and_cost_sanitized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, _ = _init_repo(tmp_path)
+            stub = tmp_path / "cost_stub.py"
+            stub.write_text(
+                f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+                "payload = {'schema': 'codeMower.codexAudit.v1', 'verdict': 'pass', 'summary': 'ok', 'findings': []}\n"
+                "if '--output-last-message' in args:\n"
+                "    assert '--json' in args\n"
+                "    open(args[args.index('--output-last-message') + 1], 'w', encoding='utf-8').write(json.dumps(payload))\n"
+                "    print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 900, 'cached_input_tokens': 400, 'output_tokens': 150}}))\n"
+                "    print('RAW_STDERR_SECRET_SHOULD_NOT_LEAK', file=sys.stderr)\n"
+                "else:\n"
+                "    print(json.dumps({'total_cost_usd': 0.0412, 'usage': {'input_tokens': 1200, 'output_tokens': 300, 'cache_read_input_tokens': 500, 'cache_creation_input_tokens': 100}, 'structured_output': payload}))\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o700)
+            fake_agy = tmp_path / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema'\n", encoding="utf-8")
+            os.chmod(fake_agy, 0o755)
+            real_bounded = preflight._run_bounded_subprocess
+
+            def fake_bounded(cmd, **kwargs):
+                if cmd and cmd[0] == str(fake_agy.resolve()) and "--help" not in cmd:
+                    env_out = {"status": "SUCCESS", "total_cost_usd": 0.0175, "stats": {"models": {"gemini-4-neon-high": {"tokens": {"prompt": 800, "candidates": 200, "cached": 300, "total": 1000}}}}, "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}
+                    return preflight._BoundedSubprocessResult(0, json.dumps(env_out).encode("utf-8"), b"AGY_RAW_SECRET", False, False, False)
+                return real_bounded(cmd, **kwargs)
+
+            with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": str(stub), "CLAUDE_CLI_PATH": str(stub), "ANTIGRAVITY_CLI_COMMAND": str(fake_agy), "ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "CODE_MOWER_ANTIGRAVITY_MODEL": "gemini-4-neon-high"}, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=fake_bounded):
+                rep = replay.run_replay(repo, last=1, lanes=("claude", "codex", "antigravity"))
+            by_ln = {ln["lane"]: ln for ln in rep.commits[0]["lanes"]}
+            self.assertEqual((by_ln["claude"]["usage_metrics"], by_ln["claude"]["cost"]), ({"reviewer_usd": 0.0412, "input_tokens": 1200, "output_tokens": 300, "cached_input_tokens": 500, "total_tokens": 2100}, {"reviewer_usd": 0.0412}))
+            self.assertEqual((by_ln["codex"]["usage_metrics"], "cost" in by_ln["codex"]), ({"reviewer_usd": None, "input_tokens": 900, "output_tokens": 150, "cached_input_tokens": 400, "total_tokens": 1050}, False))
+            self.assertEqual((by_ln["antigravity"]["usage_metrics"], by_ln["antigravity"]["cost"]), ({"reviewer_usd": 0.0175, "input_tokens": 800, "output_tokens": 200, "cached_input_tokens": 300, "total_tokens": 1000}, {"reviewer_usd": 0.0175}))
+            raw_json = rep.to_json()
+            self.assertNotIn("RAW_STDERR_SECRET_SHOULD_NOT_LEAK", raw_json)
+            self.assertNotIn("AGY_RAW_SECRET", raw_json)
+            # Failed downstream validation (bad citation) still preserves real billing metadata on error lane row.
+            rep_err_bill = replay.run_replay(repo, last=1, lanes=("claude",), runner=lambda _r: {"verdict": "blocked", "findings": [{"severity": "P1", "file": "missing.py", "line": 1, "title": "Bad"}], "usage_metrics": {"reviewer_usd": 0.03, "input_tokens": 500, "output_tokens": 50, "cached_input_tokens": None, "total_tokens": 550}})
+            err_ln = rep_err_bill.commits[0]["lanes"][0]
+            self.assertEqual((err_ln["status"], err_ln["cost"], err_ln["usage_metrics"]["total_tokens"]), ("error", {"reviewer_usd": 0.03}, 550))
+            # Bare Claude verdict cannot forge billing; nonzero Claude/Codex exits preserve envelope/JSONL billing.
+            bare_stub = tmp_path / "bare_claude.py"
+            bare_stub.write_text(f"#!{sys.executable}\nimport json, sys\nbare = {{'schema': 'codeMower.codexAudit.v1', 'verdict': 'pass', 'summary': 'ok', 'findings': [], 'cost_usd': 99.0, 'costUSD': 88.0, 'modelUsage': {{'m': {{'costUSD': 77.0}}}}}}\nprint(json.dumps(bare))\nprint(json.dumps(bare), file=sys.stderr)\n", encoding="utf-8")
+            bare_stub.chmod(0o700)
+            nz_stub = tmp_path / "nz_cli.py"
+            with mock.patch.dict(os.environ, {"CLAUDE_CLI_PATH": str(bare_stub)}):
+                raw_bare = replay.default_replay_lane_runner(preflight.PreflightLaneRequest("claude", "0" * 40, "0" * 40, "1" * 40, "diff --git a/a.py b/a.py\n", {"files": 1, "diff_bytes": 1}, "review", repo, 10))
+                rep_bare = replay.run_replay(repo, last=1, lanes=("claude",))
+            self.assertEqual(set(raw_bare), {"schema", "verdict", "summary", "findings"})
+            self.assertEqual(("cost" in rep_bare.commits[0]["lanes"][0], "usage_metrics" in rep_bare.commits[0]["lanes"][0]), (False, False))
+            for claude_rc, exp_code in ((1, "RUNNER_FAILED"), (0, "INVALID_RUNNER_OUTPUT")):
+                nz_stub.write_text(f"#!{sys.executable}\nimport json, sys\nif '--output-last-message' in sys.argv:\n    print(json.dumps({{'type': 'turn.completed', 'usage': {{'input_tokens': 300, 'output_tokens': 50}}}}))\n    sys.exit(1)\nprint('not-json')\nprint(json.dumps({{'total_cost_usd': 0.019}}), file=sys.stderr)\nsys.exit({claude_rc})\n", encoding="utf-8")
+                nz_stub.chmod(0o700)
+                with mock.patch.dict(os.environ, {"CLAUDE_CLI_PATH": str(nz_stub), "CODEX_CLI_PATH": str(nz_stub)}):
+                    rep_nz = replay.run_replay(repo, last=1, lanes=("claude", "codex"))
+                nz_by_ln = {ln["lane"]: ln for ln in rep_nz.commits[0]["lanes"]}
+                self.assertEqual((nz_by_ln["claude"]["status"], nz_by_ln["claude"]["error_code"], nz_by_ln["claude"]["cost"], nz_by_ln["codex"]["status"], nz_by_ln["codex"]["usage_metrics"]["total_tokens"]), ("error", exp_code, {"reviewer_usd": 0.019}, "error", 350))
 
 
 if __name__ == "__main__":
