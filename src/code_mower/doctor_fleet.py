@@ -38,7 +38,7 @@ FLEET_UPGRADE_SCHEMA = "code_mower.fleet_upgrade.v1"
 FLEET_UPGRADE_WORKFLOWS = (".github/workflows/code-mower.yml", ".github/workflows/code-mower-gate.yml", ".github/workflows/code-mower-pr-ops.yml")
 CREDENTIAL_SECRET_NAMES = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN")
 LABELER_WORKFLOW_NAMES = frozenset({"code-mower-agent-pr-labeler.yml", "code-mower-agent-pr-labeler.yaml"})
-CREDENTIAL_WORKFLOW_NAMES = LABELER_WORKFLOW_NAMES | frozenset({"code-mower.yml", "code-mower.yaml", "code-mower-gate.yml", "code-mower-gate.yaml", "local-audit-request.yml", "local-audit-request.yaml"})
+CREDENTIAL_WORKFLOW_NAMES = LABELER_WORKFLOW_NAMES | frozenset({"code-mower.yml", "code-mower.yaml", "code-mower-gate.yml", "code-mower-gate.yaml", "code-mower-pr-ops.yml", "code-mower-pr-ops.yaml", "code-mower-gate-health.yml", "code-mower-gate-health.yaml", "local-audit-request.yml", "local-audit-request.yaml", "local-cli-audit.yml", "local-cli-audit.yaml"})
 _THIN_USES_PATH_RE = re.compile(r"^codemower-ai/code-mower/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml\Z", re.IGNORECASE)
 _IMMUTABLE_RUNTIME_REF_RE = re.compile(r"^(?:[0-9a-f]{40}|v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\Z")
 _DIRECT_SECRET_EXPR_RE = re.compile(r"^\$\{\{\s*secrets\.[A-Za-z_][A-Za-z0-9_]*\s*\}\}\Z", re.IGNORECASE)
@@ -385,7 +385,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             pin_errs["pyproject.toml"] = py_err
         elif py_err is None and py_text and _PYPROJECT_NAME_RE.search(py_text) and (m := _PYPROJECT_VER_RE.search(py_text)):
             pins.append({"source": "pyproject.toml", "ref": m.group(1), "comment": None})
-    has_cm_workflows = (".github/workflows" in pin_errs) or any(Path(wf).name.lower() in CREDENTIAL_WORKFLOW_NAMES for wf in all_wf)
+    has_cm_workflows = (".github/workflows" in pin_errs) or any(str(p.get("source") or "").startswith(".github/workflows/") for p in pins) or any(Path(wf).name.lower() in CREDENTIAL_WORKFLOW_NAMES for wf in all_wf)
     checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), _check_branch_protection(gh_api, repo, default_branch, timeout=timeout), _check_repo_credentials(gh_api, repo, timeout=timeout, has_cm_workflows=has_cm_workflows, legacy_pat_labeler=legacy_pat_labeler), *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
     raw_vars, vars_trunc, vars_err = _gh_paginated(gh_api, f"repos/{repo}/actions/variables", timeout=timeout, item_key="variables")
     vars_err, repo_vars = ("repo variables list truncated", None) if vars_trunc else (vars_err, ({str(v["name"]): str(v.get("value", "")).strip() for v in raw_vars if isinstance(v, Mapping) and isinstance(v.get("name"), str)} if (vars_err is None and raw_vars is not None) else None))
