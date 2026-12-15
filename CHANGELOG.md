@@ -7,6 +7,55 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 1.15.0 — Hosted Cloud Gate full policy & PR-ops parity, `self-update --sync-rules --runners-host`, `doctor --fleet`, opt-in `ubuntu-latest` cloud audit lane, `#1178` calibration suite, and Wave 0 hardening
+
+Code Mower 1.15.0 brings Hosted Cloud Gate to full policy and PR-ops parity
+(`github_app/policy_parity.py`, `github_app/pr_ops_parity.py`, opt-in ADR-1096
+v2 `active_pr_ops` profile with bounded `issues: write`, `CODE_MOWER_DECISION`
+waivers, `p2_round_limit` graduation and Round-6 protected-path check-in, and
+`agent-pr-labeler` check classification), chains `code-mower self-update
+--sync-rules --runners-host` for one-command fleet upgrades, introduces
+`code-mower doctor --fleet` deterministic fleet consistency auditing, adds an
+opt-in GitHub-hosted `ubuntu-latest` cloud audit lane, ships the `#1178`
+cross-vendor calibration and orthogonality benchmark suite (`code-mower replay
+--benchmark`), and lands Wave 0 papercut fixes across `agent_setup.py`,
+`agent_sync_rules.py`, `p2_gate_bridge.py`, `builder_lineage.py`, `p2_cap.py`,
+`upgrade.py`, gate workflows, and `actions/create-github-app-token` v3.4.0 on
+top of v1.14.0. See the [release notes](docs/v1150-release-notes.md) and the
+[qualification contract](docs/v1150-qualification.md).
+
+- Add `src/code_mower/github_app/policy_parity.py` (`CODE_MOWER_DECISION`
+  JSON/KV waivers, `p2_round_limit` graduation & Round-6 protected-path
+  check-in, default-branch `code-mower.yml` /
+  `CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` policy loading, and
+  `agent-pr-labeler` internal check classification; #1312, #1319) and
+  `src/code_mower/github_app/pr_ops_parity.py` + opt-in ADR-1096 v2
+  `active_pr_ops` profile (`issues: write`, zero `contents`/merge authority)
+  in `github_app/profiles.py` (#1314, Ref #1159).
+- Chain `code-mower self-update --sync-rules --runners-host` across local CLI,
+  local AI client rules, and remote SSH runner fleets with unified `--dry-run`
+  / `--json` / `--check` and shared sibling venv locking (#1311, Ref #1159).
+- Add `src/code_mower/doctor_fleet.py` and `code-mower doctor --fleet` to
+  audit fleet version pins, repo variables, retired vars, orphan branches
+  (with opt-in CAS `--prune-merged-branches`), local AI client rules, remote
+  runners, and Hosted Cloud Gate `/livez` + `/readyz` (#1313, Ref #1159).
+- Add opt-in GitHub-hosted `ubuntu-latest` cloud audit lane
+  (`templates/workflows/cloud-audit-ubuntu.yml.j2`, `cloud_audit_lane.py`,
+  `init --cloud-audit-ubuntu`; #1317, Ref #1159).
+- Add `src/code_mower/calibration_suite.py` and `code-mower replay --benchmark`
+  with 6 canonical defect classes + 2 clean controls, honest 4-bucket cost
+  coverage, and model/harness drift invalidation (#1315, Closes #1178, Ref #1159).
+- Land Wave 0 hardening: Antigravity live session env detection, Rule 7,
+  multi-agent & auto-merge rules, and immutable 5-line hosted UI pointer
+  (#1308, Closes #1299); `code-mower/gate-shadow` exclusion from P2 CI check,
+  pending-CI round-limit state, live-ref check-in guards, and unified Grok
+  lineage aliases (#1309, Closes #1300); `--to-thin-reusable` shell/schema/mirror
+  hardening and `p2_cap.py` same-file churn tracking (#1310, Closes #1305);
+  base-branch `edited` stale-gate invalidation, `bot_checkin_hold` guard,
+  actionable unlabeled auto-merge status, and `grok-build` aliases (#1316,
+  Closes #1301); and atomic `actions/create-github-app-token` `v2.2.2 -> v3.4.0`
+  with `NODE_USE_ENV_PROXY: "1"` (#1318, Supersedes #1289).
+
 ## 1.14.0 — Unified thin reusable PR ops, `--to-thin-reusable` fleet migration, `agent sync-rules`, unified Cursor/Grok Build vendor family, Cloud Gate single-writer modes, P2 cap hardening, and bounded-snapshot delta audits
 
 Code Mower 1.14.0 (intentionally skipping `v1.13`) adds unified reusable PR
