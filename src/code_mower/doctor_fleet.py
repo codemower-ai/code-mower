@@ -41,6 +41,8 @@ _THIN_USES_PATH_RE = re.compile(r"^codemower-ai/code-mower/\.github/workflows/[A
 _IMMUTABLE_RUNTIME_REF_RE = re.compile(r"^(?:[0-9a-f]{40}|v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\Z")
 _GHA_EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 _GHA_SECRET_REF_RE = re.compile(r"\bsecrets(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[\s*'([A-Za-z_][A-Za-z0-9_]*)'\s*\])", re.IGNORECASE)
+_DIRECT_SECRET_EXPR_RE = re.compile(r"^\$\{\{\s*secrets\.[A-Za-z_][A-Za-z0-9_]*\s*\}\}\Z", re.IGNORECASE)
+_APP_SECRET_PAIR = frozenset({"CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"})
 DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_API_PAGES, MAX_COMPARE_CHECKS, MAX_WORKFLOW_FILES = 5.0, 60.0, 128 * 1024, 512 * 1024, 512 * 1024, 5, 20, 25
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
 STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json", "src/lib/release-facts.generated.js")
@@ -508,11 +510,17 @@ def _extract_workflow_cred_reqs(path: str, parsed_wf: Any) -> dict[str, tuple[bo
     reqs: dict[str, tuple[bool, bool]] = {}
     if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping) and jobs:
         top_refs = _extract_workflow_secret_refs({k: v for k, v in parsed_wf.items() if k != "jobs"})
+        top_app, top_pat, top_app_completed = (top_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in top_refs), False
         for jn, jv in jobs.items():
-            if (j_refs := top_refs | _extract_workflow_secret_refs(jv)):
-                reqs[f"{path}:{jn}"] = ("CODE_MOWER_APP_ID" in j_refs and "CODE_MOWER_APP_PRIVATE_KEY" in j_refs, "DISPATCH_TOKEN" in j_refs)
+            if not (j_refs := _extract_workflow_secret_refs(jv)): continue  # noqa: E701
+            j_app, j_pat = (j_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in j_refs)
+            eff_app = bool(j_app) and ((j_app | top_app) == _APP_SECRET_PAIR)
+            if j_app and top_app and eff_app: top_app_completed = True  # noqa: E701
+            reqs[f"{path}:{jn}"] = (eff_app, j_pat)
+        if top_pat or (top_app and not top_app_completed):
+            reqs[path] = (top_app == _APP_SECRET_PAIR, top_pat)
     elif (wf_refs := _extract_workflow_secret_refs(parsed_wf)):
-        reqs[path] = ("CODE_MOWER_APP_ID" in wf_refs and "CODE_MOWER_APP_PRIVATE_KEY" in wf_refs, "DISPATCH_TOKEN" in wf_refs)
+        reqs[path] = ((wf_refs & _APP_SECRET_PAIR) == _APP_SECRET_PAIR, "DISPATCH_TOKEN" in wf_refs)
     return reqs
 def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, wf_cred_reqs: Mapping[str, tuple[bool, bool]] | None = None, wf_unreadable: bool = False) -> DoctorCheck:
     cname, reqs = f"fleet.credentials.{repo}", dict(wf_cred_reqs or {})
@@ -731,17 +739,11 @@ def _plan_thin_workflow_upgrade(path: str, text: str, target_ref: str) -> dict[s
         ok = isinstance(vuses, yaml.ScalarNode) and vuses.value == f"{u_path}@{target_ref}" and isinstance(vrr, yaml.ScalarNode) and vrr.value == target_ref
     except (yaml.YAMLError, ValueError, TypeError, RecursionError): ok = False  # noqa: E701
     return {"path": path, "state": "needs_upgrade", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel, "req_inputs": req_inputs, "req_secrets": req_secrets, "secrets_inherit": secrets_inherit, "updated_text": updated} if ok else {"path": path, "state": "unsupported", "reason": "post-rewrite YAML verification failed"}
-def _is_pure_gha_expr(val: str) -> bool:
-    s = val.strip()
-    return s.startswith("${{") and s.endswith("}}") and "}}" not in s[3:-2] and bool(s[3:-2].strip())
 def _valid_required_secret_val(raw: str | None) -> bool:
-    if not isinstance(raw, str) or not _is_pure_gha_expr(raw): return False  # noqa: E701
-    cleaned = _strip_gha_expr_strings(raw.strip()[3:-2])
-    return cleaned is not None and bool(_GHA_SECRET_REF_RE.search(cleaned))
+    return isinstance(raw, str) and bool(_DIRECT_SECRET_EXPR_RE.fullmatch(raw.strip()))
 def _input_value_compatible(val: Any, expected_type: str) -> bool:
     if val is None or not isinstance(val, (bool, int, float, str)): return False  # noqa: E701
     if expected_type in {"", "string"}: return True  # noqa: E701
-    if isinstance(val, str) and _is_pure_gha_expr(val): return True  # noqa: E701
     if expected_type == "boolean": return isinstance(val, bool)  # noqa: E701
     if expected_type == "number": return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)  # noqa: E701
     return False
