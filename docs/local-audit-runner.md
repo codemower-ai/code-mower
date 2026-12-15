@@ -229,8 +229,9 @@ code-mower mcp audit-verdict-get --repo OWNER/REPO --pr 123 --head-sha <40-char-
 - All MCP mutation tools (including `decide` and write actions) are strictly excluded and rejected (`-32601`);
   `tools/list` exposes only the four read-only tools (`readOnlyHint: true`).
 - All tools enforce strict input validation and reject path traversal or symlink escapes within their
-  configured local roots, returning bounded, minimized metadata without raw transcripts, local filesystem
-  paths, environment variables, or tokens.
+  configured local roots, returning bounded, minimized summaries that omit raw transcripts,
+  environment variables, and tokens by schema and apply best-effort automated redaction/minimization
+  to emitted text fields.
 - For `audit_verdict_get`, inputs require an `owner/repo` slug, positive integer `pr`, 40-character lowercase
   hex `head_sha`, and allowlisted `lane`, with strict containment under the configured verdict cache root
   (`CODE_MOWER_VERDICT_ARTIFACT_DIR` or `~/.cache/code-mower-audits/verdicts`). Responses return only

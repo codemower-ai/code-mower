@@ -215,17 +215,17 @@ direction, and phased execution plan, see
      App so cloud-only repositories run 0–1 workflows with near-zero GitHub
      Actions orchestration overhead; collapse Actions-mode
      `local-audit-publication.yml` from 3 jobs to 1 job.
-   - **Sprint 0 reliability & rollout hygiene:** Add
-     `code-mower runners smoke --host <host>` pre-merge runner auth/isolation
-     canary, stop vendoring managed control-plane scripts in consumer
-     repositories (plus managed-template audit awareness), actively seed
-     `+10–15` non-Antigravity PRs for Antigravity 3rd-lane graduation, and ship
-     `v1.17.0` CLI/doctor/upgrade/decisions polish items.
+   - **Sprint 0 reliability & rollout hygiene:** Add a pre-merge runner
+     auth/isolation canary (`runners smoke`), stop vendoring managed
+     control-plane scripts in consumer repositories (plus managed-template
+     audit awareness), actively seed `+10–15` non-Antigravity PRs for
+     Antigravity 3rd-lane graduation, and ship `v1.17.0`
+     CLI/doctor/upgrade/decisions polish items.
    - **Core `v2.0.0` deliverables:** ~20-line `.code-mower/policy.yml` exposing
-     the 6 Control Knobs, zero-guesswork onboarding + `code-mower smoke`
-     (`red -> fixed -> green` in `<15 min`), slimmed ~10-command CLI surface,
-     and calibration-earned auto-approve (OFF by default; protected paths
-     permanently human-mandatory).
+     the 6 Control Knobs, zero-guesswork onboarding + end-to-end seeded-defect
+     smoke verification (`red -> fixed -> green` in `<15 min`), slimmed
+     ~10-command CLI surface, and calibration-earned auto-approve (OFF by
+     default; protected paths permanently human-mandatory).
 2. **`v1.7.0` Single-Tenant Operator Epic ([#1096](https://github.com/codemower-ai/code-mower/issues/1096), open):**
    - **Contract frozen (`#1085` closed / [PR #1101](https://github.com/codemower-ai/code-mower/pull/1101) merged):**
      [Operator contract v1](operator-contract-v1.md) freezes the authority,
