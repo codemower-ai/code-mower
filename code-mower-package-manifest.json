@@ -1959,6 +1959,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/onboarding_v2.py",
+      "target": "src/code_mower/onboarding_v2.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/operational_evidence.py",
       "target": "src/code_mower/operational_evidence.py"
     },
