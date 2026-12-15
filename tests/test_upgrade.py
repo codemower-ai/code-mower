@@ -3336,20 +3336,24 @@ class UpgradeTests(unittest.TestCase):
                 self.assertTrue(
                     any(ov.get("kind") == "workflow_permissions" for ov in perm_res.get("preserved_overrides") or [])
                 )
-                # Custom jobs.publish.permissions without contents: write on a prior 3-job workflow
-                # must fail closed rather than silently disabling 1-job labeler dispatch.
-                v1170_pub_job_perm = v1170_pub.replace(
-                    "    runs-on: ubuntu-latest\n",
-                    "    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      actions: read\n      pull-requests: write\n      issues: write\n",
-                    1,
-                )
-                pub_path.write_text(v1170_pub_job_perm, encoding="utf-8")
-                if extra_ctx is not None:
-                    with extra_ctx, self.assertRaisesRegex(upgrade.UpgradeError, "without contents: write"):
-                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
-                else:
-                    with self.assertRaisesRegex(upgrade.UpgradeError, "without contents: write"):
-                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                # Custom top-level or jobs.publish permissions without contents: write on a prior
+                # 3-job workflow must fail closed rather than silently disabling 1-job labeler dispatch.
+                for bad_pub in (
+                    v1170_pub.replace("permissions:\n  contents: read\n", "permissions:\n  contents: none\n", 1),
+                    v1170_pub.replace("permissions:\n  contents: read\n", "permissions:\n", 1),
+                    v1170_pub.replace(
+                        "    runs-on: ubuntu-latest\n",
+                        "    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      actions: read\n      pull-requests: write\n      issues: write\n",
+                        1,
+                    ),
+                ):
+                    pub_path.write_text(bad_pub, encoding="utf-8")
+                    if extra_ctx is not None:
+                        with extra_ctx, self.assertRaisesRegex(upgrade.UpgradeError, "without contents: write"):
+                            upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                    else:
+                        with self.assertRaisesRegex(upgrade.UpgradeError, "without contents: write"):
+                            upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
                 pub_path.write_text(head_pub, encoding="utf-8")
 
                 # (2b) Upgrading a v1.6.2 code-mower-gate.yml with BOTH unchanged upstream

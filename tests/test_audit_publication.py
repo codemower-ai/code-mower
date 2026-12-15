@@ -931,12 +931,27 @@ class ContractTests(unittest.TestCase):
         prior_missing_steps = deepcopy(prior)
         prior_missing_steps["publication_jobs"] = [dict(completed_job, steps=[])]
         replay_api.runs = [prior_missing_steps]
+        retry_sleeps = []
         with self.assertRaisesRegex(pub.Refused, "missing publication receipt"):
-            pub.publish(event_for(value), environment() | {"GITHUB_RUN_ID": "801"}, replay_api, now=NOW)
+            pub.publish(event_for(value), environment() | {"GITHUB_RUN_ID": "801"}, replay_api, now=NOW, sleep=retry_sleeps.append)
+        self.assertEqual(retry_sleeps, list(pub.SEAL_PROPAGATION_RETRY_DELAYS))
+        # Unrelated publication retries brief receipt propagation lag on an earlier run and succeeds.
+        other_val = artifact(lane="codex", source_job_id=702)
+        other_api = MemoryGitHub(other_val)
+        lagging_prior = deepcopy(prior)
+        lagging_prior["publication_jobs"] = [dict(completed_job, steps=[])]
+        other_api.runs = [lagging_prior]
+        other_api.run.update(id=801)
+        lag_sleeps = []
+        def propagate(delay):
+            lag_sleeps.append(delay)
+            lagging_prior["publication_jobs"] = [deepcopy(completed_job)]
+        pub.publish(event_for(other_val), environment() | {"GITHUB_RUN_ID": "801"}, other_api, now=NOW, sleep=propagate)
+        self.assertEqual(lag_sleeps, [pub.SEAL_PROPAGATION_RETRY_DELAYS[0]])
         prior_skipped = deepcopy(prior)
         prior_skipped["publication_jobs"] = [dict(completed_job, conclusion="skipped", steps=[])]
         replay_api.runs = [prior_skipped]
-        pub.publish(event_for(value), environment() | {"GITHUB_RUN_ID": "801"}, replay_api, now=NOW)
+        pub.publish(event_for(value), environment() | {"GITHUB_RUN_ID": "801"}, replay_api, now=NOW, sleep=lambda _: None)
 
 
 class WrapperTests(unittest.TestCase):

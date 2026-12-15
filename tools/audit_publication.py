@@ -1382,6 +1382,30 @@ def recent_runs(io, value):
     )
 
 
+def _load_earlier_run_receipts(
+    io, run_id, *, expect_success=False, retry_delays=SEAL_PROPAGATION_RETRY_DELAYS, sleep=time.sleep
+):
+    saw_success = expect_success
+    earlier_run = None
+    proof = []
+    for attempt in range(len(retry_delays) + 1):
+        earlier_run = load_run(io, run_id)
+        saw_success = saw_success or earlier_run.get("conclusion") == "success"
+        proof = receipts(earlier_run)
+        if not saw_success or proof:
+            return earlier_run, proof, saw_success
+        earlier_jobs = earlier_run.get("publication_jobs") or []
+        if earlier_jobs and all(
+            isinstance(job, dict) and job.get("conclusion") == "skipped"
+            for job in earlier_jobs
+        ):
+            return earlier_run, proof, saw_success
+        if attempt < len(retry_delays):
+            sleep(retry_delays[attempt])
+    assert earlier_run is not None
+    return earlier_run, proof, saw_success
+
+
 def publish(event, env, io, *, now=None, include_structured_findings=None, sleep=time.sleep):
     require(
         env.get("GITHUB_EVENT_NAME") == "repository_dispatch" and event.get("action") == EVENT,
@@ -1428,15 +1452,19 @@ def publish(event, env, io, *, now=None, include_structured_findings=None, sleep
         require(value.get("base_ref") == repository["default_branch"], "PR target/head changed")
     # The per-digest workflow concurrency group serializes reservations for the
     # same artifact. Successful receipt jobs/steps are a second durable replay
-    # ledger even if a comment is deleted; fail closed if an earlier succeeded
-    # non-skipped publication run lacks a readable receipt.
+    # ledger even if a comment is deleted; retry briefly for Actions step
+    # propagation before failing closed on a succeeded run without receipts.
     for earlier in recent_runs(io, value):
         if earlier.get("id", 0) < run["id"] and (
             earlier.get("conclusion") == "success" or earlier.get("status") == "in_progress"
         ):
-            earlier_run = load_run(io, earlier["id"])
-            proof = receipts(earlier_run)
-            if earlier_run.get("conclusion") == "success" and not proof:
+            earlier_run, proof, saw_success = _load_earlier_run_receipts(
+                io,
+                earlier["id"],
+                expect_success=earlier.get("conclusion") == "success",
+                sleep=sleep,
+            )
+            if saw_success and not proof:
                 earlier_jobs = earlier_run.get("publication_jobs") or []
                 all_skipped = bool(earlier_jobs) and all(
                     isinstance(job, dict) and job.get("conclusion") == "skipped"
