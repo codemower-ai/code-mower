@@ -584,33 +584,32 @@ class ReleaseHygieneTests(unittest.TestCase):
 
     def test_cli_default_help_is_first_user_focused(self) -> None:
         self.assertEqual(
-            code_mower_cli.FIRST_USER_COMMANDS,
+            code_mower_cli.CORE_COMMANDS,
             (
-                "init", "upgrade", "preflight", "doctor", "agent", "runners",
-                "audit-findings", "companion", "replay", "lanes", "self-update", "config",
+                "init", "doctor", "policy", "preflight", "upgrade", "gate",
+                "replay", "runners", "board", "mcp", "smoke",
             ),
         )
+        self.assertIs(code_mower_cli.FIRST_USER_COMMANDS, code_mower_cli.CORE_COMMANDS)
         out = StringIO()
         with redirect_stdout(out):
             exit_code = code_mower_cli.main(["--help"])
 
         self.assertEqual(exit_code, 0)
         help_text = out.getvalue()
-        self.assertIn("First-user commands:", help_text)
+        self.assertIn("Core commands:", help_text)
         self.assertIn("code-mower --help-all", help_text)
         self.assertNotIn("package-install-rehearsal", help_text)
         for command in code_mower_cli.FIRST_USER_COMMANDS:
             self.assertIn(f"  {command}", help_text)
-        for hidden_command in (
-            "board", "calibration", "checks", "cloud", "controller", "migration",
-            "next-steps", "productivity", "project-context", "providers", "session", "work-order",
-        ):
+        for hidden_command in code_mower_cli._advanced_commands():
             self.assertNotIn(f"  {hidden_command} ", help_text)
         self.assertIn("code-mower init --easy", help_text)
         self.assertIn("code-mower doctor --adoption --repo OWNER/REPO", help_text)
+        self.assertIn("code-mower policy show", help_text)
         self.assertIn("code-mower preflight --builder BUILDER", help_text)
-        self.assertIn("code-mower lanes status --repo OWNER/REPO", help_text)
-        self.assertIn("code-mower audit-findings --repo OWNER/REPO --pr NUMBER", help_text)
+        self.assertIn("code-mower gate explain --pr NUMBER --repo OWNER/REPO", help_text)
+        self.assertIn("code-mower smoke", help_text)
         self.assertIn("code-mower upgrade --dry-run", help_text)
         self.assertNotIn("trailer-comment-labeler", help_text)
         self.assertNotIn("codex-audit-env-preflight", help_text)
@@ -623,16 +622,11 @@ class ReleaseHygieneTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         help_text = out.getvalue()
-        self.assertIn("First-user commands:", help_text)
-        self.assertIn("Advanced/provider/operator commands:", help_text)
-        for command in (
-            "board", "builder-experiment", "checks", "claude-bounce",
-            "codex-audit-env-preflight", "context", "controller", "migration",
-            "next-steps", "productivity", "providers", "session",
-            "trailer-comment-labeler", "work-order",
-        ):
-            self.assertIn(f"  {command}", help_text)
-            self.assertIn(command, code_mower_cli.COMMAND_HANDLERS)
+        self.assertIn("Core commands:", help_text)
+        self.assertIn("Optional integrations (plugin-ready):", help_text)
+        self.assertIn("Legacy / internal workflow commands:", help_text)
+        for command in code_mower_cli.COMMAND_HANDLERS:
+            self.assertIn(f"  {command} ", help_text)
         self.assertNotIn("observe", help_text)
 
     def test_codex_audit_transport_commands_skip_git_repo_check(self) -> None:
