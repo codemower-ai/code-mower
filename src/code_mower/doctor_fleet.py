@@ -220,16 +220,16 @@ def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str,
         else:
             try:
                 val = json.loads(raw_lit)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 return [], f"unparsed {key} declaration"
             if not (val is None or isinstance(val, (str, bool, int)) or (isinstance(val, float) and math.isfinite(val))):
                 return [], f"unparsed {key} declaration"
         if key in _JS_TRACKED_KEYS:
             if not isinstance(val, str):
                 return [], f"unparsed {key} declaration"
-            norm_val = val.strip()
+            norm_val = val
             if key == "CODE_MOWER_CLIENT_PACKAGE_SPEC":
-                norm_val = pm.group(1) if (pm := _JS_PKG_SPEC_RE.fullmatch(norm_val)) else ""
+                norm_val = pm.group(1) if (pm := _JS_PKG_SPEC_RE.fullmatch(val)) else ""
             items.append((f"{rf_path}:{key}", norm_val))
     return items, None
 
