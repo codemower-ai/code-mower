@@ -16,7 +16,7 @@ import time
 import urllib.error
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -35,6 +35,10 @@ _ALLOWED_TASK_FIELDS = frozenset(
         "source",
         "delivery_id",
         "enqueued_at",
+        "event_action",
+        "previous_head_sha",
+        "previous_base_ref",
+        "label_name",
     }
 )
 
@@ -65,6 +69,10 @@ class ReconciliationTask:
     repo_id: int | None = None
     delivery_id: str | None = None
     schema: str = RECONCILE_TASK_SCHEMA
+    event_action: str | None = None
+    previous_head_sha: str | None = None
+    previous_base_ref: str | None = None
+    label_name: str | None = None
 
     def __post_init__(self) -> None:
         if self.schema != RECONCILE_TASK_SCHEMA:
@@ -78,6 +86,10 @@ class ReconciliationTask:
             raise TaskDispatchError("repo_id must be a positive integer or None")
         if self.source not in {"webhook", "poll"}:
             raise TaskDispatchError(f"invalid task source: {self.source!r}")
+        for field_name in ("event_action", "previous_head_sha", "previous_base_ref", "label_name"):
+            val = getattr(self, field_name)
+            if val is not None and (not isinstance(val, str) or len(val) > 256):
+                raise TaskDispatchError(f"{field_name} must be a short string or None")
 
     @classmethod
     def create(
@@ -89,6 +101,10 @@ class ReconciliationTask:
         source: str,
         repo_id: int | None = None,
         delivery_id: str | None = None,
+        event_action: str | None = None,
+        previous_head_sha: str | None = None,
+        previous_base_ref: str | None = None,
+        label_name: str | None = None,
         now: float | None = None,
     ) -> ReconciliationTask:
         ts = time.time() if now is None else float(now)
@@ -104,10 +120,14 @@ class ReconciliationTask:
             source=source,
             delivery_id=delivery_id,
             enqueued_at=_utc_iso(ts),
+            event_action=v.lower() if isinstance(event_action, str) and (v := event_action.strip()) else None,
+            previous_head_sha=v.lower() if isinstance(previous_head_sha, str) and (v := previous_head_sha.strip()) else None,
+            previous_base_ref=v if isinstance(previous_base_ref, str) and (v := previous_base_ref.strip()) else None,
+            label_name=v if isinstance(label_name, str) and (v := label_name.strip()) else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": self.schema,
             "task_id": self.task_id,
             "repo": self.repo,
@@ -118,6 +138,10 @@ class ReconciliationTask:
             "delivery_id": self.delivery_id,
             "enqueued_at": self.enqueued_at,
         }
+        for key in ("event_action", "previous_head_sha", "previous_base_ref", "label_name"):
+            if (val := getattr(self, key)) is not None:
+                payload[key] = val
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> ReconciliationTask:
@@ -138,6 +162,10 @@ class ReconciliationTask:
             source=str(payload.get("source") or ""),
             delivery_id=payload.get("delivery_id"),
             enqueued_at=str(payload.get("enqueued_at") or ""),
+            event_action=payload.get("event_action"),
+            previous_head_sha=payload.get("previous_head_sha"),
+            previous_base_ref=payload.get("previous_base_ref"),
+            label_name=payload.get("label_name"),
         )
 
 
@@ -263,6 +291,19 @@ class QueuedTaskDispatcher:
                         return DispatchReceipt(accepted=False, mode="queued", task_id=task.task_id)
                     self._pending_deliveries.setdefault(key, set()).add(task.delivery_id)
                     self._tracked_delivery_count += 1
+            if (prev_task := self._pending.get(key)) is not None:
+                merged_head = task.previous_head_sha or prev_task.previous_head_sha
+                merged_base = task.previous_base_ref or prev_task.previous_base_ref
+                if "synchronize" in {prev_task.event_action, task.event_action}:
+                    merged_action, merged_label = "synchronize", None
+                elif merged_head or merged_base or prev_task.event_action in {"opened", "reopened", "closed"}:
+                    merged_action = task.event_action if task.event_action in {"opened", "reopened", "closed"} else None
+                    merged_label = None
+                elif prev_task.event_action != task.event_action or prev_task.label_name != task.label_name:
+                    merged_action, merged_label = None, None
+                else:
+                    merged_action, merged_label = task.event_action, task.label_name
+                task = replace(task, event_action=merged_action, previous_head_sha=merged_head, previous_base_ref=merged_base, label_name=merged_label)
             self._pending[key] = task
             self._cond.notify_all()
         return DispatchReceipt(accepted=True, mode="queued", task_id=task.task_id)

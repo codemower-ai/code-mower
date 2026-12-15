@@ -175,6 +175,15 @@ def _parse_repo_policy_entry(value: Any) -> RepoPolicy:
 def load_repo_policies_from_env(env: Mapping[str, str] | None = None) -> dict[str, RepoPolicy]:
     raw, fp = str((src := os.environ if env is None else env).get("CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON") or "").strip(), str(src.get("CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE") or "").strip()
     return {} if (not raw and not fp) else {k: _parse_repo_policy_entry(v) for k, v in _read_strict_json_map(raw, fp).items()}
+def load_repo_configs_from_env(env: Mapping[str, str] | None = None) -> dict[str, Mapping[str, Any]]:
+    raw, fp = str((src := os.environ if env is None else env).get("CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON") or "").strip(), str(src.get("CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE") or "").strip()
+    if not raw and not fp:
+        return {}
+    out: dict[str, Mapping[str, Any]] = {}
+    for k, v in _read_strict_json_map(raw, fp).items():
+        if isinstance(v, str) and parse_repo_policy_text(v).policy_error is None:
+            out[k] = cm_config.load_config_text(v)
+    return out
 def load_p2_diff_provider_from_env(env: Mapping[str, str] | None = None) -> Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None:
     raw, fp = str((src := os.environ if env is None else env).get("CODE_MOWER_GITHUB_APP_P2_DIFFS_JSON") or "").strip(), str(src.get("CODE_MOWER_GITHUB_APP_P2_DIFFS_FILE") or "").strip()
     return None if (not raw and not fp) else (lambda cached: lambda repo, base_sha, head_sha: _norm_diff_pair((rec.get("changed"), rec.get("renamed", ()))) if (isinstance(data := cached if raw else _safe_api(_read_strict_json_map, "", fp), Mapping) and isinstance(ent := data.get(repo.strip().lower()), Mapping) and isinstance(rec := ent.get(f"{base_sha.lower()}...{head_sha.lower()}"), Mapping) and str(rec.get("status") or "") in {"ahead", "identical"} and rec.get("truncated") is False) else None)(_read_strict_json_map(raw, fp))

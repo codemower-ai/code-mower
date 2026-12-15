@@ -51,7 +51,8 @@ from .auth import (
     RepositoryNotAllowedError,
     normalize_repo_slug,
 )
-from .client import GitHubAPIError, GitHubAppClient, StatusPublishResult
+from .client import GitHubAPIError, GitHubAppClient, GitHubAppPrOpsClient, RateLimitExceededError, StatusPublishResult
+from .pr_ops_parity import SUPPORTED_PR_OPS_ACTIONS, PrOpsPlan, lib as pr_ops_lib, reconcile_cloud_gate_pr_ops
 from .dispatcher import (
     DispatchReceipt,
     InlineTaskDispatcher,
@@ -1917,6 +1918,7 @@ class PrReconcileResult:
     coalesced: bool = False
     owner_action: OwnerActionDiagnostic | None = None
     error: str | None = None
+    pr_ops_plan: PrOpsPlan | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1933,6 +1935,7 @@ class PrReconcileResult:
             "coalesced": self.coalesced,
             "owner_action": self.owner_action.to_dict() if self.owner_action else None,
             "error": self.error,
+            "pr_ops_plan": self.pr_ops_plan.to_dict() if self.pr_ops_plan else None,
         }
 
 
@@ -2039,6 +2042,7 @@ class Reconciler:
         owner_logins: Sequence[str] | frozenset[str] = (),
         decision_authorities: Sequence[str] | frozenset[str] | None = None,
         repo_policies: Mapping[str, policy_parity.RepoPolicy] | None = None,
+        repo_configs: Mapping[str, Mapping[str, Any]] | None = None,
         p2_diff_provider: Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None = None,
         budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
         repo_modes: Mapping[str, str] | None = None,
@@ -2059,6 +2063,8 @@ class Reconciler:
         self._decision_authorities_override = decision_authorities is None and bool(os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip())
         self._decision_authorities = policy_parity.merge_decision_authorities(() if self._decision_authorities_override else self._owner_logins, include_env=True) if decision_authorities is None else policy_parity.merge_decision_authorities(self._owner_logins, decision_authorities)
         self._repo_policies, self._p2_diff_provider = {normalize_repo_slug(k): v for k, v in (policy_parity.load_repo_policies_from_env() if repo_policies is None else repo_policies).items()}, (policy_parity.load_p2_diff_provider_from_env() if p2_diff_provider is None else p2_diff_provider)
+        raw_repo_cfgs = policy_parity.load_repo_configs_from_env() if (repo_configs is None and repo_policies is None) else (repo_configs or {})
+        self._repo_configs: dict[str, Mapping[str, Any]] = {normalize_repo_slug(k): v for k, v in raw_repo_cfgs.items() if isinstance(v, Mapping)}
         self._gate_override_label = (
             DEFAULT_GATE_OVERRIDE_LABEL if gate_override_label is None else str(gate_override_label).strip().lower()
         )
@@ -2076,7 +2082,7 @@ class Reconciler:
             if mode_val not in REPO_PUBLISH_MODES or (mode_val == "active" and not mutations_enabled):
                 raise PermissionProfileError(f"invalid publish mode {raw_mode!r} for {slug_key!r}")
             resolved_repo_modes[slug_key] = mode_val
-        default_mode = "shadow" if repo_modes is not None else str(getattr(client_profile, "name", "shadow"))
+        default_mode = "shadow" if repo_modes is not None else ("active" if mutations_enabled else "shadow")
         allowed_repos = getattr(client_allowlist, "repositories", ())
         self._repo_modes = {slug: resolved_repo_modes.get(slug, default_mode) for slug in allowed_repos}
         if self._shadow_status_context is not None and not any(m == "shadow" for m in self._repo_modes.values()):
@@ -2104,6 +2110,8 @@ class Reconciler:
         self._max_checkpoint_pr_entries = max(1, int(max_checkpoint_pr_entries))
         self._settled_pr_refresh_ttl_seconds = max(0.0, float(settled_pr_refresh_ttl_seconds))
         self._pr_poll_freshness: OrderedDict[str, tuple[str, str, str, float]] = OrderedDict()
+        self._pr_ops_last_heads: OrderedDict[str, str] = OrderedDict(self._checkpoint.pr_heads)
+        self._pr_ops_last_bases: OrderedDict[str, str] = OrderedDict()
         self._repo_poll_cursor = 0
         self._clock = clock if clock is not None else time.time
         self._fetch_files_metadata = fetch_files_metadata
@@ -2623,6 +2631,7 @@ class Reconciler:
                 repo=event.repo_full_name,
             )
 
+        task_action = event.action if (event.event_type == "pull_request" and event.action in SUPPORTED_PR_OPS_ACTIONS) else None
         task = ReconciliationTask.create(
             repo=event.repo_full_name,
             repo_id=event.repo_id,
@@ -2630,6 +2639,10 @@ class Reconciler:
             head_sha=event.head_sha,
             source="webhook",
             delivery_id=event.delivery_id,
+            event_action=task_action,
+            previous_head_sha=event.previous_head_sha,
+            previous_base_ref=event.previous_base_ref,
+            label_name=event.label_name,
             now=self._clock(),
         )
         try:
@@ -2701,6 +2714,10 @@ class Reconciler:
                 expected_head_sha=task.head_sha,
                 source=task.source,
                 delivery_id=task.delivery_id,
+                event_action=task.event_action,
+                previous_head_sha=task.previous_head_sha,
+                previous_base_ref=task.previous_base_ref,
+                label_name=task.label_name,
             )
             return [result]
 
@@ -2744,6 +2761,8 @@ class Reconciler:
         self,
         slug: str,
         pr_payload: Mapping[str, Any],
+        *,
+        out_repo_config: list[Mapping[str, Any] | None] | None = None,
     ) -> PullRequestSnapshot:
         pr_number = int(pr_payload["number"])
         head_obj = pr_payload.get("head") or {}
@@ -3016,7 +3035,9 @@ class Reconciler:
                     verified_check_workflows[(rid, wf_suite_id)] = wf_path
 
         base_sha = str(base_obj.get("sha") or "").strip().lower()
-        repo_policy = self._resolve_repo_policy(slug, default_branch, repo_private=repo_private)
+        repo_policy, resolved_repo_cfg = self._resolve_repo_policy_and_config(slug, default_branch, repo_private=repo_private)
+        if out_repo_config is not None:
+            out_repo_config[:] = [resolved_repo_cfg]
         eff_owners = policy_parity.merge_decision_authorities(self._owner_logins, repo_policy.owner_logins if repo_policy is not None else ())
         eff_auth = self._decision_authorities if self._decision_authorities_override else (policy_parity.merge_decision_authorities(policy_parity.cm_decisions.decision_authorities_from_env(raw_ov)) if (raw_ov := os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip()) else policy_parity.merge_decision_authorities(repo_policy.decision_authorities if repo_policy is not None else (), self._decision_authorities, eff_owners))
         base_touched, hist_wf_runs = (None if (changed_files is None or changed_files_incomplete) else frozenset(p.strip().lower() for e in changed_files for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if p.strip())), {}
@@ -3122,21 +3143,110 @@ class Reconciler:
         return wf
     def _effective_publish_context(self, slug: str, publish_context: str | None, repo_policy: policy_parity.RepoPolicy | None) -> str | None:
         return (self._shadow_status_context if (self._shadow_status_context and ((rc := getattr(self._client, "_repo_status_contexts", None)) is None or rc.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app") else publish_context
-    def _resolve_repo_policy(self, slug: str, default_branch: str, *, repo_private: bool | None = None) -> policy_parity.RepoPolicy | None:
+    def _resolve_repo_policy_and_config(
+        self, slug: str, default_branch: str, *, repo_private: bool | None = None
+    ) -> tuple[policy_parity.RepoPolicy | None, Mapping[str, Any] | None]:
+        explicit_cfg = self._repo_configs.get(slug)
         if slug in self._repo_policies or not getattr(self._client, "allow_single_file_config_read", False):
-            return self._repo_policies.get(slug)
+            pol = self._repo_policies.get(slug)
+            return (pol, None) if (pol is not None and pol.policy_error is not None) else (pol, explicit_cfg)
         if not default_branch:
-            return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")
+            return policy_parity.RepoPolicy(policy_error="repo_policy_invalid"), None
         try:
-            return policy_parity.parse_repo_policy_text(self._client.get_default_branch_config_text(slug, default_branch, repo_private=repo_private))
+            text = self._client.get_default_branch_config_text(slug, default_branch, repo_private=repo_private)
+            pol = policy_parity.parse_repo_policy_text(text)
+            return (pol, None) if pol.policy_error is not None else (pol, explicit_cfg if explicit_cfg is not None else policy_parity.cm_config.load_config_text(text))
         except PermissionProfileError:
-            return policy_parity.RepoPolicy(policy_error="repo_policy_private_config_required" if repo_private is not False else "repo_policy_invalid")
+            return policy_parity.RepoPolicy(policy_error="repo_policy_private_config_required" if repo_private is not False else "repo_policy_invalid"), None
         except GitHubAPIError as exc:
             if exc.status in {403, 404}:
-                return policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden" if exc.status == 403 else "repo_policy_not_found")
+                return policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden" if exc.status == 403 else "repo_policy_not_found"), None
             raise
-        except (ValueError, UnicodeError):
-            return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")
+        except (ValueError, UnicodeError, policy_parity.cm_config.ConfigError):
+            return policy_parity.RepoPolicy(policy_error="repo_policy_invalid"), None
+
+    def _resolve_repo_policy(self, slug: str, default_branch: str, *, repo_private: bool | None = None) -> policy_parity.RepoPolicy | None:
+        return self._resolve_repo_policy_and_config(slug, default_branch, repo_private=repo_private)[0]
+
+    def _reconcile_pr_ops(
+        self, slug: str, pr_number: int, *, pr_payload: Mapping[str, Any], repo_cfg: Mapping[str, Any] | None,
+        snapshot: PullRequestSnapshot | None = None, event_action: str | None = None,
+        previous_head_sha: str | None = None, previous_base_ref: str | None = None,
+        base_ref_changed: bool = False, label_name: str | None = None,
+    ) -> tuple[PrOpsPlan | None, PullRequestSnapshot | None]:
+        if not self._client.profile.allows_pr_ops or self.repo_publish_mode(slug) != "active" or not isinstance(repo_cfg, Mapping):
+            return None, snapshot
+        head_obj = pr_payload.get("head") if isinstance(pr_payload.get("head"), Mapping) else {}
+        base_obj = pr_payload.get("base") if isinstance(pr_payload.get("base"), Mapping) else {}
+        head_repo_obj = head_obj.get("repo") if isinstance(head_obj.get("repo"), Mapping) else None
+        base_repo_obj = base_obj.get("repo") if isinstance(base_obj.get("repo"), Mapping) else None
+        head_repo_name = str(head_repo_obj.get("full_name") or "").strip().lower() if head_repo_obj is not None else ""
+        base_repo_name = str(base_repo_obj.get("full_name") or "").strip().lower() if base_repo_obj is not None else ""
+        is_fork = ("repo" in head_obj and head_repo_obj is None) or bool(head_repo_name and base_repo_name and head_repo_name != base_repo_name) or bool(head_repo_obj and base_repo_obj and head_repo_obj.get("id") is not None and base_repo_obj.get("id") is not None and head_repo_obj.get("id") != base_repo_obj.get("id"))
+        pr_state = str(pr_payload.get("state") or "open").strip().lower()
+        head_sha = (snapshot.head_sha if snapshot is not None else str(head_obj.get("sha") or "")).strip().lower()
+        head_ref = snapshot.head_ref if snapshot is not None else str(head_obj.get("ref") or "").strip()
+        base_ref = snapshot.base_ref if snapshot is not None else str(base_obj.get("ref") or "").strip()
+        pr_author = snapshot.author if snapshot is not None else str((pr_payload.get("user") or {}).get("login") or "")
+        current_labels = snapshot.labels if snapshot is not None else tuple(str(it.get("name") or "") for it in (pr_payload.get("labels") or []) if isinstance(it, Mapping) and it.get("name"))
+        action = event_action if event_action in SUPPORTED_PR_OPS_ACTIONS else ("closed" if pr_state == "closed" else "poll")
+        common: dict[str, Any] = dict(profile=self._client.profile, client=GitHubAppPrOpsClient(self._client), allowlist=self._client.allowlist, repo_modes=self._repo_modes, repo=slug, pr_number=pr_number, event_action=action, head_sha=head_sha, head_ref=head_ref, base_ref=base_ref, pr_author=pr_author, current_labels=current_labels, cfg=repo_cfg, base_repo=base_repo_name)
+        if pr_state == "closed":
+            return reconcile_cloud_gate_pr_ops(**common, pr_state="closed"), snapshot
+        if snapshot is None or pr_state != "open":
+            return None, snapshot
+        pr_key = f"{slug}#{pr_number}"
+        prev_sha = str(previous_head_sha or "").strip().lower()
+        if not policy_parity._FULL_SHA_RE.fullmatch(prev_sha) or prev_sha == head_sha:
+            with self._checkpoint_lock:
+                ckpt_prev = str(self._pr_ops_last_heads.get(pr_key) or "").strip().lower()
+            prev_sha = ckpt_prev if (policy_parity._FULL_SHA_RE.fullmatch(ckpt_prev) and ckpt_prev != head_sha) else ""
+        prev_base = str(previous_base_ref or "").strip()
+        if not prev_base:
+            with self._checkpoint_lock:
+                ckpt_base = str(self._pr_ops_last_bases.get(pr_key) or "").strip()
+            prev_base = ckpt_base if (ckpt_base and ckpt_base != base_ref) else ""
+        eff_base_changed = bool(base_ref_changed) or bool(prev_base and prev_base != base_ref)
+        commit_messages: list[str] = []
+        if pr_ops_lib.lineage_identity(repo_cfg).enabled:
+            declared_commits, commits = pr_payload.get("commits"), self._client.list_pull_commits(slug, pr_number)
+            if not (type(declared_commits) is int and 0 <= declared_commits <= 250 and len(commits) == declared_commits and all(isinstance(c, Mapping) and isinstance(c.get("commit"), Mapping) for c in commits) and (declared_commits == 0 or str(commits[-1].get("sha") or "").strip().lower() == head_sha)):
+                raise GitHubAPIError("GET", f"/repos/{slug}/pulls/{pr_number}/commits", 502, "incomplete or drifted pull commit history")
+            commit_messages = [str(c["commit"].get("message") or "") for c in commits]
+        stale_trigger = (action == "synchronize") or bool(prev_sha and prev_sha != head_sha) or eff_base_changed
+        oc = repo_cfg.get("owner_surface") if isinstance(repo_cfg.get("owner_surface"), Mapping) else {}
+        hold_lows = {(str(oc.get("needs_owner_label") or "").strip() or "needs-owner").lower(), (str(oc.get("owner_decision_label") or "").strip() or "owner-decision").lower()}
+        events: Sequence[Mapping[str, Any]] | None = self._client.list_issue_timeline(slug, pr_number) if (stale_trigger and any(lbl.lower() in hold_lows for lbl in current_labels)) else None
+        effective_snapshot, fresh_verdicts = snapshot, None
+        if self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators:
+            raw_v = extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
+            if raw_v:
+                events = self._client.list_issue_timeline(slug, pr_number) if events is None else events
+                bc_at = policy_parity.latest_base_change_timestamp(events)
+                if bc_at == "__unknown__" or (eff_base_changed and not bc_at):
+                    effective_snapshot, raw_v = replace(snapshot, latest_base_change_at=bc_at or "__unknown__", commit_statuses=(), check_runs=(), comments=()), {}
+                elif bc_at:
+                    effective_snapshot = replace(snapshot, latest_base_change_at=bc_at, commit_statuses=tuple(s for s in snapshot.commit_statuses if policy_parity._after_base_change({"created_at": str(s.get("created_at") or s.get("updated_at") or "")}, bc_at)), check_runs=tuple(r for r in snapshot.check_runs if policy_parity._after_base_change({"created_at": str(r.get("started_at") or "")}, bc_at)), comments=tuple(c for c in snapshot.comments if policy_parity._after_base_change(c, bc_at)))
+                    raw_v = {} if eff_base_changed else extract_exact_head_audit_verdicts(effective_snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
+            fresh_verdicts = {ln: val.upper() for ln, val in raw_v.items() if val in {"pass", "blocked"}}
+        plan = reconcile_cloud_gate_pr_ops(**common, pr_state="open", is_fork=is_fork, head_repo=head_repo_name, commit_messages=commit_messages, comments=snapshot.comments, events=events, decision_authorities=snapshot.decision_authorities, previous_head_sha=prev_sha, previous_base_ref=prev_base, base_ref_changed=eff_base_changed, changed_label=str(label_name or "").strip(), fresh_verdicts=fresh_verdicts)
+        if plan.status == "ok":
+            with self._checkpoint_lock:
+                self._pr_ops_last_heads[pr_key] = head_sha
+                self._pr_ops_last_heads.move_to_end(pr_key)
+                if base_ref:
+                    self._pr_ops_last_bases[pr_key] = base_ref
+                    self._pr_ops_last_bases.move_to_end(pr_key)
+                for cache in (self._pr_ops_last_heads, self._pr_ops_last_bases):
+                    while len(cache) > self._max_checkpoint_pr_entries:
+                        cache.popitem(last=False)
+        if plan.applied:
+            rm_low = {lbl.lower() for lbl in plan.labels_to_remove}
+            updated = [lbl for lbl in effective_snapshot.labels if lbl.lower() not in rm_low]
+            seen_low = {lbl.lower() for lbl in updated}
+            updated.extend(lbl for lbl in (*plan.labels_to_add, *plan.p2_checkin_labels_to_add) if lbl.lower() not in seen_low and not seen_low.add(lbl.lower()))
+            effective_snapshot = replace(effective_snapshot, labels=tuple(updated))
+        return plan, effective_snapshot
 
     def reconcile_pr(
         self,
@@ -3147,6 +3257,11 @@ class Reconciler:
         expected_head_sha: str | None = None,
         source: str = "poll",
         delivery_id: str | None = None,
+        event_action: str | None = None,
+        previous_head_sha: str | None = None,
+        previous_base_ref: str | None = None,
+        base_ref_changed: bool = False,
+        label_name: str | None = None,
     ) -> PrReconcileResult:
         """Deterministically evaluate live PR state under per-head coordination lock."""
 
@@ -3193,15 +3308,22 @@ class Reconciler:
         )
         if live_state != "open":
             self._forget_open_pr(slug, pr_number)
-            return PrReconcileResult(
-                repo=slug,
-                pr_number=pr_number,
-                head_sha=live_head,
-                source=source,
-                profile=self._client.profile.name,
-                status="pr_closed",
-                stale_expected_head=stale_expected,
-            )
+            closed_pr_ops: PrOpsPlan | None = None
+            if live_state == "closed" and self._client.profile.allows_pr_ops and repo_mode == "active":
+                closed_pol, closed_cfg = self._resolve_repo_policy_and_config(slug, str(base_repo.get("default_branch") or ""), repo_private=base_repo.get("private") if type(base_repo.get("private")) is bool else None)
+                if closed_cfg is not None and not (closed_pol is not None and closed_pol.gate_publisher_explicit and closed_pol.gate_publisher != "cloud_app"):
+                    try:
+                        closed_pr_ops, _ = self._reconcile_pr_ops(slug, pr_number, pr_payload=initial_pr, repo_cfg=closed_cfg, event_action=event_action)
+                    except (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError) as exc:
+                        return PrReconcileResult(repo=slug, pr_number=pr_number, head_sha=live_head, source=source, profile=self._client.profile.name, status="halted", stale_expected_head=stale_expected, owner_action=exc.diagnostic)
+                    except (RepositoryNotAllowedError, GitHubAppRateLimitError, RateLimitExceededError, PermissionProfileError):
+                        raise
+                    except (GitHubAPIError, GitHubAppAuthError, ValueError) as exc:
+                        err_label = _transient_error_label(exc) if isinstance(exc, (GitHubAPIError, GitHubAppAuthError)) else "pr_ops_error"
+                        return PrReconcileResult(repo=slug, pr_number=pr_number, head_sha=live_head, source=source, profile=self._client.profile.name, status="error", stale_expected_head=stale_expected, error=err_label)
+                    if closed_pr_ops is not None and closed_pr_ops.status == "skipped" and "live PR state" in closed_pr_ops.reason:
+                        return PrReconcileResult(repo=slug, pr_number=pr_number, head_sha=live_head, source=source, profile=self._client.profile.name, status="head_moving", stale_expected_head=stale_expected, error="pr_metadata_drifted", pr_ops_plan=closed_pr_ops)
+            return PrReconcileResult(repo=slug, pr_number=pr_number, head_sha=live_head, source=source, profile=self._client.profile.name, status="pr_closed", stale_expected_head=stale_expected, pr_ops_plan=closed_pr_ops)
 
         self._remember_open_pr(slug, pr_number)
         locked_head = live_head
@@ -3250,8 +3372,9 @@ class Reconciler:
                         return _HeadMoved(head_sha=fresh_head, repo_id=fresh_repo_id)
 
                     override_recheck_failed = False
+                    resolved_repo_cfg_holder: list[Mapping[str, Any] | None] = [None]
                     try:
-                        snapshot = self._build_snapshot(slug, fresh_pr)
+                        snapshot = self._build_snapshot(slug, fresh_pr, out_repo_config=resolved_repo_cfg_holder)
                         last_policy[0] = snapshot.repo_policy
                         publish_context = self._effective_publish_context(slug, publish_context, snapshot.repo_policy)
                         # Revalidate PR state and head.sha AFTER collecting checks, statuses,
@@ -3358,7 +3481,26 @@ class Reconciler:
                             reason="pr_metadata_drifted",
                         )
 
-                    verdict = self._evaluator(snapshot)
+                    pr_ops_plan: PrOpsPlan | None = None
+                    if self._client.profile.allows_pr_ops and repo_mode == "active" and publish_context == GATE_STATUS_CONTEXT and resolved_repo_cfg_holder[0] is not None:
+                        try:
+                            pr_ops_plan, updated_snap = self._reconcile_pr_ops(slug, pr_number, pr_payload=fresh_pr, repo_cfg=resolved_repo_cfg_holder[0], snapshot=snapshot, event_action=event_action, previous_head_sha=previous_head_sha, previous_base_ref=previous_base_ref, base_ref_changed=base_ref_changed, label_name=label_name)
+                        except (*_FATAL_AUTH_ERRORS, GitHubAppRateLimitError, RateLimitExceededError, PermissionProfileError):
+                            raise
+                        except (GitHubAPIError, GitHubAppAuthError, ValueError) as exc:
+                            err_label = _transient_error_label(exc) if isinstance(exc, (GitHubAPIError, GitHubAppAuthError)) else "pr_ops_error"
+                            withheld_ops = GateVerdict(repo=slug, pr_number=pr_number, head_sha=snapshot.head_sha, state="pending", context=publish_context or GATE_STATUS_CONTEXT, description=f"Withheld gate status for {snapshot.head_sha[:7]}: PR ops incomplete ({err_label})"[:140], reasons=("pr_ops_incomplete",))
+                            pub_ops_err = policy_parity._safe_api(self._client.publish_commit_status_idempotent, slug, snapshot.head_sha, state=withheld_ops.state, description=withheld_ops.description, context=withheld_ops.context) if (not self._client.token_provider.is_halted and snapshot.head_sha) else None
+                            return PrReconcileResult(repo=slug, pr_number=pr_number, head_sha=snapshot.head_sha, source=source, profile=self._client.profile.name, status="error", verdict=withheld_ops, publish_result=pub_ops_err, stale_expected_head=is_stale_expected, error=err_label)
+                        if pr_ops_plan is not None and pr_ops_plan.status == "skipped" and "live PR state" in pr_ops_plan.reason:
+                            return _HeadMoved(head_sha=confirmed_head or snapshot.head_sha, repo_id=confirmed_repo_id, reason="pr_metadata_drifted")
+                        if updated_snap is not None:
+                            snapshot = updated_snap
+
+                    if pr_ops_plan is not None and pr_ops_plan.status == "skipped_lineage":
+                        verdict = GateVerdict(repo=slug, pr_number=pr_number, head_sha=snapshot.head_sha, state="failure" if pr_ops_plan.lineage_status == "conflict" else "pending", context=publish_context or GATE_STATUS_CONTEXT, description=f"Blocked: builder lineage {pr_ops_plan.lineage_status} on {snapshot.head_sha[:7]} ({pr_ops_plan.lineage_reason})"[:140], reasons=(f"pr_ops_lineage_{pr_ops_plan.lineage_status or 'blocked'}",))
+                    else:
+                        verdict = self._evaluator(snapshot)
                     with self._checkpoint_lock:
                         self._set_pr_head_locked(slug, pr_number, snapshot.head_sha)
                         self._set_pr_verdict_locked(slug, pr_number, verdict)
@@ -3418,6 +3560,7 @@ class Reconciler:
                             publish_result=pub_err,
                             stale_expected_head=is_stale_expected,
                             error=f"incomplete shared-HEAD peer evaluation: {details}",
+                            pr_ops_plan=pr_ops_plan,
                         )
 
                     effective_verdict = aggregate_shared_head_verdict(
@@ -3470,6 +3613,7 @@ class Reconciler:
                         verdict=effective_verdict,
                         publish_result=pub,
                         stale_expected_head=is_stale_expected,
+                        pr_ops_plan=pr_ops_plan,
                     )
 
             try:
@@ -3520,6 +3664,7 @@ class Reconciler:
                 coalesced=coalesced,
                 owner_action=raw_result.owner_action,
                 error=raw_result.error,
+                pr_ops_plan=raw_result.pr_ops_plan,
             )
 
         publish_context = self._effective_publish_context(slug, publish_context, last_policy[0])
@@ -3596,6 +3741,8 @@ class Reconciler:
             self._checkpoint.open_prs_by_repo[slug] = updated
             self._checkpoint.pr_heads.pop(pr_key, None)
             self._checkpoint.last_verdicts.pop(pr_key, None)
+            self._pr_ops_last_heads.pop(pr_key, None)
+            self._pr_ops_last_bases.pop(pr_key, None)
             self._pr_poll_freshness.pop(pr_key, None)
 
     def recommended_poll_interval_seconds(self, base_interval_seconds: int = 120) -> int:

@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict, deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote
@@ -43,11 +43,13 @@ from .auth import (
     RepositoryNotAllowedError,
     _open_no_redirect,
 )
+from .pr_ops_parity import _assert_bounded_p2_checkin_comment
 from .profiles import (
     ALLOWED_GATE_STATUS_CONTEXTS,
     GATE_STATUS_CONTEXT,
     PermissionProfile,
     PermissionProfileError,
+    assert_managed_pr_ops_label,
     validate_shadow_status_context,
 )
 
@@ -71,6 +73,10 @@ VALID_COMMIT_STATUS_STATES: frozenset[str] = frozenset(
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _COMPARE_SHA_PAIR_RE, _SAFE_DEFAULT_BRANCH_RE = re.compile(r"^[0-9a-fA-F]{40}\.\.\.[0-9a-fA-F]{40}$"), re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 MAX_SINGLE_FILE_CONFIG_BYTES, _COMPARE_FILES_TRUNCATION_LIMIT = 128 * 1024, 300
+
+def _is_positive_int_segment(seg: str) -> bool:
+    return seg.isascii() and seg.isdigit() and int(seg) > 0
+
 
 def _is_safe_default_branch_ref(ref: str) -> bool:
     c = str(ref or "").strip()
@@ -570,8 +576,15 @@ class GitHubAppClient:
             )
 
         if upper_method in {"GET", "HEAD"}:
+            decoded_low = [unquote(seg).lower() for seg in repo_subpath]
             if repo_subpath and repo_subpath[0] == "compare" and (len(repo_subpath) != 2 or not _COMPARE_SHA_PAIR_RE.fullmatch(repo_subpath[1]) or known_private is not False):
                 raise PermissionProfileError(f"GitHub compare endpoint {path!r} is forbidden or invalid")
+            if len(decoded_low) >= 3 and decoded_low[0] == "pulls" and decoded_low[2] == "commits":
+                if not (self._profile.allows_pr_ops and upper_method == "GET" and len(repo_subpath) == 3 and repo_subpath[0] == "pulls" and repo_subpath[2] == "commits" and _is_positive_int_segment(repo_subpath[1])):
+                    raise PermissionProfileError(f"GitHub pull commits endpoint {path!r} requires profile 'active_pr_ops'")
+            if len(decoded_low) >= 3 and decoded_low[0] == "issues" and decoded_low[2] == "events":
+                if not (self._profile.allows_pr_ops and upper_method == "GET" and len(repo_subpath) == 3 and repo_subpath[0] == "issues" and repo_subpath[2] == "events" and _is_positive_int_segment(repo_subpath[1])):
+                    raise PermissionProfileError(f"GitHub issue events endpoint {path!r} requires profile 'active_pr_ops'")
             if repo_subpath and repo_subpath[0] == "commits":
                 is_allowed_commit_metadata = (
                     len(repo_subpath) == 3
@@ -616,6 +629,19 @@ class GitHubAppClient:
                 and bool(_SHA40_RE.match(repo_subpath[1]))
             )
             if not is_commit_status:
+                if not _query and len(repo_subpath) == 3 and repo_subpath[0] == "issues" and _is_positive_int_segment(repo_subpath[1]) and repo_subpath[2] in {"labels", "comments"}:
+                    if repo_subpath[2] == "labels":
+                        self._assert_pr_ops_write(slug, "POST", path, "add_managed_label")
+                        if not isinstance(body, Mapping) or set(body.keys()) != {"labels"} or not isinstance(raw_labels := body.get("labels"), (list, tuple)) or not raw_labels:
+                            raise PermissionProfileError(f"POST {path!r} requires payload {{'labels': [...]}} with managed labels")
+                        for raw_lbl in raw_labels:
+                            assert_managed_pr_ops_label(raw_lbl)
+                        return
+                    self._assert_pr_ops_write(slug, "POST", path, "post_p2_checkin_comment")
+                    if not isinstance(body, Mapping) or set(body.keys()) != {"body"}:
+                        raise PermissionProfileError(f"POST {path!r} payload must contain only 'body'")
+                    _assert_bounded_p2_checkin_comment(body.get("body"))
+                    return
                 raise PermissionProfileError(
                     f"POST {path!r} is forbidden; only /repos/{{owner}}/{{repo}}/statuses/{{sha}} "
                     "is permitted under ADR #1146"
@@ -634,9 +660,22 @@ class GitHubAppClient:
                         f"POST {path!r} context {posted_context!r} violates single-writer policy for {owner}/{repo_name}"
                     )
             return
+        if upper_method == "DELETE":
+            if not _query and body is None and len(repo_subpath) == 4 and repo_subpath[0] == "issues" and _is_positive_int_segment(repo_subpath[1]) and repo_subpath[2] == "labels":
+                self._assert_pr_ops_write(slug, "DELETE", path, "remove_managed_label")
+                assert_managed_pr_ops_label(unquote(repo_subpath[3]))
+                return
+            raise PermissionProfileError(f"DELETE {path!r} is forbidden by GitHub App policy")
         raise PermissionProfileError(
             f"HTTP method {upper_method!r} on {path!r} is forbidden by GitHub App policy"
         )
+
+    def _assert_pr_ops_write(self, slug: str, method: str, path: str, operation: str) -> None:
+        if not self._profile.allows_pr_ops:
+            raise PermissionProfileError(f"{method} {path!r} requires profile 'active_pr_ops'")
+        self._profile.assert_mutation_allowed(operation)
+        if self._repo_status_contexts is not None and self._repo_status_contexts.get(slug) != GATE_STATUS_CONTEXT:
+            raise PermissionProfileError(f"{method} {path!r} is forbidden for shadow-mode repository {slug}")
 
     def request(
         self,
@@ -1473,3 +1512,67 @@ class GitHubAppClient:
             action="published",
             target_url=target_url,
         )
+
+    def _validate_pr_num(self, pr_number: int) -> None:
+        if type(pr_number) is not int or pr_number <= 0:
+            raise ValueError(f"pr_number must be a positive integer: {pr_number!r}")
+
+    def _paginate_pr_list(self, repo: str, pr_number: int, suffix: str, label: str, *, per_page: int, max_pages: int) -> list[dict[str, Any]]:
+        self._validate_pr_num(pr_number)
+        base, items = f"{self._repo_prefix(repo)}/{suffix.format(pr_number=pr_number)}", []
+        for page in range(1, max_pages + 1):
+            resp = self.request("GET", path := f"{base}?per_page={per_page}&page={page}")
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, f"{label} response was not a JSON array")
+            items.extend(item for item in resp.payload if isinstance(item, dict))
+            if not (True if resp.has_next_page else (False if resp.has_link_header else len(resp.payload) >= per_page)):
+                return items
+        raise GitHubAPIError("GET", base, 502, f"{label} exceeded max_pages={max_pages}")
+
+    def list_pull_commits(self, repo: str, pr_number: int, *, per_page: int = 100, max_pages: int = 10) -> list[dict[str, Any]]:
+        return self._paginate_pr_list(repo, pr_number, "pulls/{pr_number}/commits", "pull commits", per_page=per_page, max_pages=max_pages)
+
+    def list_issue_events(self, repo: str, pr_number: int, *, per_page: int = 100, max_pages: int = 20) -> list[dict[str, Any]]:
+        return self._paginate_pr_list(repo, pr_number, "issues/{pr_number}/events", "issue events", per_page=per_page, max_pages=max_pages)
+
+    def _prepare_pr_ops_write(self, pr_number: int, operation: str) -> None:
+        self._validate_pr_num(pr_number)
+        self._profile.assert_mutation_allowed(operation)
+        self._token_provider.assert_not_halted()
+
+    def add_issue_labels(self, repo: str, pr_number: int, labels: Sequence[str]) -> list[dict[str, Any]]:
+        self._prepare_pr_ops_write(pr_number, "add_managed_label")
+        if not (validated := list(dict.fromkeys(assert_managed_pr_ops_label(lbl) for lbl in labels))):
+            return []
+        resp = self.request("POST", f"{self._repo_prefix(repo)}/issues/{pr_number}/labels", body={"labels": validated})
+        return [item for item in resp.payload if isinstance(item, dict)] if isinstance(resp.payload, list) else []
+
+    def remove_issue_label(self, repo: str, pr_number: int, label: str) -> bool:
+        self._prepare_pr_ops_write(pr_number, "remove_managed_label")
+        try:
+            self.request("DELETE", f"{self._repo_prefix(repo)}/issues/{pr_number}/labels/{quote(assert_managed_pr_ops_label(label), safe='')}")
+        except GitHubAPIError as exc:
+            if exc.status == 404:
+                return False
+            raise
+        return True
+
+    def post_managed_issue_comment(self, repo: str, pr_number: int, body: str) -> dict[str, Any]:
+        self._prepare_pr_ops_write(pr_number, "post_p2_checkin_comment")
+        validated_body, _scope = _assert_bounded_p2_checkin_comment(body)
+        resp = self.request("POST", f"{self._repo_prefix(repo)}/issues/{pr_number}/comments", body={"body": validated_body})
+        return resp.payload if isinstance(resp.payload, dict) else {}
+
+
+class GitHubAppPrOpsClient:
+    """Adapter implementing ``pr_ops_parity.PrOpsClient`` on top of ``GitHubAppClient``."""
+
+    def __init__(self, client: GitHubAppClient) -> None: self._client = client
+    @property
+    def app_bot_login(self) -> str: return self._client.status_creator_login or ""
+    def get_pr_state(self, repo: str, pr_number: int) -> Mapping[str, Any]: return pr if isinstance(pr := self._client.get_pull_request(repo, pr_number), Mapping) else {}
+    def list_comments(self, repo: str, pr_number: int) -> list[dict[str, Any]]: return self._client.list_issue_comments(repo, pr_number)
+    def list_events(self, repo: str, pr_number: int) -> list[dict[str, Any]]: return self._client.list_issue_timeline(repo, pr_number)
+    def add_labels(self, repo: str, pr_number: int, labels: Sequence[str]) -> list[dict[str, Any]]: return self._client.add_issue_labels(repo, pr_number, labels)
+    def remove_label(self, repo: str, pr_number: int, label: str) -> bool: return self._client.remove_issue_label(repo, pr_number, label)
+    def post_comment(self, repo: str, pr_number: int, body: str) -> dict[str, Any]: return self._client.post_managed_issue_comment(repo, pr_number, body)

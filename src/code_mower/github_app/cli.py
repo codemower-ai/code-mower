@@ -47,6 +47,7 @@ from .client import GitHubAPIError, GitHubAppClient, RateLimitExceededError
 from .dispatcher import HttpCallbackTaskDispatcher, QueuedTaskDispatcher, ReconciliationTask, TaskDispatcher, TaskDispatchError
 from .profiles import (
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
+    DB_FREE_PR_OPS_ADDENDUM,
     PermissionProfileError,
     get_profile,
     parse_repo_allowlist_modes,
@@ -1576,9 +1577,9 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--profile",
-        choices=("shadow", "active"),
+        choices=("shadow", "active", "active_pr_ops"),
         default=None,
-        help=f"Permission posture: shadow (read-only) or active (env: {ENV_PROFILE})",
+        help=f"Permission posture: shadow (read-only), active, or active_pr_ops (env: {ENV_PROFILE})",
     )
     parser.add_argument(
         "--repo-allowlist",
@@ -1721,7 +1722,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     profile_parser.add_argument(
         "--profile",
-        choices=("shadow", "active"),
+        choices=("shadow", "active", "active_pr_ops"),
         default="shadow",
         help="Profile to inspect.",
     )
@@ -1889,10 +1890,15 @@ def main(
 
     if args.subcommand == "profile-check":
         profile = get_profile(args.profile)
+        addendum = (
+            DB_FREE_PR_OPS_ADDENDUM
+            if profile.allows_pr_ops
+            else DB_FREE_POST_BOUNDED_STATUS_ADDENDUM
+        )
         report = {
             "schema": "code_mower.githubAppProfileCheck.v1",
             "profile": profile.to_dict(),
-            "addendum": dict(DB_FREE_POST_BOUNDED_STATUS_ADDENDUM),
+            "addendum": dict(addendum),
         }
         if args.json:
             print(json.dumps(report, indent=2, sort_keys=True))

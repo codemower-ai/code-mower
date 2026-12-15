@@ -113,6 +113,10 @@ class WebhookEvent:
     installation_id: int | None
     received_at: str
     removed_repositories: tuple[str, ...] = ()
+    previous_head_sha: str | None = None
+    previous_base_ref: str | None = None
+    label_name: str | None = None
+    sender_login: str | None = None
 
     @property
     def is_installation_revocation_signal(self) -> bool:
@@ -134,6 +138,10 @@ class WebhookEvent:
             "installation_id": self.installation_id,
             "received_at": self.received_at,
             "removed_repositories": list(self.removed_repositories),
+            "previous_head_sha": self.previous_head_sha,
+            "previous_base_ref": self.previous_base_ref,
+            "label_name": self.label_name,
+            "sender_login": self.sender_login,
         }
 
 
@@ -213,8 +221,13 @@ def parse_webhook_event(
     if isinstance(installation_obj, Mapping):
         installation_id = _positive_int_or_none(installation_obj.get("id"))
 
+    sender_obj = payload.get("sender")
+    sender_login = raw_s[:256] if isinstance(sender_obj, Mapping) and isinstance(sender_obj.get("login"), str) and (raw_s := sender_obj["login"].strip()) else None
     pr_number: int | None = None
     head_sha: str | None = None
+    previous_head_sha: str | None = None
+    previous_base_ref: str | None = None
+    label_name: str | None = None
     removed_repos: list[str] = []
 
     if event_type in {"pull_request", "pull_request_review"}:
@@ -224,6 +237,17 @@ def parse_webhook_event(
             head_obj = pr_obj.get("head")
             if isinstance(head_obj, Mapping):
                 head_sha = _sha_or_none(head_obj.get("sha"))
+        if event_type == "pull_request":
+            if action == "synchronize":
+                previous_head_sha = _sha_or_none(payload.get("before"))
+            elif action == "edited":
+                ch = payload.get("changes")
+                ref_ch = (ch.get("base") or {}).get("ref") if isinstance(ch, Mapping) and isinstance(ch.get("base"), Mapping) else None
+                if isinstance(ref_ch, Mapping) and isinstance(ref_ch.get("from"), str) and (raw_pb := ref_ch["from"].strip()):
+                    previous_base_ref = raw_pb[:256]
+            lbl = payload.get("label")
+            if isinstance(lbl, Mapping) and isinstance(lbl.get("name"), str) and (raw_lbl := lbl["name"].strip()):
+                label_name = raw_lbl[:256]
     elif event_type == "issue_comment":
         issue_obj = payload.get("issue")
         if isinstance(issue_obj, Mapping) and isinstance(issue_obj.get("pull_request"), Mapping):
@@ -261,4 +285,8 @@ def parse_webhook_event(
         installation_id=installation_id,
         received_at=_utc_iso(received_ts),
         removed_repositories=tuple(sorted(set(removed_repos))),
+        previous_head_sha=previous_head_sha,
+        previous_base_ref=previous_base_ref,
+        label_name=label_name,
+        sender_login=sender_login,
     )
