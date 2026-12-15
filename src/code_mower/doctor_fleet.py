@@ -199,7 +199,7 @@ _JS_CTRL_PAREN_KW = frozenset({"if", "while", "for", "with"})
 
 
 def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
-    text, tokens, paren_kind, brace_obj, pending_fn_expr, tern_stack, i = text.replace("\r\n", "\n").replace("\r", "\n"), [], [], [], False, [0], 0
+    text, tokens, paren_kind, brace_obj, pending_fn_expr, tern_stack, i = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n"), [], [], [], False, [0], 0
     n = len(text)
     while i < n:
         ch = text[i]
@@ -275,7 +275,7 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
             elif len(tern_stack) > 1: tern_stack.pop()  # noqa: E701
             tokens.append(("punct", ch)); i += 1  # noqa: E702
         elif ch == "?":
-            if i + 1 < n and text[i + 1] in {"?", "."}: tokens.append(("op" if text[i + 1] == "?" else "punct", text[i : i + 2])); i += 2  # noqa: E701, E702
+            if i + 1 < n and (text[i + 1] == "?" or (text[i + 1] == "." and (i + 2 >= n or not text[i + 2].isdigit()))): tokens.append(("op" if text[i + 1] == "?" else "punct", text[i : i + 2])); i += 2  # noqa: E701, E702
             elif i + 1 < n and text[i + 1] == ":": tokens.append(("punct", "?")); i += 1  # noqa: E701, E702
             else: tern_stack[-1] += 1; tokens.append(("op", "?")); i += 1  # noqa: E701, E702
         elif ch == ":" and tern_stack[-1] > 0: tern_stack[-1] -= 1; tokens.append(("ternary_colon", ":")); i += 1  # noqa: E701, E702
