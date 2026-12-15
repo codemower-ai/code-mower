@@ -12,7 +12,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -129,6 +129,7 @@ class DeltaAuditContext:
     findings_available: bool = True
     prior_verdict: str | None = None
     delta: IncrementalDelta | None = None
+    ratchet_churn_files: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_lane(self.lane)
@@ -222,14 +223,16 @@ def _decode_findings_marker_comment(body: str, *, expected_lane: str, current_he
     return PriorFindingsResult(comment_sha, sanitized[0], sanitized[1], True, verdict)
 
 
-def extract_prior_findings_from_comments(
+def _iter_prior_audit_results(
     comments: Iterable[Mapping[str, Any]], *, lane: str, current_head_sha: str,
     max_findings: int = DEFAULT_MAX_FINDINGS, trusted_authors: Collection[str] | None = None,
-) -> PriorFindingsResult:
-    """Find the most recent prior-head structured audit comment for `lane`."""
+    require_publication_marker: bool = False, stop_on_unverified: bool = False,
+) -> Iterator[tuple[PriorFindingsResult, Mapping[str, Any], str, bool]]:
     expected_lane, current_sha = _validate_lane(lane), _validate_sha(current_head_sha, "current_head_sha")
     if type(max_findings) is not int or not (1 <= max_findings <= MAX_ALLOWED_FINDINGS):
         raise ValueError(f"max_findings must be an int in 1..{MAX_ALLOWED_FINDINGS}")
+    if isinstance(trusted_authors, (str, bytes)):
+        raise ValueError("trusted_authors must be a collection of author logins or None")
     trusted_set = None if trusted_authors is None else frozenset(a.strip().casefold() for a in trusted_authors if isinstance(a, str) and a.strip())
     up = expected_lane.upper()
     pass_tr = f"<!-- {up}_AUDIT_STATE: {expected_lane}-audit-done -->"
@@ -239,10 +242,10 @@ def extract_prior_findings_from_comments(
     for comment in reversed(list(comments)):
         if not isinstance(comment, Mapping):
             continue
-        if trusted_set is not None:
-            login = comment.get("user", {}).get("login") if isinstance(comment.get("user"), Mapping) else None
-            if not isinstance(login, str) or login.strip().casefold() not in trusted_set:
-                continue
+        login = comment.get("user", {}).get("login") if isinstance(comment.get("user"), Mapping) else None
+        login_cf = login.strip().casefold() if isinstance(login, str) else ""
+        if trusted_set is not None and (not login_cf or login_cf not in trusted_set):
+            continue
         body = comment.get("body")
         if not isinstance(body, str) or not body:
             continue
@@ -250,33 +253,81 @@ def extract_prior_findings_from_comments(
             try:
                 meta = audit_publication.metadata(body)
             except audit_publication.Refused:
+                if stop_on_unverified and (pass_tr in body or block_tr in body):
+                    return
                 continue
             if meta.get("lane") != expected_lane or meta["head_sha_start"] == current_sha:
                 continue
             verdict = meta["verdict"]
             raw_pub = meta.get("findings")
             if not isinstance(raw_pub, list):
-                return PriorFindingsResult(meta["head_sha_start"], (), False, verdict != "BLOCKED", verdict)
+                yield PriorFindingsResult(meta["head_sha_start"], (), False, verdict != "BLOCKED", verdict), comment, login_cf, True
+                continue
             total = meta.get("findings_total")
             sanitized = _sanitize_findings_list(raw_pub, max_findings=max_findings, upstream_truncated=bool(meta.get("findings_truncated")) or (type(total) is int and total > len(raw_pub)))
             if sanitized is not None:
-                return PriorFindingsResult(meta["head_sha_start"], sanitized[0], sanitized[1], True, verdict)
-            return PriorFindingsResult(meta["head_sha_start"], (), False, False, verdict)
+                yield PriorFindingsResult(meta["head_sha_start"], sanitized[0], sanitized[1], True, verdict), comment, login_cf, True
+            else:
+                yield PriorFindingsResult(meta["head_sha_start"], (), False, False, verdict), comment, login_cf, True
+            continue
+        if require_publication_marker:
+            if stop_on_unverified and (pass_tr in body or block_tr in body):
+                return
+            continue
         has_findings_marker = (
             ANY_FINDINGS_MARKER_RE.search(body) is not None or "CODE_MOWER_AUDIT_FINDINGS" in body
         )
         if has_findings_marker:
             if (extracted := _decode_findings_marker_comment(body, expected_lane=expected_lane, current_head_sha=current_sha, max_findings=max_findings)) is not None:
-                return extracted
+                yield extracted, comment, login_cf, False
+                continue
         if body.count(pass_tr) == 1 and block_tr not in body and requeue_tr not in body:
             header_shas = HEAD_SHA_LINE_RE.findall(body)
             if len(header_shas) == 1 and header_shas[0] != current_sha:
-                return PriorFindingsResult(header_shas[0], (), False, not has_findings_marker, "PASS")
+                yield PriorFindingsResult(header_shas[0], (), False, not has_findings_marker, "PASS"), comment, login_cf, False
+                continue
         if body.count(block_tr) == 1 and pass_tr not in body and requeue_tr not in body:
             header_shas = HEAD_SHA_LINE_RE.findall(body)
             if len(header_shas) == 1 and header_shas[0] != current_sha:
-                return PriorFindingsResult(header_shas[0], (), False, False, "BLOCKED")
+                yield PriorFindingsResult(header_shas[0], (), False, False, "BLOCKED"), comment, login_cf, False
+
+
+def extract_prior_findings_from_comments(
+    comments: Iterable[Mapping[str, Any]], *, lane: str, current_head_sha: str,
+    max_findings: int = DEFAULT_MAX_FINDINGS, trusted_authors: Collection[str] | None = None,
+) -> PriorFindingsResult:
+    """Find the most recent prior-head structured audit comment for `lane`."""
+    for result, _, _, _ in _iter_prior_audit_results(
+        comments, lane=lane, current_head_sha=current_head_sha, max_findings=max_findings, trusted_authors=trusted_authors
+    ):
+        return result
     return PriorFindingsResult(None, (), False, True, None)
+
+
+def detect_ratchet_churn_files(
+    comments: Iterable[Mapping[str, Any]], *, lane: str, current_head_sha: str, min_rounds: int = 2,
+    trusted_authors: Collection[str] | None = None, max_findings: int = DEFAULT_MAX_FINDINGS,
+    require_publication_marker: bool = False, attest_comment: Callable[[Mapping[str, Any], str], bool] | None = None,
+) -> tuple[str, ...]:
+    """Return sorted files with P2 findings across >= `min_rounds` consecutive prior audited heads for `lane`."""
+    if type(min_rounds) is not int or min_rounds < 1:
+        raise ValueError("min_rounds must be a positive integer")
+    verified_heads: set[str] = set()
+    candidates: set[str] | None = None
+    for res, comment, login_cf, is_pub in _iter_prior_audit_results(
+        comments, lane=lane, current_head_sha=current_head_sha, max_findings=max_findings,
+        trusted_authors=trusted_authors, require_publication_marker=require_publication_marker, stop_on_unverified=True,
+    ):
+        if res.prev_head_sha is None or res.prev_head_sha in verified_heads:
+            continue
+        if attest_comment is not None and (is_pub or login_cf == "github-actions[bot]") and not attest_comment(comment, res.prev_head_sha):
+            return ()
+        verified_heads.add(res.prev_head_sha)
+        p2 = {f.file for f in res.findings if res.findings_available and f.severity == "P2" and f.file != audit_publication.REDACTED_PATH}
+        candidates = p2 if candidates is None else (candidates & p2)
+        if not candidates or len(verified_heads) >= min_rounds:
+            break
+    return tuple(sorted(candidates)) if candidates and len(verified_heads) >= min_rounds else ()
 
 
 def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
@@ -400,18 +451,35 @@ def build_delta_audit_context(
 ) -> DeltaAuditContext:
     """Build complete delta re-audit context from PR comments and local git repo."""
     normalized_lane, current_sha = _validate_lane(lane), _validate_sha(current_head_sha, "current_head_sha")
-    extracted = extract_prior_findings_from_comments(comments, lane=normalized_lane, current_head_sha=current_sha, max_findings=max_findings, trusted_authors=trusted_authors)
+    comment_list = list(comments)
+    extracted = extract_prior_findings_from_comments(comment_list, lane=normalized_lane, current_head_sha=current_sha, max_findings=max_findings, trusted_authors=trusted_authors)
     if extracted.prev_head_sha is None:
         return DeltaAuditContext(lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=None)
+    churn_files = detect_ratchet_churn_files(comment_list, lane=normalized_lane, current_head_sha=current_sha, trusted_authors=trusted_authors, max_findings=max_findings)
     delta = compute_incremental_delta(repo_path, prev_sha=extracted.prev_head_sha, head_sha=current_sha, max_diff_bytes=max_diff_bytes, timeout_seconds=timeout_seconds)
     return DeltaAuditContext(
         lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=extracted.prev_head_sha,
         prior_findings=extracted.findings, findings_truncated=extracted.truncated,
-        findings_available=extracted.findings_available, prior_verdict=extracted.prior_verdict, delta=delta,
+        findings_available=extracted.findings_available, prior_verdict=extracted.prior_verdict,
+        delta=delta, ratchet_churn_files=churn_files,
     )
 
 
-def render_delta_audit_section(context: DeltaAuditContext, *, include_guidance: bool = True) -> str:
+def format_ratchet_churn_notice(ratchet_churn_files: Sequence[str]) -> list[str]:
+    """Render a concise 2-3 line Ratchet-Churn Notice section for delta prompts."""
+    if isinstance(ratchet_churn_files, (str, bytes)) or not isinstance(ratchet_churn_files, Sequence):
+        return []
+    safe = list(dict.fromkeys(c for raw in ratchet_churn_files if isinstance(raw, str) and raw.strip() and (c := _sanitize_inline(audit_publication.sanitize_finding_file(raw), max_chars=audit_publication.MAX_FINDING_FILE_CHARS)) and c != audit_publication.REDACTED_PATH))[:20]
+    if not safe:
+        return []
+    return [
+        "### Ratchet-Churn Notice",
+        f"Files with P2 findings across >= 2 consecutive prior rounds: {', '.join(f'`{p}`' for p in safe)}.",
+        "Confirm resolution of prior blockers, keep speculative nits as `P3`, or propose a single structural simplification (strict-subset contract or standard parser) instead of adding new piecemeal P2 counterexamples.",
+    ]
+
+
+def render_delta_audit_section(context: DeltaAuditContext, *, include_guidance: bool = True, ratchet_churn_files: Sequence[str] | None = None) -> str:
     """Render a deterministic, prompt-injection-resistant delta re-audit section."""
     if context.prev_head_sha is None:
         return ""
@@ -447,6 +515,8 @@ def render_delta_audit_section(context: DeltaAuditContext, *, include_guidance: 
         lines.append("- *(Prior findings truncated; additional findings were omitted.)*" if context.findings_truncated else "- None recorded for the prior round.")
     elif context.findings_truncated:
         lines.append("- *(Prior findings truncated; additional findings were omitted.)*")
+    if notice := format_ratchet_churn_notice(context.ratchet_churn_files if ratchet_churn_files is None else ratchet_churn_files):
+        lines.extend(["", *notice])
     if delta is not None:
         lines.append("")
         if delta.history_rewritten:

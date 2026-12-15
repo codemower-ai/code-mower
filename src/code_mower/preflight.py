@@ -11,20 +11,23 @@ PRE-FLIGHT ONLY — NOT MERGE AUTHORITY (does not satisfy code-mower/gate).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -45,6 +48,13 @@ from .release_campaigns import PROVIDER_ALIAS_MAP
 
 PREFLIGHT_SCHEMA = "code_mower.preflightAudit.v1"
 PREFLIGHT_ERROR_SCHEMA = "code_mower.preflightError.v1"
+PREFLIGHT_LEDGER_SCHEMA = "code_mower.preflightRounds.v1"
+PREFLIGHT_LEDGER_ENV = "CODE_MOWER_PREFLIGHT_LEDGER_DIR"
+PREFLIGHT_LEDGER_MAX_ENTRIES, PREFLIGHT_LEDGER_MAX_BYTES, PREFLIGHT_LEDGER_MAX_FILES = 20, 128 * 1024, 200
+RATCHET_CHURN_NUDGE = (
+    "Round-2 Simplification Circuit Breaker: stop patching P2 counterexamples forward; "
+    "shrink the accepted contract to a strict-subset fail-closed grammar or delegate to a standard parser before running another round."
+)
 PREFLIGHT_BANNER = "PRE-FLIGHT ONLY — NOT MERGE AUTHORITY (does not satisfy code-mower/gate)"
 VERDICT_SCHEMA_PATH = Path(__file__).resolve().with_name("codex_audit_verdict.schema.json")
 DEFAULT_BASE_REF = "origin/main"
@@ -106,6 +116,7 @@ class LocalDiff:
     diff_bytes: int
     has_gitlink: bool = False
     mode_change_line_counts: Mapping[str, tuple[int, int]] = field(default_factory=dict)
+    changed_lines_by_file: Mapping[str, int] = field(default_factory=dict)
 
     def summary_dict(self) -> dict[str, int]:
         return {"files": self.files, "insertions": self.insertions, "deletions": self.deletions, "diff_bytes": self.diff_bytes}
@@ -477,7 +488,7 @@ def _raw_z_diff_has_gitlink(raw_output: str | bytes) -> bool:
     return False
 
 
-def _parse_raw_numstat_z(raw_output: bytes) -> tuple[int, int, int, bool]:
+def _parse_raw_numstat_z(raw_output: bytes, *, changed_lines_out: dict[str, int] | None = None) -> tuple[int, int, int, bool]:
     """Parse combined ``git diff --raw --numstat -z`` bytes into ``(files, ins, dels, has_gitlink)``."""
     tokens = raw_output.split(b"\x00")
     if tokens and not tokens[-1]:
@@ -496,10 +507,18 @@ def _parse_raw_numstat_z(raw_output: bytes) -> tuple[int, int, int, bool]:
             i += 1
             continue
         files += 1
-        if parts[0].isdigit():
-            insertions += int(parts[0])
-        if parts[1].isdigit():
-            deletions += int(parts[1])
+        ins = int(parts[0]) if parts[0].isdigit() else 0
+        dels = int(parts[1]) if parts[1].isdigit() else 0
+        insertions += ins
+        deletions += dels
+        if changed_lines_out is not None:
+            raw_path = tokens[i + 2] if parts[2] == b"" and i + 2 < len(tokens) else parts[2]
+            try:
+                safe = audit_publication.sanitize_finding_file(raw_path.decode("utf-8"))
+            except UnicodeDecodeError:
+                safe = ""
+            if safe and safe != audit_publication.REDACTED_PATH:
+                changed_lines_out[safe] = changed_lines_out.get(safe, 0) + ins + dels
         i += 3 if parts[2] == b"" else 1
     return files, insertions, deletions, has_gitlink
 
@@ -707,7 +726,9 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
         )
         if numstat_proc.returncode != 0:
             raise PreflightError("GIT_ERROR", "failed to compute git diff summary")
-        files, insertions, deletions, has_gitlink = _parse_raw_numstat_z(numstat_proc.stdout)
+        raw_changed_lines: dict[str, int] = {}
+        files, insertions, deletions, has_gitlink = _parse_raw_numstat_z(numstat_proc.stdout, changed_lines_out=raw_changed_lines)
+        changed_lines_by_file = {k: raw_changed_lines[k] for k in sorted(raw_changed_lines)[:PREFLIGHT_LEDGER_MAX_FILES]}
 
         diff_proc = _run_git(
             toplevel,
@@ -743,7 +764,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     return LocalDiff(
         base_ref=safe_base, base_sha=base_sha, head_sha=head_sha, diff_text=diff_text,
         files=files, insertions=insertions, deletions=deletions, diff_bytes=len(diff_text.encode("utf-8")),
-        has_gitlink=has_gitlink, mode_change_line_counts=mode_change_line_counts,
+        has_gitlink=has_gitlink, mode_change_line_counts=mode_change_line_counts, changed_lines_by_file=changed_lines_by_file,
     )
 
 
@@ -770,7 +791,102 @@ def format_untrusted_diff_block(diff_text: str) -> str:
     )
 
 
-def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_on: str = "P2") -> str:
+def _preflight_ledger_path(repo_root: Path, base_ref: str, *, env: Mapping[str, str] | None = None) -> Path:
+    try:
+        proc = _run_git(repo_root, ("symbolic-ref", "--short", "-q", "HEAD"))
+        branch = proc.stdout.strip() if proc.returncode == 0 else ""
+    except PreflightError:
+        branch = ""
+    raw = ((os.environ if env is None else env).get(PREFLIGHT_LEDGER_ENV) or "").strip()
+    ledger_dir = Path(raw).expanduser() if raw else (Path.home() / ".cache" / "code-mower-audits" / "preflight-rounds")
+    return ledger_dir / f"{hashlib.sha256(f'{repo_root.resolve()}\x00{base_ref}\x00{branch}'.encode()).hexdigest()}.json"
+
+
+def _sanitize_ledger_entry(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    sha, ridx, ts, rlines = raw.get("head_sha"), raw.get("round_index"), raw.get("timestamp"), raw.get("changed_lines_by_file")
+    if not isinstance(sha, str) or HEX_SHA_RE.fullmatch(sha) is None or type(ridx) is not int or ridx < 1 or not isinstance(ts, str) or not (1 <= len(ts) <= 64) or not isinstance(rlines, Mapping):
+        return None
+    lists: dict[str, list[str]] = {}
+    for key in ("blocking_files", "p2_files"):
+        vals = raw.get(key)
+        if not isinstance(vals, list) or any(not isinstance(x, str) for x in vals):
+            return None
+        lists[key] = sorted({c for x in vals if (c := audit_publication.sanitize_finding_file(x)) and c != audit_publication.REDACTED_PATH})[:PREFLIGHT_LEDGER_MAX_FILES]
+    if any(not isinstance(k, str) or type(v) is not int or v < 0 for k, v in rlines.items()):
+        return None
+    clines = {c: v for k, v in rlines.items() if (c := audit_publication.sanitize_finding_file(k)) and c != audit_publication.REDACTED_PATH}
+    return {"head_sha": sha, "round_index": ridx, "blocking_files": lists["blocking_files"], "p2_files": lists["p2_files"], "changed_lines_by_file": {k: clines[k] for k in sorted(clines)[:PREFLIGHT_LEDGER_MAX_FILES]}, "timestamp": ts}
+
+
+def _load_preflight_ledger(ledger_path: Path) -> list[dict[str, Any]]:
+    try:
+        if ledger_path.parent.is_symlink() or not ledger_path.parent.is_dir() or ledger_path.is_symlink():
+            return []
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(str(ledger_path), flags), "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode) or not (0 < st.st_size <= PREFLIGHT_LEDGER_MAX_BYTES):
+                return []
+            raw_bytes = handle.read(PREFLIGHT_LEDGER_MAX_BYTES + 1)
+        payload = json.loads(raw_bytes.decode("utf-8")) if len(raw_bytes) <= PREFLIGHT_LEDGER_MAX_BYTES else None
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        return []
+    if not isinstance(payload, dict) or payload.get("schema") != PREFLIGHT_LEDGER_SCHEMA or not isinstance(payload.get("entries"), list):
+        return []
+    entries = [_sanitize_ledger_entry(item) for item in payload["entries"]]
+    return [e for e in entries if e is not None][-PREFLIGHT_LEDGER_MAX_ENTRIES:] if all(e is not None for e in entries) else []
+
+
+def _save_preflight_ledger(ledger_path: Path, entries: Sequence[Mapping[str, Any]]) -> None:
+    tmp_path: Path | None = None
+    try:
+        parent = ledger_path.parent
+        if parent.is_symlink():
+            return
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if parent.is_symlink() or not parent.is_dir() or ledger_path.is_symlink() or (ledger_path.exists() and not stat.S_ISREG(os.lstat(ledger_path).st_mode)):
+            return
+        bounded = [dict(e) for e in entries[-PREFLIGHT_LEDGER_MAX_ENTRIES:]]
+        body = ""
+        while bounded:
+            body = json.dumps({"schema": PREFLIGHT_LEDGER_SCHEMA, "entries": bounded}, separators=(",", ":"), sort_keys=True) + "\n"
+            if len(body.encode("utf-8")) <= PREFLIGHT_LEDGER_MAX_BYTES:
+                break
+            bounded = bounded[1:]
+        if not bounded:
+            return
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=parent, prefix=f".{ledger_path.stem[:12]}.", suffix=".tmp", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            os.chmod(tmp_path, 0o600)
+            tmp.write(body)
+        if not ledger_path.is_symlink() and (not ledger_path.exists() or stat.S_ISREG(os.lstat(ledger_path).st_mode)):
+            os.replace(tmp_path, ledger_path)
+            tmp_path = None
+    except OSError:
+        return
+    finally:
+        with suppress(OSError):
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+
+def _detect_local_ratchet_churn(entries: Sequence[Mapping[str, Any]], *, head_sha: str, current_p2_files: Sequence[str], changed_lines_by_file: Mapping[str, int]) -> dict[str, Any]:
+    prior = list(entries[:-1]) if (entries and entries[-1].get("head_sha") == head_sha) else list(entries)
+    churn: list[dict[str, Any]] = []
+    for path in sorted(p for p in set(current_p2_files) if p and p != audit_publication.REDACTED_PATH):
+        trend = [int(changed_lines_by_file.get(path, 0))]
+        for prev in reversed(prior):
+            if path not in prev.get("p2_files", ()):
+                break
+            trend.append(int(prev.get("changed_lines_by_file", {}).get(path, 0)))
+        if len(trend) >= 2:
+            churn.append({"path": path, "consecutive_p2_rounds": len(trend), "loc_trend": list(reversed(trend))})
+    return {"detected": bool(churn), "files": churn, "nudge": RATCHET_CHURN_NUDGE if churn else ""}
+
+
+def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_on: str = "P2", prior_p2_files: Sequence[str] = ()) -> str:
     """Build a read-only local preflight adversarial audit prompt using trusted base doctrine."""
     if diff.diff_bytes > MAX_PROMPT_DIFF_BYTES:
         raise PreflightError(
@@ -790,6 +906,12 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_
         if lane == "antigravity"
         else "You may inspect repository files read-only for surrounding context; do not edit files or run mutating commands.\n"
     )
+    safe_prior_p2 = () if isinstance(prior_p2_files, (str, bytes)) else tuple(sorted({c for r in prior_p2_files if isinstance(r, str) and (c := audit_publication.sanitize_finding_file(r)) != audit_publication.REDACTED_PATH})[:10])
+    ratchet_hint = (
+        f"Prior local preflight rounds already flagged P2 findings on: {', '.join(safe_prior_p2)}.\n"
+        "Distinguish genuine regressions from speculative P2 edge-case ratcheting; keep speculative nits as P3 or prefer one structural simplification recommendation over piecemeal nits.\n"
+        if safe_prior_p2 else ""
+    )
     header = (
         f"You are running a local {lane} pre-flight adversarial audit ({PREFLIGHT_BANNER}).\n"
         f"Review git diff {diff.base_ref} ({diff.base_sha[:12]}...{diff.head_sha[:12]}). "
@@ -798,6 +920,7 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_
         f"(ranked by severity P0 -> P1 -> P2 -> P3, up to {audit_publication.MAX_FINDINGS} findings) — "
         "do not stop after reporting the first issue or omit additional concrete bugs across other files or hunks.\n"
         f"{policy_line}"
+        f"{ratchet_hint}"
         "Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', "
         "concise summary, and findings[] (severity P0|P1|P2|P3, concise plain-English title, repo-relative file, integer line, detail).\n"
     )
@@ -1428,6 +1551,10 @@ def run_preflight(
         if (diff.has_gitlink or antigravity_cli_audit_pr.diff_has_gitlink(diff.diff_text))
         else None
     )
+    ledger_path = _preflight_ledger_path(root, diff.base_ref, env=env)
+    prior_ledger = _load_preflight_ledger(ledger_path)
+    prior_before = prior_ledger[:-1] if (prior_ledger and prior_ledger[-1]["head_sha"] == diff.head_sha) else prior_ledger
+    prior_p2_files = tuple(sorted(set(prior_before[-1]["p2_files"]) & set(diff.changed_lines_by_file))) if prior_before else ()
     invoke = default_lane_runner if runner is None else runner
     lane_results: list[dict[str, Any]] = []
     combined_prepared: list[dict[str, Any]] = []
@@ -1435,7 +1562,7 @@ def run_preflight(
         request = PreflightLaneRequest(
             lane=selected_lane, base_ref=diff.base_ref, base_sha=diff.base_sha, head_sha=diff.head_sha,
             diff_text=diff.diff_text, diff_summary=diff.summary_dict(),
-            prompt=build_preflight_prompt(diff, lane=selected_lane, repo_root=root, fail_on=fail_on_upper),
+            prompt=build_preflight_prompt(diff, lane=selected_lane, repo_root=root, fail_on=fail_on_upper, prior_p2_files=prior_p2_files),
             repo_root=root, timeout_seconds=timeout_seconds,
             diff_incomplete_reason=gitlink_incomplete_reason,
             mode_change_line_counts=diff.mode_change_line_counts,
@@ -1484,6 +1611,13 @@ def run_preflight(
             if item.get("review_limitation") != "insufficient_context"
         }),
     )
+    threshold_rank = FAIL_ON_RANKS[fail_on_upper]
+    blocking_files = sorted({i["file"] for i in combined_prepared if audit_publication.FINDING_SEVERITY_RANK[i["severity"]] <= threshold_rank and i["file"] != audit_publication.REDACTED_PATH})[:PREFLIGHT_LEDGER_MAX_FILES]
+    p2_files = sorted({i["file"] for i in combined_prepared if i["severity"] == "P2" and i["file"] != audit_publication.REDACTED_PATH})[:PREFLIGHT_LEDGER_MAX_FILES]
+    ratchet_churn = _detect_local_ratchet_churn(prior_ledger, head_sha=diff.head_sha, current_p2_files=p2_files, changed_lines_by_file=diff.changed_lines_by_file)
+    same_head = bool(prior_ledger and prior_ledger[-1]["head_sha"] == diff.head_sha)
+    new_entry = {"head_sha": diff.head_sha, "round_index": prior_ledger[-1]["round_index"] if same_head else (prior_ledger[-1]["round_index"] + 1 if prior_ledger else 1), "blocking_files": blocking_files, "p2_files": p2_files, "changed_lines_by_file": dict(diff.changed_lines_by_file), "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    _save_preflight_ledger(ledger_path, [*prior_ledger[:-1], new_entry] if same_head else [*prior_ledger, new_entry])
     report: dict[str, Any] = {
         "schema": PREFLIGHT_SCHEMA, "findings_schema": AUDIT_FINDINGS_SCHEMA, "artifact_schema": VERDICT_ARTIFACT_SCHEMA,
         "preflight_only": True, "merge_authority": False, "notice": PREFLIGHT_BANNER,
@@ -1492,6 +1626,7 @@ def run_preflight(
         "builders": list(builder_providers), "builder_families": list(builder_families), "builder_source": builder_source,
         "policy_profile": resolved_profile.name, "policy_compliance": policy_compliance,
         "fail_on": fail_on_upper, "diff_summary": diff.summary_dict(), "pr_budget": budget_report.to_dict(),
+        "ratchet_churn": ratchet_churn,
         "verdict": overall_verdict, "exit_code": exit_code, "lanes": lane_results,
         "findings_total": total_findings,
         "findings_truncated": top_truncated or any(item["findings_truncated"] for item in lane_results) or (len(top_findings) < total_findings),
@@ -1561,6 +1696,14 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
         for finding in lane_item["findings"]:
             loc = f"{finding['file']}:{finding['line']}" if finding["line"] else finding["file"]
             lines.append(f"  - [{finding['severity']}] {finding['title']} -- {loc} ({finding['finding_id']})")
+    raw_churn = report.get("ratchet_churn")
+    if isinstance(raw_churn, Mapping) and raw_churn.get("detected") is True:
+        lines.extend(["", "Round-2 Simplification Circuit Breaker (ratchet churn detected):"])
+        for item in raw_churn.get("files") or ():
+            if isinstance(item, Mapping) and isinstance(item.get("path"), str):
+                trend = " -> ".join(str(n) for n in (item.get("loc_trend") or ()))
+                lines.append(f"  - {item['path']} ({item.get('consecutive_p2_rounds', 2)} consecutive P2 rounds{f'; changed LOC trend: {trend}' if trend else ''})")
+        lines.append(f"  Action: {str(raw_churn.get('nudge') or RATCHET_CHURN_NUDGE).strip()}")
     verdict_note = (
         "; insufficient diff-only context"
         if report.get("status") == "insufficient_context"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import subprocess
 import tempfile
 import unittest
@@ -180,6 +182,28 @@ class DeltaPromptGitTests(unittest.TestCase):
         self.assertEqual((err_plan.mode, err_plan.reason_code, err_plan.prompt_section), ("full", "GIT_DELTA_ERROR", ""))
         self.assertIn("git_repository_unavailable", err_plan.reason)
         self.assertNotIn("missing-repo", err_plan.reason)
+
+    def test_delta_prompt_ratchet_churn_notice_included_and_omitted(self) -> None:
+        self.assertEqual(self._plan().ratchet_churn_files, ())
+        self.assertNotIn("### Ratchet-Churn Notice", self._plan().prompt_section)
+        plan_churn = self._plan(ratchet_churn_files=("src/app.py", "/home/dev/secret.py"))
+        self.assertTrue(plan_churn.ratchet_churn_files == ("src/app.py",) and "### Ratchet-Churn Notice" in plan_churn.prompt_section and "`src/app.py`" in plan_churn.prompt_section and "/home/dev/secret.py" not in plan_churn.prompt_section)
+        head3_sha = _commit(self.repo, {"src/app.py": "def run():\n    return 4\n"}, "fix round 3")
+        f1 = [{"finding_id": "F1", "severity": "P2", "file": "src/app.py", "line": 1, "title": "First P2"}]
+        f2 = [{"finding_id": "F2", "severity": "P2", "file": "src/app.py", "line": 2, "title": "Second P2"}]
+
+        def _mk_comment(sha: str, findings: list[dict[str, object]], fid: str) -> dict[str, object]:
+            env_m = dp.build_fresh_envelope_marker(base_sha=self.base_sha, head_sha=sha, policy_digest=_policy(), lane="claude", blocker_severities=("P0", "P1", "P2"), findings=findings, total_findings=1, rendered_limit=25, verdict="BLOCKED", created_at=TS)
+            tok = base64.urlsafe_b64encode(json.dumps({"schema": "code_mower.auditFindings.v1", "lane": "claude", "complete": True, "findings": findings}).encode()).decode("ascii")
+            return {"user": {"login": "claude-audit-bot[bot]"}, "body": f"Head SHA: `{sha}`\n- [P2] {findings[0]['title']} -- `src/app.py:1`\n  Finding ID: `{fid}`\n  Concrete prior explanation.\n{env_m}\n<!-- CODE_MOWER_AUDIT_FINDINGS: {tok} -->\n<!-- CLAUDE_AUDIT_STATE: claude-audit-blocked -->"}
+
+        c1, c2 = _mk_comment(self.head1_sha, f1, "F1"), _mk_comment(self.head2_sha, f2, "F2")
+        live_one = dp.resolve_live_delta_plan(fetch_comments=lambda: [c2], local_repo=self.repo, lane="claude", base_sha=self.base_sha, head_sha=head3_sha, policy_digest=_policy(), blocker_severities=("P0", "P1", "P2"), trusted_authors=("claude-audit-bot[bot]",), worktree_read_access=True)
+        self.assertEqual((live_one.mode, live_one.ratchet_churn_files), ("delta", ()))
+        self.assertNotIn("### Ratchet-Churn Notice", live_one.prompt_section)
+        live_two = dp.resolve_live_delta_plan(fetch_comments=lambda: [c1, c2], local_repo=self.repo, lane="claude", base_sha=self.base_sha, head_sha=head3_sha, policy_digest=_policy(), blocker_severities=("P0", "P1", "P2"), trusted_authors=("claude-audit-bot[bot]",), worktree_read_access=True)
+        self.assertEqual((live_two.mode, live_two.ratchet_churn_files), ("delta", ("src/app.py",)))
+        self.assertIn("### Ratchet-Churn Notice", live_two.prompt_section)
 
 
 if __name__ == "__main__":
