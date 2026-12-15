@@ -64,6 +64,7 @@ STANDALONE_UNSAFE_VAL_CHARS = frozenset({'"', "'", "`", "$", "\\", ";", "|", "&"
 UNQUOTED_PIN_METACHARS = frozenset({";", "&", "|", "<", ">", "`", "$", "(", ")", "'", '"', "\\"})
 APP_TOKEN_MARKERS = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY")
 APP_TOKEN_ACTION = "create-github-app-token"
+AGENT_LABELER_PATH = ".github/workflows/code-mower-agent-pr-labeler.yml"
 VALID_PERMISSION_LEVELS = frozenset({"read", "write", "none"})
 VALID_PERMISSION_SCALARS = frozenset({"read-all", "write-all"})
 PERMISSION_SCOPE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
@@ -2645,6 +2646,17 @@ def _collect_yaml_token_bindings(
     return wf_env, job_envs, job_step_envs
 
 
+def _labeler_job_secret(rel_path: str, job_id: str, var: str, value: str) -> str | None:
+    if rel_path.replace("\\", "/") != AGENT_LABELER_PATH or (job_id, var) != ("label", "GH_TOKEN"):
+        return None
+    match = re.fullmatch(r"\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\|\|\s*'')?\s*\}\}", value)
+    return match[1] if match else None
+
+
+def _labeler_apply_token(secret: str) -> str:
+    return "${{ secrets." + secret + " || steps.app-token.outputs.token || '' }}"
+
+
 def _verify_yaml_token_bindings_preserved(
     ex_yaml_tokens: tuple[dict[str, str], dict[str, dict[str, str]], dict[str, list[tuple[str, str, dict[str, str]]]]] | None,
     merged_text: str,
@@ -2669,7 +2681,13 @@ def _verify_yaml_token_bindings_preserved(
             if allowed_token_bindings is None
             else {var: val for var, val in jbinds.items() if (f"job:{jkey}", var) in allowed_token_bindings}
         )
-        if any(m_jobs.get(jkey, {}).get(var) != val for var, val in req_jbinds.items()):
+        for var, val in req_jbinds.items():
+            if m_jobs.get(jkey, {}).get(var) == val:
+                continue
+            if var not in m_jobs.get(jkey, {}) and (secret := _labeler_job_secret(rel_path, jkey, var, val)):
+                tokens = [env.get(var) for sid, _, env in m_steps.get(jkey, []) if sid == "apply"]
+                if tokens == [_labeler_apply_token(secret)]:
+                    continue
             raise UpgradeError(f"cannot cleanly preserve custom job-level token bindings in job {jkey!r} of {rel_path}; review manually", config_valid=True)
     for jkey, slist in ex_steps.items():
         m_slist = m_steps.get(jkey, [])
@@ -2842,6 +2860,54 @@ def _job_header_token_bindings(lines: Sequence[str], start: int, end: int, rel_p
     return bindings
 
 
+def _migrate_labeler_job_token(
+    ex_lines: Sequence[str], gen_lines: list[str],
+    spans: Sequence[tuple[int, int, int, int]], rel_path: str, secret: str, overrides: list[dict[str, str]] | None,
+) -> bool:
+    """Move only the v1.16 labeler PAT into the v1.17 App fallback and its guard."""
+    error = UpgradeError(f"cannot safely migrate job-level GH_TOKEN in {rel_path}; review manually", config_valid=True)
+    yaml_mod = _load_yaml_module()
+    if yaml_mod is None:
+        raise error
+    try:
+        old = _yaml12_safe_load(yaml_mod, "\n".join(ex_lines))["jobs"]["label"]
+        new = _yaml12_safe_load(yaml_mod, "\n".join(gen_lines))["jobs"]["label"]
+        if old["env"].keys() & TRACKED_TOKEN_VARS != {"GH_TOKEN"} or "GH_TOKEN" in new.get("env", {}):
+            raise error
+        if _labeler_job_secret(rel_path, "label", "GH_TOKEN", old["env"]["GH_TOKEN"]) != secret:
+            raise error
+        steps = new["steps"]
+        if len(steps) != len(spans):
+            raise error
+        apply, = [step for step in steps if step.get("id") == "apply"]
+        guard, = [step for step in steps if step.get("id") == "app-token-check"]
+        default = apply["env"]["GH_TOKEN"]
+        default_secret, = GHA_SECRET_REF_RE.findall(default)
+        guard_expr = "${{ secrets." + default_secret + " != '' }}"
+        if default != _labeler_apply_token(default_secret) or guard["env"]["HAS_DISPATCH_TOKEN"] != guard_expr:
+            raise error
+    except (yaml_mod.YAMLError, AttributeError, KeyError, TypeError, ValueError):
+        raise error from None
+    for step, (_, _, start, end) in zip(steps, spans, strict=True):
+        if step is apply:
+            key, expr = "GH_TOKEN", default
+        elif step is guard:
+            key, expr = "HAS_DISPATCH_TOKEN", guard_expr
+        else:
+            continue
+        matches = [i for i in range(start, end) if _strip_yaml_comment(gen_lines[i]).strip() == f"{key}: {expr}"]
+        if len(matches) != 1:
+            raise error
+        i = matches[0]
+        gen_lines[i] = gen_lines[i].replace(f"secrets.{default_secret}", f"secrets.{secret}", 1)
+    if secret != default_secret and overrides is not None:
+        overrides.append({
+            "path": rel_path, "kind": "token_binding", "scope": "job:label/step:apply",
+            "field": "GH_TOKEN", "preserved": _labeler_apply_token(secret), "displaced": default,
+        })
+    return secret != default_secret
+
+
 def _preserve_job_header_token_bindings(
     ex_lines: Sequence[str],
     gen_lines: list[str],
@@ -2873,6 +2939,9 @@ def _preserve_job_header_token_bindings(
             if allowed_token_bindings is not None and (f"job:{job_id}", var) not in allowed_token_bindings:
                 continue
             if var not in gen_binds:
+                if secret := _labeler_job_secret(rel_path, job_id, var, _unquote_yaml_value(ex_val)):
+                    changed |= _migrate_labeler_job_token(ex_lines, gen_lines, gen_jobs[job_id], rel_path, secret, overrides)
+                    continue
                 raise UpgradeError(f"unmatched job-level {var} binding in job {job_id!r} of {rel_path}; review manually", config_valid=True)
             if ex_val != gen_binds[var]:
                 if overrides is not None:
@@ -6816,6 +6885,7 @@ def run_upgrade(
                 head_exc = exc
 
             use_prior_recompute = False
+            prior_match = None
             prior_perm_scopes: set[str] = set()
             prior_token_bindings: set[tuple[str, str]] = set()
             prior_app_scopes: set[str] = set()
@@ -6871,6 +6941,9 @@ def run_upgrade(
                 final_overrides: list[dict[str, str]] = []
                 perm_ok = False
                 app_ok = False
+                # Even an unmodified v1.16 binding needs its destination checked.
+                if prior_match is not None and prior_match[0] == "v1.16.0" and rel_path.replace("\\", "/") == AGENT_LABELER_PATH:
+                    prior_token_bindings.add(("job:label", "GH_TOKEN"))
                 if prior_perm_scopes:
                     rendered, perm_ok = _preserve_workflow_permissions(
                         existing,

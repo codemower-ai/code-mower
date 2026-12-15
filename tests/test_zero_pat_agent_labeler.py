@@ -136,25 +136,101 @@ class ZeroPatAgentLabelerTests(unittest.TestCase):
             }, capture_output=True, text=True, check=False)
             self.assertNotEqual(fail_res.returncode, 0)
 
-    def test_v1160_agent_labeler_upgrades_cleanly_without_overrides(self) -> None:
+    def _v1160_labeler(self, repo: Path, prior_ver: str = "v1.16.0") -> tuple[Path, str]:
         pkg_root = ROOT / "src/code_mower"
         tmpl_path = pkg_root / "templates/workflows/code-mower-agent-pr-labeler.yml.j2"
         reconstructed = upgrade._reconstruct_prior_workflow_templates(tmpl_path.name, tmpl_path.read_text("utf-8"), upgrade._load_workflow_baselines(ROOT, pkg_root))
         self.assertEqual([ver for ver, _ in reconstructed], ["v1.17.0", "v1.16.0", "v1.11.2", "v1.11.0"])
         self.assertTrue(upgrade._has_flow_token_binding("jobs:\n  j:\n    steps:\n      - env: { GH_TOKEN: ${{ secrets.TOK }} }\n        run: echo ok\n"))
+        config = repo / "code-mower.yml"
+        config.write_text((pkg_root / "templates/code-mower.example.yml").read_text("utf-8"), "utf-8")
+        plan = cm_init.render_init_plan(cm_config.load_config(config), profile_id="recommended", config_path=str(config),
+                                       package_command="code-mower", repo_root=repo, source_kind="explicit_repository_config")
+        cm_init.apply_init_plan(plan, repo, source_root=ROOT)
+        entry = next(e for e in plan.data["generated_files"] if e["path"] == cm_init.AGENT_PR_LABELER_WORKFLOW_PATH)
+        return repo / entry["path"], upgrade._render_workflow_template_text(cm_init, dict(reconstructed)[prior_ver], entry)
+
+    def test_v1160_agent_labeler_upgrades_cleanly_without_overrides(self) -> None:
+        for prior_ver in ("v1.17.0", "v1.16.0"):
+            with self.subTest(prior_ver=prior_ver), tempfile.TemporaryDirectory() as tmp:
+                path, old = self._v1160_labeler(Path(tmp), prior_ver)
+                path.write_text(old, "utf-8")
+                res, code = upgrade.run_upgrade(repo=tmp, profile="recommended", no_actionlint=True)
+                self.assertEqual((code, res.get("preserved_overrides")), (0, []))
+                upgraded = path.read_text("utf-8")
+                self.assertTrue(APP_TOKEN_PIN in upgraded and "gh pr edit" not in upgraded and not upgrade._has_flow_token_binding(upgraded))
+
+    def test_v1160_labeler_migrates_job_token_with_customizations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / "repo"
-            repo.mkdir()
-            (repo / "code-mower.yml").write_text((pkg_root / "templates/code-mower.example.yml").read_text("utf-8"), "utf-8")
-            plan = cm_init.render_init_plan(cm_config.load_config(repo / "code-mower.yml"), profile_id="recommended", config_path=str(repo / "code-mower.yml"), package_command="code-mower", repo_root=repo, source_kind="explicit_repository_config")
-            cm_init.apply_init_plan(plan, repo, source_root=ROOT)
-            entry = next(e for e in plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-agent-pr-labeler.yml")
-            for prior_ver in ("v1.17.0", "v1.16.0"):
-                (repo / entry["path"]).write_text(upgrade._render_workflow_template_text(cm_init, dict(reconstructed)[prior_ver], entry), "utf-8")
-                res, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
-                self.assertEqual((code, res.get("preserved_overrides")), (0, []), prior_ver)
-                upgraded = (repo / entry["path"]).read_text("utf-8")
-                self.assertTrue(APP_TOKEN_PIN in upgraded and "gh pr edit" not in upgraded and not upgrade._has_flow_token_binding(upgraded), prior_ver)
+            path, old = self._v1160_labeler(Path(tmp))
+            for secret, suffix, permissions in (
+                ("DISPATCH_TOKEN", " || ''", True),
+                ("CUSTOM_LABEL_PAT", " || ''", True),
+                ("CUSTOM_LABEL_PAT", "", False),
+            ):
+                with self.subTest(secret=secret, suffix=suffix):
+                    text = old.replace("secrets.DISPATCH_TOKEN || '' }}", f"secrets.{secret}{suffix}" + " }}  # Label PAT")
+                    if permissions:
+                        text = text.replace("  actions: read", "  actions: read\n  contents: read")
+                    path.write_text("# Local label policy\n" + text, "utf-8")
+                    report, code = upgrade.run_upgrade(repo=tmp, profile="recommended", no_actionlint=True)
+                    self.assertEqual(code, 0)
+                    workflow = yaml.safe_load(path.read_text("utf-8"))
+                    self.assertEqual(workflow["permissions"], yaml.safe_load(text)["permissions"])
+                    job = workflow["jobs"]["label"]
+                    self.assertNotIn("GH_TOKEN", job["env"])
+                    steps = {s["id"]: s for s in job["steps"]}
+                    self.assertEqual(steps["app-token"]["uses"], APP_TOKEN_PIN)
+                    apply_token = "${{ secrets." + secret + " || steps.app-token.outputs.token || '' }}"
+                    self.assertEqual(steps["apply"]["env"]["GH_TOKEN"], apply_token)
+                    self.assertEqual(steps["app-token-check"]["env"]["HAS_DISPATCH_TOKEN"], "${{ secrets." + secret + " != '' }}")
+                    tokens = [o["preserved"] for o in report["preserved_overrides"] if o["kind"] == "token_binding"]
+                    self.assertEqual(tokens, [apply_token] if secret != "DISPATCH_TOKEN" else [])
+                    if shutil.which("actionlint"):
+                        subprocess.run(["actionlint", str(path)], check=True)
+                    _, code = upgrade.run_upgrade(repo=tmp, profile="recommended", check=True, no_actionlint=True)
+                    self.assertEqual(code, 0)
+
+    def test_v1160_labeler_direct_token_move(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path, old = self._v1160_labeler(Path(tmp))
+            rel = cm_init.AGENT_PR_LABELER_WORKFLOW_PATH.replace("/", "\\")
+            other = (
+                "\n  other:\n    runs-on: ubuntu-latest\n    env:\n"
+                "      GH_TOKEN: ${{ github.token }}  # Other job\n    steps:\n      - run: echo ok\n"
+            )
+            custom = old.replace("secrets.DISPATCH_TOKEN", "secrets.CUSTOM_LABEL_PAT") + other
+            target = path.read_text("utf-8") + other
+            merged, changed = upgrade._preserve_github_app_token_step(custom, target, rel)
+            self.assertEqual((merged, changed), (target.replace("secrets.DISPATCH_TOKEN", "secrets.CUSTOM_LABEL_PAT"), True))
+
+    def test_v1160_labeler_rejects_unknown_bindings_and_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path, old = self._v1160_labeler(Path(tmp))
+            generated = path.read_text("utf-8")
+            for binding in ("${{ secrets.ONE || secrets.TWO }}", "literal", "${{ secrets.ONE }}\n      GITHUB_TOKEN: ${{ github.token }}"):
+                with self.subTest(binding=binding), self.assertRaises(upgrade.UpgradeError):
+                    path.write_text(old.replace("${{ secrets.DISPATCH_TOKEN || '' }}", binding), "utf-8")
+                    upgrade.run_upgrade(repo=tmp, profile="recommended", no_actionlint=True)
+            rel = cm_init.AGENT_PR_LABELER_WORKFLOW_PATH
+            custom = old.replace("secrets.DISPATCH_TOKEN", "secrets.CUSTOM_LABEL_PAT")
+            with self.assertRaises(upgrade.UpgradeError):
+                upgrade._verify_yaml_token_bindings_preserved(upgrade._collect_yaml_token_bindings(custom), generated, rel)
+            with self.assertRaises(upgrade.UpgradeError):
+                extra = custom.replace("      PR_NUMBER:", "      DISPATCH_TOKEN: ${{ secrets.EXTRA }}\n      PR_NUMBER:")
+                upgrade._preserve_github_app_token_step(extra, generated, rel, allowed_token_bindings={("job:label", "GH_TOKEN")})
+            for source, target, workflow in (
+                (old, generated, ".github/workflows/other.yml"),
+                (old.replace("  label:", "  other:"), generated.replace("  label:", "  other:"), rel),
+                (old, generated.replace("id: apply", "id: other"), rel),
+                (custom, generated.replace("id: app-token-check", "id: other"), rel),
+                (custom, generated.replace("id: plan", "id: app-token-check"), rel),
+                (custom, generated.replace("HAS_DISPATCH_TOKEN:", "OTHER:"), rel),
+                (custom, generated.replace("secrets.DISPATCH_TOKEN !=", "secrets.OTHER !="), rel),
+                (old, generated.replace("steps.app-token.outputs.token", "github.token"), rel),
+            ):
+                with self.assertRaises(upgrade.UpgradeError):
+                    upgrade._preserve_github_app_token_step(source, target, workflow)
 
 
 if __name__ == "__main__":
