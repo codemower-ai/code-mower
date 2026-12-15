@@ -850,7 +850,7 @@ def _annotate_remote_add_report(payload: dict[str, Any], host: str) -> dict[str,
 _SYNC_ENV_HOST_PREFIX_RE = re.compile(r"^CLAUDE_AUDIT_MAX_[A-Z0-9]+(?:_[A-Z0-9]+)*\Z")
 _SYNC_ENV_REPO_FLAGS_RE = re.compile(r"^LANE_[A-Z0-9]+(?:_[A-Z0-9]+)*_EXTRA_FLAGS\Z")
 _SYNC_INT_RE, _SYNC_DEC_RE = re.compile(r"^[0-9]+\Z"), re.compile(r"^[0-9]+(?:\.[0-9]+)?\Z")
-_SYNC_FLAG_BOOL = frozenset({"--verbose", "-v", "--quiet", "-q", "--full-auto", "--no-color", "--json"})
+_SYNC_FLAG_BOOL = frozenset({"--verbose", "-v", "--quiet", "-q", "--no-color", "--json"})
 _SYNC_FLAG_VAL = frozenset({"--model", "-m", "--reasoning-effort", "--effort", "--max-turns", "--max-budget-usd", "--output-format", "--color"})
 _SYNC_FLAG_VAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}\Z")
 
@@ -860,88 +860,69 @@ def _is_syncable_env_key(key: str, *, include_repo_flags: bool = True) -> bool:
 
 
 def _safe_dir_stat(path: Path, *, is_target: bool) -> bool:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return False
-    if not stat.S_ISDIR(st.st_mode):
-        return False
+    try: st = os.stat(path)  # noqa: E701
+    except OSError: return False  # noqa: E701
+    if not stat.S_ISDIR(st.st_mode): return False  # noqa: E701
     if os.name == "posix":
         euid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
-        if st.st_uid not in {0, euid} or ((st.st_mode & stat.S_IWGRP) and st.st_gid != 0):
-            return False
-        if (st.st_mode & stat.S_IWOTH) and (is_target or not (st.st_mode & stat.S_ISVTX)):
-            return False
+        if st.st_uid not in {0, euid} or ((st.st_mode & stat.S_IWGRP) and st.st_gid != 0): return False  # noqa: E701
+        if (st.st_mode & stat.S_IWOTH) and (is_target or not (st.st_mode & stat.S_ISVTX)): return False  # noqa: E701
     return True
 
 
-def _resolve_safe_sync_dir(raw: str, *, runners_root_real: Path) -> str | None:
-    if not raw or raw != raw.strip() or any(c in raw for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")) or not os.path.isabs(raw) or ".." in Path(raw).parts:
-        return None
+def _resolve_safe_sync_dir(raw: str, *, runners_root_real: Path, allow_missing: bool = False) -> tuple[str | None, bool]:
+    if not raw or raw != raw.strip() or any(c in raw for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")) or not os.path.isabs(raw) or ".." in Path(raw).parts: return None, False  # noqa: E701
+    if allow_missing and not os.path.lexists(raw): return None, True  # noqa: E701
     raw_p, real_p = Path(raw), Path(os.path.realpath(raw))
     real_s = str(real_p)
-    if not real_s or real_s != real_s.strip() or any(c in real_s for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")):
-        return None
-    if not all(_safe_dir_stat(anc, is_target=(anc == p)) for p in (raw_p, real_p) for anc in (p, *p.parents)):
-        return None
+    if not real_s or real_s != real_s.strip() or any(c in real_s for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")): return None, False  # noqa: E701
+    if not all(_safe_dir_stat(anc, is_target=(anc == p)) for p in (raw_p, real_p) for anc in (p, *p.parents)): return None, False  # noqa: E701
     with suppress(OSError, ValueError):
-        if real_p.is_relative_to(runners_root_real):
-            return None
-    return real_s
+        if real_p.is_relative_to(runners_root_real): return None, False  # noqa: E701
+    return real_s, True
 
 
 def _normalize_safe_extra_flags(raw: str) -> str | None:
     text = raw.strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
-        text = text[1:-1].strip()
-    try:
-        toks = shlex.split(text)
-    except ValueError:
-        return None
-    if not toks:
-        return None
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}: text = text[1:-1].strip()  # noqa: E701
+    try: toks = shlex.split(text)  # noqa: E701
+    except ValueError: return None  # noqa: E701
+    if not toks: return None  # noqa: E701
     i = 0
     while i < len(toks):
         tok = toks[i]
-        if tok in _SYNC_FLAG_BOOL:
-            i += 1
-        elif tok in _SYNC_FLAG_VAL and i + 1 < len(toks) and _SYNC_FLAG_VAL_RE.fullmatch(toks[i + 1]):
-            i += 2
-        elif "=" in tok and (p := tok.split("=", 1))[0] in _SYNC_FLAG_VAL and _SYNC_FLAG_VAL_RE.fullmatch(p[1]):
-            i += 1
-        else:
-            return None
+        if tok in _SYNC_FLAG_BOOL: i += 1  # noqa: E701
+        elif tok in _SYNC_FLAG_VAL and i + 1 < len(toks) and _SYNC_FLAG_VAL_RE.fullmatch(toks[i + 1]): i += 2  # noqa: E701
+        elif "=" in tok and (p := tok.split("=", 1))[0] in _SYNC_FLAG_VAL and _SYNC_FLAG_VAL_RE.fullmatch(p[1]): i += 1  # noqa: E701
+        else: return None  # noqa: E701
     return " ".join(toks)
 
 
 def _normalize_sync_env_value(key: str, raw: str, *, runners_root_real: Path) -> str | None:
     val = raw.strip()
-    if not val or any(c in val for c in ("\x00", "\r", "\n")):
-        return None
+    if not val or any(c in val for c in ("\x00", "\r", "\n")): return None  # noqa: E701
     if key == "PATH":
-        resolved = [_resolve_safe_sync_dir(p, runners_root_real=runners_root_real) for p in val.split(os.pathsep)]
-        return os.pathsep.join(p for p in resolved if p) if (resolved and all(resolved)) else None
+        kept_dirs: list[str] = []
+        for p in val.split(os.pathsep):
+            safe_d, ok_d = _resolve_safe_sync_dir(p, runners_root_real=runners_root_real, allow_missing=True)
+            if not ok_d: return None  # noqa: E701
+            if safe_d: kept_dirs.append(safe_d)  # noqa: E701
+        return os.pathsep.join(dict.fromkeys(kept_dirs)) if kept_dirs else None
     if key == "CODEX_AUDIT_VENV_PATH":
-        if not (safe_v := _resolve_safe_sync_dir(val, runners_root_real=runners_root_real)):
-            return None
+        safe_v, ok_v_dir = _resolve_safe_sync_dir(val, runners_root_real=runners_root_real)
+        if not ok_v_dir or not safe_v: return None  # noqa: E701
         ok_v, py_bin, _ = _validate_venv_dir(Path(safe_v))
-        if not ok_v or py_bin is None or not _resolve_safe_sync_dir(str(Path(safe_v) / "bin"), runners_root_real=runners_root_real):
-            return None
+        if not ok_v or py_bin is None or not _resolve_safe_sync_dir(str(Path(safe_v) / "bin"), runners_root_real=runners_root_real)[0] or not _resolve_safe_sync_dir(str(Path(os.path.realpath(str(py_bin))).parent), runners_root_real=runners_root_real)[0]: return None  # noqa: E701
         if os.name == "posix":
             euid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
-            try:
-                pst = os.stat(py_bin)
-            except OSError:
-                return None
-            if pst.st_uid not in {0, euid} or (pst.st_mode & stat.S_IWOTH) or ((pst.st_mode & stat.S_IWGRP) and pst.st_gid != 0):
-                return None
+            try: pst = os.stat(py_bin)  # noqa: E701
+            except OSError: return None  # noqa: E701
+            if pst.st_uid not in {0, euid} or (pst.st_mode & stat.S_IWOTH) or ((pst.st_mode & stat.S_IWGRP) and pst.st_gid != 0): return None  # noqa: E701
         return safe_v
     if _SYNC_ENV_HOST_PREFIX_RE.fullmatch(key):
         num = val[1:-1].strip() if (len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}) else val
         return num if (_SYNC_DEC_RE if key.endswith("_USD") else _SYNC_INT_RE).fullmatch(num) else None
-    if _SYNC_ENV_REPO_FLAGS_RE.fullmatch(key):
-        return _normalize_safe_extra_flags(val)
-    return None
+    return _normalize_safe_extra_flags(val) if _SYNC_ENV_REPO_FLAGS_RE.fullmatch(key) else None
 
 
 def _read_syncable_env_file(env_path: Path, *, include_repo_flags: bool = True, runners_root_real: Path) -> dict[str, str]:
@@ -965,7 +946,7 @@ def _read_syncable_env_file(env_path: Path, *, include_repo_flags: bool = True, 
     return synced
 
 
-def _select_sibling_sync_env(runners_list: Sequence[Mapping[str, Any]], *, target_repo: str, target_dir_real: str, resolved_venv: Path, home: Path | None, runners_dir: Path | None) -> tuple[str | None, dict[str, str]]:
+def _select_sibling_sync_env(runners_list: Sequence[Mapping[str, Any]], *, target_repo: str, target_dir_real: str, resolved_venv: Path, home: Path | None, runners_dir: Path | None, exclude_keys: set[str] | frozenset[str] = frozenset()) -> tuple[str | None, dict[str, str]]:
     if runners_dir is None:
         return None, {}
     venv_real, root_real, target_repo_norm = os.path.realpath(str(resolved_venv)), Path(os.path.realpath(str(runners_dir))), target_repo.lower()
@@ -981,9 +962,9 @@ def _select_sibling_sync_env(runners_list: Sequence[Mapping[str, Any]], *, targe
         if sib_host != "github.com" or not sib_owner or sib_owner != target_owner:
             continue
         same_repo = sib_repo == target_repo_norm
-        if vals := _read_syncable_env_file(Path(r_dir) / ".env", include_repo_flags=same_repo, runners_root_real=root_real):
+        if vals := {k: v for k, v in _read_syncable_env_file(Path(r_dir) / ".env", include_repo_flags=same_repo, runners_root_real=root_real).items() if k not in exclude_keys}:
             r_name = str(r.get("name") or Path(r_dir).name)
-            candidates.append(((0 if same_repo else 1, r_name, r_dir), r_name, vals))
+            candidates.append(((0 if same_repo else 1, -len(vals), r_name, r_dir), r_name, vals))
     if not candidates:
         return None, {}
     candidates.sort(key=lambda item: item[0])
@@ -1035,9 +1016,9 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
     if conflicting_venvs:
         raise RunnerError(f"multiple conflicting runner venv paths discovered ({', '.join(conflicting_venvs)}); pass --venv-path explicitly")
     resolved_venv = Path(os.path.abspath(str(resolved_venv_raw)))
-    sibling_name, sibling_sync_env = _select_sibling_sync_env(discovered_all, target_repo=valid_repo, target_dir_real=runner_dir_real, resolved_venv=resolved_venv, home=base_home, runners_dir=root_dir)
     target_pre_keys = _existing_env_keys(runner_dir / ".env")
-    planned_sync_keys = sorted(k for k in sibling_sync_env if k not in target_pre_keys)
+    sibling_name, sibling_sync_env = _select_sibling_sync_env(discovered_all, target_repo=valid_repo, target_dir_real=runner_dir_real, resolved_venv=resolved_venv, home=base_home, runners_dir=root_dir, exclude_keys=target_pre_keys)
+    planned_sync_keys = sorted(sibling_sync_env)
     synced_env_from = sibling_name if planned_sync_keys else None
     labels_csv = ",".join(valid_labels)
     config_argv = ["./config.sh", "--unattended", "--url", f"https://github.com/{valid_repo}", "--name", valid_name, "--labels", labels_csv, *(["--replace"] if replace else [])]
@@ -1121,9 +1102,9 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
             existing_keys.add(k)
         kept.append(ln)
     req_defaults = [f"{k}={v}" for k, v in _default_required_env(env_map).items() if k not in present_req]
-    actual_sync_keys = sorted(k for k in sibling_sync_env if k not in existing_keys and k not in target_pre_keys)
-    synced_lines = [f"{k}={sibling_sync_env[k]}" for k in actual_sync_keys]
-    actual_sync_from = sibling_name if actual_sync_keys else None
+    actual_sync_from, actual_sync_env = _select_sibling_sync_env(discovered_all, target_repo=valid_repo, target_dir_real=runner_dir_real, resolved_venv=resolved_venv, home=base_home, runners_dir=root_dir, exclude_keys=existing_keys | target_pre_keys)
+    actual_sync_keys = sorted(actual_sync_env)
+    synced_lines = [f"{k}={actual_sync_env[k]}" for k in actual_sync_keys]
     _atomic_write(env_path, ("\n".join([*kept, *req_defaults, *synced_lines, f"{RUNNER_PYTHON_ENV_KEY}={venv_python}", f"CODE_MOWER_RUNNER_LABELS={labels_csv}"]) + "\n").encode("utf-8"), 0o600)
     stripped: list[str] = []
     for p in sorted((base_home / "Library/LaunchAgents").glob("actions.runner.*.plist")) if (base_home and (base_home / "Library/LaunchAgents").is_dir()) else ():

@@ -441,12 +441,14 @@ class RunnersTests(unittest.TestCase):
                 d.mkdir(parents=True)
             os.chmod(tool_bin, 0o755)
             os.chmod(world_bin, 0o777)
-            safe_path = f"{tool_bin}:/usr/bin:/bin"
-            bad_sib, good_sib, target_dir = home / "code-mower-audit-runners/a-unhealthy", home / "code-mower-audit-runners/b-healthy", home / "code-mower-audit-runners/c-new"
-            for d in (bad_sib, good_sib, target_dir):
+            safe_path = f"{tool_bin}:{home / 'missing-optional-bin'}:/usr/bin:/bin"
+            bad_sib, skip_sib, good_sib, target_dir = home / "code-mower-audit-runners/a-unhealthy", home / "code-mower-audit-runners/a-overridden-only", home / "code-mower-audit-runners/b-healthy", home / "code-mower-audit-runners/c-new"
+            for d in (bad_sib, skip_sib, good_sib, target_dir):
                 d.mkdir(parents=True)
             (bad_sib / ".runner").write_text(json.dumps({"agentName": "a-unhealthy", "gitHubUrl": "https://github.com/owner/demo"}), encoding="utf-8")
             (bad_sib / ".env").write_text(f"USER=u\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nCLAUDE_AUDIT_MAX_BUDGET_USD=99.00\n", encoding="utf-8")
+            (skip_sib / ".runner").write_text(json.dumps({"agentName": "a-overridden-only", "gitHubUrl": "https://github.com/owner/demo"}), encoding="utf-8")
+            (skip_sib / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nCLAUDE_AUDIT_MAX_BUDGET_USD=5.00\n", encoding="utf-8")
             (good_sib / ".runner").write_text(json.dumps({"agentName": "b-healthy", "gitHubUrl": "https://github.com/owner/demo"}), encoding="utf-8")
             (good_sib / ".env").write_text(
                 f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\n"
@@ -470,7 +472,7 @@ class RunnersTests(unittest.TestCase):
             res = runners.run_runners_add(repo="owner/demo", name="c-new", home=home, env={"HOME": str(home)}, run=fake_add_run)
             env_text = (target_dir / ".env").read_text(encoding="utf-8")
             self.assertEqual((res["ok"], res["synced_env_from"], res["synced_env_keys"]), (True, "b-healthy", expected_keys))
-            expected_path = os.pathsep.join(os.path.realpath(p) for p in (str(tool_bin), "/usr/bin", "/bin"))
+            expected_path = os.pathsep.join(dict.fromkeys(os.path.realpath(p) for p in (str(tool_bin), "/usr/bin", "/bin")))
             for expected_line in ("CLAUDE_AUDIT_MAX_BUDGET_USD=1.00\n", f"PATH={expected_path}\n", f"CODEX_AUDIT_VENV_PATH={os.path.realpath(str(review_venv))}\n", "CLAUDE_AUDIT_MAX_DIFF_BYTES=250000\n", "LANE_CODEX_EXTRA_FLAGS=--model gpt-5\n", "LANE_CLAUDE_EXTRA_FLAGS=--verbose\n"):
                 self.assertIn(expected_line, env_text)
             for forbidden in ("CLAUDE_AUDIT_MAX_BUDGET_USD=2.50", "LANE_DEVIN_EXTRA_FLAGS", "GITHUB_TOKEN", "OPENAI_API_KEY", "RUNNER_NAME", "fixture-tok", "fixture-key"):

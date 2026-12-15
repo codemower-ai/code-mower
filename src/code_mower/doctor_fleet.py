@@ -193,6 +193,9 @@ def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_err
     if len(shas_seen) > 1 and not mismatches: mismatches.append("conflicting commit SHA pins across files")  # noqa: E701
     detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": safe_pins, "mismatches": mismatches}
     return DoctorCheck(cname, STATUS_FAIL, f"version/pin drift vs v{target_ver}: {', '.join(mismatches)}", detail=detail, remediation="Run `code-mower upgrade` in this repository to align pins.") if mismatches else (DoctorCheck(cname, STATUS_WARN, f"SHA pin unverified (target commit SHA unknown): {', '.join(unverified)}", detail=detail) if unverified else DoctorCheck(cname, STATUS_PASS, f"pins match v{target_ver}", detail=detail))
+_JS_REGEX_PREV = frozenset({("punct", "="), ("punct", ":"), ("punct", ","), ("punct", ";"), ("punct", "{"), ("punct", "("), ("punct", "["), ("ident", "return"), ("ident", "case"), ("ident", "typeof"), ("ident", "void"), ("ident", "in"), ("ident", "of"), ("ident", "yield"), ("ident", "await")})
+
+
 def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     tokens, i, n = [], 0, len(text)
@@ -203,6 +206,20 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
         elif ch == "/" and i + 1 < n and text[i + 1] == "*":
             if (end := text.find("*/", i + 2)) == -1: return None  # noqa: E701
             i = end + 2
+        elif ch == "/" and (not tokens or tokens[-1][0] == "other" or tokens[-1] in _JS_REGEX_PREV):
+            j, in_cls = i + 1, False
+            while j < n:
+                if text[j] == "\\": j += 2  # noqa: E701
+                elif text[j] == "\n": return None  # noqa: E701
+                elif text[j] == "[" and not in_cls: in_cls, j = True, j + 1  # noqa: E701
+                elif text[j] == "]" and in_cls: in_cls, j = False, j + 1  # noqa: E701
+                elif text[j] == "/" and not in_cls: break  # noqa: E701
+                else: j += 1  # noqa: E701
+            if j >= n: return None  # noqa: E701
+            j += 1
+            while j < n and text[j].isalpha(): j += 1  # noqa: E701
+            tokens.append(("regex", text[i:j]))
+            i = j
         elif ch in {'"', "'", "`"}:
             j = i + 1
             while j < n:
@@ -213,6 +230,11 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
             if j >= n: return None  # noqa: E701
             tokens.append(("template" if ch == "`" else "string", text[i : j + 1]))
             i = j + 1
+        elif ch.isdigit():
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in {".", "_"}): j += 1  # noqa: E701
+            tokens.append(("number", text[i:j]))
+            i = j
         elif ch.isalpha() or ch in {"_", "$"}:
             j = i + 1
             while j < n and (text[j].isalnum() or text[j] in {"_", "$"}): j += 1  # noqa: E701
