@@ -165,6 +165,10 @@ def _is_internal_code_mower_check(
         return _GATE_STATUS_CHECK_RE.fullmatch(lowered) is not None
     if _PR_OPS_WORKFLOW_RE.fullmatch(wf_lower) is not None:
         return _PR_OPS_CHECK_RE.fullmatch(lowered) is not None
+    if _PR_OPS_CHECK_RE.fullmatch(lowered) is not None:
+        return False
+    if _GATE_STATUS_CHECK_RE.fullmatch(lowered) is not None and "/" in lowered:
+        return wf_lower in {".github/workflows/code-mower-gate.yml", ".github/workflows/code-mower-gate.yaml"}
     return _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_lower) is not None
 RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
     {
@@ -1203,18 +1207,25 @@ def has_exact_head_owner_gate_override(
     owner_logins: Sequence[str] | frozenset[str],
     override_label: str = DEFAULT_GATE_OVERRIDE_LABEL,
     pr_author: str | None = None,
+    repo: str | None = None,
 ) -> bool:
     """Return True iff a configured owner applied ``override_label`` strictly for exact ``head_sha``.
 
-    Preserves author separation for multi-owner repositories and human-authored PRs, while
-    matching Actions gate solo-owner semantics when a single configured owner opens an
-    agent-built PR carrying recognized non-human ``builder:<agent>`` provenance.
+    Preserves author separation for org/multi-owner repos and human-authored PRs, while
+    matching Actions gate personal solo-owner semantics when ``repo`` belongs to the sole
+    configured owner and the PR carries recognized non-human ``builder:<agent>`` provenance.
     """
     target_sha = str(head_sha or "").strip().lower()
     target_label = str(override_label or "").strip().lower()
     author_lower = str(pr_author or "").strip().lower()
     raw_owners = frozenset(str(u).strip().lower() for u in owner_logins if str(u).strip())
-    allow_solo_self = len(raw_owners) == 1 and _has_recognized_agent_builder_provenance(labels)
+    repo_owner = str(repo or "").strip().split("/", 1)[0].lower() if "/" in str(repo or "") else ""
+    allow_solo_self = (
+        len(raw_owners) == 1
+        and bool(repo_owner)
+        and next(iter(raw_owners)) == repo_owner
+        and _has_recognized_agent_builder_provenance(labels)
+    )
     owners_lower = (
         raw_owners
         if allow_solo_self
@@ -1588,7 +1599,8 @@ def _evaluate_metadata_gate_core(
         trusted_audit_creators=trusted_audit_creators,
     )
     p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
-    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels))
+    repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
+    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner)
     blocked_labels = sorted(
         label for label in label_set if label.endswith(("-audit-blocked", "-review-blocked"))
         and _normalize_audit_product_lane(label.removesuffix("-audit-blocked").removesuffix("-review-blocked")) not in decision_waived_lanes
@@ -3066,7 +3078,7 @@ class Reconciler:
                 invalid_gate_override_reason = "gate_override_owner_unconfigured"
             else:
                 timeline = self._client.list_issue_timeline(slug, pr_number)
-                if has_exact_head_owner_gate_override(timeline, labels=labels, head_sha=head_sha, owner_logins=eff_owners, override_label=self._gate_override_label, pr_author=pr_author):
+                if has_exact_head_owner_gate_override(timeline, labels=labels, head_sha=head_sha, owner_logins=eff_owners, override_label=self._gate_override_label, pr_author=pr_author, repo=slug):
                     if not owner_changes_requested:
                         owner_approved = True
                 else:
@@ -3276,6 +3288,7 @@ class Reconciler:
                                 owner_logins=snapshot.owner_logins,
                                 override_label=self._gate_override_label,
                                 pr_author=snapshot.author,
+                                repo=snapshot.repo,
                             )
                     except _FATAL_AUTH_ERRORS:
                         raise

@@ -243,7 +243,13 @@ class QueuedTaskDispatcher:
             with self._cond:
                 if self._closed:
                     raise TaskDispatchError("queued task dispatcher is closed")
-            return DispatchReceipt(accepted=True, mode="inline", task_id=task.task_id, result=self._handler(task))
+                self._in_flight += 1
+            try:
+                return DispatchReceipt(accepted=True, mode="inline", task_id=task.task_id, result=self._handler(task))
+            finally:
+                with self._cond:
+                    self._in_flight -= 1
+                    self._cond.notify_all()
         key = self._coalesce_key(task)
         with self._cond:
             if self._closed:
