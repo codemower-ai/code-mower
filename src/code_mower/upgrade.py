@@ -5330,31 +5330,840 @@ def _wf_runs_text(wf_t: str) -> list[str]:
             return [str(st["run"]) for sl in sls for st in sl if isinstance(st, Mapping) and isinstance(st.get("run"), str)]
     return []
 
-def _extract_gh_workflow_run_targets(run_text: str) -> set[str]:
-    val_flags, ops, targets = {"-f", "--raw-field", "-F", "--field", "-r", "--ref", "-R", "--repo"}, {";", "|", "||", "&", "&&", "(", ")"}, set()
-    for ln in re.sub(r"\\\r?\n", "", run_text).splitlines():
-        if "gh" not in ln or "workflow" not in ln: continue  # noqa: E701
-        try: lx = shlex.shlex(ln, posix=True, punctuation_chars=";|&()"); lx.whitespace_split = True; toks = list(lx)  # noqa: E701, E702
-        except ValueError: toks = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in {"'", '"'} else t for t in re.findall(r"""'[^']*'|"[^"]*"|[^\s;|&()]+|[;|&()]+""", ln)]  # noqa: E701
-        i = 0
-        while i < len(toks):
-            if (toks[i] == "gh" or toks[i].endswith("/gh")) and i + 2 < len(toks) and toks[i + 1] == "workflow" and toks[i + 2] == "run":
-                j = i + 3
-                while j < len(toks) and toks[j] not in ops:
-                    if toks[j] == "--": j += 1; break  # noqa: E701, E702
-                    if toks[j] in val_flags: j += 1 if (j + 1 < len(toks) and toks[j + 1] in ops) else 2  # noqa: E701
-                    elif toks[j].startswith("-"): j += 1  # noqa: E701
-                    else: break  # noqa: E701
-                if j < len(toks) and toks[j] not in ops: targets.add(toks[j])  # noqa: E701
-                i = j
+_SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SHELL_ASSIGN_LHS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\n]+\])?\+?$")
+_SHELL_REDIR_RE = re.compile(r"(\d*)(>>|<<-|<<<|<<|>\||<>|>&|<&|[<>])")
+_SHELL_CMD_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "{"})
+_SHELL_CMD_RESET_OPS = frozenset({";", ";;", "|", "||", "|&", "&", "&&", "(", ")", "\n"})
+_SHELL_WRAPPER_FLAGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "env": (frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}), frozenset()),
+    "command": (frozenset(), frozenset({"-v", "-V"})),
+    "exec": (frozenset({"-a"}), frozenset()),
+    "nohup": (frozenset(), frozenset()),
+    "nice": (frozenset({"-n", "--adjustment"}), frozenset()),
+    "setsid": (frozenset(), frozenset()),
+    "stdbuf": (frozenset({"-i", "--input", "-o", "--output", "-e", "--error"}), frozenset()),
+    "time": (frozenset({"-f", "--format", "-o", "--output"}), frozenset({"-V", "--version", "--help"})),
+    "timeout": (frozenset({"-k", "--kill-after", "-s", "--signal"}), frozenset({"--help", "--version"})),
+    "flock": (frozenset({"-w", "--timeout", "--wait", "-E", "--conflict-exit-code", "--fd", "--start", "--length"}), frozenset({"-h", "--help", "-V", "--version"})),
+    "ionice": (frozenset({"-c", "--class", "-n", "--classdata"}), frozenset({"-p", "-P", "-u", "-h", "--help", "-V", "--version"})),
+    "taskset": (frozenset(), frozenset({"-p", "--pid", "-h", "--help", "-V", "--version"})),
+    "unbuffer": (frozenset(), frozenset()),
+    "caffeinate": (frozenset({"-t", "-w"}), frozenset({"-h", "--help"})),
+    "chronic": (frozenset(), frozenset()),
+    "eatmydata": (frozenset(), frozenset()),
+    "doas": (frozenset({"-u"}), frozenset({"-C"})),
+    "xargs": (frozenset({"-a", "--arg-file", "-d", "--delimiter", "-E", "--eof", "-I", "-J", "-L", "--max-lines", "-n", "--max-args", "-P", "--max-procs", "-R", "-S", "-s", "--max-chars"}), frozenset({"--help", "--version"})),
+    "sudo": (frozenset({"-u", "--user", "-g", "--group", "-C", "--close-from", "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type", "-T", "--command-timeout", "-U", "--other-user"}), frozenset({"-l", "--list", "-v", "--validate", "-V", "--version", "--help"})),
+}
+_GHA_CALL_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+_YAML12_LOADERS: dict[type[Any], type[Any]] = {}
+_REPO_CODE_SKIP_DIRS = frozenset({".git", ".hg", ".svn", ".venv", "venv", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "__pycache__", "node_modules", ".next", ".nuxt", ".eggs", ".cache", ".idea", ".vscode"})
+_REPO_CODE_FILENAMES = frozenset({"Makefile", "GNUmakefile", "package.json", "pyproject.toml", "tox.ini", "setup.cfg", "pytest.ini", "justfile", "Justfile", ".pre-commit-config.yaml", ".pre-commit-config.yml", "Taskfile.yml", "Taskfile.yaml", "Dockerfile"})
+_REPO_CODE_SUFFIXES = frozenset({".py", ".pyi", ".sh", ".bash", ".zsh"})
+_TOOLS_PYTHONPATH_RE = re.compile(r"""(?i)(?:PYTHONPATH|pythonpath|sys\.path)[^\n]*tools""")
+
+
+def _skip_shell_param_exp(script: str, start: int, sub_cmds: list[str] | None = None, *, outer_dq: bool = False) -> int:
+    n, k, brace_d, in_sq, in_dq = len(script), start, 1, False, False
+    while k < n and brace_d > 0:
+        c = script[k]
+        if in_sq: in_sq, k = (c != "'"), k + 1  # noqa: E701
+        elif c == "\\" and k + 1 < n: k += 2  # noqa: E701
+        elif in_dq:
+            if script[k : k + 2] == "$(":
+                inner, k = _read_shell_subst(script, k + 2, kind="$(")
+                if sub_cmds is not None: sub_cmds.append(inner)  # noqa: E701
+            elif c == "`":
+                inner, k = _read_shell_subst(script, k + 1, kind="`", in_dq=True)
+                if sub_cmds is not None: sub_cmds.append(inner)  # noqa: E701
+            elif script[k : k + 2] == "${": k = _skip_shell_param_exp(script, k + 2, sub_cmds, outer_dq=True)  # noqa: E701
+            else: in_dq, k = (c != '"'), k + 1  # noqa: E701
+        elif c == "'" and not outer_dq: in_sq, k = True, k + 1  # noqa: E701
+        elif c == '"': in_dq, k = True, k + 1  # noqa: E701
+        elif script[k : k + 2] == "$(":
+            inner, k = _read_shell_subst(script, k + 2, kind="$(")
+            if sub_cmds is not None: sub_cmds.append(inner)  # noqa: E701
+        elif c == "`":
+            inner, k = _read_shell_subst(script, k + 1, kind="`", in_dq=outer_dq)
+            if sub_cmds is not None: sub_cmds.append(inner)  # noqa: E701
+        elif script[k : k + 2] == "${": brace_d, k = brace_d + 1, k + 2  # noqa: E701
+        elif c == "}": brace_d, k = brace_d - 1, k + 1  # noqa: E701
+        else: k += 1  # noqa: E701
+    return k
+
+
+def _read_shell_subst(script: str, start: int, *, kind: str, in_dq: bool = False) -> tuple[str, int]:
+    n, k = len(script), start
+    if kind == "`":
+        while k < n and script[k] != "`": k += 2 if (script[k] == "\\" and k + 1 < n) else 1  # noqa: E701
+        inner = script[start:k]
+        return (re.sub(r'\\([\\$`"])', r"\1", inner) if in_dq else inner), (k + 1 if k < n else k)
+    depth, in_sq, sub_dq, in_word, word_dirty, cmd_pos, in_cond, cond_re, after_coproc, word = 1, False, False, False, False, True, False, False, False, []
+    case_stack: list[list[Any]] = []
+    sub_heredocs: list[tuple[str, bool]] = []
+    def _flush(*, end_word: bool = False) -> None:
+        nonlocal cmd_pos, word_dirty, after_coproc
+        if not word:
+            if end_word and in_word:
+                if not in_cond and case_stack and case_stack[-1][0] == depth and case_stack[-1][1] in {"subj", "pat"}:
+                    if case_stack[-1][1] == "subj": case_stack[-1][1], cmd_pos = "in", False  # noqa: E701
+                    else: case_stack[-1][2] = False  # noqa: E701
+                elif cmd_pos: cmd_pos, after_coproc = False, False  # noqa: E701
+            word_dirty = not end_word
+            return
+        w = "".join(word); word.clear()  # noqa: E702
+        if not end_word: word_dirty = True; return  # noqa: E701, E702
+        word_dirty = False
+        if in_cond: return  # noqa: E701
+        if case_stack and case_stack[-1][0] == depth:
+            st = case_stack[-1][1]
+            if st == "subj": case_stack[-1][1], cmd_pos = "in", False; return  # noqa: E701, E702
+            if st == "in" and w == "in": case_stack[-1][1], case_stack[-1][2], cmd_pos = "pat", True, False; return  # noqa: E701, E702
+            if st == "pat":
+                if w == "esac" and case_stack[-1][2]: case_stack.pop(); cmd_pos = False  # noqa: E701, E702
+                else: case_stack[-1][2] = False  # noqa: E701
+                return
+        if cmd_pos:
+            if w == "case": case_stack.append([depth, "subj", False]); cmd_pos, after_coproc = False, False  # noqa: E701, E702
+            elif w == "esac" and case_stack and case_stack[-1][0] == depth: case_stack.pop(); cmd_pos, after_coproc = False, False  # noqa: E701, E702
+            elif w == "coproc" and not after_coproc: after_coproc = True  # noqa: E701
+            elif w in _SHELL_CMD_KEYWORDS or w == "time": after_coproc = False  # noqa: E701
+            elif after_coproc: after_coproc = False  # noqa: E701
+            else: cmd_pos = False  # noqa: E701
+    while k < n and depth > 0:
+        sc = script[k]
+        if in_sq: in_sq, k = (sc != "'"), k + 1  # noqa: E701
+        elif sub_dq:
+            if sc == "\\" and k + 1 < n: k += 2  # noqa: E701
+            elif script[k : k + 3] == "$((": k = _skip_shell_arith(script, k + 3)  # noqa: E701
+            elif script[k : k + 2] == "$(": _, k = _read_shell_subst(script, k + 2, kind="$(")  # noqa: E701
+            elif sc == "`": _, k = _read_shell_subst(script, k + 1, kind="`", in_dq=True)  # noqa: E701
+            elif script[k : k + 2] == "${": k = _skip_shell_param_exp(script, k + 2, outer_dq=True)  # noqa: E701
+            else: sub_dq, k = (sc != '"'), k + 1  # noqa: E701
+        elif sc == "\\" and k + 1 < n:
+            if script[k + 1] in "\r\n": k += 3 if (script[k + 1] == "\r" and k + 2 < n and script[k + 2] == "\n") else 2  # noqa: E701
+            else: word.clear(); word_dirty, in_word, k = True, True, k + 2  # noqa: E701, E702
+        elif sc == "#" and not in_word:
+            nl = script.find("\n", k); k = nl if nl >= 0 else n  # noqa: E702
+        elif script[k : k + 3] == "$((":
+            _flush(end_word=False); k = _skip_shell_arith(script, k + 3); in_word = True  # noqa: E702
+        elif script[k : k + 2] == "$(":
+            _flush(end_word=False); _, k = _read_shell_subst(script, k + 2, kind="$("); in_word = True  # noqa: E702
+        elif script[k : k + 2] == "${":
+            _flush(end_word=False); k = _skip_shell_param_exp(script, k + 2); in_word = True  # noqa: E702
+        elif sc == "`":
+            _flush(end_word=False); _, k = _read_shell_subst(script, k + 1, kind="`"); in_word = True  # noqa: E702
+        elif not in_cond and script[k : k + 2] == "<<" and script[k : k + 3] != "<<<":
+            _flush(end_word=True); strip_tabs = script[k : k + 3] == "<<-"; k += 3 if strip_tabs else 2  # noqa: E702
+            while k < n and script[k] in " \t": k += 1  # noqa: E701
+            dl, had_delim = [], False
+            while k < n and script[k] not in " \t\r\n;|&()<>":
+                had_delim = True
+                if script[k] == "'":
+                    k += 1
+                    while k < n and script[k] != "'": dl.append(script[k]); k += 1  # noqa: E701, E702
+                    k += int(k < n)
+                elif script[k] == '"':
+                    k += 1
+                    while k < n and script[k] != '"':
+                        if script[k] == "\\" and k + 1 < n: dl.append(script[k + 1]); k += 2  # noqa: E701, E702
+                        else: dl.append(script[k]); k += 1  # noqa: E701, E702
+                    k += int(k < n)
+                elif script[k] == "\\" and k + 1 < n: dl.append(script[k + 1]); k += 2  # noqa: E701, E702
+                else: dl.append(script[k]); k += 1  # noqa: E701, E702
+            if had_delim: sub_heredocs.append(("".join(dl), strip_tabs))  # noqa: E701
+            in_word = False
+        elif not in_word and cmd_pos and not in_cond and script[k : k + 2] == "[[" and (k + 2 == n or script[k + 2] in " \t\r\n"):
+            in_cond, cond_re, cmd_pos, after_coproc, k = True, False, False, False, k + 2
+        elif in_cond and not in_word and script[k : k + 2] == "]]" and (k + 2 == n or script[k + 2] in " \t\r\n;|&)"):
+            in_cond, cond_re, cmd_pos, k = False, False, False, k + 2
+        elif in_cond and not in_word and script[k : k + 2] == "=~" and (k + 2 == n or script[k + 2] in " \t\r\n"):
+            cond_re, k = True, k + 2
+        elif in_cond and cond_re and sc == "[":
+            bk = k + 1
+            if bk < n and script[bk] == "^": bk += 1  # noqa: E701
+            if bk < n and script[bk] == "]": bk += 1  # noqa: E701
+            while bk < n and script[bk] not in "]\n":
+                if script[bk] == "\\" and bk + 1 < n: bk += 2  # noqa: E701
+                elif script[bk : bk + 2] in {"[:", "[.", "[="} and (cl := script.find(script[bk + 1] + "]", bk + 2)) >= 0: bk = cl + 2  # noqa: E701
+                else: bk += 1  # noqa: E701
+            in_word, k = True, (bk + 1 if (bk < n and script[bk] == "]") else k + 1)
+        elif sc.isalnum() or sc in "_!{":
+            if not word_dirty: word.append(sc)  # noqa: E701
+            in_word, k = True, k + 1
+        else:
+            is_sep = sc in " \t\r\n;|&()"
+            _flush(end_word=is_sep)
+            if sc in " \t\r":
+                if in_word and cond_re: cond_re = False  # noqa: E701
+                in_word = False
+            elif sc == "\n":
+                in_word, cond_re, cmd_pos, after_coproc, k = False, False, (False if in_cond else True), False, k + 1
+                while sub_heredocs and k < n:
+                    delim, strip_tabs = sub_heredocs.pop(0)
+                    while k < n:
+                        nl = script.find("\n", k)
+                        body_ln = (script[k:nl] if nl >= 0 else script[k:]).rstrip("\r")
+                        k = nl + 1 if nl >= 0 else n
+                        if (body_ln.lstrip("\t") if strip_tabs else body_ln) == delim: break  # noqa: E701
+                continue
+            elif sc == "'": in_sq, in_word = True, True  # noqa: E701
+            elif sc == '"': sub_dq, in_word = True, True  # noqa: E701
+            elif sc in ";|&":
+                in_word, cond_re, cmd_pos, after_coproc = False, False, (False if in_cond else True), False
+                if not in_cond and sc == ";" and case_stack and case_stack[-1][0] == depth and case_stack[-1][1] == "body" and script[k : k + 2] in {";;", ";&"}:
+                    case_stack[-1][1], case_stack[-1][2], cmd_pos = "pat", True, False
+                    k += 2 if script[k : k + 3] == ";;&" else 1
+            elif sc == "(":
+                if not in_cond and cmd_pos and not in_word and script[k : k + 2] == "((":
+                    k = _skip_shell_arith(script, k + 2); cmd_pos, after_coproc, in_word = False, False, False; continue  # noqa: E702
+                if not in_cond and case_stack and case_stack[-1][0] == depth and case_stack[-1][1] == "pat" and case_stack[-1][2] and not in_word:
+                    case_stack[-1][2], cmd_pos = False, False
+                else: depth, cmd_pos, after_coproc = depth + 1, (False if in_cond else True), False  # noqa: E701
+                in_word = False
+            elif sc == ")":
+                in_word, cmd_pos, after_coproc = False, (False if in_cond else True), False
+                if not in_cond and case_stack and case_stack[-1][0] == depth and case_stack[-1][1] == "pat": case_stack[-1][1] = "body"  # noqa: E701
+                else: depth -= 1  # noqa: E701
+            else: in_word = True  # noqa: E701
+            k += 1
+    return script[start : k - 1 if depth == 0 else k], k
+
+
+def _skip_shell_arith(script: str, start: int, sub_cmds: list[str] | None = None) -> int:
+    k, n, depth, in_sq, in_dq = start, len(script), 0, False, False
+    while k < n:
+        c = script[k]
+        if in_sq: in_sq, k = (c != "'"), k + 1  # noqa: E701
+        elif in_dq:
+            if c == "\\" and k + 1 < n: k += 2  # noqa: E701
+            elif script[k : k + 3] == "$((": k = _skip_shell_arith(script, k + 3, sub_cmds)  # noqa: E701
+            elif script[k : k + 2] == "$(": inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds is not None and sub_cmds.append(inner)  # noqa: E701, E702
+            elif script[k : k + 2] == "${": k = _skip_shell_param_exp(script, k + 2, sub_cmds, outer_dq=True)  # noqa: E701
+            elif c == "`": inner, k = _read_shell_subst(script, k + 1, kind="`", in_dq=True); sub_cmds is not None and sub_cmds.append(inner)  # noqa: E701, E702
+            else: in_dq, k = (c != '"'), k + 1  # noqa: E701
+        elif c == "\\" and k + 1 < n: k += 2  # noqa: E701
+        elif c == "'": in_sq, k = True, k + 1  # noqa: E701
+        elif c == '"': in_dq, k = True, k + 1  # noqa: E701
+        elif script[k : k + 3] == "$((": k = _skip_shell_arith(script, k + 3, sub_cmds)  # noqa: E701
+        elif script[k : k + 2] == "$(": inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds is not None and sub_cmds.append(inner)  # noqa: E701, E702
+        elif script[k : k + 2] == "${": k = _skip_shell_param_exp(script, k + 2, sub_cmds)  # noqa: E701
+        elif c == "`": inner, k = _read_shell_subst(script, k + 1, kind="`"); sub_cmds is not None and sub_cmds.append(inner)  # noqa: E701, E702
+        elif c == "(": depth, k = depth + 1, k + 1  # noqa: E701
+        elif c == ")":
+            if depth > 0: depth, k = depth - 1, k + 1  # noqa: E701
+            elif script[k : k + 2] == "))": return k + 2  # noqa: E701
+            else: k += 1  # noqa: E701
+        else: k += 1  # noqa: E701
+    return k
+
+
+def _lex_shell_script(script: str) -> tuple[list[tuple[str, str, bool, bool]], list[str], dict[int, str]]:
+    toks, sub_cmds, heredocs, hd_bodies, n, k, pending_hd, lex_cmd_pos, skip_redir_w = [], [], [], {}, len(script), 0, None, True, False
+    def _cont(pos: int) -> int:
+        return (pos + 3 if (script[pos + 1] == "\r" and pos + 2 < n and script[pos + 2] == "\n") else pos + 2) if (script[pos] == "\\" and pos + 1 < n and script[pos + 1] in "\r\n") else pos
+    while k < n:
+        while k < n and script[k] in " \t\r": k += 1  # noqa: E701
+        if k >= n: break  # noqa: E701
+        if (nk := _cont(k)) > k: k = nk; continue  # noqa: E701, E702
+        if script[k] == "#":
+            nl = script.find("\n", k); k = nl if nl >= 0 else n; continue  # noqa: E702
+        if script[k] == "\n":
+            toks.append(("\n", "op", False, False)); k += 1; pending_hd, lex_cmd_pos, skip_redir_w = None, True, False  # noqa: E702
+            while heredocs and k < n:
+                delim, strip_tabs, delim_quoted, hd_idx = heredocs.pop(0)
+                hd_lines: list[str] = []
+                while k < n:
+                    nl = script.find("\n", k)
+                    body_ln = (script[k:nl] if nl >= 0 else script[k:]).rstrip("\r")
+                    k = nl + 1 if nl >= 0 else n
+                    if (body_ln.lstrip("\t") if strip_tabs else body_ln) == delim: break  # noqa: E701
+                    hd_lines.append(body_ln.lstrip("\t") if strip_tabs else body_ln)
+                if hd_lines:
+                    hd_body = "\n".join(hd_lines)
+                    hd_bodies[hd_idx] = hd_body
+                    if not delim_quoted:
+                        h_k, h_n = 0, len(hd_body)
+                        while h_k < h_n:
+                            if hd_body[h_k] == "\\" and h_k + 1 < h_n: h_k += 2  # noqa: E701
+                            elif hd_body[h_k : h_k + 3] == "$((": h_k = _skip_shell_arith(hd_body, h_k + 3, sub_cmds)  # noqa: E701
+                            elif hd_body[h_k : h_k + 2] == "$(": inner, h_k = _read_shell_subst(hd_body, h_k + 2, kind="$("); sub_cmds.append(inner)  # noqa: E701, E702
+                            elif hd_body[h_k] == "`": inner, h_k = _read_shell_subst(hd_body, h_k + 1, kind="`", in_dq=True); sub_cmds.append(inner)  # noqa: E701, E702
+                            else: h_k += 1  # noqa: E701
+            continue
+        ch = script[k]
+        if ch in ";|&()":
+            pending_hd = None
+            if script[k : k + 2] == "((" and (lex_cmd_pos or (toks and toks[-1][:4] == ("for", "word", False, False))):
+                k = _skip_shell_arith(script, k + 2, sub_cmds); toks.append(("((", "word", False, False)); lex_cmd_pos, skip_redir_w = False, False  # noqa: E702
+            elif ch == "&" and k + 1 < n and script[k + 1] == ">":
+                end = k + 3 if (k + 2 < n and script[k + 2] == ">") else k + 2
+                toks.append((script[k:end], "redir", False, False)); skip_redir_w = True; k = end  # noqa: E702
+            elif script[k : k + 2] in {"&&", "||", ";;", "|&"}: toks.append((script[k : k + 2], "op", False, False)); lex_cmd_pos, skip_redir_w = True, False; k += 2  # noqa: E701, E702
+            else: toks.append((ch, "op", False, False)); lex_cmd_pos, skip_redir_w = (ch in _SHELL_CMD_RESET_OPS), False; k += 1  # noqa: E701, E702
+            continue
+        if (m_red := _SHELL_REDIR_RE.match(script, k)):
+            op, k, pending_hd = m_red.group(2), m_red.end(), None
+            s = k
+            if op in {">&", "<&"} and s < n:
+                if script[s] == "-": s += 1  # noqa: E701
+                else:
+                    while s < n and script[s].isdigit(): s += 1  # noqa: E701
+                    if s > k and s < n and script[s] == "-": s += 1  # noqa: E701
+            if op in {">&", "<&"} and s > k and (s == n or script[s] in " \t\r\n;|&()<>"):
+                toks.append((m_red.group(0) + script[k:s], "redir_self", False, False)); k = s  # noqa: E702
+            else:
+                toks.append((m_red.group(0), "redir", False, False))
+                skip_redir_w = True
+                if op in {"<<", "<<-"}: pending_hd = (op == "<<-", len(toks) - 1)  # noqa: E701
+            continue
+        buf, eq_assign, quoted, br_d, br_ok, br_closed = [], None, False, 0, False, False
+        while k < n and (br_d > 0 or script[k] not in " \t\r\n;|&()<>"):
+            c = script[k]
+            if c == "'":
+                quoted, eq_assign, k = True, (False if (eq_assign is None and br_d == 0) else eq_assign), k + 1
+                if br_d > 0: br_ok = True  # noqa: E701
+                while k < n and script[k] != "'": buf.append(script[k]); k += 1  # noqa: E701, E702
+                k += int(k < n)
+            elif c == '"':
+                quoted, eq_assign, k = True, (False if (eq_assign is None and br_d == 0) else eq_assign), k + 1
+                if br_d > 0: br_ok = True  # noqa: E701
+                while k < n and script[k] != '"':
+                    if (nk := _cont(k)) > k: k = nk  # noqa: E701
+                    elif script[k] == "\\" and k + 1 < n and script[k + 1] in {'"', "\\", "$", "`"}: buf.append(script[k + 1]); k += 2  # noqa: E701, E702
+                    elif script[k : k + 3] == "$((": end_a = _skip_shell_arith(script, k + 3, sub_cmds); buf.append(script[k:end_a]); k = end_a  # noqa: E701, E702
+                    elif script[k : k + 2] == "$(": inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds.append(inner); buf.append(f"$({inner})")  # noqa: E701, E702
+                    elif script[k : k + 2] == "${": end_p = _skip_shell_param_exp(script, k + 2, sub_cmds, outer_dq=True); buf.append(script[k:end_p]); k = end_p  # noqa: E701, E702
+                    elif script[k] == "`": inner, k = _read_shell_subst(script, k + 1, kind="`", in_dq=True); sub_cmds.append(inner); buf.append(f"`{inner}`")  # noqa: E701, E702
+                    else: buf.append(script[k]); k += 1  # noqa: E701, E702
+                k += int(k < n)
+            elif c == "\\":
+                if (nk := _cont(k)) > k: k = nk  # noqa: E701
+                else:
+                    quoted, eq_assign = True, (False if (eq_assign is None and br_d == 0) else eq_assign)
+                    if br_d > 0: br_ok = True  # noqa: E701
+                    buf.append(script[k + 1] if k + 1 < n else "\\"); k += 2 if k + 1 < n else 1  # noqa: E702
+            elif script[k : k + 3] == "$((":
+                end_a = _skip_shell_arith(script, k + 3, sub_cmds); buf.append(script[k:end_a]); k = end_a  # noqa: E702
+                if br_d > 0: br_ok = True  # noqa: E701
+            elif script[k : k + 2] == "$(":
+                inner, k = _read_shell_subst(script, k + 2, kind="$("); sub_cmds.append(inner); buf.append(f"$({inner})")  # noqa: E702
+                if br_d > 0: br_ok = True  # noqa: E701
+            elif script[k : k + 2] == "${":
+                end_p = _skip_shell_param_exp(script, k + 2, sub_cmds); buf.append(script[k:end_p]); k = end_p  # noqa: E702
+                if br_d > 0: br_ok = True  # noqa: E701
+            elif c == "`":
+                inner, k = _read_shell_subst(script, k + 1, kind="`"); sub_cmds.append(inner); buf.append(f"`{inner}`")  # noqa: E702
+                if br_d > 0: br_ok = True  # noqa: E701
+            else:
+                if eq_assign is None and c == "[" and not br_closed and (br_d > 0 or (lex_cmd_pos and not skip_redir_w and bool(_SHELL_ENV_ASSIGN_RE.fullmatch("".join(buf))))):
+                    if br_d > 0: br_ok, br_d = True, br_d + 1  # noqa: E701
+                    else:
+                        sk, sd, s_sq, s_dq = k + 1, 1, False, False
+                        while sk < n and sd > 0:
+                            sc2 = script[sk]
+                            if s_sq: s_sq, sk = (sc2 != "'"), sk + 1  # noqa: E701
+                            elif (nsk := _cont(sk)) > sk: sk = nsk  # noqa: E701
+                            elif sc2 == "\\" and sk + 1 < n: sk += 2  # noqa: E701
+                            elif s_dq:
+                                if script[sk : sk + 2] == "$(": _, sk = _read_shell_subst(script, sk + 2, kind="$(")  # noqa: E701
+                                elif script[sk : sk + 2] == "${": sk = _skip_shell_param_exp(script, sk + 2, outer_dq=True)  # noqa: E701
+                                elif sc2 == "`": _, sk = _read_shell_subst(script, sk + 1, kind="`", in_dq=True)  # noqa: E701
+                                else: s_dq, sk = (sc2 != '"'), sk + 1  # noqa: E701
+                            elif sc2 == "'": s_sq, sk = True, sk + 1  # noqa: E701
+                            elif sc2 == '"': s_dq, sk = True, sk + 1  # noqa: E701
+                            elif script[sk : sk + 2] == "$(": _, sk = _read_shell_subst(script, sk + 2, kind="$(")  # noqa: E701
+                            elif script[sk : sk + 2] == "${": sk = _skip_shell_param_exp(script, sk + 2)  # noqa: E701
+                            elif sc2 == "`": _, sk = _read_shell_subst(script, sk + 1, kind="`")  # noqa: E701
+                            elif sc2 == "[": sd, sk = sd + 1, sk + 1  # noqa: E701
+                            elif sc2 == "]": sd, sk = sd - 1, sk + 1  # noqa: E701
+                            elif sc2 in ";\n": break  # noqa: E701
+                            else: sk += 1  # noqa: E701
+                        if sd == 0 and sk > k + 2:
+                            while sk < n and (nsk := _cont(sk)) > sk: sk = nsk  # noqa: E701
+                            if sk < n and script[sk] == "+":
+                                sk += 1
+                                while sk < n and (nsk := _cont(sk)) > sk: sk = nsk  # noqa: E701
+                            if sk < n and script[sk] == "=": br_d = 1  # noqa: E701
+                elif eq_assign is None and c == "]" and br_d > 0:
+                    br_d -= 1
+                    if br_d == 0: br_closed = br_ok  # noqa: E701
+                    else: br_ok = True  # noqa: E701
+                elif eq_assign is None and br_d > 0:
+                    br_ok = True
+                elif c == "=" and eq_assign is None and br_d == 0:
+                    eq_assign = br_closed or bool(_SHELL_ASSIGN_LHS_RE.fullmatch("".join(buf)))
+                elif eq_assign is None and br_closed and c != "+":
+                    br_closed = False
+                buf.append(c); k += 1  # noqa: E702
+        word = "".join(buf)
+        toks.append((word, "word", bool(eq_assign), quoted))
+        if skip_redir_w: skip_redir_w = False  # noqa: E701
+        elif lex_cmd_pos and not eq_assign and (quoted or word not in _SHELL_CMD_KEYWORDS): lex_cmd_pos = False  # noqa: E701
+        if pending_hd is not None: heredocs.append((word, pending_hd[0], quoted, pending_hd[1])); pending_hd = None  # noqa: E701, E702
+    return toks, sub_cmds, hd_bodies
+
+
+def _extract_gh_workflow_run_targets(run_text: str, _depth: int = 0) -> set[str]:
+    if _depth >= 8: return set()  # noqa: E701
+    val_flags, targets = {"-f", "--raw-field", "-F", "--field", "-r", "--ref", "-R", "--repo"}, set()
+    toks, sub_cmds, hd_bodies = _lex_shell_script(run_text)
+    [targets.update(_extract_gh_workflow_run_targets(sub, _depth + 1)) for sub in sub_cmds]
+    stdin_fds: dict[str, str | None] = {"0": None}
+    pipe_fds: set[str] = {"1"}
+    def _skip_redirs(pos: int, *, track_stdin: bool = False) -> int:
+        while pos < len(toks) and toks[pos][1] in {"redir", "redir_self"}:
+            rtk, rk = toks[pos][0], toks[pos][1]
+            if track_stdin:
+                if rtk in {"&>", "&>>"}: pipe_fds.discard("1"); pipe_fds.discard("2")  # noqa: E701, E702
+                elif (mr := _SHELL_REDIR_RE.match(rtk)):
+                    lhs_fd, rop, tail = (mr.group(1) or ("0" if mr.group(2).startswith("<") else "1")), mr.group(2), rtk[mr.end() :]
+                    if rop in {"<<", "<<-"}: stdin_fds[lhs_fd] = hd_bodies.get(pos)  # noqa: E701
+                    elif rop == "<<<" and pos + 1 < len(toks) and toks[pos + 1][1] == "word": stdin_fds[lhs_fd] = toks[pos + 1][0]  # noqa: E701
+                    elif rop in {"<", "<>"}: stdin_fds[lhs_fd] = None  # noqa: E701
+                    if rop in {">", ">>", ">|", "<>"}: pipe_fds.discard(lhs_fd)  # noqa: E701
+                    elif rop in {">&", "<&"}:
+                        tgt = tail if rk == "redir_self" else (toks[pos + 1][0] if (pos + 1 < len(toks) and toks[pos + 1][1] == "word") else "")
+                        mv = tgt.endswith("-") and tgt[:-1].isdigit()
+                        src_fd = tgt[:-1] if mv else (tgt if tgt.isdigit() else "")
+                        if src_fd and src_fd in pipe_fds: pipe_fds.add(lhs_fd)  # noqa: E701
+                        else: pipe_fds.discard(lhs_fd)  # noqa: E701
+                        stdin_fds[lhs_fd] = stdin_fds.get(src_fd) if src_fd else None
+                        if mv: pipe_fds.discard(src_fd); stdin_fds.pop(src_fd, None)  # noqa: E701, E702
+            pos += 1 if rk == "redir_self" else (2 if (pos + 1 < len(toks) and toks[pos + 1][1] == "word") else 1)
+        return pos
+    def _consume_opt_arg(pos: int, *, track_stdin: bool = False) -> tuple[str | None, int]:
+        aj = _skip_redirs(pos, track_stdin=track_stdin)
+        return (toks[aj][0], aj + 1) if (aj < len(toks) and toks[aj][1] == "word") else (None, aj)
+    def _splice_env_split(start: int, end: int, raw_s: str) -> None:
+        nonlocal hd_bodies, group_trailing_stdin
+        rep = [(t, "word", e, q) for t, knd, e, q in _lex_shell_script(raw_s)[0] if not (knd == "op" and t == "\n")]
+        delta = len(rep) - (end - start)
+        toks[start:end] = rep
+        if delta and hd_bodies: hd_bodies = {(hk + delta if hk >= end else hk): hv for hk, hv in hd_bodies.items() if not (start <= hk < end)}  # noqa: E701
+        if delta and group_trailing_stdin: group_trailing_stdin = {(gk + delta if gk >= end else gk): gv for gk, gv in group_trailing_stdin.items() if not (start <= gk < end)}  # noqa: E701
+    def _scan_group_stdin(start_pos: int) -> tuple[bool, str | None]:
+        tmp_in: dict[str, str | None] = {}
+        has_in, rp = False, start_pos
+        while rp < len(toks) and toks[rp][1] in {"redir", "redir_self"}:
+            rtk, rk = toks[rp][0], toks[rp][1]
+            if (mr := _SHELL_REDIR_RE.match(rtk)):
+                lfd, rop, tail = (mr.group(1) or ("0" if mr.group(2).startswith("<") else "1")), mr.group(2), rtk[mr.end() :]
+                if rop in {"<<", "<<-"}: tmp_in[lfd] = hd_bodies.get(rp); has_in = has_in or lfd == "0"  # noqa: E701, E702
+                elif rop == "<<<" and rp + 1 < len(toks) and toks[rp + 1][1] == "word": tmp_in[lfd] = toks[rp + 1][0]; has_in = has_in or lfd == "0"  # noqa: E701, E702
+                elif rop in {"<", "<>"}: tmp_in[lfd] = None; has_in = has_in or lfd == "0"  # noqa: E701, E702
+                elif rop in {">&", "<&"}:
+                    tgt = tail if rk == "redir_self" else (toks[rp + 1][0] if (rp + 1 < len(toks) and toks[rp + 1][1] == "word") else "")
+                    mv = tgt.endswith("-") and tgt[:-1].isdigit()
+                    sfd = tgt[:-1] if mv else (tgt if tgt.isdigit() else "")
+                    tmp_in[lfd] = tmp_in.get(sfd) if sfd else None
+                    if lfd == "0": has_in = True  # noqa: E701
+                    if mv: tmp_in.pop(sfd, None)  # noqa: E701
+            rp += 1 if rk == "redir_self" else (2 if (rp + 1 < len(toks) and toks[rp + 1][1] == "word") else 1)
+        return has_in, tmp_in.get("0")
+    group_trailing_stdin: dict[int, str | None] = {}
+    g_stk: list[tuple[str, int]] = []
+    g_cpos, gi = True, 0
+    while gi < len(toks):
+        gtk, gkind, _, gq = toks[gi]
+        if gkind == "op":
+            if gtk == "(" and g_cpos: g_stk.append(("(", gi)); g_cpos = True  # noqa: E701, E702
+            elif gtk == ")":
+                if g_stk and g_stk[-1][0] == "(":
+                    _, op_i = g_stk.pop()
+                    has_in, g_val = _scan_group_stdin(gi + 1)
+                    if has_in: group_trailing_stdin[op_i] = g_val  # noqa: E701
+                g_cpos = True
+            else: g_cpos = gtk in _SHELL_CMD_RESET_OPS  # noqa: E701
+            gi += 1; continue  # noqa: E702
+        if gkind in {"redir", "redir_self"}: gi += 1 if gkind == "redir_self" else (2 if (gi + 1 < len(toks) and toks[gi + 1][1] == "word") else 1); continue  # noqa: E701, E702
+        if not gq and gtk == "case" and g_cpos: g_stk.append(("case", -1)); g_cpos = False  # noqa: E701, E702
+        elif not gq and gtk == "esac" and g_stk and g_stk[-1][0] == "case": g_stk.pop(); g_cpos = False  # noqa: E701, E702
+        elif not gq and gtk == "{" and g_cpos: g_stk.append(("{", gi)); g_cpos = True  # noqa: E701, E702
+        elif not gq and gtk == "}" and g_stk and g_stk[-1][0] == "{":
+            _, op_i = g_stk.pop()
+            has_in, g_val = _scan_group_stdin(gi + 1)
+            if has_in: group_trailing_stdin[op_i] = g_val  # noqa: E701
+            g_cpos = False
+        elif g_cpos and (gq or gtk not in _SHELL_CMD_KEYWORDS): g_cpos = False  # noqa: E701
+        gi += 1
+    i, cmd_pos, pipe_stdin, next_pipe_stdin, awaiting_pipe_cmd, group_outs, group_ins = 0, True, None, None, False, [], []
+    while i < len(toks):
+        tk, kind, is_env, quoted = toks[i]
+        if kind == "op":
+            if tk == "\n" and awaiting_pipe_cmd: cmd_pos, i = True, i + 1; continue  # noqa: E701, E702
+            if tk == "(":
+                if not awaiting_pipe_cmd: pipe_stdin, stdin_fds["0"] = (group_ins[-1] if group_ins else None), (group_ins[-1] if group_ins else None)  # noqa: E701
+                if i in group_trailing_stdin: pipe_stdin, stdin_fds["0"] = group_trailing_stdin[i], group_trailing_stdin[i]  # noqa: E701
+                group_outs.append([]); group_ins.append(stdin_fds.get("0"))  # noqa: E702
+                next_pipe_stdin = None
+                pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
+                cmd_pos, i = True, i + 1; continue  # noqa: E702
+            if tk == ")":
+                g_out = group_outs.pop() if group_outs else []
+                if group_ins: group_ins.pop()  # noqa: E701
+                awaiting_pipe_cmd, pipe_stdin = False, (group_ins[-1] if group_ins else None)
+                stdin_fds.clear(); stdin_fds["0"] = pipe_stdin  # noqa: E702
+                pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
+                i = _skip_redirs(i + 1, track_stdin=True)
+                next_pipe_stdin = "\n".join(g_out) if (g_out and "1" in pipe_fds) else None
+                if group_outs and next_pipe_stdin: group_outs[-1].append(next_pipe_stdin)  # noqa: E701
+                cmd_pos = True; continue  # noqa: E702
+            awaiting_pipe_cmd = tk in {"|", "|&"}
+            if awaiting_pipe_cmd and group_outs and group_outs[-1] and next_pipe_stdin == group_outs[-1][-1]: group_outs[-1].pop()  # noqa: E701
+            pipe_stdin = (next_pipe_stdin if "1" in pipe_fds else None) if awaiting_pipe_cmd else (group_ins[-1] if group_ins else None)
+            next_pipe_stdin = None
+            stdin_fds.clear(); stdin_fds["0"] = pipe_stdin  # noqa: E702
+            pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
+            cmd_pos, i = (tk in _SHELL_CMD_RESET_OPS), i + 1; continue  # noqa: E702
+        if kind in {"redir", "redir_self"}: i = _skip_redirs(i, track_stdin=True); continue  # noqa: E701, E702
+        if not quoted and tk == "}" and group_outs:
+            g_out = group_outs.pop()
+            if group_ins: group_ins.pop()  # noqa: E701
+            awaiting_pipe_cmd, pipe_stdin = False, (group_ins[-1] if group_ins else None)
+            stdin_fds.clear(); stdin_fds["0"] = pipe_stdin  # noqa: E702
+            pipe_fds.clear(); pipe_fds.add("1")  # noqa: E702
+            i = _skip_redirs(i + 1, track_stdin=True)
+            next_pipe_stdin = "\n".join(g_out) if (g_out and "1" in pipe_fds) else None
+            if group_outs and next_pipe_stdin: group_outs[-1].append(next_pipe_stdin)  # noqa: E701
+            cmd_pos = False; continue  # noqa: E702
+        if not cmd_pos or (not quoted and tk in _SHELL_CMD_KEYWORDS):
+            if not quoted and tk == "{":
+                if i in group_trailing_stdin: pipe_stdin, stdin_fds["0"] = group_trailing_stdin[i], group_trailing_stdin[i]  # noqa: E701
+                group_outs.append([]); group_ins.append(stdin_fds.get("0"))  # noqa: E702
+            i += 1; continue  # noqa: E702
+        awaiting_pipe_cmd = False
+        if not quoted and tk in {"function", "coproc"}:
             i += 1
+            if tk == "function" and i < len(toks) and toks[i][1] == "word":
+                i += 1
+                if i + 1 < len(toks) and toks[i][:2] == ("(", "op") and toks[i + 1][:2] == (")", "op"): i += 2  # noqa: E701
+            elif tk == "coproc" and i + 1 < len(toks) and toks[i][1] == "word" and (toks[i + 1][:2] == ("(", "op") or (toks[i + 1][1] == "word" and not toks[i + 1][3] and toks[i + 1][0] in {"{", "if", "while", "until", "for", "case", "select", "[["})): i += 1  # noqa: E701
+            continue
+        if is_env:
+            if tk.endswith("=") and i + 1 < len(toks) and toks[i + 1][:2] == ("(", "op"):
+                i, depth = i + 2, 1
+                while i < len(toks) and depth > 0:
+                    if toks[i][:2] == ("(", "op"): depth += 1  # noqa: E701
+                    elif toks[i][:2] == (")", "op"): depth -= 1  # noqa: E701
+                    i += 1
+                continue
+            i += 1; continue  # noqa: E702
+        wname = tk if tk in {"exec", "builtin", "eval"} else (tk.rsplit("/", 1)[-1] if "/" in tk else tk)
+        if tk == "builtin":
+            j = _skip_redirs(i + 1)
+            if j < len(toks) and toks[j][:2] == ("--", "word"): j = _skip_redirs(j + 1)  # noqa: E701
+            cmd_pos, i = (j < len(toks) and toks[j][1] == "word" and toks[j][0] in {"builtin", "command", "exec", "eval"}), j; continue  # noqa: E702
+        if tk == "eval":
+            j, ev_args, end_opt = i + 1, [], False
+            while j < len(toks) and toks[j][1] != "op":
+                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j); continue  # noqa: E701, E702
+                if not ev_args and not end_opt and toks[j][0] == "--": end_opt = True; j += 1; continue  # noqa: E701, E702
+                ev_args.append(toks[j][0]); j += 1  # noqa: E702
+            if ev_args: targets.update(_extract_gh_workflow_run_targets(" ".join(ev_args), _depth + 1))  # noqa: E701
+            cmd_pos, i = False, j; continue  # noqa: E702
+        if wname in {"echo", "printf", "cat"}:
+            j, p_args, p_flags = i + 1, [], (wname == "echo")
+            while j < len(toks) and toks[j][1] != "op":
+                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j, track_stdin=True); continue  # noqa: E701, E702
+                wtk = toks[j][0]
+                if p_flags and wtk.startswith("-") and len(wtk) > 1 and set(wtk[1:]) <= {"n", "e", "E"}: j += 1; continue  # noqa: E701, E702
+                if wname == "printf" and not p_args and wtk == "--": j += 1; continue  # noqa: E701, E702
+                p_flags = False; p_args.append(wtk); j += 1  # noqa: E702
+            if "1" in pipe_fds:
+                if wname == "echo": next_pipe_stdin = " ".join(p_args)  # noqa: E701
+                elif wname == "printf" and p_args:
+                    fmt, fargs = p_args[0].replace("\\n", "\n"), p_args[1:]
+                    if not fargs: next_pipe_stdin = fmt  # noqa: E701
+                    elif "%s" in fmt:
+                        parts, out_p, ai = fmt.split("%s"), [], 0
+                        while ai < len(fargs):
+                            out_p.append(parts[0])
+                            for p_seg in parts[1:]:
+                                out_p.append((fargs[ai] if ai < len(fargs) else "") + p_seg)
+                                ai += 1
+                        next_pipe_stdin = "".join(out_p)
+                    else: next_pipe_stdin = fmt  # noqa: E701
+                elif wname == "cat" and (not p_args or p_args == ["-"]): next_pipe_stdin = stdin_fds.get("0")  # noqa: E701
+                if group_outs and next_pipe_stdin: group_outs[-1].append(next_pipe_stdin)  # noqa: E701
+            cmd_pos, i = False, j; continue  # noqa: E702
+        if wname in {"sh", "bash", "zsh", "dash", "ksh"}:
+            j, saw_c, saw_s, sh_abort = i + 1, False, False, False
+            while j < len(toks) and toks[j][1] != "op":
+                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j, track_stdin=True); continue  # noqa: E701, E702
+                wtk = toks[j][0]
+                if wtk in {"--", "-"}: j += 1; break  # noqa: E701, E702
+                if wtk in {"--help", "--version"}: sh_abort = True; j += 1; break  # noqa: E701, E702
+                if wtk in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}:
+                    oval, j = _consume_opt_arg(j + 1, track_stdin=True)
+                    if wtk == "-o" and oval == "noexec": sh_abort = True  # noqa: E701
+                elif wtk.startswith("-") and not wtk.startswith("--") and len(wtk) > 1:
+                    if "c" in wtk[1:]: saw_c = True  # noqa: E701
+                    if "s" in wtk[1:]: saw_s = True  # noqa: E701
+                    if "n" in wtk[1:]: sh_abort = True  # noqa: E701
+                    oval, j = _consume_opt_arg(j + 1, track_stdin=True) if wtk[-1] in {"o", "O"} else (None, j + 1)
+                    if wtk[-1] == "o" and oval == "noexec": sh_abort = True  # noqa: E701
+                elif wtk.startswith("+") and len(wtk) > 1: j += 1  # noqa: E701
+                elif wtk.startswith("--"): j += 1  # noqa: E701
+                else: break  # noqa: E701
+            j = _skip_redirs(j, track_stdin=True)
+            pos_arg = toks[j][0] if (j < len(toks) and toks[j][1] == "word") else None
+            ej = j + int(pos_arg is not None)
+            while ej < len(toks) and toks[ej][1] != "op":
+                if toks[ej][1] in {"redir", "redir_self"}: ej = _skip_redirs(ej, track_stdin=True)  # noqa: E701
+                else: ej += 1  # noqa: E701
+            if not sh_abort and saw_c and pos_arg is not None: targets.update(_extract_gh_workflow_run_targets(pos_arg, _depth + 1))  # noqa: E701
+            elif not sh_abort and not saw_c:
+                sh_fd = "0" if (saw_s or pos_arg is None or pos_arg == "/dev/stdin") else (pos_arg.rsplit("/", 1)[-1] if pos_arg.startswith(("/dev/fd/", "/proc/self/fd/")) and pos_arg.rsplit("/", 1)[-1].isdigit() else None)
+                if sh_fd is not None and (sh_src := stdin_fds.get(sh_fd)): targets.update(_extract_gh_workflow_run_targets(sh_src, _depth + 1))  # noqa: E701
+            cmd_pos, i = False, ej; continue  # noqa: E702
+        if wname in _SHELL_WRAPPER_FLAGS and (wname != "exec" or tk == wname):
+            w_val, w_abort = _SHELL_WRAPPER_FLAGS[wname]
+            s_val, s_abort = {f[1] for f in w_val if len(f) == 2 and f[0] == "-"}, {f[1] for f in w_abort if len(f) == 2 and f[0] == "-"}
+            j, aborted, split_used, flock_fd, flock_c_opt, flock_nf, flock_cl = i + 1, False, False, False, False, False, False
+            while j < len(toks) and toks[j][1] != "op":
+                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j, track_stdin=True); continue  # noqa: E701, E702
+                wtk, _, wenv, _ = toks[j]
+                if wtk == "--": j += 1; break  # noqa: E701, E702
+                if wtk.startswith("--"):
+                    if wtk in w_abort: aborted, j = True, j + 1; break  # noqa: E701, E702
+                    if wname == "flock":
+                        if wtk == "--no-fork": flock_nf, j = True, j + 1; continue  # noqa: E701, E702
+                        if wtk == "--close": flock_cl, j = True, j + 1; continue  # noqa: E701, E702
+                        if wtk == "--fd" or wtk.startswith("--fd="):
+                            flock_fd = True
+                            if wtk == "--fd":
+                                fd_v, j = _consume_opt_arg(j + 1, track_stdin=True)
+                                if fd_v is None: aborted = True; break  # noqa: E701, E702
+                            else: j += 1  # noqa: E701
+                            continue
+                        if wtk == "--command": flock_c_opt, j = True, j + 1; continue  # noqa: E701, E702
+                        if wtk.startswith("--command="): aborted, j = True, j + 1; break  # noqa: E701, E702
+                    if wname == "env" and not split_used and (wtk == "--split-string" or wtk.startswith("--split-string=")):
+                        raw_s, end_j = _consume_opt_arg(j + 1, track_stdin=True) if wtk == "--split-string" else (wtk[15:], j + 1)
+                        if raw_s is not None: _splice_env_split(j, end_j, raw_s); split_used = True; continue  # noqa: E701, E702
+                    _, j = _consume_opt_arg(j + 1, track_stdin=True) if wtk in w_val else (None, j + 1); continue  # noqa: E702
+                if wtk.startswith("-") and len(wtk) > 1:
+                    needs_arg, split_now = False, False
+                    for ci, ch in enumerate(wtk[1:]):
+                        if ch in s_abort: aborted = True; break  # noqa: E701, E702
+                        if wname == "flock" and ch == "F": flock_nf = True  # noqa: E701
+                        if wname == "flock" and ch == "o": flock_cl = True  # noqa: E701
+                        if wname == "flock" and ch == "c": flock_c_opt = True; continue  # noqa: E701, E702
+                        if ch in s_val:
+                            if wname == "env" and ch == "S" and not split_used:
+                                raw_s, end_j = (wtk[ci + 2 :], j + 1) if ci + 2 < len(wtk) else _consume_opt_arg(j + 1, track_stdin=True)
+                                if raw_s is not None: _splice_env_split(j, end_j, raw_s); split_used = split_now = True; break  # noqa: E701, E702
+                            needs_arg = (ci + 2 == len(wtk)); break  # noqa: E702
+                    if aborted: j += 1; break  # noqa: E701, E702
+                    if split_now: continue  # noqa: E701
+                    _, j = _consume_opt_arg(j + 1, track_stdin=True) if needs_arg else (None, j + 1); continue  # noqa: E702
+                if (wname == "env" and wtk == "-") or (wname in {"env", "sudo"} and (wenv or ("=" in wtk and bool(_SHELL_ENV_ASSIGN_RE.fullmatch(wtk.split("=", 1)[0]))))): j += 1  # noqa: E701
+                else: break  # noqa: E701
+            if wname == "flock" and flock_nf and flock_cl: aborted = True  # noqa: E701
+            if not aborted and wname == "flock" and flock_c_opt:
+                fc, pj = _consume_opt_arg(j, track_stdin=True)
+                pj2 = _skip_redirs(pj, track_stdin=True)
+                if flock_fd and fc is not None and (pj2 >= len(toks) or toks[pj2][1] != "word"): targets.update(_extract_gh_workflow_run_targets(fc, _depth + 1))  # noqa: E701
+                cmd_pos, i = False, pj; continue  # noqa: E702
+            if not aborted and (wname in {"timeout", "taskset"} or (wname == "flock" and not flock_fd)) and (j := _skip_redirs(j, track_stdin=True)) < len(toks) and toks[j][1] == "word": j += 1  # noqa: E701
+            if not aborted and wname == "flock" and not flock_fd and (j := _skip_redirs(j, track_stdin=True)) < len(toks) and toks[j][:2] in {("-c", "word"), ("--command", "word")}:
+                fc, j = _consume_opt_arg(j + 1, track_stdin=True)
+                pj = _skip_redirs(j, track_stdin=True)
+                if fc is not None and (pj >= len(toks) or toks[pj][1] != "word"): targets.update(_extract_gh_workflow_run_targets(fc, _depth + 1))  # noqa: E701
+                cmd_pos, i = False, j; continue  # noqa: E702
+            cmd_pos, i = (not aborted), j; continue  # noqa: E702
+        if (tk == "gh" or tk.endswith("/gh")) and (w1 := _skip_redirs(i + 1)) < len(toks) and toks[w1][:2] == ("workflow", "word") and (w2 := _skip_redirs(w1 + 1)) < len(toks) and toks[w2][:2] == ("run", "word"):
+            j = w2 + 1
+            while j < len(toks) and toks[j][1] != "op":
+                if toks[j][1] in {"redir", "redir_self"}: j = _skip_redirs(j); continue  # noqa: E701, E702
+                ftk = toks[j][0]
+                if ftk == "--": j += 1; break  # noqa: E701, E702
+                if ftk in val_flags: _, j = _consume_opt_arg(j + 1)  # noqa: E701
+                elif ftk.startswith("-"): j += 1  # noqa: E701
+                else: break  # noqa: E701
+            if (j := _skip_redirs(j)) < len(toks) and toks[j][1] == "word": targets.add(toks[j][0]); j += 1  # noqa: E701, E702
+            cmd_pos, i = False, j; continue  # noqa: E702
+        cmd_pos, i = False, i + 1
     return targets
+
+
+def _yaml12_safe_load(yaml_mod: Any, text: str) -> Any:
+    base = _no_date_loader_cls(getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader))
+    if (loader := _YAML12_LOADERS.get(base)) is None:
+        class _Yaml12Loader(base):
+            def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+                seen: set[tuple[type[Any], Any]] = set()
+                for k_node, _ in node.value:
+                    key = self.construct_object(k_node, deep=deep)
+                    try: tag = (type(key), key); dup = tag in seen  # noqa: E701, E702
+                    except TypeError as exc: raise yaml_mod.constructor.ConstructorError(None, None, "unhashable key", k_node.start_mark) from exc  # noqa: E701
+                    if dup: raise yaml_mod.constructor.ConstructorError(None, None, f"duplicate key {key!r}", k_node.start_mark)  # noqa: E701
+                    seen.add(tag)
+                return super().construct_mapping(node, deep=deep)
+        res = {ch: [(tag, rx) for tag, rx in ents if tag != "tag:yaml.org,2002:bool"] for ch, ents in base.yaml_implicit_resolvers.items()}
+        for ch in ("t", "T", "f", "F"): res.setdefault(ch, []).append(("tag:yaml.org,2002:bool", _YAML12_BOOL_RE))  # noqa: E701
+        _Yaml12Loader.yaml_implicit_resolvers = res
+        loader = _YAML12_LOADERS[base] = _Yaml12Loader
+    return yaml_mod.load(text, Loader=loader)
+
+
+_GHA_DEC_NUM_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+_GHA_HEX_NUM_RE = re.compile(r"0x[0-9a-fA-F]+")
+_GHA_OCT_NUM_RE = re.compile(r"0o[0-7]+")
+_GHA_STR_RE = re.compile(r"'(?:[^']|'')*'")
+_GHA_LITERAL_WORDS = frozenset({"true", "false", "null", "NaN", "Infinity"})
+_GHA_FN_ARITY: dict[str, tuple[int, int]] = {"case": (3, 255), "contains": (2, 2), "endswith": (2, 2), "format": (1, 255), "join": (1, 2), "startswith": (2, 2), "tojson": (1, 1), "fromjson": (1, 1)}
+_GHA_INPUT_DEFAULT_CONTEXTS = frozenset({"github", "inputs", "vars"})
+_GHA_CALLER_WITH_CONTEXTS = frozenset({"github", "inputs", "vars", "needs", "strategy", "matrix"})
+_GHA_OUTPUT_VALUE_CONTEXTS = frozenset({"github", "inputs", "vars", "jobs"})
+
+
+def _is_gha_number(tok: str) -> bool:
+    if tok == "-Infinity" or _GHA_DEC_NUM_RE.fullmatch(tok): return True  # noqa: E701
+    if _GHA_HEX_NUM_RE.fullmatch(tok): return int(tok[2:], 16) <= 0xFFFFFFFF  # noqa: E701
+    return bool(_GHA_OCT_NUM_RE.fullmatch(tok)) and int(tok[2:], 8) <= 0xFFFFFFFF
+
+
+def _valid_gha_expr_body(body: str, *, allowed_contexts: frozenset[str] = _GHA_INPUT_DEFAULT_CONTEXTS) -> bool:
+    if len(body) > 21000: return False  # noqa: E701
+    toks: list[tuple[str, str]] = []
+    pos, n = 0, len(body)
+    while pos < n:
+        while pos < n and body[pos].isspace(): pos += 1  # noqa: E701
+        if pos >= n: break  # noqa: E701
+        ch = body[pos]
+        expect_num_dot = not toks or toks[-1][0] in {"op", "not"} or toks[-1][1] in {"(", "[", ","}
+        if ch == "'":
+            if not (m := _GHA_STR_RE.match(body, pos)): return False  # noqa: E701
+            toks.append(("lit", m.group(0))); pos = m.end()  # noqa: E702
+        elif ch in "()[].,*" and not (ch == "." and expect_num_dot):
+            toks.append(("sym", ch)); pos += 1  # noqa: E702
+        elif ch in "!><=&|":
+            if body[pos : pos + 2] in {"==", "!=", "<=", ">=", "&&", "||"}: toks.append(("op", body[pos : pos + 2])); pos += 2  # noqa: E701, E702
+            elif ch == "!": toks.append(("not", "!")); pos += 1  # noqa: E701, E702
+            elif ch in "<>": toks.append(("op", ch)); pos += 1  # noqa: E701, E702
+            else: return False  # noqa: E701
+        elif ch in "+-0123456789" or (ch == "." and expect_num_dot):
+            end = pos + 1
+            while end < n and body[end] not in "()[],!><=&|" and not body[end].isspace(): end += 1  # noqa: E701
+            num = body[pos:end]
+            if not _is_gha_number(num): return False  # noqa: E701
+            toks.append(("lit", num)); pos = end  # noqa: E702
+        else:
+            end = pos + 1
+            while end < n and body[end] not in "()[],.!><=&|" and not body[end].isspace(): end += 1  # noqa: E701
+            w = body[pos:end]
+            if not _GHA_CALL_ID_RE.fullmatch(w): return False  # noqa: E701
+            toks.append(("word", w)); pos = end  # noqa: E702
+    if not toks: return False  # noqa: E701
+    idx, nt = 0, len(toks)
+    def _parse_expr(depth: int) -> bool:
+        nonlocal idx
+        if depth > 50 or not _parse_unary(depth): return False  # noqa: E701
+        while idx < nt and toks[idx][0] == "op":
+            idx += 1
+            if not _parse_unary(depth): return False  # noqa: E701
+        return True
+    def _parse_unary(depth: int) -> bool:
+        nonlocal idx
+        while idx < nt and toks[idx][0] == "not": idx += 1  # noqa: E701
+        return _parse_postfix(depth)
+    def _parse_postfix(depth: int) -> bool:
+        nonlocal idx
+        if idx >= nt: return False  # noqa: E701
+        knd, val = toks[idx]
+        if knd == "lit" or (knd == "word" and val in _GHA_LITERAL_WORDS):
+            idx += 1; return True  # noqa: E702
+        if knd == "sym" and val == "(":
+            idx += 1
+            if not _parse_expr(depth + 1) or idx >= nt or toks[idx] != ("sym", ")"): return False  # noqa: E701
+            idx += 1
+        elif knd == "word":
+            idx += 1
+            if idx < nt and toks[idx] == ("sym", "("):
+                fn = val.lower()
+                if fn not in _GHA_FN_ARITY: return False  # noqa: E701
+                idx += 1
+                argc = 0
+                if idx < nt and toks[idx] != ("sym", ")"):
+                    if not _parse_expr(depth + 1): return False  # noqa: E701
+                    argc = 1
+                    while idx < nt and toks[idx] == ("sym", ","):
+                        idx += 1
+                        if not _parse_expr(depth + 1): return False  # noqa: E701
+                        argc += 1
+                lo, hi = _GHA_FN_ARITY[fn]
+                if idx >= nt or toks[idx] != ("sym", ")") or not (lo <= argc <= hi) or (fn == "case" and argc % 2 == 0): return False  # noqa: E701
+                idx += 1
+            elif val.lower() not in allowed_contexts: return False  # noqa: E701
+        else: return False  # noqa: E701
+        while idx < nt and toks[idx][0] == "sym" and toks[idx][1] in {".", "["}:
+            if toks[idx][1] == ".":
+                idx += 1
+                if idx >= nt or not (toks[idx][0] == "word" or toks[idx] == ("sym", "*")): return False  # noqa: E701
+                idx += 1
+            else:
+                if depth >= 50: return False  # noqa: E701
+                idx += 1
+                if idx < nt and toks[idx] == ("sym", "*"): idx += 1  # noqa: E701
+                elif not _parse_expr(depth + 1): return False  # noqa: E701
+                if idx >= nt or toks[idx] != ("sym", "]"): return False  # noqa: E701
+                idx += 1
+        return True
+    return _parse_expr(0) and idx == nt
+
+
+def _extract_gha_expr_segments(val: str) -> tuple[list[str], bool] | None:
+    segs, k, n, full_bounds = [], 0, len(val), None
+    while (pos := val.find("${{", k)) >= 0:
+        p, in_sq, found = pos + 3, False, False
+        while p < n:
+            if in_sq:
+                if val[p : p + 2] == "''": p += 2  # noqa: E701
+                elif val[p] == "'": in_sq, p = False, p + 1  # noqa: E701
+                else: p += 1  # noqa: E701
+            elif val[p] == "'": in_sq, p = True, p + 1  # noqa: E701
+            elif val[p : p + 2] == "}}": segs.append(val[pos + 3 : p]); full_bounds = (pos, p + 2); k, found = p + 2, True; break  # noqa: E701, E702
+            else: p += 1  # noqa: E701
+        if not found: return None  # noqa: E701
+    is_full = len(segs) == 1 and full_bounds is not None and not val[: full_bounds[0]].strip() and not val[full_bounds[1] :].strip()
+    return segs, is_full
+
+
+def _valid_reusable_input_value(val: Any, input_type: str, *, allowed_contexts: frozenset[str] = _GHA_INPUT_DEFAULT_CONTEXTS) -> bool:
+    if isinstance(val, str):
+        parsed = _extract_gha_expr_segments(val)
+        if parsed is None: return False  # noqa: E701
+        segs, is_full = parsed
+        if is_full: return _valid_gha_expr_body(segs[0], allowed_contexts=allowed_contexts)  # noqa: E701
+        return input_type == "string" and all(_valid_gha_expr_body(s, allowed_contexts=allowed_contexts) for s in segs)
+    if input_type == "boolean": return isinstance(val, bool)  # noqa: E701
+    if input_type == "number": return (isinstance(val, int) and not isinstance(val, bool)) or (isinstance(val, float) and val == val and abs(val) != float("inf"))  # noqa: E701
+    return False
+
+
+def _valid_reusable_workflow_call_schema(wc: Mapping[str, Any]) -> bool:
+    if not set(wc) <= {"inputs", "secrets", "outputs"}: return False  # noqa: E701
+    if ("inputs" in wc and wc["inputs"] is not None and not isinstance(wc["inputs"], Mapping)) or ("secrets" in wc and wc["secrets"] is not None and not isinstance(wc["secrets"], Mapping)) or ("outputs" in wc and wc["outputs"] is not None and not isinstance(wc["outputs"], Mapping)): return False  # noqa: E701
+    for key, spec in (wc.get("inputs") or {}).items():
+        if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or not isinstance(spec, Mapping) or not set(spec) <= {"description", "required", "default", "type"} or not isinstance(in_type := spec.get("type"), str) or in_type not in {"boolean", "number", "string"}: return False  # noqa: E701
+        if ("required" in spec and not isinstance(spec["required"], bool)) or ("description" in spec and spec["description"] is not None and not isinstance(spec["description"], str)) or ("default" in spec and not _valid_reusable_input_value(spec["default"], in_type)): return False  # noqa: E701
+    for key, spec in (wc.get("secrets") or {}).items():
+        if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or (spec is not None and (not isinstance(spec, Mapping) or not set(spec) <= {"description", "required"} or ("required" in spec and not isinstance(spec["required"], bool)) or ("description" in spec and spec["description"] is not None and not isinstance(spec["description"], str)))): return False  # noqa: E701
+    for key, spec in (wc.get("outputs") or {}).items():
+        if not isinstance(key, str) or not _GHA_CALL_ID_RE.fullmatch(key) or not isinstance(spec, Mapping) or not set(spec) <= {"description", "value"} or not isinstance(spec.get("value"), str) or not _valid_reusable_input_value(spec["value"], "string", allowed_contexts=_GHA_OUTPUT_VALUE_CONTEXTS) or ("description" in spec and spec["description"] is not None and not isinstance(spec["description"], str)): return False  # noqa: E701
+    return True
+
 
 def _verify_thin_reusable_ref(pinned_ref: str, *, caller_workflows: Sequence[tuple[str, str]], require_verified: bool) -> str | None:
     if (gh_path := shutil.which("gh")) and (yaml_mod := _load_yaml_module()):
         ok_all = True
         for _rel, caller_text in caller_workflows:
-            c_doc = _safe_load_yaml(yaml_mod, caller_text)
+            try: c_doc = _yaml12_safe_load(yaml_mod, caller_text)  # noqa: E701
+            except yaml_mod.YAMLError as exc: raise UpgradeError(f"rendered caller workflow {_rel} is not valid YAML: {exc}", config_valid=True) from exc  # noqa: E701
             c_job = next((j for j in (c_doc.get("jobs") or {}).values() if isinstance(j, Mapping) and str(j.get("uses") or "").startswith("codemower-ai/code-mower/.github/workflows/")), None) if isinstance(c_doc, Mapping) else None
             if not isinstance(c_job, Mapping): continue  # noqa: E701
             wf = str(c_job["uses"]).split("codemower-ai/code-mower/", 1)[1].split("@", 1)[0]
@@ -5363,15 +6172,17 @@ def _verify_thin_reusable_ref(pinned_ref: str, *, caller_workflows: Sequence[tup
             if res.returncode != 0:
                 if any(tok in ((res.stderr or b"").decode("utf-8", errors="replace") + (res.stdout or b"").decode("utf-8", errors="replace")) for tok in ("404", "Not Found", "No commit found")): raise UpgradeError(f"reusable ref {pinned_ref!r} is missing required reusable workflow {wf} on codemower-ai/code-mower", config_valid=True)  # noqa: E701
                 ok_all = False; break  # noqa: E702
-            try: wf_doc = _safe_load_yaml(yaml_mod, base64.b64decode(json.loads((res.stdout or b"{}").decode("utf-8")).get("content", "")).decode("utf-8"))  # noqa: E701
-            except (ValueError, KeyError, UnicodeDecodeError, yaml_mod.YAMLError): ok_all = False; break  # noqa: E701, E702
+            try: raw_wf = base64.b64decode(json.loads((res.stdout or b"{}").decode("utf-8")).get("content", "")).decode("utf-8")  # noqa: E701
+            except (ValueError, KeyError, UnicodeDecodeError): ok_all = False; break  # noqa: E701, E702
+            try: wf_doc = _yaml12_safe_load(yaml_mod, raw_wf)  # noqa: E701
+            except yaml_mod.YAMLError as exc: raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} is not valid YAML: {exc}", config_valid=True) from exc  # noqa: E701
             wc_on = wf_doc.get("on", wf_doc.get(True)) if isinstance(wf_doc, Mapping) else None
             wc = wc_on.get("workflow_call") if isinstance(wc_on, Mapping) else None
             if not isinstance(wc, Mapping) or not isinstance(wf_doc.get("jobs"), Mapping) or not wf_doc["jobs"] or not all(isinstance(k, str) and bool(k.strip()) and _valid_reusable_job(v) for k, v in wf_doc["jobs"].items()): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} lacks valid workflow_call trigger or jobs", config_valid=True)  # noqa: E701
-            if ("inputs" in wc and wc["inputs"] is not None and not isinstance(wc["inputs"], Mapping)) or ("secrets" in wc and wc["secrets"] is not None and not isinstance(wc["secrets"], Mapping)): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} has invalid workflow_call schema", config_valid=True)  # noqa: E701
+            if not _valid_reusable_workflow_call_schema(wc): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} has invalid workflow_call schema", config_valid=True)  # noqa: E701
             up_in, up_sec, p_with, p_sec = (wc.get("inputs") or {}), (wc.get("secrets") or {}), (c_job.get("with") if isinstance(c_job.get("with"), Mapping) else {}), c_job.get("secrets")
-            p_in, req_in, req_sec = set(p_with), {k for k, v in up_in.items() if isinstance(v, Mapping) and v.get("required") is True}, {k for k, v in up_sec.items() if isinstance(v, Mapping) and v.get("required") is True}
-            bad_type = any((ut := str(up_in[k].get("type") or "").strip().lower() if isinstance(up_in.get(k), Mapping) else "") and not (isinstance(v, str) and "${{" in v) and ((ut == "boolean" and not isinstance(v, bool)) or (ut == "number" and (isinstance(v, bool) or not isinstance(v, (int, float)))) or (ut == "string" and not isinstance(v, str))) for k, v in p_with.items() if k in up_in)
+            p_in, req_in, req_sec = set(p_with), {k for k, v in up_in.items() if v.get("required") is True}, {k for k, v in up_sec.items() if isinstance(v, Mapping) and v.get("required") is True}
+            bad_type = any(not _valid_reusable_input_value(v, up_in[k]["type"], allowed_contexts=_GHA_CALLER_WITH_CONTEXTS) for k, v in p_with.items() if k in up_in)
             if bad_type or (p_in - set(up_in)) or (req_in - p_in) or (isinstance(p_sec, Mapping) and (set(p_sec) - set(up_sec))) or (p_sec != "inherit" and (req_sec - (set(p_sec) if isinstance(p_sec, Mapping) else set()))): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} contract mismatch with rendered caller", config_valid=True)  # noqa: E701
             prank, c_perms, up_p_maps = {"none": 0, "read": 1, "write": 2}, (c_job.get("permissions") if "permissions" in c_job else c_doc.get("permissions")), [pm for pm in (wf_doc.get("permissions"), *(j.get("permissions") for j in (wf_doc.get("jobs") or {}).values() if isinstance(j, Mapping))) if pm is not None]
             if (isinstance(c_perms, Mapping) and any((isinstance(pm, str) and pm in {"read-all", "write-all"}) or (isinstance(pm, Mapping) and any(prank.get(str(sv).lower(), 3) > prank.get(str(c_perms.get(sk, "none")).lower(), 0) for sk, sv in pm.items())) for pm in up_p_maps)) or (c_perms == "read-all" and any(pm == "write-all" or (isinstance(pm, Mapping) and any(prank.get(str(sv).lower(), 3) > 1 for sv in pm.values())) for pm in up_p_maps)): raise UpgradeError(f"reusable ref {pinned_ref!r} workflow {wf} requires permissions not granted by rendered caller", config_valid=True)  # noqa: E701
@@ -5433,11 +6244,12 @@ def _superseded_workflow_stems_for_config(cfg: Mapping[str, Any], *, profile_id:
 
 
 def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mapping[str, str], *, managed_tool_paths: set[str] = frozenset()) -> tuple[dict[str, set[str]], bool]:
-    refs, scan_ok, tools_dir, queue, visited, scanned_actions = {}, True, repo_root / "tools", [], set(), set()
+    refs, scan_ok, repo_exposes_tools, tools_dir, queue, visited, scanned_actions = {}, True, False, repo_root / "tools", [], set(), set()
     has_bootstrap = (tools_dir / "code_mower_bootstrap.py").is_file() and not (tools_dir / "code_mower_bootstrap.py").is_symlink()
 
     def _safe_rel(raw: str) -> str | None:
-        return norm if ((norm := raw.replace("\\", "/").lstrip("./")) and not Path(norm).is_absolute() and ".." not in Path(norm).parts) else None
+        norm = re.sub(r"^(?:\./)+", "", raw.replace("\\", "/"))
+        return norm if (norm and not Path(norm).is_absolute() and ".." not in Path(norm).parts) else None
     def _add_ref(rel_path: str, wf_rel: str) -> None:
         if (norm := _safe_rel(rel_path)) and wf_rel not in refs.setdefault(norm, set()):
             refs[norm].add(wf_rel); queue.append((norm, wf_rel))  # noqa: E702
@@ -5449,12 +6261,15 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             if sub == "lane_configs" and (tools_dir / "lane_configs").is_dir() and not (tools_dir / "lane_configs").is_symlink():
                 [_add_ref(f"tools/lane_configs/{c.name}", wf_rel) for c in sorted((tools_dir / "lane_configs").glob("*.py")) if c.is_file() and not c.is_symlink()]
     def _scan_text_refs(text: str, wf_rel: str, *, base_dir: str | None = None) -> None:
+        nonlocal repo_exposes_tools
         joined = re.sub(r"\\\r?\n", "", text)
+        if _TOOLS_PYTHONPATH_RE.search(joined): repo_exposes_tools = True  # noqa: E701
         [_add_ref(f"tools/{m.group(1)}", wf_rel) for m in TOOLS_PATH_ANY_RE.finditer(joined)]
         [_add_mod(m.group(1), wf_rel) for m in TOOLS_PY_MODULE_RE.finditer(joined)]
         [_add_mod(f"{m.group(1)}.{nm}" if m.group(1) else nm, wf_rel) for m in TOOLS_FROM_IMPORT_RE.finditer(joined) for tok in m.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
         if base_dir is not None: [_add_ref(f"{base_dir}/{m.group(1)}", wf_rel) for rx in (ACTION_PATH_REL_RE, SCRIPT_DIR_TOOL_RE) for m in rx.finditer(joined)]  # noqa: E701
         if wd_dirs := ({m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(joined)} | {m.group(1).rstrip("/") for ln in joined.splitlines() if "PYTHONPATH" in ln for m in re.finditer(r"(?<![A-Za-z0-9_.-])(tools(?:/[A-Za-z0-9_.-]+)*)", ln)}):
+            repo_exposes_tools = True
             wd_pfxs = {"" if wd == "tools" else wd[6:].replace("/", ".") for wd in wd_dirs}
             [_add_ref(f"{wd}/{bm.group(1)}", wf_rel) for wd in wd_dirs for bm in BARE_SCRIPT_RE.finditer(joined) if (c := _safe_rel(f"{wd}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
             [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs for mm in re.finditer(r"""\bpython(?:3(?:\.\d+)?)?['"]?[^\n;|&]*?\s+-m\s+['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", joined)]
@@ -5481,8 +6296,26 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             except (OSError, UnicodeDecodeError):
                 scan_ok = False
     [_scan_yaml(wf_text, wf_rel) for wf_rel, wf_text in sorted(retained_workflows.items())]
-    for src_p in (*(p for p in (repo_root / "Makefile", repo_root / "package.json", repo_root / "pyproject.toml") if p.is_file() and not p.is_symlink()), *(p for d in (repo_root / "scripts", tools_dir) if d.is_dir() and not d.is_symlink() for p in sorted(d.rglob("*")) if p.is_file() and not p.is_symlink() and p.suffix in {".py", ".sh"} and p.relative_to(repo_root).as_posix() not in managed_tool_paths)):
-        _add_ref(src_p.relative_to(repo_root).as_posix(), src_p.relative_to(repo_root).as_posix())
+    def _walk_err(_exc: OSError) -> None:
+        nonlocal scan_ok
+        scan_ok = False
+    scan_tokens = {"tools", "lane_configs", *(Path(p).stem for p in managed_tool_paths if Path(p).stem != "__init__")}
+    for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False, onerror=_walk_err):
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(repo_root).as_posix()
+        dirnames[:] = sorted(d for d in dirnames if d not in _REPO_CODE_SKIP_DIRS and not d.endswith(".egg-info") and not (cur_dir / d).is_symlink() and not (rel_dir == ".github" and d in {"workflows", "actions"}))
+        for fname in sorted(filenames):
+            p = cur_dir / fname
+            if p.is_symlink() or not p.is_file(): continue  # noqa: E701
+            rel_posix = p.relative_to(repo_root).as_posix()
+            if rel_posix in managed_tool_paths: continue  # noqa: E701
+            is_build = fname in _REPO_CODE_FILENAMES or fname.startswith("Dockerfile.")
+            if not (is_build or p.suffix in _REPO_CODE_SUFFIXES): continue  # noqa: E701
+            try: raw_t = p.read_bytes().decode("utf-8", errors="replace")  # noqa: E701
+            except OSError: scan_ok = False; continue  # noqa: E701, E702
+            if "tools" in raw_t and (_TOOLS_PYTHONPATH_RE.search(raw_t) or any(m in raw_t for m in ("PYTHONPATH", "pythonpath", "sys.path"))): repo_exposes_tools = True  # noqa: E701
+            if not is_build and not (rel_dir in {".", "scripts", "tools"} or rel_dir.startswith(("scripts/", "tools/"))) and not any(tok in raw_t for tok in scan_tokens): continue  # noqa: E701
+            _add_ref(rel_posix, rel_posix)
     while queue:
         file_rel, wf_rel = queue.pop(0)
         if (file_rel, wf_rel) in visited: continue  # noqa: E701
@@ -5491,24 +6324,54 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
         if target.is_symlink() or any((repo_root / Path(*parts[:i + 1])).is_symlink() for i in range(len(parts))): scan_ok = False; continue  # noqa: E701, E702
         if not target.is_file(): continue  # noqa: E701
         try:
-            body = target.read_text(encoding="utf-8")
-            tree = ast.parse(body, filename=file_rel) if file_rel.endswith(".py") else None
+            raw_bytes = target.read_bytes()
+            if file_rel.endswith((".py", ".pyi")):
+                tree = ast.parse(raw_bytes, filename=file_rel)
+                body = raw_bytes.decode("utf-8", errors="replace")
+            else:
+                body, tree = raw_bytes.decode("utf-8"), None
         except (OSError, UnicodeDecodeError, SyntaxError):
             scan_ok = False; continue  # noqa: E702
         base_dir = None if (parent_rel := Path(file_rel).parent.as_posix()) == "." else parent_rel
         if tree is not None:
-            rel_parts = parts[1:-1] if file_rel.startswith("tools/") else ()
+            is_tools_file = file_rel.startswith("tools/")
+            allow_bare_tools = is_tools_file or repo_exposes_tools or ("tools" in body)
+            rel_parts = parts[1:-1] if is_tools_file else ()
+            tools_aliases: set[str] = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
-                    [_add_mod(a.name.removeprefix("tools."), wf_rel) for a in node.names]
+                    for a in node.names:
+                        if a.name == "tools":
+                            tools_aliases.add(a.asname or "tools")
+                            if (tools_dir / "__init__.py").exists() or (tools_dir / "__init__.py").is_symlink(): _add_ref("tools/__init__.py", wf_rel)  # noqa: E701
+                        elif a.name.startswith("tools."): _add_mod(a.name.removeprefix("tools."), wf_rel)  # noqa: E701
+                        elif allow_bare_tools: _add_mod(a.name, wf_rel)  # noqa: E701
                 elif isinstance(node, ast.ImportFrom):
-                    base = ".".join((*rel_parts[: max(0, len(rel_parts) - (node.level - 1))], *([node.module] if node.module else ()))) if node.level > 0 else ("" if node.module == "tools" else (node.module or "").removeprefix("tools."))
+                    if node.level > 0:
+                        if not is_tools_file: continue  # noqa: E701
+                        base = ".".join((*rel_parts[: max(0, len(rel_parts) - (node.level - 1))], *([node.module] if node.module else ())))
+                    elif node.module == "tools":
+                        base = ""
+                        if (tools_dir / "__init__.py").exists() or (tools_dir / "__init__.py").is_symlink(): _add_ref("tools/__init__.py", wf_rel)  # noqa: E701
+                        if any(a.name == "*" for a in node.names): scan_ok = False  # noqa: E701
+                    elif (node.module or "").startswith("tools."):
+                        base = (node.module or "").removeprefix("tools.")
+                    elif allow_bare_tools:
+                        base = node.module or ""
+                    else:
+                        continue
                     base and _add_mod(base, wf_rel)
                     [_add_mod(f"{base}.{a.name}" if base else a.name, wf_rel) for a in node.names if a.name != "*"]
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value:
                     _scan_text_refs(node.value, wf_rel, base_dir=base_dir)
                     if base_dir and (val := node.value.strip()) and re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", val) and (cand := _safe_rel(f"{base_dir}/{val}")) and ((repo_root / cand).is_file() or (repo_root / cand).is_symlink()):
                         _add_ref(cand, wf_rel)
+            if tools_aliases:
+                [_add_mod(node.attr, wf_rel) for node in ast.walk(tree) if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in tools_aliases]
+            str_consts = {v.strip() for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str) and (v := node.value.strip())}
+            if any(s == "tools" or s.endswith("/tools") for s in str_consts):
+                if "lane_configs" in str_consts: _add_mod("lane_configs", wf_rel)  # noqa: E701
+                [_add_ref(c, wf_rel) for s in str_consts if re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|sh)", s) for base_t in ("tools", *(f"tools/{d}" for d in str_consts if re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", d) and (repo_root / "tools" / d).is_dir())) if (c := _safe_rel(f"{base_t}/{s}")) and ((repo_root / c).is_file() or (repo_root / c).is_symlink())]
         else:
             scan_b = body.split('if [ ! -f "${script_dir}/code_mower_bootstrap.py" ]', 1)[0] if (file_rel == "tools/code_mower" and not has_bootstrap) else body
             _scan_text_refs(scan_b, wf_rel, base_dir=base_dir)
