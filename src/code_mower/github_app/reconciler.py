@@ -398,6 +398,7 @@ class ReconciliationCheckpoint:
     last_poll_at: dict[str, str] = field(default_factory=dict)
     last_seen_updated_at: dict[str, str] = field(default_factory=dict)
     pr_heads: dict[str, str] = field(default_factory=dict)
+    pr_ops_last_heads: dict[str, str] = field(default_factory=dict)
     pr_ops_last_bases: dict[str, str] = field(default_factory=dict)
     pr_ops_base_floors: dict[str, str] = field(default_factory=dict)
     open_prs_by_repo: dict[str, list[int]] = field(default_factory=dict)
@@ -411,6 +412,7 @@ class ReconciliationCheckpoint:
             "last_poll_at": dict(sorted(self.last_poll_at.items())),
             "last_seen_updated_at": dict(sorted(self.last_seen_updated_at.items())),
             "pr_heads": dict(sorted(self.pr_heads.items())),
+            "pr_ops_last_heads": dict(sorted(self.pr_ops_last_heads.items())),
             "pr_ops_last_bases": dict(sorted(self.pr_ops_last_bases.items())),
             "pr_ops_base_floors": dict(sorted(self.pr_ops_base_floors.items())),
             "open_prs_by_repo": {
@@ -428,7 +430,7 @@ class ReconciliationCheckpoint:
         raw = json.loads(resolved.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return checkpoint
-        for field_name in ("etags", "last_poll_at", "last_seen_updated_at", "pr_heads", "pr_ops_last_bases", "pr_ops_base_floors"):
+        for field_name in ("etags", "last_poll_at", "last_seen_updated_at", "pr_heads", "pr_ops_last_heads", "pr_ops_last_bases", "pr_ops_base_floors"):
             mapping = raw.get(field_name)
             if isinstance(mapping, dict):
                 setattr(
@@ -2114,7 +2116,7 @@ class Reconciler:
         self._max_checkpoint_pr_entries = max(1, int(max_checkpoint_pr_entries))
         self._settled_pr_refresh_ttl_seconds = max(0.0, float(settled_pr_refresh_ttl_seconds))
         self._pr_poll_freshness: OrderedDict[str, tuple[str, str, str, float]] = OrderedDict()
-        self._pr_ops_last_heads: OrderedDict[str, str] = OrderedDict(self._checkpoint.pr_heads)
+        self._pr_ops_last_heads: OrderedDict[str, str] = OrderedDict(self._checkpoint.pr_ops_last_heads)
         self._pr_ops_last_bases: OrderedDict[str, str] = OrderedDict(self._checkpoint.pr_ops_last_bases)
         self._pr_ops_base_floors: OrderedDict[tuple[str, str], str] = OrderedDict(
             ((k.rsplit("@", 1)[0], k.rsplit("@", 1)[1]), v)
@@ -2434,6 +2436,15 @@ class Reconciler:
                 try:
                     peer_cfg_holder: list[Mapping[str, Any] | None] = [None]
                     peer_snapshot = self._build_snapshot(slug, peer_pr, out_repo_config=peer_cfg_holder)
+                    peer_lineage_verdict: GateVerdict | None = None
+                    if self._client.profile.allows_pr_ops and self.repo_publish_mode(slug) == "active" and not (peer_snapshot.repo_policy is not None and peer_snapshot.repo_policy.gate_publisher_explicit and peer_snapshot.repo_policy.gate_publisher != "cloud_app"):
+                        if peer_cfg_holder[0] is None:
+                            if peer_snapshot.repo_policy is None or peer_snapshot.repo_policy.policy_error is None:
+                                peer_lineage_verdict = GateVerdict(repo=slug, pr_number=peer_num, head_sha=peer_snapshot.head_sha, state="pending", context=GATE_STATUS_CONTEXT, description=f"Withheld gate status for {peer_snapshot.head_sha[:7]}: PR ops config missing."[:140], reasons=("pr_ops_config_missing",))
+                        else:
+                            peer_commits, peer_full_comments = self._extract_verified_commit_messages(slug, peer_num, peer_pr, peer_snapshot.head_sha, peer_cfg_holder[0]), peer_snapshot.comments
+                            peer_snapshot = self._filter_stale_audits_after_base_change(slug, peer_num, peer_snapshot)
+                            peer_snapshot, peer_lineage_verdict = self._apply_verified_lineage(slug, peer_num, snapshot=peer_snapshot, full_comments=peer_full_comments, repo_cfg=peer_cfg_holder[0], commit_messages=peer_commits, publish_context=GATE_STATUS_CONTEXT)
                     confirmed_peer = self._client.get_pull_request(slug, peer_num)
                     if (
                         peer_snapshot.invalid_gate_override_reason is None
@@ -2450,15 +2461,6 @@ class Reconciler:
                             pr_author=peer_snapshot.author,
                             repo=peer_snapshot.repo,
                         )
-                    peer_lineage_verdict: GateVerdict | None = None
-                    if self._client.profile.allows_pr_ops and self.repo_publish_mode(slug) == "active" and not (peer_snapshot.repo_policy is not None and peer_snapshot.repo_policy.gate_publisher_explicit and peer_snapshot.repo_policy.gate_publisher != "cloud_app"):
-                        if peer_cfg_holder[0] is None:
-                            if peer_snapshot.repo_policy is None or peer_snapshot.repo_policy.policy_error is None:
-                                peer_lineage_verdict = GateVerdict(repo=slug, pr_number=peer_num, head_sha=peer_snapshot.head_sha, state="pending", context=GATE_STATUS_CONTEXT, description=f"Withheld gate status for {peer_snapshot.head_sha[:7]}: PR ops config missing."[:140], reasons=("pr_ops_config_missing",))
-                        else:
-                            peer_commits, peer_full_comments = self._extract_verified_commit_messages(slug, peer_num, peer_pr, peer_snapshot.head_sha, peer_cfg_holder[0]), peer_snapshot.comments
-                            peer_snapshot = self._filter_stale_audits_after_base_change(slug, peer_num, peer_snapshot)
-                            peer_snapshot, peer_lineage_verdict = self._apply_verified_lineage(slug, peer_num, snapshot=peer_snapshot, full_comments=peer_full_comments, repo_cfg=peer_cfg_holder[0], commit_messages=peer_commits, publish_context=GATE_STATUS_CONTEXT)
                 except _FATAL_AUTH_ERRORS:
                     raise
                 except (GitHubAPIError, GitHubAppAuthError, ValueError) as exc:
@@ -2846,7 +2848,7 @@ class Reconciler:
                 changed_files = tuple(parsed_files)
 
         comments: tuple[Mapping[str, Any], ...] = ()
-        if self._fetch_comments_metadata:
+        if self._fetch_comments_metadata or (self._client.profile.allows_pr_ops and self.repo_publish_mode(slug) == "active"):
             comments = tuple(self._client.list_issue_comments(slug, pr_number))
 
         publication_runs: dict[int, Mapping[str, Any]] = {}
@@ -3189,6 +3191,7 @@ class Reconciler:
         return self._resolve_repo_policy_and_config(slug, default_branch, repo_private=repo_private)[0]
 
     def _persist_pr_ops_checkpoint_locked(self) -> None:
+        self._checkpoint.pr_ops_last_heads = dict(self._pr_ops_last_heads)
         self._checkpoint.pr_ops_last_bases = dict(self._pr_ops_last_bases)
         self._checkpoint.pr_ops_base_floors = {f"{pk}@{sha}": v for (pk, sha), v in self._pr_ops_base_floors.items()}
         self._checkpoint.save()
@@ -3244,7 +3247,19 @@ class Reconciler:
             return snapshot
         keep_st = tuple(s for s in snapshot.commit_statuses if not str(s.get("context") or "").strip().startswith(AUDIT_STATUS_PREFIX) or (not drop_all and policy_parity._after_base_change({"created_at": str(s.get("created_at") or s.get("updated_at") or "")}, bc_at)))
         keep_cr = tuple(r for r in snapshot.check_runs if not str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX) or (not drop_all and policy_parity._after_base_change({"created_at": str(r.get("started_at") or "")}, bc_at)))
-        return replace(snapshot, latest_base_change_at=bc_at or "__unknown__", commit_statuses=keep_st, check_runs=keep_cr, comments=() if drop_all else tuple(c for c in snapshot.comments if policy_parity._after_base_change(c, bc_at)))
+        def _comment_after_bc(c: Mapping[str, Any]) -> bool:
+            if not policy_parity._after_base_change(c, bc_at):
+                return False
+            body = str(c.get("body") or "")
+            if audit_publication.MARKER in body or audit_publication.DELTA_ENVELOPE_MARKER_RE.search(body):
+                parsed = _parse_publication_comment_binding(c, repo_id=snapshot.repo_id, pr_number=snapshot.pr_number, head_sha=None)
+                if parsed is None:
+                    return False
+                m = parsed[0]
+                if not policy_parity._after_base_change({"created_at": policy_parity.utc_iso_from_epoch(m.get("created_at"))}, bc_at) or not policy_parity._env_created_at_ok(m, body, bc_at):
+                    return False
+            return True
+        return replace(snapshot, latest_base_change_at=bc_at or "__unknown__", commit_statuses=keep_st, check_runs=keep_cr, comments=() if drop_all else tuple(c for c in snapshot.comments if _comment_after_bc(c)))
 
     def _apply_verified_lineage(
         self, slug: str, pr_number: int, *, snapshot: PullRequestSnapshot, full_comments: Sequence[Mapping[str, Any]], repo_cfg: Mapping[str, Any], commit_messages: Sequence[str], publish_context: str | None
@@ -3333,18 +3348,21 @@ class Reconciler:
             tl_bc, now_iso = policy_parity.latest_base_change_timestamp(events), _utc_iso(self._clock())
             with self._checkpoint_lock:
                 prev_fl = self._pr_ops_base_floors.get((pr_key, head_sha), "")
-                cands = (
-                    now_iso, prev_fl, tl_bc,
-                    *(str(s.get("created_at") or s.get("updated_at") or "") for s in snapshot.commit_statuses if str(s.get("context") or "").strip().startswith(AUDIT_STATUS_PREFIX)),
-                    *(str(r.get("started_at") or "") for r in snapshot.check_runs if str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX)),
-                    *(str(c.get("created_at") or "") for c in snapshot.comments),
-                )
-                fl_val = "__unknown__" if (tl_bc == "__unknown__" or prev_fl == "__unknown__") else max(((ts[1], raw) for raw in cands if raw and raw != "__unknown__" and (ts := policy_parity.p2_cap._parse_timestamp(raw))[0] == 1), default=(0.0, now_iso))[1]
-                self._pr_ops_base_floors[(pr_key, head_sha)] = fl_val
-                self._pr_ops_base_floors.move_to_end((pr_key, head_sha))
-                while len(self._pr_ops_base_floors) > self._max_checkpoint_pr_entries:
-                    self._pr_ops_base_floors.popitem(last=False)
-                self._persist_pr_ops_checkpoint_locked()
+                if ckpt_base and ckpt_base == base_ref and prev_fl and tl_bc != "__unknown__" and (not tl_bc or not policy_parity._after_base_change({"created_at": tl_bc}, prev_fl)):
+                    eff_base_changed, prev_base = False, ""
+                else:
+                    cands = (
+                        now_iso, prev_fl, tl_bc,
+                        *(str(s.get("created_at") or s.get("updated_at") or "") for s in snapshot.commit_statuses if str(s.get("context") or "").strip().startswith(AUDIT_STATUS_PREFIX)),
+                        *(str(r.get("started_at") or "") for r in snapshot.check_runs if str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX)),
+                        *(str(c.get("created_at") or "") for c in snapshot.comments),
+                    )
+                    fl_val = "__unknown__" if (tl_bc == "__unknown__" or prev_fl == "__unknown__") else max(((ts[1], raw) for raw in cands if raw and raw != "__unknown__" and (ts := policy_parity.p2_cap._parse_timestamp(raw))[0] == 1), default=(0.0, now_iso))[1]
+                    self._pr_ops_base_floors[(pr_key, head_sha)] = fl_val
+                    self._pr_ops_base_floors.move_to_end((pr_key, head_sha))
+                    while len(self._pr_ops_base_floors) > self._max_checkpoint_pr_entries:
+                        self._pr_ops_base_floors.popitem(last=False)
+                    self._persist_pr_ops_checkpoint_locked()
         effective_snapshot = self._filter_stale_audits_after_base_change(slug, pr_number, snapshot, events=events, base_changed=eff_base_changed)
         fresh_verdicts = ({ln: val.upper() for ln, val in extract_exact_head_audit_verdicts(effective_snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators).items() if val in {"pass", "blocked"}} if not eff_base_changed else {}) if (self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators) else None
         p2_body, p2_scope, p2_labels = None, "", ()

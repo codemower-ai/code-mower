@@ -238,12 +238,21 @@ class PrOpsWiringTests(unittest.TestCase):
             srv.prs[("acme/widget", 30)]["labels"] = [{"name": "builder:antigravity"}]
             srv.commits[("acme/widget", 30)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
             srv.prs[("acme/widget", 31)]["state"] = "closed"
-            # 5. Checkpoint restart preserves base-change audit floor.
+            # 5. Checkpoint restart preserves base-change audit floor, filters delayed publications, and ignores duplicate base-change redeliveries.
+            srv.prs[("acme/widget", 30)]["base"]["ref"] = "release/v3"
             srv.timeline[("acme/widget", 30)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:00:00Z"}]
             srv.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:05:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:05:00Z"}]
             rec.reconcile_pr("acme/widget", 30, event_action="edited", previous_base_ref="main", base_ref_changed=True)
-            rec_restarted = Reconciler(_make_client(srv, profile_name="active_pr_ops"), fetch_files_metadata=False, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, checkpoint=ReconciliationCheckpoint.load(ckpt_path), clock=lambda: fixed_now)
+            c_del, r_del, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=30, head_sha=SHA_A, lane="codex", verdict="PASS", run_id=810, comment_id=510, created_at=int(datetime(2026, 12, 15, 10, 5, tzinfo=timezone.utc).timestamp()))
+            c_del["created_at"] = "2026-12-15T10:25:00Z"
+            srv.comments[("acme/widget", 30)], srv.runs[810] = [c_del], r_del
+            srv.files[("acme/widget", 30)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+            srv.prs[("acme/widget", 30)]["changed_files"] = 1
+            rec_restarted = Reconciler(_make_client(srv, profile_name="active_pr_ops", actions_read_enabled=True), fetch_files_metadata=True, fetch_comments_metadata=False, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, checkpoint=ReconciliationCheckpoint.load(ckpt_path), clock=lambda: fixed_now + 600)
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "pending")
+            srv.statuses[("acme/widget", SHA_A)].extend([{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"}])
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, event_action="edited", previous_base_ref="main", base_ref_changed=True).verdict.state, "success")
+            srv.comments[("acme/widget", 30)] = []
             # 6. Post-PR-ops metadata drift forces retry before publishing gate status.
             srv.prs[("acme/widget", 30)]["labels"] = [{"name": "builder:antigravity"}]
             drifted = [False]
