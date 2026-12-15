@@ -31,6 +31,104 @@ from code_mower.doctor_checks.output import render_doctor_summary, render_doctor
 from code_mower.doctor_checks.share_safe import doctor_report_payload, share_safe_doctor_report
 
 
+class DoctorBranchProtectionOnboardingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.args = dict(gh_path="gh", slug="owner/repo", default_branch="main", http_timeout=1, repo_root=self.root)
+        branch = "code_mower.doctor_checks.github_branch."
+        self.get = self.enterContext(mock.patch(branch + "_github_api_json", return_value=(None, {"http_status": 404})))
+        self.listing = self.enterContext(mock.patch(branch + "_github_api_list", return_value=([], {})))
+        self.put = self.enterContext(mock.patch(branch + "_github_api_put_json"))
+        self.patch = self.enterContext(mock.patch(branch + "_github_api_patch_json"))
+
+    def test_fix_infers_origin_without_retargeting_scoped_policy(self) -> None:
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "remote", "add", "origin", "https://github.com/owner/repo.git"], check=True)
+        self.enterContext(mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="gh"))
+        self.enterContext(mock.patch("code_mower.doctor_checks.runner._global_runtime_checks", return_value=[]))
+        self.enterContext(mock.patch("code_mower.doctor_checks.github_api._github_api_payload", return_value=({}, {})))
+        path = self.root / "code-mower.yml"
+        base = "version: 1\nproject:\n  name: sample\n  state_dir: .cache\nlanes: {}\n"
+        for policy in ("", "branch_protection:\n  enabled: true\n  strict: true\n"):
+            path.write_text(base + policy, encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as out:
+                doctor.main([str(path), "--fix-branch-protection", "--dry-run", "--json"])
+            checks = {c["name"]: c for c in json.loads(out.getvalue())["checks"]}
+            self.assertEqual(checks["config.validate"]["status"], "pass")
+            if not policy:
+                self.assertEqual(checks["doctor.repo"]["detail"], {"repo": "owner/repo", "source": "git_remote"})
+            detail = checks["github.branch_protection"]["detail"]
+            self.assertEqual((detail["repo"], detail["discovery_source"]), ("owner/repo", "zero_ci_workflows"))
+            self.assertEqual(detail["planned_put"]["required_status_checks"]["strict"], bool(policy))
+            self.assertEqual(path.read_text(encoding="utf-8"), base + policy)
+        self.put.assert_not_called()
+
+    def test_unresolved_origin_aborts_before_metadata(self) -> None:
+        self.enterContext(mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="gh"))
+        with mock.patch("code_mower.doctor_checks.github.check_repo_metadata") as metadata:
+            for slug in ("", "Owner/Example", "owner/TODO_repo"):
+                result = check_github_setup(config={}, lanes=[], http_timeout=1, checkout_repo_slug=slug, fix_branch_protection=True)[-1]
+                self.assertEqual((result.name, result.status), ("github.repositories", "fail"))
+                self.assertEqual(result.detail, {"fix_aborted": True, "reason": "repo_slug_unresolved"})
+                self.assertIn("--repo OWNER/REPO", result.remediation)
+            metadata.assert_not_called()
+
+    def test_insufficient_history_uses_only_unconditional_local_checks(self) -> None:
+        workflows = self.root / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        job = "jobs:\n  test:\n    steps:\n      - run: pytest\n"
+        (workflows / "dispatch-lanes.yaml").write_text("on: pull_request\n" + job)
+        (workflows / "docs.yml").write_text("on:\n  pull_request:\n    paths: [docs/**]\n" + job)
+        (workflows / "matrix.yml").write_text("on: pull_request\n" + job.replace("  test:", "  test:\n    strategy: {matrix: {os: [linux, mac]}}"))
+        ci = workflows / "ci.yml"
+        ci.write_text("on: [pull_request]\n" + job.replace("  test:", "  test:\n    name: Unit tests"))
+        preview = check_branch_protection(**self.args, fix_branch_protection=True, dry_run=True)
+        self.assertEqual(preview.detail["discovery_source"], "local_workflows")
+        self.assertEqual(preview.detail["planned_put"]["required_status_checks"]["checks"],
+                         [{"context": "Unit tests", "app_id": GITHUB_ACTIONS_APP_ID}])
+        (workflows / "docs.yml").unlink()
+        (workflows / "matrix.yml").unlink()
+        for content in ("on: pull_request\n" + job.replace("  test:", "  test:\n    if: false"), "jobs: ["):
+            ci.write_text(content)
+            blocked = check_branch_protection(**self.args, fix_branch_protection=True)
+            self.assertEqual((blocked.status, blocked.detail["reason"]), ("fail", "no_passing_ci_checks_discovered"))
+        ci.unlink()
+        ci.symlink_to(workflows / "dispatch-lanes.yaml")
+        self.assertTrue(discover_passing_ci_checks(**self.args)[1]["local_pr_workflows_present"])
+        self.put.assert_not_called()
+
+    def test_zero_ci_baseline_and_gate_promotion(self) -> None:
+        gate = "code-mower/gate"
+        args = dict(self.args, required_status_context=gate, branch_protection_config=code_mower_config.BranchProtectionConfig(
+            enabled=True, strict=True, required_approvals=1))
+        baseline = {"required_status_checks": {"strict": True, "checks": []}, "allow_force_pushes": {"enabled": False},
+                    "allow_deletions": {"enabled": False}, "required_pull_request_reviews": {"required_approving_review_count": 1}}
+        self.put.return_value = (baseline, {})
+        applied = check_branch_protection(**args, fix_branch_protection=True)
+        self.assertIn("baseline protection (0 CI checks)", applied.message)
+        payload = self.put.call_args.kwargs["payload"]
+        self.assertEqual(payload["required_status_checks"], {"strict": True, "checks": []})
+        self.assertEqual(payload["required_pull_request_reviews"]["required_approving_review_count"], 1)
+        self.assertEqual((payload["allow_force_pushes"], payload["allow_deletions"]), (False, False))
+        self.get.return_value = (baseline, {})
+        active = check_branch_protection(**args, fix_branch_protection=True, branch_protection_stage="ci")
+        waiting = check_branch_protection(**args, fix_branch_protection=True)
+        readonly = check_branch_protection(**args)
+        self.assertEqual((waiting.status, waiting.detail["reason"]), ("fail", "gate_not_yet_passed"))
+        for check in (applied, active, waiting, readonly):
+            self.assertEqual((check.detail["next_stage"], check.detail["stage2_ready"]), ("gate", False))
+            for hint in ("code-mower smoke", "open a PR", gate, "code-mower doctor --fix-branch-protection", "lock Stage 2"):
+                self.assertIn(hint, check.remediation)
+        self.patch.assert_not_called()
+        pr = {"head": {"sha": "a" * 40}, "base": {"ref": "main"}}
+        status = {"context": gate, "state": "success", "creator": {"login": "github-actions[bot]"}}
+        self.listing.side_effect = [([], {}), ([pr], {}), ([status], {}), ([], {})]
+        self.patch.return_value = ({"strict": True, "checks": [{"context": gate, "app_id": None}]}, {})
+        locked = check_branch_protection(**args, fix_branch_protection=True, gate_publisher="actions")
+        self.assertEqual((locked.status, locked.detail["gate_verified_sha"]), ("pass", "a" * 40))
+        self.assertEqual(self.patch.call_args.kwargs["payload"], {"strict": True, "checks": [{"context": gate, "app_id": -1}]})
+
+
 class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
     def test_branch_protection_15368_fails_hard_when_explicit_app_configured(self) -> None:
         payload = {"required_status_checks": {"strict": True, "checks": [{"context": "ci", "app_id": 15368}, {"context": "code-mower/gate", "app_id": 15368}]}}
