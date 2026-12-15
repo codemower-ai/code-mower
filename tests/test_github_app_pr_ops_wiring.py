@@ -259,18 +259,19 @@ class PrOpsWiringTests(unittest.TestCase):
             srv.statuses[("acme/widget", SHA_A)].append({"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"})
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, event_action="edited", previous_base_ref="main", base_ref_changed=True).verdict.state, "success")
             srv.comments[("acme/widget", 30)] = []
-            # Poll discovering a genuinely newer base_ref_changed keeps valid audits completed after tl_bc before polling; a second base change with lagging timeline rejects those approvals.
+            # Base change with lagging timeline fails closed even on rapid second edits or when restoring an earlier head.
+            srv.prs[("acme/widget", 30)]["head"]["sha"] = SHA_B
+            srv.commits[("acme/widget", 30)] = [{"sha": SHA_B, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
             srv.prs[("acme/widget", 30)]["base"]["ref"] = "release/v4"
             srv.timeline[("acme/widget", 30)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:27:00Z"}]
-            srv.statuses[("acme/widget", SHA_A)].extend([{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:28:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:28:00Z"}])
-            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "success")
-            srv.prs[("acme/widget", 30)]["base"]["ref"] = "release/v4b"
+            srv.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:28:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:28:00Z"}]
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "pending")
-            srv.prs[("acme/widget", 30)]["base"]["ref"] = "release/v4"
-            srv.timeline[("acme/widget", 30)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:31:00Z"}]
+            srv.prs[("acme/widget", 30)]["head"]["sha"] = SHA_A
+            srv.commits[("acme/widget", 30)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "pending")
             srv.statuses[("acme/widget", SHA_A)].extend([{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:32:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:32:00Z"}])
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "success")
-            # Base-changed shared-head peer rejects stale audits when peer timeline lags, and preserves fresh timeline events for primary reconciliation; reordered webhooks cannot mask checkpointed base changes.
+            # Base-changed shared-head peer fails closed read-only; reordered webhooks cannot mask checkpointed base changes.
             srv.set_pr("acme/widget", 32, head_sha=SHA_A, labels=("builder:antigravity",), base_ref="main", commits=1)
             srv.prs[("acme/widget", 32)]["changed_files"] = 1
             srv.files[("acme/widget", 32)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
@@ -278,11 +279,7 @@ class PrOpsWiringTests(unittest.TestCase):
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 32, source="poll").verdict.state, "success")
             srv.prs[("acme/widget", 32)]["base"]["ref"] = "release/v5"
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "pending")
-            srv.timeline[("acme/widget", 32)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:31:00Z"}]
-            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "success")
-            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 32, source="poll").verdict.state, "success")
-            srv.prs[("acme/widget", 32)]["base"]["ref"] = "release/v6"
-            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 32, event_action="edited", previous_base_ref="release/v6").verdict.state, "pending")
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 32, event_action="edited", previous_base_ref="release/v5").verdict.state, "pending")
             srv.prs[("acme/widget", 32)]["state"] = "closed"
             # 6. Post-PR-ops metadata drift forces retry before publishing gate status.
             srv.prs[("acme/widget", 30)]["labels"] = [{"name": "builder:antigravity"}]
@@ -294,35 +291,35 @@ class PrOpsWiringTests(unittest.TestCase):
             drift_res = rec_restarted.reconcile_pr("acme/widget", 30, source="poll")
             srv.on_call = None
             self.assertEqual((drifted[0], drift_res.verdict.state, "pr_draft" in drift_res.verdict.reasons), (True, "pending", True))
-            # 7. Concurrent coalescing preserves incoming signed edited webhook through handle_webhook -> execute_task -> reconcile_pr.
-            srv.prs[("acme/widget", 30)]["draft"] = False
-            srv.prs[("acme/widget", 30)]["head"]["sha"] = SHA_B
-            srv.commits[("acme/widget", 30)] = [{"sha": SHA_B, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
-            srv.timeline[("acme/widget", 30)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:31:30Z"}]
-            srv.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:32:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:32:00Z"}]
+            # 7. Concurrent coalescing preserves incoming signed edited webhook through handle_webhook (poll alone would pass).
+            srv.set_pr("acme/widget", 33, head_sha=SHA_B, labels=("builder:antigravity",), base_ref="main", commits=1)
+            srv.prs[("acme/widget", 33)]["changed_files"] = 1
+            srv.files[("acme/widget", 33)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+            srv.commits[("acme/widget", 33)] = [{"sha": SHA_B, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:28:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:28:00Z"}]
             entered, release = threading.Event(), threading.Event()
             def _pause_once(m: str, p: str, _pl: Any) -> None:
-                if not entered.is_set() and m == "GET" and p.endswith("/pulls/30/commits"):
+                if not entered.is_set() and m == "GET" and p.endswith("/pulls/33/commits"):
                     entered.set(); release.wait(2.0)  # noqa: E702
             srv.on_call = _pause_once
             out_a: list[Any] = []
-            t_a = threading.Thread(target=lambda: out_a.append(rec_restarted.reconcile_pr("acme/widget", 30, source="poll")))
+            t_a = threading.Thread(target=lambda: out_a.append(rec_restarted.reconcile_pr("acme/widget", 33, source="poll")))
             t_a.start()
             self.assertTrue(entered.wait(2.0))
-            srv.prs[("acme/widget", 30)]["base"]["ref"] = "release/v5"
-            wh_edit = json.dumps({"action": "edited", "changes": {"base": {"ref": {"from": "release/v4"}}}, "pull_request": {"number": 30, "head": {"sha": SHA_B}}, "repository": {"id": 101, "full_name": "acme/widget"}}).encode("utf-8")
+            wh_edit = json.dumps({"action": "edited", "changes": {"base": {"ref": {"from": "old-base"}}}, "pull_request": {"number": 33, "head": {"sha": SHA_B}}, "repository": {"id": 101, "full_name": "acme/widget"}}).encode("utf-8")
             out_b: list[Any] = []
             t_b = threading.Thread(target=lambda: out_b.append(rec_restarted.handle_webhook({"X-GitHub-Delivery": "deliv-conc-edit", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(wh_edit, WEBHOOK_SECRET)}, wh_edit)))
             t_b.start()
             for _ in range(100):
                 with rec_restarted._coordinator._lock:
-                    if (slot := rec_restarted._coordinator._active.get(("101", 30, SHA_B))) is not None and slot.dirty:
+                    if (slot := rec_restarted._coordinator._active.get(("101", 33, SHA_B))) is not None and slot.dirty:
                         break
                 threading.Event().wait(0.01)
             release.set()
             t_a.join(3.0); t_b.join(3.0)  # noqa: E702
             srv.on_call = None
-            self.assertEqual((out_b[0].status, out_a[0].verdict.state, rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state), ("dispatched", "pending", "pending"))
+            self.assertEqual((out_b[0].status, out_a[0].verdict.state, rec_restarted.reconcile_pr("acme/widget", 33, source="poll").verdict.state), ("dispatched", "pending", "pending"))
+            srv.prs[("acme/widget", 33)]["state"] = "closed"
             # 8. P2 owner check-in comment and hold labels are requested on protected-path P2 cap.
             srv_p2 = FakePrOpsServer("active_pr_ops")
             srv_p2.set_pr("acme/widget", 40, head_sha=SHA_A, labels=("builder:antigravity", "needs-codex-audit", "needs-claude-audit"), commits=1)
