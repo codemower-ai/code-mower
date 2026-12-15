@@ -2633,6 +2633,7 @@ class Reconciler:
         except BaseException:
             # Do not permanently suppress a failed or rejected webhook delivery so retries succeed.
             self._deduplicator.forget(event.delivery_id)
+            self.invalidate_poll_freshness(event.repo_full_name, event.pr_number)
             raise
 
         # Surface incomplete or halted inline reconciliations instead of swallowing them
@@ -3004,7 +3005,7 @@ class Reconciler:
         eff_auth = self._decision_authorities if self._decision_authorities_override else (policy_parity.merge_decision_authorities(policy_parity.cm_decisions.decision_authorities_from_env(raw_ov)) if (raw_ov := os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip()) else policy_parity.merge_decision_authorities(repo_policy.decision_authorities if repo_policy is not None else (), self._decision_authorities, eff_owners))
         base_touched, hist_wf_runs = (None if (changed_files is None or changed_files_incomplete) else frozenset(p.strip().lower() for e in changed_files for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if p.strip())), {}
 
-        hist_commit_pulls: dict[str, Sequence[Mapping[str, Any]] | None] = {}
+        hist_commit_pulls, hist_lookups = {}, [0]
 
         def _verify_hist_hk(run_obj: Mapping[str, Any], target_sha: str, touched: frozenset[str] | None) -> tuple[str | None, bool, bool]:
             if repo_id is None or (rid := _extract_actions_run_id(run_obj, slug)) is None:
@@ -3014,9 +3015,15 @@ class Reconciler:
             if wf is None or wf.get("id") != rid:
                 return None, False, False
             is_empty_prt = str(wf.get("event") or "").strip().lower() == "pull_request_target" and isinstance(wf.get("pull_requests"), list) and not wf.get("pull_requests")
-            cp = (hist_commit_pulls[target_sha] if target_sha in hist_commit_pulls else hist_commit_pulls.setdefault(target_sha, policy_parity._safe_api(self._client.list_pulls_for_commit, slug, target_sha))) if is_empty_prt else None
+            if is_empty_prt and target_sha not in hist_commit_pulls:
+                can_pull = self._has_housekeeping_lookup_headroom(hist_lookups[0], initial_remaining=None)
+                hist_lookups[0] += int(can_pull)
+                hist_commit_pulls[target_sha] = policy_parity._safe_api(self._client.list_pulls_for_commit, slug, target_sha) if can_pull else None
+            cp = hist_commit_pulls.get(target_sha) if is_empty_prt else None
             if is_empty_prt and not hk_timeline_cache:
-                hk_timeline_cache.append(policy_parity._safe_api(self._client.list_issue_timeline, slug, pr_number))
+                can_tl = bool(cp) and self._has_housekeeping_lookup_headroom(hist_lookups[0], initial_remaining=None)
+                hist_lookups[0] += int(can_tl)
+                hk_timeline_cache.append(policy_parity._safe_api(self._client.list_issue_timeline, slug, pr_number) if can_tl else None)
             hk_bc = ("__unknown__" if hk_timeline_cache[0] is None else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])) if is_empty_prt else ""
             return policy_parity.classify_housekeeping_workflow(wf, slug=slug, repo_id=repo_id, pr_number=pr_number, target_sha=target_sha, default_branch=default_branch, base_branch=base_branch, run_suite_id=sid if type(sid) is int and sid > 0 else None, touched_paths=touched, hk_wf_re=_INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref=pr_head_ref if pr_head_repo_ok else "", commit_pulls=cp, latest_base_change_at=hk_bc)
 
