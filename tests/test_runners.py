@@ -9,6 +9,7 @@ import plistlib
 import shlex
 import stat
 import subprocess
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -534,7 +535,7 @@ class RunnersTests(unittest.TestCase):
             home, venv = Path(tmp), _make_venv(Path(tmp))
             (home / ".codex").mkdir(mode=0o700)
             (home / ".codex/auth.json").write_text('{"token":"codex-fixture-cred"}\n', encoding="utf-8")
-            base_env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "GITHUB_TOKEN": "ghp_smoke_secret_1", "GH_TOKEN": "ghp_smoke_secret_2", "ANTHROPIC_API_KEY": "sk-ant-smoke-secret", "OPENAI_API_KEY": "sk-openai-smoke-secret", "CLAUDE_CONFIG_DIR": str(home / "alt-claude"), "CODEX_HOME": str(home / "alt-codex"), "UNRELATED_HOST_SECRET": "host-secret-val"}
+            base_env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "GITHUB_TOKEN": "fixture-gh-token-1", "GH_TOKEN": "fixture-gh-token-2", "ANTHROPIC_API_KEY": "fixture-anthropic-val", "OPENAI_API_KEY": "fixture-openai-val", "CLAUDE_CONFIG_DIR": str(home / "alt-claude"), "CODEX_HOME": str(home / "alt-codex"), "UNRELATED_HOST_SECRET": "host-secret-val"}
             calls: list[dict[str, object]] = []
             seen_tmp_roots: list[Path] = []
 
@@ -572,15 +573,53 @@ class RunnersTests(unittest.TestCase):
             self.assertTrue(len(seen_tmp_roots) == 2 and all(not p.exists() for p in seen_tmp_roots))
             txt = runners.render_runners_text(rep)
             self.assertTrue("Status: ok (2/2 passed)" in txt and "claude: ok" in txt and "codex: ok" in txt)
-            for secret in ("ghp_smoke_secret_1", "ghp_smoke_secret_2", "sk-ant-smoke-secret", "codex-fixture-cred"):
+            for secret in ("fixture-gh-token-1", "fixture-gh-token-2", "fixture-anthropic-val", "codex-fixture-cred"):
                 self.assertNotIn(secret, json.dumps(rep) + txt)
+            # When configured Code Mower runners exist, smoke probes each runner's service .env instead of inheriting SSH shell tokens/PATH
+            svc_r1 = home / "code-mower-audit-runners/svc-r1"
+            svc_r1.mkdir(parents=True)
+            (svc_r1 / ".runner").write_text(json.dumps({"agentName": "svc-r1"}), encoding="utf-8")
+            (svc_r1 / ".env").write_text(f"USER=runner\nLOGNAME=runner\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nPATH=/opt/runner-bin:/usr/bin:/bin\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nOPENAI_API_KEY=runner-svc-openai-val\n", encoding="utf-8")
+            os.chmod(svc_r1 / ".env", 0o600)
+            svc_calls: list[dict[str, object]] = []
+
+            def _svc_run(argv, *, env=None, **_kw):
+                svc_calls.append({"argv": list(argv), "env": dict(env or {})})
+                return fake_ok_run(argv, env=env, **_kw)
+
+            ssh_shell_env = {**base_env, "PATH": "/ssh-only-bin:/usr/bin:/bin", "CLAUDE_CODE_OAUTH_TOKEN": "ssh-shell-claude-val", "OPENAI_API_KEY": "ssh-shell-openai-val"}
+            svc_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, run=_svc_run)
+            svc_claude = next(c for c in svc_calls if c["argv"][0] == "claude")
+            svc_codex = next(c for c in svc_calls if c["argv"][:2] == ["codex", "exec"])
+            self.assertEqual((svc_rep["ok"], svc_rep["env_source"], svc_rep["checks"][0]["runners"], svc_claude["env"]["PATH"], "CLAUDE_CODE_OAUTH_TOKEN" in svc_claude["env"], svc_codex["env"]["PATH"], svc_codex["env"].get("OPENAI_API_KEY"), "[svc-r1]" in runners.render_runners_text(svc_rep)), (True, "runner_env", ["svc-r1"], "/opt/runner-bin:/usr/bin:/bin", False, "/opt/runner-bin:/usr/bin:/bin", "runner-svc-openai-val", True))
+            # Systemd Environment= is loaded into the runner service environment
+            (sd_dir := home / ".config/systemd/user").mkdir(parents=True, exist_ok=True)
+            (sd_dir / "actions.runner.svc-r1.service").write_text(f'[Service]\nWorkingDirectory={svc_r1}\nEnvironment="PATH=/opt/sd-bin:/usr/bin:/bin" OPENAI_API_KEY=sd-unit-val\n', encoding="utf-8")
+            (svc_r1 / ".env").write_text(f"USER=runner\nLOGNAME=runner\nSHELL=/bin/bash\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\n", encoding="utf-8")
+            os.chmod(svc_r1 / ".env", 0o600)
+            svc_calls.clear()
+            sd_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="codex", run=_svc_run)
+            sd_codex = next(c for c in svc_calls if c["argv"][:2] == ["codex", "exec"])
+            self.assertEqual((sd_rep["ok"], sd_codex["env"]["PATH"], sd_codex["env"].get("OPENAI_API_KEY")), (True, "/opt/sd-bin:/usr/bin:/bin", "sd-unit-val"))
+            (sd_dir / "actions.runner.svc-r1.service").unlink()
+            # Unsafe (group-writable) runner .env fails closed AND never executes its CODE_MOWER_PYTHON interpreter
+            if os.name == "posix":
+                untrusted_venv = _make_venv(home, "untrusted-venv")
+                (svc_r1 / ".env").write_text(f"CODE_MOWER_PYTHON={untrusted_venv / 'bin/python'}\n", encoding="utf-8")
+                os.chmod(svc_r1 / ".env", 0o660)
+                svc_calls.clear()
+                bad_svc = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="claude", run=_svc_run)
+                self.assertEqual((bad_svc["ok"], bad_svc["checks"][0]["status"], "private regular file" in bad_svc["checks"][0]["detail"], any(str(untrusted_venv) in str(c["argv"][0]) for c in svc_calls)), (False, "error", True, False))
+                os.chmod(svc_r1 / ".env", 0o600)
+            (svc_r1 / ".runner").unlink()
+            (svc_r1 / ".env").unlink()
             # Linux/non-darwin uses pure ephemeral HOME for claude
             with mock.patch("code_mower.claude_cli_environment.sys.platform", "linux"):
                 lin_rep = runners.run_runners_smoke(home=home, env=base_env, providers="claude", run=fake_ok_run)
             self.assertEqual((lin_rep["ok"], lin_rep["checks"][0]["isolated_home"]), (True, "ephemeral"))
             # Failure classifications (auth_error, binary_missing, timeout, sentinel error) + secret redaction + cleanup
             fail_roots: list[Path] = []
-            secret_leak = "sk-live-super-secret-999"
+            secret_leak = "fixture-leaked-sentinel-999"
 
             def _make_fail_run(mode: str):
                 def _run(argv, *, env=None, **_kw):
@@ -629,14 +668,22 @@ class RunnersTests(unittest.TestCase):
                 c_ok = runners.run_runners_smoke(home=home, env=base_env, providers="claude", run=fake_ok_run)
                 c_bad = runners.run_runners_smoke(home=home, env=base_env, providers="claude", run=_make_fail_run("auth_json"))
             self.assertEqual((c_ok["ok"], c_ok["checks"][0]["status"], "cleanup failed" in c_ok["checks"][0]["detail"], c_bad["ok"], c_bad["checks"][0].get("cleanup_failed")), (False, "error", True, False, True))
-            # Timeout kills entire child process group on POSIX (no leaked grandchild processes)
+            # Timeout kills entire child process group on POSIX (poll for init reaping instead of assuming instant reap)
             if os.name == "posix":
                 pid_file = home / "grandchild.pid"
                 with self.assertRaises(subprocess.TimeoutExpired):
-                    runners._run_isolated_subprocess(["/bin/sh", "-c", f"sleep 30 & echo $! > {shlex.quote(str(pid_file))}; wait"], timeout=0.2, env={"PATH": "/usr/bin:/bin"}, cwd=str(home))
-                if pid_file.is_file() and (raw_pid := pid_file.read_text(encoding="utf-8").strip()).isdigit():
-                    with self.assertRaises(ProcessLookupError):
-                        os.kill(int(raw_pid), 0)
+                    runners._run_isolated_subprocess(["/bin/sh", "-c", f"sleep 30 & echo $! > {shlex.quote(str(pid_file))}; wait"], timeout=0.4, env={"PATH": "/usr/bin:/bin"}, cwd=str(home))
+                self.assertTrue(pid_file.is_file())
+                gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                reap_deadline, alive = time.monotonic() + 2.0, True
+                while time.monotonic() < reap_deadline:
+                    try:
+                        os.kill(gc_pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(alive, f"grandchild pid {gc_pid} survived timeout")
             # CLI dispatch returns 0 on pass and 1 on failure
             with mock.patch.object(runners.subprocess, "run", side_effect=fake_ok_run), mock.patch.dict(os.environ, base_env, clear=False), redirect_stdout(out_ok := io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(cli.main(["runners", "smoke", "--providers", "claude,codex", "--json"]), 0)

@@ -68,8 +68,9 @@ _CLAUDE_SMOKE_PROBE_CFG: Mapping[str, Any] = {
 _AUTH_ERROR_RE = re.compile(
     r"(?:(?:status|http|error|code)[:=\s]*(?:401|403)\b|\b(?:401|403)\s+(?:unauthorized|forbidden)\b|"
     r"unauthorized|forbidden|unauthenticated|not authenticated|not logged in|logged out|"
-    r"authentication|invalid api key|missing api key|api key|auth token|oauth|keychain|"
-    r"token expired|session expired|login required|please log in|sign in|credentials)",
+    r"invalid authentication|authentication failed|authentication credentials|"
+    r"invalid api key|missing api key|auth token|oauth|keychain|"
+    r"token expired|session expired|login required|please log in)",
     re.IGNORECASE,
 )
 _CLI_VERSION_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)\b")
@@ -442,9 +443,9 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
                 if has_marker:
                     by_dir[os.path.abspath(str(child))] = _inspect_runner_dir(child, home=home)
 
-    def _merge(wd: str, svc_type: str, svc_name: str, has_sc: bool = False, plist_path: str | None = None) -> None:
+    def _merge(wd: str, svc_type: str, svc_name: str, has_sc: bool = False, plist_path: str | None = None, unit_path: str | None = None) -> None:
         key = os.path.abspath(wd)
-        extra = {"plist_path": plist_path} if plist_path else {}
+        extra = {**({"plist_path": plist_path} if plist_path else {}), **({"unit_path": unit_path} if unit_path else {})}
         if key in by_dir:
             by_dir[key].update({"service_type": svc_type, "service_name": svc_name, "session_create": has_sc, **extra})
         else:
@@ -494,7 +495,7 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
             if sd_dir == sys_sd and not is_root and effective_user not in allowed_users:
                 continue
             if wd:
-                _merge(wd, "systemd", unit.name)
+                _merge(wd, "systemd", unit.name, unit_path=str(unit))
     return sorted(by_dir.values(), key=lambda r: (r["name"], r["directory"])), sc_plists, plist_errors
 
 
@@ -1238,23 +1239,20 @@ def _smoke_result(provider: str, status: str, detail: str, started: float, *, is
 
 def _run_with_smoke_tmp(provider: str, fn: Callable[[Path, float], dict[str, Any]]) -> dict[str, Any]:
     started = time.monotonic()
+    try: tmp_root = Path(tempfile.mkdtemp(prefix=f"code-mower-smoke-{provider}-"))  # noqa: E701
+    except OSError: return _smoke_result(provider, "error", f"{provider} isolated temp directory creation failed", started, isolated_home="ephemeral")  # noqa: E701
+    cleanup_err, res = False, None
     try:
-        tmp_root = Path(tempfile.mkdtemp(prefix=f"code-mower-smoke-{provider}-"))
-        if os.name == "posix":
-            os.chmod(tmp_root, 0o700)
-    except OSError:
-        return _smoke_result(provider, "error", f"{provider} isolated temp directory creation failed", started, isolated_home="ephemeral")
-    cleanup_err = False
-    try:
-        res = fn(tmp_root, started)
-    finally:
         try:
-            cleanup_ephemeral_audit_home(tmp_root)
-        except OSError:
-            cleanup_err = True
+            if os.name == "posix": os.chmod(tmp_root, 0o700)  # noqa: E701
+        except OSError: res = _smoke_result(provider, "error", f"{provider} isolated temp directory creation failed", started, isolated_home="ephemeral")  # noqa: E701
+        else: res = fn(tmp_root, started)  # noqa: E701
+    finally:
+        try: cleanup_ephemeral_audit_home(tmp_root)  # noqa: E701
+        except OSError: cleanup_err = True  # noqa: E701
+    if res is None: return _smoke_result(provider, "error", f"{provider} smoke probe failed", started, isolated_home="ephemeral")  # noqa: E701
     if cleanup_err:
-        if res.get("ok"):
-            return _smoke_result(provider, "error", f"{provider} isolated temp directory cleanup failed", started, isolated_home=str(res.get("isolated_home") or "ephemeral"))
+        if res.get("ok"): return _smoke_result(provider, "error", f"{provider} isolated temp directory cleanup failed", started, isolated_home=str(res.get("isolated_home") or "ephemeral"))  # noqa: E701
         return {**res, "ok": False, "cleanup_failed": True, "detail": f"{res['detail']}; isolated temp directory cleanup failed"}
     return res
 
@@ -1266,17 +1264,13 @@ def _smoke_allowlisted_env(env_map: Mapping[str, str], provider: str) -> dict[st
 
 def _smoke_check_claude(env_map: Mapping[str, str], *, run: RunFn, timeout: float) -> dict[str, Any]:
     def _body(tmp_root: Path, started: float) -> dict[str, Any]:
-        try:
-            child_env, _ = isolated_claude_cli_env(tmp_root, _smoke_allowlisted_env(env_map, "claude"))
-        except (ValueError, OSError):
-            return _smoke_result("claude", "error", "claude isolated environment setup failed", started, isolated_home="ephemeral")
+        try: child_env, _ = isolated_claude_cli_env(tmp_root, _smoke_allowlisted_env(env_map, "claude"))  # noqa: E701
+        except (ValueError, OSError): return _smoke_result("claude", "error", "claude isolated environment setup failed", started, isolated_home="ephemeral")  # noqa: E701
         home_mode = "ephemeral" if os.path.realpath(child_env.get("HOME", "")) == os.path.realpath(str(tmp_root.resolve() / "home")) else "macos_keychain_fallback"
         proc, err_res = _exec_smoke_cmd("claude", _CLAUDE_SMOKE_ARGV, run=run, timeout=timeout, env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home=home_mode, timeout_label=timeout)
-        if err_res is not None or proc is None:
-            return err_res or _smoke_result("claude", "error", "claude smoke probe failed", started, isolated_home=home_mode)
+        if err_res is not None or proc is None: return err_res or _smoke_result("claude", "error", "claude smoke probe failed", started, isolated_home=home_mode)  # noqa: E701
         probe_status, reason, detail = evaluate_json_probe(_CLAUDE_SMOKE_PROBE_CFG, proc.stdout or "", returncode=proc.returncode)
-        if probe_status == STATUS_PASS:
-            return _smoke_result("claude", "ok", "claude isolated smoke probe succeeded", started, isolated_home=home_mode, exit_code=0)
+        if probe_status == STATUS_PASS: return _smoke_result("claude", "ok", "claude isolated smoke probe succeeded", started, isolated_home=home_mode, exit_code=0)  # noqa: E701
         if detail.get("auth_error_detected") or _is_auth_error_text(f"{proc.stdout or ''}\n{proc.stderr or ''}"):
             return _smoke_result("claude", "auth_error", f"claude authentication or keychain failure (exit {proc.returncode})", started, isolated_home=home_mode, exit_code=proc.returncode)
         return _smoke_result("claude", "error", f"claude smoke probe failed: {reason}", started, isolated_home=home_mode, exit_code=proc.returncode)
@@ -1287,34 +1281,82 @@ def _smoke_check_claude(env_map: Mapping[str, str], *, run: RunFn, timeout: floa
 def _smoke_check_codex(env_map: Mapping[str, str], *, run: RunFn, timeout: float, source_home: Path | None) -> dict[str, Any]:
     def _body(tmp_root: Path, started: float) -> dict[str, Any]:
         deadline = started + timeout
-        try:
-            isolated_env = prepare_ephemeral_audit_home(tmp_root, provider="codex", source_home=source_home)
-        except (ValueError, OSError):
-            return _smoke_result("codex", "error", "codex isolated environment setup failed", started, isolated_home="ephemeral")
+        try: isolated_env = prepare_ephemeral_audit_home(tmp_root, provider="codex", source_home=source_home)  # noqa: E701
+        except (ValueError, OSError): return _smoke_result("codex", "error", "codex isolated environment setup failed", started, isolated_home="ephemeral")  # noqa: E701
         child_env = {**_smoke_allowlisted_env(env_map, "codex"), **isolated_env}
         cwd, ver_timeout = child_env["TMPDIR"], min(10.0, timeout)
         ver_proc, err_res = _exec_smoke_cmd("codex", ["codex", "--version"], run=run, timeout=ver_timeout, env=child_env, cwd=cwd, started=started, isolated_home="ephemeral", timeout_label=ver_timeout)
-        if err_res is not None or ver_proc is None:
-            return err_res or _smoke_result("codex", "error", "codex --version failed", started, isolated_home="ephemeral")
+        if err_res is not None or ver_proc is None: return err_res or _smoke_result("codex", "error", "codex --version failed", started, isolated_home="ephemeral")  # noqa: E701
         if ver_proc.returncode != 0:
-            if _is_auth_error_text(f"{ver_proc.stdout or ''}\n{ver_proc.stderr or ''}"):
-                return _smoke_result("codex", "auth_error", f"codex authentication failure (exit {ver_proc.returncode})", started, isolated_home="ephemeral", exit_code=ver_proc.returncode)
+            if _is_auth_error_text(f"{ver_proc.stdout or ''}\n{ver_proc.stderr or ''}"): return _smoke_result("codex", "auth_error", f"codex authentication failure (exit {ver_proc.returncode})", started, isolated_home="ephemeral", exit_code=ver_proc.returncode)  # noqa: E701
             return _smoke_result("codex", "error", f"codex --version failed (exit {ver_proc.returncode})", started, isolated_home="ephemeral", exit_code=ver_proc.returncode)
         cli_version = m.group(1) if (m := _CLI_VERSION_RE.search(ver_proc.stdout or "")) else None
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return _smoke_result("codex", "timeout", f"codex smoke probe timed out after {timeout:g}s", started, isolated_home="ephemeral", version=cli_version)
+        if (rem := deadline - time.monotonic()) <= 0: return _smoke_result("codex", "timeout", f"codex smoke probe timed out after {timeout:g}s", started, isolated_home="ephemeral", version=cli_version)  # noqa: E701
         proc, err_res = _exec_smoke_cmd("codex", _CODEX_SMOKE_ARGV, run=run, timeout=rem, env=child_env, cwd=cwd, started=started, isolated_home="ephemeral", timeout_label=timeout, version=cli_version)
-        if err_res is not None or proc is None:
-            return err_res or _smoke_result("codex", "error", "codex smoke probe failed", started, isolated_home="ephemeral", version=cli_version)
-        if proc.returncode == 0 and _codex_stdout_is_ok(proc.stdout or ""):
-            return _smoke_result("codex", "ok", f"codex isolated smoke probe succeeded{f' (v{cli_version})' if cli_version else ''}", started, isolated_home="ephemeral", exit_code=0, version=cli_version)
-        if _is_auth_error_text(f"{proc.stdout or ''}\n{proc.stderr or ''}"):
-            return _smoke_result("codex", "auth_error", f"codex authentication failure (exit {proc.returncode})", started, isolated_home="ephemeral", exit_code=proc.returncode, version=cli_version)
-        detail_msg = "codex smoke probe response did not match expected sentinel" if proc.returncode == 0 else f"codex smoke probe failed (exit {proc.returncode})"
-        return _smoke_result("codex", "error", detail_msg, started, isolated_home="ephemeral", exit_code=proc.returncode, version=cli_version)
+        if err_res is not None or proc is None: return err_res or _smoke_result("codex", "error", "codex smoke probe failed", started, isolated_home="ephemeral", version=cli_version)  # noqa: E701
+        if proc.returncode == 0 and _codex_stdout_is_ok(proc.stdout or ""): return _smoke_result("codex", "ok", f"codex isolated smoke probe succeeded{f' (v{cli_version})' if cli_version else ''}", started, isolated_home="ephemeral", exit_code=0, version=cli_version)  # noqa: E701
+        if _is_auth_error_text(f"{proc.stdout or ''}\n{proc.stderr or ''}"): return _smoke_result("codex", "auth_error", f"codex authentication failure (exit {proc.returncode})", started, isolated_home="ephemeral", exit_code=proc.returncode, version=cli_version)  # noqa: E701
+        return _smoke_result("codex", "error", "codex smoke probe response did not match expected sentinel" if proc.returncode == 0 else f"codex smoke probe failed (exit {proc.returncode})", started, isolated_home="ephemeral", exit_code=proc.returncode, version=cli_version)
 
     return _run_with_smoke_tmp("codex", _body)
+
+
+def _read_private_env_file(env_path: Path, label: str, *, optional: bool = False) -> tuple[dict[str, str] | None, str | None]:
+    try: raw_st = _lstat(env_path)  # noqa: E701
+    except RunnerError: return None, f"{label} cannot be inspected"  # noqa: E701
+    if raw_st is None: return ({}, None) if optional else (None, f"{label} is missing")  # noqa: E701
+    euid = (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) if os.name == "posix" else 0
+    if not _lstat(env_path, "reg") or (os.name == "posix" and (raw_st.st_uid != euid or (raw_st.st_mode & 0o022))): return None, f"{label} is not a private regular file"  # noqa: E701
+    try: lines = env_path.read_text(encoding="utf-8").splitlines()  # noqa: E701
+    except (OSError, UnicodeDecodeError): return None, f"{label} is unreadable"  # noqa: E701
+    parsed: dict[str, str] = {}
+    for ln in (x.strip() for x in lines):
+        if not ln or ln.startswith("#") or "=" not in ln: continue  # noqa: E701
+        k, v = (p.strip() for p in ln.split("=", 1))
+        if k: parsed[k] = v[1:-1] if (len(v) >= 2 and v[0] == v[-1] and v[0] in {'"', "'"}) else v  # noqa: E701
+    return parsed, None
+
+
+def _load_systemd_service_env(unit_path: Path, runner_name: str) -> tuple[dict[str, str] | None, str | None]:
+    try:
+        if not stat.S_ISREG(os.stat(unit_path).st_mode): return None, f"runner {runner_name} systemd unit is not a regular file"  # noqa: E701
+        text = unit_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError): return None, f"runner {runner_name} systemd unit is unreadable"  # noqa: E701
+    env_out, in_service = {}, False
+    for ln in (raw_ln.strip() for raw_ln in text.splitlines()):
+        if not ln or ln.startswith(("#", ";")): continue  # noqa: E701
+        if ln.startswith("[") and ln.endswith("]"): in_service = ln == "[Service]"; continue  # noqa: E701, E702
+        if not in_service or "=" not in ln: continue  # noqa: E701
+        k, v = (p.strip() for p in ln.split("=", 1))
+        if k == "Environment":
+            try: toks = shlex.split(v)  # noqa: E701
+            except ValueError: return None, f"runner {runner_name} systemd unit has malformed Environment="  # noqa: E701
+            for tok in toks:
+                if "=" in tok and (ek := tok.split("=", 1)[0]): env_out[ek] = tok.split("=", 1)[1]  # noqa: E701
+        elif k == "EnvironmentFile":
+            opt, raw_f = v.startswith("-"), (v[1:].strip() if v.startswith("-") else v)
+            raw_f = raw_f[1:-1] if (len(raw_f) >= 2 and raw_f[0] == raw_f[-1] and raw_f[0] in {'"', "'"}) else raw_f
+            if not raw_f or not os.path.isabs(raw_f): return None, f"runner {runner_name} systemd EnvironmentFile must be an absolute path"  # noqa: E701
+            ef_vals, ef_err = _read_private_env_file(Path(raw_f), f"runner {runner_name} EnvironmentFile", optional=opt)
+            if ef_err or ef_vals is None: return None, ef_err  # noqa: E701
+            env_out.update(ef_vals)
+    return env_out, None
+
+
+def _load_runner_service_env(runner: Mapping[str, Any], *, base_home: Path | None) -> tuple[dict[str, str] | None, str | None]:
+    svc: dict[str, str] = {**({"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"} if os.name == "posix" else {}), **({"HOME": str(base_home)} if base_home is not None else {})}
+    r_name = str(runner.get("name") or Path(str(runner.get("directory") or "")).name)
+    if isinstance(plist_path := runner.get("plist_path"), str) and plist_path and (loaded := _load_plist(Path(plist_path))) and isinstance(pl_env := loaded[1].get("EnvironmentVariables"), dict):
+        svc.update({k: v for k, v in pl_env.items() if isinstance(k, str) and isinstance(v, str)})
+    if isinstance(unit_path := runner.get("unit_path"), str) and unit_path:
+        sd_env, sd_err = _load_systemd_service_env(Path(unit_path), r_name)
+        if sd_err or sd_env is None: return None, sd_err  # noqa: E701
+        svc.update(sd_env)
+    if isinstance(r_dir := runner.get("directory"), str) and r_dir:
+        dot_env, dot_err = _read_private_env_file(Path(r_dir) / ".env", f"runner {r_name} .env", optional=True)
+        if dot_err or dot_env is None: return None, dot_err  # noqa: E701
+        svc.update(dot_env)
+    return svc, None
 
 
 def _validate_remote_smoke_payload(payload: dict[str, Any], expected_providers: Sequence[str], host: str) -> dict[str, Any]:
@@ -1325,12 +1367,12 @@ def _validate_remote_smoke_payload(payload: dict[str, Any], expected_providers: 
     checks, summary, issues = payload.get("checks"), payload.get("summary"), payload.get("venv_issues")
     if not isinstance(checks, list) or (summary is not None and not isinstance(summary, Mapping)) or (issues is not None and (not isinstance(issues, list) or any(not isinstance(i, str) for i in issues))):
         raise RunnerError(f"remote smoke response from {host} is malformed")
-    by_provider: dict[str, Mapping[str, Any]] = {}
+    seen_providers: set[str] = set()
     for item in checks:
-        if not isinstance(item, Mapping) or not isinstance(p := item.get("provider"), str) or not isinstance(item.get("status"), str) or not isinstance(item.get("ok"), bool) or p in by_provider:
-            raise RunnerError(f"remote smoke response from {host} has malformed or duplicate check entries")
-        by_provider[p] = item
-    if payload.get("ok") is True and (set(by_provider) != set(expected_providers) or any(by_provider[p]["ok"] is not True or by_provider[p]["status"] != "ok" for p in expected_providers)):
+        if not isinstance(item, Mapping) or not isinstance(p := item.get("provider"), str) or not isinstance(item.get("status"), str) or not isinstance(item.get("ok"), bool):
+            raise RunnerError(f"remote smoke response from {host} has malformed check entries")
+        seen_providers.add(p)
+    if payload.get("ok") is True and (seen_providers != set(expected_providers) or any(c["ok"] is not True or c["status"] != "ok" for c in checks)):
         raise RunnerError(f"remote smoke response from {host} reported ok without passing all requested providers ({', '.join(expected_providers)})")
     return payload
 
@@ -1344,12 +1386,22 @@ def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
     runners, _, _ = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
-    venv_issues: list[str] = []
+    cm_runners = [r for r in runners if _is_code_mower_runner(r, home=base_home, runners_dir=exp_runners_dir) and (r.get("configured") or r.get("service_type") != "directory")]
+    safe_runners: list[tuple[Mapping[str, Any], dict[str, str], str]] = []
+    bad_runner_envs: list[tuple[str, str]] = []
+    for r in cm_runners:
+        r_name = str(r.get("name") or Path(str(r.get("directory") or "")).name)
+        svc_env, svc_err = _load_runner_service_env(r, base_home=base_home)
+        if svc_err or svc_env is None:
+            bad_runner_envs.append((r_name, svc_err or f"runner {r_name} .env error"))
+        else:
+            safe_runners.append((r, svc_env, r_name))
+    venv_issues: list[str] = [err for _, err in bad_runner_envs]
     resolved_venv_str: str | None = None
     venv_ok = False
     venv_version: str | None = None
     try:
-        resolved_venv, conflicting_venvs, invalid_py = _resolve_discovered_venv(runners, venv_path=venv_path, env_map=env_map, base_home=base_home, runners_dir=exp_runners_dir)
+        resolved_venv, conflicting_venvs, invalid_py = _resolve_discovered_venv([r for r, _, _ in safe_runners], venv_path=venv_path, env_map=env_map, base_home=base_home, runners_dir=exp_runners_dir)
         resolved_venv_str = str(resolved_venv)
         venv_issues.extend(invalid_py)
         if conflicting_venvs:
@@ -1365,17 +1417,41 @@ def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None
         if venv_path is not None:
             raise
         venv_issues.append(str(exc))
-    probe_env = dict(env_map)
-    if base_home is not None and (home is not None or not probe_env.get("HOME", "").strip()):
-        probe_env["HOME"] = str(base_home)
-    codex_source_home = Path(raw_h) if (raw_h := probe_env.get("HOME", "").strip()) else base_home
-    checks = [_smoke_check_claude(probe_env, run=runner, timeout=valid_timeout) if p == "claude" else _smoke_check_codex(probe_env, run=runner, timeout=valid_timeout, source_home=codex_source_home) for p in valid_providers]
+    checks: list[dict[str, Any]] = []
+    if cm_runners:
+        env_source = "runner_env"
+        all_smoke_keys = _SMOKE_BASE_ENV_KEYS | {k for ks in _SMOKE_PROVIDER_ENV_KEYS.values() for k in ks}
+        grouped: dict[tuple[tuple[str, str], ...], tuple[dict[str, str], list[str]]] = {}
+        for r_name, svc_err in bad_runner_envs:
+            checks.extend({**_smoke_result(p, "error", svc_err, time.monotonic(), isolated_home="runner_env"), "runners": [r_name]} for p in valid_providers)
+        for _, svc_env, r_name in safe_runners:
+            sig = tuple(sorted((k, v) for k, v in svc_env.items() if k in all_smoke_keys))
+            grouped.setdefault(sig, (svc_env, []))[1].append(r_name)
+        overall_budget = len(valid_providers) * valid_timeout
+        overall_deadline = time.monotonic() + overall_budget
+        for svc_env, r_names in grouped.values():
+            codex_src = Path(raw_h) if (raw_h := svc_env.get("HOME", "").strip()) else base_home
+            for p in valid_providers:
+                rem = overall_deadline - time.monotonic()
+                if rem <= 0:
+                    chk = _smoke_result(p, "timeout", f"{p} smoke probe exceeded overall {overall_budget:g}s budget", time.monotonic(), isolated_home="ephemeral")
+                else:
+                    eff_to = min(valid_timeout, rem)
+                    chk = _smoke_check_claude(svc_env, run=runner, timeout=eff_to) if p == "claude" else _smoke_check_codex(svc_env, run=runner, timeout=eff_to, source_home=codex_src)
+                checks.append({**chk, "runners": r_names})
+    else:
+        env_source = "ambient"
+        probe_env = dict(env_map)
+        if base_home is not None and (home is not None or not probe_env.get("HOME", "").strip()):
+            probe_env["HOME"] = str(base_home)
+        codex_src = Path(raw_h) if (raw_h := probe_env.get("HOME", "").strip()) else base_home
+        checks = [_smoke_check_claude(probe_env, run=runner, timeout=valid_timeout) if p == "claude" else _smoke_check_codex(probe_env, run=runner, timeout=valid_timeout, source_home=codex_src) for p in valid_providers]
     passed = sum(1 for c in checks if c["ok"])
     by_status: dict[str, int] = {}
     for c in checks:
         by_status[c["status"]] = by_status.get(c["status"], 0) + 1
     all_ok = bool(checks) and passed == len(checks)
-    return {"schema_version": SCHEMA_VERSION, "action": "smoke", "ok": all_ok, "status": "ok" if all_ok else "failed", "host": "local", "venv_path": resolved_venv_str, "venv_exists": venv_ok, "venv_version": venv_version, "runner_count": len(runners), "providers": valid_providers, "checks": checks, "summary": {"total": len(checks), "passed": passed, "failed": len(checks) - passed, "by_status": by_status}, **({"venv_issues": venv_issues} if venv_issues else {})}
+    return {"schema_version": SCHEMA_VERSION, "action": "smoke", "ok": all_ok, "status": "ok" if all_ok else "failed", "host": "local", "env_source": env_source, "venv_path": resolved_venv_str, "venv_exists": venv_ok, "venv_version": venv_version, "runner_count": len(runners), "providers": valid_providers, "checks": checks, "summary": {"total": len(checks), "passed": passed, "failed": len(checks) - passed, "by_status": by_status}, **({"venv_issues": venv_issues} if venv_issues else {})}
 
 
 def render_runners_text(report: Mapping[str, Any]) -> str:
@@ -1402,7 +1478,7 @@ def render_runners_text(report: Mapping[str, Any]) -> str:
         lines.extend([
             f"Status: {'ok' if report.get('ok') else 'failed'} ({summary.get('passed', 0)}/{summary.get('total', 0)} passed)",
             f"Shared venv: {report.get('venv_path') or 'unknown'} (version: {report.get('venv_version') or 'missing'})",
-            *(f"- {c.get('provider', 'unknown')}: {c.get('status', 'error')} ({c.get('duration_ms', 0)}ms) - {c.get('detail', '')}" for c in (report.get("checks") or []) if isinstance(c, Mapping)),
+            *(f"- {c.get('provider', 'unknown')}{f' [{chr(44).join(str(x) for x in r_list)}]' if isinstance(r_list := c.get('runners'), list) and r_list else ''}: {c.get('status', 'error')} ({c.get('duration_ms', 0)}ms) - {c.get('detail', '')}" for c in (report.get("checks") or []) if isinstance(c, Mapping)),
             *(f"warning: {i}" for i in (report.get("venv_issues") or [])),
         ])
     return "\n".join(lines) + "\n"
