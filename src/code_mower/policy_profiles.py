@@ -676,13 +676,14 @@ def main_policy(argv: Sequence[str] | None = None) -> int:
         cfg, target, fmt = cm_config.load_repo_config_with_source(Path(args.repo_root), config_path=args.config)
         view = build_control_knobs_view(cfg)
         if args.cloud_projection:
+            from .github_app import policy_parity
             if fmt == "config_v1":
-                from .github_app import policy_parity
                 if issues := cm_config.validate_config(cfg): raise ValueError("; ".join(f"{i.path}: {i.message}" for i in issues))  # noqa: E701
-                proj = policy_parity.export_repo_policy_projection(policy_spec._read_bounded_file(target, label=str(target)))
-            else:
-                sev, gate, prot = view["severities"], view["gate"], view["protected_paths"]
-                proj = {"p2_round_limit": None if "P2" not in sev["blocking"] else sev["p2_round_limit"], "p2_limit_require_owner": bool(sev["p2_limit_require_owner"]), "protected_paths": list(prot["paths"]), "decision_authorities": list(gate["decision_authorities"]), "owner_logins": list(gate["owner_login"]), "gate_publisher": gate["publisher"]}
+                policy_parity._validate_yaml_policy_identities(cfg)
+            sev, gate, prot = view["severities"], view["gate"], view["protected_paths"]
+            proj: dict[str, Any] = {"p2_round_limit": None if "P2" not in sev["blocking"] else sev["p2_round_limit"], "p2_limit_require_owner": bool(sev["p2_limit_require_owner"]), "protected_paths": list(prot["paths"]), "decision_authorities": list(dict.fromkeys(a.strip().lower() for a in gate["decision_authorities"] if a.strip())), "owner_logins": list(dict.fromkeys(o.strip().lower() for o in gate["owner_login"] if o.strip()))}
+            if fmt == "policy_v2" or (isinstance(cfg.get("gate"), Mapping) and "publisher" in cfg["gate"]): proj["gate_publisher"] = gate["publisher"]  # noqa: E701
+            if policy_parity.parse_repo_policy_projection(proj).policy_error is not None: raise ValueError("repo_policy_invalid")  # noqa: E701
             print(json.dumps(proj, indent=2, sort_keys=True))
             return 0
     except (cm_config.ConfigError, OSError, ValueError, TypeError) as exc: print(f"error: {exc}", file=sys.stderr); return 1  # noqa: E701, E702

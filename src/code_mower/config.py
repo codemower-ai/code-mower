@@ -328,26 +328,25 @@ def parse_trusted_config_blob_size(listing: str, *, expected_path: str = LEGACY_
     return size
 
 
+def read_trusted_repo_config(local_repo: Path, trusted_ref: str, run_git: Any, *, max_bytes: int = MAX_TRUSTED_CONFIG_BYTES) -> tuple[Mapping[str, Any] | None, str | None]:
+    policy_spec = _import_policy_spec()
+    lines = [ln for ln in str(run_git(local_repo, ["ls-tree", "-l", "--full-tree", trusted_ref, "--", LEGACY_CONFIG_REL_PATH, POLICY_SPEC_REL_PATH]) or "").splitlines() if ln.strip()]
+    if not lines: return None, None  # noqa: E701
+    if len(lines) > 1: raise ConfigError("ambiguous base config")  # noqa: E701
+    rel = POLICY_SPEC_REL_PATH if lines[0].endswith(f"\t{POLICY_SPEC_REL_PATH}") else LEGACY_CONFIG_REL_PATH
+    if parse_trusted_config_blob_size(lines[0], expected_path=rel, max_bytes=max_bytes) is None: return None, None  # noqa: E701
+    raw_text = str(run_git(local_repo, ["show", f"{trusted_ref}:{rel}"]) or "")
+    if len(raw_text.encode("utf-8")) > max_bytes: raise ConfigError(f"repository {rel} exceeds maximum config size")  # noqa: E701
+    raw = policy_spec._parse_strict_yaml(raw_text, label=rel)
+    if not isinstance(raw, Mapping): raise ConfigError("top-level config must be a mapping")  # noqa: E701
+    is_v2 = rel == POLICY_SPEC_REL_PATH or policy_spec._is_v2_version(raw.get("version"))
+    return (policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)) if is_v2 else raw), rel
+
+
 def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) -> tuple[frozenset[str] | None, str | None]:
     try:
-        policy_spec = _import_policy_spec()
-
-        lines = [ln for ln in str(run_git(local_repo, ["ls-tree", "-l", "--full-tree", trusted_ref, "--", LEGACY_CONFIG_REL_PATH, POLICY_SPEC_REL_PATH]) or "").splitlines() if ln.strip()]
-        if not lines:
-            return None, None
-        if len(lines) > 1:
-            raise ValueError("ambiguous base config")
-        rel = POLICY_SPEC_REL_PATH if lines[0].endswith(f"\t{POLICY_SPEC_REL_PATH}") else LEGACY_CONFIG_REL_PATH
-        if parse_trusted_config_blob_size(lines[0], expected_path=rel) is None:
-            return None, None
-        raw_text = str(run_git(local_repo, ["show", f"{trusted_ref}:{rel}"]) or "")
-        if len(raw_text.encode("utf-8")) > MAX_TRUSTED_CONFIG_BYTES:
-            raise ValueError("base config exceeds max size")
-        raw = policy_spec._parse_strict_yaml(raw_text, label=rel)
-        if not isinstance(raw, Mapping):
-            raise ValueError("top-level config must be a mapping")
-        is_v2 = rel == POLICY_SPEC_REL_PATH or policy_spec._is_v2_version(raw.get("version"))
-        cfg = policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)) if is_v2 else raw
+        cfg, _ = read_trusted_repo_config(local_repo, trusted_ref, run_git)
+        if cfg is None: return None, None  # noqa: E701
         blockers, raw_audit = configured_blocker_severities(cfg), cfg.get("audit")
         profile_obj = policy_profiles.policy_profile_from_config(cfg) if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit else None
         return ((blockers or frozenset()) | frozenset(profile_obj.blocking_severities) if profile_obj else blockers), (profile_obj.name if profile_obj else None)

@@ -4,10 +4,12 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
-from code_mower import cli as code_mower_cli, config as cm_config, policy_profiles, policy_spec
+from code_mower import cli as code_mower_cli, config as cm_config, policy_profiles, policy_spec, preflight
 from code_mower.github_app import policy_parity
 
 
@@ -46,7 +48,8 @@ class PolicySpecTests(unittest.TestCase):
         reg = policy_spec.parse_policy_spec({"version": 2, "preset": "regulated", "protected_paths": []})
         self.assertTrue(set(cm_config.DEFAULT_PROTECTED_PATHS).issubset(empty_team.protected_paths))
         self.assertEqual((sum(1 for p in dedup.protected_paths if p.casefold() == "codeowners"), "billing/" in dedup.protected_paths), (1, True))
-        self.assertTrue(set((*cm_config.DEFAULT_PROTECTED_PATHS, *policy_profiles.DEFAULT_CRITICAL_REGULATED_PREFIXES)).issubset(reg.protected_paths))
+        self.assertTrue(set((*cm_config.DEFAULT_PROTECTED_PATHS, *policy_spec.REGULATED_BASELINE_PROTECTED_PATHS)).issubset(reg.protected_paths))
+        self.assertEqual(cm_config.matched_protected_paths(["auth/login.py", "migrations/001.sql", "security/keys.py"], reg.protected_paths), ("auth/login.py", "migrations/001.sql", "security/keys.py"))
 
     def test_fail_closed_invalid_keys_types_duplicates_and_weakening(self) -> None:
         bad_specs = (
@@ -66,79 +69,60 @@ class PolicySpecTests(unittest.TestCase):
         for raw, pattern in bad_specs:
             with self.subTest(raw=raw), self.assertRaisesRegex(policy_spec.PolicySpecError, pattern):
                 policy_spec.parse_policy_spec(raw)
-        for bad_yml, pat in (("version: 2\npreset: regulated\npreset: solo\n", "duplicate YAML key"), ("version: 2\nblocking: {p2_round_limit: 6, p2_round_limit: 2}\n", "duplicate YAML key"), ('version: 2\nprotected_paths: ["auth/]\n', "quoted scalar"), ('version: 2\npreset: "team" "solo"\n', "block mapping"), ('version: 2\npreset: "solo\\"\n', "quoted scalar"), ("version: 2\na: &x solo\npreset: *x\n", "anchors and aliases"), ("version: 2.0\npreset: team\n", "version must be 2")):
+        for bad_yml, pat in (("version: 2\npreset: regulated\npreset: solo\n", "duplicate YAML key"), ("version: 2\nblocking: {p2_round_limit: 6, p2_round_limit: 2}\n", "duplicate YAML key"), ('version: 2\nprotected_paths: ["auth/]\n', "quoted scalar"), ('version: 2\npreset: "team" "solo"\n', "block mapping"), ('version: 2\npreset: "solo\\"\n', "quoted scalar"), ("version: 2\na: &x solo\npreset: *x\n", "anchors and aliases"), ("version: 2.0\npreset: team\n", "version must be 2"), ("version: 2\nbudgets:\n  max_pr_lines: 0600\n", "budgets.max_pr_lines"), ("version: 2\nblocking:\n  p2_round_limit: 1:30\n", "blocking.p2_round_limit"), ("version: 2\nblocking:\n  p2_round_limit: 0x10\n", "blocking.p2_round_limit"), ('version: 2\npreset: !!int "abc"\n', "explicit YAML tag")):
             with self.subTest(bad_yml=bad_yml), self.assertRaisesRegex(policy_spec.PolicySpecError, pat):
                 policy_spec.load_policy_spec_text(bad_yml)
 
     def test_repo_config_resolution_size_symlink_and_backward_compat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root, outside = Path(tmp) / "repo", Path(tmp) / "outside.yml"
-            root.mkdir()
-            outside.write_text(policy_spec.render_policy_yml("solo"), encoding="utf-8")
-            with self.assertRaisesRegex(cm_config.ConfigError, "no Code Mower config found"):
-                cm_config.resolve_repo_config_path(root)
-            p2 = root / ".code-mower" / "policy.yml"
-            p2.parent.mkdir(parents=True)
-            p2.symlink_to(outside)
-            with self.assertRaisesRegex(cm_config.ConfigError, "escapes repository root"):
-                cm_config.resolve_repo_config_path(root)
-            p2.unlink()
-            big_alt = Path(tmp) / "custom-v2.yml"
+            root.mkdir(); outside.write_text(policy_spec.render_policy_yml("solo"), encoding="utf-8")  # noqa: E702
+            with self.assertRaisesRegex(cm_config.ConfigError, "no Code Mower config found"): cm_config.resolve_repo_config_path(root)  # noqa: E701
+            p2 = root / ".code-mower" / "policy.yml"; p2.parent.mkdir(parents=True); p2.symlink_to(outside)  # noqa: E702
+            with self.assertRaisesRegex(cm_config.ConfigError, "escapes repository root"): cm_config.resolve_repo_config_path(root)  # noqa: E701
+            p2.unlink(); big_alt = Path(tmp) / "custom-v2.yml"  # noqa: E702
             big_alt.write_text("version: 2\n" + ("# " + "x" * 1000 + "\n") * 150, encoding="utf-8")
-            with self.assertRaisesRegex(cm_config.ConfigError, "regular file <="):
-                cm_config.load_repo_config(root, config_path=big_alt)
+            with self.assertRaisesRegex(cm_config.ConfigError, "regular file <="): cm_config.load_repo_config(root, config_path=big_alt)  # noqa: E701
             big_alt.write_text("version: 2\npreset: regulated\npreset: solo\n", encoding="utf-8")
-            with self.assertRaisesRegex(policy_spec.PolicySpecError, "duplicate YAML key"):
-                cm_config.load_repo_config(root, config_path=big_alt)
+            with self.assertRaisesRegex(policy_spec.PolicySpecError, "duplicate YAML key"): cm_config.load_repo_config(root, config_path=big_alt)  # noqa: E701
             p2.write_text(policy_spec.render_policy_yml("team", protected_paths=["billing/"]), encoding="utf-8")
             self.assertEqual((cm_config.resolve_repo_config_path(root), "billing/" in cm_config.load_repo_config(root)["audit"]["protected_paths"]), (p2, True))
-            legacy = root / "code-mower.yml"
-            legacy.write_text("version: 1\naudit:\n  policy_profile: solo\n", encoding="utf-8")
-            with self.assertRaisesRegex(cm_config.ConfigError, "ambiguous repo configuration"):
-                cm_config.resolve_repo_config_path(root)
+            legacy = root / "code-mower.yml"; legacy.write_text("version: 1\naudit:\n  policy_profile: solo\n", encoding="utf-8")  # noqa: E702
+            with self.assertRaisesRegex(cm_config.ConfigError, "ambiguous repo configuration"): cm_config.resolve_repo_config_path(root)  # noqa: E701
             self.assertEqual((cm_config.load_config(legacy)["audit"]["policy_profile"], cm_config.load_repo_config(root, config_path=legacy)["audit"]["policy_profile"], cm_config.load_repo_config(root, config_path=p2)["audit"]["policy_profile"]), ("solo", "solo", "team"))
-            p2.unlink()
-            legacy.write_text("version: 1\nproject:\n  name: [Bob's repo]\naudit:\n  policy_profile: solo\n", encoding="utf-8")
-            self.assertEqual((cm_config.resolve_repo_config_path(root), cm_config.load_repo_config(root)["audit"]["policy_profile"]), (legacy, "solo"))
-            legacy.write_text("version: 1\naudit:\n  policy_profile: regulated\n  policy_profile: solo\n", encoding="utf-8")
-            with self.assertRaisesRegex(policy_spec.PolicySpecError, "duplicate YAML key"):
-                cm_config.load_repo_config(root)
-            legacy.write_text('version: 1\naudit:\n  policy_profile: "solo\n', encoding="utf-8")
-            with self.assertRaisesRegex(policy_spec.PolicySpecError, "quoted scalar"):
-                cm_config.load_repo_config(root)
+            p2.unlink(); legacy.write_text("version: 1\nproject:\n  name: [Bob's repo]\n  tag: on\n  date: 2026-12-15\naudit:\n  policy_profile: solo\n", encoding="utf-8")  # noqa: E702
+            loaded_v1 = cm_config.load_repo_config(root)
+            self.assertEqual((cm_config.resolve_repo_config_path(root), loaded_v1["audit"]["policy_profile"], loaded_v1["project"]["tag"], loaded_v1["project"]["date"]), (legacy, "solo", "on", "2026-12-15"))
+            for bad_v1_txt, pat in (("version: 1\naudit:\n  policy_profile: regulated\n  policy_profile: solo\n", "duplicate YAML key"), ('version: 1\naudit:\n  policy_profile: "solo\n', "quoted scalar")):
+                legacy.write_text(bad_v1_txt, encoding="utf-8")
+                with self.assertRaisesRegex(policy_spec.PolicySpecError, pat): cm_config.load_repo_config(root)  # noqa: E701
             solo_yml = policy_spec.render_policy_yml("solo")
-            self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a: (f"100644 blob 11111111 {len(solo_yml)}\t.code-mower/policy.yml" if a[0] == "ls-tree" else solo_yml)), (frozenset({"P0", "P1"}), "solo"))
-            self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a: (f"100644 blob 11111111 {len(solo_yml)}\tcode-mower.yml" if a[0] == "ls-tree" else solo_yml)), (frozenset({"P0", "P1"}), "solo"))
+            for rel in (".code-mower/policy.yml", "code-mower.yml"):
+                self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a, rel=rel: (f"100644 blob 11111111 {len(solo_yml)}\t{rel}" if a[0] == "ls-tree" else solo_yml)), (frozenset({"P0", "P1"}), "solo"))
+            with mock.patch.object(preflight, "_run_git", side_effect=[subprocess.CompletedProcess(["git"], 0, f"100644 blob 11111111 {len(solo_yml)}\t.code-mower/policy.yml\n", ""), subprocess.CompletedProcess(["git"], 0, solo_yml, "")]):
+                prof, blks = preflight._load_repo_audit_policy(root, trusted_ref="origin/main")
+                self.assertEqual((prof.name if prof else None, blks), ("solo", frozenset({"P0", "P1"})))
 
     def test_translate_existing_governance_codeowners_and_claude_approvals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "repo"
-            (root / ".github").mkdir(parents=True)
+            root = Path(tmp) / "repo"; (root / ".github").mkdir(parents=True); (root / ".claude").mkdir()  # noqa: E702
             (root / ".github" / "CODEOWNERS").write_text("# Active\n* @org/core\n/auth/** @org/secops sec@example.invalid # note\n/billing/*\t@bob\t# single-level\nunanchored/ @eve\n/unowned/\n*.sql @org/dba\n", encoding="utf-8")
             (root / "CODEOWNERS").write_text("/ignored/ @inactive\n", encoding="utf-8")
-            (root / ".claude").mkdir()
             (root / ".claude" / "approvals.yml").write_text('protected_paths:\n  - infra/terraform/\napprovers:\n  - carol\ntools:\n  - bash\nrules:\n  - path: /payments/**\n    owners:\n      - "@org/finops"\n', encoding="utf-8")
             preview = policy_spec.translate_existing_governance(root)
-            self.assertEqual((preview["sources"], preview["discovered_protected_paths"], preview["merge_authority_excludes_author"]), ([".github/CODEOWNERS", ".claude/approvals.yml"], ["auth/", "infra/terraform/", "payments/"], True))
-            self.assertEqual(preview["discovered_approvers"], ["@org/core", "@org/secops", "sec@example.invalid", "@bob", "@eve", "@org/dba", "@carol", "@org/finops"])
-            self.assertEqual([u["pattern"] for u in preview["unmapped_patterns"]], ["*", "/billing/*", "unanchored/", "/unowned/", "*.sql", "tools"])
-            self.assertTrue(any("author-exclusion" in n.lower() for n in preview["semantic_differences"]) and any("Ignored inactive CODEOWNERS" in n for n in preview["semantic_differences"]))
-            self.assertIn("payments/", policy_spec.load_policy_spec_text(preview["suggested_policy_yml"]).protected_paths)
+            self.assertEqual((preview["sources"], preview["discovered_protected_paths"], preview["merge_authority_excludes_author"], preview["discovered_approvers"], [u["pattern"] for u in preview["unmapped_patterns"]]), ([".github/CODEOWNERS", ".claude/approvals.yml"], ["auth/", "infra/terraform/", "payments/"], True, ["@org/core", "@org/secops", "sec@example.invalid", "@bob", "@eve", "@org/dba", "@carol", "@org/finops"], ["*", "/billing/*", "unanchored/", "/unowned/", "*.sql", "tools"]))
+            self.assertTrue(any("author-exclusion" in n.lower() for n in preview["semantic_differences"]) and any("Ignored inactive CODEOWNERS" in n for n in preview["semantic_differences"]) and "payments/" in policy_spec.load_policy_spec_text(preview["suggested_policy_yml"]).protected_paths)
             text = policy_spec.render_translate_preview_text(preview)
             self.assertTrue("merge_authority_excludes_author=true" in text and "*.sql" in text)
             (root / ".claude" / "approvals.yml").write_text("- not-a-mapping\n", encoding="utf-8")
             self.assertRaises(policy_spec.PolicySpecError, policy_spec.translate_existing_governance, root)
             outside, sub_repo = Path(tmp) / "outside.yml", root / "subrepo"
-            outside.write_text("approvers: [alice]\n", encoding="utf-8"); (sub_repo / ".claude").mkdir(parents=True)  # noqa: E702
-            (sub_repo / ".claude" / "approvals.yml").symlink_to(outside)
-            with self.assertRaisesRegex(policy_spec.PolicySpecError, "escapes repository root"):
-                policy_spec.translate_existing_governance(sub_repo)
+            outside.write_text("approvers: [alice]\n", encoding="utf-8"); (sub_repo / ".claude").mkdir(parents=True); (sub_repo / ".claude" / "approvals.yml").symlink_to(outside)  # noqa: E702
+            with self.assertRaisesRegex(policy_spec.PolicySpecError, "escapes repository root"): policy_spec.translate_existing_governance(sub_repo)  # noqa: E701
 
     def test_cli_policy_show_validate_and_preview_translate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            p2 = root / ".code-mower" / "policy.yml"
-            p2.parent.mkdir(parents=True)
+            root = Path(tmp); p2 = root / ".code-mower" / "policy.yml"; p2.parent.mkdir(parents=True)  # noqa: E702
             p2.write_text(policy_spec.render_policy_yml("regulated", protected_paths=["payments/"]), encoding="utf-8")
             (root / "CODEOWNERS").write_text("/payments/ @org/secops\n", encoding="utf-8")
             rc_show, out_show, err_show = _run_policy(["show", "--repo-root", str(root), "--json"])
@@ -151,12 +135,13 @@ class PolicySpecTests(unittest.TestCase):
             p2.write_text("version: 2\nunknown_knob: true\n", encoding="utf-8")
             rc_bad, out_bad, _ = _run_policy(["validate", "--repo-root", str(root), "--json"])
             rc_bad_txt, _, err_bad_txt = _run_policy(["validate", "--config", str(p2)])
-            repo_v1 = Path(__file__).resolve().parents[1] / "code-mower.yml"
-            rc_v1, out_v1, err_v1 = _run_policy(["validate", "--config", str(repo_v1), "--json"])
-            bad_v1 = root / "bad-v1.yml"
+            rc_v1, out_v1, err_v1 = _run_policy(["validate", "--config", str(Path(__file__).resolve().parents[1] / "code-mower.yml"), "--json"])
+            bad_v1, flow_v1 = root / "bad-v1.yml", root / "flow-v1.yml"
             bad_v1.write_text("version: 1\naudit:\n  bogus: true\n", encoding="utf-8")
+            flow_v1.write_text('version: 1\nproject: {name: demo, state_dir: /tmp/s}\nrepositories: [{slug: org/repo, default_branch: main}]\naudit: {protected_paths: ["billing/"]}\nlanes: {codex: {type: audit, driver: local_cli, provider: codex, merge_authority: true, labels: {needs: n, done: d, blocked: b}}}\n', encoding="utf-8")
             rc_bp, _, err_bp = _run_policy(["show", "--config", str(bad_v1), "--cloud-projection"])
-            self.assertEqual((rc_bad, json.loads(out_bad)["ok"], rc_bad_txt, "error:" in err_bad_txt, rc_v1, err_v1, json.loads(out_v1)["ok"], json.loads(out_v1)["format"], rc_bp, "error:" in err_bp), (1, False, 1, True, 0, "", True, "config_v1", 1, True))
+            rc_fp, out_fp, err_fp = _run_policy(["show", "--config", str(flow_v1), "--cloud-projection"])
+            self.assertEqual((rc_bad, json.loads(out_bad)["ok"], rc_bad_txt, "error:" in err_bad_txt, rc_v1, err_v1, json.loads(out_v1)["ok"], json.loads(out_v1)["format"], rc_bp, "error:" in err_bp, rc_fp, err_fp, json.loads(out_fp)["protected_paths"]), (1, False, 1, True, 0, "", True, "config_v1", 1, True, 0, "", ["billing/"]))
 
 
 if __name__ == "__main__":

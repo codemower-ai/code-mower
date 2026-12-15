@@ -18,7 +18,7 @@ else:
     from . import audit_limits, config as cm_config, policy_profiles, vendor_families
     from .yaml_subset import ConfigError
 
-POLICY_SPEC_PATH, POLICY_SPEC_VERSION = ".code-mower/policy.yml", 2
+POLICY_SPEC_PATH, POLICY_SPEC_VERSION, REGULATED_BASELINE_PROTECTED_PATHS = ".code-mower/policy.yml", 2, ("migrations/", "auth/", "security/")
 POLICY_SPEC_SCHEMA, TRANSLATE_PREVIEW_SCHEMA = "code_mower.policySpec.v2", "code_mower.policyTranslatePreview.v1"
 ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "preset", "blocking", "lanes", "gate_publisher", "protected_paths", "budgets"})
 ALLOWED_BLOCKING_KEYS, ALLOWED_BUDGET_KEYS = frozenset({"severities", "p2_round_limit"}), frozenset({"max_diff_bytes", "max_pr_lines", "max_budget_usd"})
@@ -44,15 +44,11 @@ class PolicySpec:
     max_diff_bytes: int; max_pr_lines: int; max_budget_usd: str = ""  # noqa: E702
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "version": self.version, "preset": self.preset, "blocking": {"severities": list(self.blocking_severities), "p2_round_limit": self.p2_round_limit},
-            "lanes": list(self.lanes), "gate_publisher": self.gate_publisher, "protected_paths": list(self.protected_paths),
-            "budgets": {"max_diff_bytes": self.max_diff_bytes, "max_pr_lines": self.max_pr_lines, **({"max_budget_usd": self.max_budget_usd} if self.max_budget_usd else {})},
-        }
+        return {"version": self.version, "preset": self.preset, "blocking": {"severities": list(self.blocking_severities), "p2_round_limit": self.p2_round_limit}, "lanes": list(self.lanes), "gate_publisher": self.gate_publisher, "protected_paths": list(self.protected_paths), "budgets": {"max_diff_bytes": self.max_diff_bytes, "max_pr_lines": self.max_pr_lines, **({"max_budget_usd": self.max_budget_usd} if self.max_budget_usd else {})}}
 
 
 def _baseline_protected_paths(preset: str) -> tuple[str, ...]:
-    return tuple(dict.fromkeys((*cm_config.DEFAULT_PROTECTED_PATHS, *policy_profiles.DEFAULT_CRITICAL_REGULATED_PREFIXES))) if preset == "regulated" else cm_config.DEFAULT_PROTECTED_PATHS
+    return tuple(dict.fromkeys((*cm_config.DEFAULT_PROTECTED_PATHS, *REGULATED_BASELINE_PROTECTED_PATHS))) if preset == "regulated" else cm_config.DEFAULT_PROTECTED_PATHS
 
 
 def _dedupe_ci(items: Sequence[str]) -> tuple[str, ...]:
@@ -84,20 +80,28 @@ def _read_bounded_file(path: Path, *, label: str, repo_root: Path | None = None)
     except (OSError, UnicodeDecodeError) as exc: raise PolicySpecError(f"unable to read {label}: {exc}") from None  # noqa: E701
 
 
-class _StrictSafeLoader(yaml.SafeLoader):
+class _StrictBaseLoader(yaml.BaseLoader):
     def compose_node(self, parent: Any, index: Any) -> Any:
-        if self.check_event(yaml.AliasEvent) or getattr(self.peek_event(), "anchor", None) is not None: raise yaml.YAMLError("YAML anchors and aliases are not allowed")  # noqa: E701
+        ev = self.peek_event()
+        if isinstance(ev, yaml.AliasEvent) or getattr(ev, "anchor", None) is not None: raise yaml.YAMLError("YAML anchors and aliases are not allowed")  # noqa: E701
+        if getattr(ev, "tag", None) is not None: raise yaml.YAMLError(f"explicit YAML tag {ev.tag!r} is not allowed")  # noqa: E701
         return super().compose_node(parent, index)
+
+    def construct_scalar(self, node: yaml.ScalarNode) -> Any:
+        val = super().construct_scalar(node)
+        return (True if val in {"true", "True"} else False if val in {"false", "False"} else None if val in {"null", "None", "~", ""} else val) if node.style is None else val
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[str, Any]:
         if not isinstance(node, yaml.MappingNode): raise yaml.constructor.ConstructorError(None, None, f"expected a mapping node, got {node.id}", node.start_mark)  # noqa: E701
         mapping: dict[str, Any] = {}
         for key_node, value_node in node.value:
-            key = self.construct_object(key_node, deep=deep)
-            if not isinstance(key, str): raise yaml.constructor.ConstructorError("while constructing a mapping", node.start_mark, f"YAML mapping key must be a string, got {type(key).__name__}", key_node.start_mark)  # noqa: E701
-            if key in mapping: raise yaml.constructor.ConstructorError("while constructing a mapping", node.start_mark, f"duplicate YAML key {key!r}", key_node.start_mark)  # noqa: E701
+            if not isinstance(key_node, yaml.ScalarNode): raise yaml.constructor.ConstructorError("while constructing a mapping", node.start_mark, "YAML mapping key must be a scalar string", key_node.start_mark)  # noqa: E701
+            if (key := super().construct_scalar(key_node)) in mapping: raise yaml.constructor.ConstructorError("while constructing a mapping", node.start_mark, f"duplicate YAML key {key!r}", key_node.start_mark)  # noqa: E701
             mapping[key] = self.construct_object(value_node, deep=deep)
         return mapping
+
+
+_StrictBaseLoader.add_constructor("tag:yaml.org,2002:str", _StrictBaseLoader.construct_scalar)
 
 
 def _is_v2_version(value: Any) -> bool:
@@ -106,7 +110,7 @@ def _is_v2_version(value: Any) -> bool:
 
 def _parse_strict_yaml(text: str, *, label: str = POLICY_SPEC_PATH) -> Any:
     if len(text.encode("utf-8")) > cm_config.MAX_TRUSTED_CONFIG_BYTES: raise PolicySpecError(f"{label} exceeds maximum allowed size ({cm_config.MAX_TRUSTED_CONFIG_BYTES}B)")  # noqa: E701
-    try: return yaml.load(text, Loader=_StrictSafeLoader)  # noqa: E701
+    try: return yaml.load(text, Loader=_StrictBaseLoader)  # noqa: E701
     except (yaml.YAMLError, RecursionError) as exc: raise PolicySpecError(f"{label}: {exc}") from None  # noqa: E701
 
 
@@ -173,7 +177,7 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
 
 
 def load_policy_spec_text(text: str) -> PolicySpec:
-    """Parse `.code-mower/policy.yml` text strictly via PyYAML SafeLoader and validate fail-closed."""
+    """Parse `.code-mower/policy.yml` text strictly via PyYAML BaseLoader and validate fail-closed."""
     return parse_policy_spec(_parse_strict_yaml(text, label=POLICY_SPEC_PATH))
 
 
@@ -185,12 +189,7 @@ def load_policy_spec(path: Path) -> PolicySpec:
 def compile_policy_spec_to_config(spec_or_mapping: PolicySpec | Mapping[str, Any]) -> dict[str, Any]:
     """Expand a validated Policy Spec v2 into a canonical v1-compatible config mapping."""
     spec = spec_or_mapping if isinstance(spec_or_mapping, PolicySpec) else parse_policy_spec(spec_or_mapping)
-    return {
-        "version": 1, "project": {"name": "code-mower-policy", "state_dir": "~/.cache/code-mower"}, "repositories": [],
-        "audit": {"policy_profile": spec.preset, "blocker_severities": list(spec.blocking_severities), "p2_round_limit": spec.p2_round_limit, "p2_limit_require_owner": spec.preset == "regulated", "protected_paths": list(spec.protected_paths), "max_diff_bytes": spec.max_diff_bytes, "max_diff_hard_limit_bytes": max(audit_limits.DEFAULT_MAX_DIFF_HARD_LIMIT_BYTES, spec.max_diff_bytes), "max_pr_lines": spec.max_pr_lines, **({"budget_usd": spec.max_budget_usd} if spec.max_budget_usd else {})},
-        "gate": {"publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"}, "merge_authority_excludes_author": True,
-        "lanes": {lane: {"type": "audit", "driver": "local_cli", "provider": lane, "merge_authority": True, "labels": {"needs": f"needs-{lane}-audit", "done": f"{lane}-audit-done", "blocked": f"{lane}-audit-blocked"}} for lane in spec.lanes},
-    }
+    return {"version": 1, "project": {"name": "code-mower-policy", "state_dir": "~/.cache/code-mower"}, "repositories": [], "audit": {"policy_profile": spec.preset, "blocker_severities": list(spec.blocking_severities), "p2_round_limit": spec.p2_round_limit, "p2_limit_require_owner": spec.preset == "regulated", "protected_paths": list(spec.protected_paths), "max_diff_bytes": spec.max_diff_bytes, "max_diff_hard_limit_bytes": max(audit_limits.DEFAULT_MAX_DIFF_HARD_LIMIT_BYTES, spec.max_diff_bytes), "max_pr_lines": spec.max_pr_lines, **({"budget_usd": spec.max_budget_usd} if spec.max_budget_usd else {})}, "gate": {"publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"}, "merge_authority_excludes_author": True, "lanes": {lane: {"type": "audit", "driver": "local_cli", "provider": lane, "merge_authority": True, "labels": {"needs": f"needs-{lane}-audit", "done": f"{lane}-audit-done", "blocked": f"{lane}-audit-blocked"}} for lane in spec.lanes}}
 
 
 def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]) -> dict[str, Any]:
@@ -264,13 +263,4 @@ def translate_existing_governance(repo_root: Path | str) -> dict[str, Any]:
 
 def render_translate_preview_text(preview: Mapping[str, Any]) -> str:
     """Render a deterministic human-readable governance translation preview."""
-    return "\n".join([
-        "Code Mower Governance Translation Preview (.code-mower/policy.yml)",
-        f"Sources: {', '.join(preview.get('sources') or ()) or 'none detected'}",
-        f"Discovered protected paths: {', '.join(preview.get('discovered_protected_paths') or ()) or 'none (baseline defaults only)'}",
-        f"Discovered approvers: {', '.join(preview.get('discovered_approvers') or ()) or 'none'}",
-        "Author-seat exclusion: merge_authority_excludes_author=true (strict cross-vendor exclusion)",
-        *(f"Note: {note}" for note in (preview.get("semantic_differences") or ())),
-        *(["Unmapped patterns:", *(f"  - [{u['source']}] {u['pattern']}: {u['reason']}" for u in preview["unmapped_patterns"])] if preview.get("unmapped_patterns") else []),
-        "", "Suggested .code-mower/policy.yml:", "---", str(preview["suggested_policy_yml"]).rstrip("\n"), "---",
-    ]) + "\n"
+    return "\n".join(["Code Mower Governance Translation Preview (.code-mower/policy.yml)", f"Sources: {', '.join(preview.get('sources') or ()) or 'none detected'}", f"Discovered protected paths: {', '.join(preview.get('discovered_protected_paths') or ()) or 'none (baseline defaults only)'}", f"Discovered approvers: {', '.join(preview.get('discovered_approvers') or ()) or 'none'}", "Author-seat exclusion: merge_authority_excludes_author=true (strict cross-vendor exclusion)", *(f"Note: {note}" for note in (preview.get("semantic_differences") or ())), *(["Unmapped patterns:", *(f"  - [{u['source']}] {u['pattern']}: {u['reason']}" for u in preview["unmapped_patterns"])] if preview.get("unmapped_patterns") else []), "", "Suggested .code-mower/policy.yml:", "---", str(preview["suggested_policy_yml"]).rstrip("\n"), "---"]) + "\n"
