@@ -35,10 +35,12 @@ from .self_update import _parse_version, validate_version
 
 SCHEMA_VERSION, UPSTREAM_REPO = "code_mower.doctor_fleet.v1", "codemower-ai/code-mower"
 FLEET_UPGRADE_SCHEMA = "code_mower.fleet_upgrade.v1"
-FLEET_UPGRADE_WORKFLOWS = (".github/workflows/code-mower.yml", ".github/workflows/code-mower-pr-ops.yml")
+FLEET_UPGRADE_WORKFLOWS = (".github/workflows/code-mower.yml", ".github/workflows/code-mower-gate.yml", ".github/workflows/code-mower-pr-ops.yml")
 CREDENTIAL_SECRET_NAMES = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN")
 _THIN_USES_PATH_RE = re.compile(r"^codemower-ai/code-mower/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml\Z", re.IGNORECASE)
 _IMMUTABLE_RUNTIME_REF_RE = re.compile(r"^(?:[0-9a-f]{40}|v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\Z")
+_GHA_EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+_GHA_SECRET_REF_RE = re.compile(r"\bsecrets(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\])", re.IGNORECASE)
 DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_API_PAGES, MAX_COMPARE_CHECKS, MAX_WORKFLOW_FILES = 5.0, 60.0, 128 * 1024, 512 * 1024, 512 * 1024, 5, 20, 25
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
 STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json", "src/lib/release-facts.generated.js")
@@ -322,7 +324,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
     if meta_err is not None or not isinstance(meta, Mapping):
         _add("access", STATUS_FAIL, f"cannot inspect {repo}: {meta_err or 'invalid response'}", detail={"repo": repo})
         return {"repo": repo, "checks": checks, "vars": None, "vars_error": meta_err or "repo metadata unavailable"}
-    default_branch, owner_login, has_forks, pins, pin_errs, wf_cred_refs = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}, set()
+    default_branch, owner_login, has_forks, pins, pin_errs, wf_cred_reqs = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}, {}
     clone_host = (url_parse.urlsplit(str(meta.get("clone_url") or meta.get("html_url") or "")).hostname or "").lower()
     wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows", timeout=timeout)
     all_wf = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if (wf_err is None and isinstance(wf_entries, list)) else []
@@ -341,12 +343,12 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     pin_errs[f"{path}:standalone_override"] = "unpinned standalone command/path override"
                 pins.extend({"source": path, "ref": m.group("ref"), "comment": None, "kind": "git_ref"} for m in _STANDALONE_REF_RE.finditer(non_cmt))
             else:
-                wf_cred_refs.update(s for s in CREDENTIAL_SECRET_NAMES if f"secrets.{s}" in non_cmt or (f"{s}:" in non_cmt and "secrets." in non_cmt))
                 try:
                     parsed_wf, job_cmts = yaml.load(text, Loader=yaml.BaseLoader), _yaml_job_comments(text)
                 except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
                     pin_errs[path] = f"YAML parse error ({exc.__class__.__name__})"
                     continue
+                wf_cred_reqs.update(_extract_workflow_cred_reqs(path, parsed_wf))
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
                     wf_pins = []
                     for jn, j in jobs.items():
@@ -377,8 +379,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
         elif py_err is None and py_text and _PYPROJECT_NAME_RE.search(py_text) and (m := _PYPROJECT_VER_RE.search(py_text)):
             pins.append({"source": "pyproject.toml", "ref": m.group(1), "comment": None})
     wf_unreadable = any(k.startswith(".github/workflows") for k in pin_errs)
-    wants_app, wants_pat = (wf_unreadable or ("CODE_MOWER_APP_ID" in wf_cred_refs or "CODE_MOWER_APP_PRIVATE_KEY" in wf_cred_refs)), (wf_unreadable or ("DISPATCH_TOKEN" in wf_cred_refs))
-    cred_check = _check_repo_credentials(gh_api, repo, timeout=timeout, allow_app=wants_app, allow_pat=wants_pat) if (wants_app or wants_pat) else DoctorCheck(f"fleet.credentials.{repo}", STATUS_SKIP, "skipped (no workflow references labeler credentials)", detail={"repo": repo, "mode": "not_applicable"})
+    cred_check = _check_repo_credentials(gh_api, repo, timeout=timeout, wf_cred_reqs=wf_cred_reqs, wf_unreadable=wf_unreadable)
     checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), _check_branch_protection(gh_api, repo, default_branch, timeout=timeout), cred_check, *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
     raw_vars, vars_trunc, vars_err = _gh_paginated(gh_api, f"repos/{repo}/actions/variables", timeout=timeout, item_key="variables")
     vars_err, repo_vars = ("repo variables list truncated", None) if vars_trunc else (vars_err, ({str(v["name"]): str(v.get("value", "")).strip() for v in raw_vars if isinstance(v, Mapping) and isinstance(v.get("name"), str)} if (vars_err is None and raw_vars is not None) else None))
@@ -471,8 +472,38 @@ def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *,
         rem = [*([f"Run `code-mower doctor --repo {repo} --fix-branch-protection` to repair `{DEFAULT_GATE_STATUS_CONTEXT}` binding."] if classic_15368 else []), *([f"Update the active branch ruleset on `{repo}@{default_branch}` to unbind `{DEFAULT_GATE_STATUS_CONTEXT}` from GitHub Actions."] if ruleset_15368 else []), *([f"Manually disable `allow_force_pushes` on `{repo}@{default_branch}` in GitHub branch protection settings."] if (force_push and not partial) else [])]
         return DoctorCheck(cname, STATUS_FAIL, f"{default_branch} branch protection issue(s): {', '.join(issues)}", detail=detail, remediation=" ".join(rem))
     return DoctorCheck(cname, STATUS_PASS, f"{default_branch} branch protection OK", detail=detail)
-def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, allow_app: bool = True, allow_pat: bool = True) -> DoctorCheck:
-    cname = f"fleet.credentials.{repo}"
+def _extract_workflow_secret_refs(node: Any) -> set[str]:
+    refs, seen, stack = set(), set(), [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            for expr in _GHA_EXPR_RE.findall(cur):
+                for m in _GHA_SECRET_REF_RE.finditer(expr):
+                    if (name := (m.group(1) or m.group(2)).upper()) in CREDENTIAL_SECRET_NAMES:
+                        refs.add(name)
+        elif isinstance(cur, (Mapping, list)):
+            if (oid := id(cur)) in seen: continue  # noqa: E701
+            seen.add(oid)
+            if isinstance(cur, Mapping):
+                if isinstance(u := cur.get("uses"), str) and u.lower().startswith("codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@") and isinstance(sec := cur.get("secrets"), str) and sec.strip().lower() == "inherit":
+                    refs.update(CREDENTIAL_SECRET_NAMES)
+                stack.extend(cur.values())
+            else:
+                stack.extend(cur)
+    return refs
+def _extract_workflow_cred_reqs(path: str, parsed_wf: Any) -> dict[str, tuple[bool, bool]]:
+    reqs: dict[str, tuple[bool, bool]] = {}
+    if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
+        for jn, jv in jobs.items():
+            if (j_refs := _extract_workflow_secret_refs(jv)):
+                reqs[f"{path}:{jn}"] = ("CODE_MOWER_APP_ID" in j_refs and "CODE_MOWER_APP_PRIVATE_KEY" in j_refs, "DISPATCH_TOKEN" in j_refs)
+    elif (wf_refs := _extract_workflow_secret_refs(parsed_wf)):
+        reqs[path] = ("CODE_MOWER_APP_ID" in wf_refs and "CODE_MOWER_APP_PRIVATE_KEY" in wf_refs, "DISPATCH_TOKEN" in wf_refs)
+    return reqs
+def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, wf_cred_reqs: Mapping[str, tuple[bool, bool]] | None = None, wf_unreadable: bool = False) -> DoctorCheck:
+    cname, reqs = f"fleet.credentials.{repo}", dict(wf_cred_reqs or {})
+    if not reqs and not wf_unreadable:
+        return DoctorCheck(cname, STATUS_SKIP, "skipped (no workflow references labeler credentials)", detail={"repo": repo, "mode": "not_applicable"})
     raw_secrets, trunc, err = _gh_paginated(gh_api, f"repos/{repo}/actions/secrets", timeout=timeout, item_key="secrets")
     if err is not None or raw_secrets is None: return DoctorCheck(cname, STATUS_WARN, f"could not inspect repository secrets: {err or 'unreadable'}", detail={"repo": repo, "mode": "unreadable", "error": err or "unreadable"})  # noqa: E701
     names = {name for item in raw_secrets if isinstance(item, Mapping) and isinstance(name := item.get("name"), str) and name in CREDENTIAL_SECRET_NAMES}
@@ -484,16 +515,23 @@ def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, allow
             trunc = trunc or org_trunc
         elif o_err and "HTTP 404" not in o_err: org_err = o_err  # noqa: E701
     present, has_id, has_key, has_pat = sorted(names), ("CODE_MOWER_APP_ID" in names), ("CODE_MOWER_APP_PRIVATE_KEY" in names), ("DISPATCH_TOKEN" in names)
-    app_ok, pat_ok = (allow_app and has_id and has_key), (allow_pat and has_pat)
-    if (trunc or org_err) and not (app_ok or (pat_ok and has_id == has_key)):
-        return DoctorCheck(cname, STATUS_WARN, f"could not inspect inherited org secrets ({org_err})" if org_err else "repository secrets list truncated; credential readiness incomplete", detail={"repo": repo, "mode": "unreadable" if org_err else "truncated", "present": present, **({"truncated": True} if trunc else {}), **({"org_error": org_err} if org_err else {})})
+    has_app = has_id and has_key
     if has_id != has_key:
+        if trunc or org_err:
+            return DoctorCheck(cname, STATUS_WARN, f"could not inspect inherited org secrets ({org_err})" if org_err else "repository secrets list truncated; credential readiness incomplete", detail={"repo": repo, "mode": "unreadable" if org_err else "truncated", "present": present})
         missing = "CODE_MOWER_APP_PRIVATE_KEY" if has_id else "CODE_MOWER_APP_ID"
         return DoctorCheck(cname, STATUS_FAIL, f"partial GitHub App credential config (missing {missing})", detail={"repo": repo, "mode": "partial_github_app", "present": present, "missing": [missing]}, remediation="Set both CODE_MOWER_APP_ID and CODE_MOWER_APP_PRIVATE_KEY, or remove the partial secret.")
-    mode = "both" if (app_ok and pat_ok) else ("github_app" if app_ok else ("dispatch_token_pat" if pat_ok else "none"))
-    if mode != "none": return DoctorCheck(cname, STATUS_PASS, f"labeler credentials ready (mode: {mode})", detail={"repo": repo, "mode": mode, "present": present, **({"truncated": True} if trunc else {})})  # noqa: E701
-    need_msg = "DISPATCH_TOKEN (PAT-only workflow)" if (allow_pat and not allow_app) else ("CODE_MOWER_APP_ID+CODE_MOWER_APP_PRIVATE_KEY (App-only workflow)" if (allow_app and not allow_pat) else "CODE_MOWER_APP_ID+CODE_MOWER_APP_PRIVATE_KEY or DISPATCH_TOKEN")
-    return DoctorCheck(cname, STATUS_FAIL, f"no compatible labeler credentials configured (workflows require {need_msg})", detail={"repo": repo, "mode": "none", "present": present}, remediation=f"Configure {need_msg}.")
+    failing_wfs = {wf: ("DISPATCH_TOKEN" if (allow_pat and not allow_app) else ("CODE_MOWER_APP_ID+CODE_MOWER_APP_PRIVATE_KEY" if (allow_app and not allow_pat) else "CODE_MOWER_APP_ID+CODE_MOWER_APP_PRIVATE_KEY or DISPATCH_TOKEN")) for wf, (allow_app, allow_pat) in sorted(reqs.items()) if not ((allow_app and has_app) or (allow_pat and has_pat))}
+    if failing_wfs:
+        if trunc or org_err:
+            return DoctorCheck(cname, STATUS_WARN, f"could not inspect inherited org secrets ({org_err})" if org_err else "repository secrets list truncated; credential readiness incomplete", detail={"repo": repo, "mode": "unreadable" if org_err else "truncated", "present": present, "failing_workflows": failing_wfs})
+        mode = "incompatible" if present else "none"
+        summary = ", ".join(f"{Path(wf).name} needs {need}" for wf, need in failing_wfs.items())
+        return DoctorCheck(cname, STATUS_FAIL, f"missing compatible labeler credentials ({summary})", detail={"repo": repo, "mode": mode, "present": present, "failing_workflows": failing_wfs}, remediation=f"Configure required workflow secret(s): {summary}.")
+    if wf_unreadable and not (has_app and has_pat):
+        return DoctorCheck(cname, STATUS_WARN, "could not verify credential requirements for unreadable workflow(s)", detail={"repo": repo, "mode": "unreadable_workflow", "present": present})
+    mode = "both" if (has_app and has_pat) else ("github_app" if has_app else "dispatch_token_pat")
+    return DoctorCheck(cname, STATUS_PASS, f"labeler credentials ready (mode: {mode})", detail={"repo": repo, "mode": mode, "present": present, "workflows_checked": sorted(reqs), **({"truncated": True} if trunc else {})})
 def _evaluate_fleet_vars(repo_results: Sequence[Mapping[str, Any]]) -> list[DoctorCheck]:
     valid, failed = [(r["repo"], r["vars"]) for r in repo_results if isinstance(r.get("vars"), Mapping)], {r["repo"]: r.get("vars_error") or "failed" for r in repo_results if r.get("vars") is None}
     checks = [DoctorCheck("fleet.vars.fetch", STATUS_FAIL, f"failed to inspect repo variables for: {', '.join(sorted(failed))}", detail={"errors": failed})] if failed else []
@@ -661,7 +699,10 @@ def _plan_thin_workflow_upgrade(path: str, text: str, target_ref: str) -> dict[s
     if not isinstance(rr_node, yaml.ScalarNode) or "${{" in rr_node.value or (rr_span := _scalar_replace_span(text, rr_node, target_ref, target_ref)) is None: return {"path": path, "state": "unsupported", "reason": "dynamic or non-rewriteable runtime_ref"}  # noqa: E701
     updated, wf_rel = text, u_path.split("/", 2)[2]
     for start, end, repl in sorted([uses_span, rr_span], key=lambda item: item[0], reverse=True): updated = updated[:start] + repl + updated[end:]  # noqa: E701
-    req_inputs = frozenset(k.value for k, _ in with_node.value if isinstance(k, yaml.ScalarNode)) if isinstance(with_node, yaml.MappingNode) else frozenset()
+    if sec_node is not None and not isinstance(sec_node, yaml.MappingNode) and not (isinstance(sec_node, yaml.ScalarNode) and sec_node.value.strip().lower() == "inherit"):
+        return {"path": path, "state": "unsupported", "reason": "unexpected secrets value in thin-caller job"}
+    req_inputs = {k.value: (v.value if isinstance(v, yaml.ScalarNode) else None) for k, v in with_node.value if isinstance(k, yaml.ScalarNode)} if isinstance(with_node, yaml.MappingNode) else {}
+    secrets_inherit = isinstance(sec_node, yaml.ScalarNode) and sec_node.value.strip().lower() == "inherit"
     req_secrets = frozenset(k.value for k, _ in sec_node.value if isinstance(k, yaml.ScalarNode)) if isinstance(sec_node, yaml.MappingNode) else frozenset()
     if updated == text: return {"path": path, "state": "up_to_date", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel}  # noqa: E701
     try:
@@ -669,23 +710,39 @@ def _plan_thin_workflow_upgrade(path: str, text: str, target_ref: str) -> dict[s
         vuses, vrr = _mapping_unique_value(vjob, "uses")[0], _mapping_unique_value(_mapping_unique_value(vjob, "with")[0], "runtime_ref")[0]
         ok = isinstance(vuses, yaml.ScalarNode) and vuses.value == f"{u_path}@{target_ref}" and isinstance(vrr, yaml.ScalarNode) and vrr.value == target_ref
     except (yaml.YAMLError, ValueError, TypeError, RecursionError): ok = False  # noqa: E701
-    return {"path": path, "state": "needs_upgrade", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel, "req_inputs": req_inputs, "req_secrets": req_secrets, "updated_text": updated} if ok else {"path": path, "state": "unsupported", "reason": "post-rewrite YAML verification failed"}
-def _verify_upstream_reusables(upstream_gh: GhApiFn, target_ref: str, contracts: Mapping[str, tuple[set[str], set[str]]], *, timeout: float) -> None:
+    return {"path": path, "state": "needs_upgrade", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel, "req_inputs": req_inputs, "req_secrets": req_secrets, "secrets_inherit": secrets_inherit, "updated_text": updated} if ok else {"path": path, "state": "unsupported", "reason": "post-rewrite YAML verification failed"}
+def _input_value_compatible(val: str | None, expected_type: str) -> bool:
+    if val is None or "${{" in val or expected_type in {"", "string"}: return True  # noqa: E701
+    if expected_type == "boolean": return val.strip().lower() in {"true", "false"}  # noqa: E701
+    if expected_type == "number":
+        try: return math.isfinite(float(val.strip()))  # noqa: E701
+        except ValueError: return False  # noqa: E701
+    return True
+def _verify_upstream_reusables(upstream_gh: GhApiFn, target_ref: str, caller_contracts: Sequence[tuple[str, str, str, Mapping[str, str | None], frozenset[str], bool]], *, timeout: float) -> None:
     c_obj, _, c_err = upstream_gh(f"repos/{UPSTREAM_REPO}/commits/{target_ref}" if _SHA40_RE.fullmatch(target_ref) else f"repos/{UPSTREAM_REPO}/commits/refs/tags/{url_parse.quote(target_ref, safe='')}", timeout=timeout)
     c_sha = str(c_obj.get("sha") or "") if (c_err is None and isinstance(c_obj, Mapping)) else ""
     if c_err is not None or not _SHA40_RE.fullmatch(c_sha) or (_SHA40_RE.fullmatch(target_ref) and c_sha.lower() != target_ref.lower()): raise ValueError(f"cannot verify target ref {target_ref!r} on {UPSTREAM_REPO}: {c_err or 'invalid commit response'}")  # noqa: E701
-    for wf_rel, (req_in, req_sec) in sorted(contracts.items()):
+    schemas: dict[str, tuple[dict[str, str], set[str], set[str], set[str]]] = {}
+    for wf_rel in sorted({c[2] for c in caller_contracts}):
         wf_text, _, _, f_err = _fetch_file_with_sha(upstream_gh, UPSTREAM_REPO, wf_rel, timeout=timeout, ref=target_ref)
         if f_err is not None or wf_text is None: raise ValueError(f"upstream reusable workflow {wf_rel}@{target_ref} not verified on {UPSTREAM_REPO}: {f_err or 'empty'}")  # noqa: E701
         try: doc = yaml.load(wf_text, Loader=yaml.BaseLoader)  # noqa: E701
         except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc: raise ValueError(f"upstream reusable workflow {wf_rel}@{target_ref} invalid YAML: {exc.__class__.__name__}") from exc  # noqa: E701
         wc = doc.get("on", {}).get("workflow_call") if (isinstance(doc, Mapping) and isinstance(doc.get("on"), Mapping)) else None
         if not isinstance(wc, Mapping): raise ValueError(f"upstream workflow {wf_rel}@{target_ref} missing on.workflow_call")  # noqa: E701
-        avail_in = set(wc["inputs"]) if isinstance(wc.get("inputs"), Mapping) else set()
-        avail_sec = set(wc["secrets"]) if isinstance(wc.get("secrets"), Mapping) else set()
-        bad_in, bad_sec = sorted(req_in - avail_in), sorted(req_sec - avail_sec)
-        if bad_in or bad_sec:
-            raise ValueError(f"upstream {wf_rel}@{target_ref} incompatible with caller ({', '.join([*(f'input:{k}' for k in bad_in), *(f'secret:{k}' for k in bad_sec)])})")
+        in_map = wc["inputs"] if isinstance(wc.get("inputs"), Mapping) else {}
+        sec_map = wc["secrets"] if isinstance(wc.get("secrets"), Mapping) else {}
+        in_types = {k: (str(v.get("type") or "").strip().lower() if isinstance(v, Mapping) else "") for k, v in in_map.items()}
+        req_in = {k for k, v in in_map.items() if isinstance(v, Mapping) and str(v.get("required") or "").strip().lower() == "true" and "default" not in v}
+        req_sec = {k for k, v in sec_map.items() if isinstance(v, Mapping) and str(v.get("required") or "").strip().lower() == "true"}
+        schemas[wf_rel] = (in_types, req_in, set(sec_map), req_sec)
+    for repo, wf_path, wf_rel, passed_in_map, passed_sec, inherit_sec in caller_contracts:
+        in_types, req_in, avail_sec, req_sec = schemas[wf_rel]
+        passed_in = set(passed_in_map)
+        bad_types = sorted(k for k, v in passed_in_map.items() if k in in_types and not _input_value_compatible(v, in_types[k]))
+        issues = [*(f"input:{k}" for k in sorted(passed_in - set(in_types))), *(f"missing_input:{k}" for k in sorted(req_in - passed_in)), *(f"input_type:{k}" for k in bad_types), *([] if inherit_sec else [*(f"secret:{k}" for k in sorted(passed_sec - avail_sec)), *(f"missing_secret:{k}" for k in sorted(req_sec - passed_sec))])]
+        if issues:
+            raise ValueError(f"upstream {wf_rel}@{target_ref} incompatible with {repo}:{wf_path} ({', '.join(issues)})")
 def _apply_repo_thin_upgrade(repo: str, default_branch: str, base_sha: str, target_ref: str, builder: str, updates: Sequence[tuple[str, str]], *, timeout: float, gh_api: GhApiFn) -> dict[str, Any]:
     if not _safe_ref(default_branch) or not _SHA40_RE.fullmatch(base_sha) or not updates: raise ValueError("missing default branch, base SHA, or file updates for apply")  # noqa: E701
     branch = f"{builder}/fleet-upgrade-{(re.sub(r'[^A-Za-z0-9._-]+', '-', target_ref).strip('.-')[:40] or 'pin').removesuffix('.lock') or 'pin'}"
@@ -720,7 +777,7 @@ def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[st
     env_set = "CODE_MOWER_FLEET_REPOS" in eff_env
     repos = _parse_repo_list(fleet_repos) if fleet_repos is not None else (_parse_repo_list(str(eff_env.get("CODE_MOWER_FLEET_REPOS") or "").strip()) if env_set else _parse_repo_list(cfg.get("repos")))
     if not repos and not (("repos" in cfg) or (fleet_repos is not None) or env_set) and not apply and (detected := detect_repo_slug(cwd or Path.cwd())): repos = [detected]  # noqa: E701
-    planned, contracts = [], {}
+    planned, caller_contracts = [], []
     for repo in repos:
         meta, _, meta_err = eff_gh(f"repos/{repo}", timeout=timeout)
         if meta_err is not None or not isinstance(meta, Mapping): planned.append(({"repo": repo, "status": "error", "files": [], "applied": False, "error": f"cannot inspect {repo}: {meta_err or 'invalid response'}"}, "", [])); continue  # noqa: E701, E702
@@ -728,7 +785,7 @@ def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[st
         ref_obj, _, ref_err = eff_gh(f"repos/{repo}/git/ref/heads/{url_parse.quote(default_branch, safe='/')}", timeout=timeout)
         base_sha = str((ref_obj.get("object") or {}).get("sha") or "") if (ref_err is None and isinstance(ref_obj, Mapping) and isinstance(ref_obj.get("object"), Mapping)) else ""
         if ref_err is not None or not _SHA40_RE.fullmatch(base_sha): planned.append(({"repo": repo, "status": "error", "files": [], "applied": False, "error": f"cannot resolve {default_branch} head SHA: {ref_err or 'invalid ref'}"}, "", [])); continue  # noqa: E701, E702
-        file_rows, updates, repo_contracts, repo_err = [], [], {}, None
+        file_rows, updates, repo_contracts, repo_err = [], [], [], None
         for wf_path in FLEET_UPGRADE_WORKFLOWS:
             text, _, st_code, err = _fetch_file_with_sha(eff_gh, repo, wf_path, timeout=timeout, ref=base_sha)
             if err is not None:
@@ -739,17 +796,14 @@ def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[st
             if plan["state"] == "non_thin": file_rows.append({"path": wf_path, "state": "non_thin"}); continue  # noqa: E701, E702
             file_rows.append({"path": wf_path, "state": plan["state"], "current_ref": plan["current_ref"], "target_ref": plan["target_ref"]})
             if plan["state"] == "needs_upgrade":
-                ri, rs = repo_contracts.setdefault(plan["reusable_path"], (set(), set()))
-                ri.update(plan["req_inputs"]); rs.update(plan["req_secrets"]); updates.append((wf_path, plan["updated_text"]))  # noqa: E702
+                repo_contracts.append((repo, wf_path, plan["reusable_path"], plan["req_inputs"], plan["req_secrets"], plan["secrets_inherit"]))
+                updates.append((wf_path, plan["updated_text"]))
         if repo_err is not None: planned.append(({"repo": repo, "status": "error", "files": file_rows, "applied": False, "error": repo_err}, base_sha, [])); continue  # noqa: E701, E702
         thin_states = {f["state"] for f in file_rows if f["state"] in {"up_to_date", "needs_upgrade"}}
         status = "needs_upgrade" if "needs_upgrade" in thin_states else ("up_to_date" if "up_to_date" in thin_states else "non_thin_or_missing")
-        if status == "needs_upgrade":
-            for wf_rel, (ri, rs) in repo_contracts.items():
-                ci, cs = contracts.setdefault(wf_rel, (set(), set()))
-                ci.update(ri); cs.update(rs)  # noqa: E702
+        if status == "needs_upgrade": caller_contracts.extend(repo_contracts)  # noqa: E701
         planned.append(({"repo": repo, "default_branch": default_branch, "status": status, "files": file_rows, "applied": False}, base_sha, updates))
-    if apply and contracts: _verify_upstream_reusables(upstream_gh, resolved_ref, contracts, timeout=timeout)  # noqa: E701
+    if apply and caller_contracts: _verify_upstream_reusables(upstream_gh, resolved_ref, caller_contracts, timeout=timeout)  # noqa: E701
     results = []
     for row, base_sha, updates in planned:
         if apply and row["status"] == "needs_upgrade":
