@@ -4,37 +4,48 @@ from __future__ import annotations
 
 import base64
 from contextlib import redirect_stdout
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
 from urllib import error as url_error, parse as url_parse
 
-from code_mower import doctor, doctor_fleet
+from code_mower import cli, doctor, doctor_fleet
 from code_mower.doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
 
 SHA_LATEST, SHA_OLD, SHA_MERGE = "a" * 40, "b" * 40, "c" * 40
 _OK_RULES = lambda: ({"drifted_count": 0, "results": []}, 0)  # noqa: E731
 def _b64(text: str) -> dict[str, str]:
-    return {"encoding": "base64", "content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
+    raw = text.encode("utf-8")
+    return {"encoding": "base64", "content": base64.b64encode(raw).decode("ascii"), "sha": hashlib.sha1(raw).hexdigest()}
 def _cmap(report: doctor_fleet.FleetReport) -> dict[str, doctor_fleet.DoctorCheck]:
     return {c.name: c for c in report.checks}
 
 class FakeFleetEnv:
     def __init__(self, *, latest_ver: str = "1.14.0", latest_sha: str | None = SHA_LATEST, gh_host: str = "github.com") -> None:
-        self.latest_ver, self.latest_sha, self.gh_host, self.repos, self.pruned, self.calls, self.open_prs_truncated, self.vars_truncated, self.prune_errors, self.file_errors, self.live_open_prs = latest_ver, latest_sha, gh_host, {}, [], [], set(), set(), {}, {}, {}
-    def add_repo(self, slug: str, *, default_branch: str = "main", files: dict[str, str] | None = None, variables: dict[str, str] | None = None, branches: list[dict] | None = None, open_prs: list[dict] | None = None, closed_prs: list[dict] | None = None, compares: dict[str, dict | tuple[int, str]] | None = None, clone_host: str | None = None, parent: str | None = None, forks_count: int = 0, protection: dict | tuple[int, str] | None = None, rules: list[dict] | tuple[int, str] | None = None) -> None:
-        self.repos[slug] = {"default_branch": default_branch, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "forks_count": forks_count, "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": list(closed_prs or []), "compares": dict(compares or {}), "protection": protection if protection is not None else {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}, "rules": [] if rules is None else rules}
+        self.latest_ver, self.latest_sha, self.gh_host, self.repos, self.pruned, self.calls, self.mutations, self.open_prs_truncated, self.vars_truncated, self.prune_errors, self.file_errors, self.live_open_prs, self.create_ref_errors, self.tree_errors, self.label_errors, self.upstream_missing, self.upstream_workflows = latest_ver, latest_sha, gh_host, {}, [], [], [], set(), set(), {}, {}, {}, {}, {}, {}, set(), {}
+    def add_repo(self, slug: str, *, default_branch: str = "main", files: dict[str, str] | None = None, variables: dict[str, str] | None = None, secrets: list[str] | tuple[int, str] | None = None, org_secrets: list[str] | tuple[int, str] | None = None, branches: list[dict] | None = None, open_prs: list[dict] | None = None, closed_prs: list[dict] | None = None, compares: dict[str, dict | tuple[int, str]] | None = None, clone_host: str | None = None, parent: str | None = None, forks_count: int = 0, protection: dict | tuple[int, str] | None = None, rules: list[dict] | tuple[int, str] | None = None) -> None:
+        self.repos[slug] = {"default_branch": default_branch, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "forks_count": forks_count, "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "secrets": ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"] if secrets is None else secrets, "org_secrets": (404, "HTTP 404") if org_secrets is None else org_secrets, "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": list(closed_prs or []), "compares": dict(compares or {}), "protection": protection if protection is not None else {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}, "rules": [] if rules is None else rules}
     def prune_branch(self, repo: str, branch: str, expected_sha: str, _timeout: float, gh_host: str) -> str | None:
         return err if (err := self.prune_errors.get((repo, branch))) else (self.pruned.append((repo, branch, expected_sha, gh_host)) or None)
-    def gh_api(self, endpoint: str, *, method: str = "GET", _timeout: float = 5.0, **_kw):
+    def gh_api(self, endpoint: str, *, method: str = "GET", _timeout: float = 5.0, body=None, **_kw):
         self.calls.append((method, endpoint))
+        if method != "GET":
+            self.mutations.append((method, endpoint, body))
         if endpoint == f"repos/{doctor_fleet.UPSTREAM_REPO}/releases/latest":
             return {"tag_name": f"v{self.latest_ver}"}, 200, None
-        if endpoint.startswith(f"repos/{doctor_fleet.UPSTREAM_REPO}/commits/refs/tags/"):
-            return ({"sha": self.latest_sha}, 200, None) if self.latest_sha else (None, 500, "HTTP 500")
+        if endpoint.startswith(f"repos/{doctor_fleet.UPSTREAM_REPO}/commits/"):
+            return (None, 404, "HTTP 404") if endpoint in self.upstream_missing else (({"sha": self.latest_sha}, 200, None) if self.latest_sha else (None, 500, "HTTP 500"))
+        if endpoint.startswith(f"repos/{doctor_fleet.UPSTREAM_REPO}/contents/.github/workflows/"):
+            ep_path = endpoint.split("?", 1)[0]
+            if ep_path in self.upstream_missing: return None, 404, "HTTP 404"  # noqa: E701
+            wf_yaml = self.upstream_workflows.get(ep_path, "on:\n  workflow_call:\n    inputs:\n      runtime_ref: {type: string}\n      lane_profile: {type: string}\n    secrets:\n      CODE_MOWER_APP_ID: {}\n      CODE_MOWER_APP_PRIVATE_KEY: {}\n      DISPATCH_TOKEN: {}\n")
+            return _b64(wf_yaml), 200, None
         parts = endpoint.split("?", 1)[0].split("/")
         if len(parts) < 3 or parts[0] != "repos" or (slug := f"{parts[1]}/{parts[2]}") not in self.repos:
             return None, 404, "HTTP 404"
@@ -46,6 +57,29 @@ class FakeFleetEnv:
             if fpath == ".github/workflows":
                 return (wfs, 200, None) if (wfs := [{"type": "file", "path": p} for p in sorted(repo["files"]) if p.startswith(".github/workflows/")]) else (None, 404, "HTTP 404")
             return (None, *self.file_errors[(slug, fpath)]) if (slug, fpath) in self.file_errors else ((_b64(repo["files"][fpath]), 200, None) if fpath in repo["files"] else (None, 404, "HTTP 404"))
+        if tail in {"actions/secrets", "actions/organization-secrets"}:
+            sec = repo["secrets"] if tail == "actions/secrets" else repo["org_secrets"]
+            if isinstance(sec, tuple): return None, *sec  # noqa: E701
+            qs = url_parse.parse_qs(endpoint.split("?", 1)[1] if "?" in endpoint else "")
+            page, per_page = int(qs.get("page", ["1"])[0]), int(qs.get("per_page", ["100"])[0])
+            start = (page - 1) * per_page
+            return {"secrets": [{"name": n} for n in sec[start : start + per_page]]}, 200, None
+        if tail.startswith("git/ref/heads/"):
+            bname = url_parse.unquote(tail[len("git/ref/heads/"):])
+            br = next((b for b in repo["branches"] if b.get("name") == bname), None)
+            return ({"object": {"sha": br["commit"]["sha"]}}, 200, None) if br else (None, 404, "HTTP 404")
+        if tail.startswith("git/commits/") and method == "GET":
+            return {"sha": tail[len("git/commits/"):], "tree": {"sha": "2" * 40}}, 200, None
+        if tail == "git/trees" and method == "POST":
+            return (None, *self.tree_errors[slug]) if slug in self.tree_errors else ({"sha": "3" * 40}, 201, None)
+        if tail == "git/commits" and method == "POST":
+            return {"sha": "4" * 40}, 201, None
+        if tail == "git/refs" and method == "POST":
+            return (None, *self.create_ref_errors[slug]) if slug in self.create_ref_errors else ({"ref": (body or {}).get("ref")}, 201, None)
+        if tail == "pulls" and method == "POST":
+            return {"number": 42, "html_url": f"https://github.com/{slug}/pull/42"}, 201, None
+        if tail.startswith("issues/") and tail.endswith("/labels") and method == "POST":
+            return (None, *self.label_errors[slug]) if slug in self.label_errors else ([], 200, None)
         if tail == "actions/variables":
             return ({"variables": [{"name": f"V{i}", "value": "x"} for i in range(100)]} if slug in self.vars_truncated else {"variables": [{"name": k, "value": v} for k, v in repo["variables"].items()]}), 200, None
         if tail.startswith("rules/branches/"):
@@ -183,6 +217,135 @@ class DoctorFleetTests(unittest.TestCase):
         cm = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/unprotected", "owner/force-push", "owner/deadlock", "owner/unreadable", "owner/healthy", "owner/ruleset-ok", "owner/both-deadlock"], gh_api=env.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={}))
         self.assertEqual((cm["fleet.repo.owner/unprotected.branch_protection"].status, cm["fleet.repo.owner/unprotected.branch_protection"].detail["protected"], cm["fleet.repo.owner/force-push.branch_protection"].status, cm["fleet.repo.owner/force-push.branch_protection"].detail["allow_force_pushes"], cm["fleet.repo.owner/deadlock.branch_protection"].status, cm["fleet.repo.owner/deadlock.branch_protection"].detail["gate_app_id_15368_deadlock"], cm["fleet.repo.owner/unreadable.branch_protection"].status, cm["fleet.repo.owner/healthy.branch_protection"].status, cm["fleet.repo.owner/ruleset-ok.branch_protection"].status, cm["fleet.repo.owner/both-deadlock.branch_protection"].status, cm["fleet.repo.owner/both-deadlock.branch_protection"].detail["gate_app_id_15368_deadlock"]), (STATUS_FAIL, False, STATUS_FAIL, True, STATUS_FAIL, True, STATUS_WARN, STATUS_PASS, STATUS_PASS, STATUS_FAIL, True))
         self.assertTrue("--fix-branch-protection --dry-run" in str(cm["fleet.repo.owner/unprotected.branch_protection"].remediation) and "Manually disable `allow_force_pushes`" in str(cm["fleet.repo.owner/force-push.branch_protection"].remediation) and "--fix-branch-protection" in str(cm["fleet.repo.owner/deadlock.branch_protection"].remediation))
+
+    def test_fleet_credential_readiness_matrix(self) -> None:
+        env = FakeFleetEnv()
+        wf = {".github/workflows/code-mower.yml": f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST}\n    with:\n      runtime_ref: \"v1.14.0\"\n"}
+        wf_legacy_lbl = {**wf, ".github/workflows/code-mower-agent-pr-labeler.yaml": "jobs:\n  label:\n    steps:\n      - env:\n          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }} # ${{ secrets.CODE_MOWER_APP_ID }} ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"}
+        env.add_repo("owner/app-only", files=wf, secrets=[f"EXTRA_{i}" for i in range(105)] + ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
+        env.add_repo("owner/org-app", files=wf, secrets=[], org_secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
+        env.add_repo("owner/pat-only", files=wf, secrets=["DISPATCH_TOKEN", "UNRELATED_SECRET"])
+        env.add_repo("owner/both", files=wf, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
+        env.add_repo("owner/partial-id", files=wf, secrets=["CODE_MOWER_APP_ID"])
+        env.add_repo("owner/partial-key-pat", files=wf, secrets=["CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
+        env.add_repo("owner/neither", files=wf, secrets=["OTHER_SECRET"])
+        env.add_repo("owner/forbidden", files=wf, secrets=(403, "HTTP 403"))
+        env.add_repo("owner/org-forbidden", files=wf, secrets=[], org_secrets=(403, "HTTP 403"))
+        env.add_repo("owner/truncated", files=wf, secrets=[f"S{i}" for i in range(doctor_fleet.MAX_API_PAGES * 100)])
+        env.add_repo("owner/no-cm-wf", files={".github/workflows/code-mower-ci.yml": "jobs:\n  t:\n    runs-on: ubuntu-latest\n"}, secrets=[])
+        env.add_repo("owner/custom-wf", files={".github/workflows/custom-gate.yml": wf[".github/workflows/code-mower.yml"]}, secrets=[])
+        env.add_repo("owner/legacy-lbl-app", files=wf_legacy_lbl, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
+        rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/app-only", "owner/org-app", "owner/pat-only", "owner/both", "owner/partial-id", "owner/partial-key-pat", "owner/neither", "owner/forbidden", "owner/org-forbidden", "owner/truncated", "owner/no-cm-wf", "owner/custom-wf", "owner/legacy-lbl-app"], gh_api=env.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={})
+        cm = _cmap(rep)
+        expected = {"owner/app-only": (STATUS_PASS, "github_app"), "owner/org-app": (STATUS_PASS, "github_app"), "owner/pat-only": (STATUS_PASS, "dispatch_token_pat"), "owner/both": (STATUS_PASS, "both"), "owner/partial-id": (STATUS_FAIL, "partial_github_app"), "owner/partial-key-pat": (STATUS_FAIL, "partial_github_app"), "owner/neither": (STATUS_FAIL, "none"), "owner/forbidden": (STATUS_WARN, "unreadable"), "owner/org-forbidden": (STATUS_WARN, "unreadable"), "owner/truncated": (STATUS_WARN, "truncated"), "owner/no-cm-wf": (STATUS_SKIP, "not_applicable"), "owner/custom-wf": (STATUS_FAIL, "none"), "owner/legacy-lbl-app": (STATUS_FAIL, "incompatible_legacy_labeler")}
+        for slug, (st, mode) in expected.items():
+            self.assertEqual((cm[f"fleet.credentials.{slug}"].status, cm[f"fleet.credentials.{slug}"].detail["mode"]), (st, mode), slug)
+        raw_json = json.dumps(rep.as_dict())
+        self.assertTrue("UNRELATED_SECRET" not in raw_json and "OTHER_SECRET" not in raw_json)
+
+    def test_fix_orphans_alias_and_fleet_init_config_zero_flag_dx(self) -> None:
+        env = FakeFleetEnv()
+        env.add_repo("owner/repo-a", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"}, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/old", "protected": False, "commit": {"sha": "4" * 40}}], closed_prs=[{"number": 11, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "4" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/old", "sha": "4" * 40, "repo": {"full_name": "owner/repo-a"}}}], compares={f"main...{'4' * 40}": {"status": "identical", "ahead_by": 0}})
+        fake_rep = doctor_fleet.FleetReport("1.14.0", SHA_LATEST, ("owner/repo-a",), (), 5)
+        with patch.object(doctor_fleet, "run_fleet_doctor", return_value=fake_rep) as mock_run, redirect_stdout(io.StringIO()):
+            self.assertEqual(doctor.main(["--fleet", "--fix-orphans", "--json"]), 0)
+            self.assertTrue(mock_run.call_args.kwargs["prune_merged_branches"])
+            mock_run.reset_mock()
+            self.assertEqual(cli.main(["fleet", "doctor", "--fix-orphans", "--json"]), 0)
+            self.assertTrue(mock_run.call_args.kwargs["prune_merged_branches"])
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg_path, cfg = doctor_fleet.init_fleet_config(repos=["owner/repo-a"], runners_host="runner.example.internal", cloud_gate_url="https://gate.example.com", home=home, env={})
+            self.assertEqual(cfg_path, home / ".config" / "code-mower" / "fleet.json")
+            self.assertEqual(stat.S_IMODE(os.lstat(cfg_path).st_mode), 0o600)
+            self.assertEqual(cfg, {"repos": ["owner/repo-a"], "runners_host": "runner.example.internal", "cloud_gate_url": "https://gate.example.com"})
+            with self.assertRaises(ValueError):
+                doctor_fleet.init_fleet_config(repos=["owner/repo-a"], home=home, env={})
+            doctor_fleet.init_fleet_config(repos=["owner/repo-a"], force=True, home=home, env={})
+            rep = doctor_fleet.run_fleet_doctor(prune_merged_branches=True, gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, home=home, env={})
+            self.assertEqual((rep.repos, rep.status, env.pruned), (("owner/repo-a",), STATUS_PASS, [("owner/repo-a", "feat/old", "4" * 40, "github.com")]))
+            sym_target = home / "real.json"
+            sym_target.write_text("{}", encoding="utf-8")
+            sym_cfg = home / "sym-fleet.json"
+            sym_cfg.symlink_to(sym_target)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                doctor_fleet.init_fleet_config(repos=["owner/repo-a"], fleet_config=sym_cfg, force=True, env={})
+            with redirect_stdout(buf := io.StringIO()):
+                self.assertEqual(cli.main(["fleet", "init-config", "--repos", "owner/repo-a", "--fleet-config", str(home / "cli-fleet.json"), "--json"]), 0)
+            self.assertEqual(json.loads(buf.getvalue())["status"], STATUS_PASS)
+
+    def test_fleet_upgrade_dry_run_apply_and_fail_closed(self) -> None:
+        env = FakeFleetEnv(latest_ver="1.16.0")
+        wf_old = "name: Code Mower\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0 # v1.15.0 release pin\n    with:\n      runtime_ref: \"v1.15.0\"\n      lane_profile: \"recommended\"\n"
+        wf_props_old = "name: PR Ops\njobs:\n  pr-ops:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-pr-ops-reusable.yml@v1.15.0\n    with:\n      runtime_ref: \"v1.15.0\"\n"
+        wf_cur = "name: Code Mower\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.17.0\n    with:\n      runtime_ref: \"v1.17.0\"\n"
+        wf_multi = "jobs:\n  a:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n  b:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-pr-ops-reusable.yml@v1.15.0\n"
+        env.add_repo("owner/needs-up", files={".github/workflows/code-mower.yml": wf_old, ".github/workflows/code-mower-pr-ops.yml": wf_props_old})
+        env.add_repo("owner/up-to-date", files={".github/workflows/code-mower.yml": wf_cur})
+        env.add_repo("owner/non-thin", files={".github/workflows/ci.yml": "jobs:\n  t:\n    runs-on: ubuntu-latest\n"})
+        env.add_repo("owner/multi-bad", files={".github/workflows/code-mower.yml": wf_multi})
+        env.add_repo("owner/missing-rr", files={".github/workflows/code-mower.yml": "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n"})
+        env.add_repo("owner/bad-yaml", files={".github/workflows/code-mower.yml": ": [unclosed\n"})
+        env.add_repo("owner/sha-pin", files={".github/workflows/code-mower.yml": f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_OLD}\n    with:\n      runtime_ref: \"{SHA_OLD}\"\n"})
+        env.add_repo("owner/yaml-alias", files={".github/workflows/code-mower.yml": "x-ref: &r \"v1.15.0\"\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n    with:\n      runtime_ref: *r\n"})
+        for bad_ref in ("main", "1.17.0", "v1.17.0rc1", "A" * 40):
+            with self.assertRaises(ValueError):
+                doctor_fleet.run_fleet_upgrade(target_ref=bad_ref, fleet_repos=["owner/needs-up"], gh_api=env.gh_api, env={})
+        with self.assertRaisesRegex(ValueError, "--builder"):
+            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up"], apply=True, gh_api=env.gh_api, env={})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(doctor_fleet, "detect_repo_slug", return_value="owner/needs-up"):
+            empty_apply = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", apply=True, builder="codex", gh_api=env.gh_api, home=Path(tmp), cwd=Path(tmp), env={})
+            self.assertEqual((empty_apply["repos"], env.mutations), ([], []))
+        dry = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up", "owner/up-to-date", "owner/non-thin", "owner/multi-bad", "owner/missing-rr", "owner/bad-yaml", "owner/sha-pin", "owner/yaml-alias"], apply=False, gh_api=env.gh_api, env={})
+        by_repo = {r["repo"]: r for r in dry["repos"]}
+        self.assertEqual((dry["mode"], env.mutations, by_repo["owner/needs-up"]["status"], by_repo["owner/up-to-date"]["status"], by_repo["owner/non-thin"]["status"], by_repo["owner/multi-bad"]["status"], by_repo["owner/missing-rr"]["status"], by_repo["owner/bad-yaml"]["status"], by_repo["owner/sha-pin"]["status"], by_repo["owner/yaml-alias"]["status"]), ("dry_run", [], "needs_upgrade", "up_to_date", "non_thin_or_missing", "error", "error", "error", "error", "error"))
+        self.assertIn("sha_pin_requires_sha_target", by_repo["owner/sha-pin"]["error"])
+        self.assertIn("anchors/aliases", by_repo["owner/yaml-alias"]["error"])
+        self.assertIn("needs_upgrade owner/needs-up", doctor_fleet.render_fleet_upgrade_text(dry))
+        applied = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up", "owner/up-to-date", "owner/non-thin"], apply=True, builder="codex", gh_api=env.gh_api, env={})
+        row = applied["repos"][0]
+        self.assertEqual((applied["mode"], row["applied"], row["branch"], row["pr_number"], applied["summary"]["applied"], applied["summary"]["errors"]), ("apply", True, "codex/fleet-upgrade-v1.17.0", 42, 1, 0))
+        tree_post = next(b for m, ep, b in env.mutations if m == "POST" and ep == "repos/owner/needs-up/git/trees")
+        commit_post = next(b for m, ep, b in env.mutations if m == "POST" and ep == "repos/owner/needs-up/git/commits")
+        self.assertTrue(commit_post["message"].endswith("\n\nCODE_MOWER_BUILDER:codex") and len(tree_post["tree"]) == 2)
+        self.assertIn("@v1.17.0 # v1.17.0 release pin", tree_post["tree"][0]["content"])
+        self.assertIn('runtime_ref: "v1.17.0"', tree_post["tree"][0]["content"])
+        self.assertIn('lane_profile: "recommended"', tree_post["tree"][0]["content"])
+        self.assertTrue(any(m == "POST" and ep == "repos/owner/needs-up/issues/42/labels" and b == {"labels": ["builder:codex"]} for m, ep, b in env.mutations))
+        env.mutations.clear()
+        env.tree_errors["owner/needs-up"] = (500, "HTTP 500")
+        rb = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
+        self.assertTrue((rb["repos"][0]["status"], rb["repos"][0]["applied"]) == ("error", False) and not any(ep.endswith("git/refs") or m == "DELETE" for m, ep, _ in env.mutations))
+        env.tree_errors.clear()
+        env.label_errors["owner/needs-up"] = (422, "HTTP 422")
+        lbl_fail = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
+        self.assertTrue(lbl_fail["repos"][0]["status"] == "error" and "builder:antigravity" in lbl_fail["repos"][0]["error"])
+        env.label_errors.clear()
+        env.upstream_workflows[f"repos/{doctor_fleet.UPSTREAM_REPO}/contents/.github/workflows/code-mower-gate-reusable.yml"] = "on:\n  workflow_call:\n    inputs:\n      runtime_ref: {type: string}\n"
+        with self.assertRaisesRegex(ValueError, "incompatible.*input:lane_profile"):
+            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
+        env.upstream_workflows[f"repos/{doctor_fleet.UPSTREAM_REPO}/contents/.github/workflows/code-mower-gate-reusable.yml"] = "on:\n  workflow_call:\n    inputs:\n      runtime_ref: {type: string, required: true}\n      lane_profile: {type: string, required: true}\n      opt_with_def: {type: string, required: true, default: ok}\n    secrets:\n      REQ_TOKEN: {required: true}\n"
+        env.add_repo("owner/inherit-ok", files={".github/workflows/code-mower-gate.yml": wf_old + "    secrets: inherit\n"})
+        env.add_repo("owner/missing-req-in", files={".github/workflows/code-mower.yml": "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n    with:\n      runtime_ref: \"v1.15.0\"\n    secrets: inherit\n"})
+        env.add_repo("owner/bad-type", files={".github/workflows/code-mower.yml": "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n    with:\n      runtime_ref: \"v1.15.0\"\n      lane_profile: {nested: 1}\n      opt_with_def: \"${{ vars.FLAG }}\"\n    secrets:\n      REQ_TOKEN: \"${{ false && secrets.REQ_TOKEN || '' }}\"\n"})
+        env.add_repo("owner/literal-ok", files={".github/workflows/code-mower.yml": "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n    with:\n      runtime_ref: null\n      lane_profile: \"recommended\"\n      opt_with_def: true\n    secrets:\n      REQ_TOKEN: \"${{ secrets.REQ_TOKEN }}\"\n"})
+        with self.assertRaisesRegex(ValueError, "unverifiable_required_secret:REQ_TOKEN"):
+            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/inherit-ok"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
+        with self.assertRaisesRegex(ValueError, "missing_secret:REQ_TOKEN"):
+            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
+        env.upstream_workflows[f"repos/{doctor_fleet.UPSTREAM_REPO}/contents/.github/workflows/code-mower-gate-reusable.yml"] = "on:\n  workflow_call:\n    inputs:\n      runtime_ref: {type: string, required: true}\n      lane_profile: {type: string, required: true}\n      opt_with_def: {type: boolean, required: true, default: false}\n    secrets:\n      REQ_TOKEN: {required: true}\n"
+        with self.assertRaisesRegex(ValueError, "input_type:lane_profile, input_type:opt_with_def, missing_secret:REQ_TOKEN"):
+            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/bad-type"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
+        lit_ok = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/literal-ok"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
+        self.assertEqual((lit_ok["summary"]["applied"], lit_ok["summary"]["errors"]), (1, 0))
+        env.upstream_workflows[f"repos/{doctor_fleet.UPSTREAM_REPO}/contents/.github/workflows/code-mower-gate-reusable.yml"] = "on:\n  workflow_call:\n    inputs:\n      runtime_ref: {type: string, required: true}\n      lane_profile: {type: string, required: true}\n    secrets:\n      OPT_TOKEN: {required: false}\n"
+        with self.assertRaisesRegex(ValueError, "owner/missing-req-in.*missing_input:lane_profile"):
+            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/inherit-ok", "owner/missing-req-in"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
+        inherit_ok = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/inherit-ok"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
+        self.assertEqual((inherit_ok["summary"]["applied"], inherit_ok["summary"]["errors"]), (1, 0))
+        with patch.object(doctor_fleet, "run_fleet_upgrade", return_value=applied), redirect_stdout(ubuf := io.StringIO()):
+            self.assertEqual(cli.main(["fleet", "upgrade", "--target-ref", "v1.17.0", "--json"]), 0)
+        self.assertEqual(json.loads(ubuf.getvalue())["schema_version"], doctor_fleet.FLEET_UPGRADE_SCHEMA)
 
 if __name__ == "__main__":
     unittest.main()
