@@ -3197,16 +3197,14 @@ class Reconciler:
         self._checkpoint.save()
 
     def _record_base_change_floor(
-        self, slug: str, pr_number: int, snapshot: PullRequestSnapshot, events: Sequence[Mapping[str, Any]] | None, *, ckpt_base: str
-    ) -> bool:
+        self, slug: str, pr_number: int, snapshot: PullRequestSnapshot, events: Sequence[Mapping[str, Any]] | None
+    ) -> None:
         # GitHub base_ref_changed timeline events omit target base_ref and can lag across rapid edits,
         # so always fail closed at max(now, prior PR floor, timeline, existing audits/comments).
-        pr_key, base_ref = f"{slug}#{pr_number}", snapshot.base_ref
+        pr_key = f"{slug}#{pr_number}"
         tl_bc, now_iso = policy_parity.latest_base_change_timestamp(events or ()), _utc_iso(self._clock())
         with self._checkpoint_lock:
             prev_fl = self._pr_ops_base_floors.get(pr_key, "")
-            if ckpt_base and ckpt_base == base_ref and prev_fl and tl_bc != "__unknown__" and (not tl_bc or not policy_parity._after_base_change({"created_at": tl_bc}, prev_fl)):
-                return False
             if tl_bc == "__unknown__" or prev_fl == "__unknown__":
                 fl_val = "__unknown__"
             else:
@@ -3222,7 +3220,6 @@ class Reconciler:
             while len(self._pr_ops_base_floors) > self._max_checkpoint_pr_entries:
                 self._pr_ops_base_floors.popitem(last=False)
             self._persist_pr_ops_checkpoint_locked()
-        return True
 
     def _merge_pr_ops_transition_locked(
         self, pr_key: str, *, event_action: str | None, previous_head_sha: str | None, previous_base_ref: str | None, base_ref_changed: bool, label_name: str | None
@@ -3373,9 +3370,7 @@ class Reconciler:
         events: Sequence[Mapping[str, Any]] | None = self._client.list_issue_timeline(slug, pr_number) if (stale_trigger and any(lbl.lower() in hold_lows for lbl in current_labels)) else None
         if eff_base_changed:
             events = self._client.list_issue_timeline(slug, pr_number) if events is None else events
-            eff_base_changed = self._record_base_change_floor(slug, pr_number, snapshot, events, ckpt_base=ckpt_base)
-            if not eff_base_changed:
-                prev_base = ""
+            self._record_base_change_floor(slug, pr_number, snapshot, events)
         effective_snapshot = self._filter_stale_audits_after_base_change(slug, pr_number, snapshot, events=events, base_changed=eff_base_changed)
         fresh_verdicts = ({ln: val.upper() for ln, val in extract_exact_head_audit_verdicts(effective_snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators).items() if val in {"pass", "blocked"}} if not eff_base_changed else {}) if (self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators) else None
         p2_body, p2_scope, p2_labels = None, "", ()

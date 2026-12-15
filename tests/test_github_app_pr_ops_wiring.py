@@ -257,19 +257,22 @@ class PrOpsWiringTests(unittest.TestCase):
             del_res = rec_restarted.reconcile_pr("acme/widget", 30, source="poll")
             self.assertEqual((del_res.verdict.state, "audit_pending" in del_res.verdict.reasons, "codex" in del_res.verdict.description), ("pending", True, True))
             srv.statuses[("acme/widget", SHA_A)].append({"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"})
-            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, event_action="edited", previous_base_ref="main", base_ref_changed=True).verdict.state, "success")
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "success")
             srv.comments[("acme/widget", 30)] = []
-            # Base change with lagging timeline fails closed even on rapid second edits or when restoring an earlier head.
+            # Round-trip/second base change with lagging timeline (10:00Z < 10:25Z) fails closed on SHA_B AND when restoring earlier head SHA_A.
             srv.prs[("acme/widget", 30)]["head"]["sha"] = SHA_B
             srv.commits[("acme/widget", 30)] = [{"sha": SHA_B, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
             srv.prs[("acme/widget", 30)]["base"]["ref"] = "release/v4"
-            srv.timeline[("acme/widget", 30)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:27:00Z"}]
             srv.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:28:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:28:00Z"}]
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "pending")
             srv.prs[("acme/widget", 30)]["head"]["sha"] = SHA_A
             srv.commits[("acme/widget", 30)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "pending")
             srv.statuses[("acme/widget", SHA_A)].extend([{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:32:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:32:00Z"}])
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "success")
+            # Round-trip base edit back to checkpointed base with lagging timeline still invalidates stale approvals.
+            self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, event_action="edited", previous_base_ref="temp-base", base_ref_changed=True).verdict.state, "pending")
+            srv.statuses[("acme/widget", SHA_A)].extend([{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:35:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:35:00Z"}])
             self.assertEqual(rec_restarted.reconcile_pr("acme/widget", 30, source="poll").verdict.state, "success")
             # Base-changed shared-head peer fails closed read-only; reordered webhooks cannot mask checkpointed base changes.
             srv.set_pr("acme/widget", 32, head_sha=SHA_A, labels=("builder:antigravity",), base_ref="main", commits=1)
@@ -310,15 +313,18 @@ class PrOpsWiringTests(unittest.TestCase):
             out_b: list[Any] = []
             t_b = threading.Thread(target=lambda: out_b.append(rec_restarted.handle_webhook({"X-GitHub-Delivery": "deliv-conc-edit", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(wh_edit, WEBHOOK_SECRET)}, wh_edit)))
             t_b.start()
+            dirty_seen = False
             for _ in range(100):
                 with rec_restarted._coordinator._lock:
                     if (slot := rec_restarted._coordinator._active.get(("101", 33, SHA_B))) is not None and slot.dirty:
+                        dirty_seen = True
                         break
                 threading.Event().wait(0.01)
+            self.assertTrue(dirty_seen)
             release.set()
             t_a.join(3.0); t_b.join(3.0)  # noqa: E702
             srv.on_call = None
-            self.assertEqual((out_b[0].status, out_a[0].verdict.state, rec_restarted.reconcile_pr("acme/widget", 33, source="poll").verdict.state), ("dispatched", "pending", "pending"))
+            self.assertEqual((out_b[0].status, out_b[0].dispatch_receipt.result[0].coalesced, out_a[0].evaluation_passes >= 2, out_a[0].verdict.state, rec_restarted.reconcile_pr("acme/widget", 33, source="poll").verdict.state), ("dispatched", True, True, "pending", "pending"))
             srv.prs[("acme/widget", 33)]["state"] = "closed"
             # 8. P2 owner check-in comment and hold labels are requested on protected-path P2 cap.
             srv_p2 = FakePrOpsServer("active_pr_ops")
