@@ -1794,6 +1794,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/integration_plugins.py",
+      "target": "src/code_mower/integration_plugins.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/jira_cloud.py",
       "target": "src/code_mower/jira_cloud.py"
     },

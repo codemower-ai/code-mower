@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 
 
 def _source_checkout_install_spec() -> str:
@@ -43,13 +45,11 @@ from . import audit_findings as code_mower_audit_findings
 from . import blind_review_coordinator
 from . import board as code_mower_board
 from . import bootstrap as code_mower_bootstrap
-from . import builder_experiment as code_mower_builder_experiment
 from . import builder_runs as code_mower_builder_runs
 from . import checks as code_mower_checks
 from . import claude_audit_pr
 from . import claude_cli_bounce
 from . import clear_stale
-from . import cloud as code_mower_cloud
 from . import companion as code_mower_companion
 from . import coderabbit_cli_audit_pr
 from . import devin_cli_audit_pr
@@ -57,11 +57,7 @@ from . import codex_audit_env_preflight
 from . import codex_audit_pr
 from . import codex_audit_schema_smoke
 from . import controller as code_mower_controller
-from . import code_mower_calibration
-from . import code_mower_context_packs
-from . import context_graph_command
 from . import code_mower_merge
-from . import code_mower_telemetry
 from . import config as code_mower_config
 from . import decisions as code_mower_decisions
 from . import doctor as code_mower_doctor
@@ -72,7 +68,7 @@ from .github_app import cli as code_mower_github_app
 from . import grok_build_audit_pr
 from . import hermes_cli_audit_pr
 from . import init as code_mower_init
-from . import jira_mutations as code_mower_jira_mutations
+from . import integration_plugins as code_mower_integration_plugins
 from . import lane_delivery as code_mower_lane_delivery
 from . import lane_status as code_mower_lane_status
 from . import local_llm_audit_pr
@@ -86,15 +82,11 @@ from . import next_steps as code_mower_next_steps
 from . import package as code_mower_package
 from . import policy_profiles as code_mower_policy_profiles
 from . import preflight as code_mower_preflight
-from . import productivity_report as code_mower_productivity_report
 from . import prompts as code_mower_prompts
-from . import release_qualify as code_mower_release_qualify
 from . import replay as code_mower_replay
-from . import reviewer_metrics
 from . import runners as code_mower_runners
 from . import self_update as code_mower_self_update
 from . import session as code_mower_session
-from . import slack_setup as code_mower_slack
 from . import smoke as code_mower_smoke
 from . import saas_reviewer_labeler
 from . import trailer_comment_labeler
@@ -537,19 +529,42 @@ CORE_COMMANDS: tuple[str, ...] = (
 )
 FIRST_USER_COMMANDS = CORE_COMMANDS
 
-OPTIONAL_INTEGRATION_COMMANDS: tuple[str, ...] = (
-    "slack",
-    "tracker",
-    "context-graph",
-    "context-packs",
-    "cloud",
-    "calibration",
-    "release",
-    "builder-experiment",
-    "telemetry",
-    "productivity",
-    "reviewer-metrics",
-)
+OPTIONAL_INTEGRATION_COMMANDS = code_mower_integration_plugins.OPTIONAL_INTEGRATION_COMMANDS
+_LEGACY_INTEGRATION_ALIASES = {
+    "code_mower_slack": "slack",
+    "code_mower_jira_mutations": "tracker",
+    "context_graph_command": "context-graph",
+    "code_mower_context_packs": "context-packs",
+    "code_mower_cloud": "cloud",
+    "code_mower_calibration": "calibration",
+    "code_mower_release_qualify": "release",
+    "code_mower_builder_experiment": "builder-experiment",
+    "code_mower_telemetry": "telemetry",
+    "code_mower_productivity_report": "productivity",
+    "reviewer_metrics": "reviewer-metrics",
+}
+
+
+def __getattr__(name: str) -> ModuleType:
+    command = _LEGACY_INTEGRATION_ALIASES.get(name)
+    if command is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    plugin = code_mower_integration_plugins.resolve_plugin_for_command(command)
+    if plugin is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return importlib.import_module(plugin.target_for_command(command)[0])
+
+
+def _make_optional_integration_handler(cmd: str) -> CommandHandler:
+    def dispatch(argv: list[str]) -> int:
+        try:
+            handler = code_mower_integration_plugins.load_integration_handler(cmd)
+        except code_mower_integration_plugins.IntegrationPluginUnavailableError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        return handler(argv)
+
+    return dispatch
 
 
 def _has_profile_value(argv: list[str], target: str) -> bool:
@@ -691,18 +706,18 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "board": code_mower_board.main,
     "bootstrap": code_mower_bootstrap.main,
     "builder": code_mower_builder_runs.main,
-    "builder-experiment": code_mower_builder_experiment.main,
-    "calibration": code_mower_calibration.main,
+    "builder-experiment": _make_optional_integration_handler("builder-experiment"),
+    "calibration": _make_optional_integration_handler("calibration"),
     "claude-audit": claude_audit_pr.main,
     "claude-bounce": claude_cli_bounce.main,
     "clear-stale": clear_stale.main,
     "checks": code_mower_checks.main,
-    "cloud": code_mower_cloud.main,
+    "cloud": _make_optional_integration_handler("cloud"),
     "companion": code_mower_companion.main,
     "config": _config_main,
     "context": code_mower_work_orders.context_main,
-    "context-graph": context_graph_command.main,
-    "context-packs": code_mower_context_packs.main,
+    "context-graph": _make_optional_integration_handler("context-graph"),
+    "context-packs": _make_optional_integration_handler("context-packs"),
     "controller": code_mower_controller.main,
     "coderabbit-cli": coderabbit_cli_audit_pr.main,
     "codex-audit": codex_audit_pr.main,
@@ -733,20 +748,20 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "preflight": code_mower_preflight.main,
     "project-context": code_mower_work_orders.project_context_main,
     "prompts": code_mower_prompts.main,
-    "productivity": code_mower_productivity_report.main,
+    "productivity": _make_optional_integration_handler("productivity"),
     "providers": _providers_main,
-    "release": code_mower_release_qualify.main,
+    "release": _make_optional_integration_handler("release"),
     "replay": code_mower_replay.main,
-    "reviewer-metrics": reviewer_metrics.main,
+    "reviewer-metrics": _make_optional_integration_handler("reviewer-metrics"),
     "runners": code_mower_runners.main,
     "saas-reviewer-labeler": saas_reviewer_labeler.main,
     "self-update": code_mower_self_update.main,
     "session": code_mower_session.main,
-    "slack": code_mower_slack.main,
+    "slack": _make_optional_integration_handler("slack"),
     "smoke": code_mower_smoke.main,
-    "telemetry": code_mower_telemetry.main,
+    "telemetry": _make_optional_integration_handler("telemetry"),
     "trailer-comment-labeler": trailer_comment_labeler.main,
-    "tracker": code_mower_jira_mutations.main,
+    "tracker": _make_optional_integration_handler("tracker"),
     "upgrade": code_mower_upgrade.main,
     "work-order": code_mower_work_orders.work_order_main,
 }
