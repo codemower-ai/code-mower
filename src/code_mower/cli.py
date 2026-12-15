@@ -482,10 +482,10 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "codex-audit-schema-smoke": "Smoke-test Codex audit schema parsing.",
     "decide": "Render or post a machine-readable audit decision marker.",
     "devin-cli-audit": "Run a Devin CLI structured audit lane.",
-    "doctor": "Check runtime, GitHub, providers, privacy, and cloud setup.",
+    "doctor": "Check runtime, GitHub access, reviewer setup, and privacy settings.",
     "fleet": "Audit fleet consistency, initialize fleet config, and upgrade thin-caller pins.",
     "gemini-cli": "Run a Gemini CLI structured audit lane.",
-    "gate": "Explain a PR's current gate verdict and 1-step unblock command.",
+    "gate": "Explain a PR's current gate verdict or record an audit decision.",
     "gate-health": "Alert when audit gate infrastructure stalls.",
     "github-app": "Run DB-free GitHub App polling/webhook reconciliation and profile checks.",
     "grok-build": "Run a Grok Build informational audit lane.",
@@ -517,24 +517,38 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "telemetry": "Inspect benchmark telemetry/event helpers.",
     "trailer-comment-labeler": "Apply labels from structured audit trailers.",
     "tracker": "Plan or apply guarded, idempotent Jira Cloud work-tracker mutations.",
-    "upgrade": "Upgrade managed workflows in place while preserving custom repo config.",
+    "upgrade": "Upgrade managed workflows in place while preserving repository settings.",
     "work-order": "Draft implementation work orders and builder experiment seeds.",
 }
 
 
-FIRST_USER_COMMANDS = (
+CORE_COMMANDS: tuple[str, ...] = (
     "init",
-    "upgrade",
-    "preflight",
     "doctor",
-    "agent",
-    "runners",
-    "audit-findings",
-    "companion",
+    "policy",
+    "preflight",
+    "upgrade",
+    "gate",
     "replay",
-    "lanes",
-    "self-update",
-    "config",
+    "runners",
+    "board",
+    "mcp",
+    "smoke",
+)
+FIRST_USER_COMMANDS = CORE_COMMANDS
+
+OPTIONAL_INTEGRATION_COMMANDS: tuple[str, ...] = (
+    "slack",
+    "tracker",
+    "context-graph",
+    "context-packs",
+    "cloud",
+    "calibration",
+    "release",
+    "builder-experiment",
+    "telemetry",
+    "productivity",
+    "reviewer-metrics",
 )
 
 
@@ -585,11 +599,36 @@ def _package_main(argv: list[str]) -> int:
     return code_mower_package.main(argv)
 
 
+def _gate_main(argv: list[str]) -> int:
+    if argv[:1] == ["decide"]:
+        return code_mower_decisions.main(argv[1:])
+    if argv[:1] == ["explain"]:
+        return code_mower_policy_profiles.main_gate(argv)
+
+    parser = argparse.ArgumentParser(
+        prog="code-mower gate",
+        description="Inspect PR gate verdict receipts and record audit decisions.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("explain", help="Explain a PR's current gate verdict.")
+    subparsers.add_parser("decide", help="Record an audit decision.")
+    args = parser.parse_args(argv)
+    raise AssertionError(f"unhandled gate command: {args.command}")
+
+
 def _advanced_commands() -> tuple[str, ...]:
-    return tuple(command for command in COMMAND_HANDLERS if command not in FIRST_USER_COMMANDS)
+    return tuple(command for command in COMMAND_HANDLERS if command not in CORE_COMMANDS)
+
+
+def _legacy_internal_commands() -> tuple[str, ...]:
+    return tuple(
+        command for command in _advanced_commands() if command not in OPTIONAL_INTEGRATION_COMMANDS
+    )
 
 
 def _format_command_rows(commands: tuple[str, ...]) -> list[str]:
+    if not commands:
+        return []
     width = max(len(command) for command in commands)
     return [
         f"  {command:<{width}}  {COMMAND_DESCRIPTIONS.get(command, '')}"
@@ -597,30 +636,24 @@ def _format_command_rows(commands: tuple[str, ...]) -> list[str]:
     ]
 
 
-def _top_level_help(show_all: bool) -> str:
-    first_user_rows = "\n".join(_format_command_rows(FIRST_USER_COMMANDS))
+def build_help_text(show_all: bool = False) -> str:
     lines = [
         "usage: code-mower [--version] <command> [args]",
         "",
-        "Code Mower creates local-first AI peer-review and calibration loops.",
+        "Code Mower runs local-first AI peer review for pull requests.",
         "",
-        "First-user commands:",
-        first_user_rows,
+        "Core commands:",
+        *_format_command_rows(CORE_COMMANDS),
     ]
     if show_all:
-        advanced_rows = "\n".join(_format_command_rows(_advanced_commands()))
         lines.extend(
             [
                 "",
-                "Advanced/provider/operator commands:",
-                advanced_rows,
-            ]
-        )
-    else:
-        lines.extend(
-            [
+                "Optional integrations (plugin-ready):",
+                *_format_command_rows(OPTIONAL_INTEGRATION_COMMANDS),
                 "",
-                "Run code-mower --help-all to show advanced provider/operator commands.",
+                "Legacy / internal workflow commands:",
+                *_format_command_rows(_legacy_internal_commands()),
             ]
         )
     lines.extend(
@@ -629,13 +662,25 @@ def _top_level_help(show_all: bool) -> str:
             "Common first run:",
             "  code-mower init --easy",
             "  code-mower doctor --adoption --repo OWNER/REPO",
+            "  code-mower policy show",
             "  code-mower preflight --builder BUILDER",
-            "  code-mower lanes status --repo OWNER/REPO",
-            "  code-mower audit-findings --repo OWNER/REPO --pr NUMBER",
+            "  code-mower gate explain --pr NUMBER --repo OWNER/REPO",
+            "  code-mower smoke",
             "  code-mower upgrade --dry-run",
         ]
     )
+    if not show_all:
+        lines.extend(
+            [
+                "",
+                "Run code-mower --help-all for optional integrations and legacy/internal workflow commands.",
+            ]
+        )
     return "\n".join(lines) + "\n"
+
+
+def _top_level_help(show_all: bool) -> str:
+    return build_help_text(show_all)
 
 
 COMMAND_HANDLERS: dict[str, CommandHandler] = {
@@ -668,7 +713,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "doctor": code_mower_doctor.main,
     "fleet": code_mower_doctor_fleet.main_fleet,
     "gemini-cli": gemini_cli_audit_pr.main,
-    "gate": code_mower_policy_profiles.main_gate,
+    "gate": _gate_main,
     "gate-health": code_mower_gate_health.main,
     "github-app": code_mower_github_app.main,
     "grok-build": grok_build_audit_pr.main,
