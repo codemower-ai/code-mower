@@ -114,28 +114,32 @@ def _json_payloads(text: str) -> Iterable[Any]:
 
 
 def _sum_model_map(models: Any, metrics: dict[str, float | int], *, gemini_tokens: bool) -> None:
-    if not isinstance(models, Mapping):
+    if not isinstance(models, Mapping) or not models:
         return
-    entries = [e for e in models.values() if isinstance(e, Mapping)]
     token_sums: dict[str, int] = {}
+    token_counts: dict[str, int] = {}
     cost_sum, cost_count = 0.0, 0
-    for entry in entries:
+    for entry in models.values():
+        if not isinstance(entry, Mapping):
+            continue
         norm_e = {_normalize_metric_key(str(k)): v for k, v in entry.items()}
         if gemini_tokens and isinstance(tokens := entry.get("tokens"), Mapping):
             norm_t = {_normalize_metric_key(str(k)): v for k, v in tokens.items()}
             for out_key, candidates in _GEMINI_TOKEN_MAP:
                 val = next((v for src in candidates if (v := _non_negative_int(norm_t.get(src))) is not None), None)
                 if val is not None:
-                    token_sums[out_key] = token_sums.get(out_key, 0) + val
+                    token_sums[out_key], token_counts[out_key] = token_sums.get(out_key, 0) + val, token_counts.get(out_key, 0) + 1
         else:
             for k, v in norm_e.items():
                 if k in TOKEN_KEYS and (tval := _non_negative_int(v)) is not None:
-                    token_sums[k] = token_sums.get(k, 0) + tval
-        cval = next((v for k in ("reviewer_usd", "total_cost_usd", "cost_usd", "usd") if (v := _non_negative_float(norm_e.get(k))) is not None), None)
-        if cval is not None:
-            cost_sum, cost_count = cost_sum + cval, cost_count + 1
-    metrics.update(token_sums)
-    if entries and cost_count == len(entries):
+                    token_sums[k], token_counts[k] = token_sums.get(k, 0) + tval, token_counts.get(k, 0) + 1
+        raw_c = next((n for k in ("reviewer_usd", "total_cost_usd", "cost_usd", "usd") if (n := _number(norm_e.get(k))) is not None and n >= 0), None)
+        if raw_c is not None:
+            cost_sum, cost_count = cost_sum + float(raw_c), cost_count + 1
+    for k, total in token_sums.items():
+        if token_counts[k] == len(models):
+            metrics[k] = total
+    if cost_count == len(models):
         metrics["cost_usd"] = round(cost_sum, 6) + 0.0
 
 

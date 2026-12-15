@@ -169,4 +169,4 @@ class CalibrationSuiteTests(unittest.TestCase):
         self.assertIn("INSUFFICIENT_CONTEXT:", prompts_by_lane["antigravity"])
         self.assertNotIn("INSUFFICIENT_CONTEXT:", prompts_by_lane["codex"])
         self.assertNotIn("INSUFFICIENT_CONTEXT:", prompts_by_lane["claude"])
-        self.assertEqual((live_stats["incomplete"], sc_live.cost_attribution["reviewer_usd"], sc_live.cost_attribution["reviewer_measured_count"], sc_live.cost_attribution["unmeasured_count"]), (2, 0.05, 4, 14))
+        self.assertEqual((live_stats["incomplete"], sc_live.cost_attribution["reviewer_usd"], sc_live.cost_attribution["reviewer_measured_count"], sc_live.cost_attribution["unmeasured_count"]), (0, 0.05, 4, 14))

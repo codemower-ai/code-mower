@@ -380,7 +380,7 @@ def run_seeded_benchmark(*, lanes: Sequence[str], runner: preflight.RunnerCallab
                 try:
                     raw_res = runner(req)
                     _record_cost(rid, cb.extract_lane_usage_cost(raw_res)[1])
-                    payload, full_findings = preflight.normalize_lane_result(ln, raw_res, fail_on="P2", diff_text=diff_text, allow_insufficient_context_marker=True)
+                    payload, full_findings = preflight.normalize_lane_result(ln, raw_res, fail_on="P2", diff_text=diff_text, allow_insufficient_context_marker=(ln == "antigravity"))
                     if payload.get("review_limitation") == "insufficient_context":
                         stats["incomplete"], vb["incomplete"] = stats["incomplete"] + 1, vb["incomplete"] + 1
                         continue

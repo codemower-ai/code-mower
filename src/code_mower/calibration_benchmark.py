@@ -447,7 +447,13 @@ def extract_lane_usage_cost(raw_result: Mapping[str, Any]) -> tuple[dict[str, An
         _opt_non_negative_usd(cost_obj["reviewer_usd"], "reviewer_usd")
     direct = {k: raw_result[k] for k in ("reviewer_usd", "cost_usd", "total_cost_usd", "usage", "stats") if k in raw_result}
     sources = [s for s in (usage_obj, cost_obj, direct) if isinstance(s, Mapping) and s]
-    seen_revs = {v for s in sources if (v := extract_cli_usage_cost(s)["reviewer_usd"]) is not None}
+    seen_revs: set[float] = set()
+    for s in sources:
+        for k in ("reviewer_usd", "cost_usd", "total_cost_usd", "usd"):
+            if k in s and (val := _opt_non_negative_usd(s[k], k)) is not None:
+                seen_revs.add(val)
+        if (ev := extract_cli_usage_cost(s)["reviewer_usd"]) is not None:
+            seen_revs.add(ev)
     if len(seen_revs) > 1:
         raise ValueError("conflicting reviewer_usd values in lane result")
     usage_metrics = extract_cli_usage_cost(*sources) if sources else None
