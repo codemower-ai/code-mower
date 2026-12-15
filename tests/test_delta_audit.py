@@ -272,6 +272,45 @@ class DeltaAuditTests(unittest.TestCase):
                 resolved_finding_count=None, new_finding_count=None, current_verdict="PASS",
             )
 
+    def test_detect_ratchet_churn_and_render_notice(self) -> None:
+        r1 = _comment(f"Head SHA: `{SHA_A}`\n" + _marker({"schema": "code_mower.auditFindings.v1", "lane": "claude", "complete": True, "findings": [{"finding_id": "F1", "severity": "P2", "file": "src/a.py", "line": 4, "title": "P2 one"}]}))
+        r2 = _comment(f"Head SHA: `{SHA_B}`\n" + _marker({"schema": "code_mower.auditFindings.v1", "lane": "claude", "complete": True, "findings": [{"finding_id": "F2", "severity": "P2", "file": "src/a.py", "line": 6, "title": "P2 two"}, {"finding_id": "F3", "severity": "P2", "file": "src/b.py", "line": 1, "title": "Single round"}]}))
+        r2_dup = _comment(f"Head SHA: `{SHA_B}`\n" + _marker({"schema": "code_mower.auditFindings.v1", "lane": "claude", "complete": True, "findings": [{"finding_id": "F3", "severity": "P2", "file": "src/b.py", "line": 1, "title": "Dup same head"}]}))
+        r_pass = _comment(f"Head SHA: `{SHA_C}`\nClaude Audit: PASS\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->")
+        self.assertEqual(delta_audit.detect_ratchet_churn_files([r1], lane="claude", current_head_sha=SHA_C), ())
+        self.assertEqual(delta_audit.detect_ratchet_churn_files([r2, r2_dup], lane="claude", current_head_sha=SHA_C), ())
+        self.assertEqual(delta_audit.detect_ratchet_churn_files([r1, r2], lane="claude", current_head_sha=SHA_C), ("src/a.py",))
+        self.assertEqual(delta_audit.detect_ratchet_churn_files([r1, r_pass, r2], lane="claude", current_head_sha="d" * 40), ())
+        self.assertEqual(delta_audit.detect_ratchet_churn_files([r1, r2], lane="claude", current_head_sha=SHA_C, trusted_authors=("other[bot]",)), ())
+        attested_shas: list[str] = []
+        gh_r0 = _comment(f"Head SHA: `{'0' * 40}`\n" + _marker({"schema": "code_mower.auditFindings.v1", "lane": "claude", "complete": True, "findings": [{"finding_id": "F0", "severity": "P2", "file": "src/a.py", "line": 1, "title": "Ancient"}]}), author="github-actions[bot]")
+        gh_r1, gh_r2 = _comment(r1["body"], author="github-actions[bot]"), _comment(r2["body"], author="github-actions[bot]")
+        self.assertEqual(delta_audit.detect_ratchet_churn_files([gh_r0, gh_r1, gh_r2], lane="claude", current_head_sha=SHA_C, attest_comment=lambda _c, sha: (attested_shas.append(sha) or True)), ("src/a.py",))
+        self.assertEqual(attested_shas, [SHA_B, SHA_A])
+        self.assertEqual(delta_audit.detect_ratchet_churn_files([gh_r0, gh_r1, gh_r2], lane="claude", current_head_sha=SHA_C, attest_comment=lambda _c, sha: sha != SHA_A), ())
+        bad_pub = _comment(f"{audit_publication.MARKER} bad\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->")
+        self.assertEqual(delta_audit.detect_ratchet_churn_files([r1, bad_pub, r2], lane="claude", current_head_sha=SHA_C), ())
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            shas = [_init_repo(repo)]
+            for idx in (2, 3):
+                (repo / "app.py").write_text(f"x = {idx}\n", encoding="utf-8")
+                _git(repo, "add", "app.py")
+                _git(repo, "commit", "-q", "-m", f"r{idx}")
+                shas.append(_git(repo, "rev-parse", "HEAD"))
+            s1, s2, s3 = shas
+            c1 = _comment(f"Head SHA: `{s1}`\n" + _marker({"schema": "code_mower.auditFindings.v1", "lane": "claude", "complete": True, "findings": [{"finding_id": "F1", "severity": "P2", "file": "app.py", "line": 1, "title": "Nit 1"}]}))
+            c2 = _comment(f"Head SHA: `{s2}`\n" + _marker({"schema": "code_mower.auditFindings.v1", "lane": "claude", "complete": True, "findings": [{"finding_id": "F2", "severity": "P2", "file": "app.py", "line": 1, "title": "Nit 2"}]}))
+            self.assertNotIn("### Ratchet-Churn Notice", delta_audit.render_delta_audit_section(delta_audit.build_delta_audit_context([c2], repo_path=repo, lane="claude", current_head_sha=s3)))
+            ctx2 = delta_audit.build_delta_audit_context([c1, c2], repo_path=repo, lane="claude", current_head_sha=s3)
+            rendered2 = delta_audit.render_delta_audit_section(ctx2, include_guidance=False)
+            self.assertTrue(ctx2.ratchet_churn_files == ("app.py",) and "### Ratchet-Churn Notice" in rendered2 and "`app.py`" in rendered2)
+            gh1, gh2 = _comment(c1["body"], author="github-actions[bot]"), _comment(c2["body"], author="github-actions[bot]")
+            ctx_unattested = delta_audit.build_delta_audit_context([gh1, gh2], repo_path=repo, lane="claude", current_head_sha=s3, trusted_authors=("github-actions[bot]",))
+            self.assertEqual(ctx_unattested.ratchet_churn_files, ())
+            ctx_attested = delta_audit.build_delta_audit_context([gh1, gh2], repo_path=repo, lane="claude", current_head_sha=s3, trusted_authors=("github-actions[bot]",), attest_comment=lambda _c, _s: True)
+            self.assertEqual(ctx_attested.ratchet_churn_files, ("app.py",))
+
 
 if __name__ == "__main__":
     unittest.main()

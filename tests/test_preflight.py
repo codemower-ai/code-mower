@@ -1275,6 +1275,72 @@ class PreflightTests(unittest.TestCase):
             self.assertIn("+v = 2", pc_diff.diff_text)
             self.assertTrue(preflight.antigravity_cli_audit_pr.diff_omits_text_content(pc_diff.diff_text))
 
+    def test_round2_ratchet_churn_detection_nudge_and_failsafe_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = _init_repo(tmp_path)
+            ledger_dir, prompts_seen = tmp_path / "ledger", []
+            env = {preflight.PREFLIGHT_LEDGER_ENV: str(ledger_dir)}
+
+            def p2_runner(req: preflight.PreflightLaneRequest) -> dict:
+                prompts_seen.append(req.prompt)
+                return {"verdict": "blocked", "findings": [{"severity": "P2", "title": "Speculative edge case", "file": "app.py", "line": 1, "detail": "SECRET_RAW_DETAIL_SHOULD_NOT_BE_IN_LEDGER"}]}
+
+            r1 = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=env, runner=p2_runner)
+            self.assertEqual(r1["ratchet_churn"], {"detected": False, "files": [], "nudge": ""})
+            self.assertTrue("Prior local preflight rounds already flagged P2" not in prompts_seen[-1] and "Round-2 Simplification Circuit Breaker" not in preflight.render_preflight_text(r1))
+            self.assertIs(preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=env, runner=p2_runner)["ratchet_churn"]["detected"], False)
+            (repo / "app.py").write_text("def greet(name='world'):\n    # SECRET_SOURCE_LINE_MARKER\n    return f'hi {name.strip()}'\n", encoding="utf-8")
+            _git(repo, "add", "app.py")
+            _git(repo, "commit", "-m", "round 2 patch")
+            r2 = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=env, runner=p2_runner)
+            self.assertIn("Prior local preflight rounds already flagged P2 findings on: app.py", prompts_seen[-1])
+            self.assertEqual((r2["ratchet_churn"]["detected"], r2["ratchet_churn"]["files"]), (True, [{"path": "app.py", "consecutive_p2_rounds": 2, "loc_trend": [4, 5]}]))
+            text_out = preflight.render_preflight_text(r2)
+            self.assertTrue("Round-2 Simplification Circuit Breaker" in text_out and "app.py (2 consecutive P2 rounds; changed LOC trend: 4 -> 5)" in text_out)
+            ledger_files = list(ledger_dir.glob("*.json"))
+            self.assertEqual(len(ledger_files), 1)
+            raw_ledger = ledger_files[0].read_text(encoding="utf-8")
+            for forbidden in ("SECRET_SOURCE_LINE_MARKER", "SECRET_RAW_DETAIL_SHOULD_NOT_BE_IN_LEDGER", "Speculative edge case", str(repo), "def greet"):
+                self.assertNotIn(forbidden, raw_ledger)
+            parsed = json.loads(raw_ledger)
+            self.assertEqual((len(parsed["entries"]), set(parsed["entries"][-1].keys())), (2, {"head_sha", "round_index", "blocking_files", "p2_files", "changed_lines_by_file", "timestamp"}))
+            ledger_files[0].write_text("{corrupt-json", encoding="utf-8")
+            self.assertIs(preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=env, runner=p2_runner)["ratchet_churn"]["detected"], False)
+            victim = tmp_path / "victim.txt"
+            victim.write_text("do-not-touch", encoding="utf-8")
+            ledger_files[0].unlink()
+            ledger_files[0].symlink_to(victim)
+            self.assertIs(preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=env, runner=p2_runner)["ratchet_churn"]["detected"], False)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "do-not-touch")
+            if hasattr(os, "mkfifo"):
+                ledger_files[0].unlink()
+                os.mkfifo(ledger_files[0])
+                self.assertIs(preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=env, runner=p2_runner)["ratchet_churn"]["detected"], False)
+                self.assertTrue(stat.S_ISFIFO(os.lstat(ledger_files[0]).st_mode))
+            # Detached HEADs are isolated from shared ledger history; P2 file line counts survive ledger file-count cap.
+            det_ledger = tmp_path / "detached-ledger"
+            det_env = {preflight.PREFLIGHT_LEDGER_ENV: str(det_ledger)}
+            _git(repo, "checkout", "--detach", "HEAD~1")
+            self.assertIs(preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=det_env, runner=p2_runner)["ratchet_churn"]["detected"], False)
+            _git(repo, "checkout", "--detach", "feat/demo")
+            self.assertIs(preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=det_env, runner=p2_runner)["ratchet_churn"]["detected"], False)
+            self.assertEqual(list(det_ledger.glob("*.json")) if det_ledger.exists() else [], [])
+            _git(repo, "checkout", "-b", "feat/cap-priority", "main")
+            cap_env = {preflight.PREFLIGHT_LEDGER_ENV: str(tmp_path / "cap-ledger")}
+
+            def z_runner(_req: preflight.PreflightLaneRequest) -> dict:
+                return {"verdict": "blocked", "findings": [{"severity": "P2", "title": "Late file P2", "file": "z_target.py", "line": 1, "detail": "d"}]}
+
+            with mock.patch.object(preflight, "PREFLIGHT_LEDGER_MAX_FILES", 2):
+                for line_count in (2, 4):
+                    for fname in ("a.py", "b.py", "z_target.py"):
+                        (repo / fname).write_text("x = 1\n" * line_count, encoding="utf-8")
+                    _git(repo, "add", "a.py", "b.py", "z_target.py")
+                    _git(repo, "commit", "-m", f"cap round {line_count}")
+                    cap_rep = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=cap_env, runner=z_runner)
+            self.assertEqual((cap_rep["ratchet_churn"]["detected"], cap_rep["ratchet_churn"]["files"]), (True, [{"path": "z_target.py", "consecutive_p2_rounds": 2, "loc_trend": [2, 4]}]))
+
 
 if __name__ == "__main__":
     unittest.main()
