@@ -3663,6 +3663,8 @@ class Reconciler:
                                 return _HeadMoved(head_sha=post_head or snapshot.head_sha, repo_id=confirmed_repo_id, reason="head_moving" if (post_head and post_head != snapshot.head_sha) else "pr_metadata_drifted")
                             if pr_ops_plan is not None and pr_ops_plan.status == "ok":
                                 with self._checkpoint_lock:
+                                    if pr_key_t in self._pending_pr_ops_transitions:
+                                        return _HeadMoved(head_sha=snapshot.head_sha, repo_id=confirmed_repo_id, reason="pr_metadata_drifted")
                                     self._pr_ops_last_heads[pr_key_t] = snapshot.head_sha; self._pr_ops_last_heads.move_to_end(pr_key_t)  # noqa: E702
                                     if snapshot.base_ref:
                                         self._pr_ops_last_bases[pr_key_t] = snapshot.base_ref; self._pr_ops_last_bases.move_to_end(pr_key_t)  # noqa: E702
@@ -3759,6 +3761,10 @@ class Reconciler:
                             stale_expected_head=is_stale_expected,
                         )
 
+                    if self._client.profile.allows_pr_ops and repo_mode == "active":
+                        with self._checkpoint_lock:
+                            if pr_key_t in self._pending_pr_ops_transitions:
+                                return _HeadMoved(head_sha=snapshot.head_sha, repo_id=confirmed_repo_id, reason="pr_metadata_drifted")
                     effective_verdict = replace(effective_verdict, context=publish_context)
                     pub = self._client.publish_commit_status_idempotent(
                         slug,

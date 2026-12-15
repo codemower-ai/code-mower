@@ -324,7 +324,8 @@ class PrOpsWiringTests(unittest.TestCase):
             release.set()
             t_a.join(3.0); t_b.join(3.0)  # noqa: E702
             srv.on_call = None
-            self.assertEqual((out_b[0].status, out_b[0].dispatch_receipt.result[0].coalesced, out_a[0].evaluation_passes >= 2, out_a[0].verdict.state, rec_restarted.reconcile_pr("acme/widget", 33, source="poll").verdict.state), ("dispatched", True, True, "pending", "pending"))
+            posted_b_states = [pl["state"] for m, p, pl in srv.calls if m == "POST" and p == f"/repos/acme/widget/statuses/{SHA_B}" and pl and pl.get("context") == GATE_STATUS_CONTEXT]
+            self.assertEqual((out_b[0].status, out_b[0].dispatch_receipt.result[0].coalesced, out_a[0].evaluation_passes >= 2, out_a[0].verdict.state, "success" not in posted_b_states, rec_restarted.reconcile_pr("acme/widget", 33, source="poll").verdict.state), ("dispatched", True, True, "pending", True, "pending"))
             srv.prs[("acme/widget", 33)]["state"] = "closed"
             # 8. P2 owner check-in comment and hold labels are requested on protected-path P2 cap.
             srv_p2 = FakePrOpsServer("active_pr_ops")
