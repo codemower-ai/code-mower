@@ -3,7 +3,7 @@
 This is the reference for Code Mower's first-user command surface. For the two
 guided starts, use [Try Code Mower In 10 Minutes](try-in-10-minutes.md) for the
 reviewer gate or [Build Loop In 30 Minutes](build-loop-in-30-minutes.md) for
-builders plus orchestration. The Code Mower v1.5 source line is supervised-pilot
+builders plus orchestration. Code Mower is supervised-pilot
 software; start on one repository and keep reviewer lanes
 manual until the output is useful on your codebase.
 

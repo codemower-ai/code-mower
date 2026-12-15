@@ -115,7 +115,7 @@ For a GitHub tag fallback, pass the tag URL explicitly:
 
 ```bash
 code-mower migration package-install-rehearsal \
-  --package-spec "git+https://github.com/codemower-ai/code-mower.git@v1.5.0" \
+  --package-spec "git+https://github.com/codemower-ai/code-mower.git@v1.17.0" \
   --python "$(command -v python3.12)" \
   --json
 ```
