@@ -681,6 +681,29 @@ Usage of agy:
                 rc = antigravity_cli_audit_pr.main(["--repo", "owner/repo", "--pr", "42", "--effort", "low", "--delta-context-file", str(advisory_file), "--json"])
             self.assertEqual((rc, m_run.call_args.kwargs["effort"], m_run.call_args.kwargs["delta_context_file"]), (0, "low", advisory_file))
 
+    def test_ephemeral_home_isolation_default_and_raw_ambient_escape_hatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dirty_home = Path(tmp) / "dirty-home"
+            (dirty_home / ".gemini").mkdir(parents=True)
+            (dirty_home / ".gemini/oauth_creds.json").write_text('{"token":"ok"}\n', encoding="utf-8")
+            (dirty_home / ".gemini/plugins.json").write_text('{"plugins":["x"]}\n', encoding="utf-8")
+            seen_envs: list[dict[str, str]] = []
+            def _fake(args, **kw):
+                if "--help" in args:
+                    return subprocess.CompletedProcess(args, 0, stdout="--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema", stderr="")
+                seen_envs.append(dict(kw["env"]))
+                iso = Path(kw["env"]["HOME"])
+                self.assertTrue((iso / ".gemini/oauth_creds.json").is_file() and (iso / ".gemini/settings.json").is_file() and (iso / ".gemini/antigravity-cli/settings.json").is_file() and not (iso / ".gemini/plugins.json").exists())
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}), stderr="")
+            with mock.patch.dict("os.environ", {"HOME": str(dirty_home), "CODE_MOWER_ANTIGRAVITY_MODEL": "", "ANTIGRAVITY_MODEL": ""}, clear=False), mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request", return_value={"head": {"sha": "abc123"}}), mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request_diff", return_value="diff --git a/a.py b/a.py\n+x\n"), mock.patch("code_mower.gemini_cli_audit_pr.subprocess.run", side_effect=_fake):
+                res = antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True)
+            self.assertNotEqual(seen_envs[0]["HOME"], str(dirty_home))
+            self.assertTrue(res["diagnostics"]["ephemeral_home"] and not res["diagnostics"]["preserve_ambient_home"])
+            self.assertFalse(antigravity_cli_audit_pr._resolve_isolate_home(env={"ANTIGRAVITY_CLI_RAW_AMBIENT_HOME": "1"}))
+            self.assertFalse(antigravity_cli_audit_pr._resolve_isolate_home(env={"CODE_MOWER_EPHEMERAL_RUNNER_HOME": "0"}))
+            with self.assertRaises(ValueError):
+                antigravity_cli_audit_pr._resolve_isolate_home(env={"CODE_MOWER_EPHEMERAL_RUNNER_HOME": "bogus"})
+
 
 if __name__ == "__main__":
     unittest.main()

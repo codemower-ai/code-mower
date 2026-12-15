@@ -115,6 +115,15 @@ class ProviderRunnersProcessTests(unittest.TestCase):
         self.assertEqual(child_env["HOME"], "/ambient-home")
         self.assertEqual(child_env["XDG_CONFIG_HOME"], "/ambient-config")
 
+    def test_gemini_child_env_honors_explicit_ephemeral_home_env(self) -> None:
+        home_dir = Path("/tmp/code-mower-gemini-home")
+        with patch.dict(os.environ, {"PATH": "/usr/bin", "HOME": "/ambient-home"}, clear=True):
+            child_env = gemini_cli_audit_pr.build_gemini_child_env(
+                home_dir,
+                home_env={"HOME": str(home_dir), "TMPDIR": "/tmp/iso-tmp", "TEMP": "/tmp/iso-tmp", "TMP": "/tmp/iso-tmp"},
+            )
+        self.assertEqual((child_env["HOME"], child_env["TMPDIR"]), (str(home_dir), "/tmp/iso-tmp"))
+
     def test_hermes_child_env_keeps_deterministic_flags_and_home(self) -> None:
         home_dir = Path("/tmp/code-mower-hermes-home")
         with patch.dict(

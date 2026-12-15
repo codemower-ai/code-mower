@@ -53,6 +53,9 @@ VERDICT_SCHEMA_PATH = Path(__file__).resolve().with_name(
 ANTIGRAVITY_SETTINGS_SUBDIRS = (".gemini", ".gemini/antigravity-cli")
 ANTIGRAVITY_ALTERNATE_COMMANDS = ("antigravity",)
 ANTIGRAVITY_AMBIENT_HOME_ENV = "ANTIGRAVITY_CLI_USE_AMBIENT_HOME"
+ANTIGRAVITY_RAW_AMBIENT_HOME_ENV = "ANTIGRAVITY_CLI_RAW_AMBIENT_HOME"
+EPHEMERAL_RUNNER_HOME_ENV = "CODE_MOWER_EPHEMERAL_RUNNER_HOME"
+_ENV_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 ANTIGRAVITY_SESSION_SETTINGS_OBJECT: dict[str, Any] = {
     "agentMode": "",
     "toolPermission": "request-review",
@@ -99,6 +102,20 @@ def resolve_antigravity_api_key() -> str:
 
 def _env_flag_enabled(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _resolve_isolate_home(isolate_home: bool | None = None, *, env: Mapping[str, str] | None = None) -> bool:
+    if isolate_home is not None:
+        return bool(isolate_home)
+    src = os.environ if env is None else env
+    if src.get(ANTIGRAVITY_RAW_AMBIENT_HOME_ENV, "").strip().lower() in _DELTA_ENV_TRUE_VALUES:
+        return False
+    raw_ephemeral = src.get(EPHEMERAL_RUNNER_HOME_ENV, "").strip().lower()
+    if raw_ephemeral in _ENV_FALSE_VALUES:
+        return False
+    if raw_ephemeral and raw_ephemeral not in _DELTA_ENV_TRUE_VALUES:
+        raise ValueError(f"Invalid boolean value for {EPHEMERAL_RUNNER_HOME_ENV}: {raw_ephemeral!r}")
+    return True
 
 
 def resolve_antigravity_command(command: str) -> str:
@@ -818,6 +835,8 @@ def run_antigravity_cli_audit(
     allow_historical_head: bool = False,
     historical_calibration: bool = False,
     allow_ambient_home: bool = False,
+    isolate_home: bool = True,
+    source_home: Path | None = None,
     context_pack_text: str = "",
     delta_context_file: Path | None = None,
     delta_context_text: str = "",
@@ -855,6 +874,14 @@ def run_antigravity_cli_audit(
     if resolved_delta_text:
         delta_section = _wrap_delta_context_for_prompt(resolved_delta_text)
         combined_context_text = f"{combined_context_text.rstrip()}\n\n{delta_section}" if combined_context_text.strip() else delta_section
+    use_ephemeral_home = bool(isolate_home)
+    if not use_ephemeral_home and source_home is not None:
+        raise ValueError("Cannot pass source_home when isolate_home=False")
+    resolved_source_home = (
+        source_home
+        if source_home is not None
+        else (Path(raw_home) if (raw_home := os.environ.get("HOME", "").strip()) else None)
+    )
     payload = gemini_cli_audit_pr.run_gemini_cli_audit(
         repo=repo,
         pr_number=pr_number,
@@ -874,11 +901,13 @@ def run_antigravity_cli_audit(
         mode=DEFAULT_ANTIGRAVITY_MODE,
         output_stem=DEFAULT_ANTIGRAVITY_OUTPUT_STEM,
         display_name=DEFAULT_ANTIGRAVITY_DISPLAY_NAME,
-        settings_subdirs=() if use_ambient_home else ANTIGRAVITY_SETTINGS_SUBDIRS,
+        settings_subdirs=ANTIGRAVITY_SETTINGS_SUBDIRS if use_ephemeral_home else (),
         model_env=ANTIGRAVITY_MODEL_ENV_VARS[0],
         child_env_exclude=("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_MODEL"),
         cli_transport="prompt_file",
-        preserve_ambient_home=use_ambient_home,
+        preserve_ambient_home=not use_ephemeral_home,
+        ephemeral_home_provider="antigravity" if use_ephemeral_home else None,
+        ephemeral_home_source=resolved_source_home if use_ephemeral_home else None,
         context_pack_text=combined_context_text,
         extra_args=extra_args,
         required_help_sentinels=help_sentinels,
@@ -950,6 +979,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--delta-context-file", type=Path, default=None, help=f"Optional bounded delta context file for Round 2+ audits (env: {ANTIGRAVITY_DELTA_CONTEXT_FILE_ENV_VAR}).")
     parser.add_argument("--delta-context", action=argparse.BooleanOptionalAction, default=None, help=f"Enable or disable opt-in delta context handling (env: {ANTIGRAVITY_DELTA_CONTEXT_ENV_VAR}).")
+    parser.add_argument("--isolate-home", action=argparse.BooleanOptionalAction, default=None, help=f"Isolate child HOME/TMPDIR with allowlisted read-only OAuth files (default: true; set {ANTIGRAVITY_RAW_AMBIENT_HOME_ENV}=1 or {EPHEMERAL_RUNNER_HOME_ENV}=0 to disable).")
     parser.add_argument(
         "--max-diff-bytes",
         type=int,
@@ -993,6 +1023,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_historical_head=args.allow_historical_head,
             historical_calibration=args.historical_calibration,
             allow_ambient_home=_env_flag_enabled(ANTIGRAVITY_AMBIENT_HOME_ENV),
+            isolate_home=_resolve_isolate_home(args.isolate_home, env=os.environ),
             context_pack_text=context_pack_text,
             delta_context_file=args.delta_context_file,
             include_delta_context=args.delta_context,

@@ -180,6 +180,11 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
             self.assertEqual(dirty["custom_count"], 1)
             self.assertEqual(dirty["hook_count"], 1)
 
+            prepared = helper.prepare_isolated_home(home / "iso", source_home=home)
+            self.assertTrue(prepared["clean"] and prepared["audit"]["clean"])
+            self.assertEqual(prepared["audit"]["plugin_count"], 0)
+            self.assertEqual(prepared["audit"]["hook_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

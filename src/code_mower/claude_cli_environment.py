@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import os
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 
 CLAUDE_AUTH_OVERRIDE_ENV = (
@@ -56,6 +58,26 @@ def clean_claude_cli_env(
     return env, tuple(removed)
 
 
+def isolated_claude_cli_env(
+    base_dir: Path,
+    base_env: Mapping[str, str] | None = None,
+    *,
+    source_home: Path | None = None,
+    auth_relpaths: Sequence[str] | None = None,
+    unset_github_tokens: bool = True,
+    scrub_auth_overrides: bool = True,
+    extra_unset: tuple[str, ...] = (),
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Return a clean Claude CLI child env with an isolated ephemeral HOME/TMPDIR."""
+    from code_mower.provider_runners.process import prepare_ephemeral_audit_home
+
+    resolved = os.environ if base_env is None else base_env
+    env, removed = clean_claude_cli_env(resolved, unset_github_tokens=unset_github_tokens, scrub_auth_overrides=scrub_auth_overrides, extra_unset=("CLAUDE_CONFIG_DIR", *extra_unset))
+    src = source_home if source_home is not None else (Path(h) if (h := resolved.get("HOME", "").strip()) else None)
+    env.update(prepare_ephemeral_audit_home(base_dir, provider="claude", source_home=src, auth_relpaths=auth_relpaths))
+    return env, removed
+
+
 def render_claude_env_unset_snippet(
     *,
     include_comments: bool = True,
@@ -80,5 +102,6 @@ __all__ = (
     "GITHUB_TOKEN_ENV",
     "clean_claude_cli_env",
     "env_flag",
+    "isolated_claude_cli_env",
     "render_claude_env_unset_snippet",
 )
