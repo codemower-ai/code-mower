@@ -9,8 +9,12 @@ from pathlib import Path
 import re
 from typing import Any
 
-from . import audit_limits, config as cm_config, policy_profiles, vendor_families
-from .yaml_subset import ConfigError, _YamlSubsetParser, _mapping_separator_index, _split_key_value, _strip_comments_and_blank_lines
+if __package__ in {None, "", "tools"}:
+    import audit_limits, config as cm_config, policy_profiles, vendor_families  # type: ignore  # noqa: E401
+    from yaml_subset import ConfigError, _YamlSubsetParser, _mapping_separator_index, _split_key_value, _strip_comments_and_blank_lines  # type: ignore
+else:
+    from . import audit_limits, config as cm_config, policy_profiles, vendor_families
+    from .yaml_subset import ConfigError, _YamlSubsetParser, _mapping_separator_index, _split_key_value, _strip_comments_and_blank_lines
 
 POLICY_SPEC_PATH, POLICY_SPEC_VERSION = ".code-mower/policy.yml", 2
 POLICY_SPEC_SCHEMA, TRANSLATE_PREVIEW_SCHEMA = "code_mower.policySpec.v2", "code_mower.policyTranslatePreview.v1"
@@ -83,6 +87,8 @@ def _read_bounded_file(path: Path, *, label: str, repo_root: Path | None = None)
 
 
 def _has_unbalanced_quotes(text: str) -> bool:
+    if not text or text[0] not in {"'", '"', "["}:
+        return False
     in_s = in_d = False
     for ch in text:
         if ch == "'" and not in_d: in_s = not in_s  # noqa: E701
@@ -97,15 +103,19 @@ def _parse_strict_yaml(text: str, *, label: str = POLICY_SPEC_PATH) -> Any:
         raise PolicySpecError(f"{label}: {exc}") from None
     stack: list[tuple[int, set[str]]] = []
     for indent, line_text, line_no in lines:
-        if _has_unbalanced_quotes(line_text):
-            raise PolicySpecError(f"{label}: line {line_no}: unbalanced quotes")
         while stack and stack[-1][0] > indent: stack.pop()  # noqa: E701
         if line_text.startswith("- "):
             while stack and stack[-1][0] >= indent: stack.pop()  # noqa: E701
-            if (item := line_text[2:].strip()) and _mapping_separator_index(item) is not None:
-                stack.append((indent + 2, {_split_key_value(item, line_no)[0]}))
+            item = line_text[2:].strip()
+            if item and _mapping_separator_index(item) is not None:
+                k, val = _split_key_value(item, line_no)
+                if val and _has_unbalanced_quotes(val): raise PolicySpecError(f"{label}: line {line_no}: unbalanced quotes")  # noqa: E701
+                stack.append((indent + 2, {k}))
+            elif _has_unbalanced_quotes(item):
+                raise PolicySpecError(f"{label}: line {line_no}: unbalanced quotes")
             continue
-        key, _ = _split_key_value(line_text, line_no)
+        key, val = _split_key_value(line_text, line_no)
+        if val and _has_unbalanced_quotes(val): raise PolicySpecError(f"{label}: line {line_no}: unbalanced quotes")  # noqa: E701
         if not stack or stack[-1][0] < indent: stack.append((indent, set()))  # noqa: E701
         if key in stack[-1][1]:
             raise PolicySpecError(f"{label}: line {line_no}: duplicate YAML key {key!r}")

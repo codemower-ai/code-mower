@@ -102,6 +102,7 @@ class PolicySpecTests(unittest.TestCase):
                 cm_config.resolve_repo_config_path(root)
             self.assertEqual((cm_config.load_config(legacy)["audit"]["policy_profile"], cm_config.load_repo_config(root, config_path=legacy)["audit"]["policy_profile"], cm_config.load_repo_config(root, config_path=p2)["audit"]["policy_profile"]), ("solo", "solo", "team"))
             p2.unlink()
+            legacy.write_text("version: 1\nproject:\n  name: Bob's repo\naudit:\n  policy_profile: solo\n", encoding="utf-8")
             self.assertEqual((cm_config.resolve_repo_config_path(root), cm_config.load_repo_config(root)["audit"]["policy_profile"]), (legacy, "solo"))
             legacy.write_text("version: 1\naudit:\n  policy_profile: regulated\n  policy_profile: solo\n", encoding="utf-8")
             with self.assertRaisesRegex(policy_spec.PolicySpecError, "duplicate YAML key"):
@@ -153,7 +154,10 @@ class PolicySpecTests(unittest.TestCase):
             rc_bad_txt, _, err_bad_txt = _run_policy(["validate", "--config", str(p2)])
             repo_v1 = Path(__file__).resolve().parents[1] / "code-mower.yml"
             rc_v1, out_v1, err_v1 = _run_policy(["validate", "--config", str(repo_v1), "--json"])
-            self.assertEqual((rc_bad, json.loads(out_bad)["ok"], rc_bad_txt, "error:" in err_bad_txt, rc_v1, err_v1, json.loads(out_v1)["ok"], json.loads(out_v1)["format"]), (1, False, 1, True, 0, "", True, "config_v1"))
+            bad_v1 = root / "bad-v1.yml"
+            bad_v1.write_text("version: 1\naudit:\n  bogus: true\n", encoding="utf-8")
+            rc_bp, _, err_bp = _run_policy(["show", "--config", str(bad_v1), "--cloud-projection"])
+            self.assertEqual((rc_bad, json.loads(out_bad)["ok"], rc_bad_txt, "error:" in err_bad_txt, rc_v1, err_v1, json.loads(out_v1)["ok"], json.loads(out_v1)["format"], rc_bp, "error:" in err_bp), (1, False, 1, True, 0, "", True, "config_v1", 1, True))
 
 
 if __name__ == "__main__":

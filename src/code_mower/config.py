@@ -142,9 +142,17 @@ def resolve_repo_config_path(repo_root: Path | str = ".") -> Path:
     return chosen
 
 
+def _import_policy_spec() -> Any:
+    if __package__ in {None, "", "tools"}:
+        import policy_spec  # type: ignore
+        return policy_spec
+    from . import policy_spec
+    return policy_spec
+
+
 def load_repo_config_with_source(repo_root: Path | str = ".", *, config_path: Path | str | None = None) -> tuple[Mapping[str, Any], Path, str]:
     """Load `.code-mower/policy.yml` (compiled to internal config) or legacy `code-mower.yml`."""
-    from . import policy_spec
+    policy_spec = _import_policy_spec()
 
     target = Path(config_path) if config_path is not None else resolve_repo_config_path(repo_root)
     if target.name == "policy.yml" and (target.parent.name == ".code-mower" or target.resolve().parent.name == ".code-mower"):
@@ -326,7 +334,7 @@ def parse_trusted_config_blob_size(listing: str, *, expected_path: str = LEGACY_
 
 def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) -> tuple[frozenset[str] | None, str | None]:
     try:
-        from . import policy_spec
+        policy_spec = _import_policy_spec()
 
         lines = [ln for ln in str(run_git(local_repo, ["ls-tree", "-l", "--full-tree", trusted_ref, "--", LEGACY_CONFIG_REL_PATH, POLICY_SPEC_REL_PATH]) or "").splitlines() if ln.strip()]
         if not lines:
