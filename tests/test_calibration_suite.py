@@ -123,7 +123,7 @@ class CalibrationSuiteTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"CLAUDE_CLI_PATH": str(stub)}):
                 req = preflight.PreflightLaneRequest("claude", "0" * 40, "0" * 40, "1" * 40, cs.SEEDED_CASE_DIFFS["case-clean-control-07"], {"files": 1, "diff_bytes": 10}, "review", t, 10)
                 self.assertEqual(replay.default_replay_lane_runner(req, model="claude-v1")["verdict"], "pass")
-            with mock.patch.object(preflight, "run_antigravity_lane_subprocess", return_value={"verdict": "pass", "findings": []}) as agy_m:
+            with mock.patch.object(replay, "_run_antigravity_replay_subprocess", return_value={"verdict": "pass", "findings": []}) as agy_m:
                 req_a = preflight.PreflightLaneRequest("antigravity", "0" * 40, "0" * 40, "1" * 40, cs.SEEDED_CASE_DIFFS["case-clean-control-07"], {"files": 1, "diff_bytes": 10}, "review", t, 10)
                 self.assertEqual((replay.default_replay_lane_runner(req_a, model="gemini-3-pro")["verdict"], agy_m.call_args.kwargs["model_override"]), ("pass", "gemini-3-pro"))
         seen: list[str] = []
@@ -144,3 +144,29 @@ class CalibrationSuiteTests(unittest.TestCase):
         for bad in (["--benchmark", "--json", "--markdown"], ["--benchmark", "--list", "--live", "--json"], ["--results-file", "x.json", "--json"], ["--markdown", "--json"], ["--benchmark", "--model", "claude=m1", "--json"], ["--benchmark", "--live", "--lanes", "claude", "--model", "codex=m1", "--json"], ["--benchmark", "--live", "--lanes", "claude", "--model", "claude=--bad", "--json"]):
             rc_b, out_b, _ = _run_replay(bad)
             self.assertEqual((rc_b, json.loads(out_b)["error_code"]), (replay.EXIT_ERROR, "INVALID_ARGS"))
+
+    def test_replay_report_and_seeded_benchmark_extract_real_reviewer_usd_and_scope_prompts(self) -> None:
+        cases = cs.default_seeded_suite_cases()[:2]
+        d0 = cases[0].defects[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            rep_p = Path(tmp) / "replay_cost.json"
+            rep_p.write_text(json.dumps({"schema": "code_mower.replayReport.v1", "commits": [{"sha": "a" * 40, "case_id": cases[0].case_id, "lanes": [{"lane": "claude", "status": "ok", "verdict": "blocked", "findings": [_f(d0.file_path, d0.line_start, "P0")], "usage_metrics": {"reviewer_usd": 0.035, "input_tokens": 500, "output_tokens": 100, "cached_input_tokens": None, "total_tokens": 600}, "cost": {"reviewer_usd": 0.035}}, {"lane": "codex", "status": "ok", "verdict": "pass", "findings": [], "usage_metrics": {"reviewer_usd": None, "input_tokens": 400, "output_tokens": 80, "cached_input_tokens": 100, "total_tokens": 480}}]}]}), encoding="utf-8")
+            loaded = cs.load_results_file(rep_p)
+            sc = cs.evaluate_calibration_suite(cases, loaded["runs"], cost_records=loaded["costs"], cost_unit=loaded["cost_unit"], execution=loaded["execution"], attempted_run_ids=loaded["attempted_run_ids"])
+            self.assertEqual((sc.cost_attribution["reviewer_usd"], sc.cost_attribution["reviewer_measured_count"], sc.cost_attribution["measured_total_usd"], sc.cost_attribution["unmeasured_count"]), (0.035, 1, 0.035, 5))
+            bad_p = Path(tmp) / "conflict_cost.json"
+            bad_p.write_text(json.dumps({"schema": "code_mower.replayReport.v1", "commits": [{"sha": "a" * 40, "case_id": cases[0].case_id, "lanes": [{"lane": "claude", "status": "ok", "verdict": "pass", "findings": [], "cost": {"reviewer_usd": 0.02}, "usage_metrics": {"reviewer_usd": 0.05}}]}]}), encoding="utf-8")
+            self.assertRaises(ValueError, cs.load_results_file, bad_p)
+        prompts_by_lane: dict[str, str] = {}
+        def cost_runner(req: preflight.PreflightLaneRequest) -> dict:
+            prompts_by_lane[req.lane] = req.prompt
+            if req.lane == "claude":
+                return {"verdict": "pass", "findings": [], "usage_metrics": {"reviewer_usd": 0.025, "input_tokens": 300, "output_tokens": 50, "cached_input_tokens": None, "total_tokens": 350}}
+            if req.lane == "codex":
+                return {"verdict": "blocked", "summary": "INSUFFICIENT_CONTEXT: missing helper", "findings": [], "usage_metrics": {"reviewer_usd": None, "input_tokens": 200, "output_tokens": 40, "cached_input_tokens": 50, "total_tokens": 240}}
+            return {"verdict": "pass", "findings": [], "cost": {"reviewer_usd": 0.0}}
+        sc_live, live_stats = cs.run_seeded_benchmark(lanes=("claude", "codex", "antigravity"), runner=cost_runner, cases=cases, diffs_by_case={c.case_id: cs.SEEDED_CASE_DIFFS[c.case_id] for c in cases})
+        self.assertIn("INSUFFICIENT_CONTEXT:", prompts_by_lane["antigravity"])
+        self.assertNotIn("INSUFFICIENT_CONTEXT:", prompts_by_lane["codex"])
+        self.assertNotIn("INSUFFICIENT_CONTEXT:", prompts_by_lane["claude"])
+        self.assertEqual((live_stats["incomplete"], sc_live.cost_attribution["reviewer_usd"], sc_live.cost_attribution["reviewer_measured_count"], sc_live.cost_attribution["unmeasured_count"]), (2, 0.05, 4, 14))

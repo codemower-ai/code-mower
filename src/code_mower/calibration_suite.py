@@ -9,6 +9,8 @@ from . import calibration_benchmark as cb, preflight, prompts as review_prompts
 SCORECARD_SCHEMA, SUITE_CATALOG_SCHEMA, DEFAULT_SUITE_ID, DEFAULT_REPO_LABEL = "code_mower.calibrationScorecard.v1", "code_mower.calibrationSuite.v1", "seeded-v1", "seeded-benchmark"
 DEFAULT_RECALL_DROP_THRESHOLD, DEFAULT_FPR_SPIKE_THRESHOLD, DEFAULT_MAX_CLEAN_CONTROL_FPR, MAX_INPUT_BYTES, _MAX_META_CHARS = 0.10, 0.10, 0.25, 4 * 1024 * 1024, 80
 _COST_KEYS, _COST_UNITS = ("builder_usd", "reviewer_usd", "ci_infra_usd"), frozenset({"per_run", "per_case"})
+_REPLAY_COST_KEYS = frozenset((*_COST_KEYS, "total_usd", "cost_usd", "total_cost_usd", "input_tokens", "output_tokens", "cached_input_tokens", "total_tokens"))
+_DIFF_ONLY_REVIEW_NOTE = "Review the unified diff directly; flag concrete defects visible in the diff and do not mark the review incomplete merely because surrounding unchanged files are omitted.\n"
 _EXEC_TOP_KEYS, _EXEC_V_KEYS = frozenset({"attempted", "succeeded", "errored", "incomplete", "cases_attempted", "by_vendor"}), frozenset({"attempted", "succeeded", "errored", "incomplete"})
 _REC_ID_RE, default_seeded_suite_cases = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,128}$"), cb.default_seeded_benchmark_cases
 # Sanitized, spoiler-free synthetic diffs aligned to default_seeded_benchmark_cases().
@@ -251,9 +253,31 @@ def load_results_file(path: Path | str) -> dict[str, Any]:
         if set(obj) - (set(_COST_KEYS) | {"record_id", "case_id", "pr_id"}):
             raise ValueError("cost entry contains unsupported keys")
         return CostAttributionRecord(rec_id, obj.get("builder_usd"), obj.get("reviewer_usd"), obj.get("ci_infra_usd"))
+    def _resolve_rev_usd(obj: Mapping[str, Any]) -> float | None:
+        vals = {v for k in ("reviewer_usd", "cost_usd", "total_cost_usd") if k in obj and (v := _opt_float(obj[k], k)) is not None}
+        if len(vals) > 1:
+            raise ValueError("conflicting reviewer cost aliases in replay lane")
+        return next(iter(vals), None)
+    def _replay_lane_cost(ln: Mapping[str, Any], rec_id: str) -> CostAttributionRecord | None:
+        c_raw, u_raw = ln.get("cost"), ln.get("usage_metrics")
+        b = c_rev = ci = u_rev = None
+        if c_raw is not None:
+            c_obj = _req_map(c_raw, "replay lane cost")
+            if set(c_obj) - _REPLAY_COST_KEYS:
+                raise ValueError("replay lane cost contains unsupported keys")
+            b, ci, c_rev = _opt_float(c_obj.get("builder_usd"), "builder_usd"), _opt_float(c_obj.get("ci_infra_usd"), "ci_infra_usd"), _resolve_rev_usd(c_obj)
+        if u_raw is not None:
+            u_obj = _req_map(u_raw, "replay lane usage_metrics")
+            if set(u_obj) - _REPLAY_COST_KEYS:
+                raise ValueError("replay lane usage_metrics contains unsupported keys")
+            u_rev = _resolve_rev_usd(u_obj)
+        if c_rev is not None and u_rev is not None and c_rev != u_rev:
+            raise ValueError("conflicting reviewer_usd between replay lane cost and usage_metrics")
+        rev = c_rev if c_rev is not None else u_rev
+        return None if (b is None and rev is None and ci is None) else CostAttributionRecord(rec_id, b, rev, ci)
     payload, runs, prov = _read_bounded_json(path, "results file", allow_jsonl=True), [], {}
     if isinstance(payload, Mapping) and payload.get("schema") == "code_mower.replayReport.v1":
-        stats, seen_c, seen_r = {"attempted": 0, "succeeded": 0, "errored": 0, "incomplete": 0, "cases_attempted": 0, "by_vendor": {}}, set(), set()
+        stats, seen_c, seen_r, replay_costs = {"attempted": 0, "succeeded": 0, "errored": 0, "incomplete": 0, "cases_attempted": 0, "by_vendor": {}}, set(), set(), []
         for commit in (_req_map(c, "replay commit") for c in cb._iter_items(payload.get("commits", []), "commits")):
             cid = cb._require_id(commit.get("case_id") or commit.get("sha"), "case_id")
             for ln in (_req_map(x, "replay lane") for x in cb._iter_items(commit.get("lanes", []), "lanes")):
@@ -265,6 +289,9 @@ def load_results_file(path: Path | str) -> dict[str, Any]:
                 seen_c.add(cid)
                 vb = stats["by_vendor"].setdefault(vid, {"attempted": 0, "succeeded": 0, "errored": 0, "incomplete": 0})
                 stats["attempted"], vb["attempted"] = stats["attempted"] + 1, vb["attempted"] + 1
+                lane_cost = _replay_lane_cost(ln, rid)
+                if lane_cost is not None:
+                    replay_costs.append(lane_cost)
                 if st == "ok":
                     if ln.get("findings_truncated") or "findings" not in ln:
                         raise ValueError("replayReport.v1 lane must include non-truncated findings")
@@ -277,7 +304,7 @@ def load_results_file(path: Path | str) -> dict[str, Any]:
         stats["cases_attempted"] = len(seen_c)
         if not runs:
             raise ValueError("replayReport.v1 artifact contains no completed ('ok') lane reviews to score")
-        return {"runs": tuple(runs), "provenance": prov, "costs": None, "cost_unit": "per_run", "cases": None, "baseline": None, "baseline_fingerprint": None, "repo": None, "suite_id": None, "execution": stats, "attempted_run_ids": frozenset(seen_r)}
+        return {"runs": tuple(runs), "provenance": prov, "costs": tuple(replay_costs) if replay_costs else None, "cost_unit": "per_run", "cases": None, "baseline": None, "baseline_fingerprint": None, "repo": None, "suite_id": None, "execution": stats, "attempted_run_ids": frozenset(seen_r)}
     costs, cases, baseline, base_fp, repo_label, suite_id, has_top_costs = [], None, None, None, None, None, False
     if isinstance(payload, Mapping) and "runs" not in payload and "case_id" in payload and ("vendor_id" in payload or "lane" in payload):
         raw_runs: list[Any] = [payload]
@@ -332,6 +359,12 @@ def run_seeded_benchmark(*, lanes: Sequence[str], runner: preflight.RunnerCallab
     except (OSError, ValueError):
         doctrine = ""
     runs, stats = [], {"attempted": 0, "succeeded": 0, "errored": 0, "incomplete": 0, "cases_attempted": len(resolved_cases), "by_vendor": {ln: {"attempted": 0, "succeeded": 0, "errored": 0, "incomplete": 0} for ln in lane_ids}}
+    costs_by_id: dict[str, CostAttributionRecord] = {rec.record_id: rec for rec in (cost_list or ())}
+    def _record_cost(rid: str, buckets: Mapping[str, float | None] | None) -> None:
+        if buckets is None:
+            return
+        prev = costs_by_id.get(rid)
+        costs_by_id[rid] = CostAttributionRecord(rid, buckets["builder_usd"] if prev is None or prev.builder_usd is None else prev.builder_usd, buckets["reviewer_usd"] if prev is None or prev.reviewer_usd is None else prev.reviewer_usd, buckets["ci_infra_usd"] if prev is None or prev.ci_infra_usd is None else prev.ci_infra_usd)
     with tempfile.TemporaryDirectory(prefix="cm-calib-bench-") as tmp:
         isolated_root = Path(tmp)
         for case in resolved_cases:
@@ -340,10 +373,14 @@ def run_seeded_benchmark(*, lanes: Sequence[str], runner: preflight.RunnerCallab
             for ln in lane_ids:
                 vb = stats["by_vendor"][ln]
                 stats["attempted"], vb["attempted"] = stats["attempted"] + 1, vb["attempted"] + 1
-                hdr = f"You are running a read-only local {ln} diff-only code review.\n{preflight.ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION}Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
+                scope_instr = preflight.ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION if ln == "antigravity" else _DIFF_ONLY_REVIEW_NOTE
+                hdr = f"You are running a read-only local {ln} diff-only code review.\n{scope_instr}Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
                 req = preflight.PreflightLaneRequest(ln, "0" * 40, "0" * 40, "1" * 40, diff_text, {"files": 1, "diff_bytes": len(diff_text.encode("utf-8"))}, f"{hdr}\n{doctrine}\n\n{diff_block}" if doctrine else f"{hdr}\n{diff_block}", isolated_root, timeout_seconds)
+                rid = f"{ln}:{case.case_id}"
                 try:
-                    payload, full_findings = preflight.normalize_lane_result(ln, runner(req), fail_on="P2", diff_text=diff_text, allow_insufficient_context_marker=True)
+                    raw_res = runner(req)
+                    _record_cost(rid, cb.extract_lane_usage_cost(raw_res)[1])
+                    payload, full_findings = preflight.normalize_lane_result(ln, raw_res, fail_on="P2", diff_text=diff_text, allow_insufficient_context_marker=True)
                     if payload.get("review_limitation") == "insufficient_context":
                         stats["incomplete"], vb["incomplete"] = stats["incomplete"] + 1, vb["incomplete"] + 1
                         continue
@@ -352,11 +389,16 @@ def run_seeded_benchmark(*, lanes: Sequence[str], runner: preflight.RunnerCallab
                     if any(rf.file not in valid_lines or rf.line not in valid_lines[rf.file] for rf in proj):
                         raise ValueError("live finding cites file or line outside reviewed diff")
                     runs.append(cb.VendorRunInput(ln, case.case_id, str(payload.get("verdict", "pass")).upper(), tuple(proj)))
-                except Exception:
+                except Exception as exc:
+                    if isinstance(err_u := getattr(exc, "usage_metrics", None), Mapping):
+                        try:
+                            _record_cost(rid, cb.extract_lane_usage_cost({"usage_metrics": err_u})[1])
+                        except ValueError:
+                            pass
                     stats["errored"], vb["errored"] = stats["errored"] + 1, vb["errored"] + 1
                     continue
                 stats["succeeded"], vb["succeeded"] = stats["succeeded"] + 1, vb["succeeded"] + 1
-    return evaluate_calibration_suite(resolved_cases, runs, cost_records=cost_list, cost_unit="per_run", provenance=prov_map, baseline=base_map, baseline_fingerprint=baseline_fingerprint, execution=stats, attempted_run_ids=live_ids, diffs_by_case=diff_map, repo_label=repo_label, suite_id=sid, line_tolerance=tol), stats
+    return evaluate_calibration_suite(resolved_cases, runs, cost_records=tuple(costs_by_id.values()) if costs_by_id else None, cost_unit="per_run", provenance=prov_map, baseline=base_map, baseline_fingerprint=baseline_fingerprint, execution=stats, attempted_run_ids=live_ids, diffs_by_case=diff_map, repo_label=repo_label, suite_id=sid, line_tolerance=tol), stats
 def render_suite_catalog(catalog: Mapping[str, Any], *, markdown: bool = False) -> str:
     return "\n".join([f"# Code Mower Calibration Benchmark Suite (`{catalog['suite_id']}`)", "", f"- **Cases:** {catalog['cases_total']} ({catalog['defective_cases_total']} defective, {catalog['clean_control_cases_total']} clean controls)", f"- **Defect classes:** {', '.join(catalog['defect_classes'])}", "", "| Case ID | Kind | Defect Classes | Severities | Title |", "| --- | --- | --- | --- | --- |", *(f"| `{c['case_id']}` | {'clean-control' if c['clean_control'] else 'seeded-defect'} | {', '.join(c['defect_classes']) or 'none'} | {', '.join(c['expected_severities']) or 'none'} | {c['title']} |" for c in catalog["cases"])]) + "\n" if markdown else "\n".join([f"Code Mower Calibration Benchmark Suite [{catalog['suite_id']}] (offline, zero code egress)", f"Cases: {catalog['cases_total']} (defective={catalog['defective_cases_total']}, clean_controls={catalog['clean_control_cases_total']}, seeded_defects={catalog['seeded_defects_total']})", f"Defect classes: {', '.join(catalog['defect_classes'])}", "", *(f"- {c['case_id']} [{'CLEAN' if c['clean_control'] else ','.join(c['defect_classes'])}] — {c['title']}" for c in catalog["cases"]), "\nTip: pass --results-file <path> to score offline results, or --live to run selected vendor CLIs."]) + "\n"
 def render_scorecard(sc: CalibrationScorecard, *, markdown: bool = False) -> str:

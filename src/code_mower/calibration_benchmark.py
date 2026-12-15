@@ -10,6 +10,8 @@ import math
 import re
 from typing import Any
 
+from . import reviewer_spend
+
 SCHEMA = "code_mower.calibrationBenchmark.v1"
 DEFECT_CLASSES: tuple[str, ...] = (
     "deadlock", "bundle_leak", "readonly_container",
@@ -412,3 +414,44 @@ def evaluate_calibration_benchmark(
         sum(len(c.defects) for c in ordered), tuple(sorted({d.defect_class for c in ordered for d in c.defects})),
         tuple(vendor_metrics), tuple(orthogonality),
     )
+
+
+def _opt_non_negative_usd(value: Any, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or type(value) not in (int, float) or not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"{name} must be a non-negative finite number or None")
+    return round(float(value), 6) + 0.0
+
+
+def extract_cli_usage_cost(*payloads_or_texts: Any) -> dict[str, Any]:
+    """Extract sanitized reviewer USD cost and token counts; missing cost is always ``None``."""
+    return reviewer_spend.extract_reviewer_cost_from_envelope(payloads_or_texts[0], *payloads_or_texts[1:]) if payloads_or_texts else reviewer_spend.extract_reviewer_cost_from_envelope(None)
+
+
+def build_four_bucket_cost_entry(*, builder_usd: float | None = None, reviewer_usd: float | None = None, ci_infra_usd: float | None = None) -> dict[str, float | None]:
+    """Build a 4-bucket cost entry preserving ``None`` for unmeasured buckets."""
+    b, r, c = _opt_non_negative_usd(builder_usd, "builder_usd"), _opt_non_negative_usd(reviewer_usd, "reviewer_usd"), _opt_non_negative_usd(ci_infra_usd, "ci_infra_usd")
+    measured = [v for v in (b, r, c) if v is not None]
+    return {"builder_usd": b, "reviewer_usd": r, "ci_infra_usd": c, "total_usd": round(sum(measured), 6) + 0.0 if measured else None}
+
+
+def extract_lane_usage_cost(raw_result: Mapping[str, Any]) -> tuple[dict[str, Any] | None, dict[str, float | None] | None]:
+    """Extract sanitized `(usage_metrics, cost_buckets)` from a lane result mapping."""
+    if not isinstance(raw_result, Mapping):
+        return None, None
+    usage_obj, cost_obj = raw_result.get("usage_metrics"), raw_result.get("cost")
+    b = _opt_non_negative_usd(cost_obj.get("builder_usd"), "builder_usd") if isinstance(cost_obj, Mapping) else None
+    ci = _opt_non_negative_usd(cost_obj.get("ci_infra_usd"), "ci_infra_usd") if isinstance(cost_obj, Mapping) else None
+    if isinstance(cost_obj, Mapping) and "reviewer_usd" in cost_obj:
+        _opt_non_negative_usd(cost_obj["reviewer_usd"], "reviewer_usd")
+    direct = {k: raw_result[k] for k in ("reviewer_usd", "cost_usd", "total_cost_usd", "usage", "stats") if k in raw_result}
+    sources = [s for s in (usage_obj, cost_obj, direct) if isinstance(s, Mapping) and s]
+    seen_revs = {v for s in sources if (v := extract_cli_usage_cost(s)["reviewer_usd"]) is not None}
+    if len(seen_revs) > 1:
+        raise ValueError("conflicting reviewer_usd values in lane result")
+    usage_metrics = extract_cli_usage_cost(*sources) if sources else None
+    if usage_metrics is not None and all(v is None for v in usage_metrics.values()):
+        usage_metrics = None
+    rev = usage_metrics["reviewer_usd"] if usage_metrics is not None else None
+    return (usage_metrics, None) if (b is None and rev is None and ci is None) else (usage_metrics, build_four_bucket_cost_entry(builder_usd=b, reviewer_usd=rev, ci_infra_usd=ci))

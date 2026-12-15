@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import os
 import re
 import time
@@ -29,7 +30,14 @@ TOKEN_KEYS = {
     "cache_read_input_tokens",
     "reasoning_tokens",
 }
-COST_KEYS = {"cost_usd", "total_cost_usd", "usd"}
+COST_KEYS = {"cost_usd", "total_cost_usd", "usd", "reviewer_usd"}
+_IGNORED_EVENT_TYPES = frozenset({"item.started", "item.updated", "item.completed", "thread.started", "turn.started"})
+_GEMINI_TOKEN_MAP = (
+    ("input_tokens", ("prompt", "input")),
+    ("output_tokens", ("candidates", "output")),
+    ("cached_input_tokens", ("cached",)),
+    ("total_tokens", ("total",)),
+)
 UNATTRIBUTED_EVIDENCE_LANE = "unreadable-evidence"
 LOCK_TIMEOUT_SECONDS = 30.0
 LOCK_POLL_SECONDS = 0.05
@@ -59,30 +67,24 @@ def _number(value: Any) -> float | int | None:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return value
-    if isinstance(value, str):
-        text = value.strip().replace("$", "")
-        if not text:
-            return None
+        return value if math.isfinite(value) else None
+    if isinstance(value, str) and (text := value.strip().replace("$", "")):
         try:
             parsed = float(text)
         except ValueError:
             return None
-        return int(parsed) if parsed.is_integer() else parsed
+        return (int(parsed) if parsed.is_integer() else parsed) if math.isfinite(parsed) else None
     return None
 
 
-def _walk_json_numbers(value: Any) -> Iterable[tuple[str, float | int]]:
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            normalized_key = _normalize_metric_key(str(key))
-            number = _number(item)
-            if number is not None:
-                yield normalized_key, number
-            yield from _walk_json_numbers(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _walk_json_numbers(item)
+def _non_negative_int(value: Any) -> int | None:
+    n = _number(value)
+    return int(n) if n is not None and n >= 0 and (isinstance(n, int) or n.is_integer()) else None
+
+
+def _non_negative_float(value: Any) -> float | None:
+    n = _number(value)
+    return round(float(n), 6) + 0.0 if n is not None and n >= 0 else None
 
 
 def _normalize_metric_key(key: str) -> str:
@@ -111,16 +113,99 @@ def _json_payloads(text: str) -> Iterable[Any]:
             continue
 
 
+def _sum_model_map(models: Any, metrics: dict[str, float | int], *, gemini_tokens: bool) -> None:
+    if not isinstance(models, Mapping):
+        return
+    entries = [e for e in models.values() if isinstance(e, Mapping)]
+    token_sums: dict[str, int] = {}
+    cost_sum, cost_count = 0.0, 0
+    for entry in entries:
+        norm_e = {_normalize_metric_key(str(k)): v for k, v in entry.items()}
+        if gemini_tokens and isinstance(tokens := entry.get("tokens"), Mapping):
+            norm_t = {_normalize_metric_key(str(k)): v for k, v in tokens.items()}
+            for out_key, candidates in _GEMINI_TOKEN_MAP:
+                val = next((v for src in candidates if (v := _non_negative_int(norm_t.get(src))) is not None), None)
+                if val is not None:
+                    token_sums[out_key] = token_sums.get(out_key, 0) + val
+        else:
+            for k, v in norm_e.items():
+                if k in TOKEN_KEYS and (tval := _non_negative_int(v)) is not None:
+                    token_sums[k] = token_sums.get(k, 0) + tval
+        cval = next((v for k in ("reviewer_usd", "total_cost_usd", "cost_usd", "usd") if (v := _non_negative_float(norm_e.get(k))) is not None), None)
+        if cval is not None:
+            cost_sum, cost_count = cost_sum + cval, cost_count + 1
+    metrics.update(token_sums)
+    if entries and cost_count == len(entries):
+        metrics["cost_usd"] = round(cost_sum, 6) + 0.0
+
+
+def _apply_flat_section(section: Mapping[str, Any], metrics: dict[str, float | int]) -> None:
+    norm = {_normalize_metric_key(str(k)): v for k, v in section.items()}
+    for k, v in norm.items():
+        if k in TOKEN_KEYS and (tval := _non_negative_int(v)) is not None:
+            metrics[k] = tval
+    if (cost := next((v for k in ("reviewer_usd", "total_cost_usd", "cost_usd", "usd") if (v := _non_negative_float(norm.get(k))) is not None), None)) is not None:
+        metrics["cost_usd"] = cost
+
+
+def _apply_parsed_usage_object(parsed: Any, metrics: dict[str, float | int]) -> None:
+    if isinstance(parsed, list):
+        for item in parsed:
+            _apply_parsed_usage_object(item, metrics)
+        return
+    if not isinstance(parsed, Mapping):
+        return
+    ev_type = parsed.get("type")
+    if isinstance(ev_type, str) and ev_type.strip().lower() in _IGNORED_EVENT_TYPES:
+        return
+    norm_top = {_normalize_metric_key(str(k)): v for k, v in parsed.items()}
+    _sum_model_map(norm_top.get("model_usage"), metrics, gemini_tokens=False)
+    stats = norm_top.get("stats")
+    if isinstance(stats, Mapping):
+        _sum_model_map(stats.get("models"), metrics, gemini_tokens=True)
+    if isinstance(usage := norm_top.get("usage"), Mapping):
+        _apply_flat_section(usage, metrics)
+    _apply_flat_section(parsed, metrics)
+
+
 def extract_usage_metrics(*texts: str) -> dict[str, float | int]:
     metrics: dict[str, float | int] = {}
     for text in texts:
-        for parsed in _json_payloads(text):
-            for key, number in _walk_json_numbers(parsed):
-                if key in TOKEN_KEYS:
-                    metrics[key] = int(number)
-                elif key in COST_KEYS:
-                    metrics["cost_usd"] = float(number)
+        if isinstance(text, str):
+            for parsed in _json_payloads(text):
+                _apply_parsed_usage_object(parsed, metrics)
     return metrics
+
+
+def extract_reviewer_cost_from_envelope(payload_or_text: Any, *extra: Any) -> dict[str, Any]:
+    """Extract sanitized reviewer USD cost and token counts; missing cost is always ``None``."""
+    metrics: dict[str, float | int] = {}
+    queue: list[Any] = []
+    for item in (payload_or_text, *extra):
+        queue.extend(item if isinstance(item, (list, tuple)) else (item,))
+    for item in queue:
+        if isinstance(item, str):
+            for parsed in _json_payloads(item):
+                _apply_parsed_usage_object(parsed, metrics)
+        elif isinstance(item, Mapping):
+            _apply_parsed_usage_object(item, metrics)
+    in_t = int(metrics["input_tokens"]) if "input_tokens" in metrics else None
+    out_t = int(metrics["output_tokens"]) if "output_tokens" in metrics else None
+    cached_t = int(metrics["cached_input_tokens"]) if "cached_input_tokens" in metrics else (int(metrics["cache_read_input_tokens"]) if "cache_read_input_tokens" in metrics else None)
+    if "total_tokens" in metrics:
+        total_t: int | None = int(metrics["total_tokens"])
+    elif in_t is not None and out_t is not None:
+        extra_cache = (int(metrics.get("cache_read_input_tokens", 0)) + int(metrics.get("cache_creation_input_tokens", 0))) if ("cache_read_input_tokens" in metrics or "cache_creation_input_tokens" in metrics) else 0
+        total_t = in_t + out_t + extra_cache
+    else:
+        total_t = None
+    return {
+        "reviewer_usd": round(float(metrics["cost_usd"]), 6) + 0.0 if "cost_usd" in metrics else None,
+        "input_tokens": in_t,
+        "output_tokens": out_t,
+        "cached_input_tokens": cached_t,
+        "total_tokens": total_t,
+    }
 
 
 def model_from_env(names: Iterable[str], default: str = "") -> str:

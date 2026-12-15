@@ -14,8 +14,11 @@ from code_mower.calibration_benchmark import (
     DefectGroundTruth,
     ReviewerFinding,
     VendorRunInput,
+    build_four_bucket_cost_entry,
     default_seeded_benchmark_cases,
     evaluate_calibration_benchmark,
+    extract_cli_usage_cost,
+    extract_lane_usage_cost,
     normalize_relative_path,
     wilson_95_interval,
 )
@@ -187,6 +190,20 @@ class CalibrationBenchmarkTests(unittest.TestCase):
             VendorRunInput("claude", cases[0].case_id, "MAYBE", ())
         with self.assertRaises(ValueError):
             VendorRunInput("claude", cases[0].case_id, "BLOCKED", [_f(d0.file_path, 45, "P0", raw_code="secret")])
+
+    def test_cli_usage_cost_and_four_bucket_helpers_preserve_unmeasured_none(self) -> None:
+        self.assertEqual(extract_cli_usage_cost(), {"reviewer_usd": None, "input_tokens": None, "output_tokens": None, "cached_input_tokens": None, "total_tokens": None})
+        self.assertEqual(build_four_bucket_cost_entry(), {"builder_usd": None, "reviewer_usd": None, "ci_infra_usd": None, "total_usd": None})
+        self.assertEqual(build_four_bucket_cost_entry(reviewer_usd=0.0), {"builder_usd": None, "reviewer_usd": 0.0, "ci_infra_usd": None, "total_usd": 0.0})
+        self.assertEqual(build_four_bucket_cost_entry(builder_usd=1.25, reviewer_usd=0.05), {"builder_usd": 1.25, "reviewer_usd": 0.05, "ci_infra_usd": None, "total_usd": 1.3})
+        usage, buckets = extract_lane_usage_cost({"verdict": "pass", "usage_metrics": {"reviewer_usd": None, "input_tokens": 50, "output_tokens": 10, "cached_input_tokens": None, "total_tokens": 60}})
+        self.assertEqual((usage["total_tokens"], usage["reviewer_usd"], buckets), (60, None, None))  # type: ignore[index]
+        usage2, buckets2 = extract_lane_usage_cost({"verdict": "pass", "cost": {"builder_usd": 0.5, "reviewer_usd": 0.03}})
+        self.assertEqual((usage2["reviewer_usd"], buckets2), (0.03, {"builder_usd": 0.5, "reviewer_usd": 0.03, "ci_infra_usd": None, "total_usd": 0.53}))  # type: ignore[index]
+        with self.assertRaises(ValueError):
+            extract_lane_usage_cost({"verdict": "pass", "cost": {"reviewer_usd": -0.01}})
+        with self.assertRaises(ValueError):
+            extract_lane_usage_cost({"verdict": "pass", "usage_metrics": {"reviewer_usd": 0.02}, "cost": {"reviewer_usd": 0.05}})
 
 
 if __name__ == "__main__":

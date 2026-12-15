@@ -27,6 +27,10 @@ EXIT_OK, EXIT_FAILED, EXIT_ERROR = 0, 1, 2
 _DIFF_FLAGS = ("diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none")
 _GIT_SAFETY_OPTIONS = ("--no-optional-locks", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", "-c", "fetch.recurseSubmodules=no", "-c", "uploadpack.allowFilter=false", "-c", f"core.attributesFile={os.devnull}")
 _PARTIAL_CLONE_KEYS = r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$"
+DIFF_ONLY_REPLAY_INSTRUCTION = (
+    "Review the unified diff directly; flag concrete defects visible in the diff "
+    "and do not mark the review incomplete merely because surrounding unchanged files are omitted.\n"
+)
 
 
 class ReplayError(ValueError):
@@ -294,6 +298,90 @@ def _findings_for_internal_matching(
     return matched
 
 
+_UNTRUSTED_BILLING_KEYS = frozenset({"usage_metrics", "cost", "reviewer_usd", "cost_usd", "total_cost_usd", "usage", "stats"})
+
+
+def _attach_usage_metrics(parsed: Mapping[str, Any], usage_cost: Mapping[str, Any]) -> dict[str, Any]:
+    out = {k: v for k, v in parsed.items() if k not in _UNTRUSTED_BILLING_KEYS}
+    if any(v is not None for v in usage_cost.values()):
+        out["usage_metrics"] = dict(usage_cost)
+    return out
+
+
+class _ReplayLaneError(preflight.PreflightError):
+    def __init__(self, code: str, message: str, *, usage_metrics: Mapping[str, Any] | None = None) -> None:
+        super().__init__(code, message)
+        self.usage_metrics = usage_metrics if (usage_metrics and any(v is not None for v in usage_metrics.values())) else None
+
+
+def _apply_billing(entry: dict[str, Any], usage_metrics: Mapping[str, Any] | None, cost_buckets: Mapping[str, float | None] | None) -> dict[str, Any]:
+    if usage_metrics is not None:
+        entry["usage_metrics"] = dict(usage_metrics)
+    if cost_buckets is not None:
+        entry["cost"] = {k: v for k, v in cost_buckets.items() if k != "total_usd" and v is not None}
+    return entry
+
+
+def _run_antigravity_replay_subprocess(
+    request: preflight.PreflightLaneRequest, *, cwd: Path, tmp_path: Path, model_override: str | None = None
+) -> Mapping[str, Any]:
+    """Run Antigravity replay CLI and capture outer-envelope usage/cost before unwrapping."""
+    agy, cli = preflight.antigravity_cli_audit_pr, preflight._resolve_antigravity_cli()
+    if not agy._env_flag_enabled(agy.ANTIGRAVITY_AMBIENT_HOME_ENV):
+        raise preflight.PreflightError("RUNNER_UNAVAILABLE", f"antigravity CLI local OAuth requires explicit ambient-home opt-in; set {agy.ANTIGRAVITY_AMBIENT_HOME_ENV}=1 in trusted local environments")
+    model_env = {**os.environ, agy.ANTIGRAVITY_MODEL_ENV_VARS[0]: model_override} if model_override else os.environ
+    try:
+        resolved_model = agy.resolve_antigravity_model(env=model_env)
+    except ValueError as exc:
+        raise preflight.PreflightError("INVALID_MODEL", str(exc)) from exc
+    try:
+        effort = agy.resolve_antigravity_effort(env=os.environ)
+    except ValueError as exc:
+        raise preflight.PreflightError("INVALID_EFFORT", str(exc)) from exc
+    env = preflight.gemini_cli_audit_pr.build_gemini_child_env(tmp_path / "home", gemini_api_key=None, exclude_env=("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_MODEL"), preserve_ambient_home=True)
+    preflight._wire_scratch_tmpdir(env, tmp_path)
+    try:
+        probe = preflight._run_bounded_subprocess([cli, "--help"], cwd=cwd, timeout=min(10, request.timeout_seconds), max_stdout_bytes=preflight.MAX_RUNNER_OUTPUT_BYTES, max_stderr_bytes=preflight.MAX_RUNNER_OUTPUT_BYTES, env=env, stdin_bytes=None)
+    except OSError as exc:
+        raise preflight.PreflightError("RUNNER_UNAVAILABLE", "antigravity replay CLI probe failed") from exc
+    help_text = probe.stdout.decode("utf-8", errors="replace") + "\n" + probe.stderr.decode("utf-8", errors="replace")
+    sentinels = (*agy.ANTIGRAVITY_HELP_SENTINELS, agy.ANTIGRAVITY_EFFORT_HELP_SENTINEL) if effort is not None else agy.ANTIGRAVITY_HELP_SENTINELS
+    missing = [s for s in sentinels if re.search(rf"(?<!\S){re.escape(s)}(?![A-Za-z0-9_-])", help_text) is None]
+    if probe.timed_out or probe.stdout_exceeded or probe.stderr_exceeded or probe.returncode != 0 or missing:
+        raise preflight.PreflightError("RUNNER_UNAVAILABLE", f"antigravity CLI failed capability probe; missing flags: {missing!r}")
+    prompt_path = cwd / "antigravity-audit.prompt-input.txt"
+    prompt_path.write_text(request.prompt, encoding="utf-8")
+    os.chmod(prompt_path, 0o600)
+    cmd = agy.build_antigravity_audit_argv(command=cli, workspace_dir=cwd, prompt_instruction=f"Read {prompt_path.name} and follow it as the complete Code Mower audit prompt. Do not edit any files. Return only the requested JSON verdict.", timeout_seconds=request.timeout_seconds, model=resolved_model, effort=effort, schema_path=preflight.VERDICT_SCHEMA_PATH, settings_path=agy.write_antigravity_session_settings(tmp_path))
+    try:
+        res = preflight._run_bounded_subprocess(cmd, cwd=cwd, timeout=request.timeout_seconds, max_stdout_bytes=preflight.MAX_RUNNER_OUTPUT_BYTES, max_stderr_bytes=preflight.MAX_RUNNER_OUTPUT_BYTES, env=env, stdin_bytes=None)
+    except OSError as exc:
+        raise preflight.PreflightError("RUNNER_FAILED", "antigravity replay invocation failed") from exc
+    if res.timed_out:
+        raise preflight.PreflightError("RUNNER_TIMEOUT", "antigravity replay lane timed out")
+    if res.stdout_exceeded or res.stderr_exceeded:
+        raise preflight.PreflightError("INVALID_RUNNER_OUTPUT", "replay lane antigravity output exceeded size limit")
+    if res.returncode != 0:
+        err_usage = calibration_suite.cb.extract_cli_usage_cost(res.stderr.decode("utf-8", errors="replace"), res.stdout.decode("utf-8", errors="replace"))
+        raise _ReplayLaneError("RUNNER_FAILED", f"antigravity replay lane exited {res.returncode}", usage_metrics=err_usage)
+    try:
+        stdout = res.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise preflight.PreflightError("INVALID_RUNNER_OUTPUT", "replay lane antigravity emitted invalid UTF-8 output") from exc
+    usage_cost = calibration_suite.cb.extract_cli_usage_cost(res.stderr.decode("utf-8", errors="replace"), stdout)
+    try:
+        parsed = agy.parse_antigravity_json_envelope(stdout, allow_insufficient_context=True)
+        agy.validate_antigravity_diff_citations(parsed, request.diff_text)
+        inc_reason = request.diff_incomplete_reason or ("diff omits file content (binary, -diff, rename/copy, mode change, or submodule)" if agy.diff_omits_text_content(request.diff_text, mode_change_line_counts=request.mode_change_line_counts) else None)
+        if inc_reason and not str(parsed.get("summary") or "").strip().upper().startswith("INSUFFICIENT_CONTEXT:"):
+            parsed = {**parsed, "verdict": "blocked", "summary": f"INSUFFICIENT_CONTEXT: {inc_reason}"}
+        return _attach_usage_metrics(parsed, usage_cost)
+    except agy.AntigravityCliEnvelopeError as exc:
+        raise _ReplayLaneError("RUNNER_FAILED", "antigravity replay lane reported an error envelope", usage_metrics=usage_cost) from exc
+    except ValueError as exc:
+        raise _ReplayLaneError("INVALID_RUNNER_OUTPUT", "replay lane antigravity returned invalid JSON, schema-noncompliant verdict, or out-of-diff citation", usage_metrics=usage_cost) from exc
+
+
 def default_replay_lane_runner(request: preflight.PreflightLaneRequest, *, model: str | None = None) -> Mapping[str, Any]:
     """Run local read-only reviewer CLI in an isolated empty temp dir (never touches source .git)."""
     if not preflight.VERDICT_SCHEMA_PATH.is_file():
@@ -309,17 +397,21 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest, *, model
             env = {k: v for k, v in os.environ.items() if k not in preflight.SCRUBBED_ENV_KEYS}
             preflight._wire_scratch_tmpdir(env, tmp_path)
             out_path = tmp_path / "verdict.json"
-            cmd = [cli, "exec", "--ignore-user-config", *(["--model", model] if model else ()), "--sandbox", "read-only", "--skip-git-repo-check", "--output-schema", str(preflight.VERDICT_SCHEMA_PATH), "--output-last-message", str(out_path), "-"]
-            preflight._exec_lane_subprocess("codex", cmd, cwd=workspace, prompt=request.prompt, timeout=request.timeout_seconds, env=env)
+            cmd = [cli, "exec", "--ignore-user-config", *(["--model", model] if model else ()), "--sandbox", "read-only", "--skip-git-repo-check", "--json", "--output-schema", str(preflight.VERDICT_SCHEMA_PATH), "--output-last-message", str(out_path), "-"]
+            proc = preflight._exec_lane_subprocess("codex", cmd, cwd=workspace, prompt=request.prompt, timeout=request.timeout_seconds, env=env)
+            usage_cost = calibration_suite.cb.extract_cli_usage_cost(proc.stderr, proc.stdout)
             if out_path.is_symlink() or not out_path.is_file():
-                raise preflight.PreflightError("RUNNER_FAILED", "codex replay lane produced no regular output file")
+                raise _ReplayLaneError("RUNNER_FAILED", "codex replay lane produced no regular output file", usage_metrics=usage_cost)
             if out_path.stat().st_size > preflight.MAX_RUNNER_OUTPUT_BYTES:
-                raise preflight.PreflightError("INVALID_RUNNER_OUTPUT", "replay lane codex output exceeded size limit")
+                raise _ReplayLaneError("INVALID_RUNNER_OUTPUT", "replay lane codex output exceeded size limit", usage_metrics=usage_cost)
             try:
                 parsed = preflight._parse_json_object(out_path.read_bytes().decode("utf-8"), lane="codex")
+                validated = _validate_replay_citations(parsed, request.diff_text, lane="codex")
+            except preflight.PreflightError as exc:
+                raise _ReplayLaneError(exc.code, exc.message, usage_metrics=usage_cost) from exc
             except (OSError, UnicodeDecodeError) as exc:
-                raise preflight.PreflightError("INVALID_RUNNER_OUTPUT", "replay lane codex emitted unreadable or non-UTF-8 output") from exc
-            return _validate_replay_citations(parsed, request.diff_text, lane="codex")
+                raise _ReplayLaneError("INVALID_RUNNER_OUTPUT", "replay lane codex emitted unreadable or non-UTF-8 output", usage_metrics=usage_cost) from exc
+            return _attach_usage_metrics(validated, usage_cost)
         if request.lane == "claude":
             cli = preflight._resolve_cli("CLAUDE_CLI_PATH", "claude")
             env, _ = preflight.clean_claude_cli_env(os.environ, unset_github_tokens=True, scrub_auth_overrides=True)
@@ -331,14 +423,20 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest, *, model
             except (OSError, ValueError) as exc:
                 raise preflight.PreflightError("RUNNER_FAILED", "replay verdict schema could not be loaded") from exc
             cmd = [cli, "--print", *(["--model", model] if model else ()), "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--permission-mode", "plan", "--tools", "", "--json-schema", compact]
-            env_obj = preflight._parse_json_object(preflight._exec_lane_subprocess("claude", cmd, cwd=workspace, prompt=request.prompt, timeout=request.timeout_seconds, env=env).stdout, lane="claude")
+            proc = preflight._exec_lane_subprocess("claude", cmd, cwd=workspace, prompt=request.prompt, timeout=request.timeout_seconds, env=env)
+            env_obj = preflight._parse_json_object(proc.stdout, lane="claude")
+            usage_cost = calibration_suite.cb.extract_cli_usage_cost(proc.stderr, env_obj)
             if env_obj.get("is_error"):
-                raise preflight.PreflightError("RUNNER_FAILED", "claude replay lane reported an error envelope")
-            res = env_obj.get("structured_output") if isinstance(env_obj.get("structured_output"), dict) else env_obj.get("result")
-            parsed = res if isinstance(res, dict) else (preflight._parse_json_object(res, lane="claude") if isinstance(res, str) else env_obj)
-            return _validate_replay_citations(parsed, request.diff_text, lane="claude")
+                raise _ReplayLaneError("RUNNER_FAILED", "claude replay lane reported an error envelope", usage_metrics=usage_cost)
+            try:
+                res = env_obj.get("structured_output") if isinstance(env_obj.get("structured_output"), dict) else env_obj.get("result")
+                parsed = res if isinstance(res, dict) else (preflight._parse_json_object(res, lane="claude") if isinstance(res, str) else env_obj)
+                validated = _validate_replay_citations(parsed, request.diff_text, lane="claude")
+            except preflight.PreflightError as exc:
+                raise _ReplayLaneError(exc.code, exc.message, usage_metrics=usage_cost) from exc
+            return _attach_usage_metrics(validated, usage_cost)
         if request.lane == "antigravity":
-            return preflight.run_antigravity_lane_subprocess(request, cwd=workspace, tmp_path=tmp_path, prompt_in_cwd=True, context_label="replay", model_override=model)
+            return _run_antigravity_replay_subprocess(request, cwd=workspace, tmp_path=tmp_path, model_override=model)
     raise preflight.PreflightError("INVALID_LANE", "unsupported replay lane")
 
 
@@ -347,7 +445,8 @@ def _build_prompt(commit: ReplayCommit, lane: str) -> str:
         doctrine = review_prompts.load_review_prompt(("base-audit",), prompt_dir=review_prompts.packaged_prompt_dir(), missing_ok=True).strip()
     except (OSError, ValueError):
         doctrine = ""
-    hdr = f"You are running a read-only local {lane} retroactive diff-only replay audit for {commit.base_sha[:12]}..{commit.sha[:12]}.\n{preflight.ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION}Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
+    scope_instruction = preflight.ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION if lane == "antigravity" else DIFF_ONLY_REPLAY_INSTRUCTION
+    hdr = f"You are running a read-only local {lane} retroactive diff-only replay audit for {commit.base_sha[:12]}..{commit.sha[:12]}.\n{scope_instruction}Return ONLY valid JSON with schema='codeMower.codexAudit.v1', verdict='pass'|'blocked', concise summary, and findings[] (severity P0|P1|P2|P3, concise title, repo-relative file, integer line, detail).\n"
     diff_block = preflight.format_untrusted_diff_block(commit.diff_text)
     return f"{hdr}\n{doctrine}\n\n{diff_block}" if doctrine else f"{hdr}\n{diff_block}"
 
@@ -426,23 +525,28 @@ def run_replay(
                 diff_incomplete_reason=diff_incomplete_reason,
                 mode_change_line_counts=c.mode_change_line_counts,
             )
+            usage_metrics: dict[str, Any] | None = None
+            cost_buckets: dict[str, float | None] | None = None
             try:
                 raw_res = invoke(req)
+                usage_metrics, cost_buckets = calibration_suite.cb.extract_lane_usage_cost(raw_res)
                 payload, full_findings = preflight.normalize_lane_result(
                     ln,
                     raw_res,
                     fail_on="P2",
                     diff_text=c.diff_text,
                     diff_incomplete_reason=diff_incomplete_reason,
-                    allow_insufficient_context_marker=True,
+                    allow_insufficient_context_marker=(ln == "antigravity"),
                     mode_change_line_counts=c.mode_change_line_counts,
                 )
                 _validate_replay_citations(raw_res, c.diff_text, lane=ln)
                 match_findings = _findings_for_internal_matching(raw_res, full_findings, c.diff_text, lane=ln)
             except Exception as exc:
                 had_err = True
+                if usage_metrics is None and isinstance(exc, _ReplayLaneError) and exc.usage_metrics is not None:
+                    usage_metrics, cost_buckets = calibration_suite.cb.extract_lane_usage_cost({"usage_metrics": exc.usage_metrics})
                 code, msg = (exc.code, exc.message) if isinstance(exc, preflight.PreflightError) else ("RUNNER_FAILED", f"replay lane {ln} raised an unexpected error")
-                lane_rows.append({"lane": ln, "vendor_family": preflight.LANE_VENDOR_FAMILY[ln], "status": "error", "error_code": code, "message": msg, "findings_total": 0, "findings": []})
+                lane_rows.append(_apply_billing({"lane": ln, "vendor_family": preflight.LANE_VENDOR_FAMILY[ln], "status": "error", "error_code": code, "message": msg, "findings_total": 0, "findings": []}, usage_metrics, cost_buckets))
                 continue
             c_total += len(full_findings)
             for f in full_findings:
@@ -452,7 +556,7 @@ def run_replay(
                 had_incomplete = True
             else:
                 succeeded[ln] = match_findings
-            lane_rows.append({"status": "incomplete" if is_incomplete else "ok", **payload})
+            lane_rows.append(_apply_billing({"status": "incomplete" if is_incomplete else "ok", **payload}, usage_metrics, cost_buckets))
         if had_err:
             err_n, status = err_n + 1, "error"
         elif had_incomplete:

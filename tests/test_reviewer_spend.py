@@ -437,3 +437,41 @@ def test_spend_runs_to_events_legacy_allows_missing_or_null_runs() -> None:
     assert reviewer_spend.spend_runs_to_events({}) == []
     assert reviewer_spend.spend_runs_to_events({"runs": None}) == []
     assert reviewer_spend.spend_runs_to_events({"runs": []}) == []
+
+
+def test_extract_reviewer_cost_from_envelopes_and_missing_cost_never_zero() -> None:
+    claude_env = {
+        "total_cost_usd": 0.0412,
+        "usage": {"input_tokens": 1200, "output_tokens": 300, "cache_read_input_tokens": 500, "cache_creation_input_tokens": 100},
+        "modelUsage": {"claude-sonnet": {"costUSD": 0.01}},
+        "structured_output": {"verdict": "pass", "summary": "ok", "cost_usd": 99.0, "findings": []},
+    }
+    assert reviewer_spend.extract_reviewer_cost_from_envelope(claude_env) == {
+        "reviewer_usd": 0.0412, "input_tokens": 1200, "output_tokens": 300, "cached_input_tokens": 500, "total_tokens": 2100,
+    }
+    codex_jsonl = '\n'.join([
+        json.dumps({"type": "thread.started", "thread_id": "t1"}),
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "cost_usd": 99.0, "usage": {"input_tokens": 99999}}}),
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 900, "cached_input_tokens": 400, "output_tokens": 150}}),
+    ])
+    assert reviewer_spend.extract_reviewer_cost_from_envelope(codex_jsonl) == {
+        "reviewer_usd": None, "input_tokens": 900, "output_tokens": 150, "cached_input_tokens": 400, "total_tokens": 1050,
+    }
+    multi_model_claude = {"modelUsage": {"claude-haiku": {"inputTokens": 100, "outputTokens": 20, "costUSD": 0.01}, "claude-opus": {"inputTokens": 500, "outputTokens": 100, "costUSD": 0.04}}}
+    assert reviewer_spend.extract_reviewer_cost_from_envelope(multi_model_claude) == {
+        "reviewer_usd": 0.05, "input_tokens": 600, "output_tokens": 120, "cached_input_tokens": None, "total_tokens": 720,
+    }
+    partial_model_claude = {"modelUsage": {"claude-haiku": {"costUSD": 0.01}, "claude-opus": {"inputTokens": 500}}}
+    assert reviewer_spend.extract_reviewer_cost_from_envelope(partial_model_claude)["reviewer_usd"] is None
+    assert reviewer_spend.extract_reviewer_cost_from_envelope({"cost_usd": 0.0})["reviewer_usd"] == 0.0
+    agy_env = {
+        "status": "SUCCESS",
+        "stats": {"models": {"gemini-4-neon-high": {"tokens": {"prompt": 1000, "candidates": 250, "cached": 600, "total": 1250}, "cost_usd": 0.015}}},
+        "structured_output": {"verdict": "pass", "findings": []},
+    }
+    assert reviewer_spend.extract_reviewer_cost_from_envelope(json.dumps(agy_env)) == {
+        "reviewer_usd": 0.015, "input_tokens": 1000, "output_tokens": 250, "cached_input_tokens": 600, "total_tokens": 1250,
+    }
+    assert reviewer_spend.extract_reviewer_cost_from_envelope({"cost_usd": -1.0, "usage": {"input_tokens": True, "output_tokens": float("nan")}}) == {
+        "reviewer_usd": None, "input_tokens": None, "output_tokens": None, "cached_input_tokens": None, "total_tokens": None,
+    }
