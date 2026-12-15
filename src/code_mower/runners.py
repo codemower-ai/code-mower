@@ -1221,16 +1221,11 @@ def _exec_smoke_cmd(provider: str, argv: Sequence[str], *, run: RunFn, timeout: 
     try:
         proc = _run_isolated_subprocess(argv, timeout=timeout, env=env, cwd=cwd) if run is _REAL_SUBPROCESS_RUN else run(list(argv), shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=timeout, env=dict(env), cwd=cwd, stdin=subprocess.DEVNULL)
         return proc, None
-    except FileNotFoundError:
-        return None, _smoke_result(provider, "binary_missing", f"{provider} binary not found on PATH", started, isolated_home=isolated_home, version=version)
-    except subprocess.TimeoutExpired:
-        return None, _smoke_result(provider, "timeout", f"{provider} smoke probe timed out after {timeout_label:g}s", started, isolated_home=isolated_home, version=version)
+    except subprocess.TimeoutExpired: return None, _smoke_result(provider, "timeout", f"{provider} smoke probe timed out after {timeout_label:g}s", started, isolated_home=isolated_home, version=version)  # noqa: E701
     except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            return None, _smoke_result(provider, "binary_missing", f"{provider} binary not found on PATH", started, isolated_home=isolated_home, version=version)
+        if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT: return None, _smoke_result(provider, "binary_missing", f"{provider} binary not found on PATH", started, isolated_home=isolated_home, version=version)  # noqa: E701
         return None, _smoke_result(provider, "error", f"{provider} smoke probe failed to launch", started, isolated_home=isolated_home, version=version)
-    except subprocess.SubprocessError:
-        return None, _smoke_result(provider, "error", f"{provider} smoke probe subprocess failed", started, isolated_home=isolated_home, version=version)
+    except subprocess.SubprocessError: return None, _smoke_result(provider, "error", f"{provider} smoke probe subprocess failed", started, isolated_home=isolated_home, version=version)  # noqa: E701
 
 
 def _smoke_result(provider: str, status: str, detail: str, started: float, *, isolated_home: str, exit_code: int | None = None, version: str | None = None) -> dict[str, Any]:
@@ -1301,16 +1296,21 @@ def _smoke_check_codex(env_map: Mapping[str, str], *, run: RunFn, timeout: float
     return _run_with_smoke_tmp("codex", _body)
 
 
-def _read_private_env_file(env_path: Path, label: str, *, optional: bool = False) -> tuple[dict[str, str] | None, str | None]:
-    try: raw_st = _lstat(env_path)  # noqa: E701
+def _read_private_text(path: Path, label: str, *, optional: bool = False) -> tuple[str | None, str | None]:
+    try: raw_st = _lstat(path)  # noqa: E701
     except RunnerError: return None, f"{label} cannot be inspected"  # noqa: E701
-    if raw_st is None: return ({}, None) if optional else (None, f"{label} is missing")  # noqa: E701
+    if raw_st is None: return ("", None) if optional else (None, f"{label} is missing")  # noqa: E701
     euid = (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) if os.name == "posix" else 0
-    if not _lstat(env_path, "reg") or (os.name == "posix" and (raw_st.st_uid != euid or (raw_st.st_mode & 0o022))): return None, f"{label} is not a private regular file"  # noqa: E701
-    try: lines = env_path.read_text(encoding="utf-8").splitlines()  # noqa: E701
+    if not _lstat(path, "reg") or (os.name == "posix" and (raw_st.st_uid != euid or (raw_st.st_mode & 0o022))): return None, f"{label} is not a private regular file"  # noqa: E701
+    try: return path.read_text(encoding="utf-8"), None  # noqa: E701
     except (OSError, UnicodeDecodeError): return None, f"{label} is unreadable"  # noqa: E701
+
+
+def _read_private_env_file(env_path: Path, label: str, *, optional: bool = False) -> tuple[dict[str, str] | None, str | None]:
+    text, err = _read_private_text(env_path, label, optional=optional)
+    if err or text is None: return None, err  # noqa: E701
     parsed: dict[str, str] = {}
-    for ln in (x.strip() for x in lines):
+    for ln in (x.strip() for x in text.splitlines()):
         if not ln or ln.startswith("#") or "=" not in ln: continue  # noqa: E701
         k, v = (p.strip() for p in ln.split("=", 1))
         if k: parsed[k] = v[1:-1] if (len(v) >= 2 and v[0] == v[-1] and v[0] in {'"', "'"}) else v  # noqa: E701
@@ -1322,28 +1322,45 @@ def _load_systemd_service_env(unit_path: Path, runner_name: str) -> tuple[dict[s
         if not stat.S_ISREG(os.stat(unit_path).st_mode): return None, f"runner {runner_name} systemd unit is not a regular file"  # noqa: E701
         text = unit_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError): return None, f"runner {runner_name} systemd unit is unreadable"  # noqa: E701
-    env_out, in_service = {}, False
+    env_inline: dict[str, str] = {}
+    env_files: list[tuple[Path, bool]] = []
+    in_service = False
     for ln in (raw_ln.strip() for raw_ln in text.splitlines()):
         if not ln or ln.startswith(("#", ";")): continue  # noqa: E701
         if ln.startswith("[") and ln.endswith("]"): in_service = ln == "[Service]"; continue  # noqa: E701, E702
         if not in_service or "=" not in ln: continue  # noqa: E701
         k, v = (p.strip() for p in ln.split("=", 1))
         if k == "Environment":
+            if not v: env_inline.clear(); continue  # noqa: E701, E702
             try: toks = shlex.split(v)  # noqa: E701
             except ValueError: return None, f"runner {runner_name} systemd unit has malformed Environment="  # noqa: E701
             for tok in toks:
-                if "=" in tok and (ek := tok.split("=", 1)[0]): env_out[ek] = tok.split("=", 1)[1]  # noqa: E701
+                if "=" in tok and (ek := tok.split("=", 1)[0]): env_inline[ek] = tok.split("=", 1)[1]  # noqa: E701
         elif k == "EnvironmentFile":
+            if not v: env_files.clear(); continue  # noqa: E701, E702
             opt, raw_f = v.startswith("-"), (v[1:].strip() if v.startswith("-") else v)
             raw_f = raw_f[1:-1] if (len(raw_f) >= 2 and raw_f[0] == raw_f[-1] and raw_f[0] in {'"', "'"}) else raw_f
             if not raw_f or not os.path.isabs(raw_f): return None, f"runner {runner_name} systemd EnvironmentFile must be an absolute path"  # noqa: E701
-            ef_vals, ef_err = _read_private_env_file(Path(raw_f), f"runner {runner_name} EnvironmentFile", optional=opt)
-            if ef_err or ef_vals is None: return None, ef_err  # noqa: E701
-            env_out.update(ef_vals)
+            env_files.append((Path(raw_f), opt))
+    env_out: dict[str, str] = {}
+    for ef_path, opt in env_files:
+        ef_vals, ef_err = _read_private_env_file(ef_path, f"runner {runner_name} EnvironmentFile", optional=opt)
+        if ef_err or ef_vals is None: return None, ef_err  # noqa: E701
+        env_out.update(ef_vals)
+    env_out.update(env_inline)
     return env_out, None
 
 
-def _load_runner_service_env(runner: Mapping[str, Any], *, base_home: Path | None) -> tuple[dict[str, str] | None, str | None]:
+def _validate_smoke_path(raw_path: str, *, blocked_roots: Sequence[Path]) -> str | None:
+    safe: str | None = raw_path
+    for root in blocked_roots:
+        safe = _normalize_sync_env_value("PATH", safe, runners_root_real=root)
+        if safe is None:
+            return None
+    return safe
+
+
+def _load_runner_service_env(runner: Mapping[str, Any], *, base_home: Path | None, runners_dir: Path | None = None) -> tuple[dict[str, str] | None, str | None]:
     svc: dict[str, str] = {**({"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"} if os.name == "posix" else {}), **({"HOME": str(base_home)} if base_home is not None else {})}
     r_name = str(runner.get("name") or Path(str(runner.get("directory") or "")).name)
     if isinstance(plist_path := runner.get("plist_path"), str) and plist_path and (loaded := _load_plist(Path(plist_path))) and isinstance(pl_env := loaded[1].get("EnvironmentVariables"), dict):
@@ -1352,10 +1369,23 @@ def _load_runner_service_env(runner: Mapping[str, Any], *, base_home: Path | Non
         sd_env, sd_err = _load_systemd_service_env(Path(unit_path), r_name)
         if sd_err or sd_env is None: return None, sd_err  # noqa: E701
         svc.update(sd_env)
+    blocked_roots: list[Path] = []
+    if (r_root := runners_dir if runners_dir is not None else (base_home / DEFAULT_RUNNERS_DIR if base_home is not None else None)) is not None:
+        blocked_roots.append(Path(os.path.realpath(str(r_root))))
     if isinstance(r_dir := runner.get("directory"), str) and r_dir:
+        blocked_roots.append(Path(os.path.realpath(r_dir)))
+        dp_text, dp_err = _read_private_text(Path(r_dir) / ".path", f"runner {r_name} .path", optional=True)
+        if dp_err or dp_text is None: return None, dp_err  # noqa: E701
+        dp_val = dp_text.strip()
+        if any(c in dp_val for c in ("\x00", "\r", "\n")): return None, f"runner {r_name} .path is malformed"  # noqa: E701
+        if dp_val: svc["PATH"] = dp_val  # noqa: E701
         dot_env, dot_err = _read_private_env_file(Path(r_dir) / ".env", f"runner {r_name} .env", optional=True)
         if dot_err or dot_env is None: return None, dot_err  # noqa: E701
         svc.update(dot_env)
+    if os.name == "posix" and "PATH" in svc:
+        safe_path = _validate_smoke_path(svc["PATH"], blocked_roots=blocked_roots or [Path("/nonexistent-code-mower-root")])
+        if safe_path is None: return None, f"runner {r_name} has unsafe PATH"  # noqa: E701
+        svc["PATH"] = safe_path
     return svc, None
 
 
@@ -1391,65 +1421,43 @@ def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None
     bad_runner_envs: list[tuple[str, str]] = []
     for r in cm_runners:
         r_name = str(r.get("name") or Path(str(r.get("directory") or "")).name)
-        svc_env, svc_err = _load_runner_service_env(r, base_home=base_home)
-        if svc_err or svc_env is None:
-            bad_runner_envs.append((r_name, svc_err or f"runner {r_name} .env error"))
-        else:
-            safe_runners.append((r, svc_env, r_name))
-    venv_issues: list[str] = [err for _, err in bad_runner_envs]
-    resolved_venv_str: str | None = None
-    venv_ok = False
-    venv_version: str | None = None
+        svc_env, svc_err = _load_runner_service_env(r, base_home=base_home, runners_dir=exp_runners_dir)
+        bad_runner_envs.append((r_name, svc_err or f"runner {r_name} .env error")) if (svc_err or svc_env is None) else safe_runners.append((r, svc_env, r_name))
+    venv_issues, resolved_venv_str, venv_ok, venv_version = [err for _, err in bad_runner_envs], None, False, None
     try:
         resolved_venv, conflicting_venvs, invalid_py = _resolve_discovered_venv([r for r, _, _ in safe_runners], venv_path=venv_path, env_map=env_map, base_home=base_home, runners_dir=exp_runners_dir)
         resolved_venv_str = str(resolved_venv)
-        venv_issues.extend(invalid_py)
-        if conflicting_venvs:
-            venv_issues.append(f"multiple conflicting runner venv paths discovered ({', '.join(conflicting_venvs)})")
+        venv_issues.extend([*invalid_py, *([f"multiple conflicting runner venv paths discovered ({', '.join(conflicting_venvs)})"] if conflicting_venvs else [])])
         venv_ok, resolved_py, venv_err = _validate_venv_dir(resolved_venv)
-        if not venv_ok:
-            venv_issues.append(venv_err or f"shared runner venv missing: {resolved_venv}")
+        if not venv_ok: venv_issues.append(venv_err or f"shared runner venv missing: {resolved_venv}")  # noqa: E701
         elif resolved_py is not None:
             venv_version = _probe_python_version(resolved_py, run=runner, env=env_map, timeout=min(VERIFY_TIMEOUT, valid_timeout))
-            if venv_version is None:
-                venv_issues.append(f"code-mower not installed in runner venv: {resolved_venv}")
+            if venv_version is None: venv_issues.append(f"code-mower not installed in runner venv: {resolved_venv}")  # noqa: E701
     except RunnerError as exc:
-        if venv_path is not None:
-            raise
+        if venv_path is not None: raise  # noqa: E701
         venv_issues.append(str(exc))
     checks: list[dict[str, Any]] = []
     if cm_runners:
-        env_source = "runner_env"
-        all_smoke_keys = _SMOKE_BASE_ENV_KEYS | {k for ks in _SMOKE_PROVIDER_ENV_KEYS.values() for k in ks}
+        env_source, all_smoke_keys = "runner_env", _SMOKE_BASE_ENV_KEYS | {k for ks in _SMOKE_PROVIDER_ENV_KEYS.values() for k in ks}
         grouped: dict[tuple[tuple[str, str], ...], tuple[dict[str, str], list[str]]] = {}
         for r_name, svc_err in bad_runner_envs:
             checks.extend({**_smoke_result(p, "error", svc_err, time.monotonic(), isolated_home="runner_env"), "runners": [r_name]} for p in valid_providers)
         for _, svc_env, r_name in safe_runners:
-            sig = tuple(sorted((k, v) for k, v in svc_env.items() if k in all_smoke_keys))
-            grouped.setdefault(sig, (svc_env, []))[1].append(r_name)
-        overall_budget = len(valid_providers) * valid_timeout
-        overall_deadline = time.monotonic() + overall_budget
+            grouped.setdefault(tuple(sorted((k, v) for k, v in svc_env.items() if k in all_smoke_keys)), (svc_env, []))[1].append(r_name)
+        overall_budget, overall_deadline = len(valid_providers) * valid_timeout, time.monotonic() + len(valid_providers) * valid_timeout
         for svc_env, r_names in grouped.values():
             codex_src = Path(raw_h) if (raw_h := svc_env.get("HOME", "").strip()) else base_home
             for p in valid_providers:
-                rem = overall_deadline - time.monotonic()
-                if rem <= 0:
-                    chk = _smoke_result(p, "timeout", f"{p} smoke probe exceeded overall {overall_budget:g}s budget", time.monotonic(), isolated_home="ephemeral")
-                else:
-                    eff_to = min(valid_timeout, rem)
-                    chk = _smoke_check_claude(svc_env, run=runner, timeout=eff_to) if p == "claude" else _smoke_check_codex(svc_env, run=runner, timeout=eff_to, source_home=codex_src)
+                if (rem := overall_deadline - time.monotonic()) <= 0: chk = _smoke_result(p, "timeout", f"{p} smoke probe exceeded overall {overall_budget:g}s budget", time.monotonic(), isolated_home="ephemeral")  # noqa: E701
+                else: chk = _smoke_check_claude(svc_env, run=runner, timeout=min(valid_timeout, rem)) if p == "claude" else _smoke_check_codex(svc_env, run=runner, timeout=min(valid_timeout, rem), source_home=codex_src)  # noqa: E701
                 checks.append({**chk, "runners": r_names})
     else:
-        env_source = "ambient"
-        probe_env = dict(env_map)
-        if base_home is not None and (home is not None or not probe_env.get("HOME", "").strip()):
-            probe_env["HOME"] = str(base_home)
+        env_source, probe_env = "ambient", dict(env_map)
+        if base_home is not None and (home is not None or not probe_env.get("HOME", "").strip()): probe_env["HOME"] = str(base_home)  # noqa: E701
         codex_src = Path(raw_h) if (raw_h := probe_env.get("HOME", "").strip()) else base_home
         checks = [_smoke_check_claude(probe_env, run=runner, timeout=valid_timeout) if p == "claude" else _smoke_check_codex(probe_env, run=runner, timeout=valid_timeout, source_home=codex_src) for p in valid_providers]
-    passed = sum(1 for c in checks if c["ok"])
-    by_status: dict[str, int] = {}
-    for c in checks:
-        by_status[c["status"]] = by_status.get(c["status"], 0) + 1
+    passed, by_status = sum(1 for c in checks if c["ok"]), {}
+    for c in checks: by_status[c["status"]] = by_status.get(c["status"], 0) + 1  # noqa: E701
     all_ok = bool(checks) and passed == len(checks)
     return {"schema_version": SCHEMA_VERSION, "action": "smoke", "ok": all_ok, "status": "ok" if all_ok else "failed", "host": "local", "env_source": env_source, "venv_path": resolved_venv_str, "venv_exists": venv_ok, "venv_version": venv_version, "runner_count": len(runners), "providers": valid_providers, "checks": checks, "summary": {"total": len(checks), "passed": passed, "failed": len(checks) - passed, "by_status": by_status}, **({"venv_issues": venv_issues} if venv_issues else {})}
 
