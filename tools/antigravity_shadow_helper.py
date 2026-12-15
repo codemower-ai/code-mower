@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -205,6 +206,26 @@ def _safe_int(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def _has_auth_error(
+    payload: dict[str, Any], raw_out: dict[str, Any], raw_stderr_path: Path | None
+) -> bool:
+    stderr = ""
+    try:
+        if raw_stderr_path and raw_stderr_path.is_file():
+            stderr = raw_stderr_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+
+    for source in (
+        stderr, payload.get("stderr"), payload.get("error"),
+        raw_out.get("error"), raw_out.get("message"),
+    ):
+        text = str(source or "").lower()
+        if "authentication required" in text or "authentication failed" in text:
+            return True
+    return False
+
+
 def build_telemetry_record(
     *,
     repo: str,
@@ -227,6 +248,7 @@ def build_telemetry_record(
     raw_result_path: Path | None,
     raw_stderr_path: Path | None,
 ) -> dict[str, Any]:
+    status_override = status_override.strip()
     payload: dict[str, Any] = {}
     if not status_override and raw_result_path and raw_result_path.is_file() and raw_result_path.stat().st_size > 0:
         try:
@@ -235,37 +257,28 @@ def build_telemetry_record(
                 payload = loaded
         except Exception:
             payload = {}
-    err_txt = (
-        raw_stderr_path.read_text(encoding="utf-8", errors="replace").lower()
-        if raw_stderr_path and raw_stderr_path.is_file()
-        else ""
-    )
     v_obj = payload.get("verdict") if isinstance(payload.get("verdict"), dict) else {}
     diag = payload.get("diagnostics") if isinstance(payload.get("diagnostics"), dict) else {}
     raw_out = payload.get("raw_output") if isinstance(payload.get("raw_output"), dict) else {}
+    usage = raw_out.get("usage")
     if not raw_out and isinstance(payload.get("response_text"), str) and payload["response_text"].strip().startswith("{"):
         try:
             parsed_raw = json.loads(payload["response_text"])
-            if isinstance(parsed_raw, dict):
-                raw_out = parsed_raw
         except Exception:
-            raw_out = {}
-    usage = raw_out.get("usage") if isinstance(raw_out.get("usage"), dict) else {}
+            parsed_raw = None
+        if isinstance(parsed_raw, dict):
+            usage = parsed_raw.get("usage")
+            # Only treat response_text as a diagnostic when it carries a CLI error.
+            if (
+                parsed_raw.get("error") or parsed_raw.get("is_error") is True
+                or str(parsed_raw.get("status")).lower() in ("error", "failed", "failure")
+            ):
+                raw_out = parsed_raw
+    usage = usage if isinstance(usage, dict) else {}
     cat = str(v_obj.get("result_category") or "")
     parse_failed = bool(v_obj.get("parse_failed"))
     diff_trunc = diag.get("diff_truncated") if isinstance(diag.get("diff_truncated"), bool) else None
-    verdict_val = v_obj.get("verdict") if v_obj.get("verdict") in {"pass", "blocked"} else None
-
-    provider_err = str(payload.get("stderr") or "").lower()
-    agy_err = str(raw_out.get("error") or "").lower()
-    agy_reason = str(raw_out.get("finished_reason") or "").strip().lower()
-    is_timeout = (
-        "timed out after" in err_txt
-        or "timeoutexpired" in err_txt
-        or agy_reason == "timeout"
-        or "timed out" in agy_err
-        or "timed out" in provider_err
-    )
+    verdict_val = v_obj.get("verdict") if v_obj.get("verdict") in ("pass", "blocked") else None
 
     if status_override:
         status = status_override
@@ -273,7 +286,11 @@ def build_telemetry_record(
         status = "head_changed"
     elif audit_exit == 0 and verdict_val is not None and not parse_failed:
         status = "incomplete" if (cat == "audit_input_insufficient" or diff_trunc is True) else "ok"
-    elif is_timeout:
+    elif audit_exit == 124:
+        status = "timeout"
+    elif audit_exit > 0 and _has_auth_error(payload, raw_out, raw_stderr_path):
+        status = "auth_error"
+    elif timeout_seconds > 0 and math.isfinite(elapsed_seconds) and elapsed_seconds >= timeout_seconds:
         status = "timeout"
     else:
         status = "error"

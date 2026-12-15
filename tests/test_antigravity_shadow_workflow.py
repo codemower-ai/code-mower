@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -157,6 +158,108 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
             self.assertEqual(to_rec["status"], "timeout")
             self.assertIsNone(to_rec["self_authored"])
             self.assertTrue(to_rec["incomplete_provenance"])
+
+    def _telemetry(
+        self, *, payload: dict | None = None, stderr: str | None = None,
+        audit_exit: int = 1, elapsed_seconds: float = 2.48, timeout_seconds: int = 360,
+        status_override: str = "",
+    ) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_path = Path(tmp) / "raw.json"
+            err_path = Path(tmp) / "stderr.log"
+            if payload is not None:
+                raw_path.write_text(json.dumps(payload), encoding="utf-8")
+            if stderr is not None:
+                err_path.write_text(stderr, encoding="utf-8")
+            return helper.build_telemetry_record(
+                repo="owner/repo", pr_number=1347, base_sha="a" * 40, base_ref="main", head_sha="b" * 40,
+                self_authored=False, status_override=status_override, skip_reason="", audit_exit=audit_exit,
+                elapsed_seconds=elapsed_seconds, timeout_seconds=timeout_seconds, agy_version="", model="",
+                ambient_plugin_count=0, ambient_mcp_count=0,
+                raw_result_path=raw_path if payload is not None else None,
+                raw_stderr_path=err_path if stderr is not None else None,
+            )
+
+    def test_fast_auth_failures_ignore_timeout_hints_and_keep_errors_private(self) -> None:
+        diagnostic = "private diagnostic: authentication required (request timed out after 1s)"
+        for source, stderr, fields in (
+            ("file", diagnostic, {}),
+            ("stderr", None, {"stderr": diagnostic}),
+            ("error", None, {"error": "private diagnostic: AuThEnTiCaTiOn FaIlEd"}),
+            ("raw error", None, {"raw_output": {"error": diagnostic}}),
+            ("raw message", None, {"raw_output": {"message": diagnostic}}),
+        ):
+            with self.subTest(source=source):
+                payload = {
+                    "raw_output": {"finished_reason": "timeout"},
+                    "verdict": {
+                        "verdict": "blocked", "result_category": "code_review",
+                        "findings": [{"severity": "P1"}],
+                    },
+                    **fields,
+                }
+                rec = self._telemetry(payload=payload, stderr=stderr)
+                self.assertEqual(rec["status"], "auth_error")
+                self.assertIsNone(rec["verdict"])
+                self.assertIsNone(rec["result_category"])
+                self.assertEqual(rec["findings_count"], 0)
+                serialized = json.dumps(rec).lower()
+                self.assertNotIn("private diagnostic", serialized)
+                self.assertNotIn("authentication", serialized)
+
+    def test_fast_errors_ignore_timeout_hints_and_review_content(self) -> None:
+        payload = {
+            "stderr": "request timed out",
+            "raw_output": {"finished_reason": "timeout", "error": "turn timed out"},
+            "verdict": {"verdict": "blocked", "summary": "authentication required"},
+            "response_text": "This PR fixes authentication failed messages.",
+        }
+        rec = self._telemetry(payload=payload, stderr="timed out after 1s")
+        self.assertEqual(rec["status"], "error")
+        self.assertEqual(self._telemetry()["status"], "error")
+        with patch.object(Path, "read_text", side_effect=PermissionError):
+            self.assertEqual(self._telemetry(stderr="unreadable")["status"], "error")
+
+    def test_json_response_message_requires_an_error_envelope(self) -> None:
+        response = {"message": "authentication required", "usage": {"input_tokens": 42}}
+        for is_error, expected in ((False, "error"), (True, "auth_error")):
+            with self.subTest(is_error=is_error):
+                payload = {"response_text": json.dumps({**response, "is_error": is_error})}
+                rec = self._telemetry(payload=payload)
+                self.assertEqual(rec["status"], expected)
+                self.assertEqual(rec["input_tokens"], 42)
+
+    def test_telemetry_exit_and_deadline_precedence(self) -> None:
+        for expected, args in (
+            ("timeout", {"audit_exit": 124, "stderr": "authentication required"}),
+            ("timeout", {"elapsed_seconds": 360.0}),
+            ("timeout", {"audit_exit": -1, "elapsed_seconds": 0.0, "status_override": "timeout"}),
+            ("error", {"timeout_seconds": 0, "elapsed_seconds": 2.0}),
+            ("error", {"audit_exit": -1, "stderr": "authentication required"}),
+            ("error", {"audit_exit": 0, "payload": {"stderr": "authentication failed"}}),
+            ("error", {"audit_exit": 0, "payload": {"verdict": {"verdict": []}}}),
+            ("head_changed", {"audit_exit": 2, "stderr": "authentication failed"}),
+            ("auth_error", {"elapsed_seconds": 361.0, "stderr": "authentication failed"}),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(self._telemetry(**args)["status"], expected)
+
+    def test_telemetry_verdict_and_override_precede_deadline(self) -> None:
+        payload = {
+            "verdict": {"verdict": "pass", "parse_failed": False},
+            "diagnostics": {"full_diff_bytes": 123},
+        }
+        rec = self._telemetry(payload=payload, audit_exit=0, elapsed_seconds=360.0, status_override="  ")
+        self.assertEqual(rec["status"], "ok")
+        self.assertEqual(rec["verdict"], "pass")
+        overridden = self._telemetry(payload=payload, audit_exit=2, status_override=" skipped ")
+        self.assertEqual(overridden["status"], "skipped")
+        self.assertIsNone(overridden["full_diff_bytes"])
+        payload["diagnostics"]["diff_truncated"] = True
+        incomplete = self._telemetry(payload=payload, audit_exit=0, elapsed_seconds=361.0)
+        self.assertEqual(incomplete["status"], "incomplete")
+        payload["verdict"]["parse_failed"] = True
+        self.assertEqual(self._telemetry(payload=payload, audit_exit=0)["status"], "error")
 
     def test_audit_ambient_home_detects_hooks_plugins_and_clean_home(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
