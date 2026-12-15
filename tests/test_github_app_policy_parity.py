@@ -134,13 +134,14 @@ class PolicyParityTests(unittest.TestCase):
         server, head = _PolicyFakeServer(profile_name="active", allow_actions_read=True), SHAS[0]
         server.set_pr("acme/widget", 888, head_sha=head, labels=("builder:antigravity",))
         server.prs[("acme/widget", 888)]["user"] = {"login": "solo-owner"}
+        server.prs[("acme/widget", 888)]["head"]["repo"] = {"id": 101, "full_name": "acme/widget"}
         server.files[("acme/widget", 888)] = [{"filename": "src/app.py", "status": "modified", "additions": 3, "deletions": 1}]
         server.add_attested_audit("acme/widget", head, lane="claude")
         prov = InstallationTokenProvider(_make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=True, app_slug="code-mower-app"), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
         cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
         rec = Reconciler(cli, clock=server.clock, owner_logins=("solo-owner",))
-        def _prt(rid: int, path: str, sid: int, *, event: str = "pull_request_target", prs: Any = (), sha: str = head, branch: str = "feat/pr-888", head_repo_id: int = 101) -> dict[str, Any]:
-            return {"id": rid, "path": path, "event": event, "head_branch": branch, "head_sha": sha, "check_suite_id": sid, "repository": {"id": 101, "full_name": "acme/widget"}, "head_repository": {"id": head_repo_id, "full_name": "acme/widget"}, "pull_requests": list(prs) if isinstance(prs, tuple) else prs}
+        def _prt(rid: int, path: str, sid: int, *, event: str = "pull_request_target", prs: Any = (), sha: str = head, branch: str = "feat/pr-888", head_repo_id: int = 101, created_at: str = "2026-12-14T00:05:00Z") -> dict[str, Any]:
+            return {"id": rid, "path": path, "event": event, "head_branch": branch, "head_sha": sha, "check_suite_id": sid, "created_at": created_at, "repository": {"id": 101, "full_name": "acme/widget"}, "head_repository": {"id": head_repo_id, "full_name": "acme/widget"}, "pull_requests": list(prs) if isinstance(prs, tuple) else prs}
         server.workflow_runs.update({
             ("acme/widget", 901): _prt(901, ".github/workflows/code-mower.yml", 9010),
             ("acme/widget", 902): _prt(902, ".github/workflows/code-mower-gate.yml", 9020),
@@ -160,17 +161,26 @@ class PolicyParityTests(unittest.TestCase):
         for bad_chk in (_hk_chk("label", 905, 9050), _hk_chk("gate / publish Code Mower gate status", 906, 9060), _hk_chk("gate / publish Code Mower gate status", 907, 9070), _hk_chk("gate / publish Code Mower gate status", 908, 9080), _hk_chk("gate / publish Code Mower gate status", 909, 9090), _hk_chk("gate / publish Code Mower gate status", 901, 9999)):
             server.set_checks("acme/widget", head, [CI_OK, bad_chk])
             self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.reasons, ("ci_failed",))
-        # Even a closed shared-HEAD PR targeting a non-default base branch must fail closed empty pull_requests: [] verification.
-        server.set_pr("acme/widget", 889, head_sha=head, state="closed", base_ref="release/1.0", labels=("builder:antigravity",))
+        # Retargeted PR (pre-base-change run), missing head.repo, and shared-HEAD sibling PR all fail closed.
         server.set_checks("acme/widget", head, [CI_OK, _hk_chk("gate / publish Code Mower gate status", 901, 9010, "cancelled")])
+        server.timelines[("acme/widget", 888)] = [{"event": "base_ref_changed", "created_at": "2026-12-14T00:06:00Z"}]
+        self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.reasons, ("ci_failed",))
+        server.timelines[("acme/widget", 888)] = [{"event": "base_ref_changed", "created_at": "2026-12-14T00:04:00Z"}]
+        self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.state, "success")
+        server.timelines[("acme/widget", 888)] = []
+        server.prs[("acme/widget", 888)]["head"].pop("repo")
+        self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.reasons, ("ci_failed",))
+        server.prs[("acme/widget", 888)]["head"]["repo"] = {"id": 101, "full_name": "acme/widget"}
+        server.set_pr("acme/widget", 889, head_sha=head, state="closed", base_ref="release/1.0", labels=("builder:antigravity",))
         self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.reasons, ("ci_failed",))
         server.prs.pop(("acme/widget", 889))
         from code_mower.github_app import reconciler as cm_rec
         ok_cp = [server.prs[("acme/widget", 888)]]
         bad_cp = [server.prs[("acme/widget", 888)], {"number": 889, "base": {"ref": "release/1.0", "repo": {"id": 101}}, "head": {"sha": head}}]
-        self.assertEqual(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 901)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9010, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=ok_cp)[0], ".github/workflows/code-mower.yml")
-        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 901)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9010, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=bad_cp)[0])
-        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 905)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9050, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=ok_cp)[0])
+        self.assertEqual(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 901)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9010, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=ok_cp, latest_base_change_at="")[0], ".github/workflows/code-mower.yml")
+        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 901)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9010, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=ok_cp, latest_base_change_at="2026-12-14T00:06:00Z")[0])
+        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 901)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9010, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=bad_cp, latest_base_change_at="")[0])
+        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 905)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9050, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref="feat/pr-888", commit_pulls=ok_cp, latest_base_change_at="")[0])
         tl_solo = [{"event": "committed", "sha": head}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "solo-owner"}}]
         self.assertTrue(has_exact_head_owner_gate_override(tl_solo, labels=("builder:claude", "gate:override"), head_sha=head, owner_logins=("solo-owner",), pr_author="solo-owner"))
         self.assertFalse(has_exact_head_owner_gate_override(tl_solo, labels=("builder:claude", "gate:override"), head_sha=head, owner_logins=("solo-owner", "co-owner"), pr_author="solo-owner"))
@@ -215,7 +225,12 @@ class PolicyParityTests(unittest.TestCase):
         prov = InstallationTokenProvider(_make_config(profile_name="shadow", repos=("acme/widget",), allow_actions_read=True), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
         cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
         rec = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, owner_logins=("solo-owner",))
-        qd = QueuedTaskDispatcher(rec.execute_task, max_queue_size=4, max_workers=1, inline_sources=("poll",), on_result=lambda t, r: github_app_cli._log_webhook_task_results(t, r, out_stream=out_buf), on_error=lambda t, e: github_app_cli._log_webhook_task_error(t, e, err_stream=err_buf), forget_delivery=rec.deduplicator.forget, is_result_incomplete=github_app_cli._is_queued_result_incomplete)
+        second_done = threading.Event()
+        def _on_res(t: ReconciliationTask, r: Any) -> None:
+            github_app_cli._log_webhook_task_results(t, r, out_stream=out_buf)
+            if t.delivery_id == "async-d2":
+                second_done.set()
+        qd = QueuedTaskDispatcher(rec.execute_task, max_queue_size=4, max_workers=1, inline_sources=("poll",), on_result=_on_res, on_error=lambda t, e: github_app_cli._log_webhook_task_error(t, e, err_stream=err_buf), forget_delivery=rec.deduplicator.forget, is_result_incomplete=github_app_cli._is_queued_result_incomplete)
         rec._dispatcher = qd
         http_srv = github_app_cli.create_webhook_http_server(rec, host="127.0.0.1", port=0)
         srv_t = threading.Thread(target=http_srv.serve_forever, daemon=True)
@@ -232,7 +247,7 @@ class PolicyParityTests(unittest.TestCase):
             self.assertTrue(qd.wait_idle(timeout=3.0))
             with socket.create_connection(("127.0.0.1", http_srv.server_address[1]), timeout=2) as sock:
                 sock.sendall(f"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(body)}\r\nX-GitHub-Event: pull_request\r\nX-GitHub-Delivery: async-d2\r\nX-Hub-Signature-256: {compute_webhook_signature(body, WEBHOOK_HMAC_FIXTURE)}\r\n\r\n".encode() + body)
-            self.assertTrue(qd.wait_idle(timeout=3.0))
+            self.assertTrue(second_done.wait(timeout=3.0) and qd.wait_idle(timeout=3.0))
             github_app_cli.run_background_poll_cycle(rec, github_app_cli.BackgroundPollStatus(), out_stream=out_buf, err_stream=err_buf)
             events = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
             self.assertTrue(any(e["event"] == "github_app_verdict" and e["source"] == "webhook" and e["status"] == "shadow_observed" and e["reasons"] == ["protected_path_owner_approval_required"] for e in events))

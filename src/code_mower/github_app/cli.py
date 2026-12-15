@@ -2025,6 +2025,8 @@ def main(
                 poll_status=poll_status,
             )
         except OSError as exc:
+            if reconciler is None and isinstance(active_reconciler.dispatcher, QueuedTaskDispatcher):
+                active_reconciler.dispatcher.close(timeout=1.0)
             print(
                 f"error: failed to bind webhook server on {serve_host}:{serve_port}: {exc}",
                 file=sys.stderr,

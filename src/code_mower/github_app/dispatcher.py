@@ -214,6 +214,8 @@ class QueuedTaskDispatcher:
         self._cond = threading.Condition()
         self._pending: OrderedDict[tuple[str, int | None, str], ReconciliationTask] = OrderedDict()
         self._pending_deliveries: dict[tuple[str, int | None, str], set[str]] = {}
+        self._max_tracked_deliveries = max(16, max_queue_size * 4)
+        self._tracked_delivery_count = 0
         self._in_flight, self._closed = 0, False
         self._workers = tuple(
             threading.Thread(target=self._worker_loop, name=f"github-app-worker-{i + 1}", daemon=True)
@@ -252,9 +254,15 @@ class QueuedTaskDispatcher:
                 raise TaskDispatchError("queued task dispatcher is closed")
             if key not in self._pending and len(self._pending) >= self._max_queue_size:
                 return DispatchReceipt(accepted=False, mode="queued", task_id=task.task_id)
-            self._pending[key] = task
             if task.delivery_id:
-                self._pending_deliveries.setdefault(key, set()).add(task.delivery_id)
+                dids = self._pending_deliveries.get(key)
+                is_new_did = dids is None or task.delivery_id not in dids
+                if is_new_did and self._tracked_delivery_count >= self._max_tracked_deliveries:
+                    return DispatchReceipt(accepted=False, mode="queued", task_id=task.task_id)
+                if is_new_did:
+                    self._pending_deliveries.setdefault(key, set()).add(task.delivery_id)
+                    self._tracked_delivery_count += 1
+            self._pending[key] = task
             self._cond.notify()
         return DispatchReceipt(accepted=True, mode="queued", task_id=task.task_id)
 
@@ -280,14 +288,17 @@ class QueuedTaskDispatcher:
                 for dids in self._pending_deliveries.values():
                     dropped.extend(dids)
                 self._pending_deliveries.clear()
+                self._tracked_delivery_count = 0
             self._cond.notify_all()
         deadline = time.monotonic() + max(0.0, float(timeout))
         for worker in self._workers:
             worker.join(timeout=max(0.0, deadline - time.monotonic()))
         with self._cond:
+            self._pending.clear()
             for dids in self._pending_deliveries.values():
                 dropped.extend(dids)
             self._pending_deliveries.clear()
+            self._tracked_delivery_count = 0
         self._forget_deliveries(dropped)
 
     def _worker_loop(self) -> None:
@@ -298,7 +309,9 @@ class QueuedTaskDispatcher:
                 if not self._pending and self._closed:
                     return
                 key, task = self._pending.popitem(last=False)
-                deliveries = tuple(sorted(self._pending_deliveries.pop(key, ())))
+                popped_dids = self._pending_deliveries.pop(key, ())
+                self._tracked_delivery_count = max(0, self._tracked_delivery_count - len(popped_dids))
+                deliveries = tuple(sorted(popped_dids))
                 self._in_flight += 1
             try:
                 result = self._handler(task)
@@ -310,7 +323,13 @@ class QueuedTaskDispatcher:
                     except Exception:
                         pass
             else:
-                if self._is_result_incomplete is not None and self._is_result_incomplete(result):
+                incomplete = False
+                if self._is_result_incomplete is not None:
+                    try:
+                        incomplete = bool(self._is_result_incomplete(result))
+                    except Exception:
+                        incomplete = True
+                if incomplete:
                     self._forget_deliveries(deliveries)
                 if self._on_result is not None:
                     try:
