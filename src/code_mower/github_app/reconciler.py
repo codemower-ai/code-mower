@@ -1510,17 +1510,11 @@ def _evaluate_metadata_gate_core(
             slug_l = str(app_slug or "").strip().lower()
             is_verified_hk_passing = False
             is_verified_non_hk = False
-            if slug_l == "github-actions" and (
-                _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None
-                or (run_id is not None and run_id in snapshot.verified_housekeeping_passing_workflows)
-            ):
+            is_hk_name = _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None
+            if slug_l == "github-actions" and (is_hk_name or (run_id is not None and run_id in snapshot.verified_housekeeping_passing_workflows)):
                 if run_id is not None and run_id in snapshot.verified_housekeeping_passing_workflows:
                     expected_hk_suite = snapshot.verified_housekeeping_passing_workflows[run_id]
-                    is_verified_hk_passing = (
-                        expected_hk_suite is None
-                        or run_suite_id is None
-                        or run_suite_id == expected_hk_suite
-                    )
+                    is_verified_hk_passing = is_hk_name or expected_hk_suite is None or run_suite_id is None or run_suite_id == expected_hk_suite
                 elif run_id is not None and run_id in snapshot.verified_non_housekeeping_workflows:
                     expected_non_hk_suite = snapshot.verified_non_housekeeping_workflows[run_id]
                     is_verified_non_hk = (
@@ -2978,31 +2972,18 @@ class Reconciler:
                         and br.get("id") == repo_id
                     )
 
-                wf_head_branch = str(wf.get("head_branch") or "").strip()
-                wf_head_repo = wf.get("head_repository")
-                empty_prt_meta_ok = (
-                    wf_event == "pull_request_target"
-                    and isinstance(wf_prs, list)
-                    and not wf_prs
-                    and pr_head_repo_ok
-                    and bool(pr_head_ref)
-                    and wf_head_branch == pr_head_ref
-                    and isinstance(wf_head_repo, Mapping)
-                    and wf_head_repo.get("id") == repo_id
-                )
+                wf_head_branch, wf_head_repo = str(wf.get("head_branch") or "").strip(), wf.get("head_repository")
+                empty_prt_meta_ok = wf_event == "pull_request_target" and isinstance(wf_prs, list) and not wf_prs and pr_head_repo_ok and bool(pr_head_ref) and wf_head_branch == pr_head_ref and isinstance(wf_head_repo, Mapping) and wf_head_repo.get("id") == repo_id
                 if empty_prt_meta_ok:
                     if not commit_pulls_cache:
-                        commit_pulls_cache.append(policy_parity._safe_api(self._client.list_pulls_for_commit, slug, head_sha))
+                        http_lookups += int(can_pull := self._has_housekeeping_lookup_headroom(http_lookups, initial_remaining=initial_remaining))
+                        commit_pulls_cache.append(policy_parity._safe_api(self._client.list_pulls_for_commit, slug, head_sha) if can_pull else None)
                     if not hk_timeline_cache:
-                        hk_timeline_cache.append(policy_parity._safe_api(self._client.list_issue_timeline, slug, pr_number))
+                        http_lookups += int(can_tl := bool(commit_pulls_cache[0]) and self._has_housekeeping_lookup_headroom(http_lookups, initial_remaining=initial_remaining))
+                        hk_timeline_cache.append(policy_parity._safe_api(self._client.list_issue_timeline, slug, pr_number) if can_tl else None)
                     hk_bc = "__unknown__" if hk_timeline_cache[0] is None else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])
                     ep = commit_pulls_cache[0]
-                    source_ok = (
-                        isinstance(ep, list) and len(ep) == 1 and _prt_base_ok(ep[0])
-                        and ep[0].get("number") == pr_number and isinstance(ep[0].get("head"), Mapping)
-                        and str(ep[0]["head"].get("sha") or "").strip().lower() == head_sha
-                        and policy_parity._after_base_change({"created_at": str(wf.get("created_at") or "")}, hk_bc)
-                    )
+                    source_ok = isinstance(ep, list) and len(ep) == 1 and _prt_base_ok(ep[0]) and ep[0].get("number") == pr_number and isinstance(ep[0].get("head"), Mapping) and str(ep[0]["head"].get("sha") or "").strip().lower() == head_sha and policy_parity._after_base_change({"created_at": str(wf.get("created_at") or "")}, hk_bc)
                 else:
                     source_ok = (
                         isinstance(wf_prs, list)

@@ -1250,7 +1250,7 @@ def _emit_structured_log(stream: TextIO, payload: Mapping[str, Any]) -> None:
         with _STRUCTURED_LOG_LOCK:
             stream.write(line)
             stream.flush()
-    except OSError:
+    except (OSError, ValueError):
         return
 
 
