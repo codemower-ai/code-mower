@@ -323,7 +323,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
     if meta_err is not None or not isinstance(meta, Mapping):
         _add("access", STATUS_FAIL, f"cannot inspect {repo}: {meta_err or 'invalid response'}", detail={"repo": repo})
         return {"repo": repo, "checks": checks, "vars": None, "vars_error": meta_err or "repo metadata unavailable"}
-    default_branch, owner_login, has_forks, pins, pin_errs = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}
+    default_branch, owner_login, has_forks, pins, pin_errs, legacy_pat_labeler = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}, False
     clone_host = (url_parse.urlsplit(str(meta.get("clone_url") or meta.get("html_url") or "")).hostname or "").lower()
     wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows", timeout=timeout)
     all_wf = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if (wf_err is None and isinstance(wf_entries, list)) else []
@@ -342,6 +342,8 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     pin_errs[f"{path}:standalone_override"] = "unpinned standalone command/path override"
                 pins.extend({"source": path, "ref": m.group("ref"), "comment": None, "kind": "git_ref"} for m in _STANDALONE_REF_RE.finditer(non_cmt))
             else:
+                if path == ".github/workflows/code-mower-agent-pr-labeler.yml" and ("secrets.CODE_MOWER_APP_ID" not in non_cmt or "secrets.CODE_MOWER_APP_PRIVATE_KEY" not in non_cmt):
+                    legacy_pat_labeler = True
                 try:
                     parsed_wf, job_cmts = yaml.load(text, Loader=yaml.BaseLoader), _yaml_job_comments(text)
                 except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
@@ -376,7 +378,8 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             pin_errs["pyproject.toml"] = py_err
         elif py_err is None and py_text and _PYPROJECT_NAME_RE.search(py_text) and (m := _PYPROJECT_VER_RE.search(py_text)):
             pins.append({"source": "pyproject.toml", "ref": m.group(1), "comment": None})
-    checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), _check_branch_protection(gh_api, repo, default_branch, timeout=timeout), _check_repo_credentials(gh_api, repo, timeout=timeout), *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
+    has_cm_workflows = any(str(p.get("source") or "").startswith(".github/workflows/") for p in pins) or any(k.startswith(".github/workflows") for k in pin_errs) or any("code-mower" in Path(wf).name.lower() for wf in all_wf)
+    checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), _check_branch_protection(gh_api, repo, default_branch, timeout=timeout), _check_repo_credentials(gh_api, repo, timeout=timeout, has_cm_workflows=has_cm_workflows, legacy_pat_labeler=legacy_pat_labeler), *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
     raw_vars, vars_trunc, vars_err = _gh_paginated(gh_api, f"repos/{repo}/actions/variables", timeout=timeout, item_key="variables")
     vars_err, repo_vars = ("repo variables list truncated", None) if vars_trunc else (vars_err, ({str(v["name"]): str(v.get("value", "")).strip() for v in raw_vars if isinstance(v, Mapping) and isinstance(v.get("name"), str)} if (vars_err is None and raw_vars is not None) else None))
     open_prs, open_trunc, open_err = _gh_paginated(gh_api, f"repos/{repo}/pulls?state=open", timeout=timeout)
@@ -468,8 +471,10 @@ def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *,
         rem = [*([f"Run `code-mower doctor --repo {repo} --fix-branch-protection` to repair `{DEFAULT_GATE_STATUS_CONTEXT}` binding."] if classic_15368 else []), *([f"Update the active branch ruleset on `{repo}@{default_branch}` to unbind `{DEFAULT_GATE_STATUS_CONTEXT}` from GitHub Actions."] if ruleset_15368 else []), *([f"Manually disable `allow_force_pushes` on `{repo}@{default_branch}` in GitHub branch protection settings."] if (force_push and not partial) else [])]
         return DoctorCheck(cname, STATUS_FAIL, f"{default_branch} branch protection issue(s): {', '.join(issues)}", detail=detail, remediation=" ".join(rem))
     return DoctorCheck(cname, STATUS_PASS, f"{default_branch} branch protection OK", detail=detail)
-def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float) -> DoctorCheck:
+def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, has_cm_workflows: bool = True, legacy_pat_labeler: bool = False) -> DoctorCheck:
     cname = f"fleet.credentials.{repo}"
+    if not has_cm_workflows:
+        return DoctorCheck(cname, STATUS_SKIP, "skipped (no Code Mower workflows found)", detail={"repo": repo, "mode": "not_applicable"})
     raw_secrets, trunc, err = _gh_paginated(gh_api, f"repos/{repo}/actions/secrets", timeout=timeout, item_key="secrets")
     if err is not None or raw_secrets is None: return DoctorCheck(cname, STATUS_WARN, f"could not inspect repository secrets: {err or 'unreadable'}", detail={"repo": repo, "mode": "unreadable", "error": err or "unreadable"})  # noqa: E701
     names = {name for item in raw_secrets if isinstance(item, Mapping) and isinstance(name := item.get("name"), str) and name in CREDENTIAL_SECRET_NAMES}
@@ -487,6 +492,10 @@ def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float) -> Do
             return DoctorCheck(cname, STATUS_WARN, f"could not inspect inherited org secrets ({org_err})" if org_err else "repository secrets list truncated; credential readiness incomplete", detail={"repo": repo, "mode": "unreadable" if org_err else "truncated", "present": present})
         missing = "CODE_MOWER_APP_PRIVATE_KEY" if has_id else "CODE_MOWER_APP_ID"
         return DoctorCheck(cname, STATUS_FAIL, f"partial GitHub App credential config (missing {missing})", detail={"repo": repo, "mode": "partial_github_app", "present": present, "missing": [missing]}, remediation="Set both CODE_MOWER_APP_ID and CODE_MOWER_APP_PRIVATE_KEY, or remove the partial secret.")
+    if legacy_pat_labeler and has_app and not has_pat:
+        if trunc or org_err:
+            return DoctorCheck(cname, STATUS_WARN, f"could not inspect inherited org secrets ({org_err})" if org_err else "repository secrets list truncated; credential readiness incomplete", detail={"repo": repo, "mode": "unreadable" if org_err else "truncated", "present": present})
+        return DoctorCheck(cname, STATUS_FAIL, "legacy code-mower-agent-pr-labeler.yml requires DISPATCH_TOKEN (only GitHub App secrets configured)", detail={"repo": repo, "mode": "incompatible_legacy_labeler", "present": present}, remediation="Upgrade code-mower-agent-pr-labeler.yml to v1.17.0+ for zero-PAT App support or set DISPATCH_TOKEN.")
     if has_app and has_pat: return DoctorCheck(cname, STATUS_PASS, "labeler credentials ready (mode: both)", detail={"repo": repo, "mode": "both", "present": present})  # noqa: E701
     if has_app: return DoctorCheck(cname, STATUS_PASS, "labeler credentials ready (mode: github_app)", detail={"repo": repo, "mode": "github_app", "present": present, **({"truncated": True} if trunc else {})})  # noqa: E701
     if has_pat: return DoctorCheck(cname, STATUS_PASS, "labeler credentials ready (mode: dispatch_token_pat)", detail={"repo": repo, "mode": "dispatch_token_pat", "present": present, **({"truncated": True} if trunc else {})})  # noqa: E701
@@ -629,7 +638,10 @@ def _scalar_replace_span(text: str, node: yaml.Node, new_value: str, target_ref:
 def _valid_immutable_target_ref(raw: str) -> bool:
     return bool(_IMMUTABLE_RUNTIME_REF_RE.fullmatch(raw))
 def _plan_thin_workflow_upgrade(path: str, text: str, target_ref: str) -> dict[str, Any]:
-    try: root = yaml.compose(text, Loader=yaml.BaseLoader)  # noqa: E701
+    try:
+        if any(isinstance(ev, yaml.AliasEvent) or getattr(ev, "anchor", None) for ev in yaml.parse(text, Loader=yaml.BaseLoader)):
+            return {"path": path, "state": "unsupported", "reason": "YAML anchors/aliases are not supported"}
+        root = yaml.compose(text, Loader=yaml.BaseLoader)
     except (yaml.YAMLError, ValueError, TypeError, RecursionError): return {"path": path, "state": "unsupported", "reason": "invalid YAML"}  # noqa: E701
     jobs, dup_jobs = _mapping_unique_value(root, "jobs")
     if dup_jobs: return {"path": path, "state": "unsupported", "reason": "duplicate jobs key"}  # noqa: E701
@@ -655,6 +667,8 @@ def _plan_thin_workflow_upgrade(path: str, text: str, target_ref: str) -> dict[s
     if not _THIN_USES_PATH_RE.fullmatch(u_path) or u_path.lower() not in _REQ_RUNTIME_REUSABLES or not cur_ref or not _safe_ref(cur_ref) or any(c in cur_ref for c in ("#", "@", "'", '"')):
         return {"path": path, "state": "unsupported", "reason": "unexpected thin-caller uses format"}
     if rr_node is None: return {"path": path, "state": "unsupported", "reason": "missing required runtime_ref"}  # noqa: E701
+    if (_SHA40_RE.fullmatch(cur_ref) or (isinstance(rr_node, yaml.ScalarNode) and _SHA40_RE.fullmatch(rr_node.value))) and not _SHA40_RE.fullmatch(target_ref):
+        return {"path": path, "state": "unsupported", "reason": "sha_pin_requires_sha_target"}
     uses_span = _scalar_replace_span(text, uses_node, f"{u_path}@{target_ref}", target_ref)
     if uses_span is None: return {"path": path, "state": "unsupported", "reason": "non-rewriteable thin-caller uses scalar"}  # noqa: E701
     if not isinstance(rr_node, yaml.ScalarNode) or "${{" in rr_node.value or (rr_span := _scalar_replace_span(text, rr_node, target_ref, target_ref)) is None: return {"path": path, "state": "unsupported", "reason": "dynamic or non-rewriteable runtime_ref"}  # noqa: E701

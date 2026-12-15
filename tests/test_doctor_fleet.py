@@ -220,20 +220,23 @@ class DoctorFleetTests(unittest.TestCase):
 
     def test_fleet_credential_readiness_matrix(self) -> None:
         env = FakeFleetEnv()
-        pin = {"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"}
-        env.add_repo("owner/app-only", files=pin, secrets=[f"EXTRA_{i}" for i in range(105)] + ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        env.add_repo("owner/org-app", files=pin, secrets=[], org_secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        env.add_repo("owner/pat-only", files=pin, secrets=["DISPATCH_TOKEN", "UNRELATED_SECRET"])
-        env.add_repo("owner/both", files=pin, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
-        env.add_repo("owner/partial-id", files=pin, secrets=["CODE_MOWER_APP_ID"])
-        env.add_repo("owner/partial-key-pat", files=pin, secrets=["CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
-        env.add_repo("owner/neither", files=pin, secrets=["OTHER_SECRET"])
-        env.add_repo("owner/forbidden", files=pin, secrets=(403, "HTTP 403"))
-        env.add_repo("owner/org-forbidden", files=pin, secrets=[], org_secrets=(403, "HTTP 403"))
-        env.add_repo("owner/truncated", files=pin, secrets=[f"S{i}" for i in range(doctor_fleet.MAX_API_PAGES * 100)])
-        rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/app-only", "owner/org-app", "owner/pat-only", "owner/both", "owner/partial-id", "owner/partial-key-pat", "owner/neither", "owner/forbidden", "owner/org-forbidden", "owner/truncated"], gh_api=env.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={})
+        wf = {".github/workflows/code-mower.yml": f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST}\n    with:\n      runtime_ref: \"v1.14.0\"\n"}
+        wf_legacy_lbl = {**wf, ".github/workflows/code-mower-agent-pr-labeler.yml": "jobs:\n  label:\n    steps:\n      - env:\n          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n"}
+        env.add_repo("owner/app-only", files=wf, secrets=[f"EXTRA_{i}" for i in range(105)] + ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
+        env.add_repo("owner/org-app", files=wf, secrets=[], org_secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
+        env.add_repo("owner/pat-only", files=wf, secrets=["DISPATCH_TOKEN", "UNRELATED_SECRET"])
+        env.add_repo("owner/both", files=wf, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
+        env.add_repo("owner/partial-id", files=wf, secrets=["CODE_MOWER_APP_ID"])
+        env.add_repo("owner/partial-key-pat", files=wf, secrets=["CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
+        env.add_repo("owner/neither", files=wf, secrets=["OTHER_SECRET"])
+        env.add_repo("owner/forbidden", files=wf, secrets=(403, "HTTP 403"))
+        env.add_repo("owner/org-forbidden", files=wf, secrets=[], org_secrets=(403, "HTTP 403"))
+        env.add_repo("owner/truncated", files=wf, secrets=[f"S{i}" for i in range(doctor_fleet.MAX_API_PAGES * 100)])
+        env.add_repo("owner/no-cm-wf", files={"package.json": "{}"}, secrets=[])
+        env.add_repo("owner/legacy-lbl-app", files=wf_legacy_lbl, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
+        rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/app-only", "owner/org-app", "owner/pat-only", "owner/both", "owner/partial-id", "owner/partial-key-pat", "owner/neither", "owner/forbidden", "owner/org-forbidden", "owner/truncated", "owner/no-cm-wf", "owner/legacy-lbl-app"], gh_api=env.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={})
         cm = _cmap(rep)
-        expected = {"owner/app-only": (STATUS_PASS, "github_app"), "owner/org-app": (STATUS_PASS, "github_app"), "owner/pat-only": (STATUS_PASS, "dispatch_token_pat"), "owner/both": (STATUS_PASS, "both"), "owner/partial-id": (STATUS_FAIL, "partial_github_app"), "owner/partial-key-pat": (STATUS_FAIL, "partial_github_app"), "owner/neither": (STATUS_FAIL, "none"), "owner/forbidden": (STATUS_WARN, "unreadable"), "owner/org-forbidden": (STATUS_WARN, "unreadable"), "owner/truncated": (STATUS_WARN, "truncated")}
+        expected = {"owner/app-only": (STATUS_PASS, "github_app"), "owner/org-app": (STATUS_PASS, "github_app"), "owner/pat-only": (STATUS_PASS, "dispatch_token_pat"), "owner/both": (STATUS_PASS, "both"), "owner/partial-id": (STATUS_FAIL, "partial_github_app"), "owner/partial-key-pat": (STATUS_FAIL, "partial_github_app"), "owner/neither": (STATUS_FAIL, "none"), "owner/forbidden": (STATUS_WARN, "unreadable"), "owner/org-forbidden": (STATUS_WARN, "unreadable"), "owner/truncated": (STATUS_WARN, "truncated"), "owner/no-cm-wf": (STATUS_SKIP, "not_applicable"), "owner/legacy-lbl-app": (STATUS_FAIL, "incompatible_legacy_labeler")}
         for slug, (st, mode) in expected.items():
             self.assertEqual((cm[f"fleet.credentials.{slug}"].status, cm[f"fleet.credentials.{slug}"].detail["mode"]), (st, mode), slug)
         raw_json = json.dumps(rep.as_dict())
@@ -282,6 +285,8 @@ class DoctorFleetTests(unittest.TestCase):
         env.add_repo("owner/multi-bad", files={".github/workflows/code-mower.yml": wf_multi})
         env.add_repo("owner/missing-rr", files={".github/workflows/code-mower.yml": "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n"})
         env.add_repo("owner/bad-yaml", files={".github/workflows/code-mower.yml": ": [unclosed\n"})
+        env.add_repo("owner/sha-pin", files={".github/workflows/code-mower.yml": f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_OLD}\n    with:\n      runtime_ref: \"{SHA_OLD}\"\n"})
+        env.add_repo("owner/yaml-alias", files={".github/workflows/code-mower.yml": "x-ref: &r \"v1.15.0\"\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n    with:\n      runtime_ref: *r\n"})
         for bad_ref in ("main", "1.17.0", "v1.17.0rc1", "A" * 40):
             with self.assertRaises(ValueError):
                 doctor_fleet.run_fleet_upgrade(target_ref=bad_ref, fleet_repos=["owner/needs-up"], gh_api=env.gh_api, env={})
@@ -290,9 +295,11 @@ class DoctorFleetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(doctor_fleet, "detect_repo_slug", return_value="owner/needs-up"):
             empty_apply = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", apply=True, builder="codex", gh_api=env.gh_api, home=Path(tmp), cwd=Path(tmp), env={})
             self.assertEqual((empty_apply["repos"], env.mutations), ([], []))
-        dry = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up", "owner/up-to-date", "owner/non-thin", "owner/multi-bad", "owner/missing-rr", "owner/bad-yaml"], apply=False, gh_api=env.gh_api, env={})
+        dry = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up", "owner/up-to-date", "owner/non-thin", "owner/multi-bad", "owner/missing-rr", "owner/bad-yaml", "owner/sha-pin", "owner/yaml-alias"], apply=False, gh_api=env.gh_api, env={})
         by_repo = {r["repo"]: r for r in dry["repos"]}
-        self.assertEqual((dry["mode"], env.mutations, by_repo["owner/needs-up"]["status"], by_repo["owner/up-to-date"]["status"], by_repo["owner/non-thin"]["status"], by_repo["owner/multi-bad"]["status"], by_repo["owner/missing-rr"]["status"], by_repo["owner/bad-yaml"]["status"]), ("dry_run", [], "needs_upgrade", "up_to_date", "non_thin_or_missing", "error", "error", "error"))
+        self.assertEqual((dry["mode"], env.mutations, by_repo["owner/needs-up"]["status"], by_repo["owner/up-to-date"]["status"], by_repo["owner/non-thin"]["status"], by_repo["owner/multi-bad"]["status"], by_repo["owner/missing-rr"]["status"], by_repo["owner/bad-yaml"]["status"], by_repo["owner/sha-pin"]["status"], by_repo["owner/yaml-alias"]["status"]), ("dry_run", [], "needs_upgrade", "up_to_date", "non_thin_or_missing", "error", "error", "error", "error", "error"))
+        self.assertIn("sha_pin_requires_sha_target", by_repo["owner/sha-pin"]["error"])
+        self.assertIn("anchors/aliases", by_repo["owner/yaml-alias"]["error"])
         self.assertIn("needs_upgrade owner/needs-up", doctor_fleet.render_fleet_upgrade_text(dry))
         applied = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up", "owner/up-to-date", "owner/non-thin"], apply=True, builder="codex", gh_api=env.gh_api, env={})
         row = applied["repos"][0]
