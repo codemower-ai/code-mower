@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 from urllib.parse import parse_qs
-from code_mower import audit_publication, p2_cap
+from code_mower import audit_publication, config as cm_config, p2_cap
 from code_mower.github_app import GATE_SHADOW_STATUS_CONTEXT, GATE_STATUS_CONTEXT, GitHubAPIError, GitHubAppClient, InstallationTokenProvider, PermissionProfileError, PullRequestSnapshot, QueuedTaskDispatcher, RawHttpResponse, Reconciler, ReconciliationTask, cli as github_app_cli, compute_webhook_signature, default_metadata_gate_evaluator, has_exact_head_owner_gate_override, policy_parity
 from tests.test_github_app import WEBHOOK_HMAC_FIXTURE, FakeGitHubServer, _dummy_signer, _json_response, _make_config
 SHAS, FID_A, FID_B, CI_OK = tuple(f"{i:040x}" for i in range(1, 9)), "codex:11111111111111111111", "codex:22222222222222222222", {"name": "ci/unit", "status": "completed", "conclusion": "success"}
@@ -272,3 +272,200 @@ class PolicyParityTests(unittest.TestCase):
             self.assertNotIn("async-d3", rec.deduplicator._seen)
         finally:
             http_srv.shutdown(), http_srv.server_close(), qd.close(timeout=2.0), srv_t.join(timeout=3.0)
+
+    def test_local_audit_request_housekeeping_parity(self) -> None:
+        server, head = _PolicyFakeServer(profile_name="active", allow_actions_read=True), SHAS[0]
+        server.set_pr("acme/widget", 910, head_sha=head, labels=("builder:codex",))
+        server.prs[("acme/widget", 910)]["created_at"] = "2026-12-14T00:00:00Z"
+        server.prs[("acme/widget", 910)]["head"]["repo"] = {"id": 101, "full_name": "acme/widget"}
+        server.files[("acme/widget", 910)] = [{"filename": "src/app.py", "status": "modified", "additions": 3, "deletions": 1}]
+        server.add_attested_audit("acme/widget", head, lane="claude")
+        _, rec = self._client_and_rec(server, allow_cfg=False)
+        pr_entry = [{"number": 910, "base": {"ref": "main", "repo": {"id": 101}}, "head": {"ref": "feat/pr-910", "sha": head}}]
+        def _run(rid: int, path: str, sid: int, *, event: str = "pull_request_target", prs: list[dict[str, Any]] = ()) -> dict[str, Any]:
+            return {"id": rid, "path": path, "event": event, "head_branch": "feat/pr-910", "head_sha": head, "check_suite_id": sid, "created_at": "2026-12-14T00:05:00Z", "repository": {"id": 101, "full_name": "acme/widget"}, "head_repository": {"id": 101, "full_name": "acme/widget"}, "pull_requests": list(prs)}
+        server.workflow_runs.update({
+            ("acme/widget", 911): _run(911, ".github/workflows/local-audit-request.yml", 9110, prs=[]),
+            ("acme/widget", 912): _run(912, ".github/workflows/local-audit-request.yaml", 9120, prs=pr_entry),
+            ("acme/widget", 913): _run(913, ".github/workflows/local-audit-request.yml", 9130, event="pull_request", prs=pr_entry),
+            ("acme/widget", 914): _run(914, ".github/workflows/ci.yml", 9140, event="pull_request", prs=pr_entry),
+            ("acme/widget", 915): _run(915, ".github/workflows/code-mower-agent-pr-labeler.yml", 9150, prs=pr_entry),
+        })
+        # Failing, cancelled, or in-progress request checks from local-audit-request.y{,a}ml are ignored as housekeeping.
+        for chk in (
+            _hk_chk("request", 911, 9110, "failure"),
+            _hk_chk("local-audit-request / request", 911, 9110, "cancelled"),
+            _hk_chk("Code Mower Local Audit Request / request", 912, 9120, "failure"),
+            {"name": "request", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}, "check_suite": {"id": 9110}, "details_url": "https://github.com/acme/widget/actions/runs/911/job/1"},
+        ):
+            server.set_checks("acme/widget", head, [CI_OK, chk])
+            self.assertEqual(rec.reconcile_pr("acme/widget", 910).verdict.state, "success")
+        # Passing request from local-audit-request.yml never counts as affirmative CI; passing request from ci.yml does.
+        for checks, expected_reasons in (
+            ([_hk_chk("request", 911, 9110, "success")], ("ci_missing",)),
+            ([_hk_chk("request", 912, 9120, "success")], ("ci_missing",)),
+            ([_hk_chk("request", 913, 9130, "success")], ("ci_missing",)),
+            ([_hk_chk("request", 914, 9140, "success")], ("gate_passed",)),
+            # Cross-workflow / wrong-event / non-housekeeping failures must fail closed as CI failures.
+            ([CI_OK, _hk_chk("request", 914, 9140, "failure")], ("ci_failed",)),
+            ([CI_OK, _hk_chk("request", 915, 9150, "failure")], ("ci_failed",)),
+            ([CI_OK, _hk_chk("label", 911, 9110, "failure")], ("ci_failed",)),
+            ([CI_OK, _hk_chk("request", 913, 9130, "failure")], ("ci_failed",)),
+        ):
+            server.set_checks("acme/widget", head, checks)
+            self.assertEqual(rec.reconcile_pr("acme/widget", 910).verdict.reasons, expected_reasons)
+        # Without actions:read, a passing "request" check fails closed and cannot satisfy affirmative CI.
+        snap_no_act = PullRequestSnapshot(
+            repo="acme/widget", repo_id=101, pr_number=910, head_sha=head, state="open", draft=False,
+            author="dev", labels=("builder:codex",), head_ref="feat/pr-910", base_ref="main",
+            updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=("src/app.py",),
+            check_runs=(_hk_chk("request", 911, 9110, "success"),),
+            commit_statuses=({"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "trusted-auditor[bot]"}},),
+            actions_read_enabled=False,
+        )
+        self.assertEqual(default_metadata_gate_evaluator(snap_no_act, trusted_audit_creators=("trusted-auditor[bot]",)).reasons, ("ci_missing",))
+
+    def test_structured_repo_policy_projection_validation_and_roundtrip(self) -> None:
+        full_proj = {
+            "p2_round_limit": 4,
+            "p2_limit_require_owner": True,
+            "protected_paths": [".github/workflows/", "security/", "security/"],
+            "decision_authorities": ["Triage-Bot", "Repo-Owner", "code-mower-app[bot]", "triage-bot"],
+            "owner_logins": ["Repo-Owner", "repo-owner"],
+            "gate_publisher": "cloud_app",
+        }
+        yaml_cfg = "version: 1\nowner_surface:\n  owner_login: repo-owner\naudit:\n  p2_round_limit: 4\n  p2_limit_require_owner: true\n  protected_paths:\n    - .github/workflows/\n    - security/\ndecisions:\n  authorities:\n    - triage-bot\ngate:\n  publisher: cloud_app\n"
+        loaded = policy_parity.load_repo_policies_from_env({
+            "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({
+                "Acme/Struct": full_proj,
+                "Acme/Minimal": {},
+                "Acme/Yaml": yaml_cfg,
+            })
+        })
+        p_full, p_min, p_yaml = loaded["acme/struct"], loaded["acme/minimal"], loaded["acme/yaml"]
+        self.assertEqual(
+            (p_full.p2_round_limit, p_full.p2_limit_require_owner, p_full.protected_paths, p_full.decision_authorities, p_full.owner_logins, p_full.gate_publisher, p_full.gate_publisher_explicit, p_full.policy_error),
+            (4, True, (".github/workflows/", "security/"), ("triage-bot", "repo-owner", "code-mower-app[bot]"), ("repo-owner",), "cloud_app", True, None),
+        )
+        self.assertEqual(
+            (p_min.p2_round_limit, p_min.p2_limit_require_owner, p_min.protected_paths, p_min.decision_authorities, p_min.owner_logins, p_min.gate_publisher, p_min.gate_publisher_explicit, p_min.policy_error),
+            (None, False, cm_config.DEFAULT_PROTECTED_PATHS, (), (), cm_config.DEFAULT_GATE_PUBLISHER, False, None),
+        )
+        self.assertEqual(p_yaml.p2_round_limit, 4)
+        # Invalid structured projections must fail closed.
+        invalid_cases: tuple[Any, ...] = (
+            {"p2_round_limit": 6, "unknown_key": True},
+            {"p2_round_limit": True},
+            {"p2_round_limit": False},
+            {"p2_round_limit": 0},
+            {"p2_round_limit": -2},
+            {"p2_round_limit": "6"},
+            {"p2_round_limit": 6.0},
+            {"p2_limit_require_owner": 1},
+            {"p2_limit_require_owner": "true"},
+            {"protected_paths": "security/"},
+            {"protected_paths": [""]},
+            {"protected_paths": ["../escape"]},
+            {"protected_paths": ["/abs"]},
+            {"protected_paths": [123]},
+            {"decision_authorities": "owner"},
+            {"decision_authorities": [""]},
+            {"decision_authorities": ["   "]},
+            {"decision_authorities": ["bad login"]},
+            {"decision_authorities": ["@owner"]},
+            {"decision_authorities": ["-bad"]},
+            {"decision_authorities": ["bad-"]},
+            {"decision_authorities": ["bad--login"]},
+            {"decision_authorities": ["owner_underscore"]},
+            {"decision_authorities": [" owner "]},
+            {"decision_authorities": ["owner\n"]},
+            {"decision_authorities": ["a" * 40]},
+            {"decision_authorities": ["TODO_OWNER_LOGIN"]},
+            {"owner_logins": ["owner", 42]},
+            {"owner_logins": ["@invalid"]},
+            {"gate_publisher": "dual"},
+            {"gate_publisher": "bogus"},
+            {"gate_publisher": None},
+            {"gate_publisher": "CLOUD_APP"},
+        )
+        for bad in invalid_cases:
+            self.assertEqual(policy_parity.parse_repo_policy_projection(bad).policy_error, "repo_policy_invalid", msg=f"case={bad!r}")
+        self.assertEqual(policy_parity.parse_repo_policy_projection(["not-a-dict"]).policy_error, "repo_policy_invalid")  # type: ignore[arg-type]
+        for non_entry in (123, None, ["bad"]):
+            self.assertEqual(
+                policy_parity.load_repo_policies_from_env({"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/bad": non_entry})})["acme/bad"].policy_error,
+                "repo_policy_invalid",
+            )
+        # Round-trip export_repo_policy_projection -> parse_repo_policy_projection matches parse_repo_policy_text.
+        for sample_cfg, expect_explicit_pub in (
+            (yaml_cfg, True),
+            ("version: 1\n", False),
+            ("version: 1\nowner_surface:\n  owner_login: TODO_OWNER_LOGIN\n", False),
+            ("version: 1\naudit:\n  p2_round_limit: null\ngate:\n  publisher: actions\n", True),
+        ):
+            exported = policy_parity.export_repo_policy_projection(sample_cfg)
+            self.assertEqual("gate_publisher" in exported, expect_explicit_pub)
+            self.assertEqual(policy_parity.parse_repo_policy_projection(exported), policy_parity.parse_repo_policy_text(sample_cfg))
+        for bad_yaml in (
+            "",
+            "not: [valid",
+            "version: 2\n",
+            "version: 1\nowner_surface:\n  owner_login: '@bad'\n",
+            "version: 1\nowner_surface:\n  owner_login: 'alice,bob'\n",
+            "version: 1\nowner_surface:\n  owner_login:\n    - alice\n",
+            "version: 1\nowner_surface: invalid\n",
+            "version: 1\ndecisions:\n  authorities:\n    - 'bad--login'\n",
+            "version: 1\ndecisions:\n  authorities: 123\n",
+            "version: 1\ndecisions:\n  authorities:\n    - TODO_OWNER_LOGIN\n",
+        ):
+            self.assertRaises(ValueError, policy_parity.export_repo_policy_projection, bad_yaml)
+
+    def test_private_repo_zero_content_read_structured_projection_e2e(self) -> None:
+        server, comments, head = _PolicyFakeServer(profile_name="active", allow_actions_read=True), [], SHAS[2]
+        ci_pr55 = {**CI_OK, "pull_requests": [{"number": 55, "base": {"ref": "main"}}]}
+        round_titles = ("Validate token expiry", "Bound retry queue", "Close idle socket")
+        diff_map: dict[str, dict[str, Any]] = {}
+        for idx in range(3):
+            sha = SHAS[idx]
+            rf = [{"finding_id": f"codex:{(idx + 1):020x}", "severity": "P2", "file": f"src/mod_{idx}.py", "line": 10 + idx, "title": round_titles[idx]}]
+            for lane, verd, fnds, off in (("codex", "BLOCKED", rf, 0), ("claude", "PASS", [], 1)):
+                c, r, j = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=55, head_sha=sha, lane=lane, verdict=verd, run_id=1600 + idx * 2 + off, comment_id=2000 + idx * 2 + off, created_at=1_700_000_000 + idx * 120 + off * 10, findings=fnds)
+                r["repository"]["private"] = True
+                comments.append(c), server.workflow_runs.__setitem__(("acme/widget", r["id"]), r), server.workflow_run_jobs.__setitem__(("acme/widget", r["id"]), j)
+            server.set_checks("acme/widget", sha, [ci_pr55])
+            if idx > 0:
+                diff_map[f"{SHAS[idx - 1]}...{sha}"] = {"status": "ahead", "truncated": False, "changed": [f"src/mod_{idx - 1}.py"]}
+        server.set_pr("acme/widget", 55, head_sha=head, labels=("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), repo_private=True)
+        grad_body = p2_cap.format_p2_cap_graduation_marker(head_sha=head, followup_issue="#888", counted_rounds=3, limit=3, remaining_finding_ids=(f"codex:{3:020x}",), pr_number=55)
+        server.comments[("acme/widget", 55)] = [*comments, {"id": 2900, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:05:00Z", "body": grad_body}]
+        proj = {
+            "p2_round_limit": 3,
+            "p2_limit_require_owner": False,
+            "protected_paths": [".github/workflows/", "billing/"],
+            "decision_authorities": ["repo-owner"],
+            "owner_logins": ["repo-owner"],
+            "gate_publisher": "cloud_app",
+        }
+        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": proj}), "CODE_MOWER_GITHUB_APP_P2_DIFFS_JSON": json.dumps({"acme/widget": diff_map})}):
+            _, rec = self._client_and_rec(server, allow_cfg=False)
+            server.files[("acme/widget", 55)] = [{"filename": "src/mod_2.py", "status": "modified", "additions": 4, "deletions": 2}]
+            v_grad = rec.reconcile_pr("acme/widget", 55).verdict
+            server.files[("acme/widget", 55)] = [{"filename": "billing/charge.py", "status": "modified", "additions": 4, "deletions": 2}]
+            v_prot_p2 = rec.reconcile_pr("acme/widget", 55).verdict
+        self.assertEqual((v_grad.state, v_grad.reasons, v_grad.context), ("success", ("p2_round_limit_graduated",), GATE_STATUS_CONTEXT))
+        self.assertEqual((v_prot_p2.state, v_prot_p2.reasons), ("pending", ("p2_round_limit_protected_path_owner_checkin",)))
+        # Custom protected_paths and gate_publisher also apply on normal PRs; unknown keys fail closed.
+        server.set_pr("acme/widget", 56, head_sha=SHAS[5], labels=("builder:codex",), repo_private=True)
+        server.files[("acme/widget", 56)] = [{"filename": "billing/charge.py", "status": "modified", "additions": 2, "deletions": 0}]
+        server.set_checks("acme/widget", SHAS[5], [CI_OK])
+        server.add_attested_audit("acme/widget", SHAS[5], lane="claude")
+        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": proj})}):
+            v_prot_std = self._client_and_rec(server, allow_cfg=False)[1].reconcile_pr("acme/widget", 56).verdict
+        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": {**proj, "gate_publisher": "actions"}})}):
+            res_act = self._client_and_rec(server, allow_cfg=False)[1].reconcile_pr("acme/widget", 56)
+        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": {**proj, "typo_key": 1}})}):
+            v_bad = self._client_and_rec(server, allow_cfg=False)[1].reconcile_pr("acme/widget", 56).verdict
+        self.assertEqual((v_prot_std.state, v_prot_std.reasons), ("pending", ("protected_path_owner_approval_required",)))
+        self.assertEqual(res_act.status, "shadow_observed")
+        self.assertEqual((v_bad.state, v_bad.reasons), ("pending", ("repo_policy_invalid",)))
+        self.assertFalse(any("/contents/" in p for p in server.paths))
