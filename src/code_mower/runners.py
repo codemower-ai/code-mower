@@ -899,7 +899,8 @@ def _resolve_safe_sync_path(raw: str, *, runners_root_real: Path, expect_dir: bo
     real_s = str(cur)
     if not real_s or real_s != real_s.strip() or any(c in real_s for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")) or real_s != os.path.realpath(raw): return None, False  # noqa: E701
     with suppress(OSError, ValueError):
-        if (cur if expect_dir else cur.parent).is_relative_to(runners_root_real): return None, False  # noqa: E701
+        chk = cur if expect_dir else cur.parent
+        if chk.is_relative_to(runners_root_real) or (sys.platform == "darwin" and Path(str(chk).lower()).is_relative_to(Path(str(runners_root_real).lower()))) or (runners_root_real.exists() and any(os.path.samefile(anc, runners_root_real) for anc in (chk, *chk.parents))): return None, False  # noqa: E701
     return real_s, True
 
 
