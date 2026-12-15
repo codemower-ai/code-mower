@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import getpass
 import json
 import os
@@ -16,8 +17,8 @@ import sys
 import tempfile
 import time
 import xml.parsers.expat
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,7 +28,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback.
     pwd = None  # type: ignore[assignment]
 
-from . import __version__
+from . import __version__, file_locks
 from .self_update import PACKAGE_NAME, VERSION_TOKEN_RE, _parse_version, validate_version
 
 SCHEMA_VERSION, DEFAULT_RUNNERS_DIR = "code_mower.runners.v1", "code-mower-audit-runners"
@@ -267,11 +268,33 @@ def detect_local_runner_venv(*, env: Mapping[str, str] | None = None, home: Path
     return None
 
 
-def _probe_python_version(py_bin: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None, timeout: float = VERIFY_TIMEOUT) -> str | None:
-    with suppress(OSError, subprocess.SubprocessError, ValueError):
+def _venv_has_dist_info(venv_path: Path | None, py_bin: Path | None = None) -> bool:
+    root = py_bin.parent.parent if py_bin is not None else venv_path
+    if root is None:
+        return True
+    py_glob = f"python{m.group(1)}" if (py_bin is not None and (m := re.fullmatch(r"python(\d+\.\d+)", py_bin.name))) else "python*"
+    sites, names = (f"lib*/{py_glob}/site-packages", f"lib*/{py_glob}/dist-packages", "Lib/site-packages", "lib*/pypy*/site-packages"), ("code_mower", "code[_-]mower-[0-9]*.dist-info", "code[_-]mower.egg-info", "code[_-]mower-[0-9]*.egg-info", "code[_-]mower.egg-link", "__editable__.code[_-]mower-[0-9]*.pth")
+    try:
+        return not (root / "pyvenv.cfg").is_file() or any(True for s in sites for n in names for _ in root.glob(f"{s}/{n}"))
+    except OSError:
+        return True
+
+
+def _probe_python_version_checked(py_bin: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None, timeout: float = VERIFY_TIMEOUT, venv_path: Path | None = None) -> tuple[str | None, bool]:
+    try:
         proc = (subprocess.run if run is None else run)([str(py_bin), "-P", "-m", "code_mower.cli", "--version"], shell=False, capture_output=True, text=True, check=False, timeout=timeout, env={k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"})
-        return validate_version(m.group(1)) if proc.returncode == 0 and (m := VERSION_TOKEN_RE.search(proc.stdout or "")) else None
-    return None
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+        return None, False
+    if proc.returncode == 0:
+        if (m := VERSION_TOKEN_RE.search(proc.stdout or "")):
+            with suppress(ValueError):
+                return validate_version(m.group(1)), True
+        return None, False
+    return None, bool(re.search(r"No module named ['\"]code_mower['\"]", f"{proc.stderr or ''}\n{proc.stdout or ''}") and not _venv_has_dist_info(venv_path, py_bin))
+
+
+def _probe_python_version(py_bin: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None, timeout: float = VERIFY_TIMEOUT) -> str | None:
+    return _probe_python_version_checked(py_bin, run=run, env=env, timeout=timeout)[0]
 
 
 def probe_venv_version(venv_path: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> str | None:
@@ -618,7 +641,11 @@ def check_runner_venv_update(venv_path: Path, *, target: str, allow_downgrade: b
     raw_discovered = _discover_local_runners(home=base_home, runners_dir=None)[0] if base_home is not None else []
     discovered = [r for r in raw_discovered if _is_code_mower_runner(r, home=base_home)]
     _, _, target_pys = _collect_venv_interpreters(venv_path, py_bin, discovered, env_map=env_map, base_home=base_home, include_runners=False)
-    versions = {str(p): _probe_python_version(p, run=runner, env=env_map) for p in target_pys}
+    probes = {str(p): _probe_python_version_checked(p, run=runner, env=env_map, venv_path=venv_path) for p in target_pys}
+    versions = {k: v for k, (v, _) in probes.items()}
+    probe_failed = [k for k, (v, ok_p) in probes.items() if v is None and not ok_p]
+    if not allow_downgrade and probe_failed:
+        return {"ok": False, "status": "probe_failed", "venv_path": str(venv_path), "current_version": None, "target_version": validated_target or target, "update_available": False, "error": f"unable to determine installed code-mower version for {', '.join(probe_failed)} under --no-downgrade; refusing to risk implicit downgrade"}
 
     def _ver_ok(v: str | None) -> bool:
         return bool(validated_target and v is not None and (_parse_version(v) == _parse_version(validated_target) if allow_downgrade else _parse_version(v) >= _parse_version(validated_target)))
@@ -626,15 +653,15 @@ def check_runner_venv_update(venv_path: Path, *, target: str, allow_downgrade: b
     failing = [v for v in versions.values() if not _ver_ok(v)]
     ahead = {p_str: v for p_str, v in versions.items() if not allow_downgrade and validated_target and v is not None and _parse_version(v) > _parse_version(validated_target)}
     avail = bool(failing)
-    if not avail and ahead:
+    if ahead:
         max_ahead = max(ahead.values(), key=_parse_version)
         return {
             "ok": False,
             "status": "ahead_of_target",
             "venv_path": str(venv_path),
-            "current_version": max_ahead,
+            "current_version": max_ahead if not avail else (None if any(v is None for v in failing) else min((v for v in failing if v is not None), key=_parse_version)),
             "target_version": validated_target or target,
-            "update_available": False,
+            "update_available": avail,
             "version_drift": True,
             "ahead_interpreters": ahead,
             "error": f"runner venv ({max_ahead}) is ahead of target ({validated_target or target}); pass --version {validated_target or target} to pin explicitly or --skip-runner-venv",
@@ -651,8 +678,10 @@ def check_runner_venv_update(venv_path: Path, *, target: str, allow_downgrade: b
 
 def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None = None, target: str | None = "latest", dry_run: bool = False, runners_dir: str | Path | None = None, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None, include_runners: bool = True, allow_downgrade: bool = True) -> dict[str, Any]:
     validated_target, runner = validate_target(target), (subprocess.run if run is None else run)
+    if not allow_downgrade and validated_target is None:
+        raise RunnerError("--no-downgrade requires an explicit --target version (not 'latest')")
     if host is not None:
-        return _run_ssh_json(host, ["code-mower", "runners", "upgrade", "--target", validated_target or "latest", "--json", *(["--dry-run"] if dry_run else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
+        return _run_ssh_json(host, ["code-mower", "runners", "upgrade", "--target", validated_target or "latest", "--json", *(["--dry-run"] if dry_run else []), *(["--no-downgrade"] if not allow_downgrade else [])], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
     raw_discovered = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir)[0] if (include_runners or venv_path is None or base_home is not None or runners_dir is not None) else []
@@ -662,11 +691,7 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
         raise RunnerError(f"{'; '.join(invalid_py)}; fix the runner .env or pass --venv-path explicitly")
     if conflicting_venvs:
         raise RunnerError(f"multiple conflicting runner venv paths discovered ({', '.join(conflicting_venvs)}); pass --venv-path explicitly")
-    venv_ok, py_bin, venv_err = _validate_venv_dir(resolved_venv)
-    if not venv_ok or py_bin is None:
-        raise RunnerError(venv_err or f"invalid runner venv: {resolved_venv}")
-    affected, configured_pys, target_pys = _collect_venv_interpreters(resolved_venv, py_bin, discovered, env_map=env_map, base_home=base_home, include_runners=include_runners, runners_dir=exp_runners_dir)
-    deadline = time.monotonic() + MAX_LOCAL_UPGRADE_SECONDS
+    deadline, pre_key = time.monotonic() + MAX_LOCAL_UPGRADE_SECONDS, None
 
     def _rem_timeout(cap: float) -> float:
         rem = deadline - time.monotonic()
@@ -674,7 +699,71 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
             raise RunnerError(f"runner venv upgrade exceeded overall {int(MAX_LOCAL_UPGRADE_SECONDS)}s timeout budget")
         return min(cap, rem)
 
-    before_versions = {str(p): _probe_python_version(p, run=runner, env=env_map, timeout=_rem_timeout(VERIFY_TIMEOUT)) for p in target_pys}
+    with ExitStack() as lock_stack:
+        if not dry_run and resolved_venv.parent.is_dir() and (resolved_venv.exists() or _venv_lock_path(resolved_venv).exists()):
+            try:
+                pre_key = (lock_stack.enter_context(_venv_upgrade_lock(resolved_venv, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT))), os.path.realpath(str(resolved_venv)))[1]
+            except (file_locks.FileLockError, OSError) as exc:
+                if not (isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}):
+                    raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
+        venv_ok, py_bin, venv_err = _validate_venv_dir(resolved_venv)
+        if not venv_ok or py_bin is None:
+            raise RunnerError(venv_err or f"invalid runner venv: {resolved_venv}")
+        affected, configured_pys, target_pys = _collect_venv_interpreters(resolved_venv, py_bin, discovered, env_map=env_map, base_home=base_home, include_runners=include_runners, runners_dir=exp_runners_dir)
+        if dry_run:
+            return _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
+        lock_roots = sorted({os.path.realpath(str(v)): v for v in (resolved_venv, *(p.parent.parent for p in target_pys))}.items())
+        try:
+            [lock_stack.enter_context(_venv_upgrade_lock(lroot, timeout_seconds=_rem_timeout(UPGRADE_TIMEOUT))) for lkey, lroot in lock_roots if lkey != pre_key]
+        except (file_locks.FileLockError, OSError) as exc:
+            if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS} and (ro := _execute_local_venv_upgrade(resolved_venv, validated_target, True, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)).get("update_available") is not True:
+                if ro.get("ok") is True and ro.get("update_available") is False:
+                    return {**ro, "dry_run": False, "status": "up_to_date", "after_version": ro.get("before_version"), "command": None, "commands": []}
+                if ro.get("ok") is False and ro.get("status") in {"ahead_of_target", "probe_failed"}:
+                    return {**ro, "dry_run": False}
+            raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
+        return _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout)
+
+
+def _venv_lock_path(venv_path: Path) -> Path:
+    real_v = Path(os.path.realpath(str(venv_path)))
+    if not real_v.name:
+        raise OSError(errno.EINVAL, "invalid runner venv path for locking")
+    return real_v.parent / f".{real_v.name}.code-mower-upgrade.lock"
+
+
+@contextmanager
+def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float) -> Iterator[None]:
+    lock_path = _venv_lock_path(venv_path)
+    lock_dir, flags, created = lock_path.parent, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), False
+    if os.name == "nt":
+        with file_locks.exclusive_file_lock(lock_path, timeout_seconds=timeout_seconds):
+            yield
+        return
+    try:
+        fd = os.open(lock_path, flags)
+    except FileNotFoundError:
+        try:
+            fd, created = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o666), True
+        except FileExistsError:
+            fd = os.open(lock_path, flags)
+    with os.fdopen(fd, "r+", encoding="utf-8") as handle:
+        if not stat.S_ISREG((st := os.fstat(handle.fileno())).st_mode):
+            raise OSError(errno.EINVAL, "lock path is not a regular file")
+        if created and st.st_nlink == 1:
+            with suppress(AttributeError, OSError):
+                ds, cur = os.stat(lock_dir), st.st_mode & 0o777
+                os.fchown(handle.fileno(), -1, ds.st_gid) if (ds.st_mode & stat.S_IWGRP and st.st_gid != ds.st_gid) else None
+                want = cur | (0o060 if (ds.st_mode & stat.S_IWGRP) else 0) | (0o006 if (ds.st_mode & stat.S_IWOTH) else 0)
+                os.fchmod(handle.fileno(), want) if want != cur else None
+        with file_locks.exclusive_handle_lock(handle, timeout_seconds=timeout_seconds):
+            yield
+
+
+def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | None, dry_run: bool, allow_downgrade: bool, affected: list[str], target_pys: list[Path], runner: RunFn, env_map: Mapping[str, str], _rem_timeout: Callable[[float], float]) -> dict[str, Any]:
+    before_probes = {str(p): _probe_python_version_checked(p, run=runner, env=env_map, timeout=_rem_timeout(VERIFY_TIMEOUT), venv_path=resolved_venv) for p in target_pys}
+    before_versions = {k: v for k, (v, _) in before_probes.items()}
+    probe_failed = [k for k, (v, ok_p) in before_probes.items() if v is None and not ok_p]
     non_null_before = [v for v in before_versions.values() if v is not None]
     before_version = min(non_null_before, key=_parse_version) if (len(non_null_before) == len(target_pys) and non_null_before) else None
     spec = f"{PACKAGE_NAME}=={validated_target}" if validated_target else PACKAGE_NAME
@@ -689,9 +778,15 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
     ahead_before = {p_str: v for p_str, v in before_versions.items() if not allow_downgrade and validated_target and v is not None and _parse_version(v) > _parse_version(validated_target)}
     cmds = [_cmd_for_py(p) for p in (need_upgrade or target_pys)]
     base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "upgrade", "host": "local", "venv_path": str(resolved_venv), "target": validated_target or "latest", "dry_run": dry_run, "before_version": before_version, "after_version": None, "command": cmds[0], "commands": cmds, "affected_runners": affected}
+    if not allow_downgrade and probe_failed:
+        return {**base, "ok": False, "status": "probe_failed", "command": None, "commands": [], "error": f"unable to determine installed code-mower version for {', '.join(probe_failed)} under --no-downgrade; refusing to risk implicit downgrade"}
     already_satisfied = bool(validated_target and not need_upgrade)
     if dry_run:
-        return {**base, "ok": True, "status": "dry_run", **({"version_drift": True, "ahead_interpreters": ahead_before} if ahead_before else {})}
+        if not allow_downgrade and ahead_before:
+            max_ahead = max(ahead_before.values(), key=_parse_version)
+            err = f"runner venv ({max_ahead}) is ahead of target ({validated_target}); refusing implicit downgrade — pass --version {validated_target} to pin explicitly or --skip-runner-venv" if already_satisfied else f"runner venv still has interpreter(s) ahead of target ({validated_target}): {max_ahead}; apply would upgrade behind interpreter(s) and still report ahead_of_target — pass --version {validated_target} to pin explicitly or --skip-runner-venv"
+            return {**base, "ok": False, "status": "ahead_of_target", "after_version": max_ahead if already_satisfied else None, "command": None if already_satisfied else cmds[0], "commands": [] if already_satisfied else cmds, "update_available": not already_satisfied, "version_drift": True, "ahead_interpreters": ahead_before, "error": err}
+        return {**base, "ok": True, "status": "dry_run", "command": None if already_satisfied else cmds[0], "commands": [] if already_satisfied else cmds, "update_available": not already_satisfied}
     if already_satisfied:
         if ahead_before:
             max_ahead = max(ahead_before.values(), key=_parse_version)
@@ -876,12 +971,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="code-mower runners", description="Inspect, upgrade, and onboard self-hosted audit runners.")
     sub = parser.add_subparsers(dest="command", required=True)
     p_s, p_u, p_a = sub.add_parser("status"), sub.add_parser("upgrade"), sub.add_parser("add")
-    for p, specs in ((p_s, ()), (p_u, (("--target", {"default": "latest"}), ("--dry-run", {"action": "store_true"}))), (p_a, (("--repo", {"required": True}), ("--name", {"required": True}), ("--labels", {"default": None, "help": "Comma-separated runner labels (default: derived from target host OS/arch plus self-hosted,code-mower-audit)"}), ("--enabled-var", {"default": DEFAULT_ENABLED_VAR, "help": "Repository Actions variable name to enable after runner onboarding"}), ("--replace", {"action": "store_true", "help": "Pass --replace to config.sh to replace an existing server-side runner name from an unconfigured directory"}), ("--dry-run", {"action": "store_true"})))):
+    for p, specs in ((p_s, ()), (p_u, (("--target", {"default": "latest"}), ("--dry-run", {"action": "store_true"}), ("--no-downgrade", {"action": "store_true"}))), (p_a, (("--repo", {"required": True}), ("--name", {"required": True}), ("--labels", {"default": None, "help": "Comma-separated runner labels (default: derived from target host OS/arch plus self-hosted,code-mower-audit)"}), ("--enabled-var", {"default": DEFAULT_ENABLED_VAR, "help": "Repository Actions variable name to enable after runner onboarding"}), ("--replace", {"action": "store_true", "help": "Pass --replace to config.sh to replace an existing server-side runner name from an unconfigured directory"}), ("--dry-run", {"action": "store_true"})))):
         for flag, kw in (("--host", {}), ("--runners-dir", {}), ("--venv-path", {}), ("--json", {"action": "store_true"}), *specs):
             p.add_argument(flag, **kw)
     args = parser.parse_args(argv)
     try:
-        report = run_runners_status(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path) if args.command == "status" else (upgrade_runner_venv(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, target=args.target, dry_run=args.dry_run) if args.command == "upgrade" else run_runners_add(repo=args.repo, name=args.name, labels=args.labels, enabled_var=args.enabled_var, host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, replace=args.replace, dry_run=args.dry_run))
+        report = run_runners_status(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path) if args.command == "status" else (upgrade_runner_venv(host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, target=args.target, dry_run=args.dry_run, allow_downgrade=not args.no_downgrade) if args.command == "upgrade" else run_runners_add(repo=args.repo, name=args.name, labels=args.labels, enabled_var=args.enabled_var, host=args.host, runners_dir=args.runners_dir, venv_path=args.venv_path, replace=args.replace, dry_run=args.dry_run))
     except (RunnerError, ValueError) as exc:
         print(json.dumps({"schema_version": SCHEMA_VERSION, "action": args.command, "ok": False, "status": "error", "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
         return 1
