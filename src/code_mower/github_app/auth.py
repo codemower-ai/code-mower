@@ -669,13 +669,11 @@ class InstallationTokenProvider:
 
     @property
     def is_halted(self) -> bool:
-        with self._lock:
-            return self._halted
+        return self._halted
 
     @property
     def owner_action(self) -> OwnerActionDiagnostic | None:
-        with self._lock:
-            return self._owner_action
+        return self._owner_action
 
     @property
     def token_refresh_count(self) -> int:
@@ -696,7 +694,6 @@ class InstallationTokenProvider:
         owner_action: str,
     ) -> OwnerActionDiagnostic:
         self._cached = None
-        self._halted = True
         if self._owner_action is None:
             self._owner_action = _build_owner_action_diagnostic(
                 reason=reason,
@@ -707,6 +704,7 @@ class InstallationTokenProvider:
                 owner_action=owner_action,
                 now_ts=self._clock(),
             )
+        self._halted = True
         return self._owner_action
 
     def record_auth_failure(

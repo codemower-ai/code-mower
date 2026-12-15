@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 import urllib.error
-from collections.abc import Callable, Mapping
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
@@ -179,6 +181,164 @@ class InlineTaskDispatcher:
             http_status=None,
             result=result,
         )
+
+
+DEFAULT_MAX_QUEUE_SIZE = 256
+DEFAULT_MAX_WORKERS = 4
+
+
+class QueuedTaskDispatcher:
+    """Bounded in-process coalescing worker queue for non-blocking webhook acks."""
+
+    def __init__(
+        self,
+        handler: Callable[[ReconciliationTask], Any],
+        *,
+        max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
+        max_workers: int = DEFAULT_MAX_WORKERS,
+        inline_sources: Iterable[str] = (),
+        on_result: Callable[[ReconciliationTask, Any], None] | None = None,
+        on_error: Callable[[ReconciliationTask, Exception], None] | None = None,
+        forget_delivery: Callable[[str], None] | None = None,
+        is_result_incomplete: Callable[[Any], bool] | None = None,
+    ) -> None:
+        if type(max_queue_size) is not int or max_queue_size < 1:
+            raise ValueError(f"max_queue_size must be a positive integer: {max_queue_size!r}")
+        if type(max_workers) is not int or max_workers < 1:
+            raise ValueError(f"max_workers must be a positive integer: {max_workers!r}")
+        self._handler, self._max_queue_size = handler, max_queue_size
+        self._inline_sources = frozenset(str(s).strip() for s in inline_sources if str(s).strip())
+        self._on_result, self._on_error = on_result, on_error
+        self._forget_delivery, self._is_result_incomplete = forget_delivery, is_result_incomplete
+        self._cond = threading.Condition()
+        self._pending: OrderedDict[tuple[str, int | None, str], ReconciliationTask] = OrderedDict()
+        self._pending_deliveries: dict[tuple[str, int | None, str], set[str]] = {}
+        self._active_keys: set[tuple[str, int | None, str]] = set()
+        self._max_tracked_deliveries, self._tracked_delivery_count = max(16, max_queue_size * 4), 0
+        self._in_flight, self._closed = 0, False
+        self._workers = tuple(threading.Thread(target=self._worker_loop, name=f"github-app-worker-{i + 1}", daemon=True) for i in range(max_workers))
+        for worker in self._workers:
+            worker.start()
+
+    @staticmethod
+    def _coalesce_key(task: ReconciliationTask) -> tuple[str, int | None, str]:
+        return (task.repo, task.pr_number, "") if task.pr_number is not None else (task.repo, None, task.head_sha or "")
+
+    @property
+    def pending_count(self) -> int:
+        with self._cond:
+            return len(self._pending)
+
+    def _forget_deliveries(self, delivery_ids: Iterable[str]) -> None:
+        if self._forget_delivery is None:
+            return
+        for did in delivery_ids:
+            try:
+                self._forget_delivery(did)
+            except Exception:
+                pass
+
+    def dispatch(self, task: ReconciliationTask) -> DispatchReceipt:
+        if task.source in self._inline_sources:
+            with self._cond:
+                if self._closed:
+                    raise TaskDispatchError("queued task dispatcher is closed")
+                self._in_flight += 1
+            try:
+                return DispatchReceipt(accepted=True, mode="inline", task_id=task.task_id, result=self._handler(task))
+            finally:
+                with self._cond:
+                    self._in_flight -= 1
+                    self._cond.notify_all()
+        key = self._coalesce_key(task)
+        with self._cond:
+            if self._closed:
+                raise TaskDispatchError("queued task dispatcher is closed")
+            if key not in self._pending and len(self._pending) >= self._max_queue_size:
+                return DispatchReceipt(accepted=False, mode="queued", task_id=task.task_id)
+            if task.delivery_id:
+                dids = self._pending_deliveries.get(key)
+                if dids is None or task.delivery_id not in dids:
+                    if self._tracked_delivery_count >= self._max_tracked_deliveries:
+                        return DispatchReceipt(accepted=False, mode="queued", task_id=task.task_id)
+                    self._pending_deliveries.setdefault(key, set()).add(task.delivery_id)
+                    self._tracked_delivery_count += 1
+            self._pending[key] = task
+            self._cond.notify_all()
+        return DispatchReceipt(accepted=True, mode="queued", task_id=task.task_id)
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        with self._cond:
+            while self._pending or self._in_flight > 0:
+                if deadline is not None and (rem := deadline - time.monotonic()) <= 0:
+                    return False
+                self._cond.wait(timeout=None if deadline is None else rem)
+            return True
+
+    def close(self, *, timeout: float = 5.0, drain: bool = False) -> None:
+        dropped: list[str] = []
+        with self._cond:
+            self._closed = True
+            if not drain:
+                self._pending.clear()
+                for dids in self._pending_deliveries.values():
+                    dropped.extend(dids)
+                self._pending_deliveries.clear()
+                self._tracked_delivery_count = 0
+            self._cond.notify_all()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        for worker in self._workers:
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self._cond:
+            self._pending.clear()
+            for dids in self._pending_deliveries.values():
+                dropped.extend(dids)
+            self._pending_deliveries.clear()
+            self._tracked_delivery_count = 0
+        self._forget_deliveries(dropped)
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                while (next_key := next((k for k in self._pending if k not in self._active_keys), None)) is None:
+                    if self._closed and not self._pending:
+                        return
+                    self._cond.wait()
+                task = self._pending.pop(next_key)
+                popped_dids = self._pending_deliveries.pop(next_key, ())
+                self._tracked_delivery_count = max(0, self._tracked_delivery_count - len(popped_dids))
+                deliveries = tuple(sorted(popped_dids))
+                self._active_keys.add(next_key)
+                self._in_flight += 1
+            try:
+                result = self._handler(task)
+            except Exception as exc:
+                self._forget_deliveries(deliveries)
+                if self._on_error is not None:
+                    try:
+                        self._on_error(task, exc)
+                    except Exception:
+                        pass
+            else:
+                incomplete = False
+                if self._is_result_incomplete is not None:
+                    try:
+                        incomplete = bool(self._is_result_incomplete(result))
+                    except Exception:
+                        incomplete = True
+                if incomplete:
+                    self._forget_deliveries(deliveries)
+                if self._on_result is not None:
+                    try:
+                        self._on_result(task, result)
+                    except Exception:
+                        pass
+            finally:
+                with self._cond:
+                    self._active_keys.discard(next_key)
+                    self._in_flight -= 1
+                    self._cond.notify_all()
 
 
 class HttpCallbackTaskDispatcher:

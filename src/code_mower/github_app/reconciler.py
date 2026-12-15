@@ -113,15 +113,21 @@ DEFAULT_PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
 )
 DEFAULT_GATE_OVERRIDE_LABEL = "gate:override"
 _OWNER_HOLD_LABELS: frozenset[str] = frozenset({"needs-owner", "owner-sitting"})
+_GATE_STATUS_CHECK_RE = re.compile(r"^(?:[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s*/\s*)?publish code mower gate status$")
+_PR_OPS_CHECK_RE = re.compile(r"^(?:[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s*/\s*)?reconcile code mower pr ops$")
+_THIN_GATE_WORKFLOW_RE = re.compile(r"^\.github/workflows/code-mower\.ya?ml$")
+_PR_OPS_WORKFLOW_RE = re.compile(r"^\.github/workflows/code-mower-pr-ops\.ya?ml$")
 _INTERNAL_HOUSEKEEPING_CHECK_RE = re.compile(
     r"^(?:(?:codex|claude|devin|cursor|gitar|gemini|antigravity|grok|hermes|muse|aider|coderabbit)-(?:clear-stale|audit-labeler)"
     r"|clear-stale(?:-on-push)?|audit-label(?:-cleanup|er)?|gate-health|code-mower-gate-health(?:\s*/\s*health)?"
     r"|antigravity-shadow(?:-audit)?|prepare shadow audit|shadow audit \(antigravity\)"
-    # code-mower-agent-pr-labeler.yml names its job "label"; unverified passing "label" checks fail closed per test_github_app housekeeping invariant, while verified non-housekeeping workflows pass.
-    r"|(?:code-mower-)?agent-pr-labeler(?:\s*/\s*label)?|code mower agent pr labeler(?:\s*/\s*label)?|label|publish code mower gate status)$"
+    # code-mower-agent-pr-labeler.yml names its job "label" and thin gate callers name their resolver "resolve"; unverified passing checks fail closed while verified non-housekeeping workflows pass.
+    r"|(?:code-mower-)?agent-pr-labeler(?:\s*/\s*label)?|code mower agent pr labeler(?:\s*/\s*label)?|label|resolve"
+    r"|(?:[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s*/\s*)?publish code mower gate status"
+    r"|(?:[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s*/\s*)?reconcile code mower pr ops)$"
 )
 _INTERNAL_HOUSEKEEPING_WORKFLOW_RE = re.compile(
-    r"^\.github/workflows/(?:(?:[a-z0-9-]+-)?(?:clear-stale|audit-labeler|audit-label-cleanup)|code-mower-(?:gate(?:-health)?|agent-pr-labeler)|agent-pr-labeler|antigravity-shadow-audit)\.ya?ml$"
+    r"^\.github/workflows/(?:(?:[a-z0-9-]+-)?(?:clear-stale|audit-labeler|audit-label-cleanup)|code-mower(?:-(?:gate(?:-health)?|agent-pr-labeler|pr-ops))?|agent-pr-labeler|antigravity-shadow-audit)\.ya?ml$"
 )
 _PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE = re.compile(r"^\.github/workflows/(?:code-mower-)?agent-pr-labeler\.ya?ml$")
 _ACTIONS_RUN_URL_RE = re.compile(
@@ -154,7 +160,14 @@ def _is_internal_code_mower_check(
         return False
     if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(lowered) is None or verified_workflow_path is None:
         return False
-    return _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(verified_workflow_path.strip().lower()) is not None
+    wf_lower = verified_workflow_path.strip().lower()
+    if lowered == "resolve" or _GATE_STATUS_CHECK_RE.fullmatch(lowered) is not None:
+        return wf_lower in {".github/workflows/code-mower.yml", ".github/workflows/code-mower.yaml", ".github/workflows/code-mower-gate.yml", ".github/workflows/code-mower-gate.yaml"}
+    if _PR_OPS_WORKFLOW_RE.fullmatch(wf_lower) is not None:
+        return _PR_OPS_CHECK_RE.fullmatch(lowered) is not None
+    if _THIN_GATE_WORKFLOW_RE.fullmatch(wf_lower) is not None or _PR_OPS_CHECK_RE.fullmatch(lowered) is not None:
+        return False
+    return _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_lower) is not None
 RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
     {
         "human",
@@ -1170,6 +1183,13 @@ def _has_owner_changes_requested(
     return any(st == "CHANGES_REQUESTED" for _k, st in latest.values())
 
 
+def _has_recognized_agent_builder_provenance(labels: Sequence[str]) -> bool:
+    """Return True iff labels carry only recognized non-human agent builder provenance."""
+    raw = [str(lbl).strip() for lbl in labels if str(lbl).strip().lower().startswith("builder:")]
+    parsed = {_normalize_audit_lane(lbl.split(":", 1)[1].strip()) for lbl in raw}
+    return bool(raw) and all(n in RECOGNIZED_BUILDER_LANES and n != "human" for n in parsed)
+
+
 def has_exact_head_owner_gate_override(
     timeline_events: Sequence[Mapping[str, Any]],
     *,
@@ -1178,16 +1198,16 @@ def has_exact_head_owner_gate_override(
     owner_logins: Sequence[str] | frozenset[str],
     override_label: str = DEFAULT_GATE_OVERRIDE_LABEL,
     pr_author: str | None = None,
+    repo: str | None = None,
 ) -> bool:
-    """Return True iff a configured non-author owner applied ``override_label`` strictly for exact ``head_sha``."""
+    """Return True iff a configured owner applied ``override_label`` strictly for exact ``head_sha``."""
     target_sha = str(head_sha or "").strip().lower()
     target_label = str(override_label or "").strip().lower()
     author_lower = str(pr_author or "").strip().lower()
-    owners_lower = frozenset(
-        str(u).strip().lower()
-        for u in owner_logins
-        if str(u).strip() and (not author_lower or str(u).strip().lower() != author_lower)
-    )
+    raw_owners = frozenset(str(u).strip().lower() for u in owner_logins if str(u).strip())
+    repo_owner = str(repo or "").strip().split("/", 1)[0].lower() if "/" in str(repo or "") else ""
+    allow_solo_self = len(raw_owners) == 1 and bool(repo_owner) and next(iter(raw_owners)) == repo_owner and _has_recognized_agent_builder_provenance(labels)
+    owners_lower = raw_owners if allow_solo_self else frozenset(u for u in raw_owners if not author_lower or u != author_lower)
     if not target_sha or not target_label or not owners_lower:
         return False
     if not any(str(lbl).strip().lower() == target_label for lbl in labels):
@@ -1490,12 +1510,7 @@ def _evaluate_metadata_gate_core(
             is_verified_non_hk = False
             if slug_l == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None:
                 if run_id is not None and run_id in snapshot.verified_housekeeping_passing_workflows:
-                    expected_hk_suite = snapshot.verified_housekeeping_passing_workflows[run_id]
-                    is_verified_hk_passing = (
-                        expected_hk_suite is None
-                        or run_suite_id is None
-                        or run_suite_id == expected_hk_suite
-                    )
+                    is_verified_hk_passing = True
                 elif run_id is not None and run_id in snapshot.verified_non_housekeeping_workflows:
                     expected_non_hk_suite = snapshot.verified_non_housekeeping_workflows[run_id]
                     is_verified_non_hk = (
@@ -1556,7 +1571,8 @@ def _evaluate_metadata_gate_core(
         trusted_audit_creators=trusted_audit_creators,
     )
     p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
-    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane)
+    repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
+    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner)
     blocked_labels = sorted(
         label for label in label_set if label.endswith(("-audit-blocked", "-review-blocked"))
         and _normalize_audit_product_lane(label.removesuffix("-audit-blocked").removesuffix("-review-blocked")) not in decision_waived_lanes
@@ -2403,6 +2419,7 @@ class Reconciler:
                             owner_logins=peer_snapshot.owner_logins,
                             override_label=self._gate_override_label,
                             pr_author=peer_snapshot.author,
+                            repo=peer_snapshot.repo,
                         )
                 except _FATAL_AUTH_ERRORS:
                     raise
@@ -2461,6 +2478,18 @@ class Reconciler:
     @property
     def coordinator(self) -> EvaluationCoordinator:
         return self._coordinator
+
+    @property
+    def dispatcher(self) -> TaskDispatcher:
+        return self._dispatcher
+
+    def invalidate_poll_freshness(self, repo: str, pr_number: int | None = None) -> None:
+        slug = normalize_repo_slug(repo)
+        with self._checkpoint_lock:
+            keys = (f"{slug}#{pr_number}",) if pr_number is not None else tuple(k for k in self._pr_poll_freshness if k.startswith(f"{slug}#"))
+            for key in keys:
+                if (prev := self._pr_poll_freshness.get(key)) is not None:
+                    self._pr_poll_freshness[key] = (prev[0], prev[1], "error", prev[3])
 
     @property
     def trusted_audit_app_slugs(self) -> tuple[str, ...]:
@@ -2602,6 +2631,7 @@ class Reconciler:
         except BaseException:
             # Do not permanently suppress a failed or rejected webhook delivery so retries succeed.
             self._deduplicator.forget(event.delivery_id)
+            self.invalidate_poll_freshness(event.repo_full_name, event.pr_number)
             raise
 
         # Surface incomplete or halted inline reconciliations instead of swallowing them
@@ -2811,7 +2841,12 @@ class Reconciler:
         verified_check_workflows: dict[tuple[int, int], str] = {}
         verified_housekeeping_passing_workflows: dict[int, int | None] = {}
         verified_non_housekeeping_workflows: dict[int, int | None] = {}
-        base_branch = str(base_obj.get("ref") or "").strip()
+        base_branch, pr_created_at = str(base_obj.get("ref") or "").strip(), str(pr_payload.get("created_at") or "").strip()
+        pr_head_ref = str(head_obj.get("ref") or "").strip()
+        pr_head_repo = head_obj.get("repo")
+        pr_head_repo_ok = isinstance(pr_head_repo, Mapping) and pr_head_repo.get("id") == repo_id
+        commit_pulls_cache: list[Sequence[Mapping[str, Any]] | None] = []
+        hk_timeline_cache: list[Sequence[Mapping[str, Any]] | None] = []
         if self._client.actions_read_enabled and repo_id is not None:
             hk_run_ids: list[int] = []
             seen_hk_ids: set[int] = set()
@@ -2935,17 +2970,30 @@ class Reconciler:
                         and br.get("id") == repo_id
                     )
 
-                source_ok = (
-                    isinstance(wf_prs, list)
-                    and bool(wf_prs)
-                    and all(_prt_base_ok(entry) for entry in wf_prs)
-                    and any(
-                        entry.get("number") == pr_number
-                        and isinstance(entry.get("head"), Mapping)
-                        and str(entry["head"].get("sha") or "").strip().lower() == head_sha
-                        for entry in wf_prs
+                wf_head_branch, wf_head_repo = str(wf.get("head_branch") or "").strip(), wf.get("head_repository")
+                empty_prt_meta_ok = wf_event == "pull_request_target" and isinstance(wf_prs, list) and not wf_prs and pr_head_repo_ok and bool(pr_head_ref) and wf_head_branch == pr_head_ref and isinstance(wf_head_repo, Mapping) and wf_head_repo.get("id") == repo_id
+                if empty_prt_meta_ok:
+                    if not commit_pulls_cache:
+                        http_lookups += int(can_pull := self._has_housekeeping_lookup_headroom(http_lookups, initial_remaining=initial_remaining))
+                        commit_pulls_cache.append(policy_parity._safe_api(self._client.list_pulls_for_commit, slug, head_sha) if can_pull else None)
+                    if commit_pulls_cache[0] and not hk_timeline_cache:
+                        http_lookups += int(can_tl := self._has_housekeeping_lookup_headroom(http_lookups, initial_remaining=initial_remaining))
+                        hk_timeline_cache.append(policy_parity._safe_api(self._client.list_issue_timeline, slug, pr_number) if can_tl else None)
+                    hk_bc = "__unknown__" if (not hk_timeline_cache or hk_timeline_cache[0] is None) else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])
+                    ep = commit_pulls_cache[0]
+                    source_ok = isinstance(ep, list) and len(ep) == 1 and _prt_base_ok(ep[0]) and ep[0].get("number") == pr_number and isinstance(ep[0].get("head"), Mapping) and str(ep[0]["head"].get("sha") or "").strip().lower() == head_sha and policy_parity._wf_not_before_pr(wf.get("created_at"), pr_created_at) and policy_parity._after_base_change({"created_at": str(wf.get("created_at") or "")}, hk_bc)
+                else:
+                    source_ok = (
+                        isinstance(wf_prs, list)
+                        and bool(wf_prs)
+                        and all(_prt_base_ok(entry) for entry in wf_prs)
+                        and any(
+                            entry.get("number") == pr_number
+                            and isinstance(entry.get("head"), Mapping)
+                            and str(entry["head"].get("sha") or "").strip().lower() == head_sha
+                            for entry in wf_prs
+                        )
                     )
-                )
                 if source_ok:
                     verified_check_workflows[(rid, wf_suite_id)] = wf_path
 
@@ -2955,12 +3003,27 @@ class Reconciler:
         eff_auth = self._decision_authorities if self._decision_authorities_override else (policy_parity.merge_decision_authorities(policy_parity.cm_decisions.decision_authorities_from_env(raw_ov)) if (raw_ov := os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip()) else policy_parity.merge_decision_authorities(repo_policy.decision_authorities if repo_policy is not None else (), self._decision_authorities, eff_owners))
         base_touched, hist_wf_runs = (None if (changed_files is None or changed_files_incomplete) else frozenset(p.strip().lower() for e in changed_files for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if p.strip())), {}
 
+        hist_commit_pulls, hist_lookups = {}, [0]
+
         def _verify_hist_hk(run_obj: Mapping[str, Any], target_sha: str, touched: frozenset[str] | None) -> tuple[str | None, bool, bool]:
             if repo_id is None or (rid := _extract_actions_run_id(run_obj, slug)) is None:
                 return None, False, False
             sid = run_obj["check_suite"].get("id") if isinstance(run_obj.get("check_suite"), Mapping) else None
             wf = publication_runs[rid] if rid in publication_runs else (hist_wf_runs[rid] if rid in hist_wf_runs else (hist_wf_runs.setdefault(rid, self._fetch_cached_workflow_run(slug, rid, publication_runs)) if len(hist_wf_runs) < 48 else None))
-            return (None, False, False) if (wf is None or wf.get("id") != rid) else policy_parity.classify_housekeeping_workflow(wf, slug=slug, repo_id=repo_id, pr_number=pr_number, target_sha=target_sha, default_branch=default_branch, base_branch=base_branch, run_suite_id=sid if type(sid) is int and sid > 0 else None, touched_paths=touched, hk_wf_re=_INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE)
+            if wf is None or wf.get("id") != rid:
+                return None, False, False
+            is_empty_prt = str(wf.get("event") or "").strip().lower() == "pull_request_target" and isinstance(wf.get("pull_requests"), list) and not wf.get("pull_requests")
+            if is_empty_prt and target_sha not in hist_commit_pulls:
+                can_pull = self._has_housekeeping_lookup_headroom(hist_lookups[0], initial_remaining=None)
+                hist_lookups[0] += int(can_pull)
+                hist_commit_pulls[target_sha] = policy_parity._safe_api(self._client.list_pulls_for_commit, slug, target_sha) if can_pull else None
+            cp = hist_commit_pulls.get(target_sha) if is_empty_prt else None
+            if is_empty_prt and cp and not hk_timeline_cache:
+                can_tl = self._has_housekeeping_lookup_headroom(hist_lookups[0], initial_remaining=None)
+                hist_lookups[0] += int(can_tl)
+                hk_timeline_cache.append(policy_parity._safe_api(self._client.list_issue_timeline, slug, pr_number) if can_tl else None)
+            hk_bc = ("__unknown__" if (not hk_timeline_cache or hk_timeline_cache[0] is None) else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])) if is_empty_prt else ""
+            return policy_parity.classify_housekeeping_workflow(wf, slug=slug, repo_id=repo_id, pr_number=pr_number, target_sha=target_sha, default_branch=default_branch, base_branch=base_branch, run_suite_id=sid if type(sid) is int and sid > 0 else None, touched_paths=touched, hk_wf_re=_INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref=pr_head_ref if pr_head_repo_ok else "", commit_pulls=cp, latest_base_change_at=hk_bc, pr_created_at=pr_created_at)
 
         pr_author = str((pr_payload.get("user") or {}).get("login") or "")
         owner_approved = False
@@ -2980,7 +3043,7 @@ class Reconciler:
                 invalid_gate_override_reason = "gate_override_owner_unconfigured"
             else:
                 timeline = self._client.list_issue_timeline(slug, pr_number)
-                if has_exact_head_owner_gate_override(timeline, labels=labels, head_sha=head_sha, owner_logins=eff_owners, override_label=self._gate_override_label, pr_author=pr_author):
+                if has_exact_head_owner_gate_override(timeline, labels=labels, head_sha=head_sha, owner_logins=eff_owners, override_label=self._gate_override_label, pr_author=pr_author, repo=slug):
                     if not owner_changes_requested:
                         owner_approved = True
                 else:
@@ -3190,6 +3253,7 @@ class Reconciler:
                                 owner_logins=snapshot.owner_logins,
                                 override_label=self._gate_override_label,
                                 pr_author=snapshot.author,
+                                repo=snapshot.repo,
                             )
                     except _FATAL_AUTH_ERRORS:
                         raise
