@@ -500,8 +500,9 @@ class RunnersTests(unittest.TestCase):
             runners.upgrade_runner_venv(host="ops@mac-mini.local", target="2.0.0", dry_run=True, run=ssh_run)
             runners.upgrade_runner_venv(host="ops@mac-mini.local", target="2.0.0", dry_run=True, no_cache_dir=False, run=ssh_run)
             self.assertEqual(("--no-cache-dir" in ssh_cmds[0], "--allow-cache" in ssh_cmds[0], "--allow-cache" in ssh_cmds[1], "--no-cache-dir" in ssh_cmds[1]), (True, False, True, False))
-            with self.assertRaisesRegex(runners.RunnerError, "does not support --no-cache-dir"):
-                runners.upgrade_runner_venv(host="ops@mac-mini.local", target="2.0.0", dry_run=True, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, "", "error: unrecognized arguments: --no-cache-dir\n"))
+            for flag, no_c in (("--no-cache-dir", True), ("--allow-cache", False)):
+                with self.assertRaisesRegex(runners.RunnerError, f"does not support {flag}"):
+                    runners.upgrade_runner_venv(host="ops@mac-mini.local", target="2.0.0", dry_run=True, no_cache_dir=no_c, run=lambda argv, _f=flag, **_kw: subprocess.CompletedProcess(argv, 2, "", f"error: unrecognized arguments: {_f}\n"))
             for extra_flags, expect_no_cache in (((), True), (("--no-cache-dir",), True), (("--allow-cache",), False), (("--allow-cache", "--no-cache-dir"), True)):
                 with mock.patch.object(runners.subprocess, "run", side_effect=fake_probe), redirect_stdout(out := io.StringIO()), redirect_stderr(io.StringIO()):
                     self.assertEqual(runners.main(["upgrade", "--venv-path", str(venv), "--target", "2.0.0", "--dry-run", *extra_flags, "--json"]), 0)
@@ -592,34 +593,37 @@ class RunnersTests(unittest.TestCase):
             exp_r_path = os.pathsep.join(dict.fromkeys(os.path.realpath(p) for p in (str(runner_bin), "/usr/bin", "/bin")))
             self.assertEqual((svc_rep["ok"], svc_rep["env_source"], svc_rep["checks"][0]["runners"], svc_claude["env"]["PATH"], "CLAUDE_CODE_OAUTH_TOKEN" in svc_claude["env"], svc_codex["env"]["PATH"], svc_codex["env"].get("OPENAI_API_KEY"), "[svc-r1]" in runners.render_runners_text(svc_rep)), (True, "runner_env", ["svc-r1"], exp_r_path, False, exp_r_path, "runner-svc-openai-val", True))
             (svc_r1 / ".path").unlink()
-            # Systemd Environment= takes precedence over EnvironmentFile= regardless of unit line order
+            # Systemd EnvironmentFile= overrides Environment= per systemd.exec(5); .d/*.conf drop-ins and conflicting runner envs fail closed
             (sd_dir := home / ".config/systemd/user").mkdir(parents=True, exist_ok=True)
-            (sd_ef := home / "runner-sd.env").write_text("OPENAI_API_KEY=from-env-file\n", encoding="utf-8")
-            os.chmod(sd_ef, 0o600)
-            (sd_dir / "actions.runner.svc-r1.service").write_text(f'[Service]\nWorkingDirectory={svc_r1}\nEnvironment="PATH={sd_bin}:/usr/bin:/bin" OPENAI_API_KEY=sd-unit-val\nEnvironmentFile={sd_ef}\n', encoding="utf-8")
-            (svc_r1 / ".env").write_text(f"USER=runner\nLOGNAME=runner\nSHELL=/bin/bash\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\n", encoding="utf-8")
-            os.chmod(svc_r1 / ".env", 0o600)
+            (sd_ef := home / "runner-sd.env").write_text("OPENAI_API_KEY=from-env-file\n", encoding="utf-8"); os.chmod(sd_ef, 0o600)  # noqa: E702
+            (sd_unit := sd_dir / "actions.runner.svc-r1.service").write_text(f'[Service]\nWorkingDirectory={svc_r1}\nEnvironmentFile={sd_ef}\nEnvironment="PATH={sd_bin}:/usr/bin:/bin" OPENAI_API_KEY=sd-unit-val\n', encoding="utf-8")
+            (svc_r1 / ".env").write_text(f"USER=runner\nLOGNAME=runner\nSHELL=/bin/bash\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\n", encoding="utf-8"); os.chmod(svc_r1 / ".env", 0o600)  # noqa: E702
             svc_calls.clear()
             sd_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="codex", run=_svc_run)
             sd_codex = next(c for c in svc_calls if c["argv"][:2] == ["codex", "exec"])
             exp_sd_path = os.pathsep.join(dict.fromkeys(os.path.realpath(p) for p in (str(sd_bin), "/usr/bin", "/bin")))
-            self.assertEqual((sd_rep["ok"], sd_codex["env"]["PATH"], sd_codex["env"].get("OPENAI_API_KEY")), (True, exp_sd_path, "sd-unit-val"))
-            (sd_dir / "actions.runner.svc-r1.service").unlink()
-            # Unsafe PATH (world-writable dir) and unsafe (group-writable) runner .env fail closed AND never execute untrusted interpreters
+            self.assertEqual((sd_rep["ok"], sd_codex["env"]["PATH"], sd_codex["env"].get("OPENAI_API_KEY")), (True, exp_sd_path, "from-env-file"))
+            (sd_dropin := Path(f"{sd_unit}.d")).mkdir(); (sd_dropin / "override.conf").write_text("[Service]\nEnvironment=OPENAI_API_KEY=dropin\n", encoding="utf-8")  # noqa: E702
+            dropin_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="codex", run=_svc_run)
+            self.assertEqual((dropin_rep["ok"], dropin_rep["checks"][0]["status"], "drop-in overrides" in dropin_rep["checks"][0]["detail"]), (False, "error", True))
+            (sd_dropin / "override.conf").unlink(); sd_dropin.rmdir(); sd_unit.unlink()  # noqa: E702
+            (svc_r2 := home / "code-mower-audit-runners/svc-r2").mkdir(parents=True)
+            (svc_r2 / ".runner").write_text(json.dumps({"agentName": "svc-r2"}), encoding="utf-8")
+            (svc_r2 / ".env").write_text(f"USER=runner\nLOGNAME=runner\nSHELL=/bin/bash\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nOPENAI_API_KEY=other-runner-val\n", encoding="utf-8"); os.chmod(svc_r2 / ".env", 0o600)  # noqa: E702
+            conflict_rep = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="codex", run=_svc_run)
+            self.assertEqual((conflict_rep["ok"], conflict_rep["checks"][0]["status"], "conflicting runner service environments" in conflict_rep["checks"][0]["detail"]), (False, "error", True))
+            (svc_r2 / ".runner").unlink(); (svc_r2 / ".env").unlink()  # noqa: E702
             if os.name == "posix":
-                (svc_r1 / ".env").write_text(f"PATH={world_bin}:/usr/bin:/bin\n", encoding="utf-8")
-                os.chmod(svc_r1 / ".env", 0o600)
+                (svc_r1 / ".env").write_text(f"PATH={world_bin}:/usr/bin:/bin\n", encoding="utf-8"); os.chmod(svc_r1 / ".env", 0o600)  # noqa: E702
                 bad_path = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="claude", run=_svc_run)
                 self.assertEqual((bad_path["ok"], bad_path["checks"][0]["status"], "unsafe PATH" in bad_path["checks"][0]["detail"]), (False, "error", True))
                 untrusted_venv = _make_venv(home, "untrusted-venv")
-                (svc_r1 / ".env").write_text(f"CODE_MOWER_PYTHON={untrusted_venv / 'bin/python'}\n", encoding="utf-8")
-                os.chmod(svc_r1 / ".env", 0o660)
+                (svc_r1 / ".env").write_text(f"CODE_MOWER_PYTHON={untrusted_venv / 'bin/python'}\n", encoding="utf-8"); os.chmod(svc_r1 / ".env", 0o660)  # noqa: E702
                 svc_calls.clear()
                 bad_svc = runners.run_runners_smoke(home=home, env=ssh_shell_env, providers="claude", run=_svc_run)
                 self.assertEqual((bad_svc["ok"], bad_svc["checks"][0]["status"], "private regular file" in bad_svc["checks"][0]["detail"], any(str(untrusted_venv) in str(c["argv"][0]) for c in svc_calls)), (False, "error", True, False))
                 os.chmod(svc_r1 / ".env", 0o600)
-            (svc_r1 / ".runner").unlink()
-            (svc_r1 / ".env").unlink()
+            (svc_r1 / ".runner").unlink(); (svc_r1 / ".env").unlink()  # noqa: E702
             # Linux/non-darwin uses pure ephemeral HOME for claude
             with mock.patch("code_mower.claude_cli_environment.sys.platform", "linux"):
                 lin_rep = runners.run_runners_smoke(home=home, env=base_env, providers="claude", run=fake_ok_run)

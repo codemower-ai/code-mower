@@ -738,11 +738,12 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
     if not allow_downgrade and validated_target is None:
         raise RunnerError("--no-downgrade requires an explicit --target version (not 'latest')")
     if host is not None:
+        cache_flag = "--no-cache-dir" if no_cache_dir else "--allow-cache"
         try:
-            return _run_ssh_json(host, ["code-mower", "runners", "upgrade", "--target", validated_target or "latest", "--json", *(["--dry-run"] if dry_run else []), *(["--no-downgrade"] if not allow_downgrade else []), "--no-cache-dir" if no_cache_dir else "--allow-cache"], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
+            return _run_ssh_json(host, ["code-mower", "runners", "upgrade", "--target", validated_target or "latest", "--json", *(["--dry-run"] if dry_run else []), *(["--no-downgrade"] if not allow_downgrade else []), cache_flag], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=REMOTE_UPGRADE_SSH_TIMEOUT)
         except RunnerError as exc:
-            if no_cache_dir and "unrecognized arguments" in str(exc) and "--no-cache-dir" in str(exc):
-                raise RunnerError(f"remote host {host} CLI does not support --no-cache-dir; upgrade the remote CLI first") from exc
+            if "unrecognized arguments" in str(exc) and cache_flag in str(exc):
+                raise RunnerError(f"remote host {host} CLI does not support {cache_flag}; upgrade the remote CLI first") from exc
             raise
     env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
     exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
@@ -1318,7 +1319,9 @@ def _read_private_env_file(env_path: Path, label: str, *, optional: bool = False
 
 
 def _load_systemd_service_env(unit_path: Path, runner_name: str) -> tuple[dict[str, str] | None, str | None]:
+    dropin_dir = Path(f"{unit_path}.d")
     try:
+        if dropin_dir.is_dir() and any(dropin_dir.glob("*.conf")): return None, f"runner {runner_name} systemd drop-in overrides (.d/*.conf) are unsupported"  # noqa: E701
         if not stat.S_ISREG(os.stat(unit_path).st_mode): return None, f"runner {runner_name} systemd unit is not a regular file"  # noqa: E701
         text = unit_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError): return None, f"runner {runner_name} systemd unit is unreadable"  # noqa: E701
@@ -1330,6 +1333,7 @@ def _load_systemd_service_env(unit_path: Path, runner_name: str) -> tuple[dict[s
         if ln.startswith("[") and ln.endswith("]"): in_service = ln == "[Service]"; continue  # noqa: E701, E702
         if not in_service or "=" not in ln: continue  # noqa: E701
         k, v = (p.strip() for p in ln.split("=", 1))
+        if k in {"PassEnvironment", "UnsetEnvironment"}: return None, f"runner {runner_name} systemd directive {k}= is unsupported"  # noqa: E701
         if k == "Environment":
             if not v: env_inline.clear(); continue  # noqa: E701, E702
             try: toks = shlex.split(v)  # noqa: E701
@@ -1342,12 +1346,12 @@ def _load_systemd_service_env(unit_path: Path, runner_name: str) -> tuple[dict[s
             raw_f = raw_f[1:-1] if (len(raw_f) >= 2 and raw_f[0] == raw_f[-1] and raw_f[0] in {'"', "'"}) else raw_f
             if not raw_f or not os.path.isabs(raw_f): return None, f"runner {runner_name} systemd EnvironmentFile must be an absolute path"  # noqa: E701
             env_files.append((Path(raw_f), opt))
-    env_out: dict[str, str] = {}
+    # Per systemd.exec(5), Environment= is applied first, then EnvironmentFile= overrides it.
+    env_out = dict(env_inline)
     for ef_path, opt in env_files:
         ef_vals, ef_err = _read_private_env_file(ef_path, f"runner {runner_name} EnvironmentFile", optional=opt)
         if ef_err or ef_vals is None: return None, ef_err  # noqa: E701
         env_out.update(ef_vals)
-    env_out.update(env_inline)
     return env_out, None
 
 
@@ -1444,13 +1448,13 @@ def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None
             checks.extend({**_smoke_result(p, "error", svc_err, time.monotonic(), isolated_home="runner_env"), "runners": [r_name]} for p in valid_providers)
         for _, svc_env, r_name in safe_runners:
             grouped.setdefault(tuple(sorted((k, v) for k, v in svc_env.items() if k in all_smoke_keys)), (svc_env, []))[1].append(r_name)
-        overall_budget, overall_deadline = len(valid_providers) * valid_timeout, time.monotonic() + len(valid_providers) * valid_timeout
-        for svc_env, r_names in grouped.values():
+        if len(grouped) > 1:
+            all_names = [n for _, names in grouped.values() for n in names]
+            checks.extend({**_smoke_result(p, "error", f"multiple conflicting runner service environments discovered ({', '.join(all_names)}); align runner .env files", time.monotonic(), isolated_home="runner_env"), "runners": all_names} for p in valid_providers)
+        elif len(grouped) == 1:
+            svc_env, r_names = next(iter(grouped.values()))
             codex_src = Path(raw_h) if (raw_h := svc_env.get("HOME", "").strip()) else base_home
-            for p in valid_providers:
-                if (rem := overall_deadline - time.monotonic()) <= 0: chk = _smoke_result(p, "timeout", f"{p} smoke probe exceeded overall {overall_budget:g}s budget", time.monotonic(), isolated_home="ephemeral")  # noqa: E701
-                else: chk = _smoke_check_claude(svc_env, run=runner, timeout=min(valid_timeout, rem)) if p == "claude" else _smoke_check_codex(svc_env, run=runner, timeout=min(valid_timeout, rem), source_home=codex_src)  # noqa: E701
-                checks.append({**chk, "runners": r_names})
+            checks.extend({**(_smoke_check_claude(svc_env, run=runner, timeout=valid_timeout) if p == "claude" else _smoke_check_codex(svc_env, run=runner, timeout=valid_timeout, source_home=codex_src)), "runners": r_names} for p in valid_providers)
     else:
         env_source, probe_env = "ambient", dict(env_map)
         if base_home is not None and (home is not None or not probe_env.get("HOME", "").strip()): probe_env["HOME"] = str(base_home)  # noqa: E701
