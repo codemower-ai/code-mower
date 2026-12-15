@@ -1216,7 +1216,8 @@ def fetch_actions_run(
         f"/repos/{repo}/actions/runs/{run_id}",
         tokens=tokens,
     )
-    if not isinstance(response, dict) or not (isinstance(response.get("path"), str) and response.get("path").strip()) or not (response.get("event") or response.get("created_at")) or (response.get("path") == ".github/workflows/code-mower-publish-audit.yml" and not (response.get("id") and response.get("status") and isinstance(response.get("repository"), dict))):
+    prs, rsha = (response.get("pull_requests"), response.get("head_sha")) if isinstance(response, dict) else (None, None)
+    if not isinstance(response, dict) or not (isinstance(response.get("path"), str) and response["path"].strip() and isinstance(response.get("event"), str) and response["event"].strip()) or ("id" in response and not (type(response["id"]) is int and response["id"] > 0 and str(response["id"]) == str(run_id))) or (prs is not None and (not isinstance(prs, list) or not all(isinstance(i, dict) and type(i.get("number")) is int and i["number"] > 0 and ("head" not in i or (isinstance(i.get("head"), dict) and isinstance(i["head"].get("sha"), str) and re.fullmatch(r"[0-9a-f]{40}", i["head"]["sha"]))) for i in prs))) or (rsha is not None and not (isinstance(rsha, str) and re.fullmatch(r"[0-9a-f]{40}", rsha))) or (not prs and rsha is None) or (response["path"] == _load_audit_publication().WORKFLOW and not (type(response.get("id")) is int and response["id"] > 0 and str(response["id"]) == str(run_id) and type(response.get("run_attempt")) is int and response["run_attempt"] > 0 and all(isinstance(response.get(k), str) and response[k].strip() for k in ("name", "status", "head_branch", "head_sha")) and (response.get("conclusion") is None if response["status"] != "completed" else isinstance(response.get("conclusion"), str) and bool(response["conclusion"].strip())) and isinstance(response.get("repository"), dict) and type(response["repository"].get("id")) is int and response["repository"]["id"] > 0 and isinstance(response["repository"].get("full_name"), str) and bool(response["repository"]["full_name"].strip()) and isinstance(response.get("head_repository"), dict) and type(response["head_repository"].get("id")) is int and response["head_repository"]["id"] > 0)):
         raise RuntimeError(f"actions run {run_id} returned invalid payload")
     return response
 
@@ -1232,7 +1233,7 @@ def fetch_pull_requests_for_commit(
         f"/repos/{repo}/commits/{head_sha}/pulls?per_page=100",
         tokens=tokens,
     )
-    if not isinstance(response, list) or not all(isinstance(i, dict) and i.get("number") and isinstance(i.get("head"), dict) for i in response):
+    if not isinstance(response, list) or not all(isinstance(i, dict) and type(i.get("number")) is int and i["number"] > 0 and isinstance(i.get("head"), dict) and isinstance(i["head"].get("sha"), str) and re.fullmatch(r"[0-9a-f]{40}", i["head"]["sha"]) for i in response):
         raise RuntimeError(f"commit {head_sha} pulls returned invalid payload")
     return response
 
@@ -1248,12 +1249,12 @@ def fetch_actions_run_jobs(
         f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
         tokens=tokens,
     )
-    if not isinstance(result, dict) or result.get("total_count", 101) > 100:
+    if not isinstance(result, dict) or type(tc := result.get("total_count")) is not int or not (1 <= tc <= 100):
         raise RuntimeError(
             f"actions run {run_id} jobs exceeded limit or returned invalid payload"
         )
     jobs = result.get("jobs")
-    if not isinstance(jobs, list) or not all(isinstance(j, dict) and isinstance(j.get("name"), str) for j in jobs):
+    if not isinstance(jobs, list) or len(jobs) != tc or not all(isinstance(j, dict) and isinstance(j.get("name"), str) and j["name"].strip() and type(j.get("run_id")) is int and j["run_id"] > 0 and str(j["run_id"]) == str(run_id) and isinstance(j.get("status"), str) and j["status"].strip() and (j.get("conclusion") is None if j["status"] != "completed" else isinstance(j.get("conclusion"), str) and bool(j["conclusion"].strip())) for j in jobs):
         raise RuntimeError(f"actions run {run_id} jobs payload missing jobs list")
     return list(jobs)
 
