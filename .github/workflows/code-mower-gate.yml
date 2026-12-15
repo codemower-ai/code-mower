@@ -605,30 +605,23 @@ jobs:
               raw = str(lane.get("github_actions_workflows") or "")
               return {item.strip() for item in raw.split(",") if item.strip()}
 
-          def trusted_comment_author(lane, author, body, comment_id, expected_head_sha=None):
-              authors = trusted_authors(lane)
-              author_login = author.strip().lower()
-              if author_login not in authors:
-                  return False
-              if author_login != "github-actions[bot]":
-                  return True
-              attested_head_sha = expected_head_sha or head_sha
-              return github_actions_comment_attested(
-                  repo=os.environ["GITHUB_REPOSITORY"],
-                  body=body,
-                  comment_id=comment_id,
-                  issue_number=int(pr_number),
-                  head_sha=attested_head_sha,
-                  workflow_paths=trusted_github_actions_workflows(lane),
-                  tokens=github_tokens,
-                  **attestation_cache.lookup_kwargs(),
-              )
+          def _wlk(fn, ef):
+              def _f(*a, **k):
+                  try: return fn(*a, **k)
+                  except Exception: ef[0] = 2; raise
+              return _f
+          def trusted_comment_author(lane, author, body, cid, eh=None, *, ef=None):
+              lg = author.strip().lower()
+              if lg not in trusted_authors(lane): return False
+              if lg != "github-actions[bot]": return True
+              lk = {k: (_wlk(v, ef) if ef is not None else v) for k, v in {**attestation_cache.lookup_kwargs(), "pull_request_lookup": attestation_cache.pull_request}.items()}
+              return github_actions_comment_attested(repo=os.environ["GITHUB_REPOSITORY"], body=body, comment_id=cid, issue_number=int(pr_number), head_sha=eh or head_sha, workflow_paths=trusted_github_actions_workflows(lane), tokens=github_tokens, **lk)
 
           def lane_display(lane): return str(lane.get("display_name") or lane.get("id") or lane.get("done") or "")
           def _parse_iso_ts(raw):
               try: dt = datetime.fromisoformat(str(raw or "").strip().replace("Z", "+00:00")); return dt.timestamp() if dt.tzinfo is not None else None
               except ValueError: return None
-          event_base_changed, current_base_sha, event_prev_base_sha, _base_cmp = os.environ.get("EVENT_BASE_CHANGED", "").strip().lower() == "true", str(((pr_payload.get("base") or {}).get("sha")) or "").strip().lower(), os.environ.get("EVENT_PREV_BASE_SHA", "").strip().lower(), {}
+          event_base_changed, cb_sha, cb_ref, pb_sha, _base_cmp = os.environ.get("EVENT_BASE_CHANGED", "").strip().lower() == "true", str(((pr_payload.get("base") or {}).get("sha")) or "").strip().lower(), str(((pr_payload.get("base") or {}).get("ref")) or "").strip(), os.environ.get("EVENT_PREV_BASE_SHA", "").strip().lower(), {}
           events = [{**ev, "event": "base_ref_changed"} if isinstance(ev, dict) and ev.get("event") == "base_ref_force_pushed" else ev for ev in events]; base_ts_vals = [_parse_iso_ts(ev.get("created_at") or ev.get("createdAt")) for ev in events if isinstance(ev, dict) and str(ev.get("event") or "") in {"base_ref_changed", "automatic_base_change_succeeded"}]
           base_change_unparseable, last_base_change_ts = any(ts is None for ts in base_ts_vals), max((ts for ts in base_ts_vals if ts is not None), default=None)
           if event_base_changed:
@@ -636,32 +629,50 @@ jobs:
               except Exception: ev_ts = None
               if (ev_ts := ev_ts if ev_ts is not None else (_parse_iso_ts(pr_payload.get("updated_at") or pr_payload.get("updatedAt")) if last_base_change_ts is None else None)) is not None: last_base_change_ts = max(last_base_change_ts, ev_ts) if last_base_change_ts is not None else ev_ts
               elif last_base_change_ts is None: base_change_unparseable = True
-          audit_runs = [e for e in audit_runs if isinstance(e, dict) and not base_change_unparseable and (last_base_change_ts is None or ((rt := _parse_iso_ts((e.get("run") or {}).get("created_at"))) is not None and rt > last_base_change_ts))]
-          comment_created_ts, stale_base_verdicts, _DELTA_ENV_RE = {c.get("id"): _parse_iso_ts(c.get("created_at") or c.get("createdAt")) for c in comments if isinstance(c, dict) and c.get("id") is not None}, set(), re.compile(r"<!--\s*CODE_MOWER_DELTA_ENVELOPE:\s*([A-Za-z0-9_\-=]+\.[0-9a-f]{64})\s*-->")
-          def _de_ok(raw):
+          bc_ts, bc_unp = last_base_change_ts, base_change_unparseable
+          audit_runs = [e for e in audit_runs if isinstance(e, dict) and not bc_unp and (bc_ts is None or ((rt := _parse_iso_ts((e.get("run") or {}).get("created_at"))) is not None and rt > bc_ts))]
+          c_ts_m, stale_base_verdicts, br_fail, br_tr, _DE_RE = {c.get("id"): _parse_iso_ts(c.get("created_at") or c.get("createdAt")) for c in comments if isinstance(c, dict) and c.get("id") is not None}, set(), set(), set(), re.compile(r"<!--\s*CODE_MOWER_DELTA_ENVELOPE:\s*([A-Za-z0-9_\-=]+\.[0-9a-f]{64})\s*-->")
+          _pre_c = lambda cid: bc_unp or (bc_ts is not None and ((ct := c_ts_m.get(cid)) is None or ct <= bc_ts))
+          def _bs_ok(db, ef=None):
+              db = str(db or "").strip().lower()
+              if not (db and cb_sha and db != cb_sha): return True
+              if (pb_sha and db == pb_sha) or not all(re.fullmatch(r"[0-9a-f]{40}", s) for s in (db, cb_sha)): return False
+              if db not in _base_cmp:
+                  r = subprocess.run(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/{db}...{cb_sha}", "--jq", '[.status,(.commits[0].commit.committer.date//""),(.ahead_by//0),(.commits|length)]|@tsv'], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                  p = r.stdout.rstrip("\r\n").split("\t") if r.returncode == 0 else []; st = p[0] if len(p) == 4 else ""; ah_ok = st == "ahead" and p[2].isdigit() and p[3].isdigit() and int(p[2]) > 0
+                  ah_ts = _parse_iso_ts(p[1]) if ah_ok and p[2] == p[3] else None; _base_cmp[db] = (True, 0) if (st == "identical" or (ah_ts is not None and ah_ts > bc_ts)) else ((False, 0) if (st in ("behind", "diverged") or ah_ts is not None) else ((False, 1) if (ah_ok and int(p[3]) < int(p[2])) else (False, 2)))
+              if _base_cmp[db][1] and ef is not None: ef[0] = max(ef[0], _base_cmp[db][1])
+              return _base_cmp[db][0]
+          def _de_ok(raw, ef=None):
               if isinstance(raw, str) and "." in raw:
                   try: tok, dig = raw.split(".", 1); b = base64.urlsafe_b64decode(tok.encode("ascii")); raw = json.loads(b.decode("utf-8")) if hashlib.sha256(b).hexdigest() == dig else None
                   except Exception: raw = None
-              if not isinstance(raw, dict) or (raw.get("created_at") and ((d_ts := _parse_iso_ts(raw.get("created_at"))) is None or d_ts <= last_base_change_ts)): return False
-              if not ((db := str(raw.get("base_sha") or "").strip().lower()) and current_base_sha and db != current_base_sha): return True
-              if (event_prev_base_sha and db == event_prev_base_sha) or not (re.fullmatch(r"[0-9a-f]{40}", db) and re.fullmatch(r"[0-9a-f]{40}", current_base_sha)): return False
-              if db not in _base_cmp: p = r.stdout.strip().split("\t") if (r := subprocess.run(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/{db}...{current_base_sha}", "--jq", '[.status,(.commits[0].commit.committer.date//""),(.ahead_by//0),(.commits|length)]|@tsv'], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)).returncode == 0 else []; _base_cmp[db] = bool(p) and (p[0] == "identical" or (p[0] == "ahead" and len(p) == 4 and p[2].isdigit() and int(p[2]) > 0 and p[2] == p[3] and (ct := _parse_iso_ts(p[1])) is not None and ct > last_base_change_ts))
-              return _base_cmp[db]
-          def _verdict_predates_base_change(author, body, comment_id):
-              if base_change_unparseable or (last_base_change_ts is not None and ((c_ts := comment_created_ts.get(comment_id)) is None or c_ts <= last_base_change_ts)): return True
-              if last_base_change_ts is None: return False
-              de_toks = _DELTA_ENV_RE.findall(body)
+              return isinstance(raw, dict) and (not raw.get("created_at") or ((d_ts := _parse_iso_ts(raw.get("created_at"))) is not None and d_ts > bc_ts)) and _bs_ok(raw.get("base_sha"), ef)
+          def _rp(rid, exp=None, ef=None):
+              if not rid: return True
+              try: ro = attestation_cache.actions_run(str(rid))
+              except Exception: ro = None
+              if not isinstance(ro, dict) or (exp is not None and str(ro.get("id") or "") != str(exp)) or (rt := _parse_iso_ts(ro.get("created_at"))) is None: (ef.__setitem__(0, 2) if ef is not None else None); return True
+              if rt <= bc_ts: return True
+              return isinstance(ro.get("pull_requests"), list) and any(isinstance(p, dict) and str(p.get("number") or "") == str(pr_number) and isinstance(pb := p.get("base"), dict) and ((cb_ref and (pbr := str(pb.get("ref") or "").strip()) and pbr != cb_ref) or (str(pb.get("sha") or "").strip() and not _bs_ok(pb.get("sha"), ef))) for p in ro["pull_requests"])
+          def _v_pre(author, body, cid, ef=None):
+              if _pre_c(cid): return True
+              if bc_ts is None: return False
+              de_toks, gha = _DE_RE.findall(body), author.strip().lower() == "github-actions[bot]"
               if "<!-- CODE_MOWER_AUDIT_PUBLICATION: " in body:
                   try: pub = json.loads(body.split("<!-- CODE_MOWER_AUDIT_PUBLICATION: ", 1)[1].split(" -->", 1)[0])
                   except ValueError: return True
-                  if isinstance(pub, dict):
-                      if isinstance(p_ts := pub.get("created_at"), (int, float)) and not isinstance(p_ts, bool) and p_ts <= last_base_change_ts: return True
-                      de_toks += [pub["delta_envelope"]] if "delta_envelope" in pub else []
-              return any(not _de_ok(t) for t in de_toks) or (author.strip().lower() == "github-actions[bot]" and isinstance(ro := attestation_cache._runs.get(parse_audit_run_id(body) or ""), dict) and ((r_ts := _parse_iso_ts(ro.get("created_at"))) is None or r_ts <= last_base_change_ts))
-          def trusted_verdict_author(lane, author, body, comment_id, expected_head_sha=None):
-              ok = trusted_comment_author(lane, author, body, comment_id, expected_head_sha=expected_head_sha)
-              if ok and (expected_head_sha is None or expected_head_sha == head_sha) and _verdict_predates_base_change(author, body, comment_id): stale_base_verdicts.add(lane_display(lane)); return False
-              return ok
+                  if not isinstance(pub, dict): return True
+                  pt = pub.get("created_at"); nt = isinstance(pt, (int, float)) and not isinstance(pt, bool)
+                  if (nt and pt <= bc_ts) or (gha and not nt) or ("base_ref" in pub and cb_ref and str(pub.get("base_ref") or "").strip() != cb_ref): return True
+                  if (gha or "source_run_id" in pub) and (type(sid := pub.get("source_run_id")) is not int or sid <= 0 or _rp(sid, sid, ef)): return True
+                  if "delta_envelope" in pub: de_toks.append(pub["delta_envelope"])
+              return any(not _de_ok(t, ef) for t in de_toks) or (gha and _rp(parse_audit_run_id(body) or "", ef=ef))
+          def trusted_verdict_author(lane, author, body, cid, eh=None):
+              cur_h, ef, lid = (eh is None or eh == head_sha), [0], str(lane.get("id") or lane_display(lane))
+              if not trusted_comment_author(lane, author, body, cid, eh=eh, ef=(ef if (cur_h and bc_ts is not None and not _pre_c(cid)) else None)): (br_fail.add(lid) if ef[0] == 2 else None); return False
+              if not (cur_h and _v_pre(author, body, cid, ef)): return True
+              (br_fail.add(lid) if ef[0] == 2 else (br_tr.add(lid) if ef[0] == 1 else None, stale_base_verdicts.add(lane_display(lane)))); return False
 
           context_required = required_for_checkout(
               'code-mower.yml', fallback=os.environ.get('CODE_MOWER_CONTEXT_REQUIRED') == 'true'
@@ -675,7 +686,7 @@ jobs:
                   str(lane.get("blocked") or ""),
               )
               if cache_key not in verdict_detail_cache:
-                  verdict_detail_cache[cache_key] = latest_current_audit_verdict_detail(
+                  det = latest_current_audit_verdict_detail(
                       lane,
                       comments,
                       head_sha=head_sha,
@@ -683,6 +694,7 @@ jobs:
                       decision_authorities=tuple(decision_authorities),
                       context_required=context_required,
                   )
+                  lid = str(lane.get("id") or lane_display(lane)); verdict_detail_cache[cache_key] = None if (lid in br_fail or lid in br_tr) else det
               return verdict_detail_cache[cache_key]
 
           def latest_current_verdict(lane):
@@ -846,7 +858,7 @@ jobs:
               audit_runs_failed = os.environ.get("AUDIT_RUNS_FETCH_FAILED", "").lower() == "true"
               missing_nb = [ln for ln in required if latest_current_verdict(ln) != "blocked" and (str(ln.get("done") or "") not in labels or latest_current_verdict(ln) != "done")]
               p2_dec, raw_p2 = None, os.environ.get("CODE_MOWER_P2_CAP_JSON", "").strip()
-              if raw_p2 and required and not in_flight and not audit_runs_failed and not missing_nb:
+              if raw_p2 and required and not in_flight and not audit_runs_failed and not br_fail and not br_tr and not missing_nb:
                   try:
                       try:
                           from tools import p2_gate_bridge
@@ -884,19 +896,21 @@ jobs:
                       emit("failure", "no Code Mower merge-authority lanes configured")
               elif in_flight:
                   emit("pending", "audit in flight: " + ", ".join(in_flight))
-              elif missing:
-                  emit("pending", ("base branch changed; waiting for audit: " if (event_base_changed or stale_base_verdicts) else "waiting for audit: ") + ", ".join(missing))
+              elif br_fail:
+                  emit("pending", "unable to verify audit run after base change")
+              elif missing or br_tr:
+                  emit("pending", ("base branch changed; waiting for audit: " if (event_base_changed or stale_base_verdicts) else "waiting for audit: ") + ", ".join(missing or sorted(stale_base_verdicts)))
               elif bot_checkin_hold: emit("pending", owner_label + ": waiting on owner")
               else:
                   emit("success", "Code Mower merge gate passed")
-          if (event_base_changed or stale_base_verdicts) and not ((owner_label in labels and not bot_checkin_hold) or (owner_sitting_label and owner_sitting_label in labels) or (gate_override_label and gate_override_label in labels)):
+          if (event_base_changed or stale_base_verdicts or bc_ts is not None) and not bc_unp and os.environ.get("AUDIT_RUNS_FETCH_FAILED", "").lower() != "true" and not ((owner_label in labels and not bot_checkin_hold) or (owner_sitting_label and owner_sitting_label in labels) or (gate_override_label and gate_override_label in labels)):
               _req, _cfg_needs = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get("author_lane") or ln.get("id") or ""))], {}
               try: from tools.yaml_subset import _YamlSubsetParser as _YP
               except ImportError: from code_mower.yaml_subset import _YamlSubsetParser as _YP
               if not os.path.islink("code-mower.yml") and os.path.isfile("code-mower.yml"):
                   try: _cfg_needs = {str(k): str(((v or {}).get("labels") or {}).get("needs") or "") for k, v in ((_YP(open("code-mower.yml", encoding="utf-8").read()).parse() or {}).get("lanes") or {}).items() if isinstance(v, dict)}
                   except Exception: pass
-              if (_rearm := [{**ln, "needs": str(ln.get("needs") or _cfg_needs.get(str(ln.get("id") or ""), "")), "in_flight": bool(in_flight_lanes([ln]))} for ln in _req if not latest_current_verdict(ln)]): print("base_rearm_ctx=" + shlex.quote(json.dumps({"lanes": _rearm, "cutoff": last_base_change_ts, "unparseable": base_change_unparseable, "ev_bc": event_base_changed, "base_sha": current_base_sha, "base_ref": str(((pr_payload.get("base") or {}).get("ref")) or "").strip(), "prev_base_sha": event_prev_base_sha, "auth": sorted(decision_authorities), "ctx_req": bool(context_required)})))
+              if (_rearm := [{**ln, "needs": str(ln.get("needs") or _cfg_needs.get(str(ln.get("id") or ""), "")), "in_flight": bool(in_flight_lanes([ln]))} for ln in _req if latest_current_verdict(ln) not in ("done", "blocked") and str(ln.get("id") or lane_display(ln)) not in br_fail]): print("base_rearm_ctx=" + shlex.quote(json.dumps({"lanes": _rearm, "cutoff": bc_ts, "unparseable": bc_unp, "ev_bc": event_base_changed, "base_sha": cb_sha, "base_ref": cb_ref, "prev_base_sha": pb_sha, "auth": sorted(decision_authorities), "ctx_req": bool(context_required)})))
           PY
           )"
 
@@ -1040,44 +1054,77 @@ jobs:
           if [ -n "${base_rearm_ctx:-}" ] && [ "${gate_state}" != "success" ]; then
             [ -z "${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-}" ] && echo "::warning::CODE_MOWER_GATE_AUTOMERGE_TOKEN/DISPATCH_TOKEN unset; GITHUB_TOKEN label writes will not trigger replacement audit workflows."
             GH_TOKEN="${CODE_MOWER_GATE_AUTOMERGE_TOKEN:-${GH_TOKEN:-}}" python3 - "${base_rearm_ctx}" <<'PY' || echo "::warning::Could not re-arm audit labels after base branch change."
-          import base64, hashlib, json, os, re, subprocess, sys; from datetime import datetime, timezone
+          import base64, hashlib, json, os, re, subprocess, sys; from datetime import datetime
           try: from tools import audit_labeler_lib as _al
           except ImportError: from code_mower import audit_labeler_lib as _al
-          m, repo, pr, head_sha, _bc = json.loads(sys.argv[1]), os.environ["GITHUB_REPOSITORY"], os.environ["PR_NUMBER"], os.environ["HEAD_SHA"], {}; cutoff, unp, ev_bc, bsha, pbsha = m["cutoff"], m["unparseable"], m["ev_bc"], m["base_sha"], m["prev_base_sha"]
-          if (pr_r := subprocess.run(["gh", "api", f"repos/{repo}/pulls/{pr}", "--jq", '[.head.sha//"",.base.ref//""]|@tsv'], capture_output=True, text=True, check=False)).returncode != 0 or not m["base_ref"] or pr_r.stdout.strip() != f"{head_sha}\t{m['base_ref']}": raise SystemExit(0)
+          m, repo, pr, hs, _bc, er, plc = json.loads(sys.argv[1]), os.environ["GITHUB_REPOSITORY"], os.environ["PR_NUMBER"], os.environ["HEAD_SHA"], {}, [0], [None]; co, unp, ev_bc, bs, pbs, br = m["cutoff"], m["unparseable"], m["ev_bc"], m["base_sha"], m["prev_base_sha"], str(m.get("base_ref") or "").strip()
+          _gh = lambda *a: subprocess.run(["gh", *a], capture_output=True, text=True, check=False)
+          pr_r = _gh("api", f"repos/{repo}/pulls/{pr}", "--jq", '[.head.sha//"",.base.sha//"",.base.ref//""]|@tsv')
+          if pr_r.returncode != 0 or not br or len(pr_p := pr_r.stdout.strip().split("\t")) != 3 or (pr_p[0], pr_p[2]) != (hs, br): raise SystemExit(0)
+          bs = pr_p[1].strip().lower() or bs
           def _ts(s):
               try: dt = datetime.fromisoformat(str(s or "").strip().replace("Z", "+00:00")); return dt.timestamp() if dt.tzinfo is not None else None
               except ValueError: return None
-          sq = f"&since={datetime.fromtimestamp(cutoff, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}" if (cutoff is not None and not m["ctx_req"]) else ""; lp, cp = (subprocess.run(["gh", "api", "--paginate", "--slurp", ep], capture_output=True, text=True, check=False) for ep in (f"repos/{repo}/issues/{pr}/labels?per_page=100", f"repos/{repo}/issues/{pr}/comments?per_page=100{sq}"))
+          lp, cp = (_gh("api", "--paginate", "--slurp", ep) for ep in (f"repos/{repo}/issues/{pr}/labels?per_page=100", f"repos/{repo}/issues/{pr}/comments?per_page=100"))
           if lp.returncode or cp.returncode: raise SystemExit(1)
-          cur, live_cmts = {str(i.get("name") or "") for i in _al.flatten_paginated_items(json.loads(lp.stdout or "[]")) if isinstance(i, dict)}, ([] if (unp or cutoff is None) else [c for c in _al.flatten_paginated_items(json.loads(cp.stdout or "[]")) if isinstance(c, dict)]); live_ts = {c.get("id"): _ts(c.get("created_at")) for c in live_cmts if c.get("id") is not None}
-          toks = (_al.GitHubToken("GH_TOKEN", os.environ.get("GH_TOKEN", "")),); cache, _de_re, _ed = _al.GitHubActionsAttestationCache(repo=repo, tokens=toks), re.compile(r"<!--\s*CODE_MOWER_DELTA_ENVELOPE:\s*([A-Za-z0-9_\-=]+\.[0-9a-f]{64})\s*-->"), lambda f, l: subprocess.run(["gh", "issue", "edit", pr, "--repo", repo, f, l], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+          cur, lc = {str(i.get("name") or "") for i in _al.flatten_paginated_items(json.loads(lp.stdout or "[]")) if isinstance(i, dict)}, ([] if (unp or co is None) else [c for c in _al.flatten_paginated_items(json.loads(cp.stdout or "[]")) if isinstance(c, dict)]); lts = {c.get("id"): _ts(c.get("created_at")) for c in lc if c.get("id") is not None}
+          tk = tuple(t for t in (_al.GitHubToken("GH_TOKEN", os.environ.get("GH_TOKEN", "")), _al.GitHubToken("GITHUB_TOKEN", os.environ.get("GITHUB_TOKEN", ""))) if t.value) or (_al.GitHubToken("GH_TOKEN", ""),); ca, _de_re, _ed = _al.GitHubActionsAttestationCache(repo=repo, tokens=tk), re.compile(r"<!--\s*CODE_MOWER_DELTA_ENVELOPE:\s*([A-Za-z0-9_\-=]+\.[0-9a-f]{64})\s*-->"), lambda f, l: _gh("issue", "edit", pr, "--repo", repo, f, l).returncode
+          def _bo(db):
+              db = str(db or "").strip().lower()
+              if not (db and bs and db != bs): return True
+              if (pbs and db == pbs) or not all(re.fullmatch(r"[0-9a-f]{40}", s) for s in (db, bs)): return False
+              if db not in _bc:
+                  r = _gh("api", f"repos/{repo}/compare/{db}...{bs}", "--jq", '[.status,(.commits[0].commit.committer.date//""),(.ahead_by//0),(.commits|length)]|@tsv')
+                  p = r.stdout.rstrip("\r\n").split("\t") if r.returncode == 0 else []; st = p[0] if len(p) == 4 else ""; ah = st == "ahead" and p[2].isdigit() and p[3].isdigit() and int(p[2]) > 0
+                  at = _ts(p[1]) if ah and p[2] == p[3] else None; _bc[db] = (True, 0) if (st == "identical" or (at is not None and at > co)) else ((False, 0) if (st in ("behind", "diverged") or at is not None) else ((False, 1) if (ah and int(p[3]) < int(p[2])) else (False, 2)))
+              if _bc[db][1]: er[0] = max(er[0], _bc[db][1])
+              return _bc[db][0]
           def _de_ok(raw):
               if isinstance(raw, str) and "." in raw:
                   try: tok, dig = raw.split(".", 1); b = base64.urlsafe_b64decode(tok.encode("ascii")); raw = json.loads(b.decode("utf-8")) if hashlib.sha256(b).hexdigest() == dig else None
                   except Exception: raw = None
-              if not isinstance(raw, dict) or (raw.get("created_at") and ((dt := _ts(raw.get("created_at"))) is None or dt <= cutoff)): return False
-              if not ((db := str(raw.get("base_sha") or "").strip().lower()) and bsha and db != bsha): return True
-              if (pbsha and db == pbsha) or not (re.fullmatch(r"[0-9a-f]{40}", db) and re.fullmatch(r"[0-9a-f]{40}", bsha)): return False
-              if db not in _bc: p = r.stdout.strip().split("\t") if (r := subprocess.run(["gh", "api", f"repos/{repo}/compare/{db}...{bsha}", "--jq", '[.status,(.commits[0].commit.committer.date//""),(.ahead_by//0),(.commits|length)]|@tsv'], capture_output=True, text=True, check=False)).returncode == 0 else []; _bc[db] = bool(p) and (p[0] == "identical" or (p[0] == "ahead" and len(p) == 4 and p[2].isdigit() and int(p[2]) > 0 and p[2] == p[3] and (ct := _ts(p[1])) is not None and ct > cutoff))
-              return _bc[db]
-          def _trust(ln, author, body, cid, expected_head_sha=None):
-              login, dtoks = author.strip().lower(), _de_re.findall(body)
-              if login not in {a.strip().lower() for a in (str(ln.get("bot_authors") or "") + "," + os.environ.get(str(ln.get("authors_env") or ""), "")).split(",") if a.strip()} or (login == "github-actions[bot]" and not _al.github_actions_comment_attested(repo=repo, body=body, comment_id=cid, issue_number=int(pr), head_sha=expected_head_sha or head_sha, workflow_paths={w.strip() for w in str(ln.get("github_actions_workflows") or "").split(",") if w.strip()}, tokens=toks, **cache.lookup_kwargs())): return False
-              if expected_head_sha is not None and expected_head_sha != head_sha: return True
+              return isinstance(raw, dict) and (not raw.get("created_at") or ((dt := _ts(raw.get("created_at"))) is not None and dt > co)) and _bo(raw.get("base_sha"))
+          def _wlk(fn):
+              def _f(*a, **k):
+                  try: return fn(*a, **k)
+                  except Exception: er[0] = 2; raise
+              return _f
+          def _rp(rid, exp=None):
+              if not rid: return True
+              try: ro = ca.actions_run(str(rid))
+              except Exception: ro = None
+              if not isinstance(ro, dict) or (exp is not None and str(ro.get("id") or "") != str(exp)) or (rt := _ts(ro.get("created_at"))) is None: er[0] = 2; return True
+              if rt <= co: return True
+              return isinstance(ro.get("pull_requests"), list) and any(isinstance(p, dict) and str(p.get("number") or "") == str(pr) and isinstance(pb := p.get("base"), dict) and ((br and (pbr := str(pb.get("ref") or "").strip()) and pbr != br) or (str(pb.get("sha") or "").strip() and not _bo(pb.get("sha")))) for p in ro["pull_requests"])
+          def _trust(ln, author, body, cid, eh=None):
+              lg, dt, ch = author.strip().lower(), _de_re.findall(body), (eh is None or eh == hs); ga = lg == "github-actions[bot]"
+              if ch and ((ct := lts.get(cid)) is None or ct <= co): return False
+              lk = {k: (_wlk(v) if ch else v) for k, v in {**ca.lookup_kwargs(), "pull_request_lookup": ca.pull_request}.items()}
+              if lg not in {a.strip().lower() for a in (str(ln.get("bot_authors") or "") + "," + os.environ.get(str(ln.get("authors_env") or ""), "")).split(",") if a.strip()} or (ga and not _al.github_actions_comment_attested(repo=repo, body=body, comment_id=cid, issue_number=int(pr), head_sha=eh or hs, workflow_paths={w.strip() for w in str(ln.get("github_actions_workflows") or "").split(",") if w.strip()}, tokens=tk, **lk)): return False
+              if not ch: return True
               if "<!-- CODE_MOWER_AUDIT_PUBLICATION: " in body:
                   try: pub = json.loads(body.split("<!-- CODE_MOWER_AUDIT_PUBLICATION: ", 1)[1].split(" -->", 1)[0])
                   except ValueError: return False
-                  if isinstance(pub, dict):
-                      if isinstance(pt := pub.get("created_at"), (int, float)) and not isinstance(pt, bool) and pt <= cutoff: return False
-                      dtoks += [pub["delta_envelope"]] if "delta_envelope" in pub else []
-              return (ct := live_ts.get(cid)) is not None and ct > cutoff and not any(not _de_ok(t) for t in dtoks) and not (login == "github-actions[bot]" and isinstance(ro := cache._runs.get(_al.parse_audit_run_id(body) or ""), dict) and ((rt := _ts(ro.get("created_at"))) is None or rt <= cutoff))
+                  if not isinstance(pub, dict): return False
+                  pt = pub.get("created_at"); np = isinstance(pt, (int, float)) and not isinstance(pt, bool)
+                  if (np and pt <= co) or (ga and not np) or ("base_ref" in pub and br and str(pub.get("base_ref") or "").strip() != br): return False
+                  if (ga or "source_run_id" in pub) and (type(sid := pub.get("source_run_id")) is not int or sid <= 0 or _rp(sid, sid)): return False
+                  if "delta_envelope" in pub: dt.append(pub["delta_envelope"])
+              return not any(not _de_ok(t) for t in dt) and not (ga and _rp(_al.parse_audit_run_id(body) or ""))
+          def _ns(n):
+              if co is None or unp: return False
+              if plc[0] is None:
+                  try: evr = _gh("api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr}/events?per_page=100"); plc[0] = False if evr.returncode else {str(((e.get("label") or {}).get("name")) or "") for e in _al.flatten_paginated_items(json.loads(evr.stdout or "[]")) if isinstance(e, dict) and e.get("event") == "labeled" and (lt := _ts(e.get("created_at"))) is not None and lt > co}
+                  except Exception: plc[0] = False
+              return isinstance(plc[0], set) and n not in plc[0]
           for ln in m["lanes"]:
-              if live_cmts and _al.latest_current_audit_verdict_detail(ln, live_cmts, head_sha=head_sha, trusted_comment_author=_trust, decision_authorities=tuple(m["auth"]), context_required=m["ctx_req"]) is not None: continue
+              er[0] = 0
+              vd = _al.latest_current_audit_verdict_detail(ln, lc, head_sha=hs, trusted_comment_author=_trust, decision_authorities=tuple(m["auth"]), context_required=m["ctx_req"]) if lc else None
+              if er[0] == 2 or (er[0] == 0 and vd is not None and vd.verdict in ("done", "blocked")): continue
               rm = [lbl for lbl in (ln.get("done"), ln.get("blocked")) if lbl and lbl in cur]
               if (rf := [lbl for lbl in rm if _ed("--remove-label", lbl)]): print(f"::warning::Failed to remove stale label(s) {', '.join(rf)}; skipping audit re-arm"); continue
-              if (needs := str(ln.get("needs") or "")) and needs in cur and (ev_bc or rm) and not ln.get("in_flight"): cur.discard(needs) if _ed("--remove-label", needs) == 0 else print(f"::warning::Failed to remove {needs} before re-arming")
-              if needs and needs not in cur and _ed("--add-label", needs): print(f"::warning::Failed to add replacement audit label {needs}")
+              if (needs := str(ln.get("needs") or "")) and needs in cur and not ln.get("in_flight") and (ev_bc or rm or _ns(needs)): cur.discard(needs) if _ed("--remove-label", needs) == 0 else print(f"::warning::Failed to remove {needs} before re-arming")
+              if needs and needs not in cur and not ln.get("in_flight") and _ed("--add-label", needs): print(f"::warning::Failed to add replacement audit label {needs}")
           PY
           fi
 

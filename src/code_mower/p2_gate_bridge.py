@@ -773,7 +773,7 @@ def _comment_matches_checkin(body: str, *, head_sha: str, checkin_scope: str | N
     return True if not checkin_scope else (f"{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={head_sha} {checkin_scope} -->" in body or f"{P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX} head_sha={head_sha} scope={checkin_scope.split(' scope=', 1)[-1]} -->" in body)
 
 
-_BASE_CHANGE_EVENTS = frozenset({"base_ref_changed", "automatic_base_change_succeeded"})
+_BASE_CHANGE_EVENTS = frozenset({"base_ref_changed", "automatic_base_change_succeeded", "base_ref_force_pushed"})
 
 
 def _base_change_info(events: Sequence[Mapping[str, Any]] | None) -> tuple[bool, float | None, int]:
@@ -819,7 +819,7 @@ def is_bot_p2_checkin_hold(comments: Sequence[Mapping[str, Any]], events: Sequen
 
 def _gh_list_issue_events(repo: str, pr_number: int, *, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> list[Mapping[str, Any]] | None:
     slug, num, run_cmd = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), (runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None))
-    return None if (p := run_cmd([gh_bin, "api", "--paginate", "--slurp", f"repos/{slug}/issues/{num}/events?per_page=100"], None, timeout)).returncode != 0 or not isinstance(raw := _json_or_none(p.stdout), list) else [e for pg in raw for e in (pg if isinstance(pg, list) else [pg]) if isinstance(e, Mapping)]
+    return None if (p := run_cmd([gh_bin, "api", "--paginate", "--slurp", f"repos/{slug}/issues/{num}/timeline?per_page=100"], None, timeout)).returncode != 0 or not isinstance(raw := _json_or_none(p.stdout), list) else [e for pg in raw for e in (pg if isinstance(pg, list) else [pg]) if isinstance(e, Mapping)]
 
 def _unapplied_checkin_labels(missing: Sequence[str], *, comments: Sequence[Mapping[str, Any] | FollowupIssueComment | str], events: Sequence[Mapping[str, Any]] | None, head_sha: str, trusted_authors: Collection[str], list_fn: Callable[[str, int], Sequence[Mapping[str, Any] | FollowupIssueComment | str]] | None = None, fetch_live_events: bool = False, repo_slug: str = "", pr_num: int = 0, checkin_scope: str | None = None, min_created_at: float | None = None) -> list[str]:
     if not missing or not (tset := _normalize_trusted_authors(trusted_authors)):

@@ -1216,7 +1216,9 @@ def fetch_actions_run(
         f"/repos/{repo}/actions/runs/{run_id}",
         tokens=tokens,
     )
-    return response if isinstance(response, dict) else {}
+    if not isinstance(response, dict) or not (isinstance(response.get("path"), str) and response.get("path").strip()) or not (response.get("event") or response.get("created_at")) or (response.get("path") == ".github/workflows/code-mower-publish-audit.yml" and not (response.get("id") and response.get("status") and isinstance(response.get("repository"), dict))):
+        raise RuntimeError(f"actions run {run_id} returned invalid payload")
+    return response
 
 
 def fetch_pull_requests_for_commit(
@@ -1230,7 +1232,9 @@ def fetch_pull_requests_for_commit(
         f"/repos/{repo}/commits/{head_sha}/pulls?per_page=100",
         tokens=tokens,
     )
-    return response if isinstance(response, list) else []
+    if not isinstance(response, list) or not all(isinstance(i, dict) and i.get("number") and isinstance(i.get("head"), dict) for i in response):
+        raise RuntimeError(f"commit {head_sha} pulls returned invalid payload")
+    return response
 
 
 def fetch_actions_run_jobs(
@@ -1249,7 +1253,7 @@ def fetch_actions_run_jobs(
             f"actions run {run_id} jobs exceeded limit or returned invalid payload"
         )
     jobs = result.get("jobs")
-    if not isinstance(jobs, list):
+    if not isinstance(jobs, list) or not all(isinstance(j, dict) and isinstance(j.get("name"), str) for j in jobs):
         raise RuntimeError(f"actions run {run_id} jobs payload missing jobs list")
     return list(jobs)
 
@@ -1279,6 +1283,7 @@ class GitHubActionsAttestationCache:
         ] = None,
         repository_lookup: Optional[Callable[[], Mapping[str, Any]]] = None,
         jobs_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+        pull_request_lookup: Optional[Callable[[int], Mapping[str, Any]]] = None,
     ) -> None:
         self._repo = repo
         self._tokens = tuple(token for token in tokens if token.value)
@@ -1286,6 +1291,7 @@ class GitHubActionsAttestationCache:
         self._commit_pull_requests_lookup = commit_pull_requests_lookup
         self._repository_lookup = repository_lookup
         self._jobs_lookup = jobs_lookup
+        self._pull_request_lookup, self._pull_requests = pull_request_lookup, {}
         self._runs: dict[str, dict[str, Any]] = {}
         self._jobs: dict[str, list[Any]] = {}
         self._commit_pulls: dict[str, list[Mapping[str, Any]]] = {}
@@ -1334,9 +1340,20 @@ class GitHubActionsAttestationCache:
                     f"/repos/{self._repo}",
                     tokens=self._tokens,
                 )
-            self._repository = dict(payload) if isinstance(payload, Mapping) else {}
+            if not isinstance(payload, Mapping) or "id" not in payload or (self._repository_lookup is None and not (isinstance(payload.get("id"), int) and isinstance(payload.get("full_name"), str) and payload.get("full_name").strip() and isinstance(payload.get("default_branch"), str) and payload.get("default_branch").strip())):
+                raise ValueError("unexpected repository payload")
+            self._repository = dict(payload)
             self._repository_loaded = True
         return dict(self._repository or {})
+
+    def pull_request(self, issue_number: int) -> dict[str, Any]:
+        key = int(issue_number)
+        if key not in self._pull_requests:
+            raw = self._pull_request_lookup(key) if self._pull_request_lookup is not None else github_request_with_fallback("GET", f"/repos/{self._repo}/pulls/{key}", tokens=self._tokens)
+            if not isinstance(raw, Mapping) or not isinstance(raw.get("head"), Mapping) or not isinstance((raw.get("head") or {}).get("repo"), Mapping) or not isinstance(((raw.get("head") or {}).get("repo") or {}).get("id"), int) or not isinstance(raw.get("base"), Mapping) or not isinstance((raw.get("base") or {}).get("ref"), str):
+                raise ValueError("unexpected pull request payload")
+            self._pull_requests[key] = dict(raw)
+        return dict(self._pull_requests[key])
 
     def lookup_kwargs(self) -> dict[str, Any]:
         return {
@@ -1360,6 +1377,7 @@ def github_actions_comment_attested(
     commit_pull_requests_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     repository_lookup: Optional[Callable[[], Mapping[str, Any]]] = None,
     jobs_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+    pull_request_lookup: Optional[Callable[[int], Mapping[str, Any]]] = None,
 ) -> bool:
     """Return whether a github-actions[bot] audit comment is tied to this PR head."""
     trusted_workflows = tuple(parse_csv_set(",".join(workflow_paths)))
@@ -1422,7 +1440,7 @@ def github_actions_comment_attested(
             )
             base_ref = None
             if isinstance(publication_metadata.get("base_ref"), str):
-                pr_obj = github_request_with_fallback("GET", f"/repos/{repo}/pulls/{issue_number}", tokens=token_list)
+                pr_obj = pull_request_lookup(issue_number) if pull_request_lookup is not None else github_request_with_fallback("GET", f"/repos/{repo}/pulls/{issue_number}", tokens=token_list)
                 if not (isinstance(pr_obj, Mapping) and (pr_obj.get("head") or {}).get("repo", {}).get("id") == repository.get("id")):
                     return False
                 base_ref = str((pr_obj.get("base") or {}).get("ref") or "")
