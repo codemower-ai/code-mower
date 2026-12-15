@@ -90,7 +90,7 @@ class ZeroPatAgentLabelerTests(unittest.TestCase):
                 'if a[:1] == ["api"] and "/issues/117/labels?per_page=100" in j:\n'
                 '  st["get"] += 1; Path(os.environ["S"]).write_text(json.dumps(st))\n'
                 '  if st["get"] == 1: print("HTTP 429 rate limit", file=sys.stderr); sys.exit(1)\n'
-                '  print("builder:antigravity\\nteam/review"); sys.exit(0)\n'
+                '  print("builder:antigravity" if st["del"] >= 3 and os.environ.get("DROP_ON_404") == "1" else "builder:antigravity\\nteam/review"); sys.exit(0)\n'
                 'if a[:3] == ["api", "--method", "DELETE"]:\n'
                 '  st["del"] += 1; Path(os.environ["S"]).write_text(json.dumps(st))\n'
                 '  if st["del"] == 1: print("HTTP 429 API rate limit exceeded", file=sys.stderr); sys.exit(1)\n'
@@ -109,7 +109,7 @@ class ZeroPatAgentLabelerTests(unittest.TestCase):
                 "CODE_MOWER_AGENT_PR_RULES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_RULES_JSON"],
                 "CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON"],
                 "CODE_MOWER_AGENT_PR_TRUSTED_AUTHORS_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_TRUSTED_AUTHORS_JSON"],
-                "L": str(logp), "S": str(stp),
+                "L": str(logp), "S": str(stp), "DROP_ON_404": "1",
             }, capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, res.stderr)
             calls = [json.loads(ln) for ln in logp.read_text("utf-8").splitlines() if ln.strip()]
@@ -123,15 +123,37 @@ class ZeroPatAgentLabelerTests(unittest.TestCase):
                 ("repos/owner/repo/issues/117/labels", {"labels": ["needs-codex-audit", 'label:with "quote"']}),
                 ("repos/owner/repo/issues/117/labels", {"labels": ["needs-codex-audit", 'label:with "quote"']}),
             ])
+            # Generic HTTP 404 while target label still exists on live PR must fail closed.
+            stp.write_text(json.dumps({"get": 1, "del": 2, "post": 0}), "utf-8")
+            fail_res = subprocess.run(["bash", "-c", _MAPFILE_SHIM + apply_run], cwd=work, env={
+                **os.environ, "PATH": f"{bdir}:{os.environ.get('PATH', '')}", "GH_TOKEN": "ghs_app_token",
+                "PR_NUMBER": "117", "PR_HEAD_SHA": CURRENT_SHA, "PR_ACTION": "synchronize", "MATCHED_BUILDER_LANE": "", "MATCHED_BY_LABEL": "false",
+                "GITHUB_REPOSITORY": "owner/repo", "CODE_MOWER_DISPATCH_TOKEN_ENV": "DISPATCH_TOKEN",
+                "CODE_MOWER_AGENT_PR_RULES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_RULES_JSON"],
+                "CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON"],
+                "CODE_MOWER_AGENT_PR_TRUSTED_AUTHORS_JSON": parsed["env"]["CODE_MOWER_AGENT_PR_TRUSTED_AUTHORS_JSON"],
+                "L": str(logp), "S": str(stp), "DROP_ON_404": "0",
+            }, capture_output=True, text=True, check=False)
+            self.assertNotEqual(fail_res.returncode, 0)
 
-    def test_v1160_baseline_reconstructs_and_template_avoids_flow_token_false_positive(self) -> None:
+    def test_v1160_agent_labeler_upgrades_cleanly_without_overrides(self) -> None:
         pkg_root = ROOT / "src/code_mower"
         tmpl_path = pkg_root / "templates/workflows/code-mower-agent-pr-labeler.yml.j2"
         reconstructed = upgrade._reconstruct_prior_workflow_templates(tmpl_path.name, tmpl_path.read_text("utf-8"), upgrade._load_workflow_baselines(ROOT, pkg_root))
         self.assertEqual([ver for ver, _ in reconstructed], ["v1.16.0", "v1.11.2", "v1.11.0"])
-        self.assertIn("gh pr edit", dict(reconstructed)["v1.16.0"])
+        self.assertTrue(upgrade._has_flow_token_binding("jobs:\n  j:\n    steps:\n      - env: { GH_TOKEN: ${{ secrets.TOK }} }\n        run: echo ok\n"))
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertFalse(upgrade._has_flow_token_binding(_render_labeler(Path(tmp) / "gen")[1]))
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "code-mower.yml").write_text((pkg_root / "templates/code-mower.example.yml").read_text("utf-8"), "utf-8")
+            plan = cm_init.render_init_plan(cm_config.load_config(repo / "code-mower.yml"), profile_id="recommended", config_path=str(repo / "code-mower.yml"), package_command="code-mower", repo_root=repo, source_kind="explicit_repository_config")
+            cm_init.apply_init_plan(plan, repo, source_root=ROOT)
+            entry = next(e for e in plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-agent-pr-labeler.yml")
+            (repo / entry["path"]).write_text(upgrade._render_workflow_template_text(cm_init, dict(reconstructed)["v1.16.0"], entry), "utf-8")
+            res, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual((code, res.get("preserved_overrides")), (0, []))
+            upgraded = (repo / entry["path"]).read_text("utf-8")
+            self.assertTrue(APP_TOKEN_PIN in upgraded and "gh pr edit" not in upgraded and not upgrade._has_flow_token_binding(upgraded))
 
 
 if __name__ == "__main__":

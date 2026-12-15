@@ -764,9 +764,11 @@ __AGENT_PR_AUTHOR_ENV_ASSIGNMENTS__
                   return 0
                 fi
                 if [ -s "${label_error}" ] && grep -qiE 'HTTP 404|status code:? 404|Label does not exist' "${label_error}"; then
-                  echo "::notice::Label ${target_label} was already absent (HTTP 404); treating removal as idempotent success."
-                  rm -f "${label_error}"
-                  return 0
+                  if code_mower_pr_view_labels_retry "${current_labels_file}" && ! grep -Fixq -- "${target_label}" "${current_labels_file}"; then
+                    echo "::notice::Label ${target_label} was already absent (HTTP 404); treating removal as idempotent success."
+                    rm -f "${label_error}"
+                    return 0
+                  fi
                 fi
               else
                 code_mower_pr_view_labels_retry "${current_labels_file}"
