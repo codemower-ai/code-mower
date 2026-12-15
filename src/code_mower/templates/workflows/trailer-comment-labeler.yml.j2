@@ -115,18 +115,26 @@ jobs:
           TRAILER_LANE: __TRAILER_LANE__
           CODE_MOWER_GITHUB_ACTIONS_WORKFLOWS: "__GITHUB_ACTIONS_WORKFLOWS__"
         run: |
+          pin_file="tools/code_mower_standalone_pin.env"
+          if [ ! -f "${pin_file}" ] || grep -Eq '^[[:space:]]*(export[[:space:]]+)?CODE_MOWER_STANDALONE_REPO_URL=["'\'']?https://github\.com/OWNER/code-mower\.git["'\'']?([[:space:]]*(#.*)?)?$' "${pin_file}"; then
+            export CODE_MOWER_STANDALONE_REPO_URL="${CODE_MOWER_STANDALONE_REPO_URL:-https://github.com/codemower-ai/code-mower.git}"
+          fi
+          if [ ! -f "${pin_file}" ] || grep -Eq '^[[:space:]]*(export[[:space:]]+)?CODE_MOWER_STANDALONE_REF=["'\'']?<pin-a-reviewed-code-mower-commit-or-tag>["'\'']?([[:space:]]*(#.*)?)?$' "${pin_file}"; then
+            export CODE_MOWER_STANDALONE_REF="${CODE_MOWER_STANDALONE_REF:-v1.17.0}"
+          fi
           if [ "${GITHUB_EVENT_NAME}" = "repository_dispatch" ]; then
             label_py="python3"
-            if [ ! -f src/code_mower/decisions.py ] && ! python3 -c 'import code_mower.decisions' 2>/dev/null; then
+            probe='import inspect, code_mower.decisions as d; assert "head_sha" in inspect.signature(d.collect_decision_records_from_comments).parameters'
+            if [ ! -f src/code_mower/decisions.py ] && ! python3 -c "${probe}" 2>/dev/null; then
               if [ ! -x tools/code_mower ]; then
                 echo "::error::Code Mower package is not installed and tools/code_mower is unavailable." >&2
                 exit 1
               fi
               venv_dir="${PWD}/.code-mower/standalone-venvs/labeler"
               CODE_MOWER_STANDALONE_VENV="${venv_dir}" tools/code_mower --version >/dev/null
-              if [ -x "${venv_dir}/bin/python" ]; then
+              if [ -x "${venv_dir}/bin/python" ] && "${venv_dir}/bin/python" -c "${probe}" 2>/dev/null; then
                 label_py="${venv_dir}/bin/python"
-              elif ! python3 -c 'import code_mower.decisions' 2>/dev/null; then
+              elif ! python3 -c "${probe}" 2>/dev/null; then
                 echo "::error::tools/code_mower did not provide an importable code_mower.decisions runtime." >&2
                 exit 1
               fi

@@ -120,27 +120,35 @@ jobs:
       - name: Ensure Code Mower runtime package
         run: |
           set -euo pipefail
+          probe='import inspect, code_mower.decisions as d, code_mower.p2_gate_bridge as p; assert "head_sha" in inspect.signature(d.collect_decision_records_from_comments).parameters and hasattr(p, "is_bot_p2_checkin_hold") and hasattr(p, "evaluate_and_graduate_from_gate")'
           if [ ! -L src/code_mower/p2_gate_bridge.py ] && [ -f src/code_mower/p2_gate_bridge.py ]; then
             echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
             exit 0
           fi
-          if python3 -c 'import code_mower.decisions, code_mower.p2_gate_bridge' 2>/dev/null; then
+          if python3 -c "${probe}" 2>/dev/null; then
             echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
             exit 0
           fi
           if [ -x tools/code_mower ]; then
             venv_dir="${PWD}/.code-mower/standalone-venvs/gate"
-            if CODE_MOWER_STANDALONE_VENV="${venv_dir}" tools/code_mower --version >/dev/null; then
-              if [ -x "${venv_dir}/bin/python3" ]; then
-                printf '%s\n' "${venv_dir}/bin" >> "${GITHUB_PATH}"
-                echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
-                exit 0
-              elif [ -x "${venv_dir}/bin/python" ]; then
+            pin_file="tools/code_mower_standalone_pin.env"
+            if (
+              if [ ! -f "${pin_file}" ] || grep -Eq '^[[:space:]]*(export[[:space:]]+)?CODE_MOWER_STANDALONE_REPO_URL=["'\'']?https://github\.com/OWNER/code-mower\.git["'\'']?([[:space:]]*(#.*)?)?$' "${pin_file}"; then
+                export CODE_MOWER_STANDALONE_REPO_URL="${CODE_MOWER_STANDALONE_REPO_URL:-https://github.com/codemower-ai/code-mower.git}"
+              fi
+              if [ ! -f "${pin_file}" ] || grep -Eq '^[[:space:]]*(export[[:space:]]+)?CODE_MOWER_STANDALONE_REF=["'\'']?<pin-a-reviewed-code-mower-commit-or-tag>["'\'']?([[:space:]]*(#.*)?)?$' "${pin_file}"; then
+                export CODE_MOWER_STANDALONE_REF="${CODE_MOWER_STANDALONE_REF:-v1.17.0}"
+              fi
+              CODE_MOWER_STANDALONE_VENV="${venv_dir}" tools/code_mower --version >/dev/null
+            ); then
+              if [ -x "${venv_dir}/bin/python" ] && [ ! -x "${venv_dir}/bin/python3" ]; then
                 ln -sf "${venv_dir}/bin/python" "${venv_dir}/bin/python3"
+              fi
+              if [ -x "${venv_dir}/bin/python3" ] && "${venv_dir}/bin/python3" -c "${probe}" 2>/dev/null; then
                 printf '%s\n' "${venv_dir}/bin" >> "${GITHUB_PATH}"
                 echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
                 exit 0
-              elif python3 -c 'import code_mower.decisions, code_mower.p2_gate_bridge' 2>/dev/null; then
+              elif python3 -c "${probe}" 2>/dev/null; then
                 echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
                 exit 0
               fi

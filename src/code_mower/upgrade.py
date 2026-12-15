@@ -6457,13 +6457,24 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
         nonlocal scan_ok
         scan_ok = False
     scan_tokens = {"tools", "lane_configs", *(Path(p).stem for p in managed_tool_paths if Path(p).stem != "__init__")}
+    resolved_root = repo_root.resolve()
     for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False, onerror=_walk_err):
         cur_dir = Path(dirpath)
         rel_dir = cur_dir.relative_to(repo_root).as_posix()
+        for d in dirnames:
+            if (dp := cur_dir / d).is_symlink():
+                with contextlib.suppress(OSError, ValueError):
+                    if (rr := dp.resolve().relative_to(resolved_root).as_posix()) == "tools" or rr.startswith("tools/"): scan_ok = False  # noqa: E701
         dirnames[:] = sorted(d for d in dirnames if d not in _REPO_CODE_SKIP_DIRS and not d.endswith(".egg-info") and not (cur_dir / d).is_symlink() and not (rel_dir == ".github" and d in {"workflows", "actions"}) and not (rel_dir == ".code-mower" and d in {"standalone", "standalone-venvs"}))
         for fname in sorted(filenames):
             p = cur_dir / fname
-            if p.is_symlink() or not p.is_file(): continue  # noqa: E701
+            if p.is_symlink():
+                with contextlib.suppress(OSError, ValueError):
+                    rr = p.resolve().relative_to(resolved_root).as_posix()
+                    if rr == "tools": scan_ok = False  # noqa: E701
+                    elif rr.startswith("tools/"): _add_ref(rr, p.relative_to(repo_root).as_posix())  # noqa: E701
+                continue
+            if not p.is_file(): continue  # noqa: E701
             rel_posix = p.relative_to(repo_root).as_posix()
             if rel_posix in managed_tool_paths: continue  # noqa: E701
             is_build = fname in _REPO_CODE_FILENAMES or fname.startswith("Dockerfile.")
@@ -6491,8 +6502,10 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             if not target.is_file(): continue  # noqa: E701
             try: raw_bytes = target.read_bytes()  # noqa: E701
             except OSError: scan_ok = False; continue  # noqa: E701, E702
+        first_line = raw_bytes.split(b"\n", 1)[0]
+        is_python_file = file_rel.endswith((".py", ".pyi")) or (first_line.startswith(b"#!") and b"python" in first_line.lower())
         try:
-            if file_rel.endswith((".py", ".pyi")):
+            if is_python_file:
                 tree = ast.parse(raw_bytes, filename=file_rel)
                 body = raw_bytes.decode("utf-8", errors="replace")
             else:
@@ -6746,92 +6759,43 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
     return {"schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "to_thin_reusable": True, "status": "drift" if (mode == "check" and has_changes) else "ok", "repo_root": str(repo_root), "profile": profile_id, "pin_ref": pinned_ref, "reusable_ref": pinned_ref, "has_local_cli_lanes": has_local_cli, "builders": [], "preserved_customizations": sorted({portable_config_path, *(r for r in THIN_REUSABLE_LOCAL_AUDIT_WORKFLOWS if r in files_retained)}), "preserved_overrides": [], "obsolete_managed_workflows": [], "files_written": files_written, "files_removed": files_removed, "files_retained": files_retained, "removed_dirs": removed_dirs, "net_workflow_reduction": net_reduction, "warnings": warnings, "summary": counts, "files": planned_files, "validation": {"config_valid": True, "actionlint": lint_status}}, (EXIT_DRIFT if (mode == "check" and has_changes) else EXIT_OK)
 
 
-def _plan_retired_tool_pruning(
-    repo_root: Path,
-    *,
-    managed_workflows: Sequence[tuple[str, str]],
-    pending_writes: Mapping[str, str],
-    pkg_root: Path,
-    source_root: Path,
-    init_mod: Any,
-) -> tuple[list[tuple[str, str]], list[dict[str, Any]], list[str]]:
+def _plan_retired_tool_pruning(repo_root: Path, *, managed_workflows: Sequence[tuple[str, str]], pending_writes: Mapping[str, str], pkg_root: Path, source_root: Path, init_mod: Any) -> tuple[list[tuple[str, str]], list[dict[str, Any]], list[str]]:
     retired_paths = tuple(str(t) for t, *_ in getattr(init_mod, "RETIRED_PRODUCT_SUPPORT_FILES", ()))
-    if not retired_paths or not any((repo_root / p).exists() or (repo_root / p).is_symlink() for p in retired_paths):
-        return [], [], []
-    warnings: list[str] = []
-    tools_dir, lane_cfg_dir = repo_root / "tools", repo_root / "tools" / "lane_configs"
-    if tools_dir.is_symlink():
-        return [], [], ["tools/: symlinked tools directory; skipped obsolete tools/*.py pruning (fail closed)"]
-    retained_workflows: dict[str, str] = dict(managed_workflows)
-    wf_dir, wf_scan_ok = repo_root / ".github" / "workflows", True
-    if (repo_root / ".github").is_symlink() or wf_dir.is_symlink():
-        wf_scan_ok = False
+    if not retired_paths or not any((repo_root / p).exists() or (repo_root / p).is_symlink() for p in retired_paths): return [], [], []  # noqa: E701
+    warnings, tools_dir, lane_cfg_dir = [], repo_root / "tools", repo_root / "tools" / "lane_configs"
+    if tools_dir.is_symlink(): return [], [], ["tools/: symlinked tools directory; skipped obsolete tools/*.py pruning (fail closed)"]  # noqa: E701
+    retained_workflows, wf_dir, wf_scan_ok = dict(managed_workflows), repo_root / ".github" / "workflows", True
+    if (repo_root / ".github").is_symlink() or wf_dir.is_symlink(): wf_scan_ok = False  # noqa: E701
     elif wf_dir.is_dir():
         for wf_path in sorted(wf_dir.iterdir()):
-            if wf_path.suffix not in {".yml", ".yaml"}:
-                continue
-            rel_wf = f".github/workflows/{wf_path.name}"
-            if rel_wf in retained_workflows:
-                continue
-            if wf_path.is_symlink() or not wf_path.is_file():
-                wf_scan_ok = False
-                continue
-            try:
-                retained_workflows[rel_wf] = wf_path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                wf_scan_ok = False
+            if wf_path.suffix not in {".yml", ".yaml"} or (rel_wf := f".github/workflows/{wf_path.name}") in retained_workflows: continue  # noqa: E701
+            if wf_path.is_symlink() or not wf_path.is_file(): wf_scan_ok = False; continue  # noqa: E701, E702
+            try: retained_workflows[rel_wf] = wf_path.read_text(encoding="utf-8")  # noqa: E701
+            except (OSError, UnicodeDecodeError): wf_scan_ok = False  # noqa: E701
     def _is_verified_managed_tool_file(rel_path: str) -> bool:
         tp = repo_root / rel_path
-        if not (tp.exists() or tp.is_symlink()):
-            return True
-        if tp.is_symlink() or not tp.is_file():
-            return False
-        try:
-            content = tp.read_bytes().decode("utf-8")
-        except (OSError, UnicodeDecodeError):
-            return False
-        return _is_verified_code_mower_tool_mirror(
-            rel_path, content, pkg_root=pkg_root, source_root=source_root, init_mod=init_mod,
-        )
-    managed_tools = {
-        p
-        for p in (
-            *THIN_REUSABLE_TOOL_MIRRORS,
-            *(str(t) for t, *_ in getattr(init_mod, "PRODUCT_SUPPORT_FILES", ())),
-            *retired_paths,
-            *(f"tools/lane_configs/{c.name}" for c in (sorted(lane_cfg_dir.glob("*.py")) if (not lane_cfg_dir.is_symlink() and lane_cfg_dir.is_dir()) else ())),
-        )
-        if p in pending_writes or _is_verified_managed_tool_file(p)
-    }
-    tool_refs, tool_scan_ok = _collect_retained_tool_references(
-        repo_root, retained_workflows, managed_tool_paths=managed_tools, pending_writes=pending_writes,
-    )
+        if not (tp.exists() or tp.is_symlink()): return True  # noqa: E701
+        if tp.is_symlink() or not tp.is_file(): return False  # noqa: E701
+        try: content = tp.read_bytes().decode("utf-8")  # noqa: E701
+        except (OSError, UnicodeDecodeError): return False  # noqa: E701
+        return _is_verified_code_mower_tool_mirror(rel_path, content, pkg_root=pkg_root, source_root=source_root, init_mod=init_mod)
+    managed_tools = {p for p in (*THIN_REUSABLE_TOOL_MIRRORS, *(str(t) for t, *_ in getattr(init_mod, "PRODUCT_SUPPORT_FILES", ())), *retired_paths, *(f"tools/lane_configs/{c.name}" for c in (sorted(lane_cfg_dir.glob("*.py")) if (not lane_cfg_dir.is_symlink() and lane_cfg_dir.is_dir()) else ()))) if p in pending_writes or _is_verified_managed_tool_file(p)}
+    tool_refs, tool_scan_ok = _collect_retained_tool_references(repo_root, retained_workflows, managed_tool_paths=managed_tools, pending_writes=pending_writes)
     can_prune = wf_scan_ok and tool_scan_ok
-    if not can_prune:
-        warnings.append("tools/: skipped obsolete tools/*.py pruning because a retained workflow, composite action, or script could not be parsed cleanly (fail closed)")
-    removals: list[tuple[str, str]] = []
-    planned: list[dict[str, Any]] = []
+    if not can_prune: warnings.append("tools/: skipped obsolete tools/*.py pruning because a retained workflow, composite action, or script could not be parsed cleanly (fail closed)")  # noqa: E701
+    removals, planned = [], []
     for rel_tool in retired_paths:
         target = repo_root / rel_tool
-        if not (target.exists() or target.is_symlink()):
-            continue
-        if target.is_symlink() or not target.is_file():
-            warnings.append(f"{rel_tool}: symlink or non-regular file; refused to delete")
-            continue
+        if not (target.exists() or target.is_symlink()): continue  # noqa: E701
+        if target.is_symlink() or not target.is_file(): warnings.append(f"{rel_tool}: symlink or non-regular file; refused to delete"); continue  # noqa: E701, E702
         target = _validate_managed_path(repo_root, rel_tool)
-        try:
-            tool_bytes = target.read_bytes()
-            tool_text = tool_bytes.decode("utf-8")
-        except (OSError, UnicodeDecodeError):
-            warnings.append(f"{rel_tool}: unreadable UTF-8 file; refused to delete")
-            continue
-        if (tool_refs.get(rel_tool, set()) - {rel_tool}) or not can_prune:
-            continue
+        try: tool_bytes = target.read_bytes(); tool_text = tool_bytes.decode("utf-8")  # noqa: E701, E702
+        except (OSError, UnicodeDecodeError): warnings.append(f"{rel_tool}: unreadable UTF-8 file; refused to delete"); continue  # noqa: E701, E702
+        if (tool_refs.get(rel_tool, set()) - {rel_tool}) or not can_prune: continue  # noqa: E701
         if _is_verified_code_mower_tool_mirror(rel_tool, tool_text, pkg_root=pkg_root, source_root=source_root, init_mod=init_mod):
             removals.append((rel_tool, hashlib.sha256(tool_bytes).hexdigest()))
             planned.append({"path": rel_tool, "status": "remove", "added_lines": 0, "removed_lines": len(tool_text.splitlines()), "reason": "obsolete vendored Code Mower tool mirror"})
-        else:
-            warnings.append(f"{rel_tool}: locally modified or non-Code-Mower file; refused to delete")
+        else: warnings.append(f"{rel_tool}: locally modified or non-Code-Mower file; refused to delete")  # noqa: E701
     return removals, planned, warnings
 
 
