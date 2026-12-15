@@ -50,28 +50,24 @@ class PolicySpecTests(unittest.TestCase):
 
     def test_fail_closed_invalid_keys_types_duplicates_and_weakening(self) -> None:
         bad_specs = (
-            ({"preset": "team"}, "version must be 2"), ({"version": 1}, "version must be 2"), ({"version": True}, "version must be 2"),
-            ({"version": 2, "unknown_knob": True}, "unknown policy spec key"), ({"version": 2, "preset": "enterprise"}, "preset"),
-            ({"version": 2, "blocking": "P0"}, "blocking must be a mapping"), ({"version": 2, "blocking": {"extra": 1}}, "unknown blocking key"),
-            ({"version": 2, "preset": "solo", "blocking": {"severities": ["P0"]}}, "always include P0 and P1"),
-            ({"version": 2, "preset": "team", "blocking": {"severities": ["P0", "P1"]}}, "cannot weaken preset"),
-            ({"version": 2, "preset": "regulated", "blocking": {"severities": ["P0", "P1"]}}, "cannot weaken preset"),
+            ({"preset": "team"}, "version must be 2"), ({"version": 1}, "version must be 2"), ({"version": True}, "version must be 2"), ({"version": 2.0}, "version must be 2"),
+            ({"version": 2, "unknown_knob": True}, "unknown policy spec key"), ({"version": 2, "preset": "enterprise"}, "preset"), ({"version": 2, "blocking": "P0"}, "blocking must be a mapping"),
+            ({"version": 2, "blocking": {"extra": 1}}, "unknown blocking key"), ({"version": 2, "preset": "solo", "blocking": {"severities": ["P0"]}}, "always include P0 and P1"),
+            ({"version": 2, "preset": "team", "blocking": {"severities": ["P0", "P1"]}}, "cannot weaken preset"), ({"version": 2, "preset": "regulated", "blocking": {"severities": ["P0", "P1"]}}, "cannot weaken preset"),
             ({"version": 2, "blocking": {"p2_round_limit": 0}}, "blocking.p2_round_limit"), ({"version": 2, "blocking": {"p2_round_limit": True}}, "blocking.p2_round_limit"),
-            ({"version": 2, "lanes": []}, "non-empty list"), ({"version": 2, "lanes": "codex"}, "non-empty list"),
-            ({"version": 2, "lanes": ["codex", "gitar"]}, "merge-authority CLI reviewer lane"), ({"version": 2, "lanes": ["codex", "devin"]}, "merge-authority CLI reviewer lane"),
-            ({"version": 2, "lanes": ["codex", "codex"]}, "duplicates reviewer lane"), ({"version": 2, "preset": "team", "lanes": ["antigravity", "gemini"]}, "independent vendor families"),
-            ({"version": 2, "gate_publisher": "actions"}, "gate_publisher"), ({"version": 2, "protected_paths": "auth/"}, "protected_paths"),
-            ({"version": 2, "protected_paths": ["../etc/passwd"]}, "protected_paths"), ({"version": 2, "protected_paths": ["auth/**"]}, "protected_paths"), ({"version": 2, "protected_paths": ["dir: a/"]}, "safe POSIX"),
-            ({"version": 2, "budgets": None}, "budgets must be a mapping"), ({"version": 2, "budgets": {"unknown": 1}}, "unknown budgets key"),
-            ({"version": 2, "budgets": {"max_diff_bytes": 0}}, "budgets.max_diff_bytes"), ({"version": 2, "budgets": {"max_pr_lines": True}}, "budgets.max_pr_lines"),
+            ({"version": 2, "lanes": []}, "non-empty list"), ({"version": 2, "lanes": "codex"}, "non-empty list"), ({"version": 2, "lanes": ["codex", "gitar"]}, "merge-authority CLI reviewer lane"),
+            ({"version": 2, "lanes": ["codex", "devin"]}, "merge-authority CLI reviewer lane"), ({"version": 2, "lanes": ["codex", "codex"]}, "duplicates reviewer lane"), ({"version": 2, "preset": "team", "lanes": ["antigravity", "gemini"]}, "independent vendor families"),
+            ({"version": 2, "gate_publisher": "actions"}, "gate_publisher"), ({"version": 2, "protected_paths": "auth/"}, "protected_paths"), ({"version": 2, "protected_paths": ["../etc/passwd"]}, "protected_paths"),
+            ({"version": 2, "protected_paths": ["auth/**"]}, "protected_paths"), ({"version": 2, "protected_paths": ["dir: a/"]}, "safe POSIX"), ({"version": 2, "budgets": None}, "budgets must be a mapping"),
+            ({"version": 2, "budgets": {"unknown": 1}}, "unknown budgets key"), ({"version": 2, "budgets": {"max_diff_bytes": 0}}, "budgets.max_diff_bytes"), ({"version": 2, "budgets": {"max_pr_lines": True}}, "budgets.max_pr_lines"),
             ({"version": 2, "budgets": {"max_budget_usd": ""}}, "budgets.max_budget_usd"), ({"version": 2, "budgets": {"max_budget_usd": "-2.00"}}, "budgets.max_budget_usd"),
             ({"version": 2, "budgets": {"max_budget_usd": "1.005"}}, "at most 2 decimal places"), ({"version": 2, "budgets": {"max_budget_usd": "1e50"}}, "at most 2 decimal places"),
         )
         for raw, pattern in bad_specs:
             with self.subTest(raw=raw), self.assertRaisesRegex(policy_spec.PolicySpecError, pattern):
                 policy_spec.parse_policy_spec(raw)
-        for bad_yml, pat in (("version: 2\npreset: regulated\npreset: solo\n", "duplicate YAML key"), ('version: 2\nprotected_paths: ["auth/]\n', "unterminated quoted scalar")):
-            with self.assertRaisesRegex(policy_spec.PolicySpecError, pat):
+        for bad_yml, pat in (("version: 2\npreset: regulated\npreset: solo\n", "duplicate YAML key"), ("version: 2\nblocking: {p2_round_limit: 6, p2_round_limit: 2}\n", "duplicate YAML key"), ('version: 2\nprotected_paths: ["auth/]\n', "quoted scalar"), ('version: 2\npreset: "team" "solo"\n', "block mapping"), ('version: 2\npreset: "solo\\"\n', "quoted scalar"), ("version: 2\na: &x solo\npreset: *x\n", "anchors and aliases"), ("version: 2.0\npreset: team\n", "version must be 2")):
+            with self.subTest(bad_yml=bad_yml), self.assertRaisesRegex(policy_spec.PolicySpecError, pat):
                 policy_spec.load_policy_spec_text(bad_yml)
 
     def test_repo_config_resolution_size_symlink_and_backward_compat(self) -> None:
@@ -108,7 +104,7 @@ class PolicySpecTests(unittest.TestCase):
             with self.assertRaisesRegex(policy_spec.PolicySpecError, "duplicate YAML key"):
                 cm_config.load_repo_config(root)
             legacy.write_text('version: 1\naudit:\n  policy_profile: "solo\n', encoding="utf-8")
-            with self.assertRaisesRegex(policy_spec.PolicySpecError, "unterminated quoted scalar"):
+            with self.assertRaisesRegex(policy_spec.PolicySpecError, "quoted scalar"):
                 cm_config.load_repo_config(root)
             solo_yml = policy_spec.render_policy_yml("solo")
             self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a: (f"100644 blob 11111111 {len(solo_yml)}\t.code-mower/policy.yml" if a[0] == "ls-tree" else solo_yml)), (frozenset({"P0", "P1"}), "solo"))
@@ -121,7 +117,7 @@ class PolicySpecTests(unittest.TestCase):
             (root / ".github" / "CODEOWNERS").write_text("# Active\n* @org/core\n/auth/** @org/secops sec@example.invalid # note\n/billing/*\t@bob\t# single-level\nunanchored/ @eve\n/unowned/\n*.sql @org/dba\n", encoding="utf-8")
             (root / "CODEOWNERS").write_text("/ignored/ @inactive\n", encoding="utf-8")
             (root / ".claude").mkdir()
-            (root / ".claude" / "approvals.yml").write_text("protected_paths:\n  - infra/terraform/\napprovers:\n  - carol\ntools:\n  - bash\nrules:\n  - path: /payments/**\n    owners:\n      - @org/finops\n", encoding="utf-8")
+            (root / ".claude" / "approvals.yml").write_text('protected_paths:\n  - infra/terraform/\napprovers:\n  - carol\ntools:\n  - bash\nrules:\n  - path: /payments/**\n    owners:\n      - "@org/finops"\n', encoding="utf-8")
             preview = policy_spec.translate_existing_governance(root)
             self.assertEqual((preview["sources"], preview["discovered_protected_paths"], preview["merge_authority_excludes_author"]), ([".github/CODEOWNERS", ".claude/approvals.yml"], ["auth/", "infra/terraform/", "payments/"], True))
             self.assertEqual(preview["discovered_approvers"], ["@org/core", "@org/secops", "sec@example.invalid", "@bob", "@eve", "@org/dba", "@carol", "@org/finops"])

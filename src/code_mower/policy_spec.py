@@ -9,12 +9,14 @@ from pathlib import Path
 import re
 from typing import Any
 
+import yaml
+
 if __package__ in {None, "", "tools"}:
     import audit_limits, config as cm_config, policy_profiles, vendor_families  # type: ignore  # noqa: E401
-    from yaml_subset import ConfigError, _YamlSubsetParser, _mapping_separator_index, _split_inline_list, _split_key_value, _strip_comments_and_blank_lines  # type: ignore
+    from yaml_subset import ConfigError  # type: ignore
 else:
     from . import audit_limits, config as cm_config, policy_profiles, vendor_families
-    from .yaml_subset import ConfigError, _YamlSubsetParser, _mapping_separator_index, _split_inline_list, _split_key_value, _strip_comments_and_blank_lines
+    from .yaml_subset import ConfigError
 
 POLICY_SPEC_PATH, POLICY_SPEC_VERSION = ".code-mower/policy.yml", 2
 POLICY_SPEC_SCHEMA, TRANSLATE_PREVIEW_SCHEMA = "code_mower.policySpec.v2", "code_mower.policyTranslatePreview.v1"
@@ -28,11 +30,7 @@ _ALLOWED_REVIEWER_LANES, _CLAUDE_RULE_KEYS = frozenset({"codex", "claude", "anti
 _CLAUDE_TOP_KEYS = _CLAUDE_RULE_KEYS | {"rules"}
 _OWNER_TOKEN_RE, _EMAIL_OWNER_RE = re.compile(r"^@[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$"), re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 _APPROVER_PLAIN_RE, _SAFE_POLICY_PATH_RE, _INLINE_COMMENT_RE = re.compile(r"^@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$"), re.compile(r"^[A-Za-z0-9._/+-]+$"), re.compile(r"\s+#")
-_AUTHOR_EXCLUSION_NOTICE = (
-    "Author-seat exclusion (merge_authority_excludes_author: true): unlike human CODEOWNERS self-review or "
-    ".claude/approvals.yml, Code Mower enforces strict cross-vendor author-exclusion for every contributing "
-    "commit; a builder vendor never satisfies merge authority on its own PR."
-)
+_AUTHOR_EXCLUSION_NOTICE = "Author-seat exclusion (merge_authority_excludes_author: true): unlike human CODEOWNERS self-review or .claude/approvals.yml, Code Mower enforces strict cross-vendor author-exclusion for every contributing commit; a builder vendor never satisfies merge authority on its own PR."
 
 
 class PolicySpecError(ConfigError):
@@ -65,7 +63,7 @@ def _dedupe_ci(items: Sequence[str]) -> tuple[str, ...]:
 
 
 def _reject_unknown(mapping: Mapping[str, Any], allowed: frozenset[str], scope: str) -> None:
-    if unknown := sorted(set(mapping) - allowed): raise PolicySpecError(f"unknown {scope} key(s): {', '.join(unknown)}; allowed: {', '.join(sorted(allowed))}")  # noqa: E701
+    if unknown := sorted(str(k) for k in set(mapping) - allowed): raise PolicySpecError(f"unknown {scope} key(s): {', '.join(unknown)}; allowed: {', '.join(sorted(allowed))}")  # noqa: E701
 
 
 def _validate_policy_path(value: str) -> str:
@@ -86,42 +84,30 @@ def _read_bounded_file(path: Path, *, label: str, repo_root: Path | None = None)
     except (OSError, UnicodeDecodeError) as exc: raise PolicySpecError(f"unable to read {label}: {exc}") from None  # noqa: E701
 
 
-def _has_unterminated_quoted_scalar(text: str) -> bool:
-    if text.startswith("["):
-        if not text.endswith("]"):
-            return True
-        inside = text[1:-1].strip()
-        return bool(inside) and any(_has_unterminated_quoted_scalar(p.strip()) for p in _split_inline_list(inside))
-    if text.startswith('"'): return len(text) < 2 or not text.endswith('"')  # noqa: E701
-    if text.startswith("'"): return len(text) < 2 or not text.endswith("'")  # noqa: E701
-    return False
+class _StrictSafeLoader(yaml.SafeLoader):
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent) or getattr(self.peek_event(), "anchor", None) is not None: raise yaml.YAMLError("YAML anchors and aliases are not allowed")  # noqa: E701
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[str, Any]:
+        if not isinstance(node, yaml.MappingNode): raise yaml.constructor.ConstructorError(None, None, f"expected a mapping node, got {node.id}", node.start_mark)  # noqa: E701
+        mapping: dict[str, Any] = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, str): raise yaml.constructor.ConstructorError("while constructing a mapping", node.start_mark, f"YAML mapping key must be a string, got {type(key).__name__}", key_node.start_mark)  # noqa: E701
+            if key in mapping: raise yaml.constructor.ConstructorError("while constructing a mapping", node.start_mark, f"duplicate YAML key {key!r}", key_node.start_mark)  # noqa: E701
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
+def _is_v2_version(value: Any) -> bool:
+    return type(value) in {int, str} and value in {POLICY_SPEC_VERSION, str(POLICY_SPEC_VERSION)}
 
 
 def _parse_strict_yaml(text: str, *, label: str = POLICY_SPEC_PATH) -> Any:
-    try:
-        parsed, lines = _YamlSubsetParser(text).parse(), _strip_comments_and_blank_lines(text)
-    except ConfigError as exc:
-        raise PolicySpecError(f"{label}: {exc}") from None
-    stack: list[tuple[int, set[str]]] = []
-    for indent, line_text, line_no in lines:
-        while stack and stack[-1][0] > indent: stack.pop()  # noqa: E701
-        if line_text.startswith("- "):
-            while stack and stack[-1][0] >= indent: stack.pop()  # noqa: E701
-            item = line_text[2:].strip()
-            if item and _mapping_separator_index(item) is not None:
-                k, val = _split_key_value(item, line_no)
-                if val and _has_unterminated_quoted_scalar(val): raise PolicySpecError(f"{label}: line {line_no}: unterminated quoted scalar")  # noqa: E701
-                stack.append((indent + 2, {k}))
-            elif _has_unterminated_quoted_scalar(item):
-                raise PolicySpecError(f"{label}: line {line_no}: unterminated quoted scalar")
-            continue
-        key, val = _split_key_value(line_text, line_no)
-        if val and _has_unterminated_quoted_scalar(val): raise PolicySpecError(f"{label}: line {line_no}: unterminated quoted scalar")  # noqa: E701
-        if not stack or stack[-1][0] < indent: stack.append((indent, set()))  # noqa: E701
-        if key in stack[-1][1]:
-            raise PolicySpecError(f"{label}: line {line_no}: duplicate YAML key {key!r}")
-        stack[-1][1].add(key)
-    return parsed
+    if len(text.encode("utf-8")) > cm_config.MAX_TRUSTED_CONFIG_BYTES: raise PolicySpecError(f"{label} exceeds maximum allowed size ({cm_config.MAX_TRUSTED_CONFIG_BYTES}B)")  # noqa: E701
+    try: return yaml.load(text, Loader=_StrictSafeLoader)  # noqa: E701
+    except (yaml.YAMLError, RecursionError) as exc: raise PolicySpecError(f"{label}: {exc}") from None  # noqa: E701
 
 
 def _parse_lanes(raw: Any, *, min_vendor_families: int) -> tuple[str, ...]:
@@ -145,7 +131,7 @@ def _parse_budgets(raw: Any) -> tuple[int, int, str]:
     max_diff = cm_config._parse_strict_positive_int(raw["max_diff_bytes"], field_name="budgets.max_diff_bytes", expected="a positive integer") if "max_diff_bytes" in raw else audit_limits.DEFAULT_MAX_DIFF_BYTES
     max_lines = cm_config._parse_strict_positive_int(raw["max_pr_lines"], field_name="budgets.max_pr_lines", expected="a positive integer") if "max_pr_lines" in raw else DEFAULT_MAX_PR_LINES
     if "max_budget_usd" not in raw: return max_diff, max_lines, ""  # noqa: E701
-    if isinstance(val := raw["max_budget_usd"], bool) or val is None or not (txt := str(val).strip()):
+    if isinstance(val := raw["max_budget_usd"], bool) or not isinstance(val, (int, float, str, Decimal)) or not (txt := str(val).strip()):
         raise PolicySpecError("budgets.max_budget_usd must be a positive decimal USD value")
     try:
         dec = Decimal(txt)
@@ -158,7 +144,7 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
     """Validate and normalize a Policy Spec v2 mapping fail-closed."""
     if not isinstance(raw, Mapping): raise PolicySpecError("policy spec top-level document must be a mapping")  # noqa: E701
     _reject_unknown(raw, ALLOWED_TOP_LEVEL_KEYS, "policy spec")
-    if isinstance(ver := raw.get("version"), bool) or ver not in {POLICY_SPEC_VERSION, str(POLICY_SPEC_VERSION)}:
+    if not _is_v2_version(raw.get("version")):
         raise PolicySpecError(f"version must be {POLICY_SPEC_VERSION}")
     if not isinstance(raw_preset := raw.get("preset", policy_profiles.DEFAULT_POLICY_PROFILE), str):
         raise PolicySpecError("preset must be a string naming one of solo, team, regulated")
@@ -187,9 +173,7 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
 
 
 def load_policy_spec_text(text: str) -> PolicySpec:
-    """Parse `.code-mower/policy.yml` text via `yaml_subset` and validate fail-closed."""
-    if len(text.encode("utf-8")) > cm_config.MAX_TRUSTED_CONFIG_BYTES:
-        raise PolicySpecError(f"{POLICY_SPEC_PATH} exceeds maximum allowed size ({cm_config.MAX_TRUSTED_CONFIG_BYTES}B)")
+    """Parse `.code-mower/policy.yml` text strictly via PyYAML SafeLoader and validate fail-closed."""
     return parse_policy_spec(_parse_strict_yaml(text, label=POLICY_SPEC_PATH))
 
 
@@ -203,14 +187,8 @@ def compile_policy_spec_to_config(spec_or_mapping: PolicySpec | Mapping[str, Any
     spec = spec_or_mapping if isinstance(spec_or_mapping, PolicySpec) else parse_policy_spec(spec_or_mapping)
     return {
         "version": 1, "project": {"name": "code-mower-policy", "state_dir": "~/.cache/code-mower"}, "repositories": [],
-        "audit": {
-            "policy_profile": spec.preset, "blocker_severities": list(spec.blocking_severities), "p2_round_limit": spec.p2_round_limit,
-            "p2_limit_require_owner": spec.preset == "regulated", "protected_paths": list(spec.protected_paths),
-            "max_diff_bytes": spec.max_diff_bytes, "max_diff_hard_limit_bytes": max(audit_limits.DEFAULT_MAX_DIFF_HARD_LIMIT_BYTES, spec.max_diff_bytes),
-            "max_pr_lines": spec.max_pr_lines, **({"budget_usd": spec.max_budget_usd} if spec.max_budget_usd else {}),
-        },
-        "gate": {"publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"},
-        "merge_authority_excludes_author": True,
+        "audit": {"policy_profile": spec.preset, "blocker_severities": list(spec.blocking_severities), "p2_round_limit": spec.p2_round_limit, "p2_limit_require_owner": spec.preset == "regulated", "protected_paths": list(spec.protected_paths), "max_diff_bytes": spec.max_diff_bytes, "max_diff_hard_limit_bytes": max(audit_limits.DEFAULT_MAX_DIFF_HARD_LIMIT_BYTES, spec.max_diff_bytes), "max_pr_lines": spec.max_pr_lines, **({"budget_usd": spec.max_budget_usd} if spec.max_budget_usd else {})},
+        "gate": {"publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"}, "merge_authority_excludes_author": True,
         "lanes": {lane: {"type": "audit", "driver": "local_cli", "provider": lane, "merge_authority": True, "labels": {"needs": f"needs-{lane}-audit", "done": f"{lane}-audit-done", "blocked": f"{lane}-audit-blocked"}} for lane in spec.lanes},
     }
 
@@ -221,27 +199,12 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
     return {"p2_round_limit": None if "P2" not in spec.blocking_severities else spec.p2_round_limit, "p2_limit_require_owner": spec.preset == "regulated", "protected_paths": list(spec.protected_paths), "decision_authorities": [], "owner_logins": [], "gate_publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"}
 
 
-def render_policy_yml(
-    preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None,
-    p2_round_limit: int | None = cm_config.DEFAULT_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES,
-    gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER, protected_paths: Sequence[str] = (),
-    max_diff_bytes: int = audit_limits.DEFAULT_MAX_DIFF_BYTES, max_pr_lines: int = DEFAULT_MAX_PR_LINES, max_budget_usd: str = "",
-) -> str:
+def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None, p2_round_limit: int | None = cm_config.DEFAULT_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER, protected_paths: Sequence[str] = (), max_diff_bytes: int = audit_limits.DEFAULT_MAX_DIFF_BYTES, max_pr_lines: int = DEFAULT_MAX_PR_LINES, max_budget_usd: str = "") -> str:
     """Render a concise (~15-25 line) validated `.code-mower/policy.yml`."""
-    spec = parse_policy_spec({
-        "version": POLICY_SPEC_VERSION, "preset": preset, "lanes": list(lanes), "gate_publisher": gate_publisher, "protected_paths": list(protected_paths),
-        "blocking": {"p2_round_limit": p2_round_limit, **({"severities": list(severities)} if severities is not None else {})},
-        "budgets": {"max_diff_bytes": max_diff_bytes, "max_pr_lines": max_pr_lines, **({"max_budget_usd": max_budget_usd} if max_budget_usd else {})},
-    })
+    spec = parse_policy_spec({"version": POLICY_SPEC_VERSION, "preset": preset, "lanes": list(lanes), "gate_publisher": gate_publisher, "protected_paths": list(protected_paths), "blocking": {"p2_round_limit": p2_round_limit, **({"severities": list(severities)} if severities is not None else {})}, "budgets": {"max_diff_bytes": max_diff_bytes, "max_pr_lines": max_pr_lines, **({"max_budget_usd": max_budget_usd} if max_budget_usd else {})}})
     base_cf = {p.casefold() for p in _baseline_protected_paths(spec.preset)}
     custom = [p for p in spec.protected_paths if p.casefold() not in base_cf]
-    return "\n".join([
-        f"version: {spec.version}", f"preset: {spec.preset}", "blocking:", f"  severities: [{', '.join(spec.blocking_severities)}]",
-        f"  p2_round_limit: {'null' if spec.p2_round_limit is None else spec.p2_round_limit}", f"lanes: [{', '.join(spec.lanes)}]", f"gate_publisher: {spec.gate_publisher}",
-        *(["protected_paths:", *(f'  - "{p}"' for p in custom)] if custom else ["protected_paths: []"]),
-        "budgets:", f"  max_diff_bytes: {spec.max_diff_bytes}", f"  max_pr_lines: {spec.max_pr_lines}",
-        *([f'  max_budget_usd: "{spec.max_budget_usd}"'] if spec.max_budget_usd else []),
-    ]) + "\n"
+    return "\n".join([f"version: {spec.version}", f"preset: {spec.preset}", "blocking:", f"  severities: [{', '.join(spec.blocking_severities)}]", f"  p2_round_limit: {'null' if spec.p2_round_limit is None else spec.p2_round_limit}", f"lanes: [{', '.join(spec.lanes)}]", f"gate_publisher: {spec.gate_publisher}", *(["protected_paths:", *(f'  - "{p}"' for p in custom)] if custom else ["protected_paths: []"]), "budgets:", f"  max_diff_bytes: {spec.max_diff_bytes}", f"  max_pr_lines: {spec.max_pr_lines}", *([f'  max_budget_usd: "{spec.max_budget_usd}"'] if spec.max_budget_usd else [])]) + "\n"
 
 
 def _normalize_gov_pattern(raw_pattern: str, *, allow_unanchored: bool) -> tuple[str | None, str]:

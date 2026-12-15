@@ -153,15 +153,11 @@ def _import_policy_spec() -> Any:
 def load_repo_config_with_source(repo_root: Path | str = ".", *, config_path: Path | str | None = None) -> tuple[Mapping[str, Any], Path, str]:
     """Load `.code-mower/policy.yml` (compiled to internal config) or legacy `code-mower.yml`."""
     policy_spec = _import_policy_spec()
-
     target = Path(config_path) if config_path is not None else resolve_repo_config_path(repo_root)
-    if target.name == "policy.yml" and (target.parent.name == ".code-mower" or target.resolve().parent.name == ".code-mower"):
-        return policy_spec.compile_policy_spec_to_config(policy_spec.load_policy_spec(target)), target, "policy_v2"
-    text = policy_spec._read_bounded_file(target, label=str(target))
-    raw = policy_spec._parse_strict_yaml(text, label=str(target))
+    raw = policy_spec._parse_strict_yaml(policy_spec._read_bounded_file(target, label=str(target)), label=str(target))
     if not isinstance(raw, Mapping):
         raise ConfigError("top-level config must be a mapping")
-    if not isinstance(ver := raw.get("version"), bool) and ver in {policy_spec.POLICY_SPEC_VERSION, str(policy_spec.POLICY_SPEC_VERSION)}:
+    if (target.name == "policy.yml" and (target.parent.name == ".code-mower" or target.resolve().parent.name == ".code-mower")) or policy_spec._is_v2_version(raw.get("version")):
         return policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)), target, "policy_v2"
     return raw, target, "config_v1"
 
@@ -350,7 +346,7 @@ def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) 
         raw = policy_spec._parse_strict_yaml(raw_text, label=rel)
         if not isinstance(raw, Mapping):
             raise ValueError("top-level config must be a mapping")
-        is_v2 = rel == POLICY_SPEC_REL_PATH or (not isinstance(ver := raw.get("version"), bool) and ver in {policy_spec.POLICY_SPEC_VERSION, str(policy_spec.POLICY_SPEC_VERSION)})
+        is_v2 = rel == POLICY_SPEC_REL_PATH or policy_spec._is_v2_version(raw.get("version"))
         cfg = policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)) if is_v2 else raw
         blockers, raw_audit = configured_blocker_severities(cfg), cfg.get("audit")
         profile_obj = policy_profiles.policy_profile_from_config(cfg) if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit else None
