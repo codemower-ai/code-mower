@@ -2558,6 +2558,31 @@ def _iter_token_bindings(text: str) -> list[tuple[str, str]]:
 
 
 def _has_flow_token_binding(text: str) -> bool:
+    yaml_mod = _load_yaml_module()
+    if yaml_mod is not None:
+        try:
+            root = yaml_mod.compose(text, Loader=yaml_mod.SafeLoader)
+        except yaml_mod.YAMLError:
+            root = None
+        else:
+            if root is None:
+                return False
+            stack, seen = [root], set()
+            while stack:
+                node = stack.pop()
+                nid = id(node)
+                if nid in seen:
+                    continue
+                seen.add(nid)
+                if isinstance(node, yaml_mod.MappingNode):
+                    for k_node, v_node in node.value:
+                        if node.flow_style and isinstance(k_node, yaml_mod.ScalarNode) and k_node.value in TRACKED_TOKEN_VARS:
+                            return True
+                        stack.append(k_node)
+                        stack.append(v_node)
+                elif isinstance(node, yaml_mod.SequenceNode):
+                    stack.extend(node.value)
+            return False
     cleaned_lines: list[str] = []
     for ln in text.splitlines():
         cleaned = _strip_yaml_comment(ln)
