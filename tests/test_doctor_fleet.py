@@ -220,40 +220,22 @@ class DoctorFleetTests(unittest.TestCase):
 
     def test_fleet_credential_readiness_matrix(self) -> None:
         env = FakeFleetEnv()
-        wf = {".github/workflows/code-mower.yml": f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST}\n    with:\n      runtime_ref: \"v1.14.0\"\n    secrets:\n      CODE_MOWER_APP_ID: ${{{{ secrets.CODE_MOWER_APP_ID }}}}\n      CODE_MOWER_APP_PRIVATE_KEY: ${{{{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}}}\n      DISPATCH_TOKEN: ${{{{ secrets.DISPATCH_TOKEN }}}}\n"}
-        wf_pat_only = {".github/workflows/code-mower.yml": "jobs:\n  label:\n    steps:\n      - env:\n          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n"}
-        wf_mixed = {**wf, ".github/workflows/agent-labeler.yml": "jobs:\n  label:\n    steps:\n      - env:\n          GH_TOKEN: ${{ secrets['dispatch_token'] }}\n"}
-        wf_prose_only = {".github/workflows/code-mower.yml": f"# secrets.DISPATCH_TOKEN\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST}\n    with:\n      runtime_ref: \"v1.14.0\"\n  doc:\n    steps:\n      - env:\n          NOTE: \"${{{{ 'it''s secrets.DISPATCH_TOKEN' }}}}\"\n        run: echo \"set secrets.DISPATCH_TOKEN or CODE_MOWER_APP_ID\"\n"}
-        wf_top_env = {".github/workflows/code-mower.yml": "env:\n  GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\njobs:\n  noop:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"}
-        wf_job_replaces_env = {".github/workflows/code-mower.yml": "env:\n  GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    env:\n      APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n      APP_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n    steps:\n      - run: echo ok\n"}
-        wf_half_app = {".github/workflows/code-mower.yml": "env:\n  APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - env:\n          APP_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n        run: echo ok\n"}
-        wf_top_app_job_pat = {".github/workflows/code-mower.yml": "env:\n  APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}\n  APP_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\njobs:\n  label:\n    runs-on: ubuntu-latest\n    steps:\n      - env:\n          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n        run: echo ok\n"}
-        env.add_repo("owner/app-only", files=wf, secrets=[f"EXTRA_{i}" for i in range(105)] + ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        env.add_repo("owner/org-app", files=wf, secrets=[], org_secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        env.add_repo("owner/pat-only", files=wf, secrets=["DISPATCH_TOKEN", "UNRELATED_SECRET"])
-        env.add_repo("owner/both", files=wf, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
-        env.add_repo("owner/partial-id", files=wf, secrets=["CODE_MOWER_APP_ID"])
-        env.add_repo("owner/partial-key-pat", files=wf, secrets=["CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
-        env.add_repo("owner/neither", files=wf, secrets=["OTHER_SECRET"])
-        env.add_repo("owner/forbidden", files=wf, secrets=(403, "HTTP 403"))
-        env.add_repo("owner/pat-wf-app-only", files=wf_pat_only, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        env.add_repo("owner/mixed-app-only", files=wf_mixed, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        env.add_repo("owner/mixed-both", files=wf_mixed, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
-        env.add_repo("owner/prose-only", files=wf_prose_only, secrets=[])
-        env.add_repo("owner/top-env-pat", files=wf_top_env, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        env.add_repo("owner/top-env-none", files=wf_top_env, secrets=[])
-        env.add_repo("owner/job-replaces-env", files=wf_job_replaces_env, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        env.add_repo("owner/split-app", files=wf_half_app, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        env.add_repo("owner/top-app-job-pat", files=wf_top_app_job_pat, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/app-only", "owner/org-app", "owner/pat-only", "owner/both", "owner/partial-id", "owner/partial-key-pat", "owner/neither", "owner/forbidden", "owner/pat-wf-app-only", "owner/mixed-app-only", "owner/mixed-both", "owner/prose-only", "owner/top-env-pat", "owner/top-env-none", "owner/job-replaces-env", "owner/split-app", "owner/top-app-job-pat"], gh_api=env.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={})
+        pin = {"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"}
+        env.add_repo("owner/app-only", files=pin, secrets=[f"EXTRA_{i}" for i in range(105)] + ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
+        env.add_repo("owner/org-app", files=pin, secrets=[], org_secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
+        env.add_repo("owner/pat-only", files=pin, secrets=["DISPATCH_TOKEN", "UNRELATED_SECRET"])
+        env.add_repo("owner/both", files=pin, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
+        env.add_repo("owner/partial-id", files=pin, secrets=["CODE_MOWER_APP_ID"])
+        env.add_repo("owner/partial-key-pat", files=pin, secrets=["CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
+        env.add_repo("owner/neither", files=pin, secrets=["OTHER_SECRET"])
+        env.add_repo("owner/forbidden", files=pin, secrets=(403, "HTTP 403"))
+        env.add_repo("owner/org-forbidden", files=pin, secrets=[], org_secrets=(403, "HTTP 403"))
+        env.add_repo("owner/truncated", files=pin, secrets=[f"S{i}" for i in range(doctor_fleet.MAX_API_PAGES * 100)])
+        rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/app-only", "owner/org-app", "owner/pat-only", "owner/both", "owner/partial-id", "owner/partial-key-pat", "owner/neither", "owner/forbidden", "owner/org-forbidden", "owner/truncated"], gh_api=env.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={})
         cm = _cmap(rep)
-        expected = {"owner/app-only": (STATUS_PASS, "github_app"), "owner/org-app": (STATUS_PASS, "github_app"), "owner/pat-only": (STATUS_PASS, "dispatch_token_pat"), "owner/both": (STATUS_PASS, "both"), "owner/partial-id": (STATUS_FAIL, "partial_github_app"), "owner/partial-key-pat": (STATUS_FAIL, "partial_github_app"), "owner/neither": (STATUS_FAIL, "none"), "owner/forbidden": (STATUS_WARN, "unreadable"), "owner/pat-wf-app-only": (STATUS_FAIL, "incompatible"), "owner/mixed-app-only": (STATUS_FAIL, "incompatible"), "owner/mixed-both": (STATUS_PASS, "both"), "owner/prose-only": (STATUS_SKIP, "not_applicable"), "owner/top-env-pat": (STATUS_WARN, "unreadable_workflow"), "owner/top-env-none": (STATUS_FAIL, "none"), "owner/job-replaces-env": (STATUS_WARN, "unreadable_workflow"), "owner/split-app": (STATUS_PASS, "github_app"), "owner/top-app-job-pat": (STATUS_FAIL, "incompatible")}
+        expected = {"owner/app-only": (STATUS_PASS, "github_app"), "owner/org-app": (STATUS_PASS, "github_app"), "owner/pat-only": (STATUS_PASS, "dispatch_token_pat"), "owner/both": (STATUS_PASS, "both"), "owner/partial-id": (STATUS_FAIL, "partial_github_app"), "owner/partial-key-pat": (STATUS_FAIL, "partial_github_app"), "owner/neither": (STATUS_FAIL, "none"), "owner/forbidden": (STATUS_WARN, "unreadable"), "owner/org-forbidden": (STATUS_WARN, "unreadable"), "owner/truncated": (STATUS_WARN, "truncated")}
         for slug, (st, mode) in expected.items():
             self.assertEqual((cm[f"fleet.credentials.{slug}"].status, cm[f"fleet.credentials.{slug}"].detail["mode"]), (st, mode), slug)
-        self.assertIn(".github/workflows/agent-labeler.yml:label", cm["fleet.credentials.owner/mixed-app-only"].detail["failing_workflows"])
-        cyc: dict[str, object] = {}
-        cyc["self"] = cyc
-        self.assertEqual(doctor_fleet._extract_workflow_secret_refs(cyc), set())
         raw_json = json.dumps(rep.as_dict())
         self.assertTrue("UNRELATED_SECRET" not in raw_json and "OTHER_SECRET" not in raw_json)
 

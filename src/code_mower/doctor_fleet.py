@@ -39,10 +39,7 @@ FLEET_UPGRADE_WORKFLOWS = (".github/workflows/code-mower.yml", ".github/workflow
 CREDENTIAL_SECRET_NAMES = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN")
 _THIN_USES_PATH_RE = re.compile(r"^codemower-ai/code-mower/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml\Z", re.IGNORECASE)
 _IMMUTABLE_RUNTIME_REF_RE = re.compile(r"^(?:[0-9a-f]{40}|v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\Z")
-_GHA_EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
-_GHA_SECRET_REF_RE = re.compile(r"\bsecrets(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[\s*'([A-Za-z_][A-Za-z0-9_]*)'\s*\])", re.IGNORECASE)
 _DIRECT_SECRET_EXPR_RE = re.compile(r"^\$\{\{\s*secrets\.[A-Za-z_][A-Za-z0-9_]*\s*\}\}\Z", re.IGNORECASE)
-_APP_SECRET_PAIR = frozenset({"CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"})
 DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_API_PAGES, MAX_COMPARE_CHECKS, MAX_WORKFLOW_FILES = 5.0, 60.0, 128 * 1024, 512 * 1024, 512 * 1024, 5, 20, 25
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
 STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json", "src/lib/release-facts.generated.js")
@@ -326,7 +323,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
     if meta_err is not None or not isinstance(meta, Mapping):
         _add("access", STATUS_FAIL, f"cannot inspect {repo}: {meta_err or 'invalid response'}", detail={"repo": repo})
         return {"repo": repo, "checks": checks, "vars": None, "vars_error": meta_err or "repo metadata unavailable"}
-    default_branch, owner_login, has_forks, pins, pin_errs, wf_cred_reqs, wf_top_unsupported = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}, {}, False
+    default_branch, owner_login, has_forks, pins, pin_errs = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}
     clone_host = (url_parse.urlsplit(str(meta.get("clone_url") or meta.get("html_url") or "")).hostname or "").lower()
     wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows", timeout=timeout)
     all_wf = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if (wf_err is None and isinstance(wf_entries, list)) else []
@@ -350,9 +347,6 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                 except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
                     pin_errs[path] = f"YAML parse error ({exc.__class__.__name__})"
                     continue
-                j_reqs, top_unsup = _extract_workflow_cred_reqs(path, parsed_wf)
-                wf_cred_reqs.update(j_reqs)
-                if top_unsup: wf_top_unsupported = True  # noqa: E701
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
                     wf_pins = []
                     for jn, j in jobs.items():
@@ -382,9 +376,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             pin_errs["pyproject.toml"] = py_err
         elif py_err is None and py_text and _PYPROJECT_NAME_RE.search(py_text) and (m := _PYPROJECT_VER_RE.search(py_text)):
             pins.append({"source": "pyproject.toml", "ref": m.group(1), "comment": None})
-    wf_unreadable = wf_top_unsupported or any(k.startswith(".github/workflows") for k in pin_errs)
-    cred_check = _check_repo_credentials(gh_api, repo, timeout=timeout, wf_cred_reqs=wf_cred_reqs, wf_unreadable=wf_unreadable)
-    checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), _check_branch_protection(gh_api, repo, default_branch, timeout=timeout), cred_check, *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
+    checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), _check_branch_protection(gh_api, repo, default_branch, timeout=timeout), _check_repo_credentials(gh_api, repo, timeout=timeout), *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
     raw_vars, vars_trunc, vars_err = _gh_paginated(gh_api, f"repos/{repo}/actions/variables", timeout=timeout, item_key="variables")
     vars_err, repo_vars = ("repo variables list truncated", None) if vars_trunc else (vars_err, ({str(v["name"]): str(v.get("value", "")).strip() for v in raw_vars if isinstance(v, Mapping) and isinstance(v.get("name"), str)} if (vars_err is None and raw_vars is not None) else None))
     open_prs, open_trunc, open_err = _gh_paginated(gh_api, f"repos/{repo}/pulls?state=open", timeout=timeout)
@@ -476,63 +468,8 @@ def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *,
         rem = [*([f"Run `code-mower doctor --repo {repo} --fix-branch-protection` to repair `{DEFAULT_GATE_STATUS_CONTEXT}` binding."] if classic_15368 else []), *([f"Update the active branch ruleset on `{repo}@{default_branch}` to unbind `{DEFAULT_GATE_STATUS_CONTEXT}` from GitHub Actions."] if ruleset_15368 else []), *([f"Manually disable `allow_force_pushes` on `{repo}@{default_branch}` in GitHub branch protection settings."] if (force_push and not partial) else [])]
         return DoctorCheck(cname, STATUS_FAIL, f"{default_branch} branch protection issue(s): {', '.join(issues)}", detail=detail, remediation=" ".join(rem))
     return DoctorCheck(cname, STATUS_PASS, f"{default_branch} branch protection OK", detail=detail)
-def _strip_gha_expr_strings(expr: str) -> str | None:
-    out, i, n = [], 0, len(expr)
-    while i < n:
-        if expr[i] != "'": out.append(expr[i]); i += 1; continue  # noqa: E701, E702
-        is_idx, j = bool(re.search(r"\bsecrets\s*\[\s*\Z", "".join(out), re.IGNORECASE)), i + 1
-        while j < n:
-            if expr[j] == "'":
-                if j + 1 < n and expr[j + 1] == "'": j += 2; continue  # noqa: E701, E702
-                break
-            j += 1
-        if j >= n: return None  # noqa: E701
-        out.append(expr[i : j + 1] if is_idx else "''"); i = j + 1  # noqa: E702
-    return "".join(out)
-def _extract_expr_secret_refs(expr: str) -> set[str]:
-    if (cleaned := _strip_gha_expr_strings(expr)) is None: return set()  # noqa: E701
-    return {name for m in _GHA_SECRET_REF_RE.finditer(cleaned) if (name := (m.group(1) or m.group(2)).upper()) in CREDENTIAL_SECRET_NAMES}
-def _extract_workflow_secret_refs(node: Any) -> set[str]:
-    refs, seen, stack = set(), set(), [node]
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, str):
-            for expr in _GHA_EXPR_RE.findall(cur): refs.update(_extract_expr_secret_refs(expr))  # noqa: E701
-        elif isinstance(cur, (Mapping, list)):
-            if (oid := id(cur)) in seen: continue  # noqa: E701
-            seen.add(oid)
-            if isinstance(cur, Mapping):
-                if isinstance(u := cur.get("uses"), str) and u.lower().startswith("codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@") and isinstance(sec := cur.get("secrets"), str) and sec.strip().lower() == "inherit":
-                    refs.update(CREDENTIAL_SECRET_NAMES)
-                stack.extend(cur.values())
-            else:
-                stack.extend(cur)
-    return refs
-def _extract_workflow_cred_reqs(path: str, parsed_wf: Any) -> tuple[dict[str, tuple[bool, bool]], bool]:
-    reqs: dict[str, tuple[bool, bool]] = {}
-    if not isinstance(parsed_wf, Mapping): return reqs, False  # noqa: E701
-    wf_env = parsed_wf.get("env") if isinstance(parsed_wf.get("env"), Mapping) else {}
-    env_refs = _extract_workflow_secret_refs(wf_env)
-    other_top_refs = _extract_workflow_secret_refs({k: v for k, v in parsed_wf.items() if k not in {"jobs", "env"}})
-    env_app, env_pat, env_app_used = (env_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in env_refs), False
-    if isinstance(jobs := parsed_wf.get("jobs"), Mapping):
-        for jn, jv in jobs.items():
-            if not (j_refs := _extract_workflow_secret_refs(jv)): continue  # noqa: E701
-            inherits_env = not (isinstance(jv, Mapping) and "uses" in jv)
-            job_env = jv.get("env") if (inherits_env and isinstance(jv, Mapping) and isinstance(jv.get("env"), Mapping)) else {}
-            eff_env_app = (_extract_workflow_secret_refs({k: v for k, v in wf_env.items() if k not in job_env}) & _APP_SECRET_PAIR) if inherits_env else set()
-            j_app, j_pat = (j_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in j_refs)
-            eff_app = bool(j_app) and ((j_app | eff_env_app) == _APP_SECRET_PAIR)
-            if eff_env_app and j_app and eff_app: env_app_used = True  # noqa: E701
-            reqs[f"{path}:{jn}"] = (eff_app, j_pat)
-    top_unsup = bool(other_top_refs) or env_pat or (bool(env_app) and not env_app_used and env_app != _APP_SECRET_PAIR)
-    if env_app == _APP_SECRET_PAIR and not env_pat and not env_app_used and not other_top_refs:
-        reqs[f"{path}:workflow"] = (True, False)
-    return reqs, top_unsup
-def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, wf_cred_reqs: Mapping[str, tuple[bool, bool]] | None = None, wf_unreadable: bool = False) -> DoctorCheck:
-    cname, reqs = f"fleet.credentials.{repo}", dict(wf_cred_reqs or {})
-    if not reqs and not wf_unreadable:
-        return DoctorCheck(cname, STATUS_SKIP, "skipped (no workflow references labeler credentials)", detail={"repo": repo, "mode": "not_applicable"})
+def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float) -> DoctorCheck:
+    cname = f"fleet.credentials.{repo}"
     raw_secrets, trunc, err = _gh_paginated(gh_api, f"repos/{repo}/actions/secrets", timeout=timeout, item_key="secrets")
     if err is not None or raw_secrets is None: return DoctorCheck(cname, STATUS_WARN, f"could not inspect repository secrets: {err or 'unreadable'}", detail={"repo": repo, "mode": "unreadable", "error": err or "unreadable"})  # noqa: E701
     names = {name for item in raw_secrets if isinstance(item, Mapping) and isinstance(name := item.get("name"), str) and name in CREDENTIAL_SECRET_NAMES}
@@ -550,19 +487,12 @@ def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, wf_cr
             return DoctorCheck(cname, STATUS_WARN, f"could not inspect inherited org secrets ({org_err})" if org_err else "repository secrets list truncated; credential readiness incomplete", detail={"repo": repo, "mode": "unreadable" if org_err else "truncated", "present": present})
         missing = "CODE_MOWER_APP_PRIVATE_KEY" if has_id else "CODE_MOWER_APP_ID"
         return DoctorCheck(cname, STATUS_FAIL, f"partial GitHub App credential config (missing {missing})", detail={"repo": repo, "mode": "partial_github_app", "present": present, "missing": [missing]}, remediation="Set both CODE_MOWER_APP_ID and CODE_MOWER_APP_PRIVATE_KEY, or remove the partial secret.")
-    failing_wfs = {wf: ("DISPATCH_TOKEN" if (allow_pat and not allow_app) else ("CODE_MOWER_APP_ID+CODE_MOWER_APP_PRIVATE_KEY" if (allow_app and not allow_pat) else "CODE_MOWER_APP_ID+CODE_MOWER_APP_PRIVATE_KEY or DISPATCH_TOKEN")) for wf, (allow_app, allow_pat) in sorted(reqs.items()) if not ((allow_app and has_app) or (allow_pat and has_pat))}
-    if failing_wfs:
-        if trunc or org_err:
-            return DoctorCheck(cname, STATUS_WARN, f"could not inspect inherited org secrets ({org_err})" if org_err else "repository secrets list truncated; credential readiness incomplete", detail={"repo": repo, "mode": "unreadable" if org_err else "truncated", "present": present, "failing_workflows": failing_wfs})
-        mode = "incompatible" if present else "none"
-        summary = ", ".join(f"{Path(wf).name} needs {need}" for wf, need in failing_wfs.items())
-        return DoctorCheck(cname, STATUS_FAIL, f"missing compatible labeler credentials ({summary})", detail={"repo": repo, "mode": mode, "present": present, "failing_workflows": failing_wfs}, remediation=f"Configure required workflow secret(s): {summary}.")
-    if wf_unreadable and not (has_app and has_pat):
-        if not has_app and not has_pat and not (trunc or org_err):
-            return DoctorCheck(cname, STATUS_FAIL, "no labeler credentials configured (neither CODE_MOWER_APP_ID+CODE_MOWER_APP_PRIVATE_KEY nor DISPATCH_TOKEN)", detail={"repo": repo, "mode": "none", "present": []}, remediation="Configure CODE_MOWER_APP_ID + CODE_MOWER_APP_PRIVATE_KEY (zero-PAT) or legacy DISPATCH_TOKEN.")
-        return DoctorCheck(cname, STATUS_WARN, "could not verify credential requirements for unreadable workflow(s)", detail={"repo": repo, "mode": "unreadable_workflow", "present": present})
-    mode = "both" if (has_app and has_pat) else ("github_app" if has_app else "dispatch_token_pat")
-    return DoctorCheck(cname, STATUS_PASS, f"labeler credentials ready (mode: {mode})", detail={"repo": repo, "mode": mode, "present": present, "workflows_checked": sorted(reqs), **({"truncated": True} if trunc else {})})
+    if has_app and has_pat: return DoctorCheck(cname, STATUS_PASS, "labeler credentials ready (mode: both)", detail={"repo": repo, "mode": "both", "present": present})  # noqa: E701
+    if has_app: return DoctorCheck(cname, STATUS_PASS, "labeler credentials ready (mode: github_app)", detail={"repo": repo, "mode": "github_app", "present": present, **({"truncated": True} if trunc else {})})  # noqa: E701
+    if has_pat: return DoctorCheck(cname, STATUS_PASS, "labeler credentials ready (mode: dispatch_token_pat)", detail={"repo": repo, "mode": "dispatch_token_pat", "present": present, **({"truncated": True} if trunc else {})})  # noqa: E701
+    if trunc or org_err:
+        return DoctorCheck(cname, STATUS_WARN, f"could not inspect inherited org secrets ({org_err})" if org_err else "repository secrets list truncated; credential readiness incomplete", detail={"repo": repo, "mode": "unreadable" if org_err else "truncated", "present": present})
+    return DoctorCheck(cname, STATUS_FAIL, "missing labeler credentials (set CODE_MOWER_APP_ID + CODE_MOWER_APP_PRIVATE_KEY or DISPATCH_TOKEN)", detail={"repo": repo, "mode": "none", "present": []}, remediation="Configure CODE_MOWER_APP_ID + CODE_MOWER_APP_PRIVATE_KEY (zero-PAT) or legacy DISPATCH_TOKEN.")
 def _evaluate_fleet_vars(repo_results: Sequence[Mapping[str, Any]]) -> list[DoctorCheck]:
     valid, failed = [(r["repo"], r["vars"]) for r in repo_results if isinstance(r.get("vars"), Mapping)], {r["repo"]: r.get("vars_error") or "failed" for r in repo_results if r.get("vars") is None}
     checks = [DoctorCheck("fleet.vars.fetch", STATUS_FAIL, f"failed to inspect repo variables for: {', '.join(sorted(failed))}", detail={"errors": failed})] if failed else []
