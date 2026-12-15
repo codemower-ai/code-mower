@@ -724,6 +724,21 @@ def _validate_head_sha(raw: str) -> str:
     return sha
 
 
+def _waive_finding_slug(waive_id: str) -> str:
+    """Keep the digest visible even when the lane name is long."""
+
+    def token(value: str, limit: int) -> str:
+        text = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-")[:limit].rstrip("-")
+        return text if re.search(r"[A-Za-z0-9]", text) else ""
+
+    lane, separator, tail = waive_id.rpartition(":")
+    if not separator:
+        return token(waive_id, 32) or "finding"
+    prefix = token(lane, 20) or "finding"
+    digest = token(tail, 8)
+    return f"{prefix}-{digest}" if digest else prefix
+
+
 def _validate_repo_slug(raw: str) -> str:
     if not _REPO_SLUG_RE.fullmatch(slug := _compact(raw)) or any(p in {".", ".."} or ".." in p for p in slug.split("/", 1)):
         raise ValueError(f"invalid repository slug {raw!r}; expected owner/repo")
@@ -850,17 +865,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not _SAFE_WAIVE_ID_RE.fullmatch(waive_id) or (args.finding_id and _compact(args.finding_id) != waive_id) or (args.scope is not None and args.scope != "finding"):
             print("error: --waive requires a safe finding_id (no whitespace, control chars, or HTML delimiters), scope=finding, and no conflicting --finding-id", file=sys.stderr)
             return 1
-        if not head_sha and args.post:
+        if not head_sha and (args.post or issue_number):
             repo = repo or _detect_repo_slug()
             if not issue_number or not repo:
-                print("error: --repo and --pr/--issue are required to bind PR head SHA for --waive --post", file=sys.stderr)
+                print(
+                    "error: binding --waive to the PR head requires --head-sha <40-hex> "
+                    "or a resolvable --repo and --pr/--issue",
+                    file=sys.stderr,
+                )
                 return 1
             try:
                 head_sha = _fetch_pr_head_sha(repo, issue_number, token=token)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, urllib.error.URLError) as exc:
                 print(f"error: failed to resolve PR head SHA for --waive: {exc}", file=sys.stderr)
                 return 1
-        fid_slug = re.sub(r"[^A-Za-z0-9._:-]+", "-", waive_id)[:12].strip("-") or "finding"
+        fid_slug = _waive_finding_slug(waive_id)
         decision_id = _compact(args.id) or (f"D-WAIVE-{issue_number}-{fid_slug}" if issue_number else f"D-WAIVE-{fid_slug}")
         scope, resolves, finding_id, by, ref = "finding", _compact(args.resolves), waive_id, args.by, _compact(args.ref) or head_sha
     else:
