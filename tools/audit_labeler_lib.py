@@ -1216,7 +1216,10 @@ def fetch_actions_run(
         f"/repos/{repo}/actions/runs/{run_id}",
         tokens=tokens,
     )
-    return response if isinstance(response, dict) else {}
+    prs, rsha = (response.get("pull_requests"), response.get("head_sha")) if isinstance(response, dict) else (None, None)
+    if not isinstance(response, dict) or not (isinstance(response.get("path"), str) and response["path"].strip() and isinstance(response.get("event"), str) and response["event"].strip()) or ("id" in response and not (type(response["id"]) is int and response["id"] > 0 and str(response["id"]) == str(run_id))) or (prs is not None and (not isinstance(prs, list) or not all(isinstance(i, dict) and type(i.get("number")) is int and i["number"] > 0 and ("head" not in i or (isinstance(i.get("head"), dict) and isinstance(i["head"].get("sha"), str) and re.fullmatch(r"[0-9a-f]{40}", i["head"]["sha"]))) for i in prs))) or (rsha is not None and not (isinstance(rsha, str) and re.fullmatch(r"[0-9a-f]{40}", rsha))) or (not prs and rsha is None) or (response["path"] == _load_audit_publication().WORKFLOW and not (type(response.get("id")) is int and response["id"] > 0 and str(response["id"]) == str(run_id) and type(response.get("run_attempt")) is int and response["run_attempt"] > 0 and all(isinstance(response.get(k), str) and response[k].strip() for k in ("name", "status", "head_branch", "head_sha")) and response["status"] == "completed" and isinstance(response.get("conclusion"), str) and bool(response["conclusion"].strip()) and isinstance(response.get("repository"), dict) and type(response["repository"].get("id")) is int and response["repository"]["id"] > 0 and isinstance(response["repository"].get("full_name"), str) and bool(response["repository"]["full_name"].strip()) and isinstance(response.get("head_repository"), dict) and type(response["head_repository"].get("id")) is int and response["head_repository"]["id"] > 0)):
+        raise RuntimeError(f"actions run {run_id} returned invalid payload")
+    return response
 
 
 def fetch_pull_requests_for_commit(
@@ -1230,7 +1233,9 @@ def fetch_pull_requests_for_commit(
         f"/repos/{repo}/commits/{head_sha}/pulls?per_page=100",
         tokens=tokens,
     )
-    return response if isinstance(response, list) else []
+    if not isinstance(response, list) or not all(isinstance(i, dict) and type(i.get("number")) is int and i["number"] > 0 and isinstance(i.get("head"), dict) and isinstance(i["head"].get("sha"), str) and re.fullmatch(r"[0-9a-f]{40}", i["head"]["sha"]) for i in response):
+        raise RuntimeError(f"commit {head_sha} pulls returned invalid payload")
+    return response
 
 
 def fetch_actions_run_jobs(
@@ -1244,12 +1249,12 @@ def fetch_actions_run_jobs(
         f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
         tokens=tokens,
     )
-    if not isinstance(result, dict) or result.get("total_count", 101) > 100:
+    if not isinstance(result, dict) or type(tc := result.get("total_count")) is not int or not (1 <= tc <= 100):
         raise RuntimeError(
             f"actions run {run_id} jobs exceeded limit or returned invalid payload"
         )
     jobs = result.get("jobs")
-    if not isinstance(jobs, list):
+    if not isinstance(jobs, list) or len(jobs) != tc or not all(isinstance(j, dict) and isinstance(j.get("name"), str) and j["name"].strip() and type(j.get("run_id")) is int and j["run_id"] > 0 and str(j["run_id"]) == str(run_id) and j.get("status") == "completed" and isinstance(j.get("conclusion"), str) and bool(j["conclusion"].strip()) for j in jobs):
         raise RuntimeError(f"actions run {run_id} jobs payload missing jobs list")
     return list(jobs)
 
@@ -1279,6 +1284,7 @@ class GitHubActionsAttestationCache:
         ] = None,
         repository_lookup: Optional[Callable[[], Mapping[str, Any]]] = None,
         jobs_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+        pull_request_lookup: Optional[Callable[[int], Mapping[str, Any]]] = None,
     ) -> None:
         self._repo = repo
         self._tokens = tuple(token for token in tokens if token.value)
@@ -1286,6 +1292,7 @@ class GitHubActionsAttestationCache:
         self._commit_pull_requests_lookup = commit_pull_requests_lookup
         self._repository_lookup = repository_lookup
         self._jobs_lookup = jobs_lookup
+        self._pull_request_lookup, self._pull_requests = pull_request_lookup, {}
         self._runs: dict[str, dict[str, Any]] = {}
         self._jobs: dict[str, list[Any]] = {}
         self._commit_pulls: dict[str, list[Mapping[str, Any]]] = {}
@@ -1334,9 +1341,39 @@ class GitHubActionsAttestationCache:
                     f"/repos/{self._repo}",
                     tokens=self._tokens,
                 )
-            self._repository = dict(payload) if isinstance(payload, Mapping) else {}
+            if not isinstance(payload, Mapping) or "id" not in payload or (self._repository_lookup is None and not (isinstance(payload.get("id"), int) and isinstance(payload.get("full_name"), str) and payload.get("full_name").strip() and isinstance(payload.get("default_branch"), str) and payload.get("default_branch").strip())):
+                raise ValueError("unexpected repository payload")
+            self._repository = dict(payload)
             self._repository_loaded = True
         return dict(self._repository or {})
+
+    def pull_request(self, issue_number: int) -> dict[str, Any]:
+        key = int(issue_number)
+        if key not in self._pull_requests:
+            raw = self._pull_request_lookup(key) if self._pull_request_lookup is not None else github_request_with_fallback("GET", f"/repos/{self._repo}/pulls/{key}", tokens=self._tokens)
+            if not isinstance(raw, Mapping) or not isinstance(raw.get("head"), Mapping) or not isinstance((raw.get("head") or {}).get("repo"), Mapping) or not isinstance(((raw.get("head") or {}).get("repo") or {}).get("id"), int) or not isinstance(raw.get("base"), Mapping) or not (isinstance((raw.get("base") or {}).get("ref"), str) and raw["base"]["ref"].strip()):
+                raise ValueError("unexpected pull request payload")
+            self._pull_requests[key] = dict(raw)
+        return dict(self._pull_requests[key])
+
+    def run_predates_base_change(self, run_id: object, *, cutoff_ts: float, pr_number: object, head_sha: str, base_ref: str, base_sha_ok: Callable[[object], bool], expected_id: Optional[int] = None, err_flag: Optional[list[int]] = None) -> bool:
+        from datetime import datetime
+        if not run_id:
+            return True
+        try:
+            ro = self.actions_run(str(run_id))
+            rt = dt.timestamp() if isinstance(ro, Mapping) and (dt := datetime.fromisoformat(str(ro.get("created_at") or "").strip().replace("Z", "+00:00"))).tzinfo is not None else None
+        except Exception:
+            ro, rt = None, None
+        prs, ev, sh = (ro.get("pull_requests"), str(ro.get("event") or "").strip(), re.compile(r"[0-9a-f]{40}").fullmatch) if isinstance(ro, Mapping) else (None, "", None)
+        if not isinstance(ro, Mapping) or (expected_id is not None and str(ro.get("id")) != str(expected_id)) or rt is None or (rt > cutoff_ts and ((prs is not None and not isinstance(prs, list)) or (bool(prs) and any(not isinstance(p, Mapping) or not str(p.get("number") or "").isdigit() or (str(p.get("number")) == str(pr_number) and not (base_ref and all(isinstance(d := p.get(k), Mapping) and isinstance(s := d.get("sha"), str) and sh(s.strip().lower()) for k in ("head", "base")) and isinstance(r := p["base"].get("ref"), str) and r.strip())) for p in prs)) or (not prs and not (isinstance(rs := ro.get("head_sha"), str) and sh(rs.strip().lower()))))):
+            if err_flag is not None:
+                err_flag[0] = 2
+            return True
+        if rt <= cutoff_ts or not prs:
+            return rt <= cutoff_ts or (ev != "repository_dispatch" and ro["head_sha"].strip().lower() != head_sha.lower())
+        mp = [p for p in prs if str(p["number"]) == str(pr_number)]
+        return not mp or any(p["head"]["sha"].strip().lower() != head_sha.lower() or p["base"]["ref"].strip() != base_ref or not base_sha_ok(p["base"]["sha"]) for p in mp)
 
     def lookup_kwargs(self) -> dict[str, Any]:
         return {
@@ -1360,6 +1397,7 @@ def github_actions_comment_attested(
     commit_pull_requests_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
     repository_lookup: Optional[Callable[[], Mapping[str, Any]]] = None,
     jobs_lookup: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+    pull_request_lookup: Optional[Callable[[int], Mapping[str, Any]]] = None,
 ) -> bool:
     """Return whether a github-actions[bot] audit comment is tied to this PR head."""
     trusted_workflows = tuple(parse_csv_set(",".join(workflow_paths)))
@@ -1422,7 +1460,7 @@ def github_actions_comment_attested(
             )
             base_ref = None
             if isinstance(publication_metadata.get("base_ref"), str):
-                pr_obj = github_request_with_fallback("GET", f"/repos/{repo}/pulls/{issue_number}", tokens=token_list)
+                pr_obj = pull_request_lookup(issue_number) if pull_request_lookup is not None else github_request_with_fallback("GET", f"/repos/{repo}/pulls/{issue_number}", tokens=token_list)
                 if not (isinstance(pr_obj, Mapping) and (pr_obj.get("head") or {}).get("repo", {}).get("id") == repository.get("id")):
                     return False
                 base_ref = str((pr_obj.get("base") or {}).get("ref") or "")
