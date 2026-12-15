@@ -25,7 +25,7 @@ def _mock_live_runner(*, red_states: list[tuple[str, str]], green_states: list[t
         if argv[0] == "git" and "rev-parse" in argv:
             rev_count += 1
             return _cp(argv, stdout=f"{'a' * 40 if rev_count == 1 else 'b' * 40}\n")
-        if argv[0] == "git" and "push" in argv and fail_on == "fix_push" and rev_count >= 2:
+        if argv[0] == "git" and "push" in argv and "--delete" not in argv and fail_on == "fix_push" and rev_count >= 2:
             return _cp(argv, rc=1, stderr="push rejected")
         if argv[:3] == ["gh", "pr", "create"]:
             assert "--body-file" in argv and "--label" in argv and argv[argv.index("--label") + 1] == "builder:antigravity"
@@ -91,9 +91,9 @@ class SmokeTests(unittest.TestCase):
         report = smoke.run_live_smoke(repo="owner/repo", base="main", cmd_runner=runner, sleep_fn=lambda _: None)
         self.assertEqual((report["ok"], report["exit_code"], report["pr_number"], report["transition"]), (True, 0, 77, "red -> fixed -> green"))
         self.assertEqual((report["cleanup"]["pr_closed"], report["cleanup"]["branch_deleted"], report["cleanup"]["temp_dir_removed"]), (True, True, True))
-        self.assertTrue(any(c[:4] == ["gh", "pr", "close", "77"] for c in calls) and any(c[:4] == ["gh", "api", "-X", "DELETE"] and "/git/refs/heads/code-mower-smoke-" in c[4] for c in calls))
+        self.assertTrue(any(c[:4] == ["gh", "pr", "close", "77"] for c in calls) and any(c[0] == "git" and "--delete" in c and any(arg.startswith("--force-with-lease=refs/heads/code-mower-smoke-") and arg.endswith(f":{'b' * 40}") for arg in c) for c in calls))
 
-        for fail_on, red_st, green_st, cfile, exp_code, exp_step in (("status_api", [("failure", "Audit blocked: codex")], None, None, 2, "red"), ("fix_push", [("failure", "Audit blocked: codex")], None, None, 2, "fixed"), ("pr_create", [("failure", "Audit blocked: codex")], None, None, 2, "red"), (None, [("failure", "CI checks failed: lint")], None, None, 1, "red"), (None, [("failure", "Audit blocked: codex")], None, "other/file.py", 1, "red"), (None, [("failure", "Audit blocked: codex")], [("success", "owner gate override")], None, 1, "green"), (None, [("success", "Code Mower merge gate passed")], None, None, 1, "red")):
+        for fail_on, red_st, green_st, cfile, exp_code, exp_step in (("status_api", [("failure", "Audit blocked: codex")], None, None, 2, "red"), ("fix_push", [("failure", "Audit blocked: codex")], None, None, 2, "fixed"), ("pr_create", [("failure", "Audit blocked: codex")], None, None, 2, "red"), (None, [("failure", "CI checks failed: lint")], None, None, 1, "red"), (None, [("failure", "Audit blocked: claude")], None, None, 1, "red"), (None, [("failure", "Audit blocked: codex")], None, "other/file.py", 1, "red"), (None, [("failure", "Audit blocked: codex")], [("success", "owner gate override")], None, 1, "green"), (None, [("success", "Code Mower merge gate passed")], None, None, 1, "red")):
             with self.subTest(fail_on=fail_on, red_st=red_st, green_st=green_st, cfile=cfile):
                 r2, c2 = _mock_live_runner(red_states=red_st, green_states=green_st, fail_on=fail_on, comment_file=cfile)
                 rep = smoke.run_live_smoke(repo="owner/repo", cmd_runner=r2, sleep_fn=lambda _: None)
@@ -104,7 +104,7 @@ class SmokeTests(unittest.TestCase):
 
         r_foreign, c_foreign = _mock_live_runner(red_states=[("failure", "Audit blocked: codex")], green_states=[("success", "Code Mower merge gate passed")], remote_ref_sha="f" * 40)
         rep_f = smoke.run_live_smoke(repo="owner/repo", cmd_runner=r_foreign, sleep_fn=lambda _: None)
-        self.assertEqual((rep_f["ok"], rep_f["cleanup"]["branch_deleted"], any(c[:4] == ["gh", "api", "-X", "DELETE"] for c in c_foreign)), (False, False, False))
+        self.assertEqual((rep_f["ok"], rep_f["cleanup"]["branch_deleted"], any(c[0] == "git" and "--delete" in c for c in c_foreign)), (False, False, False))
 
         rk, ck = _mock_live_runner(red_states=[("failure", "blocked audit: codex")], green_states=[("success", "Independent exact-HEAD gate passed (codex).")])
         rep_k = smoke.run_live_smoke(repo="owner/repo", keep_pr=True, cmd_runner=rk, sleep_fn=lambda _: None)
