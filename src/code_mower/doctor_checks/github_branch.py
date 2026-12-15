@@ -47,7 +47,7 @@ def _wf_unconditional_jobs(content: str, default_branch: str) -> frozenset[str] 
     if on_val != "pull_request" and not (isinstance(on_val, list) and "pull_request" in on_val):
         if not (isinstance(on_val, Mapping) and "pull_request" in on_val): return None  # noqa: E701
         if (pr := on_val["pull_request"]) is not None and (not isinstance(pr, Mapping) or bool(set(pr) - {"branches", "types"}) or ("branches" in pr and not (isinstance(br := pr["branches"], list) and br and all(isinstance(b, str) and not b.startswith("!") for b in br) and any(b in {default_branch, "*", "**"} for b in br))) or ("types" in pr and not (isinstance(ty := pr["types"], list) and {"opened", "synchronize", "reopened"}.issubset({str(t) for t in ty})))): return None  # noqa: E701
-    exact = frozenset(base for jid, cfg in jobs.items() if isinstance(cfg, Mapping) and "if" not in cfg and "uses" not in cfg and "strategy" not in cfg and (base := str(cfg.get("name") or jid).strip()) and "${{" not in base)
+    exact = frozenset(base for jid, cfg in jobs.items() if isinstance(cfg, Mapping) and not ({"if", "uses", "strategy", "needs", "continue-on-error", "environment"} & set(cfg)) and (base := str(cfg.get("name") or jid).strip()) and "${{" not in base)
     return exact or None
 def discover_passing_ci_checks(*, gh_path: str, slug: str, default_branch: str, http_timeout: int, required_status_context: str = DEFAULT_GATE_STATUS_CONTEXT) -> tuple[list[str] | None, dict[str, Any]]:
     pr_heads, pr_detail = _recent_pr_heads(gh_path=gh_path, slug=slug, default_branch=default_branch, http_timeout=http_timeout, skip_fast_forward=True, require_number=True, merged_only=True)
@@ -362,7 +362,8 @@ def check_branch_protection(
                 rctxs = [*(str(c.get("context") or "") for c in (rebind_rsc.get("checks") or []) if isinstance(c, Mapping)), *(str(c) for c in (rebind_rsc.get("contexts") or []))] if isinstance(rebind_rsc, Mapping) else []
                 r_gate = [c for c in (rebind_rsc.get("checks") or []) if isinstance(c, Mapping) and str(c.get("context") or "") == required_status_context] if isinstance(rebind_rsc, Mapping) else []
                 still_wrong = any(c.get("app_id") == GITHUB_ACTIONS_APP_ID or (gate_app_id is None and c.get("app_id") is not None) or (gate_app_id is not None and c.get("app_id") != gate_app_id) for c in r_gate) or (gate_app_id is not None and required_status_context in rctxs and not r_gate)
-                if not isinstance(rebind_rsc, Mapping) or required_status_context not in rctxs or not still_wrong: return DoctorCheck("github.branch_protection", STATUS_FAIL, f"{slug}@{default_branch} aborted gate rebind: {required_status_context} binding changed during refresh", detail={"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, "fix_aborted": True, "reason": "required_status_checks_changed", **fd}, remediation=f"Inspect `{protection_endpoint}` and rerun `--fix-branch-protection`.")  # noqa: E701
+                rgaps = _stage1_protection_gaps(fp, rebind_rsc, rctxs, required_status_context, bp_config) if (bp_config.enabled and isinstance(fp, Mapping)) else []
+                if not isinstance(rebind_rsc, Mapping) or required_status_context not in rctxs or not still_wrong or rgaps: return DoctorCheck("github.branch_protection", STATUS_FAIL, f"{slug}@{default_branch} aborted gate rebind: {required_status_context} binding or protection changed during refresh", detail={"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, "fix_aborted": True, "reason": "required_status_checks_changed", **({"stage1_gaps": rgaps} if rgaps else {}), **fd}, remediation=f"Inspect `{protection_endpoint}` and rerun `--fix-branch-protection`.")  # noqa: E701
             return _apply_or_preview_required_status_checks_patch(gh_path=gh_path, slug=slug, default_branch=default_branch, patch_endpoint=patch_endpoint, required_checks=rebind_rsc, required_status_context=required_status_context, gate_app_id=gate_app_id, adoption=adoption, github_app_deadlock=github_app_deadlock, dry_run=dry_run, http_timeout=http_timeout, ensure_context=False, owner_action_kind="branch_protection_gate_binding")
 
         status = STATUS_FAIL if github_app_deadlock else (STATUS_WARN if adoption else STATUS_FAIL)
@@ -409,6 +410,7 @@ def check_branch_protection(
             },
             remediation=remediation,
         )
+    if required_status_context and (rs_err := _check_conflicting_ruleset(gh_path=gh_path, slug=slug, default_branch=default_branch, encoded_branch=encoded_branch, required_status_context=required_status_context, gate_app_id=gate_app_id, patch_endpoint=patch_endpoint, http_timeout=http_timeout, fix_branch_protection=fix_branch_protection)): return rs_err  # noqa: E701
     if required_status_context and required_status_context not in contexts:
         expected_source = (
             f"GitHub App {gate_app_id} (`app_id: {gate_app_id}`)"
@@ -416,7 +418,6 @@ def check_branch_protection(
             else "Any source"
         )
         if fix_branch_protection:
-            if rs_err := _check_conflicting_ruleset(gh_path=gh_path, slug=slug, default_branch=default_branch, encoded_branch=encoded_branch, required_status_context=required_status_context, gate_app_id=gate_app_id, patch_endpoint=patch_endpoint, http_timeout=http_timeout): return rs_err  # noqa: E701
             verified_sha: str | None = None
             target_required_checks = required_checks
             if branch_protection_stage == "auto":
@@ -454,7 +455,6 @@ def check_branch_protection(
                 f"`{required_status_context}` from {expected_source}."
             ),
         )
-    if required_status_context and (rs_err := _check_conflicting_ruleset(gh_path=gh_path, slug=slug, default_branch=default_branch, encoded_branch=encoded_branch, required_status_context=required_status_context, gate_app_id=gate_app_id, patch_endpoint=patch_endpoint, http_timeout=http_timeout, fix_branch_protection=fix_branch_protection)): return rs_err  # noqa: E701
     return DoctorCheck(
         name="github.branch_protection",
         status=STATUS_PASS,
