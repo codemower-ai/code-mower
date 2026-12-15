@@ -509,14 +509,17 @@ def _extract_workflow_secret_refs(node: Any) -> set[str]:
 def _extract_workflow_cred_reqs(path: str, parsed_wf: Any) -> dict[str, tuple[bool, bool]]:
     reqs: dict[str, tuple[bool, bool]] = {}
     if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping) and jobs:
-        env_refs = _extract_workflow_secret_refs(parsed_wf.get("env")) if isinstance(parsed_wf.get("env"), Mapping) else set()
+        wf_env = parsed_wf.get("env") if isinstance(parsed_wf.get("env"), Mapping) else {}
+        env_refs = _extract_workflow_secret_refs(wf_env)
         env_app, env_pat, env_app_used = (env_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in env_refs), False
         for jn, jv in jobs.items():
             if not (j_refs := _extract_workflow_secret_refs(jv)): continue  # noqa: E701
             inherits_env = not (isinstance(jv, Mapping) and "uses" in jv)
+            job_env = jv.get("env") if (inherits_env and isinstance(jv, Mapping) and isinstance(jv.get("env"), Mapping)) else {}
+            eff_env_app = (_extract_workflow_secret_refs({k: v for k, v in wf_env.items() if k not in job_env}) & _APP_SECRET_PAIR) if inherits_env else set()
             j_app, j_pat = (j_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in j_refs)
-            eff_app = bool(j_app) and (((j_app | env_app) if inherits_env else j_app) == _APP_SECRET_PAIR)
-            if inherits_env and j_app and env_app and eff_app: env_app_used = True  # noqa: E701
+            eff_app = bool(j_app) and ((j_app | eff_env_app) == _APP_SECRET_PAIR)
+            if eff_env_app and j_app and eff_app: env_app_used = True  # noqa: E701
             reqs[f"{path}:{jn}"] = (eff_app, j_pat)
         if env_pat or (env_app and not env_app_used):
             reqs[path] = (env_app == _APP_SECRET_PAIR, env_pat)
@@ -730,15 +733,16 @@ def _plan_thin_workflow_upgrade(path: str, text: str, target_ref: str) -> dict[s
         try: val = yaml.safe_load(n.value)  # noqa: E701
         except (yaml.YAMLError, ValueError, TypeError, RecursionError): return None  # noqa: E701
         return val if isinstance(val, (bool, int, float, str)) else None
-    req_inputs = {k.value: _typed_scalar(v) for k, v in with_node.value if isinstance(k, yaml.ScalarNode)} if isinstance(with_node, yaml.MappingNode) else {}
     secrets_inherit = isinstance(sec_node, yaml.ScalarNode) and sec_node.value.strip().lower() == "inherit"
     req_secrets = {k.value: (v.value.strip() if isinstance(v, yaml.ScalarNode) else "") for k, v in sec_node.value if isinstance(k, yaml.ScalarNode)} if isinstance(sec_node, yaml.MappingNode) else {}
     if updated == text: return {"path": path, "state": "up_to_date", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel}  # noqa: E701
     try:
         vjob, _ = _mapping_unique_value(_mapping_unique_value(yaml.compose(updated, Loader=yaml.BaseLoader), "jobs")[0], job_name)
-        vuses, vrr = _mapping_unique_value(vjob, "uses")[0], _mapping_unique_value(_mapping_unique_value(vjob, "with")[0], "runtime_ref")[0]
+        vuses, vwith = _mapping_unique_value(vjob, "uses")[0], _mapping_unique_value(vjob, "with")[0]
+        vrr = _mapping_unique_value(vwith, "runtime_ref")[0]
         ok = isinstance(vuses, yaml.ScalarNode) and vuses.value == f"{u_path}@{target_ref}" and isinstance(vrr, yaml.ScalarNode) and vrr.value == target_ref
-    except (yaml.YAMLError, ValueError, TypeError, RecursionError): ok = False  # noqa: E701
+        req_inputs = {k.value: _typed_scalar(v) for k, v in vwith.value if isinstance(k, yaml.ScalarNode)} if (ok and isinstance(vwith, yaml.MappingNode)) else {}
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError): ok, req_inputs = False, {}  # noqa: E701
     return {"path": path, "state": "needs_upgrade", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel, "req_inputs": req_inputs, "req_secrets": req_secrets, "secrets_inherit": secrets_inherit, "updated_text": updated} if ok else {"path": path, "state": "unsupported", "reason": "post-rewrite YAML verification failed"}
 def _valid_required_secret_val(raw: str | None) -> bool:
     return isinstance(raw, str) and bool(_DIRECT_SECRET_EXPR_RE.fullmatch(raw.strip()))
