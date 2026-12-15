@@ -508,22 +508,11 @@ def _extract_workflow_secret_refs(node: Any) -> set[str]:
     return refs
 def _extract_workflow_cred_reqs(path: str, parsed_wf: Any) -> dict[str, tuple[bool, bool]]:
     reqs: dict[str, tuple[bool, bool]] = {}
-    if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping) and jobs:
-        wf_env = parsed_wf.get("env") if isinstance(parsed_wf.get("env"), Mapping) else {}
-        env_refs = _extract_workflow_secret_refs(wf_env)
-        env_app, env_pat, env_app_used = (env_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in env_refs), False
+    if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
         for jn, jv in jobs.items():
-            if not (j_refs := _extract_workflow_secret_refs(jv)): continue  # noqa: E701
-            inherits_env = not (isinstance(jv, Mapping) and "uses" in jv)
-            job_env = jv.get("env") if (inherits_env and isinstance(jv, Mapping) and isinstance(jv.get("env"), Mapping)) else {}
-            eff_env_app = (_extract_workflow_secret_refs({k: v for k, v in wf_env.items() if k not in job_env}) & _APP_SECRET_PAIR) if inherits_env else set()
-            j_app, j_pat = (j_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in j_refs)
-            eff_app = bool(j_app) and ((j_app | eff_env_app) == _APP_SECRET_PAIR)
-            if eff_env_app and j_app and eff_app: env_app_used = True  # noqa: E701
-            reqs[f"{path}:{jn}"] = (eff_app, j_pat)
-        if env_pat or (env_app and not env_app_used):
-            reqs[path] = (env_app == _APP_SECRET_PAIR, env_pat)
-    elif (wf_refs := _extract_workflow_secret_refs(parsed_wf)):
+            if (j_refs := _extract_workflow_secret_refs(jv)):
+                reqs[f"{path}:{jn}"] = ((j_refs & _APP_SECRET_PAIR) == _APP_SECRET_PAIR, "DISPATCH_TOKEN" in j_refs)
+    if not reqs and (wf_refs := _extract_workflow_secret_refs(parsed_wf)):
         reqs[path] = ((wf_refs & _APP_SECRET_PAIR) == _APP_SECRET_PAIR, "DISPATCH_TOKEN" in wf_refs)
     return reqs
 def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, wf_cred_reqs: Mapping[str, tuple[bool, bool]] | None = None, wf_unreadable: bool = False) -> DoctorCheck:
