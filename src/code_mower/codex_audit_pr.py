@@ -247,8 +247,9 @@ CODEX_P2_VS_P3_RUBRIC = (
     "Classify speculative or theoretical edge cases requiring unrealistic inputs, "
     "style/naming/readability nits, minor doc wording or comment polish, optional "
     "refactors, and defensive follow-ups outside the PR's stated contract as P3 "
-    "(advisory, non-blocking). Active Verdict policy above governs which severities "
-    "block merge."
+    "(advisory, non-blocking). Trusted decision-registry matches still downgrade "
+    "covered findings to P3 with `acknowledged by decision <id>`, and active Verdict "
+    "policy above governs which severities block merge."
 )
 _UNIFIED_HUNK_HEADER_RE = re.compile(
     r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
@@ -1516,10 +1517,10 @@ def _structured_verdict_prompt(review_text: str, trusted_context: str = "", *, b
         "Convert the Codex review prose below into the exact structured "
         "audit verdict schema. This is a transport step, not a second "
         "review. Use only findings that are explicitly present in the "
-        "review prose; do not invent new findings. Preserve P0/P1/P2/P3 "
-        "severity labels faithfully; keep P3 findings as P3 and never upgrade "
-        "advisory, speculative, doc-wording, or style/nit findings into P2 or "
-        f"blocking ({blocking_slash}) severities. Verdict policy: {policy_text}. If any {blocking_slash} finding "
+        "review prose; do not invent new findings. Preserve the review's "
+        "P0/P1/P2/P3 severities faithfully; keep P3 findings as P3 and never "
+        "upgrade advisory, speculative, doc-wording, or style/nit findings "
+        f"into P2 or blocking ({blocking_slash}) severities. Verdict policy: {policy_text}. If any {blocking_slash} finding "
         f"is present, verdict must be \"blocked\". {advisory_clause} Use schema "
         f"{CODEX_AUDIT_SCHEMA_ID!r}. For line ranges, use the first line. "
         f"Every {blocking_slash} blocking finding must have an exact positive "
@@ -1529,8 +1530,6 @@ def _structured_verdict_prompt(review_text: str, trusted_context: str = "", *, b
         f"in the review prose. {line_zero_clause} "
         "Return an empty findings array only when the review contains no findings at all; "
         f"still include any advisory ({advisory_slash}) findings mentioned in the review prose.\n\n"
-        f"When mapping unlabeled findings from the review prose, apply this rubric "
-        f"(never upgrade explicit P3 or advisory/nit items into P2): {CODEX_P2_VS_P3_RUBRIC}\n\n"
         f"{context_block}"
         "Review prose:\n"
         "----- BEGIN REVIEW -----\n"
@@ -2590,7 +2589,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         )
         current_policy_digest = code_mower_delta_prompt.compute_live_policy_digest(
             lane="codex", blocker_severities=effective_blockers, policy_profile=config.policy_profile,
-            prompt_inputs=(trusted_audit_context,),
+            prompt_inputs=(trusted_audit_context, CODEX_P2_VS_P3_RUBRIC),
             audit_config={"schema": CODEX_AUDIT_SCHEMA_ID, "merge_authority": config.merge_authority, "ignore_user_config": config.ignore_user_config},
         )
         private_evidence_active = private_context is not None or bool(config.private_evidence)

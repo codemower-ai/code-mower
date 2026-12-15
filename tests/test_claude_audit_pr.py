@@ -1050,6 +1050,8 @@ class ClaudeAuditPrTests(unittest.TestCase):
                 self.assertIn("test coverage gaps for modified behavior", prompt)
                 self.assertIn("flagged at P0-P2", prompt)
                 self.assertIn("never omit a real defect or silently downgrade it to P3", prompt)
+                self.assertIn("unless explicitly covered by an exact match in the trusted decision registry", prompt)
+                self.assertIn("downgrades that finding to P3 with `acknowledged by decision <id>`", prompt)
                 self.assertIn(f"Verdict policy: {expected_policy}", prompt)
                 self.assertIn(
                     f"Effective blocker-policy precedence: Verdict policy ({expected_policy}) takes "
@@ -1062,6 +1064,32 @@ class ClaudeAuditPrTests(unittest.TestCase):
                     prompt.index(cap.CLAUDE_RECALL_FLOOR_GUIDANCE),
                 )
             self.assertIn("## Prior Blocker Dispositions", delta_prompt)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            head_sha = pinned_repo(repo)
+            pr_payload = complete_pr({"head": {"sha": head_sha, "ref": "human/fix"}, "title": "Fix"}, base_sha=head_sha)
+            diff_ctx = cap.DiffContext("a.py | 1 +", "diff --git a/a.py b/a.py", ("a.py",), False, 1_000, 1_000, 40, 40, fetched_base_ref=head_sha)
+            cfg = cap.ClaudeAuditConfig("token", {"owner/repo": repo}, dry_run=True, include_plan_context=False, include_decision_context=False)
+            with (
+                mock.patch.object(cap, "fetch_pull_request", return_value=pr_payload),
+                mock.patch.object(cap, "fetch_issue_comments", return_value=[]),
+                mock.patch.object(cap, "_build_diff_context", return_value=diff_ctx),
+                mock.patch.object(cap, "run_claude_audit", return_value=(cap.parse_structured_claude_verdict(_payload(verdict="pass", summary="Clean review.", findings=[])), "{}", "")),
+                mock.patch.object(cap.code_mower_delta_prompt, "compute_live_policy_digest", wraps=cap.code_mower_delta_prompt.compute_live_policy_digest) as digest_spy,
+            ):
+                cap.audit_pr(cfg, "owner/repo", 42)
+        digest_spy.assert_called_once()
+        prompt_inputs = digest_spy.call_args.kwargs["prompt_inputs"]
+        self.assertIn(cap.CLAUDE_RECALL_FLOOR_GUIDANCE, prompt_inputs)
+        self.assertNotEqual(
+            cap.code_mower_delta_prompt.compute_live_policy_digest(
+                lane="claude", blocker_severities=("P0", "P1", "P2"), policy_profile=None, prompt_inputs=prompt_inputs
+            ),
+            cap.code_mower_delta_prompt.compute_live_policy_digest(
+                lane="claude", blocker_severities=("P0", "P1", "P2"), policy_profile=None, prompt_inputs=prompt_inputs[:-1]
+            ),
+        )
 
 
 if __name__ == "__main__":

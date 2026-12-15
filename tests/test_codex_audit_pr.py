@@ -1537,9 +1537,9 @@ class CodexAuditPrTests(unittest.TestCase):
             included_diff_bytes=64,
             hard_limit_bytes=1000,
         )
-        for blockers, expected_policy, expected_advisory in (
-            (None, "Verdict policy: any P0/P1/P2 -> BLOCKED", "P3"),
-            ({"P0", "P1"}, "Verdict policy: any P0/P1 -> BLOCKED", "P2/P3"),
+        for blockers, expected_policy, expected_blocking, expected_advisory in (
+            (None, "Verdict policy: any P0/P1/P2 -> BLOCKED", "P0/P1/P2", "P3"),
+            ({"P0", "P1"}, "Verdict policy: any P0/P1 -> BLOCKED", "P0/P1", "P2/P3"),
         ):
             wrapper_prompt = cap._codex_wrapper_review_prompt(
                 base_ref="origin/main",
@@ -1548,6 +1548,7 @@ class CodexAuditPrTests(unittest.TestCase):
                 blocker_severities=blockers,
             )
             self.assertIn(cap.CODEX_P2_VS_P3_RUBRIC, wrapper_prompt)
+            self.assertIn("Trusted decision-registry matches still downgrade covered findings to P3", wrapper_prompt)
             self.assertIn(expected_policy, wrapper_prompt)
             self.assertIn(f"{expected_advisory} comments are allowed as advisory (non-blocking) findings.", wrapper_prompt)
             self.assertLess(wrapper_prompt.index(expected_policy), wrapper_prompt.index(cap.CODEX_P2_VS_P3_RUBRIC))
@@ -1564,10 +1565,10 @@ class CodexAuditPrTests(unittest.TestCase):
             self.assertLess(delta_prompt.index(expected_policy), delta_prompt.index(cap.CODEX_P2_VS_P3_RUBRIC))
 
             struct_prompt = cap._structured_verdict_prompt("review prose", blocker_severities=blockers)
-            self.assertIn(cap.CODEX_P2_VS_P3_RUBRIC, struct_prompt)
+            self.assertNotIn(cap.CODEX_P2_VS_P3_RUBRIC, struct_prompt)
             self.assertIn(expected_policy, struct_prompt)
-            self.assertIn("keep P3 findings as P3 and never upgrade", struct_prompt)
-            self.assertIn("never upgrade explicit P3 or advisory/nit items into P2", struct_prompt)
+            self.assertIn("Preserve the review's P0/P1/P2/P3 severities faithfully", struct_prompt)
+            self.assertIn(f"into P2 or blocking ({expected_blocking}) severities.", struct_prompt)
             self.assertIn(f"{expected_advisory} findings are advisory/non-blocking", struct_prompt)
 
         seen_inputs: list[str] = []
@@ -1594,6 +1595,29 @@ class CodexAuditPrTests(unittest.TestCase):
         self.assertLess(
             seen_inputs[0].index("Verdict policy: any P0/P1 -> BLOCKED"),
             seen_inputs[0].index(cap.CODEX_P2_VS_P3_RUBRIC),
+        )
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            cap.code_mower_delta_prompt,
+            "compute_live_policy_digest",
+            wraps=cap.code_mower_delta_prompt.compute_live_policy_digest,
+        ) as digest_spy:
+            self._run_mocked_audit(
+                tmp_path=Path(tmp),
+                pytest_current_test="",
+                parsed=cap.parse_structured_codex_verdict(
+                    {"schema": cap.CODEX_AUDIT_SCHEMA_ID, "verdict": "pass", "summary": "Clean review.", "findings": []}
+                ),
+            )
+        digest_spy.assert_called_once()
+        prompt_inputs = digest_spy.call_args.kwargs["prompt_inputs"]
+        self.assertIn(cap.CODEX_P2_VS_P3_RUBRIC, prompt_inputs)
+        self.assertNotEqual(
+            cap.code_mower_delta_prompt.compute_live_policy_digest(
+                lane="codex", blocker_severities=("P0", "P1", "P2"), policy_profile=None, prompt_inputs=prompt_inputs
+            ),
+            cap.code_mower_delta_prompt.compute_live_policy_digest(
+                lane="codex", blocker_severities=("P0", "P1", "P2"), policy_profile=None, prompt_inputs=(prompt_inputs[0],)
+            ),
         )
 
 

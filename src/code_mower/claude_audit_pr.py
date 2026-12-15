@@ -180,7 +180,9 @@ CLAUDE_RECALL_FLOOR_GUIDANCE = (
     "bugs, error handling, state and concurrency races, and test coverage gaps for "
     "modified behavior. Every concrete, reproducible bug in the reviewed diff MUST "
     "be flagged at P0-P2 with exact file and line; never omit a real defect or "
-    "silently downgrade it to P3 or an unflagged PASS just to keep the PR moving. "
+    "silently downgrade it to P3 or an unflagged PASS just to keep the PR moving, "
+    "unless explicitly covered by an exact match in the trusted decision registry "
+    "(which downgrades that finding to P3 with `acknowledged by decision <id>`). "
     "Active Verdict policy above governs which severities block merge."
 )
 DEFAULT_CLAUDE_CLI_FAILURE_DIR = (
@@ -1869,7 +1871,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         plan_text = rendered_plan_context.text if rendered_plan_context is not None else ""
         current_policy_digest = code_mower_delta_prompt.compute_live_policy_digest(
             lane="claude", blocker_severities=effective_blockers, policy_profile=config.policy_profile,
-            prompt_inputs=(review_doctrine, plan_text, decision_registry_context),
+            prompt_inputs=(review_doctrine, plan_text, decision_registry_context, CLAUDE_RECALL_FLOOR_GUIDANCE),
             audit_config={"schema": CLAUDE_AUDIT_SCHEMA_ID, "model": config.model, "prompt_lenses": list(config.prompt_lenses), "merge_authority": config.merge_authority},
         )
         delta_plan = (

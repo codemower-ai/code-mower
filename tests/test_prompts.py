@@ -45,7 +45,8 @@ class PromptDoctrineTests(unittest.TestCase):
         self.assertIn("silent fail-open paths", normalized_prompt)
         self.assertIn("off-by-one or wrong-condition bugs", normalized_prompt)
         self.assertIn("shell/SQL/command injection", normalized_prompt)
-        self.assertIn("exact file and line", normalized_prompt)
+        self.assertIn("exact file and line, unless covered by an exact match in the trusted decision registry", normalized_prompt)
+        self.assertIn("downgrades that finding to P3 with `acknowledged by decision <id>`", normalized_prompt)
 
 
 if __name__ == "__main__":
