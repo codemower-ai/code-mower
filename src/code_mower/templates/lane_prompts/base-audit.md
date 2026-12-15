@@ -34,4 +34,12 @@ Severity policy:
 - P2 (BLOCKER by default): concrete, reproducible defect or behavioral regression introduced or exposed by this PR (wrong logic, unhandled real error path, broken contract/schema/API, missing fail-closed check on untrusted input, or a test that fails to verify the claimed fix). Every P2 finding must cite a concrete failure scenario grounded in the diff.
 - P3 (CONCERN, advisory/non-blocking): speculative or theoretical edge cases requiring unrealistic inputs, style/naming/readability nits, minor doc wording or comment polish, optional refactors, or defensive hardening beyond the PR's stated contract.
 - Recall floor: do not wave through concrete P0-P2 defects (silent fail-open paths, off-by-one or wrong-condition bugs, shell/SQL/command injection, unhandled error states, dropped data, or broken invariants) just to keep a PR moving. Report every real bug with its exact file and line, unless covered by an exact match in the trusted decision registry (which downgrades that finding to P3 with `acknowledged by decision <id>`).
+- For Code Mower upgrade/rollout PRs, verify that changed managed files
+  (`.github/workflows/`, `.code-mower/AGENT_RULES.md`, and `tools/` templates)
+  match verbatim an immutable released `code-mower` tag/SHA or `code-mower upgrade`
+  output. For verified matches, do not raise blocking P0-P2 findings on
+  pre-existing upstream template patterns unchanged by local edits. Block the
+  rollout only if the PR corrupts repo-specific configuration or secrets, breaks
+  pin consistency, introduces defects through local edits, or pins a mutable or
+  unverified ref.
 - PASS should be terse. Low-signal commentary on a clean verdict is a lane-quality defect.

@@ -1007,10 +1007,22 @@ class ClaudeAuditPrTests(unittest.TestCase):
             cmd_list = seen["cmd"]
             assert isinstance(cmd_list, list)
             allowed_val = cmd_list[cmd_list.index("--allowed-tools") + 1]
-            self.assertTrue(parsed.verdict == "PASS" and seen["cwd"] == str(wt) and wt.is_dir() and all(f in cmd_list for f in ("--restricted", "--safe-mode", "--tools", "Read,Glob,Grep", "--allowed-tools", "--permission-mode", "dontAsk", "--permission-prompts", "none")) and "--setting-sources" not in cmd_list and allowed_val != "Read,Glob,Grep" and "Read(./**)" in allowed_val and f"Read(/{wt.resolve().as_posix().rstrip('/')}/**)" in allowed_val)
+            self.assertEqual(cmd_list.count("--setting-sources"), 1)
+            self.assertEqual(cmd_list[cmd_list.index("--setting-sources") + 1], "")
+            self.assertEqual(parsed.verdict, "PASS")
+            self.assertEqual(seen["cwd"], str(wt))
+            self.assertTrue(wt.is_dir())
+            for flag in ("--restricted", "--safe-mode", "--tools", "Read,Glob,Grep", "--allowed-tools",
+                         "--permission-mode", "dontAsk", "--permission-prompts", "none"):
+                self.assertIn(flag, cmd_list)
+            self.assertNotEqual(allowed_val, "Read,Glob,Grep")
+            self.assertIn("Read(./**)", allowed_val)
+            self.assertIn(f"Read(/{wt.resolve().as_posix().rstrip('/')}/**)", allowed_val)
 
     def test_claude_review_prompts_include_recall_floor_and_preserve_policy_precedence(self) -> None:
-        doctrine = "P2 (BLOCKER by default): concrete defect."
+        doctrine = cap.code_mower_prompts.load_review_prompt(
+            ("base-audit",), prompt_dir=cap.code_mower_prompts.packaged_prompt_dir()
+        )
         for blockers, expected_policy, expected_advisory in (
             (None, "any P0/P1/P2 -> BLOCKED", "P3"),
             ({"P0", "P1"}, "any P0/P1 -> BLOCKED", "P2/P3"),
@@ -1043,6 +1055,8 @@ class ClaudeAuditPrTests(unittest.TestCase):
                 blocker_severities=blockers,
             )
             for prompt in (full_prompt, delta_prompt):
+                self.assertIn("Code Mower upgrade/rollout PRs", prompt)
+                self.assertIn("do not raise blocking P0-P2 findings on pre-existing upstream template patterns", " ".join(prompt.split()))
                 self.assertIn(cap.CLAUDE_RECALL_FLOOR_GUIDANCE, prompt)
                 self.assertIn("security and fail-open paths", prompt)
                 self.assertIn("logic and boundary bugs", prompt)

@@ -1472,7 +1472,16 @@ def run_claude_audit(
     if worktree_path is not None:
         wt_posix = worktree_path.resolve().as_posix().rstrip("/")
         scoped_allowed_tools = ",".join((f"{t}({p})" for p in ("./**", f"/{wt_posix}/**") for t in ("Read", "Glob", "Grep")))
-        command = [resolved_cli, "--print", "--output-format", "json", "--no-session-persistence", "--restricted", "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--tools", CLAUDE_READONLY_WORKTREE_TOOLS, "--allowed-tools", scoped_allowed_tools, "--permission-mode", "dontAsk", "--permission-prompts", "none", "--model", config.model, "--max-budget-usd", max_budget_usd, "--json-schema", json.dumps(CLAUDE_VERDICT_SCHEMA, separators=(",", ":"))]
+        command = [
+            resolved_cli, "--print", "--output-format", "json", "--no-session-persistence",
+            "--restricted", "--safe-mode", "--setting-sources", "",
+            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+            "--disable-slash-commands", "--tools", CLAUDE_READONLY_WORKTREE_TOOLS,
+            "--allowed-tools", scoped_allowed_tools, "--permission-mode", "dontAsk",
+            "--permission-prompts", "none", "--model", config.model,
+            "--max-budget-usd", max_budget_usd,
+            "--json-schema", json.dumps(CLAUDE_VERDICT_SCHEMA, separators=(",", ":")),
+        ]
     tmp_dir = Path(tempfile.mkdtemp(prefix="claude-audit-")) if worktree_path is None else None
     ephemeral_home_root = Path(tempfile.mkdtemp(prefix="claude-audit-home-"))
     run_cwd = str(worktree_path if worktree_path is not None else tmp_dir)
