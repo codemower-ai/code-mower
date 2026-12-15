@@ -3848,7 +3848,10 @@ jobs:
                 ["builder:cursor", "builder:grok-bot", "builder:grok-build"],
             )
             self.assertIn("secrets.DISPATCH_TOKEN", agent_labeler)
-            self.assertIn("--remove-label", agent_labeler)
+            self.assertIn("gh api --method DELETE", agent_labeler)
+            self.assertIn("gh api --method POST", agent_labeler)
+            self.assertNotIn("gh pr edit", agent_labeler)
+            self.assertNotIn("gh pr view", agent_labeler)
             self.assertIn("CODE_MOWER_AGENT_PR_AUTHORS_JSON", agent_labeler)
             self.assertIn("code_mower_backoff_rate_limit", agent_labeler)
             self.assertIn("code_mower_pr_view_labels_retry", agent_labeler)
