@@ -3682,6 +3682,9 @@ def _preserve_workflow_permissions(
                 config_valid=True,
             )
 
+    def _grants_contents_write(val: Any) -> bool:
+        return val == "write-all" or (isinstance(val, Mapping) and val.get("contents") == "write")
+
     edits: list[tuple[int, int, list[str]]] = []
     if ex_top is not None and (allowed_scopes is None or "top-level" in allowed_scopes):
         ex_ind, ex_s, ex_e = ex_top
@@ -3707,11 +3710,28 @@ def _preserve_workflow_permissions(
                     if isinstance(ex_val, Mapping) and isinstance(gen_val, Mapping) and isinstance(baseline_top_perms, Mapping):
                         merged_map = dict(ex_val)
                         for perm_k, perm_v in gen_val.items():
-                            if perm_k not in baseline_top_perms and perm_k not in merged_map:
+                            if (perm_k not in baseline_top_perms and perm_k not in merged_map) or (
+                                perm_k in baseline_top_perms and merged_map.get(perm_k) == baseline_top_perms.get(perm_k)
+                            ):
                                 merged_map[perm_k] = perm_v
                         if merged_map != dict(ex_val):
                             merged_val = merged_map
                             repl_blk = [" " * gen_ind + "permissions:"] + [" " * (gen_ind + 2) + f"{pk}: {pv}" for pk, pv in sorted(merged_map.items())]
+                    if (
+                        rel_path == ".github/workflows/local-audit-publication.yml"
+                        and isinstance(gen_val, Mapping)
+                        and gen_val.get("contents") == "write"
+                        and not _grants_contents_write(merged_val)
+                    ):
+                        pub_job_grants = False
+                        if "publish" in ex_jperms and (allowed_scopes is None or "job:publish" in allowed_scopes):
+                            _, ps, pe = ex_jperms["publish"]
+                            pub_job_grants = _grants_contents_write(_parse_permissions_value(ex_lines[ps:pe], rel_path, "job 'publish'"))
+                        if not pub_job_grants:
+                            raise UpgradeError(
+                                f"cannot cleanly preserve custom top-level permissions in {rel_path} without contents: write (required for 1-job labeler dispatch); review manually",
+                                config_valid=True,
+                            )
                     if overrides is not None:
                         overrides.append({
                             "path": rel_path,
@@ -3762,6 +3782,18 @@ def _preserve_workflow_permissions(
                         })
                     edits.append((gen_s, gen_e, _reindent(ex_blk, gen_ind - ex_ind)))
             else:
+                if (
+                    rel_path == ".github/workflows/local-audit-publication.yml"
+                    and job_id == "publish"
+                    and gen_top is not None
+                    and not _grants_contents_write(ex_val)
+                ):
+                    gen_top_val = _parse_permissions_value(gen_lines[gen_top[1]:gen_top[2]], rel_path, "top-level")
+                    if isinstance(gen_top_val, Mapping) and gen_top_val.get("contents") == "write":
+                        raise UpgradeError(
+                            f"cannot cleanly preserve custom permissions for job {job_id!r} in {rel_path} without contents: write (required for 1-job labeler dispatch); review manually",
+                            config_valid=True,
+                        )
                 if overrides is not None:
                     overrides.append({
                         "path": rel_path,

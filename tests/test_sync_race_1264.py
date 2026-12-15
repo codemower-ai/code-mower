@@ -421,7 +421,7 @@ class SyncRace1264Tests(unittest.TestCase):
                 "head_sha": "c" * 40, "status": "completed", "conclusion": "success",
                 "repository": {"id": 42, "full_name": "owner/repo"}, "head_repository": {"id": 42},
             }
-            def _make_attested(verdict: str, cid: int) -> tuple[str, dict[str, str]]:
+            def _make_attested(verdict: str, cid: int, *, step_receipt: bool = False, job_conclusion: str = "success") -> tuple[str, dict[str, str]]:
                 val = {
                     "schema": audit_publication.SCHEMA, "repository_id": 42, "pr_number": 117,
                     "head_sha_start": CURRENT_SHA, "head_sha_end": CURRENT_SHA, "lane": "codex",
@@ -429,19 +429,27 @@ class SyncRace1264Tests(unittest.TestCase):
                     "source_run_attempt": 1, "source_job_id": 8002,
                 }
                 body = audit_publication.render(val, pub_run, cid)
+                job_entry = (
+                    {
+                        "run_id": 9001, "run_attempt": 1, "status": "completed", "conclusion": job_conclusion,
+                        "name": "publish", "steps": [{"status": "completed", "conclusion": "success", "name": audit_publication.receipt_name(val, cid)}],
+                    }
+                    if step_receipt
+                    else {
+                        "run_id": 9001, "status": "completed", "conclusion": job_conclusion,
+                        "name": audit_publication.receipt_name(val, cid),
+                    }
+                )
                 routes = {
                     "repos/owner/repo": json.dumps({"id": 42, "full_name": "owner/repo", "default_branch": "main"}),
                     "repos/owner/repo/actions/runs/9001": json.dumps(pub_run),
-                    "repos/owner/repo/actions/runs/9001/jobs?per_page=100": json.dumps([{
-                        "jobs": [{
-                            "run_id": 9001, "status": "completed", "conclusion": "success",
-                            "name": audit_publication.receipt_name(val, cid),
-                        }],
-                    }]),
+                    "repos/owner/repo/actions/runs/9001/jobs?per_page=100": json.dumps([{"jobs": [job_entry]}]),
                 }
                 return json.dumps([[{"id": cid, "user": {"login": "github-actions[bot]"}, "body": body}]]), routes
 
             attested_pass_json, attested_pass_routes = _make_attested("PASS", 555)
+            attested_step_pass_json, attested_step_pass_routes = _make_attested("PASS", 557, step_receipt=True)
+            attested_step_failed_job_json, attested_step_failed_job_routes = _make_attested("PASS", 558, step_receipt=True, job_conclusion="failure")
             attested_blocked_json, attested_blocked_routes = _make_attested("BLOCKED", 556)
             only_claude = [("POST", ["needs-claude-audit"])]
             rem_and_both = [("DELETE", "codex-audit-done"), ("POST", ["needs-codex-audit", "needs-claude-audit"])]
@@ -460,6 +468,8 @@ class SyncRace1264Tests(unittest.TestCase):
                     {"id": 104, "user": {"login": "github-actions[bot]"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
                 ]]), None, None, rem_and_both),
                 ("pre_remove_preserves_attested_github_actions_publication", CURRENT_SHA, attested_pass_json, attested_pass_routes, None, only_claude),
+                ("pre_remove_preserves_attested_1job_step_receipt_publication", CURRENT_SHA, attested_step_pass_json, attested_step_pass_routes, None, only_claude),
+                ("pre_remove_rejects_failed_job_step_receipt_publication", CURRENT_SHA, attested_step_failed_job_json, attested_step_failed_job_routes, None, rem_and_both),
                 ("pre_remove_ignores_mismatched_verdict_attested_publication", CURRENT_SHA, attested_blocked_json, attested_blocked_routes, None, rem_and_both),
                 ("pre_remove_ignores_mismatched_bot_blocked_verdict", CURRENT_SHA, json.dumps([[
                     {"id": 105, "user": {"login": "codex-audit-bot"}, "body": f"## Codex audit\nHead SHA: {CURRENT_SHA}\n<!-- CODEX_AUDIT_STATE: codex-audit-blocked -->"},

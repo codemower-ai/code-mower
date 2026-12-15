@@ -254,14 +254,14 @@ code-mower preflight --base origin/main --builder antigravity --lane auto --json
 The publisher runs immutable default-branch code on GitHub's hosted runner and
 never checks out a PR. It creates a neutral reservation, rechecks the head,
 posts the existing lane trailer and `CODE_MOWER_AUDIT_RUN`, then checks the head
-again. An immutable receipt job binds the metadata digest to the created comment
+again. An immutable receipt step (or legacy receipt job) binds the metadata digest to the created comment
 ID and publishing run. Consumers require successful run completion and that
 receipt; a copied or edited comment cannot acquire that binding. Reservations
 and successful run receipts reject a second publication of the same metadata.
 Deleting a comment does not make its receipt reusable. Re-running a workflow
 attempt is refused. Keep receipts and reservations for at least the 24-hour
-artifact lifetime. The global publication concurrency group serializes claims;
-GitHub may cancel an older queued dispatch, which requires inspecting its result.
+artifact lifetime. The per-digest publication concurrency group serializes
+duplicate claims with `cancel-in-progress: false`.
 
 The source job stages the metadata with its exact GitHub Actions job ID,
 independently validates it, and completes a

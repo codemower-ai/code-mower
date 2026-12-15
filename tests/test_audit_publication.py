@@ -815,7 +815,11 @@ class ContractTests(unittest.TestCase):
             self.assertFalse(check(run=run | changes))
 
     def test_workflow_has_no_unvalidated_output_or_pr_execution(self):
-        text = (ROOT / "src/code_mower/templates/workflows/local-audit-publication.yml.j2").read_text()
+        import shutil
+        import yaml
+
+        tmpl_path = ROOT / "src/code_mower/templates/workflows/local-audit-publication.yml.j2"
+        text = tmpl_path.read_text()
         self.assertIn("client_payload[publication_run_id]", text)
         self.assertIn("event_type=code-mower-local-audit-published", text)
         self.assertNotIn("workflow_dispatch:", text)
@@ -828,8 +832,140 @@ class ContractTests(unittest.TestCase):
         # A pull request uses the Issues comments endpoint, but GitHub's
         # installation token authorizes that resource through Pull requests.
         # Read-only permission fails at the reservation-comment write with 403.
+        self.assertIn("contents: write", text)
         self.assertIn("pull-requests: write", text)
         self.assertIn("issues: write", text)
+        parsed = yaml.safe_load(text)
+        self.assertEqual(list(parsed["jobs"]), ["publish"])
+        steps = parsed["jobs"]["publish"]["steps"]
+        receipt_step = next(s for s in steps if s.get("id") == "receipt")
+        self.assertEqual(
+            receipt_step["name"],
+            "Local audit pr=${{ steps.publish.outputs.pr_number }} comment=${{ steps.publish.outputs.comment_id }} digest=${{ steps.publish.outputs.digest }}",
+        )
+        self.assertEqual(receipt_step["if"], "steps.publish.outputs.digest != ''")
+        self.assertEqual(receipt_step["run"], "true")
+        notify_step = next(s for s in steps if s.get("name") == "Notify verified audit labelers")
+        self.assertEqual(notify_step["if"], "steps.publish.outputs.digest != '' && steps.receipt.outcome == 'success'")
+        self.assertEqual(notify_step["env"]["PUBLICATION_LANE"], "${{ steps.publish.outputs.lane }}")
+        if shutil.which("actionlint"):
+            lint = subprocess.run(["actionlint", str(tmpl_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+
+    def test_single_job_step_receipt_attestation_in_progress_completed_and_replay_guard(self):
+        value = artifact()
+        step_receipt = dict(name=pub.receipt_name(value, 91), status="completed", conclusion="success")
+        completed_job = dict(
+            run_id=800, run_attempt=1, name="publish", status="completed", conclusion="success",
+            steps=[dict(name="Verify and publish audit metadata", status="completed", conclusion="success"), step_receipt],
+        )
+        in_progress_job = dict(completed_job, status="in_progress", conclusion=None)
+        run_done = run_for(value, terminal=True, publication_jobs=[completed_job])
+        body = pub.render(value, run_done, 91)
+
+        # Completed 1-job step receipt attests cleanly.
+        self.assertEqual(pub.receipts(run_done), [step_receipt])
+        self.assertTrue(pub.attested(body=body, comment_id=91, repo=REPO, issue_number=42, head_sha=HEAD, run=run_done, repository=REPOSITORY))
+
+        # Step completed while job is still in_progress (Step 4 running / API lag):
+        # receipts() sees the completed step, attested() still requires terminal run,
+        # and attested() succeeds once run is completed/success even if /jobs lags as in_progress.
+        run_in_progress = run_for(value, terminal=False, publication_jobs=[in_progress_job])
+        self.assertEqual(pub.receipts(run_in_progress), [step_receipt])
+        self.assertFalse(pub.attested(body=body, comment_id=91, repo=REPO, issue_number=42, head_sha=HEAD, run=run_in_progress, repository=REPOSITORY))
+        run_done_lagging_job = run_for(value, terminal=True, publication_jobs=[in_progress_job])
+        self.assertTrue(pub.attested(body=body, comment_id=91, repo=REPO, issue_number=42, head_sha=HEAD, run=run_done_lagging_job, repository=REPOSITORY))
+
+        # prepare_label_event keeps polling until publication_jobs and the receipt step are visible.
+        _, api, _, _, _ = ConsumerTests().setup_case("claude", "PASS")
+        api.run["status"], api.run["conclusion"] = "completed", "success"
+        api.run["publication_jobs"] = []
+        sleeps = []
+        def settle(delay):
+            sleeps.append(delay)
+            if len(sleeps) == 1:
+                api.run["publication_jobs"] = [dict(completed_job, steps=[])]
+            else:
+                api.run["publication_jobs"] = [deepcopy(completed_job)]
+        prepared = pub.prepare_label_event(
+            {"action": pub.LABEL_EVENT, "client_payload": {"publication_run_id": 800, "lane": "claude"}},
+            {"TRAILER_LANE": "claude"}, api, sleep=settle,
+        )
+        self.assertEqual((sleeps, prepared["issue"]["number"]), ([pub.LABEL_RUN_DELAY, pub.LABEL_RUN_DELAY], 42))
+
+        # Fail closed on failed/cancelled job, non-success step, duplicate/mixed receipts, or bad run_id/attempt.
+        legacy_job = dict(run_id=800, name=pub.receipt_name(value, 91), status="completed", conclusion="success")
+        for bad_jobs in (
+            [dict(completed_job, conclusion="failure")],
+            [dict(completed_job, conclusion="cancelled")],
+            [dict(completed_job, status="in_progress", conclusion="failure")],
+            [dict(completed_job, run_id=801)],
+            [dict(completed_job, run_attempt=2)],
+            [dict(completed_job, steps=[dict(step_receipt, status="in_progress", conclusion=None)])],
+            [dict(completed_job, steps=[dict(step_receipt, conclusion="skipped")])],
+            [dict(completed_job, steps=[dict(step_receipt, conclusion="failure")])],
+            [dict(completed_job, steps=[step_receipt, step_receipt])],
+            [completed_job, legacy_job],
+        ):
+            with self.subTest(bad_jobs=bad_jobs):
+                self.assertFalse(pub.attested(body=body, comment_id=91, repo=REPO, issue_number=42, head_sha=HEAD, run=run_done | {"publication_jobs": bad_jobs}, repository=REPOSITORY))
+
+        # Replay ledger blocks duplicate digest from a prior completed OR in-progress 1-job
+        # step-receipt run, fails closed if a prior succeeded run lacks readable receipts,
+        # and does not falsely block on a skipped prior run.
+        replay_api = MemoryGitHub(value)
+        replay_api.run["publication_jobs"] = [deepcopy(completed_job)]
+        pub.publish(event_for(value), environment(), replay_api, now=NOW)
+        prior = deepcopy(replay_api.run)
+        prior.update(status="completed", conclusion="success")
+        replay_api.comments = []
+        replay_api.runs = [prior]
+        replay_api.run.update(id=801)
+        with self.assertRaisesRegex(pub.Refused, "replayed publication"):
+            pub.publish(event_for(value), environment() | {"GITHUB_RUN_ID": "801"}, replay_api, now=NOW)
+        prior_in_prog = deepcopy(prior)
+        prior_in_prog.update(status="in_progress", conclusion=None, publication_jobs=[deepcopy(in_progress_job)])
+        replay_api.runs = [prior_in_prog]
+        with self.assertRaisesRegex(pub.Refused, "replayed publication"):
+            pub.publish(event_for(value), environment() | {"GITHUB_RUN_ID": "801"}, replay_api, now=NOW)
+        prior_missing_steps = deepcopy(prior)
+        prior_missing_steps["publication_jobs"] = [dict(completed_job, steps=[])]
+        replay_api.runs = [prior_missing_steps]
+        retry_sleeps = []
+        with self.assertRaisesRegex(pub.Refused, "missing publication receipt"):
+            pub.publish(event_for(value), environment() | {"GITHUB_RUN_ID": "801"}, replay_api, now=NOW, sleep=retry_sleeps.append)
+        self.assertEqual(retry_sleeps, list(pub.SEAL_PROPAGATION_RETRY_DELAYS))
+        # Unrelated publication retries brief receipt propagation lag on an earlier run and succeeds.
+        other_val = artifact(lane="codex", source_job_id=702)
+        other_api = MemoryGitHub(other_val)
+        lagging_prior = deepcopy(prior)
+        lagging_prior["publication_jobs"] = [dict(completed_job, steps=[])]
+        other_api.runs = [lagging_prior]
+        other_api.run.update(id=801)
+        lag_sleeps = []
+        def propagate(delay):
+            lag_sleeps.append(delay)
+            lagging_prior["publication_jobs"] = [deepcopy(completed_job)]
+        pub.publish(event_for(other_val), environment() | {"GITHUB_RUN_ID": "801"}, other_api, now=NOW, sleep=propagate)
+        self.assertEqual(lag_sleeps, [pub.SEAL_PROPAGATION_RETRY_DELAYS[0]])
+        prior_skipped = deepcopy(prior)
+        prior_skipped["publication_jobs"] = [dict(completed_job, conclusion="skipped", steps=[])]
+        replay_api.runs = [prior_skipped]
+        pub.publish(event_for(value), environment() | {"GITHUB_RUN_ID": "801"}, replay_api, now=NOW, sleep=lambda _: None)
+
+        # submit_value retries transient missing step receipts after a 1-job run completes.
+        fresh_val = artifact(created_at=int(time.time()) - 5)
+        fresh_step = dict(name=pub.receipt_name(fresh_val, 91), status="completed", conclusion="success")
+        fresh_job = dict(completed_job, steps=[fresh_step])
+        sub_api = MemoryGitHub(fresh_val)
+        sub_api.auto_publish = True
+        sub_api.run["publication_jobs"] = [dict(fresh_job, steps=[])]
+        sub_sleeps = []
+        def sub_propagate(delay):
+            sub_sleeps.append(delay)
+            sub_api.run["publication_jobs"] = [deepcopy(fresh_job)]
+        submitted = pub.submit_value(fresh_val, io=sub_api, timeout=30, clock=lambda: 0, sleep=sub_propagate)
+        self.assertEqual((sub_sleeps, submitted["id"]), ([pub.SEAL_PROPAGATION_RETRY_DELAYS[0]], 91))
 
 
 class WrapperTests(unittest.TestCase):
@@ -3646,7 +3782,12 @@ class SealPropagationRetryTests(unittest.TestCase):
                 "${{ steps.publish.outputs.lane }}",
                 rel_path,
             )
-            self.assertEqual(parsed["jobs"]["reconcile"]["needs"], ["publish", "receipt"], rel_path)
+            if rel_path.endswith(".j2") or "reconcile" not in parsed["jobs"]:
+                self.assertEqual(list(parsed["jobs"]), ["publish"], rel_path)
+                notify = next(s for s in parsed["jobs"]["publish"]["steps"] if s.get("name") == "Notify verified audit labelers")
+                self.assertEqual(notify["env"]["PUBLICATION_LANE"], "${{ steps.publish.outputs.lane }}", rel_path)
+            else:
+                self.assertEqual(parsed["jobs"]["reconcile"]["needs"], ["publish", "receipt"], rel_path)
             self.assertIn('client_payload[lane]=${PUBLICATION_LANE}', text, rel_path)
 
         for rel_path, expected_lane in (

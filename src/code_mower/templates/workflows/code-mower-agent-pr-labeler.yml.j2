@@ -544,20 +544,31 @@ __AGENT_PR_AUTHOR_ENV_ASSIGNMENTS__
                   return False
               pub_digest = hashlib.sha256(pub_text.encode("ascii")).hexdigest()
               want_receipt = f"Local audit pr={pr_number} comment={comment_id} digest={pub_digest}"
-              receipt_jobs = []
+              receipt_names = []
               for page in jobs_pages:
                   jobs = page.get("jobs", []) if isinstance(page, dict) else (page if isinstance(page, list) else [])
                   for job in jobs:
                       if (
-                          isinstance(job, dict)
-                          and job.get("run_id") == run.get("id")
-                          and job.get("status") == "completed"
-                          and job.get("conclusion") == "success"
-                          and isinstance(job.get("name"), str)
-                          and receipt_re.fullmatch(job["name"])
+                          not isinstance(job, dict)
+                          or job.get("run_id") != run.get("id")
+                          or ("run_attempt" in job and (type(job["run_attempt"]) is not int or job["run_attempt"] != 1))
                       ):
-                          receipt_jobs.append(job["name"])
-              return len(receipt_jobs) == 1 and receipt_jobs[0] == want_receipt
+                          continue
+                      job_ok = job.get("status") == "completed" and job.get("conclusion") == "success"
+                      job_in_progress = job.get("status") == "in_progress" and job.get("conclusion") is None
+                      if job_ok and isinstance(job.get("name"), str) and receipt_re.fullmatch(job["name"]):
+                          receipt_names.append(job["name"])
+                      if (job_ok or job_in_progress) and isinstance(job.get("steps"), list):
+                          for step in job["steps"]:
+                              if (
+                                  isinstance(step, dict)
+                                  and step.get("status") == "completed"
+                                  and step.get("conclusion") == "success"
+                                  and isinstance(step.get("name"), str)
+                                  and receipt_re.fullmatch(step["name"])
+                              ):
+                                  receipt_names.append(step["name"])
+              return len(receipt_names) == 1 and receipt_names[0] == want_receipt
 
           def sha_matches(candidate):
               cand = str(candidate or "").strip().lower()

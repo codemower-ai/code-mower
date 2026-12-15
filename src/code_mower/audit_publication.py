@@ -1100,15 +1100,33 @@ def current_source_job(io, *, run_id, run_attempt, lane, runner_name):
 def receipts(run):
     jobs = run.get("publication_jobs")
     require(isinstance(jobs, list), "missing publication receipt")
-    return [
-        job
-        for job in jobs
-        if job.get("run_id") == run["id"]
-        and job.get("status") == "completed"
-        and job.get("conclusion") == "success"
-        and isinstance(job.get("name"), str)
-        and RECEIPT.fullmatch(job["name"])
-    ]
+    found = []
+    for job in jobs:
+        if not isinstance(job, dict) or job.get("run_id") != run["id"]:
+            continue
+        if "run_attempt" in job and (type(job["run_attempt"]) is not int or job["run_attempt"] != 1):
+            continue
+        job_status = job.get("status")
+        job_conclusion = job.get("conclusion")
+        job_completed_ok = job_status == "completed" and job_conclusion == "success"
+        job_in_progress = job_status == "in_progress" and job_conclusion is None
+        if (
+            job_completed_ok
+            and isinstance(job.get("name"), str)
+            and RECEIPT.fullmatch(job["name"])
+        ):
+            found.append(job)
+        if (job_completed_ok or job_in_progress) and isinstance(job.get("steps"), list):
+            for step in job["steps"]:
+                if (
+                    isinstance(step, dict)
+                    and step.get("status") == "completed"
+                    and step.get("conclusion") == "success"
+                    and isinstance(step.get("name"), str)
+                    and RECEIPT.fullmatch(step["name"])
+                ):
+                    found.append(step)
+    return found
 
 
 def load_run(io, run_id):
@@ -1364,6 +1382,30 @@ def recent_runs(io, value):
     )
 
 
+def _load_earlier_run_receipts(
+    io, run_id, *, expect_success=False, retry_delays=SEAL_PROPAGATION_RETRY_DELAYS, sleep=time.sleep
+):
+    saw_success = expect_success
+    earlier_run = None
+    proof = []
+    for attempt in range(len(retry_delays) + 1):
+        earlier_run = load_run(io, run_id)
+        saw_success = saw_success or earlier_run.get("conclusion") == "success"
+        proof = receipts(earlier_run)
+        if not saw_success or proof:
+            return earlier_run, proof, saw_success
+        earlier_jobs = earlier_run.get("publication_jobs") or []
+        if earlier_jobs and all(
+            isinstance(job, dict) and job.get("conclusion") == "skipped"
+            for job in earlier_jobs
+        ):
+            return earlier_run, proof, saw_success
+        if attempt < len(retry_delays):
+            sleep(retry_delays[attempt])
+    assert earlier_run is not None
+    return earlier_run, proof, saw_success
+
+
 def publish(event, env, io, *, now=None, include_structured_findings=None, sleep=time.sleep):
     require(
         env.get("GITHUB_EVENT_NAME") == "repository_dispatch" and event.get("action") == EVENT,
@@ -1409,11 +1451,26 @@ def publish(event, env, io, *, now=None, include_structured_findings=None, sleep
     if source.get("path") == CLOUD_AUDIT_WORKFLOW:
         require(value.get("base_ref") == repository["default_branch"], "PR target/head changed")
     # The per-digest workflow concurrency group serializes reservations for the
-    # same artifact. Successful receipt jobs are a second durable replay ledger
-    # even if a comment is deleted.
+    # same artifact. Successful receipt jobs/steps are a second durable replay
+    # ledger even if a comment is deleted; retry briefly for Actions step
+    # propagation before failing closed on a succeeded run without receipts.
     for earlier in recent_runs(io, value):
-        if earlier.get("id", 0) < run["id"] and earlier.get("conclusion") == "success":
-            proof = receipts(load_run(io, earlier["id"]))
+        if earlier.get("id", 0) < run["id"] and (
+            earlier.get("conclusion") == "success" or earlier.get("status") == "in_progress"
+        ):
+            earlier_run, proof, saw_success = _load_earlier_run_receipts(
+                io,
+                earlier["id"],
+                expect_success=earlier.get("conclusion") == "success",
+                sleep=sleep,
+            )
+            if saw_success and not proof:
+                earlier_jobs = earlier_run.get("publication_jobs") or []
+                all_skipped = bool(earlier_jobs) and all(
+                    isinstance(job, dict) and job.get("conclusion") == "skipped"
+                    for job in earlier_jobs
+                )
+                require(all_skipped, "missing publication receipt")
             require(
                 not any(RECEIPT.fullmatch(job["name"])[3] == payload["digest"] for job in proof),
                 "replayed publication",
@@ -1769,6 +1826,11 @@ def submit_value(value, *, io, timeout=900, clock=time.monotonic, sleep=time.sle
             run = load_run(io, marker[1])
             if run.get("status") == "completed":
                 verify_run(run, repository, terminal=True)
+                if not receipts(run):
+                    run, _, _ = _load_earlier_run_receipts(
+                        io, marker[1], expect_success=True, sleep=sleep
+                    )
+                    verify_run(run, repository, terminal=True)
                 comment = matching[0]
                 require(
                     attested(
@@ -1813,7 +1875,17 @@ def prepare_label_event(event, env, io, *, sleep=time.sleep):
     for attempt in range(LABEL_RUN_ATTEMPTS):
         run = load_run(io, run_id)
         verify_run(run, repository, run_id=run_id)
-        if run.get("status") == "completed":
+        if run.get("status") == "completed" and (
+            run.get("conclusion") != "success"
+            or (
+                bool(run.get("publication_jobs"))
+                and all(
+                    isinstance(job, dict) and job.get("status") == "completed"
+                    for job in run["publication_jobs"]
+                )
+                and bool(receipts(run))
+            )
+        ):
             break
         if attempt < LABEL_RUN_ATTEMPTS - 1:
             sleep(LABEL_RUN_DELAY)

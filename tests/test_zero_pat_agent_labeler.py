@@ -140,7 +140,7 @@ class ZeroPatAgentLabelerTests(unittest.TestCase):
         pkg_root = ROOT / "src/code_mower"
         tmpl_path = pkg_root / "templates/workflows/code-mower-agent-pr-labeler.yml.j2"
         reconstructed = upgrade._reconstruct_prior_workflow_templates(tmpl_path.name, tmpl_path.read_text("utf-8"), upgrade._load_workflow_baselines(ROOT, pkg_root))
-        self.assertEqual([ver for ver, _ in reconstructed], ["v1.16.0", "v1.11.2", "v1.11.0"])
+        self.assertEqual([ver for ver, _ in reconstructed], ["v1.17.0", "v1.16.0", "v1.11.2", "v1.11.0"])
         self.assertTrue(upgrade._has_flow_token_binding("jobs:\n  j:\n    steps:\n      - env: { GH_TOKEN: ${{ secrets.TOK }} }\n        run: echo ok\n"))
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -149,11 +149,12 @@ class ZeroPatAgentLabelerTests(unittest.TestCase):
             plan = cm_init.render_init_plan(cm_config.load_config(repo / "code-mower.yml"), profile_id="recommended", config_path=str(repo / "code-mower.yml"), package_command="code-mower", repo_root=repo, source_kind="explicit_repository_config")
             cm_init.apply_init_plan(plan, repo, source_root=ROOT)
             entry = next(e for e in plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-agent-pr-labeler.yml")
-            (repo / entry["path"]).write_text(upgrade._render_workflow_template_text(cm_init, dict(reconstructed)["v1.16.0"], entry), "utf-8")
-            res, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
-            self.assertEqual((code, res.get("preserved_overrides")), (0, []))
-            upgraded = (repo / entry["path"]).read_text("utf-8")
-            self.assertTrue(APP_TOKEN_PIN in upgraded and "gh pr edit" not in upgraded and not upgrade._has_flow_token_binding(upgraded))
+            for prior_ver in ("v1.17.0", "v1.16.0"):
+                (repo / entry["path"]).write_text(upgrade._render_workflow_template_text(cm_init, dict(reconstructed)[prior_ver], entry), "utf-8")
+                res, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertEqual((code, res.get("preserved_overrides")), (0, []), prior_ver)
+                upgraded = (repo / entry["path"]).read_text("utf-8")
+                self.assertTrue(APP_TOKEN_PIN in upgraded and "gh pr edit" not in upgraded and not upgrade._has_flow_token_binding(upgraded), prior_ver)
 
 
 if __name__ == "__main__":
