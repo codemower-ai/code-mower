@@ -139,6 +139,10 @@ def _github_api_patch_json(
     return _github_api_json(gh_path, endpoint, http_timeout=http_timeout, method="PATCH", json_body=payload)
 
 
+def _github_api_put_json(gh_path: str, endpoint: str, *, payload: Mapping[str, Any], http_timeout: int) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
+    return _github_api_json(gh_path, endpoint, http_timeout=http_timeout, method="PUT", json_body=payload)
+
+
 def _github_api_list(
     gh_path: str,
     endpoint: str,

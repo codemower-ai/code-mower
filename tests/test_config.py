@@ -45,4 +45,17 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             for floor in (frozenset({"P0", "P1"}), frozenset({"P0", "P1", "P2"})): res, eff, _ = cfg_mod.resolve_live_blocker_policy(None, {}, floor, crit); self.assertEqual((res.profile.name if res else None, eff), ("regulated", frozenset({"P0", "P1", "P2"})))  # noqa: E701,E702
         bv, pv = cfg_mod.apply_blocker_severities_to_verdict(_Verdict("BLOCKED"), frozenset({"P0", "P1", "P2"}), policy_profile="solo"), cfg_mod.apply_blocker_severities_to_verdict(_Verdict("PASS"), frozenset({"P0", "P1", "P2"}), policy_profile="solo")
         self.assertTrue((bv.verdict, bv.mismatch_note, cfg_mod.format_verdict_policy_note(bv)) == ("BLOCKED", "", "(blocker policy: any P0/P1/P2 -> BLOCKED)") and pv.verdict == "BLOCKED" and "declared pass" in pv.mismatch_note)
+
+    def test_branch_protection_config_schema_defaults_and_validation(self) -> None:
+        base = cfg_mod.load_config(STARTER_CONFIG)
+        self.assertEqual(cfg_mod.branch_protection_from_config(base), cfg_mod.BranchProtectionConfig())
+        parsed_yaml = cfg_mod.load_config_text("branch_protection:\n  enabled: true\n  strict: true\n  require_pr: true\n  required_approvals: 2\n  required_checks: [test, lint, test]\n  require_gate: gate\n")
+        bp = cfg_mod.branch_protection_from_config(parsed_yaml)
+        self.assertEqual((bp.enabled, bp.strict, bp.require_pr, bp.required_approvals, bp.required_checks, bp.require_gate), (True, True, True, 2, ("test", "lint"), "gate"))
+        self.assertEqual(cfg_mod.validate_config({**base, **parsed_yaml}), [])
+        self.assertEqual(cfg_mod.validate_config({**base, "branch_protection": {"enabled": False, "require_pr": False, "required_approvals": 0, "required_checks": [], "require_gate": "ci"}}), [])
+        for bad_bp in ("bad", {"unknown_key": True}, {"enabled": "yes"}, {"strict": 1}, {"require_pr": "true"}, {"required_approvals": -1}, {"required_approvals": 7}, {"required_approvals": True}, {"required_approvals": "+1"}, {"required_approvals": "SECRET_BAD_TOKEN"}, {"require_pr": False, "required_approvals": 1}, {"required_checks": "SECRET_BAD_TOKEN"}, {"required_checks": ["test", "code-mower/gate"]}, {"required_checks": [""]}, {"required_checks": [" a "]}, {"required_checks": ["a\nb"]}, {"required_checks": [1]}, {"require_gate": "SECRET_BAD_TOKEN"}):
+            issues = [i for i in cfg_mod.validate_config({**base, "branch_protection": bad_bp}) if i.path.startswith("branch_protection")]
+            with self.assertRaises(ValueError, msg=repr(bad_bp)) as exc_ctx: cfg_mod.branch_protection_from_config({"branch_protection": bad_bp})  # noqa: E701
+            self.assertTrue(len(issues) >= 1 and "SECRET_BAD_TOKEN" not in str(issues) and "SECRET_BAD_TOKEN" not in str(exc_ctx.exception), msg=repr(bad_bp))
 if __name__ == "__main__": unittest.main()  # noqa: E701

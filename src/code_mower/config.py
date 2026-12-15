@@ -47,6 +47,9 @@ ALL_SEVERITIES, VALID_BLOCKER_SEVERITIES, DEFAULT_BLOCKER_SEVERITIES = ("P0", "P
 MANDATORY_BLOCKER_SEVERITIES, MAX_TRUSTED_CONFIG_BYTES = frozenset({"P0", "P1"}), 128 * 1024
 ALLOWED_PUBLICATION_KEYS = {"include_structured_findings"}
 ALLOWED_GATE_KEYS, ALLOWED_GATE_PUBLISHERS, DEFAULT_GATE_PUBLISHER = frozenset({"publisher"}), frozenset({"actions", "cloud_app"}), "actions"
+ALLOWED_BRANCH_PROTECTION_KEYS = frozenset({"enabled", "strict", "require_pr", "required_approvals", "required_checks", "require_gate"})
+ALLOWED_BRANCH_PROTECTION_STAGES = ("auto", "ci", "gate")
+_APPROVALS_STR_RE = re.compile(r"^[0-6]$")
 BUILDER_IDENTITY_SECTIONS = {
     "labels",
     "authors",
@@ -775,6 +778,34 @@ def gate_publisher_from_config(config: Mapping[str, Any] | None) -> str:
     return parse_gate_publisher(raw_gate["publisher"]) if "publisher" in raw_gate else DEFAULT_GATE_PUBLISHER
 
 
+@dataclass(frozen=True)
+class BranchProtectionConfig:
+    enabled: bool = False; strict: bool = False; require_pr: bool = True; required_approvals: int = 0; required_checks: str | tuple[str, ...] = "auto"; require_gate: str = "auto"  # noqa: E702
+def parse_branch_protection_stage(raw: Any, *, field_name: str = "branch_protection.require_gate") -> str:
+    if isinstance(raw, str) and raw in ALLOWED_BRANCH_PROTECTION_STAGES: return raw  # noqa: E701
+    raise ValueError(f"{field_name} must be one of {', '.join(ALLOWED_BRANCH_PROTECTION_STAGES)}")
+def parse_branch_protection_required_approvals(raw: Any, *, field_name: str = "branch_protection.required_approvals") -> int:
+    if not isinstance(raw, bool) and isinstance(raw, int) and 0 <= raw <= 6: return raw  # noqa: E701
+    if isinstance(raw, str) and _APPROVALS_STR_RE.fullmatch(raw): return int(raw, 10)  # noqa: E701
+    raise ValueError(f"{field_name} must be an integer between 0 and 6")
+def parse_branch_protection_required_checks(raw: Any, *, field_name: str = "branch_protection.required_checks") -> str | tuple[str, ...]:
+    if raw == "auto": return "auto"  # noqa: E701
+    if isinstance(raw, (list, tuple)) and all(isinstance(i, str) and i.strip() == i and 0 < len(i) <= 255 and not any(ord(c) < 32 for c in i) for i in raw):
+        if any(i.casefold() == "code-mower/gate" for i in raw): raise ValueError(f"{field_name} must list CI checks only; use branch_protection.require_gate for code-mower/gate")  # noqa: E701
+        return tuple(dict.fromkeys(raw))
+    raise ValueError(f"{field_name} must be 'auto' or a list of non-empty single-line check names")
+def branch_protection_from_config(config: Mapping[str, Any] | None) -> BranchProtectionConfig:
+    if config is None or (isinstance(config, Mapping) and (raw_bp := config.get("branch_protection")) is None): return BranchProtectionConfig()  # noqa: E701
+    if not isinstance(config, Mapping) or not isinstance(raw_bp, Mapping): raise ValueError("branch_protection must be a mapping")  # noqa: E701
+    if extra := sorted(set(raw_bp) - ALLOWED_BRANCH_PROTECTION_KEYS): raise ValueError(f"branch_protection.{extra[0]} must be one of {', '.join(sorted(ALLOWED_BRANCH_PROTECTION_KEYS))}")  # noqa: E701
+    enabled, strict, require_pr = raw_bp.get("enabled", False), raw_bp.get("strict", False), raw_bp.get("require_pr", True)
+    for key, val in (("enabled", enabled), ("strict", strict), ("require_pr", require_pr)):
+        if not isinstance(val, bool): raise ValueError(f"branch_protection.{key} must be true or false")  # noqa: E701
+    approvals = parse_branch_protection_required_approvals(raw_bp["required_approvals"]) if "required_approvals" in raw_bp else 0
+    if not require_pr and approvals > 0: raise ValueError("branch_protection.required_approvals must be 0 when branch_protection.require_pr is false")  # noqa: E701
+    return BranchProtectionConfig(enabled=enabled, strict=strict, require_pr=require_pr, required_approvals=approvals, required_checks=parse_branch_protection_required_checks(raw_bp["required_checks"]) if "required_checks" in raw_bp else "auto", require_gate=parse_branch_protection_stage(raw_bp["require_gate"]) if "require_gate" in raw_bp else "auto")
+
+
 def _validate_delivery_policy(value: Any, path: str, issues: list[ConfigIssue]) -> None:
     policy_map = _as_mapping(value, path, issues)
     for key in policy_map:
@@ -1176,6 +1207,16 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 parse_gate_publisher(gate_map.get("publisher"))
             except ValueError as exc:
                 issues.append(ConfigIssue("gate.publisher", str(exc)))
+
+    if (raw_bp := config.get("branch_protection")) is not None:
+        bp_map, allowed_bp = _as_mapping(raw_bp, "branch_protection", issues), ", ".join(sorted(ALLOWED_BRANCH_PROTECTION_KEYS))
+        issues.extend(ConfigIssue(f"branch_protection.{k}", f"must be one of {allowed_bp}") for k in bp_map if k not in ALLOWED_BRANCH_PROTECTION_KEYS)
+        issues.extend(ConfigIssue(f"branch_protection.{k}", "must be true or false") for k in ("enabled", "strict", "require_pr") if k in bp_map and not isinstance(bp_map.get(k), bool))
+        for k, parser in (("required_approvals", parse_branch_protection_required_approvals), ("required_checks", parse_branch_protection_required_checks), ("require_gate", parse_branch_protection_stage)):
+            if k in bp_map:
+                try:
+                    if (parsed := parser(bp_map.get(k))) and k == "required_approvals" and bp_map.get("require_pr") is False and int(parsed) > 0: issues.append(ConfigIssue("branch_protection.required_approvals", "must be 0 when branch_protection.require_pr is false"))  # noqa: E701
+                except ValueError as exc: issues.append(ConfigIssue(f"branch_protection.{k}", str(exc)))  # noqa: E701
 
     all_labels: dict[str, str] = {}
     for lane_id, lane in lanes.items():
