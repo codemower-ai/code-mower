@@ -2881,6 +2881,282 @@ def _is_app_token_step(lines: Sequence[str]) -> bool:
     return _step_id(lines) == "app-token-check" or any(m in text for m in (*APP_TOKEN_MARKERS, APP_TOKEN_ACTION))
 
 
+def _load_yaml_base(yaml_mod: Any, text: str) -> Any:
+    fast_base = getattr(yaml_mod, "CBaseLoader", yaml_mod.BaseLoader)
+    try:
+        return yaml_mod.load(text, Loader=fast_base)
+    except yaml_mod.YAMLError:
+        if fast_base is yaml_mod.BaseLoader:
+            raise
+        return yaml_mod.load(text, Loader=yaml_mod.BaseLoader)
+
+
+def _is_v3_node_use_env_proxy_value(val: Any) -> bool:
+    return val == "1"
+
+
+def _step_key_indent(blk: Sequence[str]) -> tuple[int, int]:
+    m_first = re.match(r"^(\s*-\s+)", blk[0])
+    if m_first:
+        return len(m_first.group(1)), len(m_first.group(1))
+    key_ind = next(
+        (len(ln) - len(ln.lstrip(" ")) for ln in blk[1:] if ln.strip() and not ln.strip().startswith("#")),
+        len(blk[0]) - len(blk[0].lstrip(" ")) + 2,
+    )
+    return key_ind, 0
+
+
+def _step_level_candidate(blk: Sequence[str], idx: int, key_ind: int, first_prefix: int) -> str | None:
+    ln = blk[idx]
+    cleaned = _strip_yaml_comment(ln)
+    if not cleaned.strip():
+        return None
+    if idx == 0 and first_prefix:
+        return cleaned[first_prefix:]
+    if len(ln) - len(ln.lstrip(" ")) == key_ind:
+        return cleaned[key_ind:]
+    return None
+
+
+def _rewrite_app_token_uses_ref(preserved_blk: list[str], gen_uses_ref: str) -> tuple[list[str], int]:
+    key_ind, first_prefix = _step_key_indent(preserved_blk)
+    uses_rx = re.compile(
+        rf'^((?:"uses"|\'uses\'|uses)\s*:\s*)(["\']?)([^\s#"\']*{re.escape(APP_TOKEN_ACTION)}[^\s#"\']*)\2(\s*)$'
+    )
+    out = list(preserved_blk)
+    for idx in range(len(out)):
+        cand = _step_level_candidate(out, idx, key_ind, first_prefix)
+        if cand is None:
+            continue
+        if m := uses_rx.match(cand):
+            code_part, comment = _split_yaml_comment(out[idx])
+            trailing_ws = code_part[len(code_part.rstrip()):]
+            prefix_len = first_prefix if (idx == 0 and first_prefix) else key_ind
+            out[idx] = f"{code_part[:prefix_len]}{m.group(1)}{m.group(2)}{gen_uses_ref}{m.group(2)}{trailing_ws}{comment}"
+            return out, idx
+    return out, -1
+
+
+def _parse_step_yaml_for_proxy(
+    yaml_mod: Any,
+    blk: Sequence[str],
+    *,
+    ex_lines: Sequence[str] | None = None,
+    ex_span: tuple[int, int] | None = None,
+    ex_ind: int = 0,
+    gen_ind: int = 0,
+    job_id: str | None = None,
+    step_idx: int | None = None,
+) -> Mapping[str, Any] | None:
+    try:
+        parsed = _load_yaml_base(yaml_mod, "\n".join(blk) + "\n")
+        if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], Mapping):
+            return parsed[0]
+        return None
+    except yaml_mod.YAMLError:
+        if ex_lines is None or ex_span is None or job_id is None or step_idx is None:
+            return None
+    s, e = ex_span
+    full_lines = list(ex_lines)
+    full_lines[s:e] = _reindent(list(blk), ex_ind - gen_ind)
+    try:
+        wf = _load_yaml_base(yaml_mod, "\n".join(full_lines) + "\n")
+    except yaml_mod.YAMLError:
+        return None
+    if not isinstance(wf, Mapping):
+        return None
+    jobs = wf.get("jobs")
+    job = jobs.get(job_id) if isinstance(jobs, Mapping) else None
+    steps = job.get("steps") if isinstance(job, Mapping) else None
+    if not isinstance(steps, list) or not (0 <= step_idx < len(steps)) or not isinstance(steps[step_idx], Mapping):
+        return None
+    return steps[step_idx]
+
+
+def _splice_flow_env_proxy(blk: list[str], open_idx: int, open_col: int, *, is_empty: bool) -> list[str]:
+    code_part, comment = _split_yaml_comment(blk[open_idx])
+    after_brace = code_part[open_col + 1 :]
+    if is_empty:
+        updated = f'{code_part[: open_col + 1]}NODE_USE_ENV_PROXY: "1"{after_brace}{comment}'
+    elif after_brace.strip():
+        updated = f'{code_part[: open_col + 1]}NODE_USE_ENV_PROXY: "1", {after_brace.lstrip()}{comment}'
+    else:
+        updated = f'{code_part[: open_col + 1]}NODE_USE_ENV_PROXY: "1",{after_brace}{comment}'
+    out = list(blk)
+    out[open_idx] = updated
+    return out
+
+
+def _ensure_app_token_step_env_proxy(
+    preserved_blk: list[str],
+    gen_blk: Sequence[str],
+    rel_path: str,
+    *,
+    uses_idx: int,
+    ex_lines: Sequence[str] | None = None,
+    ex_span: tuple[int, int] | None = None,
+    ex_ind: int = 0,
+    gen_ind: int = 0,
+    job_id: str | None = None,
+    step_idx: int | None = None,
+) -> list[str]:
+    if not preserved_blk or not any(
+        re.search(r"\bNODE_USE_ENV_PROXY\b\s*:", _strip_yaml_comment(ln)) for ln in gen_blk
+    ):
+        return preserved_blk
+    env_err = f"cannot cleanly preserve custom GitHub App token step env in {rel_path}; review manually"
+    proxy_err = f'cannot cleanly upgrade custom NODE_USE_ENV_PROXY setting in {rel_path}; set NODE_USE_ENV_PROXY: "1" or review manually'
+    key_ind, first_prefix = _step_key_indent(preserved_blk)
+    env_idx, env_after = -1, ""
+    for idx in range(len(preserved_blk)):
+        cand = _step_level_candidate(preserved_blk, idx, key_ind, first_prefix)
+        if cand is not None and (m_env := re.match(r'^(?:"env"|\'env\'|env)\s*:(.*)$', cand)):
+            env_idx, env_after = idx, m_env.group(1).strip()
+            break
+
+    yaml_mod = _load_yaml_module()
+    if yaml_mod is not None:
+        parse_kw = dict(ex_lines=ex_lines, ex_span=ex_span, ex_ind=ex_ind, gen_ind=gen_ind, job_id=job_id, step_idx=step_idx)
+        step = _parse_step_yaml_for_proxy(yaml_mod, preserved_blk, **parse_kw)
+        if step is None:
+            raise UpgradeError(env_err, config_valid=True)
+        if "env" not in step:
+            if uses_idx < 0:
+                raise UpgradeError(env_err, config_valid=True)
+            out = list(preserved_blk)
+            out[uses_idx + 1 : uses_idx + 1] = [f'{" " * key_ind}env:', f'{" " * (key_ind + 2)}NODE_USE_ENV_PROXY: "1"']
+            return out
+        step_env = step["env"]
+        is_empty_block_env = step_env == "" and env_idx >= 0 and not env_after
+        if not is_empty_block_env and not isinstance(step_env, Mapping):
+            raise UpgradeError(env_err, config_valid=True)
+        if isinstance(step_env, Mapping) and "NODE_USE_ENV_PROXY" in step_env:
+            if _is_v3_node_use_env_proxy_value(step_env["NODE_USE_ENV_PROXY"]):
+                return preserved_blk
+            raise UpgradeError(proxy_err, config_valid=True)
+        if env_idx < 0:
+            raise UpgradeError(env_err, config_valid=True)
+
+        def _reject_aliased_anchor(anchor_name: str) -> None:
+            if ex_lines is None:
+                raise UpgradeError(env_err, config_valid=True)
+            alias_rx = re.compile(rf"(?:^|[\s\[{{:,])\*{re.escape(anchor_name)}(?=$|[\s,}}\]])")
+            if any(alias_rx.search(_strip_yaml_comment(ln)) for ln in ex_lines):
+                raise UpgradeError(env_err, config_valid=True)
+
+        env_body = env_after
+        if m_anc := re.match(r"^&([^\s{}\[\],]+)\s*(.*)$", env_after):
+            _reject_aliased_anchor(m_anc.group(1))
+            env_body = m_anc.group(2)
+        if not env_body:
+            first_child = -1
+            for j in range(env_idx + 1, len(preserved_blk)):
+                if not preserved_blk[j].strip() or preserved_blk[j].strip().startswith("#"):
+                    continue
+                if len(preserved_blk[j]) - len(preserved_blk[j].lstrip(" ")) <= key_ind:
+                    break
+                first_child = j
+                break
+            if first_child >= 0:
+                child_ind = len(preserved_blk[first_child]) - len(preserved_blk[first_child].lstrip(" "))
+                first_clean = _strip_yaml_comment(preserved_blk[first_child])[child_ind:]
+                if m_c_anc := re.match(r"^&([^\s{}\[\],]+)\s*(.*)$", first_clean):
+                    _reject_aliased_anchor(m_c_anc.group(1))
+                    first_clean = m_c_anc.group(2)
+                if first_clean.startswith("{"):
+                    open_col = _strip_yaml_comment(preserved_blk[first_child]).find("{")
+                    if open_col < 0:
+                        raise UpgradeError(env_err, config_valid=True)
+                    out = _splice_flow_env_proxy(preserved_blk, first_child, open_col, is_empty=not step_env)
+                elif m_c_anc:
+                    raise UpgradeError(env_err, config_valid=True)
+                else:
+                    out = list(preserved_blk)
+                    out.insert(env_idx + 1, f'{" " * child_ind}NODE_USE_ENV_PROXY: "1"')
+            else:
+                out = list(preserved_blk)
+                out.insert(env_idx + 1, f'{" " * (key_ind + 2)}NODE_USE_ENV_PROXY: "1"')
+        elif env_body.startswith("{"):
+            open_col = _strip_yaml_comment(preserved_blk[env_idx]).find("{")
+            if open_col < 0:
+                raise UpgradeError(env_err, config_valid=True)
+            out = _splice_flow_env_proxy(preserved_blk, env_idx, open_col, is_empty=not step_env)
+        else:
+            raise UpgradeError(env_err, config_valid=True)
+        verified_step = _parse_step_yaml_for_proxy(yaml_mod, out, **parse_kw)
+        expected_env = {**(dict(step_env) if isinstance(step_env, Mapping) else {}), "NODE_USE_ENV_PROXY": "1"}
+        if verified_step is None or verified_step.get("env") != expected_env:
+            raise UpgradeError(env_err, config_valid=True)
+        return out
+
+    # Stdlib fallback (no PyYAML): handle unambiguous block env or empty flow env, else fail closed.
+    if env_idx < 0:
+        if uses_idx < 0:
+            raise UpgradeError(env_err, config_valid=True)
+        for idx in range(len(preserved_blk)):
+            cand = _step_level_candidate(preserved_blk, idx, key_ind, first_prefix)
+            if cand is not None:
+                step_k = cand.split(":", 1)[0].strip() if ":" in cand else ""
+                if not re.fullmatch(r"""(?:[A-Za-z0-9_-]+|'[A-Za-z0-9_-]+'|"[A-Za-z0-9_-]+")""", step_k):
+                    raise UpgradeError(env_err, config_valid=True)
+        out = list(preserved_blk)
+        out[uses_idx + 1 : uses_idx + 1] = [f'{" " * key_ind}env:', f'{" " * (key_ind + 2)}NODE_USE_ENV_PROXY: "1"']
+        return out
+    if not env_after:
+        env_end, child_ind = len(preserved_blk), -1
+        for j in range(env_idx + 1, len(preserved_blk)):
+            raw_ln = preserved_blk[j]
+            if not raw_ln.strip() or raw_ln.strip().startswith("#"):
+                continue
+            ln_ind = len(raw_ln) - len(raw_ln.lstrip(" "))
+            if ln_ind <= key_ind:
+                env_end = j
+                break
+            if child_ind < 0:
+                child_ind = ln_ind
+        if child_ind < 0:
+            child_ind = key_ind + 2
+        proxy_vals: list[str] = []
+        for j in range(env_idx + 1, env_end):
+            raw_ln = preserved_blk[j]
+            if not raw_ln.strip() or raw_ln.strip().startswith("#") or len(raw_ln) - len(raw_ln.lstrip(" ")) != child_ind:
+                continue
+            clean_child = _strip_yaml_comment(raw_ln)[child_ind:]
+            if clean_child.startswith(("{", "-", "&", "*")) or ":" not in clean_child:
+                raise UpgradeError(env_err, config_valid=True)
+            raw_k, raw_v = clean_child.split(":", 1)
+            raw_k_s = raw_k.strip()
+            if not re.fullmatch(r"""(?:[A-Za-z0-9_.-]+|'[A-Za-z0-9_.-]+'|"[A-Za-z0-9_.-]+")""", raw_k_s):
+                raise UpgradeError(env_err, config_valid=True)
+            if _unquote_yaml_value(raw_k_s) == "NODE_USE_ENV_PROXY":
+                has_cont = next(
+                    (
+                        (len(preserved_blk[k]) - len(preserved_blk[k].lstrip(" "))) > child_ind
+                        for k in range(j + 1, env_end)
+                        if preserved_blk[k].strip() and not preserved_blk[k].strip().startswith("#")
+                    ),
+                    False,
+                )
+                proxy_vals.append("" if has_cont else raw_v.strip())
+        if proxy_vals:
+            if all(v in {"1", '"1"', "'1'"} for v in proxy_vals):
+                return preserved_blk
+            raise UpgradeError(proxy_err, config_valid=True)
+        out = list(preserved_blk)
+        out.insert(env_idx + 1, f'{" " * child_ind}NODE_USE_ENV_PROXY: "1"')
+        return out
+    if re.fullmatch(
+        r"""\{\s*(?:NODE_USE_ENV_PROXY|"NODE_USE_ENV_PROXY"|'NODE_USE_ENV_PROXY')\s*:\s*(?:1|"1"|'1')\s*,?\s*\}""",
+        env_after,
+    ):
+        return preserved_blk
+    if re.fullmatch(r"\{\s*\}", env_after):
+        open_col = _strip_yaml_comment(preserved_blk[env_idx]).find("{")
+        if open_col >= 0:
+            return _splice_flow_env_proxy(preserved_blk, env_idx, open_col, is_empty=True)
+    raise UpgradeError(env_err, config_valid=True)
+
+
 def _preserve_github_app_token_step(
     existing: str,
     generated: str,
@@ -2990,14 +3266,18 @@ def _preserve_github_app_token_step(
         gen_job_text = "\n".join(gen_lines[job_start:job_end])
         ex_non_token = [ex_lines[s:e] for _, _, s, e in ex_jobs[job_id] if not _is_app_token_step(ex_lines[s:e])]
         if APP_TOKEN_ACTION in gen_job_text or any(m in gen_job_text for m in APP_TOKEN_MARKERS):
-            ex_apps = [(ind, b) for ind, b in blocks if APP_TOKEN_ACTION in "\n".join(b)]
+            ex_apps = [
+                (ind, s_ex, e_ex, st_idx, ex_lines[s_ex:e_ex])
+                for st_idx, (_, ind, s_ex, e_ex) in enumerate(ex_jobs[job_id])
+                if _is_app_token_step(ex_lines[s_ex:e_ex]) and APP_TOKEN_ACTION in "\n".join(ex_lines[s_ex:e_ex])
+            ]
             gen_apps = [(ind, s, e) for _, ind, s, e in gen_spans if APP_TOKEN_ACTION in "\n".join(gen_lines[s:e])]
             if not ex_apps or not gen_apps or len(ex_apps) != len(gen_apps):
                 raise UpgradeError(f"cannot cleanly preserve GitHub App token step boundaries in {rel_path}; review manually", config_valid=True)
             ex_checks = [(ind, b) for ind, b in blocks if APP_TOKEN_ACTION not in "\n".join(b)]
             gen_checks = [(ind, s, e) for _, ind, s, e in gen_spans if APP_TOKEN_ACTION not in "\n".join(gen_lines[s:e]) and _is_app_token_step(gen_lines[s:e])]
             replacements: list[tuple[int, int, list[str]]] = []
-            for (ex_ind, ex_blk), (gen_ind, s, e) in zip(ex_apps, gen_apps, strict=True):
+            for (ex_ind, ex_s, ex_e, ex_step_idx, ex_blk), (gen_ind, s, e) in zip(ex_apps, gen_apps, strict=True):
                 gen_blk = gen_lines[s:e]
                 ex_w, ex_end, _ = _with_span(ex_blk)
                 if ex_w < 0 or ex_w + 1 >= ex_end or _step_id(ex_blk) != _step_id(gen_blk):
@@ -3013,15 +3293,24 @@ def _preserve_github_app_token_step(
                         break
                 preserved_blk = _reindent(ex_blk, gen_ind - ex_ind)
                 if gen_uses_ref:
-                    preserved_blk = [
-                        re.sub(
-                            rf"(\buses:\s*)([^\s#]*{re.escape(APP_TOKEN_ACTION)}[^\s#]*)",
-                            lambda m_u, ref=gen_uses_ref: f"{m_u.group(1)}{ref}",
-                            ln,
-                            count=1,
+                    preserved_blk, uses_idx = _rewrite_app_token_uses_ref(preserved_blk, gen_uses_ref)
+                    if uses_idx < 0:
+                        raise UpgradeError(
+                            f"cannot cleanly upgrade GitHub App token action ref in {rel_path}; review manually",
+                            config_valid=True,
                         )
-                        for ln in preserved_blk
-                    ]
+                    preserved_blk = _ensure_app_token_step_env_proxy(
+                        preserved_blk,
+                        gen_blk,
+                        rel_path,
+                        uses_idx=uses_idx,
+                        ex_lines=ex_lines,
+                        ex_span=(ex_s, ex_e),
+                        ex_ind=ex_ind,
+                        gen_ind=gen_ind,
+                        job_id=job_id,
+                        step_idx=ex_step_idx,
+                    )
                 if overrides is not None and preserved_blk != gen_blk:
                     overrides.append({
                         "path": rel_path,

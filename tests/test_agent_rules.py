@@ -668,7 +668,7 @@ class AgentRulesTests(unittest.TestCase):
                 "      - name: Mint optional GitHub App installation token\n"
                 "        id: app-token\n"
                 "        if: false\n"
-                "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc\n"
                 "        with:\n"
                 "          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n"
                 "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
@@ -692,7 +692,7 @@ class AgentRulesTests(unittest.TestCase):
                 "    steps:\n"
                 "      - name: Mint App token\n"
                 "        if: ${{ vars.USE_APP_TOKEN == 'true' }}\n"
-                "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc\n"
                 "        with:\n"
                 "          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n"
                 "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
@@ -710,7 +710,7 @@ class AgentRulesTests(unittest.TestCase):
             (job_if_dir / ".github/workflows").mkdir(parents=True)
             (job_if_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Gate\njobs:\n  gate:\n    if: vars.ENABLE_APP_JOB == 'true'\n    runs-on: ubuntu-latest\n    steps:\n"
-                "      - name: Mint\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "      - name: Mint\n        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
                 encoding="utf-8",
             )
@@ -735,7 +735,7 @@ class AgentRulesTests(unittest.TestCase):
             ):
                 (job_if_dir / ".github/workflows/code-mower-gate.yml").write_text(
                     "name: Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
-                    "      - name: Mint\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                    "      - name: Mint\n        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc\n"
                     "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
                     f"{bad_app_with}",
                     encoding="utf-8",
@@ -745,7 +745,7 @@ class AgentRulesTests(unittest.TestCase):
             (cond_app_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 "name: Gate\nenv:\n  CODE_MOWER_GATE_ENABLE_AUTO_MERGE: ${{ false }}\njobs:\n  gate:\n    runs-on: ubuntu-latest\n"
                 "    steps:\n      - name: Mint\n        if: steps.custom.outputs.ok == 'true'\n"
-                "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
                 encoding="utf-8",
             )
@@ -759,7 +759,7 @@ class AgentRulesTests(unittest.TestCase):
                 f"name: Gate\n{std_perms}"
                 "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - name: Mint\n        if: ${{ 'false' }}\n"
-                "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
                 encoding="utf-8",
             )
@@ -862,7 +862,7 @@ class AgentRulesTests(unittest.TestCase):
                 f'name: Code Mower gate\nenv:\n  CODE_MOWER_AUTHOR_EXCLUSION_JSON: \'{{"enabled":false}}\'\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
                 f'name: Code Mower gate\nenv:\n  CODE_MOWER_GATE_LANES_JSON: "{{not-json"\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {std_gate_run_json}\n',
                 "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
-                "      - id: app-token\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "      - id: app-token\n        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
                 f"      - name: Eval\n        env:\n          GH_TOKEN: ${{{{ steps.app-token.outputs.token }}}}\n        run: {std_gate_run_json}\n",
                 "name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
@@ -1012,7 +1012,7 @@ class AgentRulesTests(unittest.TestCase):
             (custom_std_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 f"name: Code Mower gate\n{std_perms}jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - name: Mint App token\n"
-                "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc\n"
                 "        with:\n"
                 "          app-id: ${{ secrets.ORG_APP_ID }}\n"
                 "          private-key: ${{ secrets.ORG_APP_KEY }}\n"

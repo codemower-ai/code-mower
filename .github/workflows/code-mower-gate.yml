@@ -77,7 +77,9 @@ jobs:
         id: app-token
         if: steps.app-token-check.outputs.enabled == 'true'
         continue-on-error: true
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        env:
+          NODE_USE_ENV_PROXY: "1"
         with:
           app-id: ${{ secrets.CODE_MOWER_APP_ID }}
           private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}

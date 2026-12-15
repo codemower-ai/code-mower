@@ -2014,9 +2014,10 @@ urllib.request.urlopen=response
             mint = next(s for s in finalizer["steps"] if s.get("id") == "app-token")
             self.assertEqual(
                 mint["uses"],
-                "actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349",
+                "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc",
                 label,
             )
+            self.assertEqual((mint.get("env") or {}).get("NODE_USE_ENV_PROXY"), "1", label)
             self.assertEqual(mint["with"].get("permission-actions"), "write", label)
             self.assertNotIn("permission-contents", mint["with"], label)
 
@@ -3486,9 +3487,11 @@ class SealPropagationRetryTests(unittest.TestCase):
     def test_optional_github_app_token_steps_are_sha_pinned_and_isolated(self):
         import yaml
 
-        pinned = "actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349"
+        pinned = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc"
         expected_workflows = (
             ".github/workflows/code-mower-gate.yml",
+            ".github/workflows/code-mower-gate-reusable.yml",
+            ".github/workflows/code-mower-pr-ops-reusable.yml",
             ".github/workflows/local-audit-request.yml",
             ".github/workflows/codex-audit-labeler.yml",
             ".github/workflows/claude-audit-labeler.yml",
@@ -3500,11 +3503,12 @@ class SealPropagationRetryTests(unittest.TestCase):
                 step
                 for job in parsed["jobs"].values()
                 for step in job.get("steps", [])
-                if step.get("id") == "app-token"
+                if step.get("id") in {"app-token", "ci-checks-token"}
             ]
             self.assertTrue(mint_steps, rel_path)
             for step in mint_steps:
                 self.assertEqual(step["uses"], pinned, rel_path)
+                self.assertEqual((step.get("env") or {}).get("NODE_USE_ENV_PROXY"), "1", rel_path)
                 self.assertTrue(step.get("continue-on-error"), rel_path)
                 self.assertEqual(
                     step.get("if"),
@@ -3531,6 +3535,8 @@ class SealPropagationRetryTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         health = yaml.safe_load(cm_init._render_workflow_template(health_template, health_entry))
         health_mint = next(s for s in health["jobs"]["health"]["steps"] if s.get("id") == "app-token")
+        self.assertEqual(health_mint["uses"], pinned)
+        self.assertEqual((health_mint.get("env") or {}).get("NODE_USE_ENV_PROXY"), "1")
         self.assertEqual(health_mint["with"].get("permission-contents"), "read")
 
         # Self-hosted audit job processes untrusted PR checkouts and must NEVER receive

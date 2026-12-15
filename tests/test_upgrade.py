@@ -231,7 +231,7 @@ class UpgradeTests(unittest.TestCase):
             notify.write_text(notify.read_text(encoding="utf-8").replace(
                 "    steps:\n",
                 "    steps:\n      - name: Mint custom GitHub App token\n        id: app-token\n"
-                "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n"
                 "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n\n", 1,
             ).replace(
@@ -268,7 +268,7 @@ class UpgradeTests(unittest.TestCase):
             )
             ex_wf = gen_wf.replace(
                 "    steps:\n",
-                "    steps:\n      - id: app-token\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+                "    steps:\n      - id: app-token\n        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc\n"
                 "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n", 1,
             ).replace(
                 "GH_TOKEN: ${{ github.token }}",
@@ -282,14 +282,14 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(parsed["jobs"]["two"]["steps"][0]["env"]["GH_TOKEN"], "${{ github.token }}")
 
             # Unrecognized custom App token action fails closed instead of altering boundaries.
-            gate.write_text(gate_text.replace("actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349", "tibdex/github-app-token@v2"), encoding="utf-8")
+            gate.write_text(gate_text.replace("actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc", "tibdex/github-app-token@v2"), encoding="utf-8")
             with self.assertRaises(upgrade.UpgradeError):
                 upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
 
     def test_app_token_job_identity_matching_and_no_blank_line_after_checkout(self) -> None:
         token_step = (
             "      - id: app-token\n"
-            "        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349\n"
+            "        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc\n"
             "        with:\n"
             "          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n"
             "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
@@ -763,7 +763,7 @@ class UpgradeTests(unittest.TestCase):
         merged_du, ok_du = upgrade._preserve_github_app_token_step(ex_dash_uses, gen_both_app, ".github/workflows/dual.yml")
         self.assertTrue(ok_du)
         parsed_du = yaml.safe_load(merged_du)
-        self.assertEqual(parsed_du["jobs"]["gate"]["steps"][0]["uses"], "actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349")
+        self.assertEqual(parsed_du["jobs"]["gate"]["steps"][0]["uses"], "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc")
         self.assertEqual(parsed_du["jobs"]["gate"]["steps"][0]["with"]["app-id"], "${{ secrets.CUSTOM_APP_ID }}")
         merged_du_again, _ = upgrade._preserve_github_app_token_step(merged_du, gen_both_app, ".github/workflows/dual.yml")
         self.assertEqual(merged_du_again, merged_du)
@@ -3026,6 +3026,149 @@ class UpgradeTests(unittest.TestCase):
             ),
             [],
         )
+
+    def test_v1140_app_token_bump_upgrades_without_overrides(self) -> None:
+        pkg_root = Path(upgrade.__file__).resolve().parent
+        baselines = upgrade._load_workflow_baselines(ROOT, pkg_root)
+        wf_dir = ROOT / "src" / "code_mower" / "templates" / "workflows"
+        new_pin = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc"
+        path_to_tmpl = {
+            ".github/workflows/code-mower-gate.yml": "code-mower-gate.yml.j2",
+            ".github/workflows/code-mower-gate-health.yml": "code-mower-gate-health.yml.j2",
+            ".github/workflows/local-audit-request.yml": "local-audit-request.yml.j2",
+            ".github/workflows/local-cli-audit.yml": "self-hosted-local-audit.yml.j2",
+            ".github/workflows/codex-audit-labeler.yml": "trailer-comment-labeler.yml.j2",
+            ".github/workflows/claude-audit-labeler.yml": "trailer-comment-labeler.yml.j2",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp), "v1140_app_token_upgrade")
+            cfg = config.load_config(repo / "code-mower.yml")
+            plan = init.render_init_plan(cfg, profile_id="recommended", config_path="code-mower.yml", package_command="code-mower", repo_root=repo, source_kind="explicit_repository_config")
+            entries = {str(e["path"]): e for e in plan.data["generated_files"]}
+            for rel, tmpl in path_to_tmpl.items():
+                priors = dict(upgrade._reconstruct_prior_workflow_templates(tmpl, (wf_dir / tmpl).read_text(encoding="utf-8"), baselines))
+                self.assertIn("v1.14.0", priors, tmpl)
+                prior_rendered = upgrade._render_workflow_template_text(init, priors["v1.14.0"], entries[rel], prior_version="v1.14.0", baselines=baselines)
+                self.assertNotIn(new_pin, prior_rendered, rel)
+                (repo / rel).write_text(prior_rendered, encoding="utf-8")
+
+            res, code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+            self.assertEqual(code, 0)
+            self.assertEqual(res.get("preserved_overrides"), [])
+            for rel in path_to_tmpl:
+                upgraded = (repo / rel).read_text(encoding="utf-8")
+                self.assertIn(new_pin, upgraded, rel)
+            self.assertEqual((repo / ".github/workflows/local-cli-audit.yml").read_text(encoding="utf-8").count(new_pin), 2)
+
+    def test_customized_app_token_step_upgrade_preserves_proxy_env(self) -> None:
+        new_pin = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc"
+        gen_wf = (
+            "name: Gate\non: push\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+            f"      - id: app-token\n        uses: {new_pin}\n        env:\n          NODE_USE_ENV_PROXY: \"1\"\n"
+            "        with:\n          app-id: ${{ secrets.CODE_MOWER_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
+            "      - name: Run\n        env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n        run: echo ok\n"
+        )
+        old_uses = "actions/create-github-app-token@0000000000000000000000000000000000000000"
+
+        # (1) Customized step without env: receives NODE_USE_ENV_PROXY: "1" and is idempotent.
+        ex_no_env = (
+            "name: Gate\non: push\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+            f"      - uses: {old_uses}\n"
+            "        id: app-token\n"
+            "        with:\n          app-id: ${{ secrets.CUSTOM_APP_ID }}\n          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"
+            "      - name: Run\n        env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n        run: echo ok\n"
+        )
+        m1, ok1 = upgrade._preserve_github_app_token_step(ex_no_env, gen_wf, ".github/workflows/code-mower-gate.yml")
+        self.assertTrue(ok1)
+        p1 = yaml.safe_load(m1)["jobs"]["gate"]["steps"][0]
+        self.assertEqual(p1["uses"], new_pin)
+        self.assertEqual(p1["env"], {"NODE_USE_ENV_PROXY": "1"})
+        self.assertEqual(p1["with"]["app-id"], "${{ secrets.CUSTOM_APP_ID }}")
+        m1_again, _ = upgrade._preserve_github_app_token_step(m1, gen_wf, ".github/workflows/code-mower-gate.yml")
+        self.assertEqual(m1_again, m1)
+
+        # (2) Existing block env merges NODE_USE_ENV_PROXY without clobbering custom keys.
+        ex_block_env = ex_no_env.replace(
+            "        with:\n",
+            '        env:\n          CUSTOM_FLAG: "yes"\n        with:\n',
+            1,
+        )
+        m2, _ = upgrade._preserve_github_app_token_step(ex_block_env, gen_wf, ".github/workflows/code-mower-gate.yml")
+        p2 = yaml.safe_load(m2)["jobs"]["gate"]["steps"][0]
+        self.assertEqual(p2["env"], {"NODE_USE_ENV_PROXY": "1", "CUSTOM_FLAG": "yes"})
+
+        # (3) Existing single-line/multi-line flow env, apostrophes in plain values,
+        # quoted/escaped keys, empty env:, and YAML scalars evaluating to 1/"1".
+        for raw_env, expected_env in (
+            ('        env: {CUSTOM_FLAG: "yes"} # keep\n', {"CUSTOM_FLAG": "yes", "NODE_USE_ENV_PROXY": "1"}),
+            ('        env: &ae\n          CUSTOM_FLAG: "yes"\n', {"CUSTOM_FLAG": "yes", "NODE_USE_ENV_PROXY": "1"}),
+            ('        env: &aef {CUSTOM_FLAG: "yes"}\n', {"CUSTOM_FLAG": "yes", "NODE_USE_ENV_PROXY": "1"}),
+            ("        env: {}\n", {"NODE_USE_ENV_PROXY": "1"}),
+            ("        env:\n", {"NODE_USE_ENV_PROXY": "1"}),
+            ('        env: {NOTE: "NODE_USE_ENV_PROXY: 1"}\n', {"NOTE": "NODE_USE_ENV_PROXY: 1", "NODE_USE_ENV_PROXY": "1"}),
+            ("        env: {NOTE: don't break}\n", {"NOTE": "don't break", "NODE_USE_ENV_PROXY": "1"}),
+            ("        env: {\n          NOTE: don't break\n        }\n", {"NOTE": "don't break", "NODE_USE_ENV_PROXY": "1"}),
+            ('        env:\n          {CUSTOM_FLAG: "yes"}\n', {"CUSTOM_FLAG": "yes", "NODE_USE_ENV_PROXY": "1"}),
+            ('        env:\n          NODE_USE_ENV_PROXY: "1"\n', {"NODE_USE_ENV_PROXY": "1"}),
+            ('        env:\n          "\\x4eODE_USE_ENV_PROXY": "1"\n', {"NODE_USE_ENV_PROXY": "1"}),
+            ("        env:\n          NODE_USE_ENV_PROXY: |-\n            1\n", {"NODE_USE_ENV_PROXY": "1"}),
+            ("        env: {NODE_USE_ENV_PROXY: 1}\n", {"NODE_USE_ENV_PROXY": 1}),
+        ):
+            ex_case = ex_no_env.replace("        with:\n", f"{raw_env}        with:\n", 1)
+            merged, _ = upgrade._preserve_github_app_token_step(ex_case, gen_wf, ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(yaml.safe_load(merged)["jobs"]["gate"]["steps"][0]["env"], expected_env, raw_env)
+
+        # (3b) Quoted uses key/value, inline comment spacing, and workflow YAML aliases stay valid.
+        ex_quoted_uses = ex_no_env.replace(f"- uses: {old_uses}", f'- "uses": "{old_uses}" # v2.2.2')
+        mq, _ = upgrade._preserve_github_app_token_step(ex_quoted_uses, gen_wf, ".github/workflows/code-mower-gate.yml")
+        self.assertIn(f'- "uses": "{new_pin}" # v2.2.2', mq)
+        pq = yaml.safe_load(mq)["jobs"]["gate"]["steps"][0]
+        self.assertEqual((pq["uses"], pq["env"]), (new_pin, {"NODE_USE_ENV_PROXY": "1"}))
+        ex_alias = (
+            "name: Gate\nx-app-id: &aid ${{ secrets.CUSTOM_APP_ID }}\non: push\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+            f"      - uses: {old_uses} # v2\n        id: app-token\n        with:\n          app-id: *aid\n          private-key: ${{{{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}}}\n"
+            "      - name: Run\n        env:\n          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}\n        run: echo ok\n"
+        )
+        gen_alias = gen_wf.replace("name: Gate\n", "name: Gate\nx-app-id: &aid ${{ secrets.CUSTOM_APP_ID }}\n", 1)
+        ma, _ = upgrade._preserve_github_app_token_step(ex_alias, gen_alias, ".github/workflows/code-mower-gate.yml")
+        self.assertIn(f"- uses: {new_pin} # v2", ma)
+        self.assertEqual(yaml.safe_load(ma)["jobs"]["gate"]["steps"][0]["env"], {"NODE_USE_ENV_PROXY": "1"})
+        # Aliased env anchor must fail closed rather than leaking NODE_USE_ENV_PROXY to other steps.
+        ex_shared_anchor = ex_no_env.replace(
+            "        with:\n", '        env: &ae\n          CUSTOM_FLAG: "yes"\n        with:\n', 1
+        ).replace("        run: echo ok\n", "        run: echo ok\n      - name: Other\n        env: *ae\n        run: echo other\n", 1)
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_github_app_token_step(ex_shared_anchor, gen_wf, ".github/workflows/code-mower-gate.yml")
+
+        # Trailing-line clipped block scalar (missing trailing newline) and stdlib escaped env key fail closed.
+        ex_end_clipped = ex_no_env.replace(
+            "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n",
+            "          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n        env:\n          NODE_USE_ENV_PROXY: |\n            1\n",
+            1,
+        )
+        with self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_github_app_token_step(ex_end_clipped, gen_wf, ".github/workflows/code-mower-gate.yml")
+        ex_esc_env = ex_no_env.replace("        with:\n", '        "\\x65nv":\n          CUSTOM_FLAG: "yes"\n        with:\n', 1)
+        with patch.dict(sys.modules, {"yaml": None}), self.assertRaises(upgrade.UpgradeError):
+            upgrade._preserve_github_app_token_step(ex_esc_env, gen_wf, ".github/workflows/code-mower-gate.yml")
+        with patch.dict(sys.modules, {"yaml": None}):
+            ms1, _ = upgrade._preserve_github_app_token_step(ex_no_env.replace("        with:\n", "        env: {}\n        with:\n", 1), gen_wf, ".github/workflows/code-mower-gate.yml")
+            ms2, _ = upgrade._preserve_github_app_token_step(ms1, gen_wf, ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(ms2, ms1)
+        for bad_env in (
+            "        env: ${{ vars.CUSTOM_ENV }}\n",
+            '        env:\n          NODE_USE_ENV_PROXY: "0"\n',
+            '        env:\n          "\\x4eODE_USE_ENV_PROXY": "0"\n',
+            "        env:\n          NODE_USE_ENV_PROXY: true\n",
+            "        env:\n          NODE_USE_ENV_PROXY: 0x1\n",
+            "        env:\n          NODE_USE_ENV_PROXY: +1\n",
+            "        env:\n          NODE_USE_ENV_PROXY: |\n            1\n",
+            '        env: {NODE_USE_ENV_PROXY: "0"}\n',
+            '        env: {CUSTOM_FLAG: "yes"\n',
+        ):
+            ex_bad_env = ex_no_env.replace("        with:\n", f"{bad_env}        with:\n", 1)
+            with self.subTest(bad_env=bad_env.strip()), self.assertRaises(upgrade.UpgradeError):
+                upgrade._preserve_github_app_token_step(ex_bad_env, gen_wf, ".github/workflows/code-mower-gate.yml")
 
     def test_upgrade_distinguishes_previous_release_workflows_from_local_customizations(self) -> None:
         pkg_root = Path(upgrade.__file__).resolve().parent
