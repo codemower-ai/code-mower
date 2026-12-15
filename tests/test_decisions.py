@@ -530,7 +530,7 @@ Findings:
             self.assertEqual(decisions.main(["--pr", "42", "--waive", fid, "--head-sha", HEAD_SHA]), 0)
         body_w = out_w.getvalue()
         parsed_w = decisions.parse_decision_markers(body_w)
-        self.assertEqual((len(parsed_w), parsed_w[0].id, parsed_w[0].scope, parsed_w[0].finding_id, parsed_w[0].by, parsed_w[0].head_sha), (1, f"D-WAIVE-42-{fid[:12]}", "finding", fid, "owner", HEAD_SHA))
+        self.assertEqual((len(parsed_w), parsed_w[0].id, parsed_w[0].scope, parsed_w[0].finding_id, parsed_w[0].by, parsed_w[0].head_sha), (1, "D-WAIVE-42-codex-12345678", "finding", fid, "owner", HEAD_SHA))
         recs_w, prot_w = policy_parity.collect_trusted_decisions([{"id": 502, "user": {"login": "repo-owner"}, "body": body_w}], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot")
         self.assertEqual((len(recs_w), recs_w[0].finding_id, prot_w), (1, fid, False))
         # Actions gate SHA-bound waiver matches exact head and fails closed on later/missing head SHAs.
@@ -560,6 +560,76 @@ Findings:
             with redirect_stderr(err):
                 self.assertEqual(decisions.main(bad_argv), 1, msg=str(bad_argv))
             self.assertIn("error:", err.getvalue())
+
+    def test_waive_decision_ids_keep_long_lane_and_digest(self) -> None:
+        ids = []
+        for fid in ("antigravity:0123456789abcdef0123", "antigravity:fedcba9876543210fedc"):
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(decisions.main(["--pr", "42", "--waive", fid, "--head-sha", HEAD_SHA]), 0)
+            (record,) = decisions.parse_decision_markers(out.getvalue())
+            self.assertEqual(record.finding_id, fid)
+            ids.append(record.id)
+        self.assertEqual(ids, ["D-WAIVE-42-antigravity-01234567", "D-WAIVE-42-antigravity-fedcba98"])
+
+    def test_waive_finding_slug_handles_custom_ids(self) -> None:
+        for fid, expected in (
+            ("F1", "F1"),
+            ("x" * 40, "x" * 32),
+            ("x" * 24 + ":0123456789", "x" * 20 + "-01234567"),
+            ("group:lane/name:ab/cd", "group-lane-name-ab-cd"),
+            ("lane:", "lane"),
+            ("lane:._/-", "lane"),
+            ("---", "finding"),
+        ):
+            with self.subTest(fid=fid):
+                slug = decisions._waive_finding_slug(fid)
+                self.assertEqual(slug, expected)
+                self.assertEqual(decisions._marker_value(slug), slug)
+                decisions._validate_marker_text(slug, field="id")
+
+    def test_waive_preview_binds_pr_head(self) -> None:
+        fid = "codex:1234567890abcdef1234"
+        for args in (["--pr", "42", "--dry-run"], ["--issue", "42"]):
+            with (
+                self.subTest(args=args),
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}),
+                mock.patch.object(decisions, "_detect_repo_slug", return_value="owner/repo"),
+                mock.patch.object(decisions, "_fetch_pr_head_sha", return_value=HEAD_SHA) as fetch,
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(decisions.main([*args, "--waive", fid]), 0)
+                fetch.assert_called_once_with("owner/repo", 42, token="tok")
+                self.assertIn(f"({HEAD_SHA})", out.getvalue().splitlines()[0])
+                (record,) = decisions.parse_decision_markers(out.getvalue())
+                self.assertEqual((record.head_sha, record.ref), (HEAD_SHA, HEAD_SHA))
+
+    def test_waive_preview_fails_closed_without_pr_head(self) -> None:
+        for repo, expected in (("owner/repo", "failed to resolve PR head SHA"), ("", "--head-sha")):
+            with (
+                self.subTest(repo=repo),
+                mock.patch.object(decisions, "_detect_repo_slug", return_value=repo),
+                mock.patch.object(decisions, "_fetch_pr_head_sha", side_effect=RuntimeError("boom")) as fetch,
+                redirect_stdout(io.StringIO()) as out,
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(decisions.main(["--pr", "42", "--waive", "F1", "--dry-run"]), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("error:", err.getvalue())
+                self.assertIn(expected, err.getvalue())
+                if not repo:
+                    fetch.assert_not_called()
+
+    def test_waive_preview_without_pr_needs_no_lookup(self) -> None:
+        with (
+            mock.patch.object(decisions, "_detect_repo_slug") as detect,
+            mock.patch.object(decisions, "_fetch_pr_head_sha") as fetch,
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(decisions.main(["--waive", "F1", "--dry-run"]), 0)
+        detect.assert_not_called()
+        fetch.assert_not_called()
+        (record,) = decisions.parse_decision_markers(out.getvalue())
+        self.assertEqual((record.id, record.head_sha, record.ref), ("D-WAIVE-F1", "", ""))
 
 
 if __name__ == "__main__":
