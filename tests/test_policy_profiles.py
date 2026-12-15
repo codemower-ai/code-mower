@@ -286,10 +286,10 @@ class PolicyProfilesTests(unittest.TestCase):
                 self.assertEqual((v["profile"]["name"], v["severities"]["blocking"], v["gate"]["publisher"]), want)
                 self.assertLessEqual(len(policy_profiles.render_control_knobs_text(v).strip().splitlines()), 15)
                 if name == "solo":
-                    self.assertEqual(v["severities"]["critical_paths_blocking"], ["P0", "P1", "P2"])
+                    self.assertEqual((v["severities"]["critical_paths_blocking"], v["budgets"]["builder_wip_cap"]), (["P0", "P1", "P2"], 5))
                     self.assertIn("critical_paths=P0, P1, P2", policy_profiles.render_control_knobs_text(v))
                 if name == "regulated":
-                    self.assertEqual((v["protected_paths"]["paths"], v["protected_paths"]["is_default"], v["gate"]["owner_login"], v["gate"]["decision_authorities"], v["reviewer_lanes"]["merge_authority_excludes_author"]), (["security/"], False, ["repo-owner"], ["repo-owner", "triage-bot"], False))
+                    self.assertEqual((v["protected_paths"]["paths"], v["protected_paths"]["is_default"], v["gate"]["owner_login"], v["gate"]["decision_authorities"], v["reviewer_lanes"]["merge_authority_excludes_author"]), ([".github/workflows/", ".github/CODEOWNERS", "CODEOWNERS", ".code-mower/", "security/"], False, ["repo-owner"], ["repo-owner", "triage-bot"], False))
             bad, err_b = Path(tmp) / "bad.yml", StringIO()
             bad.write_text("audit:\n  policy_profile: bogus\n", encoding="utf-8")
             with redirect_stderr(err_b):
@@ -322,14 +322,15 @@ class PolicyProfilesTests(unittest.TestCase):
         self.assertEqual(policy_profiles.build_verdict_receipt({"pr": 20, "head_sha": sha, "verdict": "PASS", "ci_status": "pending"})["unblock_command"], "Wait for pending CI checks to complete")
         self.assertEqual(policy_profiles.build_verdict_receipt({"pr": 20, "head_sha": sha, "verdict": "PASS", "ci_status": "unknown"})["unblock_command"], "Verify required CI checks before merging")
         self.assertEqual(policy_profiles.build_verdict_receipt({"pr": 21, "head_sha": sha, "state": "pending", "reasons": ["p2_round_limit_protected_path_owner_checkin"], "ci_status": "pass"})["unblock_command"], "Resolve gate hold(s): p2_round_limit_protected_path_owner_checkin")
+        self.assertNotIn("--approve-protected-path", policy_profiles.build_verdict_receipt({"pr": 21, "head_sha": sha, "state": "pending", "gate_description": "P2 cap 6/6 reached on protected path (.github/workflows/ci.yml); owner check-in required.", "ci_status": "pass"})["unblock_command"])
         self.assertEqual(policy_profiles.build_verdict_receipt({"pr": 21, "head_sha": sha, "verdict": "BLOCKED", "holds": ["test_integrity_guard_triggered"], "ci_status": "pass"})["unblock_command"], "Resolve gate hold(s): test_integrity_guard_triggered")
-        # Live gh pagination + commit-status CI check + unattested comments never produce waive commands + timeout fails closed cleanly.
+        # Live gh /statuses (with creator) + unrelated CI check containing "code-mower" is NOT ignored + timeout fails closed.
         def fake_gh(ep: str) -> object:
             if ep.endswith("/pulls/42"):
-                return {"head": {"sha": sha}, "labels": [{"name": "builder:antigravity"}, {"name": "codex-audit-blocked"}]}
-            if "/status" in ep:
-                return [{"statuses": [{"context": "ci/ext", "state": "failure"}]}, {"statuses": [{"context": "code-mower/gate", "state": "success", "description": "ok", "creator": {"login": "code-mower-app[bot]"}}]}]
-            return [{"check_runs": []}, {"check_runs": [{"name": "ci/unit", "status": "completed", "conclusion": "success"}]}]
+                return {"head": {"sha": sha}, "labels": [{"name": "builder:antigravity"}, {"name": "codex-audit-done"}]}
+            if "/statuses" in ep:
+                return [[{"context": "code-mower/gate", "state": "success", "description": "ok", "creator": {"login": "code-mower-app[bot]"}}]]
+            return [{"check_runs": [{"name": "code-mower-smoke", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}]}]
         live_out, err_to = StringIO(), StringIO()
         with redirect_stdout(live_out):
             self.assertEqual(policy_profiles.main_gate(["explain", "--pr", "42", "--repo", "acme/widget", "--json"], gh_runner=fake_gh), 0)

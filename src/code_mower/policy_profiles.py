@@ -448,6 +448,7 @@ def build_control_knobs_view(config: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(config, Mapping):
         raise ValueError("config must be a mapping")
     from . import audit_limits, config as cm_config, decisions as cm_decisions
+    from .github_app.reconciler import DEFAULT_PROTECTED_PATH_PREFIXES
 
     raw_audit, raw_lanes, raw_owner = config.get("audit"), config.get("lanes"), config.get("owner_surface")
     for name, val in (("audit", raw_audit), ("lanes", raw_lanes), ("owner_surface", raw_owner)):
@@ -460,17 +461,19 @@ def build_control_knobs_view(config: Mapping[str, Any]) -> dict[str, Any]:
     eff_blk = cm_config.effective_blocker_severities_from_config(config, include_path_escalations=False)
     esc_blk = cm_config.effective_blocker_severities_from_config(config, include_path_escalations=True)
     p2_cfg, limits = cm_config.p2_cap_config_from_config(config), audit_limits.audit_limits_from_config(config)
+    publisher = cm_config.gate_publisher_from_config(config)
+    eff_prot = tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *p2_cfg.protected_paths))) if publisher == "cloud_app" else p2_cfg.protected_paths
     active = [(str(k), v) for k, v in (raw_lanes or {}).items() if isinstance(v, Mapping) and v.get("enabled_by_default", True) is not False]
     raw_wip = raw_owner.get("builder_wip_cap") if isinstance(raw_owner, Mapping) else None
-    wip_cap = audit_limits.parse_positive_int(raw_wip, field_name="owner_surface.builder_wip_cap") if (raw_wip is not None and raw_wip != "") else None
+    wip_cap = audit_limits.parse_positive_int(raw_wip, field_name="owner_surface.builder_wip_cap") if (raw_wip is not None and raw_wip != "") else 5
     owners = list(cm_decisions._configured_owner_login(raw_owner.get("owner_login"))) if isinstance(raw_owner, Mapping) else []
     return {
         "schema": _CONTROL_KNOBS_SCHEMA,
         "profile": {"name": profile.name, "explicit": isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit, "description": profile.description},
         "severities": {"blocking": [s for s in VALID_SEVERITIES if s in eff_blk], "advisory": [s for s in VALID_SEVERITIES if s not in eff_blk], "critical_paths_blocking": [s for s in VALID_SEVERITIES if s in esc_blk], "p2_round_limit": p2_cfg.p2_round_limit, "p2_limit_require_owner": p2_cfg.p2_limit_require_owner},
         "reviewer_lanes": {"merge_authority": [k for k, v in active if v.get("merge_authority") is True], "informational": [k for k, v in active if v.get("merge_authority") is not True and v.get("informational") is True], "merge_authority_excludes_author": excludes_author},
-        "gate": {"publisher": cm_config.gate_publisher_from_config(config), "owner_login": owners, "decision_authorities": list(cm_decisions.decision_authorities_from_config(config))},
-        "protected_paths": {"paths": list(p2_cfg.protected_paths), "is_default": not (isinstance(raw_audit, Mapping) and "protected_paths" in raw_audit)},
+        "gate": {"publisher": publisher, "owner_login": owners, "decision_authorities": list(cm_decisions.decision_authorities_from_config(config))},
+        "protected_paths": {"paths": list(eff_prot), "is_default": not (isinstance(raw_audit, Mapping) and "protected_paths" in raw_audit)},
         "budgets": {"max_diff_bytes": limits.max_diff_bytes, "max_diff_hard_limit_bytes": limits.max_diff_hard_limit_bytes, "budget_usd": limits.budget_usd, "builder_wip_cap": wip_cap},
     }
 
@@ -524,9 +527,9 @@ def build_verdict_receipt(state: Mapping[str, Any]) -> dict[str, Any]:
             if (low := lbl.lower()).startswith("needs-") and low.endswith(("-audit", "-review")):
                 lanes_out.setdefault(low[6:].removesuffix("-audit").removesuffix("-review"), "pending")
     holds = list(dict.fromkeys(s for key in ("holds", "reasons", "blockers") for h in _seq_items(state.get(key)) if (s := _clean_line(h))))
-    gate_desc = _clean_line(state.get("gate_description") or state.get("description"))
-    if "protected path" in gate_desc.lower() and not any("protected_path" in h.lower() for h in holds):
-        holds.append("protected_path_owner_approval_required")
+    desc_low = _clean_line(state.get("gate_description") or state.get("description")).lower()
+    if "protected path" in desc_low and not any("protected_path" in h.lower() for h in holds):
+        holds.append("p2_round_limit_protected_path_owner_checkin" if ("p2 cap" in desc_low or "owner check-in" in desc_low) else "protected_path_owner_approval_required")
     ci_status = _clean_line(state.get("ci_status") or "unknown").lower()
     vmap = {"pass": "PASS", "success": "PASS", "blocked": "BLOCKED", "failure": "BLOCKED", "error": "BLOCKED", "pending": "PENDING"}
     raw_v = next((c for key in ("verdict", "gate_state", "state") if (c := _clean_line(state.get(key)).lower()) in vmap), "")
@@ -591,13 +594,16 @@ def _collect_paginated(payload: Any, key: str | None = None) -> list[Any]:
 
 
 def _fetch_pr_gate_state(repo: str, pr: int, *, gh_runner: Callable[[str], Any] | None = None) -> dict[str, Any]:
+    from .github_app.reconciler import _is_internal_code_mower_check
+
     call = (lambda ep, pag=False: _run_gh_api_json(ep, paginate=pag)) if gh_runner is None else (lambda ep, pag=False: gh_runner(ep))
     pr_obj = call(f"repos/{repo}/pulls/{pr}")
     if not isinstance(pr_obj, Mapping):
         raise ValueError("unexpected GitHub PR payload")
     head_sha = _clean_line(pr_obj["head"].get("sha") if isinstance(pr_obj.get("head"), Mapping) else "").lower()
     labels = [_clean_line(n) for it in _seq_items(pr_obj.get("labels")) if isinstance((n := it.get("name") if isinstance(it, Mapping) else it), str) and _clean_line(n)]
-    statuses = _collect_paginated(call(f"repos/{repo}/commits/{head_sha}/status?per_page=100", True), "statuses") if head_sha else []
+    raw_st = call(f"repos/{repo}/commits/{head_sha}/statuses?per_page=100", True) if head_sha else []
+    statuses = _collect_paginated(raw_st, "statuses") if isinstance(raw_st, Mapping) else _collect_paginated(raw_st)
     gate_st = next((s for s in statuses if isinstance(s, Mapping) and str(s.get("context") or "").strip() == "code-mower/gate"), None) or {}
     gate_state, gate_desc = _clean_line(gate_st.get("state") or "pending").lower(), _clean_line(gate_st.get("description"))
     creator = _clean_line(gate_st["creator"].get("login") if isinstance(gate_st.get("creator"), Mapping) else "").lower()
@@ -605,13 +611,16 @@ def _fetch_pr_gate_state(repo: str, pr: int, *, gh_runner: Callable[[str], Any] 
     ci_status, seen_ctx = "unknown", set()
     for st in statuses:
         ctx = str(st.get("context") or "").strip() if isinstance(st, Mapping) else ""
-        if not ctx or ctx.lower().startswith("code-mower/") or ctx in seen_ctx:
+        if not ctx or _is_internal_code_mower_check(ctx, is_check_run=False) or ctx in seen_ctx:
             continue
         seen_ctx.add(ctx)
         sval = str(st.get("state") or "").lower()
         ci_status = "fail" if sval in {"failure", "error"} else ("pending" if sval == "pending" and ci_status != "fail" else ("pass" if sval == "success" and ci_status == "unknown" else ci_status))
     for run in (_collect_paginated(call(f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100", True), "check_runs") if head_sha else []):
-        if not isinstance(run, Mapping) or "code-mower" in str(run.get("name") or "").lower():
+        if not isinstance(run, Mapping):
+            continue
+        app_slug = str(run["app"].get("slug") or "") if isinstance(run.get("app"), Mapping) else None
+        if _is_internal_code_mower_check(str(run.get("name") or ""), app_slug=app_slug, is_check_run=True):
             continue
         conc = str(run.get("conclusion") or "").lower()
         ci_status = ("pending" if ci_status != "fail" else ci_status) if str(run.get("status") or "").lower() != "completed" else ("fail" if conc in {"failure", "timed_out", "cancelled", "action_required", "stale"} else ("pass" if conc == "success" and ci_status == "unknown" else ci_status))

@@ -543,9 +543,12 @@ Findings:
             self.assertEqual(decisions.main(["--pr", "42", "--approve-protected-path", "--post"]), 0)
         m_sha.assert_called_once_with("acme/widget", 42, token="tok")
         self.assertEqual((m_post.call_args.args[:2], "https://example.test/c/1" in post_out.getvalue()), (("acme/widget", 42), True))
-        # Conflicting GITHUB_REPOSITORY vs git origin fails closed to empty slug.
-        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "other/repo"}, clear=False):
+        # Conflicting GITHUB_REPOSITORY vs git origin fails closed (independent of ambient git remote).
+        fake_git = mock.Mock(returncode=0, stdout="https://github.com/acme/widget.git\n")
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "other/repo"}, clear=False), mock.patch.object(decisions.subprocess, "run", return_value=fake_git):
             self.assertEqual(decisions._detect_repo_slug(), "")
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": ""}, clear=False), mock.patch.object(decisions.subprocess, "run", return_value=fake_git):
+            self.assertEqual(decisions._detect_repo_slug(), "acme/widget")
         # Failed head lookup during --waive --post must fail closed (never post an unrestricted waiver).
         err_fail = io.StringIO()
         with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), mock.patch.object(decisions, "_detect_repo_slug", return_value="acme/widget"), mock.patch.object(decisions, "_fetch_pr_head_sha", side_effect=RuntimeError("boom")), mock.patch.object(decisions, "_post_issue_comment") as m_no_post, redirect_stderr(err_fail):
