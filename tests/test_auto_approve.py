@@ -74,7 +74,7 @@ class AutoApproveTests(unittest.TestCase):
         for p in ("docs/internal/a.md", "docs/secrets/token.md"):
             self.assertIn("protected_path_human_mandatory", _eval(policy=persisted, changed_paths=[p]).block_reasons)
         self.assertIn("protected_path_human_mandatory", _eval(policy=_base_policy(allowed_path_prefixes=["docs/internal/"]), changed_paths=["docs/internal/a.md"], repo_protected_paths=("docs/internal/",)).block_reasons)
-        for bad_paths in (["docs_extra/guide.md"], [], None, "docs/guide.md"):
+        for bad_paths in (["docs_extra/guide.md"], ["DOCS/guide.md"], [], None, "docs/guide.md"):
             self.assertIn("path_not_opted_in", _eval(changed_paths=bad_paths).block_reasons)
         self.assertIn("path_not_opted_in", _eval(policy=aa.AutoApprovePolicy(enabled=True), changed_paths=["docs/guide.md"]).block_reasons)
         both = _eval(test_deletions_detected=True, deleted_paths=[".github/workflows/ci.yml"])
@@ -108,10 +108,14 @@ class AutoApproveTests(unittest.TestCase):
 
     def test_calibration_scorecard_drift_pins_repo_and_auto_demotion(self) -> None:
         self.assertEqual((_eval(scorecard=None).demoted, _eval(scorecard=None).demotion_reasons), (True, ("missing_calibration_scorecard",)))
-        for bad_sc in ({"schema": "wrong"}, {**_calibrated_scorecard().to_dict(), "cases_total": 0}, {**_calibrated_scorecard().to_dict(), "cases_total": 9}, {**_calibrated_scorecard().to_dict(), "vendors": []}, {**_calibrated_scorecard().to_dict(), "repo": ""}):
+        sc_huge = {**_calibrated_scorecard().to_dict(), "cases_total": 10**400, "defective_cases_total": 10**400 - 1, "seeded_defects_total": 10**400, "clean_control_cases_total": 1}
+        sc_bad_drift = _calibrated_scorecard().to_dict()
+        sc_bad_drift["drift"]["any_drift_detected"] = True
+        for bad_sc in ({"schema": "wrong"}, {**_calibrated_scorecard().to_dict(), "cases_total": 0}, {**_calibrated_scorecard().to_dict(), "cases_total": 9}, {**_calibrated_scorecard().to_dict(), "vendors": []}, {**_calibrated_scorecard().to_dict(), "repo": ""}, sc_huge, sc_bad_drift):
             self.assertIn("invalid_calibration_scorecard", _eval(scorecard=bad_sc).demotion_reasons)
         for repo_kw in ({"repo": "owner/other", "scorecard": _calibrated_scorecard(repo_label="owner/demo")}, {"repo": "owner/demo"}, {"scorecard": _calibrated_scorecard(repo_label="owner/demo")}):
             self.assertIn("invalid_calibration_scorecard", _eval(**repo_kw).demotion_reasons)
+        self.assertIn("calibration_stale", _eval(scorecard={**_calibrated_scorecard().to_dict(), "calibrated_at": (NOW - timedelta(days=45)).isoformat()}, calibrated_at=FRESH).demotion_reasons)
         for bad_ts in (None, "not-a-date", datetime(2026, 6, 10, 12, 0, 0), NOW - timedelta(days=31), NOW + timedelta(minutes=10), "9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"):
             self.assertIn("calibration_stale", _eval(calibrated_at=bad_ts).demotion_reasons)
         self.assertIn("calibration_stale", _eval(now=datetime(2026, 6, 15, 12, 0, 0)).demotion_reasons)

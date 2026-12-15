@@ -38,7 +38,7 @@ def _is_protected(path: str, patterns: Sequence[str]) -> bool:
     t = path[:-1] if path.endswith("/") else path
     segs = t.casefold().split("/")
     return any(policy_profiles._pattern_matches_path(p, t) or ("/" not in p and p.casefold() in segs) for p in patterns)
-def _matches_prefix(path: str, prefix: str) -> bool: return path.casefold().startswith(prefix.casefold()) if prefix.endswith("/") else path.casefold() == prefix.casefold()
+def _matches_prefix(path: str, prefix: str) -> bool: return path.startswith(prefix) if prefix.endswith("/") else path == prefix
 def _opt(fn: Any, *args: Any, **kw: Any) -> Any:
     try: return fn(*args, **kw)  # noqa: E701
     except (ValueError, OverflowError): return None  # noqa: E701
@@ -209,10 +209,20 @@ def _eval_scorecard(policy: AutoApprovePolicy, scorecard: Any, repo: str | None,
     v_map, d_map = (_index_rows(sc.get("vendors")) if isinstance(sc, Mapping) else None), (_index_rows(drift.get("vendors")) if isinstance(drift, Mapping) else None)
     sc_repo = _opt(cb.normalize_relative_path, sc.get("repo"), "scorecard.repo") if isinstance(sc, Mapping) else None
     exp_repo = calibration_suite.DEFAULT_REPO_LABEL if repo is None else _opt(cb.normalize_relative_path, repo, "repo")
-    if not isinstance(sc, Mapping) or sc.get("schema") != calibration_suite.SCORECARD_SCHEMA or v_map is None or d_map is None or not sc_repo or not exp_repo or sc_repo.casefold() != exp_repo.casefold() or any(type(sc.get(k)) is not int or sc.get(k) < 1 for k in ("cases_total", "defective_cases_total", "seeded_defects_total", "clean_control_cases_total")) or sc["defective_cases_total"] + sc["clean_control_cases_total"] != sc["cases_total"] or sc["seeded_defects_total"] < sc["defective_cases_total"]:
+    d_ok = (
+        isinstance(drift, Mapping) and d_map is not None
+        and type(drift.get("any_invalidated")) is bool and type(drift.get("any_drift_detected")) is bool
+        and all(type(r.get("invalidated")) is bool and type(r.get("drift_detected")) is bool for r in d_map.values())
+        and drift["any_invalidated"] == any(r["invalidated"] for r in d_map.values())
+        and drift["any_drift_detected"] == any(r["drift_detected"] for r in d_map.values())
+    )
+    if not isinstance(sc, Mapping) or sc.get("schema") != calibration_suite.SCORECARD_SCHEMA or v_map is None or not d_ok or not sc_repo or not exp_repo or sc_repo.casefold() != exp_repo.casefold() or any(type(sc.get(k)) is not int or not (1 <= sc.get(k) <= cb.MAX_LINE) for k in ("cases_total", "defective_cases_total", "seeded_defects_total", "clean_control_cases_total")) or sc["defective_cases_total"] + sc["clean_control_cases_total"] != sc["cases_total"] or sc["seeded_defects_total"] < sc["defective_cases_total"]:
         return add("invalid_calibration_scorecard")
     cases_tot, def_cases_tot, def_tot, ctrl_tot = sc["cases_total"], sc["defective_cases_total"], sc["seeded_defects_total"], sc["clean_control_cases_total"]
-    ts, ref_now = _parse_utc(calibrated_at if calibrated_at is not None else sc.get("calibrated_at", sc.get("generated_at"))), (datetime.now(timezone.utc) if now is None else _parse_utc(now))
+    sc_raw_ts = sc.get("calibrated_at", sc.get("generated_at"))
+    sc_ts, arg_ts = (None if sc_raw_ts is None else _parse_utc(sc_raw_ts)), (None if calibrated_at is None else _parse_utc(calibrated_at))
+    ts = None if ((sc_raw_ts is not None and sc_ts is None) or (calibrated_at is not None and arg_ts is None) or (sc_ts is not None and arg_ts is not None and sc_ts != arg_ts)) else (arg_ts or sc_ts)
+    ref_now = datetime.now(timezone.utc) if now is None else _parse_utc(now)
     if ts is None or ref_now is None or (ref_now - ts) > timedelta(days=policy.max_calibration_age_days) or (ref_now - ts) < -_MAX_FUTURE_SKEW:
         add("calibration_stale")
     bv_map: dict[str, Mapping[str, int]] | None = None
@@ -247,7 +257,7 @@ def _eval_scorecard(policy: AutoApprovePolicy, scorecard: Any, repo: str | None,
         rm, rh = (am if am is not None else vm), (act_h if act_h is not None else vh)
         tp, fn, fp, bfp = (v_row.get(k) for k in ("true_positives", "false_negatives", "false_positives", "blocking_false_positives"))
         rec, fpr = _opt(_parse_ratio, v_row.get("recall"), "recall", allow_zero=True), _opt(_parse_ratio, v_row.get("clean_control_fpr"), "clean_control_fpr", allow_zero=True)
-        counts_ok = all(type(x) is int and x >= 0 for x in (tp, fn, fp, bfp)) and tp + fn == def_tot and bfp <= fp and ("precision" not in v_row or (type(v_row["precision"]) is not bool and v_row["precision"] == cb._ratio(tp, tp + fp)))
+        counts_ok = all(type(x) is int and 0 <= x <= cb.MAX_LINE for x in (tp, fn, fp, bfp)) and tp + fn == def_tot and bfp <= fp and ("precision" not in v_row or (type(v_row["precision"]) is not bool and v_row["precision"] == cb._ratio(tp, tp + fp)))
         ctrl_fp = round(fpr * ctrl_tot) if fpr is not None else -1
         ratios_ok = counts_ok and rec is not None and fpr is not None and rec == cb._ratio(tp, def_tot) and 0 <= ctrl_fp <= ctrl_tot and fpr == cb._ratio(ctrl_fp, ctrl_tot)
         for cond, code in (
