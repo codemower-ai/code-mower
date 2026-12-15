@@ -30,7 +30,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      GH_TOKEN: ${{ secrets.DISPATCH_TOKEN || '' }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       PR_ACTION: ${{ github.event.action }}
@@ -189,9 +188,44 @@ jobs:
           )
           PY
 
-      - name: Apply labels with human token
+      - name: Check optional GitHub App token configuration
+        id: app-token-check
         if: steps.plan.outputs.matched == 'true' && steps.plan.outputs.has_adds == 'true'
         env:
+          HAS_DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN != '' }}
+          HAS_APP_ID: ${{ secrets.CODE_MOWER_APP_ID != '' }}
+          HAS_APP_PRIVATE_KEY: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${HAS_DISPATCH_TOKEN}" != "true" ] && [ "${HAS_APP_ID}" = "true" ] && [ "${HAS_APP_PRIVATE_KEY}" = "true" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Mint optional GitHub App installation token
+        id: app-token
+        if: steps.app-token-check.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        env:
+          NODE_USE_ENV_PROXY: "1"
+        with:
+          app-id: ${{ secrets.CODE_MOWER_APP_ID }}
+          private-key: ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}
+          permission-actions: read
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: read
+
+      - name: Apply labels with dispatch or GitHub App token
+        id: apply
+        if: steps.plan.outputs.matched == 'true' && steps.plan.outputs.has_adds == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN || steps.app-token.outputs.token || '' }}
+          APP_TOKEN_ENABLED: ${{ steps.app-token-check.outputs.enabled || 'false' }}
+          APP_TOKEN_OUTCOME: ${{ steps.app-token.outcome || '' }}
           CODE_MOWER_READ_TOKEN: ${{ github.token }}
           MATCHED_BUILDER_LANE: ${{ steps.plan.outputs.builder_lane }}
           MATCHED_BY_LABEL: ${{ steps.plan.outputs.matched_by_label }}
@@ -201,7 +235,11 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::error::${CODE_MOWER_DISPATCH_TOKEN_ENV} secret is missing; labels must be applied by a human-owned token so audit workflows trigger"
+            if [ "${APP_TOKEN_ENABLED:-false}" = "true" ]; then
+              echo "::error::Failed to mint GitHub App installation token (outcome=${APP_TOKEN_OUTCOME:-unknown}) and ${CODE_MOWER_DISPATCH_TOKEN_ENV} is empty; verify CODE_MOWER_APP_ID and CODE_MOWER_APP_PRIVATE_KEY or configure ${CODE_MOWER_DISPATCH_TOKEN_ENV}."
+            else
+              echo "::error::Neither ${CODE_MOWER_DISPATCH_TOKEN_ENV} nor CODE_MOWER_APP_ID + CODE_MOWER_APP_PRIVATE_KEY secrets are configured; labels must be applied by ${CODE_MOWER_DISPATCH_TOKEN_ENV} or the Code Mower GitHub App so audit workflows trigger."
+            fi
             exit 1
           fi
           code_mower_error_is_rate_limited() {
@@ -249,7 +287,7 @@ jobs:
             local label_error=""
             while true; do
               label_error="$(mktemp)"
-              if gh pr view "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --json labels --jq '.labels[].name' >"${output_file}" 2>"${label_error}"; then
+              if gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" --jq '.[].name' >"${output_file}" 2>"${label_error}"; then
                 rm -f "${label_error}"
                 return 0
               fi
@@ -427,7 +465,7 @@ jobs:
               return False
 
           read_tok = (os.environ.get("CODE_MOWER_READ_TOKEN") or "").strip()
-          read_env = {**os.environ, "GH_TOKEN": read_tok} if read_tok else None
+          read_env = dict(os.environ, GH_TOKEN=read_tok) if read_tok else None
 
           def gh_api_json(endpoint, *, paginate=False):
               cmd = ["gh", "api", *(["--paginate", "--slurp"] if paginate else []), endpoint]
@@ -681,7 +719,8 @@ jobs:
             local max_attempts=3
             local label_error="" lookup_error="" guard_rc=0
             local label skip_lane g_needs g_done g_blocked term
-            local -a edit_args=()
+            local encoded_label="" payload_json=""
+            local -a pending_add_labels=()
             while true; do
               if [ "${mode}" = "remove" ]; then
                 if [ "${attempt}" -gt 1 ]; then
@@ -719,11 +758,29 @@ jobs:
                   return 1
                 fi
                 rm -f "${lookup_error}"
-                edit_args=(--remove-label "${target_label}")
+                encoded_label="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "${target_label}")"
+                label_error="$(mktemp)"
+                if gh api --method DELETE "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/${encoded_label}" >/dev/null 2>"${label_error}"; then
+                  rm -f "${label_error}"
+                  return 0
+                fi
+                if [ -s "${label_error}" ] && grep -qiE 'HTTP 404|status code:? 404|Label does not exist' "${label_error}"; then
+                  if code_mower_pr_view_labels_retry "${current_labels_file}"; then
+                    if ! code_mower_live_identity_conflicts "${current_labels_file}"; then
+                      rm -f "${label_error}"
+                      exit 0
+                    fi
+                    if ! grep -Fixq -- "${target_label}" "${current_labels_file}"; then
+                      echo "::notice::Label ${target_label} was already absent (HTTP 404); treating removal as idempotent success."
+                      rm -f "${label_error}"
+                      return 0
+                    fi
+                  fi
+                fi
               else
                 code_mower_pr_view_labels_retry "${current_labels_file}"
                 code_mower_live_identity_conflicts "${current_labels_file}" || exit 0
-                edit_args=()
+                pending_add_labels=()
                 for label in ${add_labels[@]+"${add_labels[@]}"}; do
                   [ -n "${label}" ] || continue
                   if grep -Fixq -- "${label}" "${current_labels_file}"; then
@@ -741,17 +798,18 @@ jobs:
                     fi
                   done < .code-mower-agent-lane-guards.tsv
                   if [ "${skip_lane}" -eq 0 ]; then
-                    edit_args+=(--add-label "${label}")
+                    pending_add_labels+=("${label}")
                   fi
                 done
-                if [ "${#edit_args[@]}" -eq 0 ]; then
+                if [ "${#pending_add_labels[@]}" -eq 0 ]; then
                   return 0
                 fi
-              fi
-              label_error="$(mktemp)"
-              if gh pr edit "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" "${edit_args[@]}" 2>"${label_error}"; then
-                rm -f "${label_error}"
-                return 0
+                payload_json="$(python3 -c 'import json, sys; print(json.dumps({"labels": sys.argv[1:]}))' "${pending_add_labels[@]}")"
+                label_error="$(mktemp)"
+                if gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" --input - <<<"${payload_json}" >/dev/null 2>"${label_error}"; then
+                  rm -f "${label_error}"
+                  return 0
+                fi
               fi
               if [ "${attempt}" -lt "${max_attempts}" ] && code_mower_backoff_rate_limit "${label_error}"; then
                 attempt=$((attempt + 1))
