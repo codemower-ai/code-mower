@@ -922,10 +922,15 @@ def _normalize_sync_env_value(key: str, raw: str, *, runners_root_real: Path) ->
             is_lnk = stat.S_ISLNK(lst.st_mode)
             if os.name == "posix" and (lst.st_uid not in {0, euid} or (not is_lnk and ((lst.st_mode & stat.S_IWOTH) or ((lst.st_mode & stat.S_IWGRP) and lst.st_gid != 0)))): return None  # noqa: E701
             if not is_lnk: break  # noqa: E701
-            try: cur = Path(os.path.normpath(str(Path(os.path.realpath(str(cur.parent))) / os.readlink(cur))))  # noqa: E701
+            try: tgt, base = os.readlink(cur), Path(os.path.realpath(str(cur.parent)))  # noqa: E701
             except OSError: return None  # noqa: E701
+            parts = [p for p in Path(tgt).parts if p not in {"/", "", "."}]
+            k = 0 if os.path.isabs(tgt) else next((idx for idx, p in enumerate(parts) if p != ".."), len(parts))
+            if ".." in parts[k:]: return None  # noqa: E701
+            for _ in range(k): base = base.parent  # noqa: E701
+            cur = (Path("/") if os.path.isabs(tgt) else base).joinpath(*parts[k:])
         else: return None  # noqa: E701
-        return safe_v
+        return safe_v if os.path.realpath(str(cur)) == os.path.realpath(str(py_bin)) else None
     if _SYNC_ENV_HOST_PREFIX_RE.fullmatch(key):
         num = val[1:-1].strip() if (len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}) else val
         return num if (_SYNC_DEC_RE if key.endswith("_USD") else _SYNC_INT_RE).fullmatch(num) else None
