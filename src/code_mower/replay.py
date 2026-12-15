@@ -361,14 +361,14 @@ def _run_antigravity_replay_subprocess(
         raise preflight.PreflightError("RUNNER_TIMEOUT", "antigravity replay lane timed out")
     if res.stdout_exceeded or res.stderr_exceeded:
         raise preflight.PreflightError("INVALID_RUNNER_OUTPUT", "replay lane antigravity output exceeded size limit")
+    stderr_txt = res.stderr.decode("utf-8", errors="replace")
     if res.returncode != 0:
-        err_usage = _extract_replay_usage("antigravity", stdout=res.stdout.decode("utf-8", errors="replace"), stderr=res.stderr.decode("utf-8", errors="replace"))
-        raise _ReplayLaneError("RUNNER_FAILED", f"antigravity replay lane exited {res.returncode}", usage_metrics=err_usage)
+        raise _ReplayLaneError("RUNNER_FAILED", f"antigravity replay lane exited {res.returncode}", usage_metrics=_extract_replay_usage("antigravity", stdout=res.stdout.decode("utf-8", errors="replace"), stderr=stderr_txt))
     try:
         stdout = res.stdout.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise preflight.PreflightError("INVALID_RUNNER_OUTPUT", "replay lane antigravity emitted invalid UTF-8 output") from exc
-    usage_cost = _extract_replay_usage("antigravity", stdout=stdout, stderr=res.stderr.decode("utf-8", errors="replace"))
+        raise _ReplayLaneError("INVALID_RUNNER_OUTPUT", "replay lane antigravity emitted invalid UTF-8 output", usage_metrics=_extract_replay_usage("antigravity", stdout="", stderr=stderr_txt)) from exc
+    usage_cost = _extract_replay_usage("antigravity", stdout=stdout, stderr=stderr_txt)
     try:
         parsed = agy.parse_antigravity_json_envelope(stdout, allow_insufficient_context=True)
         agy.validate_antigravity_diff_citations(parsed, request.diff_text)
@@ -423,7 +423,7 @@ def _exec_replay_subprocess(lane: str, cmd: Sequence[str], *, cwd: Path, prompt:
     try:
         return res.stdout.decode("utf-8"), stderr
     except UnicodeDecodeError as exc:
-        raise preflight.PreflightError("INVALID_RUNNER_OUTPUT", f"replay lane {lane} emitted invalid UTF-8 output") from exc
+        raise _ReplayLaneError("INVALID_RUNNER_OUTPUT", f"replay lane {lane} emitted invalid UTF-8 output", usage_metrics=_extract_replay_usage(lane, stdout="", stderr=stderr)) from exc
 
 
 def default_replay_lane_runner(request: preflight.PreflightLaneRequest, *, model: str | None = None) -> Mapping[str, Any]:
@@ -468,7 +468,10 @@ def default_replay_lane_runner(request: preflight.PreflightLaneRequest, *, model
                 raise preflight.PreflightError("RUNNER_FAILED", "replay verdict schema could not be loaded") from exc
             cmd = [cli, "--print", *(["--model", model] if model else ()), "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--permission-mode", "plan", "--tools", "", "--json-schema", compact]
             stdout, stderr = _exec_replay_subprocess("claude", cmd, cwd=workspace, prompt=request.prompt, timeout=request.timeout_seconds, env=env)
-            env_obj = preflight._parse_json_object(stdout, lane="claude")
+            try:
+                env_obj = preflight._parse_json_object(stdout, lane="claude")
+            except preflight.PreflightError as exc:
+                raise _ReplayLaneError(exc.code, exc.message, usage_metrics=_extract_replay_usage("claude", stdout="", stderr=stderr)) from exc
             usage_cost = _extract_replay_usage("claude", stdout=stdout, stderr=stderr, parsed_stdout=env_obj)
             if env_obj.get("is_error"):
                 raise _ReplayLaneError("RUNNER_FAILED", "claude replay lane reported an error envelope", usage_metrics=usage_cost)

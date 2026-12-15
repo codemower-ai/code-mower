@@ -424,9 +424,9 @@ def _opt_non_negative_usd(value: Any, name: str) -> float | None:
     return round(float(value), 6) + 0.0
 
 
-def extract_cli_usage_cost(*payloads_or_texts: Any) -> dict[str, Any]:
+def extract_cli_usage_cost(*payloads_or_texts: Any, derive_total: bool = True) -> dict[str, Any]:
     """Extract sanitized reviewer USD cost and token counts; missing cost is always ``None``."""
-    return reviewer_spend.extract_reviewer_cost_from_envelope(payloads_or_texts[0], *payloads_or_texts[1:]) if payloads_or_texts else reviewer_spend.extract_reviewer_cost_from_envelope(None)
+    return reviewer_spend.extract_reviewer_cost_from_envelope(payloads_or_texts[0], *payloads_or_texts[1:], derive_total=derive_total) if payloads_or_texts else reviewer_spend.extract_reviewer_cost_from_envelope(None, derive_total=derive_total)
 
 
 def build_four_bucket_cost_entry(*, builder_usd: float | None = None, reviewer_usd: float | None = None, ci_infra_usd: float | None = None) -> dict[str, float | None]:
@@ -456,7 +456,7 @@ def extract_lane_usage_cost(raw_result: Mapping[str, Any]) -> tuple[dict[str, An
             seen_revs.add(ev)
     if len(seen_revs) > 1:
         raise ValueError("conflicting reviewer_usd values in lane result")
-    usage_metrics = extract_cli_usage_cost(*sources) if sources else None
+    usage_metrics = extract_cli_usage_cost(*sources, derive_total=False) if sources else None
     if usage_metrics is not None and all(v is None for v in usage_metrics.values()):
         usage_metrics = None
     rev = usage_metrics["reviewer_usd"] if usage_metrics is not None else None

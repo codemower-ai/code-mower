@@ -586,7 +586,7 @@ class ReplayTests(unittest.TestCase):
             bare_stub.write_text(f"#!{sys.executable}\nimport json, sys\nbare = {{'schema': 'codeMower.codexAudit.v1', 'verdict': 'pass', 'summary': 'ok', 'findings': [], 'cost_usd': 99.0}}\nprint(json.dumps(bare))\nprint(json.dumps(bare), file=sys.stderr)\n", encoding="utf-8")
             bare_stub.chmod(0o700)
             nz_stub = tmp_path / "nz_cli.py"
-            nz_stub.write_text(f"#!{sys.executable}\nimport json, sys\nif '--output-last-message' in sys.argv:\n    print(json.dumps({{'type': 'turn.completed', 'usage': {{'input_tokens': 300, 'output_tokens': 50}}}}))\nelse:\n    print(json.dumps({{'type': 'result', 'is_error': True, 'total_cost_usd': 0.019}}))\nsys.exit(1)\n", encoding="utf-8")
+            nz_stub.write_text(f"#!{sys.executable}\nimport json, sys\nif '--output-last-message' in sys.argv:\n    print(json.dumps({{'type': 'turn.completed', 'usage': {{'input_tokens': 300, 'output_tokens': 50}}}}))\n    sys.exit(1)\nprint('not-json')\nprint(json.dumps({{'total_cost_usd': 0.019}}), file=sys.stderr)\n", encoding="utf-8")
             nz_stub.chmod(0o700)
             with mock.patch.dict(os.environ, {"CLAUDE_CLI_PATH": str(bare_stub)}):
                 rep_bare = replay.run_replay(repo, last=1, lanes=("claude",))
