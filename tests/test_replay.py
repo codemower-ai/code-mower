@@ -587,9 +587,10 @@ class ReplayTests(unittest.TestCase):
             bare_stub.chmod(0o700)
             nz_stub = tmp_path / "nz_cli.py"
             with mock.patch.dict(os.environ, {"CLAUDE_CLI_PATH": str(bare_stub)}):
+                raw_bare = replay.default_replay_lane_runner(preflight.PreflightLaneRequest("claude", "0" * 40, "0" * 40, "1" * 40, "diff --git a/a.py b/a.py\n", {"files": 1, "diff_bytes": 1}, "review", repo, 10))
                 rep_bare = replay.run_replay(repo, last=1, lanes=("claude",))
-            self.assertNotIn("cost", rep_bare.commits[0]["lanes"][0])
-            self.assertNotIn("usage_metrics", rep_bare.commits[0]["lanes"][0])
+            self.assertEqual(set(raw_bare), {"schema", "verdict", "summary", "findings"})
+            self.assertEqual(("cost" in rep_bare.commits[0]["lanes"][0], "usage_metrics" in rep_bare.commits[0]["lanes"][0]), (False, False))
             for claude_rc, exp_code in ((1, "RUNNER_FAILED"), (0, "INVALID_RUNNER_OUTPUT")):
                 nz_stub.write_text(f"#!{sys.executable}\nimport json, sys\nif '--output-last-message' in sys.argv:\n    print(json.dumps({{'type': 'turn.completed', 'usage': {{'input_tokens': 300, 'output_tokens': 50}}}}))\n    sys.exit(1)\nprint('not-json')\nprint(json.dumps({{'total_cost_usd': 0.019}}), file=sys.stderr)\nsys.exit({claude_rc})\n", encoding="utf-8")
                 nz_stub.chmod(0o700)
