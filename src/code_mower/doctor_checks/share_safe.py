@@ -229,13 +229,9 @@ def redact_local_paths(value: Any) -> Any:
 def _preserved_branch_protection_tokens(detail: Mapping[str, Any]) -> tuple[str, ...]:
     tokens: list[str] = []
     for key in ("patch_endpoint", "put_endpoint"):
-        endpoint = detail.get(key)
-        if isinstance(endpoint, str) and endpoint.startswith("repos/") and not any(ch.isspace() for ch in endpoint):
-            tokens.append(endpoint)
+        if isinstance(ep := detail.get(key), str) and ep.startswith("repos/") and not any(ch.isspace() for ch in ep): tokens.append(ep)  # noqa: E701
     for key in ("planned_patch", "planned_put"):
-        planned = detail.get(key)
-        if isinstance(planned, Mapping):
-            tokens.append(json.dumps(planned, sort_keys=True))
+        if isinstance(pl := detail.get(key), Mapping): tokens.append(json.dumps(pl, sort_keys=True))  # noqa: E701
     context = detail.get("required_status_context")
     if isinstance(context, str) and context:
         tokens.append(context)

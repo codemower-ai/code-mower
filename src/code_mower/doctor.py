@@ -435,12 +435,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="bootstrap (Stage 1 PUT on 404) or update/rebind code-mower/gate (Stage 2 PATCH) branch protection with Any source (app_id: -1) or --gate-app-id",
     )
-    parser.add_argument(
-        "--branch-protection-stage",
-        choices=code_mower_config.ALLOWED_BRANCH_PROTECTION_STAGES,
-        default=None,
-        help="stage for --fix-branch-protection: auto (default), ci (Stage 1 PUT on 404), or gate (Stage 2 PATCH code-mower/gate)",
-    )
+    parser.add_argument("--branch-protection-stage", choices=code_mower_config.ALLOWED_BRANCH_PROTECTION_STAGES, default=None, help="stage for --fix-branch-protection: auto (default), ci (Stage 1 PUT on 404), or gate (Stage 2 PATCH code-mower/gate)")
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -560,8 +555,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--max-loc, --max-files, and --max-diff-bytes require --pr-budget")
     if args.dry_run and not args.fix_branch_protection:
         parser.error("--dry-run requires --fix-branch-protection")
-    if args.branch_protection_stage is not None and not args.fix_branch_protection:
-        parser.error("--branch-protection-stage requires --fix-branch-protection")
+    if args.branch_protection_stage is not None and not args.fix_branch_protection: parser.error("--branch-protection-stage requires --fix-branch-protection")  # noqa: E701
     if args.gate_app_id is not None and (
         args.gate_app_id <= 0 or args.gate_app_id == GITHUB_ACTIONS_APP_ID
     ):

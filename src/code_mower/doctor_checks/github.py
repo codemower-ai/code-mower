@@ -128,13 +128,12 @@ def _resolve_effective_gate_publisher(gh_path: str, slug: str, config: Mapping[s
         if not caller_pubs or None in caller_pubs:
             var_p, var_d = _github_api_json(gh_path, f"repos/{slug}/actions/variables/CODE_MOWER_GATE_PUBLISHER", http_timeout=http_timeout)
             if var_p is None and var_d.get("http_status") != 404: return "__unresolved__"  # noqa: E701
-            raw_v = str(var_p.get("value") or "").strip() if isinstance(var_p, Mapping) else ""
-            fallback = code_mower_config.parse_gate_publisher(raw_v) if raw_v else code_mower_config.gate_publisher_from_config(config)
+            fallback = code_mower_config.parse_gate_publisher(raw_v) if (raw_v := str(var_p.get("value") or "").strip() if isinstance(var_p, Mapping) else "") else code_mower_config.gate_publisher_from_config(config)
         resolved = {code_mower_config.parse_gate_publisher(p) if p is not None else fallback for p in caller_pubs}
         pub = "__unresolved__" if len(resolved) > 1 else (next(iter(resolved)) if resolved else str(fallback))
-        return "__unresolved__" if (pub == "cloud_app" and (has_standalone or has_legacy)) else pub
-    except ValueError:
-        return "__unresolved__"
+        has_wf = bool(caller_pubs or has_standalone or has_legacy)
+        return "__unresolved__" if (pub == "cloud_app" and (has_standalone or has_legacy)) or (pub == "actions" and not has_wf) else pub
+    except ValueError: return "__unresolved__"  # noqa: E701
 
 
 def _resolve_gate_app_id(
@@ -279,7 +278,7 @@ def check_github_setup(
         except ValueError as exc:
             bp_config, bp_config_error = code_mower_config.BranchProtectionConfig(), str(exc)
         effective_bp_stage = branch_protection_stage if branch_protection_stage is not None else bp_config.require_gate
-        gate_publisher = _resolve_effective_gate_publisher(gh_path, slug, config, target_repo_root, http_timeout) if (fix_branch_protection and effective_bp_stage == "auto" and effective_gate_app_id is None) else None
+        gate_publisher = _resolve_effective_gate_publisher(gh_path, slug, config, target_repo_root, http_timeout) if (fix_branch_protection and effective_bp_stage == "auto") else None
         app_secrets = probe_github_app_secrets(gh_path=gh_path, slug=slug, http_timeout=http_timeout)
         github_app_secrets_present = bool(app_secrets.get("configured"))
         github_app_configured = effective_gate_app_id is not None

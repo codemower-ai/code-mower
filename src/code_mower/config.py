@@ -781,23 +781,19 @@ def gate_publisher_from_config(config: Mapping[str, Any] | None) -> str:
 @dataclass(frozen=True)
 class BranchProtectionConfig:
     enabled: bool = False; strict: bool = False; require_pr: bool = True; required_approvals: int = 0; required_checks: str | tuple[str, ...] = "auto"; require_gate: str = "auto"  # noqa: E702
-
 def parse_branch_protection_stage(raw: Any, *, field_name: str = "branch_protection.require_gate") -> str:
     if isinstance(raw, str) and raw in ALLOWED_BRANCH_PROTECTION_STAGES: return raw  # noqa: E701
     raise ValueError(f"{field_name} must be one of {', '.join(ALLOWED_BRANCH_PROTECTION_STAGES)}")
-
 def parse_branch_protection_required_approvals(raw: Any, *, field_name: str = "branch_protection.required_approvals") -> int:
     if not isinstance(raw, bool) and isinstance(raw, int) and 0 <= raw <= 6: return raw  # noqa: E701
     if isinstance(raw, str) and _APPROVALS_STR_RE.fullmatch(raw): return int(raw, 10)  # noqa: E701
     raise ValueError(f"{field_name} must be an integer between 0 and 6")
-
 def parse_branch_protection_required_checks(raw: Any, *, field_name: str = "branch_protection.required_checks") -> str | tuple[str, ...]:
     if raw == "auto": return "auto"  # noqa: E701
     if isinstance(raw, (list, tuple)) and all(isinstance(i, str) and i.strip() == i and 0 < len(i) <= 255 and not any(ord(c) < 32 for c in i) for i in raw):
         if any(i.casefold() == "code-mower/gate" for i in raw): raise ValueError(f"{field_name} must list CI checks only; use branch_protection.require_gate for code-mower/gate")  # noqa: E701
         return tuple(dict.fromkeys(raw))
     raise ValueError(f"{field_name} must be 'auto' or a list of non-empty single-line check names")
-
 def branch_protection_from_config(config: Mapping[str, Any] | None) -> BranchProtectionConfig:
     if config is None or (isinstance(config, Mapping) and (raw_bp := config.get("branch_protection")) is None): return BranchProtectionConfig()  # noqa: E701
     if not isinstance(config, Mapping) or not isinstance(raw_bp, Mapping): raise ValueError("branch_protection must be a mapping")  # noqa: E701
@@ -1213,18 +1209,14 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 issues.append(ConfigIssue("gate.publisher", str(exc)))
 
     if (raw_bp := config.get("branch_protection")) is not None:
-        bp_map = _as_mapping(raw_bp, "branch_protection", issues)
-        allowed_bp = ", ".join(sorted(ALLOWED_BRANCH_PROTECTION_KEYS))
+        bp_map, allowed_bp = _as_mapping(raw_bp, "branch_protection", issues), ", ".join(sorted(ALLOWED_BRANCH_PROTECTION_KEYS))
         issues.extend(ConfigIssue(f"branch_protection.{k}", f"must be one of {allowed_bp}") for k in bp_map if k not in ALLOWED_BRANCH_PROTECTION_KEYS)
         issues.extend(ConfigIssue(f"branch_protection.{k}", "must be true or false") for k in ("enabled", "strict", "require_pr") if k in bp_map and not isinstance(bp_map.get(k), bool))
         for k, parser in (("required_approvals", parse_branch_protection_required_approvals), ("required_checks", parse_branch_protection_required_checks), ("require_gate", parse_branch_protection_stage)):
             if k in bp_map:
                 try:
-                    parsed = parser(bp_map.get(k))
-                    if k == "required_approvals" and bp_map.get("require_pr") is False and int(parsed) > 0:
-                        issues.append(ConfigIssue("branch_protection.required_approvals", "must be 0 when branch_protection.require_pr is false"))
-                except ValueError as exc:
-                    issues.append(ConfigIssue(f"branch_protection.{k}", str(exc)))
+                    if (parsed := parser(bp_map.get(k))) and k == "required_approvals" and bp_map.get("require_pr") is False and int(parsed) > 0: issues.append(ConfigIssue("branch_protection.required_approvals", "must be 0 when branch_protection.require_pr is false"))  # noqa: E701
+                except ValueError as exc: issues.append(ConfigIssue(f"branch_protection.{k}", str(exc)))  # noqa: E701
 
     all_labels: dict[str, str] = {}
     for lane_id, lane in lanes.items():
