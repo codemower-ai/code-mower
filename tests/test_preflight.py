@@ -782,6 +782,8 @@ class PreflightTests(unittest.TestCase):
             self.assertFalse(Path(codex_data["cwd"]).exists())
             self.assertEqual(codex_data["app_text"], committed_app)
             self.assertFalse(codex_data["has_untracked"])
+            self.assertEqual(codex_data["args"].count("project_doc_max_bytes=0"), 1)
+            self.assertEqual(codex_data["args"][codex_data["args"].index("-c") + 1], "project_doc_max_bytes=0")
             self.assertEqual(codex_data["args"][codex_data["args"].index("--sandbox") + 1], "read-only")
             self.assertFalse(Path(codex_data["out_path"]).is_relative_to(repo_resolved))
             self.assertFalse(Path(codex_data["tmpdir"]).is_relative_to(repo_resolved))

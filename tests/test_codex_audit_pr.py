@@ -8,10 +8,12 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO
+from itertools import pairwise
 from pathlib import Path
 from unittest import mock
 
 from code_mower import codex_audit_pr as cap
+from code_mower import prompts
 
 
 class CodexAuditPrTests(unittest.TestCase):
@@ -1527,6 +1529,53 @@ class CodexAuditPrTests(unittest.TestCase):
             self.assertIn(("diff.ignoreSubmodules", "none"), pairs)
             self.assertIn(("submodule.vendor/lib.ignore", "none"), pairs)
             self.assertIn((cap.os.fsdecode(b"submodule.vendor/nonutf8\xff.ignore"), "none"), pairs)
+
+    def test_codex_exec_disables_project_docs_once_per_audit_path(self) -> None:
+        config = cap.AuditConfig("", {}, base_ref="origin/main")
+        solo = cap.AuditConfig("", {}, blocker_severities=frozenset({"P0", "P1"}))
+        context = cap._CodexWrapperReviewContext("app.py | 1 +", "+x", False, 2, 2, 1000)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(cap, "_resolve_executable_path", return_value="codex"),
+            mock.patch.object(cap, "_build_codex_wrapper_review_context", return_value=context),
+            mock.patch.object(
+                cap, "run_subprocess_with_progress",
+                return_value=subprocess.CompletedProcess(["codex"], 0, "review", ""),
+            ) as run,
+        ):
+            worktree = Path(tmp)
+            cap.run_codex_review(config, worktree, trusted_context="Trusted plan")
+            cap.run_codex_review(config, worktree)
+            cap.run_codex_review(config, worktree, delta_prompt_section="Prior findings")
+            cap.run_codex_review(solo, worktree)
+            cap.run_codex_verdict_structuring(config, "review")
+
+        paths = ("wrapper", "builtin", "delta", "P0/P1", "structure")
+        for path, call in zip(paths, run.call_args_list, strict=True):
+            with self.subTest(path=path):
+                command = call.args[0]
+                self.assertEqual(command.count("project_doc_max_bytes=0"), 1)
+                self.assertIn(("-c", "project_doc_max_bytes=0"), pairwise(command))
+                if path == "builtin":
+                    start = command.index("review")
+                    self.assertEqual(command[start:start + 3], ["review", "--base", config.base_ref])
+                else:
+                    self.assertLess(command.index("--skip-git-repo-check"), command.index("--sandbox"))
+
+    def test_managed_template_rollout_rule_in_codex_and_base_audit(self) -> None:
+        doctrine = prompts.load_review_prompt(("base-audit",), prompt_dir=prompts.packaged_prompt_dir())
+        for name, text in (("codex", cap.CODEX_P2_VS_P3_RUBRIC), ("base-audit", doctrine)):
+            with self.subTest(rubric=name):
+                rule = " ".join(text.split())
+                self.assertIn("Code Mower upgrade/rollout PRs", rule)
+                for path in (".github/workflows/", ".code-mower/AGENT_RULES.md", "tools/"):
+                    self.assertIn(path, rule)
+                self.assertIn("match verbatim an immutable released `code-mower` tag/SHA or `code-mower upgrade` output", rule)
+                self.assertIn("do not raise blocking P0-P2 findings on pre-existing upstream template patterns unchanged by local edits", rule)
+                self.assertIn("only if the PR corrupts repo-specific configuration or secrets", rule)
+                self.assertIn("breaks pin consistency", rule)
+                self.assertIn("introduces defects through local edits", rule)
+                self.assertIn("pins a mutable or unverified ref", rule)
 
     def test_codex_prompts_include_p2_vs_p3_rubric_and_preserve_solo_policy(self) -> None:
         review_ctx = cap._CodexWrapperReviewContext(

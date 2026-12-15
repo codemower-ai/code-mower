@@ -1235,7 +1235,8 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
             _wire_scratch_tmpdir(env, tmp_path)
             out_path = tmp_path / "verdict.json"
             cmd = [
-                cli, "exec", "--ignore-user-config", "--sandbox", "read-only", "--skip-git-repo-check",
+                cli, "exec", "--ignore-user-config", "--skip-git-repo-check",
+                "-c", "project_doc_max_bytes=0", "--sandbox", "read-only",
                 "--output-schema", str(VERDICT_SCHEMA_PATH), "--output-last-message", str(out_path), "-",
             ]
             with _detached_head_worktree(repo_cwd, request.head_sha, tmp_path) as worktree_cwd:
