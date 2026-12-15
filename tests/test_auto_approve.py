@@ -93,7 +93,7 @@ class AutoApproveTests(unittest.TestCase):
         self.assertTrue({"self_approval_forbidden", "missing_independent_pass"} <= set(self_d.block_reasons))
         self.assertIn("self_approval_forbidden", _eval(builder="cursor", peer_verdicts=[aa.PeerAuditVerdict("grok-build", "PASS", model="g", harness_version="1.17.0")]).block_reasons)
         self.assertIn("self_approval_forbidden", _eval(builder="antigravity", contributors=("claude",), peer_verdicts=[aa.PeerAuditVerdict("claude_audit", "PASS", model="claude-sonnet-4", harness_version="1.17.0")]).block_reasons)
-        for bad_auth in ({"builder": None, "contributors": ()}, {"builder": "claude[bot]"}, {"builder": "builder:codex"}, {"builder": "unknown-bot"}, {"builder": "antigravity", "contributors": ("mystery-bot",)}):
+        for bad_auth in ({"builder": None, "contributors": ()}, {"builder": None, "contributors": ("antigravity",)}, {"contributors": None}, {"builder": "claude[bot]"}, {"builder": "builder:codex"}, {"builder": "unknown-bot"}, {"builder": "antigravity", "contributors": ("mystery-bot",)}):
             self.assertIn("missing_independent_pass", _eval(**bad_auth).block_reasons)
         self.assertIn("missing_independent_pass", _eval(builder="codex", peer_verdicts=[aa.PeerAuditVerdict("antigravity", "PASS", model="g", harness_version="1.17.0"), aa.PeerAuditVerdict("gemini", "PASS", model="g", harness_version="1.17.0")], min_independent_peers=2).block_reasons)
         for bad_pv in (
@@ -115,7 +115,12 @@ class AutoApproveTests(unittest.TestCase):
             self.assertIn("invalid_calibration_scorecard", _eval(scorecard=bad_sc).demotion_reasons)
         for repo_kw in ({"repo": "owner/other", "scorecard": _calibrated_scorecard(repo_label="owner/demo")}, {"repo": "owner/demo"}, {"scorecard": _calibrated_scorecard(repo_label="owner/demo")}):
             self.assertIn("invalid_calibration_scorecard", _eval(**repo_kw).demotion_reasons)
-        self.assertIn("calibration_stale", _eval(scorecard={**_calibrated_scorecard().to_dict(), "calibrated_at": (NOW - timedelta(days=45)).isoformat()}, calibrated_at=FRESH).demotion_reasons)
+        for ts_kw in (
+            {"scorecard": {**_calibrated_scorecard().to_dict(), "calibrated_at": (NOW - timedelta(days=45)).isoformat()}, "calibrated_at": FRESH},
+            {"scorecard": {**_calibrated_scorecard().to_dict(), "calibrated_at": None, "generated_at": (NOW - timedelta(days=45)).isoformat()}, "calibrated_at": FRESH},
+            {"scorecard": {**_calibrated_scorecard().to_dict(), "calibrated_at": FRESH.isoformat(), "generated_at": (NOW - timedelta(days=45)).isoformat()}, "calibrated_at": None},
+        ):
+            self.assertIn("calibration_stale", _eval(**ts_kw).demotion_reasons)
         for bad_ts in (None, "not-a-date", datetime(2026, 6, 10, 12, 0, 0), NOW - timedelta(days=31), NOW + timedelta(minutes=10), "9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"):
             self.assertIn("calibration_stale", _eval(calibrated_at=bad_ts).demotion_reasons)
         self.assertIn("calibration_stale", _eval(now=datetime(2026, 6, 15, 12, 0, 0)).demotion_reasons)

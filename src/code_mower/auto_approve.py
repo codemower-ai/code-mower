@@ -167,7 +167,7 @@ def _index_rows(raw_rows: Any) -> dict[str, Mapping[str, Any]] | None:
 def _eval_peers(peer_verdicts: Any, builder: str | None, contributors: Sequence[str] | None, min_peers: int, add: Any) -> tuple[tuple[str, ...], dict[str, str], dict[str, str]]:
     raw_auth = ([] if builder is None else [builder]) + (list(contributors) if _is_seq(contributors) else [])
     authors = [s for a in raw_auth if (s := (_opt(cb._check_str, a, "author") or "").strip()) and vendor_families.resolve_vendor(s) is not None]
-    bad = (contributors is not None and not _is_seq(contributors)) or len(authors) != len(raw_auth) or not authors
+    bad = builder is None or not _is_seq(contributors) or len(authors) != len(raw_auth) or not authors
     if not _is_seq(peer_verdicts):
         add("missing_independent_pass")
         return (), {}, {}
@@ -219,9 +219,9 @@ def _eval_scorecard(policy: AutoApprovePolicy, scorecard: Any, repo: str | None,
     if not isinstance(sc, Mapping) or sc.get("schema") != calibration_suite.SCORECARD_SCHEMA or v_map is None or not d_ok or not sc_repo or not exp_repo or sc_repo.casefold() != exp_repo.casefold() or any(type(sc.get(k)) is not int or not (1 <= sc.get(k) <= cb.MAX_LINE) for k in ("cases_total", "defective_cases_total", "seeded_defects_total", "clean_control_cases_total")) or sc["defective_cases_total"] + sc["clean_control_cases_total"] != sc["cases_total"] or sc["seeded_defects_total"] < sc["defective_cases_total"]:
         return add("invalid_calibration_scorecard")
     cases_tot, def_cases_tot, def_tot, ctrl_tot = sc["cases_total"], sc["defective_cases_total"], sc["seeded_defects_total"], sc["clean_control_cases_total"]
-    sc_raw_ts = sc.get("calibrated_at", sc.get("generated_at"))
-    sc_ts, arg_ts = (None if sc_raw_ts is None else _parse_utc(sc_raw_ts)), (None if calibrated_at is None else _parse_utc(calibrated_at))
-    ts = None if ((sc_raw_ts is not None and sc_ts is None) or (calibrated_at is not None and arg_ts is None) or (sc_ts is not None and arg_ts is not None and sc_ts != arg_ts)) else (arg_ts or sc_ts)
+    raw_ts = [*(sc[k] for k in ("calibrated_at", "generated_at") if k in sc), *((calibrated_at,) if calibrated_at is not None else ())]
+    parsed_ts = [_parse_utc(v) for v in raw_ts]
+    ts = parsed_ts[0] if (parsed_ts and all(t is not None for t in parsed_ts) and len(set(parsed_ts)) == 1) else None
     ref_now = datetime.now(timezone.utc) if now is None else _parse_utc(now)
     if ts is None or ref_now is None or (ref_now - ts) > timedelta(days=policy.max_calibration_age_days) or (ref_now - ts) < -_MAX_FUTURE_SKEW:
         add("calibration_stale")
