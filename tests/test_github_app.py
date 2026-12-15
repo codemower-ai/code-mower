@@ -9248,10 +9248,11 @@ class CliServerAndPackagingTests(unittest.TestCase):
             "head_repository": {"id": 101, "full_name": "acme/widget"},
             "pull_requests": [{"number": 880, "base": {"ref": "main", "repo": {"id": 101}}, "head": {"ref": "feat/pr-880", "sha": SHA_A}}],
         }
+        server.workflow_runs[("acme/widget", 775)] = {**server.workflow_runs[("acme/widget", 777)], "id": 775, "path": ".github/workflows/code-mower-gate.yml", "check_suite_id": 7750}
         internal_pending = [
             {"name": n, "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}, "check_suite": {"id": 7770}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}
-            for n in ("clear-stale", "clear-stale-on-push", "audit-label-cleanup", "gate-health", "antigravity-shadow", "prepare shadow audit", "shadow audit (antigravity)", "code-mower-agent-pr-labeler", "codex-clear-stale", "publish Code Mower gate status")
-        ]
+            for n in ("clear-stale", "clear-stale-on-push", "audit-label-cleanup", "gate-health", "antigravity-shadow", "prepare shadow audit", "shadow audit (antigravity)", "code-mower-agent-pr-labeler", "codex-clear-stale")
+        ] + [{"name": "publish Code Mower gate status", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}, "check_suite": {"id": 7750}, "details_url": "https://github.com/acme/widget/actions/runs/775/job/1"}]
         server.set_checks("acme/widget", SHA_A, [{"name": "clear-stale", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}, "check_suite": {"id": 7770}, "details_url": "https://github.com/acme/widget/actions/runs/777/job/1"}])
         server.add_attested_audit("acme/widget", SHA_A, lane="claude")
         cfg = _make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=True, app_slug="code-mower-app")

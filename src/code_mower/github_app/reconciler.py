@@ -121,8 +121,8 @@ _INTERNAL_HOUSEKEEPING_CHECK_RE = re.compile(
     r"^(?:(?:codex|claude|devin|cursor|gitar|gemini|antigravity|grok|hermes|muse|aider|coderabbit)-(?:clear-stale|audit-labeler)"
     r"|clear-stale(?:-on-push)?|audit-label(?:-cleanup|er)?|gate-health|code-mower-gate-health(?:\s*/\s*health)?"
     r"|antigravity-shadow(?:-audit)?|prepare shadow audit|shadow audit \(antigravity\)"
-    # code-mower-agent-pr-labeler.yml names its job "label"; unverified passing "label" checks fail closed per test_github_app housekeeping invariant, while verified non-housekeeping workflows pass.
-    r"|(?:code-mower-)?agent-pr-labeler(?:\s*/\s*label)?|code mower agent pr labeler(?:\s*/\s*label)?|label"
+    # code-mower-agent-pr-labeler.yml names its job "label" and thin gate callers name their resolver "resolve"; unverified passing checks fail closed while verified non-housekeeping workflows pass.
+    r"|(?:code-mower-)?agent-pr-labeler(?:\s*/\s*label)?|code mower agent pr labeler(?:\s*/\s*label)?|label|resolve"
     r"|(?:[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s*/\s*)?publish code mower gate status"
     r"|(?:[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s*/\s*)?reconcile code mower pr ops)$"
 )
@@ -158,7 +158,7 @@ def _is_internal_code_mower_check(
         return True
     if str(app_slug or "").strip().lower() != "github-actions":
         return False
-    if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(lowered) is None or verified_workflow_path is None:
+    if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(lowered) is None or verified_workflow_path is None or lowered == "resolve":
         return False
     wf_lower = verified_workflow_path.strip().lower()
     if _THIN_GATE_WORKFLOW_RE.fullmatch(wf_lower) is not None:
@@ -167,7 +167,7 @@ def _is_internal_code_mower_check(
         return _PR_OPS_CHECK_RE.fullmatch(lowered) is not None
     if _PR_OPS_CHECK_RE.fullmatch(lowered) is not None:
         return False
-    if _GATE_STATUS_CHECK_RE.fullmatch(lowered) is not None and "/" in lowered:
+    if _GATE_STATUS_CHECK_RE.fullmatch(lowered) is not None:
         return wf_lower in {".github/workflows/code-mower-gate.yml", ".github/workflows/code-mower-gate.yaml"}
     return _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_lower) is not None
 RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
@@ -2493,12 +2493,12 @@ class Reconciler:
         return self._dispatcher
 
     def invalidate_poll_freshness(self, repo: str, pr_number: int | None = None) -> None:
-        slug, now_ts = normalize_repo_slug(repo), self._clock()
+        slug = normalize_repo_slug(repo)
         with self._checkpoint_lock:
             keys = (f"{slug}#{pr_number}",) if pr_number is not None else tuple(k for k in self._pr_poll_freshness if k.startswith(f"{slug}#"))
             for key in keys:
                 if (prev := self._pr_poll_freshness.get(key)) is not None:
-                    self._pr_poll_freshness[key] = (prev[0], prev[1], "error", max(prev[3], now_ts))
+                    self._pr_poll_freshness[key] = (prev[0], prev[1], "error", prev[3])
 
     @property
     def trusted_audit_app_slugs(self) -> tuple[str, ...]:
@@ -2865,8 +2865,7 @@ class Reconciler:
                 app_obj = run.get("app")
                 if not isinstance(app_obj, Mapping) or str(app_obj.get("slug") or "").strip().lower() != "github-actions":
                     continue
-                chk_lower = str(run.get("name") or "").strip().lower()
-                if chk_lower != "resolve" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(chk_lower) is None:
+                if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(str(run.get("name") or "").strip().lower()) is None:
                     continue
                 rid = _extract_actions_run_id(run, slug)
                 if rid is None:
