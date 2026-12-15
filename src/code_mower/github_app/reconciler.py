@@ -1188,15 +1188,8 @@ def _has_owner_changes_requested(
 def _has_recognized_agent_builder_provenance(labels: Sequence[str]) -> bool:
     """Return True iff labels carry only recognized non-human agent builder provenance."""
     raw = [str(lbl).strip() for lbl in labels if str(lbl).strip().lower().startswith("builder:")]
-    if not raw:
-        return False
-    parsed: set[str] = set()
-    for lbl in raw:
-        norm = _normalize_audit_lane(lbl.split(":", 1)[1].strip())
-        if norm not in RECOGNIZED_BUILDER_LANES or norm == "human":
-            return False
-        parsed.add(norm)
-    return bool(parsed)
+    parsed = {_normalize_audit_lane(lbl.split(":", 1)[1].strip()) for lbl in raw}
+    return bool(raw) and all(n in RECOGNIZED_BUILDER_LANES and n != "human" for n in parsed)
 
 
 def has_exact_head_owner_gate_override(
@@ -1209,28 +1202,14 @@ def has_exact_head_owner_gate_override(
     pr_author: str | None = None,
     repo: str | None = None,
 ) -> bool:
-    """Return True iff a configured owner applied ``override_label`` strictly for exact ``head_sha``.
-
-    Preserves author separation for org/multi-owner repos and human-authored PRs, while
-    matching Actions gate personal solo-owner semantics when ``repo`` belongs to the sole
-    configured owner and the PR carries recognized non-human ``builder:<agent>`` provenance.
-    """
+    """Return True iff a configured owner applied ``override_label`` strictly for exact ``head_sha``."""
     target_sha = str(head_sha or "").strip().lower()
     target_label = str(override_label or "").strip().lower()
     author_lower = str(pr_author or "").strip().lower()
     raw_owners = frozenset(str(u).strip().lower() for u in owner_logins if str(u).strip())
     repo_owner = str(repo or "").strip().split("/", 1)[0].lower() if "/" in str(repo or "") else ""
-    allow_solo_self = (
-        len(raw_owners) == 1
-        and bool(repo_owner)
-        and next(iter(raw_owners)) == repo_owner
-        and _has_recognized_agent_builder_provenance(labels)
-    )
-    owners_lower = (
-        raw_owners
-        if allow_solo_self
-        else frozenset(u for u in raw_owners if not author_lower or u != author_lower)
-    )
+    allow_solo_self = len(raw_owners) == 1 and bool(repo_owner) and next(iter(raw_owners)) == repo_owner and _has_recognized_agent_builder_provenance(labels)
+    owners_lower = raw_owners if allow_solo_self else frozenset(u for u in raw_owners if not author_lower or u != author_lower)
     if not target_sha or not target_label or not owners_lower:
         return False
     if not any(str(lbl).strip().lower() == target_label for lbl in labels):
@@ -1531,7 +1510,10 @@ def _evaluate_metadata_gate_core(
             slug_l = str(app_slug or "").strip().lower()
             is_verified_hk_passing = False
             is_verified_non_hk = False
-            if slug_l == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None:
+            if slug_l == "github-actions" and (
+                _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None
+                or (run_id is not None and run_id in snapshot.verified_housekeeping_passing_workflows)
+            ):
                 if run_id is not None and run_id in snapshot.verified_housekeeping_passing_workflows:
                     expected_hk_suite = snapshot.verified_housekeeping_passing_workflows[run_id]
                     is_verified_hk_passing = (
@@ -2511,14 +2493,12 @@ class Reconciler:
         return self._dispatcher
 
     def invalidate_poll_freshness(self, repo: str, pr_number: int | None = None) -> None:
-        slug = normalize_repo_slug(repo)
+        slug, now_ts = normalize_repo_slug(repo), self._clock()
         with self._checkpoint_lock:
-            if pr_number is not None:
-                self._pr_poll_freshness.pop(f"{slug}#{pr_number}", None)
-            else:
-                prefix = f"{slug}#"
-                for key in [k for k in self._pr_poll_freshness if k.startswith(prefix)]:
-                    self._pr_poll_freshness.pop(key, None)
+            keys = (f"{slug}#{pr_number}",) if pr_number is not None else tuple(k for k in self._pr_poll_freshness if k.startswith(f"{slug}#"))
+            for key in keys:
+                if (prev := self._pr_poll_freshness.get(key)) is not None:
+                    self._pr_poll_freshness[key] = (prev[0], prev[1], "error", max(prev[3], now_ts))
 
     @property
     def trusted_audit_app_slugs(self) -> tuple[str, ...]:
@@ -2885,7 +2865,8 @@ class Reconciler:
                 app_obj = run.get("app")
                 if not isinstance(app_obj, Mapping) or str(app_obj.get("slug") or "").strip().lower() != "github-actions":
                     continue
-                if _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(str(run.get("name") or "").strip().lower()) is None:
+                chk_lower = str(run.get("name") or "").strip().lower()
+                if chk_lower != "resolve" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(chk_lower) is None:
                     continue
                 rid = _extract_actions_run_id(run, slug)
                 if rid is None:
