@@ -431,3 +431,24 @@ class SelfUpdateTests(unittest.TestCase):
                 with mock.patch.object(self_update.urllib.request, "urlopen", no_pypi), redirect_stdout(j_out := io.StringIO()):
                     self.assertEqual((cli.main(["self-update", *bad_args, "--json"]), json.loads(j_out.getvalue())["status"]), (1, "error"), bad_args)
             no_pypi.assert_not_called()
+
+    def test_pipx_benign_metadata_handling_and_safety_guards(self) -> None:
+        with TemporaryDirectory() as tmp:
+            pipx_home, venv_root = Path(tmp) / "pipx", Path(tmp) / "pipx/venvs/code-mower"
+            (venv_root / "bin").mkdir(parents=True); (venv_root / "bin/python").write_text("", encoding="utf-8")  # noqa: E702
+            info, env_map = self_update.InstallInfo("pipx", str(venv_root / "bin/python"), "detected pipx environment"), {"PIPX_HOME": str(pipx_home)}
+            for meta, exp_head, exp_spec in (
+                ({"backend": "uv", "main_package": {"package": "code-mower", "package_or_url": "code-mower == 1.15.0", "pip_args": ["", "  "], "include_dependencies": False, "pinned": False}, "injected_packages": {}, "venv_args": ["--without-pip", ""]}, ["pipx", "install", "--backend", "uv", "--force"], "code-mower==1.16.0"),
+                ({"main_package": {"package": "code-mower", "package_or_url": "code_mower", "pip_args": ""}, "injected_packages": {}, "venv_args": ""}, ["pipx", "install", "--force"], "code-mower==1.16.0"),
+                ({"main_package": {"package": "code-mower", "package_or_url": "code-mower [coworker] == 1.15.0", "pip_args": None}, "injected_packages": {}, "venv_args": None}, ["pipx", "install", "--force"], "code-mower[coworker]==1.16.0"),
+            ):
+                (venv_root / "pipx_metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+                cmd = self_update.build_update_command(info, "1.16.0", which=lambda n: f"/usr/bin/{n}", env=env_map)
+                self.assertEqual((cmd[: len(exp_head)], cmd[-1]), (exp_head, exp_spec))
+            for meta in (
+                {"backend": "custom", "main_package": {"package": "code-mower"}}, {"main_package": {"package": "code-mower", "pinned": True}}, {"main_package": {"package": "code-mower"}, "pinned": True},
+                {"main_package": {"package": "code-mower"}, "venv_args": ["--system-site-packages"]}, {"main_package": {"package": "code-mower"}, "venv_args": ["--without-pip", "--system-site-packages"]},
+                {"main_package": {"package": "code-mower", "package_or_url": "code-mower >= 1.14.0, < 2.0"}}, {"main_package": {"package": "code-mower", "package_or_url": "code-mower==1.15.0+local"}},
+                {"main_package": {"package": "code-mower", "package_or_url": "code-mower==1.15.0; python_version >= '3.12'"}}, {"main_package": {"package": "code-mower", "package_or_url": 123}},
+            ):
+                (venv_root / "pipx_metadata.json").write_text(json.dumps(meta), encoding="utf-8"); self.assertRaises(self_update.SelfUpdateError, self_update.build_update_command, info, "1.16.0", which=lambda n: f"/usr/bin/{n}", env=env_map)  # noqa: E702

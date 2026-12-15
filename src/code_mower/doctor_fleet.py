@@ -36,7 +36,10 @@ from .self_update import _parse_version, validate_version
 SCHEMA_VERSION, UPSTREAM_REPO = "code_mower.doctor_fleet.v1", "codemower-ai/code-mower"
 DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_API_PAGES, MAX_COMPARE_CHECKS, MAX_WORKFLOW_FILES = 5.0, 60.0, 128 * 1024, 512 * 1024, 512 * 1024, 5, 20, 25
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
-STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json")
+STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json", "src/lib/release-facts.generated.js")
+MAX_CLOSED_PR_PAGES = MAX_API_PAGES
+_JS_TRACKED_KEYS = frozenset({"CODE_MOWER_CLIENT_VERSION", "CODE_MOWER_CLIENT_RELEASE_TAG", "CODE_MOWER_CLIENT_PACKAGE_SPEC"})
+_JS_PKG_SPEC_RE = re.compile(r"^[ \t]*code[-_]mower(?:\[[ \t]*[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:[ \t]*,[ \t]*[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)*[ \t]*\])?[ \t]*==[ \t]*(\S+)[ \t]*\Z", re.IGNORECASE)
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
 _WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)['"]?uses['"]?\s*:\s*(?P<q>['"]?)(?i:codemower-ai/code-mower)/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
 _RUNTIME_REF_RE = re.compile(r"""(?m)(?:^\s*|[{,]\s*)['"]?runtime_ref['"]?\s*:\s*(?P<q>['"]?)(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
@@ -191,6 +194,56 @@ def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_err
     if len(shas_seen) > 1 and not mismatches: mismatches.append("conflicting commit SHA pins across files")  # noqa: E701
     detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": safe_pins, "mismatches": mismatches}
     return DoctorCheck(cname, STATUS_FAIL, f"version/pin drift vs v{target_ver}: {', '.join(mismatches)}", detail=detail, remediation="Run `code-mower upgrade` in this repository to align pins.") if mismatches else (DoctorCheck(cname, STATUS_WARN, f"SHA pin unverified (target commit SHA unknown): {', '.join(unverified)}", detail=detail) if unverified else DoctorCheck(cname, STATUS_PASS, f"pins match v{target_ver}", detail=detail))
+_JS_EXPORT_LINE_RE = re.compile(r"^export[ \t]+const[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*=[ \t]*(.+?)(?:[ \t]+as[ \t]+const)?[ \t]*;?\Z")
+_JS_SINGLE_STR_RE = re.compile(r"^'[^'\\\x00-\x1f]*'\Z")
+
+
+def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str, str]], str | None]:
+    rf_text = rf_text.removeprefix("\ufeff")
+    if any(ch in rf_text for ch in ("\u2028", "\u2029", "\x00")):
+        return [], "unsupported JS release-facts syntax"
+    items: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in rf_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip(" \t")
+        if not line or line.startswith("//"):
+            continue
+        m = _JS_EXPORT_LINE_RE.fullmatch(line)
+        if not m:
+            return [], "unsupported JS release-facts syntax"
+        key, raw_lit = m.group(1), m.group(2)
+        if key in seen:
+            return [], f"duplicate JS export: {key}"
+        seen.add(key)
+        if _JS_SINGLE_STR_RE.fullmatch(raw_lit):
+            val: Any = raw_lit[1:-1]
+        else:
+            try:
+                val = json.loads(raw_lit)
+            except (ValueError, RecursionError):
+                return [], f"unparsed {key} declaration"
+            if not (val is None or isinstance(val, (str, bool, int)) or (isinstance(val, float) and math.isfinite(val))):
+                return [], f"unparsed {key} declaration"
+        if key in _JS_TRACKED_KEYS:
+            if not isinstance(val, str):
+                return [], f"unparsed {key} declaration"
+            norm_val = val
+            if key == "CODE_MOWER_CLIENT_PACKAGE_SPEC":
+                norm_val = pm.group(1) if (pm := _JS_PKG_SPEC_RE.fullmatch(val)) else ""
+            items.append((f"{rf_path}:{key}", norm_val))
+    return items, None
+
+
+def _extract_release_fact_items(rf_path: str, rf_text: str) -> tuple[list[tuple[str, str]], str | None]:
+    if rf_path.lower().endswith((".js", ".mjs", ".cjs", ".ts")):
+        return _parse_js_release_facts(rf_path, rf_text)
+    rf_data = _json_or_none(rf_text)
+    if not isinstance(rf_data, Mapping):
+        return [], "invalid JSON"
+    rf_items = [(f"{rf_path}:{k}", v.strip()) for k in ("version", "latestVersion", "latest_version", "cliVersion", "publicClientVersion", "release") if isinstance(v := rf_data.get(k), str) and v.strip()] + ([(f"{rf_path}:publicClient.version", rf_pub["version"].strip())] if isinstance(rf_pub := rf_data.get("publicClient"), Mapping) and isinstance(rf_pub.get("version"), str) and rf_pub["version"].strip() else [])
+    return rf_items, None
+
+
 def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout: float) -> DoctorCheck | None:
     cname = f"fleet.repo.{repo}.web_metadata"
     pkg_text, status, err = _fetch_file(gh_api, repo, "package.json", timeout=timeout)
@@ -208,24 +261,42 @@ def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout:
     declared_rf, rf_clean = cm.get("releaseFactsPath"), (cm.get("releaseFactsPath").strip() if isinstance(cm.get("releaseFactsPath"), str) else "")
     rf_valid = bool(rf_clean) and _safe_ref(rf_clean) and not any(c in rf_clean for c in ("\\", "?", "#"))
     if declared_rf is not None and not rf_valid: drifted.append("invalid codemower.releaseFactsPath")  # noqa: E701
-    rf_found = False
+    rf_found, rf_found_path = False, None
     for rf_path in dict.fromkeys(([rf_clean] if rf_valid else []) if declared_rf is not None else RELEASE_FACTS_CANDIDATES):
         rf_text, rf_status, rf_err = _fetch_file(gh_api, repo, rf_path, timeout=timeout)
         if rf_err is not None and rf_status == 404 and declared_rf is None: continue  # noqa: E701
-        rf_found = True
-        if rf_err is not None or not isinstance(rf_data := _json_or_none(rf_text or ""), Mapping):
-            drifted.append(f"{rf_path} {'missing (HTTP 404)' if rf_status == 404 else f'unreadable ({rf_err or "invalid JSON"})'}")
+        rf_found, rf_found_path = True, rf_path
+        if rf_err is not None:
+            drifted.append(f"{rf_path} {'missing (HTTP 404)' if rf_status == 404 else f'unreadable ({rf_err})'}")
             break
-        rf_items = [(f"{rf_path}:{k}", v.strip()) for k in ("version", "latestVersion", "latest_version", "cliVersion", "publicClientVersion", "release") if isinstance(v := rf_data.get(k), str) and v.strip()] + ([(f"{rf_path}:publicClient.version", rf_pub["version"].strip())] if isinstance(rf_pub := rf_data.get("publicClient"), Mapping) and isinstance(rf_pub.get("version"), str) and rf_pub["version"].strip() else [])
-        drifted.extend([f"{rf_path} missing version field"] if not rf_items else [f"{lb} ({safe_ver(v)} != v{target_ver})" for lb, v in rf_items if (observed.__setitem__(lb, safe_ver(v)) or not (n := _norm_ver(v)) or not _vers_equal(n, target_ver))])
+        rf_items, rf_parse_err = _extract_release_fact_items(rf_path, rf_text or "")
+        if rf_parse_err is not None:
+            drifted.append(f"{rf_path} unreadable ({rf_parse_err})")
+            break
+        drifted.extend([f"{rf_path} missing version field"] if not rf_items else [f"{lb} ({safe_ver(v)} != v{target_ver})" for lb, v in rf_items if (observed.__setitem__(lb, safe_ver(v)) or (v != f"v{target_ver}" if lb.endswith(":CODE_MOWER_CLIENT_RELEASE_TAG") else (not (n := _norm_ver(v)) or not _vers_equal(n, target_ver))))])
         break
-    detail = {"repo": repo, "target_version": target_ver, "observed": observed, "drifted": drifted, "release_facts_found": rf_found}
-    return DoctorCheck(cname, STATUS_FAIL, f"web metadata drift: {', '.join(drifted)}", detail=detail, remediation="Sync package.json codemower.publicClient.version and release-facts with the latest release.") if drifted else (DoctorCheck(cname, STATUS_PASS, f"web metadata aligned at v{target_ver}", detail=detail) if rf_found else DoctorCheck(cname, STATUS_WARN, f"package.json aligned at v{target_ver}, but no release-facts.json found", detail=detail))
+    detail = {"repo": repo, "target_version": target_ver, "observed": observed, "drifted": drifted, "release_facts_found": rf_found, **({"release_facts_path": rf_found_path} if rf_found_path else {})}
+    return DoctorCheck(cname, STATUS_FAIL, f"web metadata drift: {', '.join(drifted)}", detail=detail, remediation="Sync package.json codemower.publicClient.version and release-facts with the latest release.") if drifted else (DoctorCheck(cname, STATUS_PASS, f"web metadata aligned at v{target_ver}", detail=detail) if rf_found else DoctorCheck(cname, STATUS_WARN, f"package.json aligned at v{target_ver}, but no release-facts file found", detail=detail))
 def _yaml_job_comments(text: str) -> dict[tuple[str, str], str]:
     root, lines = yaml.compose(text, Loader=yaml.BaseLoader), text.splitlines()
     mget = lambda n, k: next((v for kn, v in n.value if isinstance(kn, yaml.ScalarNode) and kn.value == k), None) if isinstance(n, yaml.MappingNode) else None  # noqa: E731
     jobs = mget(root, "jobs")
     return {(jk.value, fld): m.group(1) for jk, jv in (jobs.value if isinstance(jobs, yaml.MappingNode) else ()) if isinstance(jk, yaml.ScalarNode) for fld, nd in (("uses", mget(jv, "uses")), ("runtime_ref", mget(mget(jv, "with"), "runtime_ref"))) if isinstance(nd, yaml.ScalarNode) and nd.end_mark.line < len(lines) and (m := re.match(r"^[ \t]*#[ \t]*(\S+)", lines[nd.end_mark.line][nd.end_mark.column:]))}
+def _scan_closed_prs_for_branches(gh_api: GhApiFn, repo: str, default_branch: str, candidate_pairs: set[tuple[str, str]], *, timeout: float, max_pages: int = MAX_CLOSED_PR_PAGES) -> tuple[dict[tuple[str, str], str], int, int, bool, str | None]:
+    if not candidate_pairs: return {}, 0, 0, False, None  # noqa: E701
+    merged_commits, scanned_prs, pages_scanned, truncated = {}, 0, 0, False
+    for page in range(1, max_pages + 1):
+        batch, _, err = gh_api(f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}", timeout=timeout)
+        if err is not None or not isinstance(batch, list): return merged_commits, scanned_prs, pages_scanned, False, err or "unexpected API payload shape"  # noqa: E701
+        pages_scanned, scanned_prs = pages_scanned + 1, scanned_prs + len(batch)
+        for pr in batch:
+            if isinstance(pr, Mapping) and pr.get("merged_at") and isinstance(head := pr.get("head"), Mapping) and isinstance(base := pr.get("base"), Mapping) and str(base.get("ref") or "") == default_branch and isinstance(hrepo := head.get("repo"), Mapping) and str(hrepo.get("full_name") or "").lower() == repo.lower() and (href := str(head.get("ref") or "")) and _SHA40_RE.fullmatch(hsha := str(head.get("sha") or "").lower()) and _SHA40_RE.fullmatch(msha := str(pr.get("merge_commit_sha") or "").lower()):
+                merged_commits.setdefault((href, hsha), msha)
+        if candidate_pairs.issubset(merged_commits) or len(batch) < 100: break  # noqa: E701
+        if page == max_pages: truncated = True  # noqa: E701
+    return merged_commits, scanned_prs, pages_scanned, truncated, None
+
+
 def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_merged_branches: bool, timeout: float, gh_host: str, gh_api: GhApiFn, prune_branch: PruneBranchFn) -> dict[str, Any]:
     checks: list[DoctorCheck] = []
     def _add(suffix: str, st: str, msg: str, **kw: Any) -> None:
@@ -302,14 +373,17 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
         pr_nums = ", ".join(f"#{p['number']}" for p in open_items[:5] if p.get("number") is not None)
         _add("open_prs", STATUS_WARN if open_items else STATUS_PASS, (f"{len(open_items)} open PR(s): {pr_nums}" + ("..." if len(open_items) > 5 else "")) if open_items else "0 open PRs", detail={"repo": repo, "count": len(open_items), "truncated": open_trunc, "pull_requests": open_items})
     branches, br_trunc, br_err = _gh_paginated(gh_api, f"repos/{repo}/branches", timeout=timeout)
-    closed_prs, closed_trunc, closed_err = _gh_paginated(gh_api, f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc", timeout=timeout, max_pages=1)
     if br_err is not None or branches is None or open_err is not None:
         _add("orphan_branches", STATUS_FAIL, f"cannot inspect branches safely: {br_err or open_err}", detail={"repo": repo})
     else:
-        merged_commits = {(href, hsha): msha for pr in ((closed_prs or []) if closed_err is None else []) if isinstance(pr, Mapping) and pr.get("merged_at") and isinstance(head := pr.get("head"), Mapping) and isinstance(base := pr.get("base"), Mapping) and str(base.get("ref") or "") == default_branch and isinstance(hrepo := head.get("repo"), Mapping) and str(hrepo.get("full_name") or "").lower() == repo.lower() and (href := str(head.get("ref") or "")) and _SHA40_RE.fullmatch(hsha := str(head.get("sha") or "").lower()) and _SHA40_RE.fullmatch(msha := str(pr.get("merge_commit_sha") or "").lower())}
+        candidates = [
+            (name, sha)
+            for name, sha in sorted(((str(b.get("name") or ""), str((b.get("commit") or {}).get("sha") or "").lower() if isinstance(b.get("commit"), Mapping) else "") for b in branches if isinstance(b, Mapping) and not bool(b.get("protected"))), key=lambda pair: pair[0])
+            if _safe_ref(name) and name != default_branch and name not in open_refs and _SHA40_RE.fullmatch(sha)
+        ]
+        merged_commits, closed_prs_scanned, closed_pages_scanned, closed_trunc, closed_err = _scan_closed_prs_for_branches(gh_api, repo, default_branch, set(candidates), timeout=timeout)
         confirmed, squash_only, cmp_calls, cmp_errors, cmp_skipped, unconfirmed = [], [], 0, 0, 0, 0
-        for name, sha in sorted(((str(b.get("name") or ""), str((b.get("commit") or {}).get("sha") or "").lower() if isinstance(b.get("commit"), Mapping) else "") for b in branches if isinstance(b, Mapping) and not bool(b.get("protected"))), key=lambda pair: pair[0]):
-            if not _safe_ref(name) or name == default_branch or name in open_refs or not _SHA40_RE.fullmatch(sha): continue  # noqa: E701
+        for name, sha in candidates:
             if (msha := merged_commits.get((name, sha))) is None: unconfirmed += 1; continue  # noqa: E701, E702
             if cmp_calls >= MAX_COMPARE_CHECKS or not _safe_ref(default_branch): cmp_skipped += 1; continue  # noqa: E701, E702
             cmp_calls += 1
@@ -322,9 +396,10 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                 mcd, _, mce = gh_api(f"repos/{repo}/compare/{url_parse.quote(default_branch, safe='/')}...{msha}", timeout=timeout)
                 if mce is not None or not isinstance(mcd, Mapping): cmp_errors += 1  # noqa: E701
                 elif mcd.get("status") in {"behind", "identical"} and mcd.get("ahead_by") == 0: squash_only.append(name)  # noqa: E701
-        incomplete, conf_names = [*([f"closed PR lookup failed ({closed_err})"] if closed_err else []), *(["branch list truncated"] if br_trunc else []), *([f"{cmp_errors} compare call(s) failed"] if cmp_errors else []), *([f"{cmp_skipped} branch(es) exceeded compare cap"] if cmp_skipped else []), *(["closed PR history truncated"] if (closed_trunc and unconfirmed > 0) else [])], [n for n, _ in confirmed]
-        if prune_merged_branches and confirmed and open_trunc:
-            _add("orphan_branches", STATUS_FAIL, "refusing to prune branches because open PR list was truncated", detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only})
+        incomplete, conf_names = [*([f"closed PR lookup failed ({closed_err})"] if closed_err else []), *(["branch list truncated"] if br_trunc else []), *([f"{cmp_errors} compare call(s) failed"] if cmp_errors else []), *([f"{cmp_skipped} branch(es) exceeded compare cap"] if cmp_skipped else []), *([f"closed PR scan capped at {closed_prs_scanned} PR(s) across {closed_pages_scanned} page(s); {unconfirmed} candidate branch(es) unmatched"] if (closed_trunc and unconfirmed > 0) else [])], [n for n, _ in confirmed]
+        scan_meta = {"candidate_branches": len(candidates), "closed_prs_scanned": closed_prs_scanned, "closed_pr_pages_scanned": closed_pages_scanned, "closed_pr_history_truncated": closed_trunc, "unconfirmed_branches": unconfirmed}
+        if prune_merged_branches and confirmed and (open_trunc or closed_err):
+            _add("orphan_branches", STATUS_FAIL, "refusing to prune branches because open PR list was truncated" if open_trunc else f"refusing to prune branches because closed PR lookup failed ({closed_err})", detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "incomplete": incomplete, **scan_meta})
         elif prune_merged_branches and confirmed:
             pruned, prune_errors, eff_host = [], {}, (clone_host or gh_host)
             for bname, exp_sha in confirmed:
@@ -345,11 +420,14 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                             (oh, _, ohe), (ob, _, obe), (live_cmp, _, lc_err) = gh_api(f"repos/{repo}/pulls?state=open&head={q_h}&per_page=1", timeout=timeout), gh_api(f"repos/{repo}/pulls?state=open&base={q_b}&per_page=1", timeout=timeout), gh_api(f"repos/{repo}/compare/{url_parse.quote(live_def, safe='/')}...{exp_sha}", timeout=timeout)
                             err_msg = (ohe or obe or lc_err or "live prune safety recheck failed") if (ohe is not None or obe is not None or lc_err is not None or not isinstance(oh, list) or not isinstance(ob, list) or not isinstance(live_cmp, Mapping)) else ("commit no longer contained in protected default branch" if (live_cmp.get("status") not in {"behind", "identical"} or live_cmp.get("ahead_by") != 0) else ("branch referenced by open PR" if (oh or ob) else prune_branch(repo, bname, exp_sha, timeout, eff_host)))
                 (prune_errors.__setitem__(bname, err_msg) if err_msg else pruned.append(bname))
-            _add("orphan_branches", STATUS_FAIL if (prune_errors or closed_err or cmp_errors) else (STATUS_WARN if (incomplete or squash_only) else STATUS_PASS), f"pruned {len(pruned)} merged branch(es); {len(prune_errors)} failed" if prune_errors else f"pruned {len(pruned)} confirmed already-merged branch(es)" + (f" ({len(squash_only)} squash-merged retained for manual review)" if squash_only else ""), detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": pruned, "prune_errors": prune_errors, "incomplete": incomplete})
+            prune_notes = [*([f"{len(squash_only)} squash-merged retained for manual review"] if squash_only else []), *incomplete]
+            prune_msg = (f"pruned {len(pruned)} merged branch(es); {len(prune_errors)} failed" if prune_errors else f"pruned {len(pruned)} confirmed already-merged branch(es)") + (f" ({'; '.join(prune_notes)})" if prune_notes else "")
+            _add("orphan_branches", STATUS_FAIL if (prune_errors or closed_err or cmp_errors) else (STATUS_WARN if (incomplete or squash_only) else STATUS_PASS), prune_msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": pruned, "prune_errors": prune_errors, "incomplete": incomplete, **scan_meta})
         else:
             st, found = (STATUS_FAIL if (closed_err or cmp_errors) else (STATUS_WARN if (confirmed or squash_only or incomplete) else STATUS_PASS)), (conf_names + squash_only)
-            msg = f"{len(found)} merged orphan branch(es): {', '.join(found[:5])}" if found else (f"incomplete branch scan: {', '.join(incomplete)}" if incomplete else "no confirmed already-merged orphan branches")
-            _add("orphan_branches", st, msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": [], "incomplete": incomplete}, remediation="Rerun with --prune-merged-branches to delete ancestor-verified merged branches." if confirmed else None)
+            found_summary = f"{len(found)} merged orphan branch(es): {', '.join(found[:5])}" + ("..." if len(found) > 5 else "")
+            msg = (f"{found_summary} ({'; '.join(incomplete)})" if incomplete else found_summary) if found else (f"0 confirmed merged orphan branches; scan incomplete: {'; '.join(incomplete)}" if incomplete else "no confirmed already-merged orphan branches")
+            _add("orphan_branches", st, msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": [], "incomplete": incomplete, **scan_meta}, remediation="Rerun with --prune-merged-branches to delete ancestor-verified merged branches." if confirmed else None)
     return {"repo": repo, "checks": checks, "vars": repo_vars, "vars_error": vars_err}
 def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *, timeout: float) -> DoctorCheck:
     cname, qbr = f"fleet.repo.{repo}.branch_protection", url_parse.quote(default_branch, safe="")
