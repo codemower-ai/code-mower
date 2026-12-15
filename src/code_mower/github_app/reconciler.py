@@ -2978,10 +2978,10 @@ class Reconciler:
                     if not commit_pulls_cache:
                         http_lookups += int(can_pull := self._has_housekeeping_lookup_headroom(http_lookups, initial_remaining=initial_remaining))
                         commit_pulls_cache.append(policy_parity._safe_api(self._client.list_pulls_for_commit, slug, head_sha) if can_pull else None)
-                    if not hk_timeline_cache:
-                        http_lookups += int(can_tl := bool(commit_pulls_cache[0]) and self._has_housekeeping_lookup_headroom(http_lookups, initial_remaining=initial_remaining))
+                    if commit_pulls_cache[0] and not hk_timeline_cache:
+                        http_lookups += int(can_tl := self._has_housekeeping_lookup_headroom(http_lookups, initial_remaining=initial_remaining))
                         hk_timeline_cache.append(policy_parity._safe_api(self._client.list_issue_timeline, slug, pr_number) if can_tl else None)
-                    hk_bc = "__unknown__" if hk_timeline_cache[0] is None else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])
+                    hk_bc = "__unknown__" if (not hk_timeline_cache or hk_timeline_cache[0] is None) else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])
                     ep = commit_pulls_cache[0]
                     source_ok = isinstance(ep, list) and len(ep) == 1 and _prt_base_ok(ep[0]) and ep[0].get("number") == pr_number and isinstance(ep[0].get("head"), Mapping) and str(ep[0]["head"].get("sha") or "").strip().lower() == head_sha and policy_parity._after_base_change({"created_at": str(wf.get("created_at") or "")}, hk_bc)
                 else:
@@ -3020,11 +3020,11 @@ class Reconciler:
                 hist_lookups[0] += int(can_pull)
                 hist_commit_pulls[target_sha] = policy_parity._safe_api(self._client.list_pulls_for_commit, slug, target_sha) if can_pull else None
             cp = hist_commit_pulls.get(target_sha) if is_empty_prt else None
-            if is_empty_prt and not hk_timeline_cache:
-                can_tl = bool(cp) and self._has_housekeeping_lookup_headroom(hist_lookups[0], initial_remaining=None)
+            if is_empty_prt and cp and not hk_timeline_cache:
+                can_tl = self._has_housekeeping_lookup_headroom(hist_lookups[0], initial_remaining=None)
                 hist_lookups[0] += int(can_tl)
                 hk_timeline_cache.append(policy_parity._safe_api(self._client.list_issue_timeline, slug, pr_number) if can_tl else None)
-            hk_bc = ("__unknown__" if hk_timeline_cache[0] is None else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])) if is_empty_prt else ""
+            hk_bc = ("__unknown__" if (not hk_timeline_cache or hk_timeline_cache[0] is None) else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])) if is_empty_prt else ""
             return policy_parity.classify_housekeeping_workflow(wf, slug=slug, repo_id=repo_id, pr_number=pr_number, target_sha=target_sha, default_branch=default_branch, base_branch=base_branch, run_suite_id=sid if type(sid) is int and sid > 0 else None, touched_paths=touched, hk_wf_re=_INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref=pr_head_ref if pr_head_repo_ok else "", commit_pulls=cp, latest_base_change_at=hk_bc)
 
         pr_author = str((pr_payload.get("user") or {}).get("login") or "")
