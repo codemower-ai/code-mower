@@ -40,13 +40,16 @@ boundaries.
       default-branch workflow jobs, preserving CI `app_id` bindings and
       excluding Code Mower internal jobs) or explicit configured
       `required_checks`.
-    - Stage 2 (`auto` once `code-mower/gate` passes on the newest PR head with
-      no conflicting or truncated gate writers, or explicit `gate` to promote
-      `code-mower/gate` immediately without the passing-PR probe):
-      non-destructively PATCHes `required_status_checks` to add or rebind
-      `code-mower/gate` with validated `app_id` (`-1` Any source or explicit
-      `--gate-app-id`, never `15368`), refreshing classic protection and
-      rejecting conflicting active repository rulesets before mutation.
+    - Stage 2 (`auto` or `gate`): when adding `code-mower/gate` to
+      `required_status_checks`, `auto` first verifies that `code-mower/gate`
+      has passed on the newest PR head with no conflicting or truncated gate
+      writers (whereas explicit `gate` adds `code-mower/gate` immediately
+      without that passing-PR probe); when `code-mower/gate` is already
+      required with a mismatched or `app_id=15368` publisher binding, either
+      stage rebinds it directly to the requested target (`-1` Any source unless
+      `--gate-app-id` is supplied). Both paths non-destructively PATCH
+      `required_status_checks`, refresh classic protection, and reject
+      conflicting active repository rulesets before mutation.
   - Adds `fleet.repo.<repo>.branch_protection` visibility to
     `code-mower doctor --fleet` across classic protection and repository
     rulesets for unprotected branches, force-push-enabled branches, and
@@ -111,10 +114,15 @@ code-mower --version
 code-mower agent sync-rules
 ```
 
-Users upgrading from `v1.8.0` or earlier should upgrade one stable tool
+Users upgrading from `v1.8.0` or earlier — as well as `v1.9.0`–`v1.15.0` `pipx`
+installs where the older `code-mower self-update` refuses benign
+`pipx_metadata.json` (`--without-pip`, `pip_args`/`venv_args`, or `uv`
+backends, fixed in `v1.16.0` by `#1325`) — should upgrade one stable tool
 environment to `v1.16.0` after publication using the exact pinned reinstall
 command for the installer that owns `code-mower` (matching
-[Upgrade An Existing Repository](upgrade-existing-repo.md)):
+[Upgrade An Existing Repository](upgrade-existing-repo.md); pass
+`--backend uv` to `pipx install` if your existing `pipx` venv uses the `uv`
+backend — future upgrades from `v1.16.0+` preserve the backend automatically):
 
 - **uv tool:** `uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==1.16.0`
 - **pipx:** `PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==1.16.0`
