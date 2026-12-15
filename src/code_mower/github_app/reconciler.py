@@ -2848,8 +2848,7 @@ class Reconciler:
         commit_pulls_cache: list[Sequence[Mapping[str, Any]] | None] = []
         hk_timeline_cache: list[Sequence[Mapping[str, Any]] | None] = []
         if self._client.actions_read_enabled and repo_id is not None:
-            hk_run_ids: list[int] = []
-            seen_hk_ids: set[int] = set()
+            hk_run_priority: dict[int, int] = {}
             for run in check_runs:
                 run_sha = str(run.get("head_sha") or "").strip().lower()
                 if run_sha and run_sha != head_sha:
@@ -2869,11 +2868,20 @@ class Reconciler:
                 is_passing = run_st == "completed" and run_conc in PASSING_CHECK_CONCLUSIONS
                 if not is_passing and (type(raw_run_suite) is not int or raw_run_suite <= 0):
                     continue
-                if rid not in seen_hk_ids:
-                    seen_hk_ids.add(rid)
-                    hk_run_ids.append(rid)
-            # Check newest workflow runs first so older deleted/404 runs cannot starve live ones.
-            hk_run_ids.sort(reverse=True)
+                prio = (
+                    2
+                    if is_passing
+                    else (
+                        0
+                        if run_st == "completed" and run_conc in FAILING_CHECK_CONCLUSIONS
+                        else 1
+                    )
+                )
+                if rid not in hk_run_priority or prio < hk_run_priority[rid]:
+                    hk_run_priority[rid] = prio
+            # Prioritize failing/cancelled, then pending, then passing runs (newest-first per tier)
+            # so >5 newer passing runs cannot starve verification of older non-passing runs.
+            hk_run_ids = sorted(hk_run_priority, key=lambda rid: (hk_run_priority[rid], -rid))
             resolved_lookups = 0
             http_lookups = 0
             now_wf_ts = self._clock()

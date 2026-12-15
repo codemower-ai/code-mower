@@ -9383,6 +9383,74 @@ class CliServerAndPackagingTests(unittest.TestCase):
         server.timelines[("acme/widget", 880)] = [{"event": "committed", "sha": SHA_A}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "repo-owner"}}]
         self.assertEqual((rec.reconcile_pr("acme/widget", 880).verdict.state, rec.reconcile_pr("acme/widget", 880).verdict.reasons), ("success", ("gate_passed",)))
 
+    def test_housekeeping_lookup_prioritizes_non_passing_runs_over_newer_passing_runs(self) -> None:
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
+        server.set_pr("acme/widget", 881, head_sha=SHA_A, labels=("builder:codex",))
+        server.files[("acme/widget", 881)] = [{"filename": "src/app.py", "status": "modified", "additions": 2, "deletions": 1}]
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
+
+        def _wf(rid: int, path: str, *, event: str = "pull_request_target", suite: int | None = None) -> dict[str, Any]:
+            return {
+                "id": rid, "path": path, "event": event,
+                "head_branch": "feat/pr-881", "head_sha": SHA_A, "check_suite_id": suite if suite is not None else rid * 10,
+                "repository": {"id": 101, "full_name": "acme/widget"},
+                "head_repository": {"id": 101, "full_name": "acme/widget"},
+                "pull_requests": [{"number": 881, "base": {"ref": "main", "repo": {"id": 101}}, "head": {"ref": "feat/pr-881", "sha": SHA_A}}],
+            }
+
+        def _chk(name: str, rid: int, *, status: str = "completed", conclusion: str | None = "success", suite: int | None = None, job: int = 1) -> dict[str, Any]:
+            return {
+                "name": name, "status": status, "conclusion": conclusion,
+                "app": {"slug": "github-actions"}, "check_suite": {"id": suite if suite is not None else rid * 10},
+                "details_url": f"https://github.com/acme/widget/actions/runs/{rid}/job/{job}",
+            }
+
+        for rid in range(2001, 2007):
+            server.workflow_runs[("acme/widget", rid)] = _wf(rid, ".github/workflows/code-mower-gate.yml")
+        server.workflow_runs[("acme/widget", 1999)] = _wf(1999, ".github/workflows/code-mower-gate.yml")
+        server.workflow_runs[("acme/widget", 1998)] = _wf(1998, ".github/workflows/code-mower-agent-pr-labeler.yml")
+        server.workflow_runs[("acme/widget", 1997)] = _wf(1997, ".github/workflows/codex-clear-stale.yml")
+        newer_passing = [_chk("publish Code Mower gate status", rid) for rid in range(2001, 2007)]
+        server.set_checks("acme/widget", SHA_A, [
+            {"name": "build", "status": "completed", "conclusion": "success"},
+            *newer_passing,
+            _chk("publish Code Mower gate status", 1999, conclusion="cancelled"),
+            # Passing job listed before failing job on the same run ID must still prioritize run 1998.
+            _chk("label", 1998, conclusion="success", job=1),
+            _chk("label", 1998, conclusion="failure", job=2),
+            _chk("clear-stale", 1997, status="in_progress", conclusion=None),
+        ])
+
+        cfg = _make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=True, app_slug="code-mower-app")
+        prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
+        rec = Reconciler(GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep), clock=server.clock)
+        res = rec.reconcile_pr("acme/widget", 881)
+        self.assertEqual((res.verdict.state, res.verdict.reasons), ("success", ("gate_passed",)))
+        self.assertEqual(len(rec._workflow_meta_cache), 5)
+        for expected_rid in (1999, 1998, 1997, 2006, 2005):
+            self.assertIn(("acme/widget", expected_rid), rec._workflow_meta_cache)
+        self.assertNotIn(("acme/widget", 2001), rec._workflow_meta_cache)
+
+        # Failing/cancelled housekeeping runs are also prioritized ahead of >4 newer pending runs.
+        rec_prio = Reconciler(GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep), clock=server.clock)
+        newer_pending = [_chk("publish Code Mower gate status", rid, status="in_progress", conclusion=None) for rid in range(2002, 2007)]
+        server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, *newer_pending, _chk("publish Code Mower gate status", 1999, conclusion="cancelled")])
+        self.assertEqual(rec_prio.reconcile_pr("acme/widget", 881).verdict.reasons, ("ci_pending",))
+        self.assertIn(("acme/widget", 1999), rec_prio._workflow_meta_cache)
+        self.assertNotIn(("acme/widget", 2002), rec_prio._workflow_meta_cache)
+
+        # Untrusted/non-housekeeping failures must still fail closed even when prioritized ahead of newer passing runs.
+        server.workflow_runs[("acme/widget", 1996)] = _wf(1996, ".github/workflows/ci.yml")
+        server.workflow_runs[("acme/widget", 1995)] = _wf(1995, ".github/workflows/codex-clear-stale.yml", event="push")
+        for bad_chk in (
+            _chk("label", 1996, conclusion="failure"),
+            _chk("clear-stale", 1995, conclusion="failure"),
+            _chk("publish Code Mower gate status", 1999, conclusion="cancelled", suite=999999),
+        ):
+            rec_bad = Reconciler(GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep), clock=server.clock)
+            server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, *newer_passing, bad_chk])
+            self.assertEqual(rec_bad.reconcile_pr("acme/widget", 881).verdict.reasons, ("ci_failed",))
+
 
 if __name__ == "__main__":
     unittest.main()
