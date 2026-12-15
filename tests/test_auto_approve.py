@@ -36,6 +36,7 @@ class AutoApproveTests(unittest.TestCase):
         self.assertEqual((default.enabled, default.allowed_path_prefixes, default.max_diff_bytes, default.max_changed_files, default.min_recall, default.max_fpr, default.max_calibration_age_days, default.require_ci_pass, default.forbid_test_deletions), (False, (), 20_000, 8, 0.80, 0.10, 30, True, True))
         self.assertEqual(default.to_dict()["enabled"], False)
         parsed = aa.parse_auto_approve_policy({"enabled": True, "allowed_path_prefixes": ["docs/", "docs/", "README.md"], "max_diff_bytes": "5000", "max_changed_files": "4", "min_recall": "0.8000004", "max_fpr": "0.0", "max_calibration_age_days": "14", "pinned_models": {"claude_audit": "claude-sonnet-4"}, "pinned_harness_version": "1.17.0"}, protected_paths=("docs/secret/",))
+        self.assertEqual(aa.parse_auto_approve_policy(parsed.to_dict()), parsed)
         self.assertEqual((parsed.allowed_path_prefixes, parsed.max_diff_bytes, parsed.max_changed_files, parsed.min_recall, parsed.max_fpr, parsed.max_calibration_age_days, dict(parsed.pinned_models), parsed.protected_paths), (("docs/", "README.md"), 5000, 4, 0.8000004, 0.0, 14, {"claude": "claude-sonnet-4"}, ("docs/secret/",)))
         for bad in (
             "not-a-map", {"unknown": True}, {"enabled": "true"}, {"require_ci_pass": False}, {"forbid_test_deletions": False},
@@ -126,7 +127,7 @@ class AutoApproveTests(unittest.TestCase):
         self.assertIn("calibration_stale", _eval(now=datetime(2026, 6, 15, 12, 0, 0)).demotion_reasons)
         self.assertIn("calibration_recall_below_bar", _eval(scorecard=_calibrated_scorecard(miss_defects={"codex": 2})).demotion_reasons)
         self.assertIn("calibration_fpr_above_bar", _eval(scorecard=_calibrated_scorecard(fp_controls={"codex": 1})).demotion_reasons)
-        for mutate, expected in ((lambda r: r.update({"true_positives": 0, "false_negatives": 6, "recall": 1.0}), "invalid_calibration_scorecard"), (lambda r: r.update({"precision": True}), "invalid_calibration_scorecard"), (lambda r: r.update({"recall": 10**400}), "calibration_recall_below_bar"), (lambda r: r.update({"recall": 0.7999996}), "calibration_recall_below_bar"), (lambda r: r.update({"clean_control_fpr": 0.1000004}), "calibration_fpr_above_bar")):
+        for mutate, expected in ((lambda r: r.update({"true_positives": 0, "false_negatives": 6, "recall": 1.0}), "invalid_calibration_scorecard"), (lambda r: r.update({"precision": True}), "invalid_calibration_scorecard"), (lambda r: r.update({"recall": 10**400}), "calibration_recall_below_bar"), (lambda r: r.update({"recall": 0.7999996}), "calibration_recall_below_bar"), (lambda r: r.update({"clean_control_fpr": 0.1000004}), "calibration_fpr_above_bar"), (lambda r: r.update({"false_positives": 1, "blocking_false_positives": 1, "precision": cb._ratio(6, 7), "clean_control_fpr": 0.0}), "calibration_fpr_above_bar"), (lambda r: r.update({"clean_control_false_positives": 1, "clean_control_fpr": 0.0}), "invalid_calibration_scorecard")):
             sc_m = _calibrated_scorecard().to_dict()
             mutate(next(r for r in sc_m["vendors"] if r["vendor_id"] == "codex"))
             self.assertIn(expected, _eval(scorecard=sc_m).demotion_reasons)

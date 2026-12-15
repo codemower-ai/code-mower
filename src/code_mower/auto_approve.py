@@ -19,8 +19,8 @@ PERMANENTLY_HUMAN_MANDATORY_PATHS: tuple[str, ...] = tuple(dict.fromkeys((
     ".github/", "migration/", "gate/", "src/code_mower/", "tools/",
 )))
 ALLOWED_POLICY_KEYS: frozenset[str] = frozenset({
-    "enabled", "allowed_path_prefixes", "max_diff_bytes", "max_changed_files", "min_recall",
-    "max_fpr", "max_calibration_age_days", "require_ci_pass", "forbid_test_deletions", "pinned_models", "pinned_harness_version",
+    "enabled", "allowed_path_prefixes", "max_diff_bytes", "max_changed_files", "min_recall", "max_fpr",
+    "max_calibration_age_days", "require_ci_pass", "forbid_test_deletions", "pinned_models", "pinned_harness_version", "protected_paths",
 })
 _ALLOWED_PEER_KEYS: frozenset[str] = frozenset({"lane", "vendor_id", "verdict", "p0", "p1", "p2", "p3", "model", "harness_version"})
 _DEMOTION_CODES: frozenset[str] = frozenset({
@@ -127,13 +127,15 @@ def parse_auto_approve_policy(raw_mapping: Mapping[str, Any] | None, *, protecte
         raise ValueError("auto_approve policy must be a mapping")
     if unknown := sorted(str(k) for k in raw_mapping if k not in ALLOWED_POLICY_KEYS):
         raise ValueError(f"auto_approve contains unsupported keys: {', '.join(unknown)}")
+    raw_prot = _parse_extra_protected(raw_mapping.get("protected_paths", ()))
+    merged_prot = tuple(dict.fromkeys((*extra_prot, *raw_prot)))
     return AutoApprovePolicy(
         enabled=raw_mapping.get("enabled", False), allowed_path_prefixes=raw_mapping.get("allowed_path_prefixes", ()),
         **{k: _parse_int(raw_mapping.get(k, df), k, lo=1, hi=hi, allow_str=True) for k, df, hi in _INT_BOUNDS},
         min_recall=_parse_ratio(raw_mapping.get("min_recall", DEFAULT_MIN_RECALL), "min_recall", allow_zero=False, allow_str=True),
         max_fpr=_parse_ratio(raw_mapping.get("max_fpr", DEFAULT_MAX_FPR), "max_fpr", allow_zero=True, allow_str=True),
         require_ci_pass=raw_mapping.get("require_ci_pass", True), forbid_test_deletions=raw_mapping.get("forbid_test_deletions", True),
-        pinned_models=raw_mapping.get("pinned_models", {}), pinned_harness_version=raw_mapping.get("pinned_harness_version", ""), protected_paths=extra_prot,
+        pinned_models=raw_mapping.get("pinned_models", {}), pinned_harness_version=raw_mapping.get("pinned_harness_version", ""), protected_paths=merged_prot,
     )
 
 @dataclass(frozen=True)
@@ -258,15 +260,20 @@ def _eval_scorecard(policy: AutoApprovePolicy, scorecard: Any, repo: str | None,
         tp, fn, fp, bfp = (v_row.get(k) for k in ("true_positives", "false_negatives", "false_positives", "blocking_false_positives"))
         rec, fpr = _opt(_parse_ratio, v_row.get("recall"), "recall", allow_zero=True), _opt(_parse_ratio, v_row.get("clean_control_fpr"), "clean_control_fpr", allow_zero=True)
         counts_ok = all(type(x) is int and 0 <= x <= cb.MAX_LINE for x in (tp, fn, fp, bfp)) and tp + fn == def_tot and bfp <= fp and ("precision" not in v_row or (type(v_row["precision"]) is not bool and v_row["precision"] == cb._ratio(tp, tp + fp)))
-        ctrl_fp = round(fpr * ctrl_tot) if fpr is not None else -1
-        ratios_ok = counts_ok and rec is not None and fpr is not None and rec == cb._ratio(tp, def_tot) and 0 <= ctrl_fp <= ctrl_tot and fpr == cb._ratio(ctrl_fp, ctrl_tot)
+        has_ccfp = "clean_control_false_positives" in v_row
+        raw_ccfp = v_row.get("clean_control_false_positives") if has_ccfp else None
+        ccfp_ok = (not has_ccfp) or (type(raw_ccfp) is int and 0 <= raw_ccfp <= ctrl_tot)
+        ctrl_fp = raw_ccfp if (has_ccfp and ccfp_ok) else (round(fpr * ctrl_tot) if fpr is not None else -1)
+        eff_ctrl_fp = ctrl_fp if has_ccfp else max(ctrl_fp, min(ctrl_tot, bfp) if counts_ok else ctrl_tot)
+        d_max_fpr = None if "max_clean_control_fpr" not in drift else _opt(_parse_ratio, drift.get("max_clean_control_fpr"), "drift.max_clean_control_fpr", allow_zero=True)
+        ratios_ok = counts_ok and ccfp_ok and rec is not None and fpr is not None and rec == cb._ratio(tp, def_tot) and 0 <= ctrl_fp <= ctrl_tot and fpr == cb._ratio(ctrl_fp, ctrl_tot) and ("max_clean_control_fpr" not in drift or (d_max_fpr is not None and (fpr <= d_max_fpr or d_row["drift_detected"])))
         for cond, code in (
             (any(type(v_row.get(k)) is not int for k in ("cases_evaluated", "defective_cases", "total_seeded_defects", "clean_control_cases")) or v_row["cases_evaluated"] != cases_tot or v_row["defective_cases"] != def_cases_tot or v_row["total_seeded_defects"] != def_tot or v_row["clean_control_cases"] != ctrl_tot, "calibration_drift_detected"),
             (not ratios_ok, "invalid_calibration_scorecard"),
             (d_row.get("invalidated") is True or d_status == "invalidated" or (d_reasons is not None and any(isinstance(r, str) and r in _INVALIDATION_REASONS for r in d_reasons)), "uncalibrated_model_or_harness"),
             (d_row.get("drift_detected") is not False or (d_status != "invalidated" and (d_status != "calibrated" or d_row.get("invalidated") is not False or d_reasons is None or bool(d_reasons))), "calibration_drift_detected"),
             (rec is None or rec < policy.min_recall or (counts_ok and (tp / def_tot) < policy.min_recall), "calibration_recall_below_bar"),
-            (fpr is None or fpr > policy.max_fpr or (ratios_ok and (ctrl_fp / ctrl_tot) > policy.max_fpr), "calibration_fpr_above_bar"),
+            (fpr is None or fpr > policy.max_fpr or (ratios_ok and (eff_ctrl_fp / ctrl_tot) > policy.max_fpr), "calibration_fpr_above_bar"),
             (not sc_m or not sc_h or (am is not None and vm is not None and am != vm) or (act_h is not None and vh is not None and act_h != vh) or rm != sc_m or rh != sc_h or (policy.pinned_models and policy.pinned_models.get(lane) != rm) or (policy.pinned_harness_version and policy.pinned_harness_version != rh), "uncalibrated_model_or_harness"),
         ):
             if cond: add(code)  # noqa: E701
