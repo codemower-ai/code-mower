@@ -2839,6 +2839,10 @@ class Reconciler:
         verified_housekeeping_passing_workflows: dict[int, int | None] = {}
         verified_non_housekeeping_workflows: dict[int, int | None] = {}
         base_branch = str(base_obj.get("ref") or "").strip()
+        pr_head_ref = str(head_obj.get("ref") or "").strip()
+        pr_head_repo = head_obj.get("repo")
+        pr_head_repo_ok = not isinstance(pr_head_repo, Mapping) or pr_head_repo.get("id") == repo_id
+        commit_pulls_cache: list[Sequence[Mapping[str, Any]] | None] = []
         if self._client.actions_read_enabled and repo_id is not None:
             hk_run_ids: list[int] = []
             seen_hk_ids: set[int] = set()
@@ -2962,17 +2966,32 @@ class Reconciler:
                         and br.get("id") == repo_id
                     )
 
-                source_ok = isinstance(wf_prs, list) and (
-                    (wf_event == "pull_request_target" and not wf_prs)
-                    or (
-                        bool(wf_prs)
-                        and all(_prt_base_ok(entry) for entry in wf_prs)
-                        and any(
-                            entry.get("number") == pr_number
-                            and isinstance(entry.get("head"), Mapping)
-                            and str(entry["head"].get("sha") or "").strip().lower() == head_sha
-                            for entry in wf_prs
-                        )
+                wf_head_branch = str(wf.get("head_branch") or "").strip()
+                wf_head_repo = wf.get("head_repository")
+                empty_prt_meta_ok = (
+                    wf_event == "pull_request_target"
+                    and isinstance(wf_prs, list)
+                    and not wf_prs
+                    and pr_head_repo_ok
+                    and bool(pr_head_ref)
+                    and wf_head_branch == pr_head_ref
+                    and isinstance(wf_head_repo, Mapping)
+                    and wf_head_repo.get("id") == repo_id
+                )
+                if empty_prt_meta_ok and not commit_pulls_cache:
+                    commit_pulls_cache.append(
+                        policy_parity._safe_api(self._client.list_pulls_for_commit, slug, head_sha)
+                    )
+                effective_prs = commit_pulls_cache[0] if empty_prt_meta_ok else wf_prs
+                source_ok = (
+                    isinstance(effective_prs, list)
+                    and bool(effective_prs)
+                    and all(_prt_base_ok(entry) for entry in effective_prs)
+                    and any(
+                        entry.get("number") == pr_number
+                        and isinstance(entry.get("head"), Mapping)
+                        and str(entry["head"].get("sha") or "").strip().lower() == head_sha
+                        for entry in effective_prs
                     )
                 )
                 if source_ok:
@@ -2984,12 +3003,17 @@ class Reconciler:
         eff_auth = self._decision_authorities if self._decision_authorities_override else (policy_parity.merge_decision_authorities(policy_parity.cm_decisions.decision_authorities_from_env(raw_ov)) if (raw_ov := os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip()) else policy_parity.merge_decision_authorities(repo_policy.decision_authorities if repo_policy is not None else (), self._decision_authorities, eff_owners))
         base_touched, hist_wf_runs = (None if (changed_files is None or changed_files_incomplete) else frozenset(p.strip().lower() for e in changed_files for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if p.strip())), {}
 
+        hist_commit_pulls: dict[str, Sequence[Mapping[str, Any]] | None] = {}
+
         def _verify_hist_hk(run_obj: Mapping[str, Any], target_sha: str, touched: frozenset[str] | None) -> tuple[str | None, bool, bool]:
             if repo_id is None or (rid := _extract_actions_run_id(run_obj, slug)) is None:
                 return None, False, False
             sid = run_obj["check_suite"].get("id") if isinstance(run_obj.get("check_suite"), Mapping) else None
             wf = publication_runs[rid] if rid in publication_runs else (hist_wf_runs[rid] if rid in hist_wf_runs else (hist_wf_runs.setdefault(rid, self._fetch_cached_workflow_run(slug, rid, publication_runs)) if len(hist_wf_runs) < 48 else None))
-            return (None, False, False) if (wf is None or wf.get("id") != rid) else policy_parity.classify_housekeeping_workflow(wf, slug=slug, repo_id=repo_id, pr_number=pr_number, target_sha=target_sha, default_branch=default_branch, base_branch=base_branch, run_suite_id=sid if type(sid) is int and sid > 0 else None, touched_paths=touched, hk_wf_re=_INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE)
+            if wf is None or wf.get("id") != rid:
+                return None, False, False
+            cp = (hist_commit_pulls[target_sha] if target_sha in hist_commit_pulls else hist_commit_pulls.setdefault(target_sha, policy_parity._safe_api(self._client.list_pulls_for_commit, slug, target_sha))) if (str(wf.get("event") or "").strip().lower() == "pull_request_target" and isinstance(wf.get("pull_requests"), list) and not wf.get("pull_requests")) else None
+            return policy_parity.classify_housekeeping_workflow(wf, slug=slug, repo_id=repo_id, pr_number=pr_number, target_sha=target_sha, default_branch=default_branch, base_branch=base_branch, run_suite_id=sid if type(sid) is int and sid > 0 else None, touched_paths=touched, hk_wf_re=_INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref=pr_head_ref if pr_head_repo_ok else "", commit_pulls=cp)
 
         pr_author = str((pr_payload.get("user") or {}).get("login") or "")
         owner_approved = False

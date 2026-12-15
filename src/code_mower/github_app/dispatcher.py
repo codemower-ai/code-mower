@@ -199,6 +199,8 @@ class QueuedTaskDispatcher:
         inline_sources: Iterable[str] = (),
         on_result: Callable[[ReconciliationTask, Any], None] | None = None,
         on_error: Callable[[ReconciliationTask, Exception], None] | None = None,
+        forget_delivery: Callable[[str], None] | None = None,
+        is_result_incomplete: Callable[[Any], bool] | None = None,
     ) -> None:
         if type(max_queue_size) is not int or max_queue_size < 1:
             raise ValueError(f"max_queue_size must be a positive integer: {max_queue_size!r}")
@@ -208,8 +210,10 @@ class QueuedTaskDispatcher:
         self._max_queue_size = max_queue_size
         self._inline_sources = frozenset(str(s).strip() for s in inline_sources if str(s).strip())
         self._on_result, self._on_error = on_result, on_error
+        self._forget_delivery, self._is_result_incomplete = forget_delivery, is_result_incomplete
         self._cond = threading.Condition()
         self._pending: OrderedDict[tuple[str, int | None, str], ReconciliationTask] = OrderedDict()
+        self._pending_deliveries: dict[tuple[str, int | None, str], set[str]] = {}
         self._in_flight, self._closed = 0, False
         self._workers = tuple(
             threading.Thread(target=self._worker_loop, name=f"github-app-worker-{i + 1}", daemon=True)
@@ -227,6 +231,15 @@ class QueuedTaskDispatcher:
         with self._cond:
             return len(self._pending)
 
+    def _forget_deliveries(self, delivery_ids: Iterable[str]) -> None:
+        if self._forget_delivery is None:
+            return
+        for did in delivery_ids:
+            try:
+                self._forget_delivery(did)
+            except Exception:
+                pass
+
     def dispatch(self, task: ReconciliationTask) -> DispatchReceipt:
         if task.source in self._inline_sources:
             with self._cond:
@@ -240,6 +253,8 @@ class QueuedTaskDispatcher:
             if key not in self._pending and len(self._pending) >= self._max_queue_size:
                 return DispatchReceipt(accepted=False, mode="queued", task_id=task.task_id)
             self._pending[key] = task
+            if task.delivery_id:
+                self._pending_deliveries.setdefault(key, set()).add(task.delivery_id)
             self._cond.notify()
         return DispatchReceipt(accepted=True, mode="queued", task_id=task.task_id)
 
@@ -257,14 +272,23 @@ class QueuedTaskDispatcher:
             return True
 
     def close(self, *, timeout: float = 5.0, drain: bool = False) -> None:
+        dropped: list[str] = []
         with self._cond:
             self._closed = True
             if not drain:
                 self._pending.clear()
+                for dids in self._pending_deliveries.values():
+                    dropped.extend(dids)
+                self._pending_deliveries.clear()
             self._cond.notify_all()
         deadline = time.monotonic() + max(0.0, float(timeout))
         for worker in self._workers:
             worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self._cond:
+            for dids in self._pending_deliveries.values():
+                dropped.extend(dids)
+            self._pending_deliveries.clear()
+        self._forget_deliveries(dropped)
 
     def _worker_loop(self) -> None:
         while True:
@@ -273,17 +297,21 @@ class QueuedTaskDispatcher:
                     self._cond.wait()
                 if not self._pending and self._closed:
                     return
-                _key, task = self._pending.popitem(last=False)
+                key, task = self._pending.popitem(last=False)
+                deliveries = tuple(sorted(self._pending_deliveries.pop(key, ())))
                 self._in_flight += 1
             try:
                 result = self._handler(task)
             except Exception as exc:
+                self._forget_deliveries(deliveries)
                 if self._on_error is not None:
                     try:
                         self._on_error(task, exc)
                     except Exception:
                         pass
             else:
+                if self._is_result_incomplete is not None and self._is_result_incomplete(result):
+                    self._forget_deliveries(deliveries)
                 if self._on_result is not None:
                     try:
                         self._on_result(task, result)

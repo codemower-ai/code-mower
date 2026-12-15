@@ -1247,11 +1247,22 @@ def _report_is_incomplete(
     return any(_repo_incomplete_error(repo, include_deferred=include_deferred) is not None for repo in report.repositories)
 
 
+_STRUCTURED_LOG_LOCK = threading.Lock()
+
+
 def _emit_structured_log(stream: TextIO, payload: Mapping[str, Any]) -> None:
+    line = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
     try:
-        print(json.dumps(payload, sort_keys=True, separators=(",", ":")), file=stream, flush=True)
+        with _STRUCTURED_LOG_LOCK:
+            stream.write(line)
+            stream.flush()
     except OSError:
         return
+
+
+def _is_queued_result_incomplete(result: Any) -> bool:
+    items = result if isinstance(result, list) else ([result] if isinstance(result, PrReconcileResult) else [])
+    return any(isinstance(i, PrReconcileResult) and i.status in {"error", "head_moving", "halted"} for i in items)
 
 
 def _log_reconcile_verdict(result: PrReconcileResult, *, out_stream: TextIO | None = None) -> None:
@@ -1861,6 +1872,8 @@ def _build_reconciler_from_args(
             inline_sources=("poll",),
             on_result=_log_webhook_task_results,
             on_error=_log_webhook_task_error,
+            forget_delivery=reconciler.deduplicator.forget,
+            is_result_incomplete=_is_queued_result_incomplete,
         )
     return reconciler
 
@@ -2082,7 +2095,7 @@ def main(
             _cleanup_healthcheck_state(healthcheck_state_path, pid=os.getpid())
             server.server_close()
             if isinstance(active_reconciler.dispatcher, QueuedTaskDispatcher):
-                active_reconciler.dispatcher.close(timeout=5.0)
+                active_reconciler.dispatcher.close(timeout=5.0, drain=True)
         return 0
 
     return 2
