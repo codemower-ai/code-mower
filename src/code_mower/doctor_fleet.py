@@ -194,10 +194,12 @@ def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_err
     if len(shas_seen) > 1 and not mismatches: mismatches.append("conflicting commit SHA pins across files")  # noqa: E701
     detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": safe_pins, "mismatches": mismatches}
     return DoctorCheck(cname, STATUS_FAIL, f"version/pin drift vs v{target_ver}: {', '.join(mismatches)}", detail=detail, remediation="Run `code-mower upgrade` in this repository to align pins.") if mismatches else (DoctorCheck(cname, STATUS_WARN, f"SHA pin unverified (target commit SHA unknown): {', '.join(unverified)}", detail=detail) if unverified else DoctorCheck(cname, STATUS_PASS, f"pins match v{target_ver}", detail=detail))
-_JS_EXPORT_LINE_RE = re.compile(r'^export[ \t]+const[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(".*")[ \t]*;\Z')
+_JS_EXPORT_LINE_RE = re.compile(r"^export[ \t]+const[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*=[ \t]*(.+?)(?:[ \t]+as[ \t]+const)?[ \t]*;?\Z")
+_JS_SINGLE_STR_RE = re.compile(r"^'[^'\\\x00-\x1f]*'\Z")
 
 
 def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str, str]], str | None]:
+    rf_text = rf_text.removeprefix("\ufeff")
     if any(ch in rf_text for ch in ("\u2028", "\u2029", "\x00")):
         return [], "unsupported JS release-facts syntax"
     items: list[tuple[str, str]] = []
@@ -213,13 +215,18 @@ def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str,
         if key in seen:
             return [], f"duplicate JS export: {key}"
         seen.add(key)
-        try:
-            val = json.loads(raw_lit)
-        except json.JSONDecodeError:
-            return [], f"unparsed {key} declaration"
-        if not isinstance(val, str):
-            return [], f"unparsed {key} declaration"
+        if _JS_SINGLE_STR_RE.fullmatch(raw_lit):
+            val: Any = raw_lit[1:-1]
+        else:
+            try:
+                val = json.loads(raw_lit)
+            except json.JSONDecodeError:
+                return [], f"unparsed {key} declaration"
+            if not (val is None or isinstance(val, (str, bool, int)) or (isinstance(val, float) and math.isfinite(val))):
+                return [], f"unparsed {key} declaration"
         if key in _JS_TRACKED_KEYS:
+            if not isinstance(val, str):
+                return [], f"unparsed {key} declaration"
             norm_val = val.strip()
             if key == "CODE_MOWER_CLIENT_PACKAGE_SPEC":
                 norm_val = pm.group(1) if (pm := _JS_PKG_SPEC_RE.fullmatch(norm_val)) else ""
