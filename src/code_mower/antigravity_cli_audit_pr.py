@@ -877,11 +877,8 @@ def run_antigravity_cli_audit(
     use_ephemeral_home = bool(isolate_home)
     if not use_ephemeral_home and source_home is not None:
         raise ValueError("Cannot pass source_home when isolate_home=False")
-    resolved_source_home = (
-        source_home
-        if source_home is not None
-        else (Path(raw_home) if (raw_home := os.environ.get("HOME", "").strip()) else None)
-    )
+    raw_home = os.environ.get("HOME", "").strip() or os.environ.get("USERPROFILE", "").strip()
+    resolved_source_home = source_home if source_home is not None else (Path(raw_home) if raw_home else None)
     payload = gemini_cli_audit_pr.run_gemini_cli_audit(
         repo=repo,
         pr_number=pr_number,

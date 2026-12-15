@@ -10,15 +10,11 @@ from pathlib import Path
 from typing import Any
 
 TOOLS_DIR = Path(__file__).resolve().parent
-SRC_DIR = TOOLS_DIR.parent / "src"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
-if SRC_DIR.is_dir() and str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
 
 import builder_lineage  # noqa: E402
 import yaml_subset  # noqa: E402
-from code_mower.provider_runners.process import prepare_ephemeral_audit_home  # noqa: E402
 
 GOOGLE_LANES = frozenset({"antigravity", "gemini"})
 
@@ -205,15 +201,6 @@ def audit_ambient_home(home: Path) -> dict[str, int | bool]:
     }
 
 
-def prepare_isolated_home(base_dir: Path, *, source_home: Path | None = None, provider: str = "antigravity") -> dict[str, Any]:
-    """Create an ephemeral clean HOME seeded only with allowlisted read-only auth files."""
-    env_map = prepare_ephemeral_audit_home(base_dir, provider=provider, source_home=source_home)
-    audit = audit_ambient_home(Path(env_map["HOME"]))
-    if audit["clean"] is not True:
-        raise RuntimeError(f"Prepared ephemeral HOME failed cleanliness audit: {audit}")
-    return {"provider": provider.strip().lower(), "home": env_map["HOME"], "env": env_map, "audit": audit, "clean": True}
-
-
 def _safe_int(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
@@ -376,11 +363,6 @@ def main(argv: list[str] | None = None) -> int:
     p_home = sub.add_parser("check-home")
     p_home.add_argument("--home", type=Path, default=Path.home())
 
-    p_prep = sub.add_parser("prepare-home")
-    p_prep.add_argument("--base-dir", type=Path, required=True)
-    p_prep.add_argument("--source-home", type=Path, default=Path.home())
-    p_prep.add_argument("--provider", default="antigravity")
-
     p_tel = sub.add_parser("telemetry")
     p_tel.add_argument("--out", type=Path, required=True)
     p_tel.add_argument("--raw-result", type=Path, default=None)
@@ -399,13 +381,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "check-home":
         print(json.dumps(audit_ambient_home(args.home), sort_keys=True))
         return 0
-    if args.cmd == "prepare-home":
-        try:
-            print(json.dumps(prepare_isolated_home(args.base_dir, source_home=args.source_home, provider=args.provider), sort_keys=True))
-            return 0
-        except (OSError, RuntimeError, ValueError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
     if args.cmd == "provenance":
         pr_obj = json.loads(args.pr_json_file.read_text(encoding="utf-8"))
         msgs: list[str] = []

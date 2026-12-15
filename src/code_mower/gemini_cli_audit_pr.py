@@ -29,7 +29,7 @@ if __package__ in {None, ""}:
             local_head_sha as _local_head_sha,
             resolve_github_token_from_env_or_gh,
         )
-        from code_mower.provider_runners.process import prepare_ephemeral_audit_home
+        from code_mower.provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
     else:
         from tools import code_mower_prompts, code_mower_secrets
         from tools.provider_runners import (
@@ -40,7 +40,7 @@ if __package__ in {None, ""}:
             local_head_sha as _local_head_sha,
             resolve_github_token_from_env_or_gh,
         )
-        from tools.provider_runners.process import prepare_ephemeral_audit_home
+        from tools.provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
 elif __package__ == "tools":
     from tools import code_mower_prompts, code_mower_secrets
     from tools.provider_runners import (
@@ -51,7 +51,7 @@ elif __package__ == "tools":
         local_head_sha as _local_head_sha,
         resolve_github_token_from_env_or_gh,
     )
-    from tools.provider_runners.process import prepare_ephemeral_audit_home
+    from tools.provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
 else:  # pragma: no cover - exercised after package extraction.
     from . import prompts as code_mower_prompts
     from . import secrets as code_mower_secrets
@@ -63,7 +63,7 @@ else:  # pragma: no cover - exercised after package extraction.
         local_head_sha as _local_head_sha,
         resolve_github_token_from_env_or_gh,
     )
-    from .provider_runners.process import prepare_ephemeral_audit_home
+    from .provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
 
 
 DEFAULT_GEMINI_COMMAND = "gemini"
@@ -669,8 +669,8 @@ def run_gemini_cli_audit(
     gemini_model = (
         model.strip() if model is not None else os.environ.get(model_env, "").strip()
     )
-    with tempfile.TemporaryDirectory(prefix="code-mower-gemini-") as temp_dir_name:
-        temp_dir = Path(temp_dir_name)
+    temp_dir = Path(tempfile.mkdtemp(prefix="code-mower-gemini-"))
+    try:
         workspace_dir = temp_dir / "workspace"
         workspace_dir.mkdir(mode=0o700)
         ephemeral_env: dict[str, str] | None = None
@@ -767,6 +767,8 @@ def run_gemini_cli_audit(
             )
         else:
             raise ValueError(f"unsupported CLI transport: {cli_transport}")
+    finally:
+        cleanup_ephemeral_audit_home(temp_dir)
     duration_seconds = time.monotonic() - started
 
     raw_payload: dict[str, Any] | None = None
