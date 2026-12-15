@@ -118,10 +118,12 @@ _INTERNAL_HOUSEKEEPING_CHECK_RE = re.compile(
     r"|clear-stale(?:-on-push)?|audit-label(?:-cleanup|er)?|gate-health|code-mower-gate-health(?:\s*/\s*health)?"
     r"|antigravity-shadow(?:-audit)?|prepare shadow audit|shadow audit \(antigravity\)"
     # code-mower-agent-pr-labeler.yml names its job "label"; unverified passing "label" checks fail closed per test_github_app housekeeping invariant, while verified non-housekeeping workflows pass.
-    r"|(?:code-mower-)?agent-pr-labeler(?:\s*/\s*label)?|code mower agent pr labeler(?:\s*/\s*label)?|label|publish code mower gate status)$"
+    r"|(?:code-mower-)?agent-pr-labeler(?:\s*/\s*label)?|code mower agent pr labeler(?:\s*/\s*label)?|label"
+    r"|(?:[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s*/\s*)?publish code mower gate status"
+    r"|(?:[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s*/\s*)?reconcile code mower pr ops)$"
 )
 _INTERNAL_HOUSEKEEPING_WORKFLOW_RE = re.compile(
-    r"^\.github/workflows/(?:(?:[a-z0-9-]+-)?(?:clear-stale|audit-labeler|audit-label-cleanup)|code-mower-(?:gate(?:-health)?|agent-pr-labeler)|agent-pr-labeler|antigravity-shadow-audit)\.ya?ml$"
+    r"^\.github/workflows/(?:(?:[a-z0-9-]+-)?(?:clear-stale|audit-labeler|audit-label-cleanup)|code-mower(?:-(?:gate(?:-health)?|agent-pr-labeler|pr-ops))?|agent-pr-labeler|antigravity-shadow-audit)\.ya?ml$"
 )
 _PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE = re.compile(r"^\.github/workflows/(?:code-mower-)?agent-pr-labeler\.ya?ml$")
 _ACTIONS_RUN_URL_RE = re.compile(
@@ -1170,6 +1172,20 @@ def _has_owner_changes_requested(
     return any(st == "CHANGES_REQUESTED" for _k, st in latest.values())
 
 
+def _has_recognized_agent_builder_provenance(labels: Sequence[str]) -> bool:
+    """Return True iff labels carry only recognized non-human agent builder provenance."""
+    raw = [str(lbl).strip() for lbl in labels if str(lbl).strip().lower().startswith("builder:")]
+    if not raw:
+        return False
+    parsed: set[str] = set()
+    for lbl in raw:
+        norm = _normalize_audit_lane(lbl.split(":", 1)[1].strip())
+        if norm not in RECOGNIZED_BUILDER_LANES or norm == "human":
+            return False
+        parsed.add(norm)
+    return bool(parsed)
+
+
 def has_exact_head_owner_gate_override(
     timeline_events: Sequence[Mapping[str, Any]],
     *,
@@ -1179,14 +1195,21 @@ def has_exact_head_owner_gate_override(
     override_label: str = DEFAULT_GATE_OVERRIDE_LABEL,
     pr_author: str | None = None,
 ) -> bool:
-    """Return True iff a configured non-author owner applied ``override_label`` strictly for exact ``head_sha``."""
+    """Return True iff a configured owner applied ``override_label`` strictly for exact ``head_sha``.
+
+    Preserves author separation for multi-owner repositories and human-authored PRs, while
+    matching Actions gate solo-owner semantics when a single configured owner opens an
+    agent-built PR carrying recognized non-human ``builder:<agent>`` provenance.
+    """
     target_sha = str(head_sha or "").strip().lower()
     target_label = str(override_label or "").strip().lower()
     author_lower = str(pr_author or "").strip().lower()
-    owners_lower = frozenset(
-        str(u).strip().lower()
-        for u in owner_logins
-        if str(u).strip() and (not author_lower or str(u).strip().lower() != author_lower)
+    raw_owners = frozenset(str(u).strip().lower() for u in owner_logins if str(u).strip())
+    allow_solo_self = len(raw_owners) == 1 and _has_recognized_agent_builder_provenance(labels)
+    owners_lower = (
+        raw_owners
+        if allow_solo_self
+        else frozenset(u for u in raw_owners if not author_lower or u != author_lower)
     )
     if not target_sha or not target_label or not owners_lower:
         return False
@@ -1556,7 +1579,7 @@ def _evaluate_metadata_gate_core(
         trusted_audit_creators=trusted_audit_creators,
     )
     p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
-    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane)
+    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels))
     blocked_labels = sorted(
         label for label in label_set if label.endswith(("-audit-blocked", "-review-blocked"))
         and _normalize_audit_product_lane(label.removesuffix("-audit-blocked").removesuffix("-review-blocked")) not in decision_waived_lanes
@@ -2463,6 +2486,10 @@ class Reconciler:
         return self._coordinator
 
     @property
+    def dispatcher(self) -> TaskDispatcher:
+        return self._dispatcher
+
+    @property
     def trusted_audit_app_slugs(self) -> tuple[str, ...]:
         return self._trusted_audit_app_slugs
 
@@ -2935,15 +2962,17 @@ class Reconciler:
                         and br.get("id") == repo_id
                     )
 
-                source_ok = (
-                    isinstance(wf_prs, list)
-                    and bool(wf_prs)
-                    and all(_prt_base_ok(entry) for entry in wf_prs)
-                    and any(
-                        entry.get("number") == pr_number
-                        and isinstance(entry.get("head"), Mapping)
-                        and str(entry["head"].get("sha") or "").strip().lower() == head_sha
-                        for entry in wf_prs
+                source_ok = isinstance(wf_prs, list) and (
+                    (wf_event == "pull_request_target" and not wf_prs)
+                    or (
+                        bool(wf_prs)
+                        and all(_prt_base_ok(entry) for entry in wf_prs)
+                        and any(
+                            entry.get("number") == pr_number
+                            and isinstance(entry.get("head"), Mapping)
+                            and str(entry["head"].get("sha") or "").strip().lower() == head_sha
+                            for entry in wf_prs
+                        )
                     )
                 )
                 if source_ok:

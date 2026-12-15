@@ -1,13 +1,13 @@
 """Unit tests for Hosted Cloud Gate policy parity (#1159, #1300)."""
 from __future__ import annotations
-import base64, hashlib, json, os, tempfile, unittest  # noqa: E401
+import base64, hashlib, http.client, io, json, os, socket, tempfile, threading, unittest  # noqa: E401
 from pathlib import Path
 from typing import Any
 from unittest import mock
 from urllib.parse import parse_qs
 from code_mower import audit_publication, p2_cap
-from code_mower.github_app import GATE_SHADOW_STATUS_CONTEXT, GATE_STATUS_CONTEXT, GitHubAPIError, GitHubAppClient, InstallationTokenProvider, PermissionProfileError, PullRequestSnapshot, RawHttpResponse, Reconciler, default_metadata_gate_evaluator, has_exact_head_owner_gate_override, policy_parity
-from tests.test_github_app import FakeGitHubServer, _dummy_signer, _json_response, _make_config
+from code_mower.github_app import GATE_SHADOW_STATUS_CONTEXT, GATE_STATUS_CONTEXT, GitHubAPIError, GitHubAppClient, InstallationTokenProvider, PermissionProfileError, PullRequestSnapshot, QueuedTaskDispatcher, RawHttpResponse, Reconciler, ReconciliationTask, cli as github_app_cli, compute_webhook_signature, default_metadata_gate_evaluator, has_exact_head_owner_gate_override, policy_parity
+from tests.test_github_app import WEBHOOK_HMAC_FIXTURE, FakeGitHubServer, _dummy_signer, _json_response, _make_config
 SHAS, FID_A, FID_B, CI_OK = tuple(f"{i:040x}" for i in range(1, 9)), "codex:11111111111111111111", "codex:22222222222222222222", {"name": "ci/unit", "status": "completed", "conclusion": "success"}
 def _make_pub_comment(*, repo_id: int, repo: str, pr_number: int, head_sha: str, lane: str, verdict: str, run_id: int, comment_id: int, created_at: int, findings: list[dict[str, Any]] | None = None, delta_envelope: dict[str, Any] | None = None, base_ref: str | None = None) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
     val: dict[str, Any] = {"schema": audit_publication.SCHEMA, "repository_id": repo_id, "pr_number": pr_number, "head_sha_start": head_sha, "head_sha_end": head_sha, "lane": lane, "verdict": verdict, "created_at": created_at, "source_run_id": run_id + 1000, "source_run_attempt": 1, "source_job_id": run_id + 2000, **({"base_ref": base_ref} if base_ref is not None else {}), **({"findings": findings, "findings_total": len(findings), "findings_truncated": False} if findings is not None else {}), **({"delta_envelope": f"{base64.urlsafe_b64encode(re_b := json.dumps(delta_envelope, separators=(',', ':'), sort_keys=True).encode()).decode('ascii')}.{hashlib.sha256(re_b).hexdigest()}"} if delta_envelope is not None else {})}
@@ -73,10 +73,10 @@ class PolicyParityTests(unittest.TestCase):
     def test_code_mower_decision_waivers_for_findings_and_protected_paths(self) -> None:
         head = SHAS[0]
         pub_c, run_full, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=head, lane="codex", verdict="BLOCKED", run_id=501, comment_id=901, created_at=1_797_206_640, findings=[{"finding_id": FID_A, "severity": "P2", "file": "src/a.py", "line": 12, "title": "Handle retry timeout"}, {"finding_id": "codex:33333333333333333333", "severity": "P3", "file": "src/a.py", "line": 20, "title": "Nit"}])
-        _snap = lambda comments, files=("src/a.py",), cr=False, bc="", author="builder-bot", ovr=False: PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author=author, labels=("builder:antigravity", "codex-audit-blocked"), head_ref="antigravity/fix", base_ref="main", updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=files, check_runs=(CI_OK,), comments=comments, publication_runs={501: run_full}, actions_read_enabled=True, decision_authorities=("other-auth",) if ovr else ("triage-bot",), decision_authorities_override=ovr, owner_logins=("repo-owner",), owner_changes_requested=cr, repo_policy=policy_parity.RepoPolicy(decision_authorities=("triage-bot",)) if ovr else None, latest_base_change_at=bc)  # noqa: E731
+        _snap = lambda comments, files=("src/a.py",), cr=False, bc="", author="builder-bot", ovr=False, labels=("builder:antigravity", "codex-audit-blocked"), owners=("repo-owner",): PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author=author, labels=labels, head_ref="antigravity/fix", base_ref="main", updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=files, check_runs=(CI_OK,), comments=comments, publication_runs={501: run_full}, actions_read_enabled=True, decision_authorities=("other-auth",) if ovr else ("triage-bot",), decision_authorities_override=ovr, owner_logins=owners, owner_changes_requested=cr, repo_policy=policy_parity.RepoPolicy(decision_authorities=("triage-bot",)) if ovr else None, latest_base_change_at=bc)  # noqa: E731
         kv_ok, kv_new, prot, p_ok = _dec(903, "triage-bot", f'id=D-1 scope=finding finding_id="{FID_A}" by=owner ref="#99"'), _dec(912, "triage-bot", f'id=D-1 scope=finding finding_id="{FID_A}" by=owner ref="#99"', "2026-12-14T00:07:00Z"), (".github/workflows/ci.yml",), _dec(907, "repo-owner", {"id": "D-P1", "scope": "protected_path", "by": "owner", "head_sha": head}, "2026-12-14T00:02:00Z")
         self.assertEqual((default_metadata_gate_evaluator(_snap((pub_c, _dec(902, "random-user", f'id=D-1 scope=finding finding_id="{FID_A}" by=owner')))).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok))).state, default_metadata_gate_evaluator(_snap((pub_c, _dec(915, "triage-bot", f'id=D-1 scope=finding finding_id="{FID_A}" by=owner head_sha={SHAS[1]}')))).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok), ovr=True)).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok), bc="2026-12-14T00:06:00Z")).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_new), bc="2026-12-14T00:06:00Z")).reasons, default_metadata_gate_evaluator(_snap(({**pub_c, "created_at": "2026-12-14T00:07:00Z"}, kv_new), bc="2026-12-14T00:06:00Z")).reasons, default_metadata_gate_evaluator(_snap((pub_c, _dec(904, "triage-bot", {"id": "D-2", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": head})))).state, default_metadata_gate_evaluator(_snap((pub_c, _dec(911, "triage-bot", {"id": "D-B", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": head, "base_ref": "other"})))).reasons, default_metadata_gate_evaluator(_snap((pub_c, _dec(905, "repo-owner", {"id": "D-T", "scope": "topic", "resolves": "retry timeout", "by": "owner", "head_sha": head})))).reasons, default_metadata_gate_evaluator(_snap((pub_c, _dec(906, "repo-owner", {"id": "D-3", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": SHAS[1]})))).reasons), (("audit_blocked",), "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",)))
-        self.assertEqual((default_metadata_gate_evaluator(_snap((pub_c, kv_ok), prot)).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok), (".github/workflows",))).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, p_ok), prot)).state, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, p_ok), prot, author="repo-owner")).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, p_ok), prot, bc="2026-12-14T00:03:00Z")).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, _dec(908, "triage-bot", {"id": "D-P2", "scope": "protected_path", "by": "owner", "head_sha": head})), prot)).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, _dec(909, "repo-owner", {"id": "D-P3", "scope": "protected_path", "by": "owner", "head_sha": SHAS[1]})), prot)).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, _dec(910, "repo-owner", {"id": "D-P4", "scope": "protected_path", "by": "orchestrator", "head_sha": head})), prot)).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, p_ok), prot, True)).reasons), (("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",), "success", ("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",)))
+        self.assertEqual((default_metadata_gate_evaluator(_snap((pub_c, kv_ok), prot)).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok), (".github/workflows",))).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, p_ok), prot)).state, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, p_ok), prot, author="repo-owner")).state, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, p_ok), prot, author="repo-owner", owners=("repo-owner", "co-owner"))).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, p_ok), prot, author="repo-owner", labels=("builder:human", "codex-audit-blocked"))).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, p_ok), prot, bc="2026-12-14T00:03:00Z")).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, _dec(908, "triage-bot", {"id": "D-P2", "scope": "protected_path", "by": "owner", "head_sha": head})), prot)).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, _dec(909, "repo-owner", {"id": "D-P3", "scope": "protected_path", "by": "owner", "head_sha": SHAS[1]})), prot)).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, _dec(910, "repo-owner", {"id": "D-P4", "scope": "protected_path", "by": "orchestrator", "head_sha": head})), prot)).reasons, default_metadata_gate_evaluator(_snap((pub_c, kv_ok, p_ok), prot, True)).reasons), (("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",), "success", "success", ("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",), ("protected_path_owner_approval_required",)))
         with mock.patch.dict(os.environ, {"CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "other-auth"}):
             v_env_ov_owner, v_env_ov_ok = default_metadata_gate_evaluator(_snap((pub_c, _dec(913, "repo-owner", {"id": "D-O", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": head})))).reasons, default_metadata_gate_evaluator(_snap((pub_c, _dec(914, "other-auth", {"id": "D-OK", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": head})))).state
         pub_bref, run_bref, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=head, lane="codex", verdict="PASS", run_id=503, comment_id=930, created_at=1_797_206_640, findings=[], base_ref="release-1")
@@ -129,3 +129,114 @@ class PolicyParityTests(unittest.TestCase):
         [self.assertEqual((server.set_checks("acme/widget", head, [CI_OK, _hk_chk(n, 801, 8010)]) or rec.reconcile_pr("acme/widget", 749).verdict.state), "success") for n in ("label", "agent-pr-labeler", "code-mower-agent-pr-labeler / label")]
         [self.assertEqual((server.files.__setitem__(("acme/widget", 749), [{"filename": fpath, "status": "modified", "additions": 2, "deletions": 0}]) or server.set_checks("acme/widget", head, checks) or rec.reconcile_pr("acme/widget", 749).verdict.reasons), want) for fpath, checks, want in (("src/app.py", [_hk_chk("label", 801, 8010, "success")], ("ci_missing",)), ("src/app.py", [_hk_chk("label", 802, 8020, "success")], ("gate_passed",)), (".github/workflows/code-mower-agent-pr-labeler.yml", [CI_OK, _hk_chk("label", 801, 8010)], ("ci_failed",)), ("src/app.py", [CI_OK, _hk_chk("label", 802, 8020)], ("ci_failed",)))]
         self.assertEqual((default_metadata_gate_evaluator(PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=749, head_sha=head, state="open", draft=False, author="dev", labels=("builder:codex",), head_ref="feat/x", base_ref="main", updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=("src/app.py",), check_runs=(_hk_chk("label", 801, 8010, "success"),), commit_statuses=({"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "trusted-auditor[bot]"}},), actions_read_enabled=False), trusted_audit_creators=("trusted-auditor[bot]",)).reasons, len(calls := []) or (policy_parity.collect_p2_history_evidence(type("C", (), {"actions_read_enabled": True, "get_publication_workflow_run": lambda _s, _r, rid: calls.append(rid) or (_ for _ in ()).throw(GitHubAPIError("err", status=500, path="/x"))})(), "acme/widget", repo_id=101, pr_number=42, head_sha=SHAS[5], default_branch="main", base_branch="main", repo_private=False, labels=("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), comments=[_make_pub_comment(repo_id=101, repo="acme/widget", pr_number=42, head_sha=SHAS[i if i < 6 else 5], lane="codex", verdict="BLOCKED", run_id=3000 + i, comment_id=4000 + i, created_at=1_700_000_000 + i * 10, findings=[{"finding_id": FID_A, "severity": "P2", "file": "src/a.py", "line": 1, "title": "t"}])[0] for i in range(40)], publication_runs={3005: _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=42, head_sha=SHAS[5], lane="codex", verdict="BLOCKED", run_id=3005, comment_id=4005, created_at=1_700_000_050, findings=[{"finding_id": FID_A, "severity": "P2", "file": "src/a.py", "line": 1, "title": "t"}])[1]}, repo_policy=policy_parity.RepoPolicy(p2_round_limit=6), parse_binding=lambda c, **_k: (m := json.loads(c["body"].split("CODE_MOWER_AUDIT_PUBLICATION: ", 1)[1].split(" -->", 1)[0]), m["source_run_id"] - 1000, c["id"], None), is_internal_check=lambda *_a, **_k: False, housekeeping_re=policy_parity._FULL_SHA_RE, passing_conclusions=frozenset({"success"}), norm_builder=lambda s: s, norm_product=lambda s: s, recognized_builders=frozenset({"antigravity"})) and False) or (len(calls), set(range(3000, 3005)).issubset(calls[:6]))), (("ci_missing",), (24, True)))
+
+    def test_thin_caller_housekeeping_empty_prt_and_solo_owner_override(self) -> None:
+        server, head = _PolicyFakeServer(profile_name="active", allow_actions_read=True), SHAS[0]
+        server.set_pr("acme/widget", 888, head_sha=head, labels=("builder:antigravity",))
+        server.prs[("acme/widget", 888)]["user"] = {"login": "solo-owner"}
+        server.files[("acme/widget", 888)] = [{"filename": "src/app.py", "status": "modified", "additions": 3, "deletions": 1}]
+        server.add_attested_audit("acme/widget", head, lane="claude")
+        prov = InstallationTokenProvider(_make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=True, app_slug="code-mower-app"), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
+        cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
+        rec = Reconciler(cli, clock=server.clock, owner_logins=("solo-owner",))
+        def _prt(rid: int, path: str, sid: int, *, event: str = "pull_request_target", prs: Any = (), sha: str = head) -> dict[str, Any]:
+            return {"id": rid, "path": path, "event": event, "head_branch": "antigravity/fix", "head_sha": sha, "check_suite_id": sid, "repository": {"id": 101, "full_name": "acme/widget"}, "head_repository": {"id": 101, "full_name": "acme/widget"}, "pull_requests": list(prs) if isinstance(prs, tuple) else prs}
+        server.workflow_runs.update({
+            ("acme/widget", 901): _prt(901, ".github/workflows/code-mower.yml", 9010),
+            ("acme/widget", 902): _prt(902, ".github/workflows/code-mower-gate.yml", 9020),
+            ("acme/widget", 903): _prt(903, ".github/workflows/code-mower-pr-ops.yml", 9030),
+            ("acme/widget", 904): _prt(904, ".github/workflows/code-mower-agent-pr-labeler.yml", 9040),
+            ("acme/widget", 905): _prt(905, ".github/workflows/code-mower-agent-pr-labeler.yml", 9050, event="pull_request"),
+            ("acme/widget", 906): _prt(906, ".github/workflows/code-mower.yml", 9060, prs=None),
+            ("acme/widget", 907): _prt(907, ".github/workflows/code-mower.yml", 9070, sha=SHAS[1]),
+        })
+        for chk in (_hk_chk("gate / publish Code Mower gate status", 901, 9010, "cancelled"), _hk_chk("code-mower-gate / publish Code Mower gate status", 902, 9020, "cancelled"), _hk_chk("pr-ops / reconcile Code Mower PR ops", 903, 9030, "failure"), _hk_chk("label", 904, 9040, "failure")):
+            server.set_checks("acme/widget", head, [CI_OK, chk])
+            self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.state, "success")
+        server.set_checks("acme/widget", head, [_hk_chk("gate / publish Code Mower gate status", 901, 9010, "success")])
+        self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.reasons, ("ci_missing",))
+        for bad_chk in (_hk_chk("label", 905, 9050), _hk_chk("gate / publish Code Mower gate status", 906, 9060), _hk_chk("gate / publish Code Mower gate status", 907, 9070), _hk_chk("gate / publish Code Mower gate status", 901, 9999)):
+            server.set_checks("acme/widget", head, [CI_OK, bad_chk])
+            self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.reasons, ("ci_failed",))
+        from code_mower.github_app import reconciler as cm_rec
+        self.assertEqual(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 901)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9010, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE)[0], ".github/workflows/code-mower.yml")
+        self.assertIsNone(policy_parity.classify_housekeeping_workflow(server.workflow_runs[("acme/widget", 905)], slug="acme/widget", repo_id=101, pr_number=888, target_sha=head, default_branch="main", base_branch="main", run_suite_id=9050, touched_paths=frozenset(), hk_wf_re=cm_rec._INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=cm_rec._PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE)[0])
+        tl_solo = [{"event": "committed", "sha": head}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "solo-owner"}}]
+        self.assertTrue(has_exact_head_owner_gate_override(tl_solo, labels=("builder:claude", "gate:override"), head_sha=head, owner_logins=("solo-owner",), pr_author="solo-owner"))
+        self.assertFalse(has_exact_head_owner_gate_override(tl_solo, labels=("builder:claude", "gate:override"), head_sha=head, owner_logins=("solo-owner", "co-owner"), pr_author="solo-owner"))
+        self.assertFalse(has_exact_head_owner_gate_override(tl_solo, labels=("builder:human", "gate:override"), head_sha=head, owner_logins=("solo-owner",), pr_author="solo-owner"))
+        self.assertFalse(has_exact_head_owner_gate_override(tl_solo, labels=("gate:override",), head_sha=head, owner_logins=("solo-owner",), pr_author="solo-owner"))
+        self.assertFalse(has_exact_head_owner_gate_override([{"event": "committed", "sha": head}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "intruder"}}], labels=("builder:claude", "gate:override"), head_sha=head, owner_logins=("solo-owner",), pr_author="solo-owner"))
+        server.set_pr("acme/widget", 888, head_sha=head, labels=("builder:antigravity", "gate:override"))
+        server.prs[("acme/widget", 888)]["user"] = {"login": "solo-owner"}
+        server.files[("acme/widget", 888)] = [{"filename": ".github/workflows/code-mower-gate.yml", "status": "modified", "additions": 2, "deletions": 1}]
+        server.set_checks("acme/widget", head, [CI_OK])
+        server.timelines[("acme/widget", 888)] = tl_solo
+        self.assertEqual(rec.reconcile_pr("acme/widget", 888).verdict.state, "success")
+
+    def test_async_webhook_queue_coalescing_backpressure_broken_pipe_and_logging(self) -> None:
+        gate_ev, entered, seen = threading.Event(), threading.Event(), []
+        def _slow_handler(task: ReconciliationTask) -> list[str]:
+            seen.append((task.pr_number, task.delivery_id))
+            if task.source == "webhook":
+                entered.set()
+                gate_ev.wait(timeout=3.0)
+            return ["ok"]
+        q = QueuedTaskDispatcher(_slow_handler, max_queue_size=1, max_workers=1, inline_sources=("poll",))
+        try:
+            self.assertEqual(q.dispatch(ReconciliationTask.create(repo="acme/widget", pr_number=1, head_sha=SHAS[0], source="poll")).mode, "inline")
+            self.assertEqual(q.dispatch(ReconciliationTask.create(repo="acme/widget", pr_number=1, head_sha=SHAS[0], source="webhook", delivery_id="d1")).mode, "queued")
+            self.assertTrue(entered.wait(timeout=2.0))
+            self.assertTrue(q.dispatch(ReconciliationTask.create(repo="acme/widget", pr_number=1, head_sha=SHAS[0], source="webhook", delivery_id="d2")).accepted)
+            self.assertTrue(q.dispatch(ReconciliationTask.create(repo="acme/widget", pr_number=1, head_sha=SHAS[0], source="webhook", delivery_id="d3")).accepted)
+            self.assertFalse(q.dispatch(ReconciliationTask.create(repo="acme/widget", pr_number=2, head_sha=SHAS[1], source="webhook", delivery_id="d4")).accepted)
+            gate_ev.set()
+            self.assertTrue(q.wait_idle(timeout=3.0))
+            self.assertEqual(seen, [(1, None), (1, "d1"), (1, "d3")])
+        finally:
+            q.close(timeout=2.0)
+        server, out_buf, err_buf = _PolicyFakeServer(profile_name="shadow", allow_actions_read=True), io.StringIO(), io.StringIO()
+        server.set_pr("acme/widget", 15, head_sha=SHAS[0], labels=("builder:antigravity",))
+        server.files[("acme/widget", 15)] = [{"filename": ".github/workflows/secret-internal.yml", "status": "modified", "additions": 1, "deletions": 0}]
+        server.set_checks("acme/widget", SHAS[0], [CI_OK])
+        server.add_attested_audit("acme/widget", SHAS[0], lane="claude")
+        prov = InstallationTokenProvider(_make_config(profile_name="shadow", repos=("acme/widget",), allow_actions_read=True), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
+        cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
+        rec = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, owner_logins=("solo-owner",))
+        qd = QueuedTaskDispatcher(rec.execute_task, max_queue_size=4, max_workers=1, inline_sources=("poll",), on_result=lambda t, r: github_app_cli._log_webhook_task_results(t, r, out_stream=out_buf), on_error=lambda t, e: github_app_cli._log_webhook_task_error(t, e, err_stream=err_buf))
+        rec._dispatcher = qd
+        http_srv = github_app_cli.create_webhook_http_server(rec, host="127.0.0.1", port=0)
+        srv_t = threading.Thread(target=http_srv.serve_forever, daemon=True)
+        srv_t.start()
+        try:
+            body = json.dumps({"action": "synchronize", "repository": {"id": 101, "full_name": "acme/widget"}, "pull_request": {"number": 15, "head": {"sha": SHAS[0]}}}).encode()
+            hdrs = {"Content-Type": "application/json", "X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "async-d1", "X-Hub-Signature-256": compute_webhook_signature(body, WEBHOOK_HMAC_FIXTURE)}
+            conn = http.client.HTTPConnection("127.0.0.1", http_srv.server_address[1], timeout=5)
+            conn.request("POST", "/webhook", body=body, headers=hdrs)
+            resp = conn.getresponse()
+            resp_body = json.loads(resp.read().decode())
+            conn.close()
+            self.assertEqual((resp.status, resp_body["status"], resp_body["dispatch_receipt"]["mode"]), (202, "dispatched", "queued"))
+            self.assertTrue(qd.wait_idle(timeout=3.0))
+            with socket.create_connection(("127.0.0.1", http_srv.server_address[1]), timeout=2) as sock:
+                sock.sendall(f"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(body)}\r\nX-GitHub-Event: pull_request\r\nX-GitHub-Delivery: async-d2\r\nX-Hub-Signature-256: {compute_webhook_signature(body, WEBHOOK_HMAC_FIXTURE)}\r\n\r\n".encode() + body)
+            self.assertTrue(qd.wait_idle(timeout=3.0))
+            github_app_cli.run_background_poll_cycle(rec, github_app_cli.BackgroundPollStatus(), out_stream=out_buf, err_stream=err_buf)
+            events = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+            self.assertTrue(any(e["event"] == "github_app_verdict" and e["source"] == "webhook" and e["status"] == "shadow_observed" and e["reasons"] == ["protected_path_owner_approval_required"] for e in events))
+            self.assertTrue(any(e["event"] == "github_app_poll_sweep" and e["outcome"] == "ok" and e["evaluated_prs"] == 1 for e in events))
+            self.assertNotIn("secret-internal.yml", out_buf.getvalue())
+            self.assertEqual(err_buf.getvalue(), "")
+            qd.close(timeout=2.0)
+            conn_closed = http.client.HTTPConnection("127.0.0.1", http_srv.server_address[1], timeout=5)
+            conn_closed.request("POST", "/webhook", body=body, headers={**hdrs, "X-GitHub-Delivery": "async-d3"})
+            resp_closed = conn_closed.getresponse()
+            resp_closed.read()
+            conn_closed.close()
+            self.assertEqual(resp_closed.status, 503)
+            self.assertNotIn("async-d3", rec.deduplicator._seen)
+        finally:
+            http_srv.shutdown()
+            http_srv.server_close()
+            qd.close(timeout=2.0)
+            srv_t.join(timeout=3.0)

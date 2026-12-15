@@ -84,20 +84,22 @@ def required_p2_lanes(labels: Iterable[str], *, blocked_head_lanes: Iterable[str
     return (req, b_lanes) if (req and blk_lbls.issubset(req) and blk_head.issubset(req)) else None
 def effective_decision_authorities(snapshot: Any, *, owners: Iterable[str]) -> tuple[str, ...]:
     return merge_decision_authorities(snapshot.decision_authorities) if getattr(snapshot, "decision_authorities_override", False) else (merge_decision_authorities(cm_decisions.decision_authorities_from_env(ov)) if (ov := os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip()) else merge_decision_authorities(snapshot.repo_policy.decision_authorities if snapshot.repo_policy is not None else (), snapshot.decision_authorities, owners))
-def collect_trusted_decisions(comments: Sequence[Mapping[str, Any]], *, authorities: Iterable[str], head_sha: str, owner_authorities: Iterable[str] = (), pr_author: str = "", base_ref: str = "", base_sha: str = "", latest_base_change_at: str = "") -> tuple[tuple[cm_decisions.DecisionRecord, ...], bool]:
+def collect_trusted_decisions(comments: Sequence[Mapping[str, Any]], *, authorities: Iterable[str], head_sha: str, owner_authorities: Iterable[str] = (), pr_author: str = "", base_ref: str = "", base_sha: str = "", latest_base_change_at: str = "", allow_solo_owner_self: bool = False) -> tuple[tuple[cm_decisions.DecisionRecord, ...], bool]:
     owners, target, pr_auth = merge_decision_authorities(owner_authorities), str(head_sha or "").strip().lower(), str(pr_author or "").strip().lower()
     if not (allowed := merge_decision_authorities(authorities)) or not _FULL_SHA_RE.fullmatch(target):
         return (), False
+    solo_self = allow_solo_owner_self and len(owners) == 1
     active = comments if not latest_base_change_at else [c for c in comments if isinstance(c, Mapping) and _after_base_change(c, latest_base_change_at)]
     records, seen, prot, mx = [], set(), False, cm_decisions.MAX_DECISION_FIELD_CHARS
     for c in active:
         if isinstance(c, Mapping) and cm_decisions.decision_comment_is_trusted(c, authorities=allowed):
             author, source = str(((c.get("user") or {}).get("login")) or "").strip(), str(c.get("html_url") or c.get("url") or (f"comment:{c.get('id')}" if c.get("id") else ""))
+            owner_allowed = author.lower() in owners and (solo_self or author.lower() != pr_auth)
             for m in cm_decisions.DECISION_MARKER_RE.finditer(str(c.get("body") or "")):
                 if (pl := _strict_json_obj(m.group(1))) is not None:
                     if (did := str(pl.get("id") or "").strip()) and (by := str(pl.get("by") or "").strip().lower()) in cm_decisions.VALID_DECISION_ACTORS and ((raw_sha := pl.get("head_sha")) is None or _exact_sha(raw_sha, target)) and ("base_ref" not in pl or str(pl.get("base_ref") or "").strip() == base_ref) and ("base_sha" not in pl or _exact_sha(pl.get("base_sha"), base_sha.lower())):
                         scope, resolves, fid, ref = str(pl.get("scope") or "").strip().lower(), str(pl.get("resolves") or "").strip(), str(pl.get("finding_id") or "").strip(), str(pl.get("ref") or "").strip()
-                        prot = prot or (author.lower() in owners and author.lower() != pr_auth and by == "owner" and (scope in _PROTECTED_PATH_TARGETS or (scope == "topic" and resolves.lower() in _PROTECTED_PATH_TARGETS)) and (_exact_sha(raw_sha, target) or _exact_sha(ref, target)))
+                        prot = prot or (owner_allowed and by == "owner" and (scope in _PROTECTED_PATH_TARGETS or (scope == "topic" and resolves.lower() in _PROTECTED_PATH_TARGETS)) and (_exact_sha(raw_sha, target) or _exact_sha(ref, target)))
                         if scope == "finding" and fid and (key := (did[:mx], "finding", resolves[:mx], by, fid[:mx], ref[:mx])) not in seen:
                             seen.add(key), records.append(cm_decisions.DecisionRecord(*key, source, author))
                 else:
@@ -106,7 +108,7 @@ def collect_trusted_decisions(comments: Sequence[Mapping[str, Any]], *, authorit
                     except ValueError:
                         continue
                     if len(f := dict(kvs)) == len(kvs) and ("head_sha" not in f or _exact_sha(f["head_sha"], target)) and ("base_ref" not in f or f["base_ref"].strip() == base_ref) and ("base_sha" not in f or _exact_sha(f["base_sha"], base_sha.lower())) and (rec := cm_decisions._record_from_fields(f)) is not None:
-                        prot = prot or (author.lower() in owners and author.lower() != pr_auth and rec.by == "owner" and rec.scope == "topic" and rec.resolves.strip().lower() in _PROTECTED_PATH_TARGETS and (_exact_sha(f.get("head_sha"), target) or _exact_sha(rec.ref, target)))
+                        prot = prot or (owner_allowed and rec.by == "owner" and rec.scope == "topic" and rec.resolves.strip().lower() in _PROTECTED_PATH_TARGETS and (_exact_sha(f.get("head_sha"), target) or _exact_sha(rec.ref, target)))
                         if (key := (rec.id, rec.scope, rec.resolves, rec.by, rec.finding_id, rec.ref)) not in seen:
                             seen.add(key), records.append(cm_decisions.DecisionRecord(*key, source, author))
     return tuple(records), prot
@@ -149,7 +151,14 @@ def classify_housekeeping_workflow(wf: Mapping[str, Any] | None, *, slug: str, r
     if hk_wf_re.fullmatch(wfp.lower()) is None:
         return None, False, (suite_match and (not wf_sha or wf_sha == target_sha) and _prs_match(prs, pr_number, base_branch, require_present=True))
     ev_ok = ev == "pull_request_target" or (ev == "pull_request" and pr_hk_wf_re.fullmatch(wfp.lower()) is not None and isinstance(wf.get("head_repository"), Mapping) and wf["head_repository"].get("id") == repo_id and touched_paths is not None and wfp.lower() not in touched_paths)
-    src_ok = isinstance(prs, list) and bool(prs) and all(isinstance(e, Mapping) and isinstance(b := e.get("base"), Mapping) and isinstance(br := b.get("repo"), Mapping) and str(b.get("ref") or "").strip() == default_branch and br.get("id") == repo_id for e in prs) and any(e.get("number") == pr_number and isinstance(e.get("head"), Mapping) and str(e["head"].get("sha") or "").strip().lower() == target_sha for e in prs)
+    src_ok = isinstance(prs, list) and (
+        (ev == "pull_request_target" and not prs)
+        or (
+            bool(prs)
+            and all(isinstance(e, Mapping) and isinstance(b := e.get("base"), Mapping) and isinstance(br := b.get("repo"), Mapping) and str(b.get("ref") or "").strip() == default_branch and br.get("id") == repo_id for e in prs)
+            and any(e.get("number") == pr_number and isinstance(e.get("head"), Mapping) and str(e["head"].get("sha") or "").strip().lower() == target_sha for e in prs)
+        )
+    )
     return (wfp if (wfs is not None and run_suite_id == wfs and wf_sha == target_sha and default_branch and base_branch == default_branch and ev_ok and src_ok) else None), suite_match, False
 def _check_historical_ci_passed(client: Any, slug: str, sha: str, *, pr_number: int, base_branch: str, is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None, touched_paths: frozenset[str] | None) -> bool:
     if (runs := _safe_api(client.list_check_runs, slug, sha)) is None or (statuses := _safe_api(client.list_commit_statuses, slug, sha)) is None:
@@ -193,9 +202,9 @@ def collect_p2_history_evidence(client: Any, slug: str, *, repo_id: int | None, 
         cmp_res = (_norm_diff_pair(_safe_api(diff_provider, slug, ordered[idx - 1], ordered[idx])) if diff_provider is not None else None) or (_safe_api(client.compare_commits_metadata, slug, ordered[idx - 1], ordered[idx], repo_private=repo_private) if repo_private is False else None)
         reset_idx = idx if cmp_res is None else (diffs.__setitem__((ordered[idx - 1], ordered[idx]), cmp_res) or reset_idx)
     return (diffs, {}) if len(verified := ordered[reset_idx:]) < repo_policy.p2_round_limit else (diffs, {sha: _check_historical_ci_passed(client, slug, sha, pr_number=pr_number, base_branch=base_branch, is_internal_check=is_internal_check, housekeeping_re=housekeeping_re, passing_conclusions=passing_conclusions, verify_hk=verify_hk, touched_paths=None if base_touched_paths is None else (base_touched_paths | frozenset(p.lower() for cf, rf in diffs.values() for p in (*cf, *(x for pair in rf for x in pair))))) for sha in verified if sha != head_sha})
-def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozenset[str], exact_head_verdicts: Mapping[str, str], collect_p2_history: bool, parse_binding: Callable[..., Any], is_attested: Callable[..., bool], norm_lane: Callable[[str], str]) -> tuple[frozenset[str], bool, tuple[P2RoundEntry, ...], frozenset[str]]:
+def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozenset[str], exact_head_verdicts: Mapping[str, str], collect_p2_history: bool, parse_binding: Callable[..., Any], is_attested: Callable[..., bool], norm_lane: Callable[[str], str], allow_solo_owner_self: bool = False) -> tuple[frozenset[str], bool, tuple[P2RoundEntry, ...], frozenset[str]]:
     target_sha, owners = snapshot.head_sha.lower(), merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
-    decision_records, protected_waived = collect_trusted_decisions(snapshot.comments, authorities=effective_decision_authorities(snapshot, owners=owners), owner_authorities=owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
+    decision_records, protected_waived = collect_trusted_decisions(snapshot.comments, authorities=effective_decision_authorities(snapshot, owners=owners), owner_authorities=owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=allow_solo_owner_self)
     trusted_lower, latest_head, p2_entries = {a.lower() for a in trusted_audit_authors}, {}, []
     for idx, c in enumerate(snapshot.comments):
         if str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and "github-actions[bot]" in trusted_lower and (parsed := parse_binding(c, repo_id=snapshot.repo_id, pr_number=snapshot.pr_number, head_sha=None if collect_p2_history else target_sha)) is not None:
