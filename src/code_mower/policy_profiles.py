@@ -466,6 +466,8 @@ def build_control_knobs_view(config: Mapping[str, Any]) -> dict[str, Any]:
     active = [(str(k), v) for k, v in (raw_lanes or {}).items() if isinstance(v, Mapping) and v.get("enabled_by_default", True) is not False]
     raw_wip = raw_owner.get("builder_wip_cap") if isinstance(raw_owner, Mapping) else None
     wip_cap = audit_limits.parse_positive_int(raw_wip, field_name="owner_surface.builder_wip_cap") if (raw_wip is not None and raw_wip != "") else 5
+    raw_pr_lines = raw_audit.get("max_pr_lines") if isinstance(raw_audit, Mapping) else None
+    max_pr_lines = audit_limits.parse_positive_int(raw_pr_lines, field_name="audit.max_pr_lines") if (raw_pr_lines is not None and raw_pr_lines != "") else 600
     owners = list(cm_decisions._configured_owner_login(raw_owner.get("owner_login"))) if isinstance(raw_owner, Mapping) else []
     return {
         "schema": _CONTROL_KNOBS_SCHEMA,
@@ -474,7 +476,7 @@ def build_control_knobs_view(config: Mapping[str, Any]) -> dict[str, Any]:
         "reviewer_lanes": {"merge_authority": [k for k, v in active if v.get("merge_authority") is True], "informational": [k for k, v in active if v.get("merge_authority") is not True and v.get("informational") is True], "merge_authority_excludes_author": excludes_author},
         "gate": {"publisher": publisher, "owner_login": owners, "decision_authorities": list(cm_decisions.decision_authorities_from_config(config))},
         "protected_paths": {"paths": list(eff_prot), "is_default": not (isinstance(raw_audit, Mapping) and "protected_paths" in raw_audit)},
-        "budgets": {"max_diff_bytes": limits.max_diff_bytes, "max_diff_hard_limit_bytes": limits.max_diff_hard_limit_bytes, "budget_usd": limits.budget_usd, "builder_wip_cap": wip_cap},
+        "budgets": {"max_diff_bytes": limits.max_diff_bytes, "max_diff_hard_limit_bytes": limits.max_diff_hard_limit_bytes, "max_pr_lines_advisory": max_pr_lines, "budget_usd": limits.budget_usd, "builder_wip_cap": wip_cap},
     }
 
 
@@ -493,7 +495,7 @@ def render_control_knobs_text(view: Mapping[str, Any]) -> str:
         f"3. Reviewer lanes:  merge_authority={', '.join(lanes['merge_authority']) or 'none'} | info={', '.join(lanes['informational']) or 'none'} | exclude_author={str(bool(lanes['merge_authority_excludes_author'])).lower()}",
         f"4. Gate publisher:  {gate['publisher']} | owner={', '.join(gate['owner_login']) or 'unset'} | authorities={', '.join(gate['decision_authorities']) or 'none'}",
         f"5. Protected paths: {', '.join(prot['paths']) or 'none'}{' (default)' if prot.get('is_default') else ''}",
-        f"6. Size & budgets:  max_diff={bud['max_diff_bytes']}B (hard={bud['max_diff_hard_limit_bytes']}B) | budget_usd={budget_txt} | builder_wip_cap={wip_txt}",
+        f"6. Size & budgets:  max_diff={bud['max_diff_bytes']}B (hard={bud['max_diff_hard_limit_bytes']}B) | max_pr_lines={bud.get('max_pr_lines_advisory', 600)} (advisory) | budget_usd={budget_txt} | builder_wip_cap={wip_txt}",
     ]) + "\n"
 
 
@@ -640,18 +642,51 @@ def _fetch_pr_gate_state(repo: str, pr: int, *, gh_runner: Callable[[str], Any] 
 
 
 def main_policy(argv: Sequence[str] | None = None) -> int:
-    """Entrypoint for `code-mower policy show`."""
-    from . import config as cm_config
+    """Entrypoint for `code-mower policy` (`show`, `validate`, `preview-translate`)."""
+    from . import config as cm_config, policy_spec
 
-    parser = argparse.ArgumentParser(prog="code-mower policy", description="Inspect effective Code Mower policy.")
-    show = parser.add_subparsers(dest="command", required=True).add_parser("show", help="Show the 6 effective control knobs from code-mower.yml.")
-    show.add_argument("--config", default="code-mower.yml"), show.add_argument("--json", action="store_true")
+    parser = argparse.ArgumentParser(prog="code-mower policy", description="Inspect and validate Code Mower policy.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in (("show", "Show the 6 effective control knobs."), ("validate", "Validate .code-mower/policy.yml or code-mower.yml fail-closed.")):
+        cmd = sub.add_parser(name, help=help_text)
+        cmd.add_argument("--config", default=None), cmd.add_argument("--repo-root", default="."), cmd.add_argument("--json", action="store_true")
+        if name == "show":
+            cmd.add_argument("--cloud-projection", action="store_true", help="Emit zero-content-read Cloud Gate JSON policy projection.")
+    pt = sub.add_parser("preview-translate", help="Preview translating CODEOWNERS and .claude/approvals.yml into .code-mower/policy.yml.")
+    pt.add_argument("--repo-root", default="."), pt.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "preview-translate":
+        try: preview = policy_spec.translate_existing_governance(Path(args.repo_root))  # noqa: E701
+        except (cm_config.ConfigError, OSError, ValueError, TypeError) as exc: print(f"error: {exc}", file=sys.stderr); return 1  # noqa: E701, E702
+        print(json.dumps(preview, indent=2, sort_keys=True) if args.json else policy_spec.render_translate_preview_text(preview), end="\n" if args.json else "")
+        return 0
+    if args.command == "validate":
+        target_label, fmt, errors = str(args.config or ""), "unknown", []
+        try:
+            cfg, target, fmt = cm_config.load_repo_config_with_source(Path(args.repo_root), config_path=args.config)
+            target_label = str(target)
+            if fmt == "config_v1": errors.extend(f"{i.path}: {i.message}" for i in cm_config.validate_config(cfg))  # noqa: E701
+            if not errors: build_control_knobs_view(cfg)  # noqa: E701
+        except (cm_config.ConfigError, OSError, ValueError, TypeError) as exc: errors.append(str(exc))  # noqa: E701
+        if args.json: print(json.dumps({"ok": not errors, "path": target_label, "format": fmt, "errors": errors}, indent=2, sort_keys=True))  # noqa: E701
+        elif not errors: print(f"Policy OK ({target_label}, {fmt})")  # noqa: E701
+        else: print("\n".join(f"error: {err}" for err in errors), file=sys.stderr)  # noqa: E701
+        return 0 if not errors else 1
     try:
-        view = build_control_knobs_view(cm_config.load_config(Path(args.config)))
-    except (cm_config.ConfigError, ValueError, TypeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+        cfg, target, fmt = cm_config.load_repo_config_with_source(Path(args.repo_root), config_path=args.config)
+        view = build_control_knobs_view(cfg)
+        if args.cloud_projection:
+            from .github_app import policy_parity
+            if fmt == "config_v1":
+                if issues := cm_config.validate_config(cfg): raise ValueError("; ".join(f"{i.path}: {i.message}" for i in issues))  # noqa: E701
+                policy_parity._validate_yaml_policy_identities(cfg)
+            sev, gate, prot = view["severities"], view["gate"], view["protected_paths"]
+            proj: dict[str, Any] = {"p2_round_limit": None if "P2" not in sev["critical_paths_blocking"] else sev["p2_round_limit"], "p2_limit_require_owner": bool(sev["p2_limit_require_owner"]), "protected_paths": list(prot["paths"]), "decision_authorities": list(dict.fromkeys(a.strip().lower() for a in gate["decision_authorities"] if a.strip())), "owner_logins": list(dict.fromkeys(o.strip().lower() for o in gate["owner_login"] if o.strip()))}
+            if fmt == "policy_v2" or (isinstance(cfg.get("gate"), Mapping) and "publisher" in cfg["gate"]): proj["gate_publisher"] = gate["publisher"]  # noqa: E701
+            if policy_parity.parse_repo_policy_projection(proj).policy_error is not None: raise ValueError("repo_policy_invalid")  # noqa: E701
+            print(json.dumps(proj, indent=2, sort_keys=True))
+            return 0
+    except (cm_config.ConfigError, OSError, ValueError, TypeError) as exc: print(f"error: {exc}", file=sys.stderr); return 1  # noqa: E701, E702
     print(json.dumps(view, indent=2, sort_keys=True) if args.json else render_control_knobs_text(view), end="\n" if args.json else "")
     return 0
 

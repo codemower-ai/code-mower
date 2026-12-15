@@ -1452,21 +1452,13 @@ def _collect_changed_paths_for_policy(repo_root: Path, base_sha: str, head_sha: 
 
 
 def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
-    ls_proc = _run_git(repo_root, ("ls-tree", "-l", "--full-tree", trusted_ref, "--", "code-mower.yml"))
-    if ls_proc.returncode != 0:
-        raise PreflightError("INVALID_CONFIG", "unable to inspect base code-mower.yml")
-    try:
-        if code_mower_config.parse_trusted_config_blob_size(ls_proc.stdout, max_bytes=audit_publication.MAX_CONFIG_BYTES) is None:
-            return None, None
-    except ValueError as exc:
-        raise PreflightError("INVALID_CONFIG", str(exc)) from exc
-    show_proc = _run_git(repo_root, ("show", f"{trusted_ref}:code-mower.yml"), max_stdout_bytes=audit_publication.MAX_CONFIG_BYTES)
-    if show_proc.returncode != 0:
-        raise PreflightError("INVALID_CONFIG", "unable to read base code-mower.yml")
-    try:
-        cfg = code_mower_config.load_config_text(show_proc.stdout)
-    except code_mower_config.ConfigError as exc:
-        raise PreflightError("INVALID_CONFIG", "unable to parse repository code-mower.yml") from exc
+    def _git_checked(repo: Path, args: Sequence[str]) -> str:
+        proc = _run_git(repo, tuple(args), max_stdout_bytes=audit_publication.MAX_CONFIG_BYTES if args[0] == "show" else None)
+        if proc.returncode != 0: raise PreflightError("INVALID_CONFIG", f"unable to inspect base config via git {args[0]}")  # noqa: E701
+        return proc.stdout
+    try: cfg, _ = code_mower_config.read_trusted_repo_config(repo_root, trusted_ref, _git_checked, max_bytes=audit_publication.MAX_CONFIG_BYTES)  # noqa: E701
+    except (code_mower_config.ConfigError, ValueError) as exc: raise PreflightError("INVALID_CONFIG", "unable to parse repository config") from exc  # noqa: E701
+    if cfg is None: return None, None  # noqa: E701
     raw_audit, repo_profile = cfg.get("audit"), None
     if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit:
         try:
