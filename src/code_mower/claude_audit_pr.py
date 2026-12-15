@@ -1419,7 +1419,7 @@ def _claude_supports_readonly_worktree(claude_cli_path: str) -> bool:
     probe_home = Path(tempfile.mkdtemp(prefix="claude-probe-home-"))
     try:
         completed = subprocess.run([str(Path(resolved_cli).expanduser().resolve()), "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, env=_claude_env(ephemeral_base_dir=probe_home, auth_relpaths=()), check=False)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
     finally:
         cleanup_ephemeral_audit_home(probe_home)

@@ -75,7 +75,8 @@ def isolated_claude_cli_env(
     if not scrub_auth_overrides and resolved.get("CLAUDE_CONFIG_DIR", "").strip():
         raise ValueError("Cannot preserve CLAUDE_CONFIG_DIR with isolated Claude HOME; unset CLAUDE_CONFIG_DIR or disable CODE_MOWER_EPHEMERAL_RUNNER_HOME")
     env, removed = clean_claude_cli_env(resolved, unset_github_tokens=unset_github_tokens, scrub_auth_overrides=scrub_auth_overrides, extra_unset=("CLAUDE_CONFIG_DIR", *extra_unset))
-    effective_relpaths = () if (not scrub_auth_overrides and auth_relpaths is None) else auth_relpaths
+    has_override = not scrub_auth_overrides and any(env.get(k, "").strip() for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY"))
+    effective_relpaths = () if (has_override and auth_relpaths is None) else auth_relpaths
     raw_home = resolved.get("HOME", "").strip() or resolved.get("USERPROFILE", "").strip()
     src = source_home if source_home is not None else (Path(raw_home) if raw_home else None)
     env.update(prepare_ephemeral_audit_home(base_dir, provider="claude", source_home=src, auth_relpaths=effective_relpaths))

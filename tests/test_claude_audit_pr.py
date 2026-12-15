@@ -1116,8 +1116,11 @@ class ClaudeAuditPrTests(unittest.TestCase):
             with mock.patch.dict("os.environ", {**base_env, "CODE_MOWER_EPHEMERAL_RUNNER_HOME": "0"}, clear=True), mock.patch.object(cap.shutil, "which", return_value="/usr/bin/claude"), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake):
                 cap.run_claude_audit(cap.ClaudeAuditConfig("tok", {"owner/repo": Path(tmp)}), "prompt")
             self.assertEqual(captured["env"]["HOME"], str(dirty_home))  # type: ignore[index]
-            with mock.patch.dict("os.environ", {**base_env, "CODE_MOWER_EPHEMERAL_RUNNER_HOME": "bogus"}, clear=True), self.assertRaises(ValueError):
-                cap._claude_env(ephemeral_base_dir=Path(tmp) / "unused")
+            with mock.patch.dict("os.environ", {**base_env, "CODE_MOWER_EPHEMERAL_RUNNER_HOME": "bogus"}, clear=True):
+                with self.assertRaises(ValueError):
+                    cap._claude_env(ephemeral_base_dir=Path(tmp) / "unused")
+                with mock.patch.object(cap.shutil, "which", return_value="/usr/bin/claude"):
+                    self.assertFalse(cap._claude_supports_readonly_worktree("claude"))
 
 
 if __name__ == "__main__":

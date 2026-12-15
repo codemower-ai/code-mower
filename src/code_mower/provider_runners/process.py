@@ -106,20 +106,21 @@ def cleanup_ephemeral_audit_home(path: Path) -> None:
     def _chmod_if_inside(candidate: Path) -> None:
         if not _is_link_or_junction(candidate) and candidate.resolve().is_relative_to(root_resolved):
             os.chmod(candidate, 0o700)
-    def _onexc(func: object, target: str, _exc: BaseException) -> None:
+    def _onexc(func: object, target: str, exc: BaseException) -> None:
         target_path = Path(target)
-        try:
-            if target_path.resolve() != root_resolved:
-                _chmod_if_inside(target_path.parent)
-            _chmod_if_inside(target_path)
-            if func in {os.unlink, os.remove, os.rmdir} and callable(func):
-                func(target)
-            elif target_path not in retried and not _is_link_or_junction(target_path) and target_path.is_dir() and target_path.resolve().is_relative_to(root_resolved):
-                retried.add(target_path)
-                shutil.rmtree(target_path, onexc=_onexc)
-        except OSError:
-            return
+        if target_path.resolve() != root_resolved:
+            _chmod_if_inside(target_path.parent)
+        _chmod_if_inside(target_path)
+        if func in {os.unlink, os.remove, os.rmdir} and callable(func):
+            func(target)
+        elif target_path not in retried and not _is_link_or_junction(target_path) and target_path.is_dir() and target_path.resolve().is_relative_to(root_resolved):
+            retried.add(target_path)
+            shutil.rmtree(target_path, onexc=_onexc)
+        else:
+            raise exc
     shutil.rmtree(path, onexc=_onexc)
+    if path.exists():
+        raise OSError(f"Failed to remove ephemeral audit home: {path}")
 
 
 def _read_allowlisted_auth_bytes(source_root: Path, parts: tuple[str, ...], *, source_root_fd: int | None = None) -> bytes | None:
@@ -136,12 +137,11 @@ def _read_allowlisted_auth_bytes(source_root: Path, parts: tuple[str, ...], *, s
                     raise ValueError(f"Refusing unsafe or unreadable auth parent for {rel!r}") from exc
                 src_opened.append(cur_fd)
             try:
-                src_fd = os.open(parts[-1], _FILE_OPEN_FLAGS, dir_fd=cur_fd)
+                return _read_bounded_auth_fd(os.open(parts[-1], _FILE_OPEN_FLAGS, dir_fd=cur_fd), rel)
             except FileNotFoundError:
                 return None
             except OSError as exc:
                 raise ValueError(f"Refusing symlink or unreadable auth file {rel!r}") from exc
-            return _read_bounded_auth_fd(src_fd, rel)
         finally:
             _close_all(src_opened)
     cur = source_root
@@ -168,26 +168,17 @@ def _read_allowlisted_auth_bytes(source_root: Path, parts: tuple[str, ...], *, s
         return _read_bounded_auth_fd(os.open(src_file, _FILE_OPEN_FLAGS), rel)
     except OSError as exc:
         raise ValueError(f"Refusing unreadable auth file {rel!r}") from exc
-
-
 def _write_allowlisted_auth_bytes(dest_home: Path, parts: tuple[str, ...], data: bytes, *, dest_home_fd: int | None = None) -> None:
-    rel = "/".join(parts)
-    dest_opened = _ensure_private_dirs(dest_home, parts[:-1], root_fd=dest_home_fd)
+    rel, dest_opened = "/".join(parts), _ensure_private_dirs(dest_home, parts[:-1], root_fd=dest_home_fd)
     try:
         dest_file = dest_home.joinpath(*parts)
         try:
-            dest_fd = (
-                os.open(parts[-1], _DEST_CREATE_FLAGS, 0o600, dir_fd=dest_opened[-1] if dest_opened else dest_home_fd)
-                if dest_home_fd is not None
-                else os.open(dest_file, _DEST_CREATE_FLAGS, 0o600)
-            )
+            dest_fd = os.open(parts[-1], _DEST_CREATE_FLAGS, 0o600, dir_fd=dest_opened[-1] if dest_opened else dest_home_fd) if dest_home_fd is not None else os.open(dest_file, _DEST_CREATE_FLAGS, 0o600)
         except OSError as exc:
             raise ValueError(f"Refusing to overwrite or follow link at {rel!r}") from exc
         _write_readonly_auth_fd(dest_fd, data, None if dest_home_fd is not None else dest_file)
     finally:
         _close_all(dest_opened)
-
-
 def _resolve_source_home_root(source_home: Path | None, validated_parts: tuple[tuple[str, ...], ...]) -> Path | None:
     if source_home is None or not validated_parts:
         return None
@@ -224,15 +215,12 @@ def prepare_ephemeral_audit_home(
         source_root = _resolve_source_home_root(source_home, validated_parts)
         base_fd = home_fd = source_fd = None
         if use_dir_fd:
-            base_fd = os.open(base_root, _DIR_OPEN_FLAGS)
-            open_fds.append(base_fd)
+            open_fds.append(base_fd := os.open(base_root, _DIR_OPEN_FLAGS))
             _check_base_dir_stat(os.fstat(base_fd), base_dir)
         else:
             _check_base_dir_stat(base_root.lstat(), base_dir)
-        home_opened = _ensure_private_dirs(base_root, ("home",), root_fd=base_fd, exist_ok=False)
-        open_fds.extend(home_opened)
-        home_fd = home_opened[0] if home_opened else None
-        created_home = True
+        open_fds.extend(home_opened := _ensure_private_dirs(base_root, ("home",), root_fd=base_fd, exist_ok=False))
+        home_fd, created_home = (home_opened[0] if home_opened else None), True
         _close_all(_ensure_private_dirs(base_root, ("tmp",), root_fd=base_fd, exist_ok=False))
         created_tmp = True
         for xdg_parts in ((".config",), (".cache",), (".local", "state")):
@@ -240,10 +228,9 @@ def prepare_ephemeral_audit_home(
         if source_root is not None:
             if use_dir_fd:
                 try:
-                    source_fd = os.open(source_root, _DIR_OPEN_FLAGS)
+                    open_fds.append(source_fd := os.open(source_root, _DIR_OPEN_FLAGS))
                 except OSError as exc:
                     raise ValueError(f"Source home is not a readable directory: {source_home}") from exc
-                open_fds.append(source_fd)
             for parts in validated_parts:
                 if (data := _read_allowlisted_auth_bytes(source_root, parts, source_root_fd=source_fd)) is not None:
                     _write_allowlisted_auth_bytes(home_dir, parts, data, dest_home_fd=home_fd)
@@ -256,13 +243,11 @@ def prepare_ephemeral_audit_home(
         raise
     finally:
         _close_all(open_fds)
-
     env = {"HOME": str(home_dir), "XDG_CONFIG_HOME": str(home_dir / ".config"), "XDG_CACHE_HOME": str(home_dir / ".cache"), "XDG_STATE_HOME": str(home_dir / ".local" / "state"), "TMPDIR": str(tmp_dir), "TEMP": str(tmp_dir), "TMP": str(tmp_dir)}
     if not _is_posix():
         env.update({"USERPROFILE": str(home_dir), "APPDATA": str(home_dir / ".config"), "LOCALAPPDATA": str(home_dir / ".local" / "state")})
-        drive, tail = os.path.splitdrive(str(home_dir))
-        if drive:
-            env.update({"HOMEDRIVE": drive, "HOMEPATH": tail})
+        if (drive_tail := os.path.splitdrive(str(home_dir)))[0]:
+            env.update({"HOMEDRIVE": drive_tail[0], "HOMEPATH": drive_tail[1]})
     return env
 
 
