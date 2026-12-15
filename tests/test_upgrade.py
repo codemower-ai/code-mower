@@ -3196,6 +3196,8 @@ class UpgradeTests(unittest.TestCase):
                 baselines,
             )
         )
+        self.assertIn("v1.17.0", pub_priors)
+        self.assertIn("needs: [publish, receipt]", pub_priors["v1.17.0"])
         self.assertIn("v1.6.2", pub_priors)
         self.assertIn("needs: receipt", pub_priors["v1.6.2"])
         self.assertIn("v1.7.0", gate_priors)
@@ -3245,8 +3247,12 @@ class UpgradeTests(unittest.TestCase):
                 head_req = req_path.read_text(encoding="utf-8")
                 head_local_audit = local_audit_path.read_text(encoding="utf-8")
                 head_stale = stale_path.read_text(encoding="utf-8")
-                self.assertIn("needs: [publish, receipt]", head_pub)
+                self.assertIn("id: receipt", head_pub)
+                self.assertNotIn("needs: [publish, receipt]", head_pub)
 
+                v1170_pub = upgrade._render_workflow_template_text(
+                    init, pub_priors["v1.17.0"], entries[".github/workflows/local-audit-publication.yml"]
+                )
                 v162_pub = upgrade._render_workflow_template_text(
                     init, pub_priors["v1.6.2"], entries[".github/workflows/local-audit-publication.yml"]
                 )
@@ -3297,11 +3303,22 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual(local_audit_path.read_text(encoding="utf-8"), head_local_audit)
                 self.assertEqual(stale_path.read_text(encoding="utf-8"), head_stale)
 
-                # (2) A v1.6.2 workflow with a supported custom permissions block upgrades cleanly
-                # to HEAD while preserving the custom permissions override.
+                # (1b) Unmodified v1.17.0 3-job local-audit-publication.yml also collapses cleanly
+                # to the 1-job HEAD workflow without --replace-workflows or overrides.
+                pub_path.write_text(v1170_pub, encoding="utf-8")
+                if extra_ctx is not None:
+                    with extra_ctx:
+                        v1170_res, v1170_code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                else:
+                    v1170_res, v1170_code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                self.assertEqual((v1170_code, v1170_res.get("preserved_overrides")), (0, []))
+                self.assertEqual(pub_path.read_text(encoding="utf-8"), head_pub)
+
+                # (2) A v1.6.2 workflow with a supported custom top-level permissions block upgrades
+                # cleanly to 1-job HEAD, preserving the custom key while upgrading unchanged contents: read -> write.
                 v162_pub_custom_perm = v162_pub.replace(
-                    "    permissions:\n      contents: write\n",
-                    "    permissions:\n      contents: write\n      issues: write\n",
+                    "permissions:\n  contents: read\n",
+                    "permissions:\n  contents: read\n  statuses: write\n",
                     1,
                 )
                 self.assertNotEqual(v162_pub_custom_perm, v162_pub)
@@ -3313,11 +3330,26 @@ class UpgradeTests(unittest.TestCase):
                     perm_res, perm_code = upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
                 self.assertEqual(perm_code, 0)
                 upgraded_pub = pub_path.read_text(encoding="utf-8")
-                self.assertIn("needs: [publish, receipt]", upgraded_pub)
-                self.assertIn("issues: write", upgraded_pub)
+                self.assertIn("id: receipt", upgraded_pub)
+                self.assertIn("contents: write", upgraded_pub)
+                self.assertIn("statuses: write", upgraded_pub)
                 self.assertTrue(
                     any(ov.get("kind") == "workflow_permissions" for ov in perm_res.get("preserved_overrides") or [])
                 )
+                # Custom jobs.publish.permissions without contents: write on a prior 3-job workflow
+                # must fail closed rather than silently disabling 1-job labeler dispatch.
+                v1170_pub_job_perm = v1170_pub.replace(
+                    "    runs-on: ubuntu-latest\n",
+                    "    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      actions: read\n      pull-requests: write\n      issues: write\n",
+                    1,
+                )
+                pub_path.write_text(v1170_pub_job_perm, encoding="utf-8")
+                if extra_ctx is not None:
+                    with extra_ctx, self.assertRaisesRegex(upgrade.UpgradeError, "without contents: write"):
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                else:
+                    with self.assertRaisesRegex(upgrade.UpgradeError, "without contents: write"):
+                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
                 pub_path.write_text(head_pub, encoding="utf-8")
 
                 # (2b) Upgrading a v1.6.2 code-mower-gate.yml with BOTH unchanged upstream
@@ -3450,23 +3482,30 @@ class UpgradeTests(unittest.TestCase):
 
                 # Removing a job from a multi-job workflow also fails closed by default
                 # and succeeds with --replace-workflows.
-                pub_path = repo / ".github/workflows/local-audit-publication.yml"
-                orig_pub = pub_path.read_text(encoding="utf-8")
-                no_receipt = re.sub(
-                    r"(?ms)^  receipt:\n.*?(?=^  # repository_dispatch)",
+                local_audit_path = repo / ".github/workflows/local-cli-audit.yml"
+                orig_local_audit = local_audit_path.read_text(encoding="utf-8")
+                no_recompute = re.sub(
+                    r"(?ms)^  recompute_gate:\n.*",
                     "",
-                    orig_pub,
+                    orig_local_audit,
                     count=1,
                 )
-                self.assertNotEqual(no_receipt, orig_pub)
-                pub_path.write_text(no_receipt, encoding="utf-8")
+                self.assertNotEqual(no_recompute, orig_local_audit)
+                local_audit_path.write_text(no_recompute, encoding="utf-8")
                 if extra_ctx is not None:
-                    with extra_ctx, self.assertRaises(upgrade.UpgradeError) as job_ctx:
-                        upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
+                    with extra_ctx:
+                        struct_diffs = upgrade._find_workflow_structural_diffs(
+                            no_recompute, orig_local_audit, builders_explicit=False
+                        )
+                        with self.assertRaises(upgrade.UpgradeError):
+                            upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
                 else:
-                    with self.assertRaises(upgrade.UpgradeError) as job_ctx:
+                    struct_diffs = upgrade._find_workflow_structural_diffs(
+                        no_recompute, orig_local_audit, builders_explicit=False
+                    )
+                    with self.assertRaises(upgrade.UpgradeError):
                         upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True)
-                self.assertIn("job 'receipt' (removed)", str(job_ctx.exception))
+                self.assertIn("job 'recompute_gate' (removed)", struct_diffs)
 
                 if extra_ctx is not None:
                     with extra_ctx:
@@ -3484,7 +3523,7 @@ class UpgradeTests(unittest.TestCase):
                         no_actionlint=True,
                     )
                 self.assertEqual(rep_job_code, 0)
-                self.assertEqual(pub_path.read_text(encoding="utf-8"), orig_pub)
+                self.assertEqual(local_audit_path.read_text(encoding="utf-8"), orig_local_audit)
 
                 # Removing a step `with:` input (e.g. `python-version` from actions/setup-python)
                 # fails closed by default and succeeds with --replace-workflows.

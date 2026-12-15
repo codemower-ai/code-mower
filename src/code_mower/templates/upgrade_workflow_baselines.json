@@ -17,6 +17,12 @@
   "templates": {
     "code-mower-agent-pr-labeler.yml.j2": [
       {
+        "version": "v1.17.0",
+        "base_sha256": "78a9a89e553b7725bf86dc232b4469cbc0f7a1d5ee5638e53fa9d4149135d6b7",
+        "target_sha256": "ffde18f4130fd3f853de7055ec69e1ac7de3a752a4f70a70e2a4d693459ece03",
+        "hunks": [[546, 547, ["              receipt_jobs = []\n"]], [551, 554, ["                          isinstance(job, dict)\n", "                          and job.get(\"run_id\") == run.get(\"id\")\n", "                          and job.get(\"status\") == \"completed\"\n", "                          and job.get(\"conclusion\") == \"success\"\n", "                          and isinstance(job.get(\"name\"), str)\n", "                          and receipt_re.fullmatch(job[\"name\"])\n"]], [555, 571, ["                          receipt_jobs.append(job[\"name\"])\n", "              return len(receipt_jobs) == 1 and receipt_jobs[0] == want_receipt\n"]]]
+      },
+      {
         "version": "v1.16.0",
         "base_sha256": "ffde18f4130fd3f853de7055ec69e1ac7de3a752a4f70a70e2a4d693459ece03",
         "target_sha256": "1662c3a3bfc620eb64a5b44b387530d1feaa04a09a87d6a0c431ea9a8833f81b",
@@ -762,6 +768,12 @@
       }
     ],
     "local-audit-publication.yml.j2": [
+      {
+        "version": "v1.17.0",
+        "base_sha256": "d9fe531c724e99249f2a24327fc3a4d0b77f55fdf64edab88700e0dbac799c9a",
+        "target_sha256": "03bfaeea78f5a34ea12d576f2ffada2ff6f4ed7fbcf5cc419905e91be45be887",
+        "hunks": [[7, 8, ["  contents: read\n"]], [36, 45, ["  # Only verifier-produced numeric ids and a validated hex digest enter this\n", "  # immutable receipt. Consumers bind the comment id to this job via the API.\n", "  receipt:\n", "    needs: publish\n", "    name: \"Local audit pr=${{ needs.publish.outputs.pr_number }} comment=${{ needs.publish.outputs.comment_id }} digest=${{ needs.publish.outputs.digest }}\"\n", "    runs-on: ubuntu-latest\n", "    permissions: {}\n", "    steps:\n", "      - run: 'true'\n", "  # repository_dispatch resets GitHub's three-level workflow_run chain while\n", "  # carrying no audit assertion. Consumers fetch and verify this run, receipt,\n", "  # published comment and current PR/head before applying a label.\n", "  reconcile:\n", "    needs: [publish, receipt]\n", "    runs-on: ubuntu-latest\n", "    permissions:\n", "      contents: write\n", "    steps:\n"]], [46, 47, []], [49, 50, ["          PUBLICATION_LANE: ${{ needs.publish.outputs.lane }}\n"]]]
+      },
       {
         "version": "v1.6.2",
         "base_sha256": "03bfaeea78f5a34ea12d576f2ffada2ff6f4ed7fbcf5cc419905e91be45be887",

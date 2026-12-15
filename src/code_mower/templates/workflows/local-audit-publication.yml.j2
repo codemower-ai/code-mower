@@ -5,7 +5,7 @@ on:
   repository_dispatch:
     types: [code-mower-local-audit]
 permissions:
-  contents: read
+  contents: write
   actions: read
   pull-requests: write
   issues: write
@@ -34,28 +34,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CODE_MOWER_PUBLICATION_CONFIG: code-mower.yml
         run: python3 tools/audit_publication.py publish
-  # Only verifier-produced numeric ids and a validated hex digest enter this
-  # immutable receipt. Consumers bind the comment id to this job via the API.
-  receipt:
-    needs: publish
-    name: "Local audit pr=${{ needs.publish.outputs.pr_number }} comment=${{ needs.publish.outputs.comment_id }} digest=${{ needs.publish.outputs.digest }}"
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      - run: 'true'
-  # repository_dispatch resets GitHub's three-level workflow_run chain while
-  # carrying no audit assertion. Consumers fetch and verify this run, receipt,
-  # published comment and current PR/head before applying a label.
-  reconcile:
-    needs: [publish, receipt]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
+      # Only verifier-produced numeric ids and a validated hex digest enter this
+      # immutable receipt step. Consumers bind the comment id to this step via the API.
+      - name: "Local audit pr=${{ steps.publish.outputs.pr_number }} comment=${{ steps.publish.outputs.comment_id }} digest=${{ steps.publish.outputs.digest }}"
+        id: receipt
+        if: steps.publish.outputs.digest != ''
+        run: 'true'
+      # repository_dispatch resets GitHub's three-level workflow_run chain while
+      # carrying no audit assertion. Consumers fetch and verify this run, receipt,
+      # published comment and current PR/head before applying a label.
       - name: Notify verified audit labelers
+        if: steps.publish.outputs.digest != '' && steps.receipt.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLICATION_LANE: ${{ needs.publish.outputs.lane }}
+          PUBLICATION_LANE: ${{ steps.publish.outputs.lane }}
         run: |
           set -u
           for attempt in 1 2 3; do

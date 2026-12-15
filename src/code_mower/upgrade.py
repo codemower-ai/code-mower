@@ -3707,7 +3707,9 @@ def _preserve_workflow_permissions(
                     if isinstance(ex_val, Mapping) and isinstance(gen_val, Mapping) and isinstance(baseline_top_perms, Mapping):
                         merged_map = dict(ex_val)
                         for perm_k, perm_v in gen_val.items():
-                            if perm_k not in baseline_top_perms and perm_k not in merged_map:
+                            if (perm_k not in baseline_top_perms and perm_k not in merged_map) or (
+                                perm_k in baseline_top_perms and merged_map.get(perm_k) == baseline_top_perms.get(perm_k)
+                            ):
                                 merged_map[perm_k] = perm_v
                         if merged_map != dict(ex_val):
                             merged_val = merged_map
@@ -3762,6 +3764,19 @@ def _preserve_workflow_permissions(
                         })
                     edits.append((gen_s, gen_e, _reindent(ex_blk, gen_ind - ex_ind)))
             else:
+                if (
+                    rel_path == ".github/workflows/local-audit-publication.yml"
+                    and job_id == "publish"
+                    and gen_top is not None
+                    and ex_val != "write-all"
+                    and (not isinstance(ex_val, Mapping) or ex_val.get("contents") != "write")
+                ):
+                    gen_top_val = _parse_permissions_value(gen_lines[gen_top[1]:gen_top[2]], rel_path, "top-level")
+                    if isinstance(gen_top_val, Mapping) and gen_top_val.get("contents") == "write":
+                        raise UpgradeError(
+                            f"cannot cleanly preserve custom permissions for job {job_id!r} in {rel_path} without contents: write (required for 1-job labeler dispatch); review manually",
+                            config_valid=True,
+                        )
                 if overrides is not None:
                     overrides.append({
                         "path": rel_path,
