@@ -200,16 +200,29 @@ def check_github_setup(
         )
     )
 
-    repos = configured_repositories(config)
+    resolved_checkout_slug = checkout_repo_slug
+    if resolved_checkout_slug is None:
+        resolved_checkout_slug = detect_repo_slug(repo_root) if repo_root is not None else ""
+    resolved_fallback_slug = (
+        detect_repo_slug(fallback_checkout_root)
+        if fallback_checkout_root is not None and fallback_checkout_root != repo_root else ""
+    )
+    repos = list(configured_repositories(config))
+    if not repos and fix_branch_protection:
+        inferred_slug = (resolved_checkout_slug or resolved_fallback_slug).strip()
+        if inferred_slug and inferred_slug.casefold() != "owner/example" and "todo_" not in inferred_slug.casefold():
+            repos = [{"slug": inferred_slug, "default_branch": "main"}]
+            repo_source = repo_source or "git_remote"
     if not repos:
         checks.append(
             DoctorCheck(
                 name="github.repositories",
                 status=STATUS_FAIL if fix_branch_protection else STATUS_WARN,
                 message="config declares no repositories for GitHub setup checks",
-                detail={"fix_aborted": True} if fix_branch_protection else None,
+                detail={"fix_aborted": True, "reason": "repo_slug_unresolved"} if fix_branch_protection else None,
                 remediation=(
-                    "Add repositories[].slug entries to code-mower.yml before "
+                    "Pass `--repo OWNER/REPO`, set the Git `origin` remote, or configure `repositories[].slug`."
+                    if fix_branch_protection else "Add repositories[].slug entries to code-mower.yml before "
                     "running GitHub-backed audits."
                 ),
             )
@@ -219,19 +232,6 @@ def check_github_setup(
     selected_saas_or_hosted = selected_saas_or_hosted_lanes(lanes)
     has_merge_authority = any(bool(lane.get("merge_authority")) for _lane_id, lane in lanes)
     audit_limit_settings = code_mower_audit_limits.audit_limits_from_config(config)
-    resolved_checkout_slug = (
-        checkout_repo_slug
-        if checkout_repo_slug is not None
-        else (detect_repo_slug(repo_root) if repo_root is not None else "")
-    )
-    resolved_fallback_slug = (
-        detect_repo_slug(fallback_checkout_root)
-        if (
-            fallback_checkout_root is not None
-            and fallback_checkout_root != repo_root
-        )
-        else ""
-    )
     private_repos: list[str] = []
     unknown_visibility_repos: list[str] = []
     for repo in repos:
@@ -319,6 +319,7 @@ def check_github_setup(
                 branch_protection_stage=effective_bp_stage,
                 branch_protection_config=bp_config,
                 gate_publisher=gate_publisher,
+                repo_root=target_repo_root,
             )
         )
         checks.extend(

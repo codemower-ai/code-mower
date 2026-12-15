@@ -8,7 +8,7 @@ from dataclasses import replace
 import json
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 if __package__ in {None, ""}:
     module_dir = Path(__file__).resolve().parent
@@ -74,6 +74,20 @@ def board_startup_grace() -> Any:
     from code_mower import lane_status
 
     return lane_status.StartupGrace()
+
+
+class _OnboardingConfigPath(Path):
+    """Supply the validator's required repository list without changing the checkout."""
+
+    def __init__(self, path: Path, text: str) -> None:
+        super().__init__(path)
+        self._text = text + "\nrepositories: []\n"
+
+    def read_text(self, *args: Any, **kwargs: Any) -> str:
+        return self._text
+
+    def with_segments(self, *segments: Any) -> Path:
+        return Path(*segments)
 
 
 def _source_repo_uses_starter_config(cwd: Path, config_path: Path) -> bool:
@@ -412,8 +426,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--repo",
         metavar="OWNER/REPO",
         help=(
-            "GitHub repository to inspect; adoption mode infers remote.origin "
-            "when omitted"
+            "GitHub repository to inspect. When omitted, --adoption and "
+            "--fix-branch-protection can infer the target from remote.origin"
         ),
     )
     parser.add_argument(
@@ -620,6 +634,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     try:
+        config_path = (
+            code_mower_package.packaged_starter_config_path()
+            if args.packaged_starter
+            else resolve_doctor_config_path(args.config, easy=args.easy)
+        )
         repo_slug = ""
         repo_source = ""
         if args.repo:
@@ -628,12 +647,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.adoption:
             repo_slug = detect_repo_slug(Path.cwd())
             repo_source = "git_remote" if repo_slug else ""
+        if args.fix_branch_protection and not args.adoption and not args.packaged_starter:
+            try:
+                text = config_path.read_text(encoding="utf-8")
+                config = code_mower_config.load_config_text(text)
+            except (OSError, ValueError):
+                pass  # Let the normal doctor input checks report the error.
+            else:
+                if "repositories" not in config:
+                    config_path = _OnboardingConfigPath(config_path, text)
+                repos = config.get("repositories", [])
+                surface = config.get("owner_surface", {})
+                # Retargeting an undeclared repo strips its policy. Let GitHub setup infer it instead.
+                if (
+                    not args.repo and isinstance(repos, list)
+                    and not any(isinstance(r, Mapping) and str(r.get("slug") or "").strip() for r in repos)
+                    and not {"branch_protection", "gate"}.intersection(config)
+                    and isinstance(surface, Mapping) and not {"gate_app_id", "owner_login"}.intersection(surface)
+                ):
+                    repo_slug = detect_repo_slug(config_path.parent if explicit_config else Path.cwd())
+                    if explicit_config and not repo_slug:
+                        repo_slug = detect_repo_slug(Path.cwd())
+                    repo_source = "git_remote" if repo_slug else ""
         provider_templates_path = resolve_doctor_provider_templates_path(args.provider_templates)
-        config_path = (
-            code_mower_package.packaged_starter_config_path()
-            if args.packaged_starter
-            else resolve_doctor_config_path(args.config, easy=args.easy)
-        )
         report = run_doctor(
             config_path=config_path,
             provider_templates_path=provider_templates_path,
