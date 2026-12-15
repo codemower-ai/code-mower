@@ -939,7 +939,7 @@ def _normalize_sync_env_value(key: str, raw: str, *, runners_root_real: Path) ->
         return safe_v if _resolve_safe_sync_path(os.path.abspath(str(py_bin)), runners_root_real=runners_root_real, expect_dir=False)[0] else None
     if _SYNC_ENV_HOST_PREFIX_RE.fullmatch(key):
         num = val[1:-1].strip() if (len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}) else val
-        return num if (_SYNC_DEC_RE if key.endswith("_USD") else _SYNC_INT_RE).fullmatch(num) else None
+        return num if (_SYNC_DEC_RE if key.endswith("_USD") else _SYNC_INT_RE).fullmatch(num) and float(num) > 0 else None
     return _normalize_safe_extra_flags(val) if _SYNC_ENV_REPO_FLAGS_RE.fullmatch(key) else None
 
 
