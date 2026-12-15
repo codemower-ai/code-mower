@@ -13,6 +13,7 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 import antigravity_shadow_helper as shadow_helper  # noqa: E402
+from code_mower import claude_cli_environment  # noqa: E402
 from code_mower.claude_cli_environment import isolated_claude_cli_env  # noqa: E402
 from code_mower.provider_runners import process as runner_process  # noqa: E402
 from code_mower.provider_runners.process import MAX_EPHEMERAL_AUTH_FILE_BYTES, prepare_ephemeral_audit_home  # noqa: E402
@@ -135,6 +136,60 @@ class EphemeralRunnerHomeTests(unittest.TestCase):
                     self.assertFalse((root / "win-bad-out/home").exists())
             for d in ("claude-iso", "claude-iso-keep", "claude-iso-no-ovr", "win-iso"):
                 runner_process.cleanup_ephemeral_audit_home(root / d)
+
+    def test_claude_isolated_env_macos_keychain_fallback_and_safe_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            keychain_home = root / "keychain-home"
+            keychain_home.mkdir()
+            creds_home = root / "creds-home"
+            (creds_home / ".claude").mkdir(parents=True)
+            (creds_home / ".claude/.credentials.json").write_text('{"oauth":"ok"}\n', encoding="utf-8")
+
+            with mock.patch.object(claude_cli_environment.sys, "platform", "darwin"):
+                base_kc = root / "darwin-keychain"
+                env_kc, removed_kc = isolated_claude_cli_env(
+                    base_kc,
+                    {"PATH": "/usr/bin", "HOME": str(keychain_home), "ANTHROPIC_API_KEY": "stale", "CLAUDE_CONFIG_DIR": str(keychain_home / ".claude"), "CLAUDE_CODE_SAFE_MODE": "0"},
+                )
+                iso_home, iso_tmp = (base_kc / "home").resolve(), (base_kc / "tmp").resolve()
+                self.assertEqual(env_kc["HOME"], str(keychain_home))
+                self.assertEqual(env_kc["CLAUDE_CODE_SAFE_MODE"], "1")
+                self.assertNotIn("CLAUDE_CONFIG_DIR", env_kc)
+                self.assertNotIn("ANTHROPIC_API_KEY", env_kc)
+                self.assertIn("CLAUDE_CONFIG_DIR", removed_kc)
+                self.assertEqual(
+                    (env_kc["XDG_CONFIG_HOME"], env_kc["XDG_CACHE_HOME"], env_kc["XDG_STATE_HOME"], env_kc["TMPDIR"], env_kc["TEMP"], env_kc["TMP"]),
+                    (str(iso_home / ".config"), str(iso_home / ".cache"), str(iso_home / ".local" / "state"), str(iso_tmp), str(iso_tmp), str(iso_tmp)),
+                )
+
+                cases = (
+                    ("darwin-oauth", {"HOME": str(keychain_home), "CLAUDE_CODE_OAUTH_TOKEN": "tok"}, {}),
+                    ("darwin-creds", {"HOME": str(creds_home)}, {}),
+                    ("darwin-api-key", {"HOME": str(keychain_home), "ANTHROPIC_API_KEY": "sk-explicit"}, {"scrub_auth_overrides": False}),
+                    ("darwin-probe", {"HOME": str(keychain_home)}, {"auth_relpaths": ()}),
+                    ("darwin-explicit-source-home", {"HOME": str(keychain_home)}, {"source_home": root / "empty-src"}),
+                    ("darwin-explicit-relpaths", {"HOME": str(keychain_home)}, {"auth_relpaths": (".claude/.credentials.json",)}),
+                    ("darwin-missing-home", {"HOME": str(root / "missing-home")}, {}),
+                    ("darwin-relative-home", {"HOME": "."}, {}),
+                    ("darwin-no-home", {"PATH": "/usr/bin"}, {}),
+                )
+                for name, base_env, kwargs in cases:
+                    out = root / name
+                    env_iso, _ = isolated_claude_cli_env(out, base_env, **kwargs)  # type: ignore[arg-type]
+                    self.assertEqual(Path(env_iso["HOME"]), (out / "home").resolve(), msg=name)
+                    self.assertEqual(env_iso["CLAUDE_CODE_SAFE_MODE"], "1", msg=name)
+                    self.assertNotIn("CLAUDE_CONFIG_DIR", env_iso, msg=name)
+                    runner_process.cleanup_ephemeral_audit_home(out)
+                runner_process.cleanup_ephemeral_audit_home(base_kc)
+
+            with mock.patch.object(claude_cli_environment.sys, "platform", "linux"):
+                base_linux = root / "linux-no-creds"
+                env_linux, _ = isolated_claude_cli_env(base_linux, {"PATH": "/usr/bin", "HOME": str(keychain_home), "CLAUDE_CONFIG_DIR": str(keychain_home / ".claude")})
+                self.assertEqual(Path(env_linux["HOME"]), (base_linux / "home").resolve())
+                self.assertEqual(env_linux["CLAUDE_CODE_SAFE_MODE"], "1")
+                self.assertNotIn("CLAUDE_CONFIG_DIR", env_linux)
+                runner_process.cleanup_ephemeral_audit_home(base_linux)
 
 
 if __name__ == "__main__":
