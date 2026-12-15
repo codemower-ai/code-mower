@@ -37,9 +37,13 @@ SCHEMA_VERSION, UPSTREAM_REPO = "code_mower.doctor_fleet.v1", "codemower-ai/code
 FLEET_UPGRADE_SCHEMA = "code_mower.fleet_upgrade.v1"
 FLEET_UPGRADE_WORKFLOWS = (".github/workflows/code-mower.yml", ".github/workflows/code-mower-gate.yml", ".github/workflows/code-mower-pr-ops.yml")
 CREDENTIAL_SECRET_NAMES = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN")
+LABELER_WORKFLOW_NAMES = frozenset({"code-mower-agent-pr-labeler.yml", "code-mower-agent-pr-labeler.yaml"})
+CREDENTIAL_WORKFLOW_NAMES = LABELER_WORKFLOW_NAMES | frozenset({"code-mower.yml", "code-mower.yaml", "code-mower-gate.yml", "code-mower-gate.yaml", "local-audit-request.yml", "local-audit-request.yaml"})
 _THIN_USES_PATH_RE = re.compile(r"^codemower-ai/code-mower/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml\Z", re.IGNORECASE)
 _IMMUTABLE_RUNTIME_REF_RE = re.compile(r"^(?:[0-9a-f]{40}|v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\Z")
 _DIRECT_SECRET_EXPR_RE = re.compile(r"^\$\{\{\s*secrets\.[A-Za-z_][A-Za-z0-9_]*\s*\}\}\Z", re.IGNORECASE)
+_LABELER_APP_ID_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_ID\b[^}]*\}\}", re.IGNORECASE | re.DOTALL)
+_LABELER_APP_KEY_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_PRIVATE_KEY\b[^}]*\}\}", re.IGNORECASE | re.DOTALL)
 DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_API_PAGES, MAX_COMPARE_CHECKS, MAX_WORKFLOW_FILES = 5.0, 60.0, 128 * 1024, 512 * 1024, 512 * 1024, 5, 20, 25
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
 STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json", "src/lib/release-facts.generated.js")
@@ -333,6 +337,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
         text, st_code, err = _fetch_file(gh_api, repo, path, timeout=timeout)
         if err is not None and (st_code != 404 or path != STANDALONE_PIN_PATH):
             pin_errs[path] = err
+            if Path(path).name.lower() in LABELER_WORKFLOW_NAMES: legacy_pat_labeler = True  # noqa: E701
         elif err is None and text is not None:
             non_cmt = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
             if path.endswith(".env"):
@@ -342,13 +347,15 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     pin_errs[f"{path}:standalone_override"] = "unpinned standalone command/path override"
                 pins.extend({"source": path, "ref": m.group("ref"), "comment": None, "kind": "git_ref"} for m in _STANDALONE_REF_RE.finditer(non_cmt))
             else:
-                if path == ".github/workflows/code-mower-agent-pr-labeler.yml" and ("secrets.CODE_MOWER_APP_ID" not in non_cmt or "secrets.CODE_MOWER_APP_PRIVATE_KEY" not in non_cmt):
-                    legacy_pat_labeler = True
+                is_lbl_wf = Path(path).name.lower() in LABELER_WORKFLOW_NAMES
                 try:
                     parsed_wf, job_cmts = yaml.load(text, Loader=yaml.BaseLoader), _yaml_job_comments(text)
                 except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
                     pin_errs[path] = f"YAML parse error ({exc.__class__.__name__})"
+                    if is_lbl_wf: legacy_pat_labeler = True  # noqa: E701
                     continue
+                if is_lbl_wf and not _workflow_has_app_secrets(parsed_wf):
+                    legacy_pat_labeler = True
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
                     wf_pins = []
                     for jn, j in jobs.items():
@@ -378,7 +385,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             pin_errs["pyproject.toml"] = py_err
         elif py_err is None and py_text and _PYPROJECT_NAME_RE.search(py_text) and (m := _PYPROJECT_VER_RE.search(py_text)):
             pins.append({"source": "pyproject.toml", "ref": m.group(1), "comment": None})
-    has_cm_workflows = any(str(p.get("source") or "").startswith(".github/workflows/") for p in pins) or any(k.startswith(".github/workflows") for k in pin_errs) or any("code-mower" in Path(wf).name.lower() for wf in all_wf)
+    has_cm_workflows = (".github/workflows" in pin_errs) or any(Path(wf).name.lower() in CREDENTIAL_WORKFLOW_NAMES for wf in all_wf)
     checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), _check_branch_protection(gh_api, repo, default_branch, timeout=timeout), _check_repo_credentials(gh_api, repo, timeout=timeout, has_cm_workflows=has_cm_workflows, legacy_pat_labeler=legacy_pat_labeler), *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
     raw_vars, vars_trunc, vars_err = _gh_paginated(gh_api, f"repos/{repo}/actions/variables", timeout=timeout, item_key="variables")
     vars_err, repo_vars = ("repo variables list truncated", None) if vars_trunc else (vars_err, ({str(v["name"]): str(v.get("value", "")).strip() for v in raw_vars if isinstance(v, Mapping) and isinstance(v.get("name"), str)} if (vars_err is None and raw_vars is not None) else None))
@@ -471,6 +478,18 @@ def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *,
         rem = [*([f"Run `code-mower doctor --repo {repo} --fix-branch-protection` to repair `{DEFAULT_GATE_STATUS_CONTEXT}` binding."] if classic_15368 else []), *([f"Update the active branch ruleset on `{repo}@{default_branch}` to unbind `{DEFAULT_GATE_STATUS_CONTEXT}` from GitHub Actions."] if ruleset_15368 else []), *([f"Manually disable `allow_force_pushes` on `{repo}@{default_branch}` in GitHub branch protection settings."] if (force_push and not partial) else [])]
         return DoctorCheck(cname, STATUS_FAIL, f"{default_branch} branch protection issue(s): {', '.join(issues)}", detail=detail, remediation=" ".join(rem))
     return DoctorCheck(cname, STATUS_PASS, f"{default_branch} branch protection OK", detail=detail)
+def _workflow_has_app_secrets(parsed_wf: Any) -> bool:
+    seen, stack, found_id, found_key = set(), [parsed_wf], False, False
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            found_id = found_id or bool(_LABELER_APP_ID_RE.search(cur))
+            found_key = found_key or bool(_LABELER_APP_KEY_RE.search(cur))
+            if found_id and found_key: return True  # noqa: E701
+        elif isinstance(cur, (Mapping, list)) and (oid := id(cur)) not in seen:
+            seen.add(oid)
+            stack.extend(cur.values() if isinstance(cur, Mapping) else cur)
+    return False
 def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, has_cm_workflows: bool = True, legacy_pat_labeler: bool = False) -> DoctorCheck:
     cname = f"fleet.credentials.{repo}"
     if not has_cm_workflows:

@@ -221,7 +221,7 @@ class DoctorFleetTests(unittest.TestCase):
     def test_fleet_credential_readiness_matrix(self) -> None:
         env = FakeFleetEnv()
         wf = {".github/workflows/code-mower.yml": f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST}\n    with:\n      runtime_ref: \"v1.14.0\"\n"}
-        wf_legacy_lbl = {**wf, ".github/workflows/code-mower-agent-pr-labeler.yml": "jobs:\n  label:\n    steps:\n      - env:\n          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}\n"}
+        wf_legacy_lbl = {**wf, ".github/workflows/code-mower-agent-pr-labeler.yaml": "jobs:\n  label:\n    steps:\n      - env:\n          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }} # ${{ secrets.CODE_MOWER_APP_ID }} ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"}
         env.add_repo("owner/app-only", files=wf, secrets=[f"EXTRA_{i}" for i in range(105)] + ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
         env.add_repo("owner/org-app", files=wf, secrets=[], org_secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
         env.add_repo("owner/pat-only", files=wf, secrets=["DISPATCH_TOKEN", "UNRELATED_SECRET"])
@@ -232,7 +232,7 @@ class DoctorFleetTests(unittest.TestCase):
         env.add_repo("owner/forbidden", files=wf, secrets=(403, "HTTP 403"))
         env.add_repo("owner/org-forbidden", files=wf, secrets=[], org_secrets=(403, "HTTP 403"))
         env.add_repo("owner/truncated", files=wf, secrets=[f"S{i}" for i in range(doctor_fleet.MAX_API_PAGES * 100)])
-        env.add_repo("owner/no-cm-wf", files={"package.json": "{}"}, secrets=[])
+        env.add_repo("owner/no-cm-wf", files={".github/workflows/code-mower-ci.yml": "jobs:\n  t:\n    runs-on: ubuntu-latest\n"}, secrets=[])
         env.add_repo("owner/legacy-lbl-app", files=wf_legacy_lbl, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
         rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/app-only", "owner/org-app", "owner/pat-only", "owner/both", "owner/partial-id", "owner/partial-key-pat", "owner/neither", "owner/forbidden", "owner/org-forbidden", "owner/truncated", "owner/no-cm-wf", "owner/legacy-lbl-app"], gh_api=env.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={})
         cm = _cmap(rep)
