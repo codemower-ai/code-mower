@@ -456,7 +456,8 @@ def extract_lane_usage_cost(raw_result: Mapping[str, Any]) -> tuple[dict[str, An
             seen_revs.add(ev)
     if len(seen_revs) > 1:
         raise ValueError("conflicting reviewer_usd values in lane result")
-    usage_metrics = extract_cli_usage_cost(*sources, derive_total=False) if sources else None
+    has_null_total = any("total_tokens" in m and m["total_tokens"] is None for s in sources for m in (s, s.get("usage")) if isinstance(m, Mapping))
+    usage_metrics = extract_cli_usage_cost(*sources, derive_total=not has_null_total) if sources else None
     if usage_metrics is not None and all(v is None for v in usage_metrics.values()):
         usage_metrics = None
     rev = usage_metrics["reviewer_usd"] if usage_metrics is not None else None

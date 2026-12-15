@@ -198,6 +198,7 @@ class CalibrationBenchmarkTests(unittest.TestCase):
         self.assertEqual(build_four_bucket_cost_entry(builder_usd=1.25, reviewer_usd=0.05), {"builder_usd": 1.25, "reviewer_usd": 0.05, "ci_infra_usd": None, "total_usd": 1.3})
         usage, buckets = extract_lane_usage_cost({"verdict": "pass", "usage_metrics": {"reviewer_usd": None, "input_tokens": 50, "output_tokens": 10, "cached_input_tokens": None, "total_tokens": None}})
         self.assertEqual((usage["input_tokens"], usage["total_tokens"], usage["reviewer_usd"], buckets), (50, None, None, None))  # type: ignore[index]
+        self.assertEqual(extract_lane_usage_cost({"verdict": "pass", "usage": {"input_tokens": 100, "output_tokens": 50}})[0]["total_tokens"], 150)  # type: ignore[index]
         usage2, buckets2 = extract_lane_usage_cost({"verdict": "pass", "cost": {"builder_usd": 0.5, "reviewer_usd": 0.03}})
         self.assertEqual((usage2["reviewer_usd"], buckets2), (0.03, {"builder_usd": 0.5, "reviewer_usd": 0.03, "ci_infra_usd": None, "total_usd": 0.53}))  # type: ignore[index]
         for bad_res in ({"verdict": "pass", "cost": {"reviewer_usd": -0.01}}, {"verdict": "pass", "usage_metrics": {"reviewer_usd": 0.02}, "cost": {"reviewer_usd": 0.05}}, {"verdict": "pass", "cost": {"reviewer_usd": 0.02, "cost_usd": 0.05}}):
