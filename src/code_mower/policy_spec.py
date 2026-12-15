@@ -96,7 +96,7 @@ def _has_unbalanced_quotes(text: str) -> bool:
     return in_s or in_d
 
 
-def _parse_strict_yaml(text: str, *, label: str = POLICY_SPEC_PATH) -> Any:
+def _parse_strict_yaml(text: str, *, label: str = POLICY_SPEC_PATH, check_quotes: bool = True) -> Any:
     try:
         parsed, lines = _YamlSubsetParser(text).parse(), _strip_comments_and_blank_lines(text)
     except ConfigError as exc:
@@ -109,13 +109,13 @@ def _parse_strict_yaml(text: str, *, label: str = POLICY_SPEC_PATH) -> Any:
             item = line_text[2:].strip()
             if item and _mapping_separator_index(item) is not None:
                 k, val = _split_key_value(item, line_no)
-                if val and _has_unbalanced_quotes(val): raise PolicySpecError(f"{label}: line {line_no}: unbalanced quotes")  # noqa: E701
+                if check_quotes and val and _has_unbalanced_quotes(val): raise PolicySpecError(f"{label}: line {line_no}: unbalanced quotes")  # noqa: E701
                 stack.append((indent + 2, {k}))
-            elif _has_unbalanced_quotes(item):
+            elif check_quotes and _has_unbalanced_quotes(item):
                 raise PolicySpecError(f"{label}: line {line_no}: unbalanced quotes")
             continue
         key, val = _split_key_value(line_text, line_no)
-        if val and _has_unbalanced_quotes(val): raise PolicySpecError(f"{label}: line {line_no}: unbalanced quotes")  # noqa: E701
+        if check_quotes and val and _has_unbalanced_quotes(val): raise PolicySpecError(f"{label}: line {line_no}: unbalanced quotes")  # noqa: E701
         if not stack or stack[-1][0] < indent: stack.append((indent, set()))  # noqa: E701
         if key in stack[-1][1]:
             raise PolicySpecError(f"{label}: line {line_no}: duplicate YAML key {key!r}")

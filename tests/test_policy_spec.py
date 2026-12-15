@@ -102,7 +102,7 @@ class PolicySpecTests(unittest.TestCase):
                 cm_config.resolve_repo_config_path(root)
             self.assertEqual((cm_config.load_config(legacy)["audit"]["policy_profile"], cm_config.load_repo_config(root, config_path=legacy)["audit"]["policy_profile"], cm_config.load_repo_config(root, config_path=p2)["audit"]["policy_profile"]), ("solo", "solo", "team"))
             p2.unlink()
-            legacy.write_text("version: 1\nproject:\n  name: Bob's repo\naudit:\n  policy_profile: solo\n", encoding="utf-8")
+            legacy.write_text("version: 1\nproject:\n  name: [Bob's repo]\naudit:\n  policy_profile: solo\n", encoding="utf-8")
             self.assertEqual((cm_config.resolve_repo_config_path(root), cm_config.load_repo_config(root)["audit"]["policy_profile"]), (legacy, "solo"))
             legacy.write_text("version: 1\naudit:\n  policy_profile: regulated\n  policy_profile: solo\n", encoding="utf-8")
             with self.assertRaisesRegex(policy_spec.PolicySpecError, "duplicate YAML key"):
