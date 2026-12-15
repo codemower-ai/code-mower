@@ -7,6 +7,8 @@ later entries are regular releases.
 
 ## Unreleased
 
+- Dogfooded the `v1.17.0` zero-PAT GitHub App + REST `code-mower-agent-pr-labeler.yml` workflow on `codemower-ai/code-mower` (`#1345`) and synced post-`v1.17.0` release/roadmap documentation for `v2.0.0` (Epic `#1160`).
+
 ## 1.17.0 — Hosted Cloud Gate fleet hardening, calibration tuning & anti-ratchet convergence, zero-PAT labeler & runner isolation, operator CLI shortcuts, read-first MCP server, and Fleet DX
 
 Code Mower 1.17.0 hardens Hosted Cloud Gate with non-passing housekeeping run

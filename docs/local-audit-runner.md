@@ -142,9 +142,7 @@ still have the normal account-based reviewer floor.
 
 Install the publisher, both updated labelers, gate, and generated `tools/`
 helpers and `local-audit-request.yml` together on the **default branch** before enabling the new wrapper.
-Use a source/candidate installation containing this feature until a release
-includes it; installing the currently pinned release alone does not activate
-new publication code. No release or deployment is performed by this setup.
+No release or deployment is performed by this setup.
 
 Claude/Codex CLI runs default to `--publication workflow`. To publish a saved
 structured verdict generated and sealed by the trusted local-audit workflow,
@@ -216,24 +214,29 @@ When enabled in trusted default-branch `code-mower.yml`:
 - Requesting or submitting structured findings when `publication.include_structured_findings` is disabled or unset
   on the trusted default branch fails closed (`STRUCTURED_FINDINGS_NOT_ENABLED`).
 
-### Read-only MCP `audit_verdict_get` lookup (private and public repositories)
+### Read-only MCP server (private and public repositories)
 
 For private repositories (and off-runner builders on any repository), Code Mower exposes a strictly
-read-only MCP server over stdio with a single tool, `audit_verdict_get(repo, pr, head_sha, lane)`:
+read-only MCP server over stdio (`readOnlyHint: true`) with four local inspection tools:
+`audit_verdict_get(repo, pr, head_sha, lane)`, `gate(repo, pr, head_sha, [config_path, builder])`,
+`calibration_report(report_name | report_path)`, and `doctor([cwd])`:
 
 ```bash
 code-mower mcp serve
 code-mower mcp audit-verdict-get --repo OWNER/REPO --pr 123 --head-sha <40-char-sha> --lane claude
 ```
 
-- All MCP mutation tools are out of scope; `tools/list` exposes only `audit_verdict_get` (`readOnlyHint: true`).
-- Inputs are strictly validated (`owner/repo` slug, positive integer `pr`, 40-character lowercase hex `head_sha`,
-  and allowlisted `lane`), and lookups enforce strict path containment under the configured verdict cache root
-  (`CODE_MOWER_VERDICT_ARTIFACT_DIR` or `~/.cache/code-mower-audits/verdicts`) with zero path traversal or symlink escape.
-- Responses return only structured verdict metadata and bounded findings (`finding_id`, `severity`,
-  `file`, `line`, `title`) processed through the same best-effort automated redaction and minimization;
-  full review prose (`comment_body`), raw transcripts, local filesystem paths, environment variables,
-  and tokens are omitted. Context-bound artifacts are refused so they remain on the authorized context path.
+- All MCP mutation tools (including `decide` and write actions) are strictly excluded and rejected (`-32601`);
+  `tools/list` exposes only the four read-only tools (`readOnlyHint: true`).
+- All tools enforce strict input validation and reject path traversal or symlink escapes within their
+  configured local roots, returning bounded, minimized metadata without raw transcripts, local filesystem
+  paths, environment variables, or tokens.
+- For `audit_verdict_get`, inputs require an `owner/repo` slug, positive integer `pr`, 40-character lowercase
+  hex `head_sha`, and allowlisted `lane`, with strict containment under the configured verdict cache root
+  (`CODE_MOWER_VERDICT_ARTIFACT_DIR` or `~/.cache/code-mower-audits/verdicts`). Responses return only
+  structured verdict metadata and bounded findings (`finding_id`, `severity`, `file`, `line`, `title`)
+  processed through the same best-effort automated redaction and minimization, omitting full review prose
+  (`comment_body`) and refusing context-bound artifacts so they remain on the authorized context path.
 
 ### Local pre-flight adversarial audit (`code-mower preflight`)
 

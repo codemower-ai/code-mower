@@ -1,6 +1,6 @@
 # Thin 1-File Onboarding (<3 Minutes)
 
-Adopt Code Mower's merge gate with **1 thin workflow** (`.github/workflows/code-mower.yml`), minimal `code-mower.yml`, and `.code-mower/AGENT_RULES.md` — zero `tools/*.py` mirrors or 14-workflow sprawl. Install `code-mower` from a checkout/source that includes `--profile thin` until a release containing it is published (see [install.md](install.md) for general CLI install; the reusable workflow ref pin is upgraded independently).
+Adopt Code Mower's merge gate with **1 thin workflow** (`.github/workflows/code-mower.yml`), minimal `code-mower.yml`, and `.code-mower/AGENT_RULES.md` — zero `tools/*.py` mirrors or 14-workflow sprawl. See [install.md](install.md) for CLI installation; the reusable workflow ref pin is upgraded independently.
 
 > **Thin vs recommended:** `--profile thin` installs **only** `.github/workflows/code-mower.yml` (no `local-cli-audit.yml` or labelers) for external/direct publishers. For **GitHub-Actions-dispatched Mac Studio runners**, use `code-mower init --profile recommended` + `code-mower runners add` ([self-hosted-mac-runner.md](self-hosted-mac-runner.md)).
 
