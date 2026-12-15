@@ -2449,11 +2449,16 @@ class Reconciler:
                             peer_key = f"{slug}#{peer_num}"
                             with self._checkpoint_lock:
                                 peer_prev_base = str(self._pr_ops_last_bases.get(peer_key) or "").strip()
+                                peer_seen_tl = self._pr_ops_last_base_events.get(peer_key, "")
+                                peer_prev_fl = self._pr_ops_base_floors.get((peer_key, peer_snapshot.head_sha), "")
                             peer_bc = bool(peer_prev_base and peer_snapshot.base_ref and peer_prev_base != peer_snapshot.base_ref)
                             peer_events = self._client.list_issue_timeline(slug, peer_num) if peer_bc else None
+                            peer_force_drop = False
                             if peer_bc:
-                                self._record_base_change_floor(slug, peer_num, peer_snapshot, peer_events, ckpt_base=peer_prev_base)
-                            peer_snapshot = self._filter_stale_audits_after_base_change(slug, peer_num, peer_snapshot, events=peer_events, base_changed=peer_bc)
+                                peer_tl = policy_parity.latest_base_change_timestamp(peer_events or ())
+                                peer_fresh_tl = bool(peer_tl and peer_tl != "__unknown__" and (not peer_seen_tl or policy_parity._after_base_change({"created_at": peer_tl}, peer_seen_tl)) and (not peer_prev_fl or (peer_prev_fl != "__unknown__" and policy_parity._after_base_change({"created_at": peer_tl}, peer_prev_fl))))
+                                peer_force_drop = not peer_fresh_tl
+                            peer_snapshot = self._filter_stale_audits_after_base_change(slug, peer_num, peer_snapshot, events=peer_events, base_changed=peer_bc, force_drop=peer_force_drop)
                             peer_snapshot, peer_lineage_verdict = self._apply_verified_lineage(slug, peer_num, snapshot=peer_snapshot, full_comments=peer_full_comments, repo_cfg=peer_cfg_holder[0], commit_messages=peer_commits, publish_context=GATE_STATUS_CONTEXT)
                     confirmed_peer = self._client.get_pull_request(slug, peer_num)
                     if (
@@ -3217,8 +3222,6 @@ class Reconciler:
             seen_tl = self._pr_ops_last_base_events.get(pr_key, "")
             if ckpt_base and ckpt_base == base_ref and prev_fl and tl_bc != "__unknown__" and (not tl_bc or not policy_parity._after_base_change({"created_at": tl_bc}, prev_fl)):
                 return False, False
-            if not explicit_bc and ckpt_base and tl_bc and tl_bc != "__unknown__" and prev_fl == tl_bc:
-                return True, True
             is_fresh_tl = bool(not explicit_bc and ckpt_base and tl_bc and tl_bc != "__unknown__" and (not seen_tl or policy_parity._after_base_change({"created_at": tl_bc}, seen_tl)) and (not prev_fl or (prev_fl != "__unknown__" and policy_parity._after_base_change({"created_at": tl_bc}, prev_fl))))
             if is_fresh_tl:
                 fl_val = tl_bc
@@ -3274,7 +3277,7 @@ class Reconciler:
         return tuple(c["commit"]["message"] for c in commits)
 
     def _filter_stale_audits_after_base_change(
-        self, slug: str, pr_number: int, snapshot: PullRequestSnapshot, *, events: Sequence[Mapping[str, Any]] | None = None, base_changed: bool = False
+        self, slug: str, pr_number: int, snapshot: PullRequestSnapshot, *, events: Sequence[Mapping[str, Any]] | None = None, base_changed: bool = False, force_drop: bool = False
     ) -> PullRequestSnapshot:
         pr_key = f"{slug}#{pr_number}"
         with self._checkpoint_lock:
@@ -3282,10 +3285,10 @@ class Reconciler:
             if floor_at:
                 self._pr_ops_base_floors.move_to_end((pr_key, snapshot.head_sha))
         has_trusted = bool(self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators) and bool(extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators))
-        if not base_changed and not floor_at and not has_trusted:
+        if not base_changed and not floor_at and not has_trusted and not force_drop:
             return snapshot
         bc_at = policy_parity.latest_base_change_timestamp(self._client.list_issue_timeline(slug, pr_number) if events is None else events)
-        if bc_at and bc_at != "__unknown__":
+        if bc_at and bc_at != "__unknown__" and not force_drop:
             with self._checkpoint_lock:
                 prev_seen = self._pr_ops_last_base_events.get(pr_key, "")
                 if not prev_seen or policy_parity._after_base_change({"created_at": bc_at}, prev_seen):
@@ -3297,7 +3300,7 @@ class Reconciler:
             bc_at = "__unknown__"
         elif bc_at != "__unknown__" and floor_at and (not bc_at or policy_parity._after_base_change({"created_at": floor_at}, bc_at)):
             bc_at = floor_at
-        drop_all = bc_at == "__unknown__" or (base_changed and not bc_at)
+        drop_all = force_drop or bc_at == "__unknown__" or (base_changed and not bc_at)
         if not drop_all and not bc_at:
             return snapshot
         keep_st = tuple(s for s in snapshot.commit_statuses if not str(s.get("context") or "").strip().startswith(AUDIT_STATUS_PREFIX) or (not drop_all and policy_parity._after_base_change({"created_at": str(s.get("created_at") or s.get("updated_at") or "")}, bc_at)))
