@@ -1,30 +1,33 @@
 #!/usr/bin/env python3
-"""Strictly read-only MCP server exposing local audit verdicts (`audit_verdict_get`).
+"""Strictly read-only MCP server exposing local Code Mower inspection tools.
 
-Designed for private and public repositories where builder agents need bounded,
-minimized verdict metadata and findings without leaking code context to GitHub
-or exposing raw transcripts, local filesystem paths, environment variables, or
-tokens. Full review prose stays in the local artifact; titles apply best-effort
-automated redaction and minimization. All mutation tools are intentionally out
-of scope.
+Exposes four read-only tools (`audit_verdict_get`, `gate`, `calibration_report`,
+`doctor`) returning bounded, minimized metadata without mutating GitHub or local
+files or exposing raw transcripts, local paths, env vars, or tokens. All
+mutation and human-decision tools are strictly out of scope.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
+from dataclasses import dataclass
 import errno
 import json
+import math
 import os
 import re
+import shutil
 import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, TextIO
+from typing import Any, BinaryIO, Callable, TextIO
 
-from . import __version__
-from . import audit_publication
+from . import __version__, audit_publication, config as code_mower_config, context_contract, vendor_families
 from .provider_runners.verdict_artifacts import (
+    AUDIT_BLOCKED_VERDICT_VALUES,
+    AUDIT_PASS_VERDICT_VALUES,
     _safe_artifact_slug,
     _verdict_artifact_root,
     is_fixture_verdict_artifact,
@@ -34,10 +37,15 @@ from .provider_runners.verdict_artifacts import (
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
 MCP_VERDICT_SCHEMA = "code_mower.mcpAuditVerdict.v1"
+MCP_GATE_SCHEMA, MCP_CALIBRATION_SCHEMA, MCP_DOCTOR_SCHEMA = (
+    "code_mower.mcpGateStatus.v1",
+    "code_mower.mcpCalibrationReport.v1",
+    "code_mower.mcpDoctorSummary.v1",
+)
 TOOL_NAME = "audit_verdict_get"
-MAX_REQUEST_LINE_BYTES = 64 * 1024
-MAX_ARTIFACT_BYTES = 1024 * 1024
-MAX_SCAN_FILES = 200
+MAX_REQUEST_LINE_BYTES, MAX_ARTIFACT_BYTES, MAX_SCAN_FILES, MAX_REL_PATH_CHARS = 64 * 1024, 1024 * 1024, 200, 256
+DEFAULT_PROVIDER_COMMANDS, DEFAULT_GATE_LANES = ("codex", "claude"), ("claude", "codex")
+READ_ONLY_ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 
 REPO_SLUG_RE = re.compile(
     r"^(?P<owner>[A-Za-z0-9][A-Za-z0-9._-]{0,99})/(?P<name>[A-Za-z0-9._-]{1,100})$"
@@ -121,6 +129,17 @@ AUDIT_VERDICT_GET_TOOL: dict[str, Any] = {
         "openWorldHint": False,
     },
 }
+
+
+def _ro_tool(name: str, desc: str, props: dict[str, Any], req: tuple[str, ...] = ()) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "object", "additionalProperties": False, "properties": props, **({"required": list(req)} if req else {})}
+    return {"name": name, "description": desc, "inputSchema": schema, "annotations": dict(READ_ONLY_ANNOTATIONS)}
+
+
+GATE_TOOL = _ro_tool("gate", "Read-only gate status and policy summary from local config and cached audit verdicts.", {"repo": {"type": "string", "description": "owner/repo slug."}, "pr": {"type": "integer", "minimum": 1, "description": "Positive PR number."}, "head_sha": {"type": "string", "description": "40-char lowercase hex SHA."}, "config_path": {"type": "string", "description": "Optional relative code-mower.yml path."}, "builder": {"type": "string", "description": "Optional builder vendor for author-exclusion."}}, ("repo", "pr", "head_sha"))
+CALIBRATION_REPORT_TOOL = _ro_tool("calibration_report", "Read-only loader returning a sanitized calibration report summary from local JSON.", {"report_name": {"type": "string", "description": "JSON filename inside report_dir."}, "report_path": {"type": "string", "description": "Relative JSON path inside report_dir."}})
+DOCTOR_TOOL = _ro_tool("doctor", "Read-only local environment, config, verdict cache, and provider readiness summary.", {"cwd": {"type": "string", "description": "Optional existing non-symlink workspace directory."}})
+READ_ONLY_TOOLS = (AUDIT_VERDICT_GET_TOOL, GATE_TOOL, CALIBRATION_REPORT_TOOL, DOCTOR_TOOL)
 
 
 class VerdictLookupError(ValueError):
@@ -487,6 +506,339 @@ def audit_verdict_get(
     }
 
 
+def _sanitize_text(raw: Any, *, max_chars: int = 120) -> str:
+    if not isinstance(raw, str):
+        return ""
+    text = audit_publication.LOCAL_PATH_RE.sub(audit_publication.REDACTED_PATH, re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", audit_publication.ANSI_ESCAPE_RE.sub(" ", raw)))
+    for pat in audit_publication.SECRET_OR_DENYLIST_PATTERNS:
+        text = pat.sub(audit_publication.REDACTED_VALUE, text)
+    return " ".join(audit_publication.REDACTED_VALUE if audit_publication._is_high_entropy_token(t) else t for t in text.split())[:max_chars].strip()
+
+
+def _resolve_root_dir(root: Path | str | None, *, default: Path, label: str) -> Path:
+    raw = Path(root).expanduser() if root is not None else default
+    if raw.is_symlink():
+        raise VerdictLookupError("PATH_CONTAINMENT", f"{label} must not be a symlink")
+    return raw.resolve(strict=False)
+
+
+def _parse_rel_segments(raw_rel: Any, *, label: str, single_segment: bool = False, require_json: bool = False) -> tuple[str, ...]:
+    if not isinstance(raw_rel, str) or not raw_rel or raw_rel != raw_rel.strip() or len(raw_rel) > MAX_REL_PATH_CHARS or any(c in raw_rel for c in ("\x00", "\\", ":")):
+        raise VerdictLookupError("INVALID_INPUT", f"{label} must be a safe relative path")
+    if raw_rel.startswith(("/", "~")) or raw_rel.endswith("/") or "//" in raw_rel:
+        raise VerdictLookupError("PATH_TRAVERSAL", f"{label} must stay within configured root")
+    parts = tuple(raw_rel.split("/"))
+    if (single_segment and len(parts) != 1) or any(not seg or seg in {".", ".."} for seg in parts):
+        raise VerdictLookupError("PATH_TRAVERSAL", f"{label} contains disallowed path traversal")
+    if require_json and not parts[-1].endswith(".json"):
+        raise VerdictLookupError("INVALID_INPUT", f"{label} must reference a .json artifact")
+    return parts
+
+
+def _open_contained_dir_fd(resolved_root: Path, segments: tuple[str, ...], *, label: str, missing_code: str = "NOT_FOUND") -> int:
+    dir_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        cur_fd = os.open(resolved_root, dir_flags)
+    except OSError as exc:
+        code = "PATH_CONTAINMENT" if exc.errno == errno.ELOOP else (missing_code if exc.errno == errno.ENOENT else ("PATH_CONTAINMENT" if exc.errno == errno.ENOTDIR else "INVALID_ARTIFACT"))
+        raise VerdictLookupError(code, f"{label} root is invalid or inaccessible") from None
+    try:
+        if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+            raise VerdictLookupError("PATH_CONTAINMENT", f"{label} root must be a directory")
+        for seg in segments:
+            try:
+                nxt = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                code = "PATH_CONTAINMENT" if exc.errno in {errno.ELOOP, errno.ENOTDIR} else (missing_code if exc.errno == errno.ENOENT else "INVALID_ARTIFACT")
+                raise VerdictLookupError(code, f"symlink {label} is refused" if exc.errno == errno.ELOOP else (f"{label} not found" if code == missing_code else f"{label} directory is invalid")) from None
+            os.close(cur_fd)
+            cur_fd = nxt
+            if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+                raise VerdictLookupError("PATH_CONTAINMENT", f"{label} must be a directory")
+    except Exception:
+        os.close(cur_fd)
+        raise
+    return cur_fd
+
+
+def _read_fd_regular_bytes(dir_fd: int, leaf: str, *, max_bytes: int, label: str, missing_code: str = "NOT_FOUND") -> bytes:
+    if not leaf or leaf in {".", ".."} or any(c in leaf for c in ("/", "\\", "\x00")):
+        raise VerdictLookupError("PATH_TRAVERSAL", f"invalid {label} filename")
+    try:
+        fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
+    except OSError as exc:
+        code = "PATH_CONTAINMENT" if exc.errno == errno.ELOOP else (missing_code if exc.errno == errno.ENOENT else "INVALID_ARTIFACT")
+        raise VerdictLookupError(code, f"symlink {label} is refused" if code == "PATH_CONTAINMENT" else (f"{label} not found" if code == missing_code else f"unable to read {label}")) from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise VerdictLookupError("PATH_CONTAINMENT", f"{label} must be a regular file")
+        if info.st_size > max_bytes:
+            raise VerdictLookupError("INVALID_ARTIFACT", f"{label} exceeds size limit")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(max_bytes + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > max_bytes:
+        raise VerdictLookupError("INVALID_ARTIFACT", f"{label} exceeds size limit")
+    return raw
+
+
+def _read_contained_rel_bytes(resolved_root: Path, segments: tuple[str, ...], *, max_bytes: int, label: str, missing_code: str = "NOT_FOUND") -> bytes:
+    dir_fd = _open_contained_dir_fd(resolved_root, segments[:-1], label=label, missing_code=missing_code)
+    try:
+        return _read_fd_regular_bytes(dir_fd, segments[-1], max_bytes=max_bytes, label=label, missing_code=missing_code)
+    finally:
+        os.close(dir_fd)
+
+
+def _active_profile_lanes(cfg: Mapping[str, Any]) -> set[str] | None:
+    profiles = cfg.get("profiles")
+    if not isinstance(profiles, Mapping) or not profiles:
+        return None
+    prof = profiles.get("recommended") if isinstance(profiles.get("recommended"), Mapping) else (next(iter(profiles.values())) if len(profiles) == 1 else None)
+    if not isinstance(prof, Mapping) or not isinstance(prof.get("lanes"), list):
+        return None
+    return {lid for lid in prof["lanes"] if isinstance(lid, str)}
+
+
+def _load_config_from_dir_fd(dir_fd: int, *, optional: bool) -> tuple[Mapping[str, Any] | None, int]:
+    try:
+        raw = _read_fd_regular_bytes(dir_fd, "code-mower.yml", max_bytes=code_mower_config.MAX_TRUSTED_CONFIG_BYTES, label="config file")
+    except VerdictLookupError as exc:
+        if optional and exc.code == "NOT_FOUND":
+            return None, 0
+        raise
+    try:
+        cfg = code_mower_config.load_config_text(raw.decode("utf-8"))
+    except (UnicodeDecodeError, code_mower_config.ConfigError):
+        raise VerdictLookupError("INVALID_CONFIG", "config file is not valid Code Mower YAML") from None
+    return cfg, len(code_mower_config.validate_config(cfg))
+
+
+def _load_contained_config(resolved_ws: Path, *, config_path: str | None = None) -> tuple[Mapping[str, Any] | None, int]:
+    if config_path is not None:
+        raw = _read_contained_rel_bytes(resolved_ws, _parse_rel_segments(config_path, label="config file"), max_bytes=code_mower_config.MAX_TRUSTED_CONFIG_BYTES, label="config file")
+        try:
+            cfg = code_mower_config.load_config_text(raw.decode("utf-8"))
+        except (UnicodeDecodeError, code_mower_config.ConfigError):
+            raise VerdictLookupError("INVALID_CONFIG", "config file is not valid Code Mower YAML") from None
+        return cfg, len(code_mower_config.validate_config(cfg))
+    if not resolved_ws.exists():
+        return None, 0
+    dir_fd = _open_contained_dir_fd(resolved_ws, (), label="workspace directory")
+    try:
+        return _load_config_from_dir_fd(dir_fd, optional=True)
+    finally:
+        os.close(dir_fd)
+
+
+def _is_active_merge_lane(k: str, v: Mapping[str, Any], profile_lanes: set[str] | None) -> bool:
+    return v.get("merge_authority") is True and v.get("informational") is not True and (k in profile_lanes if profile_lanes is not None else v.get("enabled_by_default", True) is not False)
+
+
+def _lane_author_lane(k: str, v: Mapping[str, Any], canon: str | None = None) -> str:
+    return next((x.strip() for x in (v.get("author_lane"), v.get("trailer_lane"), v.get("provider"), k, canon) if isinstance(x, str) and x.strip()), canon or k)
+
+
+def gate_status(repo: str, pr: int, head_sha: str, *, config_path: str | None = None, builder: str | None = None, cache_root: Path | str | None = None, workspace_dir: Path | str | None = None) -> dict[str, Any]:
+    """Read-only gate status & policy summary from local config and cached verdicts."""
+    repo, pr, head_sha, _, _ = validate_verdict_lookup_args(repo=repo, pr=pr, head_sha=head_sha, lane="claude")
+    builder_canonical, builder_family = (None, None)
+    if builder is not None:
+        resolved_builder = vendor_families.resolve_vendor(builder)
+        if resolved_builder is None:
+            raise VerdictLookupError("INVALID_INPUT", "builder is not a recognized vendor")
+        builder_canonical, builder_family = resolved_builder
+    cfg, cfg_issue_count = _load_contained_config(_resolve_root_dir(workspace_dir, default=Path.cwd(), label="workspace directory"), config_path=config_path)
+    if cfg is not None and isinstance(cfg.get("repositories"), list):
+        slugs = {r["slug"].casefold() for r in cfg["repositories"] if isinstance(r, Mapping) and isinstance(r.get("slug"), str)}
+        if slugs and repo.casefold() not in slugs:
+            if config_path is not None:
+                raise VerdictLookupError("INVALID_CONFIG", "config does not match requested repository")
+            cfg, cfg_issue_count = None, 0
+    unmapped_required: list[tuple[str, str]] = []
+    lane_authors: dict[str, str] = {}
+    if cfg is not None:
+        if cfg_issue_count:
+            raise VerdictLookupError("INVALID_CONFIG", "config file failed validation")
+        try:
+            ctx_pol = context_contract.normalize_policy(cfg.get("context"))
+        except context_contract.ContextError:
+            raise VerdictLookupError("INVALID_CONFIG", "config context policy failed validation") from None
+        if ctx_pol is not None and ctx_pol.get("required") is True:
+            raise VerdictLookupError("CONTEXT_BOUND_ARTIFACT", "context-required repository requires the authorized context path")
+        raw_lanes, profile_lanes = (cfg.get("lanes") if isinstance(cfg.get("lanes"), Mapping) else {}), _active_profile_lanes(cfg)
+        for k, v in raw_lanes.items():
+            if not (isinstance(k, str) and isinstance(v, Mapping) and _is_active_merge_lane(k, v, profile_lanes)):
+                continue
+            cand = next((x for x in (v.get("trailer_lane"), k, k.replace("_", "-"), v.get("provider")) if isinstance(x, str) and x in ALLOWED_LANES), None)
+            if cand is not None:
+                canon = ALLOWED_LANES[cand][0]
+                if canon in lane_authors:
+                    raise VerdictLookupError("INVALID_CONFIG", "multiple required lanes map to the same verdict lane")
+                lane_authors[canon] = _lane_author_lane(k, v, canon)
+            else:
+                unmapped_required.append((_sanitize_text(k, max_chars=48) or "unmapped-lane", _lane_author_lane(k, v)))
+        required_lanes = sorted(lane_authors)
+        try:
+            blockers, p2_limit = sorted(code_mower_config.effective_blocker_severities_from_config(cfg, include_path_escalations=False)), code_mower_config.p2_cap_config_from_config(cfg).p2_round_limit
+        except ValueError:
+            raise VerdictLookupError("INVALID_CONFIG", "config audit policy failed validation") from None
+        excludes_author = bool(cfg.get("merge_authority_excludes_author", True))
+        policy: dict[str, Any] = {"config_loaded": True, "config_valid": True, "blocker_severities": blockers, "p2_round_limit": p2_limit, "merge_authority_excludes_author": excludes_author}
+    else:
+        excludes_author, required_lanes = True, list(DEFAULT_GATE_LANES)
+        lane_authors = {c: c for c in required_lanes}
+        policy = {"config_loaded": False, "config_valid": None, "blocker_severities": list(code_mower_config.DEFAULT_BLOCKER_SEVERITIES), "p2_round_limit": code_mower_config.DEFAULT_P2_ROUND_LIMIT, "merge_authority_excludes_author": True}
+    excluded_lanes: list[str] = []
+    if excludes_author and builder is not None and builder_family != "human":
+        kept: list[str] = []
+        for canon in required_lanes:
+            (excluded_lanes if vendor_families.same_vendor_family(builder, lane_authors.get(canon, canon)) else kept).append(canon)
+        required_lanes = kept
+        unmapped_names = sorted(name for name, auth in unmapped_required if not vendor_families.same_vendor_family(builder, auth))
+    else:
+        unmapped_names = sorted(name for name, _ in unmapped_required)
+    req_set, lanes_out, blocking, passing, missing = set(required_lanes), {}, [], [], unmapped_names
+    for canon in sorted({c for c, _ in ALLOWED_LANES.values()}):
+        res, is_req = audit_verdict_get(repo, pr, head_sha, canon, cache_root=cache_root), canon in req_set
+        if not res["found"] and not is_req:
+            continue
+        verdict = res["verdict"] if res["found"] else "MISSING"
+        lanes_out[canon] = {"found": res["found"], "required": is_req, "verdict": verdict, "lane_id": res.get("lane_id") if res["found"] else None, "created_at": res.get("created_at") if res["found"] else None, "finding_count": res.get("finding_count", 0) if res["found"] else 0}
+        if is_req:
+            v_low = verdict.lower()
+            (missing if not res["found"] else passing if v_low in AUDIT_PASS_VERDICT_VALUES else blocking if v_low in AUDIT_BLOCKED_VERDICT_VALUES else missing).append(canon)
+    eff_families = {vendor_families.resolve_vendor_family(lane_authors.get(c, c)) or lane_authors.get(c, c) for c in required_lanes}
+    overall = "BLOCKED" if blocking else ("PENDING" if (missing or not required_lanes or (excludes_author and builder_family is None and len(eff_families) < 2)) else "PASS")
+    return {"schema": MCP_GATE_SCHEMA, "read_only": True, "repo": repo, "pr": pr, "head_sha": head_sha, "builder": builder_canonical, "excluded_lanes": excluded_lanes, "lanes": lanes_out, "overall_verdict": overall, "blocking_lanes": blocking, "passing_lanes": passing, "missing_lanes": missing, "policy": policy}
+
+
+def _fnum(val: Any, *, max_val: float | None = None) -> float | None:
+    return None if (isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or float(val) < 0.0 or (max_val is not None and float(val) > max_val)) else round(float(val), 6) + 0.0
+
+
+def _nint(val: Any) -> int | None: return val if type(val) is int and val >= 0 else None
+
+
+def _sanitize_cost(raw: Any) -> dict[str, Any] | None:
+    return None if not isinstance(raw, Mapping) else {"unit": _sanitize_text(raw.get("unit"), max_chars=32) or None, **{k: _fnum(raw.get(k), max_val=1.0 if k == "coverage_ratio" else None) for k in ("builder_usd", "reviewer_usd", "ci_infra_usd", "measured_total_usd", "coverage_ratio")}, **{k: _nint(raw.get(k)) for k in ("records_total", "builder_measured_count", "reviewer_measured_count", "ci_infra_measured_count", "unmeasured_count", "complete_records", "incomplete_records")}}
+
+
+def calibration_report_get(*, report_name: str | None = None, report_path: str | None = None, report_dir: Path | str | None = None, cache_root: Path | str | None = None) -> dict[str, Any]:
+    """Read-only loader returning a sanitized calibration report summary."""
+    if (report_name is None) == (report_path is None):
+        raise VerdictLookupError("INVALID_INPUT", "calibration_report requires exactly one of report_name or report_path")
+    root = _resolve_root_dir(report_dir if report_dir is not None else cache_root, default=_verdict_artifact_root(quarantine=False), label="calibration report root")
+    segs = _parse_rel_segments(report_name if report_name is not None else report_path, label="calibration report", single_segment=report_name is not None, require_json=True)
+    raw = _read_contained_rel_bytes(root, segs, max_bytes=MAX_ARTIFACT_BYTES, label="calibration report")
+    try:
+        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_pairs)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise VerdictLookupError("INVALID_ARTIFACT", "calibration report is not valid JSON") from None
+    if not isinstance(payload, Mapping):
+        raise VerdictLookupError("INVALID_ARTIFACT", "calibration report must be a JSON object")
+    rows: list[dict[str, Any]] = []
+    if isinstance(payload.get("vendors"), list):
+        for r in payload["vendors"][:50]:
+            if isinstance(r, Mapping) and (vid := _sanitize_text(r.get("vendor_id"), max_chars=64)):
+                nums = {**{k: _nint(r.get(k)) for k in ("cases_evaluated", "true_positives", "false_negatives", "false_positives", "blocking_false_positives")}, **{k: _fnum(r.get(k), max_val=1.0) for k in ("recall", "precision", "block_rate", "clean_control_fpr")}}
+                if any(v is not None for v in nums.values()):
+                    rows.append({"vendor_id": vid, **nums})
+    elif isinstance(payload.get("metrics"), Mapping) and isinstance(payload["metrics"].get("profiles"), Mapping):
+        pols = payload["policy"].get("policies") if isinstance(payload.get("policy"), Mapping) and isinstance(payload["policy"].get("policies"), Mapping) else {}
+        for pid_raw, st in sorted(payload["metrics"]["profiles"].items())[:50]:
+            if not isinstance(st, Mapping) or not (pid := _sanitize_text(pid_raw, max_chars=64)):
+                continue
+            caught, missed, rec = _nint(st.get("known_blocked_caught_runs")), _nint(st.get("known_blocked_missed_runs")), _fnum(st.get("recall"), max_val=1.0)
+            if rec is None and caught is not None and missed is not None and (caught + missed) > 0:
+                rec = round(caught / (caught + missed), 6) + 0.0
+            pol = pols.get(pid_raw) if isinstance(pols.get(pid_raw), Mapping) else {}
+            nums = {"runs": _nint(st.get("runs")), "recall": rec, "precision": _fnum(st.get("precision"), max_val=1.0), "useful_rate": _fnum(st.get("useful_rate"), max_val=1.0), "block_rate": _fnum(st.get("block_rate"), max_val=1.0), "cost_usd": _fnum(st.get("cost_usd"))}
+            if any(v is not None for v in nums.values()):
+                rows.append({"vendor_id": pid, **nums, "recommended_role": _sanitize_text(pol.get("recommended_role"), max_chars=48) or None})
+    elif isinstance(payload.get("metrics"), Mapping):
+        row = {k: _fnum(payload["metrics"].get(k), max_val=1.0) for k in ("recall", "precision", "block_rate", "clean_control_fpr")}
+        if any(v is not None for v in row.values()):
+            rows.append(row)
+    if not rows:
+        raise VerdictLookupError("INVALID_ARTIFACT", "calibration report contains no valid metrics")
+    raw_cost, raw_drift = payload.get("cost_attribution"), payload.get("drift")
+    return {"schema": MCP_CALIBRATION_SCHEMA, "read_only": True, "source_schema": _sanitize_text(payload.get("schema") or payload.get("mode") or "unknown", max_chars=64), "suite_id": _sanitize_text(payload.get("suite_id") or payload.get("corpus_name"), max_chars=80) or None, "repo": _sanitize_text(payload.get("repo"), max_chars=100) or None, "cases_total": _nint(payload.get("cases_total", payload.get("source_item_count"))), "defective_cases_total": _nint(payload.get("defective_cases_total")), "clean_control_cases_total": _nint(payload.get("clean_control_cases_total")), "seeded_defects_total": _nint(payload.get("seeded_defects_total")), "metrics": rows, "cost_attribution": _sanitize_cost(payload.get("cost_summary") if raw_cost is None else raw_cost), "drift": {k: raw_drift[k] if isinstance(raw_drift.get(k), bool) else None for k in ("baseline_compared", "any_invalidated", "any_drift_detected")} if isinstance(raw_drift, Mapping) else None}
+
+
+def _open_doctor_cwd_fd(cwd: Any, *, workspace_dir: Path | str | None) -> int:
+    raw_root = Path(workspace_dir).expanduser() if workspace_dir is not None else Path.cwd()
+    root = _resolve_root_dir(workspace_dir, default=Path.cwd(), label="workspace directory")
+    if cwd is None or cwd == ".":
+        segs: tuple[str, ...] = ()
+    else:
+        if not isinstance(cwd, str) or not cwd or cwd != cwd.strip() or any(c in cwd for c in ("\x00", "\n", "\r")):
+            raise VerdictLookupError("INVALID_INPUT", "cwd must be a valid directory path")
+        raw_path = Path(cwd)
+        if ".." in raw_path.parts:
+            raise VerdictLookupError("PATH_TRAVERSAL", "cwd must not contain path traversal")
+        if raw_path.is_absolute():
+            if raw_path.is_relative_to(root):
+                segs = raw_path.relative_to(root).parts
+            elif raw_path.is_relative_to(raw_root):
+                segs = raw_path.relative_to(raw_root).parts
+            else:
+                raise VerdictLookupError("PATH_CONTAINMENT", "cwd escapes configured workspace directory")
+        else:
+            segs = _parse_rel_segments(cwd, label="cwd")
+    return _open_contained_dir_fd(root, segs, label="cwd", missing_code="INVALID_INPUT")
+
+
+def _probe_safe_command(cmd: Any) -> bool:
+    return bool(isinstance(cmd, str) and cmd and cmd not in {".", ".."} and not any(c in cmd for c in ("/", "\\", "\x00")) and not any(c.isspace() for c in cmd) and shutil.which(cmd) is not None)
+
+
+def doctor_summary(*, cwd: str | None = None, cache_root: Path | str | None = None, workspace_dir: Path | str | None = None) -> dict[str, Any]:
+    """Read-only local environment, config, verdict cache, and provider readiness summary."""
+    cwd_fd = _open_doctor_cwd_fd(cwd, workspace_dir=workspace_dir)
+    try:
+        resolved_cache, checks = _resolve_cache_root(cache_root), [{"name": "cli_version", "status": "pass", "detail": f"code-mower {__version__}"}]
+        cfg_present, cfg_valid, cfg_issue_count, configured_lanes, providers, req_keys = False, None, 0, [], {}, []
+        try:
+            cfg, issue_count = _load_config_from_dir_fd(cwd_fd, optional=True)
+        except VerdictLookupError as exc:
+            if exc.code in {"PATH_CONTAINMENT", "PATH_TRAVERSAL"}:
+                raise
+            cfg_present, cfg_valid, cfg_issue_count = True, False, 1
+            checks.append({"name": "config", "status": "fail", "detail": exc.public_message})
+        else:
+            if cfg is None:
+                checks.append({"name": "config", "status": "warn", "detail": "code-mower.yml not found"})
+            else:
+                cfg_present, cfg_issue_count, cfg_valid, profile_lanes = True, issue_count, issue_count == 0, _active_profile_lanes(cfg)
+                for k, v in sorted((cfg.get("lanes") if isinstance(cfg.get("lanes"), Mapping) else {}).items()):
+                    if isinstance(k, str) and isinstance(v, Mapping):
+                        safe_k = _sanitize_text(k, max_chars=48) or "lane"
+                        configured_lanes.append(safe_k)
+                        if v.get("driver") == "local_cli":
+                            pcfg = v.get("provider_config")
+                            raw_cmd = pcfg.get("command") if isinstance(pcfg, Mapping) and isinstance(pcfg.get("command"), str) and pcfg.get("command") else v.get("provider")
+                            providers[safe_k] = {"available": _probe_safe_command(raw_cmd)}
+                            if _is_active_merge_lane(k, v, profile_lanes) and safe_k not in req_keys:
+                                req_keys.append(safe_k)
+                checks.append({"name": "config", "status": "pass" if cfg_valid else "fail", "detail": "code-mower.yml is valid" if cfg_valid else f"code-mower.yml has {cfg_issue_count} validation issue(s)"})
+    finally:
+        os.close(cwd_fd)
+    cache_exists, cache_is_dir = resolved_cache.exists(), resolved_cache.exists() and resolved_cache.is_dir()
+    cache_readable = cache_is_dir and os.access(resolved_cache, os.R_OK)
+    checks.append({"name": "verdict_cache", "status": "pass" if cache_readable else ("warn" if not cache_exists else "fail"), "detail": "verdict cache directory is readable" if cache_readable else ("verdict cache directory does not exist yet" if not cache_exists else "verdict cache path is not a readable directory")})
+    if not cfg_present:
+        providers, expected_keys = {cmd: {"available": _probe_safe_command(cmd)} for cmd in DEFAULT_PROVIDER_COMMANDS}, list(DEFAULT_PROVIDER_COMMANDS)
+    else:
+        expected_keys = req_keys
+    avail_req = sum(1 for k in expected_keys if providers.get(k, {}).get("available"))
+    checks.append({"name": "provider_binaries", "status": "pass" if (not expected_keys or avail_req == len(expected_keys)) else "warn", "detail": f"{avail_req}/{len(expected_keys)} required reviewer provider binaries available on PATH"})
+    statuses = {c["status"] for c in checks}
+    return {"schema": MCP_DOCTOR_SCHEMA, "read_only": True, "cli_version": __version__, "status": "fail" if "fail" in statuses else ("warn" if "warn" in statuses else "pass"), "checks": checks, "config": {"present": cfg_present, "valid": cfg_valid, "issue_count": cfg_issue_count, "lanes": configured_lanes}, "verdict_cache": {"exists": cache_exists, "is_dir": cache_is_dir, "readable": cache_readable}, "providers": providers}
+
+
 def _jsonrpc_result(request_id: Any, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
@@ -495,11 +847,28 @@ def _jsonrpc_error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
-class ReadOnlyMcpServer:
-    """Strictly read-only JSON-RPC 2.0 MCP server exposing only `audit_verdict_get`."""
+@dataclass(frozen=True)
+class _ToolSpec:
+    definition: dict[str, Any]
+    required: frozenset[str]
+    optional: frozenset[str]
+    handler: Callable[["ReadOnlyMcpServer", dict[str, Any]], dict[str, Any]]
 
-    def __init__(self, *, cache_root: Path | str | None = None) -> None:
-        self.cache_root = cache_root
+
+class ReadOnlyMcpServer:
+    """Strictly read-only JSON-RPC 2.0 MCP server exposing 4 read-only Code Mower tools."""
+
+    def __init__(self, *, cache_root: Path | str | None = None, verdict_dir: Path | str | None = None, workspace_dir: Path | str | None = None, report_dir: Path | str | None = None) -> None:
+        if cache_root is not None and verdict_dir is not None and Path(cache_root) != Path(verdict_dir):
+            raise ValueError("cache_root and verdict_dir cannot differ")
+        self.cache_root = self.verdict_dir = cache_root if cache_root is not None else verdict_dir
+        self.workspace_dir, self.report_dir = workspace_dir, report_dir
+        self._tools: dict[str, _ToolSpec] = {
+            "audit_verdict_get": _ToolSpec(AUDIT_VERDICT_GET_TOOL, frozenset({"repo", "pr", "head_sha", "lane"}), frozenset(), lambda s, a: audit_verdict_get(repo=a["repo"], pr=a["pr"], head_sha=a["head_sha"], lane=a["lane"], cache_root=s.cache_root)),
+            "gate": _ToolSpec(GATE_TOOL, frozenset({"repo", "pr", "head_sha"}), frozenset({"config_path", "builder"}), lambda s, a: gate_status(repo=a["repo"], pr=a["pr"], head_sha=a["head_sha"], config_path=a.get("config_path"), builder=a.get("builder"), cache_root=s.cache_root, workspace_dir=s.workspace_dir)),
+            "calibration_report": _ToolSpec(CALIBRATION_REPORT_TOOL, frozenset(), frozenset({"report_name", "report_path"}), lambda s, a: calibration_report_get(report_name=a.get("report_name"), report_path=a.get("report_path"), report_dir=s.report_dir, cache_root=s.cache_root)),
+            "doctor": _ToolSpec(DOCTOR_TOOL, frozenset(), frozenset({"cwd"}), lambda s, a: doctor_summary(cwd=a.get("cwd"), cache_root=s.cache_root, workspace_dir=s.workspace_dir)),
+        }
 
     def handle_message(self, message: Any) -> dict[str, Any] | None:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
@@ -543,29 +912,23 @@ class ReadOnlyMcpServer:
             return _jsonrpc_result(request_id, {})
 
         if method == "tools/list":
-            return _jsonrpc_result(request_id, {"tools": [AUDIT_VERDICT_GET_TOOL]})
+            return _jsonrpc_result(request_id, {"tools": [spec.definition for spec in self._tools.values()]})
 
         if method == "tools/call":
             if set(params) - {"name", "arguments", "_meta"}:
                 return _jsonrpc_error(request_id, -32602, "Unexpected parameters in tools/call")
             tool_name = params.get("name")
-            if tool_name != TOOL_NAME:
+            spec = self._tools.get(tool_name) if isinstance(tool_name, str) else None
+            if spec is None:
                 return _jsonrpc_error(request_id, -32601, "Unknown or unsupported tool")
-            arguments = params.get("arguments")
-            if not isinstance(arguments, dict) or set(arguments) != {"repo", "pr", "head_sha", "lane"}:
-                return _jsonrpc_error(
-                    request_id,
-                    -32602,
-                    "audit_verdict_get requires exact arguments: repo, pr, head_sha, lane",
-                )
+            raw_args = params.get("arguments")
+            arguments = {} if raw_args is None and not spec.required else raw_args
+            if not isinstance(arguments, dict) or (set(arguments) - (spec.required | spec.optional)) or not spec.required.issubset(arguments) or any(v is None for v in arguments.values()):
+                return _jsonrpc_error(request_id, -32602, f"Invalid arguments for {tool_name}")
+            if tool_name == "calibration_report" and (("report_name" in arguments) == ("report_path" in arguments)):
+                return _jsonrpc_error(request_id, -32602, "calibration_report requires exactly one of: report_name, report_path")
             try:
-                result = audit_verdict_get(
-                    repo=arguments["repo"],
-                    pr=arguments["pr"],
-                    head_sha=arguments["head_sha"],
-                    lane=arguments["lane"],
-                    cache_root=self.cache_root,
-                )
+                result = spec.handler(self, arguments)
             except VerdictLookupError as exc:
                 error_payload = {"error": exc.code, "message": exc.public_message}
                 return _jsonrpc_result(
@@ -580,7 +943,7 @@ class ReadOnlyMcpServer:
             except Exception:
                 error_payload = {
                     "error": "INTERNAL_ERROR",
-                    "message": "internal verdict lookup failure",
+                    "message": "internal read-only tool failure",
                 }
                 return _jsonrpc_result(
                     request_id,
@@ -594,7 +957,7 @@ class ReadOnlyMcpServer:
             return _jsonrpc_result(
                 request_id,
                 {
-                    "content": [{"type": "text", "text": json.dumps(result, sort_keys=True)}],
+                    "content": [{"type": "text", "text": json.dumps(result, sort_keys=True, allow_nan=False)}],
                     "structuredContent": result,
                     "isError": False,
                 },
@@ -647,13 +1010,15 @@ def main(argv: list[str] | None = None) -> int:
 
     serve_cmd = subparsers.add_parser(
         "serve",
-        help="Run the strictly read-only MCP server over stdio (exposes audit_verdict_get only).",
+        help="Run the strictly read-only MCP server over stdio (audit_verdict_get, gate, calibration_report, doctor).",
     )
     serve_cmd.add_argument(
         "--verdict-dir",
         default=None,
         help="Optional verdict cache root directory (defaults to CODE_MOWER_VERDICT_ARTIFACT_DIR or ~/.cache/code-mower-audits/verdicts).",
     )
+    serve_cmd.add_argument("--workspace-dir", default=None, help="Optional workspace root directory.")
+    serve_cmd.add_argument("--report-dir", default=None, help="Optional calibration report directory.")
 
     lookup_cmd = subparsers.add_parser(
         "audit-verdict-get",
@@ -671,7 +1036,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "serve":
-        server = ReadOnlyMcpServer(cache_root=args.verdict_dir)
+        server = ReadOnlyMcpServer(cache_root=args.verdict_dir, workspace_dir=args.workspace_dir, report_dir=args.report_dir)
         return server.serve_stdio()
     if args.command == "audit-verdict-get":
         try:

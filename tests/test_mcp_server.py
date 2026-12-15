@@ -1,4 +1,4 @@
-"""Unit tests for the strictly read-only MCP `audit_verdict_get` server."""
+"""Unit tests for the strictly read-only MCP server (`audit_verdict_get`, `gate`, `calibration_report`, `doctor`)."""
 
 from __future__ import annotations
 
@@ -526,12 +526,18 @@ class McpProtocolAndCliTests(unittest.TestCase):
         )
         assert listed is not None
         tools = listed["result"]["tools"]
-        self.assertEqual([tool["name"] for tool in tools], ["audit_verdict_get"])
-        self.assertTrue(tools[0]["annotations"]["readOnlyHint"])
-        self.assertFalse(tools[0]["annotations"]["destructiveHint"])
+        self.assertEqual(
+            [tool["name"] for tool in tools],
+            ["audit_verdict_get", "gate", "calibration_report", "doctor"],
+        )
+        for tool in tools:
+            self.assertTrue(tool["annotations"]["readOnlyHint"])
+            self.assertFalse(tool["annotations"]["destructiveHint"])
+            self.assertTrue(tool["annotations"]["idempotentHint"])
+            self.assertIs(tool["inputSchema"]["additionalProperties"], False)
 
         # Mutation or unknown tool calls are rejected.
-        for tool_name in ("decide", "merge_pr", "dispatch_lane", "audit_verdict_write"):
+        for tool_name in ("decide", "merge_pr", "dispatch_lane", "audit_verdict_write", "doctor_fix", "fleet_upgrade"):
             resp = server.handle_message(
                 {
                     "jsonrpc": "2.0",
@@ -662,7 +668,8 @@ class McpProtocolAndCliTests(unittest.TestCase):
             self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "code-mower-mcp")
             self.assertEqual(responses[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
             self.assertEqual(
-                [t["name"] for t in responses[2]["result"]["tools"]], ["audit_verdict_get"]
+                [t["name"] for t in responses[2]["result"]["tools"]],
+                ["audit_verdict_get", "gate", "calibration_report", "doctor"],
             )
             call_ok = responses[3]["result"]
             self.assertFalse(call_ok["isError"])
@@ -843,6 +850,143 @@ class McpProtocolAndCliTests(unittest.TestCase):
                             traversal_repo, 42, HEAD, "claude", cache_root=root
                         )
                     self.assertEqual(ctx.exception.code, "PATH_TRAVERSAL")
+
+
+class ReadOnlyMcpExpandedToolsTests(unittest.TestCase):
+    def _call(self, server: mcp_server.ReadOnlyMcpServer, name: str, arguments: dict | None = None) -> dict:
+        resp = server.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": name, **({"arguments": arguments} if arguments is not None else {})}})
+        assert resp is not None
+        return resp
+
+    def _err_code(self, server: mcp_server.ReadOnlyMcpServer, name: str, arguments: dict) -> str:
+        res = self._call(server, name, arguments)["result"]
+        self.assertTrue(res["isError"])
+        return json.loads(res["content"][0]["text"])["error"]
+
+    def test_gate_tool_aggregates_verdicts_config_and_enforces_containment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            verdicts, ws, outside = base / "verdicts", base / "ws", base / "outside"
+            for d in (verdicts, ws, outside):
+                d.mkdir()
+            valid_cfg = (
+                "version: 1\nproject:\n  name: demo\n  state_dir: .cache/cm\nrepositories:\n  - slug: owner/private-repo\n    default_branch: main\n"
+                "audit:\n  policy_profile: solo\n  p2_round_limit: 4\nlanes:\n"
+                "  codex:\n    type: audit\n    driver: local_cli\n    provider: codex\n    merge_authority: true\n    labels:\n      needs: needs-codex-audit\n      done: codex-audit-done\n      blocked: codex-audit-blocked\n    token_env:\n      - GITHUB_TOKEN\n"
+                "  claude_audit:\n    type: audit\n    driver: local_cli\n    provider: claude\n    trailer_lane: claude\n    merge_authority: true\n    labels:\n      needs: needs-claude-audit\n      done: claude-audit-done\n      blocked: claude-audit-blocked\n    token_env:\n      - GITHUB_TOKEN\n"
+            )
+            (ws / "code-mower.yml").write_text(valid_cfg, encoding="utf-8")
+            (ws / "invalid.yml").write_text("version: 1\nlanes:\n  codex:\n    merge_authority: true\n", encoding="utf-8")
+            server = mcp_server.ReadOnlyMcpServer(verdict_dir=verdicts, workspace_dir=ws)
+            _write_fixture_artifact(verdicts, lane_id="claude-audit", verdict="PASS", findings=[])
+            pending = self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD})["result"]
+            self.assertFalse(pending["isError"])
+            sc = pending["structuredContent"]
+            self.assertTrue(sc["read_only"])
+            self.assertEqual((sc["overall_verdict"], sc["passing_lanes"], sc["missing_lanes"], sc["policy"]["p2_round_limit"], sc["policy"]["blocker_severities"]), ("PENDING", ["claude"], ["codex"], 4, ["P0", "P1"]))
+            # Author exclusion: codex-authored PR excludes codex so claude PASS satisfies gate.
+            ex = self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "builder": "codex"})["result"]["structuredContent"]
+            self.assertEqual((ex["overall_verdict"], ex["excluded_lanes"], ex["passing_lanes"], ex["missing_lanes"]), ("PASS", ["codex"], ["claude"], []))
+            # Invalid config, mismatched repo, and context-required config fail closed.
+            self.assertEqual(self._err_code(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "invalid.yml"}), "INVALID_CONFIG")
+            self.assertEqual(self._err_code(server, "gate", {"repo": "other/repo", "pr": 42, "head_sha": HEAD, "config_path": "code-mower.yml"}), "INVALID_CONFIG")
+            (ws / "ctx.yml").write_text(valid_cfg + "context:\n  schema: code_mower.contextPolicy.v1\n  connection: docs\n  policy_version: v1\n  required: true\n", encoding="utf-8")
+            self.assertEqual(self._err_code(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "ctx.yml"}), "CONTEXT_BOUND_ARTIFACT")
+            # Active profile retains opt-in (enabled_by_default: false) merge-authority lane; author_lane drives builder exclusion.
+            (ws / "prof.yml").write_text(valid_cfg + "  muse_cli:\n    type: audit\n    driver: local_cli\n    provider: muse\n    author_lane: antigravity\n    merge_authority: true\n    enabled_by_default: false\n    labels:\n      needs: needs-muse-audit\n      done: muse-audit-done\n      blocked: muse-audit-blocked\n    token_env:\n      - GITHUB_TOKEN\nprofiles:\n  recommended:\n    description: opt-in profile\n    lanes:\n      - claude_audit\n      - muse_cli\n", encoding="utf-8")
+            opt_in = self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "prof.yml"})["result"]["structuredContent"]
+            self.assertEqual((opt_in["overall_verdict"], opt_in["passing_lanes"], opt_in["missing_lanes"]), ("PENDING", ["claude"], ["muse-cli"]))
+            opt_ex = self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "prof.yml", "builder": "antigravity"})["result"]["structuredContent"]
+            self.assertEqual((opt_ex["overall_verdict"], opt_ex["excluded_lanes"], opt_ex["passing_lanes"], opt_ex["missing_lanes"]), ("PASS", ["muse-cli"], ["claude"], []))
+            # Two required lanes colliding on the same canonical verdict lane fail closed.
+            (ws / "collide.yml").write_text(valid_cfg + "  codex_two:\n    type: audit\n    driver: local_cli\n    provider: codex\n    author_lane: antigravity\n    merge_authority: true\n    labels:\n      needs: needs-codex2-audit\n      done: codex2-audit-done\n      blocked: codex2-audit-blocked\n    token_env:\n      - GITHUB_TOKEN\n", encoding="utf-8")
+            self.assertEqual(self._err_code(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "collide.yml"}), "INVALID_CONFIG")
+            _write_fixture_artifact(verdicts, lane_id="codex-audit", verdict="BLOCKED", findings=[{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 3, "title": "Blocker"}])
+            blocked = self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "code-mower.yml"})["result"]["structuredContent"]
+            self.assertEqual((blocked["overall_verdict"], blocked["blocking_lanes"], blocked["passing_lanes"]), ("BLOCKED", ["codex"], ["claude"]))
+            _write_fixture_artifact(verdicts, lane_id="codex-audit", verdict="PASS", findings=[])
+            passed = self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD})["result"]["structuredContent"]
+            self.assertEqual((passed["overall_verdict"], passed["passing_lanes"], passed["blocking_lanes"], passed["missing_lanes"]), ("PASS", ["claude", "codex"], [], []))
+            self.assertEqual(self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "extra": 1})["error"]["code"], -32602)
+            self.assertEqual(self._err_code(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "../outside/x.yml"}), "PATH_TRAVERSAL")
+            ext_cfg = outside / "ext.yml"
+            ext_cfg.write_text("version: 1\n", encoding="utf-8")
+            (ws / "link.yml").symlink_to(ext_cfg)
+            self.assertEqual(self._err_code(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "link.yml"}), "PATH_CONTAINMENT")
+            (ws / "big.yml").write_bytes(b"a" * (130 * 1024))
+            self.assertEqual(self._err_code(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "big.yml"}), "INVALID_ARTIFACT")
+
+    def test_calibration_report_tool_sanitizes_and_enforces_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            reports, outside = base / "reports", base / "outside"
+            (reports / "nested").mkdir(parents=True)
+            outside.mkdir()
+            secret, local_priv = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8", "/private/var/folders/xx/T/runner/priv"
+            (reports / "scorecard.json").write_text(json.dumps({"schema": "code_mower.calibrationScorecard.v1", "suite_id": f"seeded {local_priv} {secret}", "repo": "owner/repo", "cases_total": 8, "seeded_defects_total": 6, "raw_secret_dump": f"Bearer {secret} /private/var/secret", "vendors": [{"vendor_id": "codex", "cases_evaluated": 8, "recall": 0.833333, "precision": 0.9, "clean_control_fpr": 0.0, "block_rate": 0.75, "true_positives": 5, "false_negatives": 1, "false_positives": 0, "blocking_false_positives": 0}], "cost_attribution": {"unit": "per_run", "records_total": 8, "builder_usd": None, "reviewer_usd": 1.25, "ci_infra_usd": 0.1, "measured_total_usd": 1.35, "builder_measured_count": 0, "reviewer_measured_count": 8, "ci_infra_measured_count": 8, "unmeasured_count": 8, "complete_records": 0, "incomplete_records": 8, "coverage_ratio": 0.666667}, "drift": {"baseline_compared": True, "any_invalidated": False, "any_drift_detected": False}}), encoding="utf-8")
+            (reports / "nested" / "value.json").write_text(json.dumps({"mode": "code-mower-reviewer-value-report", "corpus_name": "dogfood", "source_item_count": 4, "metrics": {"profiles": {"claude": {"runs": 4, "useful_rate": 0.8, "known_blocked_caught_runs": 3, "known_blocked_missed_runs": 1, "cost_usd": 0.42}}}, "policy": {"policies": {"claude": {"recommended_role": "merge-authority"}}}}), encoding="utf-8")
+            (reports / "empty_metrics.json").write_text(json.dumps({"vendors": [{"vendor_id": "codex"}]}), encoding="utf-8")
+            server = mcp_server.ReadOnlyMcpServer(cache_root=base / "v", report_dir=reports)
+            sc = self._call(server, "calibration_report", {"report_name": "scorecard.json"})["result"]["structuredContent"]
+            self.assertTrue(sc["read_only"])
+            self.assertEqual((sc["metrics"][0]["vendor_id"], sc["metrics"][0]["recall"], sc["metrics"][0]["block_rate"], sc["cost_attribution"]["builder_usd"], sc["cost_attribution"]["reviewer_usd"]), ("codex", 0.833333, 0.75, None, 1.25))
+            dumped = json.dumps(sc)
+            for forbidden in (secret, local_priv, "raw_secret_dump", "/private/var/secret"):
+                self.assertNotIn(forbidden, dumped)
+            val = self._call(server, "calibration_report", {"report_path": "nested/value.json"})["result"]["structuredContent"]
+            self.assertEqual((val["metrics"][0]["vendor_id"], val["metrics"][0]["recall"], val["metrics"][0]["precision"], val["metrics"][0]["useful_rate"], val["metrics"][0]["recommended_role"]), ("claude", 0.75, None, 0.8, "merge-authority"))
+            self.assertEqual(self._err_code(server, "calibration_report", {"report_name": "empty_metrics.json"}), "INVALID_ARTIFACT")
+            for bad_args in ({}, {"report_name": "a.json", "report_path": "a.json"}, {"report_name": "a.json", "extra": 1}):
+                self.assertEqual(self._call(server, "calibration_report", bad_args)["error"]["code"], -32602)
+            for bad_rel in ("../outside/s.json", "/etc/passwd", "nested/value.json"):
+                self.assertEqual(self._err_code(server, "calibration_report", {"report_name": bad_rel}), "PATH_TRAVERSAL")
+            ext = outside / "s.json"
+            ext.write_text('{"metrics":{"recall":1.0}}', encoding="utf-8")
+            (reports / "link.json").symlink_to(ext)
+            (reports / "dirlink").symlink_to(outside)
+            self.assertEqual(self._err_code(server, "calibration_report", {"report_name": "link.json"}), "PATH_CONTAINMENT")
+            self.assertEqual(self._err_code(server, "calibration_report", {"report_path": "dirlink/s.json"}), "PATH_CONTAINMENT")
+            (reports / "huge.json").write_bytes(b" " * (mcp_server.MAX_ARTIFACT_BYTES + 16))
+            self.assertEqual(self._err_code(server, "calibration_report", {"report_name": "huge.json"}), "INVALID_ARTIFACT")
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(reports / "pipe.json")
+                self.assertEqual(self._err_code(server, "calibration_report", {"report_name": "pipe.json"}), "PATH_CONTAINMENT")
+
+    def test_doctor_tool_read_only_and_cwd_containment(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws, missing_cache, outside = base / "ws", base / "missing-verdicts", base / "outside"
+            ws.mkdir()
+            outside.mkdir()
+            secret_cmd = "ghp_" + "S3cr3tT0k3nValu31234567890"
+            (ws / "code-mower.yml").write_text(f"version: 1\nlanes:\n  codex:\n    type: audit\n    driver: local_cli\n    provider: codex\n    merge_authority: true\n    provider_config:\n      command: {secret_cmd}\n  custom_lane:\n    type: audit\n    driver: local_cli\n    provider: claude\n    merge_authority: true\n    provider_config:\n      command: my-claude-bin\n", encoding="utf-8")
+            server = mcp_server.ReadOnlyMcpServer(cache_root=missing_cache, workspace_dir=ws)
+            with patch.object(mcp_server.shutil, "which", lambda cmd: f"/bin/{cmd}" if cmd in {"git", "my-claude-bin"} else None):
+                doc = self._call(server, "doctor", {})["result"]["structuredContent"]
+            self.assertTrue(doc["read_only"])
+            self.assertEqual((doc["cli_version"], doc["config"]["present"], doc["providers"]["custom_lane"]["available"], doc["providers"]["codex"]["available"]), (mcp_server.__version__, True, True, False))
+            self.assertFalse(missing_cache.exists())  # Strictly zero mutations.
+            self.assertEqual(next(c["status"] for c in doc["checks"] if c["name"] == "provider_binaries"), "warn")
+            # Optional-only local_cli config does not fail/warn provider_binaries when no local merge-authority lane is required.
+            opt_ws = base / "opt_ws"
+            opt_ws.mkdir()
+            (opt_ws / "code-mower.yml").write_text("version: 1\nlanes:\n  muse_cli:\n    type: audit\n    driver: local_cli\n    provider: muse\n    informational: true\n    provider_config:\n      command: missing-muse\n", encoding="utf-8")
+            with patch.object(mcp_server.shutil, "which", lambda _cmd: None):
+                opt_doc = self._call(mcp_server.ReadOnlyMcpServer(cache_root=missing_cache, workspace_dir=opt_ws), "doctor", {})["result"]["structuredContent"]
+            self.assertEqual(next(c["status"] for c in opt_doc["checks"] if c["name"] == "provider_binaries"), "pass")
+            dumped = json.dumps(doc)
+            for forbidden in (str(ws), str(missing_cache), secret_cmd):
+                self.assertNotIn(forbidden, dumped)
+            self.assertEqual(self._call(server, "doctor", {"fix": True})["error"]["code"], -32602)
+            link_dir = ws / "link-dir"
+            link_dir.symlink_to(outside)
+            self.assertEqual(self._err_code(server, "doctor", {"cwd": str(link_dir)}), "PATH_CONTAINMENT")
+            self.assertEqual(self._err_code(server, "doctor", {"cwd": "../outside"}), "PATH_TRAVERSAL")
+            self.assertEqual(self._err_code(server, "doctor", {"cwd": str(outside)}), "PATH_CONTAINMENT")
+            # Default workspace (when workspace_dir is None) still refuses outside directories.
+            self.assertEqual(self._err_code(mcp_server.ReadOnlyMcpServer(cache_root=missing_cache), "doctor", {"cwd": str(outside)}), "PATH_CONTAINMENT")
 
 
 if __name__ == "__main__":
