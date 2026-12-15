@@ -174,6 +174,17 @@ MIN_BLOCKED_VERDICT_PROSE_CHARS = 80
 SCHEMA_PLACEHOLDER_TEXT = frozenset({"test", "example", "placeholder"})
 CLAUDE_RAW_OUTPUT_SCHEMA = "code_mower.claudeAuditRawOutput.v1"
 BLOCKER_SEVERITIES = frozenset({"P0", "P1", "P2"})
+CLAUDE_RECALL_FLOOR_GUIDANCE = (
+    "Recall-floor calibration: Audit the reviewed diff thoroughly for concrete, "
+    "reproducible defects across security and fail-open paths, logic and boundary "
+    "bugs, error handling, state and concurrency races, and test coverage gaps for "
+    "modified behavior. Every concrete, reproducible bug in the reviewed diff MUST "
+    "be flagged at P0-P2 with exact file and line; never omit a real defect or "
+    "silently downgrade it to P3 or an unflagged PASS just to keep the PR moving, "
+    "unless explicitly covered by an exact match in the trusted decision registry "
+    "(which downgrades that finding to P3 with `acknowledged by decision <id>`). "
+    "Active Verdict policy above governs which severities block merge."
+)
 DEFAULT_CLAUDE_CLI_FAILURE_DIR = (
     Path.home() / ".cache" / "code-mower-audits" / "cli-failures"
 )
@@ -1177,6 +1188,7 @@ def _review_prompt(
         return (
             "You are Claude Audit, an automated code-review lane running a sound delta-only fix-round audit.\n\n"
             f"Do not execute code. Verdict policy: {policy_text}. Verify whether each prior blocking finding is resolved and review ONLY the fix-round delta and affected callers/callees in the read-only PR snapshot for regressions or newly introduced {blocking_slash} defects (anchor every blocking finding to the responsible changed file in the PR diff, naming any affected unchanged callers/callees in `detail`). {advisory_note}\n"
+            f"{CLAUDE_RECALL_FLOOR_GUIDANCE}\n"
             f'Required trusted disposition contract: inside the JSON `summary` field, include a Markdown heading `## Prior Blocker Dispositions` followed by one unindented line per prior blocking Finding ID (`RESOLVED: <finding_id>`, `STILL_OPEN: <finding_id>`, or `UNVERIFIED: <finding_id>`). Return verdict "pass" ONLY when every prior blocking Finding ID is marked `RESOLVED: <finding_id>` under `## Prior Blocker Dispositions` and the delta introduces no {blocking_slash} regressions.\n'
             f"{omitted_notice}"
             "Independence guard: Claude audit is for non-Claude PRs. The wrapper refuses claude/* branches by default; if this prompt nevertheless describes a Claude-authored PR, report that limitation instead of self-approving.\n\n"
@@ -1191,6 +1203,8 @@ Review this pull request diff for correctness blockers. Do not execute code.
 Verdict policy: {policy_text}. Focus on concrete {blocking_slash} regressions, security issues, data loss, broken
 contracts, and missing validation that would make this unsafe to merge. {advisory_note}
 If there are no {blocking_slash} findings, return verdict "pass".
+
+{CLAUDE_RECALL_FLOOR_GUIDANCE}
 
 Independence guard: Claude audit is for non-Claude PRs. The wrapper refuses
 claude/* branches by default; if this prompt nevertheless describes a
@@ -1857,7 +1871,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         plan_text = rendered_plan_context.text if rendered_plan_context is not None else ""
         current_policy_digest = code_mower_delta_prompt.compute_live_policy_digest(
             lane="claude", blocker_severities=effective_blockers, policy_profile=config.policy_profile,
-            prompt_inputs=(review_doctrine, plan_text, decision_registry_context),
+            prompt_inputs=(review_doctrine, plan_text, decision_registry_context, CLAUDE_RECALL_FLOOR_GUIDANCE),
             audit_config={"schema": CLAUDE_AUDIT_SCHEMA_ID, "model": config.model, "prompt_lenses": list(config.prompt_lenses), "merge_authority": config.merge_authority},
         )
         delta_plan = (

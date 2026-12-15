@@ -1528,6 +1528,98 @@ class CodexAuditPrTests(unittest.TestCase):
             self.assertIn(("submodule.vendor/lib.ignore", "none"), pairs)
             self.assertIn((cap.os.fsdecode(b"submodule.vendor/nonutf8\xff.ignore"), "none"), pairs)
 
+    def test_codex_prompts_include_p2_vs_p3_rubric_and_preserve_solo_policy(self) -> None:
+        review_ctx = cap._CodexWrapperReviewContext(
+            stat=" src/app.py | 2 +-\n",
+            diff="diff --git a/src/app.py b/src/app.py\n@@ -1 +1 @@\n-old\n+new\n",
+            was_truncated=False,
+            full_diff_bytes=64,
+            included_diff_bytes=64,
+            hard_limit_bytes=1000,
+        )
+        for blockers, expected_policy, expected_blocking, expected_advisory in (
+            (None, "Verdict policy: any P0/P1/P2 -> BLOCKED", "P0/P1/P2", "P3"),
+            ({"P0", "P1"}, "Verdict policy: any P0/P1 -> BLOCKED", "P0/P1", "P2/P3"),
+        ):
+            wrapper_prompt = cap._codex_wrapper_review_prompt(
+                base_ref="origin/main",
+                trusted_context="Plan context",
+                review_context=review_ctx,
+                blocker_severities=blockers,
+            )
+            self.assertIn(cap.CODEX_P2_VS_P3_RUBRIC, wrapper_prompt)
+            self.assertIn("Trusted decision-registry matches still downgrade covered findings to P3", wrapper_prompt)
+            self.assertIn(expected_policy, wrapper_prompt)
+            self.assertIn(f"{expected_advisory} comments are allowed as advisory (non-blocking) findings.", wrapper_prompt)
+            self.assertLess(wrapper_prompt.index(expected_policy), wrapper_prompt.index(cap.CODEX_P2_VS_P3_RUBRIC))
+
+            delta_prompt = cap._codex_delta_review_prompt(
+                base_ref="origin/main",
+                trusted_context="Plan context",
+                delta_prompt_section="## Prior Blocking Findings\n- [P2] Bug -- src/app.py:1",
+                blocker_severities=blockers,
+            )
+            self.assertIn(cap.CODEX_P2_VS_P3_RUBRIC, delta_prompt)
+            self.assertIn(expected_policy, delta_prompt)
+            self.assertIn(f"{expected_advisory} findings are advisory (non-blocking).", delta_prompt)
+            self.assertLess(delta_prompt.index(expected_policy), delta_prompt.index(cap.CODEX_P2_VS_P3_RUBRIC))
+
+            struct_prompt = cap._structured_verdict_prompt("review prose", blocker_severities=blockers)
+            self.assertNotIn(cap.CODEX_P2_VS_P3_RUBRIC, struct_prompt)
+            self.assertIn(expected_policy, struct_prompt)
+            self.assertIn("Preserve the review's P0/P1/P2/P3 severities faithfully", struct_prompt)
+            self.assertIn(f"into P2 or blocking ({expected_blocking}) severities.", struct_prompt)
+            self.assertIn(f"{expected_advisory} findings are advisory/non-blocking", struct_prompt)
+
+        seen_inputs: list[str] = []
+        wt_path = Path("solo-worktree")
+        solo_cfg = cap.AuditConfig(
+            github_token="tok",
+            repo_paths={"o/r": wt_path},
+            base_ref="origin/main",
+            blocker_severities=frozenset({"P0", "P1"}),
+        )
+
+        def _fake_solo_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+            seen_inputs.append(str(kw.get("input") or ""))
+            Path(cmd[cmd.index("--output-last-message") + 1]).write_text("ok", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        with mock.patch.object(cap, "_resolve_executable_path", return_value="codex"), mock.patch.object(
+            cap, "run_subprocess_with_progress", side_effect=_fake_solo_run
+        ):
+            cap.run_codex_review(solo_cfg, wt_path, "")
+        self.assertEqual(len(seen_inputs), 1)
+        self.assertIn("Verdict policy: any P0/P1 -> BLOCKED", seen_inputs[0])
+        self.assertIn(cap.CODEX_P2_VS_P3_RUBRIC, seen_inputs[0])
+        self.assertLess(
+            seen_inputs[0].index("Verdict policy: any P0/P1 -> BLOCKED"),
+            seen_inputs[0].index(cap.CODEX_P2_VS_P3_RUBRIC),
+        )
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            cap.code_mower_delta_prompt,
+            "compute_live_policy_digest",
+            wraps=cap.code_mower_delta_prompt.compute_live_policy_digest,
+        ) as digest_spy:
+            self._run_mocked_audit(
+                tmp_path=Path(tmp),
+                pytest_current_test="",
+                parsed=cap.parse_structured_codex_verdict(
+                    {"schema": cap.CODEX_AUDIT_SCHEMA_ID, "verdict": "pass", "summary": "Clean review.", "findings": []}
+                ),
+            )
+        digest_spy.assert_called_once()
+        prompt_inputs = digest_spy.call_args.kwargs["prompt_inputs"]
+        self.assertIn(cap.CODEX_P2_VS_P3_RUBRIC, prompt_inputs)
+        self.assertNotEqual(
+            cap.code_mower_delta_prompt.compute_live_policy_digest(
+                lane="codex", blocker_severities=("P0", "P1", "P2"), policy_profile=None, prompt_inputs=prompt_inputs
+            ),
+            cap.code_mower_delta_prompt.compute_live_policy_digest(
+                lane="codex", blocker_severities=("P0", "P1", "P2"), policy_profile=None, prompt_inputs=(prompt_inputs[0],)
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

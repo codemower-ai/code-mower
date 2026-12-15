@@ -1009,6 +1009,88 @@ class ClaudeAuditPrTests(unittest.TestCase):
             allowed_val = cmd_list[cmd_list.index("--allowed-tools") + 1]
             self.assertTrue(parsed.verdict == "PASS" and seen["cwd"] == str(wt) and wt.is_dir() and all(f in cmd_list for f in ("--restricted", "--safe-mode", "--tools", "Read,Glob,Grep", "--allowed-tools", "--permission-mode", "dontAsk", "--permission-prompts", "none")) and "--setting-sources" not in cmd_list and allowed_val != "Read,Glob,Grep" and "Read(./**)" in allowed_val and f"Read(/{wt.resolve().as_posix().rstrip('/')}/**)" in allowed_val)
 
+    def test_claude_review_prompts_include_recall_floor_and_preserve_policy_precedence(self) -> None:
+        doctrine = "P2 (BLOCKER by default): concrete defect."
+        for blockers, expected_policy, expected_advisory in (
+            (None, "any P0/P1/P2 -> BLOCKED", "P3"),
+            ({"P0", "P1"}, "any P0/P1 -> BLOCKED", "P2/P3"),
+        ):
+            full_prompt = cap._review_prompt(
+                repo="owner/repo",
+                pr_number=42,
+                head_sha="a" * 40,
+                base_ref="origin/main",
+                branch_name="antigravity/fix",
+                title="Fix auth check",
+                diff_stat="src/auth.py | 4 ++--",
+                diff_text="+if not token:\n+    return False\n",
+                was_truncated=False,
+                review_doctrine=doctrine,
+                blocker_severities=blockers,
+            )
+            delta_prompt = cap._review_prompt(
+                repo="owner/repo",
+                pr_number=42,
+                head_sha="b" * 40,
+                base_ref="origin/main",
+                branch_name="antigravity/fix",
+                title="Fix auth check",
+                diff_stat="",
+                diff_text="",
+                was_truncated=False,
+                review_doctrine=doctrine,
+                delta_prompt_section="## Prior Blocking Findings\n- [P2] Bug -- src/auth.py:1",
+                blocker_severities=blockers,
+            )
+            for prompt in (full_prompt, delta_prompt):
+                self.assertIn(cap.CLAUDE_RECALL_FLOOR_GUIDANCE, prompt)
+                self.assertIn("security and fail-open paths", prompt)
+                self.assertIn("logic and boundary bugs", prompt)
+                self.assertIn("state and concurrency races", prompt)
+                self.assertIn("test coverage gaps for modified behavior", prompt)
+                self.assertIn("flagged at P0-P2", prompt)
+                self.assertIn("never omit a real defect or silently downgrade it to P3", prompt)
+                self.assertIn("unless explicitly covered by an exact match in the trusted decision registry", prompt)
+                self.assertIn("downgrades that finding to P3 with `acknowledged by decision <id>`", prompt)
+                self.assertIn(f"Verdict policy: {expected_policy}", prompt)
+                self.assertIn(
+                    f"Effective blocker-policy precedence: Verdict policy ({expected_policy}) takes "
+                    "precedence over any default severity-blocking rules in the review doctrine above",
+                    prompt,
+                )
+                self.assertIn(f"{expected_advisory} comments are allowed as advisory (non-blocking) findings.", prompt)
+                self.assertLess(
+                    prompt.index(f"Verdict policy: {expected_policy}"),
+                    prompt.index(cap.CLAUDE_RECALL_FLOOR_GUIDANCE),
+                )
+            self.assertIn("## Prior Blocker Dispositions", delta_prompt)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            head_sha = pinned_repo(repo)
+            pr_payload = complete_pr({"head": {"sha": head_sha, "ref": "human/fix"}, "title": "Fix"}, base_sha=head_sha)
+            diff_ctx = cap.DiffContext("a.py | 1 +", "diff --git a/a.py b/a.py", ("a.py",), False, 1_000, 1_000, 40, 40, fetched_base_ref=head_sha)
+            cfg = cap.ClaudeAuditConfig("token", {"owner/repo": repo}, dry_run=True, include_plan_context=False, include_decision_context=False)
+            with (
+                mock.patch.object(cap, "fetch_pull_request", return_value=pr_payload),
+                mock.patch.object(cap, "fetch_issue_comments", return_value=[]),
+                mock.patch.object(cap, "_build_diff_context", return_value=diff_ctx),
+                mock.patch.object(cap, "run_claude_audit", return_value=(cap.parse_structured_claude_verdict(_payload(verdict="pass", summary="Clean review.", findings=[])), "{}", "")),
+                mock.patch.object(cap.code_mower_delta_prompt, "compute_live_policy_digest", wraps=cap.code_mower_delta_prompt.compute_live_policy_digest) as digest_spy,
+            ):
+                cap.audit_pr(cfg, "owner/repo", 42)
+        digest_spy.assert_called_once()
+        prompt_inputs = digest_spy.call_args.kwargs["prompt_inputs"]
+        self.assertIn(cap.CLAUDE_RECALL_FLOOR_GUIDANCE, prompt_inputs)
+        self.assertNotEqual(
+            cap.code_mower_delta_prompt.compute_live_policy_digest(
+                lane="claude", blocker_severities=("P0", "P1", "P2"), policy_profile=None, prompt_inputs=prompt_inputs
+            ),
+            cap.code_mower_delta_prompt.compute_live_policy_digest(
+                lane="claude", blocker_severities=("P0", "P1", "P2"), policy_profile=None, prompt_inputs=prompt_inputs[:-1]
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
