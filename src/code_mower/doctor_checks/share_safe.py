@@ -30,7 +30,7 @@ _FILENAME_RELATIVE_PATH = re.compile(
     r"(?<![\w.:/\\])(?:[^\s'\":/\\]+[\\/])+[^\s'\"/\\]*\.[A-Za-z0-9_~-]+"
 )
 _GITHUB_BRANCH_PROTECTION_ENDPOINT = re.compile(
-    r"(?<![\w.:/\\])repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/branches/[A-Za-z0-9_.%~-]+/protection/required_status_checks(?![\w./\\-])"
+    r"(?<![\w.:/\\])repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/branches/[A-Za-z0-9_.%~-]+/protection(?:/required_status_checks)?(?![\w./\\-])"
 )
 _RELATIVE_PATH = re.compile(
     r"(?<![\w.:/\\])(?:"
@@ -81,10 +81,13 @@ _PATH_VALUE_KEY_SUFFIXES = (
 _GITHUB_BRANCH_PROTECTION_REMOTE_KEYS = frozenset(
     {
         "patch_endpoint",
+        "put_endpoint",
         "planned_patch",
+        "planned_put",
         "required_status_context",
         "required_status_contexts",
         "required_status_check_bindings",
+        "discovered_checks",
     }
 )
 
@@ -225,12 +228,14 @@ def redact_local_paths(value: Any) -> Any:
 
 def _preserved_branch_protection_tokens(detail: Mapping[str, Any]) -> tuple[str, ...]:
     tokens: list[str] = []
-    endpoint = detail.get("patch_endpoint")
-    if isinstance(endpoint, str) and endpoint.startswith("repos/") and not any(ch.isspace() for ch in endpoint):
-        tokens.append(endpoint)
-    planned_patch = detail.get("planned_patch")
-    if isinstance(planned_patch, Mapping):
-        tokens.append(json.dumps(planned_patch, sort_keys=True))
+    for key in ("patch_endpoint", "put_endpoint"):
+        endpoint = detail.get(key)
+        if isinstance(endpoint, str) and endpoint.startswith("repos/") and not any(ch.isspace() for ch in endpoint):
+            tokens.append(endpoint)
+    for key in ("planned_patch", "planned_put"):
+        planned = detail.get(key)
+        if isinstance(planned, Mapping):
+            tokens.append(json.dumps(planned, sort_keys=True))
     context = detail.get("required_status_context")
     if isinstance(context, str) and context:
         tokens.append(context)

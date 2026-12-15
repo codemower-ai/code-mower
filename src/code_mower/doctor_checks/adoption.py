@@ -130,6 +130,9 @@ def config_with_repository_target(
     if local_path_env:
         target["local_path_env"] = local_path_env
     updated: dict[str, Any] = {**dict(config), "repositories": [target]}
+    if declared_repo is None:
+        updated.pop("branch_protection", None)
+        updated.pop("gate", None)
     if declared_repo is None and isinstance(updated.get("owner_surface"), Mapping):
         updated["owner_surface"] = {
             key: value

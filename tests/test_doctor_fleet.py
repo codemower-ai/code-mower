@@ -25,8 +25,8 @@ def _cmap(report: doctor_fleet.FleetReport) -> dict[str, doctor_fleet.DoctorChec
 class FakeFleetEnv:
     def __init__(self, *, latest_ver: str = "1.14.0", latest_sha: str | None = SHA_LATEST, gh_host: str = "github.com") -> None:
         self.latest_ver, self.latest_sha, self.gh_host, self.repos, self.pruned, self.calls, self.open_prs_truncated, self.vars_truncated, self.prune_errors, self.file_errors, self.live_open_prs = latest_ver, latest_sha, gh_host, {}, [], [], set(), set(), {}, {}, {}
-    def add_repo(self, slug: str, *, default_branch: str = "main", files: dict[str, str] | None = None, variables: dict[str, str] | None = None, branches: list[dict] | None = None, open_prs: list[dict] | None = None, closed_prs: list[dict] | None = None, compares: dict[str, dict | tuple[int, str]] | None = None, clone_host: str | None = None, parent: str | None = None, forks_count: int = 0) -> None:
-        self.repos[slug] = {"default_branch": default_branch, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "forks_count": forks_count, "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": list(closed_prs or []), "compares": dict(compares or {})}
+    def add_repo(self, slug: str, *, default_branch: str = "main", files: dict[str, str] | None = None, variables: dict[str, str] | None = None, branches: list[dict] | None = None, open_prs: list[dict] | None = None, closed_prs: list[dict] | None = None, compares: dict[str, dict | tuple[int, str]] | None = None, clone_host: str | None = None, parent: str | None = None, forks_count: int = 0, protection: dict | tuple[int, str] | None = None) -> None:
+        self.repos[slug] = {"default_branch": default_branch, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "forks_count": forks_count, "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": list(closed_prs or []), "compares": dict(compares or {}), "protection": protection if protection is not None else {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}}
     def prune_branch(self, repo: str, branch: str, expected_sha: str, _timeout: float, gh_host: str) -> str | None:
         return err if (err := self.prune_errors.get((repo, branch))) else (self.pruned.append((repo, branch, expected_sha, gh_host)) or None)
     def gh_api(self, endpoint: str, *, method: str = "GET", _timeout: float = 5.0, **_kw):
@@ -50,7 +50,8 @@ class FakeFleetEnv:
             return ({"variables": [{"name": f"V{i}", "value": "x"} for i in range(100)]} if slug in self.vars_truncated else {"variables": [{"name": k, "value": v} for k, v in repo["variables"].items()]}), 200, None
         if tail == "branches" or tail.startswith("branches/"):
             if tail.endswith("/protection"):
-                return {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}, 200, None
+                prot = repo["protection"]
+                return (None, *prot) if isinstance(prot, tuple) else (prot, 200, None)
             return (repo["branches"], 200, None) if tail == "branches" else ((m, 200, None) if (m := next((b for b in repo["branches"] if b.get("name") == url_parse.unquote(tail[len("branches/"):])), None)) else (None, 404, "HTTP 404"))
         if tail == "pulls":
             if "head=" in endpoint or "base=" in endpoint:
@@ -128,6 +129,19 @@ class DoctorFleetTests(unittest.TestCase):
         with patch.object(doctor_fleet, "run_fleet_doctor", return_value=fake), redirect_stdout(buf := io.StringIO()):
             self.assertEqual((doctor.main(["--fleet", "--json"]), doctor.main(["--fleet", "--strict", "--json"])), (0, 1))
         self.assertIn('"mode": "doctor-fleet"', buf.getvalue())
+
+    def test_fleet_branch_protection_visibility(self) -> None:
+        env = FakeFleetEnv()
+        pin = {"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"}
+        env.add_repo("owner/unprotected", files=pin, protection=(404, "HTTP 404"))
+        env.add_repo("owner/force-push", files=pin, protection={"allow_force_pushes": {"enabled": True}, "allow_deletions": {"enabled": False}})
+        env.add_repo("owner/deadlock", files=pin, protection={"allow_force_pushes": {"enabled": True}, "required_status_checks": {"strict": False, "checks": [{"context": "code-mower/gate", "app_id": 15368}]}})
+        env.add_repo("owner/unreadable", files=pin, protection=(403, "HTTP 403"))
+        env.add_repo("owner/healthy", files=pin, protection={"allow_force_pushes": {"enabled": False}, "required_status_checks": {"strict": False, "checks": [{"context": "ci", "app_id": 15368}, {"context": "code-mower/gate", "app_id": None}]}})
+        cm = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/unprotected", "owner/force-push", "owner/deadlock", "owner/unreadable", "owner/healthy"], gh_api=env.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={}))
+        self.assertEqual((cm["fleet.repo.owner/unprotected.branch_protection"].status, cm["fleet.repo.owner/unprotected.branch_protection"].detail["protected"], cm["fleet.repo.owner/force-push.branch_protection"].status, cm["fleet.repo.owner/force-push.branch_protection"].detail["allow_force_pushes"], cm["fleet.repo.owner/deadlock.branch_protection"].status, cm["fleet.repo.owner/deadlock.branch_protection"].detail["gate_app_id_15368_deadlock"], cm["fleet.repo.owner/unreadable.branch_protection"].status, cm["fleet.repo.owner/healthy.branch_protection"].status), (STATUS_FAIL, False, STATUS_FAIL, True, STATUS_FAIL, True, STATUS_WARN, STATUS_PASS))
+        self.assertIn("--fix-branch-protection --dry-run", str(cm["fleet.repo.owner/unprotected.branch_protection"].remediation))
+        self.assertIn("Manually disable `allow_force_pushes`", str(cm["fleet.repo.owner/deadlock.branch_protection"].remediation))
 
 if __name__ == "__main__":
     unittest.main()
