@@ -538,6 +538,7 @@ class ReleaseHygieneTests(unittest.TestCase):
                 "decide",
                 "devin-cli-audit",
                 "doctor",
+                "fleet",
                 "gemini-cli",
                 "gate-health",
                 "github-app",

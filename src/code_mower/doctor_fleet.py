@@ -26,7 +26,7 @@ import tempfile
 import time
 import yaml
 
-from . import __version__, agent_sync_rules, runners, self_update
+from . import __version__, agent_setup, agent_sync_rules, runners, self_update
 from .doctor_checks import detect_repo_slug
 from .doctor_checks.github_api import _sanitized_http_status
 from .doctor_checks.github_branch import DEFAULT_GATE_STATUS_CONTEXT, GITHUB_ACTIONS_APP_ID
@@ -34,6 +34,11 @@ from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_
 from .self_update import _parse_version, validate_version
 
 SCHEMA_VERSION, UPSTREAM_REPO = "code_mower.doctor_fleet.v1", "codemower-ai/code-mower"
+FLEET_UPGRADE_SCHEMA = "code_mower.fleet_upgrade.v1"
+FLEET_UPGRADE_WORKFLOWS = (".github/workflows/code-mower.yml", ".github/workflows/code-mower-pr-ops.yml")
+CREDENTIAL_SECRET_NAMES = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN")
+_THIN_USES_PATH_RE = re.compile(r"^codemower-ai/code-mower/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml\Z", re.IGNORECASE)
+_IMMUTABLE_RUNTIME_REF_RE = re.compile(r"^(?:[0-9a-f]{40}|v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\Z")
 DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_API_PAGES, MAX_COMPARE_CHECKS, MAX_WORKFLOW_FILES = 5.0, 60.0, 128 * 1024, 512 * 1024, 512 * 1024, 5, 20, 25
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
 STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json", "src/lib/release-facts.generated.js")
@@ -81,8 +86,14 @@ def _validate_cloud_gate_url(raw: str) -> str:
     if parts.username or parts.password or not text or any(c.isspace() or ord(c) < 32 for c in text) or parts.query or parts.fragment or not (host := (parts.hostname or "").lower()) or not (parts.scheme == "https" or (parts.scheme == "http" and host in _LOOPBACK_HOSTS)):
         raise ValueError("--cloud-gate-url must not contain embedded credentials" if (parts.username or parts.password) else "--cloud-gate-url must be a clean https:// (or http://localhost) base URL")
     return text
+def _default_fleet_config_path(*, fleet_config: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
+    eff = os.environ if env is None else env
+    if fleet_config is not None: return fleet_config  # noqa: E701
+    if r := str(eff.get("CODE_MOWER_CONFIG_DIR") or "").strip(): return Path(r).expanduser() / "fleet.json"  # noqa: E701
+    if x := str(eff.get("XDG_CONFIG_HOME") or "").strip(): return Path(x).expanduser() / "code-mower" / "fleet.json"  # noqa: E701
+    return (home if home is not None else Path.home()) / ".config" / "code-mower" / "fleet.json"
 def _load_fleet_config(*, fleet_config: Path | None, env: Mapping[str, str], home: Path | None) -> tuple[dict[str, Any], DoctorCheck | None]:
-    path = fleet_config if fleet_config is not None else ((Path(r).expanduser() / "fleet.json") if (r := str(env.get("CODE_MOWER_CONFIG_DIR") or "").strip()) else ((Path(x).expanduser() / "code-mower" / "fleet.json") if (x := str(env.get("XDG_CONFIG_HOME") or "").strip()) else ((home if home is not None else Path.home()) / ".config" / "code-mower" / "fleet.json")))
+    path = _default_fleet_config_path(fleet_config=fleet_config, env=env, home=home)
     try:
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CONFIG_BYTES:
@@ -98,10 +109,11 @@ def _parse_repo_list(raw_values: Sequence[str] | str | None) -> list[str]:
     if items is None or any(not isinstance(it, str) for it in items): raise ValueError("fleet repos must be owner/repo strings")  # noqa: E701
     seen: dict[str, str] = {}
     return [seen.setdefault(s.lower(), s) for it in items for raw in it.split(",") if raw.strip() and (s := runners.validate_repo(raw.strip())).lower() not in seen]
-def _default_gh_api(endpoint: str, *, method: str = "GET", timeout: float = DEFAULT_TIMEOUT, hostname: str = "github.com", env: Mapping[str, str] | None = None) -> tuple[Any | None, int | None, str | None]:
+def _default_gh_api(endpoint: str, *, method: str = "GET", timeout: float = DEFAULT_TIMEOUT, hostname: str = "github.com", env: Mapping[str, str] | None = None, body: Mapping[str, Any] | None = None) -> tuple[Any | None, int | None, str | None]:
     if not (gh_path := shutil.which("gh")): return None, None, "gh CLI not found on PATH"  # noqa: E701
+    argv = [gh_path, "api", "--hostname", runners.validate_host(hostname), *(["-X", method] if method != "GET" else ()), endpoint, *(["--input", "-"] if body is not None else ())]
     try:
-        proc = subprocess.run([gh_path, "api", "--hostname", runners.validate_host(hostname), *(["-X", method] if method != "GET" else ()), endpoint], shell=False, capture_output=True, text=True, check=False, timeout=timeout, env=dict(env) if env is not None else None)
+        proc = subprocess.run(argv, shell=False, capture_output=True, text=True, check=False, timeout=timeout, input=(json.dumps(body) if body is not None else None), env=dict(env) if env is not None else None)
     except (runners.RunnerError, OSError, subprocess.TimeoutExpired) as exc:
         return None, None, str(exc) if isinstance(exc, runners.RunnerError) else exc.__class__.__name__
     return (None, (st := _sanitized_http_status(proc.stderr or "", proc.stdout or "")), (f"HTTP {st}" if st is not None else f"gh api failed (exit {proc.returncode})")) if proc.returncode != 0 else (({}, (204 if method == "DELETE" else 200), None) if not (proc.stdout or "").strip() else ((parsed, 200, None) if (parsed := _json_or_none(proc.stdout)) is not None else (None, 200, "invalid JSON response")))
@@ -144,15 +156,20 @@ def _gh_paginated(gh_api: GhApiFn, endpoint: str, *, timeout: float, item_key: s
         items.extend(batch)
         if len(batch) < 100: return items, False, None  # noqa: E701
     return items, True, None
-def _fetch_file(gh_api: GhApiFn, repo: str, path: str, *, timeout: float) -> tuple[str | None, int | None, str | None]:
-    payload, status, err = gh_api(f"repos/{repo}/contents/{url_parse.quote(path, safe='/')}", timeout=timeout)
-    if err is not None or isinstance(payload, str): return (payload[:MAX_FILE_BYTES], 200, None) if err is None else (None, status, err)  # noqa: E701
-    if not isinstance(payload, Mapping) or not isinstance(raw := payload.get("content"), str): return None, status, "missing or invalid file content"  # noqa: E701
-    if payload.get("encoding") != "base64": return raw[:MAX_FILE_BYTES], 200, None  # noqa: E701
+def _fetch_file_with_sha(gh_api: GhApiFn, repo: str, path: str, *, timeout: float, ref: str | None = None) -> tuple[str | None, str | None, int | None, str | None]:
+    q = f"?ref={url_parse.quote(ref, safe='')}" if ref else ""
+    payload, status, err = gh_api(f"repos/{repo}/contents/{url_parse.quote(path, safe='/')}{q}", timeout=timeout)
+    if err is not None or isinstance(payload, str): return (payload[:MAX_FILE_BYTES], None, 200, None) if err is None else (None, None, status, err)  # noqa: E701
+    if not isinstance(payload, Mapping) or not isinstance(raw := payload.get("content"), str): return None, None, status, "missing or invalid file content"  # noqa: E701
+    blob_sha = raw_sha.lower() if isinstance(raw_sha := payload.get("sha"), str) and _SHA40_RE.fullmatch(raw_sha) else None
+    if payload.get("encoding") != "base64": return raw[:MAX_FILE_BYTES], blob_sha, 200, None  # noqa: E701
     with suppress(ValueError, UnicodeEncodeError):
         decoded = base64.b64decode(raw.encode("ascii"), validate=False)
-        return (None, status, "file exceeds size limit") if len(decoded) > MAX_FILE_BYTES else (decoded.decode("utf-8", errors="replace"), 200, None)
-    return None, status, "invalid base64 content"
+        return (None, blob_sha, status, "file exceeds size limit") if len(decoded) > MAX_FILE_BYTES else (decoded.decode("utf-8", errors="replace"), blob_sha, 200, None)
+    return None, blob_sha, status, "invalid base64 content"
+def _fetch_file(gh_api: GhApiFn, repo: str, path: str, *, timeout: float) -> tuple[str | None, int | None, str | None]:
+    text, _, status, err = _fetch_file_with_sha(gh_api, repo, path, timeout=timeout)
+    return text, status, err
 def _resolve_target_release(*, target_version: str | None, offline: bool, timeout: float, gh_api: GhApiFn, pypi_fetcher: Callable[[float], str] | None) -> tuple[str, str | None, DoctorCheck]:
     def _tag_sha(tag: str) -> str | None:
         c, _, _ = gh_api(f"repos/{UPSTREAM_REPO}/commits/refs/tags/{url_parse.quote(tag, safe='')}", timeout=timeout)
@@ -305,7 +322,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
     if meta_err is not None or not isinstance(meta, Mapping):
         _add("access", STATUS_FAIL, f"cannot inspect {repo}: {meta_err or 'invalid response'}", detail={"repo": repo})
         return {"repo": repo, "checks": checks, "vars": None, "vars_error": meta_err or "repo metadata unavailable"}
-    default_branch, owner_login, has_forks, pins, pin_errs = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}
+    default_branch, owner_login, has_forks, pins, pin_errs, wf_cred_refs = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}, set()
     clone_host = (url_parse.urlsplit(str(meta.get("clone_url") or meta.get("html_url") or "")).hostname or "").lower()
     wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows", timeout=timeout)
     all_wf = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if (wf_err is None and isinstance(wf_entries, list)) else []
@@ -324,6 +341,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     pin_errs[f"{path}:standalone_override"] = "unpinned standalone command/path override"
                 pins.extend({"source": path, "ref": m.group("ref"), "comment": None, "kind": "git_ref"} for m in _STANDALONE_REF_RE.finditer(non_cmt))
             else:
+                wf_cred_refs.update(s for s in CREDENTIAL_SECRET_NAMES if f"secrets.{s}" in non_cmt or (f"{s}:" in non_cmt and "secrets." in non_cmt))
                 try:
                     parsed_wf, job_cmts = yaml.load(text, Loader=yaml.BaseLoader), _yaml_job_comments(text)
                 except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
@@ -358,7 +376,10 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             pin_errs["pyproject.toml"] = py_err
         elif py_err is None and py_text and _PYPROJECT_NAME_RE.search(py_text) and (m := _PYPROJECT_VER_RE.search(py_text)):
             pins.append({"source": "pyproject.toml", "ref": m.group(1), "comment": None})
-    checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), _check_branch_protection(gh_api, repo, default_branch, timeout=timeout), *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
+    wf_unreadable = any(k.startswith(".github/workflows") for k in pin_errs)
+    wants_app, wants_pat = (wf_unreadable or ("CODE_MOWER_APP_ID" in wf_cred_refs or "CODE_MOWER_APP_PRIVATE_KEY" in wf_cred_refs)), (wf_unreadable or ("DISPATCH_TOKEN" in wf_cred_refs))
+    cred_check = _check_repo_credentials(gh_api, repo, timeout=timeout, allow_app=wants_app, allow_pat=wants_pat) if (wants_app or wants_pat) else DoctorCheck(f"fleet.credentials.{repo}", STATUS_SKIP, "skipped (no workflow references labeler credentials)", detail={"repo": repo, "mode": "not_applicable"})
+    checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), _check_branch_protection(gh_api, repo, default_branch, timeout=timeout), cred_check, *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
     raw_vars, vars_trunc, vars_err = _gh_paginated(gh_api, f"repos/{repo}/actions/variables", timeout=timeout, item_key="variables")
     vars_err, repo_vars = ("repo variables list truncated", None) if vars_trunc else (vars_err, ({str(v["name"]): str(v.get("value", "")).strip() for v in raw_vars if isinstance(v, Mapping) and isinstance(v.get("name"), str)} if (vars_err is None and raw_vars is not None) else None))
     open_prs, open_trunc, open_err = _gh_paginated(gh_api, f"repos/{repo}/pulls?state=open", timeout=timeout)
@@ -427,7 +448,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             st, found = (STATUS_FAIL if (closed_err or cmp_errors) else (STATUS_WARN if (confirmed or squash_only or incomplete) else STATUS_PASS)), (conf_names + squash_only)
             found_summary = f"{len(found)} merged orphan branch(es): {', '.join(found[:5])}" + ("..." if len(found) > 5 else "")
             msg = (f"{found_summary} ({'; '.join(incomplete)})" if incomplete else found_summary) if found else (f"0 confirmed merged orphan branches; scan incomplete: {'; '.join(incomplete)}" if incomplete else "no confirmed already-merged orphan branches")
-            _add("orphan_branches", st, msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": [], "incomplete": incomplete, **scan_meta}, remediation="Rerun with --prune-merged-branches to delete ancestor-verified merged branches." if confirmed else None)
+            _add("orphan_branches", st, msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": [], "incomplete": incomplete, **scan_meta}, remediation="Rerun with --fix-orphans (or --prune-merged-branches) to delete ancestor-verified merged branches." if confirmed else None)
     return {"repo": repo, "checks": checks, "vars": repo_vars, "vars_error": vars_err}
 def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *, timeout: float) -> DoctorCheck:
     cname, qbr = f"fleet.repo.{repo}.branch_protection", url_parse.quote(default_branch, safe="")
@@ -450,6 +471,29 @@ def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *,
         rem = [*([f"Run `code-mower doctor --repo {repo} --fix-branch-protection` to repair `{DEFAULT_GATE_STATUS_CONTEXT}` binding."] if classic_15368 else []), *([f"Update the active branch ruleset on `{repo}@{default_branch}` to unbind `{DEFAULT_GATE_STATUS_CONTEXT}` from GitHub Actions."] if ruleset_15368 else []), *([f"Manually disable `allow_force_pushes` on `{repo}@{default_branch}` in GitHub branch protection settings."] if (force_push and not partial) else [])]
         return DoctorCheck(cname, STATUS_FAIL, f"{default_branch} branch protection issue(s): {', '.join(issues)}", detail=detail, remediation=" ".join(rem))
     return DoctorCheck(cname, STATUS_PASS, f"{default_branch} branch protection OK", detail=detail)
+def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, allow_app: bool = True, allow_pat: bool = True) -> DoctorCheck:
+    cname = f"fleet.credentials.{repo}"
+    raw_secrets, trunc, err = _gh_paginated(gh_api, f"repos/{repo}/actions/secrets", timeout=timeout, item_key="secrets")
+    if err is not None or raw_secrets is None: return DoctorCheck(cname, STATUS_WARN, f"could not inspect repository secrets: {err or 'unreadable'}", detail={"repo": repo, "mode": "unreadable", "error": err or "unreadable"})  # noqa: E701
+    names = {name for item in raw_secrets if isinstance(item, Mapping) and isinstance(name := item.get("name"), str) and name in CREDENTIAL_SECRET_NAMES}
+    org_err: str | None = None
+    if not (set(CREDENTIAL_SECRET_NAMES) <= names):
+        org_raw, org_trunc, o_err = _gh_paginated(gh_api, f"repos/{repo}/actions/organization-secrets", timeout=timeout, item_key="secrets")
+        if o_err is None and org_raw is not None:
+            names.update(n for item in org_raw if isinstance(item, Mapping) and isinstance(n := item.get("name"), str) and n in CREDENTIAL_SECRET_NAMES)
+            trunc = trunc or org_trunc
+        elif o_err and "HTTP 404" not in o_err: org_err = o_err  # noqa: E701
+    present, has_id, has_key, has_pat = sorted(names), ("CODE_MOWER_APP_ID" in names), ("CODE_MOWER_APP_PRIVATE_KEY" in names), ("DISPATCH_TOKEN" in names)
+    app_ok, pat_ok = (allow_app and has_id and has_key), (allow_pat and has_pat)
+    if (trunc or org_err) and not (app_ok or (pat_ok and has_id == has_key)):
+        return DoctorCheck(cname, STATUS_WARN, f"could not inspect inherited org secrets ({org_err})" if org_err else "repository secrets list truncated; credential readiness incomplete", detail={"repo": repo, "mode": "unreadable" if org_err else "truncated", "present": present, **({"truncated": True} if trunc else {}), **({"org_error": org_err} if org_err else {})})
+    if has_id != has_key:
+        missing = "CODE_MOWER_APP_PRIVATE_KEY" if has_id else "CODE_MOWER_APP_ID"
+        return DoctorCheck(cname, STATUS_FAIL, f"partial GitHub App credential config (missing {missing})", detail={"repo": repo, "mode": "partial_github_app", "present": present, "missing": [missing]}, remediation="Set both CODE_MOWER_APP_ID and CODE_MOWER_APP_PRIVATE_KEY, or remove the partial secret.")
+    mode = "both" if (app_ok and pat_ok) else ("github_app" if app_ok else ("dispatch_token_pat" if pat_ok else "none"))
+    if mode != "none": return DoctorCheck(cname, STATUS_PASS, f"labeler credentials ready (mode: {mode})", detail={"repo": repo, "mode": mode, "present": present, **({"truncated": True} if trunc else {})})  # noqa: E701
+    need_msg = "DISPATCH_TOKEN (PAT-only workflow)" if (allow_pat and not allow_app) else ("CODE_MOWER_APP_ID+CODE_MOWER_APP_PRIVATE_KEY (App-only workflow)" if (allow_app and not allow_pat) else "CODE_MOWER_APP_ID+CODE_MOWER_APP_PRIVATE_KEY or DISPATCH_TOKEN")
+    return DoctorCheck(cname, STATUS_FAIL, f"no compatible labeler credentials configured (workflows require {need_msg})", detail={"repo": repo, "mode": "none", "present": present}, remediation=f"Configure {need_msg}.")
 def _evaluate_fleet_vars(repo_results: Sequence[Mapping[str, Any]]) -> list[DoctorCheck]:
     valid, failed = [(r["repo"], r["vars"]) for r in repo_results if isinstance(r.get("vars"), Mapping)], {r["repo"]: r.get("vars_error") or "failed" for r in repo_results if r.get("vars") is None}
     checks = [DoctorCheck("fleet.vars.fetch", STATUS_FAIL, f"failed to inspect repo variables for: {', '.join(sorted(failed))}", detail={"errors": failed})] if failed else []
@@ -498,7 +542,7 @@ def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_co
     started, eff_env, eff_http, gh_host = time.monotonic(), (os.environ if env is None else env), (_default_http_probe if http_probe is None else http_probe), runners.validate_host(str((os.environ if env is None else env).get("GH_HOST") or "github.com").strip() or "github.com")
     eff_gh, upstream_gh, eff_prune_fn = ((lambda ep, *, method="GET", timeout=DEFAULT_TIMEOUT: _default_gh_api(ep, method=method, timeout=timeout, hostname=gh_host, env=eff_env)) if gh_api is None else gh_api), ((lambda ep, *, method="GET", timeout=DEFAULT_TIMEOUT: _default_gh_api(ep, method=method, timeout=timeout, hostname="github.com", env={**eff_env, "GH_HOST": "github.com"})) if gh_api is None else gh_api), ((lambda r, b, s, t, h: _default_prune_branch(r, b, s, t, h, env=eff_env)) if prune_branch_fn is None else prune_branch_fn)
     if not math.isfinite(timeout) or timeout <= 0 or timeout > MAX_TIMEOUT or (offline and prune_merged_branches):
-        raise ValueError("--prune-merged-branches cannot be combined with --offline" if (offline and prune_merged_branches) else f"--timeout must be a finite number between 0 and {int(MAX_TIMEOUT)} seconds")
+        raise ValueError("--prune-merged-branches / --fix-orphans cannot be combined with --offline" if (offline and prune_merged_branches) else f"--timeout must be a finite number between 0 and {int(MAX_TIMEOUT)} seconds")
     cfg, cfg_err = _load_fleet_config(fleet_config=fleet_config, env=eff_env, home=home)
     env_set = "CODE_MOWER_FLEET_REPOS" in eff_env
     explicit_empty, repos = (("repos" in cfg) or (fleet_repos is not None) or env_set), (_parse_repo_list(fleet_repos) if fleet_repos is not None else (_parse_repo_list(str(eff_env.get("CODE_MOWER_FLEET_REPOS") or "").strip()) if env_set else _parse_repo_list(cfg.get("repos"))))
@@ -517,7 +561,7 @@ def render_fleet_text(report: FleetReport) -> str:
     return "\n".join(["Code Mower doctor --fleet", f"Status: {report.status} (target: v{report.target_version}, repos: {len(report.repos)}, elapsed: {report.elapsed_ms / 1000:.2f}s)", f"Checks: {len(report.checks)} total, {report.passed} passed, {report.warnings} warnings, {report.failures} failed, {report.skipped} skipped", *(ln for c in report.checks for ln in (f"- {c.status.upper()} {c.name}: {c.message}", *([f"  remediation: {c.remediation}"] if c.remediation else [])))]) + "\n"
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="code-mower doctor --fleet", description="Run a deterministic fleet consistency audit across repos, rules, runners, and Cloud Gate.")
-    for flags, kw in ((("--fleet",), {"action": "store_true"}), (("--fleet-repos",), {"action": "append", "default": None}), (("--fleet-config",), {"type": Path, "default": None}), (("--prune-merged-branches",), {"action": "store_true"}), (("--runners-host",), {"default": None}), (("--cloud-gate-url",), {"default": None}), (("--target-version",), {"default": None}), (("--offline",), {"action": "store_true"}), (("--strict",), {"action": "store_true"}), (("--json",), {"action": "store_true"}), (("--timeout", "--http-timeout"), {"dest": "timeout", "type": float, "default": DEFAULT_TIMEOUT})):
+    for flags, kw in ((("--fleet",), {"action": "store_true"}), (("--fleet-repos",), {"action": "append", "default": None}), (("--fleet-config",), {"type": Path, "default": None}), (("--prune-merged-branches", "--fix-orphans"), {"dest": "prune_merged_branches", "action": "store_true"}), (("--runners-host",), {"default": None}), (("--cloud-gate-url",), {"default": None}), (("--target-version",), {"default": None}), (("--offline",), {"action": "store_true"}), (("--strict",), {"action": "store_true"}), (("--json",), {"action": "store_true"}), (("--timeout", "--http-timeout"), {"dest": "timeout", "type": float, "default": DEFAULT_TIMEOUT})):
         p.add_argument(*flags, **kw)
     args = p.parse_args(argv)
     try:
@@ -527,3 +571,221 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     print(json.dumps(report.as_dict(), indent=2, sort_keys=True) if args.json else render_fleet_text(report), end="\n" if args.json else "")
     return 1 if (report.failures or (args.strict and report.warnings)) else 0
+
+
+def init_fleet_config(*, repos: Sequence[str] | str | None = None, runners_host: str | None = None, cloud_gate_url: str | None = None, fleet_config: Path | None = None, force: bool = False, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> tuple[Path, dict[str, Any]]:
+    path = _default_fleet_config_path(fleet_config=fleet_config, env=env, home=home)
+    payload: dict[str, Any] = {"repos": _parse_repo_list(repos) if repos is not None else ([d] if (d := detect_repo_slug(cwd or Path.cwd())) else [])}
+    if runners_host is not None and (rh := runners_host.strip()): payload["runners_host"] = "local" if rh == "local" else runners.validate_host(rh)  # noqa: E701
+    if cloud_gate_url is not None and cloud_gate_url.strip(): payload["cloud_gate_url"] = _validate_cloud_gate_url(cloud_gate_url)  # noqa: E701
+    for check_p, kind in ((path.parent, "parent"), (path, "target")):
+        try: st = os.lstat(check_p)  # noqa: E701
+        except FileNotFoundError: continue  # noqa: E701
+        if stat.S_ISLNK(st.st_mode): raise ValueError(f"refusing to write fleet config: {kind} path is a symlink")  # noqa: E701
+        if kind == "parent" and not stat.S_ISDIR(st.st_mode): raise ValueError("refusing to write fleet config: parent path is not a directory")  # noqa: E701
+        if kind == "target" and not stat.S_ISREG(st.st_mode): raise ValueError("refusing to write fleet config: target path is not a regular file")  # noqa: E701
+        if kind == "target" and not force: raise ValueError(f"fleet config already exists: {path.name} (pass --force to overwrite)")  # noqa: E701
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if stat.S_ISLNK(os.lstat(path.parent).st_mode): raise ValueError("refusing to write fleet config: parent path is a symlink")  # noqa: E701
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            fh.flush(); os.fsync(fh.fileno())  # noqa: E702
+        if force:
+            with suppress(FileNotFoundError):
+                st = os.lstat(path)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode): raise ValueError("refusing to write fleet config: target path is a symlink or non-regular file")  # noqa: E701
+            os.replace(tmp_path, path)
+        else:
+            try: os.link(tmp_path, path)  # noqa: E701
+            except FileExistsError as exc: raise ValueError(f"fleet config already exists: {path.name} (pass --force to overwrite)") from exc  # noqa: E701
+            os.unlink(tmp_path)
+    except Exception:
+        if fd >= 0: os.close(fd)  # noqa: E701
+        with suppress(OSError): os.unlink(tmp_path)  # noqa: E701
+        raise
+    return path, payload
+def _mapping_unique_value(node: yaml.Node | None, key: str) -> tuple[yaml.Node | None, bool]:
+    if not isinstance(node, yaml.MappingNode): return None, False  # noqa: E701
+    hits = [v for k, v in node.value if isinstance(k, yaml.ScalarNode) and k.value == key]
+    return (hits[0], False) if len(hits) == 1 else ((None, True) if len(hits) > 1 else (None, False))
+def _scalar_replace_span(text: str, node: yaml.Node, new_value: str, target_ref: str) -> tuple[int, int, str] | None:
+    if not isinstance(node, yaml.ScalarNode) or node.start_mark.line != node.end_mark.line or node.style not in (None, "", "'", '"'): return None  # noqa: E701
+    q, start, end, repl = (node.style if node.style in ("'", '"') else ""), node.start_mark.index, node.end_mark.index, f"{node.style if node.style in (chr(39), chr(34)) else ''}{new_value}{node.style if node.style in (chr(39), chr(34)) else ''}"
+    if text[start:end] != f"{q}{node.value}{q}": return None  # noqa: E701
+    line_end = text.find("\n", end)
+    tail_end = (len(text) if line_end == -1 else line_end)
+    if tail_end > end and text[tail_end - 1] == "\r": tail_end -= 1  # noqa: E701
+    if (m := re.match(r"^([ \t]*#[ \t]*)(\S+)(.*)", text[end:tail_end])) and (cmt_ver := _norm_ver(m.group(2))) is not None:
+        tgt_ver = _norm_ver(target_ref)
+        if tgt_ver is not None and not _vers_equal(cmt_ver, tgt_ver):
+            end, repl = tail_end, f"{repl}{m.group(1)}v{tgt_ver}{m.group(3)}"
+        elif tgt_ver is None and node.value != new_value:
+            end, repl = tail_end, (f"{repl}{m.group(1)}{m.group(3).lstrip()}" if m.group(3).strip() else repl)
+    return start, end, repl
+def _valid_immutable_target_ref(raw: str) -> bool:
+    return bool(_IMMUTABLE_RUNTIME_REF_RE.fullmatch(raw))
+def _plan_thin_workflow_upgrade(path: str, text: str, target_ref: str) -> dict[str, Any]:
+    try: root = yaml.compose(text, Loader=yaml.BaseLoader)  # noqa: E701
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError): return {"path": path, "state": "unsupported", "reason": "invalid YAML"}  # noqa: E701
+    jobs, dup_jobs = _mapping_unique_value(root, "jobs")
+    if dup_jobs: return {"path": path, "state": "unsupported", "reason": "duplicate jobs key"}  # noqa: E701
+    if not isinstance(jobs, yaml.MappingNode): return {"path": path, "state": "non_thin"}  # noqa: E701
+    matches: list[tuple[str, yaml.Node, yaml.Node | None, yaml.Node | None, yaml.Node | None]] = []
+    for jk, jv in jobs.value:
+        if not isinstance(jk, yaml.ScalarNode) or not isinstance(jv, yaml.MappingNode): continue  # noqa: E701
+        uses_node, dup_uses = _mapping_unique_value(jv, "uses")
+        if dup_uses: return {"path": path, "state": "unsupported", "reason": f"duplicate uses key in job {jk.value}"}  # noqa: E701
+        if not isinstance(uses_node, yaml.ScalarNode) or not uses_node.value.lower().startswith("codemower-ai/code-mower/.github/workflows/"): continue  # noqa: E701
+        with_node, dup_with = _mapping_unique_value(jv, "with")
+        if dup_with: return {"path": path, "state": "unsupported", "reason": f"duplicate with key in job {jk.value}"}  # noqa: E701
+        rr_node, dup_rr = _mapping_unique_value(with_node, "runtime_ref")
+        if dup_rr: return {"path": path, "state": "unsupported", "reason": f"duplicate runtime_ref in job {jk.value}"}  # noqa: E701
+        sec_node, dup_sec = _mapping_unique_value(jv, "secrets")
+        if dup_sec: return {"path": path, "state": "unsupported", "reason": f"duplicate secrets key in job {jk.value}"}  # noqa: E701
+        matches.append((jk.value, uses_node, with_node, rr_node, sec_node))
+    if not matches: return {"path": path, "state": "non_thin"}  # noqa: E701
+    if len(matches) > 1: return {"path": path, "state": "unsupported", "reason": "multiple thin-caller jobs in workflow"}  # noqa: E701
+    job_name, uses_node, with_node, rr_node, sec_node = matches[0]
+    if "@" not in uses_node.value: return {"path": path, "state": "unsupported", "reason": "thin-caller uses missing @ref"}  # noqa: E701
+    u_path, cur_ref = uses_node.value.rsplit("@", 1)
+    if not _THIN_USES_PATH_RE.fullmatch(u_path) or u_path.lower() not in _REQ_RUNTIME_REUSABLES or not cur_ref or not _safe_ref(cur_ref) or any(c in cur_ref for c in ("#", "@", "'", '"')):
+        return {"path": path, "state": "unsupported", "reason": "unexpected thin-caller uses format"}
+    if rr_node is None: return {"path": path, "state": "unsupported", "reason": "missing required runtime_ref"}  # noqa: E701
+    uses_span = _scalar_replace_span(text, uses_node, f"{u_path}@{target_ref}", target_ref)
+    if uses_span is None: return {"path": path, "state": "unsupported", "reason": "non-rewriteable thin-caller uses scalar"}  # noqa: E701
+    if not isinstance(rr_node, yaml.ScalarNode) or "${{" in rr_node.value or (rr_span := _scalar_replace_span(text, rr_node, target_ref, target_ref)) is None: return {"path": path, "state": "unsupported", "reason": "dynamic or non-rewriteable runtime_ref"}  # noqa: E701
+    updated, wf_rel = text, u_path.split("/", 2)[2]
+    for start, end, repl in sorted([uses_span, rr_span], key=lambda item: item[0], reverse=True): updated = updated[:start] + repl + updated[end:]  # noqa: E701
+    req_inputs = frozenset(k.value for k, _ in with_node.value if isinstance(k, yaml.ScalarNode)) if isinstance(with_node, yaml.MappingNode) else frozenset()
+    req_secrets = frozenset(k.value for k, _ in sec_node.value if isinstance(k, yaml.ScalarNode)) if isinstance(sec_node, yaml.MappingNode) else frozenset()
+    if updated == text: return {"path": path, "state": "up_to_date", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel}  # noqa: E701
+    try:
+        vjob, _ = _mapping_unique_value(_mapping_unique_value(yaml.compose(updated, Loader=yaml.BaseLoader), "jobs")[0], job_name)
+        vuses, vrr = _mapping_unique_value(vjob, "uses")[0], _mapping_unique_value(_mapping_unique_value(vjob, "with")[0], "runtime_ref")[0]
+        ok = isinstance(vuses, yaml.ScalarNode) and vuses.value == f"{u_path}@{target_ref}" and isinstance(vrr, yaml.ScalarNode) and vrr.value == target_ref
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError): ok = False  # noqa: E701
+    return {"path": path, "state": "needs_upgrade", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel, "req_inputs": req_inputs, "req_secrets": req_secrets, "updated_text": updated} if ok else {"path": path, "state": "unsupported", "reason": "post-rewrite YAML verification failed"}
+def _verify_upstream_reusables(upstream_gh: GhApiFn, target_ref: str, contracts: Mapping[str, tuple[set[str], set[str]]], *, timeout: float) -> None:
+    c_obj, _, c_err = upstream_gh(f"repos/{UPSTREAM_REPO}/commits/{target_ref}" if _SHA40_RE.fullmatch(target_ref) else f"repos/{UPSTREAM_REPO}/commits/refs/tags/{url_parse.quote(target_ref, safe='')}", timeout=timeout)
+    c_sha = str(c_obj.get("sha") or "") if (c_err is None and isinstance(c_obj, Mapping)) else ""
+    if c_err is not None or not _SHA40_RE.fullmatch(c_sha) or (_SHA40_RE.fullmatch(target_ref) and c_sha.lower() != target_ref.lower()): raise ValueError(f"cannot verify target ref {target_ref!r} on {UPSTREAM_REPO}: {c_err or 'invalid commit response'}")  # noqa: E701
+    for wf_rel, (req_in, req_sec) in sorted(contracts.items()):
+        wf_text, _, _, f_err = _fetch_file_with_sha(upstream_gh, UPSTREAM_REPO, wf_rel, timeout=timeout, ref=target_ref)
+        if f_err is not None or wf_text is None: raise ValueError(f"upstream reusable workflow {wf_rel}@{target_ref} not verified on {UPSTREAM_REPO}: {f_err or 'empty'}")  # noqa: E701
+        try: doc = yaml.load(wf_text, Loader=yaml.BaseLoader)  # noqa: E701
+        except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc: raise ValueError(f"upstream reusable workflow {wf_rel}@{target_ref} invalid YAML: {exc.__class__.__name__}") from exc  # noqa: E701
+        wc = doc.get("on", {}).get("workflow_call") if (isinstance(doc, Mapping) and isinstance(doc.get("on"), Mapping)) else None
+        if not isinstance(wc, Mapping): raise ValueError(f"upstream workflow {wf_rel}@{target_ref} missing on.workflow_call")  # noqa: E701
+        avail_in = set(wc["inputs"]) if isinstance(wc.get("inputs"), Mapping) else set()
+        avail_sec = set(wc["secrets"]) if isinstance(wc.get("secrets"), Mapping) else set()
+        bad_in, bad_sec = sorted(req_in - avail_in), sorted(req_sec - avail_sec)
+        if bad_in or bad_sec:
+            raise ValueError(f"upstream {wf_rel}@{target_ref} incompatible with caller ({', '.join([*(f'input:{k}' for k in bad_in), *(f'secret:{k}' for k in bad_sec)])})")
+def _apply_repo_thin_upgrade(repo: str, default_branch: str, base_sha: str, target_ref: str, builder: str, updates: Sequence[tuple[str, str]], *, timeout: float, gh_api: GhApiFn) -> dict[str, Any]:
+    if not _safe_ref(default_branch) or not _SHA40_RE.fullmatch(base_sha) or not updates: raise ValueError("missing default branch, base SHA, or file updates for apply")  # noqa: E701
+    branch = f"{builder}/fleet-upgrade-{(re.sub(r'[^A-Za-z0-9._-]+', '-', target_ref).strip('.-')[:40] or 'pin').removesuffix('.lock') or 'pin'}"
+    if not _safe_ref(branch) or branch == default_branch or branch.endswith(".lock"): raise ValueError("refusing unsafe or default-branch upgrade target")  # noqa: E701
+    bc, _, bc_err = gh_api(f"repos/{repo}/git/commits/{base_sha}", timeout=timeout)
+    base_tree = str((bc.get("tree") or {}).get("sha") or "") if (bc_err is None and isinstance(bc, Mapping) and isinstance(bc.get("tree"), Mapping)) else ""
+    if bc_err is not None or not _SHA40_RE.fullmatch(base_tree): raise ValueError(f"cannot resolve base tree for {base_sha[:8]}: {bc_err or 'invalid commit payload'}")  # noqa: E701
+    tr, _, tr_err = gh_api(f"repos/{repo}/git/trees", method="POST", timeout=timeout, body={"base_tree": base_tree, "tree": [{"path": p, "mode": "100644", "type": "blob", "content": txt} for p, txt in updates]})
+    new_tree = str(tr.get("sha") or "") if (tr_err is None and isinstance(tr, Mapping)) else ""
+    if tr_err is not None or not _SHA40_RE.fullmatch(new_tree): raise ValueError(f"cannot create upgrade tree: {tr_err or 'invalid tree response'}")  # noqa: E701
+    cm, _, cm_err = gh_api(f"repos/{repo}/git/commits", method="POST", timeout=timeout, body={"message": f"chore(code-mower): upgrade thin-caller pins to {target_ref}\n\nCODE_MOWER_BUILDER:{builder}", "tree": new_tree, "parents": [base_sha]})
+    new_sha = str(cm.get("sha") or "") if (cm_err is None and isinstance(cm, Mapping)) else ""
+    if cm_err is not None or not _SHA40_RE.fullmatch(new_sha): raise ValueError(f"cannot create upgrade commit: {cm_err or 'invalid commit response'}")  # noqa: E701
+    if (br_err := gh_api(f"repos/{repo}/git/refs", method="POST", timeout=timeout, body={"ref": f"refs/heads/{branch}", "sha": new_sha})[2]) is not None: raise ValueError(f"cannot create branch {branch}: {br_err}")  # noqa: E701
+    pr_payload, _, pr_err = gh_api(f"repos/{repo}/pulls", method="POST", timeout=timeout, body={"title": f"chore(code-mower): upgrade thin-caller pins to {target_ref}", "head": branch, "base": default_branch, "body": f"Updates Code Mower thin-caller workflow pin(s) to `{target_ref}`:\n" + "\n".join(f"- `{p}`" for p, _ in updates)})
+    if pr_err is not None or not isinstance(pr_payload, Mapping): raise ValueError(f"branch {branch} pushed ({new_sha[:8]}) but failed to open PR: {pr_err or 'invalid PR response'}")  # noqa: E701
+    pr_num, pr_url = pr_payload.get("number"), str(pr_payload.get("html_url") or "")
+    if not isinstance(pr_num, int): raise ValueError(f"upgrade PR created ({pr_url or branch}) without integer PR number")  # noqa: E701
+    if (lbl_err := gh_api(f"repos/{repo}/issues/{pr_num}/labels", method="POST", timeout=timeout, body={"labels": [f"builder:{builder}"]})[2]) is not None: raise ValueError(f"PR #{pr_num} opened ({pr_url}) but failed to apply builder:{builder} label: {lbl_err}")  # noqa: E701
+    return {"applied": True, "branch": branch, "pr_number": pr_num, "pr_url": pr_url}
+def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, apply: bool = False, builder: str | None = None, timeout: float = DEFAULT_TIMEOUT, gh_api: GhApiFn | None = None, apply_fn: Callable[..., dict[str, Any]] | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> dict[str, Any]:
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > MAX_TIMEOUT: raise ValueError(f"--timeout must be a finite number between 0 and {int(MAX_TIMEOUT)} seconds")  # noqa: E701
+    resolved_ref, clean_builder = (f"v{__version__}" if target_ref is None else target_ref.strip()), (agent_setup.canonicalize_builder(builder) if builder is not None else None)
+    if not _valid_immutable_target_ref(resolved_ref): raise ValueError(f"invalid --target-ref {target_ref!r}: must be a vX.Y.Z release tag or lowercase 40-hex commit SHA")  # noqa: E701
+    if apply and clean_builder is None: raise ValueError("--apply requires explicit --builder <vendor> for commit trailer provenance")  # noqa: E701
+    eff_env = os.environ if env is None else env
+    gh_host = runners.validate_host(str(eff_env.get("GH_HOST") or "github.com").strip() or "github.com")
+    eff_gh = (lambda ep, *, method="GET", timeout=DEFAULT_TIMEOUT, body=None: _default_gh_api(ep, method=method, timeout=timeout, hostname=gh_host, env=eff_env, body=body)) if gh_api is None else gh_api
+    upstream_gh = (lambda ep, *, method="GET", timeout=DEFAULT_TIMEOUT, body=None: _default_gh_api(ep, method=method, timeout=timeout, hostname="github.com", env={**eff_env, "GH_HOST": "github.com"}, body=body)) if gh_api is None else gh_api
+    eff_apply, (cfg, cfg_err) = (_apply_repo_thin_upgrade if apply_fn is None else apply_fn), _load_fleet_config(fleet_config=fleet_config, env=eff_env, home=home)
+    if cfg_err is not None: raise ValueError(cfg_err.message)  # noqa: E701
+    env_set = "CODE_MOWER_FLEET_REPOS" in eff_env
+    repos = _parse_repo_list(fleet_repos) if fleet_repos is not None else (_parse_repo_list(str(eff_env.get("CODE_MOWER_FLEET_REPOS") or "").strip()) if env_set else _parse_repo_list(cfg.get("repos")))
+    if not repos and not (("repos" in cfg) or (fleet_repos is not None) or env_set) and not apply and (detected := detect_repo_slug(cwd or Path.cwd())): repos = [detected]  # noqa: E701
+    planned, contracts = [], {}
+    for repo in repos:
+        meta, _, meta_err = eff_gh(f"repos/{repo}", timeout=timeout)
+        if meta_err is not None or not isinstance(meta, Mapping): planned.append(({"repo": repo, "status": "error", "files": [], "applied": False, "error": f"cannot inspect {repo}: {meta_err or 'invalid response'}"}, "", [])); continue  # noqa: E701, E702
+        default_branch = str(meta.get("default_branch") or "main")
+        ref_obj, _, ref_err = eff_gh(f"repos/{repo}/git/ref/heads/{url_parse.quote(default_branch, safe='/')}", timeout=timeout)
+        base_sha = str((ref_obj.get("object") or {}).get("sha") or "") if (ref_err is None and isinstance(ref_obj, Mapping) and isinstance(ref_obj.get("object"), Mapping)) else ""
+        if ref_err is not None or not _SHA40_RE.fullmatch(base_sha): planned.append(({"repo": repo, "status": "error", "files": [], "applied": False, "error": f"cannot resolve {default_branch} head SHA: {ref_err or 'invalid ref'}"}, "", [])); continue  # noqa: E701, E702
+        file_rows, updates, repo_contracts, repo_err = [], [], {}, None
+        for wf_path in FLEET_UPGRADE_WORKFLOWS:
+            text, _, st_code, err = _fetch_file_with_sha(eff_gh, repo, wf_path, timeout=timeout, ref=base_sha)
+            if err is not None:
+                if st_code == 404: continue  # noqa: E701
+                repo_err = f"{wf_path}: {err}"; break  # noqa: E702
+            plan = _plan_thin_workflow_upgrade(wf_path, text or "", resolved_ref)
+            if plan["state"] == "unsupported": repo_err = f"{wf_path}: {plan.get('reason', 'unsupported thin-caller pattern')}"; break  # noqa: E701, E702
+            if plan["state"] == "non_thin": file_rows.append({"path": wf_path, "state": "non_thin"}); continue  # noqa: E701, E702
+            file_rows.append({"path": wf_path, "state": plan["state"], "current_ref": plan["current_ref"], "target_ref": plan["target_ref"]})
+            if plan["state"] == "needs_upgrade":
+                ri, rs = repo_contracts.setdefault(plan["reusable_path"], (set(), set()))
+                ri.update(plan["req_inputs"]); rs.update(plan["req_secrets"]); updates.append((wf_path, plan["updated_text"]))  # noqa: E702
+        if repo_err is not None: planned.append(({"repo": repo, "status": "error", "files": file_rows, "applied": False, "error": repo_err}, base_sha, [])); continue  # noqa: E701, E702
+        thin_states = {f["state"] for f in file_rows if f["state"] in {"up_to_date", "needs_upgrade"}}
+        status = "needs_upgrade" if "needs_upgrade" in thin_states else ("up_to_date" if "up_to_date" in thin_states else "non_thin_or_missing")
+        if status == "needs_upgrade":
+            for wf_rel, (ri, rs) in repo_contracts.items():
+                ci, cs = contracts.setdefault(wf_rel, (set(), set()))
+                ci.update(ri); cs.update(rs)  # noqa: E702
+        planned.append(({"repo": repo, "default_branch": default_branch, "status": status, "files": file_rows, "applied": False}, base_sha, updates))
+    if apply and contracts: _verify_upstream_reusables(upstream_gh, resolved_ref, contracts, timeout=timeout)  # noqa: E701
+    results = []
+    for row, base_sha, updates in planned:
+        if apply and row["status"] == "needs_upgrade":
+            try: row.update(eff_apply(row["repo"], row["default_branch"], base_sha, resolved_ref, clean_builder, updates, timeout=timeout, gh_api=eff_gh))  # noqa: E701
+            except (ValueError, runners.RunnerError) as exc: row.update({"status": "error", "applied": False, "error": str(exc)})  # noqa: E701
+        results.append(row)
+    summary = {"total": len(results), "up_to_date": sum(r["status"] == "up_to_date" for r in results), "needs_upgrade": sum(r["status"] == "needs_upgrade" for r in results), "non_thin_or_missing": sum(r["status"] == "non_thin_or_missing" for r in results), "applied": sum(bool(r.get("applied")) for r in results), "errors": sum(r["status"] == "error" for r in results)}
+    return {"schema_version": FLEET_UPGRADE_SCHEMA, "mode": "apply" if apply else "dry_run", "target_ref": resolved_ref, "builder": clean_builder, "repos": results, "summary": summary}
+def render_fleet_upgrade_text(payload: Mapping[str, Any]) -> str:
+    s = payload["summary"]
+    return "\n".join([f"Code Mower fleet upgrade ({payload['mode']}, target: {payload['target_ref']})", f"Repos: {s['total']} total, {s['up_to_date']} up_to_date, {s['needs_upgrade']} needs_upgrade, {s['non_thin_or_missing']} non_thin_or_missing, {s['applied']} applied, {s['errors']} errors", *(f"- {r['status']} {r['repo']}" + (f" -> PR {r.get('pr_url') or ('#' + str(r.get('pr_number')))}" if r.get("applied") else (f" ({r['error']})" if r.get("error") else "")) for r in payload["repos"])]) + "\n"
+def main_fleet(argv: Sequence[str] | None = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args[:1] == ["doctor"]: return main(raw_args[1:])  # noqa: E701
+    p = argparse.ArgumentParser(prog="code-mower fleet", description="Manage fleet config, fleet doctor audits, and thin-caller workflow upgrades.")
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("doctor", add_help=False, help="Run `code-mower doctor --fleet` checks.")
+    init_p = sub.add_parser("init-config", aliases=["config"], help="Write ~/.config/code-mower/fleet.json (0600) for zero-flag fleet commands.")
+    for flags, kw in ((("--repos", "--fleet-repos"), {"dest": "repos", "action": "append", "default": None}), (("--runners-host",), {"default": None}), (("--cloud-gate-url",), {"default": None}), (("--fleet-config",), {"type": Path, "default": None}), (("--force",), {"action": "store_true"}), (("--json",), {"action": "store_true"})):
+        init_p.add_argument(*flags, **kw)
+    upg_p = sub.add_parser("upgrade", help="Inspect or apply thin-caller workflow pin upgrades across fleet repos.")
+    for flags, kw in ((("--target-ref",), {"default": None}), (("--fleet-repos",), {"action": "append", "default": None}), (("--fleet-config",), {"type": Path, "default": None}), (("--apply",), {"action": "store_true"}), (("--builder",), {"default": None}), (("--timeout", "--http-timeout"), {"dest": "timeout", "type": float, "default": DEFAULT_TIMEOUT}), (("--json",), {"action": "store_true"})):
+        upg_p.add_argument(*flags, **kw)
+    args = p.parse_args(raw_args)
+    if args.command in {"init-config", "config"}:
+        try: cfg_path, cfg_data = init_fleet_config(repos=args.repos, runners_host=args.runners_host, cloud_gate_url=args.cloud_gate_url, fleet_config=args.fleet_config, force=bool(args.force))  # noqa: E701
+        except (ValueError, OSError, runners.RunnerError) as exc:
+            print(json.dumps({"status": STATUS_FAIL, "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
+            return 1
+        print(json.dumps({"status": STATUS_PASS, "path": str(cfg_path), "config": cfg_data}, indent=2, sort_keys=True) if args.json else f"Wrote fleet config: {cfg_path} ({len(cfg_data['repos'])} repo(s))\n", end="\n" if args.json else "")
+        return 0
+    if args.command == "upgrade":
+        try: payload = run_fleet_upgrade(target_ref=args.target_ref, fleet_repos=args.fleet_repos, fleet_config=args.fleet_config, apply=bool(args.apply), builder=args.builder, timeout=float(args.timeout))  # noqa: E701
+        except (ValueError, runners.RunnerError) as exc:
+            print(json.dumps({"schema_version": FLEET_UPGRADE_SCHEMA, "status": STATUS_FAIL, "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
+            return 1
+        print(json.dumps(payload, indent=2, sort_keys=True) if args.json else render_fleet_upgrade_text(payload), end="\n" if args.json else "")
+        return 1 if payload["summary"]["errors"] else 0
+    raise AssertionError(f"unhandled fleet command: {args.command}")

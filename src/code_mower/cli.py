@@ -65,6 +65,7 @@ from . import code_mower_telemetry
 from . import config as code_mower_config
 from . import decisions as code_mower_decisions
 from . import doctor as code_mower_doctor
+from . import doctor_fleet as code_mower_doctor_fleet
 from . import gemini_cli_audit_pr
 from . import gate_health as code_mower_gate_health
 from .github_app import cli as code_mower_github_app
@@ -480,6 +481,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "decide": "Render or post a machine-readable audit decision marker.",
     "devin-cli-audit": "Run a Devin CLI structured audit lane.",
     "doctor": "Check runtime, GitHub, providers, privacy, and cloud setup.",
+    "fleet": "Audit fleet consistency, initialize fleet config, and upgrade thin-caller pins.",
     "gemini-cli": "Run a Gemini CLI structured audit lane.",
     "gate-health": "Alert when audit gate infrastructure stalls.",
     "github-app": "Run DB-free GitHub App polling/webhook reconciliation and profile checks.",
@@ -659,6 +661,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "decide": code_mower_decisions.main,
     "devin-cli-audit": devin_cli_audit_pr.main,
     "doctor": code_mower_doctor.main,
+    "fleet": code_mower_doctor_fleet.main_fleet,
     "gemini-cli": gemini_cli_audit_pr.main,
     "gate-health": code_mower_gate_health.main,
     "github-app": code_mower_github_app.main,
