@@ -1734,6 +1734,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/github_app/audit_dispatch.py",
+      "target": "src/code_mower/github_app/audit_dispatch.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/github_app/auth.py",
       "target": "src/code_mower/github_app/auth.py"
     },

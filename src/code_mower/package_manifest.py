@@ -143,6 +143,7 @@ PACKAGE_FILES = (
     ("src/code_mower/gate_health.py", "src/code_mower/gate_health.py", "core"),
     ("src/code_mower/github_app/__init__.py", "src/code_mower/github_app/__init__.py", "core"),
     ("src/code_mower/github_app/__main__.py", "src/code_mower/github_app/__main__.py", "core"),
+    ("src/code_mower/github_app/audit_dispatch.py", "src/code_mower/github_app/audit_dispatch.py", "core"),
     ("src/code_mower/github_app/auth.py", "src/code_mower/github_app/auth.py", "core"),
     ("src/code_mower/github_app/cli.py", "src/code_mower/github_app/cli.py", "core"),
     ("src/code_mower/github_app/client.py", "src/code_mower/github_app/client.py", "core"),
