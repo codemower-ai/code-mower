@@ -1699,6 +1699,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/github_app/policy_parity.py",
+      "target": "src/code_mower/github_app/policy_parity.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/github_app/pr_ops_parity.py",
       "target": "src/code_mower/github_app/pr_ops_parity.py"
     },
