@@ -199,7 +199,7 @@ _JS_CTRL_PAREN_KW = frozenset({"if", "while", "for", "with"})
 
 
 def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
-    text, tokens, paren_kind, brace_obj, pending_fn_expr, ternary_depth, i = text.replace("\r\n", "\n").replace("\r", "\n"), [], [], [], False, 0, 0
+    text, tokens, paren_kind, brace_obj, pending_fn_expr, tern_stack, i = text.replace("\r\n", "\n").replace("\r", "\n"), [], [], [], False, [0], 0
     n = len(text)
     while i < n:
         ch = text[i]
@@ -232,13 +232,11 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
                 elif ch != "`" and text[j] == "\n": return None  # noqa: E701
                 else: j += 1  # noqa: E701
             if j >= n: return None  # noqa: E701
-            tokens.append(("template" if ch == "`" else "string", text[i : j + 1]))
-            i = j + 1
+            tokens.append(("template" if ch == "`" else "string", text[i : j + 1])); i = j + 1  # noqa: E702
         elif ch.isdigit():
             j = i + 1
             while j < n and (text[j].isalnum() or text[j] in {".", "_"}): j += 1  # noqa: E701
-            tokens.append(("number", text[i:j]))
-            i = j
+            tokens.append(("number", text[i:j])); i = j  # noqa: E702
         elif ch.isalpha() or ch in {"_", "$"}:
             j = i + 1
             while j < n and (text[j].isalnum() or text[j] in {"_", "$"}): j += 1  # noqa: E701
@@ -246,43 +244,44 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
             if not is_prop and word == "function":
                 prev = tokens[-1] if tokens else ("", "")
                 pending_fn_expr = prev[0] == "op" or prev in _JS_OBJ_PREV or (prev == ("punct", ":") and bool(brace_obj) and brace_obj[-1])
-            tokens.append(("prop" if is_prop else "ident", word))
-            i = j
-        elif ch == "=" and i + 1 < n and text[i + 1] == ">":
-            tokens.append(("arrow", "=>"))
-            i += 2
+            tokens.append(("prop" if is_prop else "ident", word)); i = j  # noqa: E702
+        elif ch == "=" and i + 1 < n and text[i + 1] == ">": tokens.append(("arrow", "=>")); i += 2  # noqa: E701, E702
         elif ch in {"+", "-"} and i + 1 < n and text[i + 1] == ch:
             prev = tokens[-1] if tokens else ("", "")
             is_val = prev[0] in {"number", "string", "template", "regex", "prop"} or prev in {("punct", ")"), ("punct", "]")} or (prev[0] == "ident" and prev not in _JS_REGEX_PREV)
             tokens.append(("postfix" if is_val else "op", ch + ch))
             i += 2
-        elif ch == "(":
-            pk = "fn_expr" if pending_fn_expr else ("ctrl" if (tokens and tokens[-1][0] == "ident" and tokens[-1][1] in _JS_CTRL_PAREN_KW) else "expr")
+        elif ch == "(" or ch == ")":
+            if ch == "(":
+                pk = "fn_expr" if pending_fn_expr else ("ctrl" if (tokens and tokens[-1][0] == "ident" and tokens[-1][1] in _JS_CTRL_PAREN_KW) else "expr")
+                pending_fn_expr = False; paren_kind.append(pk); tern_stack.append(0); tokens.append(("punct", "("))  # noqa: E702
+            else:
+                pk = paren_kind.pop() if paren_kind else "expr"
+                if len(tern_stack) > 1: tern_stack.pop()  # noqa: E701
+                tokens.append(("ctrl_rparen" if pk == "ctrl" else ("fn_expr_rparen" if pk == "fn_expr" else "punct"), ")"))
+            i += 1
+        elif ch == "{" or ch == "}":
             pending_fn_expr = False
-            paren_kind.append(pk)
-            tokens.append(("punct", "("))
+            if ch == "{":
+                prev = tokens[-1] if tokens else ("", "")
+                brace_obj.append(prev == ("fn_expr_rparen", ")") or prev[0] == "op" or prev in _JS_OBJ_PREV or (prev == ("punct", ":") and bool(brace_obj) and brace_obj[-1]))
+                tern_stack.append(0); tokens.append(("punct", "{"))  # noqa: E702
+            else:
+                if len(tern_stack) > 1: tern_stack.pop()  # noqa: E701
+                tokens.append(("punct" if (brace_obj and brace_obj.pop()) else "block_rbrace", "}"))
             i += 1
-        elif ch == ")":
-            pk = paren_kind.pop() if paren_kind else "expr"
-            tokens.append(("ctrl_rparen" if pk == "ctrl" else ("fn_expr_rparen" if pk == "fn_expr" else "punct"), ")"))
-            i += 1
-        elif ch == "{":
-            prev, pending_fn_expr = (tokens[-1] if tokens else ("", "")), False
-            is_obj = prev == ("fn_expr_rparen", ")") or prev[0] == "op" or prev in _JS_OBJ_PREV or (prev == ("punct", ":") and bool(brace_obj) and brace_obj[-1])
-            brace_obj.append(is_obj)
-            tokens.append(("punct", "{"))
-            i += 1
-        elif ch == "}":
-            pending_fn_expr = False
-            tokens.append(("punct" if (brace_obj and brace_obj.pop()) else "block_rbrace", "}"))
-            i += 1
+        elif ch == "[" or ch == "]":
+            if ch == "[": tern_stack.append(0)  # noqa: E701
+            elif len(tern_stack) > 1: tern_stack.pop()  # noqa: E701
+            tokens.append(("punct", ch)); i += 1  # noqa: E702
         elif ch == "?":
             if i + 1 < n and text[i + 1] in {"?", "."}: tokens.append(("op" if text[i + 1] == "?" else "punct", text[i : i + 2])); i += 2  # noqa: E701, E702
-            else: ternary_depth += 1; tokens.append(("op", "?")); i += 1  # noqa: E701, E702
-        elif ch == ":" and ternary_depth > 0 and not (brace_obj and brace_obj[-1]): ternary_depth -= 1; tokens.append(("ternary_colon", ":")); i += 1  # noqa: E701, E702
+            elif i + 1 < n and text[i + 1] == ":": tokens.append(("punct", "?")); i += 1  # noqa: E701, E702
+            else: tern_stack[-1] += 1; tokens.append(("op", "?")); i += 1  # noqa: E701, E702
+        elif ch == ":" and tern_stack[-1] > 0: tern_stack[-1] -= 1; tokens.append(("ternary_colon", ":")); i += 1  # noqa: E701, E702
         else:
-            if ch == ";": pending_fn_expr = False  # noqa: E701
-            tokens.append(("punct" if ch in "=:,;[]." else "op", ch)); i += 1  # noqa: E702
+            if ch == ";": pending_fn_expr, tern_stack[-1] = False, 0  # noqa: E701
+            tokens.append(("punct" if ch in "=:,;." else "op", ch)); i += 1  # noqa: E702
     return tokens
 
 

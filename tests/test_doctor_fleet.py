@@ -150,7 +150,7 @@ class DoctorFleetTests(unittest.TestCase):
             'export const DOC_EXAMPLE = \'export const CODE_MOWER_CLIENT_VERSION = "0.0.1";\';\r\n'
             'export const RELEASE_SUMMARY = { version: CODE_MOWER_CLIENT_VERSION };\r\n'
         )
-        js_drifted = 'export const A = "/*";\nexport default { ["CODE_MOWER_CLIENT_VERSION"]: "1.14.0" };\nexport const B = "*/";\n'
+        js_drifted = 'export const A = "/*";\nconst tern = { k: ok ? 1 : {} / 2 }; export const CODE_MOWER_CLIENT_VERSION: string = "1.14.0"; // /\nexport default { ["CODE_MOWER_CLIENT_PACKAGE_SPEC"]: "code-mower==1.14.0" };\nexport const B = "*/";\n'
         js_malformed_spec = 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";\nexport const CODE_MOWER_CLIENT_PACKAGE_SPEC = "1.15.0";\n'
         js_unparsed = 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";\nexport const CODE_MOWER_CLIENT_RELEASE_TAG = `v1.14.0`;\n'
         env.add_repo("owner/web-js-ok", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.15.0"}}}), "src/lib/release-facts.generated.js": js_aligned}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
