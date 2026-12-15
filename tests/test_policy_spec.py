@@ -70,7 +70,7 @@ class PolicySpecTests(unittest.TestCase):
         for raw, pattern in bad_specs:
             with self.subTest(raw=raw), self.assertRaisesRegex(policy_spec.PolicySpecError, pattern):
                 policy_spec.parse_policy_spec(raw)
-        for bad_yml, pat in (("version: 2\npreset: regulated\npreset: solo\n", "duplicate YAML key"), ('version: 2\nprotected_paths: ["auth/]\n', "unbalanced quotes")):
+        for bad_yml, pat in (("version: 2\npreset: regulated\npreset: solo\n", "duplicate YAML key"), ('version: 2\nprotected_paths: ["auth/]\n', "unterminated quoted scalar")):
             with self.assertRaisesRegex(policy_spec.PolicySpecError, pat):
                 policy_spec.load_policy_spec_text(bad_yml)
 
@@ -106,6 +106,9 @@ class PolicySpecTests(unittest.TestCase):
             self.assertEqual((cm_config.resolve_repo_config_path(root), cm_config.load_repo_config(root)["audit"]["policy_profile"]), (legacy, "solo"))
             legacy.write_text("version: 1\naudit:\n  policy_profile: regulated\n  policy_profile: solo\n", encoding="utf-8")
             with self.assertRaisesRegex(policy_spec.PolicySpecError, "duplicate YAML key"):
+                cm_config.load_repo_config(root)
+            legacy.write_text('version: 1\naudit:\n  policy_profile: "solo\n', encoding="utf-8")
+            with self.assertRaisesRegex(policy_spec.PolicySpecError, "unterminated quoted scalar"):
                 cm_config.load_repo_config(root)
             solo_yml = policy_spec.render_policy_yml("solo")
             self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a: (f"100644 blob 11111111 {len(solo_yml)}\t.code-mower/policy.yml" if a[0] == "ls-tree" else solo_yml)), (frozenset({"P0", "P1"}), "solo"))

@@ -11,10 +11,10 @@ from typing import Any
 
 if __package__ in {None, "", "tools"}:
     import audit_limits, config as cm_config, policy_profiles, vendor_families  # type: ignore  # noqa: E401
-    from yaml_subset import ConfigError, _YamlSubsetParser, _mapping_separator_index, _split_key_value, _strip_comments_and_blank_lines  # type: ignore
+    from yaml_subset import ConfigError, _YamlSubsetParser, _mapping_separator_index, _split_inline_list, _split_key_value, _strip_comments_and_blank_lines  # type: ignore
 else:
     from . import audit_limits, config as cm_config, policy_profiles, vendor_families
-    from .yaml_subset import ConfigError, _YamlSubsetParser, _mapping_separator_index, _split_key_value, _strip_comments_and_blank_lines
+    from .yaml_subset import ConfigError, _YamlSubsetParser, _mapping_separator_index, _split_inline_list, _split_key_value, _strip_comments_and_blank_lines
 
 POLICY_SPEC_PATH, POLICY_SPEC_VERSION = ".code-mower/policy.yml", 2
 POLICY_SPEC_SCHEMA, TRANSLATE_PREVIEW_SCHEMA = "code_mower.policySpec.v2", "code_mower.policyTranslatePreview.v1"
@@ -86,17 +86,18 @@ def _read_bounded_file(path: Path, *, label: str, repo_root: Path | None = None)
     except (OSError, UnicodeDecodeError) as exc: raise PolicySpecError(f"unable to read {label}: {exc}") from None  # noqa: E701
 
 
-def _has_unbalanced_quotes(text: str) -> bool:
-    if not text or text[0] not in {"'", '"', "["}:
-        return False
-    in_s = in_d = False
-    for ch in text:
-        if ch == "'" and not in_d: in_s = not in_s  # noqa: E701
-        elif ch == '"' and not in_s: in_d = not in_d  # noqa: E701
-    return in_s or in_d
+def _has_unterminated_quoted_scalar(text: str) -> bool:
+    if text.startswith("["):
+        if not text.endswith("]"):
+            return True
+        inside = text[1:-1].strip()
+        return bool(inside) and any(_has_unterminated_quoted_scalar(p.strip()) for p in _split_inline_list(inside))
+    if text.startswith('"'): return len(text) < 2 or not text.endswith('"')  # noqa: E701
+    if text.startswith("'"): return len(text) < 2 or not text.endswith("'")  # noqa: E701
+    return False
 
 
-def _parse_strict_yaml(text: str, *, label: str = POLICY_SPEC_PATH, check_quotes: bool = True) -> Any:
+def _parse_strict_yaml(text: str, *, label: str = POLICY_SPEC_PATH) -> Any:
     try:
         parsed, lines = _YamlSubsetParser(text).parse(), _strip_comments_and_blank_lines(text)
     except ConfigError as exc:
@@ -109,13 +110,13 @@ def _parse_strict_yaml(text: str, *, label: str = POLICY_SPEC_PATH, check_quotes
             item = line_text[2:].strip()
             if item and _mapping_separator_index(item) is not None:
                 k, val = _split_key_value(item, line_no)
-                if check_quotes and val and _has_unbalanced_quotes(val): raise PolicySpecError(f"{label}: line {line_no}: unbalanced quotes")  # noqa: E701
+                if val and _has_unterminated_quoted_scalar(val): raise PolicySpecError(f"{label}: line {line_no}: unterminated quoted scalar")  # noqa: E701
                 stack.append((indent + 2, {k}))
-            elif check_quotes and _has_unbalanced_quotes(item):
-                raise PolicySpecError(f"{label}: line {line_no}: unbalanced quotes")
+            elif _has_unterminated_quoted_scalar(item):
+                raise PolicySpecError(f"{label}: line {line_no}: unterminated quoted scalar")
             continue
         key, val = _split_key_value(line_text, line_no)
-        if check_quotes and val and _has_unbalanced_quotes(val): raise PolicySpecError(f"{label}: line {line_no}: unbalanced quotes")  # noqa: E701
+        if val and _has_unterminated_quoted_scalar(val): raise PolicySpecError(f"{label}: line {line_no}: unterminated quoted scalar")  # noqa: E701
         if not stack or stack[-1][0] < indent: stack.append((indent, set()))  # noqa: E701
         if key in stack[-1][1]:
             raise PolicySpecError(f"{label}: line {line_no}: duplicate YAML key {key!r}")

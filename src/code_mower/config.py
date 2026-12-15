@@ -158,11 +158,11 @@ def load_repo_config_with_source(repo_root: Path | str = ".", *, config_path: Pa
     if target.name == "policy.yml" and (target.parent.name == ".code-mower" or target.resolve().parent.name == ".code-mower"):
         return policy_spec.compile_policy_spec_to_config(policy_spec.load_policy_spec(target)), target, "policy_v2"
     text = policy_spec._read_bounded_file(target, label=str(target))
-    raw = policy_spec._parse_strict_yaml(text, label=str(target), check_quotes=False)
+    raw = policy_spec._parse_strict_yaml(text, label=str(target))
     if not isinstance(raw, Mapping):
         raise ConfigError("top-level config must be a mapping")
     if not isinstance(ver := raw.get("version"), bool) and ver in {policy_spec.POLICY_SPEC_VERSION, str(policy_spec.POLICY_SPEC_VERSION)}:
-        return policy_spec.compile_policy_spec_to_config(policy_spec.load_policy_spec_text(text)), target, "policy_v2"
+        return policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)), target, "policy_v2"
     return raw, target, "config_v1"
 
 
@@ -347,11 +347,11 @@ def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) 
         raw_text = str(run_git(local_repo, ["show", f"{trusted_ref}:{rel}"]) or "")
         if len(raw_text.encode("utf-8")) > MAX_TRUSTED_CONFIG_BYTES:
             raise ValueError("base config exceeds max size")
-        raw = policy_spec._parse_strict_yaml(raw_text, label=rel, check_quotes=False)
+        raw = policy_spec._parse_strict_yaml(raw_text, label=rel)
         if not isinstance(raw, Mapping):
             raise ValueError("top-level config must be a mapping")
         is_v2 = rel == POLICY_SPEC_REL_PATH or (not isinstance(ver := raw.get("version"), bool) and ver in {policy_spec.POLICY_SPEC_VERSION, str(policy_spec.POLICY_SPEC_VERSION)})
-        cfg = policy_spec.compile_policy_spec_to_config(policy_spec.load_policy_spec_text(raw_text)) if is_v2 else raw
+        cfg = policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)) if is_v2 else raw
         blockers, raw_audit = configured_blocker_severities(cfg), cfg.get("audit")
         profile_obj = policy_profiles.policy_profile_from_config(cfg) if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit else None
         return ((blockers or frozenset()) | frozenset(profile_obj.blocking_severities) if profile_obj else blockers), (profile_obj.name if profile_obj else None)
