@@ -509,16 +509,17 @@ def _extract_workflow_secret_refs(node: Any) -> set[str]:
 def _extract_workflow_cred_reqs(path: str, parsed_wf: Any) -> dict[str, tuple[bool, bool]]:
     reqs: dict[str, tuple[bool, bool]] = {}
     if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping) and jobs:
-        top_refs = _extract_workflow_secret_refs({k: v for k, v in parsed_wf.items() if k != "jobs"})
-        top_app, top_pat, top_app_completed = (top_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in top_refs), False
+        env_refs = _extract_workflow_secret_refs(parsed_wf.get("env")) if isinstance(parsed_wf.get("env"), Mapping) else set()
+        env_app, env_pat, env_app_used = (env_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in env_refs), False
         for jn, jv in jobs.items():
             if not (j_refs := _extract_workflow_secret_refs(jv)): continue  # noqa: E701
+            inherits_env = not (isinstance(jv, Mapping) and "uses" in jv)
             j_app, j_pat = (j_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in j_refs)
-            eff_app = bool(j_app) and ((j_app | top_app) == _APP_SECRET_PAIR)
-            if j_app and top_app and eff_app: top_app_completed = True  # noqa: E701
+            eff_app = bool(j_app) and (((j_app | env_app) if inherits_env else j_app) == _APP_SECRET_PAIR)
+            if inherits_env and j_app and env_app and eff_app: env_app_used = True  # noqa: E701
             reqs[f"{path}:{jn}"] = (eff_app, j_pat)
-        if top_pat or (top_app and not top_app_completed):
-            reqs[path] = (top_app == _APP_SECRET_PAIR, top_pat)
+        if env_pat or (env_app and not env_app_used):
+            reqs[path] = (env_app == _APP_SECRET_PAIR, env_pat)
     elif (wf_refs := _extract_workflow_secret_refs(parsed_wf)):
         reqs[path] = ((wf_refs & _APP_SECRET_PAIR) == _APP_SECRET_PAIR, "DISPATCH_TOKEN" in wf_refs)
     return reqs
