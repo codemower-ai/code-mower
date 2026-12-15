@@ -326,7 +326,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
     if meta_err is not None or not isinstance(meta, Mapping):
         _add("access", STATUS_FAIL, f"cannot inspect {repo}: {meta_err or 'invalid response'}", detail={"repo": repo})
         return {"repo": repo, "checks": checks, "vars": None, "vars_error": meta_err or "repo metadata unavailable"}
-    default_branch, owner_login, has_forks, pins, pin_errs, wf_cred_reqs = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}, {}
+    default_branch, owner_login, has_forks, pins, pin_errs, wf_cred_reqs, wf_top_unsupported = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}, {}, False
     clone_host = (url_parse.urlsplit(str(meta.get("clone_url") or meta.get("html_url") or "")).hostname or "").lower()
     wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows", timeout=timeout)
     all_wf = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if (wf_err is None and isinstance(wf_entries, list)) else []
@@ -350,7 +350,9 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                 except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
                     pin_errs[path] = f"YAML parse error ({exc.__class__.__name__})"
                     continue
-                wf_cred_reqs.update(_extract_workflow_cred_reqs(path, parsed_wf))
+                j_reqs, top_unsup = _extract_workflow_cred_reqs(path, parsed_wf)
+                wf_cred_reqs.update(j_reqs)
+                if top_unsup: wf_top_unsupported = True  # noqa: E701
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
                     wf_pins = []
                     for jn, j in jobs.items():
@@ -380,7 +382,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             pin_errs["pyproject.toml"] = py_err
         elif py_err is None and py_text and _PYPROJECT_NAME_RE.search(py_text) and (m := _PYPROJECT_VER_RE.search(py_text)):
             pins.append({"source": "pyproject.toml", "ref": m.group(1), "comment": None})
-    wf_unreadable = any(k.startswith(".github/workflows") for k in pin_errs)
+    wf_unreadable = wf_top_unsupported or any(k.startswith(".github/workflows") for k in pin_errs)
     cred_check = _check_repo_credentials(gh_api, repo, timeout=timeout, wf_cred_reqs=wf_cred_reqs, wf_unreadable=wf_unreadable)
     checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), _check_branch_protection(gh_api, repo, default_branch, timeout=timeout), cred_check, *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
     raw_vars, vars_trunc, vars_err = _gh_paginated(gh_api, f"repos/{repo}/actions/variables", timeout=timeout, item_key="variables")
@@ -506,15 +508,16 @@ def _extract_workflow_secret_refs(node: Any) -> set[str]:
             else:
                 stack.extend(cur)
     return refs
-def _extract_workflow_cred_reqs(path: str, parsed_wf: Any) -> dict[str, tuple[bool, bool]]:
+def _extract_workflow_cred_reqs(path: str, parsed_wf: Any) -> tuple[dict[str, tuple[bool, bool]], bool]:
     reqs: dict[str, tuple[bool, bool]] = {}
-    if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
+    if not isinstance(parsed_wf, Mapping):
+        return reqs, False
+    top_refs = _extract_workflow_secret_refs({k: v for k, v in parsed_wf.items() if k != "jobs"})
+    if isinstance(jobs := parsed_wf.get("jobs"), Mapping):
         for jn, jv in jobs.items():
             if (j_refs := _extract_workflow_secret_refs(jv)):
                 reqs[f"{path}:{jn}"] = ((j_refs & _APP_SECRET_PAIR) == _APP_SECRET_PAIR, "DISPATCH_TOKEN" in j_refs)
-    if not reqs and (wf_refs := _extract_workflow_secret_refs(parsed_wf)):
-        reqs[path] = ((wf_refs & _APP_SECRET_PAIR) == _APP_SECRET_PAIR, "DISPATCH_TOKEN" in wf_refs)
-    return reqs
+    return reqs, bool(top_refs)
 def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, wf_cred_reqs: Mapping[str, tuple[bool, bool]] | None = None, wf_unreadable: bool = False) -> DoctorCheck:
     cname, reqs = f"fleet.credentials.{repo}", dict(wf_cred_reqs or {})
     if not reqs and not wf_unreadable:
