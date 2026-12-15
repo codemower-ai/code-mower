@@ -298,11 +298,11 @@ def _findings_for_internal_matching(
     return matched
 
 
-_UNTRUSTED_BILLING_KEYS = frozenset({"usage_metrics", "cost", "reviewer_usd", "cost_usd", "total_cost_usd", "usage", "stats"})
+_ALLOWED_VERDICT_KEYS = frozenset({"schema", "verdict", "summary", "findings"})
 
 
 def _attach_usage_metrics(parsed: Mapping[str, Any], usage_cost: Mapping[str, Any]) -> dict[str, Any]:
-    out = {k: v for k, v in parsed.items() if k not in _UNTRUSTED_BILLING_KEYS}
+    out = {k: v for k, v in parsed.items() if k in _ALLOWED_VERDICT_KEYS}
     if any(v is not None for v in usage_cost.values()):
         out["usage_metrics"] = dict(usage_cost)
     return out
