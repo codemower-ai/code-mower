@@ -870,15 +870,38 @@ def _safe_dir_stat(path: Path, *, is_target: bool) -> bool:
     return True
 
 
-def _resolve_safe_sync_dir(raw: str, *, runners_root_real: Path, allow_missing: bool = False) -> tuple[str | None, bool]:
+def _resolve_safe_sync_path(raw: str, *, runners_root_real: Path, expect_dir: bool = True, allow_missing: bool = False) -> tuple[str | None, bool]:
     if not raw or raw != raw.strip() or any(c in raw for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")) or not os.path.isabs(raw) or ".." in Path(raw).parts: return None, False  # noqa: E701
     if allow_missing and not os.path.lexists(raw): return None, True  # noqa: E701
-    raw_p, real_p = Path(raw), Path(os.path.realpath(raw))
-    real_s = str(real_p)
-    if not real_s or real_s != real_s.strip() or any(c in real_s for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")): return None, False  # noqa: E701
-    if not all(_safe_dir_stat(anc, is_target=(anc == p)) for p in (raw_p, real_p) for anc in (p, *p.parents)): return None, False  # noqa: E701
+    euid, queue, cur, hops = (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) if os.name == "posix" else 0, list(Path(raw).parts[1:]), Path("/"), 0
+    if not queue and (not expect_dir or not _safe_dir_stat(cur, is_target=True)): return None, False  # noqa: E701
+    while queue:
+        part = queue.pop(0)
+        if part in {"", "."}: continue  # noqa: E701
+        if part == "..": cur = cur.parent; continue  # noqa: E701, E702
+        if not _safe_dir_stat(cur, is_target=False): return None, False  # noqa: E701
+        nxt = cur / part
+        try: lst = os.lstat(nxt)  # noqa: E701
+        except OSError: return None, False  # noqa: E701
+        if stat.S_ISLNK(lst.st_mode):
+            if (hops := hops + 1) > 40 or not _safe_dir_stat(cur, is_target=True) or (os.name == "posix" and lst.st_uid not in {0, euid}): return None, False  # noqa: E701
+            try: tgt = os.readlink(nxt)  # noqa: E701
+            except OSError: return None, False  # noqa: E701
+            if os.path.isabs(tgt): cur = Path("/")  # noqa: E701
+            queue = [p for p in Path(tgt).parts if p not in {"/", "", "."}] + queue
+        elif queue:
+            if not _safe_dir_stat(nxt, is_target=False): return None, False  # noqa: E701
+            cur = nxt
+        elif expect_dir:
+            if not _safe_dir_stat(nxt, is_target=True): return None, False  # noqa: E701
+            cur = nxt
+        else:
+            if not _safe_dir_stat(cur, is_target=True) or not stat.S_ISREG(lst.st_mode) or (os.name == "posix" and (lst.st_uid not in {0, euid} or (lst.st_mode & stat.S_IWOTH) or ((lst.st_mode & stat.S_IWGRP) and lst.st_gid != 0))): return None, False  # noqa: E701
+            cur = nxt
+    real_s = str(cur)
+    if not real_s or real_s != real_s.strip() or any(c in real_s for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")) or real_s != os.path.realpath(raw): return None, False  # noqa: E701
     with suppress(OSError, ValueError):
-        if real_p.is_relative_to(runners_root_real): return None, False  # noqa: E701
+        if (cur if expect_dir else cur.parent).is_relative_to(runners_root_real): return None, False  # noqa: E701
     return real_s, True
 
 
@@ -904,33 +927,17 @@ def _normalize_sync_env_value(key: str, raw: str, *, runners_root_real: Path) ->
     if key == "PATH":
         kept_dirs: list[str] = []
         for p in val.split(os.pathsep):
-            safe_d, ok_d = _resolve_safe_sync_dir(p, runners_root_real=runners_root_real, allow_missing=True)
+            safe_d, ok_d = _resolve_safe_sync_path(p, runners_root_real=runners_root_real, allow_missing=True)
             if not ok_d: return None  # noqa: E701
             if safe_d: kept_dirs.append(safe_d)  # noqa: E701
         return os.pathsep.join(dict.fromkeys(kept_dirs)) if kept_dirs else None
     if key == "CODEX_AUDIT_VENV_PATH":
-        safe_v, ok_v_dir = _resolve_safe_sync_dir(val, runners_root_real=runners_root_real)
+        safe_v, ok_v_dir = _resolve_safe_sync_path(val, runners_root_real=runners_root_real)
         if not ok_v_dir or not safe_v: return None  # noqa: E701
         try: ok_v, py_bin, _ = _validate_venv_dir(Path(safe_v))  # noqa: E701
         except (RunnerError, OSError): return None  # noqa: E701
         if not ok_v or py_bin is None or py_bin.name != "python": return None  # noqa: E701
-        euid, cur = (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) if os.name == "posix" else 0, py_bin
-        for _ in range(41):
-            if not _resolve_safe_sync_dir(str(cur.parent), runners_root_real=runners_root_real)[0]: return None  # noqa: E701
-            try: lst = os.lstat(cur)  # noqa: E701
-            except OSError: return None  # noqa: E701
-            is_lnk = stat.S_ISLNK(lst.st_mode)
-            if os.name == "posix" and (lst.st_uid not in {0, euid} or (not is_lnk and ((lst.st_mode & stat.S_IWOTH) or ((lst.st_mode & stat.S_IWGRP) and lst.st_gid != 0)))): return None  # noqa: E701
-            if not is_lnk: break  # noqa: E701
-            try: tgt, base = os.readlink(cur), Path(os.path.realpath(str(cur.parent)))  # noqa: E701
-            except OSError: return None  # noqa: E701
-            parts = [p for p in Path(tgt).parts if p not in {"/", "", "."}]
-            k = 0 if os.path.isabs(tgt) else next((idx for idx, p in enumerate(parts) if p != ".."), len(parts))
-            if ".." in parts[k:]: return None  # noqa: E701
-            for _ in range(k): base = base.parent  # noqa: E701
-            cur = (Path("/") if os.path.isabs(tgt) else base).joinpath(*parts[k:])
-        else: return None  # noqa: E701
-        return safe_v if os.path.realpath(str(cur)) == os.path.realpath(str(py_bin)) else None
+        return safe_v if _resolve_safe_sync_path(os.path.abspath(str(py_bin)), runners_root_real=runners_root_real, expect_dir=False)[0] else None
     if _SYNC_ENV_HOST_PREFIX_RE.fullmatch(key):
         num = val[1:-1].strip() if (len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}) else val
         return num if (_SYNC_DEC_RE if key.endswith("_USD") else _SYNC_INT_RE).fullmatch(num) else None

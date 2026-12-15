@@ -311,18 +311,21 @@ def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str,
     if (tokens := _tokenize_js(rf_text)) is None:
         return [], "unterminated or unsupported JS syntax"
     items, parsed_keys, shorthand_keys, n = [], set(), set(), len(tokens)
-    from_brace, in_from = [False] * n, False
-    for k in range(n - 1, -1, -1):
-        if tokens[k][1] == "}": in_from = k + 1 < n and tokens[k + 1] == ("ident", "from")  # noqa: E701
-        elif tokens[k] in {("punct", "{"), ("punct", ";")}: in_from = False  # noqa: E701
-        from_brace[k] = in_from
+    f_diff, d_diff, bstack = [0] * (n + 1), [0] * (n + 1), []
+    for k, tok in enumerate(tokens):
+        if tok in {("punct", "{"), ("punct", "[")}: bstack.append(k)  # noqa: E701
+        elif tok in {("punct", "}"), ("block_rbrace", "}"), ("punct", "]")} and bstack:
+            s = bstack.pop()
+            if tok[1] == "}" and k + 1 < n and tokens[k + 1] == ("ident", "from"): f_diff[s] += 1; f_diff[k + 1] -= 1  # noqa: E701, E702
+            if k + 1 < n and tokens[k + 1] == ("punct", "=") and (k + 2 >= n or tokens[k + 2] != ("punct", "=")) and (tok[1] == "}" or s == 0 or tokens[s - 1] in {("ident", "const"), ("ident", "let"), ("ident", "var"), ("punct", ";"), ("punct", "("), ("punct", ","), ("punct", "{"), ("punct", ":"), ("punct", "="), ("block_rbrace", "}")}): d_diff[s] += 1; d_diff[k + 1] -= 1  # noqa: E701, E702
+    from_brace, destr, fc, dc = [False] * n, [False] * n, 0, 0
+    for k in range(n): fc += f_diff[k]; dc += d_diff[k]; from_brace[k], destr[k] = fc > 0, dc > 0  # noqa: E701, E702
     for i, (kind, raw_tok) in enumerate(tokens):
         prev, nxt = (tokens[i - 1] if i > 0 else ("", "")), (tokens[i + 1] if i + 1 < n else ("", ""))
         if kind in {"ident", "prop"} and raw_tok in _JS_TRACKED_KEYS:
-            if prev in {("ident", "as"), ("op", "++"), ("op", "--")} or _is_js_compound_assign(tokens, i + 1) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}): return [], f"unparsed {raw_tok} declaration"  # noqa: E701
+            if destr[i] or prev in {("ident", "as"), ("op", "++"), ("op", "--")} or _is_js_compound_assign(tokens, i + 1) or (nxt == ("punct", "(") and prev in {("ident", "get"), ("ident", "set"), ("ident", "async"), ("op", "*"), ("punct", "{"), ("punct", ",")}): return [], f"unparsed {raw_tok} declaration"  # noqa: E701
             key, is_decl_kw, j = raw_tok, prev in {("ident", "const"), ("ident", "let"), ("ident", "var")}, i + 1
             is_assign = nxt == ("punct", "=") and (i + 2 >= n or tokens[i + 2] != ("punct", "="))
-            if is_assign and prev in {("punct", "{"), ("punct", ","), ("punct", ":")}: return [], f"unparsed {raw_tok} declaration"  # noqa: E701
             if not (is_decl_kw or is_assign or (nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")})):
                 if prev in {("punct", "{"), ("punct", ",")} and nxt in {("punct", "}"), ("block_rbrace", "}"), ("punct", ",")}:
                     if from_brace[i]: return [], f"unparsed {raw_tok} declaration"  # noqa: E701
