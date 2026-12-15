@@ -40,6 +40,8 @@ MAX_DECISION_RENDERED = 50
 FINDING_ID_DIGEST_CHARS = 20
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEAD_SHA_LINE_RE = re.compile(r"(?im)^\s*Head\s+SHA:\s*`?([0-9a-f]{40})`?\s*$")
+_SAFE_WAIVE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_UNSAFE_MARKER_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _REMOTE_REPO_RE = re.compile(r"^(?:https?://(?:[^/@\s]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)(?P<slug>[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.git)?/?$")
 
@@ -107,7 +109,15 @@ def _marker_value(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _validate_marker_text(value: str, *, field: str) -> str:
+    if "<!--" in value or "-->" in value or _UNSAFE_MARKER_CTRL_RE.search(value):
+        raise ValueError(f"{field} must not contain HTML comment delimiters or control characters")
+    return value
+
+
 def render_decision_marker(record: DecisionRecord) -> str:
+    for fname in ("id", "resolves", "finding_id", "head_sha", "ref"):
+        _validate_marker_text(str(getattr(record, fname) or ""), field=fname)
     fields = [
         ("id", record.id),
         ("scope", record.scope),
@@ -126,6 +136,8 @@ def render_decision_marker(record: DecisionRecord) -> str:
 
 
 def render_decision_comment(record: DecisionRecord, *, note: str = "") -> str:
+    _validate_marker_text(str(note or ""), field="note")
+    marker = render_decision_marker(record)
     visible_note = _compact(note, 1_000)
     target = record.finding_id or record.resolves
     visible = (
@@ -137,7 +149,7 @@ def render_decision_comment(record: DecisionRecord, *, note: str = "") -> str:
     lines = [visible + "."]
     if visible_note:
         lines.extend(["", visible_note])
-    lines.extend(["", render_decision_marker(record)])
+    lines.extend(["", marker])
     return "\n".join(lines) + "\n"
 
 
@@ -812,6 +824,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         head_sha = _validate_head_sha(args.head_sha) if args.head_sha else ""
         repo = _validate_repo_slug(args.repo) if args.repo else ""
+        for fname, raw_val in (("--id", args.id), ("--resolves", args.resolves), ("--finding-id", args.finding_id), ("--ref", args.ref), ("--note", args.note)):
+            _validate_marker_text(str(raw_val or ""), field=fname)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -832,9 +846,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         decision_id = _compact(args.id) or (f"D-PROT-{issue_number}-{head_sha[:7]}" if issue_number else f"D-PROT-{head_sha[:7]}")
         scope, resolves, finding_id, by, ref = "topic", "protected_path", "", "owner", _compact(args.ref) or head_sha
     elif args.waive:
-        waive_id = _compact(args.waive)
-        if not waive_id or (args.finding_id and _compact(args.finding_id) != waive_id) or (args.scope is not None and args.scope != "finding"):
-            print("error: --waive requires a non-empty finding_id, scope=finding, and no conflicting --finding-id", file=sys.stderr)
+        waive_id = args.waive.strip()
+        if not _SAFE_WAIVE_ID_RE.fullmatch(waive_id) or (args.finding_id and _compact(args.finding_id) != waive_id) or (args.scope is not None and args.scope != "finding"):
+            print("error: --waive requires a safe finding_id (no whitespace, control chars, or HTML delimiters), scope=finding, and no conflicting --finding-id", file=sys.stderr)
             return 1
         if not head_sha and args.post:
             repo = repo or _detect_repo_slug()

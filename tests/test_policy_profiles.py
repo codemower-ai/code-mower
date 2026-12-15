@@ -324,6 +324,8 @@ class PolicyProfilesTests(unittest.TestCase):
         self.assertEqual(policy_profiles.build_verdict_receipt({"pr": 21, "head_sha": sha, "state": "pending", "reasons": ["p2_round_limit_protected_path_owner_checkin"], "ci_status": "pass"})["unblock_command"], "Resolve gate hold(s): p2_round_limit_protected_path_owner_checkin")
         self.assertNotIn("--approve-protected-path", policy_profiles.build_verdict_receipt({"pr": 21, "head_sha": sha, "state": "pending", "gate_description": "P2 cap 6/6 reached on protected path (.github/workflows/ci.yml); owner check-in required.", "ci_status": "pass"})["unblock_command"])
         self.assertEqual(policy_profiles.build_verdict_receipt({"pr": 21, "head_sha": sha, "verdict": "BLOCKED", "holds": ["test_integrity_guard_triggered"], "ci_status": "pass"})["unblock_command"], "Resolve gate hold(s): test_integrity_guard_triggered")
+        self.assertRaises(ValueError, policy_profiles.build_verdict_receipt, {"pr": 22, "head_sha": "not-a-sha", "holds": ["protected_path_owner_approval_required"], "ci_status": "pass"})
+        self.assertNotIn("--approve-protected-path", policy_profiles.build_verdict_receipt({"pr": 22, "holds": ["protected_path_owner_approval_required"], "ci_status": "pass"})["unblock_command"])
         # Live gh /statuses (with creator) + unrelated CI check containing "code-mower" is NOT ignored + timeout fails closed.
         def fake_gh(ep: str) -> object:
             if ep.endswith("/pulls/42"):

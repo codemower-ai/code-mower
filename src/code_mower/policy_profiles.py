@@ -505,6 +505,8 @@ def build_verdict_receipt(state: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(raw_pr, bool) or not isinstance(raw_pr, int) or raw_pr < 1:
         raise ValueError("pr must be a positive integer")
     repo, head_sha = _clean_line(state.get("repo")), _clean_line(state.get("head_sha")).lower()
+    if head_sha and not _FULL_SHA_RE.fullmatch(head_sha):
+        raise ValueError("head_sha must be a 40-character hexadecimal commit SHA")
     labels = [_clean_line(n) for it in _seq_items(state.get("labels")) if isinstance((n := it.get("name") if isinstance(it, Mapping) else it), str) and _clean_line(n)]
     builder = _clean_line(state.get("builder")) or next((lbl.split(":", 1)[1].strip() for lbl in labels if lbl.lower().startswith("builder:") and lbl.split(":", 1)[1].strip()), "")
     finding_ids = list(dict.fromkeys(fid for it in _seq_items(state.get("blocking_findings")) if (fid := _clean_line(it.get("finding_id") if isinstance(it, Mapping) else it))))
@@ -537,15 +539,15 @@ def build_verdict_receipt(state: Mapping[str, Any]) -> dict[str, Any]:
     verdict = vmap[raw_v] if raw_v else ("BLOCKED" if (ci_status == "fail" or audit_blocked) else "PENDING")
     raw_p2 = state.get("p2_round_limit")
     p2_text = f"{raw_p2['counted']}/{raw_p2['limit']}" if isinstance(raw_p2, Mapping) and type(raw_p2.get("counted")) is int and type(raw_p2.get("limit")) is int else _clean_line(raw_p2)
-    tail = "".join([f" --repo {shlex.quote(repo)}" if repo else "", f" --head-sha {head_sha}" if _FULL_SHA_RE.fullmatch(head_sha) else ""])
+    tail = "".join([f" --repo {shlex.quote(repo)}" if repo else "", f" --head-sha {head_sha}" if head_sha else ""])
     waive_cmd = ""
     if ci_status == "fail" or "ci_failed" in holds:
         unblock_cmd = "Fix failing CI checks and push"
     elif any(h.lower() in {"protected_path_owner_approval_required", "protected_path_approval_required"} for h in holds):
-        unblock_cmd = f"code-mower decide --pr {raw_pr} --approve-protected-path{tail} --post"
+        unblock_cmd = f"code-mower decide --pr {raw_pr} --approve-protected-path{tail} --post" if head_sha else "Confirm exact PR head SHA before approving protected paths"
     elif audit_blocked:
         unblock_cmd = "Fix blocking findings and push"
-        waive_cmd = f"code-mower decide --pr {raw_pr} --waive {shlex.quote(finding_ids[0])}{tail} --post" if finding_ids else (f"code-mower audit-findings --repo {shlex.quote(repo)} --pr {raw_pr}" if repo else "")
+        waive_cmd = f"code-mower decide --pr {raw_pr} --waive {shlex.quote(finding_ids[0])}{tail} --post" if (finding_ids and head_sha) else (f"code-mower audit-findings --repo {shlex.quote(repo)} --pr {raw_pr}" if repo else "")
     elif verdict == "BLOCKED":
         unblock_cmd = f"Resolve gate hold(s): {', '.join(holds)}" if holds else "Inspect code-mower/gate status details and push a fix"
     elif verdict == "PASS" and not holds and ci_status == "pass":
