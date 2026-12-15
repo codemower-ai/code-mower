@@ -42,8 +42,14 @@ _EXTRA_RE, _SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z"), re.compile
 _UV_ALLOWED_KEYS = frozenset({"requirements", "entrypoints", "python", "options"})
 _UV_REQ_ALLOWED_KEYS = frozenset({"name", "specifier", "extras", "marker"})
 _REQ_EXTRA_RE, _REQ_NAME_RE = re.compile(r"""\bextra\s*==\s*['"]([A-Za-z0-9._-]+)['"]"""), re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
-_SPEC_EXTRAS_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\[([^\]]+)\]")
-_PIPX_PLAIN_SPEC_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._,\s-]+\])?(?:\s*(?:==|>=|<=|~=|!=|>|<)[^\s;/@\\]+)?\s*\Z")
+_SPEC_EXTRAS_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*\[([^\]]+)\]")
+_UV_PLAIN_SPEC_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._,\s-]+\])?(?:\s*(?:==|>=|<=|~=|!=|>|<)[^\s;/@\\]+)?\s*\Z")
+_PIPX_PLAIN_SPEC_RE = re.compile(
+    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)"
+    r"(?:\s*\[\s*[A-Za-z0-9._-]+(?:\s*,\s*[A-Za-z0-9._-]+)*\s*\])?"
+    r"(?:\s*==\s*([A-Za-z0-9._!-]+))?\s*\Z"
+)
+_PIPX_BENIGN_VENV_ARGS = frozenset({"--without-pip"})
 REPO_WORKFLOWS_NOTE = "Repo workflows are upgraded centrally via `code-mower upgrade`; client agents must NOT open repo workflow PRs."
 
 
@@ -270,6 +276,16 @@ def _tool_python(info: InstallInfo, *, which: Callable[[str], str | None]) -> st
     return next((str(c) for c in cands if c.is_file() and not _path_under(c, str(venv_root))), ver if info.method == "uv" else (which(f"python{ver}") or f"python{ver}"))
 
 
+def _nonempty_pipx_args(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [raw.strip()] if raw.strip() else []
+    if isinstance(raw, Sequence):
+        return [item.strip() if isinstance(item, str) else str(item) for item in raw if (not isinstance(item, str) or item.strip())]
+    return [str(raw)]
+
+
 def build_update_command(
     info: InstallInfo, version: str, *, which: Callable[[str], str | None] | None = None, extras: Sequence[str] | None = None,
     run: Callable[..., subprocess.CompletedProcess[str]] | None = None, env: Mapping[str, str] | None = None,
@@ -294,7 +310,7 @@ def build_update_command(
                 reqs = tool.get("requirements") or []
                 if any(_req_pkg_name(r) != PACKAGE_NAME for r in reqs):
                     raise SelfUpdateError(f"cannot self-update: uv tool environment has custom --with dependencies; upgrade manually with `uv tool install --reinstall --refresh-package {PACKAGE_NAME} {spec} --with ...`")
-                if any((isinstance(r, dict) and bool(set(r) - _UV_REQ_ALLOWED_KEYS)) or (isinstance(r, str) and not _PIPX_PLAIN_SPEC_RE.fullmatch(r)) for r in reqs):
+                if any((isinstance(r, dict) and bool(set(r) - _UV_REQ_ALLOWED_KEYS)) or (isinstance(r, str) and not _UV_PLAIN_SPEC_RE.fullmatch(r)) for r in reqs):
                     raise SelfUpdateError("cannot self-update: uv tool install uses a custom package source; upgrade manually")
                 custom = [k for k, v in tool.items() if (k not in _UV_ALLOWED_KEYS and v) or (k == "options" and v not in (None, {}))]
                 if custom:
@@ -303,13 +319,26 @@ def build_update_command(
                 main_pkg = tool.get("main_package") if isinstance(tool.get("main_package"), dict) else {}
                 if tool.get("injected_packages"):
                     raise SelfUpdateError("cannot self-update: pipx environment has injected packages that `pipx install --force` would drop; upgrade manually with pipx")
-                if main_pkg.get("pip_args") or main_pkg.get("include_dependencies") or tool.get("venv_args"):
+                if main_pkg.get("pinned") is True or tool.get("pinned") is True:
+                    raise SelfUpdateError("cannot self-update: pipx package is pinned; unpin or upgrade manually with pipx")
+                custom_pip_args = _nonempty_pipx_args(main_pkg.get("pip_args"))
+                custom_venv_args = [arg for arg in _nonempty_pipx_args(tool.get("venv_args")) if arg not in _PIPX_BENIGN_VENV_ARGS]
+                if custom_pip_args or main_pkg.get("include_dependencies") or custom_venv_args:
                     raise SelfUpdateError("cannot self-update: pipx environment has custom install settings (--pip-args / --include-deps / --venv-args) that `pipx install --force` would drop; upgrade manually with pipx")
                 pkg_or_url = main_pkg.get("package_or_url")
+                if pkg_or_url is not None and not isinstance(pkg_or_url, str):
+                    raise SelfUpdateError("cannot self-update: pipx install metadata has invalid package_or_url; upgrade manually with pipx")
                 if isinstance(pkg_or_url, str) and pkg_or_url.strip():
                     m_plain = _PIPX_PLAIN_SPEC_RE.fullmatch(pkg_or_url)
-                    if not m_plain or _norm_pkg(m_plain.group(1)) != PACKAGE_NAME or any(t in pkg_or_url.lower() for t in ("://", "/", "\\", "@", ".whl", ".tar.gz", ".zip")):
-                        raise SelfUpdateError("cannot self-update: pipx install uses a custom URL or wheel specification; upgrade manually with pipx")
+                    pinned_ver = m_plain.group(2) if m_plain else None
+                    ver_valid = True
+                    if pinned_ver is not None:
+                        try:
+                            validate_version(pinned_ver)
+                        except ValueError:
+                            ver_valid = False
+                    if not m_plain or not ver_valid or _norm_pkg(m_plain.group(1)) != PACKAGE_NAME or any(t in pkg_or_url.lower() for t in ("://", "/", "\\", "@", ".whl", ".tar.gz", ".zip")):
+                        raise SelfUpdateError("cannot self-update: pipx install uses a custom URL, wheel, or version constraint specification; upgrade manually with pipx")
         if info.method == "uv":
             return ["uv", "tool", "install", "--python", _tool_python(info, which=resolve), "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
         suffix = _detect_pipx_suffix(info)

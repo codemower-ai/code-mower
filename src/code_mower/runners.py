@@ -45,6 +45,15 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?\Z")
 _ENV_LABEL_KEYS, _REQUIRED_ENV_KEYS = ("CODE_MOWER_RUNNER_LABELS", "ACTIONS_RUNNER_LABELS", "RUNNER_LABELS"), ("USER", "LOGNAME", "SHELL", "LANG")
+_SYNC_ENV_EXACT_KEYS = frozenset({"PATH", "CODEX_AUDIT_VENV_PATH"})
+_REMOTE_SSH_EXEC_SH = (
+    'PATH="${PATH:-/usr/bin:/bin}:${HOME:+$HOME/.local/bin:}/opt/homebrew/bin:/usr/local/bin"; '
+    'export PATH; '
+    'if command -v "$1" >/dev/null 2>&1; then exec "$@"; fi; '
+    'if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/$1" ]; then '
+    'cmd="$HOME/.local/bin/$1"; shift; exec "$cmd" "$@"; fi; '
+    'exec "$@"'
+)
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 
 
@@ -303,7 +312,7 @@ def probe_venv_version(venv_path: Path, *, run: RunFn | None = None, env: Mappin
 
 
 def _inspect_runner_dir(runner_dir: Path, *, service_type: str = "directory", service_name: str | None = None, session_create: bool = False, home: Path | None = None) -> dict[str, Any]:
-    r_name = repo = py_val = None
+    r_name = repo = gh_host = py_val = None
     labels, present = [], set()
     if _lstat(runner_dir / ".runner", "reg"):
         with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
@@ -311,7 +320,9 @@ def _inspect_runner_dir(runner_dir: Path, *, service_type: str = "directory", se
                 r_name = data["agentName"].strip() if isinstance(data.get("agentName"), str) and data["agentName"].strip() else None
                 if isinstance(data.get("gitHubUrl"), str) and data["gitHubUrl"].strip():
                     with suppress(ValueError):
-                        parts = [p for p in urlsplit(data["gitHubUrl"].strip()).path.split("/") if p]
+                        parsed_gh = urlsplit(data["gitHubUrl"].strip())
+                        gh_host = (parsed_gh.hostname or "").lower() or None
+                        parts = [p for p in parsed_gh.path.split("/") if p]
                         repo = "/".join(parts[:2]) if len(parts) >= 2 else (parts[0] if parts else None)
     env_read_err: str | None = None
     env_file = runner_dir / ".env"
@@ -338,7 +349,7 @@ def _inspect_runner_dir(runner_dir: Path, *, service_type: str = "directory", se
         elif py_err is not None:
             invalid_py_err = py_err
     configured = bool(_lstat(runner_dir / ".runner", "reg") or _lstat(runner_dir / ".credentials", "reg"))
-    return {"name": r_name or runner_dir.name, "directory": str(runner_dir), "repo": repo, "labels": labels, "service_type": service_type, "service_name": service_name, "session_create": session_create, "configured": configured, "venv_path": venv_paths[0] if venv_paths else None, "venv_paths": venv_paths, "python_path": py_val, "invalid_code_mower_python": invalid_py_err, "env_read_error": env_read_err, "missing_required_env": [] if env_read_err else [k for k in _REQUIRED_ENV_KEYS if k not in present]}
+    return {"name": r_name or runner_dir.name, "directory": str(runner_dir), "repo": repo, "github_host": gh_host, "labels": labels, "service_type": service_type, "service_name": service_name, "session_create": session_create, "configured": configured, "venv_path": venv_paths[0] if venv_paths else None, "venv_paths": venv_paths, "python_path": py_val, "invalid_code_mower_python": invalid_py_err, "env_read_error": env_read_err, "missing_required_env": [] if env_read_err else [k for k in _REQUIRED_ENV_KEYS if k not in present]}
 
 
 def _parse_systemd_working_dir(raw: str) -> str:
@@ -448,13 +459,19 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
     return sorted(by_dir.values(), key=lambda r: (r["name"], r["directory"])), sc_plists, plist_errors
 
 
+def _build_remote_ssh_command(argv: Sequence[str]) -> str:
+    if argv and argv[0] == "code-mower":
+        return shlex.join(["/bin/sh", "-c", _REMOTE_SSH_EXEC_SH, "sh", *argv])
+    return shlex.join(argv)
+
+
 def _run_ssh_json(host: str, remote_argv: Sequence[str], *, run: RunFn, extras: Mapping[str, str | Path | None] | None = None, timeout: float = SSH_TIMEOUT) -> dict[str, Any]:
     validated, argv = validate_host(host), list(remote_argv)
     for flag, val in ((f, str(v)) for f, v in (extras or {}).items() if v is not None):
         if not val.strip() or any(c in val for c in ("\x00", "\r", "\n")):
             raise RunnerError(f"invalid {flag}: {val!r}")
         argv.extend([flag, val])
-    proc = _run_proc(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", validated, shlex.join(argv)], run=run, timeout=timeout, label=f"SSH command to {validated}")
+    proc = _run_proc(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", validated, _build_remote_ssh_command(argv)], run=run, timeout=timeout, label=f"SSH command to {validated}")
     try:
         payload = json.loads(proc.stdout or "")
     except json.JSONDecodeError:
@@ -830,6 +847,159 @@ def _annotate_remote_add_report(payload: dict[str, Any], host: str) -> dict[str,
     return out
 
 
+_SYNC_ENV_HOST_PREFIX_RE = re.compile(r"^CLAUDE_AUDIT_MAX_[A-Z0-9]+(?:_[A-Z0-9]+)*\Z")
+_SYNC_ENV_REPO_FLAGS_RE = re.compile(r"^LANE_[A-Z0-9]+(?:_[A-Z0-9]+)*_EXTRA_FLAGS\Z")
+_SYNC_INT_RE, _SYNC_DEC_RE = re.compile(r"^[0-9]+\Z"), re.compile(r"^[0-9]+(?:\.[0-9]+)?\Z")
+_SYNC_FLAG_BOOL = frozenset({"--verbose", "-v", "--quiet", "-q", "--full-auto", "--no-color", "--json"})
+_SYNC_FLAG_VAL = frozenset({"--model", "-m", "--reasoning-effort", "--effort", "--max-turns", "--max-budget-usd", "--output-format", "--color"})
+_SYNC_FLAG_VAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}\Z")
+
+
+def _is_syncable_env_key(key: str, *, include_repo_flags: bool = True) -> bool:
+    return key in _SYNC_ENV_EXACT_KEYS or bool(_SYNC_ENV_HOST_PREFIX_RE.fullmatch(key)) or (include_repo_flags and bool(_SYNC_ENV_REPO_FLAGS_RE.fullmatch(key)))
+
+
+def _safe_dir_stat(path: Path, *, is_target: bool) -> bool:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if os.name == "posix":
+        euid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
+        if st.st_uid not in {0, euid} or ((st.st_mode & stat.S_IWGRP) and st.st_gid != 0):
+            return False
+        if (st.st_mode & stat.S_IWOTH) and (is_target or not (st.st_mode & stat.S_ISVTX)):
+            return False
+    return True
+
+
+def _resolve_safe_sync_dir(raw: str, *, runners_root_real: Path) -> str | None:
+    if not raw or raw != raw.strip() or any(c in raw for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")) or not os.path.isabs(raw) or ".." in Path(raw).parts:
+        return None
+    raw_p, real_p = Path(raw), Path(os.path.realpath(raw))
+    real_s = str(real_p)
+    if not real_s or real_s != real_s.strip() or any(c in real_s for c in (os.pathsep, '"', "'", "\x00", "\r", "\n")):
+        return None
+    if not all(_safe_dir_stat(anc, is_target=(anc == p)) for p in (raw_p, real_p) for anc in (p, *p.parents)):
+        return None
+    with suppress(OSError, ValueError):
+        if real_p.is_relative_to(runners_root_real):
+            return None
+    return real_s
+
+
+def _normalize_safe_extra_flags(raw: str) -> str | None:
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+        text = text[1:-1].strip()
+    try:
+        toks = shlex.split(text)
+    except ValueError:
+        return None
+    if not toks:
+        return None
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if tok in _SYNC_FLAG_BOOL:
+            i += 1
+        elif tok in _SYNC_FLAG_VAL and i + 1 < len(toks) and _SYNC_FLAG_VAL_RE.fullmatch(toks[i + 1]):
+            i += 2
+        elif "=" in tok and (p := tok.split("=", 1))[0] in _SYNC_FLAG_VAL and _SYNC_FLAG_VAL_RE.fullmatch(p[1]):
+            i += 1
+        else:
+            return None
+    return " ".join(toks)
+
+
+def _normalize_sync_env_value(key: str, raw: str, *, runners_root_real: Path) -> str | None:
+    val = raw.strip()
+    if not val or any(c in val for c in ("\x00", "\r", "\n")):
+        return None
+    if key == "PATH":
+        resolved = [_resolve_safe_sync_dir(p, runners_root_real=runners_root_real) for p in val.split(os.pathsep)]
+        return os.pathsep.join(p for p in resolved if p) if (resolved and all(resolved)) else None
+    if key == "CODEX_AUDIT_VENV_PATH":
+        if not (safe_v := _resolve_safe_sync_dir(val, runners_root_real=runners_root_real)):
+            return None
+        ok_v, py_bin, _ = _validate_venv_dir(Path(safe_v))
+        if not ok_v or py_bin is None or not _resolve_safe_sync_dir(str(Path(safe_v) / "bin"), runners_root_real=runners_root_real):
+            return None
+        if os.name == "posix":
+            euid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
+            try:
+                pst = os.stat(py_bin)
+            except OSError:
+                return None
+            if pst.st_uid not in {0, euid} or (pst.st_mode & stat.S_IWOTH) or ((pst.st_mode & stat.S_IWGRP) and pst.st_gid != 0):
+                return None
+        return safe_v
+    if _SYNC_ENV_HOST_PREFIX_RE.fullmatch(key):
+        num = val[1:-1].strip() if (len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}) else val
+        return num if (_SYNC_DEC_RE if key.endswith("_USD") else _SYNC_INT_RE).fullmatch(num) else None
+    if _SYNC_ENV_REPO_FLAGS_RE.fullmatch(key):
+        return _normalize_safe_extra_flags(val)
+    return None
+
+
+def _read_syncable_env_file(env_path: Path, *, include_repo_flags: bool = True, runners_root_real: Path) -> dict[str, str]:
+    st = _lstat(env_path, "reg")
+    if not st or (os.name == "posix" and (st.st_uid != (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) or (st.st_mode & 0o022))):
+        return {}
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {}
+    synced: dict[str, str] = {}
+    for ln in (x.strip() for x in lines):
+        if not ln or ln.startswith("#") or "=" not in ln:
+            continue
+        k, v = (p.strip() for p in ln.split("=", 1))
+        if _is_syncable_env_key(k, include_repo_flags=include_repo_flags):
+            if (norm_v := _normalize_sync_env_value(k, v, runners_root_real=runners_root_real)) is not None:
+                synced[k] = norm_v
+            else:
+                synced.pop(k, None)
+    return synced
+
+
+def _select_sibling_sync_env(runners_list: Sequence[Mapping[str, Any]], *, target_repo: str, target_dir_real: str, resolved_venv: Path, home: Path | None, runners_dir: Path | None) -> tuple[str | None, dict[str, str]]:
+    if runners_dir is None:
+        return None, {}
+    venv_real, root_real, target_repo_norm = os.path.realpath(str(resolved_venv)), Path(os.path.realpath(str(runners_dir))), target_repo.lower()
+    target_owner, candidates = target_repo_norm.split("/", 1)[0], []
+    for r in runners_list:
+        r_dir = r.get("directory")
+        if not isinstance(r_dir, str) or not r_dir or (r_real := os.path.realpath(r_dir)) == target_dir_real or Path(r_real).parent != root_real or not _is_code_mower_runner(r, home=home, runners_dir=runners_dir):
+            continue
+        if not r.get("configured") or not r.get("python_path") or not r.get("venv_path") or os.path.realpath(str(r["venv_path"])) != venv_real or r.get("env_read_error") or r.get("invalid_code_mower_python") or r.get("missing_required_env") or r.get("session_create"):
+            continue
+        sib_repo, sib_host = str(r.get("repo") or "").strip().lower(), str(r.get("github_host") or "").strip().lower()
+        sib_owner = sib_repo.split("/", 1)[0] if sib_repo else ""
+        if sib_host != "github.com" or not sib_owner or sib_owner != target_owner:
+            continue
+        same_repo = sib_repo == target_repo_norm
+        if vals := _read_syncable_env_file(Path(r_dir) / ".env", include_repo_flags=same_repo, runners_root_real=root_real):
+            r_name = str(r.get("name") or Path(r_dir).name)
+            candidates.append(((0 if same_repo else 1, r_name, r_dir), r_name, vals))
+    if not candidates:
+        return None, {}
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1], candidates[0][2]
+
+
+def _existing_env_keys(env_path: Path) -> set[str]:
+    if not _lstat(env_path, "reg"):
+        return set()
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return set()
+    return {k for ln in (x.strip() for x in lines) if ln and not ln.startswith("#") and "=" in ln and (k := ln.split("=", 1)[0].strip())}
+
+
 def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_var: str = DEFAULT_ENABLED_VAR, host: str | None = None, runners_dir: str | Path | None = None, venv_path: str | Path | None = None, replace: bool = False, dry_run: bool = False, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     valid_repo, valid_name, valid_enabled_var = validate_repo(repo), validate_runner_name(name), validate_env_var(enabled_var)
     explicit_labels = validate_labels(labels) if labels is not None else None
@@ -846,10 +1016,18 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
     root_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else (base_home / DEFAULT_RUNNERS_DIR if base_home else Path(DEFAULT_RUNNERS_DIR))
     runner_dir = root_dir / valid_name
     runner_dir_abs = str(runner_dir.resolve())
+    runner_dir_real = os.path.realpath(str(runner_dir))
     env_file_abs = str(runner_dir.resolve() / ".env")
+    if venv_path is None:
+        discovered_all = _discover_local_runners(home=base_home, runners_dir=root_dir)[0]
+    else:
+        try:
+            discovered_all = _discover_local_runners(home=base_home, runners_dir=root_dir)[0]
+        except RunnerError:
+            discovered_all = []
     existing_runners = [
-        r for r in (_discover_local_runners(home=base_home, runners_dir=root_dir)[0] if venv_path is None else [])
-        if os.path.realpath(r["directory"]) != runner_dir_abs and _is_code_mower_runner(r, home=base_home, runners_dir=root_dir) and (r.get("configured") or r.get("venv_paths") or r.get("invalid_code_mower_python") or r.get("env_read_error"))
+        r for r in (discovered_all if venv_path is None else [])
+        if os.path.realpath(r["directory"]) != runner_dir_real and _is_code_mower_runner(r, home=base_home, runners_dir=root_dir) and (r.get("configured") or r.get("venv_paths") or r.get("invalid_code_mower_python") or r.get("env_read_error"))
     ]
     resolved_venv_raw, conflicting_venvs, invalid_py = _resolve_discovered_venv(existing_runners, venv_path=venv_path, env_map=env_map, base_home=base_home, runners_dir=root_dir)
     if invalid_py:
@@ -857,15 +1035,20 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
     if conflicting_venvs:
         raise RunnerError(f"multiple conflicting runner venv paths discovered ({', '.join(conflicting_venvs)}); pass --venv-path explicitly")
     resolved_venv = Path(os.path.abspath(str(resolved_venv_raw)))
+    sibling_name, sibling_sync_env = _select_sibling_sync_env(discovered_all, target_repo=valid_repo, target_dir_real=runner_dir_real, resolved_venv=resolved_venv, home=base_home, runners_dir=root_dir)
+    target_pre_keys = _existing_env_keys(runner_dir / ".env")
+    planned_sync_keys = sorted(k for k in sibling_sync_env if k not in target_pre_keys)
+    synced_env_from = sibling_name if planned_sync_keys else None
     labels_csv = ",".join(valid_labels)
     config_argv = ["./config.sh", "--unattended", "--url", f"https://github.com/{valid_repo}", "--name", valid_name, "--labels", labels_csv, *(["--replace"] if replace else [])]
     venv_ok, py_bin, venv_err = _validate_venv_dir(resolved_venv)
     venv_python = os.path.abspath(str(py_bin)) if py_bin is not None else os.path.abspath(str(resolved_venv / "bin/python"))
     is_macos = sys.platform == "darwin"
+    sync_note = f", synced shared env ({', '.join(planned_sync_keys)}) from sibling {synced_env_from}" if synced_env_from else ""
     auto_steps = [
         f"gh api -X POST repos/{valid_repo}/actions/runners/registration-token  # ACTIONS_RUNNER_INPUT_TOKEN env, never argv",
         f"cd {shlex.quote(runner_dir_abs)} && {shlex.join(config_argv)}",
-        f"set {RUNNER_PYTHON_ENV_KEY}={venv_python}, CODE_MOWER_RUNNER_LABELS={labels_csv}, and required service env vars (USER/LOGNAME/SHELL/LANG) in {env_file_abs} (mode 0600)",
+        f"set {RUNNER_PYTHON_ENV_KEY}={venv_python}, CODE_MOWER_RUNNER_LABELS={labels_csv}, and required service env vars (USER/LOGNAME/SHELL/LANG){sync_note} in {env_file_abs} (mode 0600)",
         *(["strip SessionCreate=true from matching macOS LaunchAgent plist if present"] if is_macos else []),
     ]
     quoted_runner_dir = shlex.quote(runner_dir_abs)
@@ -884,7 +1067,7 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
         f"{status_gate} && code-mower doctor /path/to/code-mower.yml --runner --runner-env-file {shlex.quote(env_file_abs)} && gh api --paginate repos/{valid_repo}/actions/runners --jq {shlex.quote(gh_jq)} | grep -qx ok  # fails non-zero unless healthy, online, and all expected labels are present",
         f"gh variable set {valid_enabled_var} --body true --repo {valid_repo}",
     ]
-    base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "add", "host": "local", "repo": valid_repo, "name": valid_name, "labels": valid_labels, "enabled_var": valid_enabled_var, "runner_dir": runner_dir_abs, "venv_path": str(resolved_venv), "python_path": venv_python, "venv_valid": venv_ok, "dry_run": dry_run, "replace": replace, "token_minted": False, "env_written": False, "config_executed": False, "session_create_stripped": [], "executed_steps": [], "manual_follow_up": manual_follow_up, "steps": [*auto_steps, *manual_follow_up]}
+    base: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "add", "host": "local", "repo": valid_repo, "name": valid_name, "labels": valid_labels, "enabled_var": valid_enabled_var, "runner_dir": runner_dir_abs, "venv_path": str(resolved_venv), "python_path": venv_python, "venv_valid": venv_ok, "dry_run": dry_run, "replace": replace, "token_minted": False, "env_written": False, "synced_env_from": synced_env_from, "synced_env_keys": planned_sync_keys, "config_executed": False, "session_create_stripped": [], "executed_steps": [], "manual_follow_up": manual_follow_up, "steps": [*auto_steps, *manual_follow_up]}
     if dry_run:
         return {**base, "ok": True, "status": "dry_run"}
     if _lstat(runner_dir) is not None and not _lstat(runner_dir, "dir"):
@@ -922,6 +1105,7 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
     except (OSError, UnicodeDecodeError) as exc:
         raise RunnerError(f"failed to read {env_path}: {exc}") from exc
     present_req: set[str] = set()
+    existing_keys: set[str] = set()
     kept: list[str] = []
     for ln in existing_lines:
         stripped_ln = ln.strip()
@@ -934,17 +1118,23 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
                     present_req.add(k)
                 else:
                     continue
+            existing_keys.add(k)
         kept.append(ln)
     req_defaults = [f"{k}={v}" for k, v in _default_required_env(env_map).items() if k not in present_req]
-    _atomic_write(env_path, ("\n".join([*kept, *req_defaults, f"{RUNNER_PYTHON_ENV_KEY}={venv_python}", f"CODE_MOWER_RUNNER_LABELS={labels_csv}"]) + "\n").encode("utf-8"), 0o600)
+    actual_sync_keys = sorted(k for k in sibling_sync_env if k not in existing_keys and k not in target_pre_keys)
+    synced_lines = [f"{k}={sibling_sync_env[k]}" for k in actual_sync_keys]
+    actual_sync_from = sibling_name if actual_sync_keys else None
+    _atomic_write(env_path, ("\n".join([*kept, *req_defaults, *synced_lines, f"{RUNNER_PYTHON_ENV_KEY}={venv_python}", f"CODE_MOWER_RUNNER_LABELS={labels_csv}"]) + "\n").encode("utf-8"), 0o600)
     stripped: list[str] = []
     for p in sorted((base_home / "Library/LaunchAgents").glob("actions.runner.*.plist")) if (base_home and (base_home / "Library/LaunchAgents").is_dir()) else ():
         if (loaded := _load_plist(p)) and loaded[1].get("SessionCreate") is True and isinstance(loaded[1].get("WorkingDirectory"), str) and os.path.realpath(loaded[1]["WorkingDirectory"]) == runner_dir_abs:
             loaded[1].pop("SessionCreate", None)
             _atomic_write(p, plistlib.dumps(loaded[1]), stat.S_IMODE(loaded[0].st_mode))
             stripped.append(str(p))
-    executed = [*auto_steps[:3], *([f"stripped SessionCreate from {', '.join(stripped)}"] if stripped else [])]
-    return {**base, "ok": True, "status": "configured", "token_minted": True, "env_written": True, "config_executed": True, "session_create_stripped": stripped, "executed_steps": executed, "steps": executed}
+    actual_sync_note = f", synced shared env ({', '.join(actual_sync_keys)}) from sibling {actual_sync_from}" if actual_sync_from else ""
+    env_step = f"set {RUNNER_PYTHON_ENV_KEY}={venv_python}, CODE_MOWER_RUNNER_LABELS={labels_csv}, and required service env vars (USER/LOGNAME/SHELL/LANG){actual_sync_note} in {env_file_abs} (mode 0600)"
+    executed = [*auto_steps[:2], env_step, *([f"stripped SessionCreate from {', '.join(stripped)}"] if stripped else [])]
+    return {**base, "ok": True, "status": "configured", "token_minted": True, "env_written": True, "synced_env_from": actual_sync_from, "synced_env_keys": actual_sync_keys, "config_executed": True, "session_create_stripped": stripped, "executed_steps": executed, "steps": executed}
 
 
 def render_runners_text(report: Mapping[str, Any]) -> str:
@@ -957,6 +1147,8 @@ def render_runners_text(report: Mapping[str, Any]) -> str:
         lines.extend([f"Status: {report['status']}", f"Shared venv: {report['venv_path']}", f"Version: {report.get('before_version') or 'unknown'} -> {report.get('after_version') or report.get('target')}", *([f"Affected runners: {', '.join(report['affected_runners'])}"] if report.get("affected_runners") else []), *(["Planned commands:", *(f"  {i}. {shlex.join(c)}" for i, c in enumerate(report["commands"], start=1))] if report.get("dry_run") and report.get("commands") else []), *([f"error: {report['error']}"] if report.get("error") else [])])
     elif action == "add":
         lines.extend([f"Status: {report['status']}", f"Repo: {report['repo']}  Runner: {report['name']}", f"Directory: {report['runner_dir']}  Venv: {report['venv_path']}"])
+        if report.get("synced_env_from") and report.get("synced_env_keys"):
+            lines.append(f"Synced env keys from {report['synced_env_from']}: {', '.join(report['synced_env_keys'])}")
         if report.get("executed_steps"):
             lines.extend(["Executed:", *(f"  {i}. {s}" for i, s in enumerate(report["executed_steps"], start=1))])
         elif report.get("steps"):
