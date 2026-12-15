@@ -1510,11 +1510,9 @@ def _evaluate_metadata_gate_core(
             slug_l = str(app_slug or "").strip().lower()
             is_verified_hk_passing = False
             is_verified_non_hk = False
-            is_hk_name = _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None
-            if slug_l == "github-actions" and (is_hk_name or (run_id is not None and run_id in snapshot.verified_housekeeping_passing_workflows)):
+            if slug_l == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None:
                 if run_id is not None and run_id in snapshot.verified_housekeeping_passing_workflows:
-                    expected_hk_suite = snapshot.verified_housekeeping_passing_workflows[run_id]
-                    is_verified_hk_passing = is_hk_name or expected_hk_suite is None or run_suite_id is None or run_suite_id == expected_hk_suite
+                    is_verified_hk_passing = True
                 elif run_id is not None and run_id in snapshot.verified_non_housekeeping_workflows:
                     expected_non_hk_suite = snapshot.verified_non_housekeeping_workflows[run_id]
                     is_verified_non_hk = (
@@ -2423,6 +2421,7 @@ class Reconciler:
                             owner_logins=peer_snapshot.owner_logins,
                             override_label=self._gate_override_label,
                             pr_author=peer_snapshot.author,
+                            repo=peer_snapshot.repo,
                         )
                 except _FATAL_AUTH_ERRORS:
                     raise
