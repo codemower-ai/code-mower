@@ -2112,6 +2112,7 @@ class Reconciler:
         self._pr_poll_freshness: OrderedDict[str, tuple[str, str, str, float]] = OrderedDict()
         self._pr_ops_last_heads: OrderedDict[str, str] = OrderedDict(self._checkpoint.pr_heads)
         self._pr_ops_last_bases: OrderedDict[str, str] = OrderedDict()
+        self._pr_ops_base_floors: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._repo_poll_cursor = 0
         self._clock = clock if clock is not None else time.time
         self._fetch_files_metadata = fetch_files_metadata
@@ -3178,16 +3179,24 @@ class Reconciler:
         if not pr_ops_lib.lineage_identity(repo_cfg).enabled:
             return ()
         declared, commits = pr_payload.get("commits"), self._client.list_pull_commits(slug, pr_number)
-        if not (type(declared) is int and 0 <= declared <= 250 and len(commits) == declared and all(isinstance(c, Mapping) and isinstance(c.get("commit"), Mapping) for c in commits) and (declared == 0 or str(commits[-1].get("sha") or "").strip().lower() == head_sha)):
+        if not (type(declared) is int and 0 <= declared <= 250 and len(commits) == declared and all(isinstance(c, Mapping) and isinstance(c.get("commit"), Mapping) and isinstance(c["commit"].get("message"), str) for c in commits) and (declared == 0 or str(commits[-1].get("sha") or "").strip().lower() == head_sha)):
             raise GitHubAPIError("GET", f"/repos/{slug}/pulls/{pr_number}/commits", 502, "incomplete or drifted pull commit history")
-        return tuple(str(c["commit"].get("message") or "") for c in commits)
+        return tuple(c["commit"]["message"] for c in commits)
 
     def _filter_stale_audits_after_base_change(
         self, slug: str, pr_number: int, snapshot: PullRequestSnapshot, *, events: Sequence[Mapping[str, Any]] | None = None, base_changed: bool = False
     ) -> PullRequestSnapshot:
-        if not (self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators) or (not base_changed and not extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)):
+        if not (self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators):
+            return snapshot
+        pr_key = f"{slug}#{pr_number}"
+        with self._checkpoint_lock:
+            fl_entry = self._pr_ops_base_floors.get(pr_key)
+        floor_at = fl_entry[1] if (fl_entry is not None and fl_entry[0] == snapshot.head_sha) else ""
+        if not base_changed and not floor_at and not extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators):
             return snapshot
         bc_at = policy_parity.latest_base_change_timestamp(self._client.list_issue_timeline(slug, pr_number) if events is None else events)
+        if bc_at != "__unknown__" and floor_at and (not bc_at or policy_parity._after_base_change({"created_at": floor_at}, bc_at)):
+            bc_at = floor_at
         drop_all = bc_at == "__unknown__" or (base_changed and not bc_at)
         if not drop_all and not bc_at:
             return snapshot
@@ -3244,6 +3253,16 @@ class Reconciler:
         oc = repo_cfg.get("owner_surface") if isinstance(repo_cfg.get("owner_surface"), Mapping) else {}
         hold_lows = {(str(oc.get("needs_owner_label") or "").strip() or "needs-owner").lower(), (str(oc.get("owner_decision_label") or "").strip() or "owner-decision").lower()}
         events: Sequence[Mapping[str, Any]] | None = self._client.list_issue_timeline(slug, pr_number) if (stale_trigger and any(lbl.lower() in hold_lows for lbl in current_labels)) else None
+        if eff_base_changed:
+            events = self._client.list_issue_timeline(slug, pr_number) if events is None else events
+            tl_bc = policy_parity.latest_base_change_timestamp(events)
+            with self._checkpoint_lock:
+                prev_fl = self._pr_ops_base_floors.get(pr_key)
+                fl_val = tl_bc if (tl_bc and tl_bc != "__unknown__" and (prev_fl is None or prev_fl[1] != tl_bc)) else _utc_iso(self._clock())
+                self._pr_ops_base_floors[pr_key] = (head_sha, fl_val)
+                self._pr_ops_base_floors.move_to_end(pr_key)
+                while len(self._pr_ops_base_floors) > self._max_checkpoint_pr_entries:
+                    self._pr_ops_base_floors.popitem(last=False)
         effective_snapshot = self._filter_stale_audits_after_base_change(slug, pr_number, snapshot, events=events, base_changed=eff_base_changed)
         fresh_verdicts = ({ln: val.upper() for ln, val in extract_exact_head_audit_verdicts(effective_snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators).items() if val in {"pass", "blocked"}} if not eff_base_changed else {}) if (self._client.actions_read_enabled or self._trusted_audit_app_slugs or self._trusted_audit_creators) else None
         plan = reconcile_cloud_gate_pr_ops(**common, pr_state="open", is_fork=is_fork, head_repo=head_repo_name, commit_messages=commit_messages, comments=snapshot.comments, events=events, decision_authorities=snapshot.decision_authorities, previous_head_sha=prev_sha, previous_base_ref=prev_base, base_ref_changed=eff_base_changed, changed_label=str(label_name or "").strip(), fresh_verdicts=fresh_verdicts)
@@ -3756,6 +3775,7 @@ class Reconciler:
             self._checkpoint.last_verdicts.pop(pr_key, None)
             self._pr_ops_last_heads.pop(pr_key, None)
             self._pr_ops_last_bases.pop(pr_key, None)
+            self._pr_ops_base_floors.pop(pr_key, None)
             self._pr_poll_freshness.pop(pr_key, None)
 
     def recommended_poll_interval_seconds(self, base_interval_seconds: int = 120) -> int:

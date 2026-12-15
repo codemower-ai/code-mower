@@ -138,26 +138,28 @@ class PrOpsWiringTests(unittest.TestCase):
         rec.reconcile_pr("acme/widget", 10, source="poll")
         self.assertIn("codex-audit-done", labels(10))
         srv.prs[("acme/widget", 10)]["base"]["ref"] = "release/v2"
-        srv.timeline[("acme/widget", 10)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T11:00:00Z"}]
         edit_body = json.dumps({"action": "edited", "changes": {"base": {"ref": {"from": "main"}}}, "pull_request": {"number": 10, "head": {"sha": SHA_B}}, "repository": {"id": 101, "full_name": "acme/widget"}}).encode("utf-8")
         self.assertEqual(rec.handle_webhook({"X-GitHub-Delivery": "deliv-edit-1", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(edit_body, WEBHOOK_SECRET)}, edit_body).status, "dispatched")
         after_bc = rec.reconcile_pr("acme/widget", 10, source="poll")
         self.assertEqual((labels(10), after_bc.verdict.state, "ci_failed" in after_bc.verdict.reasons), ({"bug", "builder:antigravity", "needs-codex-audit", "needs-claude-audit"}, "failure", True))
-        srv.prs[("acme/widget", 10)]["labels"].extend([{"name": "gate:override"}, {"name": "codex-audit-done"}])
+        srv.prs[("acme/widget", 10)]["labels"].append({"name": "codex-audit-done"})
         srv.prs[("acme/widget", 10)]["head"]["sha"] = SHA_C
         srv.commits[("acme/widget", 10)] = [{"sha": SHA_C, "commit": {"message": "feat: c\n\nCODE_MOWER_BUILDER:antigravity"}}]
         rec.reconcile_pr("acme/widget", 10, event_action="labeled", label_name="bug")
         rec.poll_once(force=True)
-        self.assertEqual(labels(10), {"bug", "gate:override", "builder:antigravity", "needs-codex-audit", "needs-claude-audit"})
-        srv.commits[("acme/widget", 10)] = [{"sha": SHA_A, "commit": {"message": "stale\n\nCODE_MOWER_BUILDER:antigravity"}}]
+        self.assertEqual(labels(10), {"bug", "builder:antigravity", "needs-codex-audit", "needs-claude-audit"})
+        srv.commits[("acme/widget", 10)] = [{"sha": SHA_C, "commit": {}}]
         self.assertEqual(rec.reconcile_pr("acme/widget", 10, source="poll").status, "error")
         srv.prs[("acme/widget", 10)]["commits"] = 2
         srv.commits[("acme/widget", 10)] = [{"sha": SHA_B, "commit": {"message": "a\n\nCODE_MOWER_BUILDER:codex"}}, {"sha": SHA_C, "commit": {"message": "b\n\nCODE_MOWER_BUILDER:claude"}}]
-        self.assertEqual((rec.reconcile_pr("acme/widget", 10, event_action="labeled", label_name="bug").verdict.state, rec.reconcile_pr("acme/widget", 10, source="poll").verdict.state), ("failure", "failure"))
+        res_skip_c, res_poll_c = rec.reconcile_pr("acme/widget", 10, event_action="labeled", label_name="bug"), rec.reconcile_pr("acme/widget", 10, source="poll")
+        self.assertEqual((res_skip_c.verdict.state, res_poll_c.verdict.state, "pr_ops_lineage_conflict" in res_skip_c.verdict.reasons), ("failure", "failure", True))
         srv.set_pr("acme/widget", 11, head_sha=SHA_C, labels=("builder:antigravity",), head_ref="antigravity/peer", commits=1)
         srv.commits[("acme/widget", 11)] = [{"sha": SHA_C, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
         srv.statuses[("acme/widget", SHA_C)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}}]
-        self.assertEqual(rec.reconcile_pr("acme/widget", 11, source="poll").verdict.state, "failure")
+        peer_res = rec.reconcile_pr("acme/widget", 11, source="poll")
+        self.assertEqual((peer_res.verdict.state, "pr_ops_lineage_conflict" in peer_res.verdict.reasons), ("failure", True))
+        srv.prs[("acme/widget", 10)]["labels"].append({"name": "gate:override"})
         srv.prs[("acme/widget", 10)]["state"] = "closed"
         srv.fail_next = ("DELETE", "/labels/", 502)
         self.assertEqual((rec.reconcile_pr("acme/widget", 10, event_action="closed").status, rec.reconcile_pr("acme/widget", 10, event_action="closed").status, labels(10)), ("error", "pr_closed", {"bug", "gate:override", "builder:antigravity"}))
