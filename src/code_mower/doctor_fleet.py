@@ -40,7 +40,8 @@ CREDENTIAL_SECRET_NAMES = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "D
 _THIN_USES_PATH_RE = re.compile(r"^codemower-ai/code-mower/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml\Z", re.IGNORECASE)
 _IMMUTABLE_RUNTIME_REF_RE = re.compile(r"^(?:[0-9a-f]{40}|v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\Z")
 _GHA_EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
-_GHA_SECRET_REF_RE = re.compile(r"\bsecrets(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\])", re.IGNORECASE)
+_GHA_NONEMPTY_EXPR_RE = re.compile(r"\$\{\{\s*\S.*?\}\}", re.DOTALL)
+_GHA_SECRET_REF_RE = re.compile(r"\bsecrets(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[\s*'([A-Za-z_][A-Za-z0-9_]*)'\s*\])", re.IGNORECASE)
 DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_API_PAGES, MAX_COMPARE_CHECKS, MAX_WORKFLOW_FILES = 5.0, 60.0, 128 * 1024, 512 * 1024, 512 * 1024, 5, 20, 25
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
 STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json", "src/lib/release-facts.generated.js")
@@ -472,15 +473,25 @@ def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *,
         rem = [*([f"Run `code-mower doctor --repo {repo} --fix-branch-protection` to repair `{DEFAULT_GATE_STATUS_CONTEXT}` binding."] if classic_15368 else []), *([f"Update the active branch ruleset on `{repo}@{default_branch}` to unbind `{DEFAULT_GATE_STATUS_CONTEXT}` from GitHub Actions."] if ruleset_15368 else []), *([f"Manually disable `allow_force_pushes` on `{repo}@{default_branch}` in GitHub branch protection settings."] if (force_push and not partial) else [])]
         return DoctorCheck(cname, STATUS_FAIL, f"{default_branch} branch protection issue(s): {', '.join(issues)}", detail=detail, remediation=" ".join(rem))
     return DoctorCheck(cname, STATUS_PASS, f"{default_branch} branch protection OK", detail=detail)
+def _extract_expr_secret_refs(expr: str) -> set[str]:
+    out, i, n = [], 0, len(expr)
+    while i < n:
+        if expr[i] != "'": out.append(expr[i]); i += 1; continue  # noqa: E701, E702
+        is_idx, j = bool(re.search(r"\bsecrets\s*\[\s*\Z", "".join(out), re.IGNORECASE)), i + 1
+        while j < n:
+            if expr[j] == "'":
+                if j + 1 < n and expr[j + 1] == "'": j += 2; continue  # noqa: E701, E702
+                break
+            j += 1
+        if j >= n: return set()  # noqa: E701
+        out.append(expr[i : j + 1] if is_idx else "''"); i = j + 1  # noqa: E702
+    return {name for m in _GHA_SECRET_REF_RE.finditer("".join(out)) if (name := (m.group(1) or m.group(2)).upper()) in CREDENTIAL_SECRET_NAMES}
 def _extract_workflow_secret_refs(node: Any) -> set[str]:
     refs, seen, stack = set(), set(), [node]
     while stack:
         cur = stack.pop()
         if isinstance(cur, str):
-            for expr in _GHA_EXPR_RE.findall(cur):
-                for m in _GHA_SECRET_REF_RE.finditer(expr):
-                    if (name := (m.group(1) or m.group(2)).upper()) in CREDENTIAL_SECRET_NAMES:
-                        refs.add(name)
+            for expr in _GHA_EXPR_RE.findall(cur): refs.update(_extract_expr_secret_refs(expr))  # noqa: E701
         elif isinstance(cur, (Mapping, list)):
             if (oid := id(cur)) in seen: continue  # noqa: E701
             seen.add(oid)
@@ -494,6 +505,8 @@ def _extract_workflow_secret_refs(node: Any) -> set[str]:
 def _extract_workflow_cred_reqs(path: str, parsed_wf: Any) -> dict[str, tuple[bool, bool]]:
     reqs: dict[str, tuple[bool, bool]] = {}
     if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
+        if (top_refs := _extract_workflow_secret_refs({k: v for k, v in parsed_wf.items() if k != "jobs"})):
+            reqs[path] = ("CODE_MOWER_APP_ID" in top_refs and "CODE_MOWER_APP_PRIVATE_KEY" in top_refs, "DISPATCH_TOKEN" in top_refs)
         for jn, jv in jobs.items():
             if (j_refs := _extract_workflow_secret_refs(jv)):
                 reqs[f"{path}:{jn}"] = ("CODE_MOWER_APP_ID" in j_refs and "CODE_MOWER_APP_PRIVATE_KEY" in j_refs, "DISPATCH_TOKEN" in j_refs)
@@ -701,9 +714,15 @@ def _plan_thin_workflow_upgrade(path: str, text: str, target_ref: str) -> dict[s
     for start, end, repl in sorted([uses_span, rr_span], key=lambda item: item[0], reverse=True): updated = updated[:start] + repl + updated[end:]  # noqa: E701
     if sec_node is not None and not isinstance(sec_node, yaml.MappingNode) and not (isinstance(sec_node, yaml.ScalarNode) and sec_node.value.strip().lower() == "inherit"):
         return {"path": path, "state": "unsupported", "reason": "unexpected secrets value in thin-caller job"}
-    req_inputs = {k.value: (v.value if isinstance(v, yaml.ScalarNode) else None) for k, v in with_node.value if isinstance(k, yaml.ScalarNode)} if isinstance(with_node, yaml.MappingNode) else {}
+    def _typed_scalar(n: yaml.Node) -> Any:
+        if not isinstance(n, yaml.ScalarNode): return None  # noqa: E701
+        if n.style in ("'", '"', "|", ">"): return n.value  # noqa: E701
+        try: val = yaml.safe_load(n.value)  # noqa: E701
+        except (yaml.YAMLError, ValueError, TypeError, RecursionError): return None  # noqa: E701
+        return val if isinstance(val, (bool, int, float, str)) else None
+    req_inputs = {k.value: _typed_scalar(v) for k, v in with_node.value if isinstance(k, yaml.ScalarNode)} if isinstance(with_node, yaml.MappingNode) else {}
     secrets_inherit = isinstance(sec_node, yaml.ScalarNode) and sec_node.value.strip().lower() == "inherit"
-    req_secrets = frozenset(k.value for k, _ in sec_node.value if isinstance(k, yaml.ScalarNode)) if isinstance(sec_node, yaml.MappingNode) else frozenset()
+    req_secrets = {k.value: (v.value.strip() if isinstance(v, yaml.ScalarNode) else "") for k, v in sec_node.value if isinstance(k, yaml.ScalarNode)} if isinstance(sec_node, yaml.MappingNode) else {}
     if updated == text: return {"path": path, "state": "up_to_date", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel}  # noqa: E701
     try:
         vjob, _ = _mapping_unique_value(_mapping_unique_value(yaml.compose(updated, Loader=yaml.BaseLoader), "jobs")[0], job_name)
@@ -711,14 +730,13 @@ def _plan_thin_workflow_upgrade(path: str, text: str, target_ref: str) -> dict[s
         ok = isinstance(vuses, yaml.ScalarNode) and vuses.value == f"{u_path}@{target_ref}" and isinstance(vrr, yaml.ScalarNode) and vrr.value == target_ref
     except (yaml.YAMLError, ValueError, TypeError, RecursionError): ok = False  # noqa: E701
     return {"path": path, "state": "needs_upgrade", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel, "req_inputs": req_inputs, "req_secrets": req_secrets, "secrets_inherit": secrets_inherit, "updated_text": updated} if ok else {"path": path, "state": "unsupported", "reason": "post-rewrite YAML verification failed"}
-def _input_value_compatible(val: str | None, expected_type: str) -> bool:
-    if val is None or "${{" in val or expected_type in {"", "string"}: return True  # noqa: E701
-    if expected_type == "boolean": return val.strip().lower() in {"true", "false"}  # noqa: E701
-    if expected_type == "number":
-        try: return math.isfinite(float(val.strip()))  # noqa: E701
-        except ValueError: return False  # noqa: E701
-    return True
-def _verify_upstream_reusables(upstream_gh: GhApiFn, target_ref: str, caller_contracts: Sequence[tuple[str, str, str, Mapping[str, str | None], frozenset[str], bool]], *, timeout: float) -> None:
+def _input_value_compatible(val: Any, expected_type: str) -> bool:
+    if val is None or not isinstance(val, (bool, int, float, str)): return False  # noqa: E701
+    if isinstance(val, str) and _GHA_NONEMPTY_EXPR_RE.search(val): return True  # noqa: E701
+    if expected_type == "boolean": return isinstance(val, bool)  # noqa: E701
+    if expected_type == "number": return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)  # noqa: E701
+    return expected_type in {"", "string"}
+def _verify_upstream_reusables(upstream_gh: GhApiFn, target_ref: str, caller_contracts: Sequence[tuple[str, str, str, Mapping[str, Any], Mapping[str, str], bool]], *, timeout: float) -> None:
     c_obj, _, c_err = upstream_gh(f"repos/{UPSTREAM_REPO}/commits/{target_ref}" if _SHA40_RE.fullmatch(target_ref) else f"repos/{UPSTREAM_REPO}/commits/refs/tags/{url_parse.quote(target_ref, safe='')}", timeout=timeout)
     c_sha = str(c_obj.get("sha") or "") if (c_err is None and isinstance(c_obj, Mapping)) else ""
     if c_err is not None or not _SHA40_RE.fullmatch(c_sha) or (_SHA40_RE.fullmatch(target_ref) and c_sha.lower() != target_ref.lower()): raise ValueError(f"cannot verify target ref {target_ref!r} on {UPSTREAM_REPO}: {c_err or 'invalid commit response'}")  # noqa: E701
@@ -736,11 +754,12 @@ def _verify_upstream_reusables(upstream_gh: GhApiFn, target_ref: str, caller_con
         req_in = {k for k, v in in_map.items() if isinstance(v, Mapping) and str(v.get("required") or "").strip().lower() == "true" and "default" not in v}
         req_sec = {k for k, v in sec_map.items() if isinstance(v, Mapping) and str(v.get("required") or "").strip().lower() == "true"}
         schemas[wf_rel] = (in_types, req_in, set(sec_map), req_sec)
-    for repo, wf_path, wf_rel, passed_in_map, passed_sec, inherit_sec in caller_contracts:
+    for repo, wf_path, wf_rel, passed_in_map, passed_sec_map, inherit_sec in caller_contracts:
         in_types, req_in, avail_sec, req_sec = schemas[wf_rel]
         passed_in = set(passed_in_map)
         bad_types = sorted(k for k, v in passed_in_map.items() if k in in_types and not _input_value_compatible(v, in_types[k]))
-        issues = [*(f"input:{k}" for k in sorted(passed_in - set(in_types))), *(f"missing_input:{k}" for k in sorted(req_in - passed_in)), *(f"input_type:{k}" for k in bad_types), *([] if inherit_sec else [*(f"secret:{k}" for k in sorted(passed_sec - avail_sec)), *(f"missing_secret:{k}" for k in sorted(req_sec - passed_sec))])]
+        sec_issues = [f"unverifiable_required_secret:{k}" for k in sorted(req_sec)] if inherit_sec else [*(f"secret:{k}" for k in sorted(set(passed_sec_map) - avail_sec)), *(f"missing_secret:{k}" for k in sorted(k for k in req_sec if not passed_sec_map.get(k)))]
+        issues = [*(f"input:{k}" for k in sorted(passed_in - set(in_types))), *(f"missing_input:{k}" for k in sorted(req_in - passed_in)), *(f"input_type:{k}" for k in bad_types), *sec_issues]
         if issues:
             raise ValueError(f"upstream {wf_rel}@{target_ref} incompatible with {repo}:{wf_path} ({', '.join(issues)})")
 def _apply_repo_thin_upgrade(repo: str, default_branch: str, base_sha: str, target_ref: str, builder: str, updates: Sequence[tuple[str, str]], *, timeout: float, gh_api: GhApiFn) -> dict[str, Any]:
