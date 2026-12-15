@@ -607,6 +607,7 @@ class GitHubDoctorCheckTests(unittest.TestCase):
         )
 
     def test_branch_protection_accepts_any_source_gate_status_binding(self) -> None:
+        self.enterContext(mock.patch("code_mower.doctor_checks.github_branch._github_api_list", return_value=([], {})))
         with mock.patch(
             "code_mower.doctor_checks.github_branch._github_api_json",
             return_value=(

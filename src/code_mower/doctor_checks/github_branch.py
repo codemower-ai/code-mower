@@ -37,19 +37,18 @@ def _recent_pr_heads(*, gh_path: str, slug: str, default_branch: str, http_timeo
     return heads, pulls_detail
 
 
-def _wf_unconditional_on_pr(content: str, default_branch: str) -> bool:
+def _wf_unconditional_jobs(content: str, default_branch: str) -> frozenset[str] | None:
     try:
         try: import yaml; doc = yaml.safe_load(content)  # type: ignore[import-untyped]  # noqa: E401,E701,E702
         except ImportError: doc = load_config_text(content)  # noqa: E701
-    except Exception: return False  # noqa: E701
-    if not isinstance(doc, Mapping): return False  # noqa: E701
+    except Exception: return None  # noqa: E701
+    if not isinstance(doc, Mapping) or not isinstance(jobs := doc.get("jobs"), Mapping): return None  # noqa: E701
     on_val = doc.get("on") if "on" in doc else doc.get(True)
-    if on_val == "pull_request" or (isinstance(on_val, list) and "pull_request" in on_val): return True  # noqa: E701
-    if not (isinstance(on_val, Mapping) and "pull_request" in on_val): return False  # noqa: E701
-    if (pr := on_val["pull_request"]) is None: return True  # noqa: E701
-    if not isinstance(pr, Mapping) or set(pr) - {"branches", "types"}: return False  # noqa: E701
-    if "branches" in pr and not (isinstance(br := pr["branches"], list) and br and all(isinstance(b, str) and not b.startswith("!") for b in br) and any(b in {default_branch, "*", "**"} for b in br)): return False  # noqa: E701
-    return "types" not in pr or (isinstance(ty := pr["types"], list) and {"opened", "synchronize", "reopened"}.issubset({str(t) for t in ty}))
+    if on_val != "pull_request" and not (isinstance(on_val, list) and "pull_request" in on_val):
+        if not (isinstance(on_val, Mapping) and "pull_request" in on_val): return None  # noqa: E701
+        if (pr := on_val["pull_request"]) is not None and (not isinstance(pr, Mapping) or bool(set(pr) - {"branches", "types"}) or ("branches" in pr and not (isinstance(br := pr["branches"], list) and br and all(isinstance(b, str) and not b.startswith("!") for b in br) and any(b in {default_branch, "*", "**"} for b in br))) or ("types" in pr and not (isinstance(ty := pr["types"], list) and {"opened", "synchronize", "reopened"}.issubset({str(t) for t in ty})))): return None  # noqa: E701
+    exact = frozenset(base for jid, cfg in jobs.items() if isinstance(cfg, Mapping) and "if" not in cfg and "uses" not in cfg and "strategy" not in cfg and (base := str(cfg.get("name") or jid).strip()) and "${{" not in base)
+    return exact or None
 def discover_passing_ci_checks(*, gh_path: str, slug: str, default_branch: str, http_timeout: int, required_status_context: str = DEFAULT_GATE_STATUS_CONTEXT) -> tuple[list[str] | None, dict[str, Any]]:
     pr_heads, pr_detail = _recent_pr_heads(gh_path=gh_path, slug=slug, default_branch=default_branch, http_timeout=http_timeout, skip_fast_forward=True, require_number=True, merged_only=True)
     if pr_heads is None: return None, pr_detail  # noqa: E701
@@ -58,21 +57,21 @@ def discover_passing_ci_checks(*, gh_path: str, slug: str, default_branch: str, 
     if wfs_doc is None or not isinstance(wfs := wfs_doc.get("workflows"), list): return None, wfs_detail  # noqa: E701
     if isinstance(wt := wfs_doc.get("total_count"), int) and not isinstance(wt, bool) and wt > len(wfs): return None, {**wfs_detail, "truncated": True}  # noqa: E701
     active_wf_paths = {w["id"]: str(w.get("path") or "") for w in wfs if isinstance(w, Mapping) and w.get("state") == "active" and isinstance(w.get("id"), int) and not isinstance(w.get("id"), bool) and str(w.get("path") or "").startswith(".github/workflows/")}
-    wf_ok_cache, qref, per_pr_passing, last_detail = {}, urllib.parse.quote(default_branch, safe=""), [], {}
+    wf_jobs_cache, qref, per_pr_passing, last_detail = {}, urllib.parse.quote(default_branch, safe=""), [], {}
     for sha, pr_num in pr_heads[:3]:
         wf_payload, last_detail = _github_api_json(gh_path, f"repos/{slug}/actions/runs?head_sha={sha}&event=pull_request&per_page=100", http_timeout=http_timeout)
         if wf_payload is None or not isinstance(wf_runs := wf_payload.get("workflow_runs"), list): return None, last_detail  # noqa: E701
         if isinstance(wf_tot := wf_payload.get("total_count"), int) and not isinstance(wf_tot, bool) and wf_tot > len(wf_runs): return None, {**last_detail, "truncated": True}  # noqa: E701
-        pr_suite_ids = set()
+        pr_suite_jobs: dict[int, frozenset[str]] = {}
         for r in wf_runs:
             if not (isinstance(r, Mapping) and r.get("event") == "pull_request" and (wid := r.get("workflow_id")) in active_wf_paths and isinstance(sid := r.get("check_suite_id"), int) and not isinstance(sid, bool)): continue  # noqa: E701
-            if wid not in wf_ok_cache:
+            if wid not in wf_jobs_cache:
                 doc, doc_d = _github_api_json(gh_path, f"repos/{slug}/contents/{urllib.parse.quote(active_wf_paths[wid], safe='/')}?ref={qref}", http_timeout=http_timeout)
                 if doc is None and doc_d.get("http_status") != 404: return None, doc_d  # noqa: E701
                 try: raw_yml = base64.b64decode(str(doc.get("content") or "")).decode("utf-8") if isinstance(doc, Mapping) and doc.get("encoding") == "base64" else ""  # noqa: E701
                 except Exception: raw_yml = ""  # noqa: E701
-                wf_ok_cache[wid] = bool(raw_yml) and _wf_unconditional_on_pr(raw_yml, default_branch)
-            if wf_ok_cache[wid]: pr_suite_ids.add(sid)  # noqa: E701
+                wf_jobs_cache[wid] = _wf_unconditional_jobs(raw_yml, default_branch) if raw_yml else None
+            if wf_jobs_cache[wid] is not None: pr_suite_jobs[sid] = wf_jobs_cache[wid]  # noqa: E701
         all_runs: list[Any] = []
         for page in range(1, MAX_CHECK_RUN_PAGES + 1):
             payload, last_detail = _github_api_json(gh_path, f"repos/{slug}/commits/{sha}/check-runs?per_page=100&page={page}", http_timeout=http_timeout)
@@ -83,7 +82,8 @@ def discover_passing_ci_checks(*, gh_path: str, slug: str, default_branch: str, 
         latest: dict[str, tuple[tuple[int, str], Mapping[str, Any]]] = {}
         for run in all_runs:
             if not isinstance(run, Mapping) or not isinstance(name := run.get("name"), str) or not name.strip() or is_code_mower_internal_check(name, required_status_context=required_status_context): continue  # noqa: E701
-            if (run["check_suite"].get("id") if isinstance(run.get("check_suite"), Mapping) else None) not in pr_suite_ids or not (isinstance(run_prs := run.get("pull_requests"), list) and any(isinstance(p, Mapping) and p.get("number") == pr_num for p in run_prs)): continue  # noqa: E701
+            sid = run["check_suite"].get("id") if isinstance(run.get("check_suite"), Mapping) else None
+            if sid not in pr_suite_jobs or name not in pr_suite_jobs[sid] or not (isinstance(run_prs := run.get("pull_requests"), list) and any(isinstance(p, Mapping) and p.get("number") == pr_num for p in run_prs)): continue  # noqa: E701
             rank = (rid if isinstance(rid := run.get("id"), int) and not isinstance(rid, bool) else 0, str(run.get("started_at") or run.get("completed_at") or ""))
             if name not in latest or rank >= latest[name][0]: latest[name] = (rank, run)  # noqa: E701
         if any(str(run.get("status") or "").lower() != "completed" for _r, run in latest.values()): return None, {**last_detail, "incomplete": True}  # noqa: E701
@@ -115,7 +115,7 @@ def _has_passing_gate_on_pr_head(*, gh_path: str, slug: str, default_branch: str
     if gate_publisher == "__unresolved__": return False, None, {"reason": "gate_publisher_unresolved"}  # noqa: E701
     heads, pulls_detail = _recent_pr_heads(gh_path=gh_path, slug=slug, default_branch=default_branch, http_timeout=http_timeout)
     if heads is None: return False, None, pulls_detail  # noqa: E701
-    ctx_cf, passing_sha, app_id_cache = required_status_context.strip().casefold(), None, {}
+    ctx_cf, passing_sha, all_writers, app_id_cache = required_status_context.strip().casefold(), None, set(), {}
     for idx, (sha, _pr_num) in enumerate(heads):
         matched, truncated = [], False
         for page in range(1, 4):
@@ -126,8 +126,8 @@ def _has_passing_gate_on_pr_head(*, gh_path: str, slug: str, default_branch: str
             if page == 3: truncated = True  # noqa: E701
         if truncated: return False, None, {"reason": "status_history_truncated", "conflict_sha": sha}  # noqa: E701
         if not matched: continue  # noqa: E701
-        creators = {str(i["creator"].get("login") or "").strip().lower() for i in matched if isinstance(i.get("creator"), Mapping) and i["creator"].get("login")}
-        if len(creators) > 1 or any(not _status_matches_gate_publisher(i, gh_path=gh_path, slug=slug, http_timeout=http_timeout, gate_app_id=gate_app_id, gate_publisher=gate_publisher, app_id_cache=app_id_cache) for i in matched): return False, None, {"reason": "conflicting_gate_writers", "conflict_sha": sha}  # noqa: E701
+        writers = {(str(i["creator"].get("login") or "").strip().lower() if isinstance(i.get("creator"), Mapping) else "") or (f"app:{aid}" if isinstance(aid := i.get("app_id"), int) and not isinstance(aid, bool) else "") for i in matched}
+        if "" in writers or len(all_writers := all_writers | writers) > 1 or any(not _status_matches_gate_publisher(i, gh_path=gh_path, slug=slug, http_timeout=http_timeout, gate_app_id=gate_app_id, gate_publisher=gate_publisher, app_id_cache=app_id_cache) for i in matched): return False, None, {"reason": "conflicting_gate_writers", "conflict_sha": sha}  # noqa: E701
         if idx == 0 and str(matched[0].get("state") or "").lower() == "success": passing_sha = sha  # noqa: E701
     return (True, passing_sha, None) if passing_sha else (False, None, None)
 def _stage1_protection_gaps(protection_payload: Mapping[str, Any], required_checks: Any, contexts: Sequence[str], required_status_context: str | None, bp_config: BranchProtectionConfig) -> list[str]:
@@ -219,10 +219,10 @@ def _apply_or_preview_required_status_checks_patch(*, gh_path: str, slug: str, d
     ok, verified_strict, verified_bindings = _verify_required_status_checks(verified_doc, patch_payload)
     if ok: return DoctorCheck("github.branch_protection", STATUS_PASS, f"{slug}@{default_branch} added {required_status_context} ({target_label}) to required status checks" if ensure_context else f"{slug}@{default_branch} updated {required_status_context} binding to {target_label}", detail={**base_detail, "fixed": True, "strict": verified_strict, "required_status_contexts": [str(b["context"]) for b in verified_bindings], "required_status_check_count": len(verified_bindings), "required_status_check_bindings": verified_bindings})  # noqa: E701
     return DoctorCheck("github.branch_protection", STATUS_FAIL, f"PATCH succeeded for {slug}@{default_branch} but resulting checks or strict setting did not verify", detail={**base_detail, "fix_attempted": True, "verified": False, "strict": verified_strict, "required_status_check_bindings": verified_bindings, "planned_patch": patch_payload}, remediation=f"Inspect `{patch_endpoint}` and verify `strict` and all required checks match the planned PATCH.")
-def _check_conflicting_ruleset(*, gh_path: str, slug: str, default_branch: str, encoded_branch: str, required_status_context: str, gate_app_id: int | None, patch_endpoint: str, http_timeout: int) -> DoctorCheck | None:
+def _check_conflicting_ruleset(*, gh_path: str, slug: str, default_branch: str, encoded_branch: str, required_status_context: str, gate_app_id: int | None, patch_endpoint: str, http_timeout: int, fix_branch_protection: bool = True) -> DoctorCheck | None:
     rs_list, rs_detail = _github_api_list(gh_path, f"repos/{slug}/rules/branches/{encoded_branch}", http_timeout=http_timeout)
-    if rs_list is None and rs_detail.get("http_status") != 404: return DoctorCheck("github.branch_protection", STATUS_FAIL, f"{slug}@{default_branch} aborted Stage 2 patch: could not inspect repository rulesets", detail={"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, "fix_aborted": True, "reason": "rulesets_unavailable", **rs_detail}, remediation="Verify token permissions to inspect repository rulesets before running Stage 2.")  # noqa: E701
-    if any(isinstance(r, Mapping) and r.get("type") == "required_status_checks" and isinstance(p := r.get("parameters"), Mapping) and any(isinstance(c, Mapping) and str(c.get("context") or "") == required_status_context and (c.get("integration_id") == GITHUB_ACTIONS_APP_ID or (gate_app_id is not None and c.get("integration_id") != gate_app_id) or (gate_app_id is None and c.get("integration_id") is not None)) for c in (p.get("required_status_checks") or [])) for r in (rs_list or ())): return DoctorCheck("github.branch_protection", STATUS_FAIL, f"{slug}@{default_branch} aborted Stage 2 patch: active repository ruleset has conflicting {required_status_context} binding", detail={"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, "fix_aborted": True, "reason": "conflicting_ruleset"}, remediation=f"Update the active branch ruleset on `{slug}@{default_branch}` to remove or rebind `{required_status_context}` before running Stage 2.")  # noqa: E701
+    if rs_list is None and rs_detail.get("http_status") != 404: return DoctorCheck("github.branch_protection", STATUS_FAIL if fix_branch_protection else STATUS_WARN, f"{slug}@{default_branch} could not inspect repository rulesets", detail={"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, **({"fix_aborted": True} if fix_branch_protection else {}), "reason": "rulesets_unavailable", **rs_detail}, remediation="Verify token permissions to inspect repository rulesets.")  # noqa: E701
+    if any(isinstance(r, Mapping) and r.get("type") == "required_status_checks" and isinstance(p := r.get("parameters"), Mapping) and any(isinstance(c, Mapping) and str(c.get("context") or "") == required_status_context and (c.get("integration_id") == GITHUB_ACTIONS_APP_ID or (gate_app_id is not None and c.get("integration_id") != gate_app_id) or (gate_app_id is None and c.get("integration_id") is not None)) for c in (p.get("required_status_checks") or [])) for r in (rs_list or ())): return DoctorCheck("github.branch_protection", STATUS_FAIL, f"{slug}@{default_branch} active repository ruleset has conflicting {required_status_context} binding", detail={"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, **({"fix_aborted": True} if fix_branch_protection else {}), "reason": "conflicting_ruleset"}, remediation=f"Update the active branch ruleset on `{slug}@{default_branch}` to remove or rebind `{required_status_context}`.")  # noqa: E701
     return None
 def _apply_or_preview_stage1_put(*, gh_path: str, slug: str, default_branch: str, protection_endpoint: str, required_status_context: str, gate_app_id: int | None, bp_config: BranchProtectionConfig, adoption: bool, dry_run: bool, http_timeout: int) -> DoctorCheck:
     base_detail: dict[str, Any] = {"repo": slug, "default_branch": default_branch, "put_endpoint": protection_endpoint, "bootstrap_stage": "ci", "required_status_context": required_status_context}
@@ -235,19 +235,15 @@ def _apply_or_preview_stage1_put(*, gh_path: str, slug: str, default_branch: str
         check_app_ids = discover_detail.get("discovered_check_bindings") if isinstance(discover_detail.get("discovered_check_bindings"), Mapping) else None
     else: stage1_contexts = [c for c in bp_config.required_checks if str(c).strip().casefold() != required_status_context.strip().casefold()]  # noqa: E701
     put_payload, fix_flag = build_stage1_branch_protection_put(bp_config=bp_config, check_contexts=stage1_contexts, required_status_context=required_status_context, target_app_id=gate_app_id, check_app_ids=check_app_ids), "--fix-branch-protection --branch-protection-stage ci"
-    if dry_run:
-        st = STATUS_WARN if adoption else STATUS_FAIL
-        return DoctorCheck("github.branch_protection", st, f"dry-run: would PUT {protection_endpoint} (stage=ci): {json.dumps(put_payload, sort_keys=True)}", detail={**base_detail, "dry_run": True, "owner_action": st == STATUS_WARN, "owner_action_kind": "branch_protection_bootstrap", "discovered_checks": stage1_contexts, "planned_put": put_payload}, remediation=f"Rerun with `{fix_flag}` without `--dry-run` to apply PUT `{protection_endpoint}`.")
-    recheck_payload, recheck_detail = _github_api_json(gh_path, protection_endpoint, http_timeout=http_timeout)
-    recheck_rules, recheck_rules_d = _github_api_list(gh_path, f"repos/{slug}/rules/branches/{urllib.parse.quote(default_branch, safe='')}", http_timeout=http_timeout)
+    if dry_run: return DoctorCheck("github.branch_protection", st := STATUS_WARN if adoption else STATUS_FAIL, f"dry-run: would PUT {protection_endpoint} (stage=ci): {json.dumps(put_payload, sort_keys=True)}", detail={**base_detail, "dry_run": True, "owner_action": st == STATUS_WARN, "owner_action_kind": "branch_protection_bootstrap", "discovered_checks": stage1_contexts, "planned_put": put_payload}, remediation=f"Rerun with `{fix_flag}` without `--dry-run` to apply PUT `{protection_endpoint}`.")  # noqa: E701
+    (recheck_payload, recheck_detail), (recheck_rules, recheck_rules_d) = _github_api_json(gh_path, protection_endpoint, http_timeout=http_timeout), _github_api_list(gh_path, f"repos/{slug}/rules/branches/{urllib.parse.quote(default_branch, safe='')}", http_timeout=http_timeout)
     if recheck_payload is not None or recheck_detail.get("http_status") != 404 or (recheck_rules is None and recheck_rules_d.get("http_status") != 404) or any(isinstance(r, Mapping) for r in (recheck_rules or ())): return DoctorCheck("github.branch_protection", STATUS_FAIL, f"{slug}@{default_branch} aborted Stage 1 bootstrap: branch protection state changed during discovery", detail={**base_detail, "fix_aborted": True, "reason": "protection_state_changed", **recheck_detail}, remediation="Re-run `code-mower doctor --fix-branch-protection --dry-run` to inspect current branch protection.")  # noqa: E701
     put_resp, put_detail = _github_api_put_json(gh_path, protection_endpoint, payload=put_payload, http_timeout=http_timeout)
     if put_resp is None: return DoctorCheck("github.branch_protection", STATUS_FAIL, f"failed to bootstrap Stage 1 branch protection for {slug}@{default_branch}", detail={**base_detail, "fix_attempted": True, "fix_error": put_detail, "planned_put": put_payload}, remediation=f"Ensure `gh auth` has admin permission, then rerun `{fix_flag}`.")  # noqa: E701
     verified_doc: Mapping[str, Any] = put_resp if (isinstance(put_resp.get("required_status_checks"), Mapping) and isinstance(put_resp.get("allow_force_pushes"), Mapping)) else (ref if isinstance(ref := _github_api_json(gh_path, protection_endpoint, http_timeout=http_timeout)[0], Mapping) else put_resp)
     rsc_ok, verified_strict, verified_bindings = _verify_required_status_checks(vrsc, put_payload["required_status_checks"]) if isinstance(vrsc := verified_doc.get("required_status_checks"), Mapping) else (False, None, [])
     afp, adl, pr_reviews = verified_doc.get("allow_force_pushes"), verified_doc.get("allow_deletions"), verified_doc.get("required_pull_request_reviews")
-    pr_ok = (isinstance(pr_reviews, Mapping) and pr_reviews.get("required_approving_review_count") == bp_config.required_approvals) if bp_config.require_pr else (pr_reviews is None)
-    if rsc_ok and isinstance(afp, Mapping) and afp.get("enabled") is False and isinstance(adl, Mapping) and adl.get("enabled") is False and pr_ok:
+    if rsc_ok and isinstance(afp, Mapping) and afp.get("enabled") is False and isinstance(adl, Mapping) and adl.get("enabled") is False and ((isinstance(pr_reviews, Mapping) and pr_reviews.get("required_approving_review_count") == bp_config.required_approvals) if bp_config.require_pr else (pr_reviews is None)):
         gate_req = bool(required_status_context) and any(str(b["context"]) == required_status_context for b in verified_bindings)
         return DoctorCheck("github.branch_protection", STATUS_PASS if (not required_status_context or gate_req) else STATUS_WARN, f"{slug}@{default_branch} bootstrapped Stage 1 branch protection ({len(verified_bindings)} CI check(s); rerun Stage 2 after {required_status_context} passes on a PR)", detail={**base_detail, "fixed": True, "strict": verified_strict, "discovered_checks": stage1_contexts, "promotion_todo": adoption and bool(required_status_context) and not gate_req, "required_status_contexts": [str(b["context"]) for b in verified_bindings], "required_status_check_count": len(verified_bindings), "required_status_check_bindings": verified_bindings})
     return DoctorCheck("github.branch_protection", STATUS_FAIL, f"PUT succeeded for {slug}@{default_branch} but resulting branch protection did not verify", detail={**base_detail, "fix_attempted": True, "verified": False, "strict": verified_strict, "required_status_check_bindings": verified_bindings, "planned_put": put_payload}, remediation=f"Inspect `{protection_endpoint}` and verify required checks, PR reviews, force pushes, and deletions match the planned PUT.")
@@ -303,12 +299,9 @@ def check_branch_protection(
             if active_rules := [r for r in (rules or ()) if isinstance(r, Mapping)]:
                 rsc_params = [r["parameters"] for r in active_rules if r.get("type") == "required_status_checks" and isinstance(r.get("parameters"), Mapping)]
                 rs_checks = [c for p in rsc_params for c in (p.get("required_status_checks") or []) if isinstance(c, Mapping) and c.get("context")]
-                rs_ctxs = list(dict.fromkeys(str(c["context"]) for c in rs_checks))
-                rs_bad_gate = bool(required_status_context) and any(str(c["context"]) == required_status_context and (c.get("integration_id") == GITHUB_ACTIONS_APP_ID or (gate_app_id is not None and c.get("integration_id") != gate_app_id) or (gate_app_id is None and c.get("integration_id") is not None)) for c in rs_checks)
-                rs_ci = [c for c in rs_ctxs if not is_code_mower_internal_check(c, required_status_context=required_status_context or DEFAULT_GATE_STATUS_CONTEXT)]
-                rs_gaps = [*([ "non_fast_forward rule is missing"] if not any(r.get("type") == "non_fast_forward" for r in active_rules) else []), *(["deletion rule is missing"] if not any(r.get("type") == "deletion" for r in active_rules) else []), *(["pull_request rule does not satisfy policy"] if bp_config.require_pr and not any(r.get("type") == "pull_request" and isinstance(p := r.get("parameters"), Mapping) and int(p.get("required_approving_review_count") or 0) >= bp_config.required_approvals for r in active_rules) else []), *(["required_status_checks rule is missing"] if not rsc_params else []), *(["strict_required_status_checks_policy is not enabled"] if bp_config.strict and not any(p.get("strict_required_status_checks_policy") is True for p in rsc_params) else []), *(["no CI status checks are required"] if bp_config.required_checks == "auto" and not rs_ci else []), *([f"missing configured check(s): {', '.join(m)}"] if isinstance(bp_config.required_checks, tuple) and (m := [c for c in bp_config.required_checks if c not in rs_ctxs]) else []), *([f"{required_status_context} is not required by ruleset"] if bp_config.require_gate == "gate" and required_status_context and required_status_context not in rs_ctxs else [])] if bp_config.enabled else []
-                st = STATUS_FAIL if (fix_branch_protection or rs_bad_gate or rs_gaps) else (STATUS_PASS if (not required_status_context or required_status_context in rs_ctxs) else STATUS_WARN)
-                return DoctorCheck("github.branch_protection", st, f"{slug}@{default_branch} repository ruleset issue(s): {'; '.join([*([f'{required_status_context} has invalid publisher binding'] if rs_bad_gate else []), *rs_gaps])}" if (rs_bad_gate or rs_gaps) else f"{slug}@{default_branch} is protected by repository rulesets", detail={"repo": slug, "default_branch": default_branch, "protection_source": "ruleset", "active_rule_count": len(active_rules), **({"fix_aborted": True, "reason": "ruleset_protected"} if fix_branch_protection else {}), **({"stage1_gaps": rs_gaps} if rs_gaps else {}), **({"github_app_deadlock": True} if rs_bad_gate else {})}, remediation=f"Manage `{slug}@{default_branch}` protection via its active repository ruleset instead of layering classic branch protection.")
+                rs_ctxs, rs_bad_gate = list(dict.fromkeys(str(c["context"]) for c in rs_checks)), bool(required_status_context) and any(str(c["context"]) == required_status_context and (c.get("integration_id") == GITHUB_ACTIONS_APP_ID or (gate_app_id is not None and c.get("integration_id") != gate_app_id) or (gate_app_id is None and c.get("integration_id") is not None)) for c in rs_checks)
+                rs_gaps = [*([ "non_fast_forward rule is missing"] if not any(r.get("type") == "non_fast_forward" for r in active_rules) else []), *(["deletion rule is missing"] if not any(r.get("type") == "deletion" for r in active_rules) else []), *(["pull_request rule does not satisfy policy"] if bp_config.require_pr and not any(r.get("type") == "pull_request" and isinstance(p := r.get("parameters"), Mapping) and int(p.get("required_approving_review_count") or 0) >= bp_config.required_approvals for r in active_rules) else []), *(["required_status_checks rule is missing"] if not rsc_params else []), *(["strict_required_status_checks_policy is not enabled"] if bp_config.strict and not any(p.get("strict_required_status_checks_policy") is True for p in rsc_params) else []), *(["no CI status checks are required"] if bp_config.required_checks == "auto" and not [c for c in rs_ctxs if not is_code_mower_internal_check(c, required_status_context=required_status_context or DEFAULT_GATE_STATUS_CONTEXT)] else []), *([f"missing configured check(s): {', '.join(m)}"] if isinstance(bp_config.required_checks, tuple) and (m := [c for c in bp_config.required_checks if c not in rs_ctxs]) else []), *([f"{required_status_context} is not required by ruleset"] if bp_config.require_gate == "gate" and required_status_context and required_status_context not in rs_ctxs else [])] if bp_config.enabled else []
+                return DoctorCheck("github.branch_protection", STATUS_FAIL if (fix_branch_protection or rs_bad_gate or rs_gaps) else (STATUS_PASS if (not required_status_context or required_status_context in rs_ctxs) else STATUS_WARN), f"{slug}@{default_branch} repository ruleset issue(s): {'; '.join([*([f'{required_status_context} has invalid publisher binding'] if rs_bad_gate else []), *rs_gaps])}" if (rs_bad_gate or rs_gaps) else f"{slug}@{default_branch} is protected by repository rulesets", detail={"repo": slug, "default_branch": default_branch, "protection_source": "ruleset", "active_rule_count": len(active_rules), **({"fix_aborted": True, "reason": "ruleset_protected"} if fix_branch_protection else {}), **({"stage1_gaps": rs_gaps} if rs_gaps else {}), **({"github_app_deadlock": True} if rs_bad_gate else {})}, remediation=f"Manage `{slug}@{default_branch}` protection via its active repository ruleset instead of layering classic branch protection.")
         if fix_branch_protection and protection_detail.get("http_status") == 404:
             if branch_protection_stage in {"auto", "ci"}: return _apply_or_preview_stage1_put(gh_path=gh_path, slug=slug, default_branch=default_branch, protection_endpoint=protection_endpoint, required_status_context=required_status_context or DEFAULT_GATE_STATUS_CONTEXT, gate_app_id=gate_app_id, bp_config=bp_config, adoption=adoption, dry_run=dry_run, http_timeout=http_timeout)  # noqa: E701
             return DoctorCheck("github.branch_protection", STATUS_FAIL, f"{slug}@{default_branch} is unprotected (HTTP 404); cannot run Stage 2 (gate) before Stage 1 (ci)", detail={"repo": slug, "default_branch": default_branch, "fix_aborted": True, "reason": "branch_unprotected", **protection_detail}, remediation=f"Run `code-mower doctor --repo {slug} --fix-branch-protection --branch-protection-stage ci` (or `auto`) first to bootstrap Stage 1 branch protection.")
@@ -362,7 +355,14 @@ def check_branch_protection(
         fix_flag = f"--fix-branch-protection --gate-app-id {gate_app_id}" if gate_app_id is not None else "--fix-branch-protection"
         if fix_branch_protection and branch_protection_stage != "ci" and isinstance(required_checks, Mapping):
             if rs_err := _check_conflicting_ruleset(gh_path=gh_path, slug=slug, default_branch=default_branch, encoded_branch=encoded_branch, required_status_context=required_status_context, gate_app_id=gate_app_id, patch_endpoint=patch_endpoint, http_timeout=http_timeout): return rs_err  # noqa: E701
-            rebind_rsc = (fp.get("required_status_checks") if isinstance(fp := _github_api_json(gh_path, protection_endpoint, http_timeout=http_timeout)[0], Mapping) else None) if not dry_run else required_checks
+            rebind_rsc = required_checks
+            if not dry_run:
+                fp, fd = _github_api_json(gh_path, protection_endpoint, http_timeout=http_timeout)
+                rebind_rsc = fp.get("required_status_checks") if isinstance(fp, Mapping) else None
+                rctxs = [*(str(c.get("context") or "") for c in (rebind_rsc.get("checks") or []) if isinstance(c, Mapping)), *(str(c) for c in (rebind_rsc.get("contexts") or []))] if isinstance(rebind_rsc, Mapping) else []
+                r_gate = [c for c in (rebind_rsc.get("checks") or []) if isinstance(c, Mapping) and str(c.get("context") or "") == required_status_context] if isinstance(rebind_rsc, Mapping) else []
+                still_wrong = any(c.get("app_id") == GITHUB_ACTIONS_APP_ID or (gate_app_id is None and c.get("app_id") is not None) or (gate_app_id is not None and c.get("app_id") != gate_app_id) for c in r_gate) or (gate_app_id is not None and required_status_context in rctxs and not r_gate)
+                if not isinstance(rebind_rsc, Mapping) or required_status_context not in rctxs or not still_wrong: return DoctorCheck("github.branch_protection", STATUS_FAIL, f"{slug}@{default_branch} aborted gate rebind: {required_status_context} binding changed during refresh", detail={"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, "fix_aborted": True, "reason": "required_status_checks_changed", **fd}, remediation=f"Inspect `{protection_endpoint}` and rerun `--fix-branch-protection`.")  # noqa: E701
             return _apply_or_preview_required_status_checks_patch(gh_path=gh_path, slug=slug, default_branch=default_branch, patch_endpoint=patch_endpoint, required_checks=rebind_rsc, required_status_context=required_status_context, gate_app_id=gate_app_id, adoption=adoption, github_app_deadlock=github_app_deadlock, dry_run=dry_run, http_timeout=http_timeout, ensure_context=False, owner_action_kind="branch_protection_gate_binding")
 
         status = STATUS_FAIL if github_app_deadlock else (STATUS_WARN if adoption else STATUS_FAIL)
@@ -454,7 +454,7 @@ def check_branch_protection(
                 f"`{required_status_context}` from {expected_source}."
             ),
         )
-    if fix_branch_protection and required_status_context and (rs_err := _check_conflicting_ruleset(gh_path=gh_path, slug=slug, default_branch=default_branch, encoded_branch=encoded_branch, required_status_context=required_status_context, gate_app_id=gate_app_id, patch_endpoint=patch_endpoint, http_timeout=http_timeout)): return rs_err  # noqa: E701
+    if required_status_context and (rs_err := _check_conflicting_ruleset(gh_path=gh_path, slug=slug, default_branch=default_branch, encoded_branch=encoded_branch, required_status_context=required_status_context, gate_app_id=gate_app_id, patch_endpoint=patch_endpoint, http_timeout=http_timeout, fix_branch_protection=fix_branch_protection)): return rs_err  # noqa: E701
     return DoctorCheck(
         name="github.branch_protection",
         status=STATUS_PASS,

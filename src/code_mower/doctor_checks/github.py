@@ -128,11 +128,10 @@ def _resolve_effective_gate_publisher(gh_path: str, slug: str, config: Mapping[s
         if not caller_pubs or None in caller_pubs:
             var_p, var_d = _github_api_json(gh_path, f"repos/{slug}/actions/variables/CODE_MOWER_GATE_PUBLISHER", http_timeout=http_timeout)
             if var_p is None and var_d.get("http_status") != 404: return "__unresolved__"  # noqa: E701
-            fallback = code_mower_config.parse_gate_publisher(raw_v) if (raw_v := str(var_p.get("value") or "").strip() if isinstance(var_p, Mapping) else "") else code_mower_config.gate_publisher_from_config(config)
+            fallback = code_mower_config.parse_gate_publisher(rv) if (rv := str(var_p.get("value") or "").strip() if isinstance(var_p, Mapping) else "") else code_mower_config.gate_publisher_from_config(config)
         resolved = {code_mower_config.parse_gate_publisher(p) if p is not None else fallback for p in caller_pubs}
         pub = "__unresolved__" if len(resolved) > 1 else (next(iter(resolved)) if resolved else str(fallback))
-        has_wf = bool(caller_pubs or has_standalone or has_legacy)
-        return "__unresolved__" if (pub == "cloud_app" and (has_standalone or has_legacy)) or (pub == "actions" and not has_wf) else pub
+        return "__unresolved__" if (pub == "cloud_app" and (has_standalone or has_legacy)) or (pub == "actions" and not (caller_pubs or has_standalone or has_legacy)) else pub
     except ValueError: return "__unresolved__"  # noqa: E701
 
 
