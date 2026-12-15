@@ -470,9 +470,9 @@ jobs:
               if not db or (db == tgt_b and re.fullmatch(r"[0-9a-f]{40}", tgt_b)): return True
               if not re.fullmatch(r"[0-9a-f]{40}", tgt_b) or (event_prev_base_sha and db == event_prev_base_sha) or not re.fullmatch(r"[0-9a-f]{40}", db): (err_flag.__setitem__(0, 2) if err_flag is not None and not re.fullmatch(r"[0-9a-f]{40}", tgt_b) else None); return False
               if (ck := (db, tgt_b)) not in _base_cmp:
-                  r = subprocess.run(["gh", "api", f"repos/{repo}/compare/{db}...{tgt_b}", "--jq", '[.status,(.commits[0].commit.committer.date//""),(.ahead_by//0),(.commits|length)]|@tsv'], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-                  p = r.stdout.rstrip("\r\n").split("\t") if r.returncode == 0 else []; st = p[0] if len(p) == 4 else ""; ah_ok = st == "ahead" and p[2].isdigit() and p[3].isdigit() and int(p[2]) > 0
-                  ah_ts = _parse_iso_ts(p[1]) if ah_ok and p[2] == p[3] else None; _base_cmp[ck] = (True, 0) if (st == "identical" or (ah_ts is not None and ah_ts > last_base_change_ts)) else ((False, 0) if (st in ("behind", "diverged") or ah_ts is not None) else ((False, 1) if (ah_ok and int(p[3]) < int(p[2])) else (False, 2)))
+                  r = subprocess.run(["gh", "api", f"repos/{repo}/compare/{db}...{tgt_b}", "--jq", '[.status,(.commits[0].commit.committer.date//""),((.ahead_by|numbers)//-1),((.commits|arrays|length)//-1)]|@tsv'], check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                  p = o.split("\t") if r.returncode == 0 and "\n" not in (o := r.stdout.rstrip("\r\n")) else []; st = p[0] if len(p) == 4 and p[2].isdigit() and p[3].isdigit() else ""; ah_ok = st == "ahead" and int(p[2]) > 0
+                  ah_ts = _parse_iso_ts(p[1]) if ah_ok and p[2] == p[3] else None; _base_cmp[ck] = (True, 0) if ((st == "identical" and p[1:] == ["", "0", "0"]) or (ah_ts is not None and ah_ts > last_base_change_ts)) else ((False, 0) if (st in ("behind", "diverged") or ah_ts is not None) else ((False, 1) if (ah_ok and int(p[3]) < int(p[2])) else (False, 2)))
               if _base_cmp[ck][1] and err_flag is not None: err_flag[0] = max(err_flag[0], _base_cmp[ck][1])
               return _base_cmp[ck][0]
           def _de_ok(raw, b_sha=None, err_flag=None):
@@ -489,7 +489,7 @@ jobs:
               cur_br, prs = str(b_ref or current_base_ref).strip(), ro.get("pull_requests")
               if prs is None: return False
               if not isinstance(prs, list) or any(not isinstance(p, dict) or not str(p.get("number") or "").isdigit() or (str(p.get("number")) == str(pr_num) and not (cur_br and isinstance(pb := p.get("base"), dict) and isinstance(pb.get("ref"), str) and pb["ref"].strip() and isinstance(pb.get("sha"), str) and re.fullmatch(r"[0-9a-f]{40}", pb["sha"].strip().lower()))) for p in prs): (err_flag.__setitem__(0, 2) if err_flag is not None else None); return True
-              return any(str(p["number"]) == str(pr_num) and (p["base"]["ref"].strip() != cur_br or not _base_sha_ok(p["base"]["sha"], b_sha, err_flag=err_flag)) for p in prs)
+              return bool(prs) and (not (mp := [p for p in prs if str(p["number"]) == str(pr_num)]) or any(p["base"]["ref"].strip() != cur_br or not _base_sha_ok(p["base"]["sha"], b_sha, err_flag=err_flag) for p in mp))
           def _verdict_predates_base_change(author, body, cid, *, ts_map=None, b_sha=None, b_ref=None, err_flag=None, att_cache=None):
               if base_change_unparseable or (last_base_change_ts is not None and ((c_ts := (ts_map if ts_map is not None else comment_created_ts).get(cid)) is None or c_ts <= last_base_change_ts)): return True
               if last_base_change_ts is None: return False
@@ -585,7 +585,7 @@ jobs:
               p2_dec, pr_base_ref, pr_base_sha = None, str(((pr_payload.get("base") or {}).get("ref")) or "").strip(), str(((pr_payload.get("base") or {}).get("sha")) or "").strip()
               if (event_base_changed or stale_base_verdicts or last_base_change_ts is not None) and not base_change_unparseable and not audit_runs_failed and required:
                   in_flight_ids = {ln["id"] for ln in required if any((det := lib.audit_run_in_flight_detail_for_lane(e, ln, head_sha=head_sha, pr_number=str(pr_num))) is not None and not lib.audit_verdict_newer_than_in_flight(v_details[ln["id"]], det) for e in audit_runs)}
-                  rearm_lanes.extend({**ln, "needs": str(((selected_lanes.get(ln["id"]) or {}).get("labels") or {}).get("needs") or ""), "in_flight": ln["id"] in in_flight_ids} for ln in required if ln["id"] not in base_run_lookup_failed and (verdicts[ln["id"]] not in ("done", "blocked", "unknown") or (verdicts[ln["id"]] == "unknown" and (ln["done"] in labels or ln["blocked"] in labels))))
+                  rearm_lanes.extend({**ln, "needs": str(((selected_lanes.get(ln["id"]) or {}).get("labels") or {}).get("needs") or ""), "in_flight": ln["id"] in in_flight_ids} for ln in required if ln["id"] not in base_run_lookup_failed and (ln["id"] in base_cmp_truncated or verdicts[ln["id"]] not in ("done", "blocked", "unknown") or (verdicts[ln["id"]] == "unknown" and (ln["done"] in labels or ln["blocked"] in labels))))
               if blocked:
                   grad_lanes = [ln for ln in gate_lanes if ln in required or verdicts[ln["id"]] == "blocked"]
                   grad_in_flight = [ln["id"] for ln in grad_lanes if any((det := lib.audit_run_in_flight_detail_for_lane(e, ln, head_sha=head_sha, pr_number=str(pr_num))) is not None and not lib.audit_verdict_newer_than_in_flight(v_details[ln["id"]], det) for e in audit_runs)]
@@ -656,7 +656,7 @@ jobs:
                   vd = lib.latest_current_audit_verdict_detail(ln, live_cmts, head_sha=head_sha, trusted_comment_author=_lt, decision_authorities=tuple(authorities), context_required=ctx_req) if live_cmts else None
                   if rearm_err[0] == 2: failed = True; continue
                   if rearm_err[0] == 0 and vd is not None and vd.verdict in ("done", "blocked"): continue
-                  rm = [lbl for lbl in (ln.get("done"), ln.get("blocked")) if lbl and lbl in cur_lbls]
+                  rm = [lbl for lbl in ((ln.get("done"),) if (rearm_err[0] == 1 and vd is not None and vd.verdict == "blocked") else (ln.get("done"), ln.get("blocked"))) if lbl and lbl in cur_lbls]
                   if (rm_fail := [lbl for lbl in rm if _ed("--remove-label", lbl)]) or (rearm_err[0] == 0 and vd is not None): (failed := True, print(f"::warning::Failed to remove stale label(s) {', '.join(rm_fail)}; skipping audit re-arm")) if rm_fail else None; continue
                   if (needs := str(ln.get("needs") or "")) and needs in cur_lbls and not ln.get("in_flight") and (event_base_changed or rm or _needs_stale(needs)): cur_lbls.discard(needs) if _ed("--remove-label", needs) == 0 else print(f"::warning::Failed to remove {needs} before re-arming")
                   if needs and needs not in cur_lbls and not ln.get("in_flight") and _ed("--add-label", needs): print(f"::warning::Failed to add replacement audit label {needs}")

@@ -1351,7 +1351,7 @@ class GitHubActionsAttestationCache:
         key = int(issue_number)
         if key not in self._pull_requests:
             raw = self._pull_request_lookup(key) if self._pull_request_lookup is not None else github_request_with_fallback("GET", f"/repos/{self._repo}/pulls/{key}", tokens=self._tokens)
-            if not isinstance(raw, Mapping) or not isinstance(raw.get("head"), Mapping) or not isinstance((raw.get("head") or {}).get("repo"), Mapping) or not isinstance(((raw.get("head") or {}).get("repo") or {}).get("id"), int) or not isinstance(raw.get("base"), Mapping) or not isinstance((raw.get("base") or {}).get("ref"), str):
+            if not isinstance(raw, Mapping) or not isinstance(raw.get("head"), Mapping) or not isinstance((raw.get("head") or {}).get("repo"), Mapping) or not isinstance(((raw.get("head") or {}).get("repo") or {}).get("id"), int) or not isinstance(raw.get("base"), Mapping) or not (isinstance((raw.get("base") or {}).get("ref"), str) and raw["base"]["ref"].strip()):
                 raise ValueError("unexpected pull request payload")
             self._pull_requests[key] = dict(raw)
         return dict(self._pull_requests[key])
