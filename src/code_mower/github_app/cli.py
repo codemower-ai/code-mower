@@ -44,7 +44,7 @@ from .auth import (
     RepositoryNotAllowedError,
 )
 from .client import GitHubAPIError, GitHubAppClient, RateLimitExceededError
-from .dispatcher import HttpCallbackTaskDispatcher, TaskDispatcher, TaskDispatchError
+from .dispatcher import HttpCallbackTaskDispatcher, QueuedTaskDispatcher, ReconciliationTask, TaskDispatcher, TaskDispatchError
 from .profiles import (
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
     PermissionProfileError,
@@ -54,6 +54,7 @@ from .profiles import (
 from .reconciler import (
     DEFAULT_GATE_OVERRIDE_LABEL,
     PollSweepReport,
+    PrReconcileResult,
     Reconciler,
     ReconciliationCheckpoint,
     RepoPollResult,
@@ -1240,14 +1241,51 @@ def _report_is_incomplete(
     return any(_repo_incomplete_error(repo, include_deferred=include_deferred) is not None for repo in report.repositories)
 
 
+_STRUCTURED_LOG_LOCK = threading.Lock()
+
+
+def _emit_structured_log(stream: TextIO, payload: Mapping[str, Any]) -> None:
+    line = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    try:
+        with _STRUCTURED_LOG_LOCK:
+            stream.write(line)
+            stream.flush()
+    except (OSError, ValueError):
+        return
+
+
+def _is_queued_result_incomplete(result: Any) -> bool:
+    items = result if isinstance(result, list) else ([result] if isinstance(result, PrReconcileResult) else [])
+    return any(isinstance(i, PrReconcileResult) and i.status in {"error", "head_moving", "halted"} for i in items)
+
+
+def _log_reconcile_verdict(result: PrReconcileResult, *, out_stream: TextIO | None = None) -> None:
+    if result.verdict is None and result.status not in {"published", "skipped_unchanged", "shadow_observed", "error", "head_moving", "halted"}:
+        return
+    v = result.verdict
+    _emit_structured_log(out_stream if out_stream is not None else sys.stdout, {"event": "github_app_verdict", "repo": result.repo, "pr_number": result.pr_number, "head_sha": result.head_sha[:12], "source": result.source, "profile": result.profile, "status": result.status, "state": v.state if v else None, "context": v.context if v else None, "reasons": list(v.reasons) if v else []})
+
+
+def _log_webhook_task_results(_task: ReconciliationTask, result: Any, *, out_stream: TextIO | None = None) -> None:
+    for item in (result if isinstance(result, list) else ([result] if isinstance(result, PrReconcileResult) else [])):
+        if isinstance(item, PrReconcileResult):
+            _log_reconcile_verdict(item, out_stream=out_stream)
+
+
+def _log_webhook_task_error(task: ReconciliationTask, exc: Exception, *, err_stream: TextIO | None = None) -> None:
+    _emit_structured_log(err_stream if err_stream is not None else sys.stderr, {"event": "github_app_webhook_worker_error", "repo": task.repo, "pr_number": task.pr_number, "task_id": task.task_id, "error_type": type(exc).__name__})
+
+
 def run_background_poll_cycle(
     reconciler: Reconciler,
     poll_status: BackgroundPollStatus,
     *,
+    out_stream: TextIO | None = None,
     err_stream: TextIO | None = None,
 ) -> None:
     """Execute one background polling sweep and record structured failure status."""
 
+    target_out = out_stream if out_stream is not None else sys.stdout
     target_err = err_stream if err_stream is not None else sys.stderr
     try:
         report = reconciler.poll_once()
@@ -1272,6 +1310,14 @@ def run_background_poll_cycle(
         return
 
     outcome, failures = poll_status.record_sweep_report(report)
+    evaluated_prs, state_counts = 0, {}
+    for repo_res in report.repositories:
+        for pr_res in repo_res.pr_results:
+            if pr_res.verdict is not None:
+                evaluated_prs += 1
+                state_counts[pr_res.verdict.state] = state_counts.get(pr_res.verdict.state, 0) + 1
+            _log_reconcile_verdict(pr_res, out_stream=target_out)
+    _emit_structured_log(target_out, {"event": "github_app_poll_sweep", "profile": report.profile, "outcome": outcome, "halted": report.halted, "repos_total": len(report.repositories), "repos_not_modified": sum(1 for r in report.repositories if r.not_modified), "open_prs": sum(r.open_pr_count for r in report.repositories), "evaluated_prs": evaluated_prs, "verdict_states": state_counts})
     if outcome in {"partial", "error"}:
         print(
             json.dumps(
@@ -1343,14 +1389,17 @@ def create_webhook_http_server(
             extra_headers: Mapping[str, str] | None = None,
         ) -> None:
             encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(encoded)))
-            if extra_headers:
-                for header_name, header_val in extra_headers.items():
-                    self.send_header(header_name, header_val)
-            self.end_headers()
-            self.wfile.write(encoded)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(encoded)))
+                if extra_headers:
+                    for header_name, header_val in extra_headers.items():
+                        self.send_header(header_name, header_val)
+                self.end_headers()
+                self.wfile.write(encoded)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path in HEALTHCHECK_ENDPOINTS:
@@ -1472,13 +1521,25 @@ def create_webhook_http_server(
                 self._send_json(503, payload, extra_headers=extra_headers)
                 return
 
-            status_code = 503 if result.status == "halted" else 200
+            if result.status == "halted":
+                status_code = 503
+            elif result.dispatch_receipt is not None and result.dispatch_receipt.mode == "queued":
+                status_code = 202
+            else:
+                status_code = 200
             self._send_json(status_code, result.to_dict())
+
+    class _WebhookHTTPServer(ThreadingHTTPServer):
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                return
+            super().handle_error(request, client_address)
 
     bind_host = _validate_host_string(host, label="host")
     if _is_ipv6_host(bind_host):
 
-        class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+        class _IPv6ThreadingHTTPServer(_WebhookHTTPServer):
             address_family = socket.AF_INET6
 
         bind_address: Any = (bind_host, port)
@@ -1488,7 +1549,7 @@ def create_webhook_http_server(
                 raise OSError(f"unable to resolve scoped IPv6 bind host: {bind_host!r}")
             bind_address = addrinfos[0][4]
         return _IPv6ThreadingHTTPServer(bind_address, _WebhookHandler)
-    return ThreadingHTTPServer((bind_host, port), _WebhookHandler)
+    return _WebhookHTTPServer((bind_host, port), _WebhookHandler)
 
 
 def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
@@ -1703,6 +1764,7 @@ def _build_reconciler_from_args(
     *,
     env: Mapping[str, str] | None = None,
     webhook_secret: str | None = None,
+    async_webhooks: bool = False,
 ) -> Reconciler:
     source = env if env is not None else os.environ
     config = build_config_from_env(
@@ -1751,9 +1813,7 @@ def _build_reconciler_from_args(
         else ReconciliationCheckpoint()
     )
     callback_url = (args.callback_url or source.get(ENV_CALLBACK_URL, "")).strip()
-    dispatcher: TaskDispatcher | None = (
-        HttpCallbackTaskDispatcher(callback_url) if callback_url else None
-    )
+    dispatcher: TaskDispatcher | None = HttpCallbackTaskDispatcher(callback_url) if callback_url else None
     budget_thresholds = resolve_pr_budget_thresholds(
         env=source,
         max_loc=args.max_loc,
@@ -1765,7 +1825,7 @@ def _build_reconciler_from_args(
         gate_override_label = source[ENV_GATE_OVERRIDE_LABEL].strip()
     else:
         gate_override_label = DEFAULT_GATE_OVERRIDE_LABEL
-    return Reconciler(
+    reconciler = Reconciler(
         client,
         webhook_secret=webhook_secret,
         dispatcher=dispatcher,
@@ -1778,6 +1838,25 @@ def _build_reconciler_from_args(
         shadow_status_context=shadow_status_context,
         gate_override_label=gate_override_label,
     )
+    if async_webhooks and dispatcher is None:
+        def _on_res(task: ReconciliationTask, result: Any) -> None:
+            if _is_queued_result_incomplete(result):
+                reconciler.invalidate_poll_freshness(task.repo, task.pr_number)
+            _log_webhook_task_results(task, result)
+
+        def _on_err(task: ReconciliationTask, exc: Exception) -> None:
+            reconciler.invalidate_poll_freshness(task.repo, task.pr_number)
+            _log_webhook_task_error(task, exc)
+
+        reconciler._dispatcher = QueuedTaskDispatcher(
+            reconciler.execute_task,
+            inline_sources=("poll",),
+            on_result=_on_res,
+            on_error=_on_err,
+            forget_delivery=reconciler.deduplicator.forget,
+            is_result_incomplete=_is_queued_result_incomplete,
+        )
+    return reconciler
 
 
 def main(
@@ -1905,6 +1984,7 @@ def main(
                 args,
                 env=source,
                 webhook_secret=secret,
+                async_webhooks=True,
             )
         except (
             GitHubAppAuthError,
@@ -1926,6 +2006,8 @@ def main(
                 poll_status=poll_status,
             )
         except OSError as exc:
+            if reconciler is None and isinstance(active_reconciler.dispatcher, QueuedTaskDispatcher):
+                active_reconciler.dispatcher.close(timeout=1.0)
             print(
                 f"error: failed to bind webhook server on {serve_host}:{serve_port}: {exc}",
                 file=sys.stderr,
@@ -1995,6 +2077,8 @@ def main(
             stop_event.set()
             _cleanup_healthcheck_state(healthcheck_state_path, pid=os.getpid())
             server.server_close()
+            if isinstance(active_reconciler.dispatcher, QueuedTaskDispatcher):
+                active_reconciler.dispatcher.close(timeout=5.0, drain=True)
         return 0
 
     return 2

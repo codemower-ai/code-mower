@@ -561,6 +561,7 @@ class GitHubDoctorCheckTests(unittest.TestCase):
         self.assertEqual(check.detail["required_status_check_count"], 2)
 
     def test_branch_protection_warns_when_gate_status_is_not_required(self) -> None:
+        self.enterContext(mock.patch("code_mower.doctor_checks.github_branch._github_api_list", return_value=([], {})))
         with mock.patch(
             "code_mower.doctor_checks.github_branch._github_api_json",
             return_value=(
@@ -583,6 +584,7 @@ class GitHubDoctorCheckTests(unittest.TestCase):
     def test_branch_protection_marks_missing_gate_as_promotion_todo_during_adoption(
         self,
     ) -> None:
+        self.enterContext(mock.patch("code_mower.doctor_checks.github_branch._github_api_list", return_value=([], {})))
         with mock.patch(
             "code_mower.doctor_checks.github_branch._github_api_json",
             return_value=(
@@ -607,6 +609,7 @@ class GitHubDoctorCheckTests(unittest.TestCase):
         )
 
     def test_branch_protection_accepts_any_source_gate_status_binding(self) -> None:
+        self.enterContext(mock.patch("code_mower.doctor_checks.github_branch._github_api_list", return_value=([], {})))
         with mock.patch(
             "code_mower.doctor_checks.github_branch._github_api_json",
             return_value=(

@@ -911,8 +911,9 @@ def _normalize_sync_env_value(key: str, raw: str, *, runners_root_real: Path) ->
     if key == "CODEX_AUDIT_VENV_PATH":
         safe_v, ok_v_dir = _resolve_safe_sync_dir(val, runners_root_real=runners_root_real)
         if not ok_v_dir or not safe_v: return None  # noqa: E701
-        ok_v, py_bin, _ = _validate_venv_dir(Path(safe_v))
-        if not ok_v or py_bin is None or not _resolve_safe_sync_dir(str(Path(safe_v) / "bin"), runners_root_real=runners_root_real)[0] or not _resolve_safe_sync_dir(str(Path(os.path.realpath(str(py_bin))).parent), runners_root_real=runners_root_real)[0]: return None  # noqa: E701
+        try: ok_v, py_bin, _ = _validate_venv_dir(Path(safe_v))  # noqa: E701
+        except (RunnerError, OSError): return None  # noqa: E701
+        if not ok_v or py_bin is None or py_bin.name != "python" or not _resolve_safe_sync_dir(str(Path(safe_v) / "bin"), runners_root_real=runners_root_real)[0] or not _resolve_safe_sync_dir(str(Path(os.path.realpath(str(py_bin))).parent), runners_root_real=runners_root_real)[0]: return None  # noqa: E701
         if os.name == "posix":
             euid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
             try: pst = os.stat(py_bin)  # noqa: E701
@@ -926,7 +927,8 @@ def _normalize_sync_env_value(key: str, raw: str, *, runners_root_real: Path) ->
 
 
 def _read_syncable_env_file(env_path: Path, *, include_repo_flags: bool = True, runners_root_real: Path) -> dict[str, str]:
-    st = _lstat(env_path, "reg")
+    try: st = _lstat(env_path, "reg")  # noqa: E701
+    except (RunnerError, OSError): return {}  # noqa: E701
     if not st or (os.name == "posix" and (st.st_uid != (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) or (st.st_mode & 0o022))): return {}  # noqa: E701
     try: lines = env_path.read_text(encoding="utf-8").splitlines()  # noqa: E701
     except (OSError, UnicodeDecodeError): return {}  # noqa: E701
@@ -942,22 +944,22 @@ def _read_syncable_env_file(env_path: Path, *, include_repo_flags: bool = True, 
 
 def _select_sibling_sync_env(runners_list: Sequence[Mapping[str, Any]], *, target_repo: str, target_dir_real: str, resolved_venv: Path, home: Path | None, runners_dir: Path | None, exclude_keys: set[str] | frozenset[str] = frozenset()) -> tuple[str | None, dict[str, str]]:
     if runners_dir is None: return None, {}  # noqa: E701
-    venv_real, root_real, target_repo_norm = os.path.realpath(str(resolved_venv)), Path(os.path.realpath(str(runners_dir))), target_repo.lower()
+    try: venv_real, root_real, target_repo_norm = os.path.realpath(str(resolved_venv)), Path(os.path.realpath(str(runners_dir))), target_repo.lower()  # noqa: E701
+    except OSError: return None, {}  # noqa: E701
     target_owner, candidates = target_repo_norm.split("/", 1)[0], []
     for r in runners_list:
-        r_dir = r.get("directory")
-        if not isinstance(r_dir, str) or not r_dir or (r_real := os.path.realpath(r_dir)) == target_dir_real or Path(r_real).parent != root_real or not _is_code_mower_runner(r, home=home, runners_dir=runners_dir): continue  # noqa: E701
-        if not r.get("configured") or not r.get("python_path") or not r.get("venv_path") or os.path.realpath(str(r["venv_path"])) != venv_real or r.get("env_read_error") or r.get("invalid_code_mower_python") or r.get("missing_required_env") or r.get("session_create"): continue  # noqa: E701
-        sib_repo, sib_host = str(r.get("repo") or "").strip().lower(), str(r.get("github_host") or "").strip().lower()
-        sib_owner = sib_repo.split("/", 1)[0] if sib_repo else ""
-        if sib_host != "github.com" or not sib_owner or sib_owner != target_owner: continue  # noqa: E701
-        same_repo = sib_repo == target_repo_norm
-        if vals := {k: v for k, v in _read_syncable_env_file(Path(r_dir) / ".env", include_repo_flags=same_repo, runners_root_real=root_real).items() if k not in exclude_keys}:
-            r_name = str(r.get("name") or Path(r_dir).name)
-            candidates.append(((0 if same_repo else 1, -len(vals), r_name, r_dir), r_name, vals))
-    if not candidates: return None, {}  # noqa: E701
-    candidates.sort(key=lambda item: item[0])
-    return candidates[0][1], candidates[0][2]
+        try:
+            r_dir = r.get("directory")
+            if not isinstance(r_dir, str) or not r_dir or (r_real := os.path.realpath(r_dir)) == target_dir_real or Path(r_real).parent != root_real or not _is_code_mower_runner(r, home=home, runners_dir=runners_dir): continue  # noqa: E701
+            if not r.get("configured") or not r.get("python_path") or not r.get("venv_path") or os.path.realpath(str(r["venv_path"])) != venv_real or r.get("env_read_error") or r.get("invalid_code_mower_python") or r.get("missing_required_env") or r.get("session_create"): continue  # noqa: E701
+            sib_repo, sib_host = str(r.get("repo") or "").strip().lower(), str(r.get("github_host") or "").strip().lower()
+            sib_owner = sib_repo.split("/", 1)[0] if sib_repo else ""
+            if sib_host != "github.com" or not sib_owner or sib_owner != target_owner: continue  # noqa: E701
+            same_repo = sib_repo == target_repo_norm
+            if vals := {k: v for k, v in _read_syncable_env_file(Path(r_dir) / ".env", include_repo_flags=same_repo, runners_root_real=root_real).items() if k not in exclude_keys}:
+                candidates.append(((0 if same_repo else 1, -len(vals), r_name := str(r.get("name") or Path(r_dir).name), r_dir), r_name, vals))
+        except (RunnerError, OSError): continue  # noqa: E701
+    return (min(candidates, key=lambda item: item[0])[1:]) if candidates else (None, {})
 
 
 def _existing_env_keys(env_path: Path) -> set[str]:

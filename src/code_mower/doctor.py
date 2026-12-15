@@ -433,12 +433,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--fix-branch-protection",
         action="store_true",
-        help="patch code-mower/gate branch protection to Any source (app_id: -1) or --gate-app-id, preserving other contexts and strict",
+        help="bootstrap (Stage 1 PUT on 404) or update/rebind code-mower/gate (Stage 2 PATCH) branch protection with Any source (app_id: -1) or --gate-app-id",
     )
+    parser.add_argument("--branch-protection-stage", choices=code_mower_config.ALLOWED_BRANCH_PROTECTION_STAGES, default=None, help="stage for --fix-branch-protection: auto (default), ci (Stage 1 PUT on 404), or gate (Stage 2 PATCH code-mower/gate)")
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="preview --fix-branch-protection PATCH payload without mutating GitHub branch protection",
+        help="preview --fix-branch-protection PUT/PATCH payload without mutating GitHub branch protection",
     )
     parser.add_argument(
         "--gate-app-id",
@@ -554,6 +555,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--max-loc, --max-files, and --max-diff-bytes require --pr-budget")
     if args.dry_run and not args.fix_branch_protection:
         parser.error("--dry-run requires --fix-branch-protection")
+    if args.branch_protection_stage is not None and not args.fix_branch_protection: parser.error("--branch-protection-stage requires --fix-branch-protection")  # noqa: E701
     if args.gate_app_id is not None and (
         args.gate_app_id <= 0 or args.gate_app_id == GITHUB_ACTIONS_APP_ID
     ):
@@ -670,6 +672,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             gate_app_id=args.gate_app_id,
             fix_branch_protection=args.fix_branch_protection,
             fix_branch_protection_dry_run=args.dry_run,
+            branch_protection_stage=args.branch_protection_stage,
             **({'context_online': True} if args.context_online else {}),
             **({'context_state_dir': args.context_state_dir} if args.context_state_dir is not None else {}),
         )

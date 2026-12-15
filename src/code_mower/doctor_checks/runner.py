@@ -151,6 +151,7 @@ def run_doctor(
     gate_app_id: int | None = None,
     fix_branch_protection: bool = False,
     fix_branch_protection_dry_run: bool = False,
+    branch_protection_stage: str | None = None,
 ) -> DoctorReport:
     if fix_branch_protection or gate_app_id is not None:
         github = True
@@ -497,6 +498,7 @@ def run_doctor(
                 gate_app_id=gate_app_id,
                 fix_branch_protection=fix_branch_protection and abort_fix_reason is None,
                 fix_branch_protection_dry_run=fix_branch_protection_dry_run and abort_fix_reason is None,
+                branch_protection_stage=branch_protection_stage,
             )
         )
         if abort_fix_reason is not None:

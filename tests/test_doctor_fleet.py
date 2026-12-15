@@ -25,8 +25,8 @@ def _cmap(report: doctor_fleet.FleetReport) -> dict[str, doctor_fleet.DoctorChec
 class FakeFleetEnv:
     def __init__(self, *, latest_ver: str = "1.14.0", latest_sha: str | None = SHA_LATEST, gh_host: str = "github.com") -> None:
         self.latest_ver, self.latest_sha, self.gh_host, self.repos, self.pruned, self.calls, self.open_prs_truncated, self.vars_truncated, self.prune_errors, self.file_errors, self.live_open_prs = latest_ver, latest_sha, gh_host, {}, [], [], set(), set(), {}, {}, {}
-    def add_repo(self, slug: str, *, default_branch: str = "main", files: dict[str, str] | None = None, variables: dict[str, str] | None = None, branches: list[dict] | None = None, open_prs: list[dict] | None = None, closed_prs: list[dict] | None = None, compares: dict[str, dict | tuple[int, str]] | None = None, clone_host: str | None = None, parent: str | None = None, forks_count: int = 0) -> None:
-        self.repos[slug] = {"default_branch": default_branch, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "forks_count": forks_count, "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": list(closed_prs or []), "compares": dict(compares or {})}
+    def add_repo(self, slug: str, *, default_branch: str = "main", files: dict[str, str] | None = None, variables: dict[str, str] | None = None, branches: list[dict] | None = None, open_prs: list[dict] | None = None, closed_prs: list[dict] | None = None, compares: dict[str, dict | tuple[int, str]] | None = None, clone_host: str | None = None, parent: str | None = None, forks_count: int = 0, protection: dict | tuple[int, str] | None = None, rules: list[dict] | tuple[int, str] | None = None) -> None:
+        self.repos[slug] = {"default_branch": default_branch, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "forks_count": forks_count, "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": list(closed_prs or []), "compares": dict(compares or {}), "protection": protection if protection is not None else {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}, "rules": [] if rules is None else rules}
     def prune_branch(self, repo: str, branch: str, expected_sha: str, _timeout: float, gh_host: str) -> str | None:
         return err if (err := self.prune_errors.get((repo, branch))) else (self.pruned.append((repo, branch, expected_sha, gh_host)) or None)
     def gh_api(self, endpoint: str, *, method: str = "GET", _timeout: float = 5.0, **_kw):
@@ -48,9 +48,13 @@ class FakeFleetEnv:
             return (None, *self.file_errors[(slug, fpath)]) if (slug, fpath) in self.file_errors else ((_b64(repo["files"][fpath]), 200, None) if fpath in repo["files"] else (None, 404, "HTTP 404"))
         if tail == "actions/variables":
             return ({"variables": [{"name": f"V{i}", "value": "x"} for i in range(100)]} if slug in self.vars_truncated else {"variables": [{"name": k, "value": v} for k, v in repo["variables"].items()]}), 200, None
+        if tail.startswith("rules/branches/"):
+            rs = repo["rules"]
+            return (None, *rs) if isinstance(rs, tuple) else (rs, 200, None)
         if tail == "branches" or tail.startswith("branches/"):
             if tail.endswith("/protection"):
-                return {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}, 200, None
+                prot = repo["protection"]
+                return (None, *prot) if isinstance(prot, tuple) else (prot, 200, None)
             return (repo["branches"], 200, None) if tail == "branches" else ((m, 200, None) if (m := next((b for b in repo["branches"] if b.get("name") == url_parse.unquote(tail[len("branches/"):])), None)) else (None, 404, "HTTP 404"))
         if tail == "pulls":
             if "head=" in endpoint or "base=" in endpoint:
@@ -142,7 +146,7 @@ class DoctorFleetTests(unittest.TestCase):
             '/* export const CODE_MOWER_CLIENT_VERSION = "0.1.0"; */\r\n'
             '// export const CODE_MOWER_CLIENT_RELEASE_TAG = "v0.1.0";\r\n'
             'export const GLOB_PATTERN = "dist/*";\r\n'
-            'export const STRIP_QUOTES = /["\']/g; const arrowRe = () => /["\']/g; if (ok) /["\']/g.test("a"); for (const x of /["\']/g.exec("a") || []) {} lbl: { let x = 1; } /["\']/g.test("b"); const fn = function() {} / 2 / 3; const cls = class {} / 2 / 3; const ty = typeof {} / 2 / 3; const tern = ok ? 1 : {} / 2 / 3; let n = 1; const RATIO = (n++ / 2) + (obj.default / 5);\r\n'
+            'export const STRIP_QUOTES = /["\']/g; const arrowRe = () => /["\']/g; if (ok) /["\']/g.test("a"); for (const x of /["\']/g.exec("a") || []) {} lbl: { let x = 1; } /["\']/g.test("b"); const fn = function() {} / 2 / 3; const afn = async function() {} / 2 / 3; const cls = class {} / 2 / 3; const ty = typeof {} / 2 / 3; const tern = ok ? 1 : {} / 2 / 3; let n = 1; const RATIO = (n++ / 2) + (obj.default / 5);\r\n'
             'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";   \r\n'
             'export const GLOB_END = "*/";\r\n'
             'export const\r\n  CODE_MOWER_CLIENT_RELEASE_TAG\r\n  = "v1.15.0" as const;  \r\n'
@@ -150,7 +154,7 @@ class DoctorFleetTests(unittest.TestCase):
             'export const DOC_EXAMPLE = \'export const CODE_MOWER_CLIENT_VERSION = "0.0.1";\';\r\n'
             'export const RELEASE_SUMMARY = { version: CODE_MOWER_CLIENT_VERSION };\r\n'
         )
-        js_drifted = 'export const A = "/*";\n// unicode sep\u2028const of = 10; const v = of / 2; const tern = { k: ok?.5 : {} / 2 }; export const CODE_MOWER_CLIENT_VERSION: string = "1.14.0"; // /\nexport default { ["CODE_MOWER_CLIENT_PACKAGE_SPEC"]: "code-mower==1.14.0" };\nexport const B = "*/";\n'
+        js_drifted = 'export const A = "/*";\n// unicode sep\u2028const of = 10; const v = of / 2; const af = async function() {} / 2; const tern = { k: ok?.5 : {} / 2 }; export const CODE_MOWER_CLIENT_VERSION: string = "1.14.0"; // /\nexport default { ["CODE_MOWER_CLIENT_PACKAGE_SPEC"]: "code-mower==1.14.0" };\nexport const B = "*/";\n'
         js_malformed_spec = 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";\nexport const CODE_MOWER_CLIENT_PACKAGE_SPEC = "1.15.0";\n'
         js_unparsed = 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";\nexport const CODE_MOWER_CLIENT_RELEASE_TAG = `v1.14.0`;\n'
         env.add_repo("owner/web-js-ok", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.15.0"}}}), "src/lib/release-facts.generated.js": js_aligned}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
@@ -171,7 +175,7 @@ class DoctorFleetTests(unittest.TestCase):
         web_ok, web_drift, web_badspec, web_unparsed, web_empty = cm["fleet.repo.owner/web-js-ok.web_metadata"], cm["fleet.repo.owner/web-js-drift.web_metadata"], cm["fleet.repo.owner/web-js-badspec.web_metadata"], cm["fleet.repo.owner/web-js-unparsed.web_metadata"], cm["fleet.repo.owner/web-js-empty.web_metadata"]
         self.assertEqual((web_ok.status, web_ok.detail["release_facts_found"], web_ok.detail["release_facts_path"], web_drift.status, web_badspec.status, web_unparsed.status, web_empty.status), (STATUS_PASS, True, "src/lib/release-facts.generated.js", STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL))
         self.assertIn("CODE_MOWER_CLIENT_VERSION (1.14.0 != v1.15.0)", web_drift.message)
-        self.assertEqual([doctor_fleet._extract_release_fact_items("src/lib/release-facts.generated.js", s)[1] for s in ("/*" * 5000, 'const await = 2; const x = await / 2; export const CODE_MOWER_CLIENT_VERSION = "1.14.0"; // /', 'const yield = 2; const x = yield / 2; export const CODE_MOWER_CLIENT_VERSION = "1.14.0"; // /')], ["unterminated or unsupported JS syntax"] * 3)
+        self.assertEqual([doctor_fleet._extract_release_fact_items("src/lib/release-facts.generated.js", s)[1] for s in ("/*" * 5000, 'const await = 2; const x = await / 2; export const CODE_MOWER_CLIENT_VERSION = "1.14.0"; // /', 'const yield = 2; const x = yield / 2; export const CODE_MOWER_CLIENT_VERSION = "1.14.0"; // /', 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0"; export { old as CODE_MOWER_CLIENT_RELEASE_TAG };', 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0"; export { CODE_MOWER_CLIENT_RELEASE_TAG } from "./old.js";')], ["unterminated or unsupported JS syntax"] * 3 + ["unparsed CODE_MOWER_CLIENT_RELEASE_TAG declaration"] * 2)
         self.assertIn("CODE_MOWER_CLIENT_PACKAGE_SPEC (<redacted> != v1.15.0)", web_badspec.message)
         self.assertIn("unparsed CODE_MOWER_CLIENT_RELEASE_TAG declaration", web_unparsed.message)
         self.assertIn("missing version field", web_empty.message)
@@ -188,6 +192,20 @@ class DoctorFleetTests(unittest.TestCase):
         prune_chk = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/capped-repo"], prune_merged_branches=True, gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.15.0", rules_check_fn=_OK_RULES, env={}))["fleet.repo.owner/capped-repo.orphan_branches"]
         self.assertEqual((prune_chk.status, prune_chk.detail["pruned"]), (STATUS_WARN, ["feat/prunable"]))
         self.assertIn(cap_note, prune_chk.message)
+
+    def test_fleet_branch_protection_visibility(self) -> None:
+        env = FakeFleetEnv()
+        pin = {"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"}
+        env.add_repo("owner/unprotected", files=pin, protection=(404, "HTTP 404"))
+        env.add_repo("owner/force-push", files=pin, protection={"allow_force_pushes": {"enabled": True}, "allow_deletions": {"enabled": False}})
+        env.add_repo("owner/deadlock", files=pin, protection={"allow_force_pushes": {"enabled": True}, "required_status_checks": {"strict": False, "checks": [{"context": "code-mower/gate", "app_id": 15368}]}}, rules=(403, "HTTP 403"))
+        env.add_repo("owner/unreadable", files=pin, protection=(403, "HTTP 403"))
+        env.add_repo("owner/healthy", files=pin, protection={"allow_force_pushes": {"enabled": False}, "required_status_checks": {"strict": False, "checks": [{"context": "ci", "app_id": 15368}, {"context": "code-mower/gate", "app_id": None}]}})
+        env.add_repo("owner/ruleset-ok", files=pin, protection=(404, "HTTP 404"), rules=[{"type": "non_fast_forward"}])
+        env.add_repo("owner/both-deadlock", files=pin, protection=(403, "HTTP 403"), rules=[{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "code-mower/gate", "integration_id": 15368}]}}])
+        cm = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/unprotected", "owner/force-push", "owner/deadlock", "owner/unreadable", "owner/healthy", "owner/ruleset-ok", "owner/both-deadlock"], gh_api=env.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={}))
+        self.assertEqual((cm["fleet.repo.owner/unprotected.branch_protection"].status, cm["fleet.repo.owner/unprotected.branch_protection"].detail["protected"], cm["fleet.repo.owner/force-push.branch_protection"].status, cm["fleet.repo.owner/force-push.branch_protection"].detail["allow_force_pushes"], cm["fleet.repo.owner/deadlock.branch_protection"].status, cm["fleet.repo.owner/deadlock.branch_protection"].detail["gate_app_id_15368_deadlock"], cm["fleet.repo.owner/unreadable.branch_protection"].status, cm["fleet.repo.owner/healthy.branch_protection"].status, cm["fleet.repo.owner/ruleset-ok.branch_protection"].status, cm["fleet.repo.owner/both-deadlock.branch_protection"].status, cm["fleet.repo.owner/both-deadlock.branch_protection"].detail["gate_app_id_15368_deadlock"]), (STATUS_FAIL, False, STATUS_FAIL, True, STATUS_FAIL, True, STATUS_WARN, STATUS_PASS, STATUS_PASS, STATUS_FAIL, True))
+        self.assertTrue("--fix-branch-protection --dry-run" in str(cm["fleet.repo.owner/unprotected.branch_protection"].remediation) and "Manually disable `allow_force_pushes`" in str(cm["fleet.repo.owner/force-push.branch_protection"].remediation) and "--fix-branch-protection" in str(cm["fleet.repo.owner/deadlock.branch_protection"].remediation))
 
 if __name__ == "__main__":
     unittest.main()

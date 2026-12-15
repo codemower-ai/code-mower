@@ -29,6 +29,7 @@ import yaml
 from . import __version__, agent_sync_rules, runners, self_update
 from .doctor_checks import detect_repo_slug
 from .doctor_checks.github_api import _sanitized_http_status
+from .doctor_checks.github_branch import DEFAULT_GATE_STATUS_CONTEXT, GITHUB_ACTIONS_APP_ID
 from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
 from .self_update import _parse_version, validate_version
 
@@ -243,7 +244,7 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
             while j < n and (text[j].isalnum() or text[j] in {"_", "$"}): j += 1  # noqa: E701
             word, is_prop = text[i:j], bool(tokens) and tokens[-1] in {("punct", "."), ("punct", "?.")}
             if not is_prop and word in {"function", "class"}:
-                prev = tokens[-1] if tokens else ("", "")
+                prev = tokens[-2] if (word == "function" and len(tokens) >= 2 and tokens[-1] == ("ident", "async")) else (tokens[-1] if tokens else ("", ""))
                 pending_fn_expr = prev != ("ident", "default") and (prev[0] == "op" or prev in _JS_OBJ_PREV or (prev == ("punct", ":") and bool(brace_obj) and brace_obj[-1]))
             tokens.append(("prop" if is_prop else "ident", word)); i = j  # noqa: E702
         elif ch == "=" and i + 1 < n and text[i + 1] == ">": tokens.append(("arrow", "=>")); i += 2  # noqa: E701, E702
@@ -291,14 +292,18 @@ def _tokenize_js(text: str) -> list[tuple[str, str]] | None:
 def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str, str]], str | None]:
     if (tokens := _tokenize_js(rf_text)) is None:
         return [], "unterminated or unsupported JS syntax"
-    items, n = [], len(tokens)
+    items, parsed_keys, shorthand_keys, n = [], set(), set(), len(tokens)
     for i, (kind, raw_tok) in enumerate(tokens):
         prev, nxt = (tokens[i - 1] if i > 0 else ("", "")), (tokens[i + 1] if i + 1 < n else ("", ""))
         if kind in {"ident", "prop"} and raw_tok in _JS_TRACKED_KEYS:
+            if prev == ("ident", "as"): return [], f"unparsed {raw_tok} declaration"  # noqa: E701
             key, is_decl_kw, j = raw_tok, prev in {("ident", "const"), ("ident", "let"), ("ident", "var")}, i + 1
             is_assign = nxt == ("punct", "=") and (i + 2 >= n or tokens[i + 2] != ("punct", "="))
-            if not (is_decl_kw or is_assign or (nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")})): continue  # noqa: E701
+            if not (is_decl_kw or is_assign or (nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")})):
+                if prev in {("punct", "{"), ("punct", ",")} and nxt in {("punct", "}"), ("block_rbrace", "}"), ("punct", ",")}: shorthand_keys.add(raw_tok)  # noqa: E701
+                continue
         elif kind in {"string", "template"} and (inner := raw_tok[1:-1]) in _JS_TRACKED_KEYS:
+            if kind == "string" and prev == ("ident", "as"): return [], f"unparsed {inner} declaration"  # noqa: E701
             if nxt == ("punct", ":") and prev in {("punct", "{"), ("punct", ",")}:
                 key, is_decl_kw, j = inner, False, i + 1
             elif prev == ("punct", "[") and nxt == ("punct", "]") and i + 2 < n and (tokens[i + 2] == ("punct", ":") or (tokens[i + 2] == ("punct", "=") and (i + 3 >= n or tokens[i + 3] != ("punct", "=")))):
@@ -315,7 +320,8 @@ def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str,
         val = tokens[j + 1][1][1:-1].strip()
         if key == "CODE_MOWER_CLIENT_PACKAGE_SPEC":
             val = pm.group(1) if (pm := _JS_PKG_SPEC_RE.fullmatch(val)) else ""
-        items.append((f"{rf_path}:{key}", val))
+        items.append((f"{rf_path}:{key}", val)); parsed_keys.add(key)  # noqa: E702
+    if missing := sorted(shorthand_keys - parsed_keys): return [], f"unparsed {missing[0]} declaration"  # noqa: E701
     return items, None
 
 
@@ -443,7 +449,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             pin_errs["pyproject.toml"] = py_err
         elif py_err is None and py_text and _PYPROJECT_NAME_RE.search(py_text) and (m := _PYPROJECT_VER_RE.search(py_text)):
             pins.append({"source": "pyproject.toml", "ref": m.group(1), "comment": None})
-    checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
+    checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), _check_branch_protection(gh_api, repo, default_branch, timeout=timeout), *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
     raw_vars, vars_trunc, vars_err = _gh_paginated(gh_api, f"repos/{repo}/actions/variables", timeout=timeout, item_key="variables")
     vars_err, repo_vars = ("repo variables list truncated", None) if vars_trunc else (vars_err, ({str(v["name"]): str(v.get("value", "")).strip() for v in raw_vars if isinstance(v, Mapping) and isinstance(v.get("name"), str)} if (vars_err is None and raw_vars is not None) else None))
     open_prs, open_trunc, open_err = _gh_paginated(gh_api, f"repos/{repo}/pulls?state=open", timeout=timeout)
@@ -514,6 +520,27 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             msg = (f"{found_summary} ({'; '.join(incomplete)})" if incomplete else found_summary) if found else (f"0 confirmed merged orphan branches; scan incomplete: {'; '.join(incomplete)}" if incomplete else "no confirmed already-merged orphan branches")
             _add("orphan_branches", st, msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": [], "incomplete": incomplete, **scan_meta}, remediation="Rerun with --prune-merged-branches to delete ancestor-verified merged branches." if confirmed else None)
     return {"repo": repo, "checks": checks, "vars": repo_vars, "vars_error": vars_err}
+def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *, timeout: float) -> DoctorCheck:
+    cname, qbr = f"fleet.repo.{repo}.branch_protection", url_parse.quote(default_branch, safe="")
+    prot, st, err = gh_api(f"repos/{repo}/branches/{qbr}/protection", timeout=timeout)
+    has_classic, classic_unreadable = (err is None and isinstance(prot, Mapping)), (err is not None or not isinstance(prot, Mapping)) and st != 404
+    rules, r_st, r_err = gh_api(f"repos/{repo}/rules/branches/{qbr}", timeout=timeout)
+    rules_unreadable = (r_err is not None or not isinstance(rules, list)) and r_st != 404
+    active = [r for r in rules if isinstance(r, Mapping)] if (not rules_unreadable and isinstance(rules, list)) else []
+    classic_15368 = has_classic and isinstance(rsc := prot.get("required_status_checks"), Mapping) and isinstance(chk := rsc.get("checks"), list) and any(isinstance(c, Mapping) and str(c.get("context") or "") == DEFAULT_GATE_STATUS_CONTEXT and c.get("app_id") == GITHUB_ACTIONS_APP_ID for c in chk)
+    ruleset_15368 = any(r.get("type") == "required_status_checks" and isinstance(p := r.get("parameters"), Mapping) and any(isinstance(c, Mapping) and str(c.get("context") or "") == DEFAULT_GATE_STATUS_CONTEXT and c.get("integration_id") == GITHUB_ACTIONS_APP_ID for c in (p.get("required_status_checks") or [])) for r in active)
+    deadlock_15368 = classic_15368 or ruleset_15368
+    if (classic_unreadable or rules_unreadable) and not deadlock_15368: return DoctorCheck(cname, STATUS_WARN, f"could not inspect {default_branch} branch protection: {(err if classic_unreadable else r_err) or 'invalid response'}", detail={"repo": repo, "default_branch": default_branch, "http_status": st if classic_unreadable else r_st})  # noqa: E701
+    if not has_classic and not active: return DoctorCheck(cname, STATUS_FAIL, f"{default_branch} branch is unprotected (HTTP 404)", detail={"repo": repo, "default_branch": default_branch, "protected": False, "http_status": 404}, remediation=f"Run `code-mower doctor --repo {repo} --fix-branch-protection --dry-run` to bootstrap branch protection.")  # noqa: E701
+    partial = classic_unreadable or rules_unreadable
+    classic_blocks_fp = has_classic and not (isinstance(afp := prot.get("allow_force_pushes"), Mapping) and afp.get("enabled") is True)
+    force_push = not (classic_blocks_fp or any(r.get("type") == "non_fast_forward" for r in active))
+    issues = [*([f"force pushes enabled on {default_branch}"] if (force_push and not partial) else []), *([f"{DEFAULT_GATE_STATUS_CONTEXT} locked to GitHub Actions (app_id={GITHUB_ACTIONS_APP_ID})"] if deadlock_15368 else [])]
+    detail = {"repo": repo, "default_branch": default_branch, "protected": True, "protection_source": "classic+ruleset" if (has_classic and active) else ("ruleset" if active else "classic"), "allow_force_pushes": force_push if not partial else None, "gate_app_id_15368_deadlock": deadlock_15368, "issues": issues, **({"ruleset_error": r_err or "invalid response"} if rules_unreadable else {}), **({"classic_error": err or "invalid response"} if classic_unreadable else {})}
+    if issues:
+        rem = [*([f"Run `code-mower doctor --repo {repo} --fix-branch-protection` to repair `{DEFAULT_GATE_STATUS_CONTEXT}` binding."] if classic_15368 else []), *([f"Update the active branch ruleset on `{repo}@{default_branch}` to unbind `{DEFAULT_GATE_STATUS_CONTEXT}` from GitHub Actions."] if ruleset_15368 else []), *([f"Manually disable `allow_force_pushes` on `{repo}@{default_branch}` in GitHub branch protection settings."] if (force_push and not partial) else [])]
+        return DoctorCheck(cname, STATUS_FAIL, f"{default_branch} branch protection issue(s): {', '.join(issues)}", detail=detail, remediation=" ".join(rem))
+    return DoctorCheck(cname, STATUS_PASS, f"{default_branch} branch protection OK", detail=detail)
 def _evaluate_fleet_vars(repo_results: Sequence[Mapping[str, Any]]) -> list[DoctorCheck]:
     valid, failed = [(r["repo"], r["vars"]) for r in repo_results if isinstance(r.get("vars"), Mapping)], {r["repo"]: r.get("vars_error") or "failed" for r in repo_results if r.get("vars") is None}
     checks = [DoctorCheck("fleet.vars.fetch", STATUS_FAIL, f"failed to inspect repo variables for: {', '.join(sorted(failed))}", detail={"errors": failed})] if failed else []

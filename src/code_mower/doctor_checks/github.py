@@ -9,6 +9,7 @@ import subprocess
 from typing import Any, Mapping, Sequence
 
 from code_mower import audit_limits as code_mower_audit_limits
+from code_mower import config as code_mower_config
 
 from .adoption import detect_repo_slug
 from .common import (
@@ -25,6 +26,7 @@ from .github_actions import (
 )
 from .github_actions_permissions import check_actions_permissions
 from .github_actions_policies import check_pull_request_target_policy
+from .github_api import _github_api_json
 from .github_branch import (
     GITHUB_ACTIONS_APP_ID,
     check_branch_protection,
@@ -38,6 +40,7 @@ from .github_human_token import (
 )
 from .github_provider import check_private_repo_provider_surface
 from .github_repo import (
+    _reusable_caller_gate_publishers,
     check_commit_statuses_read,
     check_gate_dual_writer,
     check_repo_auto_merge,
@@ -116,6 +119,22 @@ def _resolve_repo_checkout(
     return None
 
 
+def _resolve_effective_gate_publisher(gh_path: str, slug: str, config: Mapping[str, Any], repo_root: Path | None, http_timeout: int) -> str:
+    if repo_root is None: return "__unresolved__"  # noqa: E701
+    caller_pubs, has_standalone, has_legacy = _reusable_caller_gate_publishers(repo_root)
+    if any(p and "${{" in p for p in caller_pubs): return "__unresolved__"  # noqa: E701
+    try:
+        fallback = None
+        if not caller_pubs or None in caller_pubs:
+            var_p, var_d = _github_api_json(gh_path, f"repos/{slug}/actions/variables/CODE_MOWER_GATE_PUBLISHER", http_timeout=http_timeout)
+            if var_p is None and var_d.get("http_status") != 404: return "__unresolved__"  # noqa: E701
+            fallback = code_mower_config.parse_gate_publisher(rv) if (rv := str(var_p.get("value") or "").strip() if isinstance(var_p, Mapping) else "") else code_mower_config.gate_publisher_from_config(config)
+        resolved = {code_mower_config.parse_gate_publisher(p) if p is not None else fallback for p in caller_pubs}
+        pub = "__unresolved__" if len(resolved) > 1 else (next(iter(resolved)) if resolved else str(fallback))
+        return "__unresolved__" if (pub == "cloud_app" and (has_standalone or has_legacy)) or (pub == "actions" and not (caller_pubs or has_standalone or has_legacy)) else pub
+    except ValueError: return "__unresolved__"  # noqa: E701
+
+
 def _resolve_gate_app_id(
     config: Mapping[str, Any],
     explicit_gate_app_id: int | None,
@@ -149,6 +168,7 @@ def check_github_setup(
     gate_app_id: int | None = None,
     fix_branch_protection: bool = False,
     fix_branch_protection_dry_run: bool = False,
+    branch_protection_stage: str | None = None,
 ) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
     gh_path = shutil.which("gh")
@@ -251,6 +271,13 @@ def check_github_setup(
             fallback_checkout_slug=resolved_fallback_slug,
         )
         effective_gate_app_id, gate_app_id_error = _resolve_gate_app_id(config, gate_app_id)
+        try:
+            parsed_bp = code_mower_config.branch_protection_from_config(config)
+            bp_config, bp_config_error = (parsed_bp if parsed_bp.enabled else code_mower_config.BranchProtectionConfig()), None
+        except ValueError as exc:
+            bp_config, bp_config_error = code_mower_config.BranchProtectionConfig(), str(exc)
+        effective_bp_stage = branch_protection_stage if branch_protection_stage is not None else bp_config.require_gate
+        gate_publisher = _resolve_effective_gate_publisher(gh_path, slug, config, target_repo_root, http_timeout) if (fix_branch_protection and effective_bp_stage == "auto") else None
         app_secrets = probe_github_app_secrets(gh_path=gh_path, slug=slug, http_timeout=http_timeout)
         github_app_secrets_present = bool(app_secrets.get("configured"))
         github_app_configured = effective_gate_app_id is not None
@@ -258,19 +285,21 @@ def check_github_setup(
             DoctorCheck(
                 name="github.branch_protection",
                 status="fail",
-                message=f"{slug}@{metadata.default_branch} aborted branch protection check: {gate_app_id_error}",
+                message=f"{slug}@{metadata.default_branch} aborted branch protection check: {gate_app_id_error or bp_config_error}",
                 detail={
                     "repo": slug,
                     "default_branch": metadata.default_branch,
-                    "invalid_gate_app_id": True,
+                    **({"invalid_gate_app_id": True} if gate_app_id_error is not None else {"invalid_branch_protection_config": True}),
                     "fix_aborted": bool(fix_branch_protection),
                 },
                 remediation=(
                     f"Set `owner_surface.gate_app_id` to a positive GitHub App ID other than "
                     f"{GITHUB_ACTIONS_APP_ID}, or remove it to allow Any source."
+                    if gate_app_id_error is not None
+                    else "Fix the `branch_protection` block in `code-mower.yml` and rerun."
                 ),
             )
-            if gate_app_id_error is not None
+            if (gate_app_id_error is not None or bp_config_error is not None)
             else check_branch_protection(
                 gh_path=gh_path,
                 slug=slug,
@@ -278,7 +307,7 @@ def check_github_setup(
                 http_timeout=http_timeout,
                 required_status_context=(
                     "code-mower/gate"
-                    if (has_merge_authority or fix_branch_protection or effective_gate_app_id is not None)
+                    if (has_merge_authority or fix_branch_protection or effective_gate_app_id is not None or (bp_config.enabled and bp_config.require_gate != "ci"))
                     else None
                 ),
                 adoption=adoption,
@@ -287,6 +316,9 @@ def check_github_setup(
                 gate_app_id=effective_gate_app_id,
                 fix_branch_protection=fix_branch_protection,
                 dry_run=fix_branch_protection_dry_run,
+                branch_protection_stage=effective_bp_stage,
+                branch_protection_config=bp_config,
+                gate_publisher=gate_publisher,
             )
         )
         checks.extend(

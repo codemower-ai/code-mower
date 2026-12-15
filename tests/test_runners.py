@@ -437,70 +437,47 @@ class RunnersTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             home, venv, review_venv = Path(tmp), _make_venv(Path(tmp)), _make_venv(Path(tmp), "shared-review-venv")
             tool_bin, world_bin = home / "tool-bin", home / "world-bin"
-            for d in (tool_bin, world_bin):
-                d.mkdir(parents=True)
-            os.chmod(tool_bin, 0o755)
-            os.chmod(world_bin, 0o777)
+            for d, mode in ((tool_bin, 0o755), (world_bin, 0o777)): d.mkdir(parents=True); os.chmod(d, mode)  # noqa: E701, E702
             safe_path = f"{tool_bin}:{home / 'missing-optional-bin'}:/usr/bin:/bin"
-            bad_sib, skip_sib, good_sib, target_dir = home / "code-mower-audit-runners/a-unhealthy", home / "code-mower-audit-runners/a-overridden-only", home / "code-mower-audit-runners/b-healthy", home / "code-mower-audit-runners/c-new"
-            for d in (bad_sib, skip_sib, good_sib, target_dir):
-                d.mkdir(parents=True)
+            bad_sib, skip_sib, good_sib, target_dir = (home / f"code-mower-audit-runners/{n}" for n in ("a-unhealthy", "a-overridden-only", "b-healthy", "c-new"))
+            for d in (bad_sib, skip_sib, good_sib, target_dir): d.mkdir(parents=True)  # noqa: E701
             (bad_sib / ".runner").write_text(json.dumps({"agentName": "a-unhealthy", "gitHubUrl": "https://github.com/owner/demo"}), encoding="utf-8")
             (bad_sib / ".env").write_text(f"USER=u\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nCLAUDE_AUDIT_MAX_BUDGET_USD=99.00\n", encoding="utf-8")
             (skip_sib / ".runner").write_text(json.dumps({"agentName": "a-overridden-only", "gitHubUrl": "https://github.com/owner/demo"}), encoding="utf-8")
             (skip_sib / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nCLAUDE_AUDIT_MAX_BUDGET_USD=5.00\n", encoding="utf-8")
             (good_sib / ".runner").write_text(json.dumps({"agentName": "b-healthy", "gitHubUrl": "https://github.com/owner/demo"}), encoding="utf-8")
-            (good_sib / ".env").write_text(
-                f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\n"
-                f"PATH={safe_path}\nCODEX_AUDIT_VENV_PATH={review_venv}\nCLAUDE_AUDIT_MAX_BUDGET_USD=2.50\nCLAUDE_AUDIT_MAX_DIFF_BYTES=250000\n"
-                'LANE_CODEX_EXTRA_FLAGS="--model gpt-5"\nLANE_CLAUDE_EXTRA_FLAGS=--verbose\nLANE_DEVIN_EXTRA_FLAGS=--api-key fixture\n'
-                "GITHUB_TOKEN=fixture-tok\nOPENAI_API_KEY=fixture-key\nRUNNER_NAME=b-healthy\n",
-                encoding="utf-8",
-            )
+            (good_sib / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nPATH={safe_path}\nCODEX_AUDIT_VENV_PATH={review_venv}\nCLAUDE_AUDIT_MAX_BUDGET_USD=2.50\nCLAUDE_AUDIT_MAX_DIFF_BYTES=250000\nLANE_CODEX_EXTRA_FLAGS=\"--model gpt-5\"\nLANE_CLAUDE_EXTRA_FLAGS=--verbose\nLANE_DEVIN_EXTRA_FLAGS=--api-key fixture\nGITHUB_TOKEN=fixture-tok\nOPENAI_API_KEY=fixture-key\nRUNNER_NAME=b-healthy\n", encoding="utf-8")
             (target_dir / "config.sh").write_text("#!/bin/sh\n", encoding="utf-8")
             (target_dir / ".env").write_text("CLAUDE_AUDIT_MAX_BUDGET_USD=1.00\n", encoding="utf-8")
             no_run = mock.Mock(side_effect=AssertionError("dry_run must not invoke subprocess"))
             dry = runners.run_runners_add(repo="owner/demo", name="c-new", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             expected_keys = ["CLAUDE_AUDIT_MAX_DIFF_BYTES", "CODEX_AUDIT_VENV_PATH", "LANE_CLAUDE_EXTRA_FLAGS", "LANE_CODEX_EXTRA_FLAGS", "PATH"]
             self.assertEqual((dry["synced_env_from"], dry["synced_env_keys"]), ("b-healthy", expected_keys))
-            self.assertNotIn("fixture-tok", json.dumps(dry) + runners.render_runners_text(dry))
-            self.assertNotIn(str(tool_bin), json.dumps(dry) + runners.render_runners_text(dry))
-
-            def fake_add_run(argv, **_kw):
-                return subprocess.CompletedProcess(argv, 0, "code-mower 1.15.0\n" if "--version" in argv else (json.dumps({"token": "tok-123"}) if argv[0] == "gh" else "ok\n"), "")
-
-            res = runners.run_runners_add(repo="owner/demo", name="c-new", home=home, env={"HOME": str(home)}, run=fake_add_run)
+            self.assertTrue("fixture-tok" not in json.dumps(dry) + runners.render_runners_text(dry) and str(tool_bin) not in json.dumps(dry) + runners.render_runners_text(dry))
+            res = runners.run_runners_add(repo="owner/demo", name="c-new", home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 1.15.0\n" if "--version" in argv else (json.dumps({"token": "tok-123"}) if argv[0] == "gh" else "ok\n"), ""))
             env_text = (target_dir / ".env").read_text(encoding="utf-8")
             self.assertEqual((res["ok"], res["synced_env_from"], res["synced_env_keys"]), (True, "b-healthy", expected_keys))
             expected_path = os.pathsep.join(dict.fromkeys(os.path.realpath(p) for p in (str(tool_bin), "/usr/bin", "/bin")))
-            for expected_line in ("CLAUDE_AUDIT_MAX_BUDGET_USD=1.00\n", f"PATH={expected_path}\n", f"CODEX_AUDIT_VENV_PATH={os.path.realpath(str(review_venv))}\n", "CLAUDE_AUDIT_MAX_DIFF_BYTES=250000\n", "LANE_CODEX_EXTRA_FLAGS=--model gpt-5\n", "LANE_CLAUDE_EXTRA_FLAGS=--verbose\n"):
-                self.assertIn(expected_line, env_text)
-            for forbidden in ("CLAUDE_AUDIT_MAX_BUDGET_USD=2.50", "LANE_DEVIN_EXTRA_FLAGS", "GITHUB_TOKEN", "OPENAI_API_KEY", "RUNNER_NAME", "fixture-tok", "fixture-key"):
-                self.assertNotIn(forbidden, env_text)
+            for expected_line in ("CLAUDE_AUDIT_MAX_BUDGET_USD=1.00\n", f"PATH={expected_path}\n", f"CODEX_AUDIT_VENV_PATH={os.path.realpath(str(review_venv))}\n", "CLAUDE_AUDIT_MAX_DIFF_BYTES=250000\n", "LANE_CODEX_EXTRA_FLAGS=--model gpt-5\n", "LANE_CLAUDE_EXTRA_FLAGS=--verbose\n"): self.assertIn(expected_line, env_text)  # noqa: E701
+            for forbidden in ("CLAUDE_AUDIT_MAX_BUDGET_USD=2.50", "LANE_DEVIN_EXTRA_FLAGS", "GITHUB_TOKEN", "OPENAI_API_KEY", "RUNNER_NAME", "fixture-tok", "fixture-key"): self.assertNotIn(forbidden, env_text)  # noqa: E701
             self.assertIn("Synced env keys from b-healthy:", runners.render_runners_text(res))
-            # Explicit PATH written during config.sh is preserved; world-writable PATH is rejected
-            path_ovr_dir = home / "code-mower-audit-runners/d-path-ovr"
-            path_ovr_dir.mkdir(parents=True)
+            # Explicit PATH written during config.sh is preserved; unsafe values & python3-only venv are rejected; unreadable sibling cannot abort add
+            (path_ovr_dir := home / "code-mower-audit-runners/d-path-ovr").mkdir(parents=True)
             (path_ovr_dir / "config.sh").write_text("#!/bin/sh\n", encoding="utf-8")
-            def fake_path_ovr_run(argv, **_kw):
-                if "--version" not in argv and argv[0] != "gh":
-                    (path_ovr_dir / ".env").write_text(f"PATH={tool_bin}:/bin\n", encoding="utf-8")
-                return subprocess.CompletedProcess(argv, 0, "code-mower 1.15.0\n" if "--version" in argv else (json.dumps({"token": "tok-456"}) if argv[0] == "gh" else "ok\n"), "")
-            ovr_res = runners.run_runners_add(repo="owner/demo", name="d-path-ovr", home=home, env={"HOME": str(home)}, run=fake_path_ovr_run)
-            self.assertIn(f"PATH={tool_bin}:/bin\n", (path_ovr_dir / ".env").read_text(encoding="utf-8"))
-            self.assertNotIn("PATH", ovr_res["synced_env_keys"])
-            self.assertIsNone(runners._normalize_sync_env_value("PATH", f"{world_bin}:/usr/bin", runners_root_real=home / "code-mower-audit-runners"))
-            self.assertIsNone(runners._normalize_sync_env_value("CLAUDE_AUDIT_MAX_DIFF_BYTES", "250000.5", runners_root_real=home / "code-mower-audit-runners"))
-            self.assertIsNone(runners._normalize_sync_env_value("LANE_CODEX_EXTRA_FLAGS", "--header X-Key:secret", runners_root_real=home / "code-mower-audit-runners"))
+            ovr_res = runners.run_runners_add(repo="owner/demo", name="d-path-ovr", home=home, env={"HOME": str(home)}, run=lambda argv, **_kw: (None if ("--version" in argv or argv[0] == "gh") else (path_ovr_dir / ".env").write_text(f"PATH={tool_bin}:/bin\n", encoding="utf-8"), subprocess.CompletedProcess(argv, 0, "code-mower 1.15.0\n" if "--version" in argv else (json.dumps({"token": "tok-456"}) if argv[0] == "gh" else "ok\n"), ""))[1])
+            self.assertTrue(f"PATH={tool_bin}:/bin\n" in (path_ovr_dir / ".env").read_text(encoding="utf-8") and "PATH" not in ovr_res["synced_env_keys"])
+            (py3_only := home / "py3-only-venv/bin").mkdir(parents=True)
+            (py3_only.parent / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            (py3_only / "python3").write_text("", encoding="utf-8"); os.chmod(py3_only / "python3", 0o755)  # noqa: E702
+            self.assertEqual([runners._normalize_sync_env_value(k, v, runners_root_real=home / "code-mower-audit-runners") for k, v in (("PATH", f"{world_bin}:/usr/bin"), ("CLAUDE_AUDIT_MAX_DIFF_BYTES", "250000.5"), ("LANE_CODEX_EXTRA_FLAGS", "--header X-Key:secret"), ("CODEX_AUDIT_VENV_PATH", str(py3_only.parent)))], [None] * 4)
+            with mock.patch.object(runners, "_lstat", side_effect=runners.RunnerError("cannot inspect")):
+                self.assertEqual(runners._select_sibling_sync_env([{"name": "b-healthy", "directory": str(good_sib), "configured": True, "python_path": str(venv / "bin/python"), "venv_path": str(venv), "repo": "owner/demo", "github_host": "github.com"}], target_repo="owner/demo", target_dir_real=str(target_dir), resolved_venv=venv, home=home, runners_dir=home / "code-mower-audit-runners"), (None, {}))
             # Unrelated service, different venv, different GitHub host, or different owner/org never syncs; cross-repo same owner omits LANE_*_EXTRA_FLAGS
-            other_venv, other_svc = _make_venv(home, "other-venv"), home / "other-runners/ext-svc"
-            other_svc.mkdir(parents=True)
+            other_venv, other_svc, ghe_root = _make_venv(home, "other-venv"), home / "other-runners/ext-svc", home / "ghe-runners"
+            (ghe_sib := ghe_root / "ghe-demo").mkdir(parents=True); other_svc.mkdir(parents=True); (home / "Library/LaunchAgents").mkdir(parents=True, exist_ok=True)  # noqa: E702
             (other_svc / ".runner").write_text(json.dumps({"agentName": "ext-svc", "gitHubUrl": "https://github.com/owner/demo"}), encoding="utf-8")
             (other_svc / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nLANE_CODEX_EXTRA_FLAGS=--external\n", encoding="utf-8")
-            (home / "Library/LaunchAgents").mkdir(parents=True, exist_ok=True)
             (home / "Library/LaunchAgents/actions.runner.ext-svc.plist").write_bytes(plistlib.dumps({"Label": "actions.runner.ext-svc", "WorkingDirectory": str(other_svc)}))
-            ghe_root = home / "ghe-runners"
-            (ghe_sib := ghe_root / "ghe-demo").mkdir(parents=True)
             (ghe_sib / ".runner").write_text(json.dumps({"agentName": "ghe-demo", "gitHubUrl": "https://ghe.example.internal/owner/demo"}), encoding="utf-8")
             (ghe_sib / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nPATH={safe_path}\n", encoding="utf-8")
             iso_dry = runners.run_runners_add(repo="owner/demo", name="isolated-new", runners_dir=home / "isolated-runners", venv_path=venv, dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
@@ -509,17 +486,13 @@ class RunnersTests(unittest.TestCase):
             ghe_dry = runners.run_runners_add(repo="owner/demo", name="gh-com-new", runners_dir=ghe_root, venv_path=venv, dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             diff_org_dry = runners.run_runners_add(repo="other-org/demo", name="diff-org-new", dry_run=True, home=home, env={"HOME": str(home)}, run=no_run)
             self.assertEqual((iso_dry["synced_env_from"], diff_venv_dry["synced_env_from"], ghe_dry["synced_env_from"], diff_org_dry["synced_env_from"], cross_repo_dry["synced_env_from"], cross_repo_dry["synced_env_keys"]), (None, None, None, None, "b-healthy", ["CLAUDE_AUDIT_MAX_BUDGET_USD", "CLAUDE_AUDIT_MAX_DIFF_BYTES", "CODEX_AUDIT_VENV_PATH", "PATH"]))
-
             # Non-interactive SSH command resolves ~/.local/bin/code-mower under stripped/empty PATH without CWD injection
             if os.name == "posix":
                 ssh_home = home / "ssh-home"
                 (local_bin := ssh_home / ".local/bin").mkdir(parents=True)
-                (fake_cli := local_bin / "code-mower").write_text("#!/bin/sh\nprintf 'ARGS:%s|PATH:%s\\n' \"$*\" \"$PATH\"\n", encoding="utf-8")
-                os.chmod(fake_cli, 0o755)
+                (fake_cli := local_bin / "code-mower").write_text("#!/bin/sh\nprintf 'ARGS:%s|PATH:%s\\n' \"$*\" \"$PATH\"\n", encoding="utf-8"); os.chmod(fake_cli, 0o755)  # noqa: E702
                 remote_cmd = runners._build_remote_ssh_command(["code-mower", "runners", "status", "--json", "--runners-dir", "~/my runners"])
                 for base_path in ("/usr/bin:/bin", ""):
                     proc = subprocess.run(["/bin/sh", "-c", remote_cmd], shell=False, capture_output=True, text=True, check=False, env={"HOME": str(ssh_home), "PATH": base_path})
-                    self.assertEqual(proc.returncode, 0, proc.stderr)
-                    self.assertIn("ARGS:runners status --json --runners-dir ~/my runners|", proc.stdout)
-                    path_parts = proc.stdout.split("|PATH:", 1)[1].strip().split(":")
-                    self.assertTrue({str(local_bin), "/usr/bin", "/bin"}.issubset(path_parts) and "" not in path_parts)
+                    self.assertTrue(proc.returncode == 0 and "ARGS:runners status --json --runners-dir ~/my runners|" in proc.stdout, proc.stderr)
+                    self.assertTrue({str(local_bin), "/usr/bin", "/bin"}.issubset(p := proc.stdout.split("|PATH:", 1)[1].strip().split(":")) and "" not in p)
