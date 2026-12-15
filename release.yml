@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 1.16.0
-previous_version: 1.15.0
-previous_wheel_sha256: ef5c653828a4ab6e5472d8da0e34fa523f5d64f1da9c2532366ab37a15e5388b
-tag: v1.16.0
-package_spec: code-mower==1.16.0
+version: 1.17.0
+previous_version: 1.16.0
+previous_wheel_sha256: 1370a3e1db081c71421cd8541af5c4d7667d0853ef69044075cf9c9f7679154a
+tag: v1.17.0
+package_spec: code-mower==1.17.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v1160-release-notes.md
-  qualification: docs/v1160-qualification.md
-  runbook: docs/v1160-release-runbook.md
+  notes: docs/v1170-release-notes.md
+  qualification: docs/v1170-qualification.md
+  runbook: docs/v1170-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -46,6 +46,11 @@ required_modules:
   - p2_gate_bridge.py
   - companion.py
   - policy_profiles.py
+  - decisions.py
+  - mcp_server.py
+  - reviewer_spend.py
+  - claude_cli_environment.py
+  - provider_runners/process.py
   - execution_sandbox.py
   - replay.py
   - calibration_benchmark.py
@@ -80,11 +85,12 @@ required_modules:
   - templates/upgrade_workflow_baselines.json
   - templates/workflows/code-mower-thin.yml.j2
   - templates/workflows/code-mower-pr-ops-caller.yml.j2
+  - templates/workflows/code-mower-agent-pr-labeler.yml.j2
   - templates/workflows/cloud-audit-ubuntu.yml.j2
 required_docs:
-  - docs/v1160-release-notes.md
-  - docs/v1160-qualification.md
-  - docs/v1160-release-runbook.md
+  - docs/v1170-release-notes.md
+  - docs/v1170-qualification.md
+  - docs/v1170-release-runbook.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md
   - docs/github-app-setup.md

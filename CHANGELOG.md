@@ -7,6 +7,68 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 1.17.0 — Hosted Cloud Gate fleet hardening, calibration tuning & anti-ratchet convergence, zero-PAT labeler & runner isolation, operator CLI shortcuts, read-first MCP server, and Fleet DX
+
+Code Mower 1.17.0 hardens Hosted Cloud Gate with non-passing housekeeping run
+priority, `local-audit-request` parity, and zero-content-read repository policy
+projections (`CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` and
+`export_repo_policy_projection`); adds zero-PAT GitHub App installation token
+fallback in `code-mower-agent-pr-labeler.yml.j2` plus fail-closed ephemeral
+`HOME`/`TMPDIR` isolation (preserving macOS Keychain lookup and setting
+`CLAUDE_CODE_SAFE_MODE=1` for Claude); tunes Codex P2-vs-P3 and Claude
+recall-floor rubrics, adds Round-2 ratchet-churn detection in `preflight` and
+delta audits, and extracts real `reviewer_usd` and token usage into 4-bucket
+replay cost summaries; introduces `code-mower policy show`,
+`code-mower gate explain`, and 1-command SHA-bound `code-mower decide`
+shortcuts; expands the read-only MCP server with `audit_verdict_get`, `gate`,
+`calibration_report`, and `doctor` (strictly excluding mutations); and adds
+`doctor --fleet` credential readiness, `--fix-orphans`,
+`code-mower fleet init-config`, and `code-mower fleet upgrade` on top of
+v1.16.0. See the [release notes](docs/v1170-release-notes.md) and the
+[qualification contract](docs/v1170-qualification.md).
+
+- Prioritize non-passing housekeeping check runs in Hosted Cloud Gate lookup
+  windows (`src/code_mower/github_app/reconciler.py`) and add
+  `local-audit-request` housekeeping parity plus zero-content-read structured
+  policy projections (`CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON`,
+  `export_repo_policy_projection`) in `src/code_mower/github_app/policy_parity.py`
+  and `reconciler.py` (#1330, #1335, Ref #1332).
+- Add zero-PAT GitHub App installation token fallback and REST
+  `issues/{n}/labels` mutations in `code-mower-agent-pr-labeler.yml.j2` with
+  YAML AST upgrade handling (`_has_flow_token_binding`) in
+  `src/code_mower/upgrade.py` (#1339, Ref #1332).
+- Isolate Antigravity, Gemini, and Claude audit runners in fail-closed
+  ephemeral clean `HOME`/`TMPDIR` directories with allowlisted read-only
+  credentials (`provider_runners/process.py`, `antigravity_cli_audit_pr.py`,
+  `gemini_cli_audit_pr.py`, `claude_audit_pr.py`, `claude_cli_environment.py`),
+  preserving macOS Keychain `HOME` lookup and setting `CLAUDE_CODE_SAFE_MODE=1`
+  for Claude (#1336, #1343, Ref #1332).
+- Tune Codex P2-vs-P3 and Claude recall-floor review rubrics while preserving
+  trusted decision exceptions (`codex_audit_pr.py`, `claude_audit_pr.py`,
+  `templates/lane_prompts/base-audit.md`), add Round-2 ratchet-churn detection
+  and simplification nudges in `preflight.py`, `delta_audit.py`, and
+  `delta_prompt.py`, and scope diff-only `INSUFFICIENT_CONTEXT:` prompts to
+  Antigravity in replay benchmarks while extracting real `reviewer_usd` and
+  token usage into 4-bucket cost summaries (`replay.py`, `reviewer_spend.py`,
+  `calibration_benchmark.py`, `calibration_suite.py`) (#1334, #1340, #1337,
+  Ref #1332).
+- Add the 6 Control Knobs view (`code-mower policy show`), compact PR Verdict
+  Receipt (`code-mower gate explain`), and 1-command SHA-bound owner shortcuts
+  (`code-mower decide --pr <N> --approve-protected-path` and
+  `--waive <finding_id> --post`, or with explicit `--head-sha <sha>` for
+  offline rendering) in `policy_profiles.py`, `decisions.py`, and `cli.py`
+  (#1341, Ref #1332).
+- Expand the read-only MCP server (`src/code_mower/mcp_server.py`) with
+  `audit_verdict_get`, `gate`, `calibration_report`, and `doctor` while keeping
+  `decide` and mutating operations strictly excluded with `-32601` (#1342,
+  Ref #1332).
+- Add `doctor --fleet` credential readiness checks, `--fix-orphans` alias,
+  `code-mower fleet init-config`, and `code-mower fleet upgrade` in
+  `src/code_mower/doctor_fleet.py` and `src/code_mower/cli.py` (#1338,
+  Ref #1332).
+- Record published `v1.16.0` baseline and `v1.17.0` Epic `#1332` roadmap
+  documentation (#1333).
+
 ## 1.16.0 — 2-stage branch protection bootstrap, gate & P2 hardening, Hosted Cloud Gate parity & async webhook ack, and Fleet/CLI DX
 
 Code Mower 1.16.0 adds core 2-stage branch protection bootstrap and fleet
