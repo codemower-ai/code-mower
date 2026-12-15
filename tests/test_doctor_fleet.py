@@ -142,7 +142,7 @@ class DoctorFleetTests(unittest.TestCase):
             '/* export const CODE_MOWER_CLIENT_VERSION = "0.1.0"; */\r\n'
             '// export const CODE_MOWER_CLIENT_RELEASE_TAG = "v0.1.0";\r\n'
             'export const GLOB_PATTERN = "dist/*";\r\n'
-            'export const STRIP_QUOTES = /["\']/g; const arrowRe = () => /["\']/g; if (ok) /["\']/g.test("a"); lbl: { let x = 1; } /["\']/g.test("b"); const fn = function() {} / 2 / 3; const tern = ok ? 1 : {} / 2 / 3; let n = 1; const RATIO = (n++ / 2) + (obj.default / 5);\r\n'
+            'export const STRIP_QUOTES = /["\']/g; const arrowRe = () => /["\']/g; if (ok) /["\']/g.test("a"); for (const x of /["\']/g.exec("a") || []) {} lbl: { let x = 1; } /["\']/g.test("b"); const fn = function() {} / 2 / 3; const cls = class {} / 2 / 3; const ty = typeof {} / 2 / 3; const tern = ok ? 1 : {} / 2 / 3; let n = 1; const RATIO = (n++ / 2) + (obj.default / 5);\r\n'
             'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";   \r\n'
             'export const GLOB_END = "*/";\r\n'
             'export const\r\n  CODE_MOWER_CLIENT_RELEASE_TAG\r\n  = "v1.15.0" as const;  \r\n'
@@ -150,7 +150,7 @@ class DoctorFleetTests(unittest.TestCase):
             'export const DOC_EXAMPLE = \'export const CODE_MOWER_CLIENT_VERSION = "0.0.1";\';\r\n'
             'export const RELEASE_SUMMARY = { version: CODE_MOWER_CLIENT_VERSION };\r\n'
         )
-        js_drifted = 'export const A = "/*";\n// unicode sep\u2028const tern = { k: ok?.5 : {} / 2 }; export const CODE_MOWER_CLIENT_VERSION: string = "1.14.0"; // /\nexport default { ["CODE_MOWER_CLIENT_PACKAGE_SPEC"]: "code-mower==1.14.0" };\nexport const B = "*/";\n'
+        js_drifted = 'export const A = "/*";\n// unicode sep\u2028const of = 10; const v = of / 2; const tern = { k: ok?.5 : {} / 2 }; export const CODE_MOWER_CLIENT_VERSION: string = "1.14.0"; // /\nexport default { ["CODE_MOWER_CLIENT_PACKAGE_SPEC"]: "code-mower==1.14.0" };\nexport const B = "*/";\n'
         js_malformed_spec = 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";\nexport const CODE_MOWER_CLIENT_PACKAGE_SPEC = "1.15.0";\n'
         js_unparsed = 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";\nexport const CODE_MOWER_CLIENT_RELEASE_TAG = `v1.14.0`;\n'
         env.add_repo("owner/web-js-ok", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.15.0"}}}), "src/lib/release-facts.generated.js": js_aligned}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
@@ -171,7 +171,7 @@ class DoctorFleetTests(unittest.TestCase):
         web_ok, web_drift, web_badspec, web_unparsed, web_empty = cm["fleet.repo.owner/web-js-ok.web_metadata"], cm["fleet.repo.owner/web-js-drift.web_metadata"], cm["fleet.repo.owner/web-js-badspec.web_metadata"], cm["fleet.repo.owner/web-js-unparsed.web_metadata"], cm["fleet.repo.owner/web-js-empty.web_metadata"]
         self.assertEqual((web_ok.status, web_ok.detail["release_facts_found"], web_ok.detail["release_facts_path"], web_drift.status, web_badspec.status, web_unparsed.status, web_empty.status), (STATUS_PASS, True, "src/lib/release-facts.generated.js", STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL))
         self.assertIn("CODE_MOWER_CLIENT_VERSION (1.14.0 != v1.15.0)", web_drift.message)
-        self.assertEqual(doctor_fleet._extract_release_fact_items("src/lib/release-facts.generated.js", "/*" * 5000)[1], "unterminated JS comment or string")
+        self.assertEqual([doctor_fleet._extract_release_fact_items("src/lib/release-facts.generated.js", s)[1] for s in ("/*" * 5000, 'const await = 2; const x = await / 2; export const CODE_MOWER_CLIENT_VERSION = "1.14.0"; // /', 'const yield = 2; const x = yield / 2; export const CODE_MOWER_CLIENT_VERSION = "1.14.0"; // /')], ["unterminated or unsupported JS syntax"] * 3)
         self.assertIn("CODE_MOWER_CLIENT_PACKAGE_SPEC (<redacted> != v1.15.0)", web_badspec.message)
         self.assertIn("unparsed CODE_MOWER_CLIENT_RELEASE_TAG declaration", web_unparsed.message)
         self.assertIn("missing version field", web_empty.message)
