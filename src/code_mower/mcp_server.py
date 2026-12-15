@@ -658,7 +658,7 @@ def gate_status(repo: str, pr: int, head_sha: str, *, config_path: str | None = 
                 raise VerdictLookupError("INVALID_CONFIG", "config does not match requested repository")
             cfg, cfg_issue_count = None, 0
     unmapped_required: list[tuple[str, str]] = []
-    lane_authors: dict[str, set[str]] = {}
+    lane_authors: dict[str, str] = {}
     if cfg is not None:
         if cfg_issue_count:
             raise VerdictLookupError("INVALID_CONFIG", "config file failed validation")
@@ -675,7 +675,9 @@ def gate_status(repo: str, pr: int, head_sha: str, *, config_path: str | None = 
             cand = next((x for x in (v.get("trailer_lane"), k, k.replace("_", "-"), v.get("provider")) if isinstance(x, str) and x in ALLOWED_LANES), None)
             if cand is not None:
                 canon = ALLOWED_LANES[cand][0]
-                lane_authors.setdefault(canon, set()).add(_lane_author_lane(k, v, canon))
+                if canon in lane_authors:
+                    raise VerdictLookupError("INVALID_CONFIG", "multiple required lanes map to the same verdict lane")
+                lane_authors[canon] = _lane_author_lane(k, v, canon)
             else:
                 unmapped_required.append((_sanitize_text(k, max_chars=48) or "unmapped-lane", _lane_author_lane(k, v)))
         required_lanes = sorted(lane_authors)
@@ -687,13 +689,13 @@ def gate_status(repo: str, pr: int, head_sha: str, *, config_path: str | None = 
         policy: dict[str, Any] = {"config_loaded": True, "config_valid": True, "blocker_severities": blockers, "p2_round_limit": p2_limit, "merge_authority_excludes_author": excludes_author}
     else:
         excludes_author, required_lanes = True, list(DEFAULT_GATE_LANES)
-        lane_authors = {c: {c} for c in required_lanes}
+        lane_authors = {c: c for c in required_lanes}
         policy = {"config_loaded": False, "config_valid": None, "blocker_severities": list(code_mower_config.DEFAULT_BLOCKER_SEVERITIES), "p2_round_limit": code_mower_config.DEFAULT_P2_ROUND_LIMIT, "merge_authority_excludes_author": True}
     excluded_lanes: list[str] = []
     if excludes_author and builder is not None and builder_family != "human":
         kept: list[str] = []
         for canon in required_lanes:
-            (excluded_lanes if all(vendor_families.same_vendor_family(builder, tok) for tok in lane_authors.get(canon, {canon})) else kept).append(canon)
+            (excluded_lanes if vendor_families.same_vendor_family(builder, lane_authors.get(canon, canon)) else kept).append(canon)
         required_lanes = kept
         unmapped_names = sorted(name for name, auth in unmapped_required if not vendor_families.same_vendor_family(builder, auth))
     else:
@@ -708,7 +710,7 @@ def gate_status(repo: str, pr: int, head_sha: str, *, config_path: str | None = 
         if is_req:
             v_low = verdict.lower()
             (missing if not res["found"] else passing if v_low in AUDIT_PASS_VERDICT_VALUES else blocking if v_low in AUDIT_BLOCKED_VERDICT_VALUES else missing).append(canon)
-    eff_families = {vendor_families.resolve_vendor_family(tok) or tok for c in required_lanes for tok in lane_authors.get(c, {c})}
+    eff_families = {vendor_families.resolve_vendor_family(lane_authors.get(c, c)) or lane_authors.get(c, c) for c in required_lanes}
     overall = "BLOCKED" if blocking else ("PENDING" if (missing or not required_lanes or (excludes_author and builder_family is None and len(eff_families) < 2)) else "PASS")
     return {"schema": MCP_GATE_SCHEMA, "read_only": True, "repo": repo, "pr": pr, "head_sha": head_sha, "builder": builder_canonical, "excluded_lanes": excluded_lanes, "lanes": lanes_out, "overall_verdict": overall, "blocking_lanes": blocking, "passing_lanes": passing, "missing_lanes": missing, "policy": policy}
 
@@ -827,10 +829,10 @@ def doctor_summary(*, cwd: str | None = None, cache_root: Path | str | None = No
     cache_exists, cache_is_dir = resolved_cache.exists(), resolved_cache.exists() and resolved_cache.is_dir()
     cache_readable = cache_is_dir and os.access(resolved_cache, os.R_OK)
     checks.append({"name": "verdict_cache", "status": "pass" if cache_readable else ("warn" if not cache_exists else "fail"), "detail": "verdict cache directory is readable" if cache_readable else ("verdict cache directory does not exist yet" if not cache_exists else "verdict cache path is not a readable directory")})
-    if not providers and not cfg_present:
+    if not cfg_present:
         providers, expected_keys = {cmd: {"available": _probe_safe_command(cmd)} for cmd in DEFAULT_PROVIDER_COMMANDS}, list(DEFAULT_PROVIDER_COMMANDS)
     else:
-        expected_keys = req_keys if req_keys else list(providers)
+        expected_keys = req_keys
     avail_req = sum(1 for k in expected_keys if providers.get(k, {}).get("available"))
     checks.append({"name": "provider_binaries", "status": "pass" if (not expected_keys or avail_req == len(expected_keys)) else "warn", "detail": f"{avail_req}/{len(expected_keys)} required reviewer provider binaries available on PATH"})
     statuses = {c["status"] for c in checks}

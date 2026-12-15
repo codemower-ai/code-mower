@@ -898,6 +898,9 @@ class ReadOnlyMcpExpandedToolsTests(unittest.TestCase):
             self.assertEqual((opt_in["overall_verdict"], opt_in["passing_lanes"], opt_in["missing_lanes"]), ("PENDING", ["claude"], ["muse-cli"]))
             opt_ex = self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "prof.yml", "builder": "antigravity"})["result"]["structuredContent"]
             self.assertEqual((opt_ex["overall_verdict"], opt_ex["excluded_lanes"], opt_ex["passing_lanes"], opt_ex["missing_lanes"]), ("PASS", ["muse-cli"], ["claude"], []))
+            # Two required lanes colliding on the same canonical verdict lane fail closed.
+            (ws / "collide.yml").write_text(valid_cfg + "  codex_two:\n    type: audit\n    driver: local_cli\n    provider: codex\n    author_lane: antigravity\n    merge_authority: true\n    labels:\n      needs: needs-codex2-audit\n      done: codex2-audit-done\n      blocked: codex2-audit-blocked\n    token_env:\n      - GITHUB_TOKEN\n", encoding="utf-8")
+            self.assertEqual(self._err_code(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "collide.yml"}), "INVALID_CONFIG")
             _write_fixture_artifact(verdicts, lane_id="codex-audit", verdict="BLOCKED", findings=[{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 3, "title": "Blocker"}])
             blocked = self._call(server, "gate", {"repo": REPO, "pr": 42, "head_sha": HEAD, "config_path": "code-mower.yml"})["result"]["structuredContent"]
             self.assertEqual((blocked["overall_verdict"], blocked["blocking_lanes"], blocked["passing_lanes"]), ("BLOCKED", ["codex"], ["claude"]))
@@ -966,6 +969,13 @@ class ReadOnlyMcpExpandedToolsTests(unittest.TestCase):
             self.assertEqual((doc["cli_version"], doc["config"]["present"], doc["providers"]["custom_lane"]["available"], doc["providers"]["codex"]["available"]), (mcp_server.__version__, True, True, False))
             self.assertFalse(missing_cache.exists())  # Strictly zero mutations.
             self.assertEqual(next(c["status"] for c in doc["checks"] if c["name"] == "provider_binaries"), "warn")
+            # Optional-only local_cli config does not fail/warn provider_binaries when no local merge-authority lane is required.
+            opt_ws = base / "opt_ws"
+            opt_ws.mkdir()
+            (opt_ws / "code-mower.yml").write_text("version: 1\nlanes:\n  muse_cli:\n    type: audit\n    driver: local_cli\n    provider: muse\n    informational: true\n    provider_config:\n      command: missing-muse\n", encoding="utf-8")
+            with patch.object(mcp_server.shutil, "which", lambda _cmd: None):
+                opt_doc = self._call(mcp_server.ReadOnlyMcpServer(cache_root=missing_cache, workspace_dir=opt_ws), "doctor", {})["result"]["structuredContent"]
+            self.assertEqual(next(c["status"] for c in opt_doc["checks"] if c["name"] == "provider_binaries"), "pass")
             dumped = json.dumps(doc)
             for forbidden in (str(ws), str(missing_cache), secret_cmd):
                 self.assertNotIn(forbidden, dumped)
