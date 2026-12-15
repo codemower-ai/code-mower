@@ -1318,6 +1318,28 @@ class PreflightTests(unittest.TestCase):
                 os.mkfifo(ledger_files[0])
                 self.assertIs(preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=env, runner=p2_runner)["ratchet_churn"]["detected"], False)
                 self.assertTrue(stat.S_ISFIFO(os.lstat(ledger_files[0]).st_mode))
+            # Detached HEADs are isolated from shared ledger history; P2 file line counts survive ledger file-count cap.
+            det_ledger = tmp_path / "detached-ledger"
+            det_env = {preflight.PREFLIGHT_LEDGER_ENV: str(det_ledger)}
+            _git(repo, "checkout", "--detach", "HEAD~1")
+            self.assertIs(preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=det_env, runner=p2_runner)["ratchet_churn"]["detected"], False)
+            _git(repo, "checkout", "--detach", "feat/demo")
+            self.assertIs(preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=det_env, runner=p2_runner)["ratchet_churn"]["detected"], False)
+            self.assertEqual(list(det_ledger.glob("*.json")) if det_ledger.exists() else [], [])
+            _git(repo, "checkout", "-b", "feat/cap-priority", "main")
+            cap_env = {preflight.PREFLIGHT_LEDGER_ENV: str(tmp_path / "cap-ledger")}
+
+            def z_runner(_req: preflight.PreflightLaneRequest) -> dict:
+                return {"verdict": "blocked", "findings": [{"severity": "P2", "title": "Late file P2", "file": "z_target.py", "line": 1, "detail": "d"}]}
+
+            with mock.patch.object(preflight, "PREFLIGHT_LEDGER_MAX_FILES", 2):
+                for line_count in (2, 4):
+                    for fname in ("a.py", "b.py", "z_target.py"):
+                        (repo / fname).write_text("x = 1\n" * line_count, encoding="utf-8")
+                    _git(repo, "add", "a.py", "b.py", "z_target.py")
+                    _git(repo, "commit", "-m", f"cap round {line_count}")
+                    cap_rep = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=cap_env, runner=z_runner)
+            self.assertEqual((cap_rep["ratchet_churn"]["detected"], cap_rep["ratchet_churn"]["files"]), (True, [{"path": "z_target.py", "consecutive_p2_rounds": 2, "loc_trend": [2, 4]}]))
 
 
 if __name__ == "__main__":

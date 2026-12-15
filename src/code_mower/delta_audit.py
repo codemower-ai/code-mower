@@ -448,6 +448,8 @@ def build_delta_audit_context(
     comments: Iterable[Mapping[str, Any]], *, repo_path: Path, lane: str, current_head_sha: str,
     max_findings: int = DEFAULT_MAX_FINDINGS, max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES,
     timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, trusted_authors: Collection[str] | None = None,
+    require_publication_marker: bool = False,
+    attest_comment: Callable[[Mapping[str, Any], str], bool] | None = None,
 ) -> DeltaAuditContext:
     """Build complete delta re-audit context from PR comments and local git repo."""
     normalized_lane, current_sha = _validate_lane(lane), _validate_sha(current_head_sha, "current_head_sha")
@@ -455,7 +457,12 @@ def build_delta_audit_context(
     extracted = extract_prior_findings_from_comments(comment_list, lane=normalized_lane, current_head_sha=current_sha, max_findings=max_findings, trusted_authors=trusted_authors)
     if extracted.prev_head_sha is None:
         return DeltaAuditContext(lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=None)
-    churn_files = detect_ratchet_churn_files(comment_list, lane=normalized_lane, current_head_sha=current_sha, trusted_authors=trusted_authors, max_findings=max_findings)
+    churn_files = detect_ratchet_churn_files(
+        comment_list, lane=normalized_lane, current_head_sha=current_sha,
+        trusted_authors=trusted_authors, max_findings=max_findings,
+        require_publication_marker=require_publication_marker,
+        attest_comment=attest_comment if attest_comment is not None else (lambda _c, _s: False),
+    )
     delta = compute_incremental_delta(repo_path, prev_sha=extracted.prev_head_sha, head_sha=current_sha, max_diff_bytes=max_diff_bytes, timeout_seconds=timeout_seconds)
     return DeltaAuditContext(
         lane=normalized_lane, current_head_sha=current_sha, prev_head_sha=extracted.prev_head_sha,

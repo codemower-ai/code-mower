@@ -728,7 +728,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
             raise PreflightError("GIT_ERROR", "failed to compute git diff summary")
         raw_changed_lines: dict[str, int] = {}
         files, insertions, deletions, has_gitlink = _parse_raw_numstat_z(numstat_proc.stdout, changed_lines_out=raw_changed_lines)
-        changed_lines_by_file = {k: raw_changed_lines[k] for k in sorted(raw_changed_lines)[:PREFLIGHT_LEDGER_MAX_FILES]}
+        changed_lines_by_file = {k: raw_changed_lines[k] for k in sorted(raw_changed_lines)}
 
         diff_proc = _run_git(
             toplevel,
@@ -791,15 +791,22 @@ def format_untrusted_diff_block(diff_text: str) -> str:
     )
 
 
-def _preflight_ledger_path(repo_root: Path, base_ref: str, *, env: Mapping[str, str] | None = None) -> Path:
+def _preflight_ledger_path(repo_root: Path, base_ref: str, *, env: Mapping[str, str] | None = None) -> Path | None:
     try:
         proc = _run_git(repo_root, ("symbolic-ref", "--short", "-q", "HEAD"))
         branch = proc.stdout.strip() if proc.returncode == 0 else ""
     except PreflightError:
         branch = ""
+    if not branch:
+        return None
     raw = ((os.environ if env is None else env).get(PREFLIGHT_LEDGER_ENV) or "").strip()
     ledger_dir = Path(raw).expanduser() if raw else (Path.home() / ".cache" / "code-mower-audits" / "preflight-rounds")
     return ledger_dir / f"{hashlib.sha256(f'{repo_root.resolve()}\x00{base_ref}\x00{branch}'.encode()).hexdigest()}.json"
+
+
+def _bound_changed_lines_by_file(changed_lines: Mapping[str, int], *, priority_files: Sequence[str]) -> dict[str, int]:
+    kept = list(dict.fromkeys([*(k for k in priority_files if k in changed_lines), *sorted(changed_lines)]))[:PREFLIGHT_LEDGER_MAX_FILES]
+    return {k: int(changed_lines[k]) for k in sorted(kept)}
 
 
 def _sanitize_ledger_entry(raw: object) -> dict[str, Any] | None:
@@ -817,7 +824,8 @@ def _sanitize_ledger_entry(raw: object) -> dict[str, Any] | None:
     if any(not isinstance(k, str) or type(v) is not int or v < 0 for k, v in rlines.items()):
         return None
     clines = {c: v for k, v in rlines.items() if (c := audit_publication.sanitize_finding_file(k)) and c != audit_publication.REDACTED_PATH}
-    return {"head_sha": sha, "round_index": ridx, "blocking_files": lists["blocking_files"], "p2_files": lists["p2_files"], "changed_lines_by_file": {k: clines[k] for k in sorted(clines)[:PREFLIGHT_LEDGER_MAX_FILES]}, "timestamp": ts}
+    bounded_lines = _bound_changed_lines_by_file(clines, priority_files=[*lists["p2_files"], *lists["blocking_files"]])
+    return {"head_sha": sha, "round_index": ridx, "blocking_files": lists["blocking_files"], "p2_files": lists["p2_files"], "changed_lines_by_file": bounded_lines, "timestamp": ts}
 
 
 def _load_preflight_ledger(ledger_path: Path) -> list[dict[str, Any]]:
@@ -1552,7 +1560,7 @@ def run_preflight(
         else None
     )
     ledger_path = _preflight_ledger_path(root, diff.base_ref, env=env)
-    prior_ledger = _load_preflight_ledger(ledger_path)
+    prior_ledger = _load_preflight_ledger(ledger_path) if ledger_path is not None else []
     prior_before = prior_ledger[:-1] if (prior_ledger and prior_ledger[-1]["head_sha"] == diff.head_sha) else prior_ledger
     prior_p2_files = tuple(sorted(set(prior_before[-1]["p2_files"]) & set(diff.changed_lines_by_file))) if prior_before else ()
     invoke = default_lane_runner if runner is None else runner
@@ -1616,8 +1624,10 @@ def run_preflight(
     p2_files = sorted({i["file"] for i in combined_prepared if i["severity"] == "P2" and i["file"] != audit_publication.REDACTED_PATH})[:PREFLIGHT_LEDGER_MAX_FILES]
     ratchet_churn = _detect_local_ratchet_churn(prior_ledger, head_sha=diff.head_sha, current_p2_files=p2_files, changed_lines_by_file=diff.changed_lines_by_file)
     same_head = bool(prior_ledger and prior_ledger[-1]["head_sha"] == diff.head_sha)
-    new_entry = {"head_sha": diff.head_sha, "round_index": prior_ledger[-1]["round_index"] if same_head else (prior_ledger[-1]["round_index"] + 1 if prior_ledger else 1), "blocking_files": blocking_files, "p2_files": p2_files, "changed_lines_by_file": dict(diff.changed_lines_by_file), "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
-    _save_preflight_ledger(ledger_path, [*prior_ledger[:-1], new_entry] if same_head else [*prior_ledger, new_entry])
+    ledger_lines = _bound_changed_lines_by_file(diff.changed_lines_by_file, priority_files=[*p2_files, *blocking_files])
+    new_entry = {"head_sha": diff.head_sha, "round_index": prior_ledger[-1]["round_index"] if same_head else (prior_ledger[-1]["round_index"] + 1 if prior_ledger else 1), "blocking_files": blocking_files, "p2_files": p2_files, "changed_lines_by_file": ledger_lines, "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if ledger_path is not None:
+        _save_preflight_ledger(ledger_path, [*prior_ledger[:-1], new_entry] if same_head else [*prior_ledger, new_entry])
     report: dict[str, Any] = {
         "schema": PREFLIGHT_SCHEMA, "findings_schema": AUDIT_FINDINGS_SCHEMA, "artifact_schema": VERDICT_ARTIFACT_SCHEMA,
         "preflight_only": True, "merge_authority": False, "notice": PREFLIGHT_BANNER,

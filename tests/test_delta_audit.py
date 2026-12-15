@@ -305,6 +305,11 @@ class DeltaAuditTests(unittest.TestCase):
             ctx2 = delta_audit.build_delta_audit_context([c1, c2], repo_path=repo, lane="claude", current_head_sha=s3)
             rendered2 = delta_audit.render_delta_audit_section(ctx2, include_guidance=False)
             self.assertTrue(ctx2.ratchet_churn_files == ("app.py",) and "### Ratchet-Churn Notice" in rendered2 and "`app.py`" in rendered2)
+            gh1, gh2 = _comment(c1["body"], author="github-actions[bot]"), _comment(c2["body"], author="github-actions[bot]")
+            ctx_unattested = delta_audit.build_delta_audit_context([gh1, gh2], repo_path=repo, lane="claude", current_head_sha=s3, trusted_authors=("github-actions[bot]",))
+            self.assertEqual(ctx_unattested.ratchet_churn_files, ())
+            ctx_attested = delta_audit.build_delta_audit_context([gh1, gh2], repo_path=repo, lane="claude", current_head_sha=s3, trusted_authors=("github-actions[bot]",), attest_comment=lambda _c, _s: True)
+            self.assertEqual(ctx_attested.ratchet_churn_files, ("app.py",))
 
 
 if __name__ == "__main__":
