@@ -35,8 +35,6 @@ def _recent_pr_heads(*, gh_path: str, slug: str, default_branch: str, http_timeo
             seen_shas.add(sha); heads.append((sha, pr_num))  # noqa: E702
             if len(heads) >= 5: break  # noqa: E701
     return heads, pulls_detail
-
-
 def _wf_unconditional_jobs(content: str, default_branch: str) -> frozenset[str] | None:
     try:
         try: import yaml; doc = yaml.safe_load(content)  # type: ignore[import-untyped]  # noqa: E401,E701,E702
@@ -47,8 +45,11 @@ def _wf_unconditional_jobs(content: str, default_branch: str) -> frozenset[str] 
     if on_val != "pull_request" and not (isinstance(on_val, list) and "pull_request" in on_val):
         if not (isinstance(on_val, Mapping) and "pull_request" in on_val): return None  # noqa: E701
         if (pr := on_val["pull_request"]) is not None and (not isinstance(pr, Mapping) or bool(set(pr) - {"branches", "types"}) or ("branches" in pr and not (isinstance(br := pr["branches"], list) and br and all(isinstance(b, str) and not b.startswith("!") for b in br) and any(b in {default_branch, "**"} or (b == "*" and "/" not in default_branch) for b in br))) or ("types" in pr and not (isinstance(ty := pr["types"], list) and {"opened", "synchronize", "reopened"}.issubset({str(t) for t in ty})))): return None  # noqa: E701
-    exact = frozenset(base for jid, cfg in jobs.items() if isinstance(cfg, Mapping) and not ({"if", "uses", "strategy", "needs", "continue-on-error", "environment"} & set(cfg)) and (base := str(cfg.get("name") or jid).strip()) and "${{" not in base)
-    return exact or None
+    good, bad = set(), set()
+    for jid, cfg in jobs.items():
+        if not isinstance(cfg, Mapping) or not (base := str(cfg.get("name") or jid).strip()): continue  # noqa: E701
+        (good if ("${{" not in base and not ({"if", "uses", "strategy", "needs", "continue-on-error", "environment"} & set(cfg)) and isinstance(st := cfg.get("steps"), list) and bool(st) and all(isinstance(s, Mapping) and "if" not in s and "continue-on-error" not in s for s in st)) else bad).add(base)
+    return frozenset(good - bad) or None
 def discover_passing_ci_checks(*, gh_path: str, slug: str, default_branch: str, http_timeout: int, required_status_context: str = DEFAULT_GATE_STATUS_CONTEXT) -> tuple[list[str] | None, dict[str, Any]]:
     pr_heads, pr_detail = _recent_pr_heads(gh_path=gh_path, slug=slug, default_branch=default_branch, http_timeout=http_timeout, skip_fast_forward=True, require_number=True, merged_only=True)
     if pr_heads is None: return None, pr_detail  # noqa: E701
@@ -410,7 +411,8 @@ def check_branch_protection(
             },
             remediation=remediation,
         )
-    if required_status_context and (rs_err := _check_conflicting_ruleset(gh_path=gh_path, slug=slug, default_branch=default_branch, encoded_branch=encoded_branch, required_status_context=required_status_context, gate_app_id=gate_app_id, patch_endpoint=patch_endpoint, http_timeout=http_timeout, fix_branch_protection=fix_branch_protection)): return rs_err  # noqa: E701
+    if required_status_context and (rs_err := _check_conflicting_ruleset(gh_path=gh_path, slug=slug, default_branch=default_branch, encoded_branch=encoded_branch, required_status_context=required_status_context, gate_app_id=gate_app_id, patch_endpoint=patch_endpoint, http_timeout=http_timeout, fix_branch_protection=fix_branch_protection)):
+        if rs_err.status == STATUS_FAIL or not (required_status_context not in contexts and bp_config.enabled and bp_config.require_gate == "gate" and not adoption): return rs_err  # noqa: E701
     if required_status_context and required_status_context not in contexts:
         expected_source = (
             f"GitHub App {gate_app_id} (`app_id: {gate_app_id}`)"
@@ -425,6 +427,7 @@ def check_branch_protection(
                 if not gate_passed:
                     return DoctorCheck("github.branch_protection", STATUS_FAIL, f"{slug}@{default_branch} does not require {required_status_context} (aborted --fix-branch-protection: gate has not yet passed on a recent PR head)", detail={"repo": slug, "default_branch": default_branch, "patch_endpoint": patch_endpoint, "promotion_todo": False, "promotion_todo_kind": "branch_protection_gate_requirement", "owner_action_kind": "branch_protection_gate_requirement", "fix_aborted": True, "reason": "gate_probe_failed" if probe_err else "gate_not_yet_passed", "required_status_context": required_status_context, "required_status_check_count": len(contexts), "required_status_contexts": contexts, **(probe_err or {})}, remediation=f"Open a PR and wait for `{required_status_context}` to pass (pass `--gate-app-id` for a custom gate GitHub App), then rerun `--fix-branch-protection` (or pass `--branch-protection-stage gate` to require `{required_status_context}` immediately from {expected_source}).")
             if not dry_run:
+                if branch_protection_stage == "auto" and (rs_err2 := _check_conflicting_ruleset(gh_path=gh_path, slug=slug, default_branch=default_branch, encoded_branch=encoded_branch, required_status_context=required_status_context, gate_app_id=gate_app_id, patch_endpoint=patch_endpoint, http_timeout=http_timeout)): return rs_err2  # noqa: E701
                 fresh_prot, fresh_detail = _github_api_json(gh_path, protection_endpoint, http_timeout=http_timeout)
                 fresh_rsc = fresh_prot.get("required_status_checks") if isinstance(fresh_prot, Mapping) else None
                 fresh_ctxs = list(dict.fromkeys([*(str(c.get("context") or "") for c in (fresh_rsc.get("checks") or []) if isinstance(c, Mapping) and c.get("context")), *(str(c) for c in (fresh_rsc.get("contexts") or []) if c)])) if isinstance(fresh_rsc, Mapping) else []
