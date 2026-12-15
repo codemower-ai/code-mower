@@ -510,14 +510,25 @@ def _extract_workflow_secret_refs(node: Any) -> set[str]:
     return refs
 def _extract_workflow_cred_reqs(path: str, parsed_wf: Any) -> tuple[dict[str, tuple[bool, bool]], bool]:
     reqs: dict[str, tuple[bool, bool]] = {}
-    if not isinstance(parsed_wf, Mapping):
-        return reqs, False
-    top_refs = _extract_workflow_secret_refs({k: v for k, v in parsed_wf.items() if k != "jobs"})
+    if not isinstance(parsed_wf, Mapping): return reqs, False  # noqa: E701
+    wf_env = parsed_wf.get("env") if isinstance(parsed_wf.get("env"), Mapping) else {}
+    env_refs = _extract_workflow_secret_refs(wf_env)
+    other_top_refs = _extract_workflow_secret_refs({k: v for k, v in parsed_wf.items() if k not in {"jobs", "env"}})
+    env_app, env_pat, env_app_used = (env_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in env_refs), False
     if isinstance(jobs := parsed_wf.get("jobs"), Mapping):
         for jn, jv in jobs.items():
-            if (j_refs := _extract_workflow_secret_refs(jv)):
-                reqs[f"{path}:{jn}"] = ((j_refs & _APP_SECRET_PAIR) == _APP_SECRET_PAIR, "DISPATCH_TOKEN" in j_refs)
-    return reqs, bool(top_refs)
+            if not (j_refs := _extract_workflow_secret_refs(jv)): continue  # noqa: E701
+            inherits_env = not (isinstance(jv, Mapping) and "uses" in jv)
+            job_env = jv.get("env") if (inherits_env and isinstance(jv, Mapping) and isinstance(jv.get("env"), Mapping)) else {}
+            eff_env_app = (_extract_workflow_secret_refs({k: v for k, v in wf_env.items() if k not in job_env}) & _APP_SECRET_PAIR) if inherits_env else set()
+            j_app, j_pat = (j_refs & _APP_SECRET_PAIR), ("DISPATCH_TOKEN" in j_refs)
+            eff_app = bool(j_app) and ((j_app | eff_env_app) == _APP_SECRET_PAIR)
+            if eff_env_app and j_app and eff_app: env_app_used = True  # noqa: E701
+            reqs[f"{path}:{jn}"] = (eff_app, j_pat)
+    top_unsup = bool(other_top_refs) or env_pat or (bool(env_app) and not env_app_used and env_app != _APP_SECRET_PAIR)
+    if env_app == _APP_SECRET_PAIR and not env_pat and not env_app_used and not other_top_refs:
+        reqs[f"{path}:workflow"] = (True, False)
+    return reqs, top_unsup
 def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, wf_cred_reqs: Mapping[str, tuple[bool, bool]] | None = None, wf_unreadable: bool = False) -> DoctorCheck:
     cname, reqs = f"fleet.credentials.{repo}", dict(wf_cred_reqs or {})
     if not reqs and not wf_unreadable:
@@ -547,6 +558,8 @@ def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, wf_cr
         summary = ", ".join(f"{Path(wf).name} needs {need}" for wf, need in failing_wfs.items())
         return DoctorCheck(cname, STATUS_FAIL, f"missing compatible labeler credentials ({summary})", detail={"repo": repo, "mode": mode, "present": present, "failing_workflows": failing_wfs}, remediation=f"Configure required workflow secret(s): {summary}.")
     if wf_unreadable and not (has_app and has_pat):
+        if not has_app and not has_pat and not (trunc or org_err):
+            return DoctorCheck(cname, STATUS_FAIL, "no labeler credentials configured (neither CODE_MOWER_APP_ID+CODE_MOWER_APP_PRIVATE_KEY nor DISPATCH_TOKEN)", detail={"repo": repo, "mode": "none", "present": []}, remediation="Configure CODE_MOWER_APP_ID + CODE_MOWER_APP_PRIVATE_KEY (zero-PAT) or legacy DISPATCH_TOKEN.")
         return DoctorCheck(cname, STATUS_WARN, "could not verify credential requirements for unreadable workflow(s)", detail={"repo": repo, "mode": "unreadable_workflow", "present": present})
     mode = "both" if (has_app and has_pat) else ("github_app" if has_app else "dispatch_token_pat")
     return DoctorCheck(cname, STATUS_PASS, f"labeler credentials ready (mode: {mode})", detail={"repo": repo, "mode": mode, "present": present, "workflows_checked": sorted(reqs), **({"truncated": True} if trunc else {})})
