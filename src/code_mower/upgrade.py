@@ -5446,13 +5446,14 @@ RETIRED_TOOL_MIRROR_SHA256S: Mapping[str, frozenset[str]] = {
 }
 TOOLS_PATH_ANY_RE = re.compile(r"(?<![A-Za-z0-9_.-])tools/+([A-Za-z0-9_.-]+(?:/+[A-Za-z0-9_.-]+)*)")
 TOOLS_PY_MODULE_RE = re.compile(r"\btools\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)")
-TOOLS_FROM_IMPORT_RE = re.compile(r"\bfrom\s+tools(?:\.([A-Za-z_][A-Za-z0-9_.]*))?\s+import\s+(?:\(([^)]+)\)|([A-Za-z0-9_,\s]+))")
+TOOLS_FROM_IMPORT_RE = re.compile(r"\bfrom\s+tools(?:\.([A-Za-z_][A-Za-z0-9_.]*))?\s+import\s+(?:\(([^)]+)\)|([A-Za-z0-9_, \t]+))")
 SCRIPT_DIR_TOOL_RE = re.compile(r"""\$\{?script_dir\}?/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)""")
 ACTION_PATH_REL_RE = re.compile(r"""(?:\$\{\{\s*github\.action_path\s*\}\}|\$\{?GITHUB_ACTION_PATH\}?)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)""")
 TOOLS_WD_RE = re.compile(r"""(?m)(?:['"]?working-directory['"]?\s*:\s*['"]?|\bcd\s+['"]?)(?:\$\{\{\s*github\.workspace\s*\}\}/|\$\{?GITHUB_WORKSPACE\}?['"]?/|\./)?(tools(?:/[A-Za-z0-9_.-]+)*)['"]?""")
 BARE_SCRIPT_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:\./)?([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|sh))(?![A-Za-z0-9_.-])")
 LOCAL_ACTION_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|\{[^}\n]*)(?:"uses"|'uses'|uses)\s*:\s*['"]?\./([^'"\s#,}]+)['"]?""")
 _VAR_TOOL_SCRIPT_RE = re.compile(r"""(?:\$[A-Za-z_][A-Za-z0-9_]*|[})'"])['"]?/+(?:\./)*([A-Za-z0-9_.-]+(?:/+[A-Za-z0-9_.-]+)*\.(?:py|sh))(?![A-Za-z0-9_.-])""")
+_TOOLS_VAR_DEF_RE = re.compile(r"""(?m)^\s*(?:export\s+)?(?!run\b|try\b)([A-Za-z_][A-Za-z0-9_]*)\s*(?:[:+?]?=|:)\s*[^\n#]*\btools\b""")
 
 
 def _resolve_thin_reusable_ref(raw_ref: str | None, init_mod: Any, cm_agent_rules: Any, *, existing_pr_ops: str | None = None, existing_gate: str | None = None) -> str:
@@ -6404,7 +6405,7 @@ def _superseded_workflow_stems_for_config(cfg: Mapping[str, Any], *, profile_id:
 
 
 def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mapping[str, str], *, managed_tool_paths: set[str] = frozenset(), pending_writes: Mapping[str, str] | None = None) -> tuple[dict[str, set[str]], bool]:
-    refs, scan_ok, repo_exposes_tools, tools_dir, queue, visited, scanned_actions = {}, True, False, repo_root / "tools", [], set(), set()
+    refs, scan_ok, repo_exposes_tools, tools_dir, queue, visited, scanned_actions, repo_tools_vars = {}, True, False, repo_root / "tools", [], set(), set(), set()
     has_bootstrap = (tools_dir / "code_mower_bootstrap.py").is_file() and not (tools_dir / "code_mower_bootstrap.py").is_symlink()
 
     def _safe_rel(raw: str) -> str | None:
@@ -6428,19 +6429,18 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
         [_add_mod(m.group(1), wf_rel) for m in TOOLS_PY_MODULE_RE.finditer(joined)]
         [_add_mod(f"{m.group(1)}.{nm}" if m.group(1) else nm, wf_rel) for m in TOOLS_FROM_IMPORT_RE.finditer(joined) for tok in re.sub(r"#[^\n]*", "", m.group(2) or m.group(3)).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
         if base_dir is not None: [_add_ref(f"{base_dir}/{m.group(1)}", wf_rel) for rx in (ACTION_PATH_REL_RE, SCRIPT_DIR_TOOL_RE) for m in rx.finditer(joined)]  # noqa: E701
-        if "tools" in joined:
-            [_add_ref(c, wf_rel) for rx in (_VAR_TOOL_SCRIPT_RE, BARE_SCRIPT_RE) for bm in rx.finditer(joined) if (c := _safe_rel(f"tools/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
+        [_add_ref(c, wf_rel) for rx in ((_VAR_TOOL_SCRIPT_RE, BARE_SCRIPT_RE) if "tools" in joined else (_VAR_TOOL_SCRIPT_RE,)) for bm in rx.finditer(joined) if (c := _safe_rel(f"tools/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
         explicit_wd = {m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(joined)} | {m.group(1).rstrip("/") for ln in joined.splitlines() if "PYTHONPATH" in ln for m in re.finditer(r"(?<![A-Za-z0-9_.-])(tools(?:/[A-Za-z0-9_.-]+)*)", ln)}
-        tools_vars = {m.group(1) for m in re.finditer(r"""(?m)^\s*(?:export\s+)?(?!run\b|try\b)([A-Za-z_][A-Za-z0-9_]*)\s*(?:[:+?]?=|:)\s*[^\n#]*\btools\b""", joined)} if "tools" in joined else set()
-        if tools_vars and any(("PYTHONPATH" in ln or "working-directory" in ln or re.search(r"\bcd\s+", ln)) and any(v in ln for v in tools_vars) for ln in joined.splitlines()):
+        tools_vars = repo_tools_vars | ({m.group(1) for m in _TOOLS_VAR_DEF_RE.finditer(joined)} if "tools" in joined else set())
+        if tools_vars and any(("PYTHONPATH" in ln or "working-directory" in ln or re.search(r"\bcd\s+", ln)) and any(re.search(rf"(?:\$\{{?|\$\(|\{{\{{\s*|\benv\.){re.escape(v)}\b", ln) for v in tools_vars) for ln in joined.splitlines()):
             explicit_wd.add("tools")
         if explicit_wd:
             repo_exposes_tools = True
             wd_pfxs = {"" if wd == "tools" else wd[6:].replace("/", ".") for wd in explicit_wd}
             [_add_ref(f"{wd}/{bm.group(1)}", wf_rel) for wd in explicit_wd for bm in BARE_SCRIPT_RE.finditer(joined) if (c := _safe_rel(f"{wd}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
             [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs for mm in re.finditer(r"""\s+-m\s+['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", joined)]
-            [_add_mod(f"{p}.{nm}" if p else nm, wf_rel) for p in wd_pfxs for mm in re.finditer(r"""(?:^|[;:'"\n])\s*import\s+([A-Za-z0-9_.,\s]+)""", joined) for tok in mm.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", nm)]
-            for mm in re.finditer(r"\bfrom\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+(?:\(([^)]+)\)|([A-Za-z0-9_,\s]+))", joined):
+            [_add_mod(f"{p}.{nm}" if p else nm, wf_rel) for p in wd_pfxs for mm in re.finditer(r"""(?:^|[;:'"\n])[ \t]*import[ \t]+([A-Za-z0-9_., \t]+)""", joined) for tok in mm.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", nm)]
+            for mm in re.finditer(r"\bfrom\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+(?:\(([^)]+)\)|([A-Za-z0-9_, \t]+))", joined):
                 [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs]
                 [_add_mod(f"{p}.{mm.group(1)}.{nm}" if p else f"{mm.group(1)}.{nm}", wf_rel) for p in wd_pfxs for tok in re.sub(r"#[^\n]*", "", mm.group(2) or mm.group(3)).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
     def _scan_yaml(text: str, wf_rel: str, *, action_dir: str | None = None) -> None:
@@ -6461,7 +6461,6 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
                     _scan_yaml(m_txt, wf_rel, action_dir=None if manifest == act_dir else act_rel)
             except (OSError, UnicodeDecodeError):
                 scan_ok = False
-    [_scan_yaml(wf_text, wf_rel) for wf_rel, wf_text in sorted(retained_workflows.items())]
     def _walk_err(_exc: OSError) -> None:
         nonlocal scan_ok
         scan_ok = False
@@ -6499,9 +6498,12 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
                     raw_b = head_b + fh.read()
             except OSError: scan_ok = False; continue  # noqa: E701, E702
             raw_t = raw_b.decode("utf-8", errors="replace")
-            if "tools" in raw_t and (_TOOLS_PYTHONPATH_RE.search(raw_t) or any(m in raw_t for m in ("PYTHONPATH", "pythonpath", "sys.path"))): repo_exposes_tools = True  # noqa: E701
+            if "tools" in raw_t:
+                repo_tools_vars.update(m.group(1) for m in _TOOLS_VAR_DEF_RE.finditer(raw_t))
+                if _TOOLS_PYTHONPATH_RE.search(raw_t) or any(m in raw_t for m in ("PYTHONPATH", "pythonpath", "sys.path")): repo_exposes_tools = True  # noqa: E701
             if not is_build and not (rel_dir in {".", "scripts", "tools"} or rel_dir.startswith(("scripts/", "tools/"))) and not any(tok in raw_t for tok in scan_tokens): continue  # noqa: E701
             _add_ref(rel_posix, rel_posix)
+    [_scan_yaml(wf_text, wf_rel) for wf_rel, wf_text in sorted(retained_workflows.items())]
     while queue:
         file_rel, wf_rel = queue.pop(0)
         if (file_rel, wf_rel) in visited: continue  # noqa: E701

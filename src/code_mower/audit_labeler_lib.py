@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import importlib.util
 import inspect
 import json
 import os
@@ -81,17 +82,19 @@ def _load_code_mower_decisions() -> Any:
         if _compat(mod): return mod  # noqa: E701
     except ImportError:
         pass
-    src_mod = Path(__file__).resolve().parent.parent / "src/code_mower/decisions.py"
+    here = Path(__file__).resolve().parent
+    src_mod = (here.parent / "code_mower/decisions.py") if here.name == "code_mower" else (here.parent / "src/code_mower/decisions.py")
     if not src_mod.parent.parent.is_symlink() and not src_mod.parent.is_symlink() and not src_mod.is_symlink() and src_mod.is_file():
-        src_dir = str(src_mod.parent.parent)
-        added = src_dir not in sys.path
-        if added: sys.path.append(src_dir)  # noqa: E701
-        try:
-            from code_mower import decisions as mod
-            if _compat(mod): return mod  # noqa: E701
-        except ImportError:
-            pass
-        if added and src_dir in sys.path: sys.path.remove(src_dir)  # noqa: E701
+        spec = importlib.util.spec_from_file_location("_code_mower_src_decisions", src_mod)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod
+            try:
+                spec.loader.exec_module(mod)
+                if _compat(mod): return mod  # noqa: E701
+            except Exception:
+                pass
+            sys.modules.pop(spec.name, None)
     return _FallbackDecisions
 
 

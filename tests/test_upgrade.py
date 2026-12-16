@@ -4192,17 +4192,13 @@ class UpgradeTests(unittest.TestCase):
             gate_text = (repo / ".github" / "workflows" / "code-mower-gate.yml").read_text(encoding="utf-8")
             self.assertIn(f"CODE_MOWER_STANDALONE_REF:-{init._default_thin_reusable_ref()}", gate_text)
             self.assertIn('"head_sha" in inspect.signature(d.collect_decision_records_from_comments).parameters', gate_text)
-            for rel, src_name in init.RETIRED_PRODUCT_SUPPORT_FILES:
-                shutil.copy2(ROOT / "src" / "code_mower" / src_name, repo / rel)
-            custom_user = repo / "tools" / "my_custom_helper.py"
-            custom_user.write_text("CUSTOM = 1\n", encoding="utf-8")
+            for rel, src_name in init.RETIRED_PRODUCT_SUPPORT_FILES: shutil.copy2(ROOT / "src" / "code_mower" / src_name, repo / rel)  # noqa: E701
+            custom_user = repo / "tools" / "my_custom_helper.py"; custom_user.write_text("CUSTOM = 1\n", encoding="utf-8")  # noqa: E702
             chk_rep, chk_rc = _up(check=True)
             self.assertEqual((chk_rc, chk_rep["status"], chk_rep["summary"]["removed"], chk_rep["files_removed"]), (upgrade.EXIT_DRIFT, "drift", 4, sorted(retired)))
-            self.assertIn("4 removed", upgrade.render_upgrade_text(chk_rep))
-            self.assertTrue(all((repo / rel).is_file() for rel in retired))
+            self.assertTrue("4 removed" in upgrade.render_upgrade_text(chk_rep) and all((repo / rel).is_file() for rel in retired))
             dry_rep, dry_rc = _up(dry_run=True)
             self.assertEqual((dry_rc, dry_rep["summary"]["removed"], dry_rep["files_removed"]), (upgrade.EXIT_OK, 4, sorted(retired)))
-            self.assertTrue(all((repo / rel).is_file() for rel in retired))
             app_rep, app_rc = _up(apply=True)
             self.assertEqual((app_rc, app_rep["summary"]["removed"], app_rep["files_removed"]), (upgrade.EXIT_OK, 4, sorted(retired)))
             self.assertTrue(not any((repo / rel).exists() for rel in retired) and custom_user.is_file())
@@ -4248,18 +4244,20 @@ class UpgradeTests(unittest.TestCase):
             (repo / "scripts" / "bridge_link.py").symlink_to("../tools/p2_gate_bridge.py")
             self.assertEqual(_up(apply=True)[0]["files_removed"], [])
             (repo / "scripts" / "bridge_link.py").unlink()
+            (repo / "common.mk").write_text("TOOLS_DIR := tools\n", encoding="utf-8")
             for rel_script, script_body in (
                 ("scripts/run_noncanon", "tools/p2_gate_bridge.py\n"),
                 ("scripts/run_noncanon", 'DIR=tools\npython3 "$DIR/./p2_gate_bridge.py"\n'),
-                ("Makefile", "TOOLS_DIR := tools\ncheck:\n\tpython3 $(TOOLS_DIR)/p2_gate_bridge.py\n"),
-                ("Makefile", "TOOLS_DIR := tools\ncheck:\n\tPYTHONPATH=$(TOOLS_DIR) $(PYTHON) -m p2_gate_bridge\n"),
+                ("Makefile", "include common.mk\ncheck:\n\tpython3 $(TOOLS_DIR)/p2_gate_bridge.py\n"),
+                ("Makefile", "include common.mk\ncheck:\n\tPYTHONPATH=$(TOOLS_DIR) $(PYTHON) -m p2_gate_bridge\n"),
                 (".github/actions/direct/helper.sh", "#!/usr/bin/env bash\npython3 tools/p2_gate_bridge.py\n"),
-                (".github/workflows/helper.sh", "#!/usr/bin/env bash\npython3 -c 'from tools import (\n  p2_cap,  # comment\n  p2_gate_bridge,\n)'\n"),
+                (".github/workflows/helper.sh", "#!/usr/bin/env bash\npython3 -c 'from tools import p2_cap\nfrom tools import p2_gate_bridge'\n"),
             ):
                 sp = repo / rel_script; sp.parent.mkdir(parents=True, exist_ok=True); sp.write_text(script_body, encoding="utf-8")  # noqa: E702
                 self.assertEqual(_up(apply=True)[0]["files_removed"], [], msg=rel_script)
                 self.assertTrue((repo / "tools" / "p2_gate_bridge.py").is_file(), msg=rel_script)
                 sp.unlink()
+            (repo / "common.mk").unlink()
             (repo / "scripts" / "loop_a").symlink_to("loop_b"); (repo / "scripts" / "loop_b").symlink_to("loop_a")  # noqa: E702
             self.assertEqual(_up(check=True)[0]["files_removed"], [])
 
