@@ -6,7 +6,7 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from code_mower import doctor
+from code_mower import doctor, doctor_checks
 
 CHECK = "policy.v2_zero_workflow"
 
@@ -18,38 +18,41 @@ class DoctorPolicyV2Tests(unittest.TestCase):
         self.policy.parent.mkdir()
         self.policy.write_text("version: 2\npreset: team\ngate_publisher: cloud_app\n")
         self.workflows = Path(".github/workflows")
+        self.workflows.parent.mkdir()
 
     def checks(self, *args, expected=0):
         with redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(doctor.main(["--json", *args]), expected)
+            self.assertEqual(doctor.main([*args, "--json"]), expected)
         return {check["name"]: check for check in json.loads(out.getvalue())["checks"]}
+
+    def test_unsupported_flags_fail_closed(self):
+        for flags in (["--fix-branch-protection"], ["--github", "--cloud"]):
+            check = self.checks(*flags, expected=1)[CHECK]
+            self.assertEqual(check["status"], "fail")
+            self.assertEqual(check["detail"], {"config_format": "policy_v2", "unsupported_flags": flags})
+
+    def test_policy_outside_repo_fails_closed(self):
+        report = doctor_checks.run_policy_v2_doctor(
+            policy_path=self.policy.absolute(), repo_root=self.workflows.parent, provider_templates_path=Path("providers.yml"),
+        )
+        self.assertEqual(report.status, "fail")
+        self.assertIn("policy path escapes repository root", report.checks[0].message)
 
     def test_auto_discovery_without_workflows(self):
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(doctor.main([]), 0)
         self.assertIn(f"PASS {CHECK}", out.getvalue())
-        checks = self.checks("--strict")
+        checks = self.checks("--easy", "--strict")
         self.assertEqual(list(checks), ["config.validate", CHECK, "config.audit_limits"])
         self.assertEqual(checks[CHECK]["status"], "pass")
         detail = checks[CHECK]["detail"]
-        self.assertEqual(detail["gate_publisher"], "cloud_app")
+        self.assertEqual((detail["gate_publisher"], detail["preset"]), ("cloud_app", "team"))
         self.assertEqual(detail["obsolete_workflows"], [])
         self.assertIs(detail["zero_workflow_clean"], True)
-        self.assertEqual(detail["preset"], "team")
         self.assertNotIn("budget_usd", detail["budgets"])
 
-    def test_actions_allows_legacy_workflows(self):
-        self.policy.write_text('version: 2\ngate_publisher: github_actions\nbudgets: {max_budget_usd: "1.25"}\n')
-        self.workflows.mkdir(parents=True)
-        (self.workflows / "code-mower-gate.yml").touch()
-        check = self.checks("--strict")[CHECK]
-        self.assertEqual(check["status"], "pass")
-        self.assertEqual(check["detail"]["gate_publisher"], "github_actions")
-        self.assertIsNone(check["detail"]["zero_workflow_clean"])
-        self.assertEqual(check["detail"]["budgets"]["budget_usd"], "1.25")
-
-    def test_cloud_warns_only_for_obsolete_workflows(self):
-        self.workflows.mkdir(parents=True)
+    def test_only_cloud_warns_for_obsolete_workflows(self):
+        self.workflows.mkdir()
         (self.workflows / "ci.yml").touch()
         (self.workflows / "weekly-status.yml").mkdir()
         (self.workflows / "code-mower-gate.yml").touch()
@@ -62,9 +65,14 @@ class DoctorPolicyV2Tests(unittest.TestCase):
             ".github/workflows/Claude-clear-stale.YAML", ".github/workflows/code-mower-gate.yml",
         ])
         self.assertEqual(self.checks("--strict", expected=1)[CHECK], check)
+        self.policy.write_text('version: 2\ngate_publisher: github_actions\nbudgets: {max_budget_usd: "1.25"}\n')
+        check = self.checks("--strict")[CHECK]
+        self.assertEqual(check["status"], "pass")
+        self.assertEqual(check["detail"]["gate_publisher"], "github_actions")
+        self.assertIsNone(check["detail"]["zero_workflow_clean"])
+        self.assertEqual(check["detail"]["budgets"]["budget_usd"], "1.25")
 
     def test_symlinked_workflows_warn_even_for_explicit_policy_outside_cwd(self):
-        self.workflows.parent.mkdir()
         self.workflows.symlink_to(self.policy.parent.absolute(), target_is_directory=True)
         with chdir(self.policy.parent):
             check = self.checks("--config", "../.code-mower/policy.yml")[CHECK]

@@ -565,6 +565,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    requested = vars(args).copy()  # Report the flags supplied before v1 presets imply additional checks.
 
     if any(v is not None for v in (args.max_loc, args.max_files, args.max_diff_bytes)) and not args.pr_budget:
         parser.error("--max-loc, --max-files, and --max-diff-bytes require --pr-budget")
@@ -611,7 +612,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     policy_path = Path(args.config) if explicit_config else Path.cwd() / code_mower_config.POLICY_SPEC_REL_PATH
     try:
         has_policy_candidate = not args.packaged_starter and (
-            _doctor_checks.is_policy_v2_path(policy_path) if explicit_config
+            policy_path.match(code_mower_config.POLICY_SPEC_REL_PATH) if explicit_config
             else policy_path.exists() or policy_path.is_symlink()
         )
         if has_policy_candidate and not explicit_config:
@@ -651,11 +652,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     def run_selected_doctor() -> DoctorReport:
         if has_policy_candidate:
+            legacy_flags = (
+                "fix-branch-protection", "github", "cloud", "runner", "adoption", "campaign",
+                "supervised-pilot", "manual-pilot", "promoted-pilot", "v05", "preflight",
+                "probe-runtime", "devin", "context-online", "repo",
+            )
             return _doctor_checks.run_policy_v2_doctor(
                 policy_path=policy_path,
                 repo_root=policy_path.parent.parent if explicit_config else Path.cwd(),
                 provider_templates_path=resolve_doctor_provider_templates_path(args.provider_templates),
                 profile=args.profile,
+                unsupported_flags=[f"--{f}" for f in legacy_flags if requested[f.replace("-", "_")] not in (None, False)],
             )
         config_path = (
             code_mower_package.packaged_starter_config_path()

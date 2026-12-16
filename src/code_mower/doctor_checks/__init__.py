@@ -99,7 +99,7 @@ from .models import (
     is_promotion_todo_check,
 )
 from .output import doctor_output_group, render_doctor_summary, render_doctor_text
-from .policy_v2 import is_policy_v2_path, run_policy_v2_doctor
+from .policy_v2 import run_policy_v2_doctor
 from .presets import (
     apply_first_run_defaults,
     resolve_doctor_config_path,
@@ -265,7 +265,6 @@ __all__ = [
     "human_automation_token_config",
     "human_automation_token_required",
     "is_promotion_todo_check",
-    "is_policy_v2_path",
     "load_inputs",
     "local_cli_probe_remediation",
     "normalize_repo_slug",
