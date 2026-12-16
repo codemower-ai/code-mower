@@ -12,7 +12,7 @@ from code_mower import builder_lineage  # noqa: E402
 from code_mower.github_app import (  # noqa: E402
     DB_FREE_PR_OPS_ADDENDUM, GATE_STATUS_CONTEXT, GitHubAppClient, GitHubAppConfig, GitHubAppPrOpsClient,
     InstallationTokenProvider, PROFILE_ACTIVE_PR_OPS, PermissionProfileError, PrOpsClient, QueuedTaskDispatcher,
-    RawHttpResponse, Reconciler, ReconciliationCheckpoint, ReconciliationTask, RepositoryAllowlist,
+    RawHttpResponse, Reconciler, ReconciliationCheckpoint, ReconciliationTask, RepositoryAllowlist, TaskDispatchError,
     cli as github_app_cli, compute_webhook_signature, get_profile, parse_webhook_event, policy_parity,
 )
 from tests.test_github_app_policy_parity import _make_pub_comment  # noqa: E402
@@ -469,4 +469,96 @@ class PrOpsWiringTests(unittest.TestCase):
                 rec_bc._merge_pr_ops_transition_locked("acme/widget#71", event_action="labeled", previous_head_sha=None, previous_base_ref=None, base_ref_changed=False, label_name="bug")
                 merged_lbl_t = rec_bc._pending_pr_ops_transitions.pop("acme/widget#71")
             self.assertEqual((merged_lbl_t["event_action"], merged_lbl_t["label_name"]), ("poll", None))
+            # 12. GitHub-side base edit during GET /statuses (no webhook, cold PR) aborts POST and never publishes stale success.
+            srv_g = FakePrOpsServer("active_pr_ops")
+            srv_g.set_pr("acme/widget", 80, head_sha=SHA_B, labels=("builder:antigravity",), base_ref="main", commits=1)
+            srv_g.prs[("acme/widget", 80)]["changed_files"] = 1
+            srv_g.files[("acme/widget", 80)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+            srv_g.commits[("acme/widget", 80)] = [{"sha": SHA_B, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_g.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}]
+            rec_g = Reconciler(_make_client(srv_g, profile_name="active_pr_ops"), fetch_files_metadata=True, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: fixed_now)
+            g_st_calls, g_edited = [0], [False]
+            def _edit_live_during_publish_get(m: str, p: str, _pl: Any) -> None:
+                if m == "GET" and p.startswith(f"/repos/acme/widget/commits/{SHA_B}/statuses"):
+                    g_st_calls[0] += 1
+                    if g_st_calls[0] == 2 and not g_edited[0]:
+                        g_edited[0] = True
+                        srv_g.prs[("acme/widget", 80)]["base"]["ref"] = "release/v7"
+            srv_g.on_call = _edit_live_during_publish_get
+            res_g = rec_g.reconcile_pr("acme/widget", 80, source="poll")
+            srv_g.on_call = None
+            posted_g = [pl["state"] for m, p, pl in srv_g.calls if m == "POST" and p == f"/repos/acme/widget/statuses/{SHA_B}" and pl and pl.get("context") == GATE_STATUS_CONTEXT]
+            self.assertEqual((g_edited[0], res_g.verdict.state, "audit_pending" in res_g.verdict.reasons, "success" not in posted_g), (True, "pending", True, True))
+            # 13. Cold peer base drift during peer snapshot preserves base-change evidence across retries and subsequent primary polls without mutating peer checkpoint state.
+            srv_pb = FakePrOpsServer("active_pr_ops")
+            for pnum in (81, 82):
+                srv_pb.set_pr("acme/widget", pnum, head_sha=SHA_A, labels=("builder:antigravity",), base_ref="main", commits=1)
+                srv_pb.prs[("acme/widget", pnum)]["changed_files"] = 1
+                srv_pb.files[("acme/widget", pnum)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+                srv_pb.commits[("acme/widget", pnum)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_pb.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}]
+            rec_pb = Reconciler(_make_client(srv_pb, profile_name="active_pr_ops"), fetch_files_metadata=True, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: fixed_now)
+            pb_drifted = [False]
+            def _drift_peer_base(m: str, p: str, _pl: Any) -> None:
+                if not pb_drifted[0] and m == "GET" and p == "/repos/acme/widget/pulls/82/commits":
+                    pb_drifted[0] = True
+                    srv_pb.prs[("acme/widget", 82)]["base"]["ref"] = "release/v8"
+            srv_pb.on_call = _drift_peer_base
+            res_pb1 = rec_pb.reconcile_pr("acme/widget", 81, source="poll")
+            srv_pb.on_call = None
+            res_pb2 = rec_pb.reconcile_pr("acme/widget", 81, source="poll")
+            posted_pb = [pl["state"] for m, p, pl in srv_pb.calls if m == "POST" and p == f"/repos/acme/widget/statuses/{SHA_A}" and pl and pl.get("context") == GATE_STATUS_CONTEXT]
+            self.assertEqual((pb_drifted[0], res_pb1.verdict.state, "audit_pending" in res_pb1.verdict.reasons, res_pb2.verdict.state, "success" not in posted_pb, "acme/widget#82" in rec_pb._pr_ops_last_bases, "acme/widget#82" in rec_pb._pr_ops_base_floors), (True, "pending", True, "pending", True, False, False))
+            # 14. Webhook redelivery after transient failure + reconciler restart preserves floor deduplication and fresh post-floor audits.
+            srv_rd = FakePrOpsServer("active_pr_ops")
+            srv_rd.set_pr("acme/widget", 83, head_sha=SHA_A, labels=("builder:antigravity", "codex-audit-done"), base_ref="release/v9", commits=1)
+            srv_rd.prs[("acme/widget", 83)]["changed_files"] = 1
+            srv_rd.files[("acme/widget", 83)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+            srv_rd.commits[("acme/widget", 83)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_rd.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}]
+            rd_ckpt = Path(td) / "rd-ckpt.json"
+            rd_now = [fixed_now]
+            rec_rd = Reconciler(_make_client(srv_rd, profile_name="active_pr_ops"), webhook_secret=WEBHOOK_SECRET, fetch_files_metadata=True, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, checkpoint=ReconciliationCheckpoint.load(rd_ckpt), clock=lambda: rd_now[0])
+            rd_fail = [True]
+            rd_orig = srv_rd.api_transport
+            def _rd_flaky(method: str, url: str, headers: Any, body: Any, timeout: float) -> RawHttpResponse:
+                if rd_fail[0] and method == "DELETE" and "/labels/" in url:
+                    rd_fail[0] = False
+                    return _resp(502, {"message": "transient"})
+                return rd_orig(method, url, headers, body, timeout)
+            rec_rd._client._transport = _rd_flaky
+            wh_rd = json.dumps({"action": "edited", "changes": {"base": {"ref": {"from": "main"}}}, "pull_request": {"number": 83, "head": {"sha": SHA_A}}, "repository": {"id": 101, "full_name": "acme/widget"}}).encode("utf-8")
+            hdr_rd = {"X-GitHub-Delivery": "deliv-base-retry", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(wh_rd, WEBHOOK_SECRET)}
+            with self.assertRaises(TaskDispatchError):
+                rec_rd.handle_webhook(hdr_rd, wh_rd)
+            rd_now[0] = fixed_now + 300
+            srv_rd.statuses[("acme/widget", SHA_A)].extend([{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:22:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:22:00Z"}])
+            srv_rd.prs[("acme/widget", 83)]["labels"] = [{"name": "builder:antigravity"}, {"name": "codex-audit-done"}, {"name": "claude-audit-done"}]
+            rec_rd_restarted = Reconciler(_make_client(srv_rd, profile_name="active_pr_ops"), webhook_secret=WEBHOOK_SECRET, fetch_files_metadata=True, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, checkpoint=ReconciliationCheckpoint.load(rd_ckpt), clock=lambda: rd_now[0])
+            rd_res = rec_rd_restarted.handle_webhook(hdr_rd, wh_rd)
+            rd_lbls = {it["name"] for it in srv_rd.prs[("acme/widget", 83)]["labels"]}
+            self.assertEqual((rd_res.status, rd_res.dispatch_receipt.result[0].verdict.state, {"codex-audit-done", "claude-audit-done"}.issubset(rd_lbls)), ("dispatched", "success", True))
+            # 15. Final pre-POST recheck records base drift on later peers even when an earlier peer also drifted.
+            srv_mp = FakePrOpsServer("active_pr_ops")
+            for pnum in (84, 85, 86):
+                srv_mp.set_pr("acme/widget", pnum, head_sha=SHA_A, labels=("builder:antigravity",), base_ref="main", commits=1)
+                srv_mp.prs[("acme/widget", pnum)]["changed_files"] = 1
+                srv_mp.files[("acme/widget", pnum)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+                srv_mp.commits[("acme/widget", pnum)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_mp.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}]
+            rec_mp = Reconciler(_make_client(srv_mp, profile_name="active_pr_ops"), fetch_files_metadata=True, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: fixed_now)
+            mp_st, mp_inj = [0], [False]
+            def _mp_drift(m: str, p: str, _pl: Any) -> None:
+                if m == "GET" and p.startswith(f"/repos/acme/widget/commits/{SHA_A}/statuses"):
+                    mp_st[0] += 1
+                    if mp_st[0] == 4 and not mp_inj[0]:
+                        mp_inj[0] = True
+                        srv_mp.prs[("acme/widget", 85)]["labels"].append({"name": "needs-owner"})
+                        srv_mp.prs[("acme/widget", 86)]["base"]["ref"] = "release/v10"
+            srv_mp.on_call = _mp_drift
+            res_mp = rec_mp.reconcile_pr("acme/widget", 84, source="poll")
+            srv_mp.on_call = None
+            srv_mp.prs[("acme/widget", 85)]["labels"] = [{"name": "builder:antigravity"}]
+            res_mp2 = rec_mp.reconcile_pr("acme/widget", 84, source="poll")
+            self.assertEqual((mp_inj[0], res_mp.verdict.state, res_mp2.verdict.state, "audit_pending" in res_mp2.verdict.reasons), (True, "pending", "pending", True))
 if __name__ == "__main__": unittest.main()  # noqa: E701
