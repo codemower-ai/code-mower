@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from code_mower import cli as code_mower_cli, config as cm_config, policy_profiles, policy_spec, preflight
+from code_mower import auto_approve as cm_auto_approve, cli as code_mower_cli, config as cm_config, policy_profiles, policy_spec, preflight
 from code_mower.github_app import policy_parity
 
 
@@ -29,7 +29,8 @@ class PolicySpecTests(unittest.TestCase):
         )
         for preset, lanes, publisher, extra_kwargs, want_pub, want_owner, want_lines in cases:
             yml = policy_spec.render_policy_yml(preset=preset, lanes=lanes, gate_publisher=publisher, **extra_kwargs)
-            self.assertLessEqual(len(yml.strip().splitlines()), 25)
+            self.assertLessEqual(len(yml.splitlines()), 18)
+            self.assertTrue(yml.endswith("auto_approve:\n  enabled: false\n"))
             spec = policy_spec.load_policy_spec_text(yml)
             compiled = policy_spec.compile_policy_spec_to_config(spec)
             self.assertEqual((spec.version, spec.preset, list(spec.lanes), spec.gate_publisher, cm_config.validate_config(compiled)), (2, preset, lanes, publisher, []))
@@ -40,7 +41,116 @@ class PolicySpecTests(unittest.TestCase):
             parsed_proj = policy_parity.parse_repo_policy_projection(policy_spec.export_cloud_gate_projection(spec))
             self.assertEqual((parsed_proj.policy_error, parsed_proj.gate_publisher, parsed_proj.p2_limit_require_owner, parsed_proj.p2_round_limit), (None, want_pub, want_owner, spec.p2_round_limit))
         self.assertEqual(policy_spec.parse_policy_spec({"version": 2, "preset": "solo", "blocking": {"severities": ["P0", "P1", "P2"]}}).blocking_severities, ("P0", "P1", "P2"))
-        self.assertTrue({"null", "true", "false"}.issubset(policy_spec.load_policy_spec_text(policy_spec.render_policy_yml("team", protected_paths=["null", "true", "false"])).protected_paths))
+        paths = ["null", "true", "false", "billing/", "infra/", "ledger/"]
+        yml = policy_spec.render_policy_yml("team", protected_paths=paths, max_budget_usd="4.50")
+        self.assertLessEqual(len(yml.splitlines()), 18)
+        self.assertTrue(set(paths).issubset(policy_spec.load_policy_spec_text(yml).protected_paths))
+
+    def _show_auto_approve(self, yml: str, expected_line: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / policy_spec.POLICY_SPEC_PATH
+            path.parent.mkdir()
+            path.write_text(yml, encoding="utf-8")
+            args = ["show", "--repo-root", tmp]
+            rc, text, err = _run_policy(args)
+            self.assertEqual((rc, err), (0, ""))
+            self.assertIn(expected_line, text.splitlines())
+            self.assertLessEqual(len(text.splitlines()), 15)
+            rc, out, err = _run_policy([*args, "--json"])
+            self.assertEqual((rc, err), (0, ""))
+            view = json.loads(out)
+            aa = view["auto_approve"]
+            self.assertIs(aa["protected_paths_human_mandatory"], True)
+            self.assertTrue(set(view["protected_paths"]["paths"]).issubset(aa["protected_paths"]))
+            return aa
+
+    def test_auto_approve_omitted_defaults_off_with_effective_protections(self) -> None:
+        yml = "version: 2\npreset: regulated\nprotected_paths: [billing/]\n"
+        spec = policy_spec.load_policy_spec_text(yml)
+        compiled = policy_spec.compile_policy_spec_to_config(spec)
+        aa = compiled["auto_approve"]
+        self.assertIs(aa["enabled"], False)
+        self.assertEqual(aa["protected_paths"], compiled["audit"]["protected_paths"])
+        self.assertEqual(spec.auto_approve.protected_paths, spec.protected_paths)
+        shown = self._show_auto_approve(yml, "Auto-approve: OFF (default; protected paths human-mandatory)")
+        self.assertIs(shown["enabled"], False)
+        self.assertCountEqual(shown["protected_paths"], spec.protected_paths)
+
+    def test_auto_approve_opt_in_compiles_round_trips_and_shows(self) -> None:
+        yml = """version: 2
+protected_paths: [billing/]
+auto_approve:
+  enabled: true
+  allowed_path_prefixes: [docs/]
+  protected_paths: [docs/private/]
+  max_diff_bytes: 5000
+  max_changed_files: 4
+  min_recall: 0.95
+  max_fpr: 0.02
+  max_calibration_age_days: 14
+  pinned_models: {codex: gpt-5.4, claude_audit: claude-sonnet-4}
+  pinned_harness_version: "1.17.0"
+"""
+        spec = policy_spec.load_policy_spec_text(yml)
+        compiled = policy_spec.compile_policy_spec_to_config(spec)
+        self.assertEqual(cm_config.validate_config(compiled), [])
+        aa = compiled["auto_approve"]
+        self.assertIs(aa["enabled"], True)
+        self.assertEqual(aa["protected_paths"], [*compiled["audit"]["protected_paths"], "docs/private/"])
+        self.assertIn("billing/", aa["protected_paths"])
+        self.assertEqual((aa["max_diff_bytes"], aa["max_changed_files"], aa["max_calibration_age_days"]), (5000, 4, 14))
+        self.assertEqual((aa["min_recall"], aa["max_fpr"]), (0.95, 0.02))
+        self.assertEqual(aa["pinned_models"], {"codex": "gpt-5.4", "claude": "claude-sonnet-4"})
+        self.assertEqual(aa["pinned_harness_version"], "1.17.0")
+        self.assertEqual(cm_auto_approve.parse_auto_approve_policy(aa), spec.auto_approve)
+        self.assertEqual(policy_spec.parse_policy_spec(spec.to_dict()), spec)
+        shown = self._show_auto_approve(yml, "Auto-approve: ON (prefixes=docs/; protected paths permanently human-mandatory)")
+        self.assertIs(shown["enabled"], True)
+        self.assertCountEqual(shown["protected_paths"], aa["protected_paths"])
+
+    def test_auto_approve_rejects_invalid_mappings_and_unsafe_settings(self) -> None:
+        for value in ("null", "true", "[]"):
+            with self.subTest(value=value), self.assertRaisesRegex(policy_spec.PolicySpecError, "auto_approve must be a mapping"):
+                policy_spec.load_policy_spec_text(f"version: 2\nauto_approve: {value}\n")
+        for raw in (None, True, []):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "auto_approve must be a mapping"):
+                policy_profiles.build_control_knobs_view({"auto_approve": raw})
+        for setting in (
+            "unknown: true", "max_diff_bytes: 0", "min_recall: 0", "require_ci_pass: false",
+            "forbid_test_deletions: false", 'enabled: "true"',
+        ):
+            with self.subTest(setting=setting), self.assertRaises(policy_spec.PolicySpecError):
+                policy_spec.load_policy_spec_text(f"version: 2\nauto_approve:\n  {setting}\n")
+
+    def test_auto_approve_view_defaults_and_empty_prefixes(self) -> None:
+        view = policy_profiles.build_control_knobs_view({})
+        self.assertIs(view.pop("auto_approve")["enabled"], False)
+        self.assertIn("Auto-approve: OFF (default; protected paths human-mandatory)", policy_profiles.render_control_knobs_text(view))
+        view["auto_approve"] = {"enabled": True}
+        self.assertIn("Auto-approve: ON (prefixes=none;", policy_profiles.render_control_knobs_text(view))
+
+    def test_auto_approve_rejects_protected_prefixes(self) -> None:
+        for prefix in ("billing/", "migrations/", "auth/", "security/", ".github/workflows/", ".code-mower/", "src/code_mower/"):
+            aa = {"enabled": True, "allowed_path_prefixes": [prefix]}
+            with self.subTest(prefix=prefix), self.assertRaisesRegex(policy_spec.PolicySpecError, "cannot opt in protected"):
+                policy_spec.parse_policy_spec({"version": 2, "preset": "regulated", "protected_paths": ["billing/"], "auto_approve": aa})
+        with self.assertRaisesRegex(ValueError, "cannot opt in protected"):
+            policy_profiles.build_control_knobs_view({
+                "audit": {"protected_paths": ["billing/"]},
+                "auto_approve": {"enabled": True, "allowed_path_prefixes": ["billing/"]},
+            })
+
+    def test_direct_policy_spec_revalidates_auto_approve(self) -> None:
+        fields = dict(
+            version=2, preset="team", blocking_severities=("P0", "P1", "P2"), p2_round_limit=6,
+            lanes=("codex", "claude"), gate_publisher="cloud_app", protected_paths=("billing/",),
+            max_diff_bytes=180000, max_pr_lines=600,
+        )
+        self.assertEqual(policy_spec.PolicySpec(**fields).auto_approve.protected_paths, ("billing/",))
+        conflict = cm_auto_approve.AutoApprovePolicy(enabled=True, allowed_path_prefixes=("billing/",))
+        for invalid in (None, {"enabled": True}, conflict):
+            with self.subTest(invalid=invalid), self.assertRaises(policy_spec.PolicySpecError):
+                policy_spec.PolicySpec(**fields, auto_approve=invalid)
 
     def test_protected_paths_non_weakening_invariant(self) -> None:
         empty_team = policy_spec.parse_policy_spec({"version": 2, "preset": "team", "protected_paths": []})

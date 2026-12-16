@@ -447,7 +447,7 @@ def build_control_knobs_view(config: Mapping[str, Any]) -> dict[str, Any]:
     """Build the structured 6-control-knob effective policy view from a parsed `code-mower.yml`."""
     if not isinstance(config, Mapping):
         raise ValueError("config must be a mapping")
-    from . import audit_limits, config as cm_config, decisions as cm_decisions
+    from . import audit_limits, auto_approve as cm_auto_approve, config as cm_config, decisions as cm_decisions
     from .github_app.reconciler import DEFAULT_PROTECTED_PATH_PREFIXES
 
     raw_audit, raw_lanes, raw_owner = config.get("audit"), config.get("lanes"), config.get("owner_surface")
@@ -463,6 +463,10 @@ def build_control_knobs_view(config: Mapping[str, Any]) -> dict[str, Any]:
     p2_cfg, limits = cm_config.p2_cap_config_from_config(config), audit_limits.audit_limits_from_config(config)
     publisher = cm_config.gate_publisher_from_config(config)
     eff_prot = tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *p2_cfg.protected_paths))) if publisher == "cloud_app" else p2_cfg.protected_paths
+    raw_auto_approve = config.get("auto_approve")
+    if "auto_approve" in config and not isinstance(raw_auto_approve, Mapping):
+        raise ValueError("auto_approve must be a mapping")
+    aa_policy = cm_auto_approve.parse_auto_approve_policy(raw_auto_approve, protected_paths=eff_prot)
     active = [(str(k), v) for k, v in (raw_lanes or {}).items() if isinstance(v, Mapping) and v.get("enabled_by_default", True) is not False]
     raw_wip = raw_owner.get("builder_wip_cap") if isinstance(raw_owner, Mapping) else None
     wip_cap = audit_limits.parse_positive_int(raw_wip, field_name="owner_surface.builder_wip_cap") if (raw_wip is not None and raw_wip != "") else 5
@@ -476,6 +480,7 @@ def build_control_knobs_view(config: Mapping[str, Any]) -> dict[str, Any]:
         "reviewer_lanes": {"merge_authority": [k for k, v in active if v.get("merge_authority") is True], "informational": [k for k, v in active if v.get("merge_authority") is not True and v.get("informational") is True], "merge_authority_excludes_author": excludes_author},
         "gate": {"publisher": publisher, "owner_login": owners, "decision_authorities": list(cm_decisions.decision_authorities_from_config(config))},
         "protected_paths": {"paths": list(eff_prot), "is_default": not (isinstance(raw_audit, Mapping) and "protected_paths" in raw_audit)},
+        "auto_approve": {**aa_policy.to_dict(), "protected_paths_human_mandatory": True},
         "budgets": {"max_diff_bytes": limits.max_diff_bytes, "max_diff_hard_limit_bytes": limits.max_diff_hard_limit_bytes, "max_pr_lines_advisory": max_pr_lines, "budget_usd": limits.budget_usd, "builder_wip_cap": wip_cap},
     }
 
@@ -488,6 +493,12 @@ def render_control_knobs_text(view: Mapping[str, Any]) -> str:
     crit_note = f" | critical_paths={', '.join(crit)}" if crit and crit != sev["blocking"] else ""
     budget_txt = f"${bud['budget_usd']}" if bud.get("budget_usd") else "auto"
     wip_txt = str(bud["builder_wip_cap"]) if bud.get("builder_wip_cap") is not None else "unset"
+    aa = view.get("auto_approve") or {}
+    if aa.get("enabled") is True:
+        prefixes = ", ".join(aa.get("allowed_path_prefixes") or ()) or "none"
+        aa_text = f"Auto-approve: ON (prefixes={prefixes}; protected paths permanently human-mandatory)"
+    else:
+        aa_text = "Auto-approve: OFF (default; protected paths human-mandatory)"
     return "\n".join([
         "Code Mower Policy - 6 Control Knobs",
         f"1. Profile:         {prof['name']} ({'configured' if prof.get('explicit') else 'default'})",
@@ -496,6 +507,7 @@ def render_control_knobs_text(view: Mapping[str, Any]) -> str:
         f"4. Gate publisher:  {gate['publisher']} | owner={', '.join(gate['owner_login']) or 'unset'} | authorities={', '.join(gate['decision_authorities']) or 'none'}",
         f"5. Protected paths: {', '.join(prot['paths']) or 'none'}{' (default)' if prot.get('is_default') else ''}",
         f"6. Size & budgets:  max_diff={bud['max_diff_bytes']}B (hard={bud['max_diff_hard_limit_bytes']}B) | max_pr_lines={bud.get('max_pr_lines_advisory', 600)} (advisory) | budget_usd={budget_txt} | builder_wip_cap={wip_txt}",
+        aa_text,
     ]) + "\n"
 
 
