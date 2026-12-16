@@ -117,6 +117,10 @@ class RateLimitExceededError(GitHubAPIError):
         )
 
 
+class _RequestAbortedError(RuntimeError):
+    """Internal sentinel raised when a pre-attempt guard aborts a request before send."""
+
+
 def strip_disallowed_fields(payload: Any) -> Any:
     """Recursively remove diff/patch fields immediately at the HTTP client boundary."""
 
@@ -281,7 +285,7 @@ class StatusPublishResult:
     context: str
     state: str
     description: str
-    action: str  # "published" | "skipped_unchanged"
+    action: str  # "published" | "skipped_unchanged" | "aborted"
     target_url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -688,6 +692,7 @@ class GitHubAppClient:
         accept: str = "application/vnd.github+json",
         halt_on_not_found: bool = False,
         halt_on_forbidden: bool = True,
+        pre_attempt_check: Callable[[], bool] | None = None,
     ) -> GitHubAPIResponse:
         """Issue one authenticated GitHub REST request with boundary enforcement."""
 
@@ -732,6 +737,9 @@ class GitHubAppClient:
                 cached_etag = self.get_cached_etag(path)
                 if cached_etag:
                     headers["If-None-Match"] = cached_etag
+
+            if pre_attempt_check is not None and not pre_attempt_check():
+                raise _RequestAbortedError("request aborted by pre_attempt_check")
 
             raw_response = self._transport(
                 upper_method,
@@ -1424,6 +1432,7 @@ class GitHubAppClient:
         description: str,
         context: str = GATE_STATUS_CONTEXT,
         target_url: str | None = None,
+        pre_post_check: Callable[[], bool] | None = None,
     ) -> StatusPublishResult:
         """Idempotently publish a bounded commit status under ADR #1146 addendum.
 
@@ -1494,7 +1503,23 @@ class GitHubAppClient:
         }
         if target_url:
             payload["target_url"] = target_url
-        resp = self.request("POST", f"{prefix}/statuses/{head_sha}", body=payload)
+        try:
+            resp = self.request(
+                "POST",
+                f"{prefix}/statuses/{head_sha}",
+                body=payload,
+                pre_attempt_check=pre_post_check,
+            )
+        except _RequestAbortedError:
+            return StatusPublishResult(
+                repo=slug,
+                head_sha=head_sha,
+                context=cleaned_context,
+                state=normalized_state,
+                description=bounded_description,
+                action="aborted",
+                target_url=target_url,
+            )
         if isinstance(resp.payload, Mapping):
             resp_creator = resp.payload.get("creator")
             if isinstance(resp_creator, Mapping):

@@ -38,7 +38,7 @@ def _checkin_body(sha: str = SHA_A) -> str:
 
 class FakePrOpsServer:
     def __init__(self, profile_name: str = "active_pr_ops") -> None:
-        self.profile, self.prs, self.commits, self.files, self.runs, self.statuses, self.comments, self.timeline, self.calls, self.fail_next, self.on_call = get_profile(profile_name), {}, {}, {}, {}, {}, {}, {}, [], None, None
+        self.profile, self.prs, self.commits, self.files, self.runs, self.statuses, self.check_runs, self.comments, self.timeline, self.calls, self.fail_next, self.on_call = get_profile(profile_name), {}, {}, {}, {}, {}, {}, {}, {}, [], None, None
     def set_pr(self, repo: str, num: int, *, head_sha: str, labels: tuple[str, ...] = (), head_ref: str = "feat/demo", base_ref: str = "main", state: str = "open", commits: int = 0) -> None:
         slug, repo_obj = repo.lower(), {"id": 101, "full_name": repo.lower(), "default_branch": "main", "private": False}
         self.prs[(slug, num)] = {"number": num, "state": state, "draft": False, "commits": commits, "updated_at": "2026-12-15T12:00:00Z", "user": {"login": "dev-human"}, "labels": [{"name": lbl} for lbl in labels], "head": {"sha": head_sha, "ref": head_ref, "repo": repo_obj}, "base": {"ref": base_ref, "sha": "0" * 40, "repo": repo_obj}}
@@ -66,7 +66,8 @@ class FakePrOpsServer:
                 return _resp(200, {"jobs": run_obj.get("publication_jobs", [])} if len(tail) == 4 and tail[3] == "jobs" else run_obj)
             if tail[0] == "commits" and len(tail) == 3:
                 sha = tail[1].lower()
-                return _resp(200, {"total_count": 0, "check_runs": []} if tail[2] == "check-runs" else (list(reversed(self.statuses.get((slug, sha), []))) if tail[2] == "statuses" else [p for (s, _), p in self.prs.items() if s == slug and p["head"]["sha"] == sha]))
+                crs = self.check_runs.get((slug, sha), [])
+                return _resp(200, {"total_count": len(crs), "check_runs": crs} if tail[2] == "check-runs" else (list(reversed(self.statuses.get((slug, sha), []))) if tail[2] == "statuses" else [p for (s, _), p in self.prs.items() if s == slug and p["head"]["sha"] == sha]))
             if tail[0] == "issues" and len(tail) == 3:
                 return _resp(200, self.comments.get((slug, int(tail[1])), []) if tail[2] == "comments" else self.timeline.get((slug, int(tail[1])), []))
         elif method == "POST" and tail[0] == "statuses" and len(tail) == 2:
@@ -88,9 +89,9 @@ class FakePrOpsServer:
             pr["labels"] = [it for it in pr["labels"] if it["name"].lower() != target]
             return _resp(404, {"message": "not found"}) if len(pr["labels"]) == before else _resp(200, pr["labels"])
         return _resp(404, {"message": f"unhandled {method} {path}"})
-def _make_client(server: FakePrOpsServer, *, profile_name: str, repos: tuple[str, ...] = ("acme/widget",), repo_status_contexts: dict[str, str | None] | None = None, actions_read_enabled: bool = False) -> GitHubAppClient:
+def _make_client(server: FakePrOpsServer, *, profile_name: str, repos: tuple[str, ...] = ("acme/widget",), repo_status_contexts: dict[str, str | None] | None = None, actions_read_enabled: bool = False, shadow_status_context: str | None = None) -> GitHubAppClient:
     cfg = GitHubAppConfig(app_id="123", installation_id=456, private_key_pem=DUMMY_PEM, repository_allowlist=RepositoryAllowlist(repos), profile=get_profile(profile_name), app_slug="cm-gate")
-    return GitHubAppClient(InstallationTokenProvider(cfg, transport=server.auth_transport, signer=lambda _s: b"sig"), transport=server.api_transport, repo_status_contexts=repo_status_contexts, actions_read_enabled=actions_read_enabled)
+    return GitHubAppClient(InstallationTokenProvider(cfg, transport=server.auth_transport, signer=lambda _s: b"sig"), transport=server.api_transport, repo_status_contexts=repo_status_contexts, actions_read_enabled=actions_read_enabled, shadow_status_context=shadow_status_context)
 class PrOpsWiringTests(unittest.TestCase):
     def test_client_policy_enforces_active_pr_ops_and_managed_bounds(self) -> None:
         srv = FakePrOpsServer("active_pr_ops")
@@ -344,4 +345,128 @@ class PrOpsWiringTests(unittest.TestCase):
             p2_lbls = {it["name"] for it in srv_p2.prs[("acme/widget", 40)]["labels"]}
             p2_res2 = rec_p2.reconcile_pr("acme/widget", 40, source="poll")
             self.assertEqual((p2_res.verdict.state, "owner_hold_label" in p2_res.verdict.reasons, p2_res.pr_ops_plan.p2_checkin_comment is not None, {"needs-owner", "owner-decision"}.issubset(p2_lbls), p2_res2.pr_ops_plan.p2_checkin_comment is None), ("pending", True, True, True, True))
+            # 9. Unconsumed transitions on non-cloud_app gate_publisher or missing repo_cfg do not force drift retries.
+            srv_u = FakePrOpsServer("active_pr_ops")
+            srv_u.set_pr("acme/widget", 41, head_sha=SHA_A, labels=("builder:antigravity",), commits=1)
+            srv_u.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}]
+            rec_miss = Reconciler(_make_client(srv_u, profile_name="active_pr_ops"), fetch_files_metadata=False, repo_configs={}, clock=lambda: fixed_now)
+            miss_res = rec_miss.reconcile_pr("acme/widget", 41, event_action="edited", previous_base_ref="old-base", base_ref_changed=True)
+            self.assertEqual((miss_res.status, miss_res.evaluation_passes, miss_res.verdict.state, "pr_ops_config_missing" in miss_res.verdict.reasons), ("published", 1, "pending", True))
+            ga_pol = policy_parity.RepoPolicy(gate_publisher="github_actions", gate_publisher_explicit=True, from_default_branch_config=True)
+            rec_ga = Reconciler(_make_client(srv_u, profile_name="active_pr_ops", repos=("acme/widget", "acme/obs"), shadow_status_context="code-mower/gate-shadow"), fetch_files_metadata=False, repo_modes={"acme/widget": "active", "acme/obs": "shadow"}, shadow_status_context="code-mower/gate-shadow", repo_policies={"acme/widget": ga_pol}, repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: fixed_now)
+            ga_res = rec_ga.reconcile_pr("acme/widget", 41, event_action="edited", previous_base_ref="old-base", base_ref_changed=True)
+            self.assertEqual((ga_res.status, ga_res.evaluation_passes, ga_res.verdict.context, rec_ga._pending_pr_ops_transitions.get("acme/widget#41")), ("published", 1, "code-mower/gate-shadow", None))
+            # 10. Late base edits during peer lookup or GET /statuses inside publish_commit_status_idempotent never POST stale success.
+            srv_r = FakePrOpsServer("active_pr_ops")
+            srv_r.set_pr("acme/widget", 42, head_sha=SHA_B, labels=("builder:antigravity",), base_ref="main", commits=1)
+            srv_r.prs[("acme/widget", 42)]["changed_files"] = 1
+            srv_r.files[("acme/widget", 42)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+            srv_r.commits[("acme/widget", 42)] = [{"sha": SHA_B, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_r.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}]
+            rec_r = Reconciler(_make_client(srv_r, profile_name="active_pr_ops"), webhook_secret=WEBHOOK_SECRET, fetch_files_metadata=True, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: fixed_now)
+            injected_peer_base = [False]
+            def _edit_during_peer_lookup(m: str, p: str, _pl: Any) -> None:
+                if not injected_peer_base[0] and m == "GET" and p == f"/repos/acme/widget/commits/{SHA_B}/pulls":
+                    injected_peer_base[0] = True
+                    srv_r.prs[("acme/widget", 42)]["base"]["ref"] = "release/v6"
+            srv_r.on_call = _edit_during_peer_lookup
+            res_peer_edit = rec_r.reconcile_pr("acme/widget", 42, source="poll")
+            srv_r.on_call = None
+            posted_r1 = [pl["state"] for m, p, pl in srv_r.calls if m == "POST" and p == f"/repos/acme/widget/statuses/{SHA_B}" and pl and pl.get("context") == GATE_STATUS_CONTEXT]
+            self.assertEqual((injected_peer_base[0], res_peer_edit.verdict.state, "success" not in posted_r1), (True, "pending", True))
+            # Now fresh audits arrive after base floor; inject concurrent edited webhook during GET /statuses right before POST.
+            srv_r.statuses[("acme/widget", SHA_B)].extend([{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:25:00Z"}])
+            srv_r.calls.clear()
+            get_st_seen, injected_pre_post = [0], [False]
+            def _edit_during_publish_get(m: str, p: str, _pl: Any) -> None:
+                if m == "GET" and p.startswith(f"/repos/acme/widget/commits/{SHA_B}/statuses"):
+                    get_st_seen[0] += 1
+                    if get_st_seen[0] == 2 and not injected_pre_post[0]:
+                        injected_pre_post[0] = True
+                        with rec_r._checkpoint_lock:
+                            rec_r._merge_pr_ops_transition_locked("acme/widget#42", event_action="edited", previous_head_sha=None, previous_base_ref="temp-base", base_ref_changed=True, label_name=None)
+            srv_r.on_call = _edit_during_publish_get
+            res_pre_post = rec_r.reconcile_pr("acme/widget", 42, source="poll")
+            srv_r.on_call = None
+            posted_r2 = [pl["state"] for m, p, pl in srv_r.calls if m == "POST" and p == f"/repos/acme/widget/statuses/{SHA_B}" and pl and pl.get("context") == GATE_STATUS_CONTEXT]
+            self.assertEqual((injected_pre_post[0], res_pre_post.verdict.state, "success" not in posted_r2), (True, "pending", True))
+            # 11. Mixed-case Needs-* labels, zero eligible configured lanes, empty commit history mismatch, POST retry pre_post_check, late peer hold label, and base-change retry preserving fresh audits.
+            srv_x = FakePrOpsServer("active_pr_ops")
+            srv_x.set_pr("acme/widget", 50, head_sha=SHA_A, labels=("builder:antigravity", "Needs-Codex-Audit"), commits=1)
+            srv_x.commits[("acme/widget", 50)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_x.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}]
+            rec_x = Reconciler(_make_client(srv_x, profile_name="active_pr_ops"), fetch_files_metadata=False, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: fixed_now)
+            mc_res = rec_x.reconcile_pr("acme/widget", 50, source="poll")
+            self.assertEqual((mc_res.verdict.state, "audit_pending" in mc_res.verdict.reasons), ("pending", True))
+            single_lane_cfg = {**_sample_cfg(), "lanes": {"codex": _sample_cfg()["lanes"]["codex"]}}
+            srv_x.set_pr("acme/widget", 51, head_sha=SHA_B, labels=("builder:codex",), commits=1)
+            srv_x.commits[("acme/widget", 51)] = [{"sha": SHA_B, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:codex"}}]
+            srv_x.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/gemini", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}]
+            rec_1l = Reconciler(_make_client(srv_x, profile_name="active_pr_ops"), fetch_files_metadata=False, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": single_lane_cfg}, clock=lambda: fixed_now)
+            res_1l = rec_1l.reconcile_pr("acme/widget", 51, source="poll")
+            self.assertEqual((res_1l.verdict.state, "no_eligible_configured_audit_lane" in res_1l.verdict.reasons), ("pending", True))
+            srv_x.set_pr("acme/widget", 52, head_sha=SHA_C, labels=("builder:antigravity",), commits=0)
+            srv_x.commits[("acme/widget", 52)] = []
+            res_empty = rec_x.reconcile_pr("acme/widget", 52, source="poll")
+            self.assertEqual((res_empty.status, res_empty.verdict.state), ("error", "pending"))
+            # Status POST retry re-checks pre_post_check on retry attempt after 429.
+            retry_n = [0]
+            def _rl_transport(method: str, url: str, headers: Any, body: Any, timeout: float) -> RawHttpResponse:
+                if method == "POST" and f"/statuses/{SHA_A}" in url:
+                    retry_n[0] += 1
+                    if retry_n[0] == 1:
+                        return RawHttpResponse(status=429, headers={"retry-after": "0"}, body=b'{"message":"rate limit"}')
+                return srv_x.api_transport(method, url, headers, body, timeout)
+            cli_rl = GitHubAppClient(InstallationTokenProvider(GitHubAppConfig(app_id="123", installation_id=456, private_key_pem=DUMMY_PEM, repository_allowlist=RepositoryAllowlist(("acme/widget",)), profile=get_profile("active_pr_ops"), app_slug="cm-gate"), transport=srv_x.auth_transport, signer=lambda _s: b"sig"), transport=_rl_transport, sleep=lambda _s: None)
+            aborted_pub = cli_rl.publish_commit_status_idempotent("acme/widget", SHA_A, state="success", description="ok", context=GATE_STATUS_CONTEXT, pre_post_check=lambda: retry_n[0] == 0)
+            self.assertEqual((aborted_pub.action, retry_n[0]), ("aborted", 1))
+            # Late peer hold-label change during primary evaluation prevents stale shared-head success.
+            srv_p = FakePrOpsServer("active_pr_ops")
+            for pnum in (60, 61):
+                srv_p.set_pr("acme/widget", pnum, head_sha=SHA_A, labels=("builder:antigravity",), commits=1)
+                srv_p.commits[("acme/widget", pnum)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_p.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}]
+            rec_p = Reconciler(_make_client(srv_p, profile_name="active_pr_ops"), fetch_files_metadata=False, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: fixed_now)
+            peer_held = [False]
+            def _inject_peer_hold(m: str, p: str, _pl: Any) -> None:
+                if not peer_held[0] and m == "GET" and p == "/repos/acme/widget/pulls/61/commits":
+                    peer_held[0] = True
+                    srv_p.prs[("acme/widget", 61)]["labels"].append({"name": "needs-owner"})
+            srv_p.on_call = _inject_peer_hold
+            res_peer_hold = rec_p.reconcile_pr("acme/widget", 60, source="poll")
+            srv_p.on_call = None
+            posted_p = [pl["state"] for m, p, pl in srv_p.calls if m == "POST" and p == f"/repos/acme/widget/statuses/{SHA_A}" and pl and pl.get("context") == GATE_STATUS_CONTEXT]
+            self.assertEqual((peer_held[0], res_peer_hold.verdict.state, "success" not in posted_p), (True, "pending", True))
+            # Retrying a base-change pass after transient error preserves newly completed post-floor audits.
+            srv_bc = FakePrOpsServer("active_pr_ops")
+            srv_bc.set_pr("acme/widget", 70, head_sha=SHA_A, labels=("builder:antigravity", "codex-audit-done"), base_ref="release/v9", commits=1)
+            srv_bc.prs[("acme/widget", 70)]["changed_files"] = 1
+            srv_bc.files[("acme/widget", 70)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+            srv_bc.commits[("acme/widget", 70)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_bc.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}]
+            now_box = [fixed_now]
+            rec_bc = Reconciler(_make_client(srv_bc, profile_name="active_pr_ops"), fetch_files_metadata=True, trusted_audit_creators=("audit-bot[bot]",), trusted_audit_app_slugs=("cm-audit",), repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: now_box[0])
+            fail_del = [True]
+            orig_api = srv_bc.api_transport
+            def _flaky_api(method: str, url: str, headers: Any, body: Any, timeout: float) -> RawHttpResponse:
+                if fail_del[0] and method == "DELETE" and "/labels/" in url:
+                    fail_del[0] = False
+                    return _resp(502, {"message": "transient"})
+                return orig_api(method, url, headers, body, timeout)
+            rec_bc._client._transport = _flaky_api
+            err_bc = rec_bc.reconcile_pr("acme/widget", 70, event_action="edited", previous_base_ref="main", base_ref_changed=True)
+            self.assertEqual(err_bc.status, "error")
+            now_box[0] = fixed_now + 300
+            srv_bc.statuses[("acme/widget", SHA_A)].extend([{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:22:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:22:00Z"}])
+            ok_bc = rec_bc.reconcile_pr("acme/widget", 70, source="poll")
+            self.assertEqual(ok_bc.verdict.state, "success")
+            # Queued audit check run without started_at is preserved across base-change filtering (never discarded to publish success).
+            srv_bc.check_runs[("acme/widget", SHA_A)] = [{"id": 901, "name": "code-mower/audit/codex", "status": "queued", "conclusion": None, "started_at": None, "app": {"slug": "cm-audit"}}]
+            self.assertEqual(rec_bc.reconcile_pr("acme/widget", 70, source="poll").verdict.state, "pending")
+            # Coalescing two distinct label events escalates to full poll reconciliation instead of dropping the first managed label.
+            with rec_bc._checkpoint_lock:
+                rec_bc._merge_pr_ops_transition_locked("acme/widget#71", event_action="unlabeled", previous_head_sha=None, previous_base_ref=None, base_ref_changed=False, label_name="needs-codex-audit")
+                rec_bc._merge_pr_ops_transition_locked("acme/widget#71", event_action="labeled", previous_head_sha=None, previous_base_ref=None, base_ref_changed=False, label_name="bug")
+                merged_lbl_t = rec_bc._pending_pr_ops_transitions.pop("acme/widget#71")
+            self.assertEqual((merged_lbl_t["event_action"], merged_lbl_t["label_name"]), ("poll", None))
 if __name__ == "__main__": unittest.main()  # noqa: E701
