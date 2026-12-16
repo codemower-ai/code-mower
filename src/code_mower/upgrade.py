@@ -6499,14 +6499,14 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             if not target.is_file(): continue  # noqa: E701
             try: raw_bytes = target.read_bytes()  # noqa: E701
             except OSError: scan_ok = False; continue  # noqa: E701, E702
-        first_line = raw_bytes.split(b"\n", 1)[0]
-        is_python_file = file_rel.endswith((".py", ".pyi")) or (first_line.startswith(b"#!") and b"python" in first_line.lower())
         try:
-            if is_python_file:
+            if file_rel.endswith((".py", ".pyi")):
                 tree = ast.parse(raw_bytes, filename=file_rel)
                 body = raw_bytes.decode("utf-8", errors="replace")
             else:
-                body, tree = raw_bytes.decode("utf-8"), None
+                body = raw_bytes.decode("utf-8")
+                try: tree = ast.parse(raw_bytes, filename=file_rel)  # noqa: E701
+                except SyntaxError: tree = None  # noqa: E701
         except (OSError, UnicodeDecodeError, SyntaxError):
             scan_ok = False; continue  # noqa: E702
         base_dir = None if (parent_rel := Path(file_rel).parent.as_posix()) == "." else parent_rel

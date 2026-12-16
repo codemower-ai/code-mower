@@ -4259,15 +4259,16 @@ class UpgradeTests(unittest.TestCase):
             self.assertTrue(any("tools/p2_graduation.py" in w and "unreadable" in w for w in unr_rep["warnings"]))
 
             # Scripts with unrecognized extensions or no shebang (including aliased Python imports)
-            # protect referenced helpers, while .code-mower/standalone caches do not block pruning.
+            # independently protect referenced helpers, while .code-mower/standalone caches do not block pruning.
+            (repo / "scripts" / "use_p2.py").unlink()
             (repo / "scripts" / "check-p2.ksh").write_text("#!/usr/bin/env python3\nimport tools as cm_tools\nX = cm_tools.p2_graduation\n", encoding="utf-8")
-            (repo / "scripts" / "plain_runner").write_text("python3 tools/p2_cap.py\n", encoding="utf-8")
+            (repo / "scripts" / "plain_runner").write_text("import tools as cm\nY = cm.p2_cap\n", encoding="utf-8")
             (repo / ".code-mower" / "standalone" / "cached").mkdir(parents=True)
             (repo / ".code-mower" / "standalone" / "cached" / "ref.py").write_text("from tools import p2_gate_bridge\n", encoding="utf-8")
             shutil.copy2(ROOT / "src" / "code_mower" / "p2_gate_bridge.py", repo / "tools" / "p2_gate_bridge.py")
             ext_rep, ext_rc = upgrade.run_upgrade(repo=repo, profile="recommended", apply=True, no_actionlint=True, check_bot_authors=False)
             self.assertEqual((ext_rc, ext_rep["files_removed"]), (upgrade.EXIT_OK, ["tools/p2_gate_bridge.py"]))
-            self.assertTrue((repo / "tools" / "p2_graduation.py").is_file())
+            self.assertTrue((repo / "tools" / "p2_graduation.py").is_file() and (repo / "tools" / "p2_cap.py").is_file())
             # Repository symlinks pointing to a retired helper protect it from pruning.
             shutil.copy2(ROOT / "src" / "code_mower" / "p2_gate_bridge.py", repo / "tools" / "p2_gate_bridge.py")
             (repo / "scripts" / "bridge_link.py").symlink_to("../tools/p2_gate_bridge.py")
