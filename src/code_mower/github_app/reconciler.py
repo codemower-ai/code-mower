@@ -2337,6 +2337,7 @@ class Reconciler:
         head_sha: str,
         *,
         out_peer_snapshots: dict[int, tuple[Mapping[str, Any], int]] | None = None,
+        primary_base_ref: str = "",
     ) -> tuple[list[GateVerdict], list[str]]:
         """Resolve ALL live open peer PRs sharing ``head_sha`` and evaluate each freshly.
 
@@ -2377,6 +2378,8 @@ class Reconciler:
             if pr_head == target_sha:
                 if pr_num == primary_pr_number:
                     primary_seen_open = True
+                    if primary_base_ref and (pb := self._pr_base_ref(pr)) and pb != primary_base_ref:
+                        self._record_observed_base_drift(f"{slug}#{primary_pr_number}", primary_base_ref, pb)
                 else:
                     peer_nums_set.add(pr_num)
                     if pb := self._pr_base_ref(pr):
@@ -2409,17 +2412,21 @@ class Reconciler:
                 return [], [f"peer_discovery: {_transient_error_label(exc)}"]
             for pr in live_pulls:
                 pr_num = pr.get("number")
-                if type(pr_num) is not int or pr_num <= 0 or pr_num == primary_pr_number:
+                if type(pr_num) is not int or pr_num <= 0:
                     continue
                 if str(pr.get("state") or "").lower() != "open":
                     continue
                 pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
                 if pr_head == target_sha:
-                    peer_nums_set.add(pr_num)
-                    if pb := self._pr_base_ref(pr):
-                        if (prev_pb := discovered_peer_bases.get(pr_num)) and prev_pb != pb:
-                            discovered_peer_drifted.add(pr_num)
-                        discovered_peer_bases[pr_num] = pb
+                    if pr_num == primary_pr_number:
+                        if primary_base_ref and (pb := self._pr_base_ref(pr)) and pb != primary_base_ref:
+                            self._record_observed_base_drift(f"{slug}#{primary_pr_number}", primary_base_ref, pb)
+                    else:
+                        peer_nums_set.add(pr_num)
+                        if pb := self._pr_base_ref(pr):
+                            if (prev_pb := discovered_peer_bases.get(pr_num)) and prev_pb != pb:
+                                discovered_peer_drifted.add(pr_num)
+                            discovered_peer_bases[pr_num] = pb
 
         peer_verdicts: list[GateVerdict] = []
         incomplete_peers: list[str] = []
@@ -3873,6 +3880,7 @@ class Reconciler:
                             pr_number,
                             snapshot.head_sha,
                             out_peer_snapshots=peer_snapshots_checked,
+                            primary_base_ref=snapshot.base_ref if pr_ops_active_pass else "",
                         )
                     )
                     if incomplete_peers:
@@ -4003,7 +4011,28 @@ class Reconciler:
                             return False
                         return True
 
+                    def _invalidate_before_drift_return() -> PrReconcileResult | None:
+                        if self._client.token_provider.is_halted or not snapshot.head_sha:
+                            return None
+                        try:
+                            self._client.publish_commit_status_idempotent(
+                                slug,
+                                snapshot.head_sha,
+                                state="pending",
+                                description=f"Withheld gate status for {snapshot.head_sha[:7]}: PR drifted during gate publication."[:140],
+                                context=publish_context or GATE_STATUS_CONTEXT,
+                            )
+                        except _FATAL_AUTH_ERRORS:
+                            raise
+                        except (GitHubAPIError, GitHubAppAuthError) as exc:
+                            err_label = _transient_error_label(exc)
+                            withheld_inv = GateVerdict(repo=slug, pr_number=pr_number, head_sha=snapshot.head_sha, state="pending", context=publish_context or GATE_STATUS_CONTEXT, description=f"Withheld gate status for {snapshot.head_sha[:7]}: drift invalidation failed ({err_label})"[:140], reasons=("primary_evaluation_incomplete",))
+                            return PrReconcileResult(repo=slug, pr_number=pr_number, head_sha=snapshot.head_sha, source=source, profile=self._client.profile.name, status="error", verdict=withheld_inv, stale_expected_head=is_stale_expected, error=err_label, pr_ops_plan=pr_ops_plan)
+                        return None
+
                     if pr_ops_active_pass and _has_pending_transition(effective_verdict.state == "success"):
+                        if (inv_err := _invalidate_before_drift_return()) is not None:
+                            return inv_err
                         return _HeadMoved(head_sha=snapshot.head_sha, repo_id=confirmed_repo_id, reason="pr_metadata_drifted")
                     effective_verdict = replace(effective_verdict, context=publish_context)
                     pub = self._client.publish_commit_status_idempotent(
@@ -4018,9 +4047,8 @@ class Reconciler:
                     if pr_ops_active_pass and effective_verdict.state == "success" and pub.action in {"published", "skipped_unchanged"}:
                         _verify_live_before_success_post()
                     if (outcome := pre_post_outcome[0]) is not None:
-                        if pub.action in {"published", "skipped_unchanged"} and (outcome[0] == "closed" or (outcome[0] == "drift" and outcome[1] != snapshot.head_sha)):
-                            if not self._client.token_provider.is_halted and snapshot.head_sha:
-                                policy_parity._safe_api(self._client.publish_commit_status_idempotent, slug, snapshot.head_sha, state="pending", description=f"Withheld gate status for {snapshot.head_sha[:7]}: PR drifted during gate publication."[:140], context=publish_context or GATE_STATUS_CONTEXT)
+                        if outcome[0] in {"closed", "drift"} and (inv_err := _invalidate_before_drift_return()) is not None:
+                            return inv_err
                         if outcome[0] == "error":
                             err_label = _transient_error_label(outcome[1])
                             withheld_final = GateVerdict(repo=slug, pr_number=pr_number, head_sha=snapshot.head_sha, state="pending", context=publish_context or GATE_STATUS_CONTEXT, description=f"Withheld gate status for {snapshot.head_sha[:7]}: final PR recheck failed ({err_label})"[:140], reasons=("primary_evaluation_incomplete",))
@@ -4031,6 +4059,8 @@ class Reconciler:
                             return PrReconcileResult(repo=slug, pr_number=pr_number, head_sha=expected_lock_head, source=source, profile=self._client.profile.name, status="pr_closed", stale_expected_head=is_stale_expected)
                         return _HeadMoved(head_sha=outcome[1], repo_id=confirmed_repo_id, reason=outcome[2])
                     if pub.action == "aborted" or (pr_ops_active_pass and _has_pending_transition(effective_verdict.state == "success")):
+                        if (inv_err := _invalidate_before_drift_return()) is not None:
+                            return inv_err
                         return _HeadMoved(head_sha=snapshot.head_sha, repo_id=confirmed_repo_id, reason="pr_metadata_drifted")
                     with self._checkpoint_lock:
                         self._record_pr_freshness_locked(
