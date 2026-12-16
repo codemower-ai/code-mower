@@ -27,6 +27,7 @@ SUPPORTED_RECONCILE_EVENTS: frozenset[str] = frozenset(
     {
         "pull_request",
         "pull_request_review",
+        "issues",
         "issue_comment",
         "check_run",
         "check_suite",
@@ -113,6 +114,11 @@ class WebhookEvent:
     installation_id: int | None
     received_at: str
     removed_repositories: tuple[str, ...] = ()
+    previous_head_sha: str = ""
+    previous_base_ref: str = ""
+    label_name: str = ""
+    sender_login: str = ""
+    issue_number: int | None = None
 
     @property
     def is_installation_revocation_signal(self) -> bool:
@@ -134,6 +140,11 @@ class WebhookEvent:
             "installation_id": self.installation_id,
             "received_at": self.received_at,
             "removed_repositories": list(self.removed_repositories),
+            "previous_head_sha": self.previous_head_sha,
+            "previous_base_ref": self.previous_base_ref,
+            "label_name": self.label_name,
+            "sender_login": self.sender_login,
+            "issue_number": self.issue_number,
         }
 
 
@@ -199,6 +210,12 @@ def parse_webhook_event(
 
     action = str(payload.get("action") or "").strip().lower()
 
+    def metadata(limit: int, *keys: str) -> str:
+        value: Any = payload
+        for key in keys:
+            value = value.get(key) if isinstance(value, Mapping) else None
+        return value if isinstance(value, str) and len(value) <= limit and value.isprintable() else ""
+
     repo_obj = payload.get("repository")
     repo_full_name: str | None = None
     repo_id: int | None = None
@@ -214,6 +231,7 @@ def parse_webhook_event(
         installation_id = _positive_int_or_none(installation_obj.get("id"))
 
     pr_number: int | None = None
+    issue_number: int | None = None
     head_sha: str | None = None
     removed_repos: list[str] = []
 
@@ -224,10 +242,12 @@ def parse_webhook_event(
             head_obj = pr_obj.get("head")
             if isinstance(head_obj, Mapping):
                 head_sha = _sha_or_none(head_obj.get("sha"))
-    elif event_type == "issue_comment":
+    elif event_type in {"issues", "issue_comment"}:
         issue_obj = payload.get("issue")
-        if isinstance(issue_obj, Mapping) and isinstance(issue_obj.get("pull_request"), Mapping):
-            pr_number = _positive_int_or_none(issue_obj.get("number"))
+        if isinstance(issue_obj, Mapping):
+            issue_number = _positive_int_or_none(issue_obj.get("number"))
+            if isinstance(issue_obj.get("pull_request"), Mapping):
+                pr_number = issue_number
     elif event_type in {"check_run", "check_suite", "workflow_run"}:
         commit_obj = payload.get(event_type)
         if isinstance(commit_obj, Mapping):
@@ -261,4 +281,9 @@ def parse_webhook_event(
         installation_id=installation_id,
         received_at=_utc_iso(received_ts),
         removed_repositories=tuple(sorted(set(removed_repos))),
+        previous_head_sha=(_sha_or_none(metadata(40, "before")) or "") if event_type == "pull_request" and action == "synchronize" else "",
+        previous_base_ref=metadata(256, "changes", "base", "ref", "from") if event_type == "pull_request" and action == "edited" else "",
+        label_name=metadata(128, "label", "name"),
+        sender_login=metadata(64, "sender", "login"),
+        issue_number=issue_number,
     )

@@ -30,7 +30,11 @@ REPO_PUBLISH_MODES: frozenset[str] = frozenset({"shadow", "active"})
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
 # Bounded Code Mower PR housekeeping mutations gated by the ADR-1096 v2 opt-in addendum.
-PR_OPS_MUTATIONS: frozenset[str] = frozenset({"add_managed_label", "remove_managed_label", "post_p2_checkin_comment"})
+_PR_OPS = (
+    "add_managed_label", "remove_managed_label", "post_p2_checkin_comment",
+    "assign_owner", "post_owner_notify_comment", "post_fix_round_comment", "publish_audit_check_run",
+)
+PR_OPS_MUTATIONS: frozenset[str] = frozenset(_PR_OPS)
 MANAGED_PR_OPS_LABEL_PATTERNS: tuple[str, ...] = (
     "builder:*", "needs-*-audit", "*-audit-done", "*-audit-blocked", "needs-owner", "owner-decision",
 )
@@ -102,7 +106,7 @@ DB_FREE_PR_OPS_ADDENDUM: Mapping[str, Any] = MappingProxyType({
     "schema": "code_mower.operatorAddendum.v2", "addendum_version": "1.15-db-free-pr-ops", "status": "opt_in_addendum",
     "default_profiles_unchanged": ("shadow", "active"), "parent_contract": "code_mower.operatorPolicy.v1",
     "adr_reference": "docs/adr-1096-operator-rescope.md", "profile": "active_pr_ops", "opt_in_required": True,
-    "exempted_mutations": ("post_bounded_status", "add_managed_label", "remove_managed_label", "post_p2_checkin_comment"),
+    "exempted_mutations": ("post_bounded_status", *_PR_OPS),
     "allowed_status_contexts": (GATE_STATUS_CONTEXT, GATE_SHADOW_STATUS_CONTEXT),
     "managed_label_patterns": MANAGED_PR_OPS_LABEL_PATTERNS, "forbidden_labels": ("gate:override",),
     "issues_permission": "write", "contents_permission": "none", "workflows_permission": "none",
@@ -166,6 +170,10 @@ class PermissionProfile:
             )
         if (self.allowed_mutations & PR_OPS_MUTATIONS) and self.required_permissions.get("issues") != "write":
             raise PermissionProfileError("PR ops mutations require explicit 'issues: write' permission")
+        if "publish_audit_check_run" in self.allowed_mutations and not any(
+            permissions.get("checks") == "write" for permissions in (self.required_permissions, self.optional_permissions)
+        ):
+            raise PermissionProfileError("audit check runs require 'checks: write' permission")
 
     @property
     def allows_pr_ops(self) -> bool:
