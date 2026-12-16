@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from ..onboarding_v2 import ZERO_WORKFLOW_OBSOLETE_WORKFLOWS
 from .common import (
     ACTIONS_COST_SAMPLE_MAX,
     DoctorCheck,
@@ -20,6 +19,8 @@ def find_lever3_obsolete_workflows(
     *, repo_root: str | Path | None = None, workflow_runs: Sequence[Any] = (),
 ) -> list[str]:
     """Use run history only when there is no local checkout."""
+    from ..onboarding_v2 import ZERO_WORKFLOW_OBSOLETE_WORKFLOWS
+
     prefix = ".github/workflows/"
     if repo_root is None:
         paths = (run.get("path") for run in workflow_runs if isinstance(run, Mapping))
