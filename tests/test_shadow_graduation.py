@@ -37,7 +37,7 @@ class ShadowGraduationTests(unittest.TestCase):
         self.assertEqual((report["excluded_self_authored_count"], report["excluded_incomplete_provenance_count"]), (1, 2))
         self.assertEqual((report["eligible_pr_count"], report["decision"]), (10, "promote_ready"))
 
-    def test_dedupes_by_pr_head_keeping_most_complete_then_latest(self) -> None:
+    def test_dedupes_by_pr_head_keeping_most_complete_fail_closed(self) -> None:
         dup_ok = rec(1, verdict="blocked", peer_verdict=None, repo=" org/repo ", head_sha=f"AB{1:038x} ")  # peer stays "pass"
         records = [rec(1, "timeout"), *healthy(), rec(1, "head_changed"), dup_ok, rec(2, "error")]
         report = evaluate_shadow_graduation(records)
@@ -192,3 +192,63 @@ class ShadowGraduationTests(unittest.TestCase):
             evaluate_shadow_graduation([rec(1, "timeout", peer_verdict="pass"), rec(1, peer_verdict="blocked")])
         report = evaluate_shadow_graduation(healthy() + [rec(50, "auth_error"), rec(50, "error")])  # error can't erase auth
         self.assertEqual((report["auth_error_count"], report["error_count"], report["decision"]), (1, 0, "hold_reliability"))
+
+    def order_invariant(self, records: list[dict[str, object]]) -> dict[str, object]:
+        """Evaluate forward, reversed, and via swapped filenames; every result must be identical."""
+        forward = evaluate_shadow_graduation(records)
+        self.assertEqual(evaluate_shadow_graduation(records[::-1]), forward)
+        for order in (records, records[::-1]):
+            with tempfile.TemporaryDirectory() as tmp:
+                for i, r in enumerate(order):
+                    (Path(tmp) / f"{i:03d}.json").write_text(json.dumps(r), encoding="utf-8")
+                self.assertEqual(evaluate_shadow_graduation(load_shadow_telemetry_dir(Path(tmp))), forward)
+        return forward
+
+    def test_duplicate_selection_is_order_independent_and_fail_closed(self) -> None:
+        # disagreement with the known peer outranks the canonical blocked-over-pass tie-breaker
+        report = self.order_invariant([rec(1, verdict="blocked", peer_verdict="blocked"), rec(1, peer_verdict=None)])
+        self.assertEqual((report["verdict_counts"], report["agreement_rate"]), ({"pass": 1, "blocked": 0}, 0.0))
+        report = self.order_invariant(healthy(9) + [rec(10), rec(10, verdict="blocked", peer_verdict=None)])
+        self.assertEqual((report["verdict_counts"]["blocked"], report["agreement_rate"]), (1, 0.9))  # peer "pass" from rec(10)
+        report = self.order_invariant([rec(1, verdict="blocked", peer_verdict=None), rec(1, peer_verdict=None)])
+        self.assertEqual(report["verdict_counts"], {"pass": 0, "blocked": 1})  # no peer: blocked still wins deterministically
+        self.assertEqual(self.order_invariant([rec(1, elapsed_seconds=10.0), rec(1, elapsed_seconds=300.0)])["median_elapsed_seconds"], 300.0)
+        # a non-ok run's verdict never ranks: the slower executed "incomplete" run wins and keeps its latency
+        fast = rec(1, "incomplete", verdict="blocked", audit_exit=None, elapsed_seconds=1.0)
+        slow = rec(1, "incomplete", verdict=None, audit_exit=0, elapsed_seconds=250.0)
+        self.assertEqual(self.order_invariant([fast, slow])["median_elapsed_seconds"], 250.0)
+        report = self.order_invariant(healthy() + [rec(50, "error"), rec(50, "timeout")])
+        self.assertEqual((report["error_count"], report["timeout_count"]), (1, 0))
+        ran = rec(1, "head_changed", audit_exit=2, elapsed_seconds=200.0)
+        for never_ran in (rec(1, "head_changed", audit_exit=None, elapsed_seconds=900.0), rec(1, "skipped", elapsed_seconds=900.0)):
+            with self.subTest(never_ran=never_ran["status"]):
+                report = self.order_invariant([ran, never_ran])
+                self.assertEqual((report["median_elapsed_seconds"], report["other_non_ok_count"]), (200.0, 1))
+
+    def test_codex_preflight_p2_round2_regressions(self) -> None:
+        report = self.order_invariant(healthy() + [rec(50, "auth_error"), rec(50, "incomplete")])  # incomplete can't erase auth
+        self.assertEqual((report["auth_error_count"], report["incomplete_count"], report["decision"]), (1, 0, "hold_reliability"))
+        dup = [rec(1, verdict="blocked", elapsed_seconds=50.0), rec(1, elapsed_seconds=300.0)]  # peer "pass" on both
+        report = self.order_invariant(dup)  # the disagreeing fast verdict wins, but the slow run's latency survives
+        self.assertEqual((report["agreement_rate"], report["median_elapsed_seconds"]), (0.0, 300.0))
+        for bad in (rec(1, full_diff_bytes=100, included_diff_bytes=80), rec(1, full_diff_bytes=80, included_diff_bytes=100),
+                    rec(1, "incomplete", full_diff_bytes=80, included_diff_bytes=100, diff_truncated=False),
+                    rec(1, "incomplete", full_diff_bytes=100, included_diff_bytes=80, diff_truncated=False),
+                    *(rec(1, full_diff_bytes=v) for v in (-1, True, 1.5, "100")), rec(1, included_diff_bytes=-1)):
+            with self.subTest(record=bad), self.assertRaises(ValueError):
+                evaluate_shadow_graduation([bad])
+        self.assertEqual(evaluate_shadow_graduation([rec(1, full_diff_bytes=100, included_diff_bytes=100)])["completed_ok_count"], 1)
+        banner = rec(1, "incomplete", full_diff_bytes=100, included_diff_bytes=250, diff_truncated=True)  # truncation banner
+        self.assertEqual(evaluate_shadow_graduation([banner])["incomplete_count"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "dup.json").write_text('[{"verdict": "pass", "verdict": "blocked"}]', encoding="utf-8")
+            self.assertRaisesRegex(ValueError, "duplicate JSON keys", load_shadow_telemetry_dir, Path(tmp))
+            self.assertRaisesRegex(ValueError, "duplicate JSON keys", load_peer_verdicts, Path(tmp) / "dup.json")
+
+    def test_deduplication_preserves_ambient_home_violations(self) -> None:
+        for dirty in (rec(1, "skipped", skip_reason="dirty_ambient_home"), rec(1, "error", ambient_plugin_count=1),
+                      rec(1, ambient_hook_count=1)):
+            with self.subTest(dirty=dirty["status"]):
+                report = self.order_invariant(healthy() + [dirty])  # healthy() already holds a clean ok run on PR 1
+                self.assertEqual((report["eligible_pr_count"], report["completed_ok_count"], report["decision"]), (10, 10, "hold_reliability"))
+                self.assertIn("ambient HOME plugins/MCPs/hooks present on 1 eligible PR head(s)", report["blocking_reasons"])
