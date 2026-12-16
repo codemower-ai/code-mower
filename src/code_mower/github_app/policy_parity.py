@@ -53,11 +53,11 @@ def _validate_yaml_policy_identities(parsed: Mapping[str, Any]) -> None:
 _PR_OPS_KEYS = {"lanes", "profiles", "builder_identity", "owner_surface", "merge_authority_excludes_author"}
 
 def _optional_fields(data: Mapping[str, Any], protected_paths: tuple[str, ...], *, projection: bool) -> tuple[Mapping[str, Any] | None, cm_auto_approve.AutoApprovePolicy | None]:
-    cfg = data.get("pr_ops_config", {}) if projection else {k: v for k, v in data.items() if k in _PR_OPS_KEYS}
-    if not isinstance(cfg, Mapping) or not isinstance(cfg.get("owner_surface", {}), Mapping) or not isinstance(data.get("auto_approve", {}), Mapping):
+    cfg = data.get("pr_ops_config", {}) if projection else {k: v for k, v in data.items() if k in _PR_OPS_KEYS and (k != "owner_surface" or v is not None)}
+    if not isinstance(cfg, Mapping) or not isinstance(cfg.get("owner_surface", {}), Mapping) or (projection and data.get("auto_approve", {}) is None):
         raise ValueError("pr_ops_config, owner_surface and auto_approve must be mappings")
     _validate_yaml_policy_identities(cfg if projection else data)
-    auto = cm_auto_approve.parse_auto_approve_policy(data["auto_approve"], protected_paths=protected_paths) if "auto_approve" in data else None
+    auto = cm_auto_approve.parse_auto_approve_policy(raw, protected_paths=protected_paths) if (raw := data.get("auto_approve")) is not None else None
     try:
         if set(cfg) - _PR_OPS_KEYS or cfg.get("merge_authority_excludes_author", True) is not True:
             raise ValueError("invalid pr_ops_config")
@@ -91,11 +91,10 @@ def parse_repo_policy_text(text: str | None) -> RepoPolicy:
         return RepoPolicy(policy_error="repo_policy_invalid")
 
 def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
-    p2_cfg = cm_config.p2_cap_config_from_config(parsed)
+    p2_cfg, bsevs = cm_config.p2_cap_config_from_config(parsed), cm_config.effective_blocker_severities_from_config(parsed)
     fields = _optional_fields(parsed, p2_cfg.protected_paths, projection=False)
-    bsevs, pub = cm_config.effective_blocker_severities_from_config(parsed), cm_config.gate_publisher_from_config(parsed)
-    auth = cm_decisions.decision_authorities_from_config(parsed)
-    owners = cm_decisions._configured_owner_login(parsed.get("owner_surface", {}).get("owner_login"))
+    pub, auth = cm_config.gate_publisher_from_config(parsed), cm_decisions.decision_authorities_from_config(parsed)
+    owners = cm_decisions._configured_owner_login(surface.get("owner_login")) if isinstance(surface := parsed.get("owner_surface"), Mapping) else ()
     # code-mower.yml forbids P3 in audit.blocker_severities (cm_config.VALID_BLOCKER_SEVERITIES); delta_envelope P3 blockers are enforced in decisions.py and extract_p2_round_findings.
     return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, *fields)
 def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:

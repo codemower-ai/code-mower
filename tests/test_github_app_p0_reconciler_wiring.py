@@ -122,17 +122,18 @@ class WiringTests(unittest.TestCase):
             self.assertEqual((server.writes, server.sent), ([], []))
 
     def test_policy_roundtrip_and_invalid_projections(self):
-        legacy = policy.parse_repo_policy_text("version: 1\nmerge_authority_excludes_author: false\n")
-        self.assertEqual((legacy.policy_error, legacy.pr_ops_config), (None, None))
+        for text in ("version: 1\nmerge_authority_excludes_author: false\n", "version: 1\nowner_surface: null\nauto_approve: null\n"):
+            legacy = policy.parse_repo_policy_text(text)
+            self.assertEqual((legacy.policy_error, legacy.pr_ops_config, legacy.owner_logins, legacy.auto_approve), (None, None, (), None))
+            self.assertEqual(legacy, policy.parse_repo_policy_projection(policy.export_repo_policy_projection(text)))
         text = "version: 2\npreset: team\nauto_approve:\n  enabled: true\n  allowed_path_prefixes: [docs/]\n"
         parsed = policy.parse_repo_policy_text(text)
         self.assertTrue(parsed.auto_approve.enabled)
         self.assertEqual(set(parsed.pr_ops_config["lanes"]), {"codex", "claude"})
-        self.assertEqual(parsed, policy.parse_repo_policy_projection({"version": "2", "preset": "team",
-            "auto_approve": {"enabled": True, "allowed_path_prefixes": ["docs/"]}}))
+        self.assertEqual(parsed, policy.parse_repo_policy_projection({"version": "2", "preset": "team", "auto_approve": {"enabled": True, "allowed_path_prefixes": ["docs/"]}}))
         self.assertEqual(parsed, policy.parse_repo_policy_projection(policy.export_repo_policy_projection(text)))
         self.assertRaises(ValueError, policy.export_repo_policy_projection, "version: 2\n")
-        for bad in (None, [], {"x": 0}, {"lanes": []}, {"profiles": "x"}, {"builder_identity": {"bad": {}}},
+        for bad in (None, [], {"x": 0}, {"lanes": []}, {"profiles": "x"}, {"builder_identity": {"bad": {}}}, {"owner_surface": None},
                     {"owner_surface": {"owner_login": "@bad"}}, {"merge_authority_excludes_author": 1}, {"merge_authority_excludes_author": False}):
             self.assertEqual(policy.parse_repo_policy_projection({"pr_ops_config": bad}).policy_error, "repo_policy_invalid")
         for bad in ({"version": 2}, {"auto_approve": None}, {"auto_approve": []}, {"auto_approve": {"enabled": "yes"}}):
