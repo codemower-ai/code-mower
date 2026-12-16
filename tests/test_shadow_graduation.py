@@ -9,15 +9,18 @@ import unittest
 from unittest import mock
 
 from code_mower.shadow_graduation import (
-    AMBIENT_KEYS, REPORT_SCHEMA, TELEMETRY_SCHEMA, ShadowGraduationThresholds, evaluate_shadow_graduation, load_shadow_telemetry_dir, main,
+    AMBIENT_KEYS, REPORT_SCHEMA, TELEMETRY_SCHEMA, ShadowGraduationThresholds, evaluate_shadow_graduation, load_peer_verdicts,
+    load_shadow_telemetry_dir, main,
 )
 
 
 def rec(pr: int, status: str = "ok", **overrides: object) -> dict[str, object]:
     verdict = "pass" if status == "ok" else None
+    audit_exit = 0 if status in ("ok", "incomplete") else (None if status in ("skipped", "head_changed") else 1)
     return {
         "schema": TELEMETRY_SCHEMA, "repo": "Org/Repo", "pr_number": pr, "head_sha": f"ab{pr:038x}",
         "self_authored": False, "incomplete_provenance": False, "status": status, "elapsed_seconds": 60.0,
+        "audit_exit": audit_exit,
         "verdict": verdict, "peer_verdict": verdict, "ambient_plugin_count": 0, "ambient_mcp_count": 0,
         "ambient_hook_count": 0, **overrides,
     }
@@ -35,7 +38,7 @@ class ShadowGraduationTests(unittest.TestCase):
         self.assertEqual((report["eligible_pr_count"], report["decision"]), (10, "promote_ready"))
 
     def test_dedupes_by_pr_head_keeping_most_complete_then_latest(self) -> None:
-        dup_ok = rec(1, verdict="blocked", peer_verdict="blocked", repo=" org/repo ", head_sha=f"AB{1:038x} ")
+        dup_ok = rec(1, verdict="blocked", peer_verdict=None, repo=" org/repo ", head_sha=f"AB{1:038x} ")  # peer stays "pass"
         records = [rec(1, "timeout"), *healthy(), rec(1, "head_changed"), dup_ok, rec(2, "error")]
         report = evaluate_shadow_graduation(records)
         self.assertEqual((report["eligible_pr_count"], report["completed_ok_count"], report["error_count"]), (10, 10, 0))
@@ -61,7 +64,7 @@ class ShadowGraduationTests(unittest.TestCase):
             ("timeout rate", healthy() + [rec(50, "timeout"), rec(51, "timeout")]),
             ("median elapsed", [rec(pr, elapsed_seconds=181.0) for pr in range(1, 11)]),
             ("peer agreement", healthy(7) + [rec(pr, peer_verdict="blocked") for pr in range(8, 11)]),
-            ("missing peer_verdict on 1 of 10", healthy(9) + [rec(10, peer_verdict=None)]),
+            ("missing peer verdict on 1 of 10", healthy(9) + [rec(10, peer_verdict=None)]),
             ("ambient HOME", healthy(9) + [rec(10, ambient_mcp_count=1)]),
             ("ambient HOME", healthy() + [rec(50, "skipped", skip_reason="dirty_ambient_home")]),
             ("non-ok sample rate", healthy() + [rec(pr, "skipped") for pr in range(50, 53)]),
@@ -85,6 +88,8 @@ class ShadowGraduationTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "unreadable telemetry directory", load_shadow_telemetry_dir, Path(tmp))
             (Path(tmp) / "nested" / "escape").symlink_to(Path(tmp).parent, target_is_directory=True)
             self.assertRaisesRegex(ValueError, "escapes", load_shadow_telemetry_dir, Path(tmp))
+            (Path(tmp) / "alias").symlink_to(Path(tmp) / "nested", target_is_directory=True)  # in-root dir symlink
+            self.assertRaisesRegex(ValueError, "symlinked dir", load_shadow_telemetry_dir, Path(tmp))  # walked first
         report = json.loads(out.getvalue())
         self.assertEqual((report["schema"], report["decision"], report["agreement_rate"]), (REPORT_SCHEMA, "promote_ready", 1.0))
         self.assertEqual((report["error_rate"], report["timeout_rate"], report["median_elapsed_seconds"]), (0.0, 0.0, 60.0))
@@ -94,6 +99,8 @@ class ShadowGraduationTests(unittest.TestCase):
     def test_strict_validation_fails_closed(self) -> None:
         bad = [
             "x", rec(1, schema="other"), rec(1, repo=" "), rec(1, head_sha=None), rec(True), rec(0), rec(1, "done"),
+            *(rec(1, head_sha=s) for s in ("not-a-sha", "abcd", "g" * 40, "a" * 41)),  # non-SHA heads inflate samples
+            *(rec(1, repo=r) for r in ("no-slash", "../bad", "org/..", "a/b/c", 5)),
             rec(1, self_authored=0), rec(1, incomplete_provenance=None), rec(1, elapsed_seconds=float("nan")),
             rec(1, elapsed_seconds=-1), rec(1, elapsed_seconds=True), rec(1, verdict=None), rec(1, verdict=["pass"]),
             rec(1, peer_verdict="maybe"), rec(1, ambient_hook_count=-1), rec(1, ambient_plugin_count=False),
@@ -102,7 +109,86 @@ class ShadowGraduationTests(unittest.TestCase):
         for record in bad:
             with self.subTest(record=record), self.assertRaises(ValueError):
                 evaluate_shadow_graduation([record])
+        self.assertEqual(evaluate_shadow_graduation([rec(1, head_sha="A" * 64)])["eligible_pr_count"], 1)
         for kwargs in ({"min_eligible_prs": 0}, {"min_eligible_prs": True}, {"max_error_rate": 1.5},
                        {"min_agreement_rate": float("inf")}, {"max_median_elapsed_seconds": 0}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 ShadowGraduationThresholds(**kwargs)
+
+    def test_live_self_authored_label_excludes_whole_pr_head(self) -> None:
+        label_skip = {"status": "skipped", "skip_reason": "self_authored_label_added", "verdict": None, "audit_exit": None}
+        records = [*healthy(), rec(11), rec(11, **label_skip), rec(12, **label_skip), rec(13), rec(13, self_authored=None)]
+        report = evaluate_shadow_graduation(records)
+        keys = ("eligible_pr_count", "completed_ok_count", "excluded_self_authored_count", "excluded_incomplete_provenance_count")
+        self.assertEqual((*(report[k] for k in keys), report["decision"]), (10, 10, 3, 2, "promote_ready"))
+        flipped = evaluate_shadow_graduation(healthy(9) + [rec(10, **label_skip), rec(10)])  # order-independent
+        self.assertEqual((flipped["eligible_pr_count"], flipped["decision"]), (9, "insufficient_samples"))
+
+    def test_unexecuted_runs_excluded_from_latency_median(self) -> None:
+        slow = [rec(pr, elapsed_seconds=190.0) for pr in range(1, 10)]
+        report = evaluate_shadow_graduation(slow + [rec(pr, "head_changed", elapsed_seconds=0.0) for pr in (10, 11)])
+        self.assertEqual((report["median_elapsed_seconds"], report["decision"]), (190.0, "hold_reliability"))
+        self.assertIsNone(evaluate_shadow_graduation([rec(pr, "skipped", elapsed_seconds=0.0) for pr in (1, 2)])["median_elapsed_seconds"])
+
+    def test_executed_head_changed_audits_count_toward_latency_median(self) -> None:
+        fast = [rec(pr) for pr in range(1, 3)]  # 60.0s each
+        ran = rec(3, "head_changed", audit_exit=2, elapsed_seconds=200.0)  # audit ran, then the head moved
+        never_ran = rec(4, "head_changed", audit_exit=None, elapsed_seconds=0.0)
+        self.assertEqual(evaluate_shadow_graduation(fast + [ran, never_ran])["median_elapsed_seconds"], 60.0)
+        self.assertEqual(evaluate_shadow_graduation(fast[:1] + [ran, never_ran])["median_elapsed_seconds"], 130.0)
+        for bad in ({k: v for k, v in rec(1).items() if k != "audit_exit"}, rec(1, "skipped", audit_exit=0)):
+            with self.subTest(record=bad), self.assertRaises(ValueError):
+                evaluate_shadow_graduation([bad])
+
+    def test_real_artifacts_graduate_only_with_supplied_peer_verdicts(self) -> None:
+        artifacts, out = [{k: v for k, v in rec(pr, base_sha="c" * 40, audit_exit=0).items() if k != "peer_verdict"} for pr in range(1, 11)], io.StringIO()
+        report = evaluate_shadow_graduation(artifacts)
+        self.assertEqual((report["decision"], report["blocking_reasons"]), ("hold_reliability", ["missing peer verdict on 10 of 10 ok sample(s)"]))
+        entries = [{"repo": "org/repo", "pr_number": pr, "head_sha": f"AB{pr:038x}", "verdict": "pass"} for pr in range(1, 10)]
+        entries += [{"repo": " Org/Repo ", "pr_number": 10, "head_sha": f"ab{10:038x}", "peer_verdict": "pass"}] * 2
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):
+            root, peers, link = Path(tmp) / "telemetry", Path(tmp) / "peers.json", Path(tmp) / "link.json"
+            root.mkdir()
+            (root / "artifacts.json").write_text(json.dumps(artifacts), encoding="utf-8")
+            peers.write_text(json.dumps(entries), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--dir", str(root)]), 1)
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main(["--dir", str(root), "--peer-verdicts", str(peers), "--json"]), 0)
+            link.symlink_to(peers)
+            for bad in ({"a": 1}, ["x"], [entries[0] | {"verdict": "maybe"}], [entries[0] | {"peer_verdict": "blocked"}],
+                        [entries[0], entries[0] | {"verdict": "blocked"}], [entries[0] | {"head_sha": "abcd"}],
+                        [entries[0] | {"pr_number": True}], [entries[0] | {"repo": "nope"}]):
+                peers.write_text(json.dumps(bad), encoding="utf-8")
+                self.assertRaises(ValueError, load_peer_verdicts, peers)
+            peers.write_text("{not json", encoding="utf-8")
+            self.assertEqual(main(["--dir", str(root), "--peer-verdicts", str(peers)]), 2)
+            for path in (peers, link, Path(tmp), Path(tmp) / "missing.json"):
+                self.assertRaises(ValueError, load_peer_verdicts, path)
+        self.assertEqual(json.loads(out.getvalue())["agreement_rate"], 1.0)  # exit 0 above == promote_ready
+        key = ("Org/Repo", 1, f"ab{1:038x}")
+        self.assertEqual(evaluate_shadow_graduation(artifacts[:1], peer_verdicts={key: "pass"})["agreement_rate"], 1.0)
+        with self.assertRaisesRegex(ValueError, "conflicting peer verdicts"):
+            evaluate_shadow_graduation([rec(1, peer_verdict="pass")], peer_verdicts={key: "blocked"})
+        for bad_map in ({key: "maybe"}, {("org/repo", 1): "pass"}, {("org/repo", "1", key[2]): "pass"},
+                        {key: "pass", ("org/repo", 1, key[2].upper()): "blocked"}):
+            with self.subTest(bad_map=bad_map), self.assertRaises(ValueError):
+                evaluate_shadow_graduation(artifacts[:1], peer_verdicts=bad_map)
+
+    def test_preflight_p2_regressions(self) -> None:
+        slow = [rec(pr, elapsed_seconds=190.0) for pr in range(1, 10)]  # pre-run API errors never ran the audit
+        pre_run = [rec(pr, "error", audit_exit=None, elapsed_seconds=0.0) for pr in (10, 11)]
+        self.assertEqual(evaluate_shadow_graduation(slow + pre_run)["median_elapsed_seconds"], 190.0)
+        for bad in (rec(1, audit_exit=1), rec(1, diff_truncated=True), rec(1, result_category="audit_input_insufficient"),
+                    rec(1, skip_reason="x"), rec(1, "error", verdict="pass"), rec(1, audit_exit=True), rec(1, audit_exit=-1),
+                    rec(1, diff_truncated="no"), rec(1, result_category=3)):
+            with self.subTest(record=bad), self.assertRaises(ValueError):
+                evaluate_shadow_graduation([bad])
+        self.assertEqual(evaluate_shadow_graduation([rec(1, "incomplete", verdict="blocked")])["incomplete_count"], 1)
+        key = ("org/repo", 1, f"ab{1:038x}")  # an earlier deduped-away record's peer verdict still must agree
+        with self.assertRaisesRegex(ValueError, "conflicting peer verdicts"):
+            evaluate_shadow_graduation([rec(1, "timeout", peer_verdict="pass"), rec(1, peer_verdict=None)], peer_verdicts={key: "blocked"})
+        with self.assertRaisesRegex(ValueError, "conflicting peer verdicts"):
+            evaluate_shadow_graduation([rec(1, "timeout", peer_verdict="pass"), rec(1, peer_verdict="blocked")])
+        report = evaluate_shadow_graduation(healthy() + [rec(50, "auth_error"), rec(50, "error")])  # error can't erase auth
+        self.assertEqual((report["auth_error_count"], report["error_count"], report["decision"]), (1, 0, "hold_reliability"))
