@@ -2,8 +2,12 @@
 
 This guide takes a cold adopter from an unprotected repository to an enforced
 `code-mower/gate` merge bar in under 15 minutes, without copying control-plane
-workflows into the repository. Install the CLI first with
-[Install And Bootstrap](install.md); the direction behind these defaults is in
+workflows into the repository. The v2.0 commands used here (`policy`, `smoke`,
+and the slimmed core CLI) are not in the published `code-mower==1.17.0` pin.
+Until v2.0 is on PyPI, install from a source checkout of this repository using
+the editable venv in
+[Install And Bootstrap: Contributor Checkout](install.md#contributor-checkout).
+The direction behind these defaults is in
 [v2 Strategy Synthesis](v2-strategy-synthesis.md). Replace `<vendor>` with your
 active builder vendor (for example `claude` or `codex`).
 
@@ -101,7 +105,9 @@ code-mower policy show --cloud-projection
 `--cloud-projection` only prints this repository's projection object
 (`p2_round_limit`, `p2_limit_require_owner`, `protected_paths`,
 `decision_authorities`, `owner_logins`, `gate_publisher`) to stdout; it does
-not change the Hosted GitHub App. To load policy into the App with zero
+not change the Hosted GitHub App. The App reads only those projected fields;
+other knobs (such as `blocking.severities`, `lanes`, and `budgets`) are
+validated locally by the CLI and are not enforced remotely by the App. To load policy into the App with zero
 `contents: read`, the operator supplies a `{"owner/repo": <projection>}` JSON
 map via `CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` or
 `CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE`. Populate `owner_logins` and
@@ -132,6 +138,13 @@ reason instead of being widened; review them before committing.
 A `.code-mower/policy.yml`-only repository has no `code-mower.yml`, so pass
 `--packaged-starter` to give `doctor` its baseline config. The default
 `--branch-protection-stage auto` never runs Stage 2 before Stage 1.
+
+**CI prerequisite.** The repository needs at least one PR CI check that is not
+a Code Mower check and that passes on every PR head. Stage 1 can lock baseline
+protection on a zero-CI repository when run from a local checkout, but the
+Hosted GitHub App holds `code-mower/gate` in `pending` (`ci_missing`) until a
+non-Code Mower CI check passes on the head. Without one, live gate
+verification and Stage 2 promotion cannot pass.
 
 **1. Lock Stage 1 (`ci`).** Preview, then apply, protection on the unprotected
 default branch (HTTP 404). The PUT requires the CI checks already passing:
@@ -165,13 +178,37 @@ code-mower smoke --live --repo owner/repo --builder <vendor>
 - `--live` reads the `red` step from structured audit finding comments
   (`codex`/`claude` lanes). If your reviewer Apps publish only check runs or
   statuses, use the local runs above and verify live gating on an open PR.
+- The Hosted GitHub App requires a recognized `builder:<lane>` label on
+  **every** PR it evaluates, not only `smoke --live` PRs. Label ordinary
+  verification PRs too: `builder:<vendor>` for agent-authored PRs, or
+  `builder:human` for human-authored PRs (it records non-agent provenance
+  without excluding any AI audit lane). Create the label on the target
+  repository first (`gh label create "builder:human" --repo owner/repo`).
+  Without a recognized label, the App holds `code-mower/gate` in `pending`
+  (`builder_provenance_missing`).
 
-**3. Lock Stage 2 (`gate`).** Once an **open or merged** PR targeting the
-default branch has a passing `code-mower/gate` status (a closed, unmerged
-`smoke --live` PR does not count), re-run `doctor` (`auto` now selects Stage 2,
-or force it with `--branch-protection-stage gate`) to PATCH `code-mower/gate`
-in as a required status. `--packaged-starter` defaults to the Actions gate
-publisher, so pass your Hosted GitHub App's numeric App ID to bind it:
+**3. Lock Stage 2 (`gate`).** `--packaged-starter` defaults to the Actions gate
+publisher, and a `.code-mower/policy.yml`-only repository has no Actions gate
+workflows. Before automatic promotion, point `doctor` at the cloud publisher by
+setting the repository Actions variable `CODE_MOWER_GATE_PUBLISHER`:
+
+```sh
+gh variable set CODE_MOWER_GATE_PUBLISHER --body cloud_app --repo owner/repo
+```
+
+Without it, `--branch-protection-stage auto` cannot resolve the gate publisher
+and aborts Stage 2 with `gate_publisher_unresolved`. Run `doctor` from a local
+checkout of `owner/repo` for the same reason: outside one, the publisher stays
+unresolved.
+
+Once the **most recently created** open or merged PR targeting the default
+branch has a latest `code-mower/gate` status of `success`, re-run `doctor`.
+Closed, unmerged PRs, such as a cleaned-up `smoke --live` PR, are skipped, and
+a passing gate on an older PR does not count. `auto` then selects Stage 2; to
+promote immediately, force it with `--branch-protection-stage gate`. Either way
+`doctor` will PATCH `code-mower/gate` in as a required
+status. Pass your Hosted GitHub App's numeric App ID so the requirement binds
+to the App that publishes `code-mower/gate`:
 
 ```sh
 code-mower doctor --packaged-starter --repo owner/repo --gate-app-id <app-id> --fix-branch-protection
@@ -217,6 +254,9 @@ the local Board LaunchAgent daemon.
 - **Automatic demotion.** Eligibility reverts to human-mandatory on
   calibration drift, an escaped defect, or an uncalibrated model or harness
   change.
+- **Evaluated, not yet enforced live.** The fail-closed contract evaluator
+  lives in the CLI/policy layer. The Hosted GitHub App's live merge gate still
+  requires peer review and does not auto-approve PRs.
 
 ### Optional Mac Studio / self-hosted runners
 
