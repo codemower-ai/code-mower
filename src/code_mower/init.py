@@ -250,12 +250,6 @@ PRODUCT_SUPPORT_FILES = (
         "0644",
     ),
     (
-        "tools/decisions.py",
-        "decisions.py",
-        "product-support-helper",
-        "0644",
-    ),
-    (
         "tools/context_review.py",
         "context_review.py",
         "product-support-helper",
@@ -268,9 +262,6 @@ PRODUCT_SUPPORT_FILES = (
         "0644",
     ),
     ("tools/file_locks.py", "file_locks.py", "product-support-helper", "0644"),
-    ("tools/p2_cap.py", "p2_cap.py", "product-support-helper", "0644"),
-    ("tools/p2_graduation.py", "p2_graduation.py", "product-support-helper", "0644"),
-    ("tools/p2_gate_bridge.py", "p2_gate_bridge.py", "product-support-helper", "0644"),
     (
         "tools/safe_gh_comment.py",
         "templates/product-support/safe_gh_comment.py",
@@ -283,6 +274,15 @@ PRODUCT_SUPPORT_FILES = (
         "product-support-status-report",
         "0755",
     ),
+)
+
+# Retired consumer-repo vendored helpers: resolved from the installed
+# `code_mower` package instead of copied into `tools/` (Ref #1160).
+RETIRED_PRODUCT_SUPPORT_FILES: tuple[tuple[str, str], ...] = (
+    ("tools/decisions.py", "decisions.py"),
+    ("tools/p2_cap.py", "p2_cap.py"),
+    ("tools/p2_graduation.py", "p2_graduation.py"),
+    ("tools/p2_gate_bridge.py", "p2_gate_bridge.py"),
 )
 
 OWNER_SURFACE_DEFAULTS = {

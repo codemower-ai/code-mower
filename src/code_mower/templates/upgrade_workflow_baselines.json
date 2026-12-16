@@ -368,6 +368,12 @@
     ],
     "code-mower-gate.yml.j2": [
       {
+        "version": "v1.17.0",
+        "base_sha256": "91a7f97eb4253c9a024977bad86c3ead710b84fb9f1759c7de9c0c751f7a28d7",
+        "target_sha256": "d3f233d65ceb9b70c61fa770fbb8e2d866d55c388ddaabb519d8c5de3d08f5e8",
+        "hunks": [[119,159,[]],[204,217,[]],[877,878,["                  try: from tools import p2_gate_bridge as _p2b\n"]],[906,907,["                          from tools import p2_gate_bridge\n"]]]
+      },
+      {
         "version": "v1.15.0",
         "base_sha256": "d3f233d65ceb9b70c61fa770fbb8e2d866d55c388ddaabb519d8c5de3d08f5e8",
         "target_sha256": "46c6e0005ad8748973b79bce53feeca9a017daecb312458922caf54b09926991",
@@ -1161,6 +1167,12 @@
       }
     ],
     "trailer-comment-labeler.yml.j2": [
+      {
+        "version": "v1.17.0",
+        "base_sha256": "6030caccddd2ad1172534396894704e6f77f5e34c940f53d98c1fcd0247d385a",
+        "target_sha256": "23eb7209054e5a13b4d9602663401b8dcd573cf74b989da9608699928c46354a",
+        "hunks": [[117,124,[]],[125,146,["            python3 -m tools.trailer_comment_labeler --lane \"${TRAILER_LANE}\" --event-path \"${PUBLICATION_EVENT_PATH}\"\n"]]]
+      },
       {
         "version": "v1.14.0",
         "base_sha256": "23eb7209054e5a13b4d9602663401b8dcd573cf74b989da9608699928c46354a",

@@ -299,8 +299,10 @@ class P2GateWiringTests(unittest.TestCase):
             bin_dir.mkdir()
             plan = init.render_init_plan(config.load_config(STARTER_CFG), "recommended")
             init.apply_init_plan(plan, td)
-            for helper in ("tools/decisions.py", "tools/audit_labeler_lib.py", "tools/audit_publication.py", "tools/builder_lineage.py", "tools/context_review.py", "tools/file_locks.py", "tools/p2_cap.py", "tools/p2_graduation.py", "tools/p2_gate_bridge.py"):
+            for helper in ("tools/audit_labeler_lib.py", "tools/audit_publication.py", "tools/builder_lineage.py", "tools/context_review.py", "tools/file_locks.py"):
                 self.assertTrue((td / helper).is_file(), helper)
+            for retired in ("tools/decisions.py", "tools/p2_cap.py", "tools/p2_graduation.py", "tools/p2_gate_bridge.py"):
+                self.assertFalse((td / retired).exists(), retired)
             run_text = next(s for s in yaml.safe_load((td / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))["jobs"]["gate"]["steps"] if s.get("name") == "Publish Code Mower gate status")["run"]
             py_script = run_text.split('python3 - "${labels_file}" "${comments_file}" "${events_file}" "${pr_file}" "${audit_runs_file}" <<\'PY\'\n', 1)[1].split("\nPY\n", 1)[0]
             for fn, obj in (("labels.json", [[{"name": "claude-audit-done"}, {"name": "codex-audit-blocked"}]]), ("comments.json", [comments2]), ("events.json", []), ("runs.json", []), ("pr.json", {"number": 1252, "head": {"ref": "feat/p2", "sha": h2}, "base": {"repo": {"full_name": REPO}}, "user": {"login": "dev"}, "labels": [{"name": "claude-audit-done"}, {"name": "codex-audit-blocked"}], "commits": 2})):
@@ -325,8 +327,8 @@ class P2GateWiringTests(unittest.TestCase):
             fail_disabled = subprocess.run(args, cwd=td, env={**base_env, "CODE_MOWER_P2_CAP_JSON": ""}, text=True, capture_output=True, check=False)
             self.assertEqual((ok.returncode, fail_runs.returncode, fail_disabled.returncode), (0, 0, 0), msg=ok.stderr + fail_runs.stderr + fail_disabled.stderr)
             self.assertTrue("gate_state=success" in ok.stdout and "P0/P1 clean; P2 cap 2/2 reached (logged to #77)" in ok.stdout and "gate_state=failure" in fail_runs.stdout and "gate_state=failure" in fail_disabled.stdout)
-            # Verify the REAL generated standalone tools/ bundle imports cleanly under python -I with ZERO stubs and ZERO src/ on PYTHONPATH.
-            real_imp = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, ''); from tools import audit_labeler_lib, decisions, p2_gate_bridge; recs = decisions.collect_decision_records_from_comments([{'user':{'login':'owner'},'body':'<!-- CODE_MOWER_DECISION: id=D1 scope=finding finding_id=codex:00000001 by=owner -->'}], authorities=('owner',)); assert len(recs) == 1 and recs[0].id == 'D1' and p2_gate_bridge.cm_decisions is decisions and audit_labeler_lib.code_mower_decisions is decisions"], cwd=td, env=clean_env, text=True, capture_output=True, check=False)
+            # Verify the REAL generated standalone tools/ bundle imports cleanly under python -I without vendored tools/decisions.py or tools/p2_*.py, resolving decisions/p2_gate_bridge from installed code_mower.
+            real_imp = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, ''); from code_mower import decisions, p2_gate_bridge; from tools import audit_labeler_lib, trailer_comment_labeler; recs = decisions.collect_decision_records_from_comments([{'user':{'login':'owner'},'body':'<!-- CODE_MOWER_DECISION: id=D1 scope=finding finding_id=codex:00000001 by=owner -->'}], authorities=('owner',)); assert len(recs) == 1 and recs[0].id == 'D1' and p2_gate_bridge.cm_decisions is decisions and audit_labeler_lib.code_mower_decisions is decisions and trailer_comment_labeler.code_mower_decisions is decisions"], cwd=td, env=clean_env, text=True, capture_output=True, check=False)
             self.assertEqual(real_imp.returncode, 0, msg=real_imp.stderr)
             # Unmodified v1.10.0 and v1.11.0 standalone gates upgrade cleanly without --replace-workflows, and tools/lanes/lineage-producer.sh preserves 0o755.
             (td / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")

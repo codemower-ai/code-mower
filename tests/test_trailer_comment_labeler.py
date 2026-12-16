@@ -511,7 +511,7 @@ def test_github_actions_bot_rejects_empty_run_prs_without_commit_match(monkeypat
 
 def test_decision_comment_create_edit_remove_and_delete_reconcile_labels(monkeypatch) -> None:
     from pathlib import Path
-    from tools import decisions as code_mower_decisions
+    from code_mower import decisions as code_mower_decisions
 
     monkeypatch.delenv("CODEX_BOT_AUTHORS", raising=False)
     config = load_lane_config("codex")
@@ -1321,3 +1321,17 @@ class TestStaleDecisionReconciliation(unittest.TestCase):
             )
             self.assertIsNone(requeue_decision)
             self.assertIn("requeue", requeue_reason)
+
+    def test_fallback_decisions_shim_fails_closed_without_vendored_decisions(self) -> None:
+        import code_mower
+        from types import SimpleNamespace
+        from unittest import mock
+        from code_mower import audit_labeler_lib
+
+        shim = audit_labeler_lib._FallbackDecisions
+        self.assertEqual((shim.decision_authorities_from_env("alice, bob"), shim.decision_authorities_from_config({"owner_surface": {"owner_login": "owner1"}, "decisions": {"authorities": ["auth1"]}}), shim.decision_authorities_from_config({"owner_surface": {"owner_login": "TODO_OWNER_LOGIN"}}), shim.collect_decision_records_from_comments([{"body": "<!-- CODE_MOWER_DECISION: id=D1 -->"}]), shim.audit_blockers_are_decision_covered("blocked", (), lane="codex")), (("alice", "bob"), ("owner1", "auth1"), (), (), False))
+        self.assertIs(trailer_comment_labeler.code_mower_decisions, audit_labeler_lib.code_mower_decisions)
+        stale = SimpleNamespace(collect_decision_records_from_comments=lambda comments, authorities=(): ())
+        with mock.patch.dict("sys.modules", {"code_mower.decisions": stale}), mock.patch.object(code_mower, "decisions", stale, create=True):
+            loaded = audit_labeler_lib._load_code_mower_decisions()
+            self.assertTrue(loaded is not shim and not isinstance(loaded, SimpleNamespace) and hasattr(loaded, "collect_decision_records_from_comments"))
