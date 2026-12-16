@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -4511,6 +4512,82 @@ def render_init_plan(
     return RenderedPlan(text="\n".join(lines) + "\n", data=data)
 
 
+def _init_v2(args: argparse.Namespace) -> None:
+    from code_mower import onboarding_v2, upgrade
+
+    if args.apply and args.dry_run:
+        raise ValueError("choose either --dry-run or --apply")
+    legacy_values = (args.profile, args.participants, args.builders, args.set_transport, args.tracker, args.repo,
+                     args.cloud_package_spec, args.reusable_gate_ref, args.use_github_app_token,
+                     args.context_connection, args.context_required)
+    if (args.config not in {None, ADOPTION_CONFIG_PATH} or any(value is not None for value in legacy_values)
+            or args.easy or args.packaged_starter or args.interactive or args.jira or args.add_repo
+            or args.cloud_audit_ubuntu or args.graphify or args.without_context or args.no_agent_rules
+            or args.skip_actionlint or args.skip_github_labels):
+        raise ValueError("legacy init options and custom configs are incompatible with --v2, --zero-workflow or --preset")
+    repo_root = Path.cwd().resolve()
+    env = onboarding_v2.detect_repo_environment(repo_root)
+    preset = args.preset or onboarding_v2.prompt_preset_selection(
+        default="team", output=sys.stderr, is_interactive=False if args.json else None,
+    )
+    workflow_mode = "zero_workflow" if args.v2 or args.zero_workflow else "thin"
+    plan = onboarding_v2.build_zero_guesswork_plan(env, preset=preset, workflow_mode=workflow_mode)
+    mode = "apply" if args.apply else "dry-run"
+    workflows = [path for path, _ in plan.workflows_to_write]
+    written = []
+    if args.apply:
+        raw_target = repo_root if args.output_dir is None else Path(args.output_dir).expanduser()
+        if raw_target.is_symlink() or (not raw_target.is_absolute() and any(p.is_symlink() for p in raw_target.parents)):
+            raise ValueError(f"refusing symlink at output directory: {raw_target}")
+        target = raw_target.resolve()
+        files = [(plan.policy_path, plan.policy_yml), *plan.workflows_to_write]
+        created_dirs: list[Path] = []
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            for path, _ in files:
+                if not path.isprintable() or re.match(r"^[a-zA-Z]:", path):
+                    raise ValueError(f"unsafe output path: {path!r}")
+                dest = upgrade._validate_managed_path(target, path)
+                if dest.exists():
+                    raise ConfigError(f"refusing to overwrite existing {path}; remove it or choose a fresh --output-dir")
+            for path, content in files:
+                dest = upgrade._validate_managed_path(target, path)
+                missing = []
+                for parent in dest.parents:
+                    if parent.exists():
+                        break
+                    missing.append(parent)
+                for parent in reversed(missing):
+                    parent.mkdir()
+                    created_dirs.append(parent)
+                fd = os.open(dest, flags, 0o644)
+                written.append(path)
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(content)
+        except BaseException as exc:
+            for path in reversed(written):
+                with suppress(OSError, upgrade.UpgradeError):
+                    upgrade._validate_managed_path(target, path).unlink()
+            for parent in reversed(created_dirs):
+                with suppress(OSError):
+                    parent.rmdir()
+            if isinstance(exc, upgrade.UpgradeError):
+                raise ConfigError(str(exc)) from exc
+            raise
+    if args.json:
+        print(json.dumps({**plan.to_dict(), "schema": "code_mower.initV2.v1", "mode": mode,
+                          "workflows_to_write": workflows, "written_files": written, "environment": env.to_dict()}, indent=2))
+        return
+    print(f"Code Mower init ({mode})  preset={plan.preset}  workflow_mode={plan.workflow_mode}")
+    print(f"{'Wrote' if args.apply else 'Preview'} {plan.policy_path} ({len(plan.policy_yml.splitlines())} lines)")
+    if not args.apply:
+        print(plan.policy_yml.rstrip())
+    print(f"Workflows to write ({len(workflows)}):", *workflows)
+    print(f"Workflows to prune manually ({len(plan.workflows_to_prune)}):", *plan.workflows_to_prune)
+    for index, step in enumerate(plan.next_steps, 1):
+        print(f"{index}. {step}")
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["auth"]:
@@ -4520,6 +4597,10 @@ def main(argv: list[str] | None = None) -> int:
     # Defaulted after parsing so that an explicit positional selection stays
     # distinguishable from the default even when it names the same file.
     parser.add_argument("config", nargs="?", default=None)
+    parser.add_argument("--v2", action="store_true", help="preview cloud onboarding with only .code-mower/policy.yml")
+    parser.add_argument("--zero-workflow", action="store_true", help="use v2 onboarding without GitHub Actions workflows")
+    parser.add_argument("--preset", choices=("solo", "team", "regulated"), default=None,
+                        help="choose a v2 policy preset (writes a thin caller unless --v2 or --zero-workflow is set)")
     parser.add_argument("--profile", default=None)
     parser.add_argument(
         "--with", dest="participants", metavar="PARTICIPANTS",
@@ -4606,7 +4687,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--output-dir",
-        default=DEFAULT_APPLY_OUTPUT_DIR,
+        default=None,
         help="safe output directory for --apply mode",
     )
     parser.add_argument(
@@ -4645,6 +4726,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="emit dry-run plan as JSON")
     args = parser.parse_args(argv)
 
+    if args.v2 or args.zero_workflow or args.preset is not None:
+        try:
+            _init_v2(args)
+            return 0
+        except (ValueError, ConfigError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+    if args.output_dir is None:
+        args.output_dir = DEFAULT_APPLY_OUTPUT_DIR
     explicit_config = args.config is not None
     has_root_config = root_adoption_config_present()
     if args.config is None:
