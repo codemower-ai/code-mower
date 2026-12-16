@@ -509,10 +509,24 @@ class RunnersTests(unittest.TestCase):
                 parsed = json.loads(out.getvalue())
                 self.assertEqual((parsed["no_cache_dir"], "--no-cache-dir" in parsed["command"]), (expect_no_cache, expect_no_cache))
 
+    def test_runners_smoke_timeout_cli(self) -> None:
+        self.assertEqual(runners.DEFAULT_SMOKE_TIMEOUT, 60.0)
+        for flags, expected in (([], 60.0), (["--timeout", "20"], 20.0)):
+            with self.subTest(flags=flags), mock.patch.object(runners, "run_runners_smoke", return_value={"ok": True}) as smoke, redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["runners", "smoke", "--json", *flags]), 0)
+                self.assertEqual(smoke.call_args.kwargs["timeout"], expected)
+
+        with redirect_stdout(help_text := io.StringIO()), self.assertRaises(SystemExit) as exit_info:
+            cli.main(["runners", "smoke", "--help"])
+        self.assertEqual(exit_info.exception.code, 0)
+        self.assertIn("timeout in seconds (default: 60)", " ".join(help_text.getvalue().split()))
+
     def test_runners_smoke_validation_ssh_isolation_cleanup_and_redaction(self) -> None:
         self.assertEqual((runners.validate_smoke_providers(None), runners.validate_smoke_providers("Codex, claude, codex"), runners.validate_smoke_timeout(15)), (["claude", "codex"], ["codex", "claude"], 15.0))
         for bad_p in ("", "unknown", "claude;id", "claude,gemini", []):
             self.assertRaises(runners.RunnerError, runners.validate_smoke_providers, bad_p)
+        self.assertEqual(runners.MAX_SMOKE_TIMEOUT, 120.0)
+        self.assertEqual(runners.validate_smoke_timeout(120), 120.0)
         for bad_t in (0, -5, True, False, float("nan"), float("inf"), runners.MAX_SMOKE_TIMEOUT + 1):
             self.assertRaises(runners.RunnerError, runners.validate_smoke_timeout, bad_t)
         # SSH forwarding uses allowlisted arguments only and preserves structured exit-1 JSON failures
@@ -521,7 +535,10 @@ class RunnersTests(unittest.TestCase):
         rem_ok = runners.run_runners_smoke(host="ops@mac-studio.local", runners_dir="~/runners", venv_path="~/venv", providers="claude", timeout=20, run=ssh_ok)
         self.assertEqual((rem_ok["ok"], rem_ok["host"], ssh_seen[0][1], ssh_seen[0][0][:7]), (True, "ops@mac-studio.local", False, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "ops@mac-studio.local"]))
         self.assertTrue("code-mower runners smoke --json --providers claude --timeout 20 --runners-dir '~/runners' --venv-path '~/venv'" in ssh_seen[0][0][7] and (ssh_seen[0][2] or 0) >= 90.0)
-        rem_fail = runners.run_runners_smoke(host="ops@mac-studio.local", providers="claude,codex", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "smoke", "ok": False, "status": "failed", "venv_version": "2.0.0", "checks": [{"provider": "claude", "ok": False, "status": "auth_error", "detail": "claude authentication or keychain failure (exit 1)", "duration_ms": 5}], "summary": {"total": 1, "passed": 0, "failed": 1, "by_status": {"auth_error": 1}}}), ""))
+        ssh_fail = mock.Mock(return_value=subprocess.CompletedProcess([], 1, json.dumps({"schema_version": runners.SCHEMA_VERSION, "action": "smoke", "ok": False, "status": "failed", "venv_version": "2.0.0", "checks": [{"provider": "claude", "ok": False, "status": "auth_error", "detail": "claude authentication or keychain failure (exit 1)", "duration_ms": 5}], "summary": {"total": 1, "passed": 0, "failed": 1, "by_status": {"auth_error": 1}}}), ""))
+        rem_fail = runners.run_runners_smoke(host="ops@mac-studio.local", providers="claude,codex", run=ssh_fail)
+        self.assertEqual(shlex.split(ssh_fail.call_args.args[0][-1])[-4:], ["--providers", "claude,codex", "--timeout", "60"])
+        self.assertEqual(ssh_fail.call_args.kwargs["timeout"], runners.SSH_TIMEOUT + runners.VERIFY_TIMEOUT + 2 * 60.0 + 30.0)
         self.assertEqual((rem_fail["ok"], rem_fail["host"], rem_fail["checks"][0]["status"]), (False, "ops@mac-studio.local", "auth_error"))
         for bad_remote in ({"action": "status", "ok": True}, {"action": "smoke", "ok": True}, {"action": "smoke", "ok": True, "status": "ok", "checks": [{"provider": "claude", "ok": True, "status": "ok"}]}, {"action": "smoke", "ok": True, "status": "ok", "checks": [{"provider": "claude", "ok": True, "status": "ok"}, {"provider": "codex", "ok": False, "status": "auth_error"}]}, {"action": "smoke", "ok": True, "status": "failed", "checks": [{"provider": "claude", "ok": True, "status": "ok"}, {"provider": "codex", "ok": True, "status": "ok"}]}, {"action": "smoke", "ok": True, "status": "ok", "checks": [{"provider": "claude", "ok": True, "status": "ok"}, {"provider": "codex", "ok": True, "status": "ok"}], "summary": {"total": 2, "passed": 1, "failed": 1}}, {"action": "smoke", "ok": False, "checks": [{"provider": "claude"}]}, {"action": "smoke", "ok": False, "checks": [], "summary": "bad"}, {"action": "smoke", "ok": False, "status": "failed", "error": "x", "checks": 123}):
             with self.assertRaises(runners.RunnerError):
@@ -535,7 +552,7 @@ class RunnersTests(unittest.TestCase):
             seen_tmp_roots: list[Path] = []
 
             def fake_ok_run(argv, *, env=None, cwd=None, shell=True, stdin=None, **_kw):
-                calls.append({"argv": list(argv), "env": dict(env or {}), "cwd": cwd, "shell": shell, "stdin": stdin})
+                calls.append({"argv": list(argv), "env": dict(env or {}), "cwd": cwd, "shell": shell, "stdin": stdin, "timeout": _kw["timeout"]})
                 if "--version" in argv and argv[0] != "codex":
                     return subprocess.CompletedProcess(argv, 0, "code-mower 2.0.0\n", "")
                 if argv[0] == "claude":
@@ -557,6 +574,8 @@ class RunnersTests(unittest.TestCase):
             by_p = {c["provider"]: c for c in rep["checks"]}
             self.assertEqual((rep["ok"], rep["status"], rep["venv_path"], rep["venv_version"], rep["summary"], by_p["claude"]["status"], by_p["claude"]["isolated_home"], by_p["codex"]["status"], by_p["codex"]["version"], by_p["codex"]["isolated_home"]), (True, "ok", str(venv), "2.0.0", {"total": 2, "passed": 2, "failed": 0, "by_status": {"ok": 2}}, "ok", "macos_keychain_fallback", "ok", "0.169.0", "ephemeral"))
             claude_call = next(c for c in calls if c["argv"][0] == "claude")
+            self.assertEqual(claude_call["timeout"], 60.0)
+            self.assertEqual(next(c["timeout"] for c in calls if c["argv"] == ["codex", "--version"]), 10.0)
             codex_call = next(c for c in calls if c["argv"][:2] == ["codex", "exec"])
             self.assertEqual((claude_call["shell"], claude_call["stdin"], claude_call["env"]["CLAUDE_CODE_SAFE_MODE"], claude_call["env"]["HOME"], "--max-budget-usd" in claude_call["argv"], "0.05" in claude_call["argv"]), (False, subprocess.DEVNULL, "1", str(home), True, True))
             for stripped in ("GITHUB_TOKEN", "GH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "OPENAI_API_KEY", "UNRELATED_HOST_SECRET"):
@@ -676,8 +695,8 @@ class RunnersTests(unittest.TestCase):
                 blob = json.dumps(f_rep) + runners.render_runners_text(f_rep)
                 self.assertEqual((f_rep["ok"], f_rep["checks"][0]["status"], secret_leak in blob), (False, exp_status, False), f"mode={mode} prov={prov}")
             self.assertTrue(fail_roots and all(not p.exists() for p in fail_roots))
-            # Codex --version timeout reports its actual 10s cap rather than the overall 25s provider budget
-            ver_to = runners.run_runners_smoke(home=home, env=base_env, providers="codex", timeout=25, run=_make_fail_run("timeout"))
+            # Codex --version reports its 10s cap within the default 60s provider budget.
+            ver_to = runners.run_runners_smoke(home=home, env=base_env, providers="codex", run=_make_fail_run("timeout"))
             self.assertEqual((ver_to["ok"], ver_to["checks"][0]["status"], "10s" in ver_to["checks"][0]["detail"]), (False, "timeout", True))
             # Ephemeral credential cleanup failure fails closed (never silently reports ok) and cleans up inside tmp
             orig_mkdtemp = runners.tempfile.mkdtemp
