@@ -275,15 +275,19 @@ def load_shadow_telemetry_dir(path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Evaluate Antigravity shadow telemetry for merge-authority graduation.")
+def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=prog, description="Evaluate Antigravity shadow telemetry for merge-authority graduation.")
     parser.add_argument("--dir", type=Path, required=True, help="directory of shadow telemetry JSON files")
     parser.add_argument("--peer-verdicts", type=Path, default=None, help="JSON list of {repo, pr_number, head_sha, verdict}")
     parser.add_argument("--json", action="store_true", help="print the full JSON report")
+    defaults = asdict(DEFAULT_THRESHOLDS)
+    for name, default in defaults.items():
+        parser.add_argument("--" + name.replace("_", "-"), type=type(default), default=default, help="default: %(default)s")
     args = parser.parse_args(argv)
     try:
+        thresholds = ShadowGraduationThresholds(**{name: getattr(args, name) for name in defaults})
         peers = None if args.peer_verdicts is None else load_peer_verdicts(args.peer_verdicts)  # fail closed before eval
-        report = evaluate_shadow_graduation(load_shadow_telemetry_dir(args.dir), peer_verdicts=peers)
+        report = evaluate_shadow_graduation(load_shadow_telemetry_dir(args.dir), peer_verdicts=peers, thresholds=thresholds)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

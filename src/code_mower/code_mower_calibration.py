@@ -13,7 +13,7 @@ if __package__ in {None, ""}:
     module_dir = Path(__file__).resolve().parent
     sys.path.insert(0, str(module_dir.parent))
     if module_dir.name == "code_mower":  # pragma: no cover - extracted direct CLI.
-        from code_mower import code_mower_telemetry
+        from code_mower import code_mower_telemetry, shadow_graduation
         from code_mower.calibration import (
             RUN_STATUS_AUDIT_INPUT_INSUFFICIENT,
             RUN_STATUS_BLOCKED,
@@ -83,7 +83,7 @@ if __package__ in {None, ""}:
             load_auto_discovery_input,
         )
     else:
-        from tools import code_mower_telemetry
+        from tools import code_mower_telemetry, shadow_graduation
         from tools.calibration import (
             RUN_STATUS_AUDIT_INPUT_INSUFFICIENT,
             RUN_STATUS_BLOCKED,
@@ -153,7 +153,7 @@ if __package__ in {None, ""}:
             load_auto_discovery_input,
         )
 elif __package__ == "tools":
-    from tools import code_mower_telemetry
+    from tools import code_mower_telemetry, shadow_graduation
     from tools.calibration import (
         RUN_STATUS_AUDIT_INPUT_INSUFFICIENT,
         RUN_STATUS_BLOCKED,
@@ -223,7 +223,7 @@ elif __package__ == "tools":
         load_auto_discovery_input,
     )
 else:  # pragma: no cover - exercised after package extraction.
-    from . import code_mower_telemetry
+    from . import code_mower_telemetry, shadow_graduation
     from .calibration import (
         RUN_STATUS_AUDIT_INPUT_INSUFFICIENT,
         RUN_STATUS_BLOCKED,
@@ -348,8 +348,12 @@ _LEGACY_RUNNER_EXPORTS = (
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    args_seq = sys.argv[1:] if argv is None else list(argv)
+    if args_seq and args_seq[0] == "shadow-graduation":
+        return shadow_graduation.main(args_seq[1:], prog="code-mower calibration shadow-graduation")
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("shadow-graduation", add_help=False, help="Evaluate Antigravity shadow telemetry for graduation.")
     plan_parser = subparsers.add_parser("plan")
     plan_parser.add_argument("corpus", type=Path)
     plan_parser.add_argument("--replicates", type=int, default=1)
@@ -496,7 +500,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     effect_parser.add_argument("--output", type=Path, default=None)
     effect_parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(args_seq)
 
     try:
         if args.command == "plan":

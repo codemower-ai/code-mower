@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Strictly read-only MCP server exposing local Code Mower inspection tools.
 
-Exposes four read-only tools (`audit_verdict_get`, `gate`, `calibration_report`,
-`doctor`) returning bounded, minimized metadata without mutating GitHub or local
+Exposes five read-only tools (`audit_verdict_get`, `gate`, `calibration_report`,
+`doctor`, `policy_summary`) returning bounded metadata without mutating GitHub or local
 files or exposing raw transcripts, local paths, env vars, or tokens. All
 mutation and human-decision tools are strictly out of scope.
 """
@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, TextIO
 
-from . import __version__, audit_publication, config as code_mower_config, context_contract, vendor_families
+from . import __version__, audit_publication, config as code_mower_config, context_contract, policy_profiles, vendor_families
 from .provider_runners.verdict_artifacts import (
     AUDIT_BLOCKED_VERDICT_VALUES,
     AUDIT_PASS_VERDICT_VALUES,
@@ -37,6 +37,7 @@ from .provider_runners.verdict_artifacts import (
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
 MCP_VERDICT_SCHEMA = "code_mower.mcpAuditVerdict.v1"
+MCP_POLICY_SUMMARY_SCHEMA = "code_mower.mcpPolicySummary.v1"
 MCP_GATE_SCHEMA, MCP_CALIBRATION_SCHEMA, MCP_DOCTOR_SCHEMA = (
     "code_mower.mcpGateStatus.v1",
     "code_mower.mcpCalibrationReport.v1",
@@ -139,7 +140,11 @@ def _ro_tool(name: str, desc: str, props: dict[str, Any], req: tuple[str, ...] =
 GATE_TOOL = _ro_tool("gate", "Read-only gate status and policy summary from local config and cached audit verdicts.", {"repo": {"type": "string", "description": "owner/repo slug."}, "pr": {"type": "integer", "minimum": 1, "description": "Positive PR number."}, "head_sha": {"type": "string", "description": "40-char lowercase hex SHA."}, "config_path": {"type": "string", "description": "Optional relative code-mower.yml path."}, "builder": {"type": "string", "description": "Optional builder vendor for author-exclusion."}}, ("repo", "pr", "head_sha"))
 CALIBRATION_REPORT_TOOL = _ro_tool("calibration_report", "Read-only loader returning a sanitized calibration report summary from local JSON.", {"report_name": {"type": "string", "description": "JSON filename inside report_dir."}, "report_path": {"type": "string", "description": "Relative JSON path inside report_dir."}})
 DOCTOR_TOOL = _ro_tool("doctor", "Read-only local environment, config, verdict cache, and provider readiness summary.", {"cwd": {"type": "string", "description": "Optional existing non-symlink workspace directory."}})
-READ_ONLY_TOOLS = (AUDIT_VERDICT_GET_TOOL, GATE_TOOL, CALIBRATION_REPORT_TOOL, DOCTOR_TOOL)
+POLICY_SUMMARY_TOOL = _ro_tool("policy_summary", "Read-only summary of effective repository policy.", {
+    "cwd": {"type": "string", "description": "Optional existing non-symlink workspace directory."},
+    "config_path": {"type": "string", "description": "Relative path to .code-mower/policy.yml or code-mower.yml within cwd."},
+})
+READ_ONLY_TOOLS = (AUDIT_VERDICT_GET_TOOL, GATE_TOOL, CALIBRATION_REPORT_TOOL, DOCTOR_TOOL, POLICY_SUMMARY_TOOL)
 
 
 class VerdictLookupError(ValueError):
@@ -768,7 +773,7 @@ def calibration_report_get(*, report_name: str | None = None, report_path: str |
     return {"schema": MCP_CALIBRATION_SCHEMA, "read_only": True, "source_schema": _sanitize_text(payload.get("schema") or payload.get("mode") or "unknown", max_chars=64), "suite_id": _sanitize_text(payload.get("suite_id") or payload.get("corpus_name"), max_chars=80) or None, "repo": _sanitize_text(payload.get("repo"), max_chars=100) or None, "cases_total": _nint(payload.get("cases_total", payload.get("source_item_count"))), "defective_cases_total": _nint(payload.get("defective_cases_total")), "clean_control_cases_total": _nint(payload.get("clean_control_cases_total")), "seeded_defects_total": _nint(payload.get("seeded_defects_total")), "metrics": rows, "cost_attribution": _sanitize_cost(payload.get("cost_summary") if raw_cost is None else raw_cost), "drift": {k: raw_drift[k] if isinstance(raw_drift.get(k), bool) else None for k in ("baseline_compared", "any_invalidated", "any_drift_detected")} if isinstance(raw_drift, Mapping) else None}
 
 
-def _open_doctor_cwd_fd(cwd: Any, *, workspace_dir: Path | str | None) -> int:
+def _open_doctor_cwd_fd(cwd: Any, *, workspace_dir: Path | str | None) -> tuple[int, Path]:
     raw_root = Path(workspace_dir).expanduser() if workspace_dir is not None else Path.cwd()
     root = _resolve_root_dir(workspace_dir, default=Path.cwd(), label="workspace directory")
     if cwd is None or cwd == ".":
@@ -788,7 +793,66 @@ def _open_doctor_cwd_fd(cwd: Any, *, workspace_dir: Path | str | None) -> int:
                 raise VerdictLookupError("PATH_CONTAINMENT", "cwd escapes configured workspace directory")
         else:
             segs = _parse_rel_segments(cwd, label="cwd")
-    return _open_contained_dir_fd(root, segs, label="cwd", missing_code="INVALID_INPUT")
+    return _open_contained_dir_fd(root, segs, label="cwd", missing_code="INVALID_INPUT"), root.joinpath(*segs)
+
+
+def _discover_policy_config(root: Path) -> str:
+    policy, legacy = code_mower_config.POLICY_SPEC_REL_PATH, code_mower_config.LEGACY_CONFIG_REL_PATH
+    if (root / policy).parent.is_symlink():
+        raise VerdictLookupError("PATH_CONTAINMENT", "symlink config directory is refused")
+    found = []
+    for name in (policy, legacy):
+        try:
+            (root / name).lstat()  # Count dangling symlinks for ambiguity without following them.
+        except FileNotFoundError:
+            continue
+        found.append(name)
+    if len(found) == 2:
+        raise VerdictLookupError("INVALID_CONFIG", "ambiguous repository configuration: both .code-mower/policy.yml and code-mower.yml exist")
+    if not found:
+        raise VerdictLookupError("NOT_FOUND", "no Code Mower config found in workspace")
+    return found[0]
+
+
+def _sanitize_policy(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {_sanitize_policy(k): _sanitize_policy(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_policy(item) for item in value]
+    return _sanitize_text(value, max_chars=200) if isinstance(value, str) else value
+
+
+def policy_summary_get(
+    *, cwd: str | None = None, config_path: str | None = None, workspace_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Return sanitized effective controls for one workspace policy or legacy config."""
+    cwd_fd, target_root = _open_doctor_cwd_fd(cwd, workspace_dir=workspace_dir)
+    try:
+        if config_path is None:
+            config_path = _discover_policy_config(target_root)
+        segs = _parse_rel_segments(config_path, label="config file")
+        limit = code_mower_config.MAX_TRUSTED_CONFIG_BYTES
+        raw = _read_contained_rel_bytes(target_root, segs, max_bytes=limit, label="config file")
+        resolved_target = target_root.joinpath(*segs)
+        cfg, _, fmt = code_mower_config.load_repo_config_with_source(target_root, config_path=resolved_target)
+        # The shared loader reopens the path. Refuse changes detected across that read.
+        if not os.path.samestat(os.fstat(cwd_fd), target_root.lstat()) or raw != _read_contained_rel_bytes(
+            target_root, segs, max_bytes=limit, label="config file"
+        ):
+            raise VerdictLookupError("PATH_CONTAINMENT", "workspace or config changed during lookup")
+        if fmt == "config_v1" and code_mower_config.validate_config(cfg):
+            raise VerdictLookupError("INVALID_CONFIG", "config file failed validation")
+        view = _sanitize_policy(policy_profiles.build_control_knobs_view(cfg))
+    except VerdictLookupError:
+        raise
+    except (code_mower_config.ConfigError, ValueError, TypeError, OSError):
+        raise VerdictLookupError("INVALID_CONFIG", "failed to load or validate repository policy") from None
+    finally:
+        os.close(cwd_fd)
+    return {
+        **view, "schema": MCP_POLICY_SUMMARY_SCHEMA, "view_schema": view["schema"],
+        "read_only": True, "source_format": fmt, "gate_publisher": view["gate"]["publisher"],
+    }
 
 
 def _probe_safe_command(cmd: Any) -> bool:
@@ -797,7 +861,7 @@ def _probe_safe_command(cmd: Any) -> bool:
 
 def doctor_summary(*, cwd: str | None = None, cache_root: Path | str | None = None, workspace_dir: Path | str | None = None) -> dict[str, Any]:
     """Read-only local environment, config, verdict cache, and provider readiness summary."""
-    cwd_fd = _open_doctor_cwd_fd(cwd, workspace_dir=workspace_dir)
+    cwd_fd, _ = _open_doctor_cwd_fd(cwd, workspace_dir=workspace_dir)
     try:
         resolved_cache, checks = _resolve_cache_root(cache_root), [{"name": "cli_version", "status": "pass", "detail": f"code-mower {__version__}"}]
         cfg_present, cfg_valid, cfg_issue_count, configured_lanes, providers, req_keys = False, None, 0, [], {}, []
@@ -856,7 +920,7 @@ class _ToolSpec:
 
 
 class ReadOnlyMcpServer:
-    """Strictly read-only JSON-RPC 2.0 MCP server exposing 4 read-only Code Mower tools."""
+    """Read-only JSON-RPC MCP server for audit_verdict_get, gate, calibration_report, doctor and policy_summary."""
 
     def __init__(self, *, cache_root: Path | str | None = None, verdict_dir: Path | str | None = None, workspace_dir: Path | str | None = None, report_dir: Path | str | None = None) -> None:
         if cache_root is not None and verdict_dir is not None and Path(cache_root) != Path(verdict_dir):
@@ -868,6 +932,8 @@ class ReadOnlyMcpServer:
             "gate": _ToolSpec(GATE_TOOL, frozenset({"repo", "pr", "head_sha"}), frozenset({"config_path", "builder"}), lambda s, a: gate_status(repo=a["repo"], pr=a["pr"], head_sha=a["head_sha"], config_path=a.get("config_path"), builder=a.get("builder"), cache_root=s.cache_root, workspace_dir=s.workspace_dir)),
             "calibration_report": _ToolSpec(CALIBRATION_REPORT_TOOL, frozenset(), frozenset({"report_name", "report_path"}), lambda s, a: calibration_report_get(report_name=a.get("report_name"), report_path=a.get("report_path"), report_dir=s.report_dir, cache_root=s.cache_root)),
             "doctor": _ToolSpec(DOCTOR_TOOL, frozenset(), frozenset({"cwd"}), lambda s, a: doctor_summary(cwd=a.get("cwd"), cache_root=s.cache_root, workspace_dir=s.workspace_dir)),
+            "policy_summary": _ToolSpec(POLICY_SUMMARY_TOOL, frozenset(), frozenset({"cwd", "config_path"}),
+                                        lambda s, a: policy_summary_get(workspace_dir=s.workspace_dir, **a)),
         }
 
     def handle_message(self, message: Any) -> dict[str, Any] | None:
@@ -1008,9 +1074,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    serve_help = "Run the read-only MCP server over stdio (" + ", ".join(tool["name"] for tool in READ_ONLY_TOOLS) + ")."
     serve_cmd = subparsers.add_parser(
         "serve",
-        help="Run the strictly read-only MCP server over stdio (audit_verdict_get, gate, calibration_report, doctor).",
+        help=serve_help, description=serve_help,
     )
     serve_cmd.add_argument(
         "--verdict-dir",
