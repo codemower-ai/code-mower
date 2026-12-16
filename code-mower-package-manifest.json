@@ -819,6 +819,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/auto_approve.py",
+      "target": "src/code_mower/auto_approve.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/blind_review_artifacts.py",
       "target": "src/code_mower/blind_review_artifacts.py"
     },
