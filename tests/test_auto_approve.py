@@ -131,7 +131,12 @@ class AutoApproveTests(unittest.TestCase):
             sc_m = _calibrated_scorecard().to_dict()
             mutate(next(r for r in sc_m["vendors"] if r["vendor_id"] == "codex"))
             self.assertIn(expected, _eval(scorecard=sc_m).demotion_reasons)
-        # Blocking FP on a defective case does not falsely inflate clean-control FPR when clean_control_false_positives == 0.
+        # Exact rational ratios govern valid scorecards so 6-decimal rounding never wrongly rejects passing thresholds.
+        self.assertTrue(_eval(policy=_base_policy(min_recall=0.8333333), scorecard=_calibrated_scorecard(miss_defects={"codex": 1})).eligible)
+        sc_exact_fpr = _calibrated_scorecard().to_dict()
+        sc_exact_fpr.update({"cases_total": 12, "clean_control_cases_total": 6})
+        next(r for r in sc_exact_fpr["vendors"] if r["vendor_id"] == "codex").update({"cases_evaluated": 12, "clean_control_cases": 6, "clean_control_false_positives": 1, "clean_control_fpr": cb._ratio(1, 6)})
+        self.assertTrue(_eval(policy=_base_policy(max_fpr=0.1666667), scorecard=sc_exact_fpr).eligible)
         sc_def_bfp = _calibrated_scorecard().to_dict()
         next(r for r in sc_def_bfp["vendors"] if r["vendor_id"] == "codex").update({"false_positives": 1, "blocking_false_positives": 1, "precision": cb._ratio(6, 7), "clean_control_false_positives": 0, "clean_control_fpr": 0.0})
         self.assertTrue(_eval(scorecard=sc_def_bfp).eligible)

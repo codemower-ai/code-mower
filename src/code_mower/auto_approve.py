@@ -267,8 +267,8 @@ def _eval_scorecard(policy: AutoApprovePolicy, scorecard: Any, repo: str | None,
             (not ratios_ok, "invalid_calibration_scorecard"),
             (d_row.get("invalidated") is True or d_status == "invalidated" or (d_reasons is not None and any(isinstance(r, str) and r in _INVALIDATION_REASONS for r in d_reasons)), "uncalibrated_model_or_harness"),
             (d_row.get("drift_detected") is not False or (d_status != "invalidated" and (d_status != "calibrated" or d_row.get("invalidated") is not False or d_reasons is None or bool(d_reasons))), "calibration_drift_detected"),
-            (rec is None or rec < policy.min_recall or (counts_ok and (tp / def_tot) < policy.min_recall), "calibration_recall_below_bar"),
-            (fpr is None or fpr > policy.max_fpr or (counts_ok and (ctrl_fp / ctrl_tot) > policy.max_fpr), "calibration_fpr_above_bar"),
+            ((tp / def_tot) < policy.min_recall if ratios_ok else (rec is None or rec < policy.min_recall or (counts_ok and (tp / def_tot) < policy.min_recall)), "calibration_recall_below_bar"),
+            ((ctrl_fp / ctrl_tot) > policy.max_fpr if ratios_ok else (fpr is None or fpr > policy.max_fpr or (counts_ok and (ctrl_fp / ctrl_tot) > policy.max_fpr)), "calibration_fpr_above_bar"),
             (not sc_m or not sc_h or (am is not None and vm is not None and am != vm) or (act_h is not None and vh is not None and act_h != vh) or rm != sc_m or rh != sc_h or (policy.pinned_models and policy.pinned_models.get(lane) != rm) or (policy.pinned_harness_version and policy.pinned_harness_version != rh), "uncalibrated_model_or_harness"),
         ):
             if cond: add(code)  # noqa: E701
