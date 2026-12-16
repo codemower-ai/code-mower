@@ -370,8 +370,23 @@ doctor posture, Board URL, and owner-only setup needs in the same shape.
 
 After install, choose the path that matches the repository.
 
-For a cold repository that has not adopted Code Mower, start with the manual
-reviewer-gate path:
+**Cloud-first (v2.0).** Follow the [zero-workflow onboarding guide](v2-zero-workflow-onboarding.md)
+to install the Hosted GitHub App and connect independent reviewers. Preview
+the team policy, then review it before using `--apply` to write
+`.code-mower/policy.yml`.
+
+```bash
+code-mower init --v2 --preset team
+code-mower init --v2 --preset team --apply
+code-mower policy validate
+code-mower smoke
+```
+
+The smoke test runs offline by default. Follow the guide to verify the live
+gate and set up branch protection in two stages.
+
+**Legacy manual workflows.** Start with the manual reviewer gate and check
+the repository's adoption status.
 
 ```bash
 code-mower init --easy

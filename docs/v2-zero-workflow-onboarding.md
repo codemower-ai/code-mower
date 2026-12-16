@@ -81,7 +81,10 @@ Knob rules:
 
 - `preset`: `solo`, `team` (default), or `regulated`.
 - `blocking.severities` may add to the preset but never weaken it; only `P0`,
-  `P1`, and `P2` can block. `blocking.p2_round_limit` defaults to `6`.
+  `P1`, and `P2` can block. Omitting `blocking.p2_round_limit` in a hand-written
+  `.code-mower/policy.yml` defaults it to `6`, even for `solo`.
+  `code-mower init --v2 --preset solo` explicitly emits `p2_round_limit: null`
+  because `P2` is advisory.
 - `lanes` (default `[codex, claude]`; `antigravity` also allowed) must span the
   preset's minimum number of independent vendor families.
 - `gate_publisher`: `cloud_app` (default) or `github_actions`.
@@ -92,7 +95,7 @@ Knob rules:
 
 | Preset | Blocking | Advisory | Min independent peer families | P2 round limit / owner check-in | Baseline protected paths | Audit evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| `solo` | `P0`, `P1` | `P2`, `P3` | 1 | `6`; owner not required | Defaults | Not required |
+| `solo` | `P0`, `P1` | `P2`, `P3` | 1 | `null` from `init` (advisory `P2`), `6` if omitted / owner not required | Defaults | Not required |
 | `team` (default) | `P0`, `P1`, `P2` | `P3` | 2 | `6`; owner not required | Defaults | Not required |
 | `regulated` | `P0`, `P1`, `P2` | `P3` | 2 | `6`; owner required | Defaults plus `migrations/`, `auth/`, `security/` | Required (declared target) |
 
