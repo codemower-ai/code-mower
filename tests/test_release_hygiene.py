@@ -103,7 +103,7 @@ def _reported_manifest_identity(manifest_bytes: bytes) -> dict:
 
 class ReleaseHygieneTests(unittest.TestCase):
     def test_version_is_current_supervised_pilot_release(self) -> None:
-        self.assertEqual(__version__, "1.17.0")
+        self.assertEqual(__version__, "2.0.0")
 
     def test_dogfood_repo_has_real_root_config(self) -> None:
         config_path = ROOT / "code-mower.yml"
@@ -273,7 +273,7 @@ class ReleaseHygieneTests(unittest.TestCase):
         self.assertIn("Cold Install Vs Upgrade", install)
         self.assertIn("Switching Between pipx And uv", install)
         self.assertIn("uv tool install --python 3.12 --reinstall --refresh-package", install)
-        self.assertIn("code-mower==1.17.0", troubleshooting)
+        self.assertIn("code-mower==2.0.0", troubleshooting)
         self.assertNotIn("code-mower==0.8.0b1", troubleshooting)
         self.assertIn("pipx uninstall code-mower", install)
         for env_name in ("PIPX_HOME", "PIPX_BIN_DIR", "PIPX_LOG_DIR"):
@@ -1265,7 +1265,7 @@ exit 1
         )
 
         self.assertNotEqual(completed.returncode, 0)
-        self.assertIn("pipx install code-mower==1.17.0", completed.stderr)
+        self.assertIn("pipx install code-mower==2.0.0", completed.stderr)
         self.assertIn("scripts/dev-python -m venv .venv", completed.stderr)
         self.assertIn(".venv/bin/code-mower", completed.stderr)
         self.assertNotIn("PYTHONPATH=src", completed.stderr)
@@ -1743,7 +1743,10 @@ jobs:
             json.dump(event_pages if event_pages is not None else [events or []], handle)
             events_path = handle.name
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
-            from lineage_consumer_fixtures import complete_pr
+            if __package__:
+                from .lineage_consumer_fixtures import complete_pr
+            else:
+                from lineage_consumer_fixtures import complete_pr
             json.dump(complete_pr(number=pr_number, head=pr_head_sha or head_sha, labels=labels), handle)
             pr_path = handle.name
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
@@ -5852,11 +5855,11 @@ printf 'repo:%s:%s:%s\\n' "${lane}" "${stdin_flag}" "${token}"
                 (output_dir / "src/code_mower/cloud_client/dogfood.py").is_file()
             )
             self.assertIn(
-                'version = "1.17.0"',
+                'version = "2.0.0"',
                 (output_dir / "pyproject.toml").read_text(encoding="utf-8"),
             )
             self.assertIn(
-                '__version__ = "1.17.0"',
+                '__version__ = "2.0.0"',
                 (output_dir / "src/code_mower/__init__.py").read_text(
                     encoding="utf-8"
                 ),
@@ -6816,7 +6819,7 @@ def main():
             (root / "README.md").write_text("fixture\n", encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=root, check=True)
             subprocess.run(
-                ["git", "commit", "-m", "fixture"],
+                ["git", "commit", "--no-gpg-sign", "-m", "fixture"],
                 cwd=root,
                 check=True,
                 capture_output=True,
@@ -6870,7 +6873,7 @@ def main():
             subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
             (root / "README.md").write_text("fixture\n", encoding="utf-8")
             subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
-            subprocess.run(["git", "commit", "-m", "fixture"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "--no-gpg-sign", "-m", "fixture"], cwd=root, check=True, capture_output=True)
 
             output = StringIO()
             with redirect_stdout(output):
@@ -6912,7 +6915,7 @@ def main():
             (root / "README.md").write_text("fixture\n", encoding="utf-8")
             subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
             subprocess.run(
-                ["git", "commit", "-m", "fixture"],
+                ["git", "commit", "--no-gpg-sign", "-m", "fixture"],
                 cwd=root,
                 check=True,
                 capture_output=True,
@@ -6969,7 +6972,7 @@ def main():
             (root / "README.md").write_text("fixture\n", encoding="utf-8")
             subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
             subprocess.run(
-                ["git", "commit", "-m", "fixture"],
+                ["git", "commit", "--no-gpg-sign", "-m", "fixture"],
                 cwd=root,
                 check=True,
                 capture_output=True,
@@ -7013,7 +7016,7 @@ def main():
             (root / "README.md").write_text("fixture\n", encoding="utf-8")
             subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
             subprocess.run(
-                ["git", "commit", "-m", "fixture"],
+                ["git", "commit", "--no-gpg-sign", "-m", "fixture"],
                 cwd=root,
                 check=True,
                 capture_output=True,
@@ -7063,7 +7066,7 @@ def main():
             subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
             (root / "README.md").write_text("fixture\n", encoding="utf-8")
             subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
-            subprocess.run(["git", "commit", "-m", "fixture"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "--no-gpg-sign", "-m", "fixture"], cwd=root, check=True, capture_output=True)
             token_env = "CODE_MOWER_TEST_DOGFOOD_MISSING_TOKEN"
             os.environ.pop(token_env, None)
 
@@ -7865,7 +7868,7 @@ def main():
                 self.assertTrue(agree(left, right))
 
         different = (
-            ("1.4.2", "1.17.0"),
+            ("1.4.2", "2.0.0"),
             ("1.4.2", "1.4.2rc1"),
             ("1.4.2", "1.4.2.post1"),
             ("1.4.2", "1.4.2.dev1"),
@@ -7937,7 +7940,7 @@ def main():
             "code-mower===1.4.2",
             "code-mower==1.4.*",
             "code-mower==1.4.2,!=1.4.2",
-            "code-mower>=1.4.2,<1.17.0",
+            "code-mower>=1.4.2,<2.0.0",
             "code-mower[coworker]==1.4.2",
             'code-mower==1.4.2; python_version >= "3.12"',
             "code-mower==not-a-version",
@@ -8367,10 +8370,10 @@ def main():
         payload = release_readiness.render_release_readiness(ROOT)
 
         self.assertEqual(payload["status"], "pass")
-        self.assertEqual(payload["version"], "1.17.0")
-        self.assertEqual(payload["release_tag"], "v1.17.0")
-        self.assertEqual(payload["alpha_tag"], "v1.17.0")
-        self.assertEqual(payload["package_index_spec"], "code-mower==1.17.0")
+        self.assertEqual(payload["version"], "2.0.0")
+        self.assertEqual(payload["release_tag"], "v2.0.0")
+        self.assertEqual(payload["alpha_tag"], "v2.0.0")
+        self.assertEqual(payload["package_index_spec"], "code-mower==2.0.0")
         check_ids = {check["id"]: check for check in payload["checks"]}
         self.assertEqual(check_ids["package-version-consistency"]["status"], "pass")
         self.assertEqual(
@@ -8379,7 +8382,7 @@ def main():
         )
         manifest_check = check_ids["committed-package-manifest-version"]
         self.assertEqual(manifest_check["status"], "pass")
-        self.assertEqual(manifest_check["detail"]["manifest_version"], "1.17.0")
+        self.assertEqual(manifest_check["detail"]["manifest_version"], "2.0.0")
         self.assertEqual(check_ids["testpypi-gate"]["status"], "pass")
         self.assertEqual(check_ids["pypi-gate"]["status"], "pass")
         self.assertEqual(check_ids["trusted-publishing-runbook"]["status"], "pass")
@@ -8389,7 +8392,7 @@ def main():
         self.assertEqual(check_ids["public-support-redaction-guidance"]["status"], "pass")
         commands = {action["id"]: action["command"] for action in payload["next_actions"]}
         urls = {action["id"]: action.get("url", "") for action in payload["next_actions"]}
-        self.assertIn("--ref v1.17.0", commands["dry-run-release-workflow"])
+        self.assertIn("--ref v2.0.0", commands["dry-run-release-workflow"])
         self.assertNotIn("--ref main", commands["dry-run-release-workflow"])
         self.assertIn("publish-testpypi-candidate", commands)
         self.assertNotIn("testpypi-install-rehearsal", commands)
@@ -8404,9 +8407,9 @@ def main():
         self.assertIn("scripts/release_candidate.py resolve-run", release)
         self.assertIn("CODE_MOWER_TESTPYPI_PUBLISH", release)
         self.assertIn("CODE_MOWER_PYPI_PUBLISH", release)
-        self.assertIn('--title "Code Mower v1.17.0"', release)
+        self.assertIn('--title "Code Mower v2.0.0"', release)
         self.assertIn('--notes-file "$GITHUB_RELEASE_NOTES"', release)
-        self.assertIn('$CANDIDATE_DIR/code_mower-1.17.0-py3-none-any.whl', release)
+        self.assertIn('$CANDIDATE_DIR/code_mower-2.0.0-py3-none-any.whl', release)
         self.assertEqual(
             actions["create-github-release"]["required_env"],
             ["CANDIDATE_DIR", "CANDIDATE_RUN_ID", "RELEASE_SHA", "GITHUB_RELEASE_NOTES"],
@@ -8534,7 +8537,7 @@ def main():
         check_ids = {check["id"]: check for check in payload["checks"]}
         check = check_ids["materialized-package-version-consistency"]
         self.assertEqual(check["status"], "fail")
-        self.assertEqual(check["detail"]["source_version"], "1.17.0")
+        self.assertEqual(check["detail"]["source_version"], "2.0.0")
         self.assertEqual(check["detail"]["generated_init_version"], "0.0.0")
 
     def test_release_readiness_fails_on_committed_manifest_version_drift(self) -> None:
@@ -8550,7 +8553,7 @@ def main():
         self.assertEqual(payload["status"], "fail")
         self.assertEqual(check["status"], "fail")
         self.assertEqual(check["detail"]["manifest_version"], "0.5.0b53")
-        self.assertEqual(check["detail"]["init_version"], "1.17.0")
+        self.assertEqual(check["detail"]["init_version"], "2.0.0")
 
     def _manifest_drift_check(self, mutate: Callable[[dict], None]) -> dict:
         committed = json.loads(
@@ -11241,8 +11244,8 @@ def main():
         self.assertEqual(
             code_mower_versioning.public_baseline_sentence(__version__),
             (
-                "This source defines Code Mower `v1.17.0`, with package spec "
-                "`code-mower==1.17.0`. Confirm the release tag on GitHub Releases "
+                "This source defines Code Mower `v2.0.0`, with package spec "
+                "`code-mower==2.0.0`. Confirm the release tag on GitHub Releases "
                 "and the package version on the selected index before using an "
                 "index install command; source version and publication state are "
                 "separate facts."
@@ -11252,7 +11255,7 @@ def main():
             code_mower_versioning.tagged_doc_url(__version__),
             (
                 "https://github.com/codemower-ai/code-mower/blob/"
-                "v1.17.0/docs/try-in-10-minutes.md"
+                "v2.0.0/docs/try-in-10-minutes.md"
             ),
         )
 
@@ -11310,7 +11313,7 @@ def main():
             encoding="utf-8"
         )
         self.assertIn("Documentation on `main` follows the source on `main`", readme)
-        self.assertIn("included in `code-mower==1.17.0`", sessions)
+        self.assertIn("included in `code-mower==2.0.0`", sessions)
         self.assertIn("# Code Mower v1.4.2 Release Notes", release_notes)
         self.assertIn("The privacy boundary is unchanged.", release_notes)
         release_history = (ROOT / "docs" / "release-history.md").read_text(
@@ -11359,11 +11362,11 @@ def main():
         for text in (readme, current_state):
             self.assertIn(current_status, " ".join(text.split()))
         self.assertIn(
-            "The v1.17.0 source defines package-index entrypoint `code-mower==1.17.0`\n"
-            "  (GitHub tag `v1.17.0`)",
+            "The v2.0.0 source defines package-index entrypoint `code-mower==2.0.0`\n"
+            "  (GitHub tag `v2.0.0`)",
             public_release,
         )
-        self.assertIn("The v1.17.0 supervised-pilot source includes", public_release)
+        self.assertIn("The v2.0.0 supervised-pilot source includes", public_release)
         self.assertIn(
             "`code-mower lanes status --repo OWNER/REPO` as the operator snapshot",
             " ".join(public_release.split()),
@@ -11732,7 +11735,7 @@ def main():
 
         self.assertIn("Python 3.12 or newer", install)
         self.assertIn('pipx install --python "$CODE_MOWER_PYTHON"', install)
-        self.assertIn("uv tool install --python 3.12 code-mower==1.17.0", install)
+        self.assertIn("uv tool install --python 3.12 code-mower==2.0.0", install)
         self.assertIn(
             'PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON"',
             install,
@@ -12111,7 +12114,7 @@ def main():
             "doctor --adoption --repo codemower-ai/code-mower",
             doctor_step["command"],
         )
-        self.assertIn("code-mower==1.17.0", package_step["command"])
+        self.assertIn("code-mower==2.0.0", package_step["command"])
         self.assertIn("--allow-package-index", package_step["command"])
         self.assertIn("current published PyPI package", package_step["why"])
         self.assertIn("first_user_readiness", package_step["why"])

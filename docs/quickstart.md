@@ -11,7 +11,7 @@ To see the value loop before you touch a product repository, open the
 [Demo Calibration Example](../examples/demo-calibration/README.md), the
 [Board Demo Rehearsal](../examples/board-demo/README.md), and the
 [First-User Demo Transcript](first-user-demo-transcript.md) (a v1.4.0
-illustrative shape, not the v1.17.0 source pin).
+illustrative shape, not the v2.0.0 source pin).
 
 ## 1. Install
 
@@ -24,7 +24,7 @@ is the first-class isolated path:
 
 ```bash
 uv python install 3.12
-uv tool install --python 3.12 code-mower==1.17.0
+uv tool install --python 3.12 code-mower==2.0.0
 code-mower --version
 ```
 
@@ -33,14 +33,14 @@ For a laptop or workstation that already uses pipx:
 ```bash
 python3.12 --version
 export CODE_MOWER_PYTHON="$(command -v python3.12)"
-pipx install --python "$CODE_MOWER_PYTHON" code-mower==1.17.0
+pipx install --python "$CODE_MOWER_PYTHON" code-mower==2.0.0
 code-mower --version
 ```
 
-`1.17.0` is the supervised-pilot release line. Confirm it is visible on the
+`2.0.0` is the supervised-pilot release line. Confirm it is visible on the
 selected package index before using these pinned commands. Release qualification
 uses the exact wheel described by
-[the candidate runbook](v1170-release-runbook.md). If you want a future prerelease instead
+[the candidate runbook](v200-release-runbook.md). If you want a future prerelease instead
 of this exact release target, use:
 
 ```bash
@@ -87,6 +87,11 @@ and outside the base dependency set. `code-mower init --graphify` renders the
 acquisition and pin guidance only: it adds no dependency, no indexing step and
 no default context. See [Optional Graphify Setup](graphify-setup.md) for the
 ramp-up flow.
+
+For a Hosted GitHub App setup without copied control-plane workflows, follow
+[Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md). Preview
+`code-mower init --v2 --preset team` before applying changes. The remaining
+steps cover the workflow-based setup.
 
 ## 2. Authenticate GitHub
 
@@ -245,7 +250,7 @@ do not put them in repository configuration.
 
 ```bash
 PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" \
-  'code-mower[coworker]==1.17.0'
+  'code-mower[coworker]==2.0.0'
 code-mower init --easy --context-connection example-context --dry-run
 code-mower init --easy --context-connection example-context --apply
 code-mower context connect coworker --connection example-context
@@ -515,7 +520,7 @@ export bundle, upload dry run, and CodeMower.com dogfood dry run.
 
 ```bash
 code-mower migration package-install-rehearsal \
-  --package-spec code-mower==1.17.0 \
+  --package-spec code-mower==2.0.0 \
   --allow-package-index \
   --python "$(command -v python3.12)" \
   --json

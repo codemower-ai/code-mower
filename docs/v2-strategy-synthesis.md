@@ -1,6 +1,13 @@
 # Code Mower v2 Strategy Synthesis And Roadmap
 
-**Baseline and live status (Dec 15, 2026):** Latest published release is `v1.17.0` (closed Epic `#1332`, PR `#1344` at `d325c761`, plus post-release workflow dogfooding PR `#1345` at `08ed25ee`), rolled out across the 7-repo fleet and dedicated audit runners with active single-writer Hosted Cloud Gate cutover across all 6 private fleet repositories and zero `doctor --fleet` failures. The next planned major milestone is `v2.0.0` (Epic `#1160`), led by the P0 Zero-Workflow Control Plane (moving remaining webhook glue into the Hosted GitHub App to cut private-repo Actions orchestration overhead by ~80–85%), runner auth canary (`runners smoke`), managed-template hygiene, active cross-builder seeding for Antigravity 3rd-lane graduation, and the 6-knob `.code-mower/policy.yml` onboarding standard.
+**Release baseline (Dec 16, 2026)**
+
+The v2.0.0 source ([install guide](install.md), [#1160](https://github.com/codemower-ai/code-mower/issues/1160))
+builds on the published v1.17.0 release (#1344, `d325c761`). The
+[release notes](v200-release-notes.md) describe the 34 merged changes,
+including the zero-workflow control plane, six policy controls, runner canary
+and calibration checks. The [qualification contract](v200-qualification.md)
+separates release evidence from the targets in this strategy.
 
 **Controlling document note:** Where this synthesis and the accepted ADR ([ADR-1096](adr-1096-operator-rescope.md)) differ on `v1.7` Operator or merge-authority semantics, **the accepted ADR controls**.
 

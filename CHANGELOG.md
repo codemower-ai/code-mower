@@ -7,7 +7,51 @@ later entries are regular releases.
 
 ## Unreleased
 
-- Dogfooded the `v1.17.0` zero-PAT GitHub App + REST `code-mower-agent-pr-labeler.yml` workflow on `codemower-ai/code-mower` (`#1345`) and synced post-`v1.17.0` release/roadmap documentation for `v2.0.0` (Epic `#1160`).
+## 2.0.0 — Zero-Workflow Control Plane, Open Merge-Bar Policy Spec v2, Zero-Guesswork Onboarding, Slimmed CLI, Calibration-Earned Auto-Approve, and Mechanical PR-Size Guardrails
+
+Code Mower 2.0.0 adds a zero-workflow path for repositories that use the
+Hosted GitHub App. The [release notes](docs/v200-release-notes.md) and
+[qualification contract](docs/v200-qualification.md) cover all 34 merges
+since v1.17.0 (Ref #1160).
+
+- **P0 Zero-Workflow Control Plane.** The opt-in `active_pr_ops` profile adds
+  bounded client writes, webhook metadata and CLI controls. `/audit-verdicts`
+  verifies results, and `IdempotentAuditDispatcher` deduplicates audit requests.
+  The App coordinates owner notifications and fix rounds, reads v2 policy and
+  reports advisory auto-approval eligibility. Actions users get one
+  `local-audit-publication` job with step receipts (#1351, #1365, #1366,
+  #1374, #1375, #1376).
+- **Open Merge-Bar Policy Spec v2.** `policy_spec.py` validates six controls
+  in `.code-mower/policy.yml`. `doctor` discovers the policy and checks for
+  obsolete workflows. The Lever-3 Actions cost check, read-only MCP
+  `policy_summary` tool and [onboarding guide](docs/v2-zero-workflow-onboarding.md)
+  help operators inspect the setup (#1352, #1367, #1369, #1370, #1371).
+- **Onboarding.** `onboarding_v2.py` powers `init --v2` and `--preset`.
+  `upgrade --to-zero-workflow` previews removals. Consumer setups stop copying
+  `decisions.py` and `p2_*.py`. Use two-stage `doctor --fix-branch-protection`
+  and `code-mower smoke` to verify red, fixed and green states (#1356, #1357,
+  #1361, #1364, #1372).
+- **CLI.** Default help lists 11 core commands. `--help-all` groups the full
+  command set, and a plugin registry loads optional integrations on demand
+  (#1360, #1362).
+- **Calibration.** `auto_approve.py` evaluates an opt-in policy that defaults
+  to off. `shadow_graduation.py` and `calibration shadow-graduation` assess
+  Antigravity evidence. Isolated audits preserve the macOS Keychain `HOME`
+  fallback, and shadow runs distinguish auth failures, timeouts and other
+  exits (#1354, #1358, #1359, #1363, #1368, #1371).
+- **PR-size guardrails 1, 2 and 4.** Preflight warns above 75% of the line
+  budget and stops oversized reviews unless `--allow-oversized-pr` is explicit.
+  `agent install-hooks` adds a pre-push check. The hosted `code-mower/gate`
+  enforces configured `max_pr_lines` and `max_pr_files` before dispatching
+  audits (#1378, #1379).
+- **Sprint 0 and rollout.** Waiver previews bind to the head SHA and finding
+  IDs include fingerprints. Managed-template reviews gain rollout criteria
+  and blind reviewers run in isolation. Fleet checks handle HTTP 422 on
+  organization secrets and adjust the orphan-scan timeout. Runner upgrades
+  use `--no-cache-dir` and `runners smoke` defaults to 60 seconds. The
+  zero-PAT labeler uses `pull-requests: write` and scopes `GH_TOKEN` to the
+  apply step. The project adopted the labeler and recorded the v1.17.0
+  baseline (#1345, #1346, #1347, #1348, #1349, #1350, #1355, #1373, #1377).
 
 ## 1.17.0 — Hosted Cloud Gate fleet hardening, calibration tuning & anti-ratchet convergence, zero-PAT labeler & runner isolation, operator CLI shortcuts, read-first MCP server, and Fleet DX
 

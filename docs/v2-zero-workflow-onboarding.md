@@ -2,11 +2,9 @@
 
 This guide takes a cold adopter from an unprotected repository to an enforced
 `code-mower/gate` merge bar in under 15 minutes, without copying control-plane
-workflows into the repository. The v2.0 commands used here (`policy`, `smoke`,
-and the slimmed core CLI) are not in the published `code-mower==1.17.0` pin.
-Until v2.0 is on PyPI, install from a source checkout of this repository using
-the editable venv in
-[Install And Bootstrap: Contributor Checkout](install.md#contributor-checkout).
+workflows into the repository. Verify the v2.0.0 tag and `code-mower==2.0.0` on
+the selected index before following [Install And Bootstrap](install.md).
+For prepublication work, use the [contributor checkout](install.md#contributor-checkout).
 The direction behind these defaults is in
 [v2 Strategy Synthesis](v2-strategy-synthesis.md). Replace `<vendor>` with your
 active builder vendor (for example `claude` or `codex`).
@@ -30,10 +28,13 @@ fixed by [GitHub App Setup](github-app-setup.md):
   is idempotent `code-mower/gate` commit-status publication keyed on
   `(repo_id, pr_number, head_sha)`.
 
-Confirm the permission set before installing:
+For bounded label and comment writes, owner notifications and audit dispatch,
+operators can opt into `active_pr_ops` with `issues: write`. Keep a single gate
+publisher. Check the selected profile before installing.
 
 ```sh
 code-mower github-app profile-check --profile active --json
+code-mower github-app profile-check --profile active_pr_ops --json
 ```
 
 You must also connect independent reviewer publishers, or the gate has no
@@ -49,10 +50,15 @@ verdicts to evaluate. Choose one path from
 
 ### Step 2: Commit `.code-mower/policy.yml` (The 6 Control Knobs)
 
-The policy file accepts exactly six control knobs plus `version: 2`:
-`preset`, `blocking`, `lanes`, `gate_publisher`, `protected_paths`, and
-`budgets`. Unknown keys, YAML anchors, aliases, explicit tags, and duplicate
-keys are rejected fail-closed. This `team` example validates strictly:
+Preview `code-mower init --v2 --preset team` in a new checkout. Review the
+plan before adding `--apply`. For an existing cloud setup, preview
+`code-mower upgrade --to-zero-workflow` and verify reviewer coverage before
+applying any removals.
+
+Set `version: 2`. The six controls are `preset`, `blocking`, `lanes`,
+`gate_publisher`, `protected_paths` and `budgets`. The optional `auto_approve`
+contract defaults to off. Validation rejects unknown or duplicate keys,
+YAML anchors, aliases and explicit tags. This example uses the `team` preset.
 
 ```yaml
 version: 2
@@ -105,9 +111,11 @@ code-mower policy show --cloud-projection
 `--cloud-projection` only prints this repository's projection object
 (`p2_round_limit`, `p2_limit_require_owner`, `protected_paths`,
 `decision_authorities`, `owner_logins`, `gate_publisher`) to stdout; it does
-not change the Hosted GitHub App. The App reads only those projected fields;
-other knobs (such as `blocking.severities`, `lanes`, and `budgets`) are
-validated locally by the CLI and are not enforced remotely by the App. To load policy into the App with zero
+not change the Hosted GitHub App. The compact projection omits budgets and
+auto-approval. The App also accepts a v2 policy object or an extended
+projection with explicit limits (`max_pr_lines` and `max_pr_files`).
+`max_pr_files` is a projection field, outside the v2 YAML `budgets` keys.
+To load policy into the App with zero
 `contents: read`, the operator supplies a `{"owner/repo": <projection>}` JSON
 map via `CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` or
 `CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE`. Populate `owner_logins` and
@@ -135,9 +143,10 @@ reason instead of being widened; review them before committing.
 
 ### Step 4: Lock 2-Stage Branch Protection & Run Seeded-Defect Verification
 
-A `.code-mower/policy.yml`-only repository has no `code-mower.yml`, so pass
-`--packaged-starter` to give `doctor` its baseline config. The default
-`--branch-protection-stage auto` never runs Stage 2 before Stage 1.
+Run `code-mower doctor` in the repository root to discover
+`.code-mower/policy.yml` and check zero-workflow posture. The branch
+protection commands below explicitly select the packaged starter for the
+bootstrap. The default `--branch-protection-stage auto` checks Stage 1 first.
 
 **CI prerequisite.** The repository needs at least one PR CI check that is not
 a Code Mower check and that passes on every PR head. Stage 1 can lock baseline
@@ -254,9 +263,9 @@ the local Board LaunchAgent daemon.
 - **Automatic demotion.** Eligibility reverts to human-mandatory on
   calibration drift, an escaped defect, or an uncalibrated model or harness
   change.
-- **Evaluated, not yet enforced live.** The fail-closed contract evaluator
-  lives in the CLI/policy layer. The Hosted GitHub App's live merge gate still
-  requires peer review and does not auto-approve PRs.
+- **Advisory only.** The CLI and Hosted GitHub App
+  evaluate eligibility. The App reports it as advisory and still requires
+  independent peer review.
 
 ### Optional Mac Studio / self-hosted runners
 
