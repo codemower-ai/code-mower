@@ -5446,12 +5446,13 @@ RETIRED_TOOL_MIRROR_SHA256S: Mapping[str, frozenset[str]] = {
 }
 TOOLS_PATH_ANY_RE = re.compile(r"(?<![A-Za-z0-9_.-])tools/+([A-Za-z0-9_.-]+(?:/+[A-Za-z0-9_.-]+)*)")
 TOOLS_PY_MODULE_RE = re.compile(r"\btools\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)")
-TOOLS_FROM_IMPORT_RE = re.compile(r"\bfrom\s+tools(?:\.([A-Za-z_][A-Za-z0-9_.]*))?\s+import\s+\(?([A-Za-z0-9_,\s]+)\)?")
+TOOLS_FROM_IMPORT_RE = re.compile(r"\bfrom\s+tools(?:\.([A-Za-z_][A-Za-z0-9_.]*))?\s+import\s+(?:\(([^)]+)\)|([A-Za-z0-9_,\s]+))")
 SCRIPT_DIR_TOOL_RE = re.compile(r"""\$\{?script_dir\}?/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)""")
 ACTION_PATH_REL_RE = re.compile(r"""(?:\$\{\{\s*github\.action_path\s*\}\}|\$\{?GITHUB_ACTION_PATH\}?)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)""")
 TOOLS_WD_RE = re.compile(r"""(?m)(?:['"]?working-directory['"]?\s*:\s*['"]?|\bcd\s+['"]?)(?:\$\{\{\s*github\.workspace\s*\}\}/|\$\{?GITHUB_WORKSPACE\}?['"]?/|\./)?(tools(?:/[A-Za-z0-9_.-]+)*)['"]?""")
 BARE_SCRIPT_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:\./)?([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|sh))(?![A-Za-z0-9_.-])")
 LOCAL_ACTION_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|\{[^}\n]*)(?:"uses"|'uses'|uses)\s*:\s*['"]?\./([^'"\s#,}]+)['"]?""")
+_VAR_TOOL_SCRIPT_RE = re.compile(r"""(?:\$[A-Za-z_][A-Za-z0-9_]*|[})'"])['"]?/+(?:\./)*([A-Za-z0-9_.-]+(?:/+[A-Za-z0-9_.-]+)*\.(?:py|sh))(?![A-Za-z0-9_.-])""")
 
 
 def _resolve_thin_reusable_ref(raw_ref: str | None, init_mod: Any, cm_agent_rules: Any, *, existing_pr_ops: str | None = None, existing_gate: str | None = None) -> str:
@@ -6425,19 +6426,23 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
         if _TOOLS_PYTHONPATH_RE.search(joined): repo_exposes_tools = True  # noqa: E701
         [_add_ref(f"tools/{m.group(1)}", wf_rel) for m in TOOLS_PATH_ANY_RE.finditer(joined)]
         [_add_mod(m.group(1), wf_rel) for m in TOOLS_PY_MODULE_RE.finditer(joined)]
-        [_add_mod(f"{m.group(1)}.{nm}" if m.group(1) else nm, wf_rel) for m in TOOLS_FROM_IMPORT_RE.finditer(joined) for tok in m.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
+        [_add_mod(f"{m.group(1)}.{nm}" if m.group(1) else nm, wf_rel) for m in TOOLS_FROM_IMPORT_RE.finditer(joined) for tok in re.sub(r"#[^\n]*", "", m.group(2) or m.group(3)).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
         if base_dir is not None: [_add_ref(f"{base_dir}/{m.group(1)}", wf_rel) for rx in (ACTION_PATH_REL_RE, SCRIPT_DIR_TOOL_RE) for m in rx.finditer(joined)]  # noqa: E701
         if "tools" in joined:
-            [_add_ref(c, wf_rel) for bm in re.finditer(r"""\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^{}\n]+\})['"]?/(?:\./)*([A-Za-z0-9_.-]+\.(?:py|sh))(?![A-Za-z0-9_.-])""", joined) if (c := _safe_rel(f"tools/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
-        if wd_dirs := ({m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(joined)} | {m.group(1).rstrip("/") for ln in joined.splitlines() if "PYTHONPATH" in ln for m in re.finditer(r"(?<![A-Za-z0-9_.-])(tools(?:/[A-Za-z0-9_.-]+)*)", ln)}):
+            [_add_ref(c, wf_rel) for rx in (_VAR_TOOL_SCRIPT_RE, BARE_SCRIPT_RE) for bm in rx.finditer(joined) if (c := _safe_rel(f"tools/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
+        explicit_wd = {m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(joined)} | {m.group(1).rstrip("/") for ln in joined.splitlines() if "PYTHONPATH" in ln for m in re.finditer(r"(?<![A-Za-z0-9_.-])(tools(?:/[A-Za-z0-9_.-]+)*)", ln)}
+        tools_vars = {m.group(1) for m in re.finditer(r"""(?m)^\s*(?:export\s+)?(?!run\b|try\b)([A-Za-z_][A-Za-z0-9_]*)\s*(?:[:+?]?=|:)\s*[^\n#]*\btools\b""", joined)} if "tools" in joined else set()
+        if tools_vars and any(("PYTHONPATH" in ln or "working-directory" in ln or re.search(r"\bcd\s+", ln)) and any(v in ln for v in tools_vars) for ln in joined.splitlines()):
+            explicit_wd.add("tools")
+        if explicit_wd:
             repo_exposes_tools = True
-            wd_pfxs = {"" if wd == "tools" else wd[6:].replace("/", ".") for wd in wd_dirs}
-            [_add_ref(f"{wd}/{bm.group(1)}", wf_rel) for wd in wd_dirs for bm in BARE_SCRIPT_RE.finditer(joined) if (c := _safe_rel(f"{wd}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
-            [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs for mm in re.finditer(r"""\bpython(?:3(?:\.\d+)?)?['"]?[^\n;|&]*?\s+-m\s+['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", joined)]
-            [_add_mod(f"{p}.{nm}" if p else nm, wf_rel) for p in wd_pfxs for mm in re.finditer(r"(?<!from\s)\bimport\s+([A-Za-z0-9_.,\s]+)", joined) for tok in mm.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", nm)]
-            for mm in re.finditer(r"\bfrom\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+\(?([A-Za-z0-9_,\s]+)\)?", joined):
+            wd_pfxs = {"" if wd == "tools" else wd[6:].replace("/", ".") for wd in explicit_wd}
+            [_add_ref(f"{wd}/{bm.group(1)}", wf_rel) for wd in explicit_wd for bm in BARE_SCRIPT_RE.finditer(joined) if (c := _safe_rel(f"{wd}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
+            [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs for mm in re.finditer(r"""\s+-m\s+['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", joined)]
+            [_add_mod(f"{p}.{nm}" if p else nm, wf_rel) for p in wd_pfxs for mm in re.finditer(r"""(?:^|[;:'"\n])\s*import\s+([A-Za-z0-9_.,\s]+)""", joined) for tok in mm.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", nm)]
+            for mm in re.finditer(r"\bfrom\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+(?:\(([^)]+)\)|([A-Za-z0-9_,\s]+))", joined):
                 [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs]
-                [_add_mod(f"{p}.{mm.group(1)}.{nm}" if p else f"{mm.group(1)}.{nm}", wf_rel) for p in wd_pfxs for tok in mm.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
+                [_add_mod(f"{p}.{mm.group(1)}.{nm}" if p else f"{mm.group(1)}.{nm}", wf_rel) for p in wd_pfxs for tok in re.sub(r"#[^\n]*", "", mm.group(2) or mm.group(3)).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
     def _scan_yaml(text: str, wf_rel: str, *, action_dir: str | None = None) -> None:
         nonlocal scan_ok
         _scan_text_refs(text + ("\n" + "\n".join(rt) if (rt := _wf_runs_text(text)) else ""), wf_rel, base_dir=action_dir)
@@ -6471,7 +6476,7 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
                     if (rr := dp.resolve(strict=True).relative_to(resolved_root).as_posix()) == "tools" or rr.startswith("tools/"): scan_ok = False  # noqa: E701
                 except (FileNotFoundError, ValueError): pass  # noqa: E701
                 except (OSError, RuntimeError): scan_ok = False  # noqa: E701
-        dirnames[:] = sorted(d for d in dirnames if d not in _REPO_CODE_SKIP_DIRS and not d.endswith(".egg-info") and not (cur_dir / d).is_symlink() and not (rel_dir == ".github" and d in {"workflows", "actions"}) and not (rel_dir == ".code-mower" and d in {"standalone", "standalone-venvs"}))
+        dirnames[:] = sorted(d for d in dirnames if d not in _REPO_CODE_SKIP_DIRS and not d.endswith(".egg-info") and not (cur_dir / d).is_symlink() and not (rel_dir == ".code-mower" and d in {"standalone", "standalone-venvs"}))
         for fname in sorted(filenames):
             p = cur_dir / fname
             if p.is_symlink():
@@ -6482,7 +6487,7 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
                 except (FileNotFoundError, ValueError): pass  # noqa: E701
                 except (OSError, RuntimeError): scan_ok = False  # noqa: E701
                 continue
-            if not p.is_file(): continue  # noqa: E701
+            if not p.is_file() or (rel_dir == ".github/workflows" and p.suffix in {".yml", ".yaml"}): continue  # noqa: E701
             rel_posix = p.relative_to(repo_root).as_posix()
             if rel_posix in managed_tool_paths: continue  # noqa: E701
             is_build = fname in _REPO_CODE_FILENAMES or fname.startswith("Dockerfile.")

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import inspect
 import json
 import os
 import sys
@@ -71,23 +72,26 @@ class _FallbackDecisions:  # pragma: no cover - fail-closed fallback without ins
 
 
 def _load_code_mower_decisions() -> Any:
+    def _compat(mod: Any) -> bool:
+        fn = getattr(mod, "collect_decision_records_from_comments", None)
+        try: return callable(fn) and "head_sha" in inspect.signature(fn).parameters  # noqa: E701
+        except (TypeError, ValueError): return False  # noqa: E701
     try:
         from code_mower import decisions as mod
-        return mod
+        if _compat(mod): return mod  # noqa: E701
     except ImportError:
         pass
     src_mod = Path(__file__).resolve().parent.parent / "src/code_mower/decisions.py"
     if not src_mod.parent.parent.is_symlink() and not src_mod.parent.is_symlink() and not src_mod.is_symlink() and src_mod.is_file():
         src_dir = str(src_mod.parent.parent)
         added = src_dir not in sys.path
-        if added:
-            sys.path.append(src_dir)
+        if added: sys.path.append(src_dir)  # noqa: E701
         try:
             from code_mower import decisions as mod
-            return mod
+            if _compat(mod): return mod  # noqa: E701
         except ImportError:
-            if added and src_dir in sys.path:
-                sys.path.remove(src_dir)
+            pass
+        if added and src_dir in sys.path: sys.path.remove(src_dir)  # noqa: E701
     return _FallbackDecisions
 
 
