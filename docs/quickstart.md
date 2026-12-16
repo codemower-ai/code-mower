@@ -544,10 +544,13 @@ making lane promotion decisions, and use the
 authority.
 
 ```bash
-code-mower calibration value-report templates/calibration-corpus.json \
+code-mower calibration value-report .code-mower.generated/calibration-corpus.json \
   --output .code-mower/reviewer-value-report.md \
   --html-output .code-mower/reviewer-value-report.html
 ```
+
+This example uses the corpus generated in step 5. From a Code Mower source
+checkout, use `src/code_mower/templates/calibration-corpus.json` instead.
 
 The Markdown report is easy to commit or paste into a PR. The optional HTML
 report is a local, self-contained dashboard-style view for sharing with a team

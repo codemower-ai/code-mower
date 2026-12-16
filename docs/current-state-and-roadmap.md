@@ -61,10 +61,16 @@ and feedback retain explicit authorization, expiry, and refresh checks.
 
 | Capability | Current behavior |
 | --- | --- |
+| Policy | `.code-mower/policy.yml` exposes 6 control knobs (`preset`, `blocking`, `lanes`, `gate_publisher`, `protected_paths`, `budgets`) |
+| Zero-workflow Hosted Cloud App | Publishes `code-mower/gate` without copied workflows. Optional `active_pr_ops` adds audit dispatch, owner notifications, and fix coordination. |
+| Seeded-defect verification | `code-mower smoke` verifies `red -> fixed -> green` offline by default |
+| Calibration-earned `auto_approve` | Off by default and advisory only. Protected paths always require human approval. |
+| PR-size guardrails | `preflight` warns above 75% of the line budget and blocks oversized PRs by default. `code-mower agent install-hooks` adds a local pre-push check. The hosted gate checks configured `max_pr_lines` and `max_pr_files` before audit dispatch. |
+| CLI | `code-mower --help` lists 11 core commands (`init`, `doctor`, `policy`, `preflight`, `upgrade`, `gate`, `replay`, `runners`, `board`, `mcp`, `smoke`). Use `--help-all` for optional integrations. |
 | Default participants | Claude Code and Codex |
 | Participant selection | `init --interactive` or `init --with` |
 | Session orchestration | Host-led operating brief and local lease; the command does not launch every provider |
-| Qualified session hosts | Codex, Claude Code, Cursor, and Antigravity (owner-directed) |
+| Qualified session hosts | Codex, Claude Code, Grok Build (formerly Cursor), and Antigravity (owner-directed) |
 | Other recognized participants | Grok Bot and Muse retain existing host policy; Devin orchestration is ineligible under default source role admission unless explicitly owner-overridden on a capable transport |
 | First-class local builders | Codex and Claude; maintained Devin builder lane is opt-in |
 | Hosted builders | Explicit provider-specific dispatch and provenance; no implicit trust or merge authority |
@@ -82,19 +88,24 @@ Coworker does not make it a participant. The detailed source of truth is the
 
 ## Installation And First Use
 
-The supported first-use sequence is:
+Follow [Install And Bootstrap](install.md), then choose a setup path.
 
-1. Install one pinned Code Mower command using the path appropriate to the
-   machine.
-2. Preview `code-mower init --easy`.
-3. Generate reviewable output with `--apply`.
-4. Run `code-mower doctor --adoption --repo OWNER/REPO`.
-5. Open a small setup PR and run the Codex and Claude audits manually.
-6. Add automation tokens, recurring builder dispatch, and promoted merge policy
-   only after the manual loop works.
+**Cloud-first (v2.0.0).** Follow the [zero-workflow guide](v2-zero-workflow-onboarding.md)
+to install the Hosted GitHub App and connect independent reviewers.
 
-Use [Install And Bootstrap](install.md) for exact commands and
+1. Preview `code-mower init --v2 --preset team`. After review, rerun with
+   `--apply`, validate `.code-mower/policy.yml` with `code-mower policy validate`,
+   and commit the policy.
+2. Follow the guide's two-stage `code-mower doctor --fix-branch-protection`
+   procedure. Require CI first, then run `code-mower smoke` for a local rehearsal.
+3. Verify `code-mower/gate` on a live PR before making it a required check.
+
+**Legacy manual workflows.** Preview `code-mower init --easy`, then rerun
+with `--apply` to generate files for review. Run
+`code-mower doctor --adoption --repo OWNER/REPO` and audit a small setup PR
+manually with Codex and Claude before enabling automation. See
 [Try Code Mower In 10 Minutes](try-in-10-minutes.md) for the first audited PR.
+
 Existing repositories should inspect setup drift before copying new generated
 files; see [Upgrade An Existing Repository](upgrade-existing-repo.md).
 
@@ -172,53 +183,17 @@ direction, and phased execution plan, see
 
 ### Active Epics
 
-1. **v2.0.0 release qualification ([#1160](https://github.com/codemower-ai/code-mower/issues/1160))**
-   Verify all 34 merges through #1379, qualify the retained artifacts from
-   the reviewed merge SHA, record the soak and adoption evidence, and obtain
-   the owner decision before tagging and publishing. Measure Actions use
-   and reviewer readiness separately from the package checks.
-2. **`v1.7.0` Single-Tenant Operator Epic ([#1096](https://github.com/codemower-ai/code-mower/issues/1096), open):**
-   - **Contract frozen (`#1085` closed / [PR #1101](https://github.com/codemower-ai/code-mower/pull/1101) merged):**
-     [Operator contract v1](operator-contract-v1.md) freezes the authority,
-     work lifecycle, singleton lease/fencing, durable intent, recovery,
-     budget, provider qualification, and metadata-only projection boundary.
-   - **Merged on `main` for `v1.7.0`:** GitHub App service credentials and
-     DB-free event reconciliation ([#1088](https://github.com/codemower-ai/code-mower/issues/1088) / [PR #1170](https://github.com/codemower-ai/code-mower/pull/1170))
-     and Linux container packaging + `doctor --container` ([#1086](https://github.com/codemower-ai/code-mower/issues/1086) / [PR #1187](https://github.com/codemower-ai/code-mower/pull/1187)).
-   - **Deferred/follow-on child issues (`#1087`, `#1089`–`#1095`):**
-     durable store and restart recovery ([#1087](https://github.com/codemower-ai/code-mower/issues/1087)),
-     private remote Board projection ([#1089](https://github.com/codemower-ai/code-mower/issues/1089)),
-     observe-only shadow mode ([#1090](https://github.com/codemower-ai/code-mower/issues/1090)),
-     bounded supervised active mode ([#1091](https://github.com/codemower-ai/code-mower/issues/1091)),
-     Codex and Claude service-mode supervisors ([#1092](https://github.com/codemower-ai/code-mower/issues/1092)),
-     Devin deterministic CLI/hosted transports and peer qualification
-     ([#1093](https://github.com/codemower-ai/code-mower/issues/1093),
-     [#1094](https://github.com/codemower-ai/code-mower/issues/1094)), and
-     `v1.7.0` release qualification ([#1095](https://github.com/codemower-ai/code-mower/issues/1095) / [#1194](https://github.com/codemower-ai/code-mower/issues/1194)).
-   - **Dependency boundary & accepted re-scope:** All runtime work consumes the
-     released `v1.6` contracts and the frozen [Operator contract v1](operator-contract-v1.md).
-     Per accepted [ADR-1096](adr-1096-operator-rescope.md) ([PR #1146](https://github.com/codemower-ai/code-mower/pull/1146))
-     and [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md),
-     the `v1.7` re-scope prioritizes shipping `#1088` first as a DB-free
-     resident GitHub App webhook + periodic polling reconciliation gate
-     evaluator publishing `code-mower/gate`, alongside a read-first MCP server
-     and one Linux ACP container, while deferring Check Run migration and
-     durable state (`#1087`, `#1089`–`#1091`) to `v1.8` behind explicit contract
-     revisions and `v1.7` pilot evidence.
-3. **Optional `v1.7` ACP Builder And Reviewer Integration Epic ([#1114](https://github.com/codemower-ai/code-mower/issues/1114), open):**
-   - **Dependency boundary:** ACP is an optional lane transport aligned with
-     `#1085` / [PR #1101](https://github.com/codemower-ai/code-mower/pull/1101)
-     that can progress alongside Operator foundations once shared contracts are
-     stable. It does not replace qualified native Codex, Claude, or Devin
-     transports, and Factory Droid or Qwen compatibility does not promote them
-     as orchestrators or merge-authority reviewers.
-   - **Merged on `main` for `v1.7.0`:** shared Python ACP v1 stdio client and
-     capability negotiation ([#1115](https://github.com/codemower-ai/code-mower/issues/1115) / [PR #1169](https://github.com/codemower-ai/code-mower/pull/1169))
-     and validated Code Mower results with sanitized Board/usage telemetry
-     ([#1116](https://github.com/codemower-ai/code-mower/issues/1116) / [PR #1171](https://github.com/codemower-ai/code-mower/pull/1171)).
-   - **Open child issues (`#1117`–`#1118` open):**
-     bounded Factory Droid and Qwen compatibility pilots ([#1117](https://github.com/codemower-ai/code-mower/issues/1117)),
-     and pinned registry onboarding with doctor checks ([#1118](https://github.com/codemower-ai/code-mower/issues/1118)).
+1. **v2.0.0 release qualification and publication readiness ([#1160](https://github.com/codemower-ai/code-mower/issues/1160)).**
+   The 34 merges through #1379 and the release preparation in #1380 are on
+   `main`. Before tagging and publishing, qualify the retained artifacts from
+   the reviewed merge SHA, record the soak and independent install or upgrade
+   results, and obtain owner approval. Verify Actions usage and reviewer
+   readiness separately from package installation.
+2. **Post-v2.0.0 direction (v2.1.0).** Work toward zero-friction adoption
+   from App installation to the first passing PR. Retire legacy v1 workflows
+   only after verifying replacement reviewers, CI, and a single gate publisher.
+   Supervised Operator execution and additional ACP provider pilots remain
+   deferred pending qualification.
 
 ### Completed Historical Milestones (`v1.4.0`–`v1.5.0`)
 

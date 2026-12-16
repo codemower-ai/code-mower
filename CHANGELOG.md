@@ -39,8 +39,9 @@ since v1.17.0 (Ref #1160).
   Antigravity evidence. Isolated audits preserve the macOS Keychain `HOME`
   fallback, and shadow runs distinguish auth failures, timeouts and other
   exits (#1354, #1358, #1359, #1363, #1368, #1371).
-- **PR-size guardrails 1, 2 and 4.** Preflight warns above 75% of the line
-  budget and stops oversized reviews unless `--allow-oversized-pr` is explicit.
+- **Fail-closed PR-size guardrails in preflight, local pre-push hooks, and hosted code-mower/gate.**
+  Preflight warns above 75% of the line budget and stops oversized reviews
+  unless `--allow-oversized-pr` is explicit.
   `agent install-hooks` adds a pre-push check. The hosted `code-mower/gate`
   enforces configured `max_pr_lines` and `max_pr_files` before dispatching
   audits (#1378, #1379).

@@ -46,6 +46,33 @@ The default setup is deliberately small: Claude Code and Codex. Additional
 participants are opt-in and keep their own execution, privacy, cost, and
 promotion requirements.
 
+### What's New In v2.0.0
+
+- **6 Control Knobs** fit in about 20 lines of `.code-mower/policy.yml`
+  (`preset`, `blocking`, `lanes`, `gate_publisher`, `protected_paths`, and `budgets`).
+  Use `code-mower policy show` to inspect the policy, `code-mower policy validate`
+  to check it, and `code-mower policy preview-translate` to preview a conversion
+  from existing rules.
+- **Zero-workflow Hosted Cloud App.** The App publishes `code-mower/gate`
+  without copied control-plane workflows. With `active_pr_ops` enabled, it dispatches
+  independent audits. `IdempotentAuditDispatcher` prevents duplicate requests
+  and `/audit-verdicts` verifies submissions. Preview migration with
+  `code-mower upgrade --to-zero-workflow`.
+- **One-command verification.** `code-mower smoke` seeds a defect and verifies
+  its fix offline by default (`red -> fixed -> green`). On a self-hosted runner,
+  `code-mower runners smoke` runs an isolated Claude/Codex canary.
+- **11 core CLI commands** appear in `code-mower --help` (`init`, `doctor`,
+  `policy`, `preflight`, `upgrade`, `gate`, `replay`, `runners`, `board`, `mcp`, and
+  `smoke`). Use `code-mower --help-all` to find lazy-loaded integrations such as
+  `slack`, `tracker`, `context-graph`, `cloud`, and `calibration`.
+- **PR-size guardrails.** `preflight` warns above 75% of the line budget and
+  fails closed on oversized PRs. `code-mower agent install-hooks` adds a local
+  `pre-push` check. The hosted gate enforces configured `max_pr_lines` and
+  `max_pr_files` before dispatching audits.
+- **Calibration-earned `auto_approve`** is off by default. Eligibility is
+  advisory and requires repository calibration. Protected paths always require
+  human approval.
+
 ## Start Here
 
 Use the maintained journey for the task you are doing:
@@ -106,11 +133,11 @@ ID with `session lease renew --session-id SESSION_ID` or `session lease release
 --session-id SESSION_ID`; stop its writers before release. Use `session start
 --dry-run` or `--no-lease` for read-only work.
 
-Codex, Claude Code, and Cursor are qualified for the shared session, telemetry,
-lease, and Jira-authority contract in the current v2.0.0 source line. Devin, Grok
-Bot, Antigravity,
-Muse, and custom hosts are recognized for briefs and provenance, while their
-execution remains an explicit handoff or provider-specific transport. See
+Codex, Claude Code, Grok Build (formerly Cursor), and Antigravity (owner-directed)
+are qualified for session coordination, telemetry, and the local lease.
+Code Mower recognizes Devin, Grok Bot, Muse, and custom hosts for briefs and
+provenance. These hosts require an explicit handoff or provider-specific
+transport for execution. See
 [Participants And Sessions](https://github.com/codemower-ai/code-mower/blob/main/docs/sessions.md) and the
 [Provider Matrix](https://github.com/codemower-ai/code-mower/blob/main/docs/provider-matrix.md).
 
@@ -267,7 +294,8 @@ for both workflows, supported behavior, and the trust boundary.
 | Area | v2.0.0 posture |
 | --- | --- |
 | Default builders and reviewers | Claude Code + Codex |
-| Session hosts | Codex, Claude Code, and Cursor qualified; other identities recognized but require explicit handoff/provider transport |
+| Qualified session hosts | Codex, Claude Code, Grok Build (formerly Cursor), and Antigravity (owner-directed) |
+| Other session hosts | Devin, Grok Bot, Muse, and custom hosts are recognized for briefs and provenance. Execution requires an explicit handoff or provider-specific transport. |
 | Devin | Maintained local builder lane and an exact PR-bound hosted work-order library seam (`code_mower.devin_work_orders`, no packaged CLI command); local review remains informational and Devin is not yet a qualified peer orchestrator |
 | Organizational context | Optional Coworker delivery to approved Claude/Codex/Devin roles |
 | Work trackers | GitHub Issues by default; Jira Cloud is optional and guarded |
