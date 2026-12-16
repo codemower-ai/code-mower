@@ -18,6 +18,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import signal
 import socket
 import sys
@@ -31,6 +32,9 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .. import pr_budget
+from ..context_store import strict_json
+from . import audit_dispatch
+from .audit_dispatch import AuditVerdictPayload, IdempotentAuditDispatchLedger
 from .auth import (
     DEFAULT_API_BASE_URL,
     GitHubAppAuthError,
@@ -47,6 +51,7 @@ from .client import GitHubAPIError, GitHubAppClient, RateLimitExceededError
 from .dispatcher import HttpCallbackTaskDispatcher, QueuedTaskDispatcher, ReconciliationTask, TaskDispatcher, TaskDispatchError
 from .profiles import (
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
+    DB_FREE_PR_OPS_ADDENDUM,
     PermissionProfileError,
     get_profile,
     parse_repo_allowlist_modes,
@@ -60,7 +65,7 @@ from .reconciler import (
     RepoPollResult,
     validate_trusted_audit_identities,
 )
-from .webhook import MAX_WEBHOOK_BYTES, WebhookPayloadError, WebhookVerificationError
+from .webhook import MAX_WEBHOOK_BYTES, WebhookPayloadError, WebhookVerificationError, verify_webhook_signature
 
 ENV_APP_ID = "CODE_MOWER_GITHUB_APP_ID"
 ENV_APP_SLUG = "CODE_MOWER_GITHUB_APP_SLUG"
@@ -95,6 +100,12 @@ _HEALTHCHECK_INSTANCE_ENV_KEYS: tuple[str, ...] = (
 )
 ENV_CALLBACK_URL = "CODE_MOWER_GITHUB_APP_CALLBACK_URL"
 ENV_ACTIONS_READ = "CODE_MOWER_GITHUB_APP_ACTIONS_READ"
+ENV_ALLOW_CHECKS_WRITE = "CODE_MOWER_GITHUB_APP_ALLOW_CHECKS_WRITE"
+ENV_AUDIT_VERDICT_SECRET: str = "CODE_MOWER_AUDIT_VERDICT_SECRET"
+ENV_AUDIT_VERDICT_TRUSTED_LANES = "CODE_MOWER_AUDIT_VERDICT_TRUSTED_LANES"
+PROFILE_CHOICES = ("shadow", "active", "active_pr_ops")
+DEFAULT_AUDIT_VERDICT_TRUSTED_LANES = ("codex", "claude")
+MAX_AUDIT_VERDICT_BYTES = 65_536
 ENV_TRUSTED_AUDIT_APP_SLUGS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_APP_SLUGS"
 ENV_TRUSTED_AUDIT_CREATORS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_CREATORS"
 ENV_OWNER_LOGINS = "CODE_MOWER_GITHUB_APP_OWNER_LOGINS"
@@ -964,7 +975,7 @@ def build_config_from_env(
     active_repos_csv: str | None = None,
     shadow_context: str | None = None,
     api_base_url: str | None = None,
-    allow_checks_write: bool = False,
+    allow_checks_write: bool | None = None,
     allow_actions_read: bool | None = None,
 ) -> GitHubAppConfig:
     """Build a validated GitHubAppConfig without reading any personal user PAT."""
@@ -1001,6 +1012,8 @@ def build_config_from_env(
         api_base_url or source.get(ENV_API_BASE_URL, DEFAULT_API_BASE_URL)
     ).strip()
 
+    if allow_checks_write is None:
+        allow_checks_write = source.get(ENV_ALLOW_CHECKS_WRITE, "").strip().lower() in {"1", "true", "yes", "on"}
     resolved_actions_read = (
         allow_actions_read
         if allow_actions_read is not None
@@ -1344,8 +1357,24 @@ def create_webhook_http_server(
     port: int = 8080,
     poll_status: BackgroundPollStatus | None = None,
     request_timeout_seconds: float = DEFAULT_WEBHOOK_REQUEST_TIMEOUT_SECONDS,
+    audit_verdict_secret: str | None = None,
+    audit_verdict_trusted_lanes: Sequence[str] | None = None,
+    audit_dispatch_ledger: IdempotentAuditDispatchLedger | None = None,
+    on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None = None,
 ) -> ThreadingHTTPServer:
-    """Create a stdlib ThreadingHTTPServer handling ``/healthz`` and ``/webhook``."""
+    """Serve health checks, GitHub webhooks and optionally signed audit verdicts."""
+
+    if audit_verdict_secret is not None and not isinstance(audit_verdict_secret, str):
+        raise ValueError("audit_verdict_secret must be a string")
+    resolved_secret = (audit_verdict_secret or "").strip()
+    lanes = DEFAULT_AUDIT_VERDICT_TRUSTED_LANES if audit_verdict_trusted_lanes is None else audit_verdict_trusted_lanes
+    if not isinstance(lanes, Sequence) or isinstance(lanes, (str, bytes)):
+        raise ValueError("audit_verdict_trusted_lanes must be a sequence of lane names")
+    trusted_lanes = tuple(audit_dispatch._lanes(lanes))
+    if audit_dispatch_ledger is not None and not isinstance(audit_dispatch_ledger, IdempotentAuditDispatchLedger):
+        raise ValueError("invalid audit_dispatch_ledger")
+    if on_audit_verdict is not None and not callable(on_audit_verdict):
+        raise ValueError("on_audit_verdict must be callable")
 
     if not math.isfinite(request_timeout_seconds) or request_timeout_seconds <= 0:
         raise ValueError(
@@ -1438,17 +1467,44 @@ def create_webhook_http_server(
                 return
             self._send_json(404, {"error": "not_found"})
 
+        def _audit_verdict(self, raw_body: bytes) -> None:
+            signatures = self.headers.get_all("X-Code-Mower-Signature-256", [])
+            if len(signatures) != 1 or not verify_webhook_signature(raw_body, signatures[0], resolved_secret):
+                return self._send_json(403, {"error": "invalid_signature"})
+            try:
+                payload = strict_json(raw_body.decode("utf-8"))
+                if not isinstance(payload.get("repo"), str):
+                    raise ValueError("invalid repository")
+                repo = reconciler.client.allowlist.assert_allowed(payload["repo"])
+                verdict = audit_dispatch.validate_cloud_audit_publication_payload(
+                    payload, trusted_lanes=trusted_lanes, expected_repo=repo, ledger=audit_dispatch_ledger,
+                )
+            except (ValueError, RepositoryNotAllowedError, RecursionError):
+                return self._send_json(400, {"error": "invalid_audit_verdict"})
+            try:
+                if on_audit_verdict is not None:
+                    on_audit_verdict(verdict)
+            except ValueError:
+                return self._send_json(400, {"error": "invalid_audit_verdict"})
+            except Exception:
+                return self._send_json(503, {"error": "audit_verdict_handler_failed", "retryable": True})
+            self._send_json(202, {"ok": True, "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha})
+
         def do_POST(self) -> None:  # noqa: N802
-            if self.path != "/webhook":
+            is_verdict = self.path == "/audit-verdicts" and bool(resolved_secret)
+            if self.path != "/webhook" and not is_verdict:
                 self._send_json(404, {"error": "not_found"})
                 return
             raw_len = self.headers.get("Content-Length", "")
             try:
+                if is_verdict and ("Transfer-Encoding" in self.headers or len(self.headers.get_all("Content-Length", [])) != 1
+                                   or not re.fullmatch(r"-?[0-9]+", raw_len.strip())):
+                    raise ValueError("invalid content length")
                 content_length = int(raw_len)
             except ValueError:
                 self._send_json(400, {"error": "invalid_content_length"})
                 return
-            if content_length < 0 or content_length > MAX_WEBHOOK_BYTES:
+            if content_length < 0 or content_length > (MAX_AUDIT_VERDICT_BYTES if is_verdict else MAX_WEBHOOK_BYTES):
                 self._send_json(413, {"error": "payload_too_large"})
                 return
 
@@ -1472,6 +1528,8 @@ def create_webhook_http_server(
                 except OSError:
                     pass
                 return
+            if is_verdict:
+                return self._audit_verdict(raw_body)
             header_map = {k: v for k, v in self.headers.items()}
             try:
                 result = reconciler.handle_webhook(header_map, raw_body)
@@ -1576,9 +1634,9 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--profile",
-        choices=("shadow", "active"),
+        choices=PROFILE_CHOICES,
         default=None,
-        help=f"Permission posture: shadow (read-only) or active (env: {ENV_PROFILE})",
+        help=f"Permission profile (env: {ENV_PROFILE}, default: shadow)",
     )
     parser.add_argument(
         "--repo-allowlist",
@@ -1603,6 +1661,8 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=f"Optional HTTPS callback URL for pluggable task dispatch (env: {ENV_CALLBACK_URL})",
     )
+    parser.add_argument("--allow-checks-write", action="store_true", default=None,
+                        help=f"Opt in to optional checks: write (env: {ENV_ALLOW_CHECKS_WRITE})")
     parser.add_argument(
         "--actions-read",
         action="store_true",
@@ -1657,7 +1717,7 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, default_profile: str = "shadow") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="code-mower github-app",
         description="DB-free GitHub App service credentials and deterministic event reconciliation.",
@@ -1721,8 +1781,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     profile_parser.add_argument(
         "--profile",
-        choices=("shadow", "active"),
-        default="shadow",
+        choices=PROFILE_CHOICES,
+        default=default_profile,
         help="Profile to inspect.",
     )
     profile_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
@@ -1779,6 +1839,7 @@ def _build_reconciler_from_args(
         shadow_context=args.shadow_context,
         api_base_url=args.api_base_url,
         allow_actions_read=True if args.actions_read else None,
+        allow_checks_write=True if args.allow_checks_write else None,
     )
     _allowlist, repo_modes, shadow_status_context = _resolve_repo_allowlist_and_modes(
         source=source,
@@ -1864,10 +1925,13 @@ def main(
     *,
     env: Mapping[str, str] | None = None,
     reconciler: Reconciler | None = None,
+    on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None = None,
+    audit_dispatch_ledger: IdempotentAuditDispatchLedger | None = None,
 ) -> int:
-    parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
     source = env if env is not None else os.environ
+    default_profile = source.get(ENV_PROFILE, "").strip() or "shadow"
+    parser = build_parser(default_profile=default_profile)
+    args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.subcommand == "healthcheck":
         try:
@@ -1888,11 +1952,15 @@ def main(
         return 0 if healthy else 1
 
     if args.subcommand == "profile-check":
-        profile = get_profile(args.profile)
+        try:
+            profile = get_profile(args.profile)
+        except PermissionProfileError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         report = {
             "schema": "code_mower.githubAppProfileCheck.v1",
             "profile": profile.to_dict(),
-            "addendum": dict(DB_FREE_POST_BOUNDED_STATUS_ADDENDUM),
+            "addendum": dict(DB_FREE_PR_OPS_ADDENDUM if profile.name == "active_pr_ops" else DB_FREE_POST_BOUNDED_STATUS_ADDENDUM),
         }
         if args.json:
             print(json.dumps(report, indent=2, sort_keys=True))
@@ -1978,6 +2046,9 @@ def main(
             print("error: --poll-interval-seconds must be >= 10", file=sys.stderr)
             return 2
         try:
+            audit_verdict_secret = source.get(ENV_AUDIT_VERDICT_SECRET, "").strip() or None
+            if audit_verdict_secret and (on_audit_verdict is None or audit_dispatch_ledger is None):
+                raise ValueError(f"{ENV_AUDIT_VERDICT_SECRET} requires both on_audit_verdict and audit_dispatch_ledger")
             serve_host = resolve_serve_host(args.host, env=source)
             serve_port = resolve_serve_port(args.port, env=source)
             active_reconciler = reconciler or _build_reconciler_from_args(
@@ -2004,11 +2075,17 @@ def main(
                 host=serve_host,
                 port=serve_port,
                 poll_status=poll_status,
+                audit_verdict_secret=audit_verdict_secret,
+                on_audit_verdict=on_audit_verdict,
+                audit_dispatch_ledger=audit_dispatch_ledger,
+                audit_verdict_trusted_lanes=(_parse_csv_or_repeated(None, source[ENV_AUDIT_VERDICT_TRUSTED_LANES])
+                                             if ENV_AUDIT_VERDICT_TRUSTED_LANES in source else None),
             )
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             if reconciler is None and isinstance(active_reconciler.dispatcher, QueuedTaskDispatcher):
                 active_reconciler.dispatcher.close(timeout=1.0)
             print(
+                f"error: {exc}" if isinstance(exc, ValueError) else
                 f"error: failed to bind webhook server on {serve_host}:{serve_port}: {exc}",
                 file=sys.stderr,
             )

@@ -18,12 +18,16 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlsplit
 
 from .auth import GitHubAppAuthError, HttpTransport, default_http_transport, normalize_repo_slug
 
+if TYPE_CHECKING:
+    from .audit_dispatch import IdempotentAuditDispatchLedger
+
 RECONCILE_TASK_SCHEMA = "code_mower.githubAppReconcileTask.v1"
+_OPTIONAL_TASK_FIELDS = ("lane", "action", "previous_head_sha", "base_ref_changed", "label_name")
 _ALLOWED_TASK_FIELDS = frozenset(
     {
         "schema",
@@ -35,6 +39,7 @@ _ALLOWED_TASK_FIELDS = frozenset(
         "source",
         "delivery_id",
         "enqueued_at",
+        *_OPTIONAL_TASK_FIELDS,
     }
 )
 
@@ -65,6 +70,11 @@ class ReconciliationTask:
     repo_id: int | None = None
     delivery_id: str | None = None
     schema: str = RECONCILE_TASK_SCHEMA
+    lane: str = ""
+    action: str = ""
+    previous_head_sha: str = ""
+    base_ref_changed: bool = False
+    label_name: str = ""
 
     def __post_init__(self) -> None:
         if self.schema != RECONCILE_TASK_SCHEMA:
@@ -78,6 +88,13 @@ class ReconciliationTask:
             raise TaskDispatchError("repo_id must be a positive integer or None")
         if self.source not in {"webhook", "poll"}:
             raise TaskDispatchError(f"invalid task source: {self.source!r}")
+        for name in ("lane", "action", "previous_head_sha", "label_name"):
+            value = getattr(self, name)
+            if not isinstance(value, str):
+                raise TaskDispatchError(f"{name} must be a string")
+            object.__setattr__(self, name, value.strip().lower() if name == "previous_head_sha" else value.strip())
+        if type(self.base_ref_changed) is not bool:
+            raise TaskDispatchError("base_ref_changed must be a boolean")
 
     @classmethod
     def create(
@@ -90,10 +107,17 @@ class ReconciliationTask:
         repo_id: int | None = None,
         delivery_id: str | None = None,
         now: float | None = None,
+        lane: str = "",
+        action: str = "",
+        previous_head_sha: str = "",
+        base_ref_changed: bool = False,
+        label_name: str = "",
     ) -> ReconciliationTask:
         ts = time.time() if now is None else float(now)
         slug = normalize_repo_slug(repo)
         material = f"{slug}:{pr_number or ''}:{head_sha or ''}:{source}:{delivery_id or ts}"
+        if isinstance(lane, str) and lane.strip():
+            material += f":{lane.strip()}"
         task_id = "reconcile-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:20]
         return cls(
             task_id=task_id,
@@ -104,6 +128,8 @@ class ReconciliationTask:
             source=source,
             delivery_id=delivery_id,
             enqueued_at=_utc_iso(ts),
+            lane=lane, action=action, previous_head_sha=previous_head_sha,
+            base_ref_changed=base_ref_changed, label_name=label_name,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -117,6 +143,7 @@ class ReconciliationTask:
             "source": self.source,
             "delivery_id": self.delivery_id,
             "enqueued_at": self.enqueued_at,
+            **{name: value for name in _OPTIONAL_TASK_FIELDS if (value := getattr(self, name))},
         }
 
     @classmethod
@@ -138,6 +165,7 @@ class ReconciliationTask:
             source=str(payload.get("source") or ""),
             delivery_id=payload.get("delivery_id"),
             enqueued_at=str(payload.get("enqueued_at") or ""),
+            **{name: payload[name] for name in _OPTIONAL_TASK_FIELDS if name in payload},
         )
 
 
@@ -164,6 +192,49 @@ class TaskDispatcher(Protocol):
     """Pluggable task-dispatch boundary for webhook and poll reconciliation."""
 
     def dispatch(self, task: ReconciliationTask) -> DispatchReceipt: ...
+
+
+class IdempotentAuditDispatcher:
+    """Claim each PR head and canonical lane until accepted or released for retry."""
+
+    def __init__(self, sender: TaskDispatcher | Callable[[ReconciliationTask], Any], *,
+                 ledger: IdempotentAuditDispatchLedger | None = None) -> None:
+        from .audit_dispatch import IdempotentAuditDispatchLedger
+
+        dispatch = getattr(sender, "dispatch", None)
+        self._send = dispatch if callable(dispatch) else sender
+        if not callable(self._send):
+            raise TaskDispatchError("sender must be callable or provide dispatch")
+        if ledger is not None and not isinstance(ledger, IdempotentAuditDispatchLedger):
+            raise TaskDispatchError("invalid audit dispatch ledger")
+        self._ledger = ledger if ledger is not None else IdempotentAuditDispatchLedger()
+
+    @property
+    def ledger(self) -> IdempotentAuditDispatchLedger:
+        return self._ledger
+
+    def dispatch(self, task: ReconciliationTask, *, force_retry: bool = False) -> DispatchReceipt:
+        from .audit_dispatch import AuditDispatchError, AuditDispatchKey
+
+        if not isinstance(task, ReconciliationTask) or type(force_retry) is not bool:
+            raise TaskDispatchError("invalid audit task or force_retry")
+        try:
+            key = AuditDispatchKey(task.repo, task.pr_number, task.head_sha, task.lane)
+            claimed = self._ledger.try_claim(key, force_retry=force_retry)
+        except AuditDispatchError as exc:
+            raise TaskDispatchError(str(exc)) from exc
+        if not claimed:
+            return DispatchReceipt(False, "deduped", task.task_id)
+        try:
+            result = self._send(task)
+        except BaseException:
+            self._ledger.release(key)
+            raise
+        if not isinstance(result, DispatchReceipt):
+            return DispatchReceipt(True, "audit_dispatch", task.task_id, result=result)
+        if not result.accepted:
+            self._ledger.release(key)
+        return result
 
 
 class InlineTaskDispatcher:
