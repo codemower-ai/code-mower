@@ -638,6 +638,26 @@
       "target": "docs/v2-strategy-synthesis.md"
     },
     {
+      "kind": "doc",
+      "source": "docs/v2-zero-workflow-onboarding.md",
+      "target": "docs/v2-zero-workflow-onboarding.md"
+    },
+    {
+      "kind": "doc",
+      "source": "docs/v200-qualification.md",
+      "target": "docs/v200-qualification.md"
+    },
+    {
+      "kind": "doc",
+      "source": "docs/v200-release-notes.md",
+      "target": "docs/v200-release-notes.md"
+    },
+    {
+      "kind": "doc",
+      "source": "docs/v200-release-runbook.md",
+      "target": "docs/v200-release-runbook.md"
+    },
+    {
       "kind": "template",
       "source": "integrations/devin-bot/playbook.md",
       "target": "integrations/devin-bot/playbook.md"
@@ -3020,6 +3040,6 @@
     "module": "code_mower",
     "name": "code-mower",
     "source_layout": "src/code_mower",
-    "version": "1.17.0"
+    "version": "2.0.0"
   }
 }
