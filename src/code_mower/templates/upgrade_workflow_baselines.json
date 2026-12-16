@@ -18,9 +18,9 @@
     "code-mower-agent-pr-labeler.yml.j2": [
       {
         "version": "v1.17.0",
-        "base_sha256": "78a9a89e553b7725bf86dc232b4469cbc0f7a1d5ee5638e53fa9d4149135d6b7",
+        "base_sha256": "483c24006d08311a298be6a7cb911f908a77795c57c57cb1cadc9378c07a328f",
         "target_sha256": "ffde18f4130fd3f853de7055ec69e1ac7de3a752a4f70a70e2a4d693459ece03",
-        "hunks": [[546, 547, ["              receipt_jobs = []\n"]], [551, 554, ["                          isinstance(job, dict)\n", "                          and job.get(\"run_id\") == run.get(\"id\")\n", "                          and job.get(\"status\") == \"completed\"\n", "                          and job.get(\"conclusion\") == \"success\"\n", "                          and isinstance(job.get(\"name\"), str)\n", "                          and receipt_re.fullmatch(job[\"name\"])\n"]], [555, 571, ["                          receipt_jobs.append(job[\"name\"])\n", "              return len(receipt_jobs) == 1 and receipt_jobs[0] == want_receipt\n"]]]
+        "hunks": [[219, 220, ["          permission-pull-requests: read\n"]], [546, 547, ["              receipt_jobs = []\n"]], [551, 554, ["                          isinstance(job, dict)\n", "                          and job.get(\"run_id\") == run.get(\"id\")\n", "                          and job.get(\"status\") == \"completed\"\n", "                          and job.get(\"conclusion\") == \"success\"\n", "                          and isinstance(job.get(\"name\"), str)\n", "                          and receipt_re.fullmatch(job[\"name\"])\n"]], [555, 571, ["                          receipt_jobs.append(job[\"name\"])\n", "              return len(receipt_jobs) == 1 and receipt_jobs[0] == want_receipt\n"]]]
       },
       {
         "version": "v1.16.0",

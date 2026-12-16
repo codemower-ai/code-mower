@@ -43,7 +43,7 @@ class ZeroPatAgentLabelerTests(unittest.TestCase):
             ))
             self.assertEqual(mint["with"], {
                 "app-id": "${{ secrets.CODE_MOWER_APP_ID }}", "private-key": "${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}",
-                "permission-actions": "read", "permission-contents": "read", "permission-issues": "write", "permission-pull-requests": "read",
+                "permission-actions": "read", "permission-contents": "read", "permission-issues": "write", "permission-pull-requests": "write",
             })
             self.assertEqual(apply["env"]["GH_TOKEN"], "${{ secrets.DISPATCH_TOKEN || steps.app-token.outputs.token || '' }}")
 
