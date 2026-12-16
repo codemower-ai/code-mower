@@ -47,7 +47,7 @@ MAX_LOCAL_STATUS_SECONDS, MAX_LOCAL_UPGRADE_SECONDS = 90.0, 600.0
 REMOTE_STATUS_SSH_TIMEOUT = MAX_LOCAL_STATUS_SECONDS + SSH_TIMEOUT + 30.0
 REMOTE_UPGRADE_SSH_TIMEOUT = MAX_LOCAL_UPGRADE_SECONDS + SSH_TIMEOUT + 60.0
 SMOKE_PROVIDERS = ("claude", "codex")
-DEFAULT_SMOKE_TIMEOUT, MAX_SMOKE_TIMEOUT = 25.0, 120.0
+DEFAULT_SMOKE_TIMEOUT, MAX_SMOKE_TIMEOUT = 60.0, 120.0
 _CLAUDE_SMOKE_ARGV = (
     "claude", "--print", "--output-format", "json", "--no-session-persistence",
     "--setting-sources", "local", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
@@ -1532,7 +1532,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         (p_s, ()),
         (p_u, (("--target", {"default": "latest"}), ("--dry-run", {"action": "store_true"}), ("--no-downgrade", {"action": "store_true"}), ("--no-cache-dir", {"dest": "no_cache_dir", "action": "store_true", "default": argparse.SUPPRESS, "help": "Pass --no-cache-dir to pip install (default: enabled)"}), ("--allow-cache", {"dest": "no_cache_dir", "action": "store_false", "default": argparse.SUPPRESS, "help": "Allow pip cache reuse instead of passing --no-cache-dir"}))),
         (p_a, (("--repo", {"required": True}), ("--name", {"required": True}), ("--labels", {"default": None, "help": "Comma-separated runner labels (default: derived from target host OS/arch plus self-hosted,code-mower-audit)"}), ("--enabled-var", {"default": DEFAULT_ENABLED_VAR, "help": "Repository Actions variable name to enable after runner onboarding"}), ("--replace", {"action": "store_true", "help": "Pass --replace to config.sh to replace an existing server-side runner name from an unconfigured directory"}), ("--dry-run", {"action": "store_true"}))),
-        (p_k, (("--providers", {"default": ",".join(SMOKE_PROVIDERS), "help": "Comma-separated providers to smoke-check (default: claude,codex)"}), ("--timeout", {"type": float, "default": DEFAULT_SMOKE_TIMEOUT, "help": "Per-provider smoke check timeout in seconds (default: 25)"}))),
+        (p_k, (("--providers", {"default": ",".join(SMOKE_PROVIDERS), "help": "Comma-separated providers to smoke-check (default: claude,codex)"}), ("--timeout", {"type": float, "default": DEFAULT_SMOKE_TIMEOUT, "help": "Per-provider smoke check timeout in seconds (default: %(default)g)"}))),
     ):
         for flag, kw in (("--host", {}), ("--runners-dir", {}), ("--venv-path", {}), ("--json", {"action": "store_true"}), *specs):
             p.add_argument(flag, **kw)
