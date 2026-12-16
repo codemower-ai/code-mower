@@ -16,7 +16,7 @@ concurrency:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  CODE_MOWER_AGENT_PR_RULES_JSON: "[{\"branch_prefixes\":[\"antigravity/\"],\"builder_label\":\"builder:antigravity\",\"builder_labels\":[\"builder:antigravity\"],\"builder_lane\":\"antigravity\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:claude\",\"builder_labels\":[\"builder:claude\"],\"builder_lane\":\"claude\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:codex\",\"builder_labels\":[\"builder:codex\"],\"builder_lane\":\"codex\"},{\"branch_prefixes\":[\"cursor/\",\"grok-build/\"],\"builder_label\":\"builder:cursor\",\"builder_labels\":[\"builder:cursor\",\"builder:grok-bot\",\"builder:grok-build\"],\"builder_lane\":\"cursor\"},{\"branch_prefixes\":[\"devin/\"],\"builder_label\":\"builder:devin\",\"builder_labels\":[\"builder:devin\"],\"builder_lane\":\"devin\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:gitar\",\"builder_labels\":[\"builder:gitar\"],\"builder_lane\":\"gitar\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:muse\",\"builder_labels\":[\"builder:muse\"],\"builder_lane\":\"muse\"}]"
+  CODE_MOWER_AGENT_PR_RULES_JSON: "[{\"branch_prefixes\":[\"antigravity/\"],\"builder_label\":\"builder:antigravity\",\"builder_labels\":[\"builder:antigravity\"],\"builder_lane\":\"antigravity\"},{\"branch_prefixes\":[\"claude/\"],\"builder_label\":\"builder:claude\",\"builder_labels\":[\"builder:claude\"],\"builder_lane\":\"claude\"},{\"branch_prefixes\":[\"codex/\"],\"builder_label\":\"builder:codex\",\"builder_labels\":[\"builder:codex\"],\"builder_lane\":\"codex\"},{\"branch_prefixes\":[\"cursor/\",\"grok-build/\"],\"builder_label\":\"builder:cursor\",\"builder_labels\":[\"builder:cursor\",\"builder:grok-bot\",\"builder:grok-build\"],\"builder_lane\":\"cursor\"},{\"branch_prefixes\":[\"devin/\"],\"builder_label\":\"builder:devin\",\"builder_labels\":[\"builder:devin\"],\"builder_lane\":\"devin\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:gitar\",\"builder_labels\":[\"builder:gitar\"],\"builder_lane\":\"gitar\"},{\"branch_prefixes\":[],\"builder_label\":\"builder:muse\",\"builder_labels\":[\"builder:muse\"],\"builder_lane\":\"muse\"}]"
   CODE_MOWER_AGENT_PR_AUTHORS_JSON: "{\"chatgpt-codex-connector[bot]\":\"codex\",\"claude[bot]\":\"claude\",\"cursor[bot]\":\"cursor\",\"devin-ai-integration\":\"devin\",\"devin-ai-integration[bot]\":\"devin\",\"grok-bot[bot]\":\"cursor\",\"grok-build[bot]\":\"cursor\"}"
   CODE_MOWER_AGENT_PR_AUDIT_LANES_JSON: "[{\"author_lane\":\"codex\",\"blocked\":\"codex-audit-blocked\",\"done\":\"codex-audit-done\",\"id\":\"codex\",\"needs\":\"needs-codex-audit\"},{\"author_lane\":\"claude\",\"blocked\":\"claude-audit-blocked\",\"done\":\"claude-audit-done\",\"id\":\"claude_audit\",\"needs\":\"needs-claude-audit\"}]"
   CODE_MOWER_AGENT_PR_TRUSTED_AUTHORS_JSON: "{\"claude_audit\":{\"authors_env\":\"CLAUDE_AUDIT_BOT_AUTHORS\",\"bot_authors\":\"claude-audit-bot,claude-audit-bot[bot],github-actions[bot]\"},\"codex\":{\"authors_env\":\"CODEX_BOT_AUTHORS\",\"bot_authors\":\"codex-audit-bot,codex-audit-bot[bot],github-actions[bot]\"}}"
@@ -217,7 +217,7 @@ jobs:
           permission-actions: read
           permission-contents: read
           permission-issues: write
-          permission-pull-requests: read
+          permission-pull-requests: write
 
       - name: Apply labels with dispatch or GitHub App token
         id: apply
@@ -545,20 +545,31 @@ jobs:
                   return False
               pub_digest = hashlib.sha256(pub_text.encode("ascii")).hexdigest()
               want_receipt = f"Local audit pr={pr_number} comment={comment_id} digest={pub_digest}"
-              receipt_jobs = []
+              receipt_names = []
               for page in jobs_pages:
                   jobs = page.get("jobs", []) if isinstance(page, dict) else (page if isinstance(page, list) else [])
                   for job in jobs:
                       if (
-                          isinstance(job, dict)
-                          and job.get("run_id") == run.get("id")
-                          and job.get("status") == "completed"
-                          and job.get("conclusion") == "success"
-                          and isinstance(job.get("name"), str)
-                          and receipt_re.fullmatch(job["name"])
+                          not isinstance(job, dict)
+                          or job.get("run_id") != run.get("id")
+                          or ("run_attempt" in job and (type(job["run_attempt"]) is not int or job["run_attempt"] != 1))
                       ):
-                          receipt_jobs.append(job["name"])
-              return len(receipt_jobs) == 1 and receipt_jobs[0] == want_receipt
+                          continue
+                      job_ok = job.get("status") == "completed" and job.get("conclusion") == "success"
+                      job_in_progress = job.get("status") == "in_progress" and job.get("conclusion") is None
+                      if job_ok and isinstance(job.get("name"), str) and receipt_re.fullmatch(job["name"]):
+                          receipt_names.append(job["name"])
+                      if (job_ok or job_in_progress) and isinstance(job.get("steps"), list):
+                          for step in job["steps"]:
+                              if (
+                                  isinstance(step, dict)
+                                  and step.get("status") == "completed"
+                                  and step.get("conclusion") == "success"
+                                  and isinstance(step.get("name"), str)
+                                  and receipt_re.fullmatch(step["name"])
+                              ):
+                                  receipt_names.append(step["name"])
+              return len(receipt_names) == 1 and receipt_names[0] == want_receipt
 
           def sha_matches(candidate):
               cand = str(candidate or "").strip().lower()
