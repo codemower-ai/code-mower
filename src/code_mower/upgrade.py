@@ -6465,16 +6465,20 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
         rel_dir = cur_dir.relative_to(repo_root).as_posix()
         for d in dirnames:
             if (dp := cur_dir / d).is_symlink():
-                with contextlib.suppress(OSError, ValueError):
+                try:
                     if (rr := dp.resolve().relative_to(resolved_root).as_posix()) == "tools" or rr.startswith("tools/"): scan_ok = False  # noqa: E701
+                except ValueError: pass  # noqa: E701
+                except (OSError, RuntimeError): scan_ok = False  # noqa: E701
         dirnames[:] = sorted(d for d in dirnames if d not in _REPO_CODE_SKIP_DIRS and not d.endswith(".egg-info") and not (cur_dir / d).is_symlink() and not (rel_dir == ".github" and d in {"workflows", "actions"}) and not (rel_dir == ".code-mower" and d in {"standalone", "standalone-venvs"}))
         for fname in sorted(filenames):
             p = cur_dir / fname
             if p.is_symlink():
-                with contextlib.suppress(OSError, ValueError):
+                try:
                     rr = p.resolve().relative_to(resolved_root).as_posix()
                     if rr == "tools": scan_ok = False  # noqa: E701
                     elif rr.startswith("tools/"): _add_ref(rr, p.relative_to(repo_root).as_posix())  # noqa: E701
+                except ValueError: pass  # noqa: E701
+                except (OSError, RuntimeError): scan_ok = False  # noqa: E701
                 continue
             if not p.is_file(): continue  # noqa: E701
             rel_posix = p.relative_to(repo_root).as_posix()
@@ -6555,6 +6559,8 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             _scan_text_refs(scan_b, wf_rel, base_dir=base_dir)
             if base_dir:
                 [_add_ref(c, wf_rel) for bm in BARE_SCRIPT_RE.finditer(scan_b) if (c := _safe_rel(f"{base_dir}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
+            if "tools" in scan_b:
+                [_add_ref(c, wf_rel) for bm in re.finditer(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+\.(?:py|sh))(?![A-Za-z0-9_.-])", scan_b) if (c := _safe_rel(f"tools/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
     return refs, scan_ok
 
 

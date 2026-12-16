@@ -4276,10 +4276,16 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((sym_rc, sym_rep["files_removed"]), (upgrade.EXIT_OK, []))
             self.assertTrue((repo / "tools" / "p2_gate_bridge.py").is_file())
             (repo / "scripts" / "bridge_link.py").unlink()
-            (repo / "scripts" / "run_noncanon").write_text("tools/./p2_gate_bridge.py\n", encoding="utf-8")
-            nc_rep, nc_rc = upgrade.run_upgrade(repo=repo, profile="recommended", apply=True, no_actionlint=True, check_bot_authors=False)
-            self.assertEqual((nc_rc, nc_rep["files_removed"]), (upgrade.EXIT_OK, []))
-            self.assertTrue((repo / "tools" / "p2_gate_bridge.py").is_file())
+            for script_body in ("tools/p2_gate_bridge.py\n", 'DIR=tools\npython3 "$DIR/./p2_gate_bridge.py"\n'):
+                (repo / "scripts" / "run_noncanon").write_text(script_body, encoding="utf-8")
+                nc_rep, nc_rc = upgrade.run_upgrade(repo=repo, profile="recommended", apply=True, no_actionlint=True, check_bot_authors=False)
+                self.assertEqual((nc_rc, nc_rep["files_removed"]), (upgrade.EXIT_OK, []))
+                self.assertTrue((repo / "tools" / "p2_gate_bridge.py").is_file())
+            (repo / "scripts" / "run_noncanon").unlink()
+            (repo / "scripts" / "loop_a").symlink_to("loop_b")
+            (repo / "scripts" / "loop_b").symlink_to("loop_a")
+            loop_rep, loop_rc = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((loop_rc, loop_rep["files_removed"]), (upgrade.EXIT_OK, []))
 
 if __name__ == "__main__":
     unittest.main()
