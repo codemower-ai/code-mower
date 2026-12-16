@@ -208,7 +208,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               HEAD_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha // ""' 2>/dev/null || true)"
             fi
             if [ -n "${HEAD_SHA:-}" ]; then
-              gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+              gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
                 -f state="failure" \
                 -f context="${CODE_MOWER_GATE_CONTEXT}" \
                 -f description="Code Mower runtime package unavailable" >/dev/null

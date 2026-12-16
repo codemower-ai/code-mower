@@ -6428,7 +6428,7 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
         [_add_mod(f"{m.group(1)}.{nm}" if m.group(1) else nm, wf_rel) for m in TOOLS_FROM_IMPORT_RE.finditer(joined) for tok in m.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
         if base_dir is not None: [_add_ref(f"{base_dir}/{m.group(1)}", wf_rel) for rx in (ACTION_PATH_REL_RE, SCRIPT_DIR_TOOL_RE) for m in rx.finditer(joined)]  # noqa: E701
         if "tools" in joined:
-            [_add_ref(c, wf_rel) for bm in re.finditer(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^{}\n]+\})/(?:\./)*([A-Za-z0-9_.-]+\.(?:py|sh))(?![A-Za-z0-9_.-])", joined) if (c := _safe_rel(f"tools/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
+            [_add_ref(c, wf_rel) for bm in re.finditer(r"""\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^{}\n]+\})['"]?/(?:\./)*([A-Za-z0-9_.-]+\.(?:py|sh))(?![A-Za-z0-9_.-])""", joined) if (c := _safe_rel(f"tools/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
         if wd_dirs := ({m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(joined)} | {m.group(1).rstrip("/") for ln in joined.splitlines() if "PYTHONPATH" in ln for m in re.finditer(r"(?<![A-Za-z0-9_.-])(tools(?:/[A-Za-z0-9_.-]+)*)", ln)}):
             repo_exposes_tools = True
             wd_pfxs = {"" if wd == "tools" else wd[6:].replace("/", ".") for wd in wd_dirs}
@@ -6487,9 +6487,12 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             if rel_posix in managed_tool_paths: continue  # noqa: E701
             is_build = fname in _REPO_CODE_FILENAMES or fname.startswith("Dockerfile.")
             if not (is_build or p.suffix in _REPO_CODE_SUFFIXES) and p.suffix.lower() in _REPO_NON_CODE_SUFFIXES: continue  # noqa: E701
-            try: raw_b = p.read_bytes()  # noqa: E701
+            try:
+                with p.open("rb") as fh:
+                    head_b = fh.read(8192)
+                    if b"\x00" in head_b: continue  # noqa: E701
+                    raw_b = head_b + fh.read()
             except OSError: scan_ok = False; continue  # noqa: E701, E702
-            if b"\x00" in raw_b[:8192]: continue  # noqa: E701
             raw_t = raw_b.decode("utf-8", errors="replace")
             if "tools" in raw_t and (_TOOLS_PYTHONPATH_RE.search(raw_t) or any(m in raw_t for m in ("PYTHONPATH", "pythonpath", "sys.path"))): repo_exposes_tools = True  # noqa: E701
             if not is_build and not (rel_dir in {".", "scripts", "tools"} or rel_dir.startswith(("scripts/", "tools/"))) and not any(tok in raw_t for tok in scan_tokens): continue  # noqa: E701
