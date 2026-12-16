@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
@@ -12,15 +12,23 @@ from typing import Any
 import yaml
 
 if __package__ in {None, "", "tools"}:
+    import sys
     import audit_limits, config as cm_config, policy_profiles, vendor_families  # type: ignore  # noqa: E401
     from yaml_subset import ConfigError  # type: ignore
+
+    # auto_approve uses package-relative imports, even when policy_spec runs standalone.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    try:
+        from code_mower import auto_approve as cm_auto_approve
+    finally:
+        sys.path.pop(0)
 else:
-    from . import audit_limits, config as cm_config, policy_profiles, vendor_families
+    from . import audit_limits, auto_approve as cm_auto_approve, config as cm_config, policy_profiles, vendor_families
     from .yaml_subset import ConfigError
 
 POLICY_SPEC_PATH, POLICY_SPEC_VERSION, REGULATED_BASELINE_PROTECTED_PATHS = ".code-mower/policy.yml", 2, ("migrations/", "auth/", "security/")
 POLICY_SPEC_SCHEMA, TRANSLATE_PREVIEW_SCHEMA = "code_mower.policySpec.v2", "code_mower.policyTranslatePreview.v1"
-ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "preset", "blocking", "lanes", "gate_publisher", "protected_paths", "budgets"})
+ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "preset", "blocking", "lanes", "gate_publisher", "protected_paths", "budgets", "auto_approve"})
 ALLOWED_BLOCKING_KEYS, ALLOWED_BUDGET_KEYS = frozenset({"severities", "p2_round_limit"}), frozenset({"max_diff_bytes", "max_pr_lines", "max_budget_usd"})
 ALLOWED_POLICY_GATE_PUBLISHERS, DEFAULT_POLICY_GATE_PUBLISHER = frozenset({"cloud_app", "github_actions"}), "cloud_app"
 DEFAULT_POLICY_LANES, DEFAULT_MAX_PR_LINES = ("codex", "claude"), 600
@@ -42,9 +50,31 @@ class PolicySpec:
     version: int; preset: str; blocking_severities: tuple[str, ...]; p2_round_limit: int | None  # noqa: E702
     lanes: tuple[str, ...]; gate_publisher: str; protected_paths: tuple[str, ...]  # noqa: E702
     max_diff_bytes: int; max_pr_lines: int; max_budget_usd: str = ""  # noqa: E702
+    auto_approve: cm_auto_approve.AutoApprovePolicy = field(default_factory=cm_auto_approve.AutoApprovePolicy)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.auto_approve, cm_auto_approve.AutoApprovePolicy):
+            raise PolicySpecError("auto_approve must be an AutoApprovePolicy")
+        try:
+            normalized = cm_auto_approve.parse_auto_approve_policy(
+                self.auto_approve.to_dict(), protected_paths=self.protected_paths
+            )
+        except ValueError as exc:
+            raise PolicySpecError(str(exc)) from None
+        object.__setattr__(self, "auto_approve", normalized)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"version": self.version, "preset": self.preset, "blocking": {"severities": list(self.blocking_severities), "p2_round_limit": self.p2_round_limit}, "lanes": list(self.lanes), "gate_publisher": self.gate_publisher, "protected_paths": list(self.protected_paths), "budgets": {"max_diff_bytes": self.max_diff_bytes, "max_pr_lines": self.max_pr_lines, **({"max_budget_usd": self.max_budget_usd} if self.max_budget_usd else {})}}
+        return {
+            "version": self.version, "preset": self.preset,
+            "blocking": {"severities": list(self.blocking_severities), "p2_round_limit": self.p2_round_limit},
+            "lanes": list(self.lanes), "gate_publisher": self.gate_publisher,
+            "protected_paths": list(self.protected_paths),
+            "budgets": {
+                "max_diff_bytes": self.max_diff_bytes, "max_pr_lines": self.max_pr_lines,
+                **({"max_budget_usd": self.max_budget_usd} if self.max_budget_usd else {}),
+            },
+            "auto_approve": self.auto_approve.to_dict(),
+        }
 
 
 def _baseline_protected_paths(preset: str) -> tuple[str, ...]:
@@ -169,11 +199,21 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         if not isinstance(gate_pub := raw.get("gate_publisher", DEFAULT_POLICY_GATE_PUBLISHER), str) or gate_pub not in ALLOWED_POLICY_GATE_PUBLISHERS:
             raise PolicySpecError(f"gate_publisher must be one of {', '.join(sorted(ALLOWED_POLICY_GATE_PUBLISHERS))}")
         extra_prot = tuple(_validate_policy_path(p) for p in cm_config.parse_protected_paths(raw["protected_paths"], field_name="protected_paths")) if "protected_paths" in raw else ()
+        effective_protected_paths = _dedupe_ci((*_baseline_protected_paths(profile.name), *extra_prot))
+        raw_auto_approve = raw.get("auto_approve")
+        if "auto_approve" in raw and not isinstance(raw_auto_approve, Mapping):
+            raise PolicySpecError("auto_approve must be a mapping")
+        auto_approve = cm_auto_approve.parse_auto_approve_policy(
+            raw_auto_approve, protected_paths=effective_protected_paths
+        )
         if "budgets" in raw and raw["budgets"] is None: raise PolicySpecError("budgets must be a mapping")  # noqa: E701
         max_diff, max_lines, max_budget = _parse_budgets(raw.get("budgets"))
     except PolicySpecError: raise  # noqa: E701
     except ValueError as exc: raise PolicySpecError(str(exc)) from None  # noqa: E701
-    return PolicySpec(POLICY_SPEC_VERSION, profile.name, severities, p2_limit, lanes, gate_pub, _dedupe_ci((*_baseline_protected_paths(profile.name), *extra_prot)), max_diff, max_lines, max_budget)
+    return PolicySpec(
+        POLICY_SPEC_VERSION, profile.name, severities, p2_limit, lanes, gate_pub,
+        effective_protected_paths, max_diff, max_lines, max_budget, auto_approve=auto_approve,
+    )
 
 
 def load_policy_spec_text(text: str) -> PolicySpec:
@@ -189,7 +229,25 @@ def load_policy_spec(path: Path) -> PolicySpec:
 def compile_policy_spec_to_config(spec_or_mapping: PolicySpec | Mapping[str, Any]) -> dict[str, Any]:
     """Expand a validated Policy Spec v2 into a canonical v1-compatible config mapping."""
     spec = spec_or_mapping if isinstance(spec_or_mapping, PolicySpec) else parse_policy_spec(spec_or_mapping)
-    return {"version": 1, "project": {"name": "code-mower-policy", "state_dir": "~/.cache/code-mower"}, "repositories": [], "audit": {"policy_profile": spec.preset, "blocker_severities": list(spec.blocking_severities), "p2_round_limit": spec.p2_round_limit, "p2_limit_require_owner": spec.preset == "regulated", "protected_paths": list(spec.protected_paths), "max_diff_bytes": spec.max_diff_bytes, "max_diff_hard_limit_bytes": max(audit_limits.DEFAULT_MAX_DIFF_HARD_LIMIT_BYTES, spec.max_diff_bytes), "max_pr_lines": spec.max_pr_lines, **({"budget_usd": spec.max_budget_usd} if spec.max_budget_usd else {})}, "gate": {"publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"}, "merge_authority_excludes_author": True, "lanes": {lane: {"type": "audit", "driver": "local_cli", "provider": lane, "merge_authority": True, "labels": {"needs": f"needs-{lane}-audit", "done": f"{lane}-audit-done", "blocked": f"{lane}-audit-blocked"}} for lane in spec.lanes}}
+    return {
+        "version": 1, "project": {"name": "code-mower-policy", "state_dir": "~/.cache/code-mower"}, "repositories": [],
+        "audit": {
+            "policy_profile": spec.preset, "blocker_severities": list(spec.blocking_severities),
+            "p2_round_limit": spec.p2_round_limit, "p2_limit_require_owner": spec.preset == "regulated",
+            "protected_paths": list(spec.protected_paths), "max_diff_bytes": spec.max_diff_bytes,
+            "max_diff_hard_limit_bytes": max(audit_limits.DEFAULT_MAX_DIFF_HARD_LIMIT_BYTES, spec.max_diff_bytes),
+            "max_pr_lines": spec.max_pr_lines, **({"budget_usd": spec.max_budget_usd} if spec.max_budget_usd else {}),
+        },
+        "auto_approve": spec.auto_approve.to_dict(),
+        "gate": {"publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"},
+        "merge_authority_excludes_author": True,
+        "lanes": {
+            lane: {
+                "type": "audit", "driver": "local_cli", "provider": lane, "merge_authority": True,
+                "labels": {"needs": f"needs-{lane}-audit", "done": f"{lane}-audit-done", "blocked": f"{lane}-audit-blocked"},
+            } for lane in spec.lanes
+        },
+    }
 
 
 def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]) -> dict[str, Any]:
@@ -199,11 +257,20 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
 
 
 def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None, p2_round_limit: int | None = cm_config.DEFAULT_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER, protected_paths: Sequence[str] = (), max_diff_bytes: int = audit_limits.DEFAULT_MAX_DIFF_BYTES, max_pr_lines: int = DEFAULT_MAX_PR_LINES, max_budget_usd: str = "") -> str:
-    """Render a concise (~15-25 line) validated `.code-mower/policy.yml`."""
+    """Render a validated `.code-mower/policy.yml` in at most 18 lines."""
     spec = parse_policy_spec({"version": POLICY_SPEC_VERSION, "preset": preset, "lanes": list(lanes), "gate_publisher": gate_publisher, "protected_paths": list(protected_paths), "blocking": {"p2_round_limit": p2_round_limit, **({"severities": list(severities)} if severities is not None else {})}, "budgets": {"max_diff_bytes": max_diff_bytes, "max_pr_lines": max_pr_lines, **({"max_budget_usd": max_budget_usd} if max_budget_usd else {})}})
     base_cf = {p.casefold() for p in _baseline_protected_paths(spec.preset)}
-    custom = [p for p in spec.protected_paths if p.casefold() not in base_cf]
-    return "\n".join([f"version: {spec.version}", f"preset: {spec.preset}", "blocking:", f"  severities: [{', '.join(spec.blocking_severities)}]", f"  p2_round_limit: {'null' if spec.p2_round_limit is None else spec.p2_round_limit}", f"lanes: [{', '.join(spec.lanes)}]", f"gate_publisher: {spec.gate_publisher}", *(["protected_paths:", *(f'  - "{p}"' for p in custom)] if custom else ["protected_paths: []"]), "budgets:", f"  max_diff_bytes: {spec.max_diff_bytes}", f"  max_pr_lines: {spec.max_pr_lines}", *([f'  max_budget_usd: "{spec.max_budget_usd}"'] if spec.max_budget_usd else [])]) + "\n"
+    custom = ", ".join(f'"{p}"' for p in spec.protected_paths if p.casefold() not in base_cf)
+    return "\n".join([
+        f"version: {spec.version}", f"preset: {spec.preset}", "blocking:",
+        f"  severities: [{', '.join(spec.blocking_severities)}]",
+        f"  p2_round_limit: {'null' if spec.p2_round_limit is None else spec.p2_round_limit}",
+        f"lanes: [{', '.join(spec.lanes)}]", f"gate_publisher: {spec.gate_publisher}",
+        f"protected_paths: [{custom}]", "budgets:",
+        f"  max_diff_bytes: {spec.max_diff_bytes}", f"  max_pr_lines: {spec.max_pr_lines}",
+        *([f'  max_budget_usd: "{spec.max_budget_usd}"'] if spec.max_budget_usd else []),
+        "auto_approve:", "  enabled: false",
+    ]) + "\n"
 
 
 def _normalize_gov_pattern(raw_pattern: str, *, allow_unanchored: bool) -> tuple[str | None, str]:
