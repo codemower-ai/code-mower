@@ -322,6 +322,12 @@ def check_github_setup(
                 repo_root=target_repo_root,
             )
         )
+        cost_publisher = gate_publisher
+        if cost_publisher not in code_mower_config.ALLOWED_GATE_PUBLISHERS:
+            try:
+                cost_publisher = code_mower_config.gate_publisher_from_config(config)
+            except ValueError:
+                cost_publisher = None
         checks.extend(
             [
                 check_repo_permissions(slug=slug, repo_payload=metadata.payload),
@@ -351,6 +357,8 @@ def check_github_setup(
                     private=metadata.is_private,
                     http_timeout=http_timeout,
                     sample_limit=actions_cost_sample,
+                    repo_root=target_repo_root,
+                    gate_publisher=cost_publisher,
                 ),
                 branch_protection_check,
                 check_recent_pr_diff_median(

@@ -91,6 +91,31 @@ def _default_code_mower_bin() -> str:
     return DEFAULT_CODE_MOWER_BIN
 
 
+def _verify_local_smoke_report(stdout_path: Path) -> dict[str, Any]:
+    try:
+        payload = json.loads(stdout_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Cannot read local smoke JSON from {stdout_path}: {exc}") from exc
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        raise RuntimeError("Local smoke report must be an object with ok=true")
+    transition = payload.get("transition")
+    if transition != "red -> fixed -> green":
+        raise RuntimeError("Expected local smoke transition red -> fixed -> green")
+    steps = payload.get("steps")
+    if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+        raise RuntimeError("Local smoke steps must be a list of objects")
+    phases = [s.get("step") for s in steps]
+    if phases != ["red", "fixed", "green"]:
+        raise RuntimeError("Expected local smoke steps red, fixed, green in order")
+    for step in steps:
+        if step.get("ok") is not True:
+            raise RuntimeError(f"Local smoke step {step['step']} did not report ok=true")
+    cleanup = payload.get("cleanup")
+    if not isinstance(cleanup, dict) or cleanup.get("temp_dir_removed") is not True:
+        raise RuntimeError("Local smoke cleanup did not confirm temp_dir_removed=true")
+    return {"ok": True, "transition": transition, "phases": phases, "temp_dir_removed": True}
+
+
 def run_smoke(*, code_mower_bin: Path, work_dir: Path) -> dict[str, Any]:
     if not code_mower_bin.is_file():
         raise RuntimeError(f"code-mower executable not found: {code_mower_bin}")
@@ -147,6 +172,14 @@ def run_smoke(*, code_mower_bin: Path, work_dir: Path) -> dict[str, Any]:
     steps.append(
         _run([cm, "doctor", "--easy", "--json"], cwd=toy_repo, env=env, stdout_path=outputs / "doctor.json")
     )
+    rehearsal_path = outputs / "smoke-rehearsal.json"
+    steps.append(
+        _run(
+            [cm, "smoke", "--mode", "local", "--runner", "deterministic", "--json"],
+            cwd=toy_repo, env=env, stdout_path=rehearsal_path,
+        )
+    )
+    rehearsal = _verify_local_smoke_report(rehearsal_path)
     steps.append(
         _run(
             [cm, "next-steps", "--profile", "recommended", "--json"],
@@ -306,6 +339,7 @@ def run_smoke(*, code_mower_bin: Path, work_dir: Path) -> dict[str, Any]:
         "work_dir": str(work_dir),
         "toy_repo": str(toy_repo),
         "outputs_dir": str(outputs),
+        "smoke_rehearsal": rehearsal,
         "steps": steps,
     }
     _write_json(outputs / "smoke-summary.json", summary)
