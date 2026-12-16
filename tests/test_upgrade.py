@@ -4237,10 +4237,10 @@ class UpgradeTests(unittest.TestCase):
                 ("scripts/run_noncanon", "tools/p2_gate_bridge.py\n"),
                 ("scripts/run_noncanon", 'DIR=tools\npython3 "$DIR/./p2_gate_bridge.py"\n'),
                 ("Makefile", "include common.mk\ncheck:\n\tpython3 $(TOOLS_DIR)/p2_gate_bridge.py\n"),
-                ("Makefile", "include common.mk\ncheck:\n\tPYTHONPATH=$(TOOLS_DIR) $(PYTHON) -m p2_gate_bridge\n"),
+                ("Makefile", "include common.mk\ncheck:\n\tPYTHONPATH=$(TOOLS_DIR) $(PYTHON) -mp2_gate_bridge\n"),
                 (".github/actions/direct/helper.sh", "#!/usr/bin/env bash\npython3 - <<'PY'\nimport sys\nsys.path.insert(\n    0,\n    \"tools\",\n)\nimport p2_gate_bridge\nPY\n"),
                 (".github/workflows/helper.sh", "#!/usr/bin/env bash\npython3 -c 'from tools import p2_cap\nfrom tools import p2_gate_bridge'\n"),
-                ("scripts/sub_mod.py", 'import subprocess\nsubprocess.run("python3 -m p2_gate_bridge", shell=True, cwd="tools")\n'),
+                ("scripts/sub_mod.py", 'import subprocess\nsubprocess.run("python3 -m p2_gate_bridge", shell=True, cwd="tools/")\n'),
             ):
                 sp = repo / rel_script; sp.parent.mkdir(parents=True, exist_ok=True); sp.write_text(script_body, encoding="utf-8")  # noqa: E702
                 self.assertTrue(_up(apply=True)[0]["files_removed"] == [] and (repo / "tools" / "p2_gate_bridge.py").is_file(), msg=rel_script)

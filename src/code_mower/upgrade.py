@@ -6438,7 +6438,7 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             repo_exposes_tools = True
             wd_pfxs = {"" if wd == "tools" else wd[6:].replace("/", ".") for wd in explicit_wd}
             [_add_ref(f"{wd}/{bm.group(1)}", wf_rel) for wd in explicit_wd for bm in BARE_SCRIPT_RE.finditer(joined) if (c := _safe_rel(f"{wd}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
-            [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs for mm in re.finditer(r"""(?:\s+-m\s+|\bimport_module\(\s*)['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", joined)]
+            [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs for mm in re.finditer(r"""(?:\s+-m\s*|\bimport_module\(\s*)['"]?([A-Za-z_][A-Za-z0-9_.]*)['"]?""", joined)]
             [_add_mod(f"{p}.{nm}" if p else nm, wf_rel) for p in wd_pfxs for mm in re.finditer(r"""(?:^|[;:'"\n])[ \t]*import[ \t]+([A-Za-z0-9_., \t]+)""", joined) for tok in mm.group(1).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", nm)]
             for mm in re.finditer(r"\bfrom\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+(?:\(([^)]+)\)|([A-Za-z0-9_, \t]+))", joined):
                 [_add_mod(f"{p}.{mm.group(1)}" if p else mm.group(1), wf_rel) for p in wd_pfxs]
@@ -6563,13 +6563,13 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             if tools_aliases:
                 [_add_mod(node.attr, wf_rel) for node in ast.walk(tree) if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in tools_aliases]
             str_consts = {v.strip() for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str) and (v := node.value.strip())}
-            has_tools_str = any(s == "tools" or s.endswith("/tools") for s in str_consts)
+            has_tools_str = any((ns := posixpath.normpath(s.replace("\\", "/"))) == "tools" or ns.endswith("/tools") for s in str_consts)
             if has_tools_str or ((allow_bare_tools or repo_tools_vars) and any(re.search(r"(?:^|\s)-m(?:\s|\w|$)", s) for s in str_consts)):
                 [_add_mod(m_s, wf_rel) for s in str_consts for m_s in re.findall(r"(?:-m)?([A-Za-z_][A-Za-z0-9_.]*)", s)]
             if has_tools_str:
                 [_add_ref(c, wf_rel) for s in str_consts for tok in re.findall(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|sh)", s) for base_t in ("tools", *(f"tools/{d}" for d in str_consts if re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", d) and (repo_root / "tools" / d).is_dir())) if (c := _safe_rel(f"{base_t}/{tok}")) and ((repo_root / c).is_file() or (repo_root / c).is_symlink())]
         if not file_rel.endswith((".py", ".pyi")):
-            scan_b = body.split('if [ ! -f "${script_dir}/code_mower_bootstrap.py" ]', 1)[0] if (file_rel == "tools/code_mower" and not has_bootstrap) else body
+            scan_b = body.split('if [ ! -f "${script_dir}/code_mower_bootstrap.py" ]', 1)[0] if (file_rel == "tools/code_mower" and file_rel in managed_tool_paths and not has_bootstrap) else body
             _scan_text_refs(scan_b, wf_rel, base_dir=base_dir)
             if base_dir:
                 [_add_ref(c, wf_rel) for bm in BARE_SCRIPT_RE.finditer(scan_b) if (c := _safe_rel(f"{base_dir}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
