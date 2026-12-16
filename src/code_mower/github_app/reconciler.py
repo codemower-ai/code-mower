@@ -2330,37 +2330,15 @@ class Reconciler:
 
             return fresh_tuple, False, etag
 
-    def _collect_live_shared_head_peer_verdicts(
+    def _discover_shared_head_peer_nums(
         self,
         slug: str,
         primary_pr_number: int,
-        head_sha: str,
+        target_sha: str,
         *,
-        out_peer_snapshots: dict[int, tuple[Mapping[str, Any], int]] | None = None,
         primary_base_ref: str = "",
-    ) -> tuple[list[GateVerdict], list[str]]:
-        """Resolve ALL live open peer PRs sharing ``head_sha`` and evaluate each freshly.
-
-        Uses ``GET /repos/{owner}/{repo}/commits/{head_sha}/pulls`` (O(1) live-fresh
-        lookup requiring only ``pull_requests: read``) for normal unmerged feature
-        commits. If GitHub returns any merged/closed PR or omits ``primary_pr_number``
-        (which GitHub's ``/commits/{sha}/pulls`` endpoint does for commits already on
-        the default branch), falls back to the authoritative open-PR inventory via
-        ``_fetch_authoritative_open_pulls()`` so open PRs targeting release or
-        maintenance branches are never omitted. Every discovered peer PR is fetched
-        and revalidated live via ``get_pull_request``. Returns
-        ``(peer_verdicts, incomplete_reasons)`` where any non-empty
-        ``incomplete_reasons`` signals callers MUST withhold ``success`` (fail closed).
-        """
-
-        target_sha = head_sha.lower()
-        try:
-            associated_pulls = self._client.list_pulls_for_commit(slug, target_sha)
-        except _FATAL_AUTH_ERRORS:
-            raise
-        except (GitHubAPIError, GitHubAppAuthError) as exc:
-            return [], [f"peer_discovery: {_transient_error_label(exc)}"]
-
+    ) -> tuple[set[int], dict[int, str], set[int]]:
+        associated_pulls = self._client.list_pulls_for_commit(slug, target_sha)
         peer_nums_set: set[int] = set()
         discovered_peer_bases: dict[int, str] = {}
         discovered_peer_drifted: set[int] = set()
@@ -2401,15 +2379,10 @@ class Reconciler:
                         peer_nums_set.add(pr_num)
 
         if has_non_open_or_merged or not primary_seen_open:
-            try:
-                live_pulls, _, _ = self._fetch_authoritative_open_pulls(
-                    slug,
-                    include_pr_number=primary_pr_number,
-                )
-            except _FATAL_AUTH_ERRORS:
-                raise
-            except (GitHubAPIError, GitHubAppAuthError) as exc:
-                return [], [f"peer_discovery: {_transient_error_label(exc)}"]
+            live_pulls, _, _ = self._fetch_authoritative_open_pulls(
+                slug,
+                include_pr_number=primary_pr_number,
+            )
             for pr in live_pulls:
                 pr_num = pr.get("number")
                 if type(pr_num) is not int or pr_num <= 0:
@@ -2427,6 +2400,43 @@ class Reconciler:
                             if (prev_pb := discovered_peer_bases.get(pr_num)) and prev_pb != pb:
                                 discovered_peer_drifted.add(pr_num)
                             discovered_peer_bases[pr_num] = pb
+        return peer_nums_set, discovered_peer_bases, discovered_peer_drifted
+
+    def _collect_live_shared_head_peer_verdicts(
+        self,
+        slug: str,
+        primary_pr_number: int,
+        head_sha: str,
+        *,
+        out_peer_snapshots: dict[int, tuple[Mapping[str, Any], int]] | None = None,
+        primary_base_ref: str = "",
+    ) -> tuple[list[GateVerdict], list[str]]:
+        """Resolve ALL live open peer PRs sharing ``head_sha`` and evaluate each freshly.
+
+        Uses ``GET /repos/{owner}/{repo}/commits/{head_sha}/pulls`` (O(1) live-fresh
+        lookup requiring only ``pull_requests: read``) for normal unmerged feature
+        commits. If GitHub returns any merged/closed PR or omits ``primary_pr_number``
+        (which GitHub's ``/commits/{sha}/pulls`` endpoint does for commits already on
+        the default branch), falls back to the authoritative open-PR inventory via
+        ``_fetch_authoritative_open_pulls()`` so open PRs targeting release or
+        maintenance branches are never omitted. Every discovered peer PR is fetched
+        and revalidated live via ``get_pull_request``. Returns
+        ``(peer_verdicts, incomplete_reasons)`` where any non-empty
+        ``incomplete_reasons`` signals callers MUST withhold ``success`` (fail closed).
+        """
+
+        target_sha = head_sha.lower()
+        try:
+            peer_nums_set, discovered_peer_bases, discovered_peer_drifted = self._discover_shared_head_peer_nums(
+                slug,
+                primary_pr_number,
+                target_sha,
+                primary_base_ref=primary_base_ref,
+            )
+        except _FATAL_AUTH_ERRORS:
+            raise
+        except (GitHubAPIError, GitHubAppAuthError) as exc:
+            return [], [f"peer_discovery: {_transient_error_label(exc)}"]
 
         peer_verdicts: list[GateVerdict] = []
         incomplete_peers: list[str] = []
@@ -3789,6 +3799,27 @@ class Reconciler:
                         if type(confirmed_repo.get("id")) is int and confirmed_repo.get("id") > 0
                         else fresh_repo_id
                     )
+                    def _invalidate_before_drift_return(ops_plan: PrOpsPlan | None = None) -> PrReconcileResult | None:
+                        if not (self._client.profile.allows_pr_ops and repo_mode == "active" and publish_context == GATE_STATUS_CONTEXT):
+                            return None
+                        if self._client.token_provider.is_halted or not snapshot.head_sha:
+                            return None
+                        try:
+                            self._client.publish_commit_status_idempotent(
+                                slug,
+                                snapshot.head_sha,
+                                state="pending",
+                                description=f"Withheld gate status for {snapshot.head_sha[:7]}: PR drifted during gate publication."[:140],
+                                context=publish_context or GATE_STATUS_CONTEXT,
+                            )
+                        except _FATAL_AUTH_ERRORS:
+                            raise
+                        except (GitHubAPIError, GitHubAppAuthError) as exc:
+                            err_label = _transient_error_label(exc)
+                            withheld_inv = GateVerdict(repo=slug, pr_number=pr_number, head_sha=snapshot.head_sha, state="pending", context=publish_context or GATE_STATUS_CONTEXT, description=f"Withheld gate status for {snapshot.head_sha[:7]}: drift invalidation failed ({err_label})"[:140], reasons=("primary_evaluation_incomplete",))
+                            return PrReconcileResult(repo=slug, pr_number=pr_number, head_sha=snapshot.head_sha, source=source, profile=self._client.profile.name, status="error", verdict=withheld_inv, stale_expected_head=is_stale_expected, error=err_label, pr_ops_plan=ops_plan)
+                        return None
+
                     if confirmed_head and confirmed_head != snapshot.head_sha:
                         return _HeadMoved(
                             head_sha=confirmed_head,
@@ -3800,6 +3831,8 @@ class Reconciler:
                             if cb := self._pr_base_ref(confirmed_pr):
                                 self._record_observed_base_drift(pr_key_t, self._pr_base_ref(fresh_pr), cb)
                                 last_observed_base[0] = cb
+                        if (inv_err := _invalidate_before_drift_return()) is not None:
+                            return inv_err
                         return _HeadMoved(
                             head_sha=confirmed_head or snapshot.head_sha,
                             repo_id=confirmed_repo_id,
@@ -3842,6 +3875,8 @@ class Reconciler:
                                     last_observed_base[0] = pb
                             if pr_ops_plan is not None and pr_ops_plan.status == "skipped" and "live PR state" in pr_ops_plan.reason:
                                 _requeue_consumed_t()
+                                if (inv_err := _invalidate_before_drift_return(pr_ops_plan)) is not None:
+                                    return inv_err
                                 return _HeadMoved(head_sha=confirmed_head or snapshot.head_sha, repo_id=confirmed_repo_id, reason="pr_metadata_drifted")
                             if post_pr is None or str(post_pr.get("state") or "").lower() != "open":
                                 self._forget_open_pr(slug, pr_number)
@@ -3850,18 +3885,26 @@ class Reconciler:
                             post_head = str((post_pr.get("head") or {}).get("sha") or "").lower()
                             if (post_head and post_head != snapshot.head_sha) or _pr_metadata_fingerprint(post_pr) != _pr_metadata_fingerprint(expected_post_pr):
                                 _requeue_consumed_t()
+                                if (inv_err := _invalidate_before_drift_return(pr_ops_plan)) is not None:
+                                    return inv_err
                                 return _HeadMoved(head_sha=post_head or snapshot.head_sha, repo_id=confirmed_repo_id, reason="head_moving" if (post_head and post_head != snapshot.head_sha) else "pr_metadata_drifted")
                             if pr_ops_plan is not None and pr_ops_plan.status == "ok":
+                                pending_mid_ops = False
                                 with self._checkpoint_lock:
                                     if pr_key_t in self._pending_pr_ops_transitions:
-                                        return _HeadMoved(head_sha=snapshot.head_sha, repo_id=confirmed_repo_id, reason="pr_metadata_drifted")
-                                    self._pr_ops_last_heads[pr_key_t] = snapshot.head_sha; self._pr_ops_last_heads.move_to_end(pr_key_t)  # noqa: E702
-                                    if snapshot.base_ref:
-                                        self._pr_ops_last_bases[pr_key_t] = snapshot.base_ref; self._pr_ops_last_bases.move_to_end(pr_key_t)  # noqa: E702
-                                    for cache in (self._pr_ops_last_heads, self._pr_ops_last_bases):
-                                        while len(cache) > self._max_checkpoint_pr_entries:
-                                            cache.popitem(last=False)
-                                    self._persist_pr_ops_checkpoint_locked()
+                                        pending_mid_ops = True
+                                    else:
+                                        self._pr_ops_last_heads[pr_key_t] = snapshot.head_sha; self._pr_ops_last_heads.move_to_end(pr_key_t)  # noqa: E702
+                                        if snapshot.base_ref:
+                                            self._pr_ops_last_bases[pr_key_t] = snapshot.base_ref; self._pr_ops_last_bases.move_to_end(pr_key_t)  # noqa: E702
+                                        for cache in (self._pr_ops_last_heads, self._pr_ops_last_bases):
+                                            while len(cache) > self._max_checkpoint_pr_entries:
+                                                cache.popitem(last=False)
+                                        self._persist_pr_ops_checkpoint_locked()
+                                if pending_mid_ops:
+                                    if (inv_err := _invalidate_before_drift_return(pr_ops_plan)) is not None:
+                                        return inv_err
+                                    return _HeadMoved(head_sha=snapshot.head_sha, repo_id=confirmed_repo_id, reason="pr_metadata_drifted")
                             if updated_snap is not None:
                                 snapshot = updated_snap
                     elif self._client.profile.allows_pr_ops and repo_mode == "active":
@@ -3978,12 +4021,45 @@ class Reconciler:
                             pre_post_outcome[0] = ("drift", snapshot.head_sha, "pr_metadata_drifted")
                             return False
                         try:
+                            live_peer_nums, disc_bases, disc_drifted = self._discover_shared_head_peer_nums(
+                                slug,
+                                pr_number,
+                                snapshot.head_sha,
+                                primary_base_ref=snapshot.base_ref,
+                            )
+                            new_peer_found = False
+                            for extra_num in sorted(live_peer_nums - set(peer_snapshots_checked)):
+                                extra_pr = self._client.get_pull_request(slug, extra_num)
+                                if extra_pr is None:
+                                    new_peer_found = True
+                                    continue
+                                if str(extra_pr.get("state") or "").lower() != "open":
+                                    self._forget_open_pr(slug, extra_num)
+                                    continue
+                                extra_head = str((extra_pr.get("head") or {}).get("sha") or "").lower()
+                                if not extra_head or extra_head == snapshot.head_sha:
+                                    new_peer_found = True
+                                    if (db := disc_bases.get(extra_num, "")) and (eb := self._pr_base_ref(extra_pr)) and db != eb:
+                                        self._record_observed_base_drift(f"{slug}#{extra_num}", db, eb)
+                                    if extra_num in disc_drifted:
+                                        with self._checkpoint_lock:
+                                            self._merge_pr_ops_transition_locked(f"{slug}#{extra_num}", event_action="edited", previous_head_sha=None, previous_base_ref=None, base_ref_changed=True, label_name=None)
                             final_peers: dict[int, Mapping[str, Any] | None] = {}
                             for pnum, (ppr, _pseq) in peer_snapshots_checked.items():
+                                pk = f"{slug}#{pnum}"
+                                ppr_base = self._pr_base_ref(ppr)
+                                if db := disc_bases.get(pnum, ""):
+                                    self._record_observed_base_drift(pk, ppr_base, db)
+                                if pnum in disc_drifted:
+                                    with self._checkpoint_lock:
+                                        self._merge_pr_ops_transition_locked(pk, event_action="edited", previous_head_sha=None, previous_base_ref=None, base_ref_changed=True, label_name=None)
                                 fp = self._client.get_pull_request(slug, pnum)
                                 final_peers[pnum] = fp
                                 if fp is not None and str(fp.get("state") or "").lower() == "open":
-                                    self._record_observed_base_drift(f"{slug}#{pnum}", self._pr_base_ref(ppr), self._pr_base_ref(fp))
+                                    fp_base = self._pr_base_ref(fp)
+                                    self._record_observed_base_drift(pk, ppr_base, fp_base)
+                                    if db:
+                                        self._record_observed_base_drift(pk, db, fp_base)
                             final_pr = self._client.get_pull_request(slug, pr_number)
                             if final_pr is not None and str(final_pr.get("state") or "").lower() == "open":
                                 if fb := self._pr_base_ref(final_pr):
@@ -4001,6 +4077,9 @@ class Reconciler:
                         if (final_head and final_head != snapshot.head_sha) or _pr_metadata_fingerprint(final_pr) != _pr_metadata_fingerprint(expected_post_pr):
                             pre_post_outcome[0] = ("drift", final_head or snapshot.head_sha, "head_moving" if (final_head and final_head != snapshot.head_sha) else "pr_metadata_drifted")
                             return False
+                        if new_peer_found:
+                            pre_post_outcome[0] = ("drift", snapshot.head_sha, "pr_metadata_drifted")
+                            return False
                         for pnum, (ppr, _pseq) in peer_snapshots_checked.items():
                             fp = final_peers.get(pnum)
                             if fp is None or str(fp.get("state") or "").lower() != "open" or _pr_metadata_fingerprint(fp) != _pr_metadata_fingerprint(ppr):
@@ -4011,27 +4090,8 @@ class Reconciler:
                             return False
                         return True
 
-                    def _invalidate_before_drift_return() -> PrReconcileResult | None:
-                        if self._client.token_provider.is_halted or not snapshot.head_sha:
-                            return None
-                        try:
-                            self._client.publish_commit_status_idempotent(
-                                slug,
-                                snapshot.head_sha,
-                                state="pending",
-                                description=f"Withheld gate status for {snapshot.head_sha[:7]}: PR drifted during gate publication."[:140],
-                                context=publish_context or GATE_STATUS_CONTEXT,
-                            )
-                        except _FATAL_AUTH_ERRORS:
-                            raise
-                        except (GitHubAPIError, GitHubAppAuthError) as exc:
-                            err_label = _transient_error_label(exc)
-                            withheld_inv = GateVerdict(repo=slug, pr_number=pr_number, head_sha=snapshot.head_sha, state="pending", context=publish_context or GATE_STATUS_CONTEXT, description=f"Withheld gate status for {snapshot.head_sha[:7]}: drift invalidation failed ({err_label})"[:140], reasons=("primary_evaluation_incomplete",))
-                            return PrReconcileResult(repo=slug, pr_number=pr_number, head_sha=snapshot.head_sha, source=source, profile=self._client.profile.name, status="error", verdict=withheld_inv, stale_expected_head=is_stale_expected, error=err_label, pr_ops_plan=pr_ops_plan)
-                        return None
-
                     if pr_ops_active_pass and _has_pending_transition(effective_verdict.state == "success"):
-                        if (inv_err := _invalidate_before_drift_return()) is not None:
+                        if (inv_err := _invalidate_before_drift_return(pr_ops_plan)) is not None:
                             return inv_err
                         return _HeadMoved(head_sha=snapshot.head_sha, repo_id=confirmed_repo_id, reason="pr_metadata_drifted")
                     effective_verdict = replace(effective_verdict, context=publish_context)
@@ -4047,7 +4107,7 @@ class Reconciler:
                     if pr_ops_active_pass and effective_verdict.state == "success" and pub.action in {"published", "skipped_unchanged"}:
                         _verify_live_before_success_post()
                     if (outcome := pre_post_outcome[0]) is not None:
-                        if outcome[0] in {"closed", "drift"} and (inv_err := _invalidate_before_drift_return()) is not None:
+                        if outcome[0] in {"closed", "drift"} and (inv_err := _invalidate_before_drift_return(pr_ops_plan)) is not None:
                             return inv_err
                         if outcome[0] == "error":
                             err_label = _transient_error_label(outcome[1])
@@ -4059,7 +4119,7 @@ class Reconciler:
                             return PrReconcileResult(repo=slug, pr_number=pr_number, head_sha=expected_lock_head, source=source, profile=self._client.profile.name, status="pr_closed", stale_expected_head=is_stale_expected)
                         return _HeadMoved(head_sha=outcome[1], repo_id=confirmed_repo_id, reason=outcome[2])
                     if pub.action == "aborted" or (pr_ops_active_pass and _has_pending_transition(effective_verdict.state == "success")):
-                        if (inv_err := _invalidate_before_drift_return()) is not None:
+                        if (inv_err := _invalidate_before_drift_return(pr_ops_plan)) is not None:
                             return inv_err
                         return _HeadMoved(head_sha=snapshot.head_sha, repo_id=confirmed_repo_id, reason="pr_metadata_drifted")
                     with self._checkpoint_lock:

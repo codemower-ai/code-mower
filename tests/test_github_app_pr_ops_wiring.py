@@ -646,4 +646,48 @@ class PrOpsWiringTests(unittest.TestCase):
             srv_pp.on_call = None
             posted_pp = [pl["state"] for m, p, pl in srv_pp.calls if m == "POST" and p == f"/repos/acme/widget/statuses/{SHA_B}" and pl and pl.get("context") == GATE_STATUS_CONTEXT]
             self.assertEqual((res_pp.status, pp_stage[0], posted_pp[-1]), ("pr_closed", 2, "pending"))
+            # 19. Newly opened shared-head peer right before POST aborts stale gate success; earlier same-head drift invalidates standing success even if retry closes.
+            srv_np = FakePrOpsServer("active_pr_ops")
+            srv_np.set_pr("acme/widget", 92, head_sha=SHA_A, labels=("builder:antigravity",), base_ref="main", commits=1)
+            srv_np.prs[("acme/widget", 92)]["changed_files"] = 1
+            srv_np.files[("acme/widget", 92)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+            srv_np.commits[("acme/widget", 92)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_np.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}]
+            rec_np = Reconciler(_make_client(srv_np, profile_name="active_pr_ops"), fetch_files_metadata=True, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: fixed_now)
+            np_st, np_opened = [0], [False]
+            def _open_peer_pre_post(m: str, p: str, _pl: Any) -> None:
+                if m == "GET" and p.startswith(f"/repos/acme/widget/commits/{SHA_A}/statuses"):
+                    np_st[0] += 1
+                    if np_st[0] == 2 and not np_opened[0]:
+                        np_opened[0] = True
+                        srv_np.set_pr("acme/widget", 93, head_sha=SHA_A, labels=("builder:antigravity", "needs-owner"), base_ref="main", commits=1)
+                        srv_np.prs[("acme/widget", 93)]["changed_files"] = 1
+                        srv_np.files[("acme/widget", 93)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+                        srv_np.commits[("acme/widget", 93)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_np.on_call = _open_peer_pre_post
+            res_np = rec_np.reconcile_pr("acme/widget", 92, source="poll")
+            srv_np.on_call = None
+            posted_np = [pl["state"] for m, p, pl in srv_np.calls if m == "POST" and p == f"/repos/acme/widget/statuses/{SHA_A}" and pl and pl.get("context") == GATE_STATUS_CONTEXT]
+            self.assertEqual((np_opened[0], res_np.verdict.state, "owner_hold_label" in res_np.verdict.reasons, "success" not in posted_np), (True, "pending", True, True))
+            # Earlier same-head drift during _reconcile_pr_ops invalidates standing gate success immediately even if retry closes.
+            srv_ed = FakePrOpsServer("active_pr_ops")
+            srv_ed.set_pr("acme/widget", 94, head_sha=SHA_B, labels=("builder:antigravity",), base_ref="main", commits=1)
+            srv_ed.prs[("acme/widget", 94)]["changed_files"] = 1
+            srv_ed.files[("acme/widget", 94)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+            srv_ed.commits[("acme/widget", 94)] = [{"sha": SHA_B, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_ed.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}, {"context": GATE_STATUS_CONTEXT, "state": "success", "creator": {"login": "cm-gate[bot]"}}]
+            rec_ed = Reconciler(_make_client(srv_ed, profile_name="active_pr_ops"), fetch_files_metadata=True, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: fixed_now)
+            ed_stage = [0]
+            def _early_drift_then_close(m: str, p: str, pl: Any) -> None:
+                if ed_stage[0] == 0 and m == "GET" and p == "/repos/acme/widget/pulls/94/commits":
+                    ed_stage[0] = 1
+                    srv_ed.prs[("acme/widget", 94)]["base"]["ref"] = "release/v15"
+                elif ed_stage[0] == 1 and m == "POST" and p == f"/repos/acme/widget/statuses/{SHA_B}" and pl and pl.get("state") == "pending":
+                    ed_stage[0] = 2
+                    srv_ed.prs[("acme/widget", 94)]["state"] = "closed"
+            srv_ed.on_call = _early_drift_then_close
+            res_ed = rec_ed.reconcile_pr("acme/widget", 94, source="poll")
+            srv_ed.on_call = None
+            posted_ed = [pl["state"] for m, p, pl in srv_ed.calls if m == "POST" and p == f"/repos/acme/widget/statuses/{SHA_B}" and pl and pl.get("context") == GATE_STATUS_CONTEXT]
+            self.assertEqual((res_ed.status, ed_stage[0], posted_ed[-1]), ("pr_closed", 2, "pending"))
 if __name__ == "__main__": unittest.main()  # noqa: E701
