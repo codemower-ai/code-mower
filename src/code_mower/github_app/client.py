@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict, deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote
@@ -48,6 +48,7 @@ from .profiles import (
     GATE_STATUS_CONTEXT,
     PermissionProfile,
     PermissionProfileError,
+    assert_managed_pr_ops_label,
     validate_shadow_status_context,
 )
 
@@ -329,6 +330,63 @@ def _default_api_transport(
         ) from exc
 
 
+def _positive_id(value: int) -> int:
+    if type(value) is not int or value <= 0:
+        raise PermissionProfileError("expected a positive integer ID")
+    return value
+
+def _comment_mutation(text: object) -> str:
+    if not isinstance(text, str) or not 0 < len(text) <= 16_384:
+        raise PermissionProfileError("invalid managed comment length or type")
+    if any(re.match(r"(?i)\s*CODE_MOWER_(?:DECISION|AUDIT_VERDICT|BUILDER)\b", line) for line in text.splitlines()):
+        raise PermissionProfileError("forbidden directive in managed comment")
+    count = text.count("<!--")
+    comments = re.findall(r"<!--.*?-->", text, re.S) if count in (1, 2) else []
+    if not comments or len(comments) != count or text.count("-->") != count:
+        raise PermissionProfileError("invalid managed comment markers")
+    sha, token = r"[0-9a-fA-F]{40}", r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
+    checkin = rf"<!-- (?P<tag>CODE_MOWER_P2_(?:OWNER_)?CHECKIN): head_sha=(?P<sha>{sha}) -->"
+    scope = r"<!-- (?P=tag)_SCOPE: head_sha=(?i:(?P=sha)) bc=[0-9]+ scope=[0-9a-fA-F]{16} -->"
+    if re.fullmatch(checkin + (scope if count == 2 else ""), "".join(comments)):
+        return "post_p2_checkin_comment"
+    if count == 1 and re.fullmatch(rf"<!-- CODE_MOWER_OWNER_NOTIFY:[A-Za-z0-9._:/-]{{1,64}}:(?:{sha}|issue-[1-9][0-9]*) -->", comments[0]):
+        return "post_owner_notify_comment"
+    if count == 1 and re.fullmatch(rf"<!-- CODE_MOWER_FIX_ROUND:{sha}:{token}:{token} -->", comments[0]):
+        return "post_fix_round_comment"
+    raise PermissionProfileError("expected one managed comment family")
+
+def _pr_ops_mutation(method: str, parts: list[str], body: Mapping[str, Any] | None, checks_write: bool) -> str:
+    if len(parts) > 1 and not re.fullmatch(r"[1-9][0-9]*", parts[1]):
+        raise PermissionProfileError("invalid issue number")
+    match method, parts, body:
+        case "DELETE", ["issues", _, "labels", label], None:
+            assert_managed_pr_ops_label(unquote(label))
+            return "remove_managed_label"
+        case "POST", ["issues", _, "labels"], {"labels": labels, **extra}:
+            if not extra and isinstance(labels, (list, tuple)) and 1 <= len(labels) <= 20:
+                for label in labels:
+                    assert_managed_pr_ops_label(label)
+                return "add_managed_label"
+        case "POST", ["issues", _, "assignees"], {"assignees": users, **extra}:
+            if (not extra and isinstance(users, (list, tuple)) and len(users) == 1 and isinstance(users[0], str)
+                    and re.fullmatch(r"(?!-)(?!.*--)[A-Za-z0-9-]{1,39}(?<!-)", users[0])):
+                return "assign_owner"
+        case "POST", ["issues", _, "comments"], {"body": text, **extra} if not extra:
+            return _comment_mutation(text)
+        case "POST", ["check-runs"], {"name": str(name), "head_sha": str(sha), **options} if checks_write is True:
+            status, conclusion = options.get("status", "queued"), options.get("conclusion")
+            output, url = options.get("output", {}), options.get("details_url")
+            conclusions = ("success", "failure", "neutral", "cancelled", "timed_out", "action_required", "skipped")
+            if (options.keys() <= {"status", "conclusion", "output", "details_url"}
+                    and isinstance(output, Mapping) and STRIPPED_RESPONSE_FIELDS.isdisjoint(output)
+                    and ("details_url" not in options or (isinstance(url, str) and len(url) <= 512 and re.fullmatch(r"https://\S+", url)))
+                    and re.fullmatch(r"code-mower/audit/[a-z0-9][a-z0-9_-]{0,63}", name) and _SHA40_RE.fullmatch(sha)
+                    and status in ("queued", "in_progress", "completed")
+                    and (conclusion is None or (status == "completed" and conclusion in conclusions))):
+                return "publish_audit_check_run"
+    raise PermissionProfileError("invalid or disabled PR ops mutation")
+
+
 class GitHubAppClient:
     """Bounded, metadata-only GitHub REST client backed by an InstallationTokenProvider."""
 
@@ -346,6 +404,7 @@ class GitHubAppClient:
         max_backoff_seconds: float = DEFAULT_MAX_BACKOFF_SECONDS,
         timeout_seconds: float = 30.0,
         actions_read_enabled: bool | None = None,
+        allow_checks_write: bool | None = None,
         allow_single_file_config_read: bool | None = None,
         repo_default_branches: Mapping[str, str] | None = None,
         status_creator_login: str | None = None,
@@ -355,6 +414,7 @@ class GitHubAppClient:
         self._token_provider = token_provider
         self._allowlist = allowlist or token_provider.config.repository_allowlist
         self._profile = profile or token_provider.config.profile
+        self._allow_checks_write = token_provider.config.allow_checks_write is True and (allow_checks_write is None or allow_checks_write is True)
         validated_shadow = validate_shadow_status_context(shadow_status_context)
         self._allowed_status_contexts: frozenset[str] = (
             frozenset({GATE_STATUS_CONTEXT, validated_shadow}) if validated_shadow is not None else frozenset({GATE_STATUS_CONTEXT})
@@ -433,6 +493,10 @@ class GitHubAppClient:
     @property
     def actions_read_enabled(self) -> bool:
         return self._actions_read_enabled
+
+    @property
+    def allow_checks_write(self) -> bool:
+        return self._allow_checks_write
 
     @property
     def allow_single_file_config_read(self) -> bool:
@@ -526,8 +590,8 @@ class GitHubAppClient:
         if not path.startswith("/"):
             raise ValueError(f"GitHub API path must start with '/': {path!r}")
         base_path, _, _query = path.partition("?")
-        if any(ch.isspace() or ord(ch) < 32 for ch in base_path):
-            raise ValueError(f"GitHub API path contains invalid whitespace/control chars: {path!r}")
+        if "#" in base_path or any(ch.isspace() or ord(ch) < 32 for ch in base_path):
+            raise PermissionProfileError(f"GitHub API path contains invalid characters: {path!r}")
         if _ENCODED_TRAVERSAL_RE.search(base_path) or "\\" in base_path:
             raise PermissionProfileError(
                 f"GitHub API path contains forbidden traversal encoding: {path!r}"
@@ -569,6 +633,18 @@ class GitHubAppClient:
                 f"GitHub API content/blob endpoint {path!r} is forbidden by metadata-only policy"
             )
 
+        resource = "/".join(repo_subpath)
+        pr_ops = self._profile.name == self._token_provider.config.profile.name == "active_pr_ops" and self._profile.allows_pr_ops
+        if re.fullmatch(r"pulls/[^/]+/(?:commits|reviews/[^/]+/comments)", unquote(resource), re.I):
+            valid_path = re.fullmatch(r"pulls/[1-9][0-9]*/(?:commits|reviews/[1-9][0-9]*/comments)", resource)
+            if upper_method != "GET" or not pr_ops or not valid_path:
+                raise PermissionProfileError("invalid or disabled PR ops read")
+            return
+        if upper_method in {"POST", "DELETE"} and repo_subpath and repo_subpath[0] in {"issues", "check-runs"}:
+            if not pr_ops or "?" in path:
+                raise PermissionProfileError("PR ops writes require active_pr_ops and no query")
+            self._profile.assert_mutation_allowed(_pr_ops_mutation(upper_method, repo_subpath, body, self._allow_checks_write))
+            return
         if upper_method in {"GET", "HEAD"}:
             if repo_subpath and repo_subpath[0] == "compare" and (len(repo_subpath) != 2 or not _COMPARE_SHA_PAIR_RE.fullmatch(repo_subpath[1]) or known_private is not False):
                 raise PermissionProfileError(f"GitHub compare endpoint {path!r} is forbidden or invalid")
@@ -952,6 +1028,52 @@ class GitHubAppClient:
             raise GitHubAPIError("GET", f"{prefix}/pulls/{int(pr_number)}", resp.status)
         self._record_repo_meta(repo, (resp.payload.get("base") or {}).get("repo"))
         return resp.payload
+
+    def _list_pr_ops(self, path: str, per_page: int, max_pages: int) -> list[dict[str, Any]]:
+        if type(per_page) is not int or not 1 <= per_page <= 100:
+            raise ValueError("per_page must be between 1 and 100")
+        items: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            resp = self.request("GET", f"{path}?per_page={per_page}&page={page}")
+            if not isinstance(resp.payload, list) or not all(isinstance(row, dict) for row in resp.payload):
+                raise GitHubAPIError("GET", path, 502, "expected an array of objects")
+            items.extend(resp.payload)
+            if not resp.has_next_page and (resp.has_link_header or len(resp.payload) < per_page):
+                return items
+        raise GitHubAPIError("GET", path, 502, f"PR metadata exceeded max_pages={max_pages}")
+
+    def list_pull_commits(self, repo: str, pr_number: int, *, per_page: int = 100, max_pages: int = 10) -> list[dict[str, Any]]:
+        return self._list_pr_ops(f"{self._repo_prefix(repo)}/pulls/{_positive_id(pr_number)}/commits", per_page, max_pages)
+
+    def list_pull_review_comments(self, repo: str, pr_number: int, review_id: int, *, per_page: int = 100, max_pages: int = 10) -> list[dict[str, Any]]:
+        path = f"{self._repo_prefix(repo)}/pulls/{_positive_id(pr_number)}/reviews/{_positive_id(review_id)}/comments"
+        return self._list_pr_ops(path, per_page, max_pages)
+
+    def _post_pr_ops[T](self, path: str, body: Mapping[str, Any], expected: type[T]) -> T:
+        payload = self.request("POST", path, body=body).payload
+        if not isinstance(payload, expected) or (isinstance(payload, list) and not all(isinstance(row, dict) for row in payload)):
+            raise GitHubAPIError("POST", path, 502, "invalid PR ops response")
+        return payload
+
+    def add_issue_labels(self, repo: str, issue_number: int, labels: Sequence[str]) -> list[dict[str, Any]]:
+        return self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/labels", {"labels": labels}, list)
+
+    def remove_issue_label(self, repo: str, issue_number: int, label: str) -> Any:
+        checked = assert_managed_pr_ops_label(label)
+        return self.request("DELETE", f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/labels/{quote(checked, safe='')}").payload
+
+    def assign_issue(self, repo: str, issue_number: int, owner_login: str) -> dict[str, Any]:
+        return self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/assignees", {"assignees": [owner_login]}, dict)
+
+    def post_managed_issue_comment(self, repo: str, issue_number: int, body: str) -> dict[str, Any]:
+        return self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/comments", {"body": body}, dict)
+
+    def create_audit_check_run(self, repo: str, *, name: str, head_sha: str, status: str = "completed", conclusion: str | None = None,
+                               output: Mapping[str, Any] | None = None, details_url: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"name": name, "head_sha": head_sha, "status": status}
+        options = {"conclusion": conclusion, "output": dict(output) if isinstance(output, Mapping) else output, "details_url": details_url}
+        body.update({key: value for key, value in options.items() if value is not None})
+        return self._post_pr_ops(f"{self._repo_prefix(repo)}/check-runs", body, dict)
 
     def list_pull_files_metadata(
         self,
@@ -1473,3 +1595,36 @@ class GitHubAppClient:
             action="published",
             target_url=target_url,
         )
+
+
+@dataclass(frozen=True)
+class GitHubAppPrOpsClient:
+    """Adapt live GitHub PR state and history to the PrOpsClient protocol."""
+
+    client: GitHubAppClient
+
+    @property
+    def app_bot_login(self) -> str:
+        return self.client.status_creator_login or ""
+
+    def get_pr_state(self, repo: str, pr_number: int) -> Mapping[str, Any]:
+        return self.client.get_pull_request(repo, pr_number) or {}
+
+    def add_labels(self, repo: str, pr_number: int, labels: Sequence[str]) -> list[dict[str, Any]]:
+        return self.client.add_issue_labels(repo, pr_number, labels)
+
+    def remove_label(self, repo: str, pr_number: int, label: str) -> Any:
+        try:
+            return self.client.remove_issue_label(repo, pr_number, label)
+        except GitHubAPIError as exc:
+            if exc.status != 404:
+                raise
+
+    def post_comment(self, repo: str, pr_number: int, body: str) -> dict[str, Any]:
+        return self.client.post_managed_issue_comment(repo, pr_number, body)
+
+    def list_comments(self, repo: str, pr_number: int) -> list[dict[str, Any]]:
+        return self.client.list_issue_comments(repo, pr_number)
+
+    def list_events(self, repo: str, pr_number: int) -> list[dict[str, Any]]:
+        return self.client.list_issue_timeline(repo, pr_number)
