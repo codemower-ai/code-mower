@@ -121,7 +121,7 @@ class OnboardingTests(unittest.TestCase):
                 protected_paths=config.DEFAULT_PROTECTED_PATHS + extra, max_diff_bytes=180000, max_pr_lines=600,
             ))
             self.assertEqual(plan.next_steps, ("Install the Code Mower GitHub App on this repository", "Commit .code-mower/policy.yml",
-                                               "Run code-mower doctor --fix-branch-protection", "Run code-mower smoke"))
+                                               "Run code-mower doctor --packaged-starter --fix-branch-protection", "Run code-mower smoke"))
         for repo, preset, mode in [(None, "team", "thin"), (env, "other", "thin"), (env, None, "thin"), (env, "team", "full")]:
             self.assertRaises(ValueError, onboarding.build_zero_guesswork_plan, repo, preset=preset, workflow_mode=mode)
 

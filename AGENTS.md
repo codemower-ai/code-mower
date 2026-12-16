@@ -8,7 +8,7 @@ documentation maintenance, privacy rules, and safe GitHub message handling.
 - Every agent-authored commit must end with this commit trailer, separated from
   the preceding message by a blank line (substituting your active vendor from
   `builder_identity.trailers` in `code-mower.yml`: `antigravity`, `claude`,
-  `codex`, `cursor`, `devin`, `grok-bot`, or `muse`):
+  `codex`, `cursor`, `devin`, `grok-bot`, `grok-build`, or `muse`):
 
   ```text
   CODE_MOWER_BUILDER:<vendor>

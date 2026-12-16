@@ -138,6 +138,8 @@ builder_identity:
     devin-ai-integration[bot]: devin
     grok-bot[bot]: cursor
   branch_prefixes:
+    codex/: codex
+    claude/: claude
     cursor/: cursor
     devin/: devin
     antigravity/: antigravity

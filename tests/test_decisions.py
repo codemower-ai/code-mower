@@ -57,6 +57,13 @@ Findings:
 
 
 class DecisionMarkerTests(unittest.TestCase):
+    def test_tools_decisions_matches_packaged_source(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        mirror = root / "tools/decisions.py"
+        if not mirror.exists():
+            self.skipTest("This checkout has no tools/decisions.py mirror")
+        self.assertEqual(mirror.read_bytes(), (root / "src/code_mower/decisions.py").read_bytes())
+
     def test_repository_variable_override_wins_over_tracked_default(self) -> None:
         with mock.patch.dict(
             os.environ,
