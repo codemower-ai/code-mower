@@ -5515,6 +5515,7 @@ _YAML12_LOADERS: dict[type[Any], type[Any]] = {}
 _REPO_CODE_SKIP_DIRS = frozenset({".git", ".hg", ".svn", ".venv", "venv", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "__pycache__", "node_modules", ".next", ".nuxt", ".eggs", ".cache", ".idea", ".vscode", ".code-mower-standalone-venv"})
 _REPO_CODE_FILENAMES = frozenset({"Makefile", "GNUmakefile", "package.json", "pyproject.toml", "tox.ini", "setup.cfg", "pytest.ini", "justfile", "Justfile", ".pre-commit-config.yaml", ".pre-commit-config.yml", "Taskfile.yml", "Taskfile.yaml", "Dockerfile"})
 _REPO_CODE_SUFFIXES = frozenset({".py", ".pyi", ".sh", ".bash", ".zsh"})
+_REPO_NON_CODE_SUFFIXES = frozenset({".md", ".markdown", ".mdx", ".rst", ".txt", ".adoc", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".woff", ".woff2", ".ttf", ".eot", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".whl", ".pyc", ".pyo", ".so", ".dylib", ".dll", ".exe", ".bin", ".lock"})
 _TOOLS_PYTHONPATH_RE = re.compile(r"""(?i)(?:PYTHONPATH|pythonpath|sys\.path)[^\n]*tools""")
 
 
@@ -6478,14 +6479,11 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             rel_posix = p.relative_to(repo_root).as_posix()
             if rel_posix in managed_tool_paths: continue  # noqa: E701
             is_build = fname in _REPO_CODE_FILENAMES or fname.startswith("Dockerfile.")
-            if not (is_build or p.suffix in _REPO_CODE_SUFFIXES):
-                try:
-                    with p.open("rb") as fh:
-                        if fh.read(2) != b"#!": continue  # noqa: E701
-                except OSError:
-                    scan_ok = False; continue  # noqa: E701, E702
-            try: raw_t = p.read_bytes().decode("utf-8", errors="replace")  # noqa: E701
+            if not (is_build or p.suffix in _REPO_CODE_SUFFIXES) and p.suffix.lower() in _REPO_NON_CODE_SUFFIXES: continue  # noqa: E701
+            try: raw_b = p.read_bytes()  # noqa: E701
             except OSError: scan_ok = False; continue  # noqa: E701, E702
+            if b"\x00" in raw_b[:8192]: continue  # noqa: E701
+            raw_t = raw_b.decode("utf-8", errors="replace")
             if "tools" in raw_t and (_TOOLS_PYTHONPATH_RE.search(raw_t) or any(m in raw_t for m in ("PYTHONPATH", "pythonpath", "sys.path"))): repo_exposes_tools = True  # noqa: E701
             if not is_build and not (rel_dir in {".", "scripts", "tools"} or rel_dir.startswith(("scripts/", "tools/"))) and not any(tok in raw_t for tok in scan_tokens): continue  # noqa: E701
             _add_ref(rel_posix, rel_posix)

@@ -4258,9 +4258,10 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((unr_rc, unr_rep["files_removed"]), (upgrade.EXIT_OK, []))
             self.assertTrue(any("tools/p2_graduation.py" in w and "unreadable" in w for w in unr_rep["warnings"]))
 
-            # Shebang scripts with extensionless or unrecognized extensions (including aliased Python imports)
+            # Scripts with unrecognized extensions or no shebang (including aliased Python imports)
             # protect referenced helpers, while .code-mower/standalone caches do not block pruning.
             (repo / "scripts" / "check-p2.ksh").write_text("#!/usr/bin/env python3\nimport tools as cm_tools\nX = cm_tools.p2_graduation\n", encoding="utf-8")
+            (repo / "scripts" / "plain_runner").write_text("python3 tools/p2_cap.py\n", encoding="utf-8")
             (repo / ".code-mower" / "standalone" / "cached").mkdir(parents=True)
             (repo / ".code-mower" / "standalone" / "cached" / "ref.py").write_text("from tools import p2_gate_bridge\n", encoding="utf-8")
             shutil.copy2(ROOT / "src" / "code_mower" / "p2_gate_bridge.py", repo / "tools" / "p2_gate_bridge.py")
