@@ -1498,6 +1498,7 @@ def run_preflight(
     *, repo_root: Path | str = ".", base_ref: str = DEFAULT_BASE_REF, builder: str | None = None,
     lane: str = "auto", fail_on: str | None = None, policy_profile: str | None = None,
     allow_empty: bool = False,
+    allow_oversized_pr: bool = False,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS, env: Mapping[str, str] | None = None,
     runner: RunnerCallable | None = None,
     budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
@@ -1547,6 +1548,40 @@ def run_preflight(
             f"local diff ({diff.diff_bytes} bytes) exceeds preflight budget ({MAX_PROMPT_DIFF_BYTES} bytes); split into smaller slices before running preflight",
         )
 
+    budget_report = pr_budget.evaluate_pr_budget(
+        added_lines=diff.insertions, deleted_lines=diff.deletions, changed_files=diff.files,
+        diff_bytes=diff.diff_bytes, thresholds=budget_thresholds,
+    )
+    common_report = {
+        "schema": PREFLIGHT_SCHEMA, "findings_schema": AUDIT_FINDINGS_SCHEMA, "artifact_schema": VERDICT_ARTIFACT_SCHEMA,
+        "preflight_only": True, "merge_authority": False, "notice": PREFLIGHT_BANNER,
+        "base_ref": diff.base_ref, "base_sha": diff.base_sha, "head_sha": diff.head_sha,
+        "builder": ",".join(builder_providers),
+        "builders": list(builder_providers), "builder_families": list(builder_families), "builder_source": builder_source,
+        "policy_profile": resolved_profile.name, "fail_on": fail_on_upper,
+        "diff_summary": diff.summary_dict(), "pr_budget": budget_report.to_dict(),
+    }
+    loc, files, limits = budget_report.changed_loc, budget_report.changed_files, budget_report.thresholds
+    exceeded = []
+    if loc > limits.max_loc:
+        exceeded.append(f"{loc} LOC > {limits.max_loc}")
+    if files > limits.max_files:
+        exceeded.append(f"{files} files > {limits.max_files}")
+    if exceeded and not allow_oversized_pr:
+        return {
+            **common_report, "status": "PR_BUDGET_EXCEEDED", "verdict": "blocked", "exit_code": EXIT_BLOCKED,
+            "message": f"PR budget exceeded ({', '.join(exceeded)}); split the PR or re-run with --allow-oversized-pr if an exception is justified",
+            "policy_compliance": _build_policy_compliance(resolved_profile, peers_evaluated_locally=0),
+            "ratchet_churn": {"detected": False, "files": [], "nudge": ""},
+            "lanes": [], "findings_total": 0, "findings_truncated": False, "findings": [],
+        }
+    headroom = int(limits.max_loc * 0.75)
+    if headroom < loc <= limits.max_loc:
+        common_report["pr_budget_warning"] = (
+            f"PR size ({loc}/{limits.max_loc} LOC) exceeds 75% headroom threshold ({headroom} LOC); "
+            "consider splitting before fix rounds"
+        )
+
     gitlink_incomplete_reason = (
         "diff contains gitlink/submodule commit IDs only"
         if (diff.has_gitlink or antigravity_cli_audit_pr.diff_has_gitlink(diff.diff_text))
@@ -1593,13 +1628,6 @@ def run_preflight(
     except audit_publication.Refused as exc:
         raise PreflightError("UNSAFE_FINDING_PAYLOAD", "aggregated findings failed schema validation") from exc
 
-    budget_report = pr_budget.evaluate_pr_budget(
-        added_lines=diff.insertions,
-        deleted_lines=diff.deletions,
-        changed_files=diff.files,
-        diff_bytes=diff.diff_bytes,
-        thresholds=budget_thresholds,
-    )
     total_findings = sum(item["findings_total"] for item in lane_results)
     overall_verdict = "blocked" if any(item["verdict"] == "blocked" for item in lane_results) else "pass"
     has_insufficient_context = any(item.get("review_limitation") == "insufficient_context" for item in lane_results)
@@ -1622,13 +1650,7 @@ def run_preflight(
     if ledger_path is not None:
         _save_preflight_ledger(ledger_path, [*prior_ledger[:-1], new_entry] if same_head else [*prior_ledger, new_entry])
     report: dict[str, Any] = {
-        "schema": PREFLIGHT_SCHEMA, "findings_schema": AUDIT_FINDINGS_SCHEMA, "artifact_schema": VERDICT_ARTIFACT_SCHEMA,
-        "preflight_only": True, "merge_authority": False, "notice": PREFLIGHT_BANNER,
-        "base_ref": diff.base_ref, "base_sha": diff.base_sha, "head_sha": diff.head_sha,
-        "builder": builder_providers[0] if len(builder_providers) == 1 else ",".join(builder_providers),
-        "builders": list(builder_providers), "builder_families": list(builder_families), "builder_source": builder_source,
-        "policy_profile": resolved_profile.name, "policy_compliance": policy_compliance,
-        "fail_on": fail_on_upper, "diff_summary": diff.summary_dict(), "pr_budget": budget_report.to_dict(),
+        **common_report, "policy_compliance": policy_compliance,
         "ratchet_churn": ratchet_churn,
         "verdict": overall_verdict, "exit_code": exit_code, "lanes": lane_results,
         "findings_total": total_findings,
@@ -1659,6 +1681,8 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
     raw_budget = report.get("pr_budget")
     if isinstance(raw_budget, Mapping):
         lines.extend(pr_budget.format_pr_budget_summary(pr_budget.PrBudgetReport.from_dict(raw_budget)).splitlines())
+    if isinstance(warning := report.get("pr_budget_warning"), str) and warning:
+        lines.append(f"Warning: {warning}")
     if isinstance(report.get("policy_profile"), str):
         lines.append(f"Policy profile: {report['policy_profile']}")
     raw_compliance = report.get("policy_compliance")
@@ -1712,6 +1736,10 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
         if report.get("status") == "insufficient_context"
         else ""
     )
+    if report.get("status") == "PR_BUDGET_EXCEEDED":
+        verdict_note = "; PR_BUDGET_EXCEEDED"
+        if isinstance(report.get("message"), str):
+            lines.append(f"Blocked [PR_BUDGET_EXCEEDED]: {report['message']}")
     lines.extend(["", f"Preflight verdict: {report['verdict'].upper()} (exit {report['exit_code']}{verdict_note})"])
     return "\n".join(lines) + "\n"
 
@@ -1745,9 +1773,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Blocking severity threshold (overrides --policy-profile default when explicitly set).",
     )
     parser.add_argument("--allow-empty", action="store_true", help="Allow running on an empty diff.")
+    parser.add_argument("--allow-oversized-pr", action="store_true", help="Review despite exceeding the LOC or file limit.")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Per-lane timeout in seconds.")
-    parser.add_argument("--max-loc", type=int, default=pr_budget.DEFAULT_MAX_LOC, help=f"Advisory PR budget max changed LOC (default: {pr_budget.DEFAULT_MAX_LOC}).")
-    parser.add_argument("--max-files", type=int, default=pr_budget.DEFAULT_MAX_FILES, help=f"Advisory PR budget max changed files (default: {pr_budget.DEFAULT_MAX_FILES}).")
+    parser.add_argument("--max-loc", type=int, default=pr_budget.DEFAULT_MAX_LOC, help=f"Max changed LOC (default: {pr_budget.DEFAULT_MAX_LOC}).")
+    parser.add_argument("--max-files", type=int, default=pr_budget.DEFAULT_MAX_FILES, help=f"Max changed files (default: {pr_budget.DEFAULT_MAX_FILES}).")
     parser.add_argument("--max-diff-bytes", type=int, default=pr_budget.DEFAULT_MAX_DIFF_BYTES, help=f"Advisory PR budget max diff bytes (default: {pr_budget.DEFAULT_MAX_DIFF_BYTES}).")
     parser.add_argument("--repo-root", default=".", help="Path to local git repository (default: current directory).")
     parser.add_argument("--json", action="store_true", help="Emit sanitized structured JSON output.")
@@ -1757,6 +1786,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(
     argv: list[str] | None = None,
     *,
+    allow_oversized_pr: bool = False,
     runner: RunnerCallable | None = None,
     env: Mapping[str, str] | None = None,
 ) -> int:
@@ -1774,6 +1804,7 @@ def main(
         report = run_preflight(
             repo_root=args.repo_root, base_ref=args.base, builder=args.builder, lane=args.lane,
             fail_on=args.fail_on, policy_profile=args.policy_profile, allow_empty=args.allow_empty,
+            allow_oversized_pr=args.allow_oversized_pr or allow_oversized_pr,
             timeout_seconds=args.timeout, env=env, runner=runner, budget_thresholds=budget_thresholds,
         )
     except PreflightError as exc:
