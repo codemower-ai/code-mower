@@ -561,4 +561,49 @@ class PrOpsWiringTests(unittest.TestCase):
             srv_mp.prs[("acme/widget", 85)]["labels"] = [{"name": "builder:antigravity"}]
             res_mp2 = rec_mp.reconcile_pr("acme/widget", 84, source="poll")
             self.assertEqual((mp_inj[0], res_mp.verdict.state, res_mp2.verdict.state, "audit_pending" in res_mp2.verdict.reasons), (True, "pending", "pending", True))
+            # 16. Delayed base-edit webhook after polling preserves fresh post-floor audits/labels; newer round-trip edit still invalidates.
+            srv_dl = FakePrOpsServer("active_pr_ops")
+            srv_dl.set_pr("acme/widget", 87, head_sha=SHA_A, labels=("builder:antigravity",), base_ref="main", commits=1)
+            srv_dl.prs[("acme/widget", 87)]["changed_files"] = 1
+            srv_dl.files[("acme/widget", 87)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+            srv_dl.commits[("acme/widget", 87)] = [{"sha": SHA_A, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_dl.statuses[("acme/widget", SHA_A)] = [{"context": "ci/unit", "state": "success"}]
+            dl_now = [fixed_now]
+            rec_dl = Reconciler(_make_client(srv_dl, profile_name="active_pr_ops"), webhook_secret=WEBHOOK_SECRET, fetch_files_metadata=True, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: dl_now[0])
+            rec_dl.reconcile_pr("acme/widget", 87, source="poll")
+            srv_dl.prs[("acme/widget", 87)]["base"]["ref"] = "release/v11"
+            srv_dl.timeline[("acme/widget", 87)] = [{"event": "base_ref_changed", "created_at": "2026-12-15T10:20:00Z"}]
+            dl_now[0] = fixed_now + 5
+            self.assertEqual(rec_dl.reconcile_pr("acme/widget", 87, source="poll").verdict.state, "pending")
+            dl_now[0] = fixed_now + 120
+            srv_dl.statuses[("acme/widget", SHA_A)].extend([{"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:22:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:22:00Z"}])
+            self.assertEqual(rec_dl.reconcile_pr("acme/widget", 87, source="poll").verdict.state, "success")
+            dl_now[0] = fixed_now + 180
+            wh_delayed = json.dumps({"action": "edited", "changes": {"base": {"ref": {"from": "main"}}}, "pull_request": {"number": 87, "head": {"sha": SHA_A}, "updated_at": "2026-12-15T10:20:00Z"}, "repository": {"id": 101, "full_name": "acme/widget"}}).encode("utf-8")
+            dl_res = rec_dl.handle_webhook({"X-GitHub-Delivery": "deliv-delayed-poll", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(wh_delayed, WEBHOOK_SECRET)}, wh_delayed)
+            dl_lbls = {it["name"] for it in srv_dl.prs[("acme/widget", 87)]["labels"]}
+            wh_rt = json.dumps({"action": "edited", "changes": {"base": {"ref": {"from": "main"}}}, "pull_request": {"number": 87, "head": {"sha": SHA_A}, "updated_at": "2026-12-15T10:22:30Z"}, "repository": {"id": 101, "full_name": "acme/widget"}}).encode("utf-8")
+            rt_res = rec_dl.handle_webhook({"X-GitHub-Delivery": "deliv-real-rt", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": compute_webhook_signature(wh_rt, WEBHOOK_SECRET)}, wh_rt)
+            self.assertEqual((dl_res.dispatch_receipt.result[0].verdict.state, {"codex-audit-done", "claude-audit-done"}.issubset(dl_lbls), rt_res.dispatch_receipt.result[0].verdict.state), ("success", True, "pending"))
+            # 17. Peer base round-trip (checkpointed main -> discovery release -> live main) preserves observed peer drift.
+            srv_prt = FakePrOpsServer("active_pr_ops")
+            for pnum in (88, 89):
+                srv_prt.set_pr("acme/widget", pnum, head_sha=SHA_B, labels=("builder:antigravity",), base_ref="main", commits=1)
+                srv_prt.prs[("acme/widget", pnum)]["changed_files"] = 1
+                srv_prt.files[("acme/widget", pnum)] = [{"filename": "src/a.py", "status": "modified", "additions": 1, "deletions": 0}]
+                srv_prt.commits[("acme/widget", pnum)] = [{"sha": SHA_B, "commit": {"message": "ok\n\nCODE_MOWER_BUILDER:antigravity"}}]
+            srv_prt.statuses[("acme/widget", SHA_B)] = [{"context": "ci/unit", "state": "success"}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}, {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "audit-bot[bot]"}, "created_at": "2026-12-15T10:10:00Z"}]
+            rec_prt = Reconciler(_make_client(srv_prt, profile_name="active_pr_ops"), fetch_files_metadata=True, trusted_audit_creators=("audit-bot[bot]",), repo_configs={"acme/widget": _sample_cfg()}, clock=lambda: fixed_now)
+            self.assertEqual(rec_prt.reconcile_pr("acme/widget", 89, source="poll").verdict.state, "success")
+            srv_prt.prs[("acme/widget", 89)]["base"]["ref"] = "release/v12"
+            prt_flipped = [False]
+            def _prt_roundtrip(m: str, p: str, _pl: Any) -> None:
+                if not prt_flipped[0] and m == "GET" and p == f"/repos/acme/widget/commits/{SHA_B}/pulls":
+                    prt_flipped[0] = True
+                    # Discovery sees release/v12, then before live GET /pulls/89 it flips back to main.
+                    srv_prt.on_call = lambda m2, p2, _pl2: srv_prt.prs[("acme/widget", 89)]["base"].__setitem__("ref", "main") if (m2 == "GET" and p2 == "/repos/acme/widget/pulls/89") else None
+            srv_prt.on_call = _prt_roundtrip
+            res_prt = rec_prt.reconcile_pr("acme/widget", 88, source="poll")
+            srv_prt.on_call = None
+            self.assertEqual((prt_flipped[0], res_prt.verdict.state, "audit_pending" in res_prt.verdict.reasons), (True, "pending", True))
 if __name__ == "__main__": unittest.main()  # noqa: E701

@@ -39,6 +39,7 @@ _ALLOWED_TASK_FIELDS = frozenset(
         "previous_head_sha",
         "previous_base_ref",
         "label_name",
+        "event_updated_at",
     }
 )
 
@@ -54,6 +55,19 @@ def _utc_iso(ts: float) -> str:
         .isoformat()
         .replace("+00:00", "Z")
     )
+
+
+def _latest_iso_timestamp(first: str | None, second: str | None) -> str | None:
+    if not first or not second:
+        return None
+    try:
+        t1 = datetime.fromisoformat(first.replace("Z", "+00:00"))
+        t2 = datetime.fromisoformat(second.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t1.tzinfo is None or t2.tzinfo is None:
+        return None
+    return first if t1 >= t2 else second
 
 
 @dataclass(frozen=True)
@@ -73,6 +87,7 @@ class ReconciliationTask:
     previous_head_sha: str | None = None
     previous_base_ref: str | None = None
     label_name: str | None = None
+    event_updated_at: str | None = None
 
     def __post_init__(self) -> None:
         if self.schema != RECONCILE_TASK_SCHEMA:
@@ -86,7 +101,7 @@ class ReconciliationTask:
             raise TaskDispatchError("repo_id must be a positive integer or None")
         if self.source not in {"webhook", "poll"}:
             raise TaskDispatchError(f"invalid task source: {self.source!r}")
-        for field_name in ("event_action", "previous_head_sha", "previous_base_ref", "label_name"):
+        for field_name in ("event_action", "previous_head_sha", "previous_base_ref", "label_name", "event_updated_at"):
             val = getattr(self, field_name)
             if val is not None and (not isinstance(val, str) or len(val) > 256):
                 raise TaskDispatchError(f"{field_name} must be a short string or None")
@@ -105,6 +120,7 @@ class ReconciliationTask:
         previous_head_sha: str | None = None,
         previous_base_ref: str | None = None,
         label_name: str | None = None,
+        event_updated_at: str | None = None,
         now: float | None = None,
     ) -> ReconciliationTask:
         ts = time.time() if now is None else float(now)
@@ -124,6 +140,7 @@ class ReconciliationTask:
             previous_head_sha=v.lower() if isinstance(previous_head_sha, str) and (v := previous_head_sha.strip()) else None,
             previous_base_ref=v if isinstance(previous_base_ref, str) and (v := previous_base_ref.strip()) else None,
             label_name=v if isinstance(label_name, str) and (v := label_name.strip()) else None,
+            event_updated_at=v[:64] if isinstance(event_updated_at, str) and (v := event_updated_at.strip()) else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -138,7 +155,7 @@ class ReconciliationTask:
             "delivery_id": self.delivery_id,
             "enqueued_at": self.enqueued_at,
         }
-        for key in ("event_action", "previous_head_sha", "previous_base_ref", "label_name"):
+        for key in ("event_action", "previous_head_sha", "previous_base_ref", "label_name", "event_updated_at"):
             if (val := getattr(self, key)) is not None:
                 payload[key] = val
         return payload
@@ -166,6 +183,7 @@ class ReconciliationTask:
             previous_head_sha=payload.get("previous_head_sha"),
             previous_base_ref=payload.get("previous_base_ref"),
             label_name=payload.get("label_name"),
+            event_updated_at=payload.get("event_updated_at"),
         )
 
 
@@ -305,7 +323,16 @@ class QueuedTaskDispatcher:
                     merged_action, merged_label = None, None
                 else:
                     merged_action, merged_label = task.event_action, task.label_name
-                task = replace(task, event_action=merged_action, previous_head_sha=merged_head, previous_base_ref=merged_base, label_name=merged_label)
+                new_bc, prev_bc = bool(task.previous_base_ref), bool(prev_task.previous_base_ref)
+                if new_bc and prev_bc:
+                    merged_updated = _latest_iso_timestamp(task.event_updated_at, prev_task.event_updated_at)
+                elif new_bc:
+                    merged_updated = task.event_updated_at
+                elif prev_bc:
+                    merged_updated = prev_task.event_updated_at
+                else:
+                    merged_updated = task.event_updated_at or prev_task.event_updated_at
+                task = replace(task, event_action=merged_action, previous_head_sha=merged_head, previous_base_ref=merged_base, label_name=merged_label, event_updated_at=merged_updated)
             self._pending[key] = task
             self._cond.notify_all()
         return DispatchReceipt(accepted=True, mode="queued", task_id=task.task_id)

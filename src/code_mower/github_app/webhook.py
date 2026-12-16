@@ -117,6 +117,7 @@ class WebhookEvent:
     previous_base_ref: str | None = None
     label_name: str | None = None
     sender_login: str | None = None
+    event_updated_at: str | None = None
 
     @property
     def is_installation_revocation_signal(self) -> bool:
@@ -142,6 +143,7 @@ class WebhookEvent:
             "previous_base_ref": self.previous_base_ref,
             "label_name": self.label_name,
             "sender_login": self.sender_login,
+            "event_updated_at": self.event_updated_at,
         }
 
 
@@ -228,6 +230,7 @@ def parse_webhook_event(
     previous_head_sha: str | None = None
     previous_base_ref: str | None = None
     label_name: str | None = None
+    event_updated_at: str | None = None
     removed_repos: list[str] = []
 
     if event_type in {"pull_request", "pull_request_review"}:
@@ -237,6 +240,8 @@ def parse_webhook_event(
             head_obj = pr_obj.get("head")
             if isinstance(head_obj, Mapping):
                 head_sha = _sha_or_none(head_obj.get("sha"))
+            if event_type == "pull_request" and isinstance(pr_obj.get("updated_at"), str) and (raw_u := pr_obj["updated_at"].strip()):
+                event_updated_at = raw_u[:64]
         if event_type == "pull_request":
             if action == "synchronize":
                 previous_head_sha = _sha_or_none(payload.get("before"))
@@ -289,4 +294,5 @@ def parse_webhook_event(
         previous_base_ref=previous_base_ref,
         label_name=label_name,
         sender_login=sender_login,
+        event_updated_at=event_updated_at,
     )
