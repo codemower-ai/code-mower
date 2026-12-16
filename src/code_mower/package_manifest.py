@@ -301,6 +301,7 @@ PACKAGE_FILES = (
     ("src/code_mower/doctor_checks/groups.py", "src/code_mower/doctor_checks/groups.py", "core"),
     ("src/code_mower/doctor_checks/models.py", "src/code_mower/doctor_checks/models.py", "core"),
     ("src/code_mower/doctor_checks/output.py", "src/code_mower/doctor_checks/output.py", "core"),
+    ("src/code_mower/doctor_checks/policy_v2.py", "src/code_mower/doctor_checks/policy_v2.py", "core"),
     ("src/code_mower/doctor_checks/presets.py", "src/code_mower/doctor_checks/presets.py", "core"),
     (
         "src/code_mower/doctor_checks/provider_api_model.py",
