@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from code_mower import code_mower_calibration
 from code_mower.shadow_graduation import (
     AMBIENT_KEYS, REPORT_SCHEMA, TELEMETRY_SCHEMA, ShadowGraduationThresholds, evaluate_shadow_graduation, load_peer_verdicts,
     load_shadow_telemetry_dir, main,
@@ -95,6 +96,32 @@ class ShadowGraduationTests(unittest.TestCase):
         self.assertEqual((report["error_rate"], report["timeout_rate"], report["median_elapsed_seconds"]), (0.0, 0.0, 60.0))
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(main(["--dir", str(Path(tmp) / "missing")]), 2)
+
+    def test_calibration_shadow_graduation(self) -> None:
+        for args, expected in [(["--help"], "shadow-graduation"), (["shadow-graduation", "--help"], "code-mower calibration shadow-graduation")]:
+            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as exit_status:
+                code_mower_calibration.main(args)
+            self.assertEqual(exit_status.exception.code, 0)
+            self.assertIn(expected, out.getvalue())
+        with tempfile.TemporaryDirectory() as tmp:
+            root, peers = Path(tmp) / "runs", Path(tmp) / "peers.json"
+            root.mkdir()
+            records = [rec(pr, peer_verdict=None) for pr in range(1, 4)]
+            (root / "runs.json").write_text(json.dumps(records), encoding="utf-8")
+            peers.write_text(json.dumps([{k: r[k] for k in ("repo", "pr_number", "head_sha", "verdict")} for r in records]), encoding="utf-8")
+            base = ["shadow-graduation", "--dir", str(root), "--peer-verdicts", str(peers), "--json"]
+            custom = ["--min-eligible-prs", "3", "--max-error-rate", "0", "--max-timeout-rate", "0", "--min-agreement-rate", "1"]
+            for seconds, status, decision in [("60", 0, "promote_ready"), ("30", 1, "hold_reliability")]:
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(code_mower_calibration.main([*base, *custom, "--max-median-elapsed-seconds", seconds]), status)
+                report = json.loads(out.getvalue())
+                self.assertEqual(report["decision"], decision)
+                self.assertEqual(report["thresholds"]["min_agreement_rate"], 1)
+            for flag, value in [("--min-eligible-prs", "0"), ("--max-error-rate", "1.1"), ("--max-timeout-rate", "nan"),
+                                ("--min-agreement-rate", "inf"), ("--max-median-elapsed-seconds", "0")]:
+                with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(code_mower_calibration.main([*base, flag, value]), 2)
+                    self.assertIn("error: invalid thresholds", err.getvalue())
 
     def test_strict_validation_fails_closed(self) -> None:
         bad = [

@@ -1,4 +1,4 @@
-"""Unit tests for the strictly read-only MCP server (`audit_verdict_get`, `gate`, `calibration_report`, `doctor`)."""
+"""Unit tests for the strictly read-only MCP server."""
 
 from __future__ import annotations
 
@@ -528,7 +528,7 @@ class McpProtocolAndCliTests(unittest.TestCase):
         tools = listed["result"]["tools"]
         self.assertEqual(
             [tool["name"] for tool in tools],
-            ["audit_verdict_get", "gate", "calibration_report", "doctor"],
+            ["audit_verdict_get", "gate", "calibration_report", "doctor", "policy_summary"],
         )
         for tool in tools:
             self.assertTrue(tool["annotations"]["readOnlyHint"])
@@ -669,7 +669,7 @@ class McpProtocolAndCliTests(unittest.TestCase):
             self.assertEqual(responses[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
             self.assertEqual(
                 [t["name"] for t in responses[2]["result"]["tools"]],
-                ["audit_verdict_get", "gate", "calibration_report", "doctor"],
+                ["audit_verdict_get", "gate", "calibration_report", "doctor", "policy_summary"],
             )
             call_ok = responses[3]["result"]
             self.assertFalse(call_ok["isError"])
@@ -951,6 +951,59 @@ class ReadOnlyMcpExpandedToolsTests(unittest.TestCase):
             if hasattr(os, "mkfifo"):
                 os.mkfifo(reports / "pipe.json")
                 self.assertEqual(self._err_code(server, "calibration_report", {"report_name": "pipe.json"}), "PATH_CONTAINMENT")
+
+    def test_policy_summary_formats_redaction_and_containment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            policy, legacy = root / ".code-mower/policy.yml", root / "code-mower.yml"
+            policy.parent.mkdir(parents=True)
+            server = mcp_server.ReadOnlyMcpServer(workspace_dir=tmp)
+            secret, local = "sk-" + "a" * 22, "~/private/file"
+
+            def call(**args) -> dict:
+                reply = self._call(server, "policy_summary", {"cwd": "repo", **args})
+                for forbidden in (tmp, secret, local):
+                    self.assertNotIn(forbidden, json.dumps(reply))
+                return reply
+
+            def refused(code: str, **args) -> None:
+                result = call(**args)["result"]
+                self.assertTrue(result["isError"])
+                self.assertEqual(json.loads(result["content"][0]["text"])["error"], code)
+
+            refused("NOT_FOUND")
+            policy.write_text("version: 2\npreset: solo\ngate_publisher: cloud_app\nauto_approve:\n  enabled: true\n  allowed_path_prefixes: [docs/]\n", encoding="utf-8")
+            view = call()["result"]["structuredContent"]
+            self.assertEqual((view["schema"], view["view_schema"]), ("code_mower.mcpPolicySummary.v1", "code_mower.policyControlKnobs.v1"))
+            self.assertIs(view["read_only"], True)
+            self.assertIs(view["auto_approve"]["enabled"], True)
+            self.assertEqual((view["source_format"], view["gate_publisher"]), ("policy_v2", "cloud_app"))
+            self.assertEqual((view["profile"]["name"], view["severities"]["blocking"]), ("solo", ["P0", "P1"]))
+            legacy.write_text("version: 1\nproject: {name: demo, state_dir: .cache/cm}\nrepositories: []\nlanes: {}\n"
+                              f"owner_surface: {{owner_login: {secret}}}\naudit: {{protected_paths: ['{local}']}}\n", encoding="utf-8")
+            refused("INVALID_CONFIG")
+            config = call(config_path="code-mower.yml")["result"]["structuredContent"]
+            self.assertEqual(config["source_format"], "config_v1")
+            self.assertEqual(config["gate"]["owner_login"], ["[redacted]"])
+            self.assertEqual(config["protected_paths"]["paths"], ["[redacted-path]"])
+            policy.unlink()
+            self.assertEqual(call(cwd=str(root))["result"]["structuredContent"], config)
+            for invalid in (f"version: [{secret}", "version: 1\nlanes: {}\n"):
+                legacy.write_text(invalid, encoding="utf-8")
+                refused("INVALID_CONFIG")
+            legacy.write_bytes(b"x" * (mcp_server.code_mower_config.MAX_TRUSTED_CONFIG_BYTES + 1))
+            refused("INVALID_ARTIFACT")
+            policy.symlink_to(root / "missing")
+            refused("INVALID_CONFIG")
+            legacy.unlink()
+            refused("PATH_CONTAINMENT")
+            (root / "alias").symlink_to(policy.parent, target_is_directory=True)
+            refused("PATH_CONTAINMENT", cwd="repo/alias")
+            refused("PATH_CONTAINMENT", config_path="alias/policy.yml")
+            refused("PATH_CONTAINMENT", config_path=".code-mower")
+            refused("PATH_CONTAINMENT", cwd=str(root.parent.parent))
+            refused("PATH_TRAVERSAL", config_path="../code-mower.yml")
+            self.assertEqual(call(extra=secret)["error"]["code"], -32602)
 
     def test_doctor_tool_read_only_and_cwd_containment(self) -> None:
         from unittest.mock import patch
