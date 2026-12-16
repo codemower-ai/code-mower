@@ -6427,6 +6427,8 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
         [_add_mod(m.group(1), wf_rel) for m in TOOLS_PY_MODULE_RE.finditer(joined)]
         [_add_mod(f"{m.group(1)}.{nm}" if m.group(1) else nm, wf_rel) for m in TOOLS_FROM_IMPORT_RE.finditer(joined) for tok in m.group(2).split(",") if (nm := (tok.strip().split()[0] if tok.strip() else "")) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", nm)]
         if base_dir is not None: [_add_ref(f"{base_dir}/{m.group(1)}", wf_rel) for rx in (ACTION_PATH_REL_RE, SCRIPT_DIR_TOOL_RE) for m in rx.finditer(joined)]  # noqa: E701
+        if "tools" in joined:
+            [_add_ref(c, wf_rel) for bm in re.finditer(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^{}\n]+\})/(?:\./)*([A-Za-z0-9_.-]+\.(?:py|sh))(?![A-Za-z0-9_.-])", joined) if (c := _safe_rel(f"tools/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
         if wd_dirs := ({m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(joined)} | {m.group(1).rstrip("/") for ln in joined.splitlines() if "PYTHONPATH" in ln for m in re.finditer(r"(?<![A-Za-z0-9_.-])(tools(?:/[A-Za-z0-9_.-]+)*)", ln)}):
             repo_exposes_tools = True
             wd_pfxs = {"" if wd == "tools" else wd[6:].replace("/", ".") for wd in wd_dirs}
@@ -6466,18 +6468,18 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
         for d in dirnames:
             if (dp := cur_dir / d).is_symlink():
                 try:
-                    if (rr := dp.resolve().relative_to(resolved_root).as_posix()) == "tools" or rr.startswith("tools/"): scan_ok = False  # noqa: E701
-                except ValueError: pass  # noqa: E701
+                    if (rr := dp.resolve(strict=True).relative_to(resolved_root).as_posix()) == "tools" or rr.startswith("tools/"): scan_ok = False  # noqa: E701
+                except (FileNotFoundError, ValueError): pass  # noqa: E701
                 except (OSError, RuntimeError): scan_ok = False  # noqa: E701
         dirnames[:] = sorted(d for d in dirnames if d not in _REPO_CODE_SKIP_DIRS and not d.endswith(".egg-info") and not (cur_dir / d).is_symlink() and not (rel_dir == ".github" and d in {"workflows", "actions"}) and not (rel_dir == ".code-mower" and d in {"standalone", "standalone-venvs"}))
         for fname in sorted(filenames):
             p = cur_dir / fname
             if p.is_symlink():
                 try:
-                    rr = p.resolve().relative_to(resolved_root).as_posix()
+                    rr = p.resolve(strict=True).relative_to(resolved_root).as_posix()
                     if rr == "tools": scan_ok = False  # noqa: E701
                     elif rr.startswith("tools/"): _add_ref(rr, p.relative_to(repo_root).as_posix())  # noqa: E701
-                except ValueError: pass  # noqa: E701
+                except (FileNotFoundError, ValueError): pass  # noqa: E701
                 except (OSError, RuntimeError): scan_ok = False  # noqa: E701
                 continue
             if not p.is_file(): continue  # noqa: E701
@@ -6559,8 +6561,6 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             _scan_text_refs(scan_b, wf_rel, base_dir=base_dir)
             if base_dir:
                 [_add_ref(c, wf_rel) for bm in BARE_SCRIPT_RE.finditer(scan_b) if (c := _safe_rel(f"{base_dir}/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
-            if "tools" in scan_b:
-                [_add_ref(c, wf_rel) for bm in re.finditer(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+\.(?:py|sh))(?![A-Za-z0-9_.-])", scan_b) if (c := _safe_rel(f"tools/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
     return refs, scan_ok
 
 
