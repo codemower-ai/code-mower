@@ -521,3 +521,6 @@ documents:
   sha256: 157af37e17e6ace8fbc57a6a5f5c991718d0e235a340163684f9d6c809921313
 - path: docs/v2-strategy-synthesis.md
   status: supporting
+- path: docs/v2-zero-workflow-onboarding.md
+  status: canonical
+  subject: v2-zero-workflow-onboarding
