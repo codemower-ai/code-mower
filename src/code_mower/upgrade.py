@@ -12,6 +12,7 @@ import difflib
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -5443,7 +5444,7 @@ RETIRED_TOOL_MIRROR_SHA256S: Mapping[str, frozenset[str]] = {
         "8ee0ec2a42fe57828b911f392294a2f49a3468b4064137d3f9fa82e342cb5181",
     }),
 }
-TOOLS_PATH_ANY_RE = re.compile(r"(?<![A-Za-z0-9_.-])tools/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)")
+TOOLS_PATH_ANY_RE = re.compile(r"(?<![A-Za-z0-9_.-])tools/+([A-Za-z0-9_.-]+(?:/+[A-Za-z0-9_.-]+)*)")
 TOOLS_PY_MODULE_RE = re.compile(r"\btools\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)")
 TOOLS_FROM_IMPORT_RE = re.compile(r"\bfrom\s+tools(?:\.([A-Za-z_][A-Za-z0-9_.]*))?\s+import\s+\(?([A-Za-z0-9_,\s]+)\)?")
 SCRIPT_DIR_TOOL_RE = re.compile(r"""\$\{?script_dir\}?/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)""")
@@ -6406,8 +6407,8 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
     has_bootstrap = (tools_dir / "code_mower_bootstrap.py").is_file() and not (tools_dir / "code_mower_bootstrap.py").is_symlink()
 
     def _safe_rel(raw: str) -> str | None:
-        norm = re.sub(r"^(?:\./)+", "", raw.replace("\\", "/"))
-        return norm if (norm and not Path(norm).is_absolute() and ".." not in Path(norm).parts) else None
+        norm = posixpath.normpath(raw.replace("\\", "/"))
+        return norm if (norm and norm != "." and not norm.startswith(("/", "../")) and norm != "..") else None
     def _add_ref(rel_path: str, wf_rel: str) -> None:
         if (norm := _safe_rel(rel_path)) and wf_rel not in refs.setdefault(norm, set()):
             refs[norm].add(wf_rel); queue.append((norm, wf_rel))  # noqa: E702
@@ -6549,7 +6550,7 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
             if any(s == "tools" or s.endswith("/tools") for s in str_consts):
                 if "lane_configs" in str_consts: _add_mod("lane_configs", wf_rel)  # noqa: E701
                 [_add_ref(c, wf_rel) for s in str_consts if re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|sh)", s) for base_t in ("tools", *(f"tools/{d}" for d in str_consts if re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", d) and (repo_root / "tools" / d).is_dir())) if (c := _safe_rel(f"{base_t}/{s}")) and ((repo_root / c).is_file() or (repo_root / c).is_symlink())]
-        else:
+        if not file_rel.endswith((".py", ".pyi")):
             scan_b = body.split('if [ ! -f "${script_dir}/code_mower_bootstrap.py" ]', 1)[0] if (file_rel == "tools/code_mower" and not has_bootstrap) else body
             _scan_text_refs(scan_b, wf_rel, base_dir=base_dir)
             if base_dir:

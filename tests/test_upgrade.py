@@ -4269,11 +4269,16 @@ class UpgradeTests(unittest.TestCase):
             ext_rep, ext_rc = upgrade.run_upgrade(repo=repo, profile="recommended", apply=True, no_actionlint=True, check_bot_authors=False)
             self.assertEqual((ext_rc, ext_rep["files_removed"]), (upgrade.EXIT_OK, ["tools/p2_gate_bridge.py"]))
             self.assertTrue((repo / "tools" / "p2_graduation.py").is_file() and (repo / "tools" / "p2_cap.py").is_file())
-            # Repository symlinks pointing to a retired helper protect it from pruning.
+            # Repository symlinks and noncanonical shell/path references protect retired helpers from pruning.
             shutil.copy2(ROOT / "src" / "code_mower" / "p2_gate_bridge.py", repo / "tools" / "p2_gate_bridge.py")
             (repo / "scripts" / "bridge_link.py").symlink_to("../tools/p2_gate_bridge.py")
             sym_rep, sym_rc = upgrade.run_upgrade(repo=repo, profile="recommended", apply=True, no_actionlint=True, check_bot_authors=False)
             self.assertEqual((sym_rc, sym_rep["files_removed"]), (upgrade.EXIT_OK, []))
+            self.assertTrue((repo / "tools" / "p2_gate_bridge.py").is_file())
+            (repo / "scripts" / "bridge_link.py").unlink()
+            (repo / "scripts" / "run_noncanon").write_text("tools/./p2_gate_bridge.py\n", encoding="utf-8")
+            nc_rep, nc_rc = upgrade.run_upgrade(repo=repo, profile="recommended", apply=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((nc_rc, nc_rep["files_removed"]), (upgrade.EXIT_OK, []))
             self.assertTrue((repo / "tools" / "p2_gate_bridge.py").is_file())
 
 if __name__ == "__main__":
