@@ -8,16 +8,19 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, NoReturn
 
-from . import agent_sync_rules, builder_lineage
+from . import agent_sync_rules, builder_lineage, pr_budget
 
 AGENT_CONFIG_SCHEMA = "code_mower.agent_config.v1"
 AGENT_SETUP_SCHEMA = "code_mower.agent_setup.v1"
+AGENT_INSTALL_HOOKS_SCHEMA = "code_mower.agent_install_hooks.v1"
+MANAGED_PRE_PUSH_MARKER = "# CODE_MOWER_MANAGED_PRE_PUSH_HOOK"
 AGENT_STATUS_SCHEMA = "code_mower.agent_status.v1"
 AGENT_ERROR_SCHEMA = "code_mower.agent_error.v1"
 AGENT_RULES_PATH = ".code-mower/AGENT_RULES.md"
@@ -220,6 +223,108 @@ def run_agent_status(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     }
 
 
+_PRE_PUSH_CHECKS = r"""
+die() { printf '%s\n' "Code Mower: $1" >&2; exit 1; }
+while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
+    case "$local_sha" in *[!0]*) ;; *) continue ;; esac
+    case "$local_ref" in refs/tags/*) continue ;; esac
+    git rev-parse --verify --quiet "${BASE_REF}^{commit}" >/dev/null 2>&1 ||
+        die "Missing base $BASE_REF. Fetch it or reinstall with --base."
+    message=$(git log -1 --format=%B "$local_sha") || die "Cannot read commit $local_sha for $remote_ref (currently $remote_sha)"
+    printf '%s\n' "$message" | awk '
+        { sub(/\r$/, "") }
+        !NF { gap = 1; next }
+        gap { separated = seen; found = bad = gap = 0 }
+        { seen = 1 }
+        /^CODE_MOWER_BUILDER:[[:space:]]*[^[:space:]]/ { found = 1 }
+        !/^[[:alnum:]_-]+:/ && !/^[[:blank:]]/ { bad = 1 }
+        END { exit !(separated && found && !bad) }
+    ' || die "Add a CODE_MOWER_BUILDER:<vendor> trailer after a blank line to $local_sha"
+    [ "${CODE_MOWER_ALLOW_OVERSIZED:-0}" = "1" ] && continue
+    numstat=$(git diff --numstat --no-ext-diff --no-textconv "${BASE_REF}...${local_sha}" --) ||
+        die "Cannot compare $local_sha with $BASE_REF"
+    printf '%s\n' "$numstat" | awk -v max_loc="$MAX_LOC" -v max_files="$MAX_FILES" '
+        NF { files++; if ($1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/) loc += $1 + $2 }
+        END {
+            if (loc > max_loc || files > max_files) {
+                printf "PR budget exceeded (%d/%d LOC, %d/%d files). Split the PR or set CODE_MOWER_ALLOW_OVERSIZED=1 for an exception.\n", loc, max_loc, files, max_files
+                exit 1
+            }
+        }
+    ' >&2 || exit 1
+done
+"""
+
+
+def run_agent_install_hooks(
+    *, repo_root: Path | str = ".", base_ref: str = "origin/main",
+    max_loc: int = pr_budget.DEFAULT_MAX_LOC, max_files: int = pr_budget.DEFAULT_MAX_FILES, force: bool = False,
+) -> dict[str, Any]:
+    """Install the local size and provenance checks in Git's effective hooks directory."""
+    from .preflight import SAFE_GIT_REF_RE
+
+    if not isinstance(base_ref, str) or not SAFE_GIT_REF_RE.fullmatch(base_ref) or ".." in base_ref:
+        raise AgentSetupError("INVALID_ARGS", "invalid git base ref")
+    if any(type(val) is not int or val < 1 for val in (max_loc, max_files)):
+        raise AgentSetupError("INVALID_ARGS", "max-loc and max-files must be positive integers")
+    repo_dir = Path(repo_root).resolve()
+    if not repo_dir.is_dir():
+        raise AgentSetupError("INVALID_ARGS", "repo-root must be an existing directory")
+    try:
+        proc = subprocess.run(["git", "rev-parse", "--git-path", "hooks/pre-push"], cwd=repo_dir,
+                              capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise AgentSetupError("GIT_ERROR", "cannot locate git hooks directory") from exc
+    if proc.returncode or not proc.stdout.strip():
+        raise AgentSetupError("GIT_ERROR", "cannot locate git hooks directory")
+    hook_path = repo_dir / proc.stdout.rstrip("\r\n")
+    parent = hook_path.parent
+
+    def hook_state() -> tuple[int, ...] | None:
+        if not hook_path.exists(follow_symlinks=False):
+            return None
+        st = hook_path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            raise AgentSetupError("HOOK_REFUSED", "pre-push must be a regular non-symlink file")
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+    tmp_path = None
+    try:
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            raise AgentSetupError("HOOK_REFUSED", "hooks directory must be a non-symlink directory")
+        existing = hook_state()
+        if existing and not force:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(hook_path, flags), "rb") as fh:
+                content = fh.read(1024 * 1024 + 1)
+            if len(content) > 1024 * 1024:
+                raise AgentSetupError("HOOK_REFUSED", "pre-push exceeds 1 MiB; pass --force to overwrite")
+            if MANAGED_PRE_PUSH_MARKER.encode() not in content.splitlines():
+                raise AgentSetupError("HOOK_EXISTS", "existing non-Code-Mower pre-push hook found; pass --force to overwrite")
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=parent, delete=False) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(f"#!/bin/sh\n{MANAGED_PRE_PUSH_MARKER}\nBASE_REF='{base_ref}'\nMAX_LOC={max_loc}\nMAX_FILES={max_files}\n")
+            fh.write(_PRE_PUSH_CHECKS)
+            fh.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), 0o755)
+            else:
+                tmp_path.chmod(0o755)
+            os.fsync(fh.fileno())
+        if parent.is_symlink() or hook_state() != existing:
+            raise AgentSetupError("HOOK_REFUSED", "pre-push hook changed during installation; retry")
+        os.replace(tmp_path, hook_path)
+        tmp_path = None
+    except OSError as exc:
+        raise AgentSetupError("HOOK_REFUSED", "cannot safely install pre-push hook") from exc
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+    return {"schema": AGENT_INSTALL_HOOKS_SCHEMA, "hook_path": str(hook_path),
+            "base_ref": base_ref, "max_loc": max_loc, "max_files": max_files}
+
+
 class _AgentArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         raise AgentSetupError("INVALID_ARGS", "invalid agent CLI arguments; run 'code-mower agent --help' for usage")
@@ -245,6 +350,13 @@ def _build_parser() -> argparse.ArgumentParser:
     status_p.add_argument("--json", action="store_true", help="Emit structured JSON output.")
     sync_p = sub.add_parser("sync-rules", help="Sync evergreen Code Mower global builder rules across local AI tools.")
     agent_sync_rules.add_sync_rules_arguments(sync_p)
+    hooks = sub.add_parser("install-hooks", help="Install local pre-push budget and builder checks.")
+    hooks.add_argument("--repo-root", default=".")
+    hooks.add_argument("--base", default="origin/main")
+    hooks.add_argument("--max-loc", type=int, default=pr_budget.DEFAULT_MAX_LOC)
+    hooks.add_argument("--max-files", type=int, default=pr_budget.DEFAULT_MAX_FILES)
+    hooks.add_argument("--force", action="store_true", help="Overwrite an existing unmanaged pre-push hook.")
+    hooks.add_argument("--json", action="store_true")
     return parser
 
 
@@ -256,7 +368,11 @@ def main(argv: list[str] | None = None, *, env: Mapping[str, str] | None = None)
         want_json = bool(args.json)
         if args.command == "sync-rules":
             return agent_sync_rules.run_sync_rules_cli(args, env=env)
-        payload = run_agent_setup(builder=args.builder, env=env) if args.command == "setup" else run_agent_status(env=env)
+        if args.command == "install-hooks":
+            payload = run_agent_install_hooks(repo_root=args.repo_root, base_ref=args.base, max_loc=args.max_loc,
+                                              max_files=args.max_files, force=args.force)
+        else:
+            payload = run_agent_setup(builder=args.builder, env=env) if args.command == "setup" else run_agent_status(env=env)
     except (AgentSetupError, agent_sync_rules.AgentSyncError) as exc:
         out_msg = (
             json.dumps({"schema": AGENT_ERROR_SCHEMA, "error_code": exc.code, "message": exc.message}, indent=2, sort_keys=True)
@@ -267,6 +383,9 @@ def main(argv: list[str] | None = None, *, env: Mapping[str, str] | None = None)
         return EXIT_ERROR
     if want_json:
         print(json.dumps(payload, indent=2, sort_keys=True))
+    elif payload["schema"] == AGENT_INSTALL_HOOKS_SCHEMA:
+        print(f"Installed pre-push hook: {payload['hook_path']} "
+              f"(base {payload['base_ref']}, {payload['max_loc']} LOC, {payload['max_files']} files)")
     elif payload["schema"] == AGENT_SETUP_SCHEMA:
         detected_label = _STATUS_SOURCE_LABELS.get(payload["detected_source"], payload["detected_source"])
         print(

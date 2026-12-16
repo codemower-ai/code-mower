@@ -228,7 +228,7 @@ class PrBudgetTests(unittest.TestCase):
             out_json, err_json = StringIO(), StringIO()
             with redirect_stdout(out_json), redirect_stderr(err_json):
                 rc = preflight.main(
-                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--max-loc", "5", "--json"],
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--max-loc", "5", "--allow-oversized-pr", "--json"],
                     runner=pass_runner, env={},
                 )
             self.assertEqual(rc, 0)
@@ -243,7 +243,7 @@ class PrBudgetTests(unittest.TestCase):
             out_txt, err_txt = StringIO(), StringIO()
             with redirect_stdout(out_txt), redirect_stderr(err_txt):
                 rc_txt = preflight.main(
-                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--max-loc", "5"],
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--max-loc", "5", "--allow-oversized-pr"],
                     runner=pass_runner, env={},
                 )
             self.assertEqual(rc_txt, 0)

@@ -39,6 +39,64 @@ def _run_agent(argv: list[str], *, env: dict[str, str]) -> tuple[int, str, str]:
 
 
 class AgentSetupTests(unittest.TestCase):
+    def test_install_hooks_shared_worktree_and_overwrite_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull):
+            repo = _init_repo(Path(tmp))
+            linked = Path(tmp) / "linked"
+            _git(repo, "worktree", "add", "--detach", str(linked))
+            hook = repo / ".git/hooks/pre-push"
+            hook.parent.mkdir(exist_ok=True)
+            original = f"echo {agent_setup.MANAGED_PRE_PUSH_MARKER}\n"
+            hook.write_text(original)
+            args = ["install-hooks", "--repo-root", str(repo), "--json"]
+            rc, out, _ = _run_agent(args, env={})
+            self.assertEqual((rc, json.loads(out)["error_code"], hook.read_text()), (2, "HOOK_EXISTS", original))
+            rc, out, _ = _run_agent([*args, "--force"], env={})
+            payload = json.loads(out)
+            self.assertEqual((rc, payload["schema"]), (0, agent_setup.AGENT_INSTALL_HOOKS_SCHEMA))
+            self.assertEqual(Path(payload["hook_path"]), hook.resolve())
+            script = hook.read_text()
+            self.assertEqual(script.splitlines()[:2], ["#!/bin/sh", agent_setup.MANAGED_PRE_PUSH_MARKER])
+            for root in (linked, repo):
+                rc, out, _ = _run_agent(["install-hooks", "--repo-root", str(root)], env={})
+                self.assertEqual((rc, hook.read_text(), stat.S_IMODE(hook.stat().st_mode)), (0, script, 0o755))
+                self.assertIn(str(hook.resolve()), out)
+            hook.unlink()
+            hook.symlink_to(repo / "app.py")
+            rc, out, _ = _run_agent([*args, "--force"], env={})
+            self.assertEqual((rc, json.loads(out)["error_code"]), (2, "HOOK_REFUSED"))
+
+    def test_pre_push_checks_each_budget_and_requires_builder_even_with_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull):
+            repo = _init_repo(Path(tmp))
+            missing = _git(repo, "rev-parse", "HEAD")
+            trailer = "CODE_MOWER_BUILDER:codex"
+            _git(repo, "commit", "--amend", "--cleanup=verbatim", "-m", f"Bump x\r\n\r\n{trailer}\r\n")
+            valid = _git(repo, "rev-parse", "HEAD")
+            zero = "0" * 40
+
+            def push(sha, ref="refs/heads/topic", override="0"):
+                return subprocess.run([hook], cwd=repo, input=f"{ref} {sha} {ref} {zero}\n", text=True,
+                                      capture_output=True, env={**os.environ, "CODE_MOWER_ALLOW_OVERSIZED": override})
+
+            hook = agent_setup.run_agent_install_hooks(repo_root=repo, base_ref="main")["hook_path"]
+            self.assertEqual(push(valid).returncode, 0)
+            for override in ("0", "1"):
+                result = push(missing, override=override)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("CODE_MOWER_BUILDER:", result.stderr)
+            self.assertEqual(push(zero).returncode, 0)
+            self.assertEqual(push(missing, "refs/tags/v1").returncode, 0)
+            (repo / "binary").write_bytes(b"\0")
+            _git(repo, "add", "binary")
+            _git(repo, "commit", "-m", "Add binary", "-m", trailer)
+            for sha, limits in ((_git(repo, "rev-parse", "HEAD"), {"max_files": 1}), (valid, {"max_loc": 1})):
+                agent_setup.run_agent_install_hooks(repo_root=repo, base_ref="main", **limits)
+                blocked = push(sha)
+                self.assertEqual(blocked.returncode, 1)
+                self.assertIn("CODE_MOWER_ALLOW_OVERSIZED=1", blocked.stderr)
+                self.assertEqual(push(sha, override="1").returncode, 0)
+
     def test_resolve_default_builder_priority_sentinels_and_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_dir = Path(tmp) / "cfg"

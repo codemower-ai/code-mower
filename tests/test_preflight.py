@@ -325,6 +325,43 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(json.loads(out_int)["error_code"], "INTERNAL_ERROR")
             self.assertNotIn("unexpected crash", out_int)
 
+    def test_pr_budget_blocks_before_review_and_warns_near_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / "empty").touch()
+            _git(repo, "add", "empty")
+            _git(repo, "commit", "-m", "Add empty file")  # Four changed lines across two files.
+            ledger = Path(tmp) / "ledger"
+            runner = mock.Mock(return_value={"verdict": "pass", "findings": []})
+
+            def run(*args):
+                return _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "codex", *args],
+                                 runner=runner, env={preflight.PREFLIGHT_LEDGER_ENV: str(ledger)})
+
+            for limits, metric in ((("--max-loc", "3"), "LOC"), (("--max-files", "1", "--max-loc", "5"), "files")):
+                rc, out, _ = run(*limits, "--json")
+                data = json.loads(out)
+                self.assertEqual((rc, data["status"], data["verdict"], data["lanes"]), (1, "PR_BUDGET_EXCEEDED", "blocked", []))
+                self.assertNotIn("pr_budget_warning", data)
+                self.assertEqual(data["policy_compliance"]["peers_evaluated_locally"], 0)
+                self.assertIn(metric, data["message"])
+                self.assertIn("--allow-oversized-pr", data["message"])
+                rc, out, _ = run(*limits)
+                self.assertEqual(rc, 1)
+                self.assertIn(f"Blocked [PR_BUDGET_EXCEEDED]: {data['message']}", out)
+                self.assertIn("BLOCKED (exit 1; PR_BUDGET_EXCEEDED)", out)
+            runner.assert_not_called()
+            self.assertFalse(ledger.exists())
+            self.assertEqual(run("--max-loc", "3", "--allow-oversized-pr")[0], 0)
+            runner.assert_called_once()
+            rc, out, _ = run("--max-loc", "5", "--json")
+            warning = json.loads(out)["pr_budget_warning"]
+            self.assertIn("75% headroom threshold (3 LOC)", warning)
+            rc_text, text, _ = run("--max-loc", "5")
+            self.assertEqual((rc, rc_text, runner.call_count), (0, 0, 3))
+            self.assertIn(f"Warning: {warning}", text)
+            self.assertNotIn("pr_budget_warning", json.loads(run("--max-loc", "6", "--json")[1]))
+
     def test_oversized_diff_fails_closed_without_truncating(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_repo(Path(tmp), add_feature_commit=False)
