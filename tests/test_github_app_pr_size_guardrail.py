@@ -1,0 +1,139 @@
+"""Metadata-only size enforcement through the active GitHub App reconciler."""
+import json
+import unittest
+from dataclasses import replace
+
+from code_mower.github_app import default_metadata_gate_evaluator, policy_parity as policy, reconciler
+from tests.test_github_app import SHA_A, SHA_B
+from tests.test_github_app_p0_reconciler_wiring import OpsServer, PR, REPO
+
+V2 = "version: 2\nbudgets:\n  max_pr_lines: 600\n"
+LIMIT = policy.parse_repo_policy_projection({"max_pr_lines": 600})
+BLOCKED = ("pr_size_exceeded",)
+
+
+def active(repo_policy, lines=1769, files=1):
+    server = OpsServer()
+    server.pr.update(labels=[{"name": "builder:codex"}, {"name": "needs-claude-audit"}],
+                     additions=lines - 100, deletions=100, changed_files=files)
+    server.files[REPO, PR] = [{"filename": f"src/{i}.py"} for i in range(files)]
+    server.comments[REPO, PR] = []
+    server.set_checks(REPO, SHA_A, [dict(name="ci", status="completed", conclusion="success")])
+    return server, server.reconciler(repo_policies={REPO: repo_policy}, owner_logins=("owner",),
+                                     decision_authorities=("delegate",))
+
+
+class PrSizeGuardrailTests(unittest.TestCase):
+    def test_policy_formats(self):
+        for data in ({}, {"max_pr_lines": None, "max_pr_files": None}, {"max_pr_lines": 600, "max_pr_files": 15}):
+            self.assertEqual(policy.parse_repo_policy_projection(data), policy.RepoPolicy(from_default_branch_config=True, **data))
+        v1 = "version: 1\naudit:\n  max_pr_lines: 600\n"
+        for text, lines in (("version: 2\npreset: team\n", None), (v1, 600), (V2, 600), (v1 + "  max_pr_files: 15\n", 600)):
+            parsed = policy.parse_repo_policy_text(text)
+            self.assertEqual((parsed.policy_error, parsed.max_pr_lines, parsed.max_pr_files), (None, lines, None))
+            exported = json.loads(json.dumps(policy.export_repo_policy_projection(text)))
+            self.assertEqual(policy.parse_repo_policy_projection(exported), parsed)
+        self.assertEqual(policy.parse_repo_policy_text(V2 + "  max_pr_files: 15\n").policy_error, "repo_policy_invalid")
+        for key in ("max_pr_lines", "max_pr_files"):
+            invalid = (False, True, "invalid", 1.5, 0, -1)
+            for bad in (*invalid, None):
+                v2 = {"version": 2, "budgets": {key: bad}}
+                self.assertEqual(policy.parse_repo_policy_projection(v2).policy_error, "repo_policy_invalid")
+            for bad in (*invalid, "15"):
+                self.assertEqual(policy.parse_repo_policy_projection({key: bad}).policy_error, "repo_policy_invalid")
+
+    def test_unset_and_within_budget_dispatch_then_pass(self):
+        for cfg, lines, files in ((policy.RepoPolicy(), 1769, 40), (LIMIT, 400, 1),
+                                  (policy.parse_repo_policy_text(V2), 400, 1), (LIMIT, 600, 1)):
+            server, rec = active(cfg, lines, files)
+            self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, ("audit_pending",))
+            self.assertEqual([task.lane for task in server.sent], ["claude"])
+            server.add_attested_audit(REPO, SHA_A, lane="claude")
+            self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.state, "success")
+
+    def test_excess_stops_dispatch(self):
+        for cfg, message in ((policy.parse_repo_policy_text(V2), "1769 LOC exceeds max_pr_lines=600"),
+                             (LIMIT, "1769 LOC exceeds max_pr_lines=600"),
+                             (policy.parse_repo_policy_projection({"max_pr_files": 15}), "40 files exceeds max_pr_files=15")):
+            server, rec = active(cfg, files=40)
+            server.set_checks(REPO, SHA_A, [dict(name="ci", status="completed", conclusion="failure")])
+            verdict = rec.reconcile_pr(REPO, PR).verdict
+            self.assertEqual((verdict.context, verdict.state, verdict.reasons), ("code-mower/gate", "failure", BLOCKED))
+            self.assertIn(message, verdict.description)
+            self.assertEqual(server.sent, [])
+        for draft, reason in ((False, "owner_hold_label"), (True, "pr_draft")):
+            server, rec = active(LIMIT)
+            server.pr["draft"] = draft
+            if not draft:
+                server.pr["labels"].append({"name": "needs-owner"})
+            self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, (reason,))
+            self.assertEqual(server.sent, [])
+
+    def test_metadata_fallbacks_and_drift(self):
+        server, rec = active(replace(LIMIT, max_pr_files=1))
+        snap = rec._build_snapshot(REPO, server.pr)
+        self.assertEqual((snap.pr_changed_lines, snap.pr_changed_files), (1769, 1))
+        for key in ("additions", "deletions"):
+            fingerprint = reconciler._pr_metadata_fingerprint
+            self.assertNotEqual(fingerprint(server.pr), fingerprint({**server.pr, key: 0}))
+        snap = replace(snap, pr_changed_lines=None, pr_changed_files=None)
+        self.assertEqual(default_metadata_gate_evaluator(snap).reasons, BLOCKED)
+        snap = replace(snap, additions=True, changed_files_count=None)
+        for entries in ((("a", "modified", 500, 101),), ("a", "b")):
+            self.assertEqual(default_metadata_gate_evaluator(replace(snap, changed_files=entries)).reasons, BLOCKED)
+        for item in (snap, replace(snap, changed_files_incomplete=True, pr_changed_lines=1)):
+            verdict = default_metadata_gate_evaluator(item)
+            self.assertEqual((verdict.state, verdict.reasons), ("pending", ("pr_size_metadata_unavailable",)))
+        del server.pr["deletions"]
+        self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, ("pr_size_metadata_unavailable",))
+        self.assertEqual([task.lane for task in server.sent], ["claude"])
+        server.pr["labels"].append({"name": "gate:override"})
+        verdict = rec.reconcile_pr(REPO, PR).verdict
+        self.assertEqual((verdict.state, verdict.reasons), ("failure", ("gate_override_invalid_or_stale",)))
+
+    def test_owner_override(self):
+        for login, sha, changes in (("owner", SHA_A, False), ("delegate", SHA_A, False),
+                                    ("owner", SHA_B, False), ("owner", SHA_A, True)):
+            server, rec = active(LIMIT)
+            label = {"name": "gate:override"}
+            server.pr["labels"].append(label)
+            server.timelines[REPO, PR] = [dict(event="committed", sha=sha),
+                                          dict(event="labeled", actor={"login": login}, label=label)]
+            if changes:
+                server.reviews[REPO, PR] = [dict(user={"login": "owner"}, state="CHANGES_REQUESTED", commit_id=SHA_A)]
+            allowed = login == "owner" and sha == SHA_A and not changes
+            self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, ("audit_pending",) if allowed else BLOCKED)
+            self.assertEqual(len(server.sent), int(allowed))
+
+    def test_solo_owner_needs_agent_provenance_and_explicit_waiver(self):
+        server, rec = active(LIMIT)
+        snap = replace(rec._build_snapshot(REPO, server.pr), author="owner", owner_approved=True)
+        self.assertEqual(default_metadata_gate_evaluator(snap).reasons, BLOCKED)
+        marker = f"<!-- CODE_MOWER_DECISION: id=D by=owner scope=topic resolves=pr_size_exceeded head_sha={SHA_A} -->"
+        snap = replace(snap, comments=({"user": {"login": "owner"}, "body": marker},))
+        self.assertEqual(default_metadata_gate_evaluator(snap).reasons, ("audit_pending",))
+        for change in (dict(labels=("builder:human",)), dict(owner_changes_requested=True), dict(repo="org/repo"),
+                       dict(decision_authorities_override=True, decision_authorities=("delegate",))):
+            self.assertEqual(default_metadata_gate_evaluator(replace(snap, **change)).reasons, BLOCKED)
+
+    def test_owner_decisions(self):
+        decision = dict(id="D", scope="pr_size", head_sha=SHA_A, by="owner")
+        for login, fields in (("delegate", {}), ("owner", {"head_sha": SHA_B}), ("owner", {"scope": "protected_path"}),
+                              ("owner", {"base_ref": "old"}), ("owner", {"base_sha": SHA_B}), ("owner", {"by": "orchestrator"})):
+            server, rec = active(LIMIT)
+            body = f"<!-- CODE_MOWER_DECISION: {json.dumps(decision | fields)} -->"
+            server.comments[REPO, PR].append(dict(user={"login": login}, body=body))
+            self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, BLOCKED)
+            self.assertEqual(server.sent, [])
+        for marker in (json.dumps(decision), json.dumps(dict(decision, scope="topic", resolves="PR-SIZE")),
+                       f"id=D by=owner scope=topic resolves=max_pr_lines ref={SHA_A}"):
+            server, rec = active(LIMIT)
+            server.timelines[REPO, PR] = [dict(event="base_ref_changed", created_at="2026-12-01T00:00:00Z")]
+            comment = dict(user={"login": "owner"}, body=f"<!-- CODE_MOWER_DECISION: {marker} -->",
+                           created_at="2026-11-30T00:00:00Z")
+            server.comments[REPO, PR].append(comment)
+            self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, BLOCKED)
+            self.assertEqual(server.sent, [])
+            comment["created_at"] = "2026-12-02T00:00:00Z"
+            self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, ("audit_pending",))
+            self.assertEqual([task.lane for task in server.sent], ["claude"])
