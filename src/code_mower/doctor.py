@@ -313,6 +313,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Defaulted after parsing so that an explicit positional selection stays
     # distinguishable from the default even when it names the same file.
     parser.add_argument("config", nargs="?", default=None)
+    parser.add_argument("--config", dest="config_flag", default=None, metavar="PATH")
     parser.add_argument(
         "--provider-templates",
         default=code_mower_package.DEFAULT_PROVIDER_TEMPLATES,
@@ -602,10 +603,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     cloud_explicit = "--cloud" in raw_args
     runtime_probe_explicit = "--probe-runtime" in raw_args
+    if args.config is not None and args.config_flag is not None:
+        parser.error("pass either a positional config or --config, not both")
+    args.config = args.config if args.config is not None else args.config_flag
     explicit_config = args.config is not None
     _apply_first_run_defaults(args)
+    policy_path = Path(args.config) if explicit_config else Path.cwd() / code_mower_config.POLICY_SPEC_REL_PATH
+    try:
+        has_policy_candidate = not args.packaged_starter and (
+            policy_path.match(code_mower_config.POLICY_SPEC_REL_PATH) if explicit_config
+            else policy_path.exists() or policy_path.is_symlink()
+        )
+        if has_policy_candidate and not explicit_config:
+            policy_path = code_mower_config.resolve_repo_config_path(Path.cwd())
+    except (code_mower_config.ConfigError, OSError, RuntimeError) as exc:  # Python 3.12 symlink loops
+        message = f"error: {exc}"
+        print(message if include_local_paths else redact_local_path_text(message), file=sys.stderr)
+        return 1
     configless_starter_requested = args.packaged_starter or (
-        not explicit_config and not Path("code-mower.yml").is_file()
+        not explicit_config and not has_policy_candidate and not Path("code-mower.yml").is_file()
     )
     if (
         args.adoption_posture == "orchestrator-only"
@@ -633,7 +649,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 1
 
-    try:
+    def run_selected_doctor() -> DoctorReport:
+        if has_policy_candidate:
+            parser.set_defaults(**dict.fromkeys(vars(args), object()))  # Distinguish omissions from explicit defaults.
+            requested = vars(parser.parse_args(raw_args))
+            allowed_v2 = {
+                "config", "config_flag", "provider_templates", "profile", "easy", "operational_evidence",
+                "pr_budget", "base", "max_loc", "max_files", "max_diff_bytes", "concise", "advanced",
+                "share_safe", "include_local_paths", "strict", "json",
+            }
+            unsupported_flags = [
+                f'--{dest.replace("_", "-")}' for dest, val in requested.items()
+                if dest not in allowed_v2 and val != parser.get_default(dest)
+            ]
+            return _doctor_checks.run_policy_v2_doctor(
+                policy_path=policy_path, repo_root=policy_path.parent.parent if explicit_config else Path.cwd(),
+                provider_templates_path=resolve_doctor_provider_templates_path(args.provider_templates),
+                profile=args.profile, unsupported_flags=unsupported_flags,
+            )
         config_path = (
             code_mower_package.packaged_starter_config_path()
             if args.packaged_starter
@@ -670,7 +703,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         repo_slug = detect_repo_slug(Path.cwd())
                     repo_source = "git_remote" if repo_slug else ""
         provider_templates_path = resolve_doctor_provider_templates_path(args.provider_templates)
-        report = run_doctor(
+        return run_doctor(
             config_path=config_path,
             provider_templates_path=provider_templates_path,
             profile=args.profile,
@@ -712,6 +745,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             **({'context_online': True} if args.context_online else {}),
             **({'context_state_dir': args.context_state_dir} if args.context_state_dir is not None else {}),
         )
+
+    try:
+        report = run_selected_doctor()
     except (code_mower_config.ConfigError, ValueError) as exc:
         print(
             _doctor_config_error_message(

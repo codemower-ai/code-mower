@@ -1564,6 +1564,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/doctor_checks/policy_v2.py",
+      "target": "src/code_mower/doctor_checks/policy_v2.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/doctor_checks/presets.py",
       "target": "src/code_mower/doctor_checks/presets.py"
     },

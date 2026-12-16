@@ -99,6 +99,7 @@ from .models import (
     is_promotion_todo_check,
 )
 from .output import doctor_output_group, render_doctor_summary, render_doctor_text
+from .policy_v2 import run_policy_v2_doctor
 from .presets import (
     apply_first_run_defaults,
     resolve_doctor_config_path,
@@ -277,6 +278,7 @@ __all__ = [
     "resolve_doctor_provider_templates_path",
     "repo_slug_from_remote",
     "run_doctor",
+    "run_policy_v2_doctor",
     "selected_lanes",
     "share_safe_doctor_report",
     "token_file_mentions_cloud_token",
