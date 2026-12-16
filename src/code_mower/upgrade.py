@@ -6432,7 +6432,7 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
         [_add_ref(c, wf_rel) for rx in ((_VAR_TOOL_SCRIPT_RE, BARE_SCRIPT_RE) if "tools" in joined else (_VAR_TOOL_SCRIPT_RE,)) for bm in rx.finditer(joined) if (c := _safe_rel(f"tools/{bm.group(1)}")) and ((repo_root / c).exists() or (repo_root / c).is_symlink())]
         explicit_wd = {m.group(1).rstrip("/") for m in TOOLS_WD_RE.finditer(joined)} | {m.group(1).rstrip("/") for ln in joined.splitlines() if ("PYTHONPATH" in ln or "sys.path" in ln) for m in re.finditer(r"(?<![A-Za-z0-9_.-])(tools(?:/[A-Za-z0-9_.-]+)*)", ln)}
         tools_vars = repo_tools_vars | ({m.group(1) for m in _TOOLS_VAR_DEF_RE.finditer(joined)} if "tools" in joined else set())
-        if tools_vars and any((("PYTHONPATH" in ln or "working-directory" in ln or re.search(r"\bcd\s+", ln)) and any(re.search(rf"(?:\$\{{?|\$\(|\{{\{{\s*|\benv\.){re.escape(v)}\b", ln) for v in tools_vars)) or ("sys.path" in ln and any(re.search(rf"\b{re.escape(v)}\b", ln) for v in tools_vars)) for ln in joined.splitlines()):
+        if ("sys.path" in joined and (re.search(r"\bsys\.path\b[^;]{0,200}\btools\b", joined) or any(re.search(rf"\bsys\.path\b[^;]{0,200}\b{re.escape(v)}\b", joined) for v in tools_vars))) or (tools_vars and any(("PYTHONPATH" in ln or "working-directory" in ln or re.search(r"\bcd\s+", ln)) and any(re.search(rf"(?:\$\{{?|\$\(|\{{\{{\s*|\benv\.){re.escape(v)}\b", ln) for v in tools_vars) for ln in joined.splitlines())):
             explicit_wd.add("tools")
         if explicit_wd:
             repo_exposes_tools = True
@@ -6564,10 +6564,10 @@ def _collect_retained_tool_references(repo_root: Path, retained_workflows: Mappi
                 [_add_mod(node.attr, wf_rel) for node in ast.walk(tree) if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in tools_aliases]
             str_consts = {v.strip() for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str) and (v := node.value.strip())}
             has_tools_str = any(s == "tools" or s.endswith("/tools") for s in str_consts)
-            if has_tools_str or ((allow_bare_tools or repo_tools_vars) and ("-m" in str_consts or any(s.startswith("-m") and len(s) > 2 for s in str_consts))):
-                [_add_mod(m_s, wf_rel) for s in str_consts if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", m_s := (s[2:] if s.startswith("-m") and len(s) > 2 else s))]
+            if has_tools_str or ((allow_bare_tools or repo_tools_vars) and any(re.search(r"(?:^|\s)-m(?:\s|\w|$)", s) for s in str_consts)):
+                [_add_mod(m_s, wf_rel) for s in str_consts for m_s in re.findall(r"(?:-m)?([A-Za-z_][A-Za-z0-9_.]*)", s)]
             if has_tools_str:
-                [_add_ref(c, wf_rel) for s in str_consts if re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|sh)", s) for base_t in ("tools", *(f"tools/{d}" for d in str_consts if re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", d) and (repo_root / "tools" / d).is_dir())) if (c := _safe_rel(f"{base_t}/{s}")) and ((repo_root / c).is_file() or (repo_root / c).is_symlink())]
+                [_add_ref(c, wf_rel) for s in str_consts for tok in re.findall(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|sh)", s) for base_t in ("tools", *(f"tools/{d}" for d in str_consts if re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", d) and (repo_root / "tools" / d).is_dir())) if (c := _safe_rel(f"{base_t}/{tok}")) and ((repo_root / c).is_file() or (repo_root / c).is_symlink())]
         if not file_rel.endswith((".py", ".pyi")):
             scan_b = body.split('if [ ! -f "${script_dir}/code_mower_bootstrap.py" ]', 1)[0] if (file_rel == "tools/code_mower" and not has_bootstrap) else body
             _scan_text_refs(scan_b, wf_rel, base_dir=base_dir)
@@ -6727,7 +6727,7 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
     tools_dir, lane_cfg_dir = repo_root / "tools", repo_root / "tools" / "lane_configs"
     if tools_dir.is_symlink(): warnings.append("tools/: symlinked tools directory; skipped obsolete tools/*.py pruning (fail closed)")  # noqa: E701
     else:
-        managed_tools = {p for p in (*THIN_REUSABLE_TOOL_MIRRORS, *(str(t) for t, *_ in getattr(init_mod, "PRODUCT_SUPPORT_FILES", ())), *(f"tools/lane_configs/{c.name}" for c in (sorted(lane_cfg_dir.glob("*.py")) if (not lane_cfg_dir.is_symlink() and lane_cfg_dir.is_dir()) else ()))) if not ((tp := repo_root / p).is_file() and not tp.is_symlink() and p.endswith(".py") and not _is_verified_code_mower_tool_mirror(p, tp.read_text(encoding="utf-8", errors="ignore"), pkg_root=pkg_root, source_root=source_root, init_mod=init_mod))}
+        managed_tools = {p for p in (*THIN_REUSABLE_TOOL_MIRRORS, *(str(t) for t, *_ in getattr(init_mod, "PRODUCT_SUPPORT_FILES", ())), *(f"tools/lane_configs/{c.name}" for c in (sorted(lane_cfg_dir.glob("*.py")) if (not lane_cfg_dir.is_symlink() and lane_cfg_dir.is_dir()) else ()))) if not ((tp := repo_root / p).is_file() and not tp.is_symlink() and not _is_verified_code_mower_tool_mirror(p, tp.read_text(encoding="utf-8", errors="ignore"), pkg_root=pkg_root, source_root=source_root, init_mod=init_mod))}
         tool_refs, tool_scan_ok = _collect_retained_tool_references(repo_root, retained_workflows, managed_tool_paths=managed_tools)
         can_prune_tools = wf_scan_ok and tool_scan_ok
         not tool_scan_ok and warnings.append("tools/: skipped obsolete tools/*.py pruning because a retained workflow, composite action, or script could not be parsed cleanly (fail closed)")

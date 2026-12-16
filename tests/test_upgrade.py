@@ -4229,22 +4229,18 @@ class UpgradeTests(unittest.TestCase):
             for fn, body in (("scripts/check-p2.ksh", "#!/usr/bin/env python3\nimport tools as cm_tools\nX = cm_tools.p2_graduation\n"), ("scripts/plain_runner", "import tools as cm\nY = cm.p2_cap\n"), (".code-mower/standalone/cached/ref.py", "from tools import p2_gate_bridge\n")):
                 fp = repo / fn; fp.parent.mkdir(parents=True, exist_ok=True); fp.write_text(body, encoding="utf-8")  # noqa: E702
             shutil.copy2(ROOT / "src" / "code_mower" / "p2_gate_bridge.py", repo / "tools" / "p2_gate_bridge.py")
-            ext_rep, ext_rc = _up(apply=True)
-            self.assertEqual((ext_rc, ext_rep["files_removed"]), (upgrade.EXIT_OK, ["tools/p2_gate_bridge.py"]))
-            self.assertTrue((repo / "tools" / "p2_graduation.py").is_file() and (repo / "tools" / "p2_cap.py").is_file())
+            ext_rep, ext_rc = _up(apply=True); self.assertTrue(ext_rc == upgrade.EXIT_OK and ext_rep["files_removed"] == ["tools/p2_gate_bridge.py"] and (repo / "tools" / "p2_graduation.py").is_file() and (repo / "tools" / "p2_cap.py").is_file())  # noqa: E702
             shutil.copy2(ROOT / "src" / "code_mower" / "p2_gate_bridge.py", repo / "tools" / "p2_gate_bridge.py")
-            (repo / "scripts" / "bridge_link.py").symlink_to("../tools/p2_gate_bridge.py")
-            self.assertEqual(_up(apply=True)[0]["files_removed"], [])
-            (repo / "scripts" / "bridge_link.py").unlink()
+            (repo / "scripts" / "bridge_link.py").symlink_to("../tools/p2_gate_bridge.py"); self.assertEqual(_up(apply=True)[0]["files_removed"], []); (repo / "scripts" / "bridge_link.py").unlink()  # noqa: E702
             (repo / "common.mk").write_text("TOOLS_DIR := tools\n", encoding="utf-8")
             for rel_script, script_body in (
                 ("scripts/run_noncanon", "tools/p2_gate_bridge.py\n"),
                 ("scripts/run_noncanon", 'DIR=tools\npython3 "$DIR/./p2_gate_bridge.py"\n'),
                 ("Makefile", "include common.mk\ncheck:\n\tpython3 $(TOOLS_DIR)/p2_gate_bridge.py\n"),
                 ("Makefile", "include common.mk\ncheck:\n\tPYTHONPATH=$(TOOLS_DIR) $(PYTHON) -m p2_gate_bridge\n"),
-                (".github/actions/direct/helper.sh", "#!/usr/bin/env bash\npython3 -c 'import sys; sys.path.insert(0, \"tools\"); import p2_gate_bridge'\n"),
+                (".github/actions/direct/helper.sh", "#!/usr/bin/env bash\npython3 - <<'PY'\nimport sys\nsys.path.insert(\n    0,\n    \"tools\",\n)\nimport p2_gate_bridge\nPY\n"),
                 (".github/workflows/helper.sh", "#!/usr/bin/env bash\npython3 -c 'from tools import p2_cap\nfrom tools import p2_gate_bridge'\n"),
-                ("scripts/sub_mod.py", 'import subprocess\nsubprocess.run(["python3", "-m", "p2_gate_bridge"], cwd="tools")\n'),
+                ("scripts/sub_mod.py", 'import subprocess\nsubprocess.run("python3 -m p2_gate_bridge", shell=True, cwd="tools")\n'),
             ):
                 sp = repo / rel_script; sp.parent.mkdir(parents=True, exist_ok=True); sp.write_text(script_body, encoding="utf-8")  # noqa: E702
                 self.assertTrue(_up(apply=True)[0]["files_removed"] == [] and (repo / "tools" / "p2_gate_bridge.py").is_file(), msg=rel_script)
