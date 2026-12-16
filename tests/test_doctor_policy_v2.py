@@ -26,10 +26,12 @@ class DoctorPolicyV2Tests(unittest.TestCase):
         return {check["name"]: check for check in json.loads(out.getvalue())["checks"]}
 
     def test_unsupported_flags_fail_closed(self):
-        for flags in (["--fix-branch-protection"], ["--github", "--cloud"]):
+        for flags in (["--fix-branch-protection"], ["--github", "--cloud"], ["--gate-app-id", "12345"],
+                      ["--adoption-posture", "reviewer-gate"], ["--provider-profile", ""]):
             check = self.checks(*flags, expected=1)[CHECK]
             self.assertEqual(check["status"], "fail")
-            self.assertEqual(check["detail"], {"config_format": "policy_v2", "unsupported_flags": flags})
+            names = [flag for flag in flags if flag.startswith("--")]
+            self.assertEqual(check["detail"], {"config_format": "policy_v2", "unsupported_flags": names})
 
     def test_policy_outside_repo_fails_closed(self):
         report = doctor_checks.run_policy_v2_doctor(
@@ -44,31 +46,27 @@ class DoctorPolicyV2Tests(unittest.TestCase):
         self.assertIn(f"PASS {CHECK}", out.getvalue())
         checks = self.checks("--easy", "--strict")
         self.assertEqual(list(checks), ["config.validate", CHECK, "config.audit_limits"])
-        self.assertEqual(checks[CHECK]["status"], "pass")
         detail = checks[CHECK]["detail"]
-        self.assertEqual((detail["gate_publisher"], detail["preset"]), ("cloud_app", "team"))
+        self.assertEqual((checks[CHECK]["status"], detail["gate_publisher"], detail["preset"]), ("pass", "cloud_app", "team"))
         self.assertEqual(detail["obsolete_workflows"], [])
         self.assertIs(detail["zero_workflow_clean"], True)
         self.assertNotIn("budget_usd", detail["budgets"])
 
     def test_only_cloud_warns_for_obsolete_workflows(self):
-        self.workflows.mkdir()
+        (self.workflows / "weekly-status.yml").mkdir(parents=True)
         (self.workflows / "ci.yml").touch()
-        (self.workflows / "weekly-status.yml").mkdir()
         (self.workflows / "code-mower-gate.yml").touch()
         (self.workflows / "Claude-clear-stale.YAML").symlink_to("missing")
         check = self.checks()[CHECK]
         self.assertEqual(check["status"], "warn")
         self.assertIn("Remove", check["remediation"])
         self.assertIs(check["detail"]["zero_workflow_clean"], False)
-        self.assertEqual(check["detail"]["obsolete_workflows"], [
-            ".github/workflows/Claude-clear-stale.YAML", ".github/workflows/code-mower-gate.yml",
-        ])
+        obsolete = [".github/workflows/Claude-clear-stale.YAML", ".github/workflows/code-mower-gate.yml"]
+        self.assertEqual(check["detail"]["obsolete_workflows"], obsolete)
         self.assertEqual(self.checks("--strict", expected=1)[CHECK], check)
         self.policy.write_text('version: 2\ngate_publisher: github_actions\nbudgets: {max_budget_usd: "1.25"}\n')
         check = self.checks("--strict")[CHECK]
-        self.assertEqual(check["status"], "pass")
-        self.assertEqual(check["detail"]["gate_publisher"], "github_actions")
+        self.assertEqual((check["status"], check["detail"]["gate_publisher"]), ("pass", "github_actions"))
         self.assertIsNone(check["detail"]["zero_workflow_clean"])
         self.assertEqual(check["detail"]["budgets"]["budget_usd"], "1.25")
 
@@ -82,10 +80,9 @@ class DoctorPolicyV2Tests(unittest.TestCase):
 
     def test_invalid_policy_is_a_structured_failure(self):
         self.policy.write_text("version: 2\ngate_publisher: unsupported\n")
-        checks = self.checks(expected=1)
-        self.assertEqual(list(checks), [CHECK])
-        self.assertEqual(checks[CHECK]["status"], "fail")
-        self.assertEqual(checks[CHECK]["detail"], {"config_format": "policy_v2", "valid": False})
+        check, = self.checks(expected=1).values()
+        self.assertEqual((check["name"], check["status"]), (CHECK, "fail"))
+        self.assertEqual(check["detail"], {"config_format": "policy_v2", "valid": False})
 
     def test_policy_symlinks_fail_closed(self):
         self.policy.parent.rename("real")

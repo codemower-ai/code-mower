@@ -565,7 +565,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    requested = vars(args).copy()  # Report the flags supplied before v1 presets imply additional checks.
 
     if any(v is not None for v in (args.max_loc, args.max_files, args.max_diff_bytes)) and not args.pr_budget:
         parser.error("--max-loc, --max-files, and --max-diff-bytes require --pr-budget")
@@ -652,17 +651,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     def run_selected_doctor() -> DoctorReport:
         if has_policy_candidate:
-            legacy_flags = (
-                "fix-branch-protection", "github", "cloud", "runner", "adoption", "campaign",
-                "supervised-pilot", "manual-pilot", "promoted-pilot", "v05", "preflight",
-                "probe-runtime", "devin", "context-online", "repo",
-            )
+            parser.set_defaults(**dict.fromkeys(vars(args), object()))  # Distinguish omissions from explicit defaults.
+            requested = vars(parser.parse_args(raw_args))
+            allowed_v2 = {
+                "config", "config_flag", "provider_templates", "profile", "easy", "operational_evidence",
+                "pr_budget", "base", "max_loc", "max_files", "max_diff_bytes", "concise", "advanced",
+                "share_safe", "include_local_paths", "strict", "json",
+            }
+            unsupported_flags = [
+                f'--{dest.replace("_", "-")}' for dest, val in requested.items()
+                if dest not in allowed_v2 and val != parser.get_default(dest)
+            ]
             return _doctor_checks.run_policy_v2_doctor(
-                policy_path=policy_path,
-                repo_root=policy_path.parent.parent if explicit_config else Path.cwd(),
+                policy_path=policy_path, repo_root=policy_path.parent.parent if explicit_config else Path.cwd(),
                 provider_templates_path=resolve_doctor_provider_templates_path(args.provider_templates),
-                profile=args.profile,
-                unsupported_flags=[f"--{f}" for f in legacy_flags if requested[f.replace("-", "_")] not in (None, False)],
+                profile=args.profile, unsupported_flags=unsupported_flags,
             )
         config_path = (
             code_mower_package.packaged_starter_config_path()
