@@ -38,9 +38,11 @@ from pathlib import Path
 from typing import Any
 
 from .. import audit_publication, pr_budget, vendor_families
+from .. import auto_approve as cm_auto_approve, pr_ops
 from ..participants import ALIASES as PARTICIPANT_ALIASES
 from ..provider_registry import REFERENCE_PROVIDERS
 from . import policy_parity
+from . import audit_dispatch, owner_and_fix_ops, pr_ops_parity
 from .auth import (
     GitHubAppAuthError,
     GitHubAppRateLimitError,
@@ -52,8 +54,10 @@ from .auth import (
     normalize_repo_slug,
 )
 from .client import GitHubAPIError, GitHubAppClient, StatusPublishResult
+from .client import GitHubAppPrOpsClient
 from .dispatcher import (
     DispatchReceipt,
+    IdempotentAuditDispatcher,
     InlineTaskDispatcher,
     ReconciliationTask,
     TaskDispatcher,
@@ -653,6 +657,7 @@ class PullRequestSnapshot:
     app_bot_login: str = ""
     p2_round_diffs: Mapping[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = field(default_factory=dict)
     p2_round_ci_passed: Mapping[str, bool] = field(default_factory=dict)
+    reviews: tuple[Mapping[str, Any], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -669,6 +674,9 @@ class GateVerdict:
     reasons: tuple[str, ...] = ()
     pr_budget: Mapping[str, Any] | None = None
     pr_budget_summary: str | None = None
+    auto_approve_eligible: bool = False
+    auto_approve_demoted: bool = False
+    auto_approve: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -680,7 +688,11 @@ class GateVerdict:
             "description": self.description,
             "target_url": self.target_url,
             "reasons": list(self.reasons),
+            "auto_approve_eligible": self.auto_approve_eligible,
+            "auto_approve_demoted": self.auto_approve_demoted,
         }
+        if self.auto_approve is not None:
+            payload["auto_approve"] = dict(self.auto_approve)
         if self.pr_budget is not None:
             payload["pr_budget"] = dict(self.pr_budget)
         if self.pr_budget_summary is not None:
@@ -815,6 +827,8 @@ def aggregate_shared_head_verdict(verdicts: Sequence[GateVerdict]) -> GateVerdic
         reasons=reasons,
         pr_budget=agg_budget,
         pr_budget_summary=agg_summary,
+        auto_approve_eligible=all(v.auto_approve_eligible for v in ordered),
+        auto_approve_demoted=any(v.auto_approve_demoted for v in ordered),
     )
 
 
@@ -1264,6 +1278,7 @@ def extract_exact_head_audit_verdicts(
     trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
     trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
     trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+    attested_comment_ids: set[int] | None = None,
 ) -> dict[str, str]:
     """Extract lane audit verdicts strictly bound to ``snapshot.head_sha``.
 
@@ -1395,6 +1410,8 @@ def extract_exact_head_audit_verdicts(
             comment_id=comment_id,
         ):
             continue
+        if attested_comment_ids is not None:
+            attested_comment_ids.add(comment_id)
         raw_lane = str(marker.get("lane") or "")
         lane = _normalize_audit_product_lane(raw_lane)
         verdict_val = str(marker.get("verdict") or "").strip().upper()
@@ -1413,6 +1430,30 @@ def extract_exact_head_audit_verdicts(
     return verdicts
 
 
+def _builder_vendors(labels: Sequence[str]) -> tuple[str, ...]:
+    return tuple(label[8:].strip().lower() for label in labels if label.lower().startswith("builder:"))
+
+
+def _evaluate_optional_auto_approve(snapshot: PullRequestSnapshot, *, verdict: GateVerdict, scorecard=None, now=None, **audit_trust) -> cm_auto_approve.AutoApproveDecision:
+    policy = snapshot.repo_policy
+    if (policy is None or policy.policy_error is not None or policy.from_default_branch_config is not True
+            or policy.auto_approve is None or not policy.auto_approve.enabled):
+        return cm_auto_approve.evaluate_auto_approve_eligibility(
+            cm_auto_approve.AutoApprovePolicy(), changed_paths=None, diff_bytes=None, ci_passed=False, peer_verdicts=(), scorecard=None)
+    peers = extract_exact_head_audit_verdicts(snapshot, **audit_trust)
+    builders, raw = _builder_vendors(snapshot.labels), snapshot.changed_files or ()
+    files = [entry for item in raw if (entry := _normalize_changed_file_entry(item)) is not None]
+    complete = not snapshot.changed_files_incomplete and len(files) == len(raw) and snapshot.changed_files_count in (None, len(files))
+    return cm_auto_approve.evaluate_auto_approve_eligibility(
+        policy.auto_approve, repo=snapshot.repo, repo_protected_paths=policy.protected_paths, scorecard=scorecard, now=now,
+        changed_paths=[p for f in files for p in (f.filename, f.previous_filename) if p] if complete else None,
+        deleted_paths=[f.filename for f in files if f.status == "removed"],
+        test_deletions_detected=any(_triggers_test_integrity_guard(f) for f in files),
+        diff_bytes=snapshot.diff_bytes, ci_passed=verdict.state == "success",
+        peer_verdicts=[cm_auto_approve.PeerAuditVerdict(k, v) for k, v in peers.items()],
+        builder=builders[0] if builders else None, contributors=builders)
+
+
 def default_metadata_gate_evaluator(
     snapshot: PullRequestSnapshot,
     *,
@@ -1423,6 +1464,7 @@ def default_metadata_gate_evaluator(
     protected_path_prefixes: Sequence[str] = DEFAULT_PROTECTED_PATH_PREFIXES,
     owner_approval_labels: frozenset[str] = frozenset(),
     budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
+    scorecard=None, now=None,
 ) -> GateVerdict:
     verdict = _evaluate_metadata_gate_core(
         snapshot,
@@ -1433,6 +1475,9 @@ def default_metadata_gate_evaluator(
         protected_path_prefixes=protected_path_prefixes,
         owner_approval_labels=owner_approval_labels,
     )
+    decision = _evaluate_optional_auto_approve(snapshot, verdict=verdict, trusted_audit_authors=trusted_audit_authors,
+        trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators, scorecard=scorecard, now=now)
+    verdict = replace(verdict, auto_approve_eligible=decision.eligible, auto_approve_demoted=decision.demoted, auto_approve=decision.to_dict())
     budget_report = evaluate_snapshot_pr_budget(snapshot, thresholds=budget_thresholds)
     if budget_report is None:
         return verdict
@@ -2026,6 +2071,7 @@ class Reconciler:
         webhook_secret: str | None = None,
         evaluator: GateEvaluator | None = None,
         dispatcher: TaskDispatcher | None = None,
+        audit_dispatcher: IdempotentAuditDispatcher | None = None,
         deduplicator: DeliveryDeduplicator | None = None,
         coordinator: EvaluationCoordinator | None = None,
         checkpoint: ReconciliationCheckpoint | None = None,
@@ -2045,6 +2091,9 @@ class Reconciler:
         shadow_status_context: str | None = None,
         gate_override_label: str = DEFAULT_GATE_OVERRIDE_LABEL,
     ) -> None:
+        if audit_dispatcher is not None and not isinstance(audit_dispatcher, IdempotentAuditDispatcher):
+            raise TypeError("audit_dispatcher must be an IdempotentAuditDispatcher")
+        self._audit_dispatcher = audit_dispatcher
         if budget_thresholds is not None and not isinstance(budget_thresholds, pr_budget.PrBudgetThresholds):
             raise TypeError("budget_thresholds must be a PrBudgetThresholds instance")
         validated_slugs, validated_creators = validate_trusted_audit_identities(
@@ -2076,7 +2125,7 @@ class Reconciler:
             if mode_val not in REPO_PUBLISH_MODES or (mode_val == "active" and not mutations_enabled):
                 raise PermissionProfileError(f"invalid publish mode {raw_mode!r} for {slug_key!r}")
             resolved_repo_modes[slug_key] = mode_val
-        default_mode = "shadow" if repo_modes is not None else str(getattr(client_profile, "name", "shadow"))
+        default_mode = "shadow" if repo_modes is not None else ("active" if mutations_enabled else "shadow")
         allowed_repos = getattr(client_allowlist, "repositories", ())
         self._repo_modes = {slug: resolved_repo_modes.get(slug, default_mode) for slug in allowed_repos}
         if self._shadow_status_context is not None and not any(m == "shadow" for m in self._repo_modes.values()):
@@ -2493,6 +2542,10 @@ class Reconciler:
     def dispatcher(self) -> TaskDispatcher:
         return self._dispatcher
 
+    @property
+    def audit_dispatcher(self) -> IdempotentAuditDispatcher | None:
+        return self._audit_dispatcher
+
     def invalidate_poll_freshness(self, repo: str, pr_number: int | None = None) -> None:
         slug = normalize_repo_slug(repo)
         with self._checkpoint_lock:
@@ -2630,6 +2683,7 @@ class Reconciler:
             head_sha=event.head_sha,
             source="webhook",
             delivery_id=event.delivery_id,
+            action=event.action, previous_head_sha=event.previous_head_sha, base_ref_changed=bool(event.previous_base_ref), label_name=event.label_name,
             now=self._clock(),
         )
         try:
@@ -2701,6 +2755,7 @@ class Reconciler:
                 expected_head_sha=task.head_sha,
                 source=task.source,
                 delivery_id=task.delivery_id,
+                event_action=task.action, previous_head_sha=task.previous_head_sha, base_ref_changed=task.base_ref_changed, label_name=task.label_name,
             )
             return [result]
 
@@ -2736,6 +2791,7 @@ class Reconciler:
                     expected_head_sha=task.head_sha,
                     source=task.source,
                     delivery_id=task.delivery_id,
+                    event_action=task.action, previous_head_sha=task.previous_head_sha, base_ref_changed=task.base_ref_changed, label_name=task.label_name,
                 )
             )
         return results
@@ -3095,6 +3151,7 @@ class Reconciler:
             publication_runs=publication_runs,
             actions_read_enabled=self._client.actions_read_enabled,
             owner_approved=owner_approved,
+            reviews=tuple(reviews) if eff_owners else None,
             invalid_gate_override_reason=invalid_gate_override_reason,
             verified_check_workflows=verified_check_workflows,
             verified_housekeeping_passing_workflows=verified_housekeeping_passing_workflows,
@@ -3138,6 +3195,103 @@ class Reconciler:
         except (ValueError, UnicodeError):
             return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")
 
+    def _reconcile_active_pr_ops(
+        self, snapshot: PullRequestSnapshot, pr: Mapping[str, Any], *, source: str, delivery_id: str | None,
+        event_action: str, previous_head_sha: str, base_ref_changed: bool, label_name: str,
+    ) -> None:
+        client, policy = self._client, snapshot.repo_policy
+        slug, number, sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha
+        head_repo = pr.get("head", {}).get("repo") if isinstance(pr.get("head"), Mapping) else None
+        if (not isinstance(head_repo, Mapping) or str(head_repo.get("full_name") or "").strip().lower() != slug
+                or (policy and policy.policy_error is not None) or not self._fetch_comments_metadata):
+            return
+        cfg, labels = (policy.pr_ops_config if policy else None) or {}, set(snapshot.labels)
+        trusted = tuple(dict.fromkeys(("github-actions[bot]", snapshot.app_bot_login, pr_ops_parity._norm_bot_login(client.status_creator_login))))
+        attested: set[int] = set()
+        existing = extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs,
+            trusted_audit_creators=self._trusted_audit_creators, attested_comment_ids=attested)
+        lanes, plan, fresh = pr_ops.extract_lane_specs(cfg), None, {}
+        if "lanes" in cfg:
+            if (reviews := snapshot.reviews) is None:
+                read_reviews = getattr(client, "list_pull_reviews", None)
+                reviews = read_reviews(slug, number) if read_reviews else ()
+            signals = owner_and_fix_ops.extract_trailer_and_saas_verdicts(
+                cfg=cfg, pr_number=number, head_sha=sha, comments=snapshot.comments, reviews=reviews,
+                check_runs=snapshot.check_runs, attested_comment_ids=attested)
+            # Resolve dispatch aliases before comparing exact-HEAD and trailer evidence.
+            terminal = {k: v.upper() for k, v in existing.items() if v != "pending"}
+            for lane_id, verdict in pr_ops_parity._resolve_lane_verdicts(lanes, terminal).items():
+                if signals.get(lane_id) != "blocked":
+                    signals[lane_id] = "blocked" if verdict == "BLOCKED" else "done"
+            fresh = owner_and_fix_ops.to_pr_ops_fresh_verdicts(signals)
+            existing.update({k: v.lower() for k, v in fresh.items()})
+            messages = ()
+            if "builder_identity" in cfg:
+                commits = client.list_pull_commits(slug, number)
+                if (pr.get("commits", len(commits)) != len(commits) or (commits and str(commits[-1].get("sha") or "").lower() != sha.lower())
+                        or any(not isinstance(row.get("commit"), Mapping) or not isinstance(row["commit"].get("message"), str) for row in commits)):
+                    return
+                messages = tuple(row["commit"]["message"] for row in commits)
+            owners = policy_parity.merge_decision_authorities(policy.owner_logins if policy else (), snapshot.owner_logins)
+            plan = pr_ops_parity.reconcile_cloud_gate_pr_ops(
+                profile=client.profile, client=GitHubAppPrOpsClient(client), allowlist=client.allowlist, repo_modes=self._repo_modes,
+                repo=slug, pr_number=number, cfg=cfg, head_sha=sha, head_ref=snapshot.head_ref, base_ref=snapshot.base_ref,
+                pr_author=snapshot.author, current_labels=snapshot.labels, comments=snapshot.comments, commit_messages=messages,
+                decision_authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners), trusted_checkin_authors=trusted,
+                event_action=event_action if event_action in pr_ops_parity.SUPPORTED_PR_OPS_ACTIONS else "poll", fresh_verdicts=fresh,
+                previous_head_sha=previous_head_sha, base_ref_changed=base_ref_changed, changed_label=label_name)
+            if plan.status == "skipped" and plan.has_mutations:  # Live PR drifted before application.
+                return
+            if plan.applied:
+                labels.difference_update(plan.labels_to_remove)
+                labels.update(plan.labels_to_add, plan.p2_checkin_labels_to_add)
+
+        common = dict(repo=slug, head_sha=sha, cfg=cfg, existing_comments=snapshot.comments, trusted_comment_authors=trusted)
+        assigned = {user["login"] for user in pr.get("assignees") or ()}
+        surface = cfg.get("owner_surface", {})
+        owner = snapshot.owner_logins[0] if len(snapshot.owner_logins) == 1 and not surface.get("owner_login") else ""
+        attention = {name.lower() for name in (*pr_ops_parity._owner_surface_labels(cfg), surface.get("owner_sitting_label") or "owner-sitting")}
+        for label in sorted((s for s in labels if s.lower() in attention), key=lambda s: (s.lower() != label_name.lower(), s)):
+            notify = owner_and_fix_ops.plan_owner_notification(number=number, label=label, owner_login=owner, current_assignees=assigned, **common)
+            if notify.status == "ok":
+                for assignee in notify.assignees_to_add:
+                    client.assign_issue(slug, number, assignee)
+                    assigned.add(assignee)
+                if notify.comment_body:
+                    client.post_managed_issue_comment(slug, number, notify.comment_body)
+        if plan is not None and plan.status != "ok":
+            return
+        for lane in lanes:
+            if fresh.get(lane.id, fresh.get(lane.dispatch_lane)) == "BLOCKED":
+                fix = owner_and_fix_ops.plan_fix_round_dispatch(pr_number=number, event_label=lane.blocked,
+                    current_labels=labels, builder_lane=plan.current_writer, **common)
+                if fix.status == "ok" and fix.comment_body:
+                    client.post_managed_issue_comment(slug, number, fix.comment_body)
+
+        if self._audit_dispatcher is None:
+            return
+        excluded = set(_builder_vendors(tuple(labels)))
+        if plan is not None:
+            excluded.update(plan.contributors, (plan.current_writer,))
+            required = [lane.id for lane in lanes if not lane.manual
+                        and not any(vendor_families.same_vendor_family(lane.author_lane, v) for v in excluded)]
+        else:
+            required = sorted(m[1] for label in labels if (m := re.fullmatch(r"needs-([a-z0-9][a-z0-9_-]{0,31})-audit", label.lower())))
+        requests = audit_dispatch.plan_lane_audit_dispatches(slug, number, sha, required, existing_verdicts=existing,
+            ledger=self._audit_dispatcher.ledger, excluded_vendors=excluded - {"", "human"}, claim=False, now=self._clock())
+        for req in requests:
+            client.token_provider.assert_not_halted()
+            task = ReconciliationTask.create(repo=req.repo, repo_id=snapshot.repo_id, pr_number=req.pr_number,
+                head_sha=req.head_sha, source=source, delivery_id=delivery_id, now=self._clock(), lane=req.lane)
+            try:
+                receipt = self._audit_dispatcher.dispatch(task)
+            except (*_FATAL_AUTH_ERRORS, TaskDispatchError):
+                raise
+            except Exception as exc:
+                raise TaskDispatchError(f"audit dispatch failed for {req.lane}: {type(exc).__name__}") from exc
+            if not receipt.accepted and receipt.mode != "deduped":
+                raise TaskDispatchError(f"audit dispatch rejected for {req.lane}")
+
     def reconcile_pr(
         self,
         repo: str,
@@ -3147,10 +3301,10 @@ class Reconciler:
         expected_head_sha: str | None = None,
         source: str = "poll",
         delivery_id: str | None = None,
+        event_action: str = "", previous_head_sha: str = "", base_ref_changed: bool = False, label_name: str = "",
     ) -> PrReconcileResult:
         """Deterministically evaluate live PR state under per-head coordination lock."""
 
-        del delivery_id  # Used for tracing/dedupe only; never gates live evaluation.
         slug = self._client.allowlist.assert_allowed(repo)
         repo_mode = self.repo_publish_mode(slug)
         publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), self._repo_policies.get(slug))
@@ -3215,6 +3369,7 @@ class Reconciler:
                 locked_head,
             )
             current_locked_head = locked_head
+            pass_count = 0
 
             def _evaluate_fresh_once(
                 expected_lock_head: str = current_locked_head,
@@ -3222,6 +3377,8 @@ class Reconciler:
                 is_stale_expected: bool = stale_expected,
                 publish_context: str | None = publish_context,
             ) -> PrReconcileResult | _HeadMoved:
+                nonlocal pass_count
+                pass_count += 1
                 # Hold a SINGLE per-(repo, head_sha) coordination lock continuously across
                 # live PR + peer evaluation AND bounded commit-status publication.
                 with self._head_coordination_lock(slug, expected_lock_head):
@@ -3452,6 +3609,13 @@ class Reconciler:
                         context=effective_verdict.context,
                         target_url=effective_verdict.target_url,
                     )
+                    profile = self._client.profile
+                    if (profile.name == "active_pr_ops" and profile.allows_pr_ops and repo_mode == "active"
+                            and self._client.token_provider.config.profile.name == profile.name
+                            and publish_context == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted):
+                        self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=source, delivery_id=delivery_id,
+                            event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,
+                            base_ref_changed=False if pass_count > 1 else base_ref_changed, label_name="" if pass_count > 1 else label_name)
                     with self._checkpoint_lock:
                         self._record_pr_freshness_locked(
                             slug,

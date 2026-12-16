@@ -7,11 +7,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 from .. import audit_publication, config as cm_config, decisions as cm_decisions, p2_cap, vendor_families
+from .. import audit_labeler_lib, auto_approve as cm_auto_approve, policy_spec, pr_ops
 from .auth import GitHubAppAuthError, InstallationPermissionError, InstallationRevokedError, MutationsHaltedError, RepositoryNotAllowedError
 from .client import GitHubAPIError
 _FULL_SHA_RE, _PROTECTED_PATH_TARGETS, _FORBIDDEN_GRAD_AUTHORS, _FAIL_CLOSED_FINDINGS, _FATAL_ERRORS = re.compile(r"^[0-9a-f]{40}$"), frozenset({"protected_path", "protected-path", "protected_paths", "protected-paths"}), frozenset({"github-actions", "github-actions[bot]"}), (1, 0, 0, (), (), ()), (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError, RepositoryNotAllowedError)
 P2RoundEntry = NamedTuple("P2RoundEntry", [("head_sha", str), ("lane", str), ("verdict", str), ("p0", int), ("p1", int), ("p2", int), ("finding_ids", tuple[str, ...]), ("finding_files", tuple[tuple[str, str], ...]), ("finding_titles", tuple[tuple[str, str], ...]), ("timestamp", str), ("comment_id", int), ("order_index", int)])
-RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None)], frozen=True)
+RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None),
+    ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None)], frozen=True)
 def _safe_api(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     try:
         return fn(*args, **kwargs)
@@ -48,18 +50,54 @@ def _validate_yaml_policy_identities(parsed: Mapping[str, Any]) -> None:
                 _validate_github_login_str(item, field_name="decisions.authorities")
 
 
+_PR_OPS_KEYS = {"lanes", "profiles", "builder_identity", "owner_surface", "merge_authority_excludes_author"}
+
+def _optional_fields(data: Mapping[str, Any], protected_paths: tuple[str, ...], *, projection: bool) -> tuple[Mapping[str, Any] | None, cm_auto_approve.AutoApprovePolicy | None]:
+    cfg = data.get("pr_ops_config", {}) if projection else {k: v for k, v in data.items() if k in _PR_OPS_KEYS}
+    if not isinstance(cfg, Mapping) or not isinstance(cfg.get("owner_surface", {}), Mapping) or not isinstance(data.get("auto_approve", {}), Mapping):
+        raise ValueError("pr_ops_config, owner_surface and auto_approve must be mappings")
+    _validate_yaml_policy_identities(cfg if projection else data)
+    auto = cm_auto_approve.parse_auto_approve_policy(data["auto_approve"], protected_paths=protected_paths) if "auto_approve" in data else None
+    try:
+        if set(cfg) - _PR_OPS_KEYS or cfg.get("merge_authority_excludes_author", True) is not True:
+            raise ValueError("invalid pr_ops_config")
+        for key in ("lanes", "profiles"):
+            if not isinstance(entries := cfg.get(key, {}), Mapping) or any(not isinstance(v, Mapping) for v in entries.values()):
+                raise ValueError(f"invalid {key}")
+        pr_ops.extract_lane_specs(cfg, include_non_authority=True, all_configured=True)
+        if "builder_identity" in cfg:
+            audit_labeler_lib.lineage_identity(cfg)
+    except (ValueError, TypeError):  # Includes builder_lineage.ContractError.
+        if projection:
+            raise
+        return None, auto
+    return cfg or None, auto
+
 def parse_repo_policy_text(text: str | None) -> RepoPolicy:
     if text is None or not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > cm_config.MAX_TRUSTED_CONFIG_BYTES:
         return RepoPolicy() if text is None else RepoPolicy(policy_error="repo_policy_invalid")
     try:
-        if (parsed := cm_config.load_config_text(text)).get("version") not in {1, "1"}:
+        try:
+            parsed = cm_config.load_config_text(text)
+        except cm_config.ConfigError:
+            parsed = {}
+        if str(parsed.get("version")) == "1":
+            return _policy_from_config(parsed)
+        raw = policy_spec._parse_strict_yaml(text)
+        if not isinstance(raw, Mapping) or not policy_spec._is_v2_version(raw.get("version")):
             return RepoPolicy(policy_error="repo_policy_invalid")
-        _validate_yaml_policy_identities(parsed)
-        p2_cfg, bsevs, pub, auth, owners = cm_config.p2_cap_config_from_config(parsed), cm_config.effective_blocker_severities_from_config(parsed), cm_config.gate_publisher_from_config(parsed), cm_decisions.decision_authorities_from_config(parsed), (cm_decisions._configured_owner_login(parsed["owner_surface"].get("owner_login")) if isinstance(parsed.get("owner_surface"), Mapping) else ())
+        return parse_repo_policy_projection(raw)
     except (cm_config.ConfigError, ValueError, TypeError):
         return RepoPolicy(policy_error="repo_policy_invalid")
+
+def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
+    p2_cfg = cm_config.p2_cap_config_from_config(parsed)
+    fields = _optional_fields(parsed, p2_cfg.protected_paths, projection=False)
+    bsevs, pub = cm_config.effective_blocker_severities_from_config(parsed), cm_config.gate_publisher_from_config(parsed)
+    auth = cm_decisions.decision_authorities_from_config(parsed)
+    owners = cm_decisions._configured_owner_login(parsed.get("owner_surface", {}).get("owner_login"))
     # code-mower.yml forbids P3 in audit.blocker_severities (cm_config.VALID_BLOCKER_SEVERITIES); delta_envelope P3 blockers are enforced in decisions.py and extract_p2_round_findings.
-    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None)
+    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, *fields)
 def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not raw:
         try:
@@ -76,6 +114,7 @@ _POLICY_PROJECTION_KEYS = frozenset({
     "decision_authorities",
     "owner_logins",
     "gate_publisher",
+    "pr_ops_config", "auto_approve",
 })
 
 
@@ -87,9 +126,13 @@ def _parse_projection_logins(raw: Any, *, field_name: str) -> tuple[str, ...]:
 
 def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
     """Strictly parse a minimal zero-content-read JSON policy projection (fail closed)."""
-    if not isinstance(data, Mapping) or any(not isinstance(k, str) or k not in _POLICY_PROJECTION_KEYS for k in data):
+    if not isinstance(data, Mapping):
         return RepoPolicy(policy_error="repo_policy_invalid")
     try:
+        if policy_spec._is_v2_version(data.get("version")) and len(data) > 1:
+            return _policy_from_config(policy_spec.compile_policy_spec_to_config(data))
+        if set(data) - _POLICY_PROJECTION_KEYS:
+            raise ValueError("unknown projection key")
         if "p2_round_limit" in data:
             raw_limit = data["p2_round_limit"]
             if raw_limit is None:
@@ -123,6 +166,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
             else ()
         )
         gate_publisher_explicit = "gate_publisher" in data
+        fields = _optional_fields(data, protected_paths, projection=True)
         gate_publisher = (
             cm_config.parse_gate_publisher(data["gate_publisher"], field_name="gate_publisher")
             if gate_publisher_explicit
@@ -140,6 +184,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
         gate_publisher_explicit,
         True,
         None,
+        *fields,
     )
 
 
@@ -159,6 +204,10 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
     }
     if policy.gate_publisher_explicit:
         projection["gate_publisher"] = policy.gate_publisher
+    if policy.pr_ops_config is not None:
+        projection["pr_ops_config"] = policy.pr_ops_config
+    if policy.auto_approve is not None:
+        projection["auto_approve"] = policy.auto_approve.to_dict()
     if parse_repo_policy_projection(projection).policy_error is not None:
         raise ValueError("repo_policy_invalid")
     return projection
