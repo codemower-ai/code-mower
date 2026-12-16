@@ -120,7 +120,7 @@ jobs:
             export CODE_MOWER_STANDALONE_REPO_URL="${CODE_MOWER_STANDALONE_REPO_URL:-https://github.com/codemower-ai/code-mower.git}"
           fi
           if [ ! -f "${pin_file}" ] || grep -Eq '^[[:space:]]*(export[[:space:]]+)?CODE_MOWER_STANDALONE_REF=["'\'']?<pin-a-reviewed-code-mower-commit-or-tag>["'\'']?([[:space:]]*(#.*)?)?$' "${pin_file}"; then
-            export CODE_MOWER_STANDALONE_REF="${CODE_MOWER_STANDALONE_REF:-v1.17.0}"
+            export CODE_MOWER_STANDALONE_REF="${CODE_MOWER_STANDALONE_REF:-v2.0.0}"
           fi
           if [ "${GITHUB_EVENT_NAME}" = "repository_dispatch" ]; then
             label_py="python3"

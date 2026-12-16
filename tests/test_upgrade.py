@@ -4189,8 +4189,12 @@ class UpgradeTests(unittest.TestCase):
             _up = lambda **kw: upgrade.run_upgrade(repo=repo, profile="recommended", no_actionlint=True, check_bot_authors=False, **kw)  # noqa: E731
             # Fresh init never vendors retired decisions/p2 helpers and renders a usable default runtime pin fallback in gate/labeler workflows.
             self.assertFalse(any((repo / rel).exists() for rel in retired))
-            gate_text = (repo / ".github" / "workflows" / "code-mower-gate.yml").read_text(encoding="utf-8")
-            self.assertIn(f"CODE_MOWER_STANDALONE_REF:-{init._default_thin_reusable_ref()}", gate_text)
+            workflows = repo / ".github" / "workflows"
+            gate_text = (workflows / "code-mower-gate.yml").read_text(encoding="utf-8")
+            fallback = f"CODE_MOWER_STANDALONE_REF:-{init._default_thin_reusable_ref()}"
+            self.assertIn(fallback, gate_text)
+            for labeler in ("codex-audit-labeler.yml", "claude-audit-labeler.yml"):
+                self.assertIn(fallback, (workflows / labeler).read_text(encoding="utf-8"), labeler)
             self.assertIn('"head_sha" in inspect.signature(d.collect_decision_records_from_comments).parameters', gate_text)
             for rel, src_name in init.RETIRED_PRODUCT_SUPPORT_FILES: shutil.copy2(ROOT / "src" / "code_mower" / src_name, repo / rel)  # noqa: E701
             custom_user = repo / "tools" / "my_custom_helper.py"; custom_user.write_text("CUSTOM = 1\n", encoding="utf-8")  # noqa: E702
