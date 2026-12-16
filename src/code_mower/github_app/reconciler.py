@@ -658,6 +658,8 @@ class PullRequestSnapshot:
     p2_round_diffs: Mapping[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = field(default_factory=dict)
     p2_round_ci_passed: Mapping[str, bool] = field(default_factory=dict)
     reviews: tuple[Mapping[str, Any], ...] | None = None
+    pr_changed_lines: int | None = None
+    pr_changed_files: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1488,6 +1490,49 @@ def default_metadata_gate_evaluator(
     )
 
 
+def _pr_size_guardrail(snapshot: PullRequestSnapshot, owner_approval_labels: frozenset[str], repo_owner: str) -> GateVerdict | None:
+    policy = snapshot.repo_policy
+    if policy is None or (policy.max_pr_lines is None and policy.max_pr_files is None):
+        return None
+    entries = None if snapshot.changed_files_incomplete else snapshot.changed_files
+    files = _as_non_negative_int(snapshot.pr_changed_files)
+    if files is None:
+        files = _as_non_negative_int(snapshot.changed_files_count)
+    if files is None and entries is not None:
+        files = len(entries)
+    lines = _as_non_negative_int(snapshot.pr_changed_lines)
+    if lines is None and policy.max_pr_lines is not None:
+        added, deleted = _as_non_negative_int(snapshot.additions), _as_non_negative_int(snapshot.deletions)
+        if added is not None and deleted is not None:
+            lines = added + deleted
+        elif entries is not None:
+            normalized = [_normalize_changed_file_entry(item) for item in entries]
+            if all(_has_explicit_file_line_counts(entry) for entry in normalized):
+                lines = sum(entry.additions + entry.deletions for entry in normalized if entry is not None)
+
+    limits = ((lines, policy.max_pr_lines, "LOC", "max_pr_lines"), (files, policy.max_pr_files, "files", "max_pr_files"))
+    if all(limit is None or (count is not None and count <= limit) for count, limit, _, _ in limits):
+        return None
+    if not snapshot.owner_changes_requested and not snapshot.invalid_gate_override_reason:
+        override = any(lbl.strip().lower() == DEFAULT_GATE_OVERRIDE_LABEL for lbl in snapshot.labels)
+        if (snapshot.owner_approved and override) or (owner_approval_labels and set(snapshot.labels) & owner_approval_labels):
+            return None
+        owners = policy_parity.merge_decision_authorities(policy.owner_logins, snapshot.owner_logins)
+        if policy_parity.has_exact_head_pr_size_waiver(
+            snapshot.comments, authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners),
+            owner_authorities=owners, head_sha=snapshot.head_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref,
+            base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at,
+            allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner,
+        ):
+            return None
+    for count, limit, unit, key in limits:
+        if limit is not None and count is not None and count > limit:
+            description = f"PR size {count} {unit} exceeds {key}={limit} — split PR or request owner exception"
+            return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "failure", description[:140], reasons=("pr_size_exceeded",))
+    description = f"Policy evidence unavailable: PR size metadata missing for {snapshot.head_sha[:7]}."
+    return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "pending", description[:140], reasons=("pr_size_metadata_unavailable",))
+
+
 def _evaluate_metadata_gate_core(
     snapshot: PullRequestSnapshot,
     *,
@@ -1523,10 +1568,14 @@ def _evaluate_metadata_gate_core(
     owner_holds = sorted(lbl for lbl in snapshot.labels if lbl.strip().lower() in _OWNER_HOLD_LABELS)
     if owner_holds:
         return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="pending", description=f"{owner_holds[0]}: waiting on owner", reasons=("owner_hold_label",))
+    if snapshot.repo_policy is not None and snapshot.repo_policy.policy_error and not snapshot.invalid_gate_override_reason:
+        return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="pending", description=f"Default-branch code-mower.yml policy unavailable ({snapshot.repo_policy.policy_error})."[:140], reasons=(snapshot.repo_policy.policy_error,))
+    repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
+    size_verdict = _pr_size_guardrail(snapshot, owner_approval_labels, repo_owner)
+    if size_verdict and (not snapshot.invalid_gate_override_reason or "pr_size_exceeded" in size_verdict.reasons):
+        return size_verdict
     if snapshot.invalid_gate_override_reason:
         return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="failure", description=f"Owner gate override label is invalid or stale for {snapshot.head_sha[:7]}.", reasons=(snapshot.invalid_gate_override_reason,))
-    if snapshot.repo_policy is not None and snapshot.repo_policy.policy_error:
-        return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="pending", description=f"Default-branch code-mower.yml policy unavailable ({snapshot.repo_policy.policy_error})."[:140], reasons=(snapshot.repo_policy.policy_error,))
 
     failing_checks: list[str] = []
     pending_checks: list[str] = []
@@ -1626,7 +1675,6 @@ def _evaluate_metadata_gate_core(
         trusted_audit_creators=trusted_audit_creators,
     )
     p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
-    repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
     decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner)
     blocked_labels = sorted(
         label for label in label_set if label.endswith(("-audit-blocked", "-review-blocked"))
@@ -1938,6 +1986,8 @@ def _pr_metadata_fingerprint(pr_payload: Mapping[str, Any]) -> tuple[Any, ...]:
         str(base_obj.get("ref") or ""),
         str(base_obj.get("sha") or "").lower(),
         changed_files,
+        _as_non_negative_int(pr_payload.get("additions")),
+        _as_non_negative_int(pr_payload.get("deletions")),
         str(head_obj.get("ref") or ""),
         str((pr_payload.get("user") or {}).get("login") or ""),
         str(repo_obj.get("default_branch") or ""),
@@ -2821,13 +2871,8 @@ class Reconciler:
 
         changed_files: tuple[ChangedFileMetadata, ...] | None = None
         changed_files_incomplete = False
+        declared_changed_files = _as_non_negative_int(pr_payload.get("changed_files"))
         if self._fetch_files_metadata:
-            raw_declared_count = pr_payload.get("changed_files")
-            declared_changed_files = (
-                raw_declared_count
-                if type(raw_declared_count) is int and raw_declared_count >= 0
-                else None
-            )
             raw_files = self._client.list_pull_files_metadata(slug, pr_number)
             parsed_files: list[ChangedFileMetadata] = []
             for item in raw_files:
@@ -3127,9 +3172,8 @@ class Reconciler:
         latest_base_change_at = policy_parity.latest_base_change_timestamp(timeline)
         p2_round_diffs, p2_round_ci_passed = policy_parity.collect_p2_history_evidence(self._client, slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, default_branch=default_branch, base_branch=base_branch, repo_private=repo_private, labels=labels, comments=comments, publication_runs=publication_runs, repo_policy=repo_policy, parse_binding=_parse_publication_comment_binding, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at)
 
-        raw_additions = pr_payload.get("additions")
-        raw_deletions = pr_payload.get("deletions")
-        raw_changed_count = pr_payload.get("changed_files")
+        additions = _as_non_negative_int(pr_payload.get("additions"))
+        deletions = _as_non_negative_int(pr_payload.get("deletions"))
         return PullRequestSnapshot(
             repo=slug,
             repo_id=repo_id,
@@ -3157,9 +3201,9 @@ class Reconciler:
             verified_housekeeping_passing_workflows=verified_housekeeping_passing_workflows,
             verified_non_housekeeping_workflows=verified_non_housekeeping_workflows,
             repo_private=repo_private,
-            additions=raw_additions if type(raw_additions) is int and raw_additions >= 0 else None,
-            deletions=raw_deletions if type(raw_deletions) is int and raw_deletions >= 0 else None,
-            changed_files_count=raw_changed_count if type(raw_changed_count) is int and raw_changed_count >= 0 else None,
+            additions=additions, deletions=deletions, changed_files_count=declared_changed_files,
+            pr_changed_lines=additions + deletions if additions is not None and deletions is not None else None,
+            pr_changed_files=declared_changed_files,
             repo_policy=repo_policy, decision_authorities=eff_auth, decision_authorities_override=self._decision_authorities_override, owner_logins=eff_owners, owner_changes_requested=owner_changes_requested,
             base_sha=base_sha, latest_base_change_at=latest_base_change_at, app_bot_login=getattr(self._client, "status_creator_login", None) or "", p2_round_diffs=p2_round_diffs, p2_round_ci_passed=p2_round_ci_passed,
         )
@@ -3198,6 +3242,7 @@ class Reconciler:
     def _reconcile_active_pr_ops(
         self, snapshot: PullRequestSnapshot, pr: Mapping[str, Any], *, source: str, delivery_id: str | None,
         event_action: str, previous_head_sha: str, base_ref_changed: bool, label_name: str,
+        skip_audit_dispatch: bool = False,
     ) -> None:
         client, policy = self._client, snapshot.repo_policy
         slug, number, sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha
@@ -3268,7 +3313,7 @@ class Reconciler:
                 if fix.status == "ok" and fix.comment_body:
                     client.post_managed_issue_comment(slug, number, fix.comment_body)
 
-        if self._audit_dispatcher is None:
+        if self._audit_dispatcher is None or skip_audit_dispatch:
             return
         excluded = set(_builder_vendors(tuple(labels)))
         if plan is not None:
@@ -3613,7 +3658,12 @@ class Reconciler:
                     if (profile.name == "active_pr_ops" and profile.allows_pr_ops and repo_mode == "active"
                             and self._client.token_provider.config.profile.name == profile.name
                             and publish_context == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted):
+                        size_exceeded = "pr_size_exceeded" in verdict.reasons or (
+                            (sv := _pr_size_guardrail(snapshot, frozenset(), slug.split("/", 1)[0] if "/" in slug else "")) is not None
+                            and "pr_size_exceeded" in sv.reasons
+                        )
                         self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=source, delivery_id=delivery_id,
+                            skip_audit_dispatch=size_exceeded,
                             event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,
                             base_ref_changed=False if pass_count > 1 else base_ref_changed, label_name="" if pass_count > 1 else label_name)
                     with self._checkpoint_lock:

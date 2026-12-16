@@ -13,7 +13,10 @@ from .client import GitHubAPIError
 _FULL_SHA_RE, _PROTECTED_PATH_TARGETS, _FORBIDDEN_GRAD_AUTHORS, _FAIL_CLOSED_FINDINGS, _FATAL_ERRORS = re.compile(r"^[0-9a-f]{40}$"), frozenset({"protected_path", "protected-path", "protected_paths", "protected-paths"}), frozenset({"github-actions", "github-actions[bot]"}), (1, 0, 0, (), (), ()), (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError, RepositoryNotAllowedError)
 P2RoundEntry = NamedTuple("P2RoundEntry", [("head_sha", str), ("lane", str), ("verdict", str), ("p0", int), ("p1", int), ("p2", int), ("finding_ids", tuple[str, ...]), ("finding_files", tuple[tuple[str, str], ...]), ("finding_titles", tuple[tuple[str, str], ...]), ("timestamp", str), ("comment_id", int), ("order_index", int)])
 RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None),
-    ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None)], frozen=True)
+    ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None),
+    ("max_pr_lines", int | None, None), ("max_pr_files", int | None, None)], frozen=True)
+_PR_SIZE_KEYS = ("max_pr_lines", "max_pr_files")
+_PR_SIZE_TARGETS = frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
 def _safe_api(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     try:
         return fn(*args, **kwargs)
@@ -93,10 +96,16 @@ def parse_repo_policy_text(text: str | None) -> RepoPolicy:
 def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     p2_cfg, bsevs = cm_config.p2_cap_config_from_config(parsed), cm_config.effective_blocker_severities_from_config(parsed)
     fields = _optional_fields(parsed, p2_cfg.protected_paths, projection=False)
+    audit = parsed.get("audit")
+    limits = {
+        key: cm_config._parse_strict_positive_int(audit[key], field_name=f"audit.{key}", expected="an integer >= 1")
+        for key in _PR_SIZE_KEYS
+        if key in cm_config.ALLOWED_AUDIT_KEYS and isinstance(audit, Mapping) and audit.get(key) is not None
+    }
     pub, auth = cm_config.gate_publisher_from_config(parsed), cm_decisions.decision_authorities_from_config(parsed)
     owners = cm_decisions._configured_owner_login(surface.get("owner_login")) if isinstance(surface := parsed.get("owner_surface"), Mapping) else ()
     # code-mower.yml forbids P3 in audit.blocker_severities (cm_config.VALID_BLOCKER_SEVERITIES); delta_envelope P3 blockers are enforced in decisions.py and extract_p2_round_findings.
-    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, *fields)
+    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, *fields, **limits)
 def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not raw:
         try:
@@ -107,6 +116,7 @@ def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
         raise ValueError("config must be a JSON object with unique non-empty repo keys")
     return norm
 _POLICY_PROJECTION_KEYS = frozenset({
+    *_PR_SIZE_KEYS,
     "p2_round_limit",
     "p2_limit_require_owner",
     "protected_paths",
@@ -129,9 +139,15 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
         return RepoPolicy(policy_error="repo_policy_invalid")
     try:
         if policy_spec._is_v2_version(data.get("version")) and len(data) > 1:
-            return _policy_from_config(policy_spec.compile_policy_spec_to_config(data))
+            compiled = policy_spec.compile_policy_spec_to_config(data)
+            if not (isinstance(raw_budgets := data.get("budgets"), Mapping) and "max_pr_lines" in raw_budgets):
+                compiled["audit"].pop("max_pr_lines", None)
+            return _policy_from_config(compiled)
         if set(data) - _POLICY_PROJECTION_KEYS:
             raise ValueError("unknown projection key")
+        limits = {key: data.get(key) for key in _PR_SIZE_KEYS}
+        if any(raw is not None and (type(raw) is not int or raw < 1) for raw in limits.values()):
+            raise ValueError("PR size limits must be null or an integer >= 1")
         if "p2_round_limit" in data:
             raw_limit = data["p2_round_limit"]
             if raw_limit is None:
@@ -184,6 +200,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
         True,
         None,
         *fields,
+        **limits,
     )
 
 
@@ -203,6 +220,9 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
     }
     if policy.gate_publisher_explicit:
         projection["gate_publisher"] = policy.gate_publisher
+    for key in _PR_SIZE_KEYS:
+        if (limit := getattr(policy, key)) is not None:
+            projection[key] = limit
     if policy.pr_ops_config is not None:
         projection["pr_ops_config"] = policy.pr_ops_config
     if policy.auto_approve is not None:
@@ -265,7 +285,19 @@ def required_p2_lanes(labels: Iterable[str], *, blocked_head_lanes: Iterable[str
     return (req, b_lanes) if (req and blk_lbls.issubset(req) and blk_head.issubset(req)) else None
 def effective_decision_authorities(snapshot: Any, *, owners: Iterable[str]) -> tuple[str, ...]:
     return merge_decision_authorities(snapshot.decision_authorities) if getattr(snapshot, "decision_authorities_override", False) else (merge_decision_authorities(cm_decisions.decision_authorities_from_env(ov)) if (ov := os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip()) else merge_decision_authorities(snapshot.repo_policy.decision_authorities if snapshot.repo_policy is not None else (), snapshot.decision_authorities, owners))
-def collect_trusted_decisions(comments: Sequence[Mapping[str, Any]], *, authorities: Iterable[str], head_sha: str, owner_authorities: Iterable[str] = (), pr_author: str = "", base_ref: str = "", base_sha: str = "", latest_base_change_at: str = "", allow_solo_owner_self: bool = False, repo_owner: str = "") -> tuple[tuple[cm_decisions.DecisionRecord, ...], bool]:
+
+def has_exact_head_pr_size_waiver(
+    comments: Sequence[Mapping[str, Any]], *, authorities: Iterable[str], head_sha: str,
+    owner_authorities: Iterable[str] = (), pr_author: str = "", base_ref: str = "", base_sha: str = "",
+    latest_base_change_at: str = "", allow_solo_owner_self: bool = False, repo_owner: str = "",
+) -> bool:
+    _, waived = collect_trusted_decisions(
+        comments, authorities=authorities, head_sha=head_sha, owner_authorities=owner_authorities,
+        pr_author=pr_author, base_ref=base_ref, base_sha=base_sha, latest_base_change_at=latest_base_change_at,
+        allow_solo_owner_self=allow_solo_owner_self, repo_owner=repo_owner, waiver_targets=_PR_SIZE_TARGETS)
+    return waived
+
+def collect_trusted_decisions(comments: Sequence[Mapping[str, Any]], *, authorities: Iterable[str], head_sha: str, owner_authorities: Iterable[str] = (), pr_author: str = "", base_ref: str = "", base_sha: str = "", latest_base_change_at: str = "", allow_solo_owner_self: bool = False, repo_owner: str = "", waiver_targets: frozenset[str] = _PROTECTED_PATH_TARGETS) -> tuple[tuple[cm_decisions.DecisionRecord, ...], bool]:
     owners, target, pr_auth = merge_decision_authorities(owner_authorities), str(head_sha or "").strip().lower(), str(pr_author or "").strip().lower()
     if not (allowed := merge_decision_authorities(authorities)) or not _FULL_SHA_RE.fullmatch(target):
         return (), False
@@ -281,7 +313,7 @@ def collect_trusted_decisions(comments: Sequence[Mapping[str, Any]], *, authorit
                 if (pl := _strict_json_obj(m.group(1))) is not None:
                     if (did := str(pl.get("id") or "").strip()) and (by := str(pl.get("by") or "").strip().lower()) in cm_decisions.VALID_DECISION_ACTORS and ((raw_sha := pl.get("head_sha")) is None or _exact_sha(raw_sha, target)) and ("base_ref" not in pl or str(pl.get("base_ref") or "").strip() == base_ref) and ("base_sha" not in pl or _exact_sha(pl.get("base_sha"), base_sha.lower())):
                         scope, resolves, fid, ref = str(pl.get("scope") or "").strip().lower(), str(pl.get("resolves") or "").strip(), str(pl.get("finding_id") or "").strip(), str(pl.get("ref") or "").strip()
-                        prot = prot or (owner_allowed and by == "owner" and (scope in _PROTECTED_PATH_TARGETS or (scope == "topic" and resolves.lower() in _PROTECTED_PATH_TARGETS)) and (_exact_sha(raw_sha, target) or _exact_sha(ref, target)))
+                        prot = prot or (owner_allowed and by == "owner" and (scope in waiver_targets or (scope == "topic" and resolves.lower() in waiver_targets)) and (_exact_sha(raw_sha, target) or _exact_sha(ref, target)))
                         if scope == "finding" and fid and (key := (did[:mx], "finding", resolves[:mx], by, fid[:mx], ref[:mx])) not in seen:
                             seen.add(key), records.append(cm_decisions.DecisionRecord(*key, source, author))
                 else:
@@ -290,7 +322,7 @@ def collect_trusted_decisions(comments: Sequence[Mapping[str, Any]], *, authorit
                     except ValueError:
                         continue
                     if len(f := dict(kvs)) == len(kvs) and ("head_sha" not in f or _exact_sha(f["head_sha"], target)) and ("base_ref" not in f or f["base_ref"].strip() == base_ref) and ("base_sha" not in f or _exact_sha(f["base_sha"], base_sha.lower())) and (rec := cm_decisions._record_from_fields(f)) is not None:
-                        prot = prot or (owner_allowed and rec.by == "owner" and rec.scope == "topic" and rec.resolves.strip().lower() in _PROTECTED_PATH_TARGETS and (_exact_sha(f.get("head_sha"), target) or _exact_sha(rec.ref, target)))
+                        prot = prot or (owner_allowed and rec.by == "owner" and rec.scope == "topic" and rec.resolves.strip().lower() in waiver_targets and (_exact_sha(f.get("head_sha"), target) or _exact_sha(rec.ref, target)))
                         if (key := (rec.id, rec.scope, rec.resolves, rec.by, rec.finding_id, rec.ref)) not in seen:
                             seen.add(key), records.append(cm_decisions.DecisionRecord(*key, source, author))
     return tuple(records), prot
