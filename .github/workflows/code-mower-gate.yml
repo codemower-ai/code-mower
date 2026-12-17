@@ -39,7 +39,7 @@ env:
   CODE_MOWER_GATE_OVERRIDE_LABEL: "gate:override"
   CODE_MOWER_DECISION_AUTHORITIES: ""
   CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE: ${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}
-  CODE_MOWER_AUTHOR_EXCLUSION_JSON: "{\"authors\":{\"chatgpt-codex-connector[bot]\":\"codex\",\"claude[bot]\":\"claude\",\"cursor[bot]\":\"cursor\",\"devin-ai-integration\":\"devin\",\"devin-ai-integration[bot]\":\"devin\",\"grok-bot[bot]\":\"cursor\",\"grok-build[bot]\":\"cursor\"},\"branch_prefixes\":{\"antigravity/\":\"antigravity\",\"cursor/\":\"cursor\",\"devin/\":\"devin\",\"grok-build/\":\"cursor\"},\"enabled\":true,\"labels\":{\"builder:antigravity\":\"antigravity\",\"builder:claude\":\"claude\",\"builder:codex\":\"codex\",\"builder:cursor\":\"cursor\",\"builder:devin\":\"devin\",\"builder:gitar\":\"gitar\",\"builder:grok-bot\":\"cursor\",\"builder:grok-build\":\"cursor\",\"builder:muse\":\"muse\"},\"require_verified_lineage\":true,\"trailers\":{\"antigravity\":\"antigravity\",\"claude\":\"claude\",\"codex\":\"codex\",\"cursor\":\"cursor\",\"devin\":\"devin\",\"grok-bot\":\"cursor\",\"grok-build\":\"cursor\",\"muse\":\"muse\"}}"
+  CODE_MOWER_AUTHOR_EXCLUSION_JSON: "{\"authors\":{\"chatgpt-codex-connector[bot]\":\"codex\",\"claude[bot]\":\"claude\",\"cursor[bot]\":\"cursor\",\"devin-ai-integration\":\"devin\",\"devin-ai-integration[bot]\":\"devin\",\"grok-bot[bot]\":\"cursor\",\"grok-build[bot]\":\"cursor\"},\"branch_prefixes\":{\"antigravity/\":\"antigravity\",\"claude/\":\"claude\",\"codex/\":\"codex\",\"cursor/\":\"cursor\",\"devin/\":\"devin\",\"grok-build/\":\"cursor\"},\"enabled\":true,\"labels\":{\"builder:antigravity\":\"antigravity\",\"builder:claude\":\"claude\",\"builder:codex\":\"codex\",\"builder:cursor\":\"cursor\",\"builder:devin\":\"devin\",\"builder:gitar\":\"gitar\",\"builder:grok-bot\":\"cursor\",\"builder:grok-build\":\"cursor\",\"builder:muse\":\"muse\"},\"require_verified_lineage\":true,\"trailers\":{\"antigravity\":\"antigravity\",\"claude\":\"claude\",\"codex\":\"codex\",\"cursor\":\"cursor\",\"devin\":\"devin\",\"grok-bot\":\"cursor\",\"grok-build\":\"cursor\",\"muse\":\"muse\"}}"
   CODE_MOWER_GATE_LANES_JSON: "[{\"author_lane\":\"codex\",\"authors_env\":\"CODEX_BOT_AUTHORS\",\"blocked\":\"codex-audit-blocked\",\"bot_authors\":\"codex-audit-bot,codex-audit-bot[bot],github-actions[bot]\",\"builder_label\":\"builder:codex\",\"decision_coverage\":true,\"display_name\":\"Codex\",\"done\":\"codex-audit-done\",\"github_actions_workflows\":\".github/workflows/local-cli-audit.yml,.github/workflows/local-audit-publication.yml\",\"id\":\"codex\"},{\"author_lane\":\"claude\",\"authors_env\":\"CLAUDE_AUDIT_BOT_AUTHORS\",\"blocked\":\"claude-audit-blocked\",\"bot_authors\":\"claude-audit-bot,claude-audit-bot[bot],github-actions[bot]\",\"builder_label\":\"builder:claude\",\"decision_coverage\":true,\"display_name\":\"Claude\",\"done\":\"claude-audit-done\",\"github_actions_workflows\":\".github/workflows/local-cli-audit.yml,.github/workflows/local-audit-publication.yml\",\"id\":\"claude_audit\"}]"
   CODE_MOWER_P2_CAP_JSON: "{\"ci_workflows\":[\".github/workflows/ci.yml\"],\"owner_decision_label\":\"owner-decision\",\"p2_followup_issue\":\"auto\",\"p2_limit_require_owner\":false,\"p2_round_limit\":6}"
 
@@ -117,6 +117,46 @@ jobs:
           fi
           echo "::notice::${CODE_MOWER_GATE_OVERRIDE_LABEL} was already absent."
 
+      - name: Ensure Code Mower runtime package
+        run: |
+          set -euo pipefail
+          probe='import inspect, code_mower.decisions as d, code_mower.p2_gate_bridge as p; assert "head_sha" in inspect.signature(d.collect_decision_records_from_comments).parameters and hasattr(p, "is_bot_p2_checkin_hold") and hasattr(p, "evaluate_and_graduate_from_gate")'
+          if python3 -c "${probe}" 2>/dev/null; then
+            echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
+            exit 0
+          fi
+          if [ ! -L src ] && [ ! -L src/code_mower ] && [ ! -L src/code_mower/p2_gate_bridge.py ] && [ -f src/code_mower/p2_gate_bridge.py ] && PYTHONPATH="${PWD}/src${PYTHONPATH:+:${PYTHONPATH}}" python3 -c "${probe}" 2>/dev/null; then
+            printf 'PYTHONPATH=%s\n' "${PWD}/src${PYTHONPATH:+:${PYTHONPATH}}" >> "${GITHUB_ENV}"
+            echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
+            exit 0
+          fi
+          if [ -x tools/code_mower ]; then
+            venv_dir="${PWD}/.code-mower/standalone-venvs/gate"
+            pin_file="tools/code_mower_standalone_pin.env"
+            if (
+              if [ ! -f "${pin_file}" ] || grep -Eq '^[[:space:]]*(export[[:space:]]+)?CODE_MOWER_STANDALONE_REPO_URL=["'\'']?https://github\.com/OWNER/code-mower\.git["'\'']?([[:space:]]*(#.*)?)?$' "${pin_file}"; then
+                export CODE_MOWER_STANDALONE_REPO_URL="${CODE_MOWER_STANDALONE_REPO_URL:-https://github.com/codemower-ai/code-mower.git}"
+              fi
+              if [ ! -f "${pin_file}" ] || grep -Eq '^[[:space:]]*(export[[:space:]]+)?CODE_MOWER_STANDALONE_REF=["'\'']?<pin-a-reviewed-code-mower-commit-or-tag>["'\'']?([[:space:]]*(#.*)?)?$' "${pin_file}"; then
+                export CODE_MOWER_STANDALONE_REF="${CODE_MOWER_STANDALONE_REF:-v2.0.0}"
+              fi
+              CODE_MOWER_STANDALONE_VENV="${venv_dir}" tools/code_mower --version >/dev/null
+            ); then
+              if [ -x "${venv_dir}/bin/python" ] && [ ! -x "${venv_dir}/bin/python3" ]; then
+                ln -sf "${venv_dir}/bin/python" "${venv_dir}/bin/python3"
+              fi
+              if [ -x "${venv_dir}/bin/python3" ] && "${venv_dir}/bin/python3" -c "${probe}" 2>/dev/null; then
+                printf '%s\n' "${venv_dir}/bin" >> "${GITHUB_PATH}"
+                echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
+                exit 0
+              elif python3 -c "${probe}" 2>/dev/null; then
+                echo "CODE_MOWER_RUNTIME_READY=true" >> "${GITHUB_ENV}"
+                exit 0
+              fi
+            fi
+          fi
+          echo "CODE_MOWER_RUNTIME_READY=false" >> "${GITHUB_ENV}"
+
       - name: Publish Code Mower gate status
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
@@ -163,6 +203,19 @@ jobs:
           if [ -z "${PR_NUMBER:-}" ]; then
             echo "::notice::No PR number available for Code Mower gate."
             exit 0
+          fi
+          if [ "${CODE_MOWER_RUNTIME_READY:-true}" != "true" ]; then
+            if [ -z "${HEAD_SHA:-}" ]; then
+              HEAD_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha // ""' 2>/dev/null || true)"
+            fi
+            if [ -n "${HEAD_SHA:-}" ]; then
+              gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+                -f state="failure" \
+                -f context="${CODE_MOWER_GATE_CONTEXT}" \
+                -f description="Code Mower runtime package unavailable" >/dev/null
+            fi
+            echo "::error::Code Mower runtime package unavailable; published gate failure status." >&2
+            exit 1
           fi
 
           labels_file="$(mktemp)"
@@ -823,7 +876,7 @@ jobs:
           raw_p2, bot_checkin_hold = os.environ.get("CODE_MOWER_P2_CAP_JSON", "").strip(), False
           if raw_p2 and owner_label in labels:
               try:
-                  try: from tools import p2_gate_bridge as _p2b
+                  try: from code_mower import p2_gate_bridge as _p2b
                   except ImportError:
                       if not os.path.islink("src/code_mower/p2_gate_bridge.py") and os.path.isfile("src/code_mower/p2_gate_bridge.py") and "src" not in sys.path: sys.path.append("src")
                       from code_mower import p2_gate_bridge as _p2b
@@ -852,7 +905,7 @@ jobs:
               if raw_p2 and required and not in_flight and not audit_runs_failed and not (((bf | bt) & {_lid(ln) for ln in grad_lanes}) | bfb) and not missing_nb:
                   try:
                       try:
-                          from tools import p2_gate_bridge
+                          from code_mower import p2_gate_bridge
                       except ImportError:
                           if not os.path.islink("src/code_mower/p2_gate_bridge.py") and os.path.isfile("src/code_mower/p2_gate_bridge.py") and "src" not in sys.path:
                               sys.path.append("src")

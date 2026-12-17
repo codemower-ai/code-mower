@@ -12,6 +12,7 @@ audit:
   budget_usd: ""
   max_diff_bytes: "180000"
   max_diff_hard_limit_bytes: "1500000"
+  max_pr_lines: 600
   p2_round_limit: 6
 
 publication:
@@ -23,6 +24,7 @@ owner_surface:
   owner_decision_label: owner-decision
   owner_sitting_label: owner-sitting
   gate_override_label: "gate:override"
+  auto_merge_label: "code-mower:auto-merge"
   status_issue: ""
   weekly_cron: "0 14 * * 1"
   gate_health_cron: "*/15 * * * *"
@@ -79,6 +81,8 @@ builder_identity:
     grok-bot[bot]: cursor
     grok-build[bot]: cursor
   branch_prefixes:
+    codex/: codex
+    claude/: claude
     cursor/: cursor
     grok-build/: cursor
     devin/: devin
