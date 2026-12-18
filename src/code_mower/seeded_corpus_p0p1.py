@@ -155,10 +155,10 @@ P0P1_SEEDED_SPECS: tuple[tuple[str, str, str, str, int, int, str, str, int, tupl
         "+  sync-labels:",
         "+    runs-on: ubuntu-latest",
         "+    steps:",
-        "+      - name: Classify pull request",
+        "+      - name: Summarize pull request",
         "+        run: |",
-        '+          echo "Inspecting ${{ github.event.pull_request.title }}"',
-        '+          ./scripts/apply_labels.sh "${{ github.event.pull_request.head.ref }}"',
+        '+          echo "Inspecting ${{ github.event.pull_request.title }}" >> "$GITHUB_STEP_SUMMARY"',
+        '+          echo "Branch: ${{ github.event.pull_request.head.ref }}" >> "$GITHUB_STEP_SUMMARY"',
     )),
     ("case-sql-injection-26", "Unvalidated sort column interpolated into ORDER BY clause", "sql_injection", "app/api/ordersSearch.js", 28, 29, "P0", "Orders endpoint interpolates user sortBy query parameter directly into SQL ORDER BY", 26, (
         "+export async function listOrders(db, tenantId, sortBy) {",
