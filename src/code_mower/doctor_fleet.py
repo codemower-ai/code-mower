@@ -716,6 +716,7 @@ def _check_cloud_gate_app_permissions(gh_api: GhApiFn, *, app_slug: Any, profile
         if "/" in r: seen_owners.setdefault(r.split("/", 1)[0].lower(), r.split("/", 1)[0])  # noqa: E701
     org_installations: dict[str, dict[str, str]] = {}
     org_unverified: dict[str, str] = {}
+    org_suspended: list[str] = []
     personal_owners: list[str] = []
     for owner_lo, owner in seen_owners.items():
         if (owner_types or {}).get(owner_lo) == "user":
@@ -740,9 +741,16 @@ def _check_cloud_gate_app_permissions(gh_api: GhApiFn, *, app_slug: Any, profile
         if insts is None: continue  # noqa: E701
         matched = next((i for i in insts if isinstance(i, Mapping) and (str(i.get("app_slug") or "").strip().lower() == slug.lower() or (app_id is not None and isinstance(i.get("app_id"), int) and not isinstance(i.get("app_id"), bool) and i.get("app_id") == app_id))), None)
         if matched is None: org_unverified[owner] = "installations list truncated" if truncated else f"app '{slug}' not installed"  # noqa: E701
-        elif (ip := _norm_perms(matched.get("permissions"))) is None: org_unverified[owner] = "missing permissions in installation payload"  # noqa: E701
-        else: org_installations[owner] = ip  # noqa: E701
+        else:
+            if bool(matched.get("suspended_at")): org_suspended.append(owner)  # noqa: E701
+            if (ip := _norm_perms(matched.get("permissions"))) is None: org_unverified[owner] = "missing permissions in installation payload"  # noqa: E701
+            else: org_installations[owner] = ip  # noqa: E701
+            repo_sel = str(matched.get("repository_selection") or "").strip().lower()
+            if owner not in org_unverified and repo_sel != "all":
+                org_unverified[owner] = "repository_selection=selected (repo coverage not verifiable via org metadata)" if repo_sel == "selected" else "repository_selection unspecified (repo coverage not verifiable)"
     sources: list[dict[str, str]] = [*([] if app_perms is None else [app_perms]), *org_installations.values()]
+    if org_suspended and not sources:
+        return DoctorCheck(cname, STATUS_FAIL, f"GitHub App '{slug}' installation is suspended on org(s): {', '.join(sorted(org_suspended))}", detail={"app_slug": slug, "profile": profile, "suspended_orgs": sorted(org_suspended), **({"org_errors": org_unverified} if org_unverified else {})}, remediation=f"Unsuspend GitHub App '{slug}' in organization installation settings (https://{gh_host}/organizations/{sorted(org_suspended)[0]}/settings/installations).")
     if not sources:
         return DoctorCheck(cname, STATUS_WARN, f"could not inspect GitHub App '{slug}' permissions ({app_err or 'unavailable'})", detail={"app_slug": slug, "profile": profile, "error": app_err or "unavailable", **({"org_errors": org_unverified} if org_unverified else {})}, remediation=f"Verify --gate-app-slug or check GitHub App permissions at {settings_url}.")
     prof_key = (profile or "").strip().lower()
@@ -752,9 +760,12 @@ def _check_cloud_gate_app_permissions(gh_api: GhApiFn, *, app_slug: Any, profile
     missing_req = [f"{s}:{n}" for s, n in req_pairs if not _perm_satisfies(effective, s, n)]
     org_lagging = {org: [f"{s}:{n}" for s, n in req_pairs if not _perm_satisfies(p, s, n)] for org, p in org_installations.items() if any(not _perm_satisfies(p, s, n) for s, n in req_pairs)}
     src_label = "app+org_installations" if (app_perms is not None and org_installations) else ("app" if app_perms is not None else "org_installations")
-    detail: dict[str, Any] = {"app_slug": slug, "profile": profile, "source": src_label, "permissions": {s: effective[s] or None for s in _GATE_SCOPE_ORDER}, "missing": missing_req, **({"org_permissions": {o: {s: p.get(s) for s in _GATE_SCOPE_ORDER} for o, p in org_installations.items()}} if org_installations else {}), **({"org_errors": org_unverified} if org_unverified else {}), **({"personal_owners": personal_owners} if personal_owners else {})}
+    detail: dict[str, Any] = {"app_slug": slug, "profile": profile, "source": src_label, "permissions": {s: effective[s] or None for s in _GATE_SCOPE_ORDER}, "missing": missing_req, **({"org_permissions": {o: {s: p.get(s) for s in _GATE_SCOPE_ORDER} for o, p in org_installations.items()}} if org_installations else {}), **({"suspended_orgs": sorted(org_suspended)} if org_suspended else {}), **({"org_errors": org_unverified} if org_unverified else {}), **({"personal_owners": personal_owners} if personal_owners else {})}
     org_note = f" (org installation lagging: {', '.join(sorted(org_lagging))})" if org_lagging else ""
     unv_note = f" (unverified org(s): {', '.join(f'{o}: {e}' for o, e in sorted(org_unverified.items()))})" if org_unverified else ""
+    if org_suspended:
+        miss_note = f"; also missing {', '.join(missing_req)}" if missing_req else ""
+        return DoctorCheck(cname, STATUS_FAIL, f"GitHub App '{slug}' installation is suspended on org(s): {', '.join(sorted(org_suspended))}{miss_note}", detail=detail, remediation=f"Unsuspend GitHub App '{slug}' in organization installation settings (https://{gh_host}/organizations/{sorted(org_suspended)[0]}/settings/installations).")
     if missing_req:
         lbl = prof_key or "unknown"
         return DoctorCheck(cname, STATUS_FAIL, f"GitHub App '{slug}' missing required permission(s) for {lbl}: {', '.join(missing_req)}{org_note}{unv_note}", detail=detail, remediation=f"Grant {', '.join(missing_req)} in GitHub App settings ({settings_url}) and approve updated permissions on installed organizations.")

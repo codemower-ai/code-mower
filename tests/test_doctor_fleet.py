@@ -120,7 +120,7 @@ class DoctorFleetTests(unittest.TestCase):
         thin_wf = f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST} # v1.14.0 release pin\n    with:\n      runtime_ref: \"v1.14.0\"\n  other:\n    uses: other/repo/.github/workflows/ci.yml@v1\n    with:\n      runtime_ref: \"main\" # v1.11.0\n  doc:\n    steps:\n      - run: |\n          echo \"CODE_MOWER_STANDALONE_REF=v1.0.0\"\n          echo \"CODE_MOWER_STANDALONE_REPO_URL=https://evil.example/repo.git\"\n"
         env.add_repo("owner/repo-a", owner_type="Organization", files={".github/workflows/code-mower.yml": thin_wf, ".github/workflows/other.yml": "  runtime_ref: \"main\"\n", ".github/workflows/builder-lineage-producer.yml": "jobs:\n  attribute:\n    steps:\n      - name: Install released Code Mower\n        run: python -m pip install 'code-mower==1.4.1'\n      - run: installed_record(os.environ)\n"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice, bob", "CODE_MOWER_OWNER_LOGIN": "alice"})
         env.add_repo("owner/web-repo", owner_type="Organization", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.14.0"}}}), "src/data/release-facts.json": json.dumps({"latestVersion": "1.14.0"})}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "bob,alice", "CODE_MOWER_OWNER_LOGIN": "ALICE"})
-        env.org_installations["owner"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "permissions": {"issues": "write", "statuses": "write", "pull_requests": "read", "checks": "read", "metadata": "read"}}]
+        env.org_installations["owner"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "repository_selection": "all", "permissions": {"issues": "write", "statuses": "write", "pull_requests": "read", "checks": "read", "metadata": "read"}}]
         rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-a,OWNER/REPO-A,owner/web-repo"], runners_host="runner.example.internal", cloud_gate_url="https://gate.example.com", gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, runner_status_fn=lambda h, _v, _t: {"ok": True, "healthy": False, "host": h, "venv_version": "1.14.0", "runner_count": 2, "issues": ["runner venv version (1.14.0) differs from CLI version (1.13.0)"]}, http_probe=lambda _u, _t: (200, json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok"}), None), env={})
         self.assertEqual((rep.status, rep.failures, rep.warnings, rep.repos), (STATUS_PASS, 0, 0, ("owner/repo-a", "owner/web-repo")))
         cm = _cmap(rep)
@@ -485,19 +485,30 @@ class DoctorFleetTests(unittest.TestCase):
             env = FakeFleetEnv()
             env.add_repo("org-a/repo-1", owner_type="Organization", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"})
             env.add_repo("owner/personal-1", owner_type="User", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"})
-            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "permissions": full_perms}]
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "repository_selection": "all", "permissions": full_perms}]
             # All 5 scopes granted on verified org fleet -> PASS, profile echoed in readyz
             rep = doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home)
             cm = _cmap(rep)
             self.assertEqual((cm["fleet.cloud_gate.readyz"].status, cm["fleet.cloud_gate.readyz"].detail["profile"], cm["fleet.cloud_gate.app_permissions"].status), (STATUS_PASS, "active_pr_ops", STATUS_PASS))
             self.assertIn("profile=active_pr_ops", cm["fleet.cloud_gate.readyz"].message)
+            # Suspended org installation -> FAIL with unsuspend remediation
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "repository_selection": "all", "suspended_at": "2026-06-01T00:00:00Z", "permissions": full_perms}]
+            cm_susp = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
+            self.assertEqual((cm_susp["fleet.cloud_gate.app_permissions"].status, cm_susp["fleet.cloud_gate.app_permissions"].detail["suspended_orgs"]), (STATUS_FAIL, ["org-a"]))
+            self.assertIn("Unsuspend", str(cm_susp["fleet.cloud_gate.app_permissions"].remediation))
+            # Selected-repository org installation -> WARN (never false PASS)
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "repository_selection": "selected", "permissions": full_perms}]
+            cm_sel = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
+            self.assertEqual(cm_sel["fleet.cloud_gate.app_permissions"].status, STATUS_WARN)
+            self.assertIn("repository_selection=selected", cm_sel["fleet.cloud_gate.app_permissions"].detail["org_errors"]["org-a"])
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "repository_selection": "all", "permissions": full_perms}]
             # Mixed org + personal fleet never falsely reports PASS (personal installation acceptance is unverified via user PAT)
             cm_mix = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1", "owner/personal-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
             self.assertEqual((cm_mix["fleet.cloud_gate.app_permissions"].status, cm_mix["fleet.cloud_gate.app_permissions"].detail["personal_owners"]), (STATUS_WARN, ["owner"]))
             self.assertIn("https://github.com/settings/installations", str(cm_mix["fleet.cloud_gate.app_permissions"].remediation))
             # shadow profile is strictly read-only -> PASS with read scopes, FAIL when checks:read missing
             env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": shadow_perms}
-            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "permissions": shadow_perms}]
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "repository_selection": "all", "permissions": shadow_perms}]
             cm_sh = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("shadow"), rules_check_fn=_OK_RULES, env={}, home=home))
             self.assertEqual(cm_sh["fleet.cloud_gate.app_permissions"].status, STATUS_PASS)
             env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": {k: v for k, v in shadow_perms.items() if k != "checks"}}
@@ -506,7 +517,7 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertIn("checks:read", cm_sh_fail["fleet.cloud_gate.app_permissions"].message)
             # active_pr_ops missing issues:write -> FAIL with remediation
             env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": active_read_issues}
-            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "permissions": active_read_issues}]
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "repository_selection": "all", "permissions": active_read_issues}]
             cm_fail = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
             self.assertEqual(cm_fail["fleet.cloud_gate.app_permissions"].status, STATUS_FAIL)
             self.assertIn("issues:write", cm_fail["fleet.cloud_gate.app_permissions"].message)
@@ -522,19 +533,19 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertIn("statuses:write", cm_core["fleet.cloud_gate.app_permissions"].message)
             # Org installation lagging behind updated App manifest -> caught as FAIL on active_pr_ops
             env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": full_perms}
-            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "permissions": active_read_issues}]
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "repository_selection": "all", "permissions": active_read_issues}]
             cm_lag = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
             self.assertEqual(cm_lag["fleet.cloud_gate.app_permissions"].status, STATUS_FAIL)
             self.assertIn("org-a", cm_lag["fleet.cloud_gate.app_permissions"].message)
             # Inaccessible or incomplete org inspection (403/404/500/not installed) must not produce fleet-wide PASS
-            for org_resp in ((403, "HTTP 403"), (404, "HTTP 404"), (500, "HTTP 500"), [{"id": 2, "app_id": 77, "app_slug": "other-app", "permissions": full_perms}]):
+            for org_resp in ((403, "HTTP 403"), (404, "HTTP 404"), (500, "HTTP 500"), [{"id": 2, "app_id": 77, "app_slug": "other-app", "repository_selection": "all", "permissions": full_perms}]):
                 env.org_installations["org-a"] = org_resp
                 cm_inc = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
                 self.assertEqual(cm_inc["fleet.cloud_gate.app_permissions"].status, STATUS_WARN)
                 self.assertIn("org-a", cm_inc["fleet.cloud_gate.app_permissions"].detail["org_errors"])
             # Private app 404 + org installation 200 -> PASS; both 404/403 -> WARN
             env.apps.clear()
-            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "custom-gate", "permissions": full_perms}]
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "custom-gate", "repository_selection": "all", "permissions": full_perms}]
             cfg = home / "fleet.json"
             cfg.write_text(json.dumps({"repos": ["org-a/repo-1"], "cloud_gate_url": "https://gate.example.com", "gate_app_slug": "custom-gate"}), encoding="utf-8")
             cm_priv = _cmap(doctor_fleet.run_fleet_doctor(fleet_config=cfg, target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
@@ -601,10 +612,16 @@ class DoctorFleetTests(unittest.TestCase):
             rem_unset = doctor_fleet._check_claude_oauth_expiry(runners_status={"ok": True, "host": "runner.example.internal"}, runners_host="runner.example.internal", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
             rem_off = doctor_fleet._check_claude_oauth_expiry(runners_status=None, runners_host="runner.example.internal", offline=True, env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
             self.assertEqual((rem_err.status, rem_unset.status, rem_off.status), (STATUS_WARN, STATUS_SKIP, STATUS_SKIP))
-            # End-to-end wiring via run_fleet_doctor
+            # End-to-end wiring via run_fleet_doctor (mocked remote + real runners.run_runners_status)
             rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", runners_host="runner.example.internal", runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "1.14.0", "runner_count": 1, "claude_oauth_expires_at": "2020-01-01T00:00:00Z"}, rules_check_fn=_OK_RULES, env={}, home=home)
             self.assertEqual((_cmap(rep)["fleet.claude_oauth_expiry"].status, _cmap(rep)["fleet.claude_oauth_expiry"].detail["source"]), (STATUS_FAIL, "runners_status"))
             self.assertNotIn("tok-sibling", json.dumps(rep.as_dict()))
+            shared_env.write_text("CLAUDE_CODE_OAUTH_TOKEN=tok-sibling\nCLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT=1893456000000\n", encoding="utf-8")
+            shared_env.chmod(0o600)
+            rep_live = doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", runners_host="local", rules_check_fn=_OK_RULES, env={}, home=home)
+            live_exp = _cmap(rep_live)["fleet.claude_oauth_expiry"]
+            self.assertEqual((live_exp.status, live_exp.detail["source"], live_exp.detail["expires_at"]), (STATUS_PASS, "runners_status", "2030-01-01T00:00:00Z"))
+            self.assertNotIn("tok-sibling", json.dumps(rep_live.as_dict()))
 
     def test_js_release_facts_linear_time_parser(self) -> None:
         long_bad = 'export const CODE_MOWER_CLIENT_VERSION = ' + ('"a"' + ' as const' * 5000) + ' ' * 50000 + ';\n'
