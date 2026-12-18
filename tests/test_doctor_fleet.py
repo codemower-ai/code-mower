@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import base64
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib import error as url_error, parse as url_parse
@@ -29,6 +33,8 @@ def _cmap(report: doctor_fleet.FleetReport) -> dict[str, doctor_fleet.DoctorChec
 class FakeFleetEnv:
     def __init__(self, *, latest_ver: str = "1.14.0", latest_sha: str | None = SHA_LATEST, gh_host: str = "github.com") -> None:
         self.latest_ver, self.latest_sha, self.gh_host, self.repos, self.pruned, self.calls, self.mutations, self.open_prs_truncated, self.vars_truncated, self.prune_errors, self.file_errors, self.live_open_prs, self.create_ref_errors, self.tree_errors, self.label_errors, self.upstream_missing, self.upstream_workflows = latest_ver, latest_sha, gh_host, {}, [], [], [], set(), set(), {}, {}, {}, {}, {}, {}, set(), {}
+        self.apps: dict[str, dict | tuple[int, str]] = {doctor_fleet.DEFAULT_GATE_APP_SLUG: {"id": 99001, "slug": doctor_fleet.DEFAULT_GATE_APP_SLUG, "permissions": {"issues": "write", "statuses": "write", "pull_requests": "read", "checks": "read", "metadata": "read"}}}
+        self.org_installations: dict[str, list[dict] | tuple[int, str]] = {}
     def add_repo(self, slug: str, *, default_branch: str = "main", files: dict[str, str] | None = None, variables: dict[str, str] | None = None, secrets: list[str] | tuple[int, str] | None = None, org_secrets: list[str] | tuple[int, str] | None = None, branches: list[dict] | None = None, open_prs: list[dict] | None = None, closed_prs: list[dict] | None = None, compares: dict[str, dict | tuple[int, str]] | None = None, clone_host: str | None = None, parent: str | None = None, forks_count: int = 0, protection: dict | tuple[int, str] | None = None, rules: list[dict] | tuple[int, str] | None = None) -> None:
         self.repos[slug] = {"default_branch": default_branch, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "forks_count": forks_count, "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "secrets": ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"] if secrets is None else secrets, "org_secrets": (404, "HTTP 404") if org_secrets is None else org_secrets, "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": list(closed_prs or []), "compares": dict(compares or {}), "protection": protection if protection is not None else {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}, "rules": [] if rules is None else rules}
     def prune_branch(self, repo: str, branch: str, expected_sha: str, _timeout: float, gh_host: str) -> str | None:
@@ -47,6 +53,12 @@ class FakeFleetEnv:
             wf_yaml = self.upstream_workflows.get(ep_path, "on:\n  workflow_call:\n    inputs:\n      runtime_ref: {type: string}\n      lane_profile: {type: string}\n    secrets:\n      CODE_MOWER_APP_ID: {}\n      CODE_MOWER_APP_PRIVATE_KEY: {}\n      DISPATCH_TOKEN: {}\n")
             return _b64(wf_yaml), 200, None
         parts = endpoint.split("?", 1)[0].split("/")
+        if len(parts) == 2 and parts[0] == "apps":
+            app = self.apps.get(parts[1])
+            return (None, 404, "HTTP 404") if app is None else ((None, *app) if isinstance(app, tuple) else (app, 200, None))
+        if len(parts) == 3 and parts[0] == "orgs" and parts[2] == "installations":
+            inst = self.org_installations.get(parts[1], (404, "HTTP 404"))
+            return (None, *inst) if isinstance(inst, tuple) else ({"installations": inst}, 200, None)
         if len(parts) < 3 or parts[0] != "repos" or (slug := f"{parts[1]}/{parts[2]}") not in self.repos:
             return None, 404, "HTTP 404"
         repo, tail = self.repos[slug], "/".join(parts[3:])
@@ -461,6 +473,149 @@ class DoctorFleetTests(unittest.TestCase):
         with patch.object(doctor_fleet, "run_fleet_upgrade", return_value=applied), redirect_stdout(ubuf := io.StringIO()):
             self.assertEqual(cli.main(["fleet", "upgrade", "--target-ref", "v1.17.0", "--json"]), 0)
         self.assertEqual(json.loads(ubuf.getvalue())["schema_version"], doctor_fleet.FLEET_UPGRADE_SCHEMA)
+
+    def test_cloud_gate_app_permissions_and_profile_matrix(self) -> None:
+        def _probe(profile: str | None):
+            payload = {"schema": "code_mower.githubAppHealth.v1", "status": "ok", **({"profile": profile} if profile else {})}
+            return lambda _u, _t: (200, json.dumps(payload), None)
+        full_perms = {"issues": "write", "statuses": "write", "pull_requests": "read", "checks": "read", "metadata": "read"}
+        active_read_issues = {"issues": "read", "statuses": "write", "pull_requests": "read", "checks": "read", "metadata": "read"}
+        shadow_perms = {"issues": "read", "statuses": "read", "pull_requests": "read", "checks": "read", "metadata": "read"}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            env = FakeFleetEnv()
+            env.add_repo("org-a/repo-1", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"})
+            # All 5 scopes granted + active_pr_ops -> PASS, profile echoed in readyz
+            rep = doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home)
+            cm = _cmap(rep)
+            self.assertEqual((cm["fleet.cloud_gate.readyz"].status, cm["fleet.cloud_gate.readyz"].detail["profile"], cm["fleet.cloud_gate.app_permissions"].status), (STATUS_PASS, "active_pr_ops", STATUS_PASS))
+            self.assertIn("profile=active_pr_ops", cm["fleet.cloud_gate.readyz"].message)
+            # shadow profile is strictly read-only -> PASS with read scopes, FAIL when checks:read missing
+            env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": shadow_perms}
+            cm_sh = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("shadow"), rules_check_fn=_OK_RULES, env={}, home=home))
+            self.assertEqual(cm_sh["fleet.cloud_gate.app_permissions"].status, STATUS_PASS)
+            env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": {k: v for k, v in shadow_perms.items() if k != "checks"}}
+            cm_sh_fail = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("shadow"), rules_check_fn=_OK_RULES, env={}, home=home))
+            self.assertEqual(cm_sh_fail["fleet.cloud_gate.app_permissions"].status, STATUS_FAIL)
+            self.assertIn("checks:read", cm_sh_fail["fleet.cloud_gate.app_permissions"].message)
+            # active_pr_ops missing issues:write -> FAIL with remediation
+            env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": active_read_issues}
+            cm_fail = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
+            self.assertEqual(cm_fail["fleet.cloud_gate.app_permissions"].status, STATUS_FAIL)
+            self.assertIn("issues:write", cm_fail["fleet.cloud_gate.app_permissions"].message)
+            self.assertIn("/settings/apps/code-mower-gate/permissions", str(cm_fail["fleet.cloud_gate.app_permissions"].remediation))
+            # active (or unknown) missing only issues:write -> WARN; missing statuses:write or checks:read -> FAIL
+            for prof in ("active", None):
+                cm_w = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe(prof), rules_check_fn=_OK_RULES, env={}, home=home))
+                self.assertEqual(cm_w["fleet.cloud_gate.app_permissions"].status, STATUS_WARN)
+                self.assertIn("active_pr_ops", cm_w["fleet.cloud_gate.app_permissions"].message)
+            env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": {k: v for k, v in full_perms.items() if k != "statuses"}}
+            cm_core = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active"), rules_check_fn=_OK_RULES, env={}, home=home))
+            self.assertEqual(cm_core["fleet.cloud_gate.app_permissions"].status, STATUS_FAIL)
+            self.assertIn("statuses:write", cm_core["fleet.cloud_gate.app_permissions"].message)
+            # Org installation lagging behind updated App manifest -> caught as FAIL on active_pr_ops
+            env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": full_perms}
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "permissions": active_read_issues}]
+            cm_lag = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
+            self.assertEqual(cm_lag["fleet.cloud_gate.app_permissions"].status, STATUS_FAIL)
+            self.assertIn("org-a", cm_lag["fleet.cloud_gate.app_permissions"].message)
+            # Incomplete or denied org inspection (403/500/not installed) must not produce fleet-wide PASS
+            for org_resp in ((403, "HTTP 403"), (500, "HTTP 500"), [{"id": 2, "app_id": 77, "app_slug": "other-app", "permissions": full_perms}]):
+                env.org_installations["org-a"] = org_resp
+                cm_inc = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
+                self.assertEqual(cm_inc["fleet.cloud_gate.app_permissions"].status, STATUS_WARN)
+                self.assertIn("org-a", cm_inc["fleet.cloud_gate.app_permissions"].detail["org_errors"])
+            # Private app 404 + org installation 200 -> PASS; both 404/403 -> WARN
+            env.apps.clear()
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "custom-gate", "permissions": full_perms}]
+            cfg = home / "fleet.json"
+            cfg.write_text(json.dumps({"repos": ["org-a/repo-1"], "cloud_gate_url": "https://gate.example.com", "gate_app_slug": "custom-gate"}), encoding="utf-8")
+            cm_priv = _cmap(doctor_fleet.run_fleet_doctor(fleet_config=cfg, target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
+            self.assertEqual((cm_priv["fleet.cloud_gate.app_permissions"].status, cm_priv["fleet.cloud_gate.app_permissions"].detail["source"]), (STATUS_PASS, "org_installations"))
+            env.org_installations["org-a"] = (403, "HTTP 403")
+            cm_unr = _cmap(doctor_fleet.run_fleet_doctor(fleet_config=cfg, target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
+            self.assertEqual(cm_unr["fleet.cloud_gate.app_permissions"].status, STATUS_WARN)
+            # CLI --gate-app-slug forwarding + invalid slug fail-closed
+            cm_bad = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=[], cloud_gate_url="https://gate.example.com", gate_app_slug="../evil", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active"), rules_check_fn=_OK_RULES, env={}, home=home))
+            self.assertEqual(cm_bad["fleet.cloud_gate.app_permissions"].status, STATUS_FAIL)
+            fake_rep = doctor_fleet.FleetReport("1.14.0", SHA_LATEST, (), (), 1)
+            with patch.object(doctor_fleet, "run_fleet_doctor", return_value=fake_rep) as mock_run, redirect_stdout(io.StringIO()):
+                self.assertEqual(doctor.main(["--fleet", "--gate-app-slug", "my-gate-app", "--json"]), 0)
+                self.assertEqual(mock_run.call_args.kwargs["gate_app_slug"], "my-gate-app")
+
+    def test_claude_oauth_expiry_parsing_sources_and_thresholds(self) -> None:
+        now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+        # Strict parser valid formats
+        self.assertEqual(doctor_fleet._parse_expiry_timestamp("1893456000000"), datetime(2030, 1, 1, 0, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(doctor_fleet._parse_expiry_timestamp("1893456000"), datetime(2030, 1, 1, 0, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(doctor_fleet._parse_expiry_timestamp("2026-07-15"), datetime(2026, 7, 15, 0, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(doctor_fleet._parse_expiry_timestamp("2026-07-15T14:30:00+02:00"), datetime(2026, 7, 15, 12, 30, 0, tzinfo=timezone.utc))
+        self.assertEqual(doctor_fleet._parse_expiry_timestamp("2026-07-15T12:30:00Z"), datetime(2026, 7, 15, 12, 30, 0, tzinfo=timezone.utc))
+        for bad in ("", "   ", "garbage", "12345", "0123456789", "123456789012345", "-1893456000", "2026-02-30", "2026-07-15T12:00:00", "2026-07-15\n2026-07-16", "2026-07-15T12:00:00+23:59", "2026-07-15T12:00:00-15:00", "9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+01:00", "tok-secret"):
+            self.assertIsNone(doctor_fleet._parse_expiry_timestamp(bad), bad)
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg_dir = home / ".config" / "code-mower"
+            cfg_dir.mkdir(parents=True)
+            # Not configured -> SKIP
+            skip_chk = doctor_fleet._check_claude_oauth_expiry(env={}, home=home, now=now)
+            self.assertEqual((skip_chk.status, skip_chk.detail["source"]), (STATUS_SKIP, None))
+            # Exact 30-day boundary & thresholds via env
+            pass30s_chk = doctor_fleet._check_claude_oauth_expiry(env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": (now + timedelta(days=30, seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")}, home=home, now=now)
+            warn30_chk = doctor_fleet._check_claude_oauth_expiry(env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": (now + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")}, home=home, now=now)
+            warn15_chk = doctor_fleet._check_claude_oauth_expiry(env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": (now + timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")}, home=home, now=now)
+            warn12h_chk = doctor_fleet._check_claude_oauth_expiry(env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": (now + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")}, home=home, now=now)
+            exp0_chk = doctor_fleet._check_claude_oauth_expiry(env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": now.strftime("%Y-%m-%dT%H:%M:%SZ")}, home=home, now=now)
+            bad_chk = doctor_fleet._check_claude_oauth_expiry(env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "tok-leakme"}, home=home, now=now)
+            self.assertEqual((pass30s_chk.status, pass30s_chk.detail["days_remaining"], warn30_chk.status, warn30_chk.detail["days_remaining"], warn15_chk.status, warn12h_chk.status, warn12h_chk.detail["days_remaining"], exp0_chk.status, bad_chk.status), (STATUS_PASS, 31, STATUS_WARN, 30, STATUS_WARN, STATUS_WARN, 1, STATUS_FAIL, STATUS_FAIL))
+            self.assertIn("expires in 15 days; refresh before expiry", warn15_chk.message)
+            self.assertNotIn("tok-leakme", json.dumps(bad_chk.as_dict()))
+            # runner-shared.env refuses symlinks and FIFOs (no hang) and never leaks sibling tokens
+            shared_env = cfg_dir / "runner-shared.env"
+            real_env = home / "real.env"
+            real_env.write_text("CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT=2026-06-10T12:00:00Z\n", encoding="utf-8")
+            shared_env.symlink_to(real_env)
+            sym_chk = doctor_fleet._check_claude_oauth_expiry(env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
+            self.assertEqual((sym_chk.status, sym_chk.detail["source"]), (STATUS_PASS, "env"))
+            shared_env.unlink()
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(shared_env)
+                fifo_chk = doctor_fleet._check_claude_oauth_expiry(env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
+                self.assertEqual((fifo_chk.status, fifo_chk.detail["source"]), (STATUS_PASS, "env"))
+                shared_env.unlink()
+            shared_env.write_text('CLAUDE_CODE_OAUTH_TOKEN="tok-sibling"\nexport CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT="2026-06-20T12:00:00Z" # renewal\n', encoding="utf-8")
+            file_chk = doctor_fleet._check_claude_oauth_expiry(env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
+            self.assertEqual((file_chk.status, file_chk.detail["source"], file_chk.detail["days_remaining"]), (STATUS_WARN, "runner_shared_env", 19))
+            self.assertNotIn("tok-sibling", json.dumps(file_chk.as_dict()))
+            # runners_status overrides runner-shared.env; production remote probe script executes cleanly and sanitizes
+            rs_chk = doctor_fleet._check_claude_oauth_expiry(runners_status={"claude_oauth_expires_at": int((now + timedelta(days=60)).timestamp() * 1000)}, env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2020-01-01"}, home=home, now=now)
+            self.assertEqual((rs_chk.status, rs_chk.detail["source"], rs_chk.detail["days_remaining"]), (STATUS_PASS, "runners_status", 60))
+            real_remote = subprocess.run([sys.executable, "-c", doctor_fleet._REMOTE_OAUTH_EXPIRY_PY], capture_output=True, text=True, check=False, env={"HOME": str(home)})
+            self.assertEqual((real_remote.returncode, real_remote.stdout.strip()), (0, "2026-06-20T12:00:00Z"))
+            with patch.object(doctor_fleet.runners, "run_runners_status", return_value={"ok": True, "host": "runner.example.internal", "venv_version": "1.14.0", "runner_count": 1}), patch.object(doctor_fleet.shutil, "which", return_value="ssh"), patch.object(doctor_fleet.subprocess, "run", return_value=real_remote):
+                remote_pay = doctor_fleet._default_runner_status("runner.example.internal", "1.14.0", 5.0, env={}, home=home)
+            self.assertEqual(remote_pay.get("claude_oauth_expires_at"), "2026-06-20T12:00:00Z")
+            # End-to-end wiring via run_fleet_doctor
+            rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", runners_host="runner.example.internal", runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "1.14.0", "runner_count": 1, "claude_oauth_expires_at": "2020-01-01T00:00:00Z"}, rules_check_fn=_OK_RULES, env={}, home=home)
+            self.assertEqual((_cmap(rep)["fleet.claude_oauth_expiry"].status, _cmap(rep)["fleet.claude_oauth_expiry"].detail["source"]), (STATUS_FAIL, "runners_status"))
+            self.assertNotIn("tok-sibling", json.dumps(rep.as_dict()))
+
+    def test_js_release_facts_linear_time_parser(self) -> None:
+        long_bad = 'export const CODE_MOWER_CLIENT_VERSION = ' + ('"a"' + ' as const' * 5000) + ' ' * 50000 + ';\n'
+        t0 = time.monotonic()
+        items, err = doctor_fleet._parse_js_release_facts("src/lib/release-facts.generated.js", long_bad)
+        elapsed = time.monotonic() - t0
+        self.assertEqual((items, err), ([], "unparsed CODE_MOWER_CLIENT_VERSION declaration"))
+        self.assertLess(elapsed, 0.5)
+        for bad_line, expected_err in (
+            ('export const FOO = ;', "unsupported JS release-facts syntax"),
+            ('export const FOO = "1" as const as const;', "unparsed FOO declaration"),
+            ('export const FOO = "1";;', "unparsed FOO declaration"),
+            ('export const 1BAD = "1";', "unsupported JS release-facts syntax"),
+        ):
+            self.assertEqual(doctor_fleet._parse_js_release_facts("f.js", bad_line)[1], expected_err, bad_line)
+        ok_items, ok_err = doctor_fleet._parse_js_release_facts("f.js", 'export const CODE_MOWER_CLIENT_VERSION = "2.1.0"   as   const  ;\nexport const NOTE = " as const";\n')
+        self.assertEqual((ok_items, ok_err), ([("f.js:CODE_MOWER_CLIENT_VERSION", "2.1.0")], None))
 
 if __name__ == "__main__":
     unittest.main()
