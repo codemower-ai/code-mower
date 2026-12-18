@@ -448,7 +448,7 @@ def evaluate_calibration_benchmark(
             blk_fp += sum(1 for i in unmatched if run.findings[i].severity in BLOCKING_SEVERITIES)
             for d_idx, f_idx in matched.items():
                 caught.add((cid, d_idx))
-                if case.defects[d_idx].expected_severity in HIGH_SEVERITIES:
+                if case.defects[d_idx].expected_severity in HIGH_SEVERITIES and run.verdict == "BLOCKED" and run.findings[f_idx].severity in BLOCKING_SEVERITIES:
                     p0p1_tp += 1
                 diff = SEVERITY_RANK[run.findings[f_idx].severity] - SEVERITY_RANK[case.defects[d_idx].expected_severity]
                 exact, under, over = exact + (diff == 0), under + (diff > 0), over + (diff < 0)
