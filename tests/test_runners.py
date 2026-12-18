@@ -783,8 +783,11 @@ class RunnersTests(unittest.TestCase):
             bad_r = valid_rem["runners"][0]
             for bad_rem in ({"ok": True, "action": "status"}, {**valid_rem, "dry_run": True}, {**valid_rem, "would_update": ["r1"]}, {**valid_rem, "runner_count": 2}, {**valid_rem, "status": "up_to_date"}, {**valid_rem, "source_keys": ["BAD=SECRET"]}, {**valid_rem, "source_keys": []}, {**valid_rem, "source_keys": ["OPENAI_API_KEY", "OPENAI_API_KEY"], "source_key_count": 2}, {**valid_rem, "source_key_count": 2}, {k: v for k, v in valid_rem.items() if k != "source_keys"}, {**valid_rem, "runners": [{**bad_r, "updated": False}]}, {**valid_rem, "runners": [{**bad_r, "added_keys": ["BAD=LEAK"]}]}, {**valid_rem, "runners": [{**bad_r, "updated_keys": ["OPENAI_API_KEY"]}]}, {**valid_rem, "runners": [{**bad_r, "added_keys": [], "unchanged_keys": []}]}, {**valid_rem, "runners": [{**bad_r, "needs_update": False, "updated": False}], "status": "up_to_date", "updated": []}, {**valid_rem, "runners": [{**bad_r, "updated_keys": "not-list"}]}, {**valid_rem, "runners": ["bad"]}, {"ok": False, "action": "sync-env", "error": "boom", "errors": "not-list"}):
                 self.assertRaises(runners.RunnerError, runners.run_runners_sync_env, host="ops@mac-mini.local", dry_run=False, run=lambda argv, _r=bad_rem, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps(_r), ""))
-            rem_err = runners.run_runners_sync_env(host="ops@mac-mini.local", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, json.dumps({"ok": False, "action": "sync-env", "error": "bad\nOPENAI_API_KEY=rem-secret", "errors": ["line\rTOKEN=leak-2"]}), ""))
-            self.assertEqual((rem_err["ok"], "rem-secret" in json.dumps(rem_err), "leak-2" in json.dumps(rem_err), "\n" in rem_err["error"], "[REDACTED]" in rem_err["error"]), (False, False, False, False, True))
+            rem_err = runners.run_runners_sync_env(host="ops@mac-mini.local", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, json.dumps({"ok": False, "action": "sync-env", "error": "\x1b[31mbad\nOPENAI_API_KEY=\"rem secret\"", "errors": ["line\rBearer leak-2 --token tok-3"]}), ""))
+            self.assertEqual((rem_err["ok"], any(s in json.dumps(rem_err) for s in ("rem secret", "leak-2", "tok-3", "\x1b", "\n")), "[REDACTED]" in rem_err["error"]), (False, False, True))
+            with self.assertRaises(runners.RunnerError) as ssh_err_ctx:
+                runners.run_runners_sync_env(host="ops@mac-mini.local", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 255, "", "fatal: Basic raw-basic-secret\n"))
+            self.assertNotIn("raw-basic-secret", str(ssh_err_ctx.exception))
             self.assertNotIn("BAD=LEAK", runners.render_runners_text({**valid_rem, "runners": [{**bad_r, "added_keys": ["BAD=LEAK"]}]}))
             with mock.patch.dict(os.environ, {"HOME": str(home)}, clear=False), redirect_stdout(out_d := io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(cli.main(["runners", "sync-env", "--runners-dir", str(alt_r.parent), "--json"]), 0)
@@ -875,8 +878,18 @@ class RunnersTests(unittest.TestCase):
                     runners.run_runners_sync_env(source=src, dry_run=False, home=home, env={"HOME": str(home)})
             self.assertEqual((r_dir / ".env").read_text(encoding="utf-8"), "USER=concurrent-edit\nKEY_A=old\n")
             if os.name == "posix":
-                with self.assertRaisesRegex(runners.RunnerError, "concurrent directory replacement"):
-                    runners._atomic_write_secret_env(r_dir / ".env", b"KEY_A=1\n", expected_sig=None, expected_dir_sig=(0, 0))
+                (victim := home / "victim-dir").mkdir()
+                moved = home / "moved-r1"
+
+                def _swap_dir_write(p: Path, data: bytes, **kw) -> None:
+                    if p == r_dir / ".env" and not moved.exists():
+                        r_dir.rename(moved); r_dir.symlink_to(victim)  # noqa: E702
+                    return orig_write(p, data, **kw)
+
+                with mock.patch.object(runners, "_atomic_write_secret_env", side_effect=_swap_dir_write):
+                    runners.run_runners_sync_env(source=src, dry_run=False, home=home, env={"HOME": str(home)})
+                self.assertEqual(((victim / ".env").exists(), (moved / ".env").is_file()), (False, True))
+                r_dir.unlink(); moved.rename(r_dir)  # noqa: E702
             with mock.patch.object(runners, "MAX_ENV_FILE_BYTES", 64):
                 (r_dir / ".env").write_text("KEEP=" + ("x" * 48) + "\n", encoding="utf-8"); os.chmod(r_dir / ".env", 0o600)  # noqa: E702
                 src.write_text("SHARED=" + ("y" * 40) + "\n", encoding="utf-8"); os.chmod(src, 0o600)  # noqa: E702
