@@ -1,0 +1,309 @@
+"""Transition-only daily fleet health heartbeat (`code-mower fleet heartbeat`)."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext, suppress
+from datetime import datetime, timezone
+import errno
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import plistlib
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+from . import doctor_fleet, file_locks, runners
+from .doctor_checks.github_api import _sanitized_http_status
+from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
+
+SCHEMA_VERSION, STATUS_OK, VALID_STATUSES = "code_mower.fleet_heartbeat.v1", "ok", frozenset({"ok", STATUS_WARN, STATUS_FAIL})
+LAUNCHD_LABEL, DEFAULT_LAUNCHD_HOUR, DEFAULT_LAUNCHD_MINUTE, MAX_STATE_BYTES = "ai.codemower.fleet-heartbeat", 9, 0, 64 * 1024
+_DEFAULT_LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+_LAUNCHD_ENV_KEYS = ("CODE_MOWER_STATE_DIR", "CODE_MOWER_CONFIG_DIR", "XDG_CONFIG_HOME", "CODE_MOWER_FLEET_REPOS", "CODE_MOWER_FLEET_RUNNERS_HOST", "CODE_MOWER_CLOUD_GATE_URL", "GH_HOST")
+_ISSUE_NUM_RE, _SAFE_CHECK_ID_RE, _SAFE_LABEL_RE = re.compile(r"^[1-9][0-9]{0,9}\Z"), re.compile(r"[^A-Za-z0-9._:/-]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+FleetDoctorFn, RunnersSmokeFn, NotifyIssueFn = Callable[..., doctor_fleet.FleetReport | Mapping[str, Any]], Callable[..., Mapping[str, Any]], Callable[..., str | None]
+
+def default_state_path(*, state_file: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
+    if state_file is not None: return state_file.expanduser()  # noqa: E701
+    if raw_dir := str((os.environ if env is None else env).get("CODE_MOWER_STATE_DIR") or "").strip(): return Path(raw_dir).expanduser() / "fleet-heartbeat-state.json"  # noqa: E701
+    return (home if home is not None else Path.home()) / ".cache" / "code-mower" / "fleet-heartbeat-state.json"
+
+def parse_github_issue(raw: str) -> tuple[str, int]:
+    text = raw.strip()
+    if not text or "#" not in text or any(ch.isspace() or ord(ch) < 32 for ch in text): raise ValueError(f"invalid --github-issue {raw!r}: expected owner/repo#N")  # noqa: E701
+    repo_part, num_part = text.split("#", 1)
+    if "#" in num_part or not _ISSUE_NUM_RE.fullmatch(num_part): raise ValueError(f"invalid --github-issue {raw!r}: expected owner/repo#N")  # noqa: E701
+    return runners.validate_repo(repo_part), int(num_part)
+
+def _sanitize_id(raw: Any) -> str: return (_SAFE_CHECK_ID_RE.sub("_", str(raw or "").strip()).strip("_")[:160]) or "unknown"  # noqa: E701
+def _parse_utc(raw: Any) -> datetime | None:
+    if isinstance(raw, str) and (text := raw.strip()):
+        with suppress(ValueError):
+            dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+            return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return None
+def _validate_finite(name: str, value: float, *, max_value: float | None = None, allow_zero: bool = True) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 or (not allow_zero and value == 0) or (max_value is not None and value > max_value):
+        raise ValueError(f"{name} must be a valid finite number")
+    return float(value)
+def _no_ctrl(name: str, value: str) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value): raise ValueError(f"{name} contains control characters")  # noqa: E701
+    return value
+def _write_private_exclusive(path: Path, text: str, *, fsync: bool = False) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1; fh.write(text)  # noqa: E702
+            if fsync: fh.flush(); os.fsync(fh.fileno())  # noqa: E701, E702
+    finally:
+        if fd >= 0: os.close(fd)  # noqa: E701
+def _check_parent_and_target(path: Path, action: str) -> None:
+    for check_p, kind in ((path.parent, "parent"), (path, "target")):
+        with suppress(FileNotFoundError):
+            st = os.lstat(check_p)
+            if stat.S_ISLNK(st.st_mode) or (kind == "parent" and not stat.S_ISDIR(st.st_mode)) or (kind == "target" and not stat.S_ISREG(st.st_mode)):
+                raise ValueError(f"refusing to {action} heartbeat state: {kind} path is a symlink or invalid type")
+
+@contextmanager
+def _state_lock(path: Path, *, timeout: float) -> Iterator[None]:
+    _check_parent_and_target(path, "lock")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    pst = os.lstat(path.parent)
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode): raise ValueError("refusing to lock heartbeat state: parent path is a symlink")  # noqa: E701
+    lock_path = path.parent / f".{path.name}.lock"
+    try: fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)  # noqa: E701
+    except OSError as exc: raise ValueError("refusing to lock heartbeat state: lock path is a symlink" if exc.errno == errno.ELOOP else f"cannot open heartbeat lock: {exc.strerror or exc.__class__.__name__}") from exc  # noqa: E701
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError("refusing to lock heartbeat state: lock path is not a regular file")  # noqa: E701
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "r+", encoding="utf-8") as fh:
+            fd = -1
+            with file_locks.exclusive_handle_lock(fh, timeout_seconds=max(timeout * 2.0, 30.0)): yield  # noqa: E701
+    finally:
+        if fd >= 0: os.close(fd)  # noqa: E701
+
+def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any], smoke_report: Mapping[str, Any] | None) -> tuple[str, str, list[str], list[str], dict[str, int]]:
+    failing, warning = set(), set()
+    doc_checks = doctor_report.checks if isinstance(doctor_report, doctor_fleet.FleetReport) else doctor_report.get("checks")
+    counts = {"doctor_total": 0, "doctor_passed": 0, "doctor_warnings": 0, "doctor_failures": 0, "smoke_total": 0, "smoke_passed": 0, "smoke_failed": 0}
+    if isinstance(doc_checks, Sequence) and not isinstance(doc_checks, (str, bytes)):
+        for item in doc_checks:
+            name = (item.get("name") or item.get("id")) if isinstance(item, Mapping) else getattr(item, "name", None)
+            st = str((item.get("status") if isinstance(item, Mapping) else getattr(item, "status", "")) or "").strip().lower()
+            counts["doctor_total"] += 1
+            if st == STATUS_PASS: counts["doctor_passed"] += 1  # noqa: E701
+            elif st == STATUS_WARN: counts["doctor_warnings"] += 1; warning.add(_sanitize_id(name))  # noqa: E701, E702
+            elif st != STATUS_SKIP: counts["doctor_failures"] += 1; failing.add(_sanitize_id(name))  # noqa: E701, E702
+    elif isinstance(doctor_report, Mapping) and str(doctor_report.get("status") or "").lower() not in {STATUS_PASS, STATUS_OK}:
+        counts["doctor_failures"] += 1; failing.add("fleet.doctor")  # noqa: E702
+    if smoke_report is not None:
+        raw_checks, had_fail = smoke_report.get("checks"), False
+        if isinstance(raw_checks, Sequence) and not isinstance(raw_checks, (str, bytes)):
+            for item in raw_checks:
+                counts["smoke_total"] += 1
+                if isinstance(item, Mapping) and item.get("ok") is True and str(item.get("status") or "").strip().lower() == STATUS_OK: counts["smoke_passed"] += 1  # noqa: E701
+                else: counts["smoke_failed"], had_fail = counts["smoke_failed"] + 1, True; failing.add(f"smoke.{_sanitize_id(str(item.get('provider') or 'unknown').lower()) if isinstance(item, Mapping) else 'runner'}")  # noqa: E701, E702
+        if smoke_report.get("ok") is not True and not had_fail: counts["smoke_failed"] += 1; failing.add("smoke.runner")  # noqa: E701, E702
+        if isinstance(vi := smoke_report.get("venv_issues"), Sequence) and not isinstance(vi, (str, bytes)) and len(vi) > 0: warning.add("smoke.venv")  # noqa: E701
+    failing_checks, warning_checks = sorted(failing), sorted(warning - failing)
+    status = STATUS_FAIL if failing_checks else (STATUS_WARN if warning_checks else STATUS_OK)
+    canonical = json.dumps({"fail": failing_checks, "warn": warning_checks}, separators=(",", ":"), sort_keys=True)
+    return status, (STATUS_OK if status == STATUS_OK else f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"), failing_checks, warning_checks, counts
+
+def _is_str_list(val: Any) -> bool: return val is None or (isinstance(val, list) and all(isinstance(x, str) for x in val))  # noqa: E701
+
+def load_heartbeat_state(path: Path) -> dict[str, Any] | None:
+    try: pst = os.lstat(path.parent)  # noqa: E701
+    except FileNotFoundError: return None  # noqa: E701
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode): raise ValueError("refusing to read heartbeat state: parent path must be a non-symlink directory")  # noqa: E701
+    try: fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))  # noqa: E701
+    except FileNotFoundError: return None  # noqa: E701
+    except OSError as exc: raise ValueError("refusing to read heartbeat state: target path is a symlink" if exc.errno == errno.ELOOP else f"cannot read heartbeat state: {exc.strerror or exc.__class__.__name__}") from exc  # noqa: E701
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_STATE_BYTES: raise ValueError("refusing to read heartbeat state: target must be a regular file <= 64KB")  # noqa: E701
+        with os.fdopen(fd, "rb") as fh: fd, raw = -1, fh.read(MAX_STATE_BYTES + 1)  # noqa: E701
+    finally:
+        if fd >= 0: os.close(fd)  # noqa: E701
+    if len(raw) > MAX_STATE_BYTES: raise ValueError("refusing to read heartbeat state: file exceeds 64KB limit")  # noqa: E701
+    try: data = json.loads(raw.decode("utf-8"))  # noqa: E701
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc: raise ValueError("invalid heartbeat state JSON") from exc  # noqa: E701
+    st_val = data.get("status") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION or not isinstance(st_val, str) or st_val not in VALID_STATUSES or not isinstance(data.get("fingerprint"), str) or not data["fingerprint"] or (data.get("last_notified_at") is not None and _parse_utc(data.get("last_notified_at")) is None) or (data.get("checked_at") is not None and _parse_utc(data.get("checked_at")) is None) or (data.get("notification_target") is not None and not isinstance(data.get("notification_target"), str)) or (data.get("scope") is not None and not isinstance(data.get("scope"), str)) or not _is_str_list(data.get("failing_checks")) or not _is_str_list(data.get("warning_checks")):
+        raise ValueError("invalid heartbeat state schema")
+    return data
+
+def save_heartbeat_state(path: Path, state: Mapping[str, Any]) -> None:
+    _check_parent_and_target(path, "write")
+    payload = dict(state)
+    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > MAX_STATE_BYTES:
+        for cap in (100, 0):
+            for key in ("failing_checks", "warning_checks"):
+                if isinstance(payload.get(key), list): payload[key] = payload[key][:cap]  # noqa: E701
+            encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+            if len(encoded.encode("utf-8")) <= MAX_STATE_BYTES: break  # noqa: E701
+        if len(encoded.encode("utf-8")) > MAX_STATE_BYTES: raise ValueError("heartbeat state exceeds 64KB limit")  # noqa: E701
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    pst = os.lstat(path.parent)
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode): raise ValueError("refusing to write heartbeat state: parent path is a symlink")  # noqa: E701
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    try:
+        _write_private_exclusive(tmp_path, encoded, fsync=True)
+        with suppress(FileNotFoundError):
+            tst = os.lstat(path)
+            if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode): raise ValueError("refusing to write heartbeat state: target path is a symlink or non-regular file")  # noqa: E701
+        os.replace(tmp_path, path)
+    except Exception:
+        with suppress(OSError): os.unlink(tmp_path)  # noqa: E701
+        raise
+
+def evaluate_transition(prev_state: Mapping[str, Any] | None, *, status: str, fingerprint: str, now: datetime, remind_after_hours: float = 0.0) -> tuple[str, bool, bool]:
+    prev_status, prev_fp = (str(prev_state.get("status")), str(prev_state.get("fingerprint"))) if prev_state is not None else (None, None)
+    if status == STATUS_OK: return ("initial_ok", False, False) if prev_status is None else (("steady_ok", False, False) if prev_status == STATUS_OK else ("recovered", True, False))  # noqa: E701
+    if prev_status is None or prev_status == STATUS_OK: return "degraded", True, False  # noqa: E701
+    if prev_fp != fingerprint: return "changed", True, False  # noqa: E701
+    if remind_after_hours > 0.0:
+        last_dt = _parse_utc(prev_state.get("last_notified_at") if prev_state else None) or _parse_utc(prev_state.get("checked_at") if prev_state else None)
+        if last_dt is None or (now - last_dt).total_seconds() >= remind_after_hours * 3600.0: return "steady_unhealthy", True, True  # noqa: E701
+    return "steady_unhealthy", False, False
+
+def render_heartbeat_markdown(payload: Mapping[str, Any]) -> str:
+    c = payload.get("counts") or {}
+    return "\n".join([f"### Code Mower Fleet Heartbeat: `{str(payload['status']).upper()}` (`{payload['transition']}`)", "", f"- Checked at: `{payload['checked_at']}`", f"- Transition: `{payload.get('previous_status') or 'none'} -> {payload['status']}` (`{payload['transition']}`)", f"- Fingerprint: `{payload['fingerprint']}`", f"- Checks: doctor {c.get('doctor_passed', 0)}/{c.get('doctor_total', 0)} passed ({c.get('doctor_warnings', 0)} warn, {c.get('doctor_failures', 0)} fail); smoke {c.get('smoke_passed', 0)}/{c.get('smoke_total', 0)} passed ({c.get('smoke_failed', 0)} fail)", *(["- Reminder: steady unhealthy state exceeded `--remind-after-hours` threshold."] if payload.get("reminder_due") else []), *(ln for heading, key in (("**Failing checks (IDs only):**", "failing_checks"), ("**Warning checks (IDs only):**", "warning_checks")) if (items := payload.get(key) or []) for ln in ("", heading, *(f"- `{cid}`" for cid in items))), "", "Run `code-mower doctor --fleet` and `code-mower runners smoke` locally for diagnostics."]) + "\n"
+
+def render_heartbeat_text(payload: Mapping[str, Any]) -> str:
+    n = payload.get("notification") or {}
+    return "\n".join(["Code Mower fleet heartbeat", f"Status: {payload['status']} (transition: {payload['transition']}, should_notify: {payload['should_notify']})", f"Fingerprint: {payload['fingerprint']}", f"State updated: {payload['state_updated']} ({payload['state_file']})", f"Notification: mode={n.get('mode', 'none')} sent={n.get('sent', False)}" + (f" target={n['target']}" if n.get("target") else "") + (f" error={n['error']}" if n.get("error") else ""), *(f"{lbl}: {', '.join(items)}" for lbl, key in (("Failing check IDs", "failing_checks"), ("Warning check IDs", "warning_checks")) if (items := payload.get(key) or []))]) + "\n"
+
+def _default_post_github_issue_comment(repo: str, issue_number: int, body: str, *, timeout: float, env: Mapping[str, str] | None = None, run: Callable[..., subprocess.CompletedProcess[str]] | None = None) -> str | None:
+    gh_path = shutil.which("gh")
+    if run is None and not gh_path: return "gh CLI not found on PATH"  # noqa: E701
+    eff_env = dict(os.environ if env is None else env)
+    try:
+        if raw_host := str(eff_env.get("GH_HOST") or "").strip(): eff_env["GH_HOST"] = runners.validate_host(raw_host)  # noqa: E701
+    except runners.RunnerError as exc: return str(exc)  # noqa: E701
+    with tempfile.TemporaryDirectory(prefix="cm-heartbeat-") as tmp_dir:
+        body_path = Path(tmp_dir) / "heartbeat.md"
+        _write_private_exclusive(body_path, body)
+        try: proc = (subprocess.run if run is None else run)([gh_path or "gh", "issue", "comment", str(issue_number), "--repo", repo, "--body-file", str(body_path)], shell=False, capture_output=True, text=True, check=False, timeout=timeout, env=eff_env)  # noqa: E701
+        except (OSError, subprocess.SubprocessError) as exc: return f"gh issue comment failed: {exc.__class__.__name__}"  # noqa: E701
+    if proc.returncode == 0: return None  # noqa: E701
+    status = _sanitized_http_status(proc.stderr or "", proc.stdout or "")
+    return f"HTTP {status}" if status is not None else f"gh issue comment failed (exit {proc.returncode})"
+
+def _validated_launchd_env(eff_env: Mapping[str, str]) -> dict[str, str]:
+    out = {"PATH": _no_ctrl("PATH", str(eff_env.get("PATH") or "").strip() or _DEFAULT_LAUNCHD_PATH)}
+    for key in _LAUNCHD_ENV_KEYS:
+        if not (val := str(eff_env.get(key) or "").strip()): continue  # noqa: E701
+        if key == "CODE_MOWER_CLOUD_GATE_URL": out[key] = doctor_fleet._validate_cloud_gate_url(val)  # noqa: E701
+        elif key == "CODE_MOWER_FLEET_RUNNERS_HOST": out[key] = "local" if val == "local" else runners.validate_host(val)  # noqa: E701
+        elif key == "GH_HOST": out[key] = runners.validate_host(val)  # noqa: E701
+        else: out[key] = _no_ctrl(key, val)  # noqa: E701
+    return out
+
+def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, runners_host: str | None = None, cloud_gate_url: str | None = None, target_version: str | None = None, providers: str | Sequence[str] | None = None, skip_smoke: bool = False, offline: bool = False, timeout: float = doctor_fleet.DEFAULT_TIMEOUT, smoke_timeout: float = runners.DEFAULT_SMOKE_TIMEOUT, state_file: Path | None = None, remind_after_hours: float = 0.0, github_issue: str | None = None, apply: bool = False, dry_run: bool = False, strict: bool = False, hour: int = DEFAULT_LAUNCHD_HOUR, minute: int = DEFAULT_LAUNCHD_MINUTE, label: str = LAUNCHD_LABEL, log_dir: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> str:
+    if isinstance(hour, bool) or not isinstance(hour, int) or not (0 <= hour <= 23) or isinstance(minute, bool) or not isinstance(minute, int) or not (0 <= minute <= 59) or not _SAFE_LABEL_RE.fullmatch(label):
+        raise ValueError("invalid launchd schedule or label")
+    _validate_finite("--timeout", timeout, max_value=doctor_fleet.MAX_TIMEOUT, allow_zero=False)
+    _validate_finite("--remind-after-hours", remind_after_hours)
+    if not (skip_smoke or offline): runners.validate_smoke_timeout(smoke_timeout)  # noqa: E701
+    if offline and apply and not dry_run and github_issue is not None and github_issue.strip(): raise ValueError("--offline cannot be combined with --github-issue --apply")  # noqa: E701
+    eff_env = os.environ if env is None else env
+    base_prog = [_no_ctrl("program", str(a)) for a in program if str(a)] if program is not None else ([os.path.abspath(c)] if (c := shutil.which("code-mower")) else [sys.executable, "-m", "code_mower.cli"])
+    if not base_prog: raise ValueError("launchd program must not be empty")  # noqa: E701
+    rh = runners_host.strip() if runners_host is not None else ""
+    tver = doctor_fleet._norm_ver(target_version) if target_version is not None else None
+    if target_version is not None and tver is None: raise ValueError(f"invalid --target-version: {target_version!r}")  # noqa: E701
+    issue_str = f"{rn[0]}#{rn[1]}" if (github_issue is not None and github_issue.strip() and (rn := parse_github_issue(github_issue))) else ""
+    args = [*base_prog, "fleet", "heartbeat", *(tok for flag, val in (
+        ("--fleet-repos", ",".join(doctor_fleet._parse_repo_list(fleet_repos)) if fleet_repos is not None else ""),
+        ("--fleet-config", _no_ctrl("--fleet-config", os.path.abspath(str(fleet_config.expanduser()))) if fleet_config is not None else ""),
+        ("--runners-host", ("local" if rh == "local" else runners.validate_host(rh)) if rh else ""),
+        ("--cloud-gate-url", doctor_fleet._validate_cloud_gate_url(cloud_gate_url) if (cloud_gate_url is not None and cloud_gate_url.strip()) else ""),
+        ("--target-version", tver or ""),
+        ("--providers", ",".join(runners.validate_smoke_providers(providers)) if (not (skip_smoke or offline) and providers is not None) else ""),
+        ("--timeout", f"{timeout:g}" if timeout != doctor_fleet.DEFAULT_TIMEOUT else ""),
+        ("--smoke-timeout", f"{smoke_timeout:g}" if (not (skip_smoke or offline) and smoke_timeout != runners.DEFAULT_SMOKE_TIMEOUT) else ""),
+        ("--state-file", _no_ctrl("--state-file", os.path.abspath(str(state_file.expanduser()))) if state_file is not None else ""),
+        ("--remind-after-hours", f"{remind_after_hours:g}" if remind_after_hours > 0.0 else ""),
+        ("--github-issue", issue_str),
+    ) if val for tok in (flag, val)), *(["--skip-smoke"] if skip_smoke else []), *(["--offline"] if offline else []), *(["--strict"] if strict else []), *(["--dry-run"] if dry_run else (["--apply"] if apply else []))]
+    resolved_log_dir = Path(os.path.abspath(str((log_dir if log_dir is not None else default_state_path(state_file=state_file, env=eff_env, home=home).parent).expanduser())))
+    plist_env = {**_validated_launchd_env(eff_env), **({"PYTHONPATH": str(Path(__file__).resolve().parent.parent)} if "-m" in base_prog else {})}
+    return plistlib.dumps({"Label": label, "ProgramArguments": args, "StartCalendarInterval": {"Hour": hour, "Minute": minute}, "RunAtLoad": False, "ProcessType": "Background", "EnvironmentVariables": plist_env, "StandardOutPath": _no_ctrl("StandardOutPath", str(resolved_log_dir / "fleet-heartbeat.out.log")), "StandardErrorPath": _no_ctrl("StandardErrorPath", str(resolved_log_dir / "fleet-heartbeat.err.log"))}, sort_keys=True).decode("utf-8")
+
+def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, runners_host: str | None = None, cloud_gate_url: str | None = None, target_version: str | None = None, providers: str | Sequence[str] | None = None, skip_smoke: bool = False, offline: bool = False, timeout: float = doctor_fleet.DEFAULT_TIMEOUT, smoke_timeout: float = runners.DEFAULT_SMOKE_TIMEOUT, state_file: Path | None = None, remind_after_hours: float = 0.0, github_issue: str | None = None, apply: bool = False, dry_run: bool = False, fleet_doctor_fn: FleetDoctorFn | None = None, runners_smoke_fn: RunnersSmokeFn | None = None, notify_issue_fn: NotifyIssueFn | None = None, now_fn: Callable[[], datetime] | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> dict[str, Any]:
+    _validate_finite("--timeout", timeout, max_value=doctor_fleet.MAX_TIMEOUT, allow_zero=False)
+    _validate_finite("--remind-after-hours", remind_after_hours)
+    eff_skip_smoke = bool(skip_smoke or offline)
+    valid_providers = None if eff_skip_smoke else runners.validate_smoke_providers(providers)
+    if not eff_skip_smoke: runners.validate_smoke_timeout(smoke_timeout)  # noqa: E701
+    if runners_host is not None and runners_host.strip() and runners_host.strip() != "local": runners.validate_host(runners_host.strip())  # noqa: E701
+    issue_target = parse_github_issue(github_issue) if (github_issue is not None and github_issue.strip()) else None
+    if offline and apply and not dry_run and issue_target is not None: raise ValueError("--offline cannot be combined with --github-issue --apply")  # noqa: E701
+    eff_env = os.environ if env is None else env
+    resolved_state = default_state_path(state_file=state_file, env=eff_env, home=home)
+    load_heartbeat_state(resolved_state)
+    doctor_report = (doctor_fleet.run_fleet_doctor if fleet_doctor_fn is None else fleet_doctor_fn)(fleet_repos=fleet_repos, fleet_config=fleet_config, runners_host=runners_host, cloud_gate_url=cloud_gate_url, target_version=target_version, offline=offline, timeout=timeout, env=eff_env, home=home, cwd=cwd)
+    smoke_report: Mapping[str, Any] | None = None
+    if not eff_skip_smoke:
+        cfg, _ = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=eff_env, home=home)
+        cfg_host = cfg.get("runners_host") if isinstance(cfg.get("runners_host"), str) else ""
+        eff_runners = runners_host.strip() if (runners_host is not None and runners_host.strip()) else (str(eff_env.get("CODE_MOWER_FLEET_RUNNERS_HOST") or cfg_host).strip() or None)
+        try:
+            smoke_host = None if eff_runners in {None, "local"} else runners.validate_host(eff_runners)
+            smoke_report = runners_smoke_fn(host=smoke_host, providers=valid_providers, timeout=smoke_timeout) if runners_smoke_fn is not None else runners.run_runners_smoke(host=smoke_host, providers=valid_providers, timeout=smoke_timeout, env=eff_env, home=home)
+        except runners.RunnerError: smoke_report = {"ok": False, "status": "error", "checks": []}  # noqa: E701
+    scope = f"offline={int(offline)};providers={','.join(sorted(valid_providers or ()))}"
+    target_str, read_only = (f"{issue_target[0]}#{issue_target[1]}" if issue_target is not None else None), bool(dry_run or (issue_target is not None and not apply))
+    with (nullcontext() if read_only else _state_lock(resolved_state, timeout=timeout)):
+        prev_state = load_heartbeat_state(resolved_state)
+        now = datetime.now(timezone.utc) if now_fn is None else now_fn()
+        now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+        now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        status, fingerprint, failing_checks, warning_checks, counts = _normalize_health(doctor_report, smoke_report)
+        scope_narrowed = prev_state is not None and prev_state.get("status") != STATUS_OK and prev_state.get("scope") != scope and status == STATUS_OK
+        target_mismatch = issue_target is not None and prev_state is not None and prev_state.get("notification_target") != target_str
+        if scope_narrowed: transition, should_notify, reminder_due = "incomplete", False, False  # noqa: E701
+        elif target_mismatch and status == STATUS_OK: transition, should_notify, reminder_due = "initial_ok", False, False  # noqa: E701
+        elif target_mismatch and status != STATUS_OK: transition, should_notify, reminder_due = "degraded", True, False  # noqa: E701
+        else: transition, should_notify, reminder_due = evaluate_transition(prev_state, status=status, fingerprint=fingerprint, now=now, remind_after_hours=remind_after_hours)  # noqa: E701
+        notification: dict[str, Any] = {"mode": "dry_run" if read_only else ("apply" if issue_target else "none"), "target": target_str, "sent": False, "error": None}
+        payload: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "mode": "dry_run" if dry_run else ("apply" if apply else "check"), "checked_at": now_iso, "status": status, "previous_status": prev_state.get("status") if prev_state else None, "transition": transition, "should_notify": should_notify, "reminder_due": reminder_due, "fingerprint": fingerprint, "previous_fingerprint": prev_state.get("fingerprint") if prev_state else None, "failing_checks": failing_checks, "warning_checks": warning_checks, "counts": counts, "state_file": str(resolved_state), "state_updated": False, "notification": notification}
+        if issue_target is not None and should_notify and apply and not dry_run and not offline:
+            err = (_default_post_github_issue_comment if notify_issue_fn is None else notify_issue_fn)(issue_target[0], issue_target[1], render_heartbeat_markdown(payload), timeout=timeout, env=eff_env)
+            notification["sent"], notification["error"] = err is None, err
+        owned_by_other_notifier = issue_target is None and prev_state is not None and bool(prev_state.get("notification_target"))
+        if not read_only and notification["error"] is None and not scope_narrowed and not owned_by_other_notifier:
+            notified_now = should_notify and (notification["sent"] if issue_target is not None else True)
+            save_heartbeat_state(resolved_state, {"schema_version": SCHEMA_VERSION, "status": status, "fingerprint": fingerprint, "failing_checks": failing_checks, "warning_checks": warning_checks, "checked_at": now_iso, "last_notified_at": now_iso if notified_now else (prev_state.get("last_notified_at") if prev_state else None), "notification_target": target_str, "scope": scope})
+            payload["state_updated"] = True
+        return payload
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="code-mower fleet heartbeat", description="Run a transition-only daily fleet health heartbeat.")
+    for flags, kw in ((("--fleet-repos",), {"action": "append", "default": None}), (("--fleet-config",), {"type": Path, "default": None}), (("--runners-host",), {"default": None}), (("--cloud-gate-url",), {"default": None}), (("--target-version",), {"default": None}), (("--providers",), {"default": None}), (("--skip-smoke",), {"action": "store_true"}), (("--offline",), {"action": "store_true"}), (("--timeout", "--http-timeout"), {"dest": "timeout", "type": float, "default": doctor_fleet.DEFAULT_TIMEOUT}), (("--smoke-timeout",), {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), (("--state-file",), {"type": Path, "default": None}), (("--remind-after-hours",), {"type": float, "default": 0.0}), (("--github-issue", "--status-issue"), {"dest": "github_issue", "default": None}), (("--apply",), {"action": "store_true"}), (("--dry-run",), {"action": "store_true"}), (("--print-launchd-plist",), {"action": "store_true"}), (("--strict",), {"action": "store_true"}), (("--json",), {"action": "store_true"})):
+        p.add_argument(*flags, **kw)
+    args = p.parse_args(argv)
+    try:
+        if args.print_launchd_plist:
+            print(render_launchd_plist(fleet_repos=args.fleet_repos, fleet_config=args.fleet_config, runners_host=args.runners_host, cloud_gate_url=args.cloud_gate_url, target_version=args.target_version, providers=args.providers, skip_smoke=bool(args.skip_smoke), offline=bool(args.offline), timeout=float(args.timeout), smoke_timeout=float(args.smoke_timeout), state_file=args.state_file, remind_after_hours=float(args.remind_after_hours), github_issue=args.github_issue, apply=bool(args.apply), dry_run=bool(args.dry_run), strict=bool(args.strict)), end="")
+            return 0
+        payload = run_fleet_heartbeat(fleet_repos=args.fleet_repos, fleet_config=args.fleet_config, runners_host=args.runners_host, cloud_gate_url=args.cloud_gate_url, target_version=args.target_version, providers=args.providers, skip_smoke=bool(args.skip_smoke), offline=bool(args.offline), timeout=float(args.timeout), smoke_timeout=float(args.smoke_timeout), state_file=args.state_file, remind_after_hours=float(args.remind_after_hours), github_issue=args.github_issue, apply=bool(args.apply), dry_run=bool(args.dry_run))
+    except (ValueError, OSError, runners.RunnerError, file_locks.FileLockError) as exc:
+        print(json.dumps({"schema_version": SCHEMA_VERSION, "status": STATUS_FAIL, "error": str(exc)}, indent=2, sort_keys=True) if (args.json and not args.print_launchd_plist) else f"error: {exc}", file=sys.stdout if (args.json and not args.print_launchd_plist) else sys.stderr)
+        return 1
+    print(json.dumps(payload, indent=2, sort_keys=True) if args.json else render_heartbeat_text(payload), end="\n" if args.json else "")
+    return 1 if (payload["status"] == STATUS_FAIL or (args.strict and payload["status"] == STATUS_WARN) or payload["notification"].get("error")) else 0

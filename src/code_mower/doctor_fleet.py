@@ -1067,9 +1067,13 @@ def render_fleet_upgrade_text(payload: Mapping[str, Any]) -> str:
 def main_fleet(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if raw_args[:1] == ["doctor"]: return main(raw_args[1:])  # noqa: E701
-    p = argparse.ArgumentParser(prog="code-mower fleet", description="Manage fleet config, fleet doctor audits, and thin-caller workflow upgrades.")
+    if raw_args[:1] == ["heartbeat"]:
+        from . import fleet_heartbeat
+        return fleet_heartbeat.main(raw_args[1:])
+    p = argparse.ArgumentParser(prog="code-mower fleet", description="Manage fleet config, fleet doctor audits, heartbeats, and thin-caller workflow upgrades.")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", add_help=False, help="Run `code-mower doctor --fleet` checks.")
+    sub.add_parser("heartbeat", add_help=False, help="Run a daily transition-only fleet health heartbeat.")
     init_p = sub.add_parser("init-config", aliases=["config"], help="Write ~/.config/code-mower/fleet.json (0600) for zero-flag fleet commands.")
     for flags, kw in ((("--repos", "--fleet-repos"), {"dest": "repos", "action": "append", "default": None}), (("--runners-host",), {"default": None}), (("--cloud-gate-url",), {"default": None}), (("--gate-app-slug",), {"default": None}), (("--fleet-config",), {"type": Path, "default": None}), (("--force",), {"action": "store_true"}), (("--json",), {"action": "store_true"})):
         init_p.add_argument(*flags, **kw)
