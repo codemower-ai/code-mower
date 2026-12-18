@@ -726,3 +726,171 @@ class RunnersTests(unittest.TestCase):
             with mock.patch.object(runners.subprocess, "run", side_effect=_make_fail_run("auth_json")), mock.patch.dict(os.environ, base_env, clear=False), redirect_stdout(out_bad := io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(cli.main(["runners", "smoke", "--providers", "claude", "--json"]), 1)
             self.assertEqual(json.loads(out_bad.getvalue())["checks"][0]["status"], "auth_error")
+
+    def test_sync_env_dry_run_apply_idempotent_ssh_and_cli(self) -> None:
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            shared_env = home / ".config/code-mower/runner-shared.env"
+            shared_env.parent.mkdir(parents=True)
+            tok_claude, tok_openai = "fixture-claude-oauth-secret-999", "fixture-openai-secret-888"
+            shared_env.write_text(f'# Shared secrets\n\nCLAUDE_CODE_OAUTH_TOKEN="{tok_claude}"\nCLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT=\'2027-06-15T12:00:00Z\'\nOPENAI_API_KEY={tok_openai}\nBASE64_PAD=abc==\n', encoding="utf-8")
+            os.chmod(shared_env, 0o600)
+            r1, r2, other = home / "code-mower-audit-runners/r-alpha", home / "code-mower-audit-runners/r-beta", home / "actions-runner"
+            for d in (r1, r2, other): d.mkdir(parents=True)  # noqa: E701
+            (r1 / ".runner").write_text(json.dumps({"agentName": "alpha"}), encoding="utf-8")
+            (r1 / ".env").write_text("# keep comment\nUSER=runner\nCODE_MOWER_PYTHON=/venv/bin/python\nCLAUDE_CODE_OAUTH_TOKEN=old-secret-111\nOPENAI_API_KEY=old-openai-222\nOPENAI_API_KEY=old-openai-dup\n", encoding="utf-8")
+            os.chmod(r1 / ".env", 0o644)
+            (r2 / ".runner").write_text(json.dumps({"agentName": "beta"}), encoding="utf-8")
+            (other / ".runner").write_text(json.dumps({"agentName": "generic-ci"}), encoding="utf-8")
+            (other / ".env").write_text("UNRELATED=keep\n", encoding="utf-8")
+            before_r1 = (r1 / ".env").read_text(encoding="utf-8")
+            # Unconfigured directory inside runners_dir (only .env or config.sh, no .runner/.credentials) is NOT synced
+            (unconf := home / "code-mower-audit-runners/r-unconf").mkdir(parents=True)
+            (unconf / ".env").write_text("KEEP_ONLY=1\n", encoding="utf-8")
+            # Default is dry-run: previews changes without touching disk and never leaks secret values
+            dry = runners.run_runners_sync_env(home=home, env={"HOME": str(home)})
+            dry_blob = json.dumps(dry) + runners.render_runners_text(dry)
+            by_r = {r["name"]: r for r in dry["runners"]}
+            self.assertEqual((dry["ok"], dry["dry_run"], dry["status"], dry["runner_count"], dry["would_update"], dry["updated"]), (True, True, "dry_run", 2, ["alpha", "beta"], []))
+            self.assertEqual((by_r["alpha"]["added_keys"], by_r["alpha"]["updated_keys"], by_r["alpha"]["unchanged_keys"], by_r["alpha"]["mode_fixed"]), (["BASE64_PAD", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT"], ["CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"], [], os.name == "posix"))
+            self.assertEqual((by_r["beta"]["added_keys"], (r1 / ".env").read_text(encoding="utf-8"), (r2 / ".env").exists()), (["BASE64_PAD", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT", "OPENAI_API_KEY"], before_r1, False))
+            for secret in (tok_claude, tok_openai, "old-secret-111", "old-openai-222", "old-openai-dup", "abc=="): self.assertNotIn(secret, dry_blob)  # noqa: E701
+            # Apply writes atomically with mode 0600, preserves runner-specific keys/comments, and leaves generic runner untouched
+            applied = runners.run_runners_sync_env(dry_run=False, home=home, env={"HOME": str(home)})
+            app_blob = json.dumps(applied) + runners.render_runners_text(applied)
+            self.assertEqual((applied["ok"], applied["dry_run"], applied["status"], applied["updated"], applied["would_update"]), (True, False, "updated", ["alpha", "beta"], []))
+            for secret in (tok_claude, tok_openai, "old-secret-111", "abc=="): self.assertNotIn(secret, app_blob)  # noqa: E701
+            self.assertEqual((r1 / ".env").read_text(encoding="utf-8").splitlines(), ["# keep comment", "USER=runner", "CODE_MOWER_PYTHON=/venv/bin/python", "BASE64_PAD=abc==", f"CLAUDE_CODE_OAUTH_TOKEN={tok_claude}", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT=2027-06-15T12:00:00Z", f"OPENAI_API_KEY={tok_openai}"])
+            self.assertEqual((r2 / ".env").read_text(encoding="utf-8").splitlines(), ["BASE64_PAD=abc==", f"CLAUDE_CODE_OAUTH_TOKEN={tok_claude}", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT=2027-06-15T12:00:00Z", f"OPENAI_API_KEY={tok_openai}"])
+            self.assertEqual(((other / ".env").read_text(encoding="utf-8"), (unconf / ".env").read_text(encoding="utf-8")), ("UNRELATED=keep\n", "KEEP_ONLY=1\n"))
+            if os.name == "posix": self.assertEqual((stat.S_IMODE(os.lstat(r1 / ".env").st_mode), stat.S_IMODE(os.lstat(r2 / ".env").st_mode)), (0o600, 0o600))  # noqa: E701
+            # Second apply is completely idempotent; explicit --runners-dir scopes strictly to that directory
+            again = runners.run_runners_sync_env(dry_run=False, home=home, env={"HOME": str(home)})
+            self.assertEqual((again["ok"], again["status"], again["updated"], again["unchanged"]), (True, "up_to_date", [], ["alpha", "beta"]))
+            (la_dir := home / "Library/LaunchAgents").mkdir(parents=True)
+            (la_dir / "actions.runner.alpha.plist").write_bytes(plistlib.dumps({"Label": "actions.runner.alpha", "WorkingDirectory": str(r1)}))
+            alt_r = home / "alt-runners/r-alt"
+            alt_r.mkdir(parents=True)
+            (alt_r / ".runner").write_text(json.dumps({"agentName": "alt"}), encoding="utf-8")
+            self.assertEqual([r["name"] for r in runners.run_runners_sync_env(runners_dir=alt_r.parent, dry_run=True, home=home, env={"HOME": str(home)})["runners"]], ["alt"])
+            # SSH --host forwarding, validation, remote payload verification, and CLI dispatch
+            ssh_seen: list[tuple[list[str], bool]] = []
+            valid_rem = {"ok": True, "action": "sync-env", "dry_run": False, "status": "updated", "runner_count": 1, "runners": [{"name": "r1", "needs_update": True, "updated": True}], "updated": ["r1"], "would_update": []}
+            fake_ssh = lambda argv, shell=True, **_kw: (ssh_seen.append((list(argv), shell)), subprocess.CompletedProcess(argv, 0, json.dumps(valid_rem), ""))[1]  # noqa: E731
+            rem = runners.run_runners_sync_env(host="ops@mac-mini.local", source="~/s.env", runners_dir="~/r", dry_run=False, run=fake_ssh)
+            self.assertEqual((rem["host"], ssh_seen[0][1], "code-mower runners sync-env --apply --json --source" in ssh_seen[0][0][7], "--runners-dir" in ssh_seen[0][0][7]), ("ops@mac-mini.local", False, True, True))
+            self.assertRaises(runners.RunnerError, runners.run_runners_sync_env, host="-oProxyCommand=id", run=fake_ssh)
+            for bad_rem in ({"ok": True, "action": "status"}, {**valid_rem, "dry_run": True}, {**valid_rem, "would_update": ["r1"]}, {**valid_rem, "runner_count": 2}, {**valid_rem, "status": "up_to_date"}, {**valid_rem, "runners": [{"name": "r1", "needs_update": True, "updated": False}]}, {**valid_rem, "runners": ["bad"]}):
+                self.assertRaises(runners.RunnerError, runners.run_runners_sync_env, host="ops@mac-mini.local", dry_run=False, run=lambda argv, _r=bad_rem, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps(_r), ""))
+            with mock.patch.dict(os.environ, {"HOME": str(home)}, clear=False), redirect_stdout(out_d := io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["runners", "sync-env", "--runners-dir", str(alt_r.parent), "--json"]), 0)
+            self.assertEqual((json.loads(out_d.getvalue())["dry_run"], (alt_r / ".env").exists()), (True, False))
+            with mock.patch.dict(os.environ, {"HOME": str(home)}, clear=False), redirect_stdout(out_a := io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["runners", "sync-env", "--runners-dir", str(alt_r.parent), "--apply", "--json"]), 0)
+            self.assertEqual((json.loads(out_a.getvalue())["updated"], (alt_r / ".env").is_file()), (["alt"], True))
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                cli.main(["runners", "sync-env", "--dry-run", "--apply"])
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_sync_env_fail_closed_security_and_strict_parsing(self) -> None:
+        with TemporaryDirectory() as tmp:
+            home, src = Path(tmp), Path(tmp) / "shared.env"
+            r_dir = home / "code-mower-audit-runners/r1"
+            r_dir.mkdir(parents=True)
+            (r_dir / ".runner").write_text(json.dumps({"agentName": "r1"}), encoding="utf-8")
+            with self.assertRaisesRegex(runners.RunnerError, "not found"):
+                runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
+            (real_src := home / "real.env").write_text("KEY_A=val\n", encoding="utf-8"); os.chmod(real_src, 0o600)  # noqa: E702
+            src.symlink_to(real_src)
+            with self.assertRaisesRegex(runners.RunnerError, "symlink"):
+                runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
+            src.unlink()
+            if os.name == "posix":
+                src.write_text("KEY_A=val\n", encoding="utf-8")
+                for bad_mode in (0o644, 0o640, 0o604, 0o660, 0o700):
+                    os.chmod(src, bad_mode)
+                    with self.assertRaisesRegex(runners.RunnerError, "chmod 600"):
+                        runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
+                os.chmod(src, 0o400)
+                self.assertTrue(runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})["ok"])
+                os.chmod(src, 0o600)
+            leak = "super-secret-leak-sentinel-777"
+            for bad_payload in (b"# only comment\n\n", f"MISSING_{leak}\n".encode(), f"lower_key={leak}\n".encode(), f"bad-tok-{leak}==\n".encode(), f"DUP={leak}\nDUP=2\n".encode(), f"CR={leak}\r\n".encode(), f"NUL={leak}\x00\n".encode(), f"UNI={leak}\u2028x\n".encode(), f'U1="{leak}\n'.encode(), f'U2={leak}"\n'.encode(), f'U3="{leak}" "x"\n'.encode(), f'U4="{leak}\\"x"\n'.encode(), b"\xff\xfeBAD=1\n"):
+                src.write_bytes(bad_payload); os.chmod(src, 0o600)  # noqa: E702
+                with self.assertRaises(runners.RunnerError) as exc_ctx:
+                    runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
+                self.assertNotIn(leak, str(exc_ctx.exception))
+            src.write_text("KEY_A=new-val\n", encoding="utf-8"); os.chmod(src, 0o600)  # noqa: E702
+            # Symlinked .env fails closed BEFORE writing any sibling runner; symlinked runner dir & runners_dir also fail closed
+            (r2 := home / "code-mower-audit-runners/r2").mkdir(parents=True)
+            (r2 / ".runner").write_text(json.dumps({"agentName": "r2"}), encoding="utf-8")
+            (r_dir / ".env").write_text("USER=u\n", encoding="utf-8"); os.chmod(r_dir / ".env", 0o600)  # noqa: E702
+            (outside := home / "outside.env").write_text("OUTSIDE=1\n", encoding="utf-8")
+            (r2 / ".env").symlink_to(outside)
+            with self.assertRaisesRegex(runners.RunnerError, "symlink"):
+                runners.run_runners_sync_env(source=src, dry_run=False, home=home, env={"HOME": str(home)})
+            self.assertEqual((r_dir / ".env").read_text(encoding="utf-8"), "USER=u\n")
+            (r2 / ".env").unlink()
+            (sym_t := home / "sym-target").mkdir(); (sym_t / ".runner").write_text(json.dumps({"agentName": "sym"}), encoding="utf-8")  # noqa: E702
+            (home / "code-mower-audit-runners/r-sym").symlink_to(sym_t)
+            with self.assertRaisesRegex(runners.RunnerError, "symlink"):
+                runners.run_runners_sync_env(source=src, dry_run=False, home=home, env={"HOME": str(home)})
+            (home / "code-mower-audit-runners/r-sym").unlink()
+            (home / "runners-link").symlink_to(home / "code-mower-audit-runners")
+            with self.assertRaisesRegex(runners.RunnerError, "symlink"):
+                runners.run_runners_sync_env(source=src, runners_dir=home / "runners-link", home=home, env={"HOME": str(home)})
+            # Group-writable runner dir / .env, discovery errors, oversized merged .env, and read OSError all fail closed as RunnerError
+            if os.name == "posix":
+                os.chmod(r_dir / ".env", 0o660)
+                with self.assertRaisesRegex(runners.RunnerError, "group/world-writable"):
+                    runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
+                os.chmod(r_dir / ".env", 0o600); os.chmod(r_dir, 0o775)  # noqa: E702
+                with self.assertRaisesRegex(runners.RunnerError, "group/world-writable"):
+                    runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
+                os.chmod(r_dir, 0o755)
+            (la_dir := home / "Library/LaunchAgents").mkdir(parents=True)
+            (bad_pl := la_dir / "actions.runner.bad.plist").write_text("<plist><broken", encoding="utf-8")
+            with self.assertRaisesRegex(runners.RunnerError, "discovery failed"):
+                runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
+            bad_pl.write_bytes(plistlib.dumps({"Label": "actions.runner.rel", "WorkingDirectory": "relative/runner"}))
+            with self.assertRaisesRegex(runners.RunnerError, "relative LaunchAgent"):
+                runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
+            bad_pl.unlink()
+            with mock.patch.object(runners, "MAX_ENV_FILE_BYTES", 64):
+                (r_dir / ".env").write_text("KEEP=" + ("x" * 48) + "\n", encoding="utf-8"); os.chmod(r_dir / ".env", 0o600)  # noqa: E702
+                src.write_text("SHARED=" + ("y" * 40) + "\n", encoding="utf-8"); os.chmod(src, 0o600)  # noqa: E702
+                with self.assertRaisesRegex(runners.RunnerError, "exceeds maximum size"):
+                    runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
+            with mock.patch.object(runners.os, "fstat", side_effect=OSError(5, "I/O error")):
+                with self.assertRaisesRegex(runners.RunnerError, "cannot read"):
+                    runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
+
+    def test_status_claude_oauth_expires_at_sanitization(self) -> None:
+        with TemporaryDirectory() as tmp:
+            home, venv = Path(tmp), _make_venv(Path(tmp))
+            (r1 := home / "code-mower-audit-runners/r1").mkdir(parents=True)
+            (r1 / ".runner").write_text(json.dumps({"agentName": "r1"}), encoding="utf-8")
+            oauth_fixture = "fixture-secret-xyz"
+            (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nCLAUDE_CODE_OAUTH_TOKEN={oauth_fixture}\nCLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT=1799999999\n", encoding="utf-8")
+            os.chmod(r1 / ".env", 0o600)
+            ok_run = lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 2.1.0\n", "")  # noqa: E731
+            rep1 = runners.run_runners_status(home=home, current_version="2.1.0", env={"HOME": str(home)}, run=ok_run)
+            self.assertEqual((rep1["claude_oauth_expires_at"], "Claude OAuth expires at: 1799999999" in runners.render_runners_text(rep1), oauth_fixture in (json.dumps(rep1) + runners.render_runners_text(rep1))), ("1799999999", True, False))
+            shared = home / ".config/code-mower/runner-shared.env"
+            shared.parent.mkdir(parents=True)
+            shared.write_text('CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT="2027-12-31T23:59:59Z"\n', encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(shared, 0o644)
+                self.assertEqual(runners.run_runners_status(home=home, current_version="2.1.0", env={"HOME": str(home)}, run=ok_run)["claude_oauth_expires_at"], "1799999999")
+            os.chmod(shared, 0o600)
+            self.assertEqual(runners.run_runners_status(home=home, current_version="2.1.0", env={"HOME": str(home)}, run=ok_run)["claude_oauth_expires_at"], "2027-12-31T23:59:59Z")
+            for bad_val in ("fixture-not-a-timestamp-token", "2027-01-01 extra-junk", "9" * 41):
+                shared.write_text(f"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT={bad_val}\n", encoding="utf-8"); os.chmod(shared, 0o600)  # noqa: E702
+                (r1 / ".env").write_text(f"USER=u\nLOGNAME=u\nSHELL=/bin/zsh\nLANG=en_US.UTF-8\nCODE_MOWER_PYTHON={venv / 'bin/python'}\nCLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT={bad_val}\n", encoding="utf-8"); os.chmod(r1 / ".env", 0o600)  # noqa: E702
+                rep_bad = runners.run_runners_status(home=home, current_version="2.1.0", env={"HOME": str(home)}, run=ok_run)
+                self.assertIsNone(rep_bad["claude_oauth_expires_at"])
+                self.assertNotIn(bad_val, json.dumps(rep_bad) + runners.render_runners_text(rep_bad))
+            # Remote status and text renderer also sanitize untrusted claude_oauth_expires_at
+            rem_st = runners.run_runners_status(host="mac-mini.local", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "action": "status", "cli_version": "2.1.0", "venv_path": "/v", "venv_version": "2.1.0", "runner_count": 0, "runners": [], "issues": [], "claude_oauth_expires_at": "bad-remote-secret"}), ""))
+            self.assertIsNone(rem_st["claude_oauth_expires_at"])
+            self.assertNotIn("bad-remote-secret", runners.render_runners_text({**rem_st, "claude_oauth_expires_at": "bad-remote-secret"}))
