@@ -51,35 +51,20 @@ def _coerce_text(value: Any) -> str:
     return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
 
 
-def iter_json_objects(*streams: str, max_probes: int = 128) -> list[dict[str, Any]]:
-    """Extract JSON dict objects from streams (scanning head and tail on long inputs)."""
+def iter_json_objects(*streams: str) -> list[dict[str, Any]]:
+    """Extract JSON dict objects from streams using stdlib JSONDecoder.raw_decode."""
     decoder, results = json.JSONDecoder(), []
     for text in streams:
-        if not text:
-            continue
-        windows = (text[-32768:], text[:32768]) if len(text) > 65536 else (text,)
-        for win in windows:
-            pos, probes = 0, 0
-            while probes < max_probes and (pos := win.find("{", pos)) != -1:
-                probes += 1
-                try:
-                    obj, end = decoder.raw_decode(win, pos)
-                except ValueError:
-                    pos += 1
-                    continue
-                pos = end
-                if isinstance(obj, dict):
-                    results.append(obj)
-            if pos != -1 and probes >= max_probes:
-                rpos, rprobes = len(win), 0
-                while rprobes < max_probes and (rpos := win.rfind("{", pos, rpos)) != -1:
-                    rprobes += 1
-                    try:
-                        obj, _ = decoder.raw_decode(win, rpos)
-                    except ValueError:
-                        continue
-                    if isinstance(obj, dict):
-                        results.append(obj)
+        pos = 0
+        while (pos := text.find("{", pos)) != -1:
+            try:
+                obj, end = decoder.raw_decode(text, pos)
+            except ValueError:
+                pos += 1
+                continue
+            pos = end
+            if isinstance(obj, dict):
+                results.append(obj)
     return results
 
 

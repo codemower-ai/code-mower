@@ -824,8 +824,8 @@ def _extract_antigravity_error_envelope(*streams: str) -> tuple[str, int | None]
         return "", None
     codes = [int(s) for p in payloads for k in ("http_status", "status_code", "code", "status") if (v := p.get(k)) is not None and not isinstance(v, bool) and (s := str(v).strip()).isascii() and s.isdigit() and 100 <= int(s) <= 599]
     http_status = next((c for c in codes if not is_transient_infra_failure(http_status=c)[0]), codes[0] if codes else None)
-    parts = [p[k].strip()[:120] for p in payloads for k in ("code", "status") if isinstance(p.get(k), str) and p[k].strip() and not p[k].strip().isdigit()]
-    parts.extend(str(p[k])[:200] for p in payloads for k in ("error", "message", "detail", "result", "subtype", "terminal_reason") if p.get(k) is not None and not isinstance(p.get(k), Mapping))
+    parts = [p[k].strip() for p in payloads for k in ("code", "status") if isinstance(p.get(k), str) and p[k].strip() and not p[k].strip().isdigit()]
+    parts.extend(str(p[k]) for p in payloads for k in ("error", "message", "detail", "result", "subtype", "terminal_reason") if p.get(k) is not None and not isinstance(p.get(k), Mapping))
     return "\n".join(parts), http_status
 
 
@@ -841,7 +841,7 @@ def _is_retryable_antigravity_payload(payload: Mapping[str, Any]) -> tuple[bool,
         response_text, stderr_text = str(payload.get("response_text") or ""), str(payload.get("stderr") or "")
         summary, http_status = _extract_antigravity_error_envelope(response_text, stderr_text)
         if not summary and http_status is None and returncode not in (None, 0):
-            summary = response_text[:500]
+            summary = response_text
     return is_transient_infra_failure(returncode=returncode, stderr=str(payload.get("stderr") or ""), summary=summary, http_status=http_status)
 
 

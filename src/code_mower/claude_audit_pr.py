@@ -1501,7 +1501,7 @@ def _is_retryable_claude_outcome(outcome: Tuple[ClaudeVerdict, str, str, Optiona
         return False, "budget_exhausted"
     codes = [int(s) for p in payloads for k in ("api_error_status", "http_status", "status_code") if (v := p.get(k)) is not None and not isinstance(v, bool) and (s := str(v).strip()).isascii() and s.isdigit() and 100 <= int(s) <= 599]
     status_code = next((c for c in codes if not is_transient_infra_failure(http_status=c)[0]), codes[0] if codes else None)
-    summary = "\n".join(txt for p in payloads for k in ("result", "terminal_reason", "subtype", "error", "message") if (txt := _claude_payload_text(p, k, 200)))
+    summary = "\n".join(str(p[k]) for p in payloads for k in ("result", "terminal_reason", "subtype", "error", "message") if p.get(k) is not None and not isinstance(p.get(k), dict))
     return is_transient_infra_failure(exc=exc, returncode=returncode, stderr=stderr, summary=summary, http_status=status_code)
 
 
