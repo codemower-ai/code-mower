@@ -50,8 +50,8 @@ _EXPIRES_AT_RE = re.compile(
 )
 _UNICODE_LINE_SEPS = frozenset("\x85\u2028\u2029")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]")
-_REMOTE_KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|\S+)")
-_REMOTE_AUTH_RE = re.compile(r"(?i)(\b(?:bearer|basic)\s+)\S+")
+_REMOTE_REDACTED_MSG = "remote sync-env error (details redacted; inspect remote host)"
+_REMOTE_SECRET_TRIGGER_RE = re.compile(r"(?:=|://|\b(?:bearer|basic|token|authorization|password|passwd|secret|api[_-]?key|cookie|credential)\b|[A-Za-z0-9_+/-]{24,})", re.IGNORECASE)
 DEFAULT_VENV_REL, LEGACY_VENV_REL = Path(".local/share/code-mower/audit-runner-venv"), Path(".local/share/code-mower/audit-venv")
 DEFAULT_ENABLED_VAR = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
 RUNNER_VENV_ENV_KEY, RUNNER_PYTHON_ENV_KEY = "CODE_MOWER_RUNNER_VENV", "CODE_MOWER_PYTHON"
@@ -1744,11 +1744,9 @@ def _safe_label_str(val: Any, *, max_len: int = 128) -> bool:
 
 def _sanitize_remote_error(raw: str) -> str:
     cleaned = re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", _ANSI_ESCAPE_RE.sub(" ", raw)).strip()
-    cleaned = redact_detail(cleaned)
-    for pat in SECRET_OR_DENYLIST_PATTERNS:
-        cleaned = pat.sub("[REDACTED]", cleaned)
-    cleaned = _REMOTE_AUTH_RE.sub(r"\1[REDACTED]", _REMOTE_KV_RE.sub(r"\1[REDACTED]", cleaned))
-    return cleaned[:240] or "remote sync-env failed"
+    if not cleaned or redact_detail(cleaned) != cleaned or _REMOTE_SECRET_TRIGGER_RE.search(cleaned) or any(p.search(cleaned) for p in SECRET_OR_DENYLIST_PATTERNS):
+        return _REMOTE_REDACTED_MSG
+    return cleaned[:240]
 
 
 def _validate_remote_sync_env_payload(payload: dict[str, Any], *, dry_run: bool, host: str) -> dict[str, Any]:
@@ -1759,7 +1757,7 @@ def _validate_remote_sync_env_payload(payload: dict[str, Any], *, dry_run: bool,
             raise RunnerError(f"remote sync-env error response from {host} is malformed")
         return {"schema_version": SCHEMA_VERSION, "action": "sync-env", "ok": False, "status": "error", "host": host, "error": _sanitize_remote_error(err), **({"errors": [_sanitize_remote_error(e) for e in payload["errors"]]} if "errors" in payload else {})}
     r_list, upd, would, status, src_keys, src, src_cnt = payload.get("runners"), payload.get("updated"), payload.get("would_update"), payload.get("status"), payload.get("source_keys"), payload.get("source"), payload.get("source_key_count")
-    if payload.get("ok") is not True or payload.get("dry_run") is not dry_run or payload.get("error") or (src is not None and not _safe_label_str(src, max_len=512)) or not (_valid_env_key_list(src_keys) and len(src_keys) > 0 and len(set(src_keys)) == len(src_keys)) or (src_cnt is not None and (isinstance(src_cnt, bool) or src_cnt != len(src_keys))) or not (isinstance(r_list, list) and isinstance(upd, list) and isinstance(would, list)) or (payload.get("runner_count") is not None and (isinstance(payload["runner_count"], bool) or payload["runner_count"] != len(r_list))):
+    if payload.get("ok") is not True or payload.get("dry_run") is not dry_run or payload.get("error") or ("errors" in payload and (not isinstance(payload["errors"], list) or bool(payload["errors"]))) or (src is not None and not _safe_label_str(src, max_len=512)) or not (_valid_env_key_list(src_keys) and len(src_keys) > 0 and len(set(src_keys)) == len(src_keys)) or (src_cnt is not None and (isinstance(src_cnt, bool) or src_cnt != len(src_keys))) or not (isinstance(r_list, list) and isinstance(upd, list) and isinstance(would, list)) or (payload.get("runner_count") is not None and (isinstance(payload["runner_count"], bool) or payload["runner_count"] != len(r_list))):
         raise RunnerError(f"remote sync-env response from {host} is malformed or inconsistent")
     src_set, clean_runners = set(src_keys), []
     for r in r_list:
@@ -1796,7 +1794,7 @@ def run_runners_sync_env(*, host: str | None = None, source: str | Path | None =
         try:
             payload = _run_ssh_json(host, ["code-mower", "runners", "sync-env", "--dry-run" if dry_run else "--apply", "--json"], run=runner, extras={"--source": source, "--runners-dir": runners_dir}, timeout=REMOTE_STATUS_SSH_TIMEOUT)
         except RunnerError as exc:
-            raise RunnerError(_sanitize_remote_error(str(exc))) from exc
+            raise RunnerError(_sanitize_remote_error(str(exc))) from None
         return _validate_remote_sync_env_payload(payload, dry_run=dry_run, host=payload["host"])
     base_home = _resolve_home(home, env)
     if source is not None: source_path = _expand_path(source, home=base_home)  # noqa: E701
