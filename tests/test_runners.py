@@ -775,13 +775,15 @@ class RunnersTests(unittest.TestCase):
             self.assertEqual([r["name"] for r in runners.run_runners_sync_env(runners_dir=alt_r.parent, dry_run=True, home=home, env={"HOME": str(home)})["runners"]], ["alt"])
             # SSH --host forwarding, validation, remote payload verification, and CLI dispatch
             ssh_seen: list[tuple[list[str], bool]] = []
-            valid_rem = {"ok": True, "action": "sync-env", "dry_run": False, "status": "updated", "runner_count": 1, "runners": [{"name": "r1", "needs_update": True, "updated": True}], "updated": ["r1"], "would_update": []}
+            valid_rem = {"ok": True, "action": "sync-env", "dry_run": False, "status": "updated", "runner_count": 1, "source_keys": ["OPENAI_API_KEY"], "runners": [{"name": "r1", "needs_update": True, "updated": True, "added_keys": ["OPENAI_API_KEY"], "updated_keys": [], "unchanged_keys": [], "extra_secret": "drop-me"}], "updated": ["r1"], "would_update": [], "extra_top": "drop-top"}
             fake_ssh = lambda argv, shell=True, **_kw: (ssh_seen.append((list(argv), shell)), subprocess.CompletedProcess(argv, 0, json.dumps(valid_rem), ""))[1]  # noqa: E731
             rem = runners.run_runners_sync_env(host="ops@mac-mini.local", source="~/s.env", runners_dir="~/r", dry_run=False, run=fake_ssh)
-            self.assertEqual((rem["host"], ssh_seen[0][1], "code-mower runners sync-env --apply --json --source" in ssh_seen[0][0][7], "--runners-dir" in ssh_seen[0][0][7]), ("ops@mac-mini.local", False, True, True))
+            self.assertEqual((rem["host"], ssh_seen[0][1], "code-mower runners sync-env --apply --json --source" in ssh_seen[0][0][7], "--runners-dir" in ssh_seen[0][0][7], "drop-me" in json.dumps(rem), "drop-top" in json.dumps(rem)), ("ops@mac-mini.local", False, True, True, False, False))
             self.assertRaises(runners.RunnerError, runners.run_runners_sync_env, host="-oProxyCommand=id", run=fake_ssh)
-            for bad_rem in ({"ok": True, "action": "status"}, {**valid_rem, "dry_run": True}, {**valid_rem, "would_update": ["r1"]}, {**valid_rem, "runner_count": 2}, {**valid_rem, "status": "up_to_date"}, {**valid_rem, "runners": [{"name": "r1", "needs_update": True, "updated": False}]}, {**valid_rem, "runners": ["bad"]}):
+            bad_r = valid_rem["runners"][0]
+            for bad_rem in ({"ok": True, "action": "status"}, {**valid_rem, "dry_run": True}, {**valid_rem, "would_update": ["r1"]}, {**valid_rem, "runner_count": 2}, {**valid_rem, "status": "up_to_date"}, {**valid_rem, "source_keys": ["BAD=SECRET"]}, {**valid_rem, "runners": [{**bad_r, "updated": False}]}, {**valid_rem, "runners": [{**bad_r, "added_keys": ["BAD=LEAK"]}]}, {**valid_rem, "runners": [{**bad_r, "updated_keys": ["OPENAI_API_KEY"]}]}, {**valid_rem, "runners": [{**bad_r, "added_keys": [], "unchanged_keys": []}]}, {**valid_rem, "runners": [{**bad_r, "needs_update": False, "updated": False}], "status": "up_to_date", "updated": []}, {**valid_rem, "runners": [{**bad_r, "updated_keys": "not-list"}]}, {**valid_rem, "runners": ["bad"]}):
                 self.assertRaises(runners.RunnerError, runners.run_runners_sync_env, host="ops@mac-mini.local", dry_run=False, run=lambda argv, _r=bad_rem, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps(_r), ""))
+            self.assertNotIn("BAD=LEAK", runners.render_runners_text({**valid_rem, "runners": [{**bad_r, "added_keys": ["BAD=LEAK"]}]}))
             with mock.patch.dict(os.environ, {"HOME": str(home)}, clear=False), redirect_stdout(out_d := io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(cli.main(["runners", "sync-env", "--runners-dir", str(alt_r.parent), "--json"]), 0)
             self.assertEqual((json.loads(out_d.getvalue())["dry_run"], (alt_r / ".env").exists()), (True, False))
@@ -848,14 +850,28 @@ class RunnersTests(unittest.TestCase):
                 with self.assertRaisesRegex(runners.RunnerError, "group/world-writable"):
                     runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
                 os.chmod(r_dir, 0o755)
-            (la_dir := home / "Library/LaunchAgents").mkdir(parents=True)
-            (bad_pl := la_dir / "actions.runner.bad.plist").write_text("<plist><broken", encoding="utf-8")
-            with self.assertRaisesRegex(runners.RunnerError, "discovery failed"):
-                runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
-            bad_pl.write_bytes(plistlib.dumps({"Label": "actions.runner.rel", "WorkingDirectory": "relative/runner"}))
-            with self.assertRaisesRegex(runners.RunnerError, "relative LaunchAgent"):
-                runners.run_runners_sync_env(source=src, home=home, env={"HOME": str(home)})
-            bad_pl.unlink()
+            # Service-discovered runners outside runners_dir (systemd/launchd overrides) are NEVER synced; concurrent .env edits fail closed
+            (ext_r := home / "external-systemd-runner").mkdir()
+            (ext_r / ".runner").write_text(json.dumps({"agentName": "ext"}), encoding="utf-8")
+            (ext_r / ".env").write_text("KEEP_EXT=1\n", encoding="utf-8")
+            (sd_dir := home / ".config/systemd/user").mkdir(parents=True)
+            (sd_dir / "actions.runner.ext.service").write_text(f"[Service]\nWorkingDirectory={ext_r}\n", encoding="utf-8")
+            (sd_drop := Path(f"{sd_dir / 'actions.runner.ext.service'}.d")).mkdir()
+            (sd_drop / "override.conf").write_text(f"[Service]\nWorkingDirectory={ext_r}\n", encoding="utf-8")
+            self.assertNotIn("ext", [r["name"] for r in runners.run_runners_sync_env(source=src, dry_run=False, home=home, env={"HOME": str(home)})["runners"]])
+            self.assertEqual((ext_r / ".env").read_text(encoding="utf-8"), "KEEP_EXT=1\n")
+            (r_dir / ".env").write_text("USER=u\nKEY_A=old\n", encoding="utf-8"); os.chmod(r_dir / ".env", 0o600)  # noqa: E702
+            orig_write = runners._atomic_write_secret_env
+
+            def _racy_write(p: Path, data: bytes, *, expected_sig=None) -> None:
+                if p == r_dir / ".env":
+                    p.write_text("USER=concurrent-edit\nKEY_A=old\n", encoding="utf-8"); os.chmod(p, 0o600)  # noqa: E702
+                return orig_write(p, data, expected_sig=expected_sig)
+
+            with mock.patch.object(runners, "_atomic_write_secret_env", side_effect=_racy_write):
+                with self.assertRaisesRegex(runners.RunnerError, "concurrent modification"):
+                    runners.run_runners_sync_env(source=src, dry_run=False, home=home, env={"HOME": str(home)})
+            self.assertEqual((r_dir / ".env").read_text(encoding="utf-8"), "USER=concurrent-edit\nKEY_A=old\n")
             with mock.patch.object(runners, "MAX_ENV_FILE_BYTES", 64):
                 (r_dir / ".env").write_text("KEEP=" + ("x" * 48) + "\n", encoding="utf-8"); os.chmod(r_dir / ".env", 0o600)  # noqa: E702
                 src.write_text("SHARED=" + ("y" * 40) + "\n", encoding="utf-8"); os.chmod(src, 0o600)  # noqa: E702

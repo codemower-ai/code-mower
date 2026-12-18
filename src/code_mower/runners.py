@@ -1431,7 +1431,15 @@ def _validate_remote_smoke_payload(payload: dict[str, Any], expected_providers: 
     return payload
 
 
-def _collect_systemd_unit_errors(base_home: Path | None, systemd_dir: Path | None) -> list[str]:
+def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None = None, venv_path: str | Path | None = None, providers: str | Sequence[str] | None = None, timeout: float = DEFAULT_SMOKE_TIMEOUT, home: Path | None = None, systemd_dir: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    valid_providers, valid_timeout, runner = validate_smoke_providers(providers), validate_smoke_timeout(timeout), (subprocess.run if run is None else run)
+    if host is not None:
+        ssh_timeout = max(90.0, SSH_TIMEOUT + VERIFY_TIMEOUT + len(valid_providers) * valid_timeout + 30.0)
+        payload = _run_ssh_json(host, ["code-mower", "runners", "smoke", "--json", "--providers", ",".join(valid_providers), "--timeout", f"{valid_timeout:g}"], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=ssh_timeout)
+        return _validate_remote_smoke_payload(payload, valid_providers, payload["host"])
+    env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
+    exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
+    runners, _, plist_errors = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
     unit_errors: list[str] = []
     user_sd = systemd_dir if systemd_dir is not None else (base_home / ".config/systemd/user" if base_home is not None else None)
     cur_uid = os.geteuid() if hasattr(os, "geteuid") else None
@@ -1446,19 +1454,7 @@ def _collect_systemd_unit_errors(base_home: Path | None, systemd_dir: Path | Non
             u_wd, u_user = _parse_systemd_service(u_text)
             if sd_dir == SYSTEM_SYSTEMD_DIR and cur_uid != 0 and (u_user if u_user is not None else "root") not in allowed_sd_users: continue  # noqa: E701
             if u_wd and ("%" in u_wd or not os.path.isabs(u_wd)): unit_errors.append(f"unsupported systemd WorkingDirectory in {unit}")  # noqa: E701
-    return unit_errors
-
-
-def run_runners_smoke(*, host: str | None = None, runners_dir: str | Path | None = None, venv_path: str | Path | None = None, providers: str | Sequence[str] | None = None, timeout: float = DEFAULT_SMOKE_TIMEOUT, home: Path | None = None, systemd_dir: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
-    valid_providers, valid_timeout, runner = validate_smoke_providers(providers), validate_smoke_timeout(timeout), (subprocess.run if run is None else run)
-    if host is not None:
-        ssh_timeout = max(90.0, SSH_TIMEOUT + VERIFY_TIMEOUT + len(valid_providers) * valid_timeout + 30.0)
-        payload = _run_ssh_json(host, ["code-mower", "runners", "smoke", "--json", "--providers", ",".join(valid_providers), "--timeout", f"{valid_timeout:g}"], run=runner, extras={"--runners-dir": runners_dir, "--venv-path": venv_path}, timeout=ssh_timeout)
-        return _validate_remote_smoke_payload(payload, valid_providers, payload["host"])
-    env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
-    exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
-    runners, _, plist_errors = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
-    discovery_errors = [*plist_errors, *_collect_systemd_unit_errors(base_home, systemd_dir)]
+    discovery_errors = [*plist_errors, *unit_errors]
     cm_runners = [r for r in runners if _is_code_mower_runner(r, home=base_home, runners_dir=exp_runners_dir) and (r.get("configured") or r.get("service_type") != "directory")]
     safe_runners: list[tuple[Mapping[str, Any], dict[str, str], str]] = []
     bad_runner_envs: list[tuple[str, str]] = []
@@ -1515,7 +1511,11 @@ def _sanitize_expires_at(raw: str | None) -> str | None:
     return val if (val and len(val) <= 40 and _EXPIRES_AT_RE.fullmatch(val)) else None
 
 
-def _read_regular_env_bytes(path: Path, label: str, *, mode_policy: str) -> tuple[bytes, int | None]:
+def _env_stat_sig(st: os.stat_result | None) -> tuple[int, int, int, int, int] | None:
+    return None if st is None else (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_regular_env_bytes(path: Path, label: str, *, mode_policy: str) -> tuple[bytes, int | None, tuple[int, int, int, int, int]]:
     st = _lstat(path)
     if st is None: raise RunnerError(f"{label} not found: {path}")  # noqa: E701
     if stat.S_ISLNK(st.st_mode): raise RunnerError(f"refusing to read symlinked {label}: {path}")  # noqa: E701
@@ -1529,6 +1529,7 @@ def _read_regular_env_bytes(path: Path, label: str, *, mode_policy: str) -> tupl
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode): raise RunnerError(f"{label} is not a regular file: {path}")  # noqa: E701
+        if fst.st_size > MAX_ENV_FILE_BYTES: raise RunnerError(f"{label} {path} exceeds maximum size ({MAX_ENV_FILE_BYTES} bytes)")  # noqa: E701
         if os.name == "posix":
             euid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
             if fst.st_uid != euid: raise RunnerError(f"{label} {path} is not owned by current user")  # noqa: E701
@@ -1536,6 +1537,7 @@ def _read_regular_env_bytes(path: Path, label: str, *, mode_policy: str) -> tupl
             if mode_policy == "0600" and ((mode & 0o077) != 0 or mode not in {0o600, 0o400}):
                 raise RunnerError(f"{label} {path} has unsafe permissions {mode:04o} (expected 0600); run: chmod 600 {shlex.quote(str(path))}")
             if mode_policy == "private" and (mode & 0o022) != 0: raise RunnerError(f"{label} {path} has group/world-writable permissions {mode:04o}")  # noqa: E701
+        sig = (fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns, fst.st_ctime_ns)
         with os.fdopen(fd, "rb") as fh:
             fd = -1
             raw = fh.read(MAX_ENV_FILE_BYTES + 1)
@@ -1545,7 +1547,7 @@ def _read_regular_env_bytes(path: Path, label: str, *, mode_policy: str) -> tupl
         if fd >= 0:
             with suppress(OSError): os.close(fd)  # noqa: E701
     if len(raw) > MAX_ENV_FILE_BYTES: raise RunnerError(f"{label} {path} exceeds maximum size ({MAX_ENV_FILE_BYTES} bytes)")  # noqa: E701
-    return raw, mode
+    return raw, mode, sig
 
 
 def _decode_env_text(raw: bytes, label: str) -> str:
@@ -1595,41 +1597,75 @@ def _parse_strict_shared_env(raw: bytes, label: str) -> dict[str, str]:
     return parsed
 
 
-def _atomic_write_secret_env(path: Path, data: bytes) -> None:
+@contextmanager
+def _runner_env_lock(r_dir: Path) -> Iterator[None]:
+    lock_path = r_dir / ".env.code-mower-sync.lock"
+    if os.name == "nt":
+        try:
+            with file_locks.exclusive_file_lock(lock_path, timeout_seconds=10.0):
+                yield
+        except (file_locks.FileLockError, OSError) as exc:
+            raise RunnerError(f"unable to lock runner env in {r_dir}: {exc}") from exc
+        return
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try: fd = os.open(lock_path, flags, 0o600)  # noqa: E701
+    except OSError as exc: raise RunnerError(f"unable to lock runner env in {r_dir}: {exc.strerror or exc}") from exc  # noqa: E701
+    try:
+        with os.fdopen(fd, "r+", encoding="utf-8") as handle:
+            fd = -1
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise RunnerError(f"runner env lock path is not a regular file: {lock_path}")
+            os.fchmod(handle.fileno(), 0o600)
+            with file_locks.exclusive_handle_lock(handle, timeout_seconds=10.0):
+                yield
+    except (file_locks.FileLockError, OSError) as exc:
+        raise RunnerError(f"unable to lock runner env in {r_dir}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            with suppress(OSError): os.close(fd)  # noqa: E701
+
+
+def _atomic_write_secret_env(path: Path, data: bytes, *, expected_sig: tuple[int, int, int, int, int] | None) -> None:
     p_st, c_st = _lstat(path.parent), _lstat(path)
     if p_st is None or stat.S_ISLNK(p_st.st_mode) or not stat.S_ISDIR(p_st.st_mode): raise RunnerError(f"refusing to write runner .env into non-directory or symlinked parent: {path.parent}")  # noqa: E701
     if c_st is not None and (stat.S_ISLNK(c_st.st_mode) or not stat.S_ISREG(c_st.st_mode)): raise RunnerError(f"refusing to overwrite non-regular or symlinked runner .env: {path}")  # noqa: E701
     flags, fd, tmp_path = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), None, None
-    try:
-        for _ in range(8):
-            cand = path.parent / f".{path.name}.tmp.{secrets.token_hex(8)}"
-            try: fd, tmp_path = os.open(cand, flags, 0o600), cand; break  # noqa: E701, E702
-            except FileExistsError: continue  # noqa: E701
-        if fd is None or tmp_path is None: raise RunnerError(f"failed to allocate temporary file for {path}")  # noqa: E701
-        if os.name == "posix": os.fchmod(fd, 0o600)  # noqa: E701
-        with os.fdopen(fd, "wb") as fh:
-            fd = None
-            fh.write(data); fh.flush(); os.fsync(fh.fileno())  # noqa: E702
-        os.replace(tmp_path, path)
-        tmp_path = None
-        if os.name == "posix":
-            with suppress(OSError):
-                dir_fd = os.open(path.parent, os.O_RDONLY)
-                try: os.fsync(dir_fd)  # noqa: E701
-                finally: os.close(dir_fd)  # noqa: E701
-            fst = _lstat(path)
-            if fst is None or stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode) or stat.S_IMODE(fst.st_mode) != 0o600:
-                raise RunnerError(f"post-write permission verification failed for {path} (expected regular file mode 0600)")
-    except (RunnerError, OSError) as exc:
-        if fd is not None:
-            with suppress(OSError): os.close(fd)  # noqa: E701
-        if tmp_path is not None:
-            with suppress(OSError): os.unlink(tmp_path)  # noqa: E701
-        if isinstance(exc, RunnerError): raise  # noqa: E701
-        raise RunnerError(f"failed to write {path}: {exc.strerror or exc}") from exc
+    with _runner_env_lock(path.parent):
+        try:
+            for _ in range(8):
+                cand = path.parent / f".{path.name}.tmp.{secrets.token_hex(8)}"
+                try: fd, tmp_path = os.open(cand, flags, 0o600), cand; break  # noqa: E701, E702
+                except FileExistsError: continue  # noqa: E701
+            if fd is None or tmp_path is None: raise RunnerError(f"failed to allocate temporary file for {path}")  # noqa: E701
+            if os.name == "posix": os.fchmod(fd, 0o600)  # noqa: E701
+            with os.fdopen(fd, "wb") as fh:
+                fd = None
+                fh.write(data); fh.flush(); os.fsync(fh.fileno())  # noqa: E702
+            now_st = _lstat(path)
+            if now_st is not None and (stat.S_ISLNK(now_st.st_mode) or not stat.S_ISREG(now_st.st_mode)):
+                raise RunnerError(f"refusing to overwrite non-regular or symlinked runner .env: {path}")
+            if _env_stat_sig(now_st) != expected_sig:
+                raise RunnerError(f"concurrent modification detected for {path}; re-run sync-env")
+            os.replace(tmp_path, path)
+            tmp_path = None
+            if os.name == "posix":
+                with suppress(OSError):
+                    dir_fd = os.open(path.parent, os.O_RDONLY)
+                    try: os.fsync(dir_fd)  # noqa: E701
+                    finally: os.close(dir_fd)  # noqa: E701
+                fst = _lstat(path)
+                if fst is None or stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode) or stat.S_IMODE(fst.st_mode) != 0o600:
+                    raise RunnerError(f"post-write permission verification failed for {path} (expected regular file mode 0600)")
+        except (RunnerError, OSError) as exc:
+            if fd is not None:
+                with suppress(OSError): os.close(fd)  # noqa: E701
+            if tmp_path is not None:
+                with suppress(OSError): os.unlink(tmp_path)  # noqa: E701
+            if isinstance(exc, RunnerError): raise  # noqa: E701
+            raise RunnerError(f"failed to write {path}: {exc.strerror or exc}") from exc
 
 
-def _plan_runner_env_sync(r_name: str, r_dir: Path, shared_env: Mapping[str, str]) -> tuple[dict[str, Any], bytes]:
+def _plan_runner_env_sync(r_name: str, r_dir: Path, shared_env: Mapping[str, str]) -> tuple[dict[str, Any], bytes, tuple[int, int, int, int, int] | None]:
     r_st = _lstat(r_dir)
     if r_st is None: raise RunnerError(f"runner directory not found: {r_dir}")  # noqa: E701
     if stat.S_ISLNK(r_st.st_mode): raise RunnerError(f"refusing to sync into symlinked runner directory: {r_dir}")  # noqa: E701
@@ -1637,9 +1673,9 @@ def _plan_runner_env_sync(r_name: str, r_dir: Path, shared_env: Mapping[str, str
     euid = (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) if os.name == "posix" else 0
     if os.name == "posix" and (r_st.st_uid != euid or (r_st.st_mode & 0o022) != 0):
         raise RunnerError(f"runner directory {r_dir} has unsafe ownership or group/world-writable permissions")
-    env_path, existing_lines, existing_mode = r_dir / ".env", [], None
+    env_path, existing_lines, existing_mode, env_sig = r_dir / ".env", [], None, None
     if _lstat(env_path) is not None:
-        raw, existing_mode = _read_regular_env_bytes(env_path, f"runner {r_name} .env", mode_policy="private")
+        raw, existing_mode, env_sig = _read_regular_env_bytes(env_path, f"runner {r_name} .env", mode_policy="private")
         text = _decode_env_text(raw, f"runner {r_name} .env ({env_path})")
         existing_lines = text.split("\n")
         if text.endswith("\n") and existing_lines and existing_lines[-1] == "": existing_lines.pop()  # noqa: E701
@@ -1663,36 +1699,71 @@ def _plan_runner_env_sync(r_name: str, r_dir: Path, shared_env: Mapping[str, str
     planned_bytes = ("\n".join([*preserved_lines, *(f"{k}={shared_env[k]}" for k in sorted(shared_env))]) + "\n").encode("utf-8")
     if len(planned_bytes) > MAX_ENV_FILE_BYTES:
         raise RunnerError(f"merged runner {r_name} .env exceeds maximum size ({MAX_ENV_FILE_BYTES} bytes)")
-    return {"name": r_name, "directory": str(r_dir), "env_path": str(env_path), "needs_update": needs_update, "updated": False, "added_keys": added, "updated_keys": updated, "unchanged_keys": unchanged, "preserved_key_count": len(preserved_keys), "mode_fixed": mode_fix}, planned_bytes
+    return {"name": r_name, "directory": str(r_dir), "env_path": str(env_path), "needs_update": needs_update, "updated": False, "added_keys": added, "updated_keys": updated, "unchanged_keys": unchanged, "preserved_key_count": len(preserved_keys), "mode_fixed": mode_fix}, planned_bytes, env_sig
+
+
+def _valid_env_key_list(val: Any) -> bool:
+    return isinstance(val, list) and all(isinstance(k, str) and bool(_STRICT_ENV_KEY_RE.fullmatch(k)) for k in val)
+
+
+def _safe_label_str(val: Any, *, max_len: int = 128) -> bool:
+    return isinstance(val, str) and bool(val) and len(val) <= max_len and not any(ord(c) < 32 or ord(c) == 127 for c in val)
 
 
 def _validate_remote_sync_env_payload(payload: dict[str, Any], *, dry_run: bool, host: str) -> dict[str, Any]:
     if payload.get("action") != "sync-env" or not isinstance(payload.get("ok"), bool):
         raise RunnerError(f"remote sync-env response from {host} has unexpected action or ok status")
-    if payload.get("ok") is False and isinstance(payload.get("error"), str) and payload["error"]:
-        return payload
+    if payload.get("ok") is False and isinstance(err := payload.get("error"), str) and err:
+        return {"schema_version": SCHEMA_VERSION, "action": "sync-env", "ok": False, "status": "error", "host": host, "error": err}
     r_list, upd, would, status = payload.get("runners"), payload.get("updated"), payload.get("would_update"), payload.get("status")
-    bad_shape = (
+    src_keys, src = payload.get("source_keys"), payload.get("source")
+    if (
         payload.get("ok") is not True
         or payload.get("dry_run") is not dry_run
         or payload.get("error")
+        or (src is not None and not _safe_label_str(src, max_len=512))
+        or (src_keys is not None and not _valid_env_key_list(src_keys))
+        or (src_keys is not None and payload.get("source_key_count") is not None and payload.get("source_key_count") != len(src_keys))
         or not (isinstance(r_list, list) and isinstance(upd, list) and isinstance(would, list))
-        or any(not isinstance(x, str) for x in (*upd, *would))
-        or any(not (isinstance(r, Mapping) and isinstance(r.get("name"), str) and isinstance(r.get("needs_update"), bool) and isinstance(r.get("updated"), bool)) for r in r_list)
         or (payload.get("runner_count") is not None and payload.get("runner_count") != len(r_list))
-    )
-    if not bad_shape:
-        if dry_run:
-            bad_shape = status != "dry_run" or bool(upd) or any(r["updated"] for r in r_list) or would != [r["name"] for r in r_list if r["needs_update"]]
-        else:
-            exp_status = "updated" if upd else ("no_runners" if not r_list else "up_to_date")
-            bad_shape = status != exp_status or bool(would) or upd != [r["name"] for r in r_list if r["updated"]] or any(r["needs_update"] != r["updated"] for r in r_list)
-    if bad_shape:
+    ):
         raise RunnerError(f"remote sync-env response from {host} is malformed or inconsistent")
-    return payload
+    src_set = set(src_keys) if src_keys is not None else None
+    clean_runners: list[dict[str, Any]] = []
+    for r in r_list:
+        if not isinstance(r, Mapping) or not _safe_label_str(r.get("name")) or not (isinstance(r.get("needs_update"), bool) and isinstance(r.get("updated"), bool)):
+            raise RunnerError(f"remote sync-env response from {host} is malformed or inconsistent")
+        add_k, upd_k, unc_k = r.get("added_keys"), r.get("updated_keys"), r.get("unchanged_keys")
+        mode_fix = r.get("mode_fixed", False)
+        if not (_valid_env_key_list(add_k) and _valid_env_key_list(upd_k) and _valid_env_key_list(unc_k) and isinstance(mode_fix, bool)):
+            raise RunnerError(f"remote sync-env response from {host} is malformed or inconsistent")
+        s_add, s_upd, s_unc = set(add_k), set(upd_k), set(unc_k)
+        if (s_add & s_upd) or (s_add & s_unc) or (s_upd & s_unc) or (src_set is not None and (s_add | s_upd | s_unc) != src_set):
+            raise RunnerError(f"remote sync-env response from {host} has inconsistent key results")
+        if ((add_k or upd_k or mode_fix) and not r["needs_update"]) or (dry_run and r["updated"]) or (not dry_run and r["updated"] != r["needs_update"]):
+            raise RunnerError(f"remote sync-env response from {host} has inconsistent runner update state")
+        clean_runners.append({"name": r["name"], "needs_update": r["needs_update"], "updated": r["updated"], "added_keys": list(add_k), "updated_keys": list(upd_k), "unchanged_keys": list(unc_k), "mode_fixed": mode_fix})
+    exp_would = [r["name"] for r in clean_runners if r["needs_update"]] if dry_run else []
+    exp_upd = [] if dry_run else [r["name"] for r in clean_runners if r["updated"]]
+    exp_unc = [r["name"] for r in clean_runners if not r["needs_update"]]
+    exp_status = "dry_run" if dry_run else ("updated" if exp_upd else ("no_runners" if not clean_runners else "up_to_date"))
+    if status != exp_status or would != exp_would or upd != exp_upd or ("unchanged" in payload and payload["unchanged"] != exp_unc):
+        raise RunnerError(f"remote sync-env response from {host} is malformed or inconsistent")
+    clean_src_keys = list(src_keys) if src_keys is not None else []
+    return {"schema_version": SCHEMA_VERSION, "action": "sync-env", "ok": True, "status": status, "host": host, "dry_run": dry_run, "source": src or "remote", "source_key_count": len(clean_src_keys), "source_keys": clean_src_keys, "runner_count": len(clean_runners), "would_update": exp_would, "updated": exp_upd, "unchanged": exp_unc, "runners": clean_runners}
 
 
-def run_runners_sync_env(*, host: str | None = None, source: str | Path | None = None, runners_dir: str | Path | None = None, dry_run: bool = True, home: Path | None = None, systemd_dir: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+def _read_runner_name_bounded(child: Path) -> str:
+    runner_meta = child / ".runner"
+    if _lstat(runner_meta, "reg") is not None:
+        with suppress(RunnerError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            raw_meta = _read_regular_env_bytes(runner_meta, f"runner {child.name} .runner", mode_policy="private")[0]
+            if isinstance(data := json.loads(raw_meta.decode("utf-8-sig")), dict) and isinstance(nm := data.get("agentName"), str) and (nm := nm.strip()) and not any(ord(c) < 32 or ord(c) == 127 for c in nm):
+                return nm
+    return child.name
+
+
+def run_runners_sync_env(*, host: str | None = None, source: str | Path | None = None, runners_dir: str | Path | None = None, dry_run: bool = True, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
     if host is not None:
         payload = _run_ssh_json(host, ["code-mower", "runners", "sync-env", "--dry-run" if dry_run else "--apply", "--json"], run=runner, extras={"--source": source, "--runners-dir": runners_dir}, timeout=REMOTE_STATUS_SSH_TIMEOUT)
@@ -1702,40 +1773,30 @@ def run_runners_sync_env(*, host: str | None = None, source: str | Path | None =
     elif base_home is not None: source_path = base_home / DEFAULT_SHARED_ENV_REL  # noqa: E701
     else: raise RunnerError("unable to resolve default shared env path without HOME")  # noqa: E701
     shared_env = _parse_strict_shared_env(_read_regular_env_bytes(source_path, "shared env source", mode_policy="0600")[0], f"shared env source {source_path}")
-    exp_runners_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else None
-    scan_dir = exp_runners_dir if exp_runners_dir is not None else (base_home / DEFAULT_RUNNERS_DIR if base_home is not None else None)
-    if scan_dir is not None and (scan_st := _lstat(scan_dir)) is not None:
+    scan_dir = _expand_path(runners_dir, home=base_home) if runners_dir is not None else (base_home / DEFAULT_RUNNERS_DIR if base_home is not None else None)
+    if scan_dir is None: raise RunnerError("unable to resolve runners directory without HOME")  # noqa: E701
+    target_runners: list[tuple[str, Path]] = []
+    if (scan_st := _lstat(scan_dir)) is not None:
         if stat.S_ISLNK(scan_st.st_mode): raise RunnerError(f"refusing to scan symlinked runners directory: {scan_dir}")  # noqa: E701
         if not stat.S_ISDIR(scan_st.st_mode): raise RunnerError(f"runners directory is not a directory: {scan_dir}")  # noqa: E701
+        euid = (os.geteuid() if hasattr(os, "geteuid") else os.getuid()) if os.name == "posix" else 0
+        if os.name == "posix" and (scan_st.st_uid != euid or (scan_st.st_mode & 0o022) != 0):
+            raise RunnerError(f"runners directory {scan_dir} has unsafe ownership or group/world-writable permissions")
         try: children = sorted(scan_dir.iterdir())  # noqa: E701
         except OSError as exc: raise RunnerError(f"cannot inspect runners directory {scan_dir}: {exc}") from exc  # noqa: E701
         for child in children:
-            if not (child.name.startswith(".") or child.name == "_cache") and (cst := _lstat(child)) is not None:
-                if stat.S_ISLNK(cst.st_mode): raise RunnerError(f"refusing to sync into symlinked runner directory: {child}")  # noqa: E701
-                if stat.S_ISDIR(cst.st_mode) and (est := _lstat(child / ".env", "reg")) is not None and est.st_size > MAX_ENV_FILE_BYTES:
-                    raise RunnerError(f"runner {child.name} .env exceeds maximum size ({MAX_ENV_FILE_BYTES} bytes)")
-    if exp_runners_dir is None and base_home is not None and (la_dir := base_home / "Library/LaunchAgents").is_dir():
-        for p in sorted(la_dir.glob("actions.runner.*.plist")):
-            if (loaded := _load_plist(p)):
-                pl = loaded[1]
-                raw_wd = pl["WorkingDirectory"] if isinstance(pl.get("WorkingDirectory"), str) and pl["WorkingDirectory"].strip() else (pl["ProgramArguments"][0] if isinstance(pl.get("ProgramArguments"), list) and pl["ProgramArguments"] and isinstance(pl["ProgramArguments"][0], str) else "")
-                if raw_wd and not os.path.isabs(raw_wd.strip()):
-                    raise RunnerError(f"unsupported relative LaunchAgent path in {p}")
-    discovered, _, plist_errors = _discover_local_runners(home=base_home, runners_dir=exp_runners_dir, systemd_dir=systemd_dir)
-    if exp_runners_dir is None and (disc_errors := [*plist_errors, *_collect_systemd_unit_errors(base_home, systemd_dir)]):
-        raise RunnerError(f"runner service discovery failed ({len(disc_errors)} error(s)): {'; '.join(disc_errors)}")
-    exp_dir_real = Path(os.path.realpath(str(exp_runners_dir))) if exp_runners_dir is not None else None
-    cm_runners = [
-        r for r in discovered
-        if r.get("configured") and _is_code_mower_runner(r, home=base_home, runners_dir=exp_runners_dir)
-        and (exp_dir_real is None or ((r_real := Path(os.path.realpath(str(r["directory"])))) != exp_dir_real and r_real.is_relative_to(exp_dir_real)))
-    ]
-    plans = [(*_plan_runner_env_sync(str(r.get("name") or Path(str(r["directory"])).name), Path(str(r["directory"])), shared_env), Path(str(r["directory"])) / ".env") for r in cm_runners]
+            if child.name.startswith(".") or child.name == "_cache": continue  # noqa: E701
+            if (cst := _lstat(child)) is None: continue  # noqa: E701
+            if stat.S_ISLNK(cst.st_mode): raise RunnerError(f"refusing to sync into symlinked runner directory: {child}")  # noqa: E701
+            if stat.S_ISDIR(cst.st_mode) and (_lstat(child / ".runner", "reg") or _lstat(child / ".credentials", "reg")):
+                target_runners.append((_read_runner_name_bounded(child), child))
+    target_runners.sort(key=lambda item: (item[0], str(item[1])))
+    plans = [(*_plan_runner_env_sync(r_name, r_dir, shared_env), r_dir / ".env") for r_name, r_dir in target_runners]
     results, applied_names = [], []
-    for entry, planned_bytes, env_path in plans:
+    for entry, planned_bytes, env_sig, env_path in plans:
         if not dry_run and entry["needs_update"]:
             try:
-                _atomic_write_secret_env(env_path, planned_bytes)
+                _atomic_write_secret_env(env_path, planned_bytes, expected_sig=env_sig)
             except RunnerError as exc:
                 if applied_names:
                     raise RunnerError(f"{exc} (already updated: {', '.join(applied_names)})") from exc
@@ -1783,21 +1844,20 @@ def render_runners_text(report: Mapping[str, Any]) -> str:
         ])
     elif action == "sync-env":
         r_list = report.get("runners") if isinstance(report.get("runners"), list) else []
+        src_disp = report.get("source") if _safe_label_str(report.get("source"), max_len=512) else "unknown"
         lines.extend([
             f"Status: {report.get('status')}",
-            f"Source: {report.get('source')} ({report.get('source_key_count', 0)} keys)",
+            f"Source: {src_disp} ({report.get('source_key_count', 0)} keys)",
             f"Runners discovered: {report.get('runner_count', 0)}",
         ])
         for r in r_list:
             if not isinstance(r, Mapping):
                 continue
             state = "updated" if r.get("updated") else ("would update" if r.get("needs_update") else "up to date")
-            parts = [
-                *(["added: " + ", ".join(r["added_keys"])] if r.get("added_keys") else []),
-                *(["updated: " + ", ".join(r["updated_keys"])] if r.get("updated_keys") else []),
-                *(["mode: 0600"] if r.get("mode_fixed") else []),
-                f"unchanged: {len(r.get('unchanged_keys') or ())}",
-            ]
+            add_k = r.get("added_keys") if _valid_env_key_list(r.get("added_keys")) else []
+            upd_k = r.get("updated_keys") if _valid_env_key_list(r.get("updated_keys")) else []
+            unc_k = r.get("unchanged_keys") if _valid_env_key_list(r.get("unchanged_keys")) else []
+            parts = [*(["added: " + ", ".join(add_k)] if add_k else []), *(["updated: " + ", ".join(upd_k)] if upd_k else []), *(["mode: 0600"] if r.get("mode_fixed") else []), f"unchanged: {len(unc_k)}"]
             lines.append(f"- {r.get('name', 'unknown')}: {state} ({'; '.join(parts)})")
     return "\n".join(lines) + "\n"
 
