@@ -1738,8 +1738,8 @@ def _valid_env_key_list(val: Any) -> bool:
     return isinstance(val, list) and all(isinstance(k, str) and bool(_STRICT_ENV_KEY_RE.fullmatch(k)) for k in val)
 
 
-def _safe_label_str(val: Any, *, max_len: int = 128) -> bool:
-    return isinstance(val, str) and 0 < len(val) <= max_len and bool(re.fullmatch(r"[A-Za-z0-9._/~-]+", val)) and not any(p.search(val) for p in SECRET_OR_DENYLIST_PATTERNS)
+def _safe_runner_name(val: Any) -> bool:
+    return isinstance(val, str) and bool(_NAME_RE.fullmatch(val)) and ".." not in val and not any(p.search(val) for p in SECRET_OR_DENYLIST_PATTERNS)
 
 
 def _sanitize_remote_error(raw: str) -> str:
@@ -1749,19 +1749,19 @@ def _sanitize_remote_error(raw: str) -> str:
     return cleaned[:240]
 
 
-def _validate_remote_sync_env_payload(payload: dict[str, Any], *, dry_run: bool, host: str) -> dict[str, Any]:
+def _validate_remote_sync_env_payload(payload: dict[str, Any], *, dry_run: bool, host: str, source_label: str) -> dict[str, Any]:
     if payload.get("action") != "sync-env" or not isinstance(payload.get("ok"), bool):
         raise RunnerError(f"remote sync-env response from {host} has unexpected action or ok status")
     if payload.get("ok") is False and isinstance(err := payload.get("error"), str) and err:
         if "errors" in payload and not (isinstance(payload["errors"], list) and all(isinstance(e, str) for e in payload["errors"])):
             raise RunnerError(f"remote sync-env error response from {host} is malformed")
         return {"schema_version": SCHEMA_VERSION, "action": "sync-env", "ok": False, "status": "error", "host": host, "error": _sanitize_remote_error(err), **({"errors": [_sanitize_remote_error(e) for e in payload["errors"]]} if "errors" in payload else {})}
-    r_list, upd, would, status, src_keys, src, src_cnt = payload.get("runners"), payload.get("updated"), payload.get("would_update"), payload.get("status"), payload.get("source_keys"), payload.get("source"), payload.get("source_key_count")
-    if payload.get("ok") is not True or payload.get("dry_run") is not dry_run or payload.get("error") or ("errors" in payload and (not isinstance(payload["errors"], list) or bool(payload["errors"]))) or (src is not None and not _safe_label_str(src, max_len=512)) or not (_valid_env_key_list(src_keys) and len(src_keys) > 0 and len(set(src_keys)) == len(src_keys)) or (src_cnt is not None and (isinstance(src_cnt, bool) or src_cnt != len(src_keys))) or not (isinstance(r_list, list) and isinstance(upd, list) and isinstance(would, list)) or (payload.get("runner_count") is not None and (isinstance(payload["runner_count"], bool) or payload["runner_count"] != len(r_list))):
+    r_list, upd, would, status, src_keys, src_cnt = payload.get("runners"), payload.get("updated"), payload.get("would_update"), payload.get("status"), payload.get("source_keys"), payload.get("source_key_count")
+    if payload.get("ok") is not True or payload.get("dry_run") is not dry_run or payload.get("error") or ("errors" in payload and (not isinstance(payload["errors"], list) or bool(payload["errors"]))) or not (_valid_env_key_list(src_keys) and len(src_keys) > 0 and len(set(src_keys)) == len(src_keys)) or (src_cnt is not None and (isinstance(src_cnt, bool) or src_cnt != len(src_keys))) or not (isinstance(r_list, list) and isinstance(upd, list) and isinstance(would, list)) or (payload.get("runner_count") is not None and (isinstance(payload["runner_count"], bool) or payload["runner_count"] != len(r_list))):
         raise RunnerError(f"remote sync-env response from {host} is malformed or inconsistent")
     src_set, clean_runners = set(src_keys), []
     for r in r_list:
-        if not isinstance(r, Mapping) or not _safe_label_str(r.get("name")) or not (isinstance(r.get("needs_update"), bool) and isinstance(r.get("updated"), bool)):
+        if not isinstance(r, Mapping) or not _safe_runner_name(r.get("name")) or not (isinstance(r.get("needs_update"), bool) and isinstance(r.get("updated"), bool)):
             raise RunnerError(f"remote sync-env response from {host} is malformed or inconsistent")
         add_k, upd_k, unc_k, mode_fix = r.get("added_keys"), r.get("updated_keys"), r.get("unchanged_keys"), r.get("mode_fixed", False)
         if not (_valid_env_key_list(add_k) and _valid_env_key_list(upd_k) and _valid_env_key_list(unc_k) and isinstance(mode_fix, bool)):
@@ -1776,7 +1776,7 @@ def _validate_remote_sync_env_payload(payload: dict[str, Any], *, dry_run: bool,
     exp_status = "dry_run" if dry_run else ("updated" if exp_upd else ("no_runners" if not clean_runners else "up_to_date"))
     if status != exp_status or would != exp_would or upd != exp_upd or ("unchanged" in payload and payload["unchanged"] != exp_unc):
         raise RunnerError(f"remote sync-env response from {host} is malformed or inconsistent")
-    return {"schema_version": SCHEMA_VERSION, "action": "sync-env", "ok": True, "status": status, "host": host, "dry_run": dry_run, "source": src or "remote", "source_key_count": len(src_keys), "source_keys": list(src_keys), "runner_count": len(clean_runners), "would_update": exp_would, "updated": exp_upd, "unchanged": exp_unc, "runners": clean_runners}
+    return {"schema_version": SCHEMA_VERSION, "action": "sync-env", "ok": True, "status": status, "host": host, "dry_run": dry_run, "source": source_label, "source_key_count": len(src_keys), "source_keys": list(src_keys), "runner_count": len(clean_runners), "would_update": exp_would, "updated": exp_upd, "unchanged": exp_unc, "runners": clean_runners}
 
 
 def _read_runner_name_bounded(child: Path, *, dir_fd: int | None = None) -> str:
@@ -1795,7 +1795,7 @@ def run_runners_sync_env(*, host: str | None = None, source: str | Path | None =
             payload = _run_ssh_json(host, ["code-mower", "runners", "sync-env", "--dry-run" if dry_run else "--apply", "--json"], run=runner, extras={"--source": source, "--runners-dir": runners_dir}, timeout=REMOTE_STATUS_SSH_TIMEOUT)
         except RunnerError as exc:
             raise RunnerError(_sanitize_remote_error(str(exc))) from None
-        return _validate_remote_sync_env_payload(payload, dry_run=dry_run, host=payload["host"])
+        return _validate_remote_sync_env_payload(payload, dry_run=dry_run, host=payload["host"], source_label=str(source) if source is not None else f"~/{DEFAULT_SHARED_ENV_REL}")
     base_home = _resolve_home(home, env)
     if source is not None: source_path = _expand_path(source, home=base_home)  # noqa: E701
     elif base_home is not None: source_path = base_home / DEFAULT_SHARED_ENV_REL  # noqa: E701
@@ -1878,14 +1878,15 @@ def render_runners_text(report: Mapping[str, Any]) -> str:
         ])
     elif action == "sync-env":
         r_list = report.get("runners") if isinstance(report.get("runners"), list) else []
-        src_disp = report.get("source") if _safe_label_str(report.get("source"), max_len=512) else "unknown"
+        raw_src = report.get("source")
+        src_disp = raw_src if (isinstance(raw_src, str) and raw_src and not any(ord(c) < 32 or ord(c) == 127 for c in raw_src) and not _REMOTE_SECRET_TRIGGER_RE.search(raw_src)) else "unknown"
         lines.extend([f"Status: {report.get('status')}", f"Source: {src_disp} ({report.get('source_key_count', 0)} keys)", f"Runners discovered: {report.get('runner_count', 0)}"])
         for r in r_list:
             if not isinstance(r, Mapping): continue  # noqa: E701
             state = "updated" if r.get("updated") else ("would update" if r.get("needs_update") else "up to date")
             add_k, upd_k, unc_k = (r.get(f) if _valid_env_key_list(r.get(f)) else [] for f in ("added_keys", "updated_keys", "unchanged_keys"))
             parts = [*(["added: " + ", ".join(add_k)] if add_k else []), *(["updated: " + ", ".join(upd_k)] if upd_k else []), *(["mode: 0600"] if r.get("mode_fixed") else []), f"unchanged: {len(unc_k)}"]
-            r_disp = r.get("name") if _safe_label_str(r.get("name")) else "unknown"
+            r_disp = r.get("name") if _safe_runner_name(r.get("name")) else "unknown"
             lines.append(f"- {r_disp}: {state} ({'; '.join(parts)})")
     return "\n".join(lines) + "\n"
 
