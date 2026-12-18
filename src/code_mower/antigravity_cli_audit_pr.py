@@ -829,7 +829,8 @@ def _is_retryable_antigravity_payload(payload: Mapping[str, Any]) -> tuple[bool,
             loaded = None
         if isinstance(loaded, Mapping) and (bool(loaded.get("is_error")) or str(loaded.get("status") or "").strip().upper() != "SUCCESS"):
             http_status = next((int(s) for k in ("http_status", "status_code", "code", "status") if loaded.get(k) is not None and not isinstance(loaded[k], bool) and (s := str(loaded[k]).strip()).isascii() and s.isdigit() and 100 <= int(s) <= 599), None)
-            summary = " ".join(str(loaded[k]) for k in ("error", "message", "detail") if loaded.get(k) is not None)[:500]
+            symbolic = [loaded[k].strip() for k in ("code", "status") if isinstance(loaded.get(k), str) and loaded[k].strip() and not loaded[k].strip().isdigit()]
+            summary = " ".join([*symbolic, *(str(loaded[k]) for k in ("error", "message", "detail") if loaded.get(k) is not None)])[:500]
         elif returncode not in (None, 0):
             summary = response_text[:500]
     return is_transient_infra_failure(returncode=returncode, stderr=str(payload.get("stderr") or ""), summary=summary, http_status=http_status)

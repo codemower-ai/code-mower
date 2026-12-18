@@ -28,15 +28,16 @@ _CLI_USAGE_RE = re.compile(
     r"|invalid\s+(?:arguments?|options?|flags?)|missing\s+(?:required\s+)?(?:arguments?|options?|flags?)",
     re.IGNORECASE,
 )
-_HTTP_PREFIX = r"\bhttp(?:/[\d.]+)?\s+"
+_HTTP_PREFIX = r"\b(?:http(?:/[\d.]+)?(?:\s+(?:status(?:\s+code)?|error))?|http[_\s]+status|api[_\s]+error(?:[_\s]+status)?)\s*[:=#]?\s*"
 _AUTH_RE = re.compile(
     rf"{_HTTP_PREFIX}(?:401|403)(?![.\w])|\b401\s+unauthorized|\b403\s+forbidden"
-    r"|unauthorized|invalid[_\s]+api[_\s]+key|authentication|login\s+required"
+    r"|unauthorized|unauthenticated|permission[_\s]+denied|invalid[_\s]+api[_\s]+key|authentication|login\s+required"
     r"|not\s+logged\s+in|token\s+expired|expired\s+token|bad\s+credentials|invalid\s+credentials|forbidden",
     re.IGNORECASE,
 )
 _TRANSIENT_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(rf"{_HTTP_PREFIX}408(?![.\w])|\b408\s+request\s+timeout|request\s+timeout", re.IGNORECASE), "http_408"),
+    (re.compile(rf"{_HTTP_PREFIX}500(?![.\w])", re.IGNORECASE), "http_500"),
     (re.compile(rf"{_HTTP_PREFIX}502(?![.\w])|\b502\s+bad\s+gateway|bad\s+gateway", re.IGNORECASE), "http_502"),
     (re.compile(rf"{_HTTP_PREFIX}503(?![.\w])|\b503\s+(?:service|temporarily)\s+unavailable", re.IGNORECASE), "http_503"),
     (re.compile(rf"{_HTTP_PREFIX}504(?![.\w])|\b504\s+gateway\s+time[\s-]*out|gateway\s+time[\s-]*out", re.IGNORECASE), "http_504"),
