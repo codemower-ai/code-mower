@@ -137,6 +137,9 @@ class CalibrationSuiteTests(unittest.TestCase):
         )
         self.assertEqual(failed_lane_sc.to_dict()["parity"]["vendors"], {"claude": True, "codex": False})
         self.assertFalse(failed_lane_sc.to_dict()["parity"]["all_passed"])
+        failed_md, failed_txt = cs.render_scorecard(failed_lane_sc, markdown=True), cs.render_scorecard(failed_lane_sc)
+        self.assertIn("| `codex` | `unknown` | n/a | n/a | n/a | n/a | n/a / n/a / n/a | `fail` | `drift_detected` |", failed_md)
+        self.assertIn("- codex [drift_detected]: recall=n/a, p0_p1_recall=n/a, precision=n/a, clean_fpr=n/a, parity=fail", failed_txt)
     def test_load_results_formats_replay_artifacts_and_fail_closed_validation(self) -> None:
         cases = cs.default_seeded_suite_cases()
         d0, sha256_id = cases[0].defects[0], "a" * 64

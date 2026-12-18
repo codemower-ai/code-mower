@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 import json
 import math
 import re
@@ -250,6 +251,12 @@ def _require_unit_float(value: Any, name: str) -> float:
     return float(value)
 
 
+def _require_nonneg_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer (bool not allowed)")
+    return value
+
+
 def calibration_parity_passed(
     metrics: VendorCalibrationMetrics,
     *,
@@ -257,18 +264,22 @@ def calibration_parity_passed(
     max_clean_control_fpr: float = DEFAULT_PARITY_MAX_CLEAN_CONTROL_FPR,
     expected_cases: int | None = None,
 ) -> bool:
-    """Return True iff P0/P1 recall meets the floor, FPR is strictly below cap, and coverage matches."""
+    """Return True iff unrounded P0/P1 recall meets floor, FPR is strictly below cap, and coverage matches."""
     if not isinstance(metrics, VendorCalibrationMetrics):
         raise ValueError("metrics must be a VendorCalibrationMetrics instance")
-    min_rec = _require_unit_float(min_p0p1_recall, "min_p0p1_recall")
-    max_fpr = _require_unit_float(max_clean_control_fpr, "max_clean_control_fpr")
+    min_rec = Fraction(str(_require_unit_float(min_p0p1_recall, "min_p0p1_recall")))
+    max_fpr = Fraction(str(_require_unit_float(max_clean_control_fpr, "max_clean_control_fpr")))
     if expected_cases is not None and metrics.cases_evaluated != _require_int(expected_cases, "expected_cases", min_value=1):
         return False
-    if metrics.p0_p1_recall is None or metrics.clean_control_fpr is None:
+    p0p1_tot = _require_nonneg_int(metrics.p0_p1_defects, "metrics.p0_p1_defects")
+    p0p1_tp = _require_nonneg_int(metrics.p0_p1_true_positives, "metrics.p0_p1_true_positives")
+    ctrl_tot = _require_nonneg_int(metrics.clean_control_cases, "metrics.clean_control_cases")
+    ctrl_fp = _require_nonneg_int(metrics.clean_control_false_positives, "metrics.clean_control_false_positives")
+    if p0p1_tp > p0p1_tot or ctrl_fp > ctrl_tot:
+        raise ValueError("metrics numerator count cannot exceed denominator count")
+    if p0p1_tot == 0 or ctrl_tot == 0 or metrics.p0_p1_recall is None or metrics.clean_control_fpr is None:
         return False
-    rec = _require_unit_float(metrics.p0_p1_recall, "metrics.p0_p1_recall")
-    fpr = _require_unit_float(metrics.clean_control_fpr, "metrics.clean_control_fpr")
-    return rec >= min_rec and fpr < max_fpr
+    return Fraction(p0p1_tp, p0p1_tot) >= min_rec and Fraction(ctrl_fp, ctrl_tot) < max_fpr
 
 
 @dataclass(frozen=True)

@@ -228,22 +228,28 @@ class CalibrationBenchmarkTests(unittest.TestCase):
                 extract_lane_usage_cost(bad_res)
 
     def test_p0_p1_recall_and_calibration_parity_gate_boundaries(self) -> None:
-        def _vm(p0_p1_recall: float | None, clean_control_fpr: float | None) -> VendorCalibrationMetrics:
-            return VendorCalibrationMetrics("claude", 51, 36, 15, 36, 28, 8, 0, 0, 0.777778, (0.62, 0.88), 1.0, clean_control_fpr, 1.0, 0.0, 0.0, 0, p0_p1_recall, 35, 28)
+        def _vm(p0_tp: int, p0_tot: int, ctrl_fp: int, ctrl_tot: int, *, p0_rec: float | None = None, ctrl_fpr: float | None = None) -> VendorCalibrationMetrics:
+            rec = (round(p0_tp / p0_tot, 6) if p0_tot else None) if p0_rec is None else p0_rec
+            fpr = (round(ctrl_fp / ctrl_tot, 6) if ctrl_tot else None) if ctrl_fpr is None else ctrl_fpr
+            return VendorCalibrationMetrics("claude", 51, 36, ctrl_tot, 36, p0_tp, max(0, 36 - p0_tp), ctrl_fp, ctrl_fp, rec, (0.62, 0.88), 1.0, fpr, 1.0, 0.0, 0.0, ctrl_fp, rec, p0_tot, p0_tp)
 
-        self.assertTrue(calibration_parity_passed(_vm(0.80, 0.049)))
-        self.assertTrue(calibration_parity_passed(_vm(0.80, 0.0)))
-        self.assertFalse(calibration_parity_passed(_vm(0.79, 0.0)))
-        self.assertFalse(calibration_parity_passed(_vm(0.80, 0.05)))
-        self.assertFalse(calibration_parity_passed(_vm(1.0, 0.05)))
-        self.assertFalse(calibration_parity_passed(_vm(None, 0.0)))
-        self.assertFalse(calibration_parity_passed(_vm(1.0, None)))
-        self.assertTrue(calibration_parity_passed(_vm(0.79, 0.05), min_p0p1_recall=0.75, max_clean_control_fpr=0.10))
-        self.assertTrue(calibration_parity_passed(_vm(0.80, 0.0), expected_cases=51))
-        self.assertFalse(calibration_parity_passed(_vm(0.80, 0.0), expected_cases=52))
+        self.assertTrue(calibration_parity_passed(_vm(80, 100, 49, 1000)))
+        self.assertTrue(calibration_parity_passed(_vm(80, 100, 0, 15)))
+        self.assertFalse(calibration_parity_passed(_vm(79, 100, 0, 15)))
+        self.assertFalse(calibration_parity_passed(_vm(80, 100, 5, 100)))
+        self.assertFalse(calibration_parity_passed(_vm(100, 100, 5, 100)))
+        self.assertFalse(calibration_parity_passed(_vm(0, 0, 0, 15)))
+        self.assertFalse(calibration_parity_passed(_vm(100, 100, 0, 0)))
+        # Unrounded Fraction comparison avoids rounding-boundary errors (round(3999998/5000000,6)==0.8; round(999999/20000000,6)==0.05).
+        self.assertFalse(calibration_parity_passed(_vm(3_999_998, 5_000_000, 0, 15)))
+        self.assertTrue(calibration_parity_passed(_vm(80, 100, 999_999, 20_000_000)))
+        self.assertFalse(calibration_parity_passed(_vm(0, 0, 0, 15, p0_rec=0.90)))
+        self.assertTrue(calibration_parity_passed(_vm(79, 100, 5, 100), min_p0p1_recall=0.75, max_clean_control_fpr=0.10))
+        self.assertTrue(calibration_parity_passed(_vm(80, 100, 0, 15), expected_cases=51))
+        self.assertFalse(calibration_parity_passed(_vm(80, 100, 0, 15), expected_cases=52))
         for bad_kw in ({"min_p0p1_recall": True}, {"min_p0p1_recall": -0.1}, {"min_p0p1_recall": 1.1}, {"min_p0p1_recall": float("nan")}, {"max_clean_control_fpr": False}, {"max_clean_control_fpr": float("inf")}, {"expected_cases": 0}, {"expected_cases": True}):
             with self.assertRaises(ValueError):
-                calibration_parity_passed(_vm(0.85, 0.0), **bad_kw)  # type: ignore[arg-type]
+                calibration_parity_passed(_vm(85, 100, 0, 15), **bad_kw)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             calibration_parity_passed({"p0_p1_recall": 1.0, "clean_control_fpr": 0.0})  # type: ignore[arg-type]
 
