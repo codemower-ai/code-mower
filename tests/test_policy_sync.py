@@ -104,17 +104,19 @@ class PolicySyncCloudTests(unittest.TestCase):
     def test_fail_closed_symlinks_fifo_invalid_existing_legacy_and_cli_help(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            real_pol, sym_pol, sym_out, bad_pol, dup_json, bad_existing, bad_v1, bad_excl, fifo = (root / n for n in ("real.yml", "sym.yml", "sym-out.json", "bad.yml", "dup.json", "bad-ex.json", "bad-v1.yml", "bad-excl.yml", "pipe.yml"))
+            real_pol, sym_pol, sym_out, bad_pol, dup_json, bad_existing, deep_json, nan_json, bad_v1, bad_excl, fifo = (root / n for n in ("real.yml", "sym.yml", "sym-out.json", "bad.yml", "dup.json", "bad-ex.json", "deep.json", "nan.json", "bad-v1.yml", "bad-excl.yml", "pipe.yml"))
             real_pol.write_text(policy_spec.render_policy_yml("team"), encoding="utf-8")
             sym_pol.symlink_to(real_pol)
             sym_out.symlink_to(root / "target.json")
             bad_pol.write_text("version: 2\nunknown_knob: true\n", encoding="utf-8")
             dup_json.write_text('{"acme/a": {}, "Acme/A": {}}', encoding="utf-8")
             bad_existing.write_text('{"other/repo": {"typo": true}}', encoding="utf-8")
+            deep_json.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+            nan_json.write_text('{"acme/a": NaN}', encoding="utf-8")
             bad_v1.write_text("version: 1\naudit:\n  bogus: true\n", encoding="utf-8")
             bad_excl.write_text('version: 1\nproject: {name: d, state_dir: /tmp/s}\nrepositories: [{slug: a/b, default_branch: main}]\nmerge_authority_excludes_author: false\nlanes: {codex: {type: audit, driver: local_cli, provider: codex, merge_authority: true, labels: {needs: n, done: d, blocked: b}}}\n', encoding="utf-8")
             os.mkfifo(fifo)
-            for argv in (["--repo", "acme/widget", "--policy", str(sym_pol)], ["--repo", "acme/widget", "--policy", str(fifo)], ["--repo", "acme/widget", "--policy", str(bad_pol)], ["--repo", "acme/widget", "--policy", str(bad_v1)], ["--repo", "acme/widget", "--policy", str(bad_excl)], ["--repo", "acme/widget", "--policy", str(real_pol), "--output", str(sym_out), "--apply"], ["--repo", "acme/widget", "--policy", str(real_pol), "--existing-json", str(dup_json)], ["--repo", "acme/widget", "--policy", str(real_pol), "--existing-json", str(bad_existing)], ["--repo", "acme/widget", "--policy", str(real_pol), "--railway-service=-bad;rm", "--apply"], ["--repo", "acme/widget", "--policy", str(real_pol), "--railway-service", "bad;rm", "--apply"]):
+            for argv in (["--repo", "acme/widget", "--policy", str(sym_pol)], ["--repo", "acme/widget", "--policy", str(fifo)], ["--repo", "acme/widget", "--policy", str(bad_pol)], ["--repo", "acme/widget", "--policy", str(bad_v1)], ["--repo", "acme/widget", "--policy", str(bad_excl)], ["--repo", "acme/widget", "--policy", str(real_pol), "--output", str(sym_out), "--apply"], ["--repo", "acme/widget", "--policy", str(real_pol), "--existing-json", str(dup_json)], ["--repo", "acme/widget", "--policy", str(real_pol), "--existing-json", str(bad_existing)], ["--repo", "acme/widget", "--policy", str(real_pol), "--existing-json", str(deep_json)], ["--repo", "acme/widget", "--policy", str(real_pol), "--existing-json", str(nan_json)], ["--repo", "acme/widget", "--policy", str(real_pol), "--railway-service=-bad;rm", "--apply"], ["--repo", "acme/widget", "--policy", str(real_pol), "--railway-service", "bad;rm", "--apply"]):
                 rc, _, err = _run_sync(argv)
                 self.assertEqual((rc, "error:" in err), (1, True))
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as r1:

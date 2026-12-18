@@ -168,8 +168,10 @@ def load_existing_policies(path: Path) -> dict[str, Any]:
         return out
 
     try:
-        parsed = json.loads(text, object_pairs_hook=_reject_dupes)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(text, object_pairs_hook=_reject_dupes, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"invalid JSON constant {c!r}")))
+    except PolicySyncError:
+        raise
+    except (ValueError, TypeError, RecursionError) as exc:
         raise PolicySyncError(f"invalid JSON in {path}: {exc}") from None
     if not isinstance(parsed, dict):
         raise PolicySyncError(f"existing JSON in {path} must be a JSON object mapping repo slugs to policies")
@@ -331,7 +333,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             existing_json_path=_opt_path(args.existing_json, flag="--existing-json"),
             output_path=_opt_path(args.output, flag="--output"), railway_service=args.railway_service, apply=bool(args.apply),
         )
-    except (PolicySyncError, OSError) as exc:
+    except (PolicySyncError, cm_config.ConfigError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2, sort_keys=True) if args.json else render_sync_text(result), end="\n" if args.json else "")
