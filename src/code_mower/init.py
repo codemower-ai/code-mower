@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a non-mutating Code Mower init plan for a setup profile."""
+"""Initialize Code Mower (v2 .code-mower/policy.yml by default; --legacy-v1 for v1 workflows)."""
 
 from __future__ import annotations
 
@@ -4512,25 +4512,55 @@ def render_init_plan(
     return RenderedPlan(text="\n".join(lines) + "\n", data=data)
 
 
+def _has_legacy_init_options(args: argparse.Namespace) -> bool:
+    legacy_values = (
+        args.profile,
+        args.participants,
+        args.builders,
+        args.set_transport,
+        args.tracker,
+        args.repo,
+        args.cloud_package_spec,
+        args.reusable_gate_ref,
+        args.use_github_app_token,
+        args.context_connection,
+        args.context_required,
+        args.actionlint_bin,
+    )
+    return bool(
+        args.legacy_v1
+        or any(value is not None for value in legacy_values)
+        or args.easy
+        or args.packaged_starter
+        or args.interactive
+        or args.jira
+        or args.add_repo
+        or args.cloud_audit_ubuntu
+        or args.graphify
+        or args.without_context
+        or args.no_agent_rules
+        or args.skip_actionlint
+        or args.skip_github_labels
+    )
+
+
 def _init_v2(args: argparse.Namespace) -> None:
     from code_mower import onboarding_v2, upgrade
 
     if args.apply and args.dry_run:
         raise ValueError("choose either --dry-run or --apply")
-    legacy_values = (args.profile, args.participants, args.builders, args.set_transport, args.tracker, args.repo,
-                     args.cloud_package_spec, args.reusable_gate_ref, args.use_github_app_token,
-                     args.context_connection, args.context_required)
-    if (args.config not in {None, ADOPTION_CONFIG_PATH} or any(value is not None for value in legacy_values)
-            or args.easy or args.packaged_starter or args.interactive or args.jira or args.add_repo
-            or args.cloud_audit_ubuntu or args.graphify or args.without_context or args.no_agent_rules
-            or args.skip_actionlint or args.skip_github_labels):
+    if args.legacy_v1:
+        raise ValueError("--legacy-v1 is incompatible with --v2, --zero-workflow or --preset")
+    if args.config is not None or _has_legacy_init_options(args):
         raise ValueError("legacy init options and custom configs are incompatible with --v2, --zero-workflow or --preset")
     repo_root = Path.cwd().resolve()
     env = onboarding_v2.detect_repo_environment(repo_root)
     preset = args.preset or onboarding_v2.prompt_preset_selection(
         default="team", output=sys.stderr, is_interactive=False if args.json else None,
     )
-    workflow_mode = "zero_workflow" if args.v2 or args.zero_workflow else "thin"
+    workflow_mode = (
+        "thin" if (args.preset is not None and not (args.v2 or args.zero_workflow)) else "zero_workflow"
+    )
     plan = onboarding_v2.build_zero_guesswork_plan(env, preset=preset, workflow_mode=workflow_mode)
     mode = "apply" if args.apply else "dry-run"
     workflows = [path for path, _ in plan.workflows_to_write]
@@ -4593,14 +4623,39 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["auth"]:
         return _auth_main(argv[1:])
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="code-mower init",
+        description=__doc__,
+        epilog=(
+            "Cold-adopter quickstart (<5 min): "
+            "code-mower replay --last 5 -> code-mower init --apply -> code-mower smoke. "
+            "Pass --legacy-v1 for legacy v1 multi-workflow scaffolding."
+        ),
+    )
     # Defaulted after parsing so that an explicit positional selection stays
     # distinguishable from the default even when it names the same file.
     parser.add_argument("config", nargs="?", default=None)
-    parser.add_argument("--v2", action="store_true", help="preview cloud onboarding with only .code-mower/policy.yml")
-    parser.add_argument("--zero-workflow", action="store_true", help="use v2 onboarding without GitHub Actions workflows")
-    parser.add_argument("--preset", choices=("solo", "team", "regulated"), default=None,
-                        help="choose a v2 policy preset (writes a thin caller unless --v2 or --zero-workflow is set)")
+    parser.add_argument(
+        "--v2",
+        action="store_true",
+        help="explicitly select v2 zero-workflow onboarding (.code-mower/policy.yml only; default on clean repos)",
+    )
+    parser.add_argument(
+        "--zero-workflow",
+        action="store_true",
+        help="use v2 onboarding without GitHub Actions workflows (default on clean repos)",
+    )
+    parser.add_argument(
+        "--legacy-v1",
+        action="store_true",
+        help="opt into legacy v1 multi-workflow scaffolding (code-mower.yml + .github/workflows/*)",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=("solo", "team", "regulated"),
+        default=None,
+        help="choose a v2 policy preset (writes a thin caller unless --v2 or --zero-workflow is set)",
+    )
     parser.add_argument("--profile", default=None)
     parser.add_argument(
         "--with", dest="participants", metavar="PARTICIPANTS",
@@ -4692,7 +4747,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--actionlint-bin",
-        default="actionlint",
+        default=None,
         help="actionlint executable used to validate generated workflows during --apply",
     )
     parser.add_argument(
@@ -4726,7 +4781,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="emit dry-run plan as JSON")
     args = parser.parse_args(argv)
 
-    if args.v2 or args.zero_workflow or args.preset is not None:
+    explicit_v2 = bool(args.v2 or args.zero_workflow or args.preset is not None)
+    has_root_config = root_adoption_config_present()
+    default_v2 = (
+        not explicit_v2
+        and args.config is None
+        and not has_root_config
+        and not _has_legacy_init_options(args)
+    )
+    if explicit_v2 or default_v2:
         try:
             _init_v2(args)
             return 0
@@ -4737,18 +4800,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.output_dir is None:
         args.output_dir = DEFAULT_APPLY_OUTPUT_DIR
     explicit_config = args.config is not None
-    has_root_config = root_adoption_config_present()
     if args.config is None:
-        # Easy mode is also the upgrade entrypoint people remember. Preserve an
-        # existing repository's selected policy instead of silently switching
-        # the generated tree back to starter defaults.
+        # Easy mode and --legacy-v1 preserve an existing repository's tracked
+        # code-mower.yml instead of silently switching back to starter defaults.
         args.config = (
             ADOPTION_CONFIG_PATH
-            if args.easy and has_root_config and not args.packaged_starter
+            if (args.easy or args.legacy_v1) and has_root_config and not args.packaged_starter
             else PACKAGED_STARTER_CONFIG_NAME
         )
 
-    if args.easy:
+    if args.easy or args.legacy_v1:
         if not args.dry_run and not args.apply:
             args.dry_run = True
     if args.packaged_starter and explicit_config:
@@ -4883,7 +4944,11 @@ def main(argv: list[str] | None = None) -> int:
             apply_init_plan(
                 plan,
                 Path(args.output_dir),
-                actionlint_bin=None if args.skip_actionlint else args.actionlint_bin,
+                actionlint_bin=(
+                    None
+                    if args.skip_actionlint
+                    else (args.actionlint_bin if args.actionlint_bin is not None else "actionlint")
+                ),
             )
             if args.apply
             else None

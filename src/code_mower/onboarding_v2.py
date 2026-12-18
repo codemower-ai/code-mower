@@ -141,7 +141,9 @@ def build_zero_guesswork_plan(
         workflows_to_write=writes, workflows_to_prune=tuple(sorted(prune)),
         next_steps=(
             f"Install the Code Mower GitHub App on {env.repo_slug or 'this repository'}",
-            commit, "Run code-mower doctor --packaged-starter --fix-branch-protection", "Run code-mower smoke",
+            commit,
+            "Run code-mower smoke",
+            "Optional: run code-mower replay --last 5 (sends recent commit diffs to configured reviewer CLIs)",
         ),
     )
 
