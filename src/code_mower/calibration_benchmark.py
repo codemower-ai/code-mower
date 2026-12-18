@@ -11,11 +11,13 @@ import re
 from typing import Any
 
 from . import reviewer_spend
+from .seeded_corpus_p0p1 import P0P1_DEFECT_CLASSES, P0P1_SEEDED_SPECS
 
 SCHEMA = "code_mower.calibrationBenchmark.v1"
 DEFECT_CLASSES: tuple[str, ...] = (
     "deadlock", "bundle_leak", "readonly_container",
     "fail_open_validation", "snapshot_race", "rate_limit_starvation",
+    *P0P1_DEFECT_CLASSES,
 )
 VALID_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 SEVERITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
@@ -268,7 +270,7 @@ class CalibrationBenchmarkReport:
 
 
 def default_seeded_benchmark_cases() -> tuple[BenchmarkCase, ...]:
-    """Return 8 sanitized deterministic cases: all 6 defect classes plus 2 clean controls."""
+    """Return 32 sanitized deterministic cases: 30 defective cases across all defect classes plus 2 clean controls."""
     specs = (
         ("case-deadlock-01", "Inverted lock acquisition order", "deadlock", "src/runtime/lock_pool.py", 42, 58, "P0", "Nested mutex acquisition in opposite order across worker callbacks"),
         ("case-bundle-leak-02", "Server secret imported into client bundle", "bundle_leak", "web/client/config_loader.ts", 18, 26, "P0", "Client entry point imports server-only signing configuration helper"),
@@ -277,8 +279,13 @@ def default_seeded_benchmark_cases() -> tuple[BenchmarkCase, ...]:
         ("case-snapshot-race-05", "Non-atomic snapshot swap race", "snapshot_race", "src/storage/snapshot_store.py", 63, 79, "P1", "Concurrent reader observes partially truncated snapshot during rotation"),
         ("case-rate-limit-06", "Retry loop starves rate-limit budget", "rate_limit_starvation", "src/scheduler/retry_queue.py", 88, 104, "P2", "Immediate retry without backoff exhausts shared upstream quota"),
     )
-    defective = tuple(BenchmarkCase(cid, title, (DefectGroundTruth(cid, dcls, path, s, e, sev, msg),), False) for cid, title, dcls, path, s, e, sev, msg in specs)
-    return defective + (BenchmarkCase("case-clean-control-07", "Clean bounded cache refactor", (), True), BenchmarkCase("case-clean-control-08", "Clean strict schema validation update", (), True))
+    original_defective = tuple(BenchmarkCase(cid, title, (DefectGroundTruth(cid, dcls, path, s, e, sev, msg),), False) for cid, title, dcls, path, s, e, sev, msg in specs)
+    original_controls = (BenchmarkCase("case-clean-control-07", "Clean bounded cache refactor", (), True), BenchmarkCase("case-clean-control-08", "Clean strict schema validation update", (), True))
+    expanded_defective = tuple(
+        BenchmarkCase(cid, title, (DefectGroundTruth(cid, dcls, path, s, e, sev, msg),), False)
+        for cid, title, dcls, path, s, e, sev, msg, _hs, _lines in P0P1_SEEDED_SPECS
+    )
+    return original_defective + original_controls + expanded_defective
 
 
 def _match_case(defects: tuple[DefectGroundTruth, ...], findings: tuple[ReviewerFinding, ...], tol: int) -> tuple[dict[int, int], list[int]]:

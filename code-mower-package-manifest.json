@@ -2314,6 +2314,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/seeded_corpus_p0p1.py",
+      "target": "src/code_mower/seeded_corpus_p0p1.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/self_update.py",
       "target": "src/code_mower/self_update.py"
     },

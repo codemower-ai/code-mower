@@ -2,10 +2,50 @@
 from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
-import json, math, os, sys, tempfile, unittest  # noqa: E401
+import json, math, os, re, sys, tempfile, unittest  # noqa: E401
 from pathlib import Path
 from unittest import mock
 from code_mower import calibration_benchmark as cb, calibration_suite as cs, cli, preflight, replay
+from code_mower.seeded_corpus_p0p1 import P0P1_SEEDED_DIFFS, format_unified_diff
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+def _parse_added_diff_lines(diff_text: str) -> dict[str, set[int]]:
+    added: dict[str, set[int]] = {}
+    cur_file: str | None = None
+    lines = diff_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        ln = lines[idx]
+        if ln.startswith("+++ b/"):
+            cur_file = ln[6:]
+            added.setdefault(cur_file, set())
+            idx += 1
+            continue
+        m = _HUNK_RE.match(ln)
+        if m and cur_file is not None:
+            exp_old = int(m.group(2)) if m.group(2) is not None else 1
+            exp_new = int(m.group(4)) if m.group(4) is not None else 1
+            new_ln, seen_old, seen_new = int(m.group(3)), 0, 0
+            idx += 1
+            while idx < len(lines) and (seen_old < exp_old or seen_new < exp_new):
+                h = lines[idx]
+                if h.startswith("+"):
+                    added[cur_file].add(new_ln)
+                    new_ln += 1
+                    seen_new += 1
+                elif h.startswith("-"):
+                    seen_old += 1
+                elif h.startswith(" "):
+                    new_ln += 1
+                    seen_old += 1
+                    seen_new += 1
+                else:
+                    raise AssertionError(f"unexpected hunk line {h!r} in {cur_file}")
+                idx += 1
+            if (seen_old, seen_new) != (exp_old, exp_new):
+                raise AssertionError(f"hunk line count mismatch for {cur_file}: got {(seen_old, seen_new)}, expected {(exp_old, exp_new)}")
+            continue
+        idx += 1
+    return added
 def _run_replay(argv: list[str], *, runner=None) -> tuple[int, str, str]:
     out, err = StringIO(), StringIO()
     with redirect_stdout(out), redirect_stderr(err):
@@ -15,14 +55,32 @@ class CalibrationSuiteTests(unittest.TestCase):
     def test_seeded_suite_catalog_and_spoiler_free_diffs(self) -> None:
         cases = cs.default_seeded_suite_cases()
         cat = cs.build_suite_catalog(cases)
-        self.assertEqual((cat["schema"], cat["cases_total"], cat["defective_cases_total"], cat["clean_control_cases_total"], set(cat["defect_classes"]), all(c["has_seeded_diff"] for c in cat["cases"])), (cs.SUITE_CATALOG_SCHEMA, 8, 6, 2, set(cb.DEFECT_CLASSES), True))
+        self.assertEqual((cat["schema"], cat["cases_total"], cat["defective_cases_total"], cat["clean_control_cases_total"], set(cat["defect_classes"]), all(c["has_seeded_diff"] for c in cat["cases"])), (cs.SUITE_CATALOG_SCHEMA, 32, 30, 2, set(cb.DEFECT_CLASSES), True))
+        self.assertEqual(set(cs.SEEDED_CASE_DIFFS), {c.case_id for c in cases})
         self.assertTrue("cap < 1" in cs.SEEDED_CASE_DIFFS["case-clean-control-07"] and "read-only rootfs" in cs.SEEDED_CASE_DIFFS["case-readonly-container-03"])
-        spoilers = (*cb.DEFECT_CLASSES, "clean-control", "seeded-defect", "benchmark")
+        spoilers = (*cb.DEFECT_CLASSES, "clean-control", "seeded-defect", "benchmark", "bug:", "todo:", "vulnerable")
         for case in cases:
             diff = cs.SEEDED_CASE_DIFFS[case.case_id]
             self.assertFalse(any(tok in diff.lower() for tok in spoilers), case.case_id)
             valid = preflight.antigravity_cli_audit_pr._reviewed_diff_valid_lines(diff)
             self.assertTrue(all(d.line_start in valid.get(d.file_path, ()) for d in case.defects))
+
+    def test_seeded_case_diffs_align_ground_truth_to_exact_added_lines(self) -> None:
+        cases = cs.default_seeded_suite_cases()
+        for case in cases:
+            diff = cs.SEEDED_CASE_DIFFS[case.case_id]
+            added = _parse_added_diff_lines(diff)
+            valid = preflight.antigravity_cli_audit_pr._reviewed_diff_valid_lines(diff)
+            self.assertTrue(added, case.case_id)
+            for defect in case.defects:
+                self.assertIn(defect.file_path, added, case.case_id)
+                self.assertIn(defect.line_start, added[defect.file_path], case.case_id)
+                if case.case_id in P0P1_SEEDED_DIFFS:
+                    for line_no in range(defect.line_start, defect.line_end + 1):
+                        self.assertIn(line_no, added[defect.file_path], f"{case.case_id}:{line_no}")
+                        self.assertIn(line_no, valid.get(defect.file_path, ()), f"{case.case_id}:{line_no}")
+        self.assertRaises(ValueError, format_unified_diff, "app/a.py", 1, 1, ())
+        self.assertRaises(ValueError, format_unified_diff, "app/a.py", 1, 1, ("no-prefix",))
     def test_4_bucket_cost_attribution_and_unit_consistency(self) -> None:
         empty = cs.summarize_cost_attribution((), expected_records=4)
         self.assertEqual((empty["unit"], empty["records_total"], empty["builder_usd"], empty["reviewer_usd"], empty["ci_infra_usd"], empty["measured_total_usd"], empty["unmeasured_count"], empty["coverage_ratio"]), ("per_run", 4, None, None, None, None, 12, 0.0))
@@ -103,7 +161,7 @@ class CalibrationSuiteTests(unittest.TestCase):
         out_top = StringIO()
         with redirect_stdout(out_top):
             rc_top = cli.main(["replay", "--benchmark", "--list", "--markdown"])
-        self.assertEqual((rc_cat, err_cat, json.loads(out_cat)["schema"], json.loads(out_cat)["cases_total"], rc_top, "case-deadlock-01" in out_top.getvalue()), (0, "", cs.SUITE_CATALOG_SCHEMA, 8, 0, True))
+        self.assertEqual((rc_cat, err_cat, json.loads(out_cat)["schema"], json.loads(out_cat)["cases_total"], rc_top, "case-deadlock-01" in out_top.getvalue()), (0, "", cs.SUITE_CATALOG_SCHEMA, 32, 0, True))
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             res_p, base_p, custom_p, bad_base_p, stub = t / "res.json", t / "base.json", t / "custom.json", t / "bad_base.json", t / "stub.py"
@@ -137,10 +195,10 @@ class CalibrationSuiteTests(unittest.TestCase):
         rc_live, out_live, _ = _run_replay(["--benchmark", "--live", "--lanes", "claude,codex", "--model", "claude=claude-v1,codex=gpt-5.4", "--harness-version", "1.15.0", "--json"], runner=fake_runner)
         live = json.loads(out_live)
         live_dv = {d["vendor_id"]: d for d in live["drift"]["vendors"]}
-        self.assertEqual((rc_live, len(seen), live["vendors"][0]["true_positives"], live["vendors"][0]["false_positives"], live["vendors"][1]["true_positives"], live["execution"]["errored"], live["cost_attribution"]["records_total"], live_dv["claude"]["model"], live_dv["codex"]["status"], "incomplete_execution" in live_dv["codex"]["reasons"]), (0, 16, 1, 1, 0, 2, 16, "claude-v1", "drift_detected", True))
+        self.assertEqual((rc_live, len(seen), live["vendors"][0]["true_positives"], live["vendors"][0]["false_positives"], live["vendors"][1]["true_positives"], live["execution"]["errored"], live["cost_attribution"]["records_total"], live_dv["claude"]["model"], live_dv["codex"]["status"], "incomplete_execution" in live_dv["codex"]["reasons"]), (0, 64, 1, 1, 0, 2, 64, "claude-v1", "drift_detected", True))
         self.assertTrue(all("case-deadlock-01" not in p and "bundle_leak" not in p for p in seen) and math.isfinite(live["vendors"][0]["recall"]))
         rc_fail, out_fail, _ = _run_replay(["--benchmark", "--live", "--lanes", "claude", "--json"], runner=lambda _r: (_ for _ in ()).throw(RuntimeError("offline")))
-        self.assertEqual((rc_fail, json.loads(out_fail)["vendors"], json.loads(out_fail)["execution"]["errored"]), (replay.EXIT_FAILED, [], 8))
+        self.assertEqual((rc_fail, json.loads(out_fail)["vendors"], json.loads(out_fail)["execution"]["errored"]), (replay.EXIT_FAILED, [], 32))
         for bad in (["--benchmark", "--json", "--markdown"], ["--benchmark", "--list", "--live", "--json"], ["--results-file", "x.json", "--json"], ["--markdown", "--json"], ["--benchmark", "--model", "claude=m1", "--json"], ["--benchmark", "--live", "--lanes", "claude", "--model", "codex=m1", "--json"], ["--benchmark", "--live", "--lanes", "claude", "--model", "claude=--bad", "--json"]):
             rc_b, out_b, _ = _run_replay(bad)
             self.assertEqual((rc_b, json.loads(out_b)["error_code"]), (replay.EXIT_ERROR, "INVALID_ARGS"))

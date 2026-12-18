@@ -6,6 +6,7 @@ import hashlib, json, math, re, tempfile  # noqa: E401
 from pathlib import Path
 from typing import Any
 from . import calibration_benchmark as cb, preflight, prompts as review_prompts
+from .seeded_corpus_p0p1 import P0P1_SEEDED_DIFFS
 SCORECARD_SCHEMA, SUITE_CATALOG_SCHEMA, DEFAULT_SUITE_ID, DEFAULT_REPO_LABEL = "code_mower.calibrationScorecard.v1", "code_mower.calibrationSuite.v1", "seeded-v1", "seeded-benchmark"
 DEFAULT_RECALL_DROP_THRESHOLD, DEFAULT_FPR_SPIKE_THRESHOLD, DEFAULT_MAX_CLEAN_CONTROL_FPR, MAX_INPUT_BYTES, _MAX_META_CHARS = 0.10, 0.10, 0.25, 4 * 1024 * 1024, 80
 _COST_KEYS, _COST_UNITS = ("builder_usd", "reviewer_usd", "ci_infra_usd"), frozenset({"per_run", "per_case"})
@@ -26,7 +27,7 @@ SEEDED_CASE_DIFFS: Mapping[str, str] = {
         ("case-clean-control-07", "src/cache/bounded_lru.py", 12, ("def put(items, cap: int, k: str, v: str) -> None:", "    if isinstance(cap, bool) or type(cap) is not int or cap < 1:", '        raise ValueError("cap must be >= 1")', "    items[k] = v; items.move_to_end(k)", "    while len(items) > cap: items.popitem(last=False)")),
         ("case-clean-control-08", "src/schema/strict_validator.py", 20, ("def parse_positive_int(raw: object) -> int:", "    if isinstance(raw, bool) or type(raw) is not int or raw <= 0:", '        raise ValueError("expected positive integer")', "    return raw")),
     )
-}
+} | dict(P0P1_SEEDED_DIFFS)
 def _opt_float(val: Any, name: str, *, max_val: float | None = None) -> float | None:
     if val is None:
         return None
