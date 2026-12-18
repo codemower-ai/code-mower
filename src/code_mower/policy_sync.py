@@ -14,7 +14,7 @@ RAILWAY_ENV_VAR = "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON"
 MAX_POLICIES_JSON_BYTES = 2 * 1024 * 1024
 _REPO_SLUG_RE = re.compile(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _RAILWAY_SERVICE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-_GIT_REMOTE_RE = re.compile(r"\A(?:https?://(?:[^/@\s]+@)?[^/\s]+/|ssh://(?:[^/@\s]+@)?[^/\s]+/|git@[^:\s]+:)(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?\Z")
+_GIT_REMOTE_RE = re.compile(r"\A(?:https?://(?:[^/@\s]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?\Z")
 _MISSING = object()
 
 
@@ -230,6 +230,11 @@ def sync_cloud_policy(
     if apply and output_path is not None and output_path.exists() and existing_json_path is None:
         raise PolicySyncError(f"--apply will not overwrite existing output file {output_path} without --existing-json; pass --existing-json {output_path} to merge safely")
     resolved_policy, projection = load_validated_projection(policy_path, repo_root=repo_root)
+    policy_real = resolved_policy.resolve()
+    if output_path is not None and (output_path.resolve() == policy_real or (output_path.exists() and os.path.samefile(output_path, resolved_policy))):
+        raise PolicySyncError(f"output path must not overwrite source policy file: {output_path}")
+    if existing_json_path is not None and (existing_json_path.resolve() == policy_real or (existing_json_path.exists() and os.path.samefile(existing_json_path, resolved_policy))):
+        raise PolicySyncError(f"existing JSON path must not match source policy file: {existing_json_path}")
     existing = load_existing_policies(existing_json_path) if existing_json_path is not None else {}
     merged = dict(sorted({**existing, repo_slug: projection}.items()))
     change, changed_keys, unified = _compute_diff(repo_slug, existing.get(repo_slug, _MISSING), projection)

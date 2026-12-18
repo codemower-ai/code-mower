@@ -89,7 +89,8 @@ class PolicySpec:
             "lanes": list(self.lanes), "gate_publisher": self.gate_publisher,
             "protected_paths": list(self.protected_paths),
             "budgets": {
-                "max_diff_bytes": self.max_diff_bytes, "max_pr_lines": self.max_pr_lines,
+                "max_diff_bytes": self.max_diff_bytes,
+                **({"max_pr_lines": self.max_pr_lines} if self.max_pr_lines_explicit else {}),
                 **({"max_budget_usd": self.max_budget_usd} if self.max_budget_usd else {}),
             },
             "auto_approve": self.auto_approve.to_dict(),

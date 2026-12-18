@@ -292,8 +292,10 @@ auto_approve:
         self.assertIsNotNone(parsed.pr_ops_config)
         # Unconfigured budgets.max_pr_lines must not introduce an implicit PR size limit.
         no_limit_yml = "version: 2\npreset: team\n"
-        no_limit_proj = policy_spec.export_cloud_gate_projection(policy_spec.load_policy_spec_text(no_limit_yml))
+        no_limit_spec = policy_spec.load_policy_spec_text(no_limit_yml)
+        no_limit_proj = policy_spec.export_cloud_gate_projection(no_limit_spec)
         self.assertNotIn("max_pr_lines", no_limit_proj)
+        self.assertNotIn("max_pr_lines", policy_spec.export_cloud_gate_projection(policy_spec.parse_policy_spec(no_limit_spec.to_dict())))
         self.assertEqual(policy_parity.parse_repo_policy_projection(no_limit_proj), policy_parity.parse_repo_policy_text(no_limit_yml))
 
         # active_pr_ops detects builder from commit trailer and label, and excludes author's own lane.

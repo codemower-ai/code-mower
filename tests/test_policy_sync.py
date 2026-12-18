@@ -24,7 +24,7 @@ class PolicySyncCloudTests(unittest.TestCase):
             self.assertRaises(policy_sync.PolicySyncError, policy_sync.validate_repo_slug, bad)
         for url, want in (("https://github.com/Acme/Widget.git\n", "acme/widget"), ("https://token@github.com/Acme/My.Repo", "acme/my.repo"), ("git@github.com:Acme/Widget.git", "acme/widget"), ("ssh://git@github.com/Acme/Widget.git", "acme/widget")):
             self.assertEqual(policy_sync.infer_repo_slug(git_runner=mock.Mock(return_value=subprocess.CompletedProcess(["git"], 0, url, ""))), want)
-        for proc in (subprocess.CompletedProcess(["git"], 1, "", "no origin"), subprocess.CompletedProcess(["git"], 0, "file:///tmp/repo\n", "")):
+        for proc in (subprocess.CompletedProcess(["git"], 1, "", "no origin"), subprocess.CompletedProcess(["git"], 0, "file:///tmp/repo\n", ""), subprocess.CompletedProcess(["git"], 0, "https://gitlab.com/acme/widget.git\n", ""), subprocess.CompletedProcess(["git"], 0, "git@bitbucket.org:acme/widget.git\n", "")):
             self.assertRaises(policy_sync.PolicySyncError, policy_sync.infer_repo_slug, git_runner=mock.Mock(return_value=proc))
 
     def test_dry_run_v2_solo_minimal_and_flow_v1_autodiscovery_merge_and_diff(self) -> None:
@@ -68,6 +68,8 @@ class PolicySyncCloudTests(unittest.TestCase):
                 (["--repo", "acme/widget", "--policy", str(p2), "--existing-json", str(existing), "--output", str(out_file), "--railway-service", "cloud-gate", "--apply"], "requires exactly one target"),
                 (["--repo", "acme/widget", "--policy", str(p2), "--railway-service", "cloud-gate", "--apply"], "requires --existing-json"),
                 (["--repo", "acme/widget", "--policy", str(p2), "--output", str(existing), "--apply"], "will not overwrite existing output file"),
+                (["--repo", "acme/widget", "--policy", str(p2), "--existing-json", str(existing), "--output", str(p2), "--apply"], "must not overwrite source policy file"),
+                (["--repo", "acme/widget", "--policy", str(p2), "--existing-json", str(p2), "--dry-run"], "must not match source policy file"),
             ):
                 rc_bad, _, err_bad = _run_sync(argv)
                 self.assertEqual((rc_bad, expected_msg in err_bad), (1, True))
