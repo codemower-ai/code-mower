@@ -680,7 +680,7 @@ def build_help_text(show_all: bool = False) -> str:
         [
             "",
             "Common first run:",
-            "  code-mower replay --last 5",
+            "  code-mower replay --last 5  # optional; sends local commit diffs to configured reviewer CLIs",
             "  code-mower init --apply",
             "  code-mower smoke",
             "  code-mower doctor --adoption --repo OWNER/REPO",

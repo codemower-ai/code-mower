@@ -306,12 +306,24 @@ class OnboardingCliTests(unittest.TestCase):
     def test_help_text_leads_with_cold_adopter_flow(self):
         with redirect_stdout(io.StringIO()) as top_help:
             self.assertEqual(cli.main(["--help"]), 0)
-        for snippet in ("code-mower replay --last 5", "code-mower init --apply", "code-mower smoke", "--legacy-v1"):
+        for snippet in (
+            "code-mower replay --last 5",
+            "sends local commit diffs to configured reviewer CLIs",
+            "code-mower init --apply",
+            "code-mower smoke",
+            "--legacy-v1",
+        ):
             self.assertIn(snippet, top_help.getvalue())
 
         with redirect_stdout(io.StringIO()) as init_help, self.assertRaises(SystemExit) as raised:
             cli.main(["init", "--help"])
         self.assertEqual(raised.exception.code, 0)
         normalized_init_help = " ".join(init_help.getvalue().split())
-        for snippet in ("--legacy-v1", "code-mower replay --last 5", "code-mower init --apply", "code-mower smoke"):
+        for snippet in (
+            "--legacy-v1",
+            "code-mower replay --last 5",
+            "sends local commit diffs to configured reviewer CLIs",
+            "code-mower init --apply",
+            "code-mower smoke",
+        ):
             self.assertIn(snippet, normalized_init_help)

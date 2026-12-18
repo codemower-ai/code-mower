@@ -125,6 +125,7 @@ class OnboardingTests(unittest.TestCase):
                 (
                     "Install the Code Mower GitHub App on this repository",
                     "Commit .code-mower/policy.yml",
+                    "Run code-mower doctor --packaged-starter --fix-branch-protection",
                     "Run code-mower smoke",
                     "Optional: run code-mower replay --last 5 (sends recent commit diffs to configured reviewer CLIs)",
                 ),

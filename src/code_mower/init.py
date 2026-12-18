@@ -4628,7 +4628,8 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__,
         epilog=(
             "Cold-adopter quickstart (<5 min): "
-            "code-mower replay --last 5 -> code-mower init --apply -> code-mower smoke. "
+            "code-mower replay --last 5 (optional; sends local commit diffs to configured reviewer CLIs) "
+            "-> code-mower init --apply -> code-mower smoke. "
             "Pass --legacy-v1 for legacy v1 multi-workflow scaffolding."
         ),
     )
