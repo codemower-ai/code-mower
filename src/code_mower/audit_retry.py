@@ -26,7 +26,7 @@ _BUDGET_RE = re.compile(r"budget_exhausted|max_budget_usd|exceeded\s+budget|budg
 _STALE_HEAD_RE = re.compile(r"head[\s_-]+changed|stale[\s_-]+head|head\s+does\s+not\s+match|force-push|fetchedheadmismatch", re.IGNORECASE)
 _CLI_USAGE_RE = re.compile(r"(?:^|\n)\s*usage:|(?:unrecognized|unknown|invalid)\s+(?:arguments?|options?|flags?)|missing\s+(?:required\s+)?(?:arguments?|options?|flags?)", re.IGNORECASE)
 _HTTP_PREFIX = r"\b(?:http(?:/[\d.]+)?(?:\s+(?:status(?:\s+code)?|error))?|http[_\s]+status|api[_\s]+error(?:[_\s]+status)?)\s*[:=#]?\s*"
-_AUTH_RE = re.compile(rf"{_HTTP_PREFIX}(?:401|403)(?![.\w])|\b401\s+unauthorized|\b403\s+forbidden|unauthorized|unauthenticated|permission[_\s]+denied|invalid[_\s]+api[_\s]+key|authentication|login\s+required|not\s+logged\s+in|token\s+expired|expired\s+token|bad\s+credentials|invalid\s+credentials|forbidden", re.IGNORECASE)
+_AUTH_RE = re.compile(rf"{_HTTP_PREFIX}(?:401|403)(?![.\w])|\b401\s+unauthorized|\b403\s+forbidden|unauthorized|unauthenticated|permission[_\s]+(?:denied|error)|invalid[_\s]+api[_\s]+key|authentication|login\s+required|not\s+logged\s+in|token\s+expired|expired\s+token|bad\s+credentials|invalid\s+credentials|forbidden", re.IGNORECASE)
 _TRANSIENT_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(rf"{_HTTP_PREFIX}408(?![.\w])|\b408\s+request\s+timeout|request\s+timeout", re.IGNORECASE), "http_408"),
     (re.compile(rf"{_HTTP_PREFIX}500(?![.\w])", re.IGNORECASE), "http_500"),

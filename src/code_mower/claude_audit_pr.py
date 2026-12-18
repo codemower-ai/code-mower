@@ -1497,11 +1497,13 @@ def _is_retryable_claude_outcome(outcome: Tuple[ClaudeVerdict, str, str, Optiona
     if verdict.verdict != "UNKNOWN":
         return False, "terminal_verdict"
     payloads = [q for p in iter_json_objects(stdout, stderr) for q in ((p, p["error"]) if isinstance(p.get("error"), dict) else (p,))]
-    if (exc is None and _claude_cli_budget_exhausted(stdout, stderr)) or any(tok in str(p.get(f) or "").lower() for p in payloads for f in ("result", "terminal_reason", "subtype", "error", "message") for tok in ("budget_exhausted", "error_max_budget_usd")):
+    if _claude_cli_budget_exhausted(stdout, stderr) or any(tok in str(p.get(f) or "").lower() for p in payloads for f in ("type", "result", "terminal_reason", "subtype", "error", "message") for tok in ("budget_exhausted", "error_max_budget_usd")):
         return False, "budget_exhausted"
     codes = [int(s) for p in payloads for k in ("api_error_status", "http_status", "status_code") if (v := p.get(k)) is not None and not isinstance(v, bool) and (s := str(v).strip()).isascii() and s.isdigit() and 100 <= int(s) <= 599]
     status_code = next((c for c in codes if not is_transient_infra_failure(http_status=c)[0]), codes[0] if codes else None)
-    summary = "\n".join(str(p[k]) for p in payloads for k in ("result", "terminal_reason", "subtype", "error", "message") if p.get(k) is not None and not isinstance(p.get(k), dict))
+    summary = "\n".join(str(p[k]) for p in payloads for k in ("type", "result", "terminal_reason", "subtype", "error", "message") if p.get(k) is not None and not isinstance(p.get(k), dict))
+    if exc is not None and stdout:
+        summary = f"{summary}\n{stdout}" if summary else stdout
     return is_transient_infra_failure(exc=exc, returncode=returncode, stderr=stderr, summary=summary, http_status=status_code)
 
 

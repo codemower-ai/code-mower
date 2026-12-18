@@ -825,7 +825,7 @@ def _extract_antigravity_error_envelope(*streams: str) -> tuple[str, int | None]
     codes = [int(s) for p in payloads for k in ("http_status", "status_code", "code", "status") if (v := p.get(k)) is not None and not isinstance(v, bool) and (s := str(v).strip()).isascii() and s.isdigit() and 100 <= int(s) <= 599]
     http_status = next((c for c in codes if not is_transient_infra_failure(http_status=c)[0]), codes[0] if codes else None)
     parts = [p[k].strip() for p in payloads for k in ("code", "status") if isinstance(p.get(k), str) and p[k].strip() and not p[k].strip().isdigit()]
-    parts.extend(str(p[k]) for p in payloads for k in ("error", "message", "detail", "result", "subtype", "terminal_reason") if p.get(k) is not None and not isinstance(p.get(k), Mapping))
+    parts.extend(str(p[k]) for p in payloads for k in ("type", "error", "message", "detail", "result", "subtype", "terminal_reason") if p.get(k) is not None and not isinstance(p.get(k), Mapping))
     return "\n".join(parts), http_status
 
 
@@ -986,6 +986,7 @@ def run_antigravity_cli_audit(
         out_text = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else str(raw_out or "")
         err_text = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
         summary, http_status = _extract_antigravity_error_envelope(out_text, err_text)
+        summary = "\n".join(p for p in (summary, out_text) if p)
         return is_transient_infra_failure(exc=exc, stderr=err_text, summary=summary, http_status=http_status)
 
     payload, retry_meta = run_with_infra_retry(
