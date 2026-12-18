@@ -138,7 +138,7 @@ class AuditRetryTests(unittest.TestCase):
                 for non_retry_effect in (
                     SimpleNamespace(returncode=1, stdout=json.dumps({"is_error": True, "terminal_reason": "budget_exhausted"}), stderr=""),
                     SimpleNamespace(returncode=1, stdout=json.dumps({"is_error": True, "api_error_status": 401, "result": "Request failed"}), stderr=""),
-                    subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "api_error_status": 401, "result": "Request failed"}) + "\n" + json.dumps({"type": "heartbeat"})),
+                    subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "status_code": 0, "api_error_status": 401, "result": "Request failed"}) + "\n" + json.dumps({"type": "heartbeat"})),
                     subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "result": "Request failed · 401 unauthorized"})),
                     subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "subtype": "error_max_budget_usd"})),
                 ):
@@ -204,7 +204,11 @@ class AuditRetryTests(unittest.TestCase):
                 with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", return_value=p_non_retry) as run_mock:
                     res = antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True)
                     self.assertEqual((run_mock.call_count, sleep_mock.call_count, res["diagnostics"]["infra_retry_attempted"]), (1, 0, False))  # type: ignore[index]
-            for non_retry_exc in (antigravity_cli_audit_pr.AntigravityCliHeadChangedError("head moved"), urllib.error.URLError("head recheck failed")):
+            for non_retry_exc in (
+                antigravity_cli_audit_pr.AntigravityCliHeadChangedError("head moved"),
+                urllib.error.URLError("head recheck failed"),
+                subprocess.TimeoutExpired(["agy"], 60, output=b'{"status":"ERROR","code":"UNAUTHENTICATED","http_status":401}'),
+            ):
                 with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=non_retry_exc) as run_mock:
                     with self.assertRaises(type(non_retry_exc)):
                         antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True)
