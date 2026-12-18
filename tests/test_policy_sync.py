@@ -96,9 +96,10 @@ class PolicySyncCloudTests(unittest.TestCase):
                     policy_sync.sync_cloud_policy(repo="acme/widget", policy_path=p2, existing_json_path=existing, railway_service="cloud-gate", apply=True, railway_runner=runner)
                 self.assertTrue(all(s not in str(ctx.exception) for s in ("supersecret", "leak", "z-org/keep", "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON")))
             with mock.patch.object(policy_sync, "MAX_POLICIES_JSON_BYTES", 200):
-                self.assertRaises(policy_sync.PolicySyncError, policy_sync.sync_cloud_policy, repo="acme/widget", policy_path=p2, output_path=root / "too-big.json", apply=True)
-                self.assertRaises(policy_sync.PolicySyncError, policy_sync.apply_railway_variable, "cloud-gate", written, runner=mock.Mock())
-                self.assertFalse((root / "too-big.json").exists())
+                railway_mock = mock.Mock(return_value=subprocess.CompletedProcess(["railway"], 0, "ok\n", ""))
+                self.assertRaisesRegex(policy_sync.PolicySyncError, "exceeds maximum size", policy_sync.sync_cloud_policy, repo="acme/widget", policy_path=p2, output_path=root / "too-big.json", apply=True)
+                self.assertRaisesRegex(policy_sync.PolicySyncError, "exceeds maximum size", policy_sync.apply_railway_variable, "cloud-gate", written, runner=railway_mock)
+                self.assertEqual(((root / "too-big.json").exists(), railway_mock.called), (False, False))
 
     def test_fail_closed_symlinks_fifo_invalid_existing_legacy_and_cli_help(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
