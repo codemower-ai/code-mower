@@ -814,18 +814,21 @@ def verify_antigravity_cli_contract(
 
 
 def _extract_antigravity_error_envelope(*streams: str) -> tuple[str, int | None]:
-    payloads: list[Mapping[str, Any]] = []
+    decoder, payloads = json.JSONDecoder(), []
     for text in streams:
-        for raw in (text.strip(), *(ln.strip() for ln in reversed(text.splitlines()))):
-            if raw.startswith("{"):
-                try:
-                    loaded = json.loads(raw)
-                except ValueError:
-                    continue
-                if isinstance(loaded, Mapping) and (bool(loaded.get("is_error")) or str(loaded.get("status") or "").strip().upper() != "SUCCESS"):
-                    payloads.append(loaded)
-                    if isinstance(nested := loaded.get("error"), Mapping):
-                        payloads.append(nested)
+        pos, probes = 0, 0
+        while probes < 256 and (pos := text.find("{", pos)) != -1:
+            probes += 1
+            try:
+                loaded, end = decoder.raw_decode(text, pos)
+            except ValueError:
+                pos += 1
+                continue
+            pos = end
+            if isinstance(loaded, Mapping) and (bool(loaded.get("is_error")) or str(loaded.get("status") or "").strip().upper() != "SUCCESS"):
+                payloads.append(loaded)
+                if isinstance(nested := loaded.get("error"), Mapping):
+                    payloads.append(nested)
     if not payloads:
         return "", None
     codes = [int(s) for p in payloads for k in ("http_status", "status_code", "code", "status") if (v := p.get(k)) is not None and not isinstance(v, bool) and (s := str(v).strip()).isascii() and s.isdigit() and 100 <= int(s) <= 599]

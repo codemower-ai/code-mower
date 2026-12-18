@@ -207,7 +207,7 @@ class AuditRetryTests(unittest.TestCase):
             for non_retry_exc in (
                 antigravity_cli_audit_pr.AntigravityCliHeadChangedError("head moved"),
                 urllib.error.URLError("head recheck failed"),
-                subprocess.TimeoutExpired(["agy"], 60, output=b'{\n  "error": {"code": 401, "status": "UNAUTHENTICATED"}\n}', stderr=b"warning: trailing stderr"),
+                subprocess.TimeoutExpired(["agy"], 60, output=b'preamble log {not json}\n{\n  "error": {"code": 401, "status": "UNAUTHENTICATED"}\n}\ntrailing log', stderr=b"warning: trailing stderr"),
                 subprocess.TimeoutExpired(["agy"], 60, output=b'{"status":"ERROR","message":"budget_exhausted"}\n{"status":"RUNNING"}'),
             ):
                 with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=non_retry_exc) as run_mock:
