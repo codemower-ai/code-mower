@@ -1496,13 +1496,15 @@ def _is_retryable_claude_outcome(outcome: Tuple[ClaudeVerdict, str, str, Optiona
     verdict, stdout, stderr, returncode, exc = outcome
     if verdict.verdict != "UNKNOWN":
         return False, "terminal_verdict"
-    if exc is not None:
-        return is_transient_infra_failure(exc=exc, stderr=stderr)
-    if _claude_cli_budget_exhausted(stdout, stderr):
-        return False, "budget_exhausted"
     payload = _claude_status_payload(stdout, stderr)
-    summary = " ".join(p for p in (_claude_cli_failure_reason(stdout, stderr), _claude_payload_text(payload, "terminal_reason", 160)) if p)
-    return is_transient_infra_failure(returncode=returncode, stderr=stderr, summary=summary, http_status=payload.get("api_error_status"))
+    if (exc is None and _claude_cli_budget_exhausted(stdout, stderr)) or any(
+        tok in str(payload.get(field) or "").lower()
+        for field in ("result", "terminal_reason", "subtype")
+        for tok in ("budget_exhausted", "error_max_budget_usd")
+    ):
+        return False, "budget_exhausted"
+    summary = "\n".join(p for p in (_claude_cli_failure_reason(stdout, stderr), _claude_payload_text(payload, "terminal_reason", 160), _claude_payload_text(payload, "subtype", 80)) if p)
+    return is_transient_infra_failure(exc=exc, returncode=returncode, stderr=stderr, summary=summary, http_status=payload.get("api_error_status"))
 
 
 def _run_claude_audit_once(

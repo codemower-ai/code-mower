@@ -111,7 +111,6 @@ class AuditRetryTests(unittest.TestCase):
 
         res, meta = audit_retry.run_with_infra_retry(flaky, max_retries=1, backoff_seconds=2.5, sleep_fn=sleeps.append)
         self.assertEqual((res, sleeps, meta), ("ok", [2.5], {"attempts": 2, "infra_retry_attempted": True, "infra_retry_reason": "http_503"}))
-
         calls, sleeps = 0, []
 
         def always_timeout() -> str:
@@ -119,26 +118,17 @@ class AuditRetryTests(unittest.TestCase):
             calls += 1
             raise subprocess.TimeoutExpired(["cli"], 30)
 
-        with self.assertRaises(subprocess.TimeoutExpired):
-            audit_retry.run_with_infra_retry(always_timeout, max_retries=0, sleep_fn=sleeps.append)
-        self.assertEqual((calls, sleeps), (1, []))
-        calls = 0
-        with self.assertRaises(subprocess.TimeoutExpired):
-            audit_retry.run_with_infra_retry(always_timeout, max_retries=1, backoff_seconds=1.0, sleep_fn=sleeps.append)
-        self.assertEqual((calls, sleeps), (2, [1.0]))
-
+        for retries, backoff, exp_calls, exp_sleeps in ((0, 5.0, 1, []), (1, 1.0, 2, [1.0])):
+            calls, sleeps = 0, []
+            with self.assertRaises(subprocess.TimeoutExpired):
+                audit_retry.run_with_infra_retry(always_timeout, max_retries=retries, backoff_seconds=backoff, sleep_fn=sleeps.append)
+            self.assertEqual((calls, sleeps), (exp_calls, exp_sleeps))
         outcomes = iter(["transient", "done"])
-        res, meta = audit_retry.run_with_infra_retry(
-            lambda: next(outcomes), max_retries=1, backoff_seconds=0.0,
-            is_retryable_result=lambda v: (v == "transient", "raw secret stderr with spaces!"),
-        )
+        res, meta = audit_retry.run_with_infra_retry(lambda: next(outcomes), max_retries=1, backoff_seconds=0.0, is_retryable_result=lambda v: (v == "transient", "raw secret stderr with spaces!"))
         self.assertEqual((res, meta), ("done", {"attempts": 2, "infra_retry_attempted": True, "infra_retry_reason": "transient_infra_failure"}))
-        for bad_retries in (-1, True):
+        for bad_kw in ({"max_retries": -1}, {"max_retries": True}, {"backoff_seconds": -0.1}, {"backoff_seconds": float("nan")}, {"backoff_seconds": float("inf")}, {"backoff_seconds": True}):
             with self.assertRaises(ValueError):
-                audit_retry.run_with_infra_retry(lambda: "ok", max_retries=bad_retries)  # type: ignore[arg-type]
-        for bad_backoff in (-0.1, float("nan"), float("inf"), True):
-            with self.assertRaises(ValueError):
-                audit_retry.run_with_infra_retry(lambda: "ok", backoff_seconds=bad_backoff)  # type: ignore[arg-type]
+                audit_retry.run_with_infra_retry(lambda: "ok", **bad_kw)  # type: ignore[arg-type]
         self.assertIn(("src/code_mower/audit_retry.py", "src/code_mower/audit_retry.py", "core"), package_manifest.PACKAGE_FILES)
 
     def test_claude_codex_and_antigravity_runner_wiring(self) -> None:
@@ -152,8 +142,13 @@ class AuditRetryTests(unittest.TestCase):
                         parsed, _, _ = claude_audit_pr.run_claude_audit(claude_cfg, "prompt")
                         self.assertEqual((parsed.verdict, run_mock.call_count, sleep_mock.call_count), ("PASS", 2, 1))
                 sleep_mock.reset_mock()
-                for stdout_text in (json.dumps({"is_error": True, "terminal_reason": "budget_exhausted"}), json.dumps({"is_error": True, "api_error_status": 401, "result": "Request failed"})):
-                    with mock.patch.object(claude_audit_pr, "run_subprocess_with_progress", return_value=SimpleNamespace(returncode=1, stdout=stdout_text, stderr="")) as run_mock:
+                for non_retry_effect in (
+                    SimpleNamespace(returncode=1, stdout=json.dumps({"is_error": True, "terminal_reason": "budget_exhausted"}), stderr=""),
+                    SimpleNamespace(returncode=1, stdout=json.dumps({"is_error": True, "api_error_status": 401, "result": "Request failed"}), stderr=""),
+                    subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "api_error_status": 401, "result": "Request failed"})),
+                    subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "subtype": "error_max_budget_usd"})),
+                ):
+                    with mock.patch.object(claude_audit_pr, "run_subprocess_with_progress", side_effect=[non_retry_effect]) as run_mock:
                         parsed, _, _ = claude_audit_pr.run_claude_audit(claude_cfg, "prompt")
                         self.assertEqual((parsed.verdict, run_mock.call_count, sleep_mock.call_count), ("UNKNOWN", 1, 0))
 
@@ -192,11 +187,14 @@ class AuditRetryTests(unittest.TestCase):
                     res = antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True, expected_head_sha=req_sha)
                     self.assertEqual((run_mock.call_count, sleep_mock.call_count, res["diagnostics"]["infra_retry_attempts"], res["diagnostics"]["infra_retry_reason"]), (2, 1, 2, expected_reason))  # type: ignore[index]
                     self.assertEqual([c.kwargs["expected_head_sha"] for c in run_mock.call_args_list], ["abc123", "abc123"])
-            sleep_mock.reset_mock()
-            env_503 = dict(transient_payload, returncode=1, stderr="", response_text=json.dumps({"status": "ERROR", "http_status": 503, "message": "failed"}), diagnostics={})
-            with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=[env_503, dict(pass_payload, diagnostics={})]) as run_mock:
-                res = antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True)
-                self.assertEqual((run_mock.call_count, res["diagnostics"]["infra_retry_reason"]), (2, "http_503"))  # type: ignore[index]
+            for env_payload, exp_reason in (
+                (dict(transient_payload, returncode=1, stderr="", response_text=json.dumps({"status": "ERROR", "http_status": 503, "message": "failed"}), diagnostics={}), "http_503"),
+                (dict(transient_payload, returncode=1, stderr="", response_text=json.dumps({"status": "ERROR", "message": "timeout"}), diagnostics={}), "timeout"),
+            ):
+                sleep_mock.reset_mock()
+                with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=[env_payload, dict(pass_payload, diagnostics={})]) as run_mock:
+                    res = antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True)
+                    self.assertEqual((run_mock.call_count, res["diagnostics"]["infra_retry_reason"]), (2, exp_reason))  # type: ignore[index]
             sleep_mock.reset_mock()
             local_transient = dict(transient_payload, head_sha="local789", diagnostics={})
             with tempfile.TemporaryDirectory() as tmp_local, mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=[local_transient, dict(pass_payload, diagnostics={})]) as run_mock:

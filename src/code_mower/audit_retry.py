@@ -47,9 +47,9 @@ _TRANSIENT_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"econnreset|connection\s+reset", re.IGNORECASE), "connection_reset"),
     (
         re.compile(
-            r"etimedout|timed\s+out|deadline\s+exceeded"
+            r"etimedout|timed\s+out|deadline[\s_]+exceeded"
             r"|(?:read|connect|connection|operation|network|upstream|socket|tls\s+handshake)\s+timeout"
-            r"|timeout\s+(?:expired|after|reached|error|exceeded)|^\s*timeout\s*$",
+            r"|timeout\s+(?:expired|after|reached|error|exceeded)|(?:^|\n)\s*timeout\s*(?:\n|$)",
             re.IGNORECASE,
         ),
         "timeout",
