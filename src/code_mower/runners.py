@@ -51,7 +51,7 @@ _EXPIRES_AT_RE = re.compile(
 _UNICODE_LINE_SEPS = frozenset("\x85\u2028\u2029")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]")
 _REMOTE_REDACTED_MSG = "remote sync-env error (details redacted; inspect remote host)"
-_REMOTE_SECRET_TRIGGER_RE = re.compile(r"(?:=|://|\b(?:bearer|basic|token|authorization|password|passwd|secret|api[_-]?key|cookie|credential)\b|[A-Za-z0-9_+/-]{24,})", re.IGNORECASE)
+_REMOTE_SECRET_TRIGGER_RE = re.compile(r"(?:[=:@]|\b(?:bearer|basic|token|authorization|password|passwd|secret|api[_-]?key|cookie|credential)\b|[A-Za-z0-9_+/-]{24,})", re.IGNORECASE)
 DEFAULT_VENV_REL, LEGACY_VENV_REL = Path(".local/share/code-mower/audit-runner-venv"), Path(".local/share/code-mower/audit-venv")
 DEFAULT_ENABLED_VAR = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
 RUNNER_VENV_ENV_KEY, RUNNER_PYTHON_ENV_KEY = "CODE_MOWER_RUNNER_VENV", "CODE_MOWER_PYTHON"
