@@ -27,13 +27,20 @@ This source defines Code Mower `v2.0.0`, with package spec
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
-The published baseline for this upgrade is
-[v1.17.0](https://github.com/codemower-ai/code-mower/releases/tag/v1.17.0)
-(#1344, `d325c761`). [Epic #1332](https://github.com/codemower-ai/code-mower/issues/1332)
-records its rollout. [Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)
-tracks the v2.0.0 [release notes](v200-release-notes.md),
-[qualification contract](v200-qualification.md) and
-[publication runbook](v200-release-runbook.md).
+`v2.0.0` (`aaafa183`) is published on canonical PyPI and GitHub Releases,
+recorded on the
+[v2.0.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0),
+[PR #1380](https://github.com/codemower-ai/code-mower/pull/1380),
+[PR #1382](https://github.com/codemower-ai/code-mower/pull/1382), and closed
+[Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160) (building
+on [v1.17.0](https://github.com/codemower-ai/code-mower/releases/tag/v1.17.0),
+`d325c761`, closed [Epic #1332](https://github.com/codemower-ai/code-mower/issues/1332)).
+The immutable [v2.0.0 release notes](v200-release-notes.md),
+[qualification contract](v200-qualification.md), and
+[publication runbook](v200-release-runbook.md) define the `v2.0.0` acceptance
+contract (with observed publication and fleet rollout evidence recorded on the
+GitHub Release and closed Epic `#1160`). The next milestone is `v2.1.0`
+([Epic #1384](https://github.com/codemower-ai/code-mower/issues/1384)).
 
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
@@ -183,17 +190,25 @@ direction, and phased execution plan, see
 
 ### Active Epics
 
-1. **v2.0.0 release qualification and publication readiness ([#1160](https://github.com/codemower-ai/code-mower/issues/1160)).**
-   The 34 merges through #1379 and the release preparation in #1380 are on
-   `main`. Before tagging and publishing, qualify the retained artifacts from
-   the reviewed merge SHA, record the soak and independent install or upgrade
-   results, and obtain owner approval. Verify Actions usage and reviewer
-   readiness separately from package installation.
-2. **Post-v2.0.0 direction (v2.1.0).** Work toward zero-friction adoption
-   from App installation to the first passing PR. Retire legacy v1 workflows
-   only after verifying replacement reviewers, CI, and a single gate publisher.
-   Supervised Operator execution and additional ACP provider pilots remain
-   deferred pending qualification.
+1. **`v2.1.0` — Live Lever-3 Activation, Zero-Friction Defaults & v1 Retirement ([#1384](https://github.com/codemower-ai/code-mower/issues/1384)).**
+   - Activate the Hosted GitHub App `active_pr_ops` profile live and migrate
+     existing repositories via `code-mower upgrade --to-zero-workflow` after
+     verifying independent reviewers, CI, and a single gate publisher.
+   - Close cross-vendor reviewer-recall asymmetry by expanding the seeded-defect
+     benchmark corpus and calibrating Codex, Claude, and Antigravity against a
+     shared recall floor and clean-control false-positive bound before promoting
+     Antigravity to merge authority.
+   - Default bare `code-mower init` to `.code-mower/policy.yml` (keeping
+     legacy multi-workflow scaffolding behind `--legacy-v1`), add cloud policy
+     sync and standalone-pin/token-expiry fleet upgrades, and retire legacy v1
+     copied-workflow templates once migrations complete.
+2. **Deferred platform tracks.** Supervised Operator execution and additional
+   ACP provider pilots remain deferred pending qualification.
+
+Closed [Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)
+records the completed `v2.0.0` release (`aaafa183`), canonical PyPI and GitHub
+Release publication, fleet rollout verification, and `code-mower doctor --fleet`
+sign-off.
 
 ### Completed Historical Milestones (`v1.4.0`–`v1.5.0`)
 
