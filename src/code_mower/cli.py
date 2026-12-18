@@ -132,9 +132,6 @@ def _has_option(argv: list[str], option: str) -> bool:
     return any(arg.split("=", 1)[0] == option for arg in argv)
 
 
-STARTER_FALLBACK_INIT_OPTIONS = ("--interactive", "--with", "--builders", "--graphify")
-
-
 def _resolve_provider_templates_path(path_text: str) -> Path:
     return code_mower_package.resolve_provider_templates_path(path_text)
 
@@ -483,7 +480,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "github-app": "Run DB-free GitHub App polling/webhook reconciliation and profile checks.",
     "grok-build": "Run a Grok Build informational audit lane.",
     "hermes-cli": "Run a Hermes CLI structured audit lane.",
-    "init": "Render safe easy-mode setup output.",
+    "init": "Initialize .code-mower/policy.yml (v2 default; --legacy-v1 for v1 workflows).",
     "lane-delivery": "Validate local builder lane delivery, handoff, and cleanup.",
     "lanes": "Show active PR lanes, gate state, local boards, and next action.",
     "local-llm": "Probe and run local OpenAI-compatible model lanes.",
@@ -568,39 +565,31 @@ def _make_optional_integration_handler(cmd: str) -> CommandHandler:
     return dispatch
 
 
-def _has_profile_value(argv: list[str], target: str) -> bool:
-    for idx, arg in enumerate(argv):
-        if arg == f"--profile={target}":
-            return True
-        if arg == "--profile" and idx + 1 < len(argv) and argv[idx + 1] == target:
-            return True
-    return False
-
-
 def _init_main(argv: list[str]) -> int:
     if argv[:1] == ["project-context"]:
         return code_mower_work_orders.project_context_main(["init", *argv[1:]])
     options_with_values = {
-        "--profile", "--output-dir", "--with", "--builders", "--repo", "--add-repo",
-        "--actionlint-bin", "--reusable-gate-ref",
+        "--preset", "--profile", "--output-dir", "--with", "--builders", "--repo", "--add-repo",
+        "--actionlint-bin", "--reusable-gate-ref", "--set-transport", "--tracker",
+        "--context-connection", "--cloud-package-spec",
     }
     if (
         argv[:1] == ["auth"]
+        or _has_flag(argv, "-h")
+        or _has_flag(argv, "--help")
         or _has_flag(argv, "--easy")
         or _has_flag(argv, "--packaged-starter")
+        or _has_flag(argv, "--v2")
+        or _has_flag(argv, "--zero-workflow")
+        or _has_option(argv, "--preset")
         or _has_positional_config(argv, options_with_values)
     ):
         return code_mower_init.main(argv)
-    # A fresh checkout has no code-mower.yml yet, so first-run selection
-    # options render from the packaged starter instead of failing on a
-    # missing file. A tracked code-mower.yml always wins.
-    if (
-        (
-            any(_has_option(argv, option) for option in STARTER_FALLBACK_INIT_OPTIONS)
-            or _has_profile_value(argv, code_mower_init.THIN_PROFILE_ID)
-        )
-        and not Path("code-mower.yml").is_file()
-    ):
+    # In a fresh checkout without code-mower.yml, pass argv directly so bare
+    # `code-mower init` defaults to v2 `.code-mower/policy.yml` and legacy v1
+    # flags render from the packaged starter instead of failing on a missing
+    # file. A tracked root code-mower.yml always wins unless v2 is requested.
+    if not code_mower_init.root_adoption_config_present():
         return code_mower_init.main(argv)
     return code_mower_init.main(
         _default_config_args(
@@ -691,12 +680,13 @@ def build_help_text(show_all: bool = False) -> str:
         [
             "",
             "Common first run:",
-            "  code-mower init --easy",
+            "  code-mower replay --last 5  # optional; sends local commit diffs to configured reviewer CLIs",
+            "  code-mower init --apply",
+            "  code-mower smoke",
             "  code-mower doctor --adoption --repo OWNER/REPO",
             "  code-mower policy show",
             "  code-mower preflight --builder BUILDER",
             "  code-mower gate explain --pr NUMBER --repo OWNER/REPO",
-            "  code-mower smoke",
             "  code-mower upgrade --dry-run",
         ]
     )

@@ -203,3 +203,127 @@ class OnboardingCliTests(unittest.TestCase):
         gate.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref=f"v{__version__}"))
         self.assertEqual(self.upgrade("--apply")["files_removed"], [str(gate)])
         self.assertFalse(gate.exists())
+
+    def test_bare_init_defaults_to_v2_policy_in_clean_repo(self):
+        # Plain text preview does not write any files and leads with the <5 min cold-adopter flow.
+        with mock.patch("sys.stdin.isatty", return_value=False), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.main(["init"]), 0, err.getvalue())
+        self.assertIn("Code Mower init (dry-run)  preset=team  workflow_mode=zero_workflow", out.getvalue())
+        self.assertIn("code-mower replay --last 5", out.getvalue())
+        self.assertIn("code-mower smoke", out.getvalue())
+        self.assertEqual(list(Path().iterdir()), [])
+
+        # Bare --json and --dry-run match --v2 / --zero-workflow identically.
+        bare = self.invoke("init")
+        self.assertEqual(bare["schema"], "code_mower.initV2.v1")
+        self.assertEqual((bare["mode"], bare["preset"], bare["workflow_mode"]), ("dry-run", "team", "zero_workflow"))
+        self.assertEqual(bare["written_files"], [])
+        self.assertEqual(self.invoke("init", "--dry-run"), bare)
+        self.assertEqual(self.invoke("init", "--v2"), bare)
+        self.assertEqual(self.invoke("init", "--zero-workflow"), bare)
+        self.assertEqual(list(Path().iterdir()), [])
+
+        # Direct init.main([]) also defaults to v2 dry-run.
+        with redirect_stdout(io.StringIO()) as direct_out, redirect_stderr(io.StringIO()) as direct_err:
+            self.assertEqual(init.main(["--json"]), 0, direct_err.getvalue())
+        self.assertEqual(json.loads(direct_out.getvalue()), bare)
+
+        # Bare --apply writes only .code-mower/policy.yml.
+        applied = self.invoke("init", "--apply")
+        self.assertEqual((applied["mode"], applied["workflow_mode"]), ("apply", "zero_workflow"))
+        self.assertEqual(applied["written_files"], [str(self.policy)])
+        self.assertEqual([p for p in Path().rglob("*") if p.is_file()], [self.policy])
+        self.assertEqual(policy_spec.load_policy_spec(self.policy).preset, "team")
+        self.assertIn("Run code-mower smoke", applied["next_steps"])
+
+        # Choosing both --dry-run and --apply fails closed.
+        self.assertIn("choose either", self.invoke("init", "--dry-run", "--apply", code=1))
+
+    def test_legacy_v1_flag_routes_to_legacy_scaffolding(self):
+        dry = self.invoke("init", "--legacy-v1", "--dry-run")
+        self.assertEqual(dry["mode"], "dry-run")
+        self.assertEqual(dry["config_source"]["kind"], "packaged_starter")
+        self.assertIn("code-mower.yml", {entry["path"] for entry in dry["generated_files"]})
+        self.assertEqual(list(Path().iterdir()), [])
+        # Bare --legacy-v1 defaults to dry-run preview without mutating the workspace.
+        self.assertEqual(self.invoke("init", "--legacy-v1"), dry)
+        self.assertEqual(list(Path().iterdir()), [])
+
+        # --legacy-v1 --apply stages legacy v1 tree under --output-dir without touching repo root.
+        staged = Path(".code-mower.legacy-out")
+        applied = self.invoke(
+            "init", "--legacy-v1", "--apply", "--output-dir", str(staged),
+            "--skip-actionlint", "--skip-github-labels",
+        )
+        self.assertTrue((staged / "code-mower.yml").is_file())
+        self.assertTrue(any((staged / ".github/workflows").glob("*.yml")))
+        self.assertTrue(any(".github/workflows/" in p for p in applied["written_files"]))
+        self.assertFalse(self.policy.exists())
+
+    def test_existing_root_config_preserves_legacy_v1_without_overwriting(self):
+        starter = package.packaged_starter_config_path().read_text(encoding="utf-8")
+        custom = starter.replace("owner/example", "acme/existing-v1")
+        root_cfg = Path("code-mower.yml")
+        root_cfg.write_text(custom, encoding="utf-8")
+
+        # --dry-run and --legacy-v1 --dry-run inspect tracked code-mower.yml and never create policy.yml.
+        for extra in (["--dry-run"], ["--legacy-v1", "--dry-run"], ["--legacy-v1"]):
+            payload = self.invoke("init", *extra)
+            self.assertEqual(payload["config_source"]["kind"], "explicit_repository_config")
+            self.assertEqual(payload["config_source"]["requested_path"], "code-mower.yml")
+            self.assertEqual(payload["repositories"][0]["slug"], "acme/existing-v1")
+            self.assertEqual(root_cfg.read_text(encoding="utf-8"), custom)
+            self.assertFalse(self.policy.exists())
+
+        # Bare init beside tracked code-mower.yml stays on legacy v1 and never silently overwrites.
+        self.assertIn("choose --dry-run or --apply", self.invoke("init", code=1))
+        self.assertEqual(root_cfg.read_text(encoding="utf-8"), custom)
+        self.assertFalse(self.policy.exists())
+
+        # Explicit --v2 --apply opts into v2 policy.yml without modifying existing code-mower.yml.
+        v2_res = self.invoke("init", "--v2", "--apply")
+        self.assertEqual(v2_res["written_files"], [str(self.policy)])
+        self.assertTrue(v2_res["environment"]["has_legacy_config"])
+        self.assertEqual(root_cfg.read_text(encoding="utf-8"), custom)
+
+    def test_legacy_v1_and_positional_config_fail_closed_with_v2_flags(self):
+        for flag in ("--v2", "--zero-workflow", "--preset=team"):
+            err = self.invoke("init", "--legacy-v1", flag, code=1)
+            self.assertIn("--legacy-v1", err)
+            self.assertIn("incompatible", err)
+        # Also fail closed when a root code-mower.yml exists.
+        Path("code-mower.yml").write_text(
+            package.packaged_starter_config_path().read_text(encoding="utf-8"), encoding="utf-8",
+        )
+        for argv in (
+            ("init", "--legacy-v1", "--v2"),
+            ("init", "--legacy-v1", "--zero-workflow"),
+            ("init", "code-mower.yml", "--v2"),
+        ):
+            self.assertIn("incompatible", self.invoke(*argv, code=1))
+        self.assertFalse(self.policy.exists())
+
+    def test_help_text_leads_with_cold_adopter_flow(self):
+        with redirect_stdout(io.StringIO()) as top_help:
+            self.assertEqual(cli.main(["--help"]), 0)
+        for snippet in (
+            "code-mower replay --last 5",
+            "sends local commit diffs to configured reviewer CLIs",
+            "code-mower init --apply",
+            "code-mower smoke",
+            "--legacy-v1",
+        ):
+            self.assertIn(snippet, top_help.getvalue())
+
+        with redirect_stdout(io.StringIO()) as init_help, self.assertRaises(SystemExit) as raised:
+            cli.main(["init", "--help"])
+        self.assertEqual(raised.exception.code, 0)
+        normalized_init_help = " ".join(init_help.getvalue().split())
+        for snippet in (
+            "--legacy-v1",
+            "code-mower replay --last 5",
+            "sends local commit diffs to configured reviewer CLIs",
+            "code-mower init --apply",
+            "code-mower smoke",
+        ):
+            self.assertIn(snippet, normalized_init_help)

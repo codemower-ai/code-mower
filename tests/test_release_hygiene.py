@@ -604,7 +604,8 @@ class ReleaseHygieneTests(unittest.TestCase):
             self.assertIn(f"  {command}", help_text)
         for hidden_command in code_mower_cli._advanced_commands():
             self.assertNotIn(f"  {hidden_command} ", help_text)
-        self.assertIn("code-mower init --easy", help_text)
+        self.assertIn("code-mower replay --last 5", help_text)
+        self.assertIn("code-mower init --apply", help_text)
         self.assertIn("code-mower doctor --adoption --repo OWNER/REPO", help_text)
         self.assertIn("code-mower policy show", help_text)
         self.assertIn("code-mower preflight --builder BUILDER", help_text)
