@@ -813,23 +813,26 @@ def verify_antigravity_cli_contract(
     )
 
 
-def _extract_antigravity_error_envelope(text: str) -> tuple[str, int | None]:
+def _extract_antigravity_error_envelope(*streams: str) -> tuple[str, int | None]:
     payloads: list[Mapping[str, Any]] = []
-    for raw in (text.strip(), *(ln.strip() for ln in reversed(text.splitlines()))):
-        if raw.startswith("{"):
-            try:
-                loaded = json.loads(raw)
+    for text in streams:
+        for raw in (text.strip(), *(ln.strip() for ln in reversed(text.splitlines()))):
+            if raw.startswith("{"):
+                try:
+                    loaded = json.loads(raw)
+                except ValueError:
+                    continue
                 if isinstance(loaded, Mapping) and (bool(loaded.get("is_error")) or str(loaded.get("status") or "").strip().upper() != "SUCCESS"):
                     payloads.append(loaded)
-            except ValueError:
-                continue
+                    if isinstance(nested := loaded.get("error"), Mapping):
+                        payloads.append(nested)
     if not payloads:
         return "", None
     codes = [int(s) for p in payloads for k in ("http_status", "status_code", "code", "status") if (v := p.get(k)) is not None and not isinstance(v, bool) and (s := str(v).strip()).isascii() and s.isdigit() and 100 <= int(s) <= 599]
     http_status = next((c for c in codes if not is_transient_infra_failure(http_status=c)[0]), codes[0] if codes else None)
-    parts = [p[k].strip() for p in payloads for k in ("code", "status") if isinstance(p.get(k), str) and p[k].strip() and not p[k].strip().isdigit()]
-    parts.extend(str(p[k]) for p in payloads for k in ("error", "message", "detail", "subtype", "terminal_reason") if p.get(k) is not None)
-    return "\n".join(parts)[:500], http_status
+    parts = [p[k].strip()[:120] for p in payloads for k in ("code", "status") if isinstance(p.get(k), str) and p[k].strip() and not p[k].strip().isdigit()]
+    parts.extend(str(p[k])[:200] for p in payloads for k in ("error", "message", "detail", "result", "subtype", "terminal_reason") if p.get(k) is not None and not isinstance(p.get(k), Mapping))
+    return "\n".join(parts), http_status
 
 
 def _is_retryable_antigravity_payload(payload: Mapping[str, Any]) -> tuple[bool, str]:
@@ -841,8 +844,8 @@ def _is_retryable_antigravity_payload(payload: Mapping[str, Any]) -> tuple[bool,
         return False, "terminal_verdict"
     summary, http_status = "", None
     if payload.get("parsed_response") is None:
-        response_text = str(payload.get("response_text") or "")
-        summary, http_status = _extract_antigravity_error_envelope(response_text)
+        response_text, stderr_text = str(payload.get("response_text") or ""), str(payload.get("stderr") or "")
+        summary, http_status = _extract_antigravity_error_envelope(response_text, stderr_text)
         if not summary and http_status is None and returncode not in (None, 0):
             summary = response_text[:500]
     return is_transient_infra_failure(returncode=returncode, stderr=str(payload.get("stderr") or ""), summary=summary, http_status=http_status)
@@ -985,9 +988,10 @@ def run_antigravity_cli_audit(
     def _is_retryable_antigravity_exc(exc: BaseException) -> tuple[bool, str]:
         if not isinstance(exc, subprocess.TimeoutExpired) or retry_head_sha is None:
             return False, ("non_retryable_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "non_timeout_exception")
-        out_text = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
+        raw_out = exc.stdout if exc.stdout is not None else exc.output
+        out_text = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else str(raw_out or "")
         err_text = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
-        summary, http_status = _extract_antigravity_error_envelope(f"{out_text}\n{err_text}")
+        summary, http_status = _extract_antigravity_error_envelope(out_text, err_text)
         return is_transient_infra_failure(exc=exc, stderr=err_text, summary=summary, http_status=http_status)
 
     payload, retry_meta = run_with_infra_retry(
