@@ -1496,15 +1496,21 @@ def _is_retryable_claude_outcome(outcome: Tuple[ClaudeVerdict, str, str, Optiona
     verdict, stdout, stderr, returncode, exc = outcome
     if verdict.verdict != "UNKNOWN":
         return False, "terminal_verdict"
-    payload = _claude_status_payload(stdout, stderr)
-    if (exc is None and _claude_cli_budget_exhausted(stdout, stderr)) or any(
-        tok in str(payload.get(field) or "").lower()
-        for field in ("result", "terminal_reason", "subtype")
-        for tok in ("budget_exhausted", "error_max_budget_usd")
-    ):
+    payloads: List[Dict[str, Any]] = []
+    for raw in (stdout.strip(), stderr.strip(), *(ln.strip() for t in (stdout, stderr) for ln in reversed(t.splitlines()))):
+        if raw.startswith("{"):
+            try:
+                loaded = json.loads(raw)
+                if isinstance(loaded, dict):
+                    payloads.append(loaded)
+            except json.JSONDecodeError:
+                continue
+    if (exc is None and _claude_cli_budget_exhausted(stdout, stderr)) or any(tok in str(p.get(f) or "").lower() for p in payloads for f in ("result", "terminal_reason", "subtype", "error", "message") for tok in ("budget_exhausted", "error_max_budget_usd")):
         return False, "budget_exhausted"
-    summary = "\n".join(p for p in (_claude_cli_failure_reason(stdout, stderr), _claude_payload_text(payload, "terminal_reason", 160), _claude_payload_text(payload, "subtype", 80)) if p)
-    return is_transient_infra_failure(exc=exc, returncode=returncode, stderr=stderr, summary=summary, http_status=payload.get("api_error_status"))
+    codes = [v for p in payloads for k in ("api_error_status", "http_status", "status_code") if (v := p.get(k)) is not None and not isinstance(v, bool) and str(v).strip().isdigit()]
+    status_code = next((c for c in codes if not is_transient_infra_failure(http_status=c)[0]), codes[0] if codes else None)
+    summary = "\n".join(txt for p in payloads for k in ("result", "terminal_reason", "subtype", "error", "message") if (txt := _claude_payload_text(p, k, 200)))
+    return is_transient_infra_failure(exc=exc, returncode=returncode, stderr=stderr, summary=summary, http_status=status_code)
 
 
 def _run_claude_audit_once(

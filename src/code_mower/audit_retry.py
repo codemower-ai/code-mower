@@ -150,8 +150,8 @@ def is_transient_infra_failure(*, exc: BaseException | None = None, returncode: 
         timeout_diag = "\n".join(p for p in (summary_text, stderr_text, _coerce_text(exc.stderr)) if p)
         if (blocked := _non_retryable_text_reason(timeout_diag)) is not None:
             return False, blocked
-        if parsed_status in AUTH_HTTP_STATUS_CODES:
-            return False, "auth_error"
+        if parsed_status is not None and not (st := _classify_http_status(parsed_status))[0]:
+            return st
         return True, "subprocess_timeout"
     if isinstance(exc, urllib.error.HTTPError):
         code = _coerce_http_status(getattr(exc, "code", None))

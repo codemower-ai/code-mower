@@ -20,14 +20,7 @@ def _claude_pass_stdout() -> str:
 
 class AuditRetryTests(unittest.TestCase):
     def test_resolve_infra_retry_limit_defaults_clamping_and_validation(self) -> None:
-        for env, expected in (
-            ({}, 1),
-            ({"CODE_MOWER_AUDIT_INFRA_RETRIES": "  "}, 1),
-            ({"CODE_MOWER_AUDIT_INFRA_RETRIES": "0"}, 0),
-            ({"CODE_MOWER_AUDIT_INFRA_RETRIES": "1"}, 1),
-            ({"CODE_MOWER_AUDIT_INFRA_RETRIES": "2"}, 2),
-            ({"CODE_MOWER_AUDIT_INFRA_RETRIES": "5"}, 2),
-        ):
+        for env, expected in (({}, 1), ({"CODE_MOWER_AUDIT_INFRA_RETRIES": "  "}, 1), ({"CODE_MOWER_AUDIT_INFRA_RETRIES": "0"}, 0), ({"CODE_MOWER_AUDIT_INFRA_RETRIES": "1"}, 1), ({"CODE_MOWER_AUDIT_INFRA_RETRIES": "2"}, 2), ({"CODE_MOWER_AUDIT_INFRA_RETRIES": "5"}, 2)):
             self.assertEqual(audit_retry.resolve_infra_retry_limit(env), expected)
         for bad in ("-1", "abc", "1.5", "true", "1_0", "+1", "\u0661"):
             with self.assertRaises(ValueError):
@@ -145,7 +138,8 @@ class AuditRetryTests(unittest.TestCase):
                 for non_retry_effect in (
                     SimpleNamespace(returncode=1, stdout=json.dumps({"is_error": True, "terminal_reason": "budget_exhausted"}), stderr=""),
                     SimpleNamespace(returncode=1, stdout=json.dumps({"is_error": True, "api_error_status": 401, "result": "Request failed"}), stderr=""),
-                    subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "api_error_status": 401, "result": "Request failed"})),
+                    subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "api_error_status": 401, "result": "Request failed"}) + "\n" + json.dumps({"type": "heartbeat"})),
+                    subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "result": "Request failed · 401 unauthorized"})),
                     subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "subtype": "error_max_budget_usd"})),
                 ):
                     with mock.patch.object(claude_audit_pr, "run_subprocess_with_progress", side_effect=[non_retry_effect]) as run_mock:
