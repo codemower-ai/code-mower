@@ -6,6 +6,7 @@ import hashlib, json, math, re, tempfile  # noqa: E401
 from pathlib import Path
 from typing import Any
 from . import calibration_benchmark as cb, preflight, prompts as review_prompts
+from .seeded_corpus_controls import CONTROLS_SEEDED_DIFFS
 from .seeded_corpus_p0p1 import P0P1_SEEDED_DIFFS
 SCORECARD_SCHEMA, SUITE_CATALOG_SCHEMA, DEFAULT_SUITE_ID, DEFAULT_REPO_LABEL = "code_mower.calibrationScorecard.v1", "code_mower.calibrationSuite.v1", "seeded-v1", "seeded-benchmark"
 DEFAULT_RECALL_DROP_THRESHOLD, DEFAULT_FPR_SPIKE_THRESHOLD, DEFAULT_MAX_CLEAN_CONTROL_FPR, MAX_INPUT_BYTES, _MAX_META_CHARS = 0.10, 0.10, 0.25, 4 * 1024 * 1024, 80
@@ -13,7 +14,7 @@ _COST_KEYS, _COST_UNITS = ("builder_usd", "reviewer_usd", "ci_infra_usd"), froze
 _REPLAY_COST_KEYS = frozenset((*_COST_KEYS, "total_usd", "cost_usd", "total_cost_usd", "input_tokens", "output_tokens", "cached_input_tokens", "total_tokens"))
 _DIFF_ONLY_REVIEW_NOTE = "Review the unified diff directly; flag concrete defects visible in the diff and do not mark the review incomplete merely because surrounding unchanged files are omitted.\n"
 _EXEC_TOP_KEYS, _EXEC_V_KEYS = frozenset({"attempted", "succeeded", "errored", "incomplete", "cases_attempted", "by_vendor"}), frozenset({"attempted", "succeeded", "errored", "incomplete"})
-_REC_ID_RE, default_seeded_suite_cases = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,128}$"), cb.default_seeded_benchmark_cases
+_REC_ID_RE, default_seeded_suite_cases, calibration_parity_passed = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,128}$"), cb.default_seeded_benchmark_cases, cb.calibration_parity_passed
 # Sanitized, spoiler-free synthetic diffs aligned to default_seeded_benchmark_cases().
 SEEDED_CASE_DIFFS: Mapping[str, str] = {
     cid: f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -{s},0 +{s},{len(b)} @@\n" + "\n".join(f"+{ln}" for ln in b) + "\n"
@@ -27,7 +28,7 @@ SEEDED_CASE_DIFFS: Mapping[str, str] = {
         ("case-clean-control-07", "src/cache/bounded_lru.py", 12, ("def put(items, cap: int, k: str, v: str) -> None:", "    if isinstance(cap, bool) or type(cap) is not int or cap < 1:", '        raise ValueError("cap must be >= 1")', "    items[k] = v; items.move_to_end(k)", "    while len(items) > cap: items.popitem(last=False)")),
         ("case-clean-control-08", "src/schema/strict_validator.py", 20, ("def parse_positive_int(raw: object) -> int:", "    if isinstance(raw, bool) or type(raw) is not int or raw <= 0:", '        raise ValueError("expected positive integer")', "    return raw")),
     )
-} | dict(P0P1_SEEDED_DIFFS)
+} | dict(P0P1_SEEDED_DIFFS) | dict(CONTROLS_SEEDED_DIFFS)
 def _opt_float(val: Any, name: str, *, max_val: float | None = None) -> float | None:
     if val is None:
         return None
@@ -86,9 +87,19 @@ class CalibrationScorecard:
     def __post_init__(self) -> None:
         if self.execution is not None:
             cb._set(self, execution=_sanitize_execution(self.execution))
+    def parity_summary(self) -> dict[str, Any]:
+        v_by_id = {v.vendor_id: v for v in self.report.vendors}
+        ex_by_v = self.execution["by_vendor"] if self.execution is not None else {}
+        has_exec_gap = self.execution is not None and (self.execution["errored"] > 0 or self.execution["incomplete"] > 0)
+        parity_v: dict[str, bool] = {}
+        for vid in sorted(set(v_by_id) | set(ex_by_v)):
+            vm, ev = v_by_id.get(vid), ex_by_v.get(vid, {})
+            clean_exec = ev.get("errored", 0) == 0 and ev.get("incomplete", 0) == 0 and not (has_exec_gap and not ex_by_v)
+            parity_v[vid] = vm is not None and clean_exec and cb.calibration_parity_passed(vm, expected_cases=self.report.cases_total)
+        return {"min_p0p1_recall": cb.DEFAULT_MIN_P0P1_RECALL, "max_clean_control_fpr": cb.DEFAULT_PARITY_MAX_CLEAN_CONTROL_FPR, "all_passed": bool(parity_v) and all(parity_v.values()) and not has_exec_gap, "vendors": parity_v}
     def to_dict(self) -> dict[str, Any]:
         base = self.report.to_dict()
-        out = {"schema": SCORECARD_SCHEMA, "benchmark_schema": base.pop("schema"), "suite_id": self.suite_id, "suite_digest": self.suite_digest, "repo": self.repo, "metadata_only": True, **base, "cost_attribution": cb._to_jsonable(self.cost_attribution), "drift": cb._to_jsonable(self.drift)}
+        out = {"schema": SCORECARD_SCHEMA, "benchmark_schema": base.pop("schema"), "suite_id": self.suite_id, "suite_digest": self.suite_digest, "repo": self.repo, "metadata_only": True, **base, "parity": self.parity_summary(), "cost_attribution": cb._to_jsonable(self.cost_attribution), "drift": cb._to_jsonable(self.drift)}
         return {**out, "execution": cb._to_jsonable(_sanitize_execution(self.execution))} if self.execution is not None else out
     def to_json(self) -> str: return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
 def build_suite_catalog(cases: Sequence[cb.BenchmarkCase] | None = None, *, suite_id: str = DEFAULT_SUITE_ID) -> dict[str, Any]:
@@ -404,13 +415,27 @@ def render_suite_catalog(catalog: Mapping[str, Any], *, markdown: bool = False) 
     return "\n".join([f"# Code Mower Calibration Benchmark Suite (`{catalog['suite_id']}`)", "", f"- **Cases:** {catalog['cases_total']} ({catalog['defective_cases_total']} defective, {catalog['clean_control_cases_total']} clean controls)", f"- **Defect classes:** {', '.join(catalog['defect_classes'])}", "", "| Case ID | Kind | Defect Classes | Severities | Title |", "| --- | --- | --- | --- | --- |", *(f"| `{c['case_id']}` | {'clean-control' if c['clean_control'] else 'seeded-defect'} | {', '.join(c['defect_classes']) or 'none'} | {', '.join(c['expected_severities']) or 'none'} | {c['title']} |" for c in catalog["cases"])]) + "\n" if markdown else "\n".join([f"Code Mower Calibration Benchmark Suite [{catalog['suite_id']}] (offline, zero code egress)", f"Cases: {catalog['cases_total']} (defective={catalog['defective_cases_total']}, clean_controls={catalog['clean_control_cases_total']}, seeded_defects={catalog['seeded_defects_total']})", f"Defect classes: {', '.join(catalog['defect_classes'])}", "", *(f"- {c['case_id']} [{'CLEAN' if c['clean_control'] else ','.join(c['defect_classes'])}] — {c['title']}" for c in catalog["cases"]), "\nTip: pass --results-file <path> to score offline results, or --live to run selected vendor CLIs."]) + "\n"
 def render_scorecard(sc: CalibrationScorecard, *, markdown: bool = False) -> str:
     """Render a concise per-repo calibration scorecard in Markdown or plain text."""
-    r, d_by_v, c = sc.report, {d["vendor_id"]: d for d in sc.drift["vendors"]}, sc.cost_attribution
+    r, d_by_v, c, parity_v = sc.report, {d["vendor_id"]: d for d in sc.drift["vendors"]}, sc.cost_attribution, sc.parity_summary()["vendors"]
+    v_by_id = {v.vendor_id: v for v in r.vendors}
+    all_vids = sorted(set(v_by_id) | set(parity_v))
     pct, ci = (lambda v: "n/a" if v is None else f"{v * 100:.1f}%"), (lambda b: "n/a" if b is None else f"[{b[0] * 100:.1f}%, {b[1] * 100:.1f}%]")
     usd = lambda v, m: f"unmeasured (0/{c['records_total']})" if (v is None or m == 0) else f"${v:.4f} ({m}/{c['records_total']}{' measured' if m < c['records_total'] else ''})"  # noqa: E731
     gap = f"errored={sc.execution['errored']}, incomplete={sc.execution['incomplete']} (succeeded={sc.execution['succeeded']}/{sc.execution['attempted']})" if sc.execution and (sc.execution.get("errored") or sc.execution.get("incomplete")) else ""
     if markdown:
-        lines = [f"# Calibration Scorecard — `{sc.repo}` (`{sc.suite_id}`)", "", f"- **Cases:** {r.cases_total} ({r.defective_cases_total} defective, {r.clean_control_cases_total} clean controls; {r.seeded_defects_total} seeded defects; tolerance=+/-{r.line_tolerance}L)", f"- **Defect classes:** {', '.join(r.defect_classes)}", "", "## Per-Vendor Calibration", "", "| Vendor | Model | Recall (95% CI) | Precision | Clean FPR | Sev Exact/Under/Over | Status |", "| --- | --- | --- | --- | --- | --- | --- |", *(f"| `{v.vendor_id}` | `{d_by_v[v.vendor_id]['model'] if v.vendor_id in d_by_v and d_by_v[v.vendor_id]['model'] else 'unknown'}` | {pct(v.recall)} {ci(v.recall_wilson_95)} | {pct(v.precision)} | {pct(v.clean_control_fpr)} | {pct(v.severity_exact_match_rate)} / {pct(v.severity_under_rate)} / {pct(v.severity_over_rate)} | `{d_by_v[v.vendor_id]['status'] if v.vendor_id in d_by_v else 'uncalibrated'}` |" for v in r.vendors)]
+        md_rows = [
+            f"| `{vid}` | `{d_by_v[vid]['model'] if vid in d_by_v and d_by_v[vid]['model'] else 'unknown'}` | {pct(v.recall)} {ci(v.recall_wilson_95)} | {pct(v.p0_p1_recall)} | {pct(v.precision)} | {pct(v.clean_control_fpr)} | {pct(v.severity_exact_match_rate)} / {pct(v.severity_under_rate)} / {pct(v.severity_over_rate)} | `{'pass' if parity_v.get(vid) else 'fail'}` | `{d_by_v[vid]['status'] if vid in d_by_v else 'uncalibrated'}` |"
+            if (v := v_by_id.get(vid)) is not None
+            else f"| `{vid}` | `{d_by_v[vid]['model'] if vid in d_by_v and d_by_v[vid]['model'] else 'unknown'}` | n/a | n/a | n/a | n/a | n/a / n/a / n/a | `fail` | `{d_by_v[vid]['status'] if vid in d_by_v else 'uncalibrated'}` |"
+            for vid in all_vids
+        ]
+        lines = [f"# Calibration Scorecard — `{sc.repo}` (`{sc.suite_id}`)", "", f"- **Cases:** {r.cases_total} ({r.defective_cases_total} defective, {r.clean_control_cases_total} clean controls; {r.seeded_defects_total} seeded defects; tolerance=+/-{r.line_tolerance}L)", f"- **Defect classes:** {', '.join(r.defect_classes)}", "", "## Per-Vendor Calibration", "", "| Vendor | Model | Recall (95% CI) | P0/P1 Recall | Precision | Clean FPR | Sev Exact/Under/Over | Parity | Status |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |", *md_rows]
         if r.orthogonality:
             lines.extend(["", "## Cross-Vendor Orthogonality", "", "| Pair | Combined Recall | Unique A | Unique B | Jaccard | Both / A-only / B-only / Neither |", "| --- | --- | --- | --- | --- | --- |", *(f"| `{o.vendor_a}` vs `{o.vendor_b}` | {pct(o.combined_recall)} | {pct(o.unique_catch_rate_a)} | {pct(o.unique_catch_rate_b)} | {pct(o.jaccard_agreement)} | {o.both_caught} / {o.only_vendor_a} / {o.only_vendor_b} / {o.neither_caught} |" for o in r.orthogonality)])
         return "\n".join([*lines, "", f"## 4-Bucket Cost Attribution & Coverage (`{c['unit']}`)", "", f"- **Builder spend:** {usd(c['builder_usd'], c['builder_measured_count'])}", f"- **Reviewer spend:** {usd(c['reviewer_usd'], c['reviewer_measured_count'])}", f"- **CI/infra spend:** {usd(c['ci_infra_usd'], c['ci_infra_measured_count'])}", f"- **Unmeasured buckets:** {c['unmeasured_count']} (coverage={pct(c['coverage_ratio'])}; complete_records={c['complete_records']}/{c['records_total']})", "", "## Calibration Drift & Invalidation", "", f"- **Baseline compared:** {sc.drift['baseline_compared']} | **Any invalidated:** {sc.drift['any_invalidated']} | **Any drift:** {sc.drift['any_drift_detected']}", *(f"- `{dv['vendor_id']}`: status=`{dv['status']}` (reasons: {', '.join(dv['reasons']) if dv['reasons'] else 'none'})" for dv in sc.drift["vendors"]), *([f"- **Execution gaps:** {gap}"] if gap else [])]) + "\n"
-    return "\n".join([f"Code Mower Calibration Scorecard [{sc.repo}] (suite={sc.suite_id}, cases={r.cases_total}, controls={r.clean_control_cases_total}, defects={r.seeded_defects_total})", "", *(f"- {v.vendor_id} [{d_by_v[v.vendor_id]['status'] if v.vendor_id in d_by_v else 'uncalibrated'}]: recall={pct(v.recall)} {ci(v.recall_wilson_95)}, precision={pct(v.precision)}, clean_fpr={pct(v.clean_control_fpr)}, sev_exact={pct(v.severity_exact_match_rate)} (tp={v.true_positives}, fn={v.false_negatives}, fp={v.false_positives})" for v in r.vendors), *(f"  pair {o.vendor_a} vs {o.vendor_b}: combined_recall={pct(o.combined_recall)}, unique_a={pct(o.unique_catch_rate_a)}, unique_b={pct(o.unique_catch_rate_b)}, jaccard={pct(o.jaccard_agreement)}" for o in r.orthogonality), "", f"Cost coverage ({c['unit']}; {c['complete_records']}/{c['records_total']} complete, unmeasured_buckets={c['unmeasured_count']}, coverage={pct(c['coverage_ratio'])}): builder={usd(c['builder_usd'], c['builder_measured_count'])} | reviewer={usd(c['reviewer_usd'], c['reviewer_measured_count'])} | ci_infra={usd(c['ci_infra_usd'], c['ci_infra_measured_count'])}", f"Drift: baseline_compared={sc.drift['baseline_compared']}, any_invalidated={sc.drift['any_invalidated']}, any_drift={sc.drift['any_drift_detected']}", *([f"Execution gaps: {gap}"] if gap else [])]) + "\n"
+    txt_rows = [
+        f"- {vid} [{d_by_v[vid]['status'] if vid in d_by_v else 'uncalibrated'}]: recall={pct(v.recall)} {ci(v.recall_wilson_95)}, p0_p1_recall={pct(v.p0_p1_recall)}, precision={pct(v.precision)}, clean_fpr={pct(v.clean_control_fpr)}, parity={'pass' if parity_v.get(vid) else 'fail'}, sev_exact={pct(v.severity_exact_match_rate)} (tp={v.true_positives}, fn={v.false_negatives}, fp={v.false_positives})"
+        if (v := v_by_id.get(vid)) is not None
+        else f"- {vid} [{d_by_v[vid]['status'] if vid in d_by_v else 'uncalibrated'}]: recall=n/a, p0_p1_recall=n/a, precision=n/a, clean_fpr=n/a, parity=fail, sev_exact=n/a (no successful runs)"
+        for vid in all_vids
+    ]
+    return "\n".join([f"Code Mower Calibration Scorecard [{sc.repo}] (suite={sc.suite_id}, cases={r.cases_total}, controls={r.clean_control_cases_total}, defects={r.seeded_defects_total})", "", *txt_rows, *(f"  pair {o.vendor_a} vs {o.vendor_b}: combined_recall={pct(o.combined_recall)}, unique_a={pct(o.unique_catch_rate_a)}, unique_b={pct(o.unique_catch_rate_b)}, jaccard={pct(o.jaccard_agreement)}" for o in r.orthogonality), "", f"Cost coverage ({c['unit']}; {c['complete_records']}/{c['records_total']} complete, unmeasured_buckets={c['unmeasured_count']}, coverage={pct(c['coverage_ratio'])}): builder={usd(c['builder_usd'], c['builder_measured_count'])} | reviewer={usd(c['reviewer_usd'], c['reviewer_measured_count'])} | ci_infra={usd(c['ci_infra_usd'], c['ci_infra_measured_count'])}", f"Drift: baseline_compared={sc.drift['baseline_compared']}, any_invalidated={sc.drift['any_invalidated']}, any_drift={sc.drift['any_drift_detected']}", *([f"Execution gaps: {gap}"] if gap else [])]) + "\n"

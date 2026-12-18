@@ -13,8 +13,10 @@ from code_mower.calibration_benchmark import (
     BenchmarkCase,
     DefectGroundTruth,
     ReviewerFinding,
+    VendorCalibrationMetrics,
     VendorRunInput,
     build_four_bucket_cost_entry,
+    calibration_parity_passed,
     default_seeded_benchmark_cases,
     evaluate_calibration_benchmark,
     extract_cli_usage_cost,
@@ -22,6 +24,7 @@ from code_mower.calibration_benchmark import (
     normalize_relative_path,
     wilson_95_interval,
 )
+from code_mower.seeded_corpus_p0p1 import P0P1_SEEDED_SPECS
 
 
 def _f(file: str, line: int, severity: str, title: str = "Seeded defect finding", **extra: object) -> dict[str, object]:
@@ -31,7 +34,7 @@ def _f(file: str, line: int, severity: str, title: str = "Seeded defect finding"
 class CalibrationBenchmarkTests(unittest.TestCase):
     def test_default_seeded_suite_covers_all_defect_classes_and_clean_controls(self) -> None:
         cases = default_seeded_benchmark_cases()
-        self.assertEqual((len(cases), len({c.case_id for c in cases})), (32, 32))
+        self.assertEqual((len(cases), len({c.case_id for c in cases})), (51, 51))
         self.assertEqual(
             [c.case_id for c in cases[:8]],
             [
@@ -45,11 +48,13 @@ class CalibrationBenchmarkTests(unittest.TestCase):
                 "case-clean-control-08",
             ],
         )
+        self.assertEqual([c.case_id for c in cases[8:32]], [spec[0] for spec in P0P1_SEEDED_SPECS])
         defective = [c for c in cases if not c.clean_control]
         controls = [c for c in cases if c.clean_control]
-        self.assertEqual((len(defective), len(controls)), (30, 2))
+        self.assertEqual((len(defective), len(controls)), (36, 15))
+        self.assertEqual(sum(1 for c in defective for d in c.defects if d.expected_severity in {"P0", "P1"}), 35)
         self.assertTrue(all(len(c.defects) == 0 for c in controls))
-        self.assertTrue(all(d.expected_severity in {"P0", "P1"} for c in cases[8:] for d in c.defects))
+        self.assertTrue(all(d.expected_severity in {"P0", "P1"} for c in cases[8:] if not c.clean_control for d in c.defects))
         self.assertEqual({d.defect_class for c in defective for d in c.defects}, set(DEFECT_CLASSES))
 
     def test_matching_tolerance_and_duplicate_finding_non_inflation(self) -> None:
@@ -116,7 +121,8 @@ class CalibrationBenchmarkTests(unittest.TestCase):
         vm = evaluate_calibration_benchmark(cases, runs, line_tolerance=5).vendors[0]
         self.assertEqual((vm.cases_evaluated, vm.defective_cases, vm.clean_control_cases), (6, 4, 2))
         self.assertEqual((vm.total_seeded_defects, vm.true_positives, vm.false_negatives, vm.false_positives, vm.blocking_false_positives), (4, 3, 1, 2, 1))
-        self.assertEqual((vm.recall, vm.precision, vm.clean_control_fpr), (0.75, 0.6, 0.5))
+        self.assertEqual((vm.recall, vm.p0_p1_recall, vm.p0_p1_defects, vm.p0_p1_true_positives, vm.precision, vm.clean_control_fpr), (0.75, 1.0, 3, 3, 0.6, 0.5))
+        self.assertEqual(vm.to_dict()["p0_p1_recall"], 1.0)
         third = round(1 / 3, 6)
         self.assertEqual((vm.severity_exact_match_rate, vm.severity_under_rate, vm.severity_over_rate), (third, third, third))
         self.assertIsNotNone(vm.recall_wilson_95)
@@ -131,7 +137,9 @@ class CalibrationBenchmarkTests(unittest.TestCase):
     def test_zero_denominators_return_none_never_zero(self) -> None:
         cases = default_seeded_benchmark_cases()
         vm = evaluate_calibration_benchmark(cases, [VendorRunInput("claude", cases[6].case_id, "PASS", ())]).vendors[0]
-        self.assertEqual((vm.recall, vm.recall_wilson_95, vm.precision, vm.clean_control_fpr), (None, None, None, 0.0))
+        self.assertEqual((vm.recall, vm.p0_p1_recall, vm.recall_wilson_95, vm.precision, vm.clean_control_fpr), (None, None, None, None, 0.0))
+        p2_only = evaluate_calibration_benchmark(cases, [VendorRunInput("claude", cases[5].case_id, "PASS", ())]).vendors[0]
+        self.assertEqual((p2_only.recall, p2_only.p0_p1_recall, p2_only.p0_p1_defects), (0.0, None, 0))
         self.assertEqual((vm.severity_exact_match_rate, vm.severity_under_rate, vm.severity_over_rate), (None, None, None))
         self.assertIsNone(wilson_95_interval(0, 0))
         miss = evaluate_calibration_benchmark(cases, [VendorRunInput("claude", cases[0].case_id, "PASS", ()), VendorRunInput("codex", cases[0].case_id, "PASS", ())])
@@ -218,6 +226,72 @@ class CalibrationBenchmarkTests(unittest.TestCase):
         for bad_res in ({"verdict": "pass", "cost": {"reviewer_usd": -0.01}}, {"verdict": "pass", "usage_metrics": {"reviewer_usd": 0.02}, "cost": {"reviewer_usd": 0.05}}, {"verdict": "pass", "cost": {"reviewer_usd": 0.02, "cost_usd": 0.05}}, {"verdict": "pass", "cost_usd": 0.02, "usage": {"nested": {"cost_usd": 0.05}}}):
             with self.assertRaises(ValueError):
                 extract_lane_usage_cost(bad_res)
+
+    def test_p0_p1_recall_and_calibration_parity_gate_boundaries(self) -> None:
+        def _vm(p0_tp: int, p0_tot: int, ctrl_fp: int, ctrl_tot: int, *, p0_rec: float | None = None, ctrl_fpr: float | None = None) -> VendorCalibrationMetrics:
+            rec = (round(p0_tp / p0_tot, 6) if p0_tot else None) if p0_rec is None else p0_rec
+            fpr = (round(ctrl_fp / ctrl_tot, 6) if ctrl_tot else None) if ctrl_fpr is None else ctrl_fpr
+            return VendorCalibrationMetrics("claude", 51, 36, ctrl_tot, 36, p0_tp, max(0, 36 - p0_tp), ctrl_fp, ctrl_fp, rec, (0.62, 0.88), 1.0, fpr, 1.0, 0.0, 0.0, ctrl_fp, rec, p0_tot, p0_tp)
+
+        self.assertTrue(calibration_parity_passed(_vm(80, 100, 49, 1000)))
+        self.assertTrue(calibration_parity_passed(_vm(80, 100, 0, 15)))
+        self.assertFalse(calibration_parity_passed(_vm(79, 100, 0, 15)))
+        self.assertFalse(calibration_parity_passed(_vm(80, 100, 5, 100)))
+        self.assertFalse(calibration_parity_passed(_vm(100, 100, 5, 100)))
+        self.assertFalse(calibration_parity_passed(_vm(0, 0, 0, 15)))
+        self.assertFalse(calibration_parity_passed(_vm(100, 100, 0, 0)))
+        # Unrounded Fraction comparison avoids rounding-boundary errors (round(3999998/5000000,6)==0.8; round(999999/20000000,6)==0.05).
+        self.assertFalse(calibration_parity_passed(_vm(3_999_998, 5_000_000, 0, 15)))
+        self.assertTrue(calibration_parity_passed(_vm(80, 100, 999_999, 20_000_000)))
+        self.assertFalse(calibration_parity_passed(_vm(80, 100, 1_000_001, 20_000_000)))
+        self.assertFalse(calibration_parity_passed(_vm(0, 0, 0, 15, p0_rec=0.90)))
+        omitted_ctrl_fp = VendorCalibrationMetrics("claude", 30, 10, 20, 10, 9, 1, 0, 0, 0.9, (0.6, 0.98), 1.0, 0.10, 1.0, 0.0, 0.0, p0_p1_recall=0.9, p0_p1_defects=10, p0_p1_true_positives=9)
+        self.assertFalse(calibration_parity_passed(omitted_ctrl_fp))
+        with self.assertRaises(ValueError):
+            calibration_parity_passed(_vm(9, 10, 0, 20, ctrl_fpr=0.10))
+        with self.assertRaises(ValueError):
+            calibration_parity_passed(_vm(9, 10, 0, 20, p0_rec=0.50))
+        self.assertTrue(calibration_parity_passed(_vm(79, 100, 5, 100), min_p0p1_recall=0.75, max_clean_control_fpr=0.10))
+        self.assertTrue(calibration_parity_passed(_vm(80, 100, 0, 15), expected_cases=51))
+        self.assertFalse(calibration_parity_passed(_vm(80, 100, 0, 15), expected_cases=52))
+        for bad_kw in ({"min_p0p1_recall": True}, {"min_p0p1_recall": -0.1}, {"min_p0p1_recall": 1.1}, {"min_p0p1_recall": float("nan")}, {"max_clean_control_fpr": False}, {"max_clean_control_fpr": float("inf")}, {"expected_cases": 0}, {"expected_cases": True}):
+            with self.assertRaises(ValueError):
+                calibration_parity_passed(_vm(85, 100, 0, 15), **bad_kw)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            calibration_parity_passed({"p0_p1_recall": 1.0, "clean_control_fpr": 0.0})  # type: ignore[arg-type]
+
+        cases = default_seeded_benchmark_cases()
+        p0p1_cases = [c for c in cases if not c.clean_control and c.defects[0].expected_severity in {"P0", "P1"}]
+        other_cases = [c for c in cases if c not in p0p1_cases]
+        runs_pass = [
+            *(VendorRunInput("codex", c.case_id, "BLOCKED", [_f(c.defects[0].file_path, c.defects[0].line_start, c.defects[0].expected_severity)]) for c in p0p1_cases[:28]),
+            *(VendorRunInput("codex", c.case_id, "PASS", ()) for c in (*p0p1_cases[28:], *other_cases)),
+        ]
+        vm_pass = evaluate_calibration_benchmark(cases, runs_pass).vendors[0]
+        self.assertEqual((vm_pass.p0_p1_defects, vm_pass.p0_p1_true_positives, vm_pass.p0_p1_recall, vm_pass.clean_control_fpr), (35, 28, 0.8, 0.0))
+        self.assertTrue(calibration_parity_passed(vm_pass))
+        runs_low_rec = [
+            *(VendorRunInput("codex", c.case_id, "BLOCKED", [_f(c.defects[0].file_path, c.defects[0].line_start, c.defects[0].expected_severity)]) for c in p0p1_cases[:27]),
+            *(VendorRunInput("codex", c.case_id, "PASS", ()) for c in (*p0p1_cases[27:], *other_cases)),
+        ]
+        self.assertFalse(calibration_parity_passed(evaluate_calibration_benchmark(cases, runs_low_rec).vendors[0]))
+        runs_high_fpr = [
+            *(VendorRunInput("codex", c.case_id, "BLOCKED", [_f(c.defects[0].file_path, c.defects[0].line_start, c.defects[0].expected_severity)]) for c in p0p1_cases),
+            *(VendorRunInput("codex", c.case_id, "BLOCKED" if c.case_id == "case-clean-control-07" else "PASS", ()) for c in other_cases),
+        ]
+        self.assertFalse(calibration_parity_passed(evaluate_calibration_benchmark(cases, runs_high_fpr).vendors[0]))
+        pair = (cases[0], cases[6])
+        d0 = cases[0].defects[0]
+        advisory_p3 = evaluate_calibration_benchmark(pair, [VendorRunInput("codex", cases[0].case_id, "BLOCKED", [_f(d0.file_path, d0.line_start, "P3", "Advisory only")]), VendorRunInput("codex", cases[6].case_id, "PASS", ())]).vendors[0]
+        pass_verdict = evaluate_calibration_benchmark(pair, [VendorRunInput("codex", cases[0].case_id, "PASS", [_f(d0.file_path, d0.line_start, "P0", "Non-blocking verdict")]), VendorRunInput("codex", cases[6].case_id, "PASS", ())]).vendors[0]
+        self.assertEqual((advisory_p3.p0_p1_true_positives, advisory_p3.p0_p1_recall, calibration_parity_passed(advisory_p3)), (0, 0.0, False))
+        self.assertEqual((pass_verdict.p0_p1_true_positives, pass_verdict.p0_p1_recall, calibration_parity_passed(pass_verdict)), (0, 0.0, False))
+        # Closer advisory P3 must not displace a nearby blocking finding on the same P0/P1 defect.
+        co_located = evaluate_calibration_benchmark(
+            pair,
+            [VendorRunInput("codex", cases[0].case_id, "BLOCKED", [_f(d0.file_path, d0.line_start, "P3", "Advisory nit"), _f(d0.file_path, d0.line_end + 1, "P1", "Blocking catch")]), VendorRunInput("codex", cases[6].case_id, "PASS", ())],
+        ).vendors[0]
+        self.assertEqual((co_located.p0_p1_true_positives, co_located.p0_p1_recall, calibration_parity_passed(co_located)), (1, 1.0, True))
 
 
 if __name__ == "__main__":

@@ -2,10 +2,11 @@
 from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
-import json, math, os, re, sys, tempfile, unittest  # noqa: E401
+import ast, json, math, os, re, sys, tempfile, unittest  # noqa: E401
 from pathlib import Path
 from unittest import mock
 from code_mower import calibration_benchmark as cb, calibration_suite as cs, cli, preflight, replay
+from code_mower.seeded_corpus_controls import CONTROLS_SEEDED_DIFFS
 from code_mower.seeded_corpus_p0p1 import P0P1_SEEDED_DIFFS, format_unified_diff
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 def _parse_added_diff_lines(diff_text: str) -> dict[str, set[int]]:
@@ -55,7 +56,7 @@ class CalibrationSuiteTests(unittest.TestCase):
     def test_seeded_suite_catalog_and_spoiler_free_diffs(self) -> None:
         cases = cs.default_seeded_suite_cases()
         cat = cs.build_suite_catalog(cases)
-        self.assertEqual((cat["schema"], cat["cases_total"], cat["defective_cases_total"], cat["clean_control_cases_total"], set(cat["defect_classes"]), all(c["has_seeded_diff"] for c in cat["cases"])), (cs.SUITE_CATALOG_SCHEMA, 32, 30, 2, set(cb.DEFECT_CLASSES), True))
+        self.assertEqual((cat["schema"], cat["cases_total"], cat["defective_cases_total"], cat["clean_control_cases_total"], set(cat["defect_classes"]), all(c["has_seeded_diff"] for c in cat["cases"])), (cs.SUITE_CATALOG_SCHEMA, 51, 36, 15, set(cb.DEFECT_CLASSES), True))
         self.assertEqual(set(cs.SEEDED_CASE_DIFFS), {c.case_id for c in cases})
         self.assertTrue("cap < 1" in cs.SEEDED_CASE_DIFFS["case-clean-control-07"] and "read-only rootfs" in cs.SEEDED_CASE_DIFFS["case-readonly-container-03"])
         spoilers = (*cb.DEFECT_CLASSES, "clean-control", "seeded-defect", "benchmark", "bug:", "todo:", "vulnerable")
@@ -75,10 +76,13 @@ class CalibrationSuiteTests(unittest.TestCase):
             for defect in case.defects:
                 self.assertIn(defect.file_path, added, case.case_id)
                 self.assertIn(defect.line_start, added[defect.file_path], case.case_id)
-                if case.case_id in P0P1_SEEDED_DIFFS:
+                if case.case_id in P0P1_SEEDED_DIFFS or case.case_id in CONTROLS_SEEDED_DIFFS:
                     for line_no in range(defect.line_start, defect.line_end + 1):
                         self.assertIn(line_no, added[defect.file_path], f"{case.case_id}:{line_no}")
                         self.assertIn(line_no, valid.get(defect.file_path, ()), f"{case.case_id}:{line_no}")
+            if case.clean_control:
+                src = "\n".join(ln[1:] for ln in diff.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+                ast.parse(src, filename=case.case_id)
         self.assertRaises(ValueError, format_unified_diff, "app/a.py", 1, 1, ())
         self.assertRaises(ValueError, format_unified_diff, "app/a.py", 1, 1, ("no-prefix",))
     def test_4_bucket_cost_attribution_and_unit_consistency(self) -> None:
@@ -109,8 +113,9 @@ class CalibrationSuiteTests(unittest.TestCase):
         self.assertEqual((dv["silent"]["status"], "partial_suite_coverage" in dv["silent"]["reasons"], dv["silent"]["recall_delta"], "silent_reviewer_control_failed" in dv["silent"]["reasons"], dv["noisy"]["status"], "noisy_reviewer_control_failed" in dv["noisy"]["reasons"]), ("invalidated", True, None, True, "invalidated", True))
         raw = sc.to_json()
         parsed = json.loads(raw)
-        self.assertEqual((parsed["schema"], parsed["metadata_only"], parsed["cost_attribution"]["builder_usd"], parsed["cost_attribution"]["records_total"]), (cs.SCORECARD_SCHEMA, True, None, 12))
-        self.assertTrue(d0.file_path not in raw and "Seeded finding" not in raw and "unmeasured (0/12)" in cs.render_scorecard(sc, markdown=True) and "$0.0000" not in cs.render_scorecard(sc, markdown=True) and "Calibration Scorecard [owner/repo]" in cs.render_scorecard(sc))
+        self.assertEqual((parsed["schema"], parsed["metadata_only"], parsed["cost_attribution"]["builder_usd"], parsed["cost_attribution"]["records_total"], parsed["parity"]["all_passed"], parsed["parity"]["vendors"]["claude"], parsed["parity"]["vendors"]["noisy"]), (cs.SCORECARD_SCHEMA, True, None, 12, False, False, False))
+        md_sc, txt_sc = cs.render_scorecard(sc, markdown=True), cs.render_scorecard(sc)
+        self.assertTrue(d0.file_path not in raw and "Seeded finding" not in raw and "unmeasured (0/12)" in md_sc and "$0.0000" not in md_sc and "P0/P1 Recall" in md_sc and "Parity" in md_sc and "Calibration Scorecard [owner/repo]" in txt_sc and "p0_p1_recall=" in txt_sc and "parity=" in txt_sc)
         self.assertRaises(ValueError, cs.parse_baseline_payload, parsed)
         self.assertRaises(ValueError, cs.evaluate_calibration_suite, cases, runs, execution={"attempted": 12, "succeeded": 12, "errored": 0, "incomplete": 0, "cases_attempted": 4, "secret_trace": "leak"})
         no_ctrl = cs.evaluate_calibration_suite((cases[0],), [cb.VendorRunInput("claude", cases[0].case_id, "BLOCKED", (_f(d0.file_path, d0.line_start, "P0"),))], provenance=[cs.VendorProvenance("claude", "m1", "1.15")])
@@ -121,6 +126,20 @@ class CalibrationSuiteTests(unittest.TestCase):
         alt = (cb.BenchmarkCase(cases[0].case_id, cases[0].title, (cb.DefectGroundTruth(cases[0].case_id, d0.defect_class, d0.file_path, d0.line_start + 1, d0.line_end + 1, d0.expected_severity, d0.spoiler_free_summary),), False), cases[3])
         self.assertEqual(zero_thr.drift["vendors"][0]["status"], "calibrated")
         self.assertRaises(ValueError, cs.evaluate_calibration_suite, alt, [cb.VendorRunInput("claude", cases[0].case_id, "PASS", ()), cb.VendorRunInput("claude", cases[3].case_id, "PASS", ())], provenance=[cs.VendorProvenance("claude", "m1", "1.15")], baseline=reloaded, baseline_fingerprint=fp)
+        # Parity fails closed on partial suite coverage and failed/incomplete reviewer lanes.
+        partial_sc = cs.evaluate_calibration_suite(cases, [cb.VendorRunInput("claude", cases[0].case_id, "BLOCKED", (_f(d0.file_path, d0.line_start, "P0"),)), cb.VendorRunInput("claude", cases[3].case_id, "PASS", ())])
+        self.assertEqual((partial_sc.to_dict()["parity"]["all_passed"], partial_sc.to_dict()["parity"]["vendors"]["claude"], "parity=fail" in cs.render_scorecard(partial_sc)), (False, False, True))
+        pair_cases = (cases[0], cases[3])
+        failed_lane_sc = cs.evaluate_calibration_suite(
+            pair_cases,
+            [cb.VendorRunInput("claude", cases[0].case_id, "BLOCKED", (_f(d0.file_path, d0.line_start, "P0"),)), cb.VendorRunInput("claude", cases[3].case_id, "PASS", ())],
+            execution={"attempted": 4, "succeeded": 2, "errored": 2, "incomplete": 0, "cases_attempted": 2, "by_vendor": {"claude": {"attempted": 2, "succeeded": 2, "errored": 0, "incomplete": 0}, "codex": {"attempted": 2, "succeeded": 0, "errored": 2, "incomplete": 0}}},
+        )
+        self.assertEqual(failed_lane_sc.to_dict()["parity"]["vendors"], {"claude": True, "codex": False})
+        self.assertFalse(failed_lane_sc.to_dict()["parity"]["all_passed"])
+        failed_md, failed_txt = cs.render_scorecard(failed_lane_sc, markdown=True), cs.render_scorecard(failed_lane_sc)
+        self.assertIn("| `codex` | `unknown` | n/a | n/a | n/a | n/a | n/a / n/a / n/a | `fail` | `drift_detected` |", failed_md)
+        self.assertIn("- codex [drift_detected]: recall=n/a, p0_p1_recall=n/a, precision=n/a, clean_fpr=n/a, parity=fail", failed_txt)
     def test_load_results_formats_replay_artifacts_and_fail_closed_validation(self) -> None:
         cases = cs.default_seeded_suite_cases()
         d0, sha256_id = cases[0].defects[0], "a" * 64
@@ -161,7 +180,7 @@ class CalibrationSuiteTests(unittest.TestCase):
         out_top = StringIO()
         with redirect_stdout(out_top):
             rc_top = cli.main(["replay", "--benchmark", "--list", "--markdown"])
-        self.assertEqual((rc_cat, err_cat, json.loads(out_cat)["schema"], json.loads(out_cat)["cases_total"], rc_top, "case-deadlock-01" in out_top.getvalue()), (0, "", cs.SUITE_CATALOG_SCHEMA, 32, 0, True))
+        self.assertEqual((rc_cat, err_cat, json.loads(out_cat)["schema"], json.loads(out_cat)["cases_total"], rc_top, "case-deadlock-01" in out_top.getvalue()), (0, "", cs.SUITE_CATALOG_SCHEMA, 51, 0, True))
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             res_p, base_p, custom_p, bad_base_p, stub = t / "res.json", t / "base.json", t / "custom.json", t / "bad_base.json", t / "stub.py"
@@ -170,7 +189,7 @@ class CalibrationSuiteTests(unittest.TestCase):
             custom_p.write_text(json.dumps([{"case_id": cases[0].case_id, "title": "Custom", "defects": [], "clean_control": True}]), encoding="utf-8")
             rc_ev, out_ev, _ = _run_replay(["--benchmark", "--results-file", str(res_p), "--baseline", str(base_p), "--json"])
             sc_data = json.loads(out_ev)
-            self.assertEqual((rc_ev, sc_data["schema"], sc_data["repo"], sc_data["vendors"][0]["recall"], sc_data["drift"]["vendors"][0]["status"], sc_data["cost_attribution"]["unit"], sc_data["cost_attribution"]["unmeasured_count"]), (0, cs.SCORECARD_SCHEMA, "owner/demo", 1.0, "calibrated", "per_case", 3))
+            self.assertEqual((rc_ev, sc_data["schema"], sc_data["repo"], sc_data["vendors"][0]["recall"], sc_data["vendors"][0]["p0_p1_recall"], sc_data["parity"]["all_passed"], sc_data["drift"]["vendors"][0]["status"], sc_data["cost_attribution"]["unit"], sc_data["cost_attribution"]["unmeasured_count"]), (0, cs.SCORECARD_SCHEMA, "owner/demo", 1.0, 1.0, True, "calibrated", "per_case", 3))
             bad_base_p.write_text(out_ev, encoding="utf-8")
             rc_pre, out_pre, _ = _run_replay(["--benchmark", "--live", "--baseline", str(bad_base_p), "--json"], runner=lambda _r: (_ for _ in ()).throw(AssertionError("must not invoke runner")))
             rc_md, out_md, _ = _run_replay(["--benchmark", "--results-file", str(res_p), "--markdown"])
@@ -195,10 +214,10 @@ class CalibrationSuiteTests(unittest.TestCase):
         rc_live, out_live, _ = _run_replay(["--benchmark", "--live", "--lanes", "claude,codex", "--model", "claude=claude-v1,codex=gpt-5.4", "--harness-version", "1.15.0", "--json"], runner=fake_runner)
         live = json.loads(out_live)
         live_dv = {d["vendor_id"]: d for d in live["drift"]["vendors"]}
-        self.assertEqual((rc_live, len(seen), live["vendors"][0]["true_positives"], live["vendors"][0]["false_positives"], live["vendors"][1]["true_positives"], live["execution"]["errored"], live["cost_attribution"]["records_total"], live_dv["claude"]["model"], live_dv["codex"]["status"], "incomplete_execution" in live_dv["codex"]["reasons"]), (0, 64, 1, 1, 0, 2, 64, "claude-v1", "drift_detected", True))
+        self.assertEqual((rc_live, len(seen), live["vendors"][0]["true_positives"], live["vendors"][0]["false_positives"], live["vendors"][1]["true_positives"], live["execution"]["errored"], live["cost_attribution"]["records_total"], live_dv["claude"]["model"], live_dv["codex"]["status"], "incomplete_execution" in live_dv["codex"]["reasons"]), (0, 102, 1, 1, 0, 2, 102, "claude-v1", "drift_detected", True))
         self.assertTrue(all("case-deadlock-01" not in p and "bundle_leak" not in p for p in seen) and math.isfinite(live["vendors"][0]["recall"]))
         rc_fail, out_fail, _ = _run_replay(["--benchmark", "--live", "--lanes", "claude", "--json"], runner=lambda _r: (_ for _ in ()).throw(RuntimeError("offline")))
-        self.assertEqual((rc_fail, json.loads(out_fail)["vendors"], json.loads(out_fail)["execution"]["errored"]), (replay.EXIT_FAILED, [], 32))
+        self.assertEqual((rc_fail, json.loads(out_fail)["vendors"], json.loads(out_fail)["execution"]["errored"]), (replay.EXIT_FAILED, [], 51))
         for bad in (["--benchmark", "--json", "--markdown"], ["--benchmark", "--list", "--live", "--json"], ["--results-file", "x.json", "--json"], ["--markdown", "--json"], ["--benchmark", "--model", "claude=m1", "--json"], ["--benchmark", "--live", "--lanes", "claude", "--model", "codex=m1", "--json"], ["--benchmark", "--live", "--lanes", "claude", "--model", "claude=--bad", "--json"]):
             rc_b, out_b, _ = _run_replay(bad)
             self.assertEqual((rc_b, json.loads(out_b)["error_code"]), (replay.EXIT_ERROR, "INVALID_ARGS"))

@@ -137,6 +137,7 @@ PACKAGE_FILES = (
     ("src/code_mower/calibration_benchmark.py", "src/code_mower/calibration_benchmark.py", "core"),
     ("src/code_mower/calibration_suite.py", "src/code_mower/calibration_suite.py", "core"),
     ("src/code_mower/seeded_corpus_p0p1.py", "src/code_mower/seeded_corpus_p0p1.py", "core"),
+    ("src/code_mower/seeded_corpus_controls.py", "src/code_mower/seeded_corpus_controls.py", "core"),
     ("src/code_mower/checks.py", "src/code_mower/checks.py", "core"),
     ("src/code_mower/decisions.py", "src/code_mower/decisions.py", "core"),
     ("src/code_mower/delta_audit.py", "src/code_mower/delta_audit.py", "core"),
