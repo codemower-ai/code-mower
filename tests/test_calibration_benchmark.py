@@ -31,11 +31,25 @@ def _f(file: str, line: int, severity: str, title: str = "Seeded defect finding"
 class CalibrationBenchmarkTests(unittest.TestCase):
     def test_default_seeded_suite_covers_all_defect_classes_and_clean_controls(self) -> None:
         cases = default_seeded_benchmark_cases()
-        self.assertEqual((len(cases), len({c.case_id for c in cases})), (8, 8))
+        self.assertEqual((len(cases), len({c.case_id for c in cases})), (32, 32))
+        self.assertEqual(
+            [c.case_id for c in cases[:8]],
+            [
+                "case-deadlock-01",
+                "case-bundle-leak-02",
+                "case-readonly-container-03",
+                "case-fail-open-04",
+                "case-snapshot-race-05",
+                "case-rate-limit-06",
+                "case-clean-control-07",
+                "case-clean-control-08",
+            ],
+        )
         defective = [c for c in cases if not c.clean_control]
         controls = [c for c in cases if c.clean_control]
-        self.assertEqual((len(defective), len(controls)), (6, 2))
+        self.assertEqual((len(defective), len(controls)), (30, 2))
         self.assertTrue(all(len(c.defects) == 0 for c in controls))
+        self.assertTrue(all(d.expected_severity in {"P0", "P1"} for c in cases[8:] for d in c.defects))
         self.assertEqual({d.defect_class for c in defective for d in c.defects}, set(DEFECT_CLASSES))
 
     def test_matching_tolerance_and_duplicate_finding_non_inflation(self) -> None:

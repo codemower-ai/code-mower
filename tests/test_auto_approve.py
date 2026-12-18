@@ -8,7 +8,7 @@ NOW = datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
 FRESH = NOW - timedelta(days=5)
 
 def _calibrated_scorecard(*, lanes: tuple[str, ...] = ("codex", "claude"), models: dict[str, str] | None = None, harness: str = "1.17.0", miss_defects: dict[str, int] | None = None, fp_controls: dict[str, int] | None = None, baseline: list[cs.VendorBaseline] | None = None, execution: dict[str, object] | None = None, repo_label: str = cs.DEFAULT_REPO_LABEL) -> cs.CalibrationScorecard:
-    cases, md, fp, m_map, runs, prov = cs.default_seeded_suite_cases(), miss_defects or {}, fp_controls or {}, models or {"codex": "gpt-5.4", "claude": "claude-sonnet-4"}, [], []
+    cases, md, fp, m_map, runs, prov = cs.default_seeded_suite_cases()[:8], miss_defects or {}, fp_controls or {}, models or {"codex": "gpt-5.4", "claude": "claude-sonnet-4"}, [], []
     for lane in lanes:
         m_left, f_left = md.get(lane, 0), fp.get(lane, 0)
         prov.append(cs.VendorProvenance(lane, m_map.get(lane), harness))
