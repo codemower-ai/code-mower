@@ -1739,7 +1739,7 @@ def _valid_env_key_list(val: Any) -> bool:
 
 
 def _safe_label_str(val: Any, *, max_len: int = 128) -> bool:
-    return isinstance(val, str) and bool(val) and len(val) <= max_len and not any(ord(c) < 32 or ord(c) == 127 for c in val)
+    return isinstance(val, str) and 0 < len(val) <= max_len and bool(re.fullmatch(r"[A-Za-z0-9._/~-]+", val)) and not any(p.search(val) for p in SECRET_OR_DENYLIST_PATTERNS)
 
 
 def _sanitize_remote_error(raw: str) -> str:
@@ -1885,7 +1885,8 @@ def render_runners_text(report: Mapping[str, Any]) -> str:
             state = "updated" if r.get("updated") else ("would update" if r.get("needs_update") else "up to date")
             add_k, upd_k, unc_k = (r.get(f) if _valid_env_key_list(r.get(f)) else [] for f in ("added_keys", "updated_keys", "unchanged_keys"))
             parts = [*(["added: " + ", ".join(add_k)] if add_k else []), *(["updated: " + ", ".join(upd_k)] if upd_k else []), *(["mode: 0600"] if r.get("mode_fixed") else []), f"unchanged: {len(unc_k)}"]
-            lines.append(f"- {r.get('name', 'unknown')}: {state} ({'; '.join(parts)})")
+            r_disp = r.get("name") if _safe_label_str(r.get("name")) else "unknown"
+            lines.append(f"- {r_disp}: {state} ({'; '.join(parts)})")
     return "\n".join(lines) + "\n"
 
 
