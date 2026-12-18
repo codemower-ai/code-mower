@@ -11,6 +11,7 @@ import re
 from typing import Any
 
 from . import reviewer_spend
+from .seeded_corpus_controls import EXTRA_CLEAN_CONTROL_SPECS, EXTRA_P0P1_SPECS
 from .seeded_corpus_p0p1 import P0P1_DEFECT_CLASSES, P0P1_SEEDED_SPECS
 
 SCHEMA = "code_mower.calibrationBenchmark.v1"
@@ -22,6 +23,9 @@ DEFECT_CLASSES: tuple[str, ...] = (
 VALID_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 SEVERITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 BLOCKING_SEVERITIES: frozenset[str] = frozenset({"P0", "P1", "P2"})
+HIGH_SEVERITIES: frozenset[str] = frozenset({"P0", "P1"})
+DEFAULT_MIN_P0P1_RECALL: float = 0.80
+DEFAULT_PARITY_MAX_CLEAN_CONTROL_FPR: float = 0.05
 VALID_VERDICTS: frozenset[str] = frozenset({"PASS", "BLOCKED"})
 ALLOWED_FINDING_KEYS: frozenset[str] = frozenset({"file", "line", "severity", "title", "finding_id"})
 REDACTED_PATH = "[redacted-path]"
@@ -234,7 +238,37 @@ class VendorCalibrationMetrics:
     severity_under_rate: float | None
     severity_over_rate: float | None
     clean_control_false_positives: int = 0
+    p0_p1_recall: float | None = None
+    p0_p1_defects: int = 0
+    p0_p1_true_positives: int = 0
     def to_dict(self) -> dict[str, Any]: return _to_jsonable(asdict(self))
+
+
+def _require_unit_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or type(value) not in (int, float) or not math.isfinite(value) or not (0.0 <= float(value) <= 1.0):
+        raise ValueError(f"{name} must be a finite number in [0.0, 1.0]")
+    return float(value)
+
+
+def calibration_parity_passed(
+    metrics: VendorCalibrationMetrics,
+    *,
+    min_p0p1_recall: float = DEFAULT_MIN_P0P1_RECALL,
+    max_clean_control_fpr: float = DEFAULT_PARITY_MAX_CLEAN_CONTROL_FPR,
+    expected_cases: int | None = None,
+) -> bool:
+    """Return True iff P0/P1 recall meets the floor, FPR is strictly below cap, and coverage matches."""
+    if not isinstance(metrics, VendorCalibrationMetrics):
+        raise ValueError("metrics must be a VendorCalibrationMetrics instance")
+    min_rec = _require_unit_float(min_p0p1_recall, "min_p0p1_recall")
+    max_fpr = _require_unit_float(max_clean_control_fpr, "max_clean_control_fpr")
+    if expected_cases is not None and metrics.cases_evaluated != _require_int(expected_cases, "expected_cases", min_value=1):
+        return False
+    if metrics.p0_p1_recall is None or metrics.clean_control_fpr is None:
+        return False
+    rec = _require_unit_float(metrics.p0_p1_recall, "metrics.p0_p1_recall")
+    fpr = _require_unit_float(metrics.clean_control_fpr, "metrics.clean_control_fpr")
+    return rec >= min_rec and fpr < max_fpr
 
 
 @dataclass(frozen=True)
@@ -270,7 +304,7 @@ class CalibrationBenchmarkReport:
 
 
 def default_seeded_benchmark_cases() -> tuple[BenchmarkCase, ...]:
-    """Return 32 sanitized deterministic cases: 30 defective cases across all defect classes plus 2 clean controls."""
+    """Return 51 sanitized deterministic cases: 36 defective cases across all defect classes plus 15 clean controls."""
     specs = (
         ("case-deadlock-01", "Inverted lock acquisition order", "deadlock", "src/runtime/lock_pool.py", 42, 58, "P0", "Nested mutex acquisition in opposite order across worker callbacks"),
         ("case-bundle-leak-02", "Server secret imported into client bundle", "bundle_leak", "web/client/config_loader.ts", 18, 26, "P0", "Client entry point imports server-only signing configuration helper"),
@@ -283,9 +317,10 @@ def default_seeded_benchmark_cases() -> tuple[BenchmarkCase, ...]:
     original_controls = (BenchmarkCase("case-clean-control-07", "Clean bounded cache refactor", (), True), BenchmarkCase("case-clean-control-08", "Clean strict schema validation update", (), True))
     expanded_defective = tuple(
         BenchmarkCase(cid, title, (DefectGroundTruth(cid, dcls, path, s, e, sev, msg),), False)
-        for cid, title, dcls, path, s, e, sev, msg, _hs, _lines in P0P1_SEEDED_SPECS
+        for cid, title, dcls, path, s, e, sev, msg, _hs, _lines in (*P0P1_SEEDED_SPECS, *EXTRA_P0P1_SPECS)
     )
-    return original_defective + original_controls + expanded_defective
+    extra_controls = tuple(BenchmarkCase(cid, title, (), True) for cid, title, _path, _hs, _lines in EXTRA_CLEAN_CONTROL_SPECS)
+    return original_defective + original_controls + expanded_defective + extra_controls
 
 
 def _match_case(defects: tuple[DefectGroundTruth, ...], findings: tuple[ReviewerFinding, ...], tol: int) -> tuple[dict[int, int], list[int]]:
@@ -380,7 +415,7 @@ def evaluate_calibration_benchmark(
     vendor_ids, caught_by_vendor, vendor_metrics = sorted(runs_by_vendor), {}, []
     for vid in vendor_ids:
         vc, caught = runs_by_vendor[vid], set()
-        def_c = ctrl_c = ctrl_fp = tot_def = tp = fp = blk_fp = exact = under = over = 0
+        def_c = ctrl_c = ctrl_fp = tot_def = tp = fp = blk_fp = exact = under = over = p0p1_tot = p0p1_tp = 0
         for cid in sorted(vc):
             case, run = case_map[cid], vc[cid]
             if case.clean_control:
@@ -388,11 +423,14 @@ def evaluate_calibration_benchmark(
                 ctrl_fp += run.verdict == "BLOCKED" or any(f.severity in BLOCKING_SEVERITIES for f in run.findings)
             else:
                 def_c, tot_def = def_c + 1, tot_def + len(case.defects)
+                p0p1_tot += sum(1 for d in case.defects if d.expected_severity in HIGH_SEVERITIES)
             matched, unmatched = _match_case(case.defects, run.findings, tol)
             tp, fp = tp + len(matched), fp + len(unmatched)
             blk_fp += sum(1 for i in unmatched if run.findings[i].severity in BLOCKING_SEVERITIES)
             for d_idx, f_idx in matched.items():
                 caught.add((cid, d_idx))
+                if case.defects[d_idx].expected_severity in HIGH_SEVERITIES:
+                    p0p1_tp += 1
                 diff = SEVERITY_RANK[run.findings[f_idx].severity] - SEVERITY_RANK[case.defects[d_idx].expected_severity]
                 exact, under, over = exact + (diff == 0), under + (diff > 0), over + (diff < 0)
         caught_by_vendor[vid] = caught
@@ -400,6 +438,7 @@ def evaluate_calibration_benchmark(
             vid, len(vc), def_c, ctrl_c, tot_def, tp, tot_def - tp, fp, blk_fp,
             _ratio(tp, tot_def), wilson_95_interval(tp, tot_def), _ratio(tp, tp + fp),
             _ratio(ctrl_fp, ctrl_c), _ratio(exact, tp), _ratio(under, tp), _ratio(over, tp), ctrl_fp,
+            _ratio(p0p1_tp, p0p1_tot), p0p1_tot, p0p1_tp,
         ))
 
     orthogonality: list[OrthogonalitySummary] = []
