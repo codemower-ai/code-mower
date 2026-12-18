@@ -81,6 +81,7 @@ from . import muse_cli_audit_pr
 from . import next_steps as code_mower_next_steps
 from . import package as code_mower_package
 from . import policy_profiles as code_mower_policy_profiles
+from . import policy_sync as code_mower_policy_sync
 from . import preflight as code_mower_preflight
 from . import prompts as code_mower_prompts
 from . import replay as code_mower_replay
@@ -614,6 +615,21 @@ def _package_main(argv: list[str]) -> int:
     return code_mower_package.main(argv)
 
 
+def _policy_main(argv: list[str]) -> int:
+    if argv[:1] == ["sync-cloud"]:
+        return code_mower_policy_sync.main(argv[1:])
+    if argv[:1] in (["show"], ["validate"], ["preview-translate"]):
+        return code_mower_policy_profiles.main_policy(argv)
+    parser = argparse.ArgumentParser(prog="code-mower policy", description="Inspect, validate, and sync Code Mower policy.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("show", help="Show the 6 effective control knobs.")
+    sub.add_parser("validate", help="Validate .code-mower/policy.yml or code-mower.yml fail-closed.")
+    sub.add_parser("preview-translate", help="Preview translating CODEOWNERS and .claude/approvals.yml into .code-mower/policy.yml.")
+    sub.add_parser("sync-cloud", help="Sync repo policy projection to Hosted Cloud Gate.")
+    args = parser.parse_args(argv)
+    raise AssertionError(f"unhandled policy command: {args.command}")
+
+
 def _gate_main(argv: list[str]) -> int:
     if argv[:1] == ["decide"]:
         return code_mower_decisions.main(argv[1:])
@@ -744,7 +760,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "next-steps": code_mower_next_steps.main,
     "package": _package_main,
     "plan": code_mower_work_orders.plan_main,
-    "policy": code_mower_policy_profiles.main_policy,
+    "policy": _policy_main,
     "preflight": code_mower_preflight.main,
     "project-context": code_mower_work_orders.project_context_main,
     "prompts": code_mower_prompts.main,

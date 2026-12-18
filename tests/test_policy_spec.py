@@ -9,8 +9,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from code_mower import auto_approve as cm_auto_approve, cli as code_mower_cli, config as cm_config, policy_profiles, policy_spec, preflight
-from code_mower.github_app import policy_parity
+from code_mower import audit_labeler_lib, auto_approve as cm_auto_approve, cli as code_mower_cli, config as cm_config, policy_profiles, policy_spec, preflight
+from code_mower.github_app import policy_parity, pr_ops_parity
 
 
 def _run_policy(argv: list[str]) -> tuple[int, str, str]:
@@ -257,6 +257,59 @@ auto_approve:
             rc_bp, _, err_bp = _run_policy(["show", "--config", str(bad_v1), "--cloud-projection"])
             rc_fp, out_fp, err_fp = _run_policy(["show", "--config", str(flow_v1), "--cloud-projection"])
             self.assertEqual((rc_bad, json.loads(out_bad)["ok"], rc_bad_txt, "error:" in err_bad_txt, rc_v1, err_v1, json.loads(out_v1)["ok"], json.loads(out_v1)["format"], rc_bp, "error:" in err_bp, rc_fp, err_fp, json.loads(out_fp)["protected_paths"]), (1, False, 1, True, 0, "", True, "config_v1", 1, True, 0, "", ["billing/"]))
+
+    def test_v2_builder_identity_full_projection_and_active_pr_ops_parity(self) -> None:
+        yml = """version: 2
+preset: team
+lanes: [codex, claude, antigravity]
+gate_publisher: cloud_app
+protected_paths: [billing/]
+budgets:
+  max_pr_lines: 480
+auto_approve:
+  enabled: true
+  allowed_path_prefixes: [docs/]
+"""
+        spec = policy_spec.load_policy_spec_text(yml)
+        compiled = policy_spec.compile_policy_spec_to_config(spec)
+        self.assertEqual(cm_config.validate_config(compiled), [])
+        bi = compiled["builder_identity"]
+        expected_tokens = ("codex", "claude", "cursor", "devin", "antigravity", "gitar", "grok-bot", "grok-build", "muse")
+        for tok in expected_tokens:
+            self.assertIn(f"builder:{tok}", bi["labels"])
+            self.assertIn(f"{tok}/", bi["branch_prefixes"])
+            self.assertIn(f"CODE_MOWER_BUILDER:{tok}", bi["trailers"])
+        self.assertTrue(audit_labeler_lib.lineage_identity(compiled).enabled)
+
+        proj = policy_spec.export_cloud_gate_projection(spec)
+        self.assertEqual(
+            set(proj),
+            {"p2_round_limit", "p2_limit_require_owner", "protected_paths", "decision_authorities", "owner_logins", "gate_publisher", "auto_approve", "max_pr_lines", "pr_ops_config"},
+        )
+        parsed = policy_parity.parse_repo_policy_projection(proj)
+        self.assertEqual(parsed, policy_parity.parse_repo_policy_text(yml))
+        self.assertEqual((parsed.policy_error, parsed.max_pr_lines, parsed.auto_approve.enabled), (None, 480, True))
+        self.assertIsNotNone(parsed.pr_ops_config)
+        # Unconfigured budgets.max_pr_lines must not introduce an implicit PR size limit.
+        no_limit_yml = "version: 2\npreset: team\n"
+        no_limit_proj = policy_spec.export_cloud_gate_projection(policy_spec.load_policy_spec_text(no_limit_yml))
+        self.assertNotIn("max_pr_lines", no_limit_proj)
+        self.assertEqual(policy_parity.parse_repo_policy_projection(no_limit_proj), policy_parity.parse_repo_policy_text(no_limit_yml))
+
+        # active_pr_ops detects builder from commit trailer and label, and excludes author's own lane.
+        sha = "a" * 40
+        trailer_plan = pr_ops_parity.plan_pr_ops(
+            repo="acme/widget", pr_number=7, event_action="opened", head_sha=sha, head_ref="feat/demo",
+            base_ref="main", pr_author="dev-human", current_labels=(),
+            commit_messages=("feat: v2 parity\n\nCODE_MOWER_BUILDER:antigravity",), cfg=parsed.pr_ops_config,
+        )
+        self.assertEqual((trailer_plan.status, trailer_plan.current_writer, trailer_plan.labels_to_add), ("ok", "antigravity", ("builder:antigravity", "needs-codex-audit", "needs-claude-audit")))
+        label_plan = pr_ops_parity.plan_pr_ops(
+            repo="acme/widget", pr_number=8, event_action="opened", head_sha=sha, head_ref="feat/demo2",
+            base_ref="main", pr_author="dev-human", current_labels=("builder:codex",),
+            commit_messages=(), cfg=parsed.pr_ops_config,
+        )
+        self.assertEqual((label_plan.status, label_plan.current_writer, label_plan.labels_to_add), ("ok", "codex", ("needs-claude-audit", "needs-antigravity-audit")))
 
 
 if __name__ == "__main__":

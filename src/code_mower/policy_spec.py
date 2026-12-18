@@ -39,6 +39,24 @@ _CLAUDE_TOP_KEYS = _CLAUDE_RULE_KEYS | {"rules"}
 _OWNER_TOKEN_RE, _EMAIL_OWNER_RE = re.compile(r"^@[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$"), re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 _APPROVER_PLAIN_RE, _SAFE_POLICY_PATH_RE, _INLINE_COMMENT_RE = re.compile(r"^@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$"), re.compile(r"^[A-Za-z0-9._/+-]+$"), re.compile(r"\s+#")
 _AUTHOR_EXCLUSION_NOTICE = "Author-seat exclusion (merge_authority_excludes_author: true): unlike human CODEOWNERS self-review or .claude/approvals.yml, Code Mower enforces strict cross-vendor author-exclusion for every contributing commit; a builder vendor never satisfies merge authority on its own PR."
+_CANONICAL_BUILDER_TOKENS: tuple[tuple[str, str], ...] = (
+    ("codex", "codex"), ("claude", "claude"), ("cursor", "cursor"), ("devin", "devin"),
+    ("antigravity", "antigravity"), ("gitar", "gitar"), ("grok-bot", "cursor"), ("grok-build", "cursor"), ("muse", "muse"),
+)
+_CANONICAL_BUILDER_AUTHORS: dict[str, str] = {
+    "chatgpt-codex-connector[bot]": "codex", "claude[bot]": "claude", "cursor[bot]": "cursor",
+    "devin-ai-integration": "devin", "devin-ai-integration[bot]": "devin",
+    "grok-bot[bot]": "cursor", "grok-build[bot]": "cursor",
+}
+
+
+def _canonical_builder_identity() -> dict[str, dict[str, str]]:
+    return {
+        "labels": {f"builder:{tok}": lane for tok, lane in _CANONICAL_BUILDER_TOKENS},
+        "authors": dict(_CANONICAL_BUILDER_AUTHORS),
+        "branch_prefixes": {f"{tok}/": lane for tok, lane in _CANONICAL_BUILDER_TOKENS},
+        "trailers": {f"CODE_MOWER_BUILDER:{tok}": lane for tok, lane in _CANONICAL_BUILDER_TOKENS},
+    }
 
 
 class PolicySpecError(ConfigError):
@@ -51,6 +69,7 @@ class PolicySpec:
     lanes: tuple[str, ...]; gate_publisher: str; protected_paths: tuple[str, ...]  # noqa: E702
     max_diff_bytes: int; max_pr_lines: int; max_budget_usd: str = ""  # noqa: E702
     auto_approve: cm_auto_approve.AutoApprovePolicy = field(default_factory=cm_auto_approve.AutoApprovePolicy)
+    max_pr_lines_explicit: bool = field(default=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.auto_approve, cm_auto_approve.AutoApprovePolicy):
@@ -208,11 +227,13 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         )
         if "budgets" in raw and raw["budgets"] is None: raise PolicySpecError("budgets must be a mapping")  # noqa: E701
         max_diff, max_lines, max_budget = _parse_budgets(raw.get("budgets"))
+        max_pr_lines_explicit = isinstance(raw_budgets := raw.get("budgets"), Mapping) and "max_pr_lines" in raw_budgets
     except PolicySpecError: raise  # noqa: E701
     except ValueError as exc: raise PolicySpecError(str(exc)) from None  # noqa: E701
     return PolicySpec(
         POLICY_SPEC_VERSION, profile.name, severities, p2_limit, lanes, gate_pub,
         effective_protected_paths, max_diff, max_lines, max_budget, auto_approve=auto_approve,
+        max_pr_lines_explicit=max_pr_lines_explicit,
     )
 
 
@@ -241,6 +262,7 @@ def compile_policy_spec_to_config(spec_or_mapping: PolicySpec | Mapping[str, Any
         "auto_approve": spec.auto_approve.to_dict(),
         "gate": {"publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"},
         "merge_authority_excludes_author": True,
+        "builder_identity": _canonical_builder_identity(),
         "lanes": {
             lane: {
                 "type": "audit", "driver": "local_cli", "provider": lane, "merge_authority": True,
@@ -253,7 +275,24 @@ def compile_policy_spec_to_config(spec_or_mapping: PolicySpec | Mapping[str, Any
 def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]) -> dict[str, Any]:
     """Export a zero-content-read JSON projection consumed by Hosted Cloud Gate (`parse_repo_policy_projection`)."""
     spec = spec_or_mapping if isinstance(spec_or_mapping, PolicySpec) else parse_policy_spec(spec_or_mapping)
-    return {"p2_round_limit": spec.p2_round_limit, "p2_limit_require_owner": spec.preset == "regulated", "protected_paths": list(spec.protected_paths), "decision_authorities": [], "owner_logins": [], "gate_publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"}
+    compiled = compile_policy_spec_to_config(spec)
+    projection: dict[str, Any] = {
+        "p2_round_limit": spec.p2_round_limit,
+        "p2_limit_require_owner": spec.preset == "regulated",
+        "protected_paths": list(spec.protected_paths),
+        "decision_authorities": [],
+        "owner_logins": [],
+        "gate_publisher": compiled["gate"]["publisher"],
+        "auto_approve": spec.auto_approve.to_dict(),
+        "pr_ops_config": {
+            "lanes": compiled["lanes"],
+            "builder_identity": compiled["builder_identity"],
+            "merge_authority_excludes_author": compiled["merge_authority_excludes_author"],
+        },
+    }
+    if spec.max_pr_lines_explicit:
+        projection["max_pr_lines"] = spec.max_pr_lines
+    return projection
 
 
 def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None, p2_round_limit: int | None = cm_config.DEFAULT_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER, protected_paths: Sequence[str] = (), max_diff_bytes: int = audit_limits.DEFAULT_MAX_DIFF_BYTES, max_pr_lines: int = DEFAULT_MAX_PR_LINES, max_budget_usd: str = "") -> str:

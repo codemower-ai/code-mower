@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json, os, subprocess, tempfile, unittest  # noqa: E401
+from pathlib import Path
+from unittest import mock
+
+from code_mower import cli as code_mower_cli, policy_spec, policy_sync
+from code_mower.github_app import policy_parity
+
+
+def _run_sync(argv: list[str]) -> tuple[int, str, str]:
+    out, err = StringIO(), StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = code_mower_cli.main(["policy", "sync-cloud", *argv])
+    return rc, out.getvalue(), err.getvalue()
+
+
+class PolicySyncCloudTests(unittest.TestCase):
+    def test_validate_repo_slug_and_infer_from_git_origin(self) -> None:
+        self.assertEqual((policy_sync.validate_repo_slug("Acme/Widget.App_1-2"), policy_sync.validate_repo_slug("acme/.github")), ("acme/widget.app_1-2", "acme/.github"))
+        for bad in ("", "acme", "acme/a/b", "../repo", "acme/..", "acme/.", "-bad/repo", "acme/bad repo", "acme/widget\n", " acme/widget "):
+            self.assertRaises(policy_sync.PolicySyncError, policy_sync.validate_repo_slug, bad)
+        for url, want in (("https://github.com/Acme/Widget.git\n", "acme/widget"), ("https://token@github.com/Acme/My.Repo", "acme/my.repo"), ("git@github.com:Acme/Widget.git", "acme/widget"), ("ssh://git@github.com/Acme/Widget.git", "acme/widget")):
+            self.assertEqual(policy_sync.infer_repo_slug(git_runner=mock.Mock(return_value=subprocess.CompletedProcess(["git"], 0, url, ""))), want)
+        for proc in (subprocess.CompletedProcess(["git"], 1, "", "no origin"), subprocess.CompletedProcess(["git"], 0, "file:///tmp/repo\n", "")):
+            self.assertRaises(policy_sync.PolicySyncError, policy_sync.infer_repo_slug, git_runner=mock.Mock(return_value=proc))
+
+    def test_dry_run_v2_solo_minimal_and_flow_v1_autodiscovery_merge_and_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, existing_file, out_file = Path(tmp), Path(tmp) / "existing.json", Path(tmp) / "merged.json"
+            p2 = root / ".code-mower" / "policy.yml"
+            p2.parent.mkdir(parents=True)
+            p2.write_text(policy_spec.render_policy_yml("team", protected_paths=["billing/"], max_pr_lines=500), encoding="utf-8")
+            existing_file.write_text(json.dumps({"Other/Repo": {"p2_round_limit": 3, "protected_paths": ["ops/"]}, "Acme/Widget": {"p2_round_limit": 2}}), encoding="utf-8")
+            cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                rc, out, err = _run_sync(["--repo", "Acme/Widget", "--existing-json", str(existing_file), "--output", str(out_file), "--json"])
+                payload = json.loads(out)
+                self.assertEqual((rc, err, out_file.exists(), payload["mode"], payload["applied"], payload["change"], payload["repo"], payload["preserved_repos"]), (0, "", False, "dry_run", False, "updated", "acme/widget", ["other/repo"]))
+                self.assertEqual((list(payload["merged_policies"]), payload["merged_policies"]["other/repo"], payload["projection"]["max_pr_lines"]), (["acme/widget", "other/repo"], {"p2_round_limit": 3, "protected_paths": ["ops/"]}, 500))
+                self.assertTrue("pr_ops_config" in payload["projection"] and payload["diff"]["unified"] and policy_parity.parse_repo_policy_projection(payload["projection"]).policy_error is None)
+                rc_txt, out_txt, err_txt = _run_sync(["--repo", "acme/widget", "--dry-run"])
+                self.assertEqual((rc_txt, err_txt, "Code Mower Policy Sync Cloud (dry_run)" in out_txt, "Projection JSON:" in out_txt), (0, "", True, True))
+            finally:
+                os.chdir(cwd)
+            min_v2, solo_v2, flow_v1 = root / "min-v2.yml", root / "solo-v2.yml", root / "flow-v1.yml"
+            min_v2.write_text("version: 2\n", encoding="utf-8")
+            solo_v2.write_text("version: 2\npreset: solo\nlanes: [codex]\n", encoding="utf-8")
+            flow_v1.write_text('version: 1\nproject: {name: demo, state_dir: /tmp/s}\nrepositories: [{slug: acme/v1, default_branch: main}]\nowner_surface: {owner_login: repo-owner}\naudit: {p2_round_limit: 4, protected_paths: ["security/"]}\ngate: {publisher: cloud_app}\nlanes: {codex: {type: audit, driver: local_cli, provider: codex, merge_authority: true, labels: {needs: needs-codex-audit, done: codex-audit-done, blocked: codex-audit-blocked}}}\n', encoding="utf-8")
+            rc_m2, out_m2, err_m2 = _run_sync(["--repo", "acme/min", "--policy", str(min_v2), "--json"])
+            rc_s2, out_s2, err_s2 = _run_sync(["--repo", "acme/solo", "--policy", str(solo_v2), "--json"])
+            rc_v1, out_v1, err_v1 = _run_sync(["--repo", "acme/v1", "--policy", str(flow_v1), "--json"])
+            rc_repo, _, err_repo = _run_sync(["--repo", "acme/dogfood", "--policy", str(Path(__file__).resolve().parents[1] / "code-mower.yml"), "--json"])
+            p_m2, p_s2, p_v1 = json.loads(out_m2), json.loads(out_s2), json.loads(out_v1)
+            self.assertEqual((rc_m2, err_m2, "max_pr_lines" in p_m2["projection"], rc_s2, err_s2, p_s2["projection"]["p2_round_limit"], rc_v1, err_v1, p_v1["projection"]["p2_round_limit"], p_v1["projection"]["owner_logins"], rc_repo, err_repo), (0, "", False, 0, "", 6, 0, "", 4, ["repo-owner"], 0, ""))
+
+    def test_apply_safe_merge_atomic_output_and_railway_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p2, existing, out_file = root / "policy.yml", root / "existing.json", root / "out" / "policies.json"
+            p2.write_text(policy_spec.render_policy_yml("regulated", protected_paths=["ledger/"]), encoding="utf-8")
+            existing.write_text(json.dumps({"z-org/keep": {"gate_publisher": "cloud_app"}}), encoding="utf-8")
+            for argv, expected_msg in (
+                (["--repo", "acme/widget", "--policy", str(p2), "--apply"], "requires exactly one target"),
+                (["--repo", "acme/widget", "--policy", str(p2), "--existing-json", str(existing), "--output", str(out_file), "--railway-service", "cloud-gate", "--apply"], "requires exactly one target"),
+                (["--repo", "acme/widget", "--policy", str(p2), "--railway-service", "cloud-gate", "--apply"], "requires --existing-json"),
+                (["--repo", "acme/widget", "--policy", str(p2), "--output", str(existing), "--apply"], "will not overwrite existing output file"),
+            ):
+                rc_bad, _, err_bad = _run_sync(argv)
+                self.assertEqual((rc_bad, expected_msg in err_bad), (1, True))
+            res_out = policy_sync.sync_cloud_policy(repo="Acme/Widget", policy_path=p2, existing_json_path=existing, output_path=out_file, apply=True)
+            written = json.loads(out_file.read_text(encoding="utf-8"))
+            captured: list[tuple[list[str], dict]] = []
+            res_rw = policy_sync.sync_cloud_policy(repo="Acme/Widget", policy_path=p2, existing_json_path=existing, railway_service="cloud-gate-prod", apply=True, railway_runner=lambda c, **k: captured.append((c, k)) or subprocess.CompletedProcess(c, 0, "ok\n", ""))
+            cmd, kw = captured[0]
+            self.assertEqual((res_out["applied"], res_rw["applied"], list(written), written["z-org/keep"], kw["shell"], cmd[:5], cmd[5].startswith(f"{policy_sync.RAILWAY_ENV_VAR}="), json.loads(cmd[5].split("=", 1)[1])), (True, True, ["acme/widget", "z-org/keep"], {"gate_publisher": "cloud_app"}, False, ["railway", "variables", "--service", "cloud-gate-prod", "--set"], True, written))
+            res_same = policy_sync.sync_cloud_policy(repo="acme/widget", policy_path=p2, existing_json_path=out_file, apply=False)
+            self.assertEqual((res_same["change"], res_same["diff"]["changed_keys"], res_same["diff"]["unified"]), ("unchanged", [], []))
+            for runner in (lambda c, **_k: subprocess.CompletedProcess(c, 1, "SECRET_TOKEN=supersecret", "SECRET_ERR=leak"), lambda c, **_k: (_ for _ in ()).throw(subprocess.TimeoutExpired(c, 30))):
+                with self.assertRaises(policy_sync.PolicySyncError) as ctx:
+                    policy_sync.sync_cloud_policy(repo="acme/widget", policy_path=p2, existing_json_path=existing, railway_service="cloud-gate", apply=True, railway_runner=runner)
+                self.assertTrue(all(s not in str(ctx.exception) for s in ("supersecret", "leak", "z-org/keep", "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON")))
+
+    def test_fail_closed_symlinks_fifo_invalid_existing_legacy_and_cli_help(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_pol, sym_pol, sym_out, bad_pol, dup_json, bad_existing, bad_v1, bad_excl, fifo = (root / n for n in ("real.yml", "sym.yml", "sym-out.json", "bad.yml", "dup.json", "bad-ex.json", "bad-v1.yml", "bad-excl.yml", "pipe.yml"))
+            real_pol.write_text(policy_spec.render_policy_yml("team"), encoding="utf-8")
+            sym_pol.symlink_to(real_pol)
+            sym_out.symlink_to(root / "target.json")
+            bad_pol.write_text("version: 2\nunknown_knob: true\n", encoding="utf-8")
+            dup_json.write_text('{"acme/a": {}, "Acme/A": {}}', encoding="utf-8")
+            bad_existing.write_text('{"other/repo": {"typo": true}}', encoding="utf-8")
+            bad_v1.write_text("version: 1\naudit:\n  bogus: true\n", encoding="utf-8")
+            bad_excl.write_text('version: 1\nproject: {name: d, state_dir: /tmp/s}\nrepositories: [{slug: a/b, default_branch: main}]\nmerge_authority_excludes_author: false\nlanes: {codex: {type: audit, driver: local_cli, provider: codex, merge_authority: true, labels: {needs: n, done: d, blocked: b}}}\n', encoding="utf-8")
+            os.mkfifo(fifo)
+            for argv in (["--repo", "acme/widget", "--policy", str(sym_pol)], ["--repo", "acme/widget", "--policy", str(fifo)], ["--repo", "acme/widget", "--policy", str(bad_pol)], ["--repo", "acme/widget", "--policy", str(bad_v1)], ["--repo", "acme/widget", "--policy", str(bad_excl)], ["--repo", "acme/widget", "--policy", str(real_pol), "--output", str(sym_out), "--apply"], ["--repo", "acme/widget", "--policy", str(real_pol), "--existing-json", str(dup_json)], ["--repo", "acme/widget", "--policy", str(real_pol), "--existing-json", str(bad_existing)], ["--repo", "acme/widget", "--policy", str(real_pol), "--railway-service=-bad;rm", "--apply"], ["--repo", "acme/widget", "--policy", str(real_pol), "--railway-service", "bad;rm", "--apply"]):
+                rc, _, err = _run_sync(argv)
+                self.assertEqual((rc, "error:" in err), (1, True))
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as r1:
+                code_mower_cli.main(["policy", "sync-cloud", "--dry-run", "--apply"])
+            with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as r2:
+                code_mower_cli.main(["policy", "--help"])
+            self.assertEqual((r1.exception.code, r2.exception.code, "sync-cloud" in out.getvalue()), (2, 0, True))
+
+
+if __name__ == "__main__":
+    unittest.main()

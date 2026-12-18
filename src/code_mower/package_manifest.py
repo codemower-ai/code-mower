@@ -89,6 +89,7 @@ PACKAGE_FILES = (
     ("src/code_mower/mcp_server.py", "src/code_mower/mcp_server.py", "core"),
     ("src/code_mower/policy_profiles.py", "src/code_mower/policy_profiles.py", "core"),
     ("src/code_mower/policy_spec.py", "src/code_mower/policy_spec.py", "core"),
+    ("src/code_mower/policy_sync.py", "src/code_mower/policy_sync.py", "core"),
     ("src/code_mower/auto_approve.py", "src/code_mower/auto_approve.py", "core"),
     ("src/code_mower/p2_cap.py", "src/code_mower/p2_cap.py", "core"),
     ("src/code_mower/p2_gate_bridge.py", "src/code_mower/p2_gate_bridge.py", "core"),
