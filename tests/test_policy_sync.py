@@ -95,6 +95,10 @@ class PolicySyncCloudTests(unittest.TestCase):
                 with self.assertRaises(policy_sync.PolicySyncError) as ctx:
                     policy_sync.sync_cloud_policy(repo="acme/widget", policy_path=p2, existing_json_path=existing, railway_service="cloud-gate", apply=True, railway_runner=runner)
                 self.assertTrue(all(s not in str(ctx.exception) for s in ("supersecret", "leak", "z-org/keep", "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON")))
+            with mock.patch.object(policy_sync, "MAX_POLICIES_JSON_BYTES", 200):
+                self.assertRaises(policy_sync.PolicySyncError, policy_sync.sync_cloud_policy, repo="acme/widget", policy_path=p2, output_path=root / "too-big.json", apply=True)
+                self.assertRaises(policy_sync.PolicySyncError, policy_sync.apply_railway_variable, "cloud-gate", written, runner=mock.Mock())
+                self.assertFalse((root / "too-big.json").exists())
 
     def test_fail_closed_symlinks_fifo_invalid_existing_legacy_and_cli_help(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

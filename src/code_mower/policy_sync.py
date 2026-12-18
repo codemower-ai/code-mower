@@ -203,12 +203,19 @@ def _compute_diff(repo_slug: str, previous: Any, projection: Mapping[str, Any]) 
     return change, changed_keys, unified
 
 
+def _serialize_policies_json(payload: Mapping[str, Any], *, compact: bool = False) -> str:
+    content = json.dumps(payload, separators=(",", ":"), sort_keys=True) if compact else json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if len(content.encode("utf-8")) > MAX_POLICIES_JSON_BYTES:
+        raise PolicySyncError(f"merged policies JSON exceeds maximum size ({MAX_POLICIES_JSON_BYTES}B)")
+    return content
+
+
 def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     """Atomically write sorted JSON to ``path``, rejecting symlinks and non-regular targets."""
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise PolicySyncError(f"output path must be a regular non-symlink file: {path}")
+    content = _serialize_policies_json(payload)
     path.parent.mkdir(parents=True, exist_ok=True)
-    content = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".policy-sync-", suffix=".tmp", delete=False) as handle:
@@ -230,7 +237,7 @@ def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 def apply_railway_variable(service: str, merged: Mapping[str, Any], *, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None) -> None:
     """Update ``CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON`` on a Railway service without reading other secrets."""
     svc = validate_railway_service(service)
-    cmd = ["railway", "variables", "--service", svc, "--set", f"{RAILWAY_ENV_VAR}={json.dumps(merged, separators=(',', ':'), sort_keys=True)}"]
+    cmd = ["railway", "variables", "--service", svc, "--set", f"{RAILWAY_ENV_VAR}={_serialize_policies_json(merged, compact=True)}"]
     try:
         proc = (subprocess.run if runner is None else runner)(cmd, check=False, shell=False, text=True, capture_output=True, timeout=30)
     except subprocess.TimeoutExpired:
@@ -266,6 +273,7 @@ def sync_cloud_policy(
         raise PolicySyncError(f"existing JSON path must not match source policy file: {existing_json_path}")
     existing = load_existing_policies(existing_json_path) if existing_json_path is not None else {}
     merged = dict(sorted({**existing, repo_slug: projection}.items()))
+    _serialize_policies_json(merged)
     change, changed_keys, unified = _compute_diff(repo_slug, existing.get(repo_slug, _MISSING), projection)
     if apply:
         if validated_service is not None:
