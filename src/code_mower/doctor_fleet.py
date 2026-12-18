@@ -73,7 +73,8 @@ _MIN_UTC_OFFSET, _MAX_UTC_OFFSET = timedelta(hours=-12), timedelta(hours=14)
 _REMOTE_OAUTH_EXPIRY_PY = (
     "import os, pathlib, re, stat\n"
     "p = pathlib.Path.home() / '.config' / 'code-mower' / 'runner-shared.env'\n"
-    "fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))\n"
+    "try: fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))\n"
+    "except FileNotFoundError: raise SystemExit(0)\n"
     "st = os.fstat(fd)\n"
     "assert stat.S_ISREG(st.st_mode) and st.st_size <= 131072\n"
     "found = ''\n"
@@ -96,7 +97,7 @@ _REMOTE_OAUTH_EXPIRY_PY = (
 _EPOCH_MS_RE = re.compile(r"^[1-9][0-9]{12}\Z", re.ASCII)
 _EPOCH_S_RE = re.compile(r"^[1-9][0-9]{9}\Z", re.ASCII)
 _ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z", re.ASCII)
-_ISO_DATETIME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})\Z", re.ASCII)
+_ISO_DATETIME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:[Zz]|[+-](?:0[0-9]|1[0-4]):[0-5][0-9])\Z", re.ASCII)
 GhApiFn, HttpProbeFn, RulesCheckFn, RunnerStatusFn, PruneBranchFn = Callable[..., tuple[Any | None, int | None, str | None]], Callable[[str, float], tuple[int | None, str, str | None]], Callable[[], tuple[Mapping[str, Any], int]], Callable[[str, str, float], Mapping[str, Any]], Callable[[str, str, str, float, str], str | None]
 
 @dataclass(frozen=True)
@@ -188,27 +189,27 @@ def _default_http_probe(url: str, timeout: float) -> tuple[int | None, str, str 
         return exc.code, body, f"HTTP {exc.code}"
     except (url_error.URLError, http.client.HTTPException, TimeoutError, OSError, ssl.SSLError) as exc:
         return None, "", exc.__class__.__name__
-def _probe_remote_claude_oauth_expiry(host: str, timeout: float, *, env: Mapping[str, str] | None = None) -> str | None:
-    if not (ssh_path := shutil.which("ssh")): return None  # noqa: E701
+def _probe_remote_claude_oauth_expiry(host: str, timeout: float, *, env: Mapping[str, str] | None = None) -> tuple[str | None, str | None]:
+    if not (ssh_path := shutil.which("ssh")): return None, "ssh CLI not found on PATH"  # noqa: E701
     try:
         validated = runners.validate_host(host)
         proc = subprocess.run(
             [ssh_path, "-o", "BatchMode=yes", f"-oConnectTimeout={max(1, min(int(timeout), 10))}", "--", validated, shlex.join(["python3", "-c", _REMOTE_OAUTH_EXPIRY_PY])],
             shell=False, capture_output=True, text=True, check=False, timeout=timeout, env=dict(env) if env is not None else None,
         )
-    except (runners.RunnerError, OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0: return None  # noqa: E701
-    val = (proc.stdout or "").strip()
-    return val or None
+    except (runners.RunnerError, OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc) if isinstance(exc, runners.RunnerError) else exc.__class__.__name__
+    if proc.returncode != 0: return None, f"remote probe failed (exit {proc.returncode})"  # noqa: E701
+    return ((proc.stdout or "").strip() or None), None
 def _default_runner_status(host: str, target_version: str, timeout: float, *, env: Mapping[str, str], home: Path | None) -> Mapping[str, Any]:
     def _bounded_run(argv: Sequence[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.run([f"ConnectTimeout={max(1, min(int(timeout), 10))}" if a.startswith("ConnectTimeout=") else a for a in argv], **{**kw, "timeout": timeout})
     try: payload = runners.run_runners_status(host=(None if host == "local" else host), current_version=target_version, env=env, home=home, run=(_bounded_run if host != "local" else None))  # noqa: E701
     except runners.RunnerError as exc: return {"ok": False, "host": host, "error": str(exc)}  # noqa: E701
     if isinstance(payload, Mapping) and payload.get("ok") is not False and host != "local" and "claude_oauth_expires_at" not in payload:
-        if (remote_exp := _probe_remote_claude_oauth_expiry(host, timeout, env=env)) is not None:
-            return {**payload, "claude_oauth_expires_at": remote_exp}
+        remote_exp, remote_err = _probe_remote_claude_oauth_expiry(host, timeout, env=env)
+        if remote_exp is not None: return {**payload, "claude_oauth_expires_at": remote_exp}  # noqa: E701
+        if remote_err is not None: return {**payload, "claude_oauth_probe_error": remote_err}  # noqa: E701
     return payload
 def _gh_paginated(gh_api: GhApiFn, endpoint: str, *, timeout: float, item_key: str | None = None, max_pages: int = MAX_API_PAGES, empty_first_page_statuses: tuple[int, ...] = ()) -> tuple[list[Any] | None, bool, str | None]:
     items, sep = [], ("&" if "?" in endpoint else "?")
@@ -417,7 +418,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
     if meta_err is not None or not isinstance(meta, Mapping):
         _add("access", STATUS_FAIL, f"cannot inspect {repo}: {meta_err or 'invalid response'}", detail={"repo": repo})
         return {"repo": repo, "checks": checks, "vars": None, "vars_error": meta_err or "repo metadata unavailable"}
-    default_branch, owner_login, has_forks, pins, pin_errs, legacy_pat_labeler = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}, False
+    default_branch, owner_login, owner_type, has_forks, pins, pin_errs, legacy_pat_labeler = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (str(meta["owner"].get("type") or "").strip().lower() if isinstance(meta.get("owner"), Mapping) else ""), (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}, False
     clone_host = (url_parse.urlsplit(str(meta.get("clone_url") or meta.get("html_url") or "")).hostname or "").lower()
     wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows", timeout=timeout)
     all_wf = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if (wf_err is None and isinstance(wf_entries, list)) else []
@@ -546,7 +547,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             found_summary = f"{len(found)} merged orphan branch(es): {', '.join(found[:5])}" + ("..." if len(found) > 5 else "")
             msg = (f"{found_summary} ({'; '.join(incomplete)})" if incomplete else found_summary) if found else (f"0 confirmed merged orphan branches; scan incomplete: {'; '.join(incomplete)}" if incomplete else "no confirmed already-merged orphan branches")
             _add("orphan_branches", st, msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": [], "incomplete": incomplete, **scan_meta}, remediation="Rerun with --fix-orphans (or --prune-merged-branches) to delete ancestor-verified merged branches." if confirmed else None)
-    return {"repo": repo, "checks": checks, "vars": repo_vars, "vars_error": vars_err}
+    return {"repo": repo, "owner_type": owner_type, "checks": checks, "vars": repo_vars, "vars_error": vars_err}
 def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *, timeout: float) -> DoctorCheck:
     cname, qbr = f"fleet.repo.{repo}.branch_protection", url_parse.quote(default_branch, safe="")
     prot, st, err = gh_api(f"repos/{repo}/branches/{qbr}/protection", timeout=timeout)
@@ -699,11 +700,23 @@ def _read_runner_shared_env_key(path: Path, key: str) -> str | None:
         if fd >= 0:
             with suppress(OSError): os.close(fd)  # noqa: E701
         return None
-def _check_claude_oauth_expiry(*, runners_status: Mapping[str, Any] | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, now: datetime | None = None) -> DoctorCheck:
+def _check_claude_oauth_expiry(*, runners_status: Mapping[str, Any] | None = None, runners_host: str | None = None, offline: bool = False, env: Mapping[str, str] | None = None, home: Path | None = None, now: datetime | None = None) -> DoctorCheck:
     eff_env = os.environ if env is None else env
     source: str | None = None
     raw_val: Any = None
-    if isinstance(runners_status, Mapping) and (rs_val := runners_status.get("claude_oauth_expires_at")) is not None and (not isinstance(rs_val, str) or rs_val.strip()):
+    is_remote = bool(runners_host and runners_host != "local") or (isinstance(runners_status, Mapping) and bool(runners_status.get("host")) and runners_status.get("host") != "local")
+    if is_remote:
+        host_label = str((runners_status.get("host") if isinstance(runners_status, Mapping) else None) or runners_host or "remote")
+        if offline:
+            return DoctorCheck("fleet.claude_oauth_expiry", STATUS_SKIP, f"skipped remote runner host {host_label} OAuth expiry in --offline mode", detail={"source": None, "host": host_label})
+        if isinstance(runners_status, Mapping) and (rs_val := runners_status.get("claude_oauth_expires_at")) is not None and (not isinstance(rs_val, str) or rs_val.strip()):
+            source, raw_val = "runners_status", (str(rs_val) if (isinstance(rs_val, int) and not isinstance(rs_val, bool)) else rs_val)
+        elif not isinstance(runners_status, Mapping) or runners_status.get("ok") is False or runners_status.get("claude_oauth_probe_error"):
+            err = str((runners_status.get("claude_oauth_probe_error") or runners_status.get("error")) if isinstance(runners_status, Mapping) else "runner status unavailable")
+            return DoctorCheck("fleet.claude_oauth_expiry", STATUS_WARN, f"could not verify remote runner {host_label} OAuth expiry ({err})", detail={"source": "runners_status", "host": host_label, "error": err})
+        else:
+            return DoctorCheck("fleet.claude_oauth_expiry", STATUS_SKIP, f"{CLAUDE_OAUTH_EXPIRY_ENV} not configured on remote runner host {host_label}", detail={"source": None, "host": host_label})
+    elif isinstance(runners_status, Mapping) and (rs_val := runners_status.get("claude_oauth_expires_at")) is not None and (not isinstance(rs_val, str) or rs_val.strip()):
         source, raw_val = "runners_status", (str(rs_val) if (isinstance(rs_val, int) and not isinstance(rs_val, bool)) else rs_val)
     elif (file_val := _read_runner_shared_env_key(_default_config_dir(env=eff_env, home=home) / "runner-shared.env", CLAUDE_OAUTH_EXPIRY_ENV)) is not None:
         source, raw_val = "runner_shared_env", file_val
@@ -730,7 +743,7 @@ def _perm_satisfies(perms: Mapping[str, str], scope: str, needed: str) -> bool:
 def _norm_perms(raw: Any) -> dict[str, str] | None:
     if not isinstance(raw, Mapping): return None  # noqa: E701
     return {k.lower(): v.lower() for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
-def _check_cloud_gate_app_permissions(gh_api: GhApiFn, *, app_slug: Any, profile: str | None, repos: Sequence[str], timeout: float, gh_host: str = "github.com") -> DoctorCheck:
+def _check_cloud_gate_app_permissions(gh_api: GhApiFn, *, app_slug: Any, profile: str | None, repos: Sequence[str], timeout: float, gh_host: str = "github.com", owner_types: Mapping[str, str] | None = None) -> DoctorCheck:
     cname = "fleet.cloud_gate.app_permissions"
     try: slug = _validate_app_slug(app_slug)  # noqa: E701
     except ValueError as exc: return DoctorCheck(cname, STATUS_FAIL, str(exc), detail={"profile": profile})  # noqa: E701
@@ -744,12 +757,12 @@ def _check_cloud_gate_app_permissions(gh_api: GhApiFn, *, app_slug: Any, profile
         if "/" in r: seen_owners.setdefault(r.split("/", 1)[0].lower(), r.split("/", 1)[0])  # noqa: E701
     org_installations: dict[str, dict[str, str]] = {}
     org_unverified: dict[str, str] = {}
-    for owner in seen_owners.values():
+    for owner_lo, owner in seen_owners.items():
+        if (owner_types or {}).get(owner_lo) == "user": continue  # noqa: E701
         ep = f"orgs/{url_parse.quote(owner, safe='')}/installations"
         p1, st1, e1 = gh_api(f"{ep}?per_page=100&page=1", timeout=timeout)
-        if st1 == 404 or (st1 is None and e1 == "HTTP 404"): continue  # noqa: E701
         if e1 is not None or not isinstance(p1, Mapping) or not isinstance(batch := p1.get("installations"), list):
-            org_unverified[owner] = e1 or "unexpected API payload shape"
+            org_unverified[owner] = e1 or (f"HTTP {st1}" if st1 is not None else "unexpected API payload shape")
             continue
         insts: list[Any] | None = list(batch)
         page, truncated = 1, False
@@ -791,10 +804,10 @@ def _check_cloud_gate_app_permissions(gh_api: GhApiFn, *, app_slug: Any, profile
         return DoctorCheck(cname, STATUS_WARN, f"GitHub App '{slug}' manifest permissions OK (profile={profile or 'unknown'}), but org installation inspection incomplete{unv_note}", detail=detail, remediation=f"Verify GitHub App '{slug}' installation and permissions on affected org(s) at {settings_url}.")
     granted_summary = ", ".join(f"{s}:{effective[s]}" for s, _ in req_pairs)
     return DoctorCheck(cname, STATUS_PASS, f"GitHub App '{slug}' permissions OK ({granted_summary}; profile={profile or 'unknown'})", detail=detail)
-def _check_cloud_gate(cloud_gate_url: str | None, *, timeout: float, offline: bool, http_probe: HttpProbeFn, gh_api: GhApiFn | None = None, gate_app_slug: Any = DEFAULT_GATE_APP_SLUG, repos: Sequence[str] = (), gh_host: str = "github.com") -> list[DoctorCheck]:
-    if not cloud_gate_url or offline: return [DoctorCheck("fleet.cloud_gate", STATUS_SKIP, "skipped Hosted Cloud Gate probe in --offline mode" if (cloud_gate_url and offline) else "skipped (pass --cloud-gate-url to probe Hosted Cloud Gate)")]  # noqa: E701
+def _probe_cloud_gate_health(cloud_gate_url: str | None, *, timeout: float, offline: bool, http_probe: HttpProbeFn) -> tuple[list[DoctorCheck], str | None, bool]:
+    if not cloud_gate_url or offline: return [DoctorCheck("fleet.cloud_gate", STATUS_SKIP, "skipped Hosted Cloud Gate probe in --offline mode" if (cloud_gate_url and offline) else "skipped (pass --cloud-gate-url to probe Hosted Cloud Gate)")], None, False  # noqa: E701
     try: base_url = _validate_cloud_gate_url(cloud_gate_url)  # noqa: E701
-    except ValueError as exc: return [DoctorCheck("fleet.cloud_gate", STATUS_FAIL, str(exc))]  # noqa: E701
+    except ValueError as exc: return [DoctorCheck("fleet.cloud_gate", STATUS_FAIL, str(exc))], None, False  # noqa: E701
     checks: list[DoctorCheck] = []
     readyz_profile: str | None = None
     for path in ("livez", "readyz"):
@@ -808,8 +821,11 @@ def _check_cloud_gate(cloud_gate_url: str | None, *, timeout: float, offline: bo
         det = {"url": url, "http_status": code, **({"profile": prof} if prof else {})}
         prof_note = f", profile={prof}" if prof else ""
         checks.append(DoctorCheck(f"fleet.cloud_gate.{path}", STATUS_PASS, f"/{path} healthy (HTTP 200{prof_note})", detail=det) if healthy else DoctorCheck(f"fleet.cloud_gate.{path}", STATUS_FAIL, f"/{path} unhealthy ({err or (f'HTTP {code}' if code != 200 else ('invalid Cloud Gate health payload' if not valid_schema else f'status={parsed.get("status") or "unhealthy"}'))}{prof_note})", detail=det))
-    if gh_api is not None:
-        checks.append(_check_cloud_gate_app_permissions(gh_api, app_slug=gate_app_slug, profile=readyz_profile, repos=repos, timeout=timeout, gh_host=gh_host))
+    return checks, readyz_profile, True
+def _check_cloud_gate(cloud_gate_url: str | None, *, timeout: float, offline: bool, http_probe: HttpProbeFn, gh_api: GhApiFn | None = None, gate_app_slug: Any = DEFAULT_GATE_APP_SLUG, repos: Sequence[str] = (), gh_host: str = "github.com", owner_types: Mapping[str, str] | None = None) -> list[DoctorCheck]:
+    checks, readyz_profile, probed = _probe_cloud_gate_health(cloud_gate_url, timeout=timeout, offline=offline, http_probe=http_probe)
+    if probed and gh_api is not None:
+        checks.append(_check_cloud_gate_app_permissions(gh_api, app_slug=gate_app_slug, profile=readyz_profile, repos=repos, timeout=timeout, gh_host=gh_host, owner_types=owner_types))
     return checks
 def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, prune_merged_branches: bool = False, runners_host: str | None = None, cloud_gate_url: str | None = None, gate_app_slug: str | None = None, target_version: str | None = None, offline: bool = False, timeout: float = DEFAULT_TIMEOUT, gh_api: GhApiFn | None = None, http_probe: HttpProbeFn | None = None, pypi_fetcher: Callable[[float], str] | None = None, rules_check_fn: RulesCheckFn | None = None, runner_status_fn: RunnerStatusFn | None = None, prune_branch_fn: PruneBranchFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> FleetReport:
     started, eff_env, eff_http, gh_host = time.monotonic(), (os.environ if env is None else env), (_default_http_probe if http_probe is None else http_probe), runners.validate_host(str((os.environ if env is None else env).get("GH_HOST") or "github.com").strip() or "github.com")
@@ -828,11 +844,15 @@ def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_co
     checks: list[DoctorCheck] = [*([cfg_err] if cfg_err else []), target_check]
     with ThreadPoolExecutor(max_workers=min(8, max(3, len(repos) + 3))) as pool:
         repo_futs = [] if offline else [pool.submit(_inspect_repo, repo, target_ver=target_ver, target_sha=target_sha, prune_merged_branches=(prune_merged_branches and cfg_err is None), timeout=timeout, gh_host=gh_host, gh_api=eff_gh, prune_branch=eff_prune_fn) for repo in repos]
-        rules_fut, runners_fut, gate_fut = pool.submit(_check_agent_rules, rules_check_fn, env=eff_env, home=home, cwd=cwd), pool.submit(_probe_runners, eff_runners, target_ver=target_ver, timeout=timeout, offline=offline, runner_status_fn=runner_status_fn, env=eff_env, home=home), pool.submit(_check_cloud_gate, eff_gate, timeout=timeout, offline=offline, http_probe=eff_http, gh_api=eff_gh, gate_app_slug=eff_app_slug, repos=repos, gh_host=gh_host)
+        rules_fut, runners_fut, gate_fut = pool.submit(_check_agent_rules, rules_check_fn, env=eff_env, home=home, cwd=cwd), pool.submit(_probe_runners, eff_runners, target_ver=target_ver, timeout=timeout, offline=offline, runner_status_fn=runner_status_fn, env=eff_env, home=home), pool.submit(_probe_cloud_gate_health, eff_gate, timeout=timeout, offline=offline, http_probe=eff_http)
         repo_results = [f.result() for f in repo_futs]
         runners_chk, runners_payload = runners_fut.result()
-        oauth_chk = _check_claude_oauth_expiry(runners_status=runners_payload, env=eff_env, home=home)
-        checks.extend(([DoctorCheck("fleet.repos", STATUS_SKIP, f"skipped {len(repos)} repo check(s) in --offline mode")] if (offline and repos) else ([DoctorCheck("fleet.repos", STATUS_WARN, "no fleet repos configured", remediation="Pass --fleet-repos owner/repo,owner/other-repo or configure fleet.json.")] if (not repos and cfg_err is None) else [])) + [c for res in repo_results for c in res["checks"]] + _evaluate_fleet_vars(repo_results) + [rules_fut.result(), runners_chk, oauth_chk, *gate_fut.result()])
+        gate_checks, readyz_profile, gate_probed = gate_fut.result()
+        if gate_probed:
+            owner_types = {res["repo"].split("/", 1)[0].lower(): str(res.get("owner_type") or "") for res in repo_results if "/" in res["repo"] and res.get("owner_type")}
+            gate_checks.append(_check_cloud_gate_app_permissions(eff_gh, app_slug=eff_app_slug, profile=readyz_profile, repos=repos, timeout=timeout, gh_host=gh_host, owner_types=owner_types))
+        oauth_chk = _check_claude_oauth_expiry(runners_status=runners_payload, runners_host=eff_runners, offline=offline, env=eff_env, home=home)
+        checks.extend(([DoctorCheck("fleet.repos", STATUS_SKIP, f"skipped {len(repos)} repo check(s) in --offline mode")] if (offline and repos) else ([DoctorCheck("fleet.repos", STATUS_WARN, "no fleet repos configured", remediation="Pass --fleet-repos owner/repo,owner/other-repo or configure fleet.json.")] if (not repos and cfg_err is None) else [])) + [c for res in repo_results for c in res["checks"]] + _evaluate_fleet_vars(repo_results) + [rules_fut.result(), runners_chk, oauth_chk, *gate_checks])
     return FleetReport(target_ver, target_sha, tuple(repos), tuple(checks), int((time.monotonic() - started) * 1000))
 def render_fleet_text(report: FleetReport) -> str:
     return "\n".join(["Code Mower doctor --fleet", f"Status: {report.status} (target: v{report.target_version}, repos: {len(report.repos)}, elapsed: {report.elapsed_ms / 1000:.2f}s)", f"Checks: {len(report.checks)} total, {report.passed} passed, {report.warnings} warnings, {report.failures} failed, {report.skipped} skipped", *(ln for c in report.checks for ln in (f"- {c.status.upper()} {c.name}: {c.message}", *([f"  remediation: {c.remediation}"] if c.remediation else [])))]) + "\n"

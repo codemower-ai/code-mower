@@ -35,8 +35,8 @@ class FakeFleetEnv:
         self.latest_ver, self.latest_sha, self.gh_host, self.repos, self.pruned, self.calls, self.mutations, self.open_prs_truncated, self.vars_truncated, self.prune_errors, self.file_errors, self.live_open_prs, self.create_ref_errors, self.tree_errors, self.label_errors, self.upstream_missing, self.upstream_workflows = latest_ver, latest_sha, gh_host, {}, [], [], [], set(), set(), {}, {}, {}, {}, {}, {}, set(), {}
         self.apps: dict[str, dict | tuple[int, str]] = {doctor_fleet.DEFAULT_GATE_APP_SLUG: {"id": 99001, "slug": doctor_fleet.DEFAULT_GATE_APP_SLUG, "permissions": {"issues": "write", "statuses": "write", "pull_requests": "read", "checks": "read", "metadata": "read"}}}
         self.org_installations: dict[str, list[dict] | tuple[int, str]] = {}
-    def add_repo(self, slug: str, *, default_branch: str = "main", files: dict[str, str] | None = None, variables: dict[str, str] | None = None, secrets: list[str] | tuple[int, str] | None = None, org_secrets: list[str] | tuple[int, str] | None = None, branches: list[dict] | None = None, open_prs: list[dict] | None = None, closed_prs: list[dict] | None = None, compares: dict[str, dict | tuple[int, str]] | None = None, clone_host: str | None = None, parent: str | None = None, forks_count: int = 0, protection: dict | tuple[int, str] | None = None, rules: list[dict] | tuple[int, str] | None = None) -> None:
-        self.repos[slug] = {"default_branch": default_branch, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "forks_count": forks_count, "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "secrets": ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"] if secrets is None else secrets, "org_secrets": (404, "HTTP 404") if org_secrets is None else org_secrets, "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": list(closed_prs or []), "compares": dict(compares or {}), "protection": protection if protection is not None else {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}, "rules": [] if rules is None else rules}
+    def add_repo(self, slug: str, *, default_branch: str = "main", owner_type: str = "User", files: dict[str, str] | None = None, variables: dict[str, str] | None = None, secrets: list[str] | tuple[int, str] | None = None, org_secrets: list[str] | tuple[int, str] | None = None, branches: list[dict] | None = None, open_prs: list[dict] | None = None, closed_prs: list[dict] | None = None, compares: dict[str, dict | tuple[int, str]] | None = None, clone_host: str | None = None, parent: str | None = None, forks_count: int = 0, protection: dict | tuple[int, str] | None = None, rules: list[dict] | tuple[int, str] | None = None) -> None:
+        self.repos[slug] = {"default_branch": default_branch, "owner_type": owner_type, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "forks_count": forks_count, "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "secrets": ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"] if secrets is None else secrets, "org_secrets": (404, "HTTP 404") if org_secrets is None else org_secrets, "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": list(closed_prs or []), "compares": dict(compares or {}), "protection": protection if protection is not None else {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}, "rules": [] if rules is None else rules}
     def prune_branch(self, repo: str, branch: str, expected_sha: str, _timeout: float, gh_host: str) -> str | None:
         return err if (err := self.prune_errors.get((repo, branch))) else (self.pruned.append((repo, branch, expected_sha, gh_host)) or None)
     def gh_api(self, endpoint: str, *, method: str = "GET", timeout: float, body=None, **_kw):
@@ -63,7 +63,7 @@ class FakeFleetEnv:
             return None, 404, "HTTP 404"
         repo, tail = self.repos[slug], "/".join(parts[3:])
         if tail == "":
-            return {"default_branch": repo["default_branch"], "clone_url": repo["clone_url"], "fork": repo["fork"], "forks_count": repo["forks_count"], "parent": repo["parent"]}, 200, None
+            return {"default_branch": repo["default_branch"], "owner": {"login": slug.split("/", 1)[0], "type": repo["owner_type"]}, "clone_url": repo["clone_url"], "fork": repo["fork"], "forks_count": repo["forks_count"], "parent": repo["parent"]}, 200, None
         if tail.startswith("contents/"):
             fpath = tail[len("contents/"):]
             if fpath == ".github/workflows":
@@ -484,14 +484,17 @@ class DoctorFleetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             env = FakeFleetEnv()
-            env.add_repo("org-a/repo-1", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"})
-            # All 5 scopes granted + active_pr_ops -> PASS, profile echoed in readyz
-            rep = doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home)
+            env.add_repo("org-a/repo-1", owner_type="Organization", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"})
+            env.add_repo("owner/personal-1", owner_type="User", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"})
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "permissions": full_perms}]
+            # All 5 scopes granted + active_pr_ops -> PASS, profile echoed in readyz (personal repo falls back cleanly)
+            rep = doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1", "owner/personal-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home)
             cm = _cmap(rep)
             self.assertEqual((cm["fleet.cloud_gate.readyz"].status, cm["fleet.cloud_gate.readyz"].detail["profile"], cm["fleet.cloud_gate.app_permissions"].status), (STATUS_PASS, "active_pr_ops", STATUS_PASS))
             self.assertIn("profile=active_pr_ops", cm["fleet.cloud_gate.readyz"].message)
             # shadow profile is strictly read-only -> PASS with read scopes, FAIL when checks:read missing
             env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": shadow_perms}
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "permissions": shadow_perms}]
             cm_sh = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("shadow"), rules_check_fn=_OK_RULES, env={}, home=home))
             self.assertEqual(cm_sh["fleet.cloud_gate.app_permissions"].status, STATUS_PASS)
             env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": {k: v for k, v in shadow_perms.items() if k != "checks"}}
@@ -500,6 +503,7 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertIn("checks:read", cm_sh_fail["fleet.cloud_gate.app_permissions"].message)
             # active_pr_ops missing issues:write -> FAIL with remediation
             env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": active_read_issues}
+            env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "permissions": active_read_issues}]
             cm_fail = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
             self.assertEqual(cm_fail["fleet.cloud_gate.app_permissions"].status, STATUS_FAIL)
             self.assertIn("issues:write", cm_fail["fleet.cloud_gate.app_permissions"].message)
@@ -519,8 +523,8 @@ class DoctorFleetTests(unittest.TestCase):
             cm_lag = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
             self.assertEqual(cm_lag["fleet.cloud_gate.app_permissions"].status, STATUS_FAIL)
             self.assertIn("org-a", cm_lag["fleet.cloud_gate.app_permissions"].message)
-            # Incomplete or denied org inspection (403/500/not installed) must not produce fleet-wide PASS
-            for org_resp in ((403, "HTTP 403"), (500, "HTTP 500"), [{"id": 2, "app_id": 77, "app_slug": "other-app", "permissions": full_perms}]):
+            # Inaccessible or incomplete org inspection (403/404/500/not installed) must not produce fleet-wide PASS
+            for org_resp in ((403, "HTTP 403"), (404, "HTTP 404"), (500, "HTTP 500"), [{"id": 2, "app_id": 77, "app_slug": "other-app", "permissions": full_perms}]):
                 env.org_installations["org-a"] = org_resp
                 cm_inc = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
                 self.assertEqual(cm_inc["fleet.cloud_gate.app_permissions"].status, STATUS_WARN)
@@ -551,7 +555,7 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertEqual(doctor_fleet._parse_expiry_timestamp("2026-07-15"), datetime(2026, 7, 15, 0, 0, 0, tzinfo=timezone.utc))
         self.assertEqual(doctor_fleet._parse_expiry_timestamp("2026-07-15T14:30:00+02:00"), datetime(2026, 7, 15, 12, 30, 0, tzinfo=timezone.utc))
         self.assertEqual(doctor_fleet._parse_expiry_timestamp("2026-07-15T12:30:00Z"), datetime(2026, 7, 15, 12, 30, 0, tzinfo=timezone.utc))
-        for bad in ("", "   ", "garbage", "12345", "0123456789", "123456789012345", "-1893456000", "2026-02-30", "2026-07-15T12:00:00", "2026-07-15\n2026-07-16", "2026-07-15T12:00:00+23:59", "2026-07-15T12:00:00-15:00", "9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+01:00", "tok-secret"):
+        for bad in ("", "   ", "garbage", "12345", "0123456789", "123456789012345", "-1893456000", "2026-02-30", "2026-07-15T12:00:00", "2026-07-15\n2026-07-16", "2026-07-15T12:00:00+02:60", "2026-07-15T12:00:00+02:99", "2026-07-15T12:00:00+14:30", "2026-07-15T12:00:00+23:59", "2026-07-15T12:00:00-15:00", "9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+01:00", "tok-secret"):
             self.assertIsNone(doctor_fleet._parse_expiry_timestamp(bad), bad)
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -595,6 +599,11 @@ class DoctorFleetTests(unittest.TestCase):
             with patch.object(doctor_fleet.runners, "run_runners_status", return_value={"ok": True, "host": "runner.example.internal", "venv_version": "1.14.0", "runner_count": 1}), patch.object(doctor_fleet.shutil, "which", return_value="ssh"), patch.object(doctor_fleet.subprocess, "run", return_value=real_remote):
                 remote_pay = doctor_fleet._default_runner_status("runner.example.internal", "1.14.0", 5.0, env={}, home=home)
             self.assertEqual(remote_pay.get("claude_oauth_expires_at"), "2026-06-20T12:00:00Z")
+            # Remote runner never falls back to local laptop expiry when unverified, unset, or offline
+            rem_err = doctor_fleet._check_claude_oauth_expiry(runners_status={"ok": True, "host": "runner.example.internal", "claude_oauth_probe_error": "ssh failed"}, runners_host="runner.example.internal", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
+            rem_unset = doctor_fleet._check_claude_oauth_expiry(runners_status={"ok": True, "host": "runner.example.internal"}, runners_host="runner.example.internal", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
+            rem_off = doctor_fleet._check_claude_oauth_expiry(runners_status=None, runners_host="runner.example.internal", offline=True, env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
+            self.assertEqual((rem_err.status, rem_unset.status, rem_off.status), (STATUS_WARN, STATUS_SKIP, STATUS_SKIP))
             # End-to-end wiring via run_fleet_doctor
             rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", runners_host="runner.example.internal", runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "1.14.0", "runner_count": 1, "claude_oauth_expires_at": "2020-01-01T00:00:00Z"}, rules_check_fn=_OK_RULES, env={}, home=home)
             self.assertEqual((_cmap(rep)["fleet.claude_oauth_expiry"].status, _cmap(rep)["fleet.claude_oauth_expiry"].detail["source"]), (STATUS_FAIL, "runners_status"))
