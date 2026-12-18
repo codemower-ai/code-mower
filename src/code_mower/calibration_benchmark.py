@@ -442,14 +442,16 @@ def evaluate_calibration_benchmark(
                 ctrl_fp += run.verdict == "BLOCKED" or any(f.severity in BLOCKING_SEVERITIES for f in run.findings)
             else:
                 def_c, tot_def = def_c + 1, tot_def + len(case.defects)
-                p0p1_tot += sum(1 for d in case.defects if d.expected_severity in HIGH_SEVERITIES)
+                p0p1_defects = tuple(d for d in case.defects if d.expected_severity in HIGH_SEVERITIES)
+                p0p1_tot += len(p0p1_defects)
+                if p0p1_defects and run.verdict == "BLOCKED":
+                    blocking_findings = tuple(f for f in run.findings if f.severity in BLOCKING_SEVERITIES)
+                    p0p1_tp += len(_match_case(p0p1_defects, blocking_findings, tol)[0])
             matched, unmatched = _match_case(case.defects, run.findings, tol)
             tp, fp = tp + len(matched), fp + len(unmatched)
             blk_fp += sum(1 for i in unmatched if run.findings[i].severity in BLOCKING_SEVERITIES)
             for d_idx, f_idx in matched.items():
                 caught.add((cid, d_idx))
-                if case.defects[d_idx].expected_severity in HIGH_SEVERITIES and run.verdict == "BLOCKED" and run.findings[f_idx].severity in BLOCKING_SEVERITIES:
-                    p0p1_tp += 1
                 diff = SEVERITY_RANK[run.findings[f_idx].severity] - SEVERITY_RANK[case.defects[d_idx].expected_severity]
                 exact, under, over = exact + (diff == 0), under + (diff > 0), over + (diff < 0)
         caught_by_vendor[vid] = caught

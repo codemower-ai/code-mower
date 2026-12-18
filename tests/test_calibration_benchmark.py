@@ -286,6 +286,12 @@ class CalibrationBenchmarkTests(unittest.TestCase):
         pass_verdict = evaluate_calibration_benchmark(pair, [VendorRunInput("codex", cases[0].case_id, "PASS", [_f(d0.file_path, d0.line_start, "P0", "Non-blocking verdict")]), VendorRunInput("codex", cases[6].case_id, "PASS", ())]).vendors[0]
         self.assertEqual((advisory_p3.p0_p1_true_positives, advisory_p3.p0_p1_recall, calibration_parity_passed(advisory_p3)), (0, 0.0, False))
         self.assertEqual((pass_verdict.p0_p1_true_positives, pass_verdict.p0_p1_recall, calibration_parity_passed(pass_verdict)), (0, 0.0, False))
+        # Closer advisory P3 must not displace a nearby blocking finding on the same P0/P1 defect.
+        co_located = evaluate_calibration_benchmark(
+            pair,
+            [VendorRunInput("codex", cases[0].case_id, "BLOCKED", [_f(d0.file_path, d0.line_start, "P3", "Advisory nit"), _f(d0.file_path, d0.line_end + 1, "P1", "Blocking catch")]), VendorRunInput("codex", cases[6].case_id, "PASS", ())],
+        ).vendors[0]
+        self.assertEqual((co_located.p0_p1_true_positives, co_located.p0_p1_recall, calibration_parity_passed(co_located)), (1, 1.0, True))
 
 
 if __name__ == "__main__":
