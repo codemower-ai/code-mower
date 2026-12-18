@@ -820,7 +820,7 @@ def _is_retryable_antigravity_payload(payload: Mapping[str, Any]) -> tuple[bool,
     returncode = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
     if returncode == 0 and verdict_val in ("pass", "blocked"):
         return False, "terminal_verdict"
-    summary = ""
+    summary, http_status = "", None
     if payload.get("parsed_response") is None:
         response_text = str(payload.get("response_text") or "")
         try:
@@ -828,10 +828,11 @@ def _is_retryable_antigravity_payload(payload: Mapping[str, Any]) -> tuple[bool,
         except ValueError:
             loaded = None
         if isinstance(loaded, Mapping) and (bool(loaded.get("is_error")) or str(loaded.get("status") or "").strip().upper() != "SUCCESS"):
-            summary = " ".join(f"{k}={loaded[k]}" for k in ("status", "status_code", "http_status", "code", "error", "message", "detail") if loaded.get(k) is not None)[:500]
+            http_status = next((int(s) for k in ("http_status", "status_code", "code", "status") if loaded.get(k) is not None and not isinstance(loaded[k], bool) and (s := str(loaded[k]).strip()).isascii() and s.isdigit() and 100 <= int(s) <= 599), None)
+            summary = " ".join(str(loaded[k]) for k in ("error", "message", "detail") if loaded.get(k) is not None)[:500]
         elif returncode not in (None, 0):
             summary = response_text[:500]
-    return is_transient_infra_failure(returncode=returncode, stderr=str(payload.get("stderr") or ""), summary=summary)
+    return is_transient_infra_failure(returncode=returncode, stderr=str(payload.get("stderr") or ""), summary=summary, http_status=http_status)
 
 
 def _finalize_antigravity_payload(payload: dict[str, Any], *, effort: str | None, delta_enabled: bool, delta_text: str, delta_source: str, output_dir: Path | None, retry_meta: Mapping[str, Any] | None = None) -> dict[str, Any]:

@@ -16,7 +16,7 @@ _T = TypeVar("_T")
 AUDIT_INFRA_RETRIES_ENV = "CODE_MOWER_AUDIT_INFRA_RETRIES"
 DEFAULT_INFRA_RETRIES, MIN_INFRA_RETRIES, MAX_INFRA_RETRIES = 1, 0, 2
 DEFAULT_INFRA_RETRY_BACKOFF_SECONDS = 5.0
-TRANSIENT_HTTP_STATUS_CODES = frozenset({408, 429, 502, 503, 504, 529})
+TRANSIENT_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 529})
 AUTH_HTTP_STATUS_CODES = frozenset({401, 403})
 TERMINAL_VERDICTS = frozenset({"PASS", "BLOCKED", "STALE"})
 _NON_RETRYABLE_EXCS = (FileNotFoundError, PermissionError, ValueError, TypeError, KeyboardInterrupt, SystemExit)
@@ -28,34 +28,20 @@ _CLI_USAGE_RE = re.compile(
     r"|invalid\s+(?:arguments?|options?|flags?)|missing\s+(?:required\s+)?(?:arguments?|options?|flags?)",
     re.IGNORECASE,
 )
-_HTTP_CTX = r"(?:http(?:/[\d.]+|[_\s]+status)?|status(?:[_\s]+code)?|api[_\s]+error(?:[_\s]+status)?|error(?:[_\s]+code)?|code|response)\s*[:=#]?\s*"
-
-
-def _http_code_pattern(codes: str, *phrases: str) -> re.Pattern[str]:
-    parts = [rf"\b{_HTTP_CTX}(?:{codes})(?![.\w])", rf"^\s*(?:{codes})\s*$", *phrases]
-    return re.compile("|".join(parts), re.IGNORECASE)
-
-
-_AUTH_RE = _http_code_pattern(
-    "401|403",
-    r"unauthorized",
-    r"invalid[_\s]+api[_\s]+key",
-    r"authentication",
-    r"login\s+required",
-    r"not\s+logged\s+in",
-    r"token\s+expired",
-    r"expired\s+token",
-    r"bad\s+credentials",
-    r"invalid\s+credentials",
-    r"forbidden",
+_HTTP_PREFIX = r"\bhttp(?:/[\d.]+)?\s+"
+_AUTH_RE = re.compile(
+    rf"{_HTTP_PREFIX}(?:401|403)(?![.\w])|\b401\s+unauthorized|\b403\s+forbidden"
+    r"|unauthorized|invalid[_\s]+api[_\s]+key|authentication|login\s+required"
+    r"|not\s+logged\s+in|token\s+expired|expired\s+token|bad\s+credentials|invalid\s+credentials|forbidden",
+    re.IGNORECASE,
 )
 _TRANSIENT_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (_http_code_pattern("408", r"request\s+timeout"), "http_408"),
-    (_http_code_pattern("502", r"bad\s+gateway"), "http_502"),
-    (_http_code_pattern("503", r"\b503\s+(?:service|temporarily)\s+unavailable"), "http_503"),
-    (_http_code_pattern("504", r"gateway\s+time[\s-]*out"), "http_504"),
-    (_http_code_pattern("529", r"overloaded"), "overloaded"),
-    (_http_code_pattern("429", r"rate[\s_-]*limit", r"too\s+many\s+requests"), "rate_limit"),
+    (re.compile(rf"{_HTTP_PREFIX}408(?![.\w])|\b408\s+request\s+timeout|request\s+timeout", re.IGNORECASE), "http_408"),
+    (re.compile(rf"{_HTTP_PREFIX}502(?![.\w])|\b502\s+bad\s+gateway|bad\s+gateway", re.IGNORECASE), "http_502"),
+    (re.compile(rf"{_HTTP_PREFIX}503(?![.\w])|\b503\s+(?:service|temporarily)\s+unavailable", re.IGNORECASE), "http_503"),
+    (re.compile(rf"{_HTTP_PREFIX}504(?![.\w])|\b504\s+gateway\s+time[\s-]*out|gateway\s+time[\s-]*out", re.IGNORECASE), "http_504"),
+    (re.compile(rf"{_HTTP_PREFIX}529(?![.\w])|overloaded_error|\boverloaded\b", re.IGNORECASE), "overloaded"),
+    (re.compile(rf"{_HTTP_PREFIX}429(?![.\w])|\b429\s+too\s+many\s+requests|rate[\s_-]*limit|too\s+many\s+requests", re.IGNORECASE), "rate_limit"),
     (re.compile(r"temporarily\s+unavailable|service\s+unavailable", re.IGNORECASE), "temporarily_unavailable"),
     (re.compile(r"econnreset|connection\s+reset", re.IGNORECASE), "connection_reset"),
     (
@@ -90,6 +76,23 @@ def _is_plain_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _coerce_http_status(value: Any) -> int | None:
+    if _is_plain_int(value):
+        return value if 100 <= value <= 599 else None
+    if isinstance(value, str) and (s := value.strip()).isascii() and s.isdigit():
+        n = int(s)
+        return n if 100 <= n <= 599 else None
+    return None
+
+
+def _classify_http_status(code: int) -> tuple[bool, str]:
+    if code in AUTH_HTTP_STATUS_CODES:
+        return False, "auth_error"
+    if code in TRANSIENT_HTTP_STATUS_CODES:
+        return True, f"http_{code}"
+    return False, ("http_client_error" if 400 <= code < 500 else "http_error")
+
+
 def resolve_infra_retry_limit(env: Mapping[str, str] | None = None, default: int = DEFAULT_INFRA_RETRIES) -> int:
     """Resolve bounded transient infra retry limit (`0..2`) from env."""
     if not _is_plain_int(default) or not (MIN_INFRA_RETRIES <= default <= MAX_INFRA_RETRIES):
@@ -116,10 +119,12 @@ def _non_retryable_text_reason(text: str) -> str | None:
     return None
 
 
-def _classify_exit_and_text(*, returncode: int | None, stderr_text: str, summary_text: str) -> tuple[bool, str]:
+def _classify_exit_and_text(*, returncode: int | None, stderr_text: str, summary_text: str, http_status: int | None = None) -> tuple[bool, str]:
     combined = "\n".join(p for p in (summary_text, stderr_text) if p)
     if (blocked := _non_retryable_text_reason(combined)) is not None:
         return False, blocked
+    if http_status is not None:
+        return _classify_http_status(http_status)
     if returncode in (None, 0) and not stderr_text.strip() and summary_text.strip().upper() in TERMINAL_VERDICTS:
         return False, "terminal_verdict"
     if _is_plain_int(returncode):
@@ -133,24 +138,23 @@ def _classify_exit_and_text(*, returncode: int | None, stderr_text: str, summary
     return False, ("non_transient_exit" if _is_plain_int(returncode) and returncode != 0 else "not_transient")
 
 
-def is_transient_infra_failure(*, exc: BaseException | None = None, returncode: int | None = None, stderr: Any = "", summary: Any = "") -> tuple[bool, str]:
+def is_transient_infra_failure(*, exc: BaseException | None = None, returncode: int | None = None, stderr: Any = "", summary: Any = "", http_status: int | str | None = None) -> tuple[bool, str]:
     """Return ``(retryable, sanitized_reason)`` for a CLI/transport failure."""
-    stderr_text, summary_text = _coerce_text(stderr), _coerce_text(summary)
+    stderr_text, summary_text, parsed_status = _coerce_text(stderr), _coerce_text(summary), _coerce_http_status(http_status)
     if exc is None:
-        return _classify_exit_and_text(returncode=returncode, stderr_text=stderr_text, summary_text=summary_text)
+        return _classify_exit_and_text(returncode=returncode, stderr_text=stderr_text, summary_text=summary_text, http_status=parsed_status)
     if isinstance(exc, _NON_RETRYABLE_EXCS):
         return False, "non_retryable_exception"
     if isinstance(exc, subprocess.TimeoutExpired):
-        if (blocked := _non_retryable_text_reason("\n".join(p for p in (summary_text, stderr_text) if p))) is not None:
+        timeout_diag = "\n".join(p for p in (summary_text, stderr_text, _coerce_text(exc.stderr)) if p)
+        if (blocked := _non_retryable_text_reason(timeout_diag)) is not None:
             return False, blocked
+        if parsed_status in AUTH_HTTP_STATUS_CODES:
+            return False, "auth_error"
         return True, "subprocess_timeout"
     if isinstance(exc, urllib.error.HTTPError):
-        code = getattr(exc, "code", None)
-        if code in AUTH_HTTP_STATUS_CODES:
-            return False, "auth_error"
-        if code in TRANSIENT_HTTP_STATUS_CODES:
-            return True, f"http_{code}"
-        return False, ("http_client_error" if _is_plain_int(code) and 400 <= code < 500 else "http_error")
+        code = _coerce_http_status(getattr(exc, "code", None))
+        return _classify_http_status(code) if code is not None else (False, "http_error")
     if isinstance(exc, TimeoutError):
         return True, "timeout_error"
     if isinstance(exc, ConnectionError):

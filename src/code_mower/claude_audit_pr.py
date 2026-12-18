@@ -1497,13 +1497,12 @@ def _is_retryable_claude_outcome(outcome: Tuple[ClaudeVerdict, str, str, Optiona
     if verdict.verdict != "UNKNOWN":
         return False, "terminal_verdict"
     if exc is not None:
-        return is_transient_infra_failure(exc=exc)
+        return is_transient_infra_failure(exc=exc, stderr=stderr)
     if _claude_cli_budget_exhausted(stdout, stderr):
         return False, "budget_exhausted"
     payload = _claude_status_payload(stdout, stderr)
-    status_text = _claude_payload_text(payload, "api_error_status", 40)
-    summary = " ".join(p for p in (_claude_cli_failure_reason(stdout, stderr), _claude_payload_text(payload, "terminal_reason", 160), f"api_error_status={status_text}" if status_text else "") if p)
-    return is_transient_infra_failure(returncode=returncode, stderr=stderr, summary=summary)
+    summary = " ".join(p for p in (_claude_cli_failure_reason(stdout, stderr), _claude_payload_text(payload, "terminal_reason", 160)) if p)
+    return is_transient_infra_failure(returncode=returncode, stderr=stderr, summary=summary, http_status=payload.get("api_error_status"))
 
 
 def _run_claude_audit_once(
