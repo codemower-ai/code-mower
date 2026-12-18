@@ -612,13 +612,14 @@ class DoctorFleetTests(unittest.TestCase):
             rem_unset = doctor_fleet._check_claude_oauth_expiry(runners_status={"ok": True, "host": "runner.example.internal"}, runners_host="runner.example.internal", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
             rem_off = doctor_fleet._check_claude_oauth_expiry(runners_status=None, runners_host="runner.example.internal", offline=True, env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
             self.assertEqual((rem_err.status, rem_unset.status, rem_off.status), (STATUS_WARN, STATUS_SKIP, STATUS_SKIP))
-            # End-to-end wiring via run_fleet_doctor (mocked remote + real runners.run_runners_status)
-            rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", runners_host="runner.example.internal", runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "1.14.0", "runner_count": 1, "claude_oauth_expires_at": "2020-01-01T00:00:00Z"}, rules_check_fn=_OK_RULES, env={}, home=home)
+            # End-to-end wiring via run_fleet_doctor (mocked remote + real runners.run_runners_status, strictly offline)
+            stub_gh = FakeFleetEnv().gh_api
+            rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", runners_host="runner.example.internal", gh_api=stub_gh, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "1.14.0", "runner_count": 1, "claude_oauth_expires_at": "2020-01-01T00:00:00Z"}, rules_check_fn=_OK_RULES, env={}, home=home)
             self.assertEqual((_cmap(rep)["fleet.claude_oauth_expiry"].status, _cmap(rep)["fleet.claude_oauth_expiry"].detail["source"]), (STATUS_FAIL, "runners_status"))
             self.assertNotIn("tok-sibling", json.dumps(rep.as_dict()))
             shared_env.write_text("CLAUDE_CODE_OAUTH_TOKEN=tok-sibling\nCLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT=1893456000000\n", encoding="utf-8")
             shared_env.chmod(0o600)
-            rep_live = doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", runners_host="local", rules_check_fn=_OK_RULES, env={}, home=home)
+            rep_live = doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", runners_host="local", gh_api=stub_gh, rules_check_fn=_OK_RULES, env={}, home=home)
             live_exp = _cmap(rep_live)["fleet.claude_oauth_expiry"]
             self.assertEqual((live_exp.status, live_exp.detail["source"], live_exp.detail["expires_at"]), (STATUS_PASS, "runners_status", "2030-01-01T00:00:00Z"))
             self.assertNotIn("tok-sibling", json.dumps(rep_live.as_dict()))
