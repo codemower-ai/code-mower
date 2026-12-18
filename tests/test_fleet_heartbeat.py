@@ -104,14 +104,17 @@ class FleetHeartbeatTests(unittest.TestCase):
             self.assertNotIn(secret_a, blob)
             self.assertNotIn(secret_b, blob)
             self.assertNotIn(tmp, md)
-            # Narrowing scope blocks false recovery and preserves prior failures; broader scope confirms recovery.
+            # Narrowing scope blocks false recovery and preserves prior failures without freezing state; broader scope confirms recovery.
             inc1 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=ok_doc, now_fn=lambda: T0 + timedelta(hours=1), env={})
             inc_p = fleet_heartbeat.run_fleet_heartbeat(state_file=state, providers="codex", fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("codex", True, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env={})
-            inc_r = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok"), repos=("owner/other",)), runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), ("codex", True, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env={})
-            self.assertEqual((inc1["transition"], inc_p["transition"], inc_r["transition"]), ("incomplete", "incomplete", "incomplete"))
-            new_fail = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "down")), now_fn=lambda: T0 + timedelta(hours=1), env={})
-            self.assertEqual((new_fail["transition"], new_fail["should_notify"], new_fail["state_updated"]), ("changed", True, False))
-            broader_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok"), repos=("owner/repo", "owner/other")), runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), ("codex", True, "ok")), now_fn=lambda: T0 + timedelta(hours=2), env={})
+            other_ok = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok"), repos=("owner/other",)), runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), ("codex", True, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env={})
+            self.assertEqual((inc1["transition"], inc_p["transition"], other_ok["transition"], other_ok["should_notify"]), ("incomplete", "incomplete", "initial_ok", False))
+            part_doc = lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "down"))  # noqa: E731
+            new_fail = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=part_doc, now_fn=lambda: T0 + timedelta(hours=1), env={})
+            dup_fail = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=part_doc, now_fn=lambda: T0 + timedelta(hours=2), env={})
+            still_inc = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=ok_doc, now_fn=lambda: T0 + timedelta(hours=3), env={})
+            self.assertEqual((new_fail["transition"], new_fail["failing_checks"], dup_fail["transition"], dup_fail["should_notify"], still_inc["transition"]), ("changed", ["fleet.runners", "smoke.claude"], "steady_unhealthy", False, "incomplete"))
+            broader_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok"), repos=("owner/repo", "owner/other")), runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), ("codex", True, "ok")), now_fn=lambda: T0 + timedelta(hours=4), env={})
             self.assertEqual((broader_rec["transition"], broader_rec["should_notify"], broader_rec["state_updated"]), ("recovered", True, True))
             off_state, smoke_called = Path(tmp) / "off.json", []
             fleet_heartbeat.run_fleet_heartbeat(state_file=off_state, offline=True, fleet_doctor_fn=bad_doc, runners_smoke_fn=lambda **_k: smoke_called.append(1) or {}, now_fn=lambda: T0, env={})
