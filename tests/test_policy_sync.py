@@ -24,7 +24,16 @@ class PolicySyncCloudTests(unittest.TestCase):
             self.assertRaises(policy_sync.PolicySyncError, policy_sync.validate_repo_slug, bad)
         for url, want in (("https://github.com/Acme/Widget.git\n", "acme/widget"), ("https://token@github.com/Acme/My.Repo", "acme/my.repo"), ("git@github.com:Acme/Widget.git", "acme/widget"), ("ssh://git@github.com/Acme/Widget.git", "acme/widget")):
             self.assertEqual(policy_sync.infer_repo_slug(git_runner=mock.Mock(return_value=subprocess.CompletedProcess(["git"], 0, url, ""))), want)
-        for bad_url in ("file:///tmp/repo\n", "https://gitlab.com/acme/widget.git\n", "git@bitbucket.org:acme/widget.git\n", "https://evil-github.com/acme/widget\n", "https://github.com.evil.com/acme/widget\n", "https://user@evilgithub.com/acme/widget\n", "https://github.com@evil.com/acme/widget\n", "https://github.com/acme/widget?x=1\n", "ssh://user@github.com/acme/widget.git\n"):
+        for bad_url in (
+            "file:///tmp/repo\n", "https://gitlab.com/acme/widget.git\n", "git@bitbucket.org:acme/widget.git\n",
+            "https://sub.github.com/acme/widget.git\n", "https://notgithub.com/acme/widget.git\n",
+            "https://evil-github.com/acme/widget\n", "https://github.com.evil.com/acme/widget\n",
+            "https://evil.com/github.com/acme/widget.git\n", "https://user@evilgithub.com/acme/widget\n",
+            "https://github.com@evil.com/acme/widget.git\n", "https://evil.com\\@github.com/acme/widget.git\n",
+            "https://user@evil.com@github.com/acme/widget.git\n", "https://github.com/acme/widget?x=1\n",
+            "https://github.com:badport/acme/widget.git\n", "ssh://git@sub.github.com/acme/widget.git\n",
+            "ssh://user@github.com/acme/widget.git\n", "git@notgithub.com:acme/widget.git\n",
+        ):
             self.assertRaises(policy_sync.PolicySyncError, policy_sync.infer_repo_slug, git_runner=mock.Mock(return_value=subprocess.CompletedProcess(["git"], 0, bad_url, "")))
         self.assertRaises(policy_sync.PolicySyncError, policy_sync.infer_repo_slug, git_runner=mock.Mock(return_value=subprocess.CompletedProcess(["git"], 1, "", "no origin")))
 

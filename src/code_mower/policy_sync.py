@@ -38,11 +38,11 @@ def validate_railway_service(raw: str) -> str:
 
 def _slug_from_github_remote(raw_url: str) -> str | None:
     url = raw_url.strip()
-    if not url or any(ch.isspace() for ch in url):
+    if not url or "\\" in url or any(ch.isspace() for ch in url):
         return None
     if url.lower().startswith("git@github.com:"):
         raw_path = url.split(":", 1)[1]
-        if raw_path.startswith("/") or any(ch in raw_path for ch in ("?", "#", "\\")):
+        if raw_path.startswith("/") or any(ch in raw_path for ch in ("?", "#")):
             return None
     else:
         try:
@@ -51,7 +51,7 @@ def _slug_from_github_remote(raw_url: str) -> str | None:
         except ValueError:
             return None
         scheme = parsed.scheme.lower()
-        if scheme not in {"https", "http", "ssh"} or (parsed.hostname or "").lower() != "github.com":
+        if scheme not in {"https", "http", "ssh"} or (parsed.hostname or "").lower() != "github.com" or parsed.netloc.count("@") > 1:
             return None
         if parsed.query or parsed.fragment or parsed.params or port is not None or (scheme == "ssh" and (parsed.username or "").lower() != "git"):
             return None
