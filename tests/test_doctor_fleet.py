@@ -11,8 +11,6 @@ import json
 import os
 from pathlib import Path
 import stat
-import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -120,8 +118,9 @@ class DoctorFleetTests(unittest.TestCase):
     def test_clean_fleet_all_pass_and_json_shape(self) -> None:
         env = FakeFleetEnv()
         thin_wf = f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST} # v1.14.0 release pin\n    with:\n      runtime_ref: \"v1.14.0\"\n  other:\n    uses: other/repo/.github/workflows/ci.yml@v1\n    with:\n      runtime_ref: \"main\" # v1.11.0\n  doc:\n    steps:\n      - run: |\n          echo \"CODE_MOWER_STANDALONE_REF=v1.0.0\"\n          echo \"CODE_MOWER_STANDALONE_REPO_URL=https://evil.example/repo.git\"\n"
-        env.add_repo("owner/repo-a", files={".github/workflows/code-mower.yml": thin_wf, ".github/workflows/other.yml": "  runtime_ref: \"main\"\n", ".github/workflows/builder-lineage-producer.yml": "jobs:\n  attribute:\n    steps:\n      - name: Install released Code Mower\n        run: python -m pip install 'code-mower==1.4.1'\n      - run: installed_record(os.environ)\n"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice, bob", "CODE_MOWER_OWNER_LOGIN": "alice"})
-        env.add_repo("owner/web-repo", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.14.0"}}}), "src/data/release-facts.json": json.dumps({"latestVersion": "1.14.0"})}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "bob,alice", "CODE_MOWER_OWNER_LOGIN": "ALICE"})
+        env.add_repo("owner/repo-a", owner_type="Organization", files={".github/workflows/code-mower.yml": thin_wf, ".github/workflows/other.yml": "  runtime_ref: \"main\"\n", ".github/workflows/builder-lineage-producer.yml": "jobs:\n  attribute:\n    steps:\n      - name: Install released Code Mower\n        run: python -m pip install 'code-mower==1.4.1'\n      - run: installed_record(os.environ)\n"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice, bob", "CODE_MOWER_OWNER_LOGIN": "alice"})
+        env.add_repo("owner/web-repo", owner_type="Organization", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.14.0"}}}), "src/data/release-facts.json": json.dumps({"latestVersion": "1.14.0"})}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "bob,alice", "CODE_MOWER_OWNER_LOGIN": "ALICE"})
+        env.org_installations["owner"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "permissions": {"issues": "write", "statuses": "write", "pull_requests": "read", "checks": "read", "metadata": "read"}}]
         rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-a,OWNER/REPO-A,owner/web-repo"], runners_host="runner.example.internal", cloud_gate_url="https://gate.example.com", gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, runner_status_fn=lambda h, _v, _t: {"ok": True, "healthy": False, "host": h, "venv_version": "1.14.0", "runner_count": 2, "issues": ["runner venv version (1.14.0) differs from CLI version (1.13.0)"]}, http_probe=lambda _u, _t: (200, json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok"}), None), env={})
         self.assertEqual((rep.status, rep.failures, rep.warnings, rep.repos), (STATUS_PASS, 0, 0, ("owner/repo-a", "owner/web-repo")))
         cm = _cmap(rep)
@@ -487,11 +486,15 @@ class DoctorFleetTests(unittest.TestCase):
             env.add_repo("org-a/repo-1", owner_type="Organization", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"})
             env.add_repo("owner/personal-1", owner_type="User", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"})
             env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "permissions": full_perms}]
-            # All 5 scopes granted + active_pr_ops -> PASS, profile echoed in readyz (personal repo falls back cleanly)
-            rep = doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1", "owner/personal-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home)
+            # All 5 scopes granted on verified org fleet -> PASS, profile echoed in readyz
+            rep = doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home)
             cm = _cmap(rep)
             self.assertEqual((cm["fleet.cloud_gate.readyz"].status, cm["fleet.cloud_gate.readyz"].detail["profile"], cm["fleet.cloud_gate.app_permissions"].status), (STATUS_PASS, "active_pr_ops", STATUS_PASS))
             self.assertIn("profile=active_pr_ops", cm["fleet.cloud_gate.readyz"].message)
+            # Mixed org + personal fleet never falsely reports PASS (personal installation acceptance is unverified via user PAT)
+            cm_mix = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1", "owner/personal-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home))
+            self.assertEqual((cm_mix["fleet.cloud_gate.app_permissions"].status, cm_mix["fleet.cloud_gate.app_permissions"].detail["personal_owners"]), (STATUS_WARN, ["owner"]))
+            self.assertIn("https://github.com/settings/installations", str(cm_mix["fleet.cloud_gate.app_permissions"].remediation))
             # shadow profile is strictly read-only -> PASS with read scopes, FAIL when checks:read missing
             env.apps["code-mower-gate"] = {"id": 99001, "slug": "code-mower-gate", "permissions": shadow_perms}
             env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "permissions": shadow_perms}]
@@ -591,16 +594,10 @@ class DoctorFleetTests(unittest.TestCase):
             file_chk = doctor_fleet._check_claude_oauth_expiry(env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
             self.assertEqual((file_chk.status, file_chk.detail["source"], file_chk.detail["days_remaining"]), (STATUS_WARN, "runner_shared_env", 19))
             self.assertNotIn("tok-sibling", json.dumps(file_chk.as_dict()))
-            # runners_status overrides runner-shared.env; production remote probe script executes cleanly and sanitizes
+            # runners_status overrides runner-shared.env; remote runner never falls back to local laptop expiry
             rs_chk = doctor_fleet._check_claude_oauth_expiry(runners_status={"claude_oauth_expires_at": int((now + timedelta(days=60)).timestamp() * 1000)}, env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2020-01-01"}, home=home, now=now)
             self.assertEqual((rs_chk.status, rs_chk.detail["source"], rs_chk.detail["days_remaining"]), (STATUS_PASS, "runners_status", 60))
-            real_remote = subprocess.run([sys.executable, "-c", doctor_fleet._REMOTE_OAUTH_EXPIRY_PY], capture_output=True, text=True, check=False, env={"HOME": str(home)})
-            self.assertEqual((real_remote.returncode, real_remote.stdout.strip()), (0, "2026-06-20T12:00:00Z"))
-            with patch.object(doctor_fleet.runners, "run_runners_status", return_value={"ok": True, "host": "runner.example.internal", "venv_version": "1.14.0", "runner_count": 1}), patch.object(doctor_fleet.shutil, "which", return_value="ssh"), patch.object(doctor_fleet.subprocess, "run", return_value=real_remote):
-                remote_pay = doctor_fleet._default_runner_status("runner.example.internal", "1.14.0", 5.0, env={}, home=home)
-            self.assertEqual(remote_pay.get("claude_oauth_expires_at"), "2026-06-20T12:00:00Z")
-            # Remote runner never falls back to local laptop expiry when unverified, unset, or offline
-            rem_err = doctor_fleet._check_claude_oauth_expiry(runners_status={"ok": True, "host": "runner.example.internal", "claude_oauth_probe_error": "ssh failed"}, runners_host="runner.example.internal", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
+            rem_err = doctor_fleet._check_claude_oauth_expiry(runners_status={"ok": False, "host": "runner.example.internal", "error": "ssh failed"}, runners_host="runner.example.internal", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
             rem_unset = doctor_fleet._check_claude_oauth_expiry(runners_status={"ok": True, "host": "runner.example.internal"}, runners_host="runner.example.internal", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
             rem_off = doctor_fleet._check_claude_oauth_expiry(runners_status=None, runners_host="runner.example.internal", offline=True, env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
             self.assertEqual((rem_err.status, rem_unset.status, rem_off.status), (STATUS_WARN, STATUS_SKIP, STATUS_SKIP))
