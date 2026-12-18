@@ -839,6 +839,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/audit_retry.py",
+      "target": "src/code_mower/audit_retry.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/auto_approve.py",
       "target": "src/code_mower/auto_approve.py"
     },

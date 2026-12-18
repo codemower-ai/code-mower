@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit, delta_prompt as code_mower_delta_prompt, policy_profiles as code_mower_policy_profiles
+from code_mower.audit_retry import is_transient_infra_failure, run_with_infra_retry
 from code_mower.review_authority import AuthorityRequest as ReviewAuthorityRequest
 
 if __package__ in {None, "", "tools"}:
@@ -1482,6 +1483,36 @@ def run_claude_audit(
             "--max-budget-usd", max_budget_usd,
             "--json-schema", json.dumps(CLAUDE_VERDICT_SCHEMA, separators=(",", ":")),
         ]
+    effective_roots = tuple(dict.fromkeys((*worktree_roots, *config.worktree_roots, *((str(worktree_path),) if worktree_path is not None else ()))))
+    (parsed, stdout, stderr, _, _), _ = run_with_infra_retry(
+        lambda: _run_claude_audit_once(config, command, prompt, effective_roots=effective_roots, worktree_path=worktree_path),
+        is_retryable_result=_is_retryable_claude_outcome,
+        on_retry=lambda attempt, reason: print(f"  transient Claude CLI infra failure ({reason}); retrying (attempt {attempt + 1})", file=sys.stderr, flush=True),
+    )
+    return parsed, stdout, stderr
+
+
+def _is_retryable_claude_outcome(outcome: Tuple[ClaudeVerdict, str, str, Optional[int], Optional[BaseException]]) -> Tuple[bool, str]:
+    verdict, stdout, stderr, returncode, exc = outcome
+    if verdict.verdict != "UNKNOWN":
+        return False, "terminal_verdict"
+    if exc is not None:
+        return is_transient_infra_failure(exc=exc)
+    if _claude_cli_budget_exhausted(stdout, stderr):
+        return False, "budget_exhausted"
+    payload = _claude_status_payload(stdout, stderr)
+    summary = " ".join(p for p in (_claude_cli_failure_reason(stdout, stderr), _claude_payload_text(payload, "terminal_reason", 160), _claude_payload_text(payload, "api_error_status", 40)) if p)
+    return is_transient_infra_failure(returncode=returncode, stderr=stderr, summary=summary)
+
+
+def _run_claude_audit_once(
+    config: ClaudeAuditConfig,
+    command: List[str],
+    prompt: str,
+    *,
+    effective_roots: Tuple[str, ...],
+    worktree_path: Optional[Path] = None,
+) -> Tuple[ClaudeVerdict, str, str, Optional[int], Optional[BaseException]]:
     tmp_dir = Path(tempfile.mkdtemp(prefix="claude-audit-")) if worktree_path is None else None
     ephemeral_home_root = Path(tempfile.mkdtemp(prefix="claude-audit-home-"))
     run_cwd = str(worktree_path if worktree_path is not None else tmp_dir)
@@ -1505,6 +1536,8 @@ def run_claude_audit(
                 _unknown_structured_verdict(f"Claude CLI timed out after {config.timeout}s"),
                 _timeout_output(exc.stdout),
                 _timeout_output(exc.stderr),
+                None,
+                exc,
             )
     finally:
         if tmp_dir is not None:
@@ -1516,8 +1549,9 @@ def run_claude_audit(
             _unknown_structured_verdict(f"Claude CLI exited {result.returncode}"),
             result.stdout,
             result.stderr,
+            result.returncode,
+            None,
         )
-    effective_roots = tuple(dict.fromkeys((*worktree_roots, *config.worktree_roots, *((str(worktree_path),) if worktree_path is not None else ()))))
     return (
         _extract_structured_output(
             result.stdout,
@@ -1527,6 +1561,8 @@ def run_claude_audit(
         ),
         result.stdout,
         result.stderr,
+        0,
+        None,
     )
 
 

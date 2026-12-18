@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import json
 import math
 import os
@@ -25,13 +26,17 @@ if __package__ in {None, ""}:
     if module_dir.name == "code_mower":  # pragma: no cover - extracted direct CLI.
         from code_mower import gemini_cli_audit_pr
         from code_mower import prompts as code_mower_prompts
+        from code_mower.audit_retry import is_transient_infra_failure, run_with_infra_retry
     else:
+        from code_mower.audit_retry import is_transient_infra_failure, run_with_infra_retry
         from tools import gemini_cli_audit_pr, code_mower_prompts
 elif __package__ == "tools":
+    from code_mower.audit_retry import is_transient_infra_failure, run_with_infra_retry
     from tools import gemini_cli_audit_pr, code_mower_prompts
 else:  # pragma: no cover - exercised after package extraction.
     from . import gemini_cli_audit_pr
     from . import prompts as code_mower_prompts
+    from .audit_retry import is_transient_infra_failure, run_with_infra_retry
 
 
 DEFAULT_ANTIGRAVITY_COMMAND = "agy"
@@ -808,10 +813,33 @@ def verify_antigravity_cli_contract(
     )
 
 
-def _finalize_antigravity_payload(payload: dict[str, Any], *, effort: str | None, delta_enabled: bool, delta_text: str, delta_source: str, output_dir: Path | None) -> dict[str, Any]:
+def _is_retryable_antigravity_payload(payload: Mapping[str, Any]) -> tuple[bool, str]:
+    verdict_obj = payload.get("verdict")
+    verdict_val = str(verdict_obj.get("verdict") or "").strip().lower() if isinstance(verdict_obj, Mapping) else ""
+    raw_rc = payload.get("returncode")
+    returncode = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
+    if returncode == 0 and verdict_val in ("pass", "blocked"):
+        return False, "terminal_verdict"
+    summary = ""
+    if payload.get("parsed_response") is None:
+        response_text = str(payload.get("response_text") or "")
+        try:
+            loaded = json.loads(response_text) if response_text.strip() else None
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, Mapping) and (bool(loaded.get("is_error")) or str(loaded.get("status") or "").strip().upper() != "SUCCESS"):
+            summary = " ".join(str(loaded[k]) for k in ("status", "error", "message", "detail") if loaded.get(k) is not None)[:500]
+        elif returncode not in (None, 0):
+            summary = response_text[:500]
+    return is_transient_infra_failure(returncode=returncode, stderr=str(payload.get("stderr") or ""), summary=summary)
+
+
+def _finalize_antigravity_payload(payload: dict[str, Any], *, effort: str | None, delta_enabled: bool, delta_text: str, delta_source: str, output_dir: Path | None, retry_meta: Mapping[str, Any] | None = None) -> dict[str, Any]:
     payload["effort"] = effort
     if isinstance(diag := payload.get("diagnostics"), dict):
         diag.update({"effort": effort, "delta_context_enabled": delta_enabled, "delta_context_included": bool(delta_text), "delta_mode": "advisory" if delta_text else "full", "delta_source": delta_source, "delta_context_bytes": len(delta_text.encode("utf-8"))})
+        if retry_meta is not None:
+            diag.update({"infra_retry_attempts": retry_meta["attempts"], "infra_retry_attempted": retry_meta["infra_retry_attempted"], "infra_retry_reason": retry_meta["infra_retry_reason"]})
     if output_dir is not None and isinstance(payload.get("output_paths"), Mapping) and isinstance(summary_path := payload["output_paths"].get("summary"), str):
         Path(summary_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return payload
@@ -879,12 +907,13 @@ def run_antigravity_cli_audit(
         raise ValueError("Cannot pass source_home when isolate_home=False")
     raw_home = os.environ.get("HOME", "").strip() or os.environ.get("USERPROFILE", "").strip()
     resolved_source_home = source_home if source_home is not None else (Path(raw_home) if raw_home else None)
-    payload = gemini_cli_audit_pr.run_gemini_cli_audit(
+    pinned_head_sha = expected_head_sha
+    run_audit_base = partial(
+        gemini_cli_audit_pr.run_gemini_cli_audit,
         repo=repo,
         pr_number=pr_number,
         github_token=github_token,
         command=resolve_antigravity_command(command),
-        expected_head_sha=expected_head_sha,
         prompt_lenses=prompt_lenses,
         prompt_dir=prompt_dir,
         max_diff_bytes=max_diff_bytes,
@@ -917,7 +946,24 @@ def run_antigravity_cli_audit(
         envelope_parser=parse_antigravity_json_envelope,
         session_settings=ANTIGRAVITY_SESSION_SETTINGS_OBJECT,
     )
-    return _finalize_antigravity_payload(payload, effort=resolved_effort, delta_enabled=delta_enabled, delta_text=resolved_delta_text, delta_source=delta_source, output_dir=output_dir)
+
+    def _run_audit_once() -> dict[str, Any]:
+        nonlocal pinned_head_sha
+        if pinned_head_sha is None:
+            if repo_path is None:
+                pr_meta = gemini_cli_audit_pr.fetch_pull_request(repo, pr_number, token=github_token)
+                pinned_head_sha = str(pr_meta.get("head", {}).get("sha") or "").strip() or None
+            else:
+                pinned_head_sha = gemini_cli_audit_pr._local_head_sha(repo_path.expanduser().resolve())
+        return run_audit_base(expected_head_sha=pinned_head_sha)
+
+    payload, retry_meta = run_with_infra_retry(
+        _run_audit_once,
+        is_retryable_result=_is_retryable_antigravity_payload,
+        is_retryable_exception=lambda exc: is_transient_infra_failure(exc=exc) if isinstance(exc, subprocess.TimeoutExpired) else (False, "non_timeout_exception"),
+        on_retry=lambda attempt, reason: print(f"  transient Antigravity CLI infra failure ({reason}); retrying (attempt {attempt + 1})", file=sys.stderr, flush=True),
+    )
+    return _finalize_antigravity_payload(payload, effort=resolved_effort, delta_enabled=delta_enabled, delta_text=resolved_delta_text, delta_source=delta_source, output_dir=output_dir, retry_meta=retry_meta)
 
 
 def render_text(payload: dict[str, object]) -> str:
