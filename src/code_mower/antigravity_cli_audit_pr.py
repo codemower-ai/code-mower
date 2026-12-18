@@ -26,17 +26,17 @@ if __package__ in {None, ""}:
     if module_dir.name == "code_mower":  # pragma: no cover - extracted direct CLI.
         from code_mower import gemini_cli_audit_pr
         from code_mower import prompts as code_mower_prompts
-        from code_mower.audit_retry import is_transient_infra_failure, run_with_infra_retry
+        from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
     else:
-        from code_mower.audit_retry import is_transient_infra_failure, run_with_infra_retry
+        from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
         from tools import gemini_cli_audit_pr, code_mower_prompts
 elif __package__ == "tools":
-    from code_mower.audit_retry import is_transient_infra_failure, run_with_infra_retry
+    from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
     from tools import gemini_cli_audit_pr, code_mower_prompts
 else:  # pragma: no cover - exercised after package extraction.
     from . import gemini_cli_audit_pr
     from . import prompts as code_mower_prompts
-    from .audit_retry import is_transient_infra_failure, run_with_infra_retry
+    from .audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
 
 
 DEFAULT_ANTIGRAVITY_COMMAND = "agy"
@@ -814,21 +814,12 @@ def verify_antigravity_cli_contract(
 
 
 def _extract_antigravity_error_envelope(*streams: str) -> tuple[str, int | None]:
-    decoder, payloads = json.JSONDecoder(), []
-    for text in streams:
-        pos, probes = 0, 0
-        while probes < 256 and (pos := text.find("{", pos)) != -1:
-            probes += 1
-            try:
-                loaded, end = decoder.raw_decode(text, pos)
-            except ValueError:
-                pos += 1
-                continue
-            pos = end
-            if isinstance(loaded, Mapping) and (bool(loaded.get("is_error")) or str(loaded.get("status") or "").strip().upper() != "SUCCESS"):
-                payloads.append(loaded)
-                if isinstance(nested := loaded.get("error"), Mapping):
-                    payloads.append(nested)
+    payloads: list[Mapping[str, Any]] = []
+    for loaded in iter_json_objects(*streams):
+        if bool(loaded.get("is_error")) or str(loaded.get("status") or "").strip().upper() != "SUCCESS":
+            payloads.append(loaded)
+            if isinstance(nested := loaded.get("error"), Mapping):
+                payloads.append(nested)
     if not payloads:
         return "", None
     codes = [int(s) for p in payloads for k in ("http_status", "status_code", "code", "status") if (v := p.get(k)) is not None and not isinstance(v, bool) and (s := str(v).strip()).isascii() and s.isdigit() and 100 <= int(s) <= 599]

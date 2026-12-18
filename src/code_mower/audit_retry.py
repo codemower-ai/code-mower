@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -48,6 +49,38 @@ def _coerce_text(value: Any) -> str:
     if value is None:
         return ""
     return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
+
+
+def iter_json_objects(*streams: str, max_probes: int = 128) -> list[dict[str, Any]]:
+    """Extract JSON dict objects from streams (scanning head and tail on long inputs)."""
+    decoder, results = json.JSONDecoder(), []
+    for text in streams:
+        if not text:
+            continue
+        windows = (text[-32768:], text[:32768]) if len(text) > 65536 else (text,)
+        for win in windows:
+            pos, probes = 0, 0
+            while probes < max_probes and (pos := win.find("{", pos)) != -1:
+                probes += 1
+                try:
+                    obj, end = decoder.raw_decode(win, pos)
+                except ValueError:
+                    pos += 1
+                    continue
+                pos = end
+                if isinstance(obj, dict):
+                    results.append(obj)
+            if pos != -1 and probes >= max_probes:
+                rpos, rprobes = len(win), 0
+                while rprobes < max_probes and (rpos := win.rfind("{", pos, rpos)) != -1:
+                    rprobes += 1
+                    try:
+                        obj, _ = decoder.raw_decode(win, rpos)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict):
+                        results.append(obj)
+    return results
 
 
 def _sanitize_reason_code(raw: Any, *, fallback: str = "transient_infra_failure") -> str:
@@ -131,12 +164,9 @@ def is_transient_infra_failure(*, exc: BaseException | None = None, returncode: 
     if isinstance(exc, urllib.error.HTTPError):
         code = _coerce_http_status(getattr(exc, "code", None))
         return _classify_http_status(code) if code is not None else (False, "http_error")
-    if isinstance(exc, TimeoutError):
-        return True, "timeout_error"
-    if isinstance(exc, ConnectionError):
-        return True, "connection_error"
-    if isinstance(exc, socket.gaierror):
-        return True, "dns_error"
+    for exc_type, reason in ((TimeoutError, "timeout_error"), (ConnectionError, "connection_error"), (socket.gaierror, "dns_error")):
+        if isinstance(exc, exc_type):
+            return True, reason
     if isinstance(exc, urllib.error.URLError):
         reason_obj = getattr(exc, "reason", None)
         if isinstance(reason_obj, (FileNotFoundError, PermissionError, ValueError)):
@@ -145,12 +175,14 @@ def is_transient_infra_failure(*, exc: BaseException | None = None, returncode: 
             return False, blocked
         return True, "url_error"
     if isinstance(exc, subprocess.CalledProcessError):
-        return _classify_exit_and_text(
-            returncode=exc.returncode if returncode is None else returncode,
-            stderr_text="\n".join(p for p in (stderr_text, _coerce_text(exc.stderr)) if p),
-            summary_text=summary_text,
-        )
+        return _classify_exit_and_text(returncode=exc.returncode if returncode is None else returncode, stderr_text="\n".join(p for p in (stderr_text, _coerce_text(exc.stderr)) if p), summary_text=summary_text)
     return False, "non_retryable_exception"
+
+
+def _unpack_decision(decision: bool | tuple[bool, str]) -> tuple[bool, str]:
+    if isinstance(decision, tuple) and len(decision) == 2:
+        return bool(decision[0]), _sanitize_reason_code(decision[1])
+    return bool(decision), "transient_infra_failure"
 
 
 def run_with_infra_retry(
@@ -172,7 +204,6 @@ def run_with_infra_retry(
         retry_limit = min(max_retries, MAX_INFRA_RETRIES)
     if isinstance(backoff_seconds, bool) or not isinstance(backoff_seconds, (int, float)) or not math.isfinite(backoff_seconds) or backoff_seconds < 0:
         raise ValueError(f"backoff_seconds must be a finite number >= 0, got {backoff_seconds!r}")
-
     effective_sleep = time.sleep if sleep_fn is None else sleep_fn
     attempts, infra_retry_attempted, infra_retry_reason = 0, False, None
     while True:
@@ -180,32 +211,15 @@ def run_with_infra_retry(
         try:
             result = fn()
         except Exception as exc:
-            if is_retryable_exception is not None:
-                exc_decision = is_retryable_exception(exc)
-                retryable, reason = (bool(exc_decision[0]), _sanitize_reason_code(exc_decision[1])) if isinstance(exc_decision, tuple) and len(exc_decision) == 2 else (bool(exc_decision), "transient_infra_failure")
-            else:
-                retryable, reason = is_transient_infra_failure(exc=exc)
+            retryable, reason = _unpack_decision(is_retryable_exception(exc)) if is_retryable_exception is not None else is_transient_infra_failure(exc=exc)
             if not retryable or attempts > retry_limit:
                 raise
-            infra_retry_attempted, infra_retry_reason = True, _sanitize_reason_code(reason)
-            if on_retry is not None:
-                on_retry(attempts, infra_retry_reason)
-            if backoff_seconds > 0:
-                effective_sleep(backoff_seconds)
-            continue
-
-        retryable, reason = False, "transient_infra_failure"
-        if is_retryable_result is not None:
-            decision = is_retryable_result(result)
-            if isinstance(decision, tuple) and len(decision) == 2:
-                retryable, reason = bool(decision[0]), _sanitize_reason_code(decision[1])
-            else:
-                retryable = bool(decision)
-        if retryable and attempts <= retry_limit:
-            infra_retry_attempted, infra_retry_reason = True, _sanitize_reason_code(reason)
-            if on_retry is not None:
-                on_retry(attempts, infra_retry_reason)
-            if backoff_seconds > 0:
-                effective_sleep(backoff_seconds)
-            continue
-        return result, {"attempts": attempts, "infra_retry_attempted": infra_retry_attempted, "infra_retry_reason": infra_retry_reason}
+        else:
+            retryable, reason = _unpack_decision(is_retryable_result(result)) if is_retryable_result is not None else (False, "transient_infra_failure")
+            if not retryable or attempts > retry_limit:
+                return result, {"attempts": attempts, "infra_retry_attempted": infra_retry_attempted, "infra_retry_reason": infra_retry_reason}
+        infra_retry_attempted, infra_retry_reason = True, _sanitize_reason_code(reason)
+        if on_retry is not None:
+            on_retry(attempts, infra_retry_reason)
+        if backoff_seconds > 0:
+            effective_sleep(backoff_seconds)

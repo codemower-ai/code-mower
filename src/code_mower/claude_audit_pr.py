@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit, delta_prompt as code_mower_delta_prompt, policy_profiles as code_mower_policy_profiles
-from code_mower.audit_retry import is_transient_infra_failure, run_with_infra_retry
+from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
 from code_mower.review_authority import AuthorityRequest as ReviewAuthorityRequest
 
 if __package__ in {None, "", "tools"}:
@@ -1496,15 +1496,7 @@ def _is_retryable_claude_outcome(outcome: Tuple[ClaudeVerdict, str, str, Optiona
     verdict, stdout, stderr, returncode, exc = outcome
     if verdict.verdict != "UNKNOWN":
         return False, "terminal_verdict"
-    payloads: List[Dict[str, Any]] = []
-    for raw in (stdout.strip(), stderr.strip(), *(ln.strip() for t in (stdout, stderr) for ln in reversed(t.splitlines()))):
-        if raw.startswith("{"):
-            try:
-                loaded = json.loads(raw)
-                if isinstance(loaded, dict):
-                    payloads.append(loaded)
-            except json.JSONDecodeError:
-                continue
+    payloads = [q for p in iter_json_objects(stdout, stderr) for q in ((p, p["error"]) if isinstance(p.get("error"), dict) else (p,))]
     if (exc is None and _claude_cli_budget_exhausted(stdout, stderr)) or any(tok in str(p.get(f) or "").lower() for p in payloads for f in ("result", "terminal_reason", "subtype", "error", "message") for tok in ("budget_exhausted", "error_max_budget_usd")):
         return False, "budget_exhausted"
     codes = [int(s) for p in payloads for k in ("api_error_status", "http_status", "status_code") if (v := p.get(k)) is not None and not isinstance(v, bool) and (s := str(v).strip()).isascii() and s.isdigit() and 100 <= int(s) <= 599]

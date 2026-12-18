@@ -139,6 +139,7 @@ class AuditRetryTests(unittest.TestCase):
                     SimpleNamespace(returncode=1, stdout=json.dumps({"is_error": True, "terminal_reason": "budget_exhausted"}), stderr=""),
                     SimpleNamespace(returncode=1, stdout=json.dumps({"is_error": True, "api_error_status": 401, "result": "Request failed"}), stderr=""),
                     subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "api_error_status": 0, "http_status": 401, "result": "Request failed"}) + "\n" + json.dumps({"type": "heartbeat"})),
+                    subprocess.TimeoutExpired(["claude"], 60, output='log\n{\n  "is_error": true,\n  "api_error_status": 401\n}\ntrailing'),
                     subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "result": "Request failed · 401 unauthorized"})),
                     subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "subtype": "error_max_budget_usd"})),
                 ):
@@ -207,7 +208,7 @@ class AuditRetryTests(unittest.TestCase):
             for non_retry_exc in (
                 antigravity_cli_audit_pr.AntigravityCliHeadChangedError("head moved"),
                 urllib.error.URLError("head recheck failed"),
-                subprocess.TimeoutExpired(["agy"], 60, output=b'preamble log {not json}\n{\n  "error": {"code": 401, "status": "UNAUTHENTICATED"}\n}\ntrailing log', stderr=b"warning: trailing stderr"),
+                subprocess.TimeoutExpired(["agy"], 60, output=b"{bad}\n" * 300 + b'{\n  "error": {"code": 401, "status": "UNAUTHENTICATED"}\n}\ntrailing log', stderr=b"warning: trailing stderr"),
                 subprocess.TimeoutExpired(["agy"], 60, output=b'{"status":"ERROR","message":"budget_exhausted"}\n{"status":"RUNNING"}'),
             ):
                 with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=non_retry_exc) as run_mock:
