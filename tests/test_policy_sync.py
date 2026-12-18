@@ -24,8 +24,9 @@ class PolicySyncCloudTests(unittest.TestCase):
             self.assertRaises(policy_sync.PolicySyncError, policy_sync.validate_repo_slug, bad)
         for url, want in (("https://github.com/Acme/Widget.git\n", "acme/widget"), ("https://token@github.com/Acme/My.Repo", "acme/my.repo"), ("git@github.com:Acme/Widget.git", "acme/widget"), ("ssh://git@github.com/Acme/Widget.git", "acme/widget")):
             self.assertEqual(policy_sync.infer_repo_slug(git_runner=mock.Mock(return_value=subprocess.CompletedProcess(["git"], 0, url, ""))), want)
-        for proc in (subprocess.CompletedProcess(["git"], 1, "", "no origin"), subprocess.CompletedProcess(["git"], 0, "file:///tmp/repo\n", ""), subprocess.CompletedProcess(["git"], 0, "https://gitlab.com/acme/widget.git\n", ""), subprocess.CompletedProcess(["git"], 0, "git@bitbucket.org:acme/widget.git\n", "")):
-            self.assertRaises(policy_sync.PolicySyncError, policy_sync.infer_repo_slug, git_runner=mock.Mock(return_value=proc))
+        for bad_url in ("file:///tmp/repo\n", "https://gitlab.com/acme/widget.git\n", "git@bitbucket.org:acme/widget.git\n", "https://evil-github.com/acme/widget\n", "https://github.com.evil.com/acme/widget\n", "https://user@evilgithub.com/acme/widget\n", "https://github.com@evil.com/acme/widget\n", "https://github.com/acme/widget?x=1\n", "ssh://user@github.com/acme/widget.git\n"):
+            self.assertRaises(policy_sync.PolicySyncError, policy_sync.infer_repo_slug, git_runner=mock.Mock(return_value=subprocess.CompletedProcess(["git"], 0, bad_url, "")))
+        self.assertRaises(policy_sync.PolicySyncError, policy_sync.infer_repo_slug, git_runner=mock.Mock(return_value=subprocess.CompletedProcess(["git"], 1, "", "no origin")))
 
     def test_dry_run_v2_solo_minimal_and_flow_v1_autodiscovery_merge_and_diff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

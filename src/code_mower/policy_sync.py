@@ -5,6 +5,7 @@ import argparse, difflib, json, os, re, stat, subprocess, sys, tempfile  # noqa:
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from . import config as cm_config, policy_spec
 from .github_app import policy_parity
@@ -14,7 +15,6 @@ RAILWAY_ENV_VAR = "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON"
 MAX_POLICIES_JSON_BYTES = 2 * 1024 * 1024
 _REPO_SLUG_RE = re.compile(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _RAILWAY_SERVICE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-_GIT_REMOTE_RE = re.compile(r"\A(?:https?://(?:[^/@\s]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?\Z")
 _MISSING = object()
 
 
@@ -36,15 +36,44 @@ def validate_railway_service(raw: str) -> str:
     return raw
 
 
+def _slug_from_github_remote(raw_url: str) -> str | None:
+    url = raw_url.strip()
+    if not url or any(ch.isspace() for ch in url):
+        return None
+    if url.lower().startswith("git@github.com:"):
+        raw_path = url.split(":", 1)[1]
+        if raw_path.startswith("/") or any(ch in raw_path for ch in ("?", "#", "\\")):
+            return None
+    else:
+        try:
+            parsed = urlparse(url)
+            port = parsed.port
+        except ValueError:
+            return None
+        scheme = parsed.scheme.lower()
+        if scheme not in {"https", "http", "ssh"} or (parsed.hostname or "").lower() != "github.com":
+            return None
+        if parsed.query or parsed.fragment or parsed.params or port is not None or (scheme == "ssh" and (parsed.username or "").lower() != "git"):
+            return None
+        raw_path = parsed.path[1:] if parsed.path.startswith("/") else parsed.path
+    path = raw_path[:-1] if raw_path.endswith("/") else raw_path
+    if "//" in path:
+        return None
+    if path.endswith(".git"):
+        path = path[:-4]
+    parts = path.split("/")
+    return "/".join(parts) if len(parts) == 2 and all(parts) else None
+
+
 def infer_repo_slug(repo_root: Path | None = None, *, git_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None) -> str:
-    """Infer ``owner/repo`` from ``git remote get-url origin`` fail-closed."""
+    """Infer ``owner/repo`` from a GitHub ``git remote get-url origin`` fail-closed."""
     try:
         proc = (subprocess.run if git_runner is None else git_runner)(["git", "remote", "get-url", "origin"], cwd=str(repo_root) if repo_root is not None else None, check=False, shell=False, text=True, capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError) as exc:
         raise PolicySyncError(f"unable to infer --repo from git origin: {type(exc).__name__}") from None
-    if proc.returncode != 0 or (match := _GIT_REMOTE_RE.fullmatch(proc.stdout.strip())) is None:
-        raise PolicySyncError("unable to infer --repo from git remote 'origin'; pass --repo OWNER/REPO")
-    return validate_repo_slug(match.group("slug"))
+    if proc.returncode != 0 or (slug := _slug_from_github_remote(proc.stdout)) is None:
+        raise PolicySyncError("unable to infer --repo from GitHub git remote 'origin'; pass --repo OWNER/REPO")
+    return validate_repo_slug(slug)
 
 
 def _read_regular_file(path: Path, *, label: str, max_bytes: int) -> str:

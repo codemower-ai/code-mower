@@ -297,6 +297,8 @@ auto_approve:
         self.assertNotIn("max_pr_lines", no_limit_proj)
         self.assertNotIn("max_pr_lines", policy_spec.export_cloud_gate_projection(policy_spec.parse_policy_spec(no_limit_spec.to_dict())))
         self.assertEqual(policy_parity.parse_repo_policy_projection(no_limit_proj), policy_parity.parse_repo_policy_text(no_limit_yml))
+        direct = policy_spec.PolicySpec(2, "team", ("P0", "P1", "P2"), 6, ("codex", "claude"), "cloud_app", cm_config.DEFAULT_PROTECTED_PATHS, 180000, 300)
+        self.assertEqual((direct.to_dict()["budgets"]["max_pr_lines"], policy_spec.export_cloud_gate_projection(direct)["max_pr_lines"]), (300, 300))
 
         # active_pr_ops detects builder from commit trailer and label, and excludes author's own lane.
         sha = "a" * 40

@@ -69,7 +69,7 @@ class PolicySpec:
     lanes: tuple[str, ...]; gate_publisher: str; protected_paths: tuple[str, ...]  # noqa: E702
     max_diff_bytes: int; max_pr_lines: int; max_budget_usd: str = ""  # noqa: E702
     auto_approve: cm_auto_approve.AutoApprovePolicy = field(default_factory=cm_auto_approve.AutoApprovePolicy)
-    max_pr_lines_explicit: bool = field(default=False, compare=False, repr=False)
+    max_pr_lines_explicit: bool = field(default=True, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.auto_approve, cm_auto_approve.AutoApprovePolicy):
