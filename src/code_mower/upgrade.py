@@ -7,6 +7,7 @@ import argparse
 import ast
 import base64
 import contextlib
+import copy
 import datetime
 import difflib
 import hashlib
@@ -4384,6 +4385,7 @@ def _validate_existing_workflow_against_target(
     migrated_pin_vals: Mapping[str, str],
     pin: str | None,
     template_raw_text: str | None = None,
+    pre_sync_env: Mapping[Any, str] | None = None,
 ) -> None:
     if existing == target_rendered:
         return
@@ -4512,6 +4514,8 @@ def _validate_existing_workflow_against_target(
             if gen_val == ex_val:
                 continue
             if gen_val is not None and k in default_env_vals and ex_val == default_env_vals[k] and gen_val != default_env_vals[k]:
+                continue
+            if pre_sync_env is not None and gen_val is not None and ex_val == pre_sync_env.get(sk):
                 continue
             custom_env_keys.add(k)
         for sk in gen_all_env:
@@ -4920,6 +4924,137 @@ def _update_standalone_pin_ref_in_place(pin_text: str, pin_ref: str) -> str:
     if not ref_indices:
         out.append(f'{"\n" if out and not out[-1].endswith("\n") else ""}{STANDALONE_REF_KEY}="{pin_ref}"\n')
     return "".join(out)
+
+
+_ANTIGRAVITY_IDENTITY_ENTRIES: tuple[tuple[str, str, str], ...] = (
+    ("labels", "builder:antigravity", "antigravity"),
+    ("branch_prefixes", "antigravity/", "antigravity"),
+    ("trailers", "CODE_MOWER_BUILDER:antigravity", "antigravity"),
+)
+
+
+def sync_antigravity_builder_identity(text: str) -> tuple[str, bool]:
+    """Safely add missing `antigravity` entries to standard block-YAML `builder_identity` mappings."""
+    if not isinstance(text, str) or not text or "\r" in text.replace("\r\n", "") or any(ch in text for ch in "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"):
+        return text, False
+    yaml_mod = _load_yaml_module()
+    if yaml_mod is None:
+        return text, False
+    try:
+        if any(isinstance(ev, yaml_mod.AliasEvent) or getattr(ev, "anchor", None) for ev in yaml_mod.parse(text, Loader=yaml_mod.BaseLoader)):
+            return text, False
+        root = yaml_mod.compose(text, Loader=yaml_mod.BaseLoader)
+        before = yaml_mod.safe_load(text)
+    except (yaml_mod.YAMLError, ValueError, TypeError, RecursionError):
+        return text, False
+    if not isinstance(root, yaml_mod.MappingNode) or root.flow_style or not isinstance(before, dict) or before.get("version") in (2, "2"):
+        return text, False
+    def _has_dup(node: Any) -> bool:
+        seen: set[str] = set()
+        for k, _ in node.value:
+            if not isinstance(k, yaml_mod.ScalarNode) or k.value in seen:
+                return True
+            seen.add(k.value)
+        return False
+    def _find_pair(node: Any, key: str) -> tuple[Any, Any] | None:
+        hits = [(k, v) for k, v in node.value if isinstance(k, yaml_mod.ScalarNode) and k.value == key]
+        return hits[0] if len(hits) == 1 else None
+    if _has_dup(root) or (bi_pair := _find_pair(root, "builder_identity")) is None:
+        return text, False
+    _, bi_node = bi_pair
+    if not isinstance(bi_node, yaml_mod.MappingNode) or bi_node.flow_style or _has_dup(bi_node) or not isinstance(before.get("builder_identity"), dict):
+        return text, False
+    eol, lines, insertions, expected_adds = ("\r\n" if "\r\n" in text else "\n"), text.splitlines(keepends=True), [], []
+    for sec_name, entry_key, entry_val in _ANTIGRAVITY_IDENTITY_ENTRIES:
+        sec_pair = _find_pair(bi_node, sec_name)
+        if sec_pair is None:
+            continue
+        sec_key, sec_node = sec_pair
+        if not isinstance(sec_node, yaml_mod.MappingNode) or sec_node.flow_style or not sec_node.value or _has_dup(sec_node):
+            return text, False
+        sec_dict = before["builder_identity"].get(sec_name)
+        if not isinstance(sec_dict, dict):
+            return text, False
+        if sec_name == "trailers":
+            def _norm_trailer(raw_k: Any) -> str:
+                if not isinstance(raw_k, str):
+                    return ""
+                m = cm_config._BUILDER_TRAILER_KEY_RE.match(raw_k.strip())
+                return re.sub(r"[\s_]+", "-", m.group(1).strip().lower()) if m is not None else ""
+            matched_vals = [v for k, v in sec_dict.items() if _norm_trailer(k) == "antigravity"]
+        else:
+            matched_vals = [v for k, v in sec_dict.items() if isinstance(k, str) and k.strip().lower() == entry_key.lower()]
+        if matched_vals:
+            if any(not isinstance(v, str) or v.strip().lower() != entry_val for v in matched_vals):
+                return text, False
+            continue
+        if any(not isinstance(k, yaml_mod.ScalarNode) or not isinstance(v, yaml_mod.ScalarNode) for k, v in sec_node.value):
+            return text, False
+        last_k, last_v = sec_node.value[-1]
+        indent, line_idx = last_k.start_mark.column, last_k.start_mark.line
+        if (
+            indent <= sec_key.start_mark.column
+            or sec_key.start_mark.line >= line_idx
+            or last_k.end_mark.line != line_idx
+            or last_v.start_mark.line != line_idx
+            or last_v.end_mark.line != line_idx
+            or last_k.style not in (None, "", "'", '"')
+            or last_v.style not in (None, "", "'", '"')
+            or any(k.start_mark.column != indent for k, _ in sec_node.value)
+            or line_idx >= len(lines)
+            or not lines[line_idx].startswith(" " * indent)
+            or len(lines[line_idx]) <= indent
+            or lines[line_idx][indent] in (" ", "\t", "?")
+        ):
+            return text, False
+        insertions.append((line_idx, f"{' ' * indent}{entry_key}: {entry_val}{eol}"))
+        expected_adds.append((sec_name, entry_key, entry_val))
+    if not insertions:
+        return text, False
+    for line_idx, new_line in sorted(insertions, key=lambda item: item[0], reverse=True):
+        if not lines[line_idx].endswith(("\n", "\r\n")):
+            lines[line_idx] = lines[line_idx] + eol
+        lines.insert(line_idx + 1, new_line)
+    updated = "".join(lines)
+    try:
+        after_root = yaml_mod.compose(updated, Loader=yaml_mod.BaseLoader)
+        after = yaml_mod.safe_load(updated)
+    except (yaml_mod.YAMLError, ValueError, TypeError, RecursionError):
+        return text, False
+    expected = copy.deepcopy(before)
+    for sec_name, entry_key, entry_val in expected_adds:
+        expected["builder_identity"][sec_name][entry_key] = entry_val
+    if not isinstance(after, dict) or after != expected or not isinstance(after_root, yaml_mod.MappingNode) or _has_dup(after_root):
+        return text, False
+    after_bi = _find_pair(after_root, "builder_identity")
+    if after_bi is None or not isinstance(after_bi[1], yaml_mod.MappingNode) or _has_dup(after_bi[1]):
+        return text, False
+    for sec_name, _, _ in expected_adds:
+        after_sec = _find_pair(after_bi[1], sec_name)
+        if after_sec is None or not isinstance(after_sec[1], yaml_mod.MappingNode) or _has_dup(after_sec[1]):
+            return text, False
+    return updated, True
+
+
+def _plan_config_antigravity_sync(config_path: Path, config_rel: str | None) -> tuple[Mapping[str, Any] | None, tuple[str, str, str, int, str] | None]:
+    if config_rel != "code-mower.yml" or config_path.is_symlink() or not config_path.is_file():
+        return None, None
+    raw_bytes = config_path.read_bytes()
+    try:
+        raw_cfg = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, None
+    synced_cfg, changed = sync_antigravity_builder_identity(raw_cfg)
+    if not changed:
+        return None, None
+    try:
+        synced_loaded = cm_config.load_config_text(synced_cfg)
+        if cm_config.validate_config(synced_loaded):
+            return None, None
+    except (cm_config.ConfigError, ValueError, TypeError):
+        return None, None
+    eff_mode = _effective_update_mode(stat.S_IMODE(config_path.stat().st_mode), 0o644)
+    return synced_loaded, (config_rel, raw_cfg, synced_cfg, eff_mode, hashlib.sha256(raw_bytes).hexdigest())
 
 
 def _package_version_for_pin_ref(pin_ref: str) -> str | None:
@@ -6616,13 +6751,14 @@ def _render_and_validate_pr_ops_workflow(*, existing_text: str | None, reusable_
     except ValueError as exc: raise UpgradeError(f"existing {THIN_REUSABLE_PR_OPS_PATH} has invalid secret expression; reconcile manually", config_valid=True) from exc  # noqa: E701
     return f"{head}{sep}{''.join(sec_lines)}" if (sep and sec_lines) else (head if sep else rendered)
 
-def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None, profile: str | None, reusable_ref: str | None, pin: str | None, builders: str | None, no_actionlint: bool, replace_wrappers: bool, replace_docs: bool, replace_workflows: bool, pin_only: bool, force: bool, check_bot_authors: bool = True) -> tuple[dict[str, Any], int]:
+def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None, profile: str | None, reusable_ref: str | None, pin: str | None, builders: str | None, no_actionlint: bool, replace_wrappers: bool, replace_docs: bool, replace_workflows: bool, pin_only: bool, force: bool, check_bot_authors: bool = True, sync_builder_identity: bool = False) -> tuple[dict[str, Any], int]:
     if bad := [f for f, on in (("--pin-only", pin_only), ("--force", force), ("--builders", builders is not None), ("--replace-wrappers", replace_wrappers), ("--replace-docs", replace_docs), ("--replace-workflows", replace_workflows)) if on]: raise UpgradeError(f"--to-thin-reusable cannot be combined with {', '.join(bad)}")  # noqa: E701
     if reusable_ref is not None and pin is not None: raise UpgradeError("--reusable-ref cannot be combined with --pin")  # noqa: E701
     config_path, config_rel = _resolve_config_path(repo_root, config)
     try: loaded_cfg = cm_config.load_config(config_path)  # noqa: E701
     except cm_config.ConfigError as exc: raise UpgradeError(f"invalid config: {_format_yaml_error_safe(exc.__cause__) if (exc.__cause__ is not None and getattr(exc.__cause__, 'problem_mark', None) is not None) else _sanitize_lint_error_message(str(exc), ())}") from exc  # noqa: E701
     if issues := cm_config.validate_config(loaded_cfg): raise UpgradeError(f"invalid config:\n{cm_config._format_issues(issues)}")  # noqa: E701
+    _, cfg_sync = _plan_config_antigravity_sync(config_path, config_rel) if sync_builder_identity else (None, None)
     from . import agent_rules as cm_agent_rules, pr_ops as cm_pr_ops
     init_mod, alt_pr_ops = cm_migration._load_init_module(), _validate_managed_path(repo_root, ".github/workflows/code-mower-pr-ops.yaml")
     if alt_pr_ops.exists() or alt_pr_ops.is_symlink(): raise UpgradeError(f"existing .github/workflows/code-mower-pr-ops.yaml conflicts with {THIN_REUSABLE_PR_OPS_PATH}; remove or rename it manually", config_valid=True)  # noqa: E701
@@ -6670,6 +6806,10 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
         else:
             added, removed = _count_diff_lines(existing, rendered)
             counts["updated"] += 1; counts["written"] += 1; writes.append((rel_path, rendered, eff_mode, hashlib.sha256(raw_bytes).hexdigest())); files_written.append(rel_path); planned_files.append({"path": rel_path, "status": "update", "added_lines": added, "removed_lines": removed})  # noqa: E702
+    if cfg_sync is not None:
+        cfg_rp, cfg_old, cfg_new, cfg_mode, cfg_sha = cfg_sync
+        cfg_add, cfg_rem = _count_diff_lines(cfg_old, cfg_new)
+        counts["updated"] += 1; counts["written"] += 1; writes.append((cfg_rp, cfg_new, cfg_mode, cfg_sha)); files_written.append(cfg_rp); planned_files.append({"path": cfg_rp, "status": "update", "added_lines": cfg_add, "removed_lines": cfg_rem})  # noqa: E702
     superseded_stems, pr_ops_ev_map = _superseded_workflow_stems_for_config(loaded_cfg, profile_id=profile_id, has_local_cli_lanes=has_local_cli), (_parse_workflow_meta(rendered_pr_ops)[0] or {})
     hygiene_wfs = set() if profile_id == thin_prof_id else {str(hyg.get("workflow") or "").strip().lstrip("./") for lid in prof_lanes if isinstance(ln := lanes_map.get(lid), Mapping) and ln.get("merge_authority") and isinstance(hyg := ln.get("review_hygiene"), Mapping) and hyg.get("workflow")}
     retained_workflows, wf_candidates, workflows_before, wf_scan_ok = {THIN_REUSABLE_GATE_PATH: rendered_gate, THIN_REUSABLE_PR_OPS_PATH: rendered_pr_ops}, {}, 0, True
@@ -7020,7 +7160,7 @@ def run_upgrade(
     no_actionlint: bool = False, replace_wrappers: bool = False, replace_docs: bool = False,
     replace_workflows: bool = False, pin_only: bool = False, force: bool = False,
     to_thin_reusable: bool = False, reusable_ref: str | None = None, check_bot_authors: bool = True,
-    to_zero_workflow: bool = False,
+    to_zero_workflow: bool = False, sync_builder_identity: bool = False,
 ) -> tuple[dict[str, Any], int]:
     if sum(bool(x) for x in (apply, dry_run, check)) > 1:
         raise UpgradeError("cannot combine --apply, --dry-run, and --check")
@@ -7031,17 +7171,20 @@ def run_upgrade(
     if to_zero_workflow:
         conflicts = {"--to-thin-reusable": to_thin_reusable, "--pin-only": pin_only, "--force": force,
                      "--reusable-ref": reusable_ref is not None, "--pin": pin is not None, "--builders": builders is not None,
-                     "--replace-wrappers": replace_wrappers, "--replace-docs": replace_docs, "--replace-workflows": replace_workflows}
+                     "--replace-wrappers": replace_wrappers, "--replace-docs": replace_docs, "--replace-workflows": replace_workflows,
+                     "--sync-builder-identity": sync_builder_identity}
         if bad := [flag for flag, enabled in conflicts.items() if enabled]:
             raise UpgradeError(f"--to-zero-workflow cannot be combined with {', '.join(bad)}")
         mode = "check" if check else "apply" if apply else "dry-run"
         return _run_zero_workflow_upgrade(repo_root, mode, config, profile)
     if to_thin_reusable:
-        return _run_thin_reusable_upgrade(repo_root=repo_root, mode="check" if check else ("apply" if apply else "dry-run"), config=config, profile=profile, reusable_ref=reusable_ref, pin=pin, builders=builders, no_actionlint=no_actionlint, replace_wrappers=replace_wrappers, replace_docs=replace_docs, replace_workflows=replace_workflows, pin_only=pin_only, force=force, check_bot_authors=check_bot_authors)
+        return _run_thin_reusable_upgrade(repo_root=repo_root, mode="check" if check else ("apply" if apply else "dry-run"), config=config, profile=profile, reusable_ref=reusable_ref, pin=pin, builders=builders, no_actionlint=no_actionlint, replace_wrappers=replace_wrappers, replace_docs=replace_docs, replace_workflows=replace_workflows, pin_only=pin_only, force=force, check_bot_authors=check_bot_authors, sync_builder_identity=sync_builder_identity)
     if reusable_ref is not None:
         raise UpgradeError("--reusable-ref is only supported with --to-thin-reusable")
     mode = "check" if check else ("dry-run" if dry_run else "apply")
     if pin_only:
+        if sync_builder_identity:
+            raise UpgradeError("--pin-only cannot be combined with --sync-builder-identity")
         return _run_pin_only_upgrade(repo_root=repo_root, mode=mode, pin=pin, builders=builders, config=config, profile=profile, no_actionlint=no_actionlint, replace_wrappers=replace_wrappers, replace_docs=replace_docs, replace_workflows=replace_workflows, force=force, check_bot_authors=check_bot_authors)
     if force:
         raise UpgradeError("--force is only supported with --pin-only")
@@ -7062,6 +7205,10 @@ def run_upgrade(
         raise UpgradeError(f"invalid config: {detail}") from exc
     if issues := cm_config.validate_config(loaded_cfg):
         raise UpgradeError(f"invalid config:\n{cm_config._format_issues(issues)}")
+    orig_loaded_cfg = loaded_cfg
+    synced_loaded, cfg_sync = _plan_config_antigravity_sync(config_path, config_rel) if sync_builder_identity else (None, None)
+    if synced_loaded is not None:
+        loaded_cfg = synced_loaded
     init_mod = cm_migration._load_init_module()
     profile_id = _resolve_profile(repo_root, loaded_cfg, profile)
     is_thin_profile = profile_id == getattr(init_mod, "THIN_PROFILE_ID", "thin")
@@ -7091,6 +7238,15 @@ def run_upgrade(
     pkg_root = Path(init_mod.__file__).resolve().parent
     workflow_baselines = _load_workflow_baselines(source_root, pkg_root)
     entries = {str(e["path"]): e for e in plan.data["generated_files"]}
+    pre_sync_entries: dict[str, Mapping[str, Any]] = {}
+    if cfg_sync is not None:
+        with contextlib.suppress(cm_config.ConfigError):
+            pre_plan = init_mod.render_init_plan(
+                orig_loaded_cfg, profile_id=profile_id, config_path=portable_config_path, package_command="code-mower",
+                builders=builder_lanes, repo_root=repo_root, source_kind="explicit_repository_config",
+                reusable_gate_ref=pin if is_thin_profile and pin else None,
+            )
+            pre_sync_entries = {str(e["path"]): e for e in pre_plan.data["generated_files"] if _is_github_workflow_path(str(e["path"])) or str(e["path"]) == getattr(init_mod, "LANE_MAC_RUNNER_SCRIPT_PATH", "tools/lanes/run_mac_lane.sh")}
     managed_workflow_names = {Path(p).name for p in entries if _is_github_workflow_path(p)}
     pin_ref, existing_url, extra_pin_settings, pin_preserved = (None, None, (), False) if is_thin_profile else _detect_standalone_pin(repo_root, pin, managed_workflows=managed_workflow_names)
     migrated_pin_vals: dict[str, str] = {}
@@ -7104,11 +7260,17 @@ def run_upgrade(
     default_crons = _default_owner_surface_crons(init_mod)
     starter_paths = {item[0] for item in init_mod.STARTER_DATA_FILES}
     skip_paths = {init_mod.ADOPTION_CONFIG_PATH, *([config_rel] if config_rel else [])}
-    preserved = {config_rel or init_mod.ADOPTION_CONFIG_PATH, *(["standalone_pin"] if pin_preserved else [])}
+    preserved = {*([] if cfg_sync is not None else [config_rel or init_mod.ADOPTION_CONFIG_PATH]), *(["standalone_pin"] if pin_preserved else [])}
     preserved_overrides: list[dict[str, str]] = []
     override_secrets: set[str] = set()
     override_vars: set[str] = set()
     planned_files, workflows, writes, chmods, counts = [], [], [], [], {"created": 0, "updated": 0, "removed": 0, "unchanged": 0, "preserved": 0}
+    if cfg_sync is not None:
+        cfg_rp, cfg_old, cfg_new, cfg_mode, _ = cfg_sync
+        cfg_add, cfg_rem = _count_diff_lines(cfg_old, cfg_new)
+        counts["updated"] += 1
+        writes.append((cfg_rp, cfg_new, cfg_mode))
+        planned_files.append({"path": cfg_rp, "status": "update", "added_lines": cfg_add, "removed_lines": cfg_rem})
     for rel_path in sorted(p for p in entries if p not in skip_paths):
         entry = entries[rel_path]
         target = _validate_managed_path(repo_root, rel_path)
@@ -7185,6 +7347,12 @@ def run_upgrade(
                         rel_path,
                         overrides=head_overrides,
                     )
+                pre_wf_env: Mapping[Any, str] | None = None
+                if (ps_ent := pre_sync_entries.get(rel_path)) is not None:
+                    with contextlib.suppress(OSError, KeyError, ValueError):
+                        ps_mat = init_mod._materialize_generated_file({**ps_ent, "package_copy_first": True} if ps_ent.get("package_copy_from") else ps_ent, rel_path, Path(rel_path), source_root=source_root)
+                        if not ps_mat.placeholder:
+                            pre_wf_env = _extract_workflow_all_env_map(ps_mat.text)
                 _validate_existing_workflow_against_target(
                     existing,
                     head_rendered,
@@ -7198,6 +7366,7 @@ def run_upgrade(
                     default_crons=default_crons,
                     migrated_pin_vals=migrated_pin_vals,
                     pin=pin,
+                    pre_sync_env=pre_wf_env,
                 )
             except UpgradeError as exc:
                 head_exc = exc
@@ -7212,7 +7381,7 @@ def run_upgrade(
                 prior_match = _match_prior_workflow_baseline(
                     existing,
                     rel_path=rel_path,
-                    entry=entry,
+                    entry=pre_sync_entries.get(rel_path, entry),
                     init_mod=init_mod,
                     source_root=source_root,
                     pkg_root=pkg_root,
@@ -7233,7 +7402,7 @@ def run_upgrade(
                 prior_match = _match_prior_workflow_baseline(
                     existing,
                     rel_path=rel_path,
-                    entry=entry,
+                    entry=pre_sync_entries.get(rel_path, entry),
                     init_mod=init_mod,
                     source_root=source_root,
                     pkg_root=pkg_root,
@@ -7304,19 +7473,32 @@ def run_upgrade(
             if status == "preserved":
                 preserved.add(rel_path)
         elif existing.replace("\r\n", "\n") != rendered and _is_wrapper_path(rel_path, entry) and not replace_wrappers:
-            if rel_path == getattr(init_mod, "LANE_MAC_RUNNER_SCRIPT_PATH", "tools/lanes/run_mac_lane.sh"):
-                _validate_preserved_mac_runner_script(existing, rendered, entry, rel_path)
-            cur_mode = stat.S_IMODE(target.stat().st_mode)
-            mode_drifted = (cur_mode & 0o777) != _effective_update_mode(cur_mode, target_mode)
-            preserved.add(rel_path)
-            counts["preserved"] += 1
-            if mode_drifted:
-                status, added, removed = "chmod", 0, 0
+            mac_rel = getattr(init_mod, "LANE_MAC_RUNNER_SCRIPT_PATH", "tools/lanes/run_mac_lane.sh")
+            pre_mac_unmodified = False
+            if rel_path == mac_rel and (ps_mac := pre_sync_entries.get(rel_path)) is not None:
+                with contextlib.suppress(OSError, KeyError, ValueError):
+                    ps_mat = init_mod._materialize_generated_file({**ps_mac, "package_copy_first": True} if ps_mac.get("package_copy_from") else ps_mac, rel_path, Path(rel_path), source_root=source_root)
+                    pre_mac_unmodified = not ps_mat.placeholder and existing.replace("\r\n", "\n") == ps_mat.text
+            if pre_mac_unmodified:
+                cur_mode = stat.S_IMODE(target.stat().st_mode)
+                added, removed = _count_diff_lines(existing, rendered)
+                status = "update"
                 counts["updated"] += 1
-                chmods.append((rel_path, target_mode))
-                file_extra = {"content_preserved": True}
+                writes.append((rel_path, rendered, _effective_update_mode(cur_mode, target_mode)))
             else:
-                status, added, removed = "preserved_custom", 0, 0
+                if rel_path == mac_rel:
+                    _validate_preserved_mac_runner_script(existing, rendered, entry, rel_path)
+                cur_mode = stat.S_IMODE(target.stat().st_mode)
+                mode_drifted = (cur_mode & 0o777) != _effective_update_mode(cur_mode, target_mode)
+                preserved.add(rel_path)
+                counts["preserved"] += 1
+                if mode_drifted:
+                    status, added, removed = "chmod", 0, 0
+                    counts["updated"] += 1
+                    chmods.append((rel_path, target_mode))
+                    file_extra = {"content_preserved": True}
+                else:
+                    status, added, removed = "preserved_custom", 0, 0
         elif existing.replace("\r\n", "\n") != rendered and _is_lane_doc_path(rel_path) and not replace_docs:
             reconciled_readme = False
             if rel_path == getattr(init_mod, "LANE_STANDING_README_PATH", "docs/lanes/README.md"):
@@ -7480,6 +7662,10 @@ def run_upgrade(
             return t
         for rel_path, sha in removals:
             _chk_r(rel_path, sha)
+        if cfg_sync is not None:
+            cfg_t = _validate_managed_path(repo_root, cfg_sync[0])
+            if cfg_t.is_symlink() or not cfg_t.is_file() or hashlib.sha256(cfg_t.read_bytes()).hexdigest() != cfg_sync[4]:
+                raise UpgradeError(f"refusing to write {cfg_sync[0]}: file changed or became non-regular after planning", config_valid=True, actionlint=lint_status)
         try:
             for rel_path, text, file_mode in writes:
                 _atomic_write(repo_root, rel_path, text, file_mode)
@@ -7619,10 +7805,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--replace-wrappers", action="store_true", help="Overwrite customized tools/ wrapper scripts")
     p.add_argument("--replace-docs", action="store_true", help="Overwrite customized docs/lanes/*.md standing instructions")
     p.add_argument("--replace-workflows", action="store_true", help="Overwrite managed workflows with custom or modified run: step bodies")
+    p.add_argument("--sync-builder-identity", action="store_true", help="Safely add missing antigravity entries to code-mower.yml builder_identity")
     args = p.parse_args(argv)
     mode = "check" if args.check else ("apply" if args.apply else ("dry-run" if (args.dry_run or args.to_thin_reusable or args.to_zero_workflow) else "apply"))
     try:
-        report, code = run_upgrade(repo=args.repo, config=args.config, profile=args.profile, pin=args.pin, builders=args.builders, dry_run=args.dry_run, check=args.check, apply=args.apply, no_actionlint=args.no_actionlint, replace_wrappers=args.replace_wrappers, replace_docs=args.replace_docs, replace_workflows=args.replace_workflows, pin_only=args.pin_only, force=args.force, to_thin_reusable=args.to_thin_reusable, reusable_ref=args.reusable_ref, to_zero_workflow=args.to_zero_workflow)
+        report, code = run_upgrade(repo=args.repo, config=args.config, profile=args.profile, pin=args.pin, builders=args.builders, dry_run=args.dry_run, check=args.check, apply=args.apply, no_actionlint=args.no_actionlint, replace_wrappers=args.replace_wrappers, replace_docs=args.replace_docs, replace_workflows=args.replace_workflows, pin_only=args.pin_only, force=args.force, to_thin_reusable=args.to_thin_reusable, reusable_ref=args.reusable_ref, to_zero_workflow=args.to_zero_workflow, sync_builder_identity=args.sync_builder_identity)
     except (UpgradeError, OSError) as exc:
         cfg_ok, lint_st = (exc.config_valid, exc.actionlint) if isinstance(exc, UpgradeError) else (False, "skipped")
         if args.json:

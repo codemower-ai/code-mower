@@ -235,7 +235,7 @@ def render_agent_rules_markdown(
     builders_line = (
         f"- **Configured builders:** {', '.join(f'`{b}`' for b in tokens)} (each agent must substitute `<vendor>` with its own active vendor identity)."
         if tokens
-        else "- **Builder vendor:** always substitute `<vendor>` with your own active agent vendor (e.g. `claude`, `codex`, `cursor`, `devin`)."
+        else "- **Builder vendor:** always substitute `<vendor>` with your own active agent vendor (e.g. `antigravity`, `claude`, `codex`, `cursor`, `devin`)."
     )
     return f"""# Code Mower Agent Rules
 

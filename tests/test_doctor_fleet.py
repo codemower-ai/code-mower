@@ -641,5 +641,51 @@ class DoctorFleetTests(unittest.TestCase):
         ok_items, ok_err = doctor_fleet._parse_js_release_facts("f.js", 'export const CODE_MOWER_CLIENT_VERSION = "2.1.0"   as   const  ;\nexport const NOTE = " as const";\n')
         self.assertEqual((ok_items, ok_err), ([("f.js:CODE_MOWER_CLIENT_VERSION", "2.1.0")], None))
 
+    def test_fleet_upgrade_standalone_pin_and_antigravity_builder_identity(self) -> None:
+        env = FakeFleetEnv(latest_ver="1.17.0", latest_sha=SHA_LATEST)
+        wf_old = 'jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n    with:\n      runtime_ref: "v1.15.0"\n'
+        wf_sha_old = f'jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_OLD} # v1.15.0\n    with:\n      runtime_ref: "{SHA_OLD}"\n'
+        ex_cfg = (Path(__file__).resolve().parents[1] / "src/code_mower/templates/code-mower.example.yml").read_text(encoding="utf-8")
+        legacy_cfg = "\n".join(ln for ln in ex_cfg.splitlines() if not any(k in ln for k in ("builder:antigravity:", "antigravity/:", "CODE_MOWER_BUILDER:antigravity:"))).replace("builder:codex: codex", "builder:codex: codex  # keep comment", 1) + "\n"
+        flow_cfg = "version: 1\nbuilder_identity:\n  labels: {builder:codex: codex}\n"
+        env.add_repo("owner/full-sync", files={".github/workflows/code-mower.yml": wf_old, "tools/code_mower_standalone_pin.env": '# pin\nCODE_MOWER_STANDALONE_REPO_URL="https://github.com/codemower-ai/code-mower.git"\nCODE_MOWER_STANDALONE_REF="v1.15.0" # v1.15.0 release pin\n', "code-mower.yml": legacy_cfg})
+        env.add_repo("owner/embedded-skip", files={".github/workflows/code-mower.yml": wf_old, ".github/workflows/claude-audit-labeler.yml": "env:\n  CODE_MOWER_AUTHOR_EXCLUSION_JSON: '{}'\n", "code-mower.yml": legacy_cfg})
+        env.add_repo("owner/sha-sync", files={".github/workflows/code-mower.yml": wf_sha_old, "tools/code_mower_standalone_pin.env": f'export CODE_MOWER_STANDALONE_REF="{SHA_OLD}" # v1.15.0\n'})
+        env.add_repo("owner/pin-up-to-date", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.17.0\n", "code-mower.yml": flow_cfg})
+        env.add_repo("owner/pin-only", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"})
+        env.add_repo("owner/pin-bad-shell", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=$(evil)\n"})
+        env.add_repo("owner/pin-missing-ref", files={"tools/code_mower_standalone_pin.env": 'CODE_MOWER_STANDALONE_REPO_URL="https://github.com/codemower-ai/code-mower.git"\n'})
+        env.add_repo("owner/pin-dup-ref", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\nCODE_MOWER_STANDALONE_REF=v1.16.0\n"})
+        env.add_repo("owner/pin-bad-url", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REPO_URL=https://evil.example/fork.git\nCODE_MOWER_STANDALONE_REF=v1.15.0\n"})
+        env.add_repo("owner/pin-override", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\nCODE_MOWER_STANDALONE_VENV=/tmp/custom\n"})
+        env.add_repo("owner/pin-unreadable", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"})
+        env.file_errors[("owner/pin-unreadable", "tools/code_mower_standalone_pin.env")] = (500, "HTTP 500")
+
+        dry = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/full-sync", "owner/embedded-skip", "owner/sha-sync", "owner/pin-up-to-date", "owner/pin-only", "owner/pin-bad-shell", "owner/pin-missing-ref", "owner/pin-dup-ref", "owner/pin-bad-url", "owner/pin-override", "owner/pin-unreadable"], apply=False, gh_api=env.gh_api, env={})
+        by_repo = {r["repo"]: r for r in dry["repos"]}
+        self.assertEqual((by_repo["owner/full-sync"]["status"], by_repo["owner/embedded-skip"]["status"], by_repo["owner/pin-up-to-date"]["status"], by_repo["owner/pin-only"]["status"], env.mutations), ("needs_upgrade", "needs_upgrade", "up_to_date", "needs_upgrade", []))
+        self.assertEqual({f["path"] for f in by_repo["owner/full-sync"]["files"]}, {".github/workflows/code-mower.yml", "tools/code_mower_standalone_pin.env", "code-mower.yml"})
+        self.assertEqual({f["path"] for f in by_repo["owner/embedded-skip"]["files"]}, {".github/workflows/code-mower.yml"})
+        for bad_repo, token in (("owner/sha-sync", "sha_pin_requires_sha_target"), ("owner/pin-bad-shell", "unsupported shell syntax"), ("owner/pin-missing-ref", "missing CODE_MOWER_STANDALONE_REF"), ("owner/pin-dup-ref", "duplicate CODE_MOWER_STANDALONE_REF"), ("owner/pin-bad-url", "unexpected standalone repo URL"), ("owner/pin-override", "unsupported override key"), ("owner/pin-unreadable", "HTTP 500")):
+            self.assertEqual(by_repo[bad_repo]["status"], "error")
+            self.assertIn(token, by_repo[bad_repo]["error"])
+
+        applied = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/full-sync", "owner/pin-up-to-date"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
+        self.assertEqual((applied["summary"]["applied"], applied["summary"]["errors"]), (1, 0))
+        tree_items = {e["path"]: e["content"] for e in next(b for m, ep, b in env.mutations if m == "POST" and ep == "repos/owner/full-sync/git/trees")["tree"]}
+        self.assertEqual(set(tree_items), {".github/workflows/code-mower.yml", "tools/code_mower_standalone_pin.env", "code-mower.yml"})
+        self.assertIn('CODE_MOWER_STANDALONE_REF="v1.17.0" # v1.17.0 release pin\n', tree_items["tools/code_mower_standalone_pin.env"])
+        self.assertTrue(all(tok in tree_items["code-mower.yml"] for tok in ("builder:codex: codex  # keep comment", "builder:antigravity: antigravity", "antigravity/: antigravity", "CODE_MOWER_BUILDER:antigravity: antigravity")))
+
+        env.mutations.clear()
+        sha_applied = doctor_fleet.run_fleet_upgrade(target_ref=SHA_LATEST, fleet_repos=["owner/sha-sync"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
+        self.assertEqual((sha_applied["summary"]["applied"], sha_applied["summary"]["errors"]), (1, 0))
+        sha_tree = {e["path"]: e["content"] for e in next(b for m, ep, b in env.mutations if m == "POST" and ep == "repos/owner/sha-sync/git/trees")["tree"]}
+        self.assertEqual(sha_tree["tools/code_mower_standalone_pin.env"], f'CODE_MOWER_STANDALONE_REF="{SHA_LATEST}"\nexport CODE_MOWER_STANDALONE_REF\n')
+
+        env.upstream_missing.add(f"repos/{doctor_fleet.UPSTREAM_REPO}/commits/refs/tags/v1.17.0")
+        with self.assertRaisesRegex(ValueError, "cannot verify target ref"):
+            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/pin-only"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
+
 if __name__ == "__main__":
     unittest.main()

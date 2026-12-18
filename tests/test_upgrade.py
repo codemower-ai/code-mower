@@ -4253,5 +4253,52 @@ class UpgradeTests(unittest.TestCase):
             (repo / "scripts" / "loop_a").symlink_to("loop_b"); (repo / "scripts" / "loop_b").symlink_to("loop_a")  # noqa: E702
             self.assertEqual(_up(check=True)[0]["files_removed"], [])
 
+    def test_sync_antigravity_builder_identity_helper_and_upgrade_wiring(self) -> None:
+        base_cfg = "version: 1\nbuilder_identity:\n  labels:\n    builder:codex: codex # comment\n  branch_prefixes:\n    codex/: codex\n  trailers:\n    CODE_MOWER_BUILDER:codex: codex\n"
+        synced, changed = upgrade.sync_antigravity_builder_identity(base_cfg)
+        self.assertTrue(changed)
+        self.assertEqual(upgrade.sync_antigravity_builder_identity(synced), (synced, False))
+        parsed = yaml.safe_load(synced)
+        self.assertEqual((parsed["builder_identity"]["labels"]["builder:antigravity"], parsed["builder_identity"]["branch_prefixes"]["antigravity/"], parsed["builder_identity"]["trailers"]["CODE_MOWER_BUILDER:antigravity"]), ("antigravity", "antigravity", "antigravity"))
+        self.assertIn("builder:codex: codex # comment\n", synced)
+        for noop_yaml in (
+            "version: 2\nbuilder_identity:\n  labels:\n    builder:codex: codex\n",
+            "version: 1\nbuilder_identity: {labels: {builder:codex: codex}}\n",
+            "version: 1\nbuilder_identity:\n  labels: {builder:codex: codex}\n  trailers:\n    CODE_MOWER_BUILDER:codex: codex\n",
+            "version: 1\nanchor: &a codex\nbuilder_identity:\n  labels:\n    builder:codex: *a\n",
+            "version: 1\nbuilder_identity:\n  labels:\n    builder:codex: codex\n    builder:codex: claude\n",
+            'version: 1\nbuilder_identity:\n  trailers:\n    "CODE_MOWER_BUILDER: antigravity": custom\n',
+            "version: 1\nbuilder_identity:\n  labels:\n    builder:antigravity: custom\n  branch_prefixes:\n    codex/: codex\n",
+        ):
+            self.assertEqual(upgrade.sync_antigravity_builder_identity(noop_yaml), (noop_yaml, False))
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_cfg = config.load_config(EXAMPLE_CONFIG)
+            for sec, k in (("labels", "builder:antigravity"), ("branch_prefixes", "antigravity/"), ("trailers", "CODE_MOWER_BUILDER:antigravity")):
+                legacy_cfg["builder_identity"][sec].pop(k, None)
+            repo = _make_repo(Path(tmp), "legacy_ag", builders=("codex",), cfg_override=legacy_cfg)
+            cfg_path = repo / "code-mower.yml"
+            stripped = cfg_path.read_text(encoding="utf-8")
+            def_r, def_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((def_c, def_r["summary"]["updated"]), (upgrade.EXIT_OK, 0))
+            with self.assertRaisesRegex(upgrade.UpgradeError, "--sync-builder-identity"):
+                upgrade.run_upgrade(repo=repo, pin="v1.17.0", pin_only=True, sync_builder_identity=True, no_actionlint=True, check_bot_authors=False)
+            chk_r, chk_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, sync_builder_identity=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual(chk_c, upgrade.EXIT_DRIFT)
+            self.assertNotIn("code-mower.yml", chk_r["preserved_customizations"])
+            self.assertTrue(any(f["path"] == "code-mower.yml" and f["status"] == "update" for f in chk_r["files"]))
+            orig_plan = upgrade._plan_retired_tool_pruning
+            def _race_edit(*a, **kw):
+                cfg_path.write_text(stripped + "# concurrent edit\n", encoding="utf-8")
+                return orig_plan(*a, **kw)
+            with patch.object(upgrade, "_plan_retired_tool_pruning", side_effect=_race_edit), self.assertRaisesRegex(upgrade.UpgradeError, "changed or became non-regular"):
+                upgrade.run_upgrade(repo=repo, profile="recommended", apply=True, sync_builder_identity=True, no_actionlint=True, check_bot_authors=False)
+            cfg_path.write_text(stripped, encoding="utf-8")
+            app_r, app_c = upgrade.run_upgrade(repo=repo, profile="recommended", apply=True, sync_builder_identity=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual(app_c, upgrade.EXIT_OK)
+            after_txt = cfg_path.read_text(encoding="utf-8")
+            self.assertTrue(all(t in after_txt for t in ("builder:antigravity: antigravity", "antigravity/: antigravity", "CODE_MOWER_BUILDER:antigravity: antigravity")))
+            again_r, again_c = upgrade.run_upgrade(repo=repo, profile="recommended", check=True, sync_builder_identity=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual((again_c, again_r["summary"]["updated"]), (upgrade.EXIT_OK, 0))
+
 if __name__ == "__main__":
     unittest.main()

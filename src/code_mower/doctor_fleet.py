@@ -27,7 +27,7 @@ import tempfile
 import time
 import yaml
 
-from . import __version__, agent_setup, agent_sync_rules, runners, self_update
+from . import __version__, agent_setup, agent_sync_rules, config as cm_config, runners, self_update, upgrade
 from .doctor_checks import detect_repo_slug
 from .doctor_checks.github_api import _sanitized_http_status
 from .doctor_checks.github_branch import DEFAULT_GATE_STATUS_CONTEXT, GITHUB_ACTIONS_APP_ID
@@ -958,6 +958,92 @@ def _plan_thin_workflow_upgrade(path: str, text: str, target_ref: str) -> dict[s
         req_inputs = {k.value: _typed_scalar(v) for k, v in vwith.value if isinstance(k, yaml.ScalarNode)} if (ok and isinstance(vwith, yaml.MappingNode)) else {}
     except (yaml.YAMLError, ValueError, TypeError, RecursionError): ok, req_inputs = False, {}  # noqa: E701
     return {"path": path, "state": "needs_upgrade", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel, "req_inputs": req_inputs, "req_secrets": req_secrets, "secrets_inherit": secrets_inherit, "updated_text": updated} if ok else {"path": path, "state": "unsupported", "reason": "post-rewrite YAML verification failed"}
+def _rewrite_pin_version_comment(comment: str, cur_ref: str, target_ref: str) -> str:
+    if (m := re.match(r"^([ \t]*#[ \t]*)(\S+)(.*)", comment)) and (cmt_ver := _norm_ver(m.group(2))) is not None:
+        tgt_ver = _norm_ver(target_ref)
+        if tgt_ver is not None and not _vers_equal(cmt_ver, tgt_ver):
+            return f"{m.group(1)}v{tgt_ver}{m.group(3)}"
+        if tgt_ver is None and cur_ref != target_ref:
+            return f"{m.group(1)}{m.group(3).lstrip()}" if m.group(3).strip() else ""
+    return comment
+def _plan_standalone_pin_upgrade(text: str, target_ref: str) -> dict[str, Any]:
+    norm = text.replace("\r\n", "\n")
+    try:
+        upgrade._validate_standalone_pin_shell_lines(norm, STANDALONE_PIN_PATH)
+    except upgrade.UpgradeError as exc:
+        return {"path": STANDALONE_PIN_PATH, "state": "unsupported", "reason": str(exc)}
+    allowed_keys = frozenset({upgrade.STANDALONE_REF_KEY, upgrade.STANDALONE_REPO_URL_KEY})
+    ref_hits: list[tuple[str, str]] = []
+    url_hits = 0
+    for ln in norm.split("\n"):
+        code_ln = upgrade._split_pin_comment(ln)[0].strip()
+        if not code_ln:
+            continue
+        if "=" not in code_ln:
+            if not set(code_ln.split()[1:]) <= allowed_keys:
+                return {"path": STANDALONE_PIN_PATH, "state": "unsupported", "reason": "unsupported export key in standalone pin"}
+            continue
+        raw_k, _, raw_v = ln.partition("=")
+        key = upgrade._parse_pin_assignment_key(raw_k)
+        if key not in allowed_keys:
+            return {"path": STANDALONE_PIN_PATH, "state": "unsupported", "reason": f"unsupported override key in standalone pin: {key}"}
+        if key == upgrade.STANDALONE_REPO_URL_KEY:
+            url_hits += 1
+            if url_hits > 1:
+                return {"path": STANDALONE_PIN_PATH, "state": "unsupported", "reason": f"duplicate {upgrade.STANDALONE_REPO_URL_KEY}"}
+            try: url_val = upgrade._parse_env_value(raw_v, key)  # noqa: E701
+            except upgrade.UpgradeError as exc: return {"path": STANDALONE_PIN_PATH, "state": "unsupported", "reason": str(exc)}  # noqa: E701
+            if not url_val or url_val.rstrip("/").lower() not in _UPSTREAM_URLS:
+                return {"path": STANDALONE_PIN_PATH, "state": "unsupported", "reason": "unexpected standalone repo URL"}
+        else:
+            try:
+                cur_ref = upgrade._parse_env_value(raw_v, key)
+                upgrade._validate_pin_ref(cur_ref)
+            except (upgrade.UpgradeError, ValueError) as exc:
+                return {"path": STANDALONE_PIN_PATH, "state": "unsupported", "reason": f"invalid {upgrade.STANDALONE_REF_KEY} value: {exc}"}
+            _, comment = upgrade._split_pin_comment(raw_v, at_word_start=False)
+            ref_hits.append((cur_ref, comment))
+    if not ref_hits:
+        return {"path": STANDALONE_PIN_PATH, "state": "unsupported", "reason": f"missing {upgrade.STANDALONE_REF_KEY}"}
+    if len(ref_hits) > 1:
+        return {"path": STANDALONE_PIN_PATH, "state": "unsupported", "reason": f"duplicate {upgrade.STANDALONE_REF_KEY}"}
+    cur_ref, old_comment = ref_hits[0]
+    if _SHA40_RE.fullmatch(cur_ref) and not _SHA40_RE.fullmatch(target_ref):
+        return {"path": STANDALONE_PIN_PATH, "state": "unsupported", "reason": "sha_pin_requires_sha_target"}
+    new_comment = _rewrite_pin_version_comment(old_comment, cur_ref, target_ref)
+    if cur_ref == target_ref and new_comment == old_comment:
+        return {"path": STANDALONE_PIN_PATH, "state": "up_to_date", "current_ref": cur_ref, "target_ref": target_ref}
+    try:
+        pre_norm = norm
+        if new_comment != old_comment:
+            rebuilt = []
+            for ln in norm.splitlines(keepends=True):
+                body, eol = (ln[:-1], "\n") if ln.endswith("\n") else (ln, "")
+                code_ln = upgrade._split_pin_comment(body)[0].strip()
+                if code_ln and "=" in code_ln and upgrade._parse_pin_assignment_key(body.partition("=")[0]) == upgrade.STANDALONE_REF_KEY:
+                    lhs, _, rhs = body.partition("=")
+                    rhs_val, _ = upgrade._split_pin_comment(rhs, at_word_start=False)
+                    body = f"{lhs}={rhs_val.rstrip()}{f' {new_comment.lstrip()}' if new_comment else ''}"
+                rebuilt.append(body + eol)
+            pre_norm = "".join(rebuilt)
+        updated = upgrade._update_standalone_pin_ref_in_place(pre_norm, target_ref)
+        upgrade._validate_standalone_pin_shell_lines(updated, STANDALONE_PIN_PATH)
+    except upgrade.UpgradeError as exc:
+        return {"path": STANDALONE_PIN_PATH, "state": "unsupported", "reason": str(exc)}
+    return {"path": STANDALONE_PIN_PATH, "state": "needs_upgrade", "current_ref": cur_ref, "target_ref": target_ref, "updated_text": updated}
+def _repo_has_embedded_identity_files(gh_api: GhApiFn, repo: str, base_sha: str, *, timeout: float) -> bool:
+    wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows?ref={url_parse.quote(base_sha, safe='')}", timeout=timeout)
+    if wf_err is not None or not isinstance(wf_entries, list):
+        return wf_st != 404
+    all_wfs = [str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))]
+    if len(all_wfs) > MAX_WORKFLOW_FILES:
+        return True
+    for wf_p in all_wfs:
+        wf_t, _, _, err = _fetch_file_with_sha(gh_api, repo, wf_p, timeout=timeout, ref=base_sha)
+        if err is not None or wf_t is None or any(tok in wf_t for tok in ("CODE_MOWER_AUTHOR_EXCLUSION_JSON", "CODE_MOWER_AGENT_PR_RULES_JSON")):
+            return True
+    _, _, mac_st, mac_err = _fetch_file_with_sha(gh_api, repo, "tools/lanes/run_mac_lane.sh", timeout=timeout, ref=base_sha)
+    return mac_err is None or mac_st != 404
 def _valid_required_secret_val(raw: str | None) -> bool:
     return isinstance(raw, str) and bool(_DIRECT_SECRET_EXPR_RE.fullmatch(raw.strip()))
 def _input_value_compatible(val: Any, expected_type: str) -> bool:
@@ -1002,11 +1088,11 @@ def _apply_repo_thin_upgrade(repo: str, default_branch: str, base_sha: str, targ
     tr, _, tr_err = gh_api(f"repos/{repo}/git/trees", method="POST", timeout=timeout, body={"base_tree": base_tree, "tree": [{"path": p, "mode": "100644", "type": "blob", "content": txt} for p, txt in updates]})
     new_tree = str(tr.get("sha") or "") if (tr_err is None and isinstance(tr, Mapping)) else ""
     if tr_err is not None or not _SHA40_RE.fullmatch(new_tree): raise ValueError(f"cannot create upgrade tree: {tr_err or 'invalid tree response'}")  # noqa: E701
-    cm, _, cm_err = gh_api(f"repos/{repo}/git/commits", method="POST", timeout=timeout, body={"message": f"chore(code-mower): upgrade thin-caller pins to {target_ref}\n\nCODE_MOWER_BUILDER:{builder}", "tree": new_tree, "parents": [base_sha]})
+    cm, _, cm_err = gh_api(f"repos/{repo}/git/commits", method="POST", timeout=timeout, body={"message": f"chore(code-mower): upgrade Code Mower pins to {target_ref}\n\nCODE_MOWER_BUILDER:{builder}", "tree": new_tree, "parents": [base_sha]})
     new_sha = str(cm.get("sha") or "") if (cm_err is None and isinstance(cm, Mapping)) else ""
     if cm_err is not None or not _SHA40_RE.fullmatch(new_sha): raise ValueError(f"cannot create upgrade commit: {cm_err or 'invalid commit response'}")  # noqa: E701
     if (br_err := gh_api(f"repos/{repo}/git/refs", method="POST", timeout=timeout, body={"ref": f"refs/heads/{branch}", "sha": new_sha})[2]) is not None: raise ValueError(f"cannot create branch {branch}: {br_err}")  # noqa: E701
-    pr_payload, _, pr_err = gh_api(f"repos/{repo}/pulls", method="POST", timeout=timeout, body={"title": f"chore(code-mower): upgrade thin-caller pins to {target_ref}", "head": branch, "base": default_branch, "body": f"Updates Code Mower thin-caller workflow pin(s) to `{target_ref}`:\n" + "\n".join(f"- `{p}`" for p, _ in updates)})
+    pr_payload, _, pr_err = gh_api(f"repos/{repo}/pulls", method="POST", timeout=timeout, body={"title": f"chore(code-mower): upgrade Code Mower pins to {target_ref}", "head": branch, "base": default_branch, "body": f"Updates Code Mower pins/config to `{target_ref}`:\n" + "\n".join(f"- `{p}`" for p, _ in updates)})
     if pr_err is not None or not isinstance(pr_payload, Mapping): raise ValueError(f"branch {branch} pushed ({new_sha[:8]}) but failed to open PR: {pr_err or 'invalid PR response'}")  # noqa: E701
     pr_num, pr_url = pr_payload.get("number"), str(pr_payload.get("html_url") or "")
     if not isinstance(pr_num, int): raise ValueError(f"upgrade PR created ({pr_url or branch}) without integer PR number")  # noqa: E701
@@ -1026,7 +1112,7 @@ def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[st
     env_set = "CODE_MOWER_FLEET_REPOS" in eff_env
     repos = _parse_repo_list(fleet_repos) if fleet_repos is not None else (_parse_repo_list(str(eff_env.get("CODE_MOWER_FLEET_REPOS") or "").strip()) if env_set else _parse_repo_list(cfg.get("repos")))
     if not repos and not (("repos" in cfg) or (fleet_repos is not None) or env_set) and not apply and (detected := detect_repo_slug(cwd or Path.cwd())): repos = [detected]  # noqa: E701
-    planned, caller_contracts = [], []
+    planned, caller_contracts, need_upstream_commit = [], [], False
     for repo in repos:
         meta, _, meta_err = eff_gh(f"repos/{repo}", timeout=timeout)
         if meta_err is not None or not isinstance(meta, Mapping): planned.append(({"repo": repo, "status": "error", "files": [], "applied": False, "error": f"cannot inspect {repo}: {meta_err or 'invalid response'}"}, "", [])); continue  # noqa: E701, E702
@@ -1034,7 +1120,7 @@ def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[st
         ref_obj, _, ref_err = eff_gh(f"repos/{repo}/git/ref/heads/{url_parse.quote(default_branch, safe='/')}", timeout=timeout)
         base_sha = str((ref_obj.get("object") or {}).get("sha") or "") if (ref_err is None and isinstance(ref_obj, Mapping) and isinstance(ref_obj.get("object"), Mapping)) else ""
         if ref_err is not None or not _SHA40_RE.fullmatch(base_sha): planned.append(({"repo": repo, "status": "error", "files": [], "applied": False, "error": f"cannot resolve {default_branch} head SHA: {ref_err or 'invalid ref'}"}, "", [])); continue  # noqa: E701, E702
-        file_rows, updates, repo_contracts, repo_err = [], [], [], None
+        file_rows, updates, repo_contracts, repo_err, repo_pin_upgrade = [], [], [], None, False
         for wf_path in FLEET_UPGRADE_WORKFLOWS:
             text, _, st_code, err = _fetch_file_with_sha(eff_gh, repo, wf_path, timeout=timeout, ref=base_sha)
             if err is not None:
@@ -1047,12 +1133,41 @@ def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[st
             if plan["state"] == "needs_upgrade":
                 repo_contracts.append((repo, wf_path, plan["reusable_path"], plan["req_inputs"], plan["req_secrets"], plan["secrets_inherit"]))
                 updates.append((wf_path, plan["updated_text"]))
+        thin_wf_paths = {f["path"] for f in file_rows if f["state"] in {"up_to_date", "needs_upgrade"}}
+        has_non_thin_wf = any(f["state"] == "non_thin" for f in file_rows)
+        if repo_err is None:
+            pin_text, _, pin_st, pin_err = _fetch_file_with_sha(eff_gh, repo, STANDALONE_PIN_PATH, timeout=timeout, ref=base_sha)
+            if pin_err is not None:
+                if pin_st != 404: repo_err = f"{STANDALONE_PIN_PATH}: {pin_err}"  # noqa: E701
+            else:
+                pin_plan = _plan_standalone_pin_upgrade(pin_text or "", resolved_ref)
+                if pin_plan["state"] == "unsupported": repo_err = f"{STANDALONE_PIN_PATH}: {pin_plan.get('reason', 'unsupported standalone pin')}"  # noqa: E701
+                else:
+                    file_rows.append({"path": STANDALONE_PIN_PATH, "state": pin_plan["state"], "current_ref": pin_plan["current_ref"], "target_ref": pin_plan["target_ref"]})
+                    if pin_plan["state"] == "needs_upgrade":
+                        updates.append((STANDALONE_PIN_PATH, pin_plan["updated_text"]))
+                        repo_pin_upgrade = True
+        if repo_err is None and thin_wf_paths and not has_non_thin_wf:
+            cfg_text, _, cfg_st, cfg_err = _fetch_file_with_sha(eff_gh, repo, "code-mower.yml", timeout=timeout, ref=base_sha)
+            if cfg_err is not None:
+                if cfg_st != 404: repo_err = f"code-mower.yml: {cfg_err}"  # noqa: E701
+            else:
+                synced_cfg, cfg_changed = upgrade.sync_antigravity_builder_identity(cfg_text or "")
+                if cfg_changed and not _repo_has_embedded_identity_files(eff_gh, repo, base_sha, timeout=timeout):
+                    cfg_valid = False
+                    with suppress(cm_config.ConfigError, ValueError, TypeError):
+                        cfg_valid = not cm_config.validate_config(cm_config.load_config_text(cfg_text or "")) and not cm_config.validate_config(cm_config.load_config_text(synced_cfg))
+                    if cfg_valid:
+                        file_rows.append({"path": "code-mower.yml", "state": "needs_upgrade", "reason": "sync_builder_antigravity"})
+                        updates.append(("code-mower.yml", synced_cfg))
         if repo_err is not None: planned.append(({"repo": repo, "status": "error", "files": file_rows, "applied": False, "error": repo_err}, base_sha, [])); continue  # noqa: E701, E702
         thin_states = {f["state"] for f in file_rows if f["state"] in {"up_to_date", "needs_upgrade"}}
         status = "needs_upgrade" if "needs_upgrade" in thin_states else ("up_to_date" if "up_to_date" in thin_states else "non_thin_or_missing")
-        if status == "needs_upgrade": caller_contracts.extend(repo_contracts)  # noqa: E701
+        if status == "needs_upgrade":
+            caller_contracts.extend(repo_contracts)
+            need_upstream_commit = need_upstream_commit or repo_pin_upgrade
         planned.append(({"repo": repo, "default_branch": default_branch, "status": status, "files": file_rows, "applied": False}, base_sha, updates))
-    if apply and caller_contracts: _verify_upstream_reusables(upstream_gh, resolved_ref, caller_contracts, timeout=timeout)  # noqa: E701
+    if apply and (caller_contracts or need_upstream_commit): _verify_upstream_reusables(upstream_gh, resolved_ref, caller_contracts, timeout=timeout)  # noqa: E701
     results = []
     for row, base_sha, updates in planned:
         if apply and row["status"] == "needs_upgrade":
