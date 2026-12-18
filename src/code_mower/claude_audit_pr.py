@@ -1501,7 +1501,8 @@ def _is_retryable_claude_outcome(outcome: Tuple[ClaudeVerdict, str, str, Optiona
     if _claude_cli_budget_exhausted(stdout, stderr):
         return False, "budget_exhausted"
     payload = _claude_status_payload(stdout, stderr)
-    summary = " ".join(p for p in (_claude_cli_failure_reason(stdout, stderr), _claude_payload_text(payload, "terminal_reason", 160), _claude_payload_text(payload, "api_error_status", 40)) if p)
+    status_text = _claude_payload_text(payload, "api_error_status", 40)
+    summary = " ".join(p for p in (_claude_cli_failure_reason(stdout, stderr), _claude_payload_text(payload, "terminal_reason", 160), f"api_error_status={status_text}" if status_text else "") if p)
     return is_transient_infra_failure(returncode=returncode, stderr=stderr, summary=summary)
 
 

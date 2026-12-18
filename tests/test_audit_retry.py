@@ -57,7 +57,8 @@ class AuditRetryTests(unittest.TestCase):
             (dict(returncode=1, stderr="ECONNRESET from peer"), "connection_reset"),
             (dict(returncode=1, stderr="ETIMEDOUT contacting host"), "timeout"),
             (dict(returncode=1, summary="request timed out"), "timeout"),
-            (dict(returncode=1, summary="Claude CLI: Request failed 408"), "http_408"),
+            (dict(returncode=1, summary="Claude CLI: Request failed api_error_status=408"), "http_408"),
+            (dict(returncode=1, stderr="line 401 failed; HTTP 503 Service Unavailable"), "http_503"),
             (dict(exc=subprocess.TimeoutExpired(["codex"], 60, output="401 unauthorized budget_exhausted")), "subprocess_timeout"),
             (dict(exc=subprocess.CalledProcessError(137, ["codex"], output="401 unauthorized budget_exhausted", stderr="")), "exit_137_sigkill"),
             (dict(exc=subprocess.CalledProcessError(1, ["codex"], stderr="connection reset by peer")), "connection_reset"),
@@ -75,11 +76,13 @@ class AuditRetryTests(unittest.TestCase):
             (dict(returncode=2, stderr="error: unrecognized option --timeout"), "cli_usage_error"),
             (dict(returncode=2, stderr="usage: cli [--timeout N]\ninvalid argument: timeout must be int"), "cli_usage_error"),
             (dict(returncode=2, stderr="boom"), "non_transient_exit"),
+            (dict(returncode=1, stderr="processed 502 tokens in 408 ms at src/app.py:503 (429 files)"), "non_transient_exit"),
             (dict(returncode=1, stderr="401 Unauthorized after timeout"), "auth_error"),
             (dict(returncode=137, stderr="token expired"), "auth_error"),
             (dict(returncode=1, stderr="invalid_api_key: authentication failed"), "auth_error"),
             (dict(returncode=1, stderr="login required"), "auth_error"),
             (dict(returncode=1, stderr="budget_exhausted max_budget_usd reached"), "budget_exhausted"),
+            (dict(exc=subprocess.TimeoutExpired(["claude"], 60), summary="budget_exhausted"), "budget_exhausted"),
             (dict(returncode=1, summary="PR head changed during audit"), "stale_head"),
             (dict(returncode=0, summary="PASS"), "terminal_verdict"),
             (dict(returncode=0, summary="BLOCKED"), "terminal_verdict"),
@@ -176,12 +179,26 @@ class AuditRetryTests(unittest.TestCase):
         transient_payload = {"returncode": 137, "verdict": {"verdict": "unknown", "findings": []}, "diagnostics": {}, "stderr": "killed", "response_text": "", "parsed_response": None}
         auth_payload = {"returncode": 1, "verdict": {"verdict": "unknown", "findings": []}, "diagnostics": {}, "stderr": "401 Unauthorized: login required", "response_text": "", "parsed_response": None}
         with mock.patch.object(audit_retry.time, "sleep") as sleep_mock, mock.patch.object(gemini_cli_audit_pr, "fetch_pull_request", return_value={"head": {"sha": "abc123"}}):
-            for first, expected_reason in ((transient_payload, "exit_137_sigkill"), (subprocess.TimeoutExpired(["agy"], 60), "subprocess_timeout")):
+            for first, expected_reason, req_sha in ((transient_payload, "exit_137_sigkill", "   "), (subprocess.TimeoutExpired(["agy"], 60), "subprocess_timeout", None)):
                 sleep_mock.reset_mock()
                 with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=[first, dict(pass_payload, diagnostics={})]) as run_mock:
-                    res = antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True)
+                    res = antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True, expected_head_sha=req_sha)
                     self.assertEqual((run_mock.call_count, sleep_mock.call_count, res["diagnostics"]["infra_retry_attempts"], res["diagnostics"]["infra_retry_reason"]), (2, 1, 2, expected_reason))  # type: ignore[index]
                     self.assertEqual([c.kwargs["expected_head_sha"] for c in run_mock.call_args_list], ["abc123", "abc123"])
+            sleep_mock.reset_mock()
+            env_503 = dict(transient_payload, returncode=1, stderr="", response_text=json.dumps({"status": "ERROR", "http_status": 503, "message": "failed"}), diagnostics={})
+            with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=[env_503, dict(pass_payload, diagnostics={})]) as run_mock:
+                res = antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True)
+                self.assertEqual((run_mock.call_count, res["diagnostics"]["infra_retry_reason"]), (2, "http_503"))  # type: ignore[index]
+            sleep_mock.reset_mock()
+            local_transient = dict(transient_payload, head_sha="local789", diagnostics={})
+            with tempfile.TemporaryDirectory() as tmp_local, mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=[local_transient, dict(pass_payload, diagnostics={})]) as run_mock:
+                antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True, repo_path=Path(tmp_local), historical_calibration=True)
+                self.assertEqual([c.kwargs["expected_head_sha"] for c in run_mock.call_args_list], [None, "local789"])
+            with tempfile.TemporaryDirectory() as tmp_local, mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=subprocess.TimeoutExpired(["agy"], 60)) as run_mock:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True, repo_path=Path(tmp_local), historical_calibration=True)
+                self.assertEqual(run_mock.call_count, 1)
             sleep_mock.reset_mock()
             with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", return_value=dict(auth_payload, diagnostics={})) as run_mock:
                 res = antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=42, github_token="tok", allow_ambient_home=True)

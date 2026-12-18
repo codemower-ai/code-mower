@@ -28,18 +28,34 @@ _CLI_USAGE_RE = re.compile(
     r"|invalid\s+(?:arguments?|options?|flags?)|missing\s+(?:required\s+)?(?:arguments?|options?|flags?)",
     re.IGNORECASE,
 )
-_AUTH_RE = re.compile(
-    r"(?<![-.\w])(?:401|403)(?![.\w])|unauthorized|invalid[_\s]+api[_\s]+key|authentication"
-    r"|login\s+required|not\s+logged\s+in|token\s+expired|expired\s+token|bad\s+credentials|invalid\s+credentials|forbidden",
-    re.IGNORECASE,
+_HTTP_CTX = r"(?:http(?:/[\d.]+|[_\s]+status)?|status(?:[_\s]+code)?|api[_\s]+error(?:[_\s]+status)?|error(?:[_\s]+code)?|code|response)\s*[:=#]?\s*"
+
+
+def _http_code_pattern(codes: str, *phrases: str) -> re.Pattern[str]:
+    parts = [rf"\b{_HTTP_CTX}(?:{codes})(?![.\w])", rf"^\s*(?:{codes})\s*$", *phrases]
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
+_AUTH_RE = _http_code_pattern(
+    "401|403",
+    r"unauthorized",
+    r"invalid[_\s]+api[_\s]+key",
+    r"authentication",
+    r"login\s+required",
+    r"not\s+logged\s+in",
+    r"token\s+expired",
+    r"expired\s+token",
+    r"bad\s+credentials",
+    r"invalid\s+credentials",
+    r"forbidden",
 )
 _TRANSIENT_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?<![-.\w])408(?![.\w])|request\s+timeout", re.IGNORECASE), "http_408"),
-    (re.compile(r"(?<![-.\w])502(?![.\w])|bad\s+gateway", re.IGNORECASE), "http_502"),
-    (re.compile(r"(?<![-.\w])503(?![.\w])", re.IGNORECASE), "http_503"),
-    (re.compile(r"(?<![-.\w])504(?![.\w])|gateway\s+timeout", re.IGNORECASE), "http_504"),
-    (re.compile(r"(?<![-.\w])529(?![.\w])|overloaded", re.IGNORECASE), "overloaded"),
-    (re.compile(r"(?<![-.\w])429(?![.\w])|rate[\s_-]*limit|too\s+many\s+requests", re.IGNORECASE), "rate_limit"),
+    (_http_code_pattern("408", r"request\s+timeout"), "http_408"),
+    (_http_code_pattern("502", r"bad\s+gateway"), "http_502"),
+    (_http_code_pattern("503", r"\b503\s+(?:service|temporarily)\s+unavailable"), "http_503"),
+    (_http_code_pattern("504", r"gateway\s+time[\s-]*out"), "http_504"),
+    (_http_code_pattern("529", r"overloaded"), "overloaded"),
+    (_http_code_pattern("429", r"rate[\s_-]*limit", r"too\s+many\s+requests"), "rate_limit"),
     (re.compile(r"temporarily\s+unavailable|service\s+unavailable", re.IGNORECASE), "temporarily_unavailable"),
     (re.compile(r"econnreset|connection\s+reset", re.IGNORECASE), "connection_reset"),
     (
@@ -125,6 +141,8 @@ def is_transient_infra_failure(*, exc: BaseException | None = None, returncode: 
     if isinstance(exc, _NON_RETRYABLE_EXCS):
         return False, "non_retryable_exception"
     if isinstance(exc, subprocess.TimeoutExpired):
+        if (blocked := _non_retryable_text_reason("\n".join(p for p in (summary_text, stderr_text) if p))) is not None:
+            return False, blocked
         return True, "subprocess_timeout"
     if isinstance(exc, urllib.error.HTTPError):
         code = getattr(exc, "code", None)

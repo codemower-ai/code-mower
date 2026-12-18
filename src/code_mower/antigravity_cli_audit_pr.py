@@ -828,7 +828,7 @@ def _is_retryable_antigravity_payload(payload: Mapping[str, Any]) -> tuple[bool,
         except ValueError:
             loaded = None
         if isinstance(loaded, Mapping) and (bool(loaded.get("is_error")) or str(loaded.get("status") or "").strip().upper() != "SUCCESS"):
-            summary = " ".join(str(loaded[k]) for k in ("status", "error", "message", "detail") if loaded.get(k) is not None)[:500]
+            summary = " ".join(f"{k}={loaded[k]}" for k in ("status", "status_code", "http_status", "code", "error", "message", "detail") if loaded.get(k) is not None)[:500]
         elif returncode not in (None, 0):
             summary = response_text[:500]
     return is_transient_infra_failure(returncode=returncode, stderr=str(payload.get("stderr") or ""), summary=summary)
@@ -907,7 +907,8 @@ def run_antigravity_cli_audit(
         raise ValueError("Cannot pass source_home when isolate_home=False")
     raw_home = os.environ.get("HOME", "").strip() or os.environ.get("USERPROFILE", "").strip()
     resolved_source_home = source_home if source_home is not None else (Path(raw_home) if raw_home else None)
-    pinned_head_sha = expected_head_sha
+    initial_expected_head_sha = expected_head_sha.strip() or None if isinstance(expected_head_sha, str) else None
+    retry_head_sha = initial_expected_head_sha
     run_audit_base = partial(
         gemini_cli_audit_pr.run_gemini_cli_audit,
         repo=repo,
@@ -946,21 +947,31 @@ def run_antigravity_cli_audit(
         envelope_parser=parse_antigravity_json_envelope,
         session_settings=ANTIGRAVITY_SESSION_SETTINGS_OBJECT,
     )
+    attempt_index = 0
 
     def _run_audit_once() -> dict[str, Any]:
-        nonlocal pinned_head_sha
-        if pinned_head_sha is None:
-            if repo_path is None:
+        nonlocal attempt_index, retry_head_sha
+        attempt_index += 1
+        if attempt_index == 1 and retry_head_sha is None:
+            if repo_path is None or (not allow_historical_head and not historical_calibration):
                 pr_meta = gemini_cli_audit_pr.fetch_pull_request(repo, pr_number, token=github_token)
-                pinned_head_sha = str(pr_meta.get("head", {}).get("sha") or "").strip() or None
+                head_obj = pr_meta.get("head") if isinstance(pr_meta, Mapping) else None
+                retry_head_sha = str(head_obj.get("sha") or "").strip() or None if isinstance(head_obj, Mapping) else None
             else:
-                pinned_head_sha = gemini_cli_audit_pr._local_head_sha(repo_path.expanduser().resolve())
-        return run_audit_base(expected_head_sha=pinned_head_sha)
+                try:
+                    retry_head_sha = gemini_cli_audit_pr._local_head_sha(repo_path.expanduser().resolve()).strip() or None
+                except (OSError, subprocess.SubprocessError):
+                    retry_head_sha = None
+        attempt_expected = retry_head_sha if (repo_path is None or attempt_index > 1) else initial_expected_head_sha
+        result = run_audit_base(expected_head_sha=attempt_expected)
+        if isinstance(result, Mapping) and (observed := str(result.get("head_sha") or "").strip()):
+            retry_head_sha = observed
+        return result
 
     payload, retry_meta = run_with_infra_retry(
         _run_audit_once,
         is_retryable_result=_is_retryable_antigravity_payload,
-        is_retryable_exception=lambda exc: is_transient_infra_failure(exc=exc) if isinstance(exc, subprocess.TimeoutExpired) else (False, "non_timeout_exception"),
+        is_retryable_exception=lambda exc: is_transient_infra_failure(exc=exc) if (isinstance(exc, subprocess.TimeoutExpired) and retry_head_sha is not None) else (False, "non_retryable_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "non_timeout_exception"),
         on_retry=lambda attempt, reason: print(f"  transient Antigravity CLI infra failure ({reason}); retrying (attempt {attempt + 1})", file=sys.stderr, flush=True),
     )
     return _finalize_antigravity_payload(payload, effort=resolved_effort, delta_enabled=delta_enabled, delta_text=resolved_delta_text, delta_source=delta_source, output_dir=output_dir, retry_meta=retry_meta)
