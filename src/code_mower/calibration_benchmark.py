@@ -238,7 +238,7 @@ class VendorCalibrationMetrics:
     severity_exact_match_rate: float | None
     severity_under_rate: float | None
     severity_over_rate: float | None
-    clean_control_false_positives: int = 0
+    clean_control_false_positives: int | None = None
     p0_p1_recall: float | None = None
     p0_p1_defects: int = 0
     p0_p1_true_positives: int = 0
@@ -274,11 +274,19 @@ def calibration_parity_passed(
     p0p1_tot = _require_nonneg_int(metrics.p0_p1_defects, "metrics.p0_p1_defects")
     p0p1_tp = _require_nonneg_int(metrics.p0_p1_true_positives, "metrics.p0_p1_true_positives")
     ctrl_tot = _require_nonneg_int(metrics.clean_control_cases, "metrics.clean_control_cases")
+    if p0p1_tp > p0p1_tot:
+        raise ValueError("metrics numerator count cannot exceed denominator count")
+    if metrics.clean_control_false_positives is None:
+        return False
     ctrl_fp = _require_nonneg_int(metrics.clean_control_false_positives, "metrics.clean_control_false_positives")
-    if p0p1_tp > p0p1_tot or ctrl_fp > ctrl_tot:
+    if ctrl_fp > ctrl_tot:
         raise ValueError("metrics numerator count cannot exceed denominator count")
     if p0p1_tot == 0 or ctrl_tot == 0 or metrics.p0_p1_recall is None or metrics.clean_control_fpr is None:
         return False
+    rec_val = _require_unit_float(metrics.p0_p1_recall, "metrics.p0_p1_recall")
+    fpr_val = _require_unit_float(metrics.clean_control_fpr, "metrics.clean_control_fpr")
+    if round(rec_val, 6) + 0.0 != _ratio(p0p1_tp, p0p1_tot) or round(fpr_val, 6) + 0.0 != _ratio(ctrl_fp, ctrl_tot):
+        raise ValueError("metrics rate fields must match raw counts")
     return Fraction(p0p1_tp, p0p1_tot) >= min_rec and Fraction(ctrl_fp, ctrl_tot) < max_fpr
 
 

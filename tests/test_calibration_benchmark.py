@@ -243,7 +243,14 @@ class CalibrationBenchmarkTests(unittest.TestCase):
         # Unrounded Fraction comparison avoids rounding-boundary errors (round(3999998/5000000,6)==0.8; round(999999/20000000,6)==0.05).
         self.assertFalse(calibration_parity_passed(_vm(3_999_998, 5_000_000, 0, 15)))
         self.assertTrue(calibration_parity_passed(_vm(80, 100, 999_999, 20_000_000)))
+        self.assertFalse(calibration_parity_passed(_vm(80, 100, 1_000_001, 20_000_000)))
         self.assertFalse(calibration_parity_passed(_vm(0, 0, 0, 15, p0_rec=0.90)))
+        omitted_ctrl_fp = VendorCalibrationMetrics("claude", 30, 10, 20, 10, 9, 1, 0, 0, 0.9, (0.6, 0.98), 1.0, 0.10, 1.0, 0.0, 0.0, p0_p1_recall=0.9, p0_p1_defects=10, p0_p1_true_positives=9)
+        self.assertFalse(calibration_parity_passed(omitted_ctrl_fp))
+        with self.assertRaises(ValueError):
+            calibration_parity_passed(_vm(9, 10, 0, 20, ctrl_fpr=0.10))
+        with self.assertRaises(ValueError):
+            calibration_parity_passed(_vm(9, 10, 0, 20, p0_rec=0.50))
         self.assertTrue(calibration_parity_passed(_vm(79, 100, 5, 100), min_p0p1_recall=0.75, max_clean_control_fpr=0.10))
         self.assertTrue(calibration_parity_passed(_vm(80, 100, 0, 15), expected_cases=51))
         self.assertFalse(calibration_parity_passed(_vm(80, 100, 0, 15), expected_cases=52))
