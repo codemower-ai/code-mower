@@ -93,9 +93,16 @@ WORKFLOW_TARGETS_BY_DRIVER = {
 LOCAL_AUDIT_WORKFLOW_PATH = ".github/workflows/local-cli-audit.yml"
 AUDIT_PUBLICATION_WORKFLOW_PATH = ".github/workflows/local-audit-publication.yml"
 
-def _audit_workflow_paths(lane):
-    paths = LOCAL_AUDIT_WORKFLOW_PATH
+ATTESTED_LOCAL_AUDIT_LANES = frozenset({"claude", "codex", "antigravity_cli"})
+
+def _lane_uses_attested_publication(lane: str, lane_cfg: Mapping[str, Any] | None = None) -> bool:
     if lane in {"claude", "codex"}:
+        return True
+    return lane in ATTESTED_LOCAL_AUDIT_LANES and isinstance(lane_cfg, Mapping) and bool(lane_cfg.get("merge_authority")) and not bool(lane_cfg.get("informational"))
+
+def _audit_workflow_paths(lane, lane_cfg=None):
+    paths = LOCAL_AUDIT_WORKFLOW_PATH
+    if _lane_uses_attested_publication(lane, lane_cfg):
         paths += "," + AUDIT_PUBLICATION_WORKFLOW_PATH
     return paths
 
@@ -103,6 +110,7 @@ LOCAL_AUDIT_WORKFLOW_SOURCE = "self-hosted-local-audit-workflow-template"
 LOCAL_AUDIT_WORKFLOW_TEMPLATE = "templates/workflows/self-hosted-local-audit.yml.j2"
 LOCAL_AUDIT_RUNNER_LABEL = "code-mower-audit"
 LOCAL_AUDIT_WRAPPERS = {
+    "antigravity_cli": "tools/run_antigravity_audit_pr.sh",
     "claude": "tools/run_claude_audit_pr.sh",
     "codex": "tools/run_codex_audit_pr.sh",
     "devin_cli": "tools/run_devin_cli_audit_pr.sh",
@@ -233,6 +241,12 @@ PRODUCT_SUPPORT_FILES = (
     (
         "tools/run_claude_audit_pr.sh",
         "templates/product-support/run_claude_audit_pr.sh",
+        "product-support-wrapper",
+        "0755",
+    ),
+    (
+        "tools/run_antigravity_audit_pr.sh",
+        "templates/product-support/run_antigravity_audit_pr.sh",
         "product-support-wrapper",
         "0755",
     ),
@@ -393,7 +407,10 @@ def _trailer_lane_name(lane_id: str, lane: Mapping[str, Any]) -> str:
 
 
 def _author_lane_name(lane_id: str, lane: Mapping[str, Any]) -> str:
-    return str(lane.get("author_lane") or _trailer_lane_name(lane_id, lane))
+    if explicit := lane.get("author_lane"):
+        return str(explicit)
+    trailer = _trailer_lane_name(lane_id, lane)
+    return "antigravity" if trailer == "antigravity_cli" else trailer
 
 
 def _lane_module_name(lane_id: str) -> str:
@@ -645,7 +662,7 @@ def _workflow_entry_for_target(
         "trailer_prefix": _trailer_prefix_for_lane(trailer_lane),
         "authors_env": _authors_env_for_trailer_lane(trailer_lane),
         "bot_authors": _bot_author_csv(_default_trailer_bot_authors(trailer_lane), lane),
-        "github_actions_workflows": _audit_workflow_paths(trailer_lane) if driver == "local_cli" else "",
+        "github_actions_workflows": _audit_workflow_paths(trailer_lane, lane) if driver == "local_cli" else "",
     }
 
 
@@ -870,6 +887,8 @@ def _local_audit_entries(
                 "(for example claude or codex), or remove it from the profile."
             )
         trailer_lane = _trailer_lane_name(lane_id, lane)
+        if trailer_lane == "antigravity_cli" and not _lane_uses_attested_publication(trailer_lane, lane):
+            continue
         wrapper = LOCAL_AUDIT_WRAPPERS.get(trailer_lane)
         if wrapper is None:
             continue
@@ -974,9 +993,9 @@ def _local_audit_workflow_entry(
     gate_enabled: bool = True,
 ) -> dict[str, str]:
     token_envs = sorted({entry["token_env"] for entry in entries
-                        if entry["token_env"] and entry["lane"] not in {"codex", "claude"}})
+                        if entry["token_env"] and entry["lane"] not in ATTESTED_LOCAL_AUDIT_LANES})
     token_assignments = "\n".join(
-        f"          {token_env}: ${{{{ matrix.lane.lane != 'codex' && matrix.lane.lane != 'claude' && secrets.{token_env} || '' }}}}"
+        f"          {token_env}: ${{{{ matrix.lane.lane != 'codex' && matrix.lane.lane != 'claude' && matrix.lane.lane != 'antigravity_cli' && secrets.{token_env} || '' }}}}"
         for token_env in token_envs
     )
     return {
@@ -1031,7 +1050,7 @@ def _gate_health_lane_entry(
     trailer_lane = _trailer_lane_name(lane_id, lane)
     author_lane = _author_lane_name(lane_id, lane)
     github_actions_workflows = (
-        _audit_workflow_paths(trailer_lane) if lane.get("driver") == "local_cli" else ""
+        _audit_workflow_paths(trailer_lane, lane) if lane.get("driver") == "local_cli" else ""
     )
     return {
         "id": lane_id,
@@ -1535,7 +1554,7 @@ def _lane_standing_readme_entry(
 def _gate_lane_entry(lane_id: str, lane: Mapping[str, Any]) -> dict[str, Any]:
     labels = _labels_for(lane)
     trailer_lane = _trailer_lane_name(lane_id, lane)
-    github_actions_workflows = _audit_workflow_paths(trailer_lane) if lane.get("driver") == "local_cli" else ""
+    github_actions_workflows = _audit_workflow_paths(trailer_lane, lane) if lane.get("driver") == "local_cli" else ""
     return {
         "id": lane_id,
         "author_lane": _author_lane_name(lane_id, lane),
@@ -3580,7 +3599,9 @@ def render_init_plan(
                 # real package helper. Keep the fix deliberately scoped to
                 # those two duplicate entries; other lane templates retain
                 # their established placeholder behavior.
-                if trailer_module in {"claude", "codex"}:
+                if trailer_module in {"claude", "codex"} or (
+                    trailer_module == "antigravity_cli" and _lane_uses_attested_publication(trailer_lane, lane)
+                ):
                     entry.update(
                         {
                             "copy_from": f"src/code_mower/lane_configs/{trailer_module}.py",
@@ -3627,7 +3648,7 @@ def render_init_plan(
         required_variables.add(owner_surface["dispatch_token_expires_var"])
         if any(str(entry.get("mac_runner") or "") == "true" for entry in builder_entries):
             required_variables.add(owner_surface["lane_runner_enabled_var"])
-    if any(entry["lane"] in {"claude", "codex"} for entry in local_audit_entries):
+    if any(entry["lane"] in ATTESTED_LOCAL_AUDIT_LANES for entry in local_audit_entries):
         workflow_targets.add(AUDIT_PUBLICATION_WORKFLOW_PATH)
         workflows.append({"lane": "local-audit-publication", "driver": "local_cli",
                           "target": AUDIT_PUBLICATION_WORKFLOW_PATH})
@@ -3659,7 +3680,7 @@ def render_init_plan(
             )
         )
         request_entry = dict(generated_files[-1])
-        publication_entries = tuple(e for e in local_audit_entries if e["lane"] in {"claude", "codex"})
+        publication_entries = tuple(e for e in local_audit_entries if e["lane"] in ATTESTED_LOCAL_AUDIT_LANES)
         lane_labels_map = {
             str(e["needs_label"]): str(e["lane"])
             for e in publication_entries
@@ -4156,7 +4177,7 @@ def render_init_plan(
                     ],
                     "local_review_dispatch": (
                         lane.get("driver") == "local_cli"
-                        and stale_lane in {"claude", "codex"}
+                        and _lane_uses_attested_publication(stale_lane, lane)
                     ),
                     "authors_env": _authors_env_for_lane(lane_id, lane),
                     "author_exclusion_json": author_exclusion_json,

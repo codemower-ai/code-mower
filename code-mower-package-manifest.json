@@ -2574,6 +2574,11 @@
     },
     {
       "kind": "template",
+      "source": "src/code_mower/templates/product-support/run_antigravity_audit_pr.sh",
+      "target": "src/code_mower/templates/product-support/run_antigravity_audit_pr.sh"
+    },
+    {
+      "kind": "template",
       "source": "src/code_mower/templates/product-support/run_claude_audit_pr.sh",
       "target": "src/code_mower/templates/product-support/run_claude_audit_pr.sh"
     },

@@ -24,23 +24,25 @@ if __package__ in {None, ""}:
     module_dir = Path(__file__).resolve().parent
     sys.path.insert(0, str(module_dir.parent))
     if module_dir.name == "code_mower":  # pragma: no cover - extracted direct CLI.
-        from code_mower import gemini_cli_audit_pr
-        from code_mower import prompts as code_mower_prompts
+        from code_mower import gemini_cli_audit_pr, prompts as code_mower_prompts, provider_runners as _pr
         from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
     else:
         from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
-        from tools import gemini_cli_audit_pr, code_mower_prompts
+        from tools import code_mower_prompts, gemini_cli_audit_pr, provider_runners as _pr
 elif __package__ == "tools":
     from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
-    from tools import gemini_cli_audit_pr, code_mower_prompts
+    from tools import code_mower_prompts, gemini_cli_audit_pr, provider_runners as _pr
 else:  # pragma: no cover - exercised after package extraction.
-    from . import gemini_cli_audit_pr
-    from . import prompts as code_mower_prompts
+    from . import gemini_cli_audit_pr, prompts as code_mower_prompts, provider_runners as _pr
     from .audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
 
 
 DEFAULT_ANTIGRAVITY_COMMAND = "agy"
 DEFAULT_ANTIGRAVITY_MODE = "antigravity-cli-audit"
+ANTIGRAVITY_PUBLICATION_LANE = "antigravity_cli"
+STALE_TRAILER = "<!-- ANTIGRAVITY_CLI_AUDIT_STATE: needs-antigravity-cli-audit -->"
+DONE_TRAILER = "<!-- ANTIGRAVITY_CLI_AUDIT_STATE: antigravity-cli-audit-done -->"
+BLOCKED_TRAILER = "<!-- ANTIGRAVITY_CLI_AUDIT_STATE: antigravity-cli-audit-blocked -->"
 DEFAULT_ANTIGRAVITY_OUTPUT_STEM = "antigravity-cli"
 DEFAULT_ANTIGRAVITY_DISPLAY_NAME = "Antigravity CLI"
 DEFAULT_ANTIGRAVITY_MODEL = "gemini-4-neon-high"
@@ -1003,10 +1005,91 @@ def render_text(payload: dict[str, object]) -> str:
     return text.replace("Gemini CLI audit", "Antigravity CLI audit", 1)
 
 
+def format_antigravity_audit_comment(
+    payload: Mapping[str, Any],
+    *,
+    merge_authority: bool = True,
+    actions_run_id: str | None = None,
+    blocker_severities: frozenset[str] | None = None,
+) -> tuple[str, str, str]:
+    """Format canonical PR comment body and state trailer for an Antigravity CLI audit."""
+    header = _pr.format_audit_comment_header(
+        provider_name=DEFAULT_ANTIGRAVITY_DISPLAY_NAME,
+        head_sha=str(payload.get("head_sha") or "").strip(),
+        merge_authority=merge_authority,
+        actions_run_id=actions_run_id,
+    )
+    verdict_obj = payload.get("verdict")
+    diag = payload.get("diagnostics") if isinstance(payload.get("diagnostics"), Mapping) else {}
+    usable = payload.get("returncode") == 0 and isinstance(verdict_obj, Mapping) and gemini_cli_audit_pr._verdict_is_usable(verdict_obj)
+    verdict_raw = str(verdict_obj.get("verdict") or "").strip().lower() if usable else ""
+    insufficient_input = usable and str(verdict_obj.get("result_category") or "").strip().lower() == gemini_cli_audit_pr.AUDIT_INPUT_INSUFFICIENT_CATEGORY
+    findings = verdict_obj.get("findings") if isinstance(verdict_obj, Mapping) else None
+    if usable and blocker_severities is not None and isinstance(findings, list) and findings:
+        has_blocker = any(str(f.get("severity") or "").strip().upper() in blocker_severities for f in findings if isinstance(f, Mapping))
+        verdict_raw = "blocked" if has_blocker else "pass"
+    incomplete_diff_pass = verdict_raw == "pass" and diag.get("diff_truncated") is not False
+    if not usable or insufficient_input or incomplete_diff_pass:
+        reason_line = (
+            "Antigravity CLI diff was truncated or completeness was unverified; refusing to publish PASS on an incomplete diff."
+            if incomplete_diff_pass
+            else "Antigravity CLI did not return a usable structured verdict for this revision."
+        )
+        body = f"{header}Verdict: UNKNOWN\n\n{reason_line}\n\n{STALE_TRAILER}\n"
+        return "UNKNOWN", STALE_TRAILER, _pr.limit_comment_body(body, STALE_TRAILER, provider_name=DEFAULT_ANTIGRAVITY_DISPLAY_NAME)
+
+    verdict_upper = "PASS" if verdict_raw == "pass" else "BLOCKED"
+    trailer = DONE_TRAILER if verdict_upper == "PASS" else BLOCKED_TRAILER
+    parts = [f"{header}Verdict: {verdict_upper}\n"]
+    if summary := _pr.clip_text(str(verdict_obj.get("summary") or "").strip(), 4_000):
+        parts.append(f"\n{summary}\n")
+    if isinstance(findings, list) and findings:
+        lines = ["\n### Findings\n"]
+        for item in findings[:50]:
+            if not isinstance(item, Mapping):
+                continue
+            sev, title, fp, ln = str(item.get("severity") or "P3").strip().upper(), _pr.one_line(str(item.get("title") or "Finding"), 300), _pr.one_line(str(item.get("file") or ""), 500), item.get("line")
+            loc = f"`{fp}:{ln}`" if fp and isinstance(ln, int) and ln >= 1 else (f"`{fp}`" if fp else "")
+            lines.append(f"- [{sev}] {title} -- {loc}" if loc else f"- [{sev}] {title}")
+        parts.append("\n".join(lines) + "\n")
+    parts.append(f"\n{trailer}\n")
+    return verdict_upper, trailer, _pr.limit_comment_body("".join(parts), trailer, provider_name=DEFAULT_ANTIGRAVITY_DISPLAY_NAME)
+
+
+def _post_audit_comment(
+    repo: str, pr_number: int, body: str, *, token: str, actions_run_id: str | None = None,
+    publication: str = "workflow", artifact_path: Path | None = None,
+) -> tuple[dict[str, Any], str]:
+    if publication == "workflow":
+        from code_mower.audit_publication import Refused, stage, submit, unavailable_notice
+        if artifact_path is None:
+            raise Refused("workflow publication requires a saved verdict artifact")
+        notice = unavailable_notice(artifact_path, ANTIGRAVITY_PUBLICATION_LANE)
+        if notice is not None:
+            return _pr.post_pr_comment(repo, pr_number, notice, token=token), notice
+        transport = stage if os.environ.get("CODE_MOWER_AUDIT_STAGE_PATH") else submit
+        posted = transport(artifact_path, token=token, lane=ANTIGRAVITY_PUBLICATION_LANE)
+        return posted, posted["body"]
+    posted = _pr.post_pr_comment(repo, pr_number, body, token=token)
+    if not actions_run_id:
+        return posted, body
+    bound = _pr.bind_actions_run_comment_id(body, posted.get("id"))
+    edited = _pr.edit_pr_comment(repo, posted["id"], bound, token=token)
+    return edited if isinstance(edited, dict) else posted, bound
+
+
+def _resolve_publication_mode(explicit: str | None, *, dry_run: bool, env: Mapping[str, str] | None = None) -> str:
+    if dry_run:
+        return "none"
+    if explicit is not None:
+        return explicit
+    return "workflow" if (os.environ if env is None else env).get("CODE_MOWER_AUDIT_STAGE_PATH", "").strip() else "none"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, help="owner/repo")
-    parser.add_argument("--pr", type=int, required=True, help="PR number")
+    parser.add_argument("--repo", default=None, help="owner/repo")
+    parser.add_argument("--pr", type=int, default=None, help="PR number")
     parser.add_argument("--expected-head-sha", default=None)
     parser.add_argument(
         "--repo-path",
@@ -1014,7 +1097,8 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="optional local checkout to diff for archived calibration heads",
     )
-    parser.add_argument("--base-ref", default=gemini_cli_audit_pr.DEFAULT_BASE_REF)
+    parser.add_argument("--repo-paths", default=os.environ.get("ANTIGRAVITY_AUDIT_REPO_PATHS", ""), help="OWNER/REPO:/path mapping used by local-cli-audit workflow wrappers")
+    parser.add_argument("--base-ref", default=None)
     parser.add_argument(
         "--allow-historical-head",
         action="store_true",
@@ -1059,7 +1143,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-diff-bytes",
         type=int,
-        default=gemini_cli_audit_pr.DEFAULT_MAX_DIFF_BYTES,
+        default=None,
     )
     parser.add_argument(
         "--timeout",
@@ -1067,21 +1151,87 @@ def main(argv: list[str] | None = None) -> int:
         default=gemini_cli_audit_pr.DEFAULT_TIMEOUT_SECONDS,
     )
     parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument("--publication", choices=("none", "workflow", "direct"), default=None, help="Comment publication mode: none (default), workflow (auto when CODE_MOWER_AUDIT_STAGE_PATH is set), or direct.")
+    parser.add_argument("--publish-verdict-artifact", type=Path, default=None, help="Submit a saved verdict artifact through the attested publication workflow.")
+    parser.add_argument("--dry-run", action="store_true", help="Do not publish or stage any PR comment.")
+    parser.add_argument("--read-token-from-stdin", action="store_true", help="Read GitHub token from stdin.")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
-    token = gemini_cli_audit_pr.resolve_github_token()
+    token = _pr.resolve_github_token_from_stdin_or_env(True) if args.read_token_from_stdin else gemini_cli_audit_pr.resolve_github_token()
     if not token:
-        print(
-            "error: set GITHUB_TOKEN or authenticate gh so `gh auth token` works",
-            file=sys.stderr,
-        )
+        print("error: --read-token-from-stdin was passed but stdin did not contain a token" if args.read_token_from_stdin else "error: set GITHUB_TOKEN or authenticate gh so `gh auth token` works", file=sys.stderr)
         return 1
+    if args.publish_verdict_artifact is not None:
+        if args.dry_run:
+            print("error: --publish-verdict-artifact cannot be combined with --dry-run", file=sys.stderr)
+            return 1
+        from code_mower.audit_publication import submit
+        try:
+            posted = submit(args.publish_verdict_artifact, token=token, lane=ANTIGRAVITY_PUBLICATION_LANE)
+        except Exception:
+            print("error: workflow publication failed closed; inspect the publication run", file=sys.stderr)
+            return 1
+        print(posted.get("html_url") or "published")
+        return 0
+    if not args.repo or args.pr is None:
+        print("error: --repo and --pr are required unless --publish-verdict-artifact is used", file=sys.stderr)
+        return 1
+
+    publication_mode = _resolve_publication_mode(args.publication, dry_run=args.dry_run)
     antigravity_api_key = resolve_antigravity_api_key() or None
     try:
+        if publication_mode != "none" and (args.historical_calibration or args.allow_historical_head):
+            raise ValueError("Cannot publish merge-authority verdicts during historical calibration runs")
+        if publication_mode == "workflow" and not os.environ.get("CODE_MOWER_AUDIT_STAGE_PATH", "").strip():
+            raise ValueError("workflow publication requires CODE_MOWER_AUDIT_STAGE_PATH; use --publish-verdict-artifact for saved artifacts")
+        resolved_repo_path = args.repo_path
+        if args.repo_paths:
+            if resolved_repo_path is not None:
+                raise ValueError("Cannot specify both --repo-path and --repo-paths")
+            repo_paths = _pr.parse_repo_paths(args.repo_paths)
+            _pr.validate_repo_path_for_wrapper(repo_paths, args.repo)
+            resolved_repo_path = repo_paths[args.repo]
+        if publication_mode != "none" and resolved_repo_path is None:
+            raise ValueError("publishing Antigravity verdicts requires --repo-path or --repo-paths")
+        resolved_base_ref, effective_blockers = args.base_ref, None
+        if resolved_repo_path is not None and not (args.historical_calibration or args.allow_historical_head):
+            pr_meta = gemini_cli_audit_pr.fetch_pull_request(args.repo, args.pr, token=token)
+            pr_base = pr_meta.get("base") if isinstance(pr_meta, Mapping) else None
+            base_branch = str((pr_base or {}).get("ref") or "").strip() if isinstance(pr_base, Mapping) else ""
+            base_sha = str((pr_base or {}).get("sha") or "").strip() if isinstance(pr_base, Mapping) else ""
+            resolved_base_ref = resolved_base_ref or (f"origin/{base_branch}" if base_branch else gemini_cli_audit_pr.DEFAULT_BASE_REF)
+            if publication_mode != "none":
+                from code_mower import config as cm_config, policy_profiles as cm_policy_profiles
+                from code_mower.provider_runners import pr_worktree
+                if not base_sha:
+                    raise ValueError("GitHub pull request response did not include base.sha")
+                verified_base = pr_worktree.fetch_base_ref_sha(resolved_repo_path, resolved_base_ref, expected_base_sha=base_sha, expected_base_ref=base_branch or None)
+                if verified_base.lower() != base_sha.lower():
+                    raise ValueError(f"local base revision {verified_base} does not match PR base SHA {base_sha}")
+                resolved_base_ref = verified_base
+                run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
+                t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, run_git)
+                raw_cfg, _ = cm_config.read_trusted_repo_config(resolved_repo_path, verified_base, run_git)
+                raw_rules = (raw_cfg.get("audit") or {}).get("path_profile_rules") if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("audit"), Mapping) else None
+                path_rules = cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else None
+                changed_paths = [p for p in pr_worktree.run_git_text(resolved_repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
+                _, effective_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules, t_blockers, changed_paths)
+        elif resolved_base_ref is None:
+            resolved_base_ref = gemini_cli_audit_pr.DEFAULT_BASE_REF
         context_pack_text = "\n\n".join(
             path.read_text(encoding="utf-8") for path in args.context_pack_file
         )
+        if args.max_diff_bytes is not None:
+            effective_max_diff_bytes = args.max_diff_bytes
+        else:
+            raw_soft = os.environ.get("ANTIGRAVITY_AUDIT_MAX_DIFF_BYTES", "").strip()
+            raw_hard = os.environ.get("ANTIGRAVITY_AUDIT_MAX_DIFF_HARD_LIMIT_BYTES", "").strip()
+            soft_bytes = int(raw_soft) if raw_soft else gemini_cli_audit_pr.DEFAULT_MAX_DIFF_BYTES
+            hard_bytes = int(raw_hard) if raw_hard else soft_bytes
+            if soft_bytes <= 0 or hard_bytes < soft_bytes:
+                raise ValueError("Invalid ANTIGRAVITY_AUDIT_MAX_DIFF_* limit configuration")
+            effective_max_diff_bytes = hard_bytes
         payload = run_antigravity_cli_audit(
             repo=args.repo,
             pr_number=args.pr,
@@ -1090,12 +1240,12 @@ def main(argv: list[str] | None = None) -> int:
             expected_head_sha=args.expected_head_sha,
             prompt_lenses=code_mower_prompts.split_lenses(args.prompt_lenses),
             prompt_dir=args.prompt_dir,
-            max_diff_bytes=args.max_diff_bytes,
+            max_diff_bytes=effective_max_diff_bytes,
             timeout_seconds=args.timeout,
             output_dir=args.output_dir,
             antigravity_api_key=antigravity_api_key,
-            repo_path=args.repo_path,
-            base_ref=args.base_ref,
+            repo_path=resolved_repo_path,
+            base_ref=resolved_base_ref,
             allow_historical_head=args.allow_historical_head,
             historical_calibration=args.historical_calibration,
             allow_ambient_home=_env_flag_enabled(ANTIGRAVITY_AMBIENT_HOME_ENV),
@@ -1120,13 +1270,39 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    usable = payload.get("returncode") == 0 and gemini_cli_audit_pr._verdict_is_usable(payload.get("verdict"))
+    if publication_mode != "none":
+        actions_run_id = os.environ.get("GITHUB_RUN_ID", "").strip() or None if publication_mode == "direct" else None
+        verdict_upper, trailer_text, comment_body = format_antigravity_audit_comment(payload, merge_authority=True, actions_run_id=actions_run_id, blocker_severities=effective_blockers)
+        publishable = usable and verdict_upper in ("PASS", "BLOCKED")
+        verdict_obj = payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}
+        duration_val = payload.get("duration_seconds")
+        artifact_path = _pr.write_audit_verdict_artifact(
+            lane_id=DEFAULT_ANTIGRAVITY_MODE, repo=args.repo, pr_number=args.pr,
+            head_sha_start=str(payload.get("head_sha") or ""), head_sha_end=str(payload.get("head_sha_end") or payload.get("head_sha") or ""),
+            verdict=verdict_upper, trailer=trailer_text, comment_body=comment_body,
+            quarantine_reason=None if publishable else ("antigravity_cli_diff_truncated" if usable else "antigravity_cli_audit_unavailable"),
+            duration_seconds=float(duration_val) if isinstance(duration_val, (int, float)) else None,
+            findings=verdict_obj.get("findings") if publishable and isinstance(verdict_obj.get("findings"), list) else (),
+        )
+        try:
+            posted, published_body = _post_audit_comment(
+                args.repo, args.pr, comment_body, token=token, actions_run_id=actions_run_id,
+                publication=publication_mode, artifact_path=artifact_path,
+            )
+            payload["comment_body"], payload["trailer"] = published_body, trailer_text
+            if posted.get("html_url"):
+                payload["posted_comment_url"] = posted["html_url"]
+        except Exception as exc:
+            print("error: workflow publication failed closed; inspect the publication run" if publication_mode == "workflow" else f"error: failed to post Antigravity CLI audit comment: {exc}", file=sys.stderr)
+            return 1
+        usable = publishable
+
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         print(render_text(payload), end="")
-    if payload.get("returncode") != 0:
-        return 1
-    return 0 if gemini_cli_audit_pr._verdict_is_usable(payload.get("verdict")) else 1
+    return 0 if usable else 1
 
 
 if __name__ == "__main__":

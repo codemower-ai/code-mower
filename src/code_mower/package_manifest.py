@@ -701,6 +701,11 @@ PACKAGE_FILES = (
         "template",
     ),
     (
+        "src/code_mower/templates/product-support/run_antigravity_audit_pr.sh",
+        "src/code_mower/templates/product-support/run_antigravity_audit_pr.sh",
+        "template",
+    ),
+    (
         "src/code_mower/templates/product-support/run_claude_audit_pr.sh",
         "src/code_mower/templates/product-support/run_claude_audit_pr.sh",
         "template",

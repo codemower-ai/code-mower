@@ -96,8 +96,22 @@ TEMP_WORKTREE_PREFIX_RE = re.compile(
     r"|/(?:private/)?tmp(?:/[A-Za-z0-9._-]+)*?"
     r"|/var/tmp(?:/[A-Za-z0-9._-]+)*?"
     r"|(?:/[A-Za-z0-9._-]+)+?/_temp(?:/[A-Za-z0-9._-]+)*?"
-    r")/(?:codex|claude|code-mower)-audit-[A-Za-z0-9_-]+/wt/"
+    r")/(?:codex|claude|antigravity(?:-cli)?|code-mower)-audit-[A-Za-z0-9_-]+/wt/"
 )
+SUPPORTED_LANES = ("claude", "codex", "antigravity_cli")
+_LANE_DISPLAY_TITLES = {
+    "claude": "Claude",
+    "codex": "Codex",
+    "antigravity_cli": "Antigravity CLI",
+}
+
+
+def _lane_title(lane):
+    return _LANE_DISPLAY_TITLES.get(lane, lane.title())
+
+
+def _lane_slug(lane):
+    return lane.replace("_", "-")
 FINDING_LINE_RE = re.compile(
     r"^\s*-\s*\[(?P<severity>P[0-3])\]\s*(?P<title>.*?)\s*(?:--|—)\s*"
     r"(?:`(?P<quoted_loc>[^`\r\n]+)`|(?P<bare_loc>[^\s`\r\n]+))\s*$"
@@ -919,7 +933,7 @@ def validate(text, expected_digest, *, now=None):
         and type(value["source_run_attempt"]) is int,
         "invalid source run/attempt",
     )
-    require(value["lane"] in ("claude", "codex"), "unsupported reviewer lane")
+    require(value["lane"] in SUPPORTED_LANES, "unsupported reviewer lane")
     require(value["verdict"] in ("PASS", "BLOCKED"), "unsupported verdict")
     require(
         isinstance(value["head_sha_start"], str)
@@ -1139,7 +1153,7 @@ def load_run(io, run_id):
 def trailer(value):
     lane = value["lane"]
     state = "done" if value["verdict"] == "PASS" else "blocked"
-    return f"<!-- {lane.upper()}_AUDIT_STATE: {lane}-audit-{state} -->"
+    return f"<!-- {lane.upper()}_AUDIT_STATE: {_lane_slug(lane)}-audit-{state} -->"
 
 
 def reservation(value):
@@ -1214,7 +1228,7 @@ def render(value, run, comment_id, *, opt_in_label=FINDINGS_OPT_IN_LABEL):
         _validate_delta_envelope_value(value["delta_envelope"], value)
         envelope_line = f"<!-- CODE_MOWER_DELTA_ENVELOPE: {value['delta_envelope']} -->\n"
     body = (
-        f"## {value['lane'].title()} audit (merge-authority lane)\n\n"
+        f"## {_lane_title(value['lane'])} audit (merge-authority lane)\n\n"
         f"Head SHA: `{value['head_sha_start']}`\nVerdict: {value['verdict']}\n"
         f"{details_block}"
         f"Publication workflow: `{WORKFLOW}` at `{run['head_sha']}`\n"
@@ -1539,7 +1553,7 @@ def project_local(
     )
     require(
         artifact.get("repo") == repository.get("full_name")
-        and artifact.get("lane_id") == lane + "-audit",
+        and artifact.get("lane_id") == _lane_slug(lane) + "-audit",
         "local repository/lane mismatch",
     )
     require(
@@ -1549,7 +1563,7 @@ def project_local(
     body = artifact.get("comment_body")
     require(
         isinstance(body, str)
-        and body.startswith(f"## {lane.title()} audit (merge-authority lane)\n\n"),
+        and body.startswith(f"## {_lane_title(lane)} audit (merge-authority lane)\n\n"),
         "artifact is not merge authority",
     )
     require(
@@ -1631,7 +1645,7 @@ def unavailable_notice(path, lane):
     head = artifact.get("head_sha_start")
     head_line = f"Head SHA: `{head}`\n" if isinstance(head, str) and SHA.fullmatch(head) else ""
     return (
-        f"## {lane.title()} audit unavailable\n\n{head_line}Verdict: UNKNOWN\n"
+        f"## {_lane_title(lane)} audit unavailable\n\n{head_line}Verdict: UNKNOWN\n"
         "No merge-authority verdict was published. The local artifact was quarantined, "
         "stale, or inconclusive. Check the local runner and requeue this audit.\n"
     )
@@ -1866,7 +1880,7 @@ def prepare_label_event(event, env, io, *, sleep=time.sleep):
         and isinstance(payload, dict)
         and set(payload) <= {"publication_run_id", "lane"}
         and "publication_run_id" in payload
-        and ("lane" not in payload or payload.get("lane") in ("claude", "codex"))
+        and ("lane" not in payload or payload.get("lane") in SUPPORTED_LANES)
         and positive(payload.get("publication_run_id")),
         "missing publication run",
     )
@@ -1948,11 +1962,12 @@ def prepare_review(event, env, io):
         pr = event.get("pull_request", {})
         payload = {"pr_number": pr.get("number"), "head_sha": pr.get("head", {}).get("sha")}
     allowed_keys = {"pr_number", "head_sha", "lane", "rerun"} if event.get("action") == CLOUD_REVIEW_EVENT else {"pr_number", "head_sha", "lane"}
+    allowed_lanes = ("", "claude", "codex") if event.get("action") == CLOUD_REVIEW_EVENT else ("", *SUPPORTED_LANES)
     require(
         isinstance(payload, dict)
         and set(payload) <= allowed_keys
         and {"pr_number", "head_sha"} <= set(payload)
-        and ("lane" not in payload or payload.get("lane") in ("", "claude", "codex"))
+        and ("lane" not in payload or payload.get("lane") in allowed_lanes)
         and ("rerun" not in payload or type(payload.get("rerun")) is bool)
         and positive(payload["pr_number"])
         and isinstance(payload["head_sha"], str)

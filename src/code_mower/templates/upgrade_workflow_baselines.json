@@ -952,6 +952,12 @@
     ],
     "self-hosted-local-audit.yml.j2": [
       {
+        "version": "v2.0.0",
+        "base_sha256": "c52bc4507457f3430105848621acb289431003514bfb94abf2cdaaa3048750e4",
+        "target_sha256": "0ffcf90331f9af29629c336ceeeec229b3330377f0296c9ab5e52382fd26c6c2",
+        "hunks": [[200, 202, []], [209, 210, ["          # Only Claude/Codex use authenticated default-branch publication.\n"]], [211, 212, ["            codex:repository_dispatch|claude:repository_dispatch|devin_cli:pull_request_target) ;;\n"]], [241, 245, []], [277, 278, ["          (matrix.lane.lane == 'codex' || matrix.lane.lane == 'claude')\n"]]]
+      },
+      {
         "version": "v1.14.0",
         "base_sha256": "0ffcf90331f9af29629c336ceeeec229b3330377f0296c9ab5e52382fd26c6c2",
         "target_sha256": "3f83282fedb891f4639be7afff2e426d89edf1f13e7d8a0c182dfdca0e54ea34",
