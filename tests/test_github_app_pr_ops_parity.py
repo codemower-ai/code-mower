@@ -60,18 +60,21 @@ class PrOpsProfileAndAllowlistTests(unittest.TestCase):
     def test_active_pr_ops_profile_and_addendum_invariants(self) -> None:
         self.assertIs(get_profile("active_pr_ops"), PROFILE_ACTIVE_PR_OPS)
         self.assertEqual((PROFILE_SHADOW.allows_pr_ops, PROFILE_ACTIVE.allows_pr_ops, PROFILE_ACTIVE_PR_OPS.allows_pr_ops, PROFILE_ACTIVE_PR_OPS.allows_merge), (False, False, True, False))
-        self.assertEqual((PROFILE_ACTIVE_PR_OPS.required_permissions["issues"], PROFILE_ACTIVE_PR_OPS.required_permissions["statuses"]), ("write", "write"))
+        self.assertEqual((PROFILE_ACTIVE_PR_OPS.required_permissions["issues"], PROFILE_ACTIVE_PR_OPS.required_permissions["pull_requests"], PROFILE_ACTIVE_PR_OPS.required_permissions["statuses"]), ("write", "write", "write"))
         [self.assertTrue(f not in PROFILE_ACTIVE_PR_OPS.required_permissions and not validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**PROFILE_ACTIVE_PR_OPS.required_permissions, f: "read"}).valid) for f in ("contents", "workflows", "administration")]
-        self.assertTrue(validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, dict(PROFILE_ACTIVE_PR_OPS.required_permissions)).valid and not validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**PROFILE_ACTIVE_PR_OPS.required_permissions, "issues": "read"}).valid)
+        self.assertTrue(validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, dict(PROFILE_ACTIVE_PR_OPS.required_permissions)).valid and not validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**PROFILE_ACTIVE_PR_OPS.required_permissions, "issues": "read"}).valid and not validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**PROFILE_ACTIVE_PR_OPS.required_permissions, "pull_requests": "read"}).valid)
         for base in (PROFILE_SHADOW, PROFILE_ACTIVE):
             self.assertFalse(validate_granted_permissions(base, {**base.required_permissions, "issues": "write"}).valid)
+            self.assertFalse(validate_granted_permissions(base, {**base.required_permissions, "pull_requests": "write"}).valid)
             [self.assertRaises(PermissionProfileError, base.assert_mutation_allowed, op) for op in ("add_managed_label", "remove_managed_label", "post_p2_checkin_comment")]
         [PROFILE_ACTIVE_PR_OPS.assert_mutation_allowed(op) for op in ("post_bounded_status", "add_managed_label", "remove_managed_label", "post_p2_checkin_comment")]
         [self.assertRaises(PermissionProfileError, PROFILE_ACTIVE_PR_OPS.assert_mutation_allowed, denied) for denied in (*DENIED_OPERATIONS, "apply_gate_override", "push_commit")]
-        self.assertEqual((DB_FREE_PR_OPS_ADDENDUM["opt_in_required"], DB_FREE_PR_OPS_ADDENDUM["status"], DB_FREE_PR_OPS_ADDENDUM["operator_merge"], DB_FREE_PR_OPS_ADDENDUM["forbidden_labels"], DB_FREE_PR_OPS_ADDENDUM["contents_permission"], DB_FREE_PR_OPS_ADDENDUM["workflows_permission"], DB_FREE_PR_OPS_ADDENDUM["administration_permission"]), (True, "opt_in_addendum", False, ("gate:override",), "none", "none", "none"))
+        self.assertEqual((DB_FREE_PR_OPS_ADDENDUM["opt_in_required"], DB_FREE_PR_OPS_ADDENDUM["status"], DB_FREE_PR_OPS_ADDENDUM["operator_merge"], DB_FREE_PR_OPS_ADDENDUM["forbidden_labels"], DB_FREE_PR_OPS_ADDENDUM["issues_permission"], DB_FREE_PR_OPS_ADDENDUM["pull_requests_permission"], DB_FREE_PR_OPS_ADDENDUM["contents_permission"], DB_FREE_PR_OPS_ADDENDUM["workflows_permission"], DB_FREE_PR_OPS_ADDENDUM["administration_permission"]), (True, "opt_in_addendum", False, ("gate:override",), "write", "write", "none", "none", "none"))
         self.assertEqual(parse_repo_allowlist_modes("owner/repo", profile=PROFILE_ACTIVE_PR_OPS)[1], {"owner/repo": "active"})
-        self.assertRaises(PermissionProfileError, PermissionProfile, "bad", True, MappingProxyType({"issues": "read"}), MappingProxyType({}), frozenset({"add_managed_label"}))
-        self.assertRaises(PermissionProfileError, PermissionProfile, "bad2", True, MappingProxyType({"workflows": "read", "issues": "write"}), MappingProxyType({}), frozenset({"add_managed_label"}))
+        self.assertRaises(PermissionProfileError, PermissionProfile, "bad", True, MappingProxyType({"issues": "read", "pull_requests": "write"}), MappingProxyType({}), frozenset({"add_managed_label"}))
+        self.assertRaises(PermissionProfileError, PermissionProfile, "bad_pr_read", True, MappingProxyType({"issues": "write", "pull_requests": "read"}), MappingProxyType({}), frozenset({"remove_managed_label"}))
+        self.assertRaises(PermissionProfileError, PermissionProfile, "bad_pr_opt", True, MappingProxyType({"issues": "write"}), MappingProxyType({"pull_requests": "write"}), frozenset({"remove_managed_label"}))
+        self.assertRaises(PermissionProfileError, PermissionProfile, "bad2", True, MappingProxyType({"workflows": "read", "issues": "write", "pull_requests": "write"}), MappingProxyType({}), frozenset({"add_managed_label"}))
     def test_managed_label_allowlist_strictly_blocks_arbitrary_and_gate_override(self) -> None:
         [self.assertEqual((is_managed_pr_ops_label(ok), assert_managed_pr_ops_label(ok)), (True, ok)) for ok in ("builder:antigravity", "builder:grok-bot", "needs-codex-audit", "codex-audit-done", "claude-audit-blocked", "needs-owner", "owner-decision", "Codex-Audit-Done")]
         [self.assertTrue(not is_managed_pr_ops_label(b) and self.assertRaises(PermissionProfileError, assert_managed_pr_ops_label, b) is None) for b in ("gate:override", "GATE:OVERRIDE", "bug", "tier:R", "owner-sitting", "code-mower:auto-merge", "builder:", "needs--audit", "-audit-done", "builder:a:b", " needs-owner ", "builder:antigravity\n", "../gate:override", "codex-audit-dispatch-pending", "", "a" * 65, None)]
@@ -175,7 +178,7 @@ class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
             self.assertRaises(PermissionProfileError, plan_pr_ops, **{**common, **bad_kwargs})
         self.assertRaises(PermissionProfileError, PrOpsPlan, "ok", "owner/repo", 1, SHA_A, "opened", labels_to_add=("gate:override",))
         self.assertRaises(PermissionProfileError, PrOpsPlan, "ok", "owner/repo", 1, SHA_A, "opened", p2_checkin_labels_to_add=("builder:antigravity",), owner_hold_labels=("builder:antigravity", "owner-decision"))
-        partial = PermissionProfile("partial", True, MappingProxyType({"issues": "write", "statuses": "write"}), MappingProxyType({}), frozenset({"add_managed_label"}))
+        partial = PermissionProfile("partial", True, MappingProxyType({"issues": "write", "pull_requests": "write", "statuses": "write"}), MappingProxyType({}), frozenset({"add_managed_label"}))
         partial_client = RecordingPrOpsClient()
         self.assertRaises(PermissionProfileError, execute_pr_ops_plan, PrOpsPlan("ok", "owner/repo", 1, SHA_A, "opened", labels_to_add=("needs-codex-audit",), labels_to_remove=("codex-audit-done",)), profile=partial, client=partial_client, allowlist=RepositoryAllowlist(("owner/repo",)))
         self.assertEqual((partial_client.added, partial_client.removed, partial_client.comments), ([], [], []))

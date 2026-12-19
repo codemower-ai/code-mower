@@ -27,12 +27,15 @@ sys.path.insert(0, str(ROOT / "src"))
 from code_mower import audit_publication, cli as code_mower_cli
 from code_mower.github_app import (
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
+    DB_FREE_PR_OPS_ADDENDUM,
     DENIED_OPERATIONS,
     FORBIDDEN_PERMISSIONS,
     GATE_SHADOW_STATUS_CONTEXT,
     GATE_STATUS_CONTEXT,
     PROFILE_ACTIVE,
+    PROFILE_ACTIVE_PR_OPS,
     PROFILE_SHADOW,
+    PermissionProfile,
     ChangedFileMetadata,
     DeliveryDeduplicator,
     EvaluationCoordinator,
@@ -310,13 +313,22 @@ class PermissionProfileTests(unittest.TestCase):
         )
         self.assertTrue(valid_shadow.valid)
 
-        # contents: read must fail closed in BOTH shadow and active profiles.
-        for profile in (PROFILE_SHADOW, PROFILE_ACTIVE):
+        # contents: read must fail closed in ALL profiles (shadow, active, active_pr_ops).
+        for profile in (PROFILE_SHADOW, PROFILE_ACTIVE, PROFILE_ACTIVE_PR_OPS):
             grants = dict(profile.required_permissions)
             grants["contents"] = "read"
             result = validate_granted_permissions(profile, grants)
             self.assertFalse(result.valid)
             self.assertTrue(any("contents:read" in err for err in result.errors))
+
+        # pull_requests: write and issues: write must fail closed in frozen shadow and active profiles.
+        for profile in (PROFILE_SHADOW, PROFILE_ACTIVE):
+            self.assertEqual(profile.required_permissions["pull_requests"], "read")
+            self.assertEqual(profile.required_permissions["issues"], "read")
+            for over_scope in ("pull_requests", "issues"):
+                over_grants = dict(profile.required_permissions)
+                over_grants[over_scope] = "write"
+                self.assertFalse(validate_granted_permissions(profile, over_grants).valid)
 
         # statuses: write must fail closed in shadow profile.
         shadow_with_write = dict(PROFILE_SHADOW.required_permissions)
@@ -373,6 +385,42 @@ class PermissionProfileTests(unittest.TestCase):
             DB_FREE_POST_BOUNDED_STATUS_ADDENDUM["merge_approval"], "human_required"
         )
         self.assertTrue(DB_FREE_POST_BOUNDED_STATUS_ADDENDUM["client_boundary_patch_stripping"])
+
+    def test_active_pr_ops_requires_issues_and_pull_requests_write_without_merge_or_contents(self) -> None:
+        self.assertEqual(
+            dict(PROFILE_ACTIVE_PR_OPS.required_permissions),
+            {
+                "metadata": "read",
+                "pull_requests": "write",
+                "issues": "write",
+                "checks": "read",
+                "statuses": "write",
+            },
+        )
+        self.assertEqual(
+            PROFILE_ACTIVE_PR_OPS.token_request_permissions(),
+            dict(PROFILE_ACTIVE_PR_OPS.required_permissions),
+        )
+        self.assertFalse(PROFILE_ACTIVE_PR_OPS.allows_merge)
+        self.assertNotIn("contents", PROFILE_ACTIVE_PR_OPS.required_permissions)
+        self.assertEqual(DB_FREE_PR_OPS_ADDENDUM["issues_permission"], "write")
+        self.assertEqual(DB_FREE_PR_OPS_ADDENDUM["pull_requests_permission"], "write")
+        self.assertEqual(DB_FREE_PR_OPS_ADDENDUM["contents_permission"], "none")
+        for under_scope in ("issues", "pull_requests"):
+            under_grants = {**PROFILE_ACTIVE_PR_OPS.required_permissions, under_scope: "read"}
+            res = validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, under_grants)
+            self.assertFalse(res.valid)
+            self.assertTrue(any(f"{under_scope}:write" in err for err in res.errors))
+            with self.assertRaises(PermissionProfileError):
+                PermissionProfile(
+                    name="invalid_pr_ops",
+                    mutations_enabled=True,
+                    required_permissions=under_grants,
+                    optional_permissions={},
+                    allowed_mutations=frozenset({"remove_managed_label"}),
+                )
+        with self.assertRaises(PermissionProfileError):
+            PROFILE_ACTIVE_PR_OPS.assert_mutation_allowed("merge_pull_request")
 
 
 class AuthAndTokenLifecycleTests(unittest.TestCase):
