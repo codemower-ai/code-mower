@@ -27,12 +27,15 @@ This source defines Code Mower `v2.1.0`, with package spec
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
-The published baseline for this upgrade is
+The published release on this line is
+[v2.1.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.1.0)
+(`e7a92096`, [PR #1402](https://github.com/codemower-ai/code-mower/pull/1402),
+closed [Epic #1384](https://github.com/codemower-ai/code-mower/issues/1384)),
+building on
 [v2.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0)
 (`aaafa183`, [PR #1380](https://github.com/codemower-ai/code-mower/pull/1380),
 [PR #1382](https://github.com/codemower-ai/code-mower/pull/1382), closed
-[Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)).
-[Epic #1384](https://github.com/codemower-ai/code-mower/issues/1384) tracks the
+[Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)). See the
 `v2.1.0` [release notes](v210-release-notes.md),
 [qualification contract](v210-qualification.md) and
 [publication runbook](v210-release-runbook.md). The next planned milestone is
@@ -188,18 +191,16 @@ direction, and phased execution plan, see
 
 ### Active Epics
 
-1. **`v2.1.0` release qualification ([#1384](https://github.com/codemower-ai/code-mower/issues/1384)).**
-   Verify all 15 merges through #1401, qualify the retained artifacts from the
-   reviewed merge SHA, record soak and adoption evidence, and obtain the owner
-   decision before tagging and publishing.
-2. **`v2.2.0` self-hosted worker daemon ([#1386](https://github.com/codemower-ai/code-mower/issues/1386)).**
+1. **`v2.2.0` self-hosted worker daemon ([#1386](https://github.com/codemower-ai/code-mower/issues/1386)).**
    Eliminate the remaining 3 local-CLI GitHub Actions workflows
    (`local-cli-audit.yml`, `local-audit-request.yml`, and
    `local-audit-publication.yml`) via a direct self-hosted worker daemon.
-3. **Deferred platform tracks.** Supervised Operator execution and additional
+2. **Deferred platform tracks.** Supervised Operator execution and additional
    ACP provider pilots remain deferred pending qualification.
 
-Closed [Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)
+Closed [Epic #1384](https://github.com/codemower-ai/code-mower/issues/1384)
+records the completed `v2.1.0` release (`e7a92096`) and its publication and
+rollout evidence. Closed [Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)
 records the completed `v2.0.0` release (`aaafa183`), canonical PyPI and GitHub
 Release publication, fleet rollout verification, and `code-mower doctor --fleet`
 sign-off.
