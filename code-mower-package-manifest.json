@@ -2414,6 +2414,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/stats.py",
+      "target": "src/code_mower/stats.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/supervisor.py",
       "target": "src/code_mower/supervisor.py"
     },
