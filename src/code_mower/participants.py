@@ -160,7 +160,7 @@ def _plain(value: Any) -> Any:
     return value
 
 
-def reference_review_config(lane_id: str) -> dict[str, Any]:
+def reference_review_config(lane_id: str, *, enforce_role: bool = True) -> dict[str, Any]:
     lane = REFERENCE_PROVIDERS[lane_id]
     data = {
         "type": lane.lane_type, "driver": lane.driver, "provider": lane.provider,
@@ -170,6 +170,10 @@ def reference_review_config(lane_id: str) -> dict[str, Any]:
         "spend_policy": lane.spend_policy, "token_env": list(lane.token_env),
         "provider_config": _plain(lane.provider_config),
     }
+    if lane.trailer_lane:
+        data["trailer_lane"] = lane.trailer_lane
+    if lane.review_hygiene:
+        data["review_hygiene"] = _plain(lane.review_hygiene)
     if lane.token_env_any:
         data["token_env_any"] = _plain(lane.token_env_any)
     if lane.adapter:
@@ -179,7 +183,7 @@ def reference_review_config(lane_id: str) -> dict[str, Any]:
     if lane.product:
         data["product"] = lane.product
         data["transport"] = lane.transport
-    return normalize_lane(lane_id, data)
+    return normalize_lane(lane_id, data, enforce_role=enforce_role)
 
 
 def config_with_participants(

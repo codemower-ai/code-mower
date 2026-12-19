@@ -201,6 +201,125 @@ class RoleDecisionTests(unittest.TestCase):
         self.assertEqual((pinned["status"], pinned["qualification"], pinned["reason"]),
                          ("eligible", "qualified", "ready"))
 
+    def test_antigravity_merge_authority_reviewer_qualification_and_fail_closed_config(self):
+        from code_mower import review_authority
+
+        key = "antigravity-reviewer-v210"
+        record = roles.QUALIFICATIONS[key]
+        self.assertEqual(
+            (record.product, record.role, record.transport, record.capability, record.scope, record.active),
+            ("antigravity", "reviewer", "antigravity_cli", "local_runner", "unrestricted", True),
+        )
+        self.assertEqual(record.evidence, "https://github.com/codemower-ai/code-mower/issues/1384")
+        self.assertEqual(roles.DEFAULT_QUALIFICATIONS[("antigravity", "reviewer", "antigravity_cli")], key)
+
+        qualified = roles.decide_role("antigravity", "reviewer", merge_authority=True, runtime="ready")
+        self.assertEqual(
+            (qualified["status"], qualified["qualification"], qualified["transport"], qualified["scope"]),
+            ("eligible", "qualified", "antigravity_cli", "unrestricted"),
+        )
+        with self.assertRaises(config.ConfigError):
+            roles.decide_role("antigravity", "reviewer", transport="agent_handoff", merge_authority=True)
+
+        lane = participants.reference_review_config("antigravity_cli")
+        self.assertTrue(normalize_lane("antigravity_cli", lane, config={})["merge_authority"])
+
+        # Narrowing repository policies fail closed in normalize_lane, validate_config, and init.
+        for bad_policy, expected_reason in (
+            ({"enabled": False}, "policy_denied"),
+            ({"qualification": "antigravity-orchestrator-v1"}, "qualification_missing"),
+            ({"qualification": "unknown-record"}, "qualification_missing"),
+        ):
+            with self.subTest(policy=bad_policy):
+                narrowing = {"role_policy": {"antigravity": {"reviewer": bad_policy}}}
+                decision = roles.decide_role("antigravity", "reviewer", merge_authority=True, runtime="ready", config=narrowing)
+                self.assertEqual((decision["status"], decision["reason"]), ("ineligible", expected_reason))
+                with self.assertRaises(config.ConfigError):
+                    normalize_lane("antigravity_cli", lane, config=narrowing)
+                cfg = copy.deepcopy(config.load_config(STARTER))
+                cfg.update(narrowing)
+                self.assertTrue(any(issue.path == "lanes.antigravity_cli" for issue in config.validate_config(cfg)))
+                with self.assertRaises(config.ConfigError):
+                    init.render_init_plan(cfg, config_path=str(STARTER))
+                narrowed = review_authority.review_authority("antigravity", config=narrowing)
+                self.assertFalse(narrowed["merge_authority"])
+                self.assertEqual((narrowed["reason"], narrowed["label"]), (expected_reason, review_authority.INFORMATIONAL_LABEL))
+
+        # Missing, revoked, or expired qualification fails closed even with owner_override.
+        past = datetime.now(timezone.utc) - timedelta(seconds=1)
+        other_records = {k: v for k, v in roles.QUALIFICATIONS.items() if k != key}
+        other_defaults = {k: v for k, v in roles.DEFAULT_QUALIFICATIONS.items() if v != key}
+        override = {"role_policy": {"antigravity": {"reviewer": {"owner_override": True}}}}
+        for label, patched_records, patched_defaults, expected_reason in (
+            ("missing_record", other_records, roles.DEFAULT_QUALIFICATIONS, "qualification_missing"),
+            ("missing_default", roles.QUALIFICATIONS, other_defaults, "qualification_missing"),
+            ("revoked", {**roles.QUALIFICATIONS, key: replace(record, active=False)}, roles.DEFAULT_QUALIFICATIONS, "qualification_stale"),
+            ("expired", {**roles.QUALIFICATIONS, key: replace(record, expires_at=past)}, roles.DEFAULT_QUALIFICATIONS, "qualification_stale"),
+        ):
+            with self.subTest(case=label), mock.patch.object(roles, "QUALIFICATIONS", patched_records), \
+                    mock.patch.object(roles, "DEFAULT_QUALIFICATIONS", patched_defaults):
+                for cfg_override in ({}, override):
+                    blocked = roles.decide_role("antigravity", "reviewer", merge_authority=True, runtime="ready", config=cfg_override)
+                    self.assertEqual((blocked["status"], blocked["reason"]), ("ineligible", expected_reason))
+                    with self.assertRaises(config.ConfigError):
+                        normalize_lane("antigravity_cli", lane, config=cfg_override)
+                source = copy.deepcopy(config.load_config(STARTER))
+                source.update(override)
+                self.assertTrue(any(issue.path == "lanes.antigravity_cli" for issue in config.validate_config(source)))
+                info = roles.decide_role("antigravity", "reviewer", merge_authority=False, runtime="ready")
+                self.assertEqual((info["status"], info["scope"]), ("eligible", "informational"))
+
+        default_auth = review_authority.review_authority("antigravity")
+        self.assertTrue(default_auth["merge_authority"])
+        self.assertEqual((default_auth["reason"], default_auth["label"]), ("lane_merge_authority", review_authority.MERGE_AUTHORITY_LABEL))
+
+        # lane_config alias cannot bypass policy, while author_lane alone does not misclassify another provider.
+        denied_cfg = {"role_policy": {"antigravity": {"reviewer": {"enabled": False}}}}
+        with self.assertRaises(config.ConfigError):
+            normalize_lane(
+                "custom_agy",
+                {"type": "audit", "driver": "local_cli", "provider": "antigravity", "lane_config": "antigravity_cli", "merge_authority": True},
+                config=denied_cfg,
+            )
+        gemini_lane = {
+            "type": "audit", "driver": "local_cli", "provider": "gemini",
+            "author_lane": "antigravity", "merge_authority": True,
+        }
+        self.assertTrue(normalize_lane("gemini_cli", gemini_lane, config=denied_cfg)["merge_authority"])
+
+        # Contradictory execution declarations fail closed under Antigravity merge authority.
+        for bad_lane_id, bad_lane in (
+            ("antigravity_cli", {**lane, "trailer_lane": "codex"}),
+            ("antigravity_cli", {**lane, "lane_config": "claude"}),
+            ("antigravity_cli", {**lane, "type": "review"}),
+            ("antigravity_cli", {**lane, "author_lane": "gemini"}),
+            ("antigravity_cli", {**lane, "provider_config": {**lane["provider_config"], "command": "gemini"}}),
+            ("antigravity_cli", {**lane, "provider_config": {**lane["provider_config"], "command": ["agy"]}}),
+            ("custom_agy", {k: v for k, v in lane.items() if k != "trailer_lane"}),
+            ("codex", {**lane}),
+        ):
+            with self.subTest(bad_lane_id=bad_lane_id, bad_lane=bad_lane), self.assertRaises(config.ConfigError):
+                normalize_lane(bad_lane_id, bad_lane)
+
+        # Revoking the reviewer qualification narrows starter/informational sessions without disabling them,
+        # while explicit repository merge_authority declarations still fail closed.
+        with mock.patch.object(roles, "QUALIFICATIONS", {**roles.QUALIFICATIONS, key: replace(record, active=False)}):
+            with self.assertRaises(config.ConfigError):
+                participants.reference_review_config("antigravity_cli")
+            starter_brief = session.build_session(repo="owner/repo", host="codex", selected=("codex", "antigravity"), config={})
+            ag_starter = next(m for m in starter_brief["participants"] if m["id"] == "antigravity")
+            self.assertEqual((ag_starter["reviewer"]["merge_authority"], ag_starter["reviewer"]["informational"]), (False, True))
+            info_lane = {**lane, "merge_authority": False, "informational": True}
+            info_brief = session.build_session(
+                repo="owner/repo", host="codex", selected=("codex", "antigravity"), config={"lanes": {"antigravity_cli": info_lane}},
+            )
+            ag_info = next(m for m in info_brief["participants"] if m["id"] == "antigravity")
+            self.assertEqual((ag_info["reviewer"]["merge_authority"], ag_info["reviewer"]["informational"]), (False, True))
+            with self.assertRaises(config.ConfigError):
+                session.build_session(
+                    repo="owner/repo", host="codex", selected=("codex", "antigravity"), config={"lanes": {"antigravity_cli": lane}},
+                )
+
     def test_closed_schema_covers_every_returned_decision(self):
         schema = json.loads((ROOT / "src/code_mower/role_eligibility.schema.json").read_text())
         self.assertFalse(schema["additionalProperties"])

@@ -159,7 +159,7 @@ class DoctorProvidersLaneTransportConfigParityTests(unittest.TestCase):
                     role_qualification=lane_qualification,
                 )
                 lane = cfg["lanes"]["devin_cli"]
-                with mock.patch.object(roles, "QUALIFICATIONS", {qualification_id: record}):
+                with mock.patch.object(roles, "QUALIFICATIONS", {**roles.QUALIFICATIONS, qualification_id: record}):
                     lane_issues = [
                         issue
                         for issue in code_mower_config.validate_config(cfg)
@@ -210,7 +210,7 @@ class DoctorProvidersLaneTransportConfigParityTests(unittest.TestCase):
         )
         lane = cfg["lanes"]["devin_cli"]
 
-        with mock.patch.object(roles, "QUALIFICATIONS", {qualification_id: record}):
+        with mock.patch.object(roles, "QUALIFICATIONS", {**roles.QUALIFICATIONS, qualification_id: record}):
             self.assertEqual(code_mower_config.validate_config(cfg), [])
 
             checks = check_lane_runtime(

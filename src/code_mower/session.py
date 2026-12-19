@@ -32,7 +32,7 @@ from .participants import (
     selected_transports,
 )
 from .provider_capabilities import TRANSPORTS, normalize_lane
-from .role_eligibility import decide_role, require_role
+from .role_eligibility import decide_role, require_role, role_policy
 
 
 DEFAULT_STATE_DIR = session_current.DEFAULT_STATE_DIR
@@ -141,23 +141,50 @@ def build_session(
         review = None
         review_lane = review_lane_for(name, transports)
         if review_lane:
-            lane = lanes.get(review_lane, reference_review_config(review_lane))
-            if not isinstance(lane, Mapping):
+            policy_source = "repository" if review_lane in lanes else "starter"
+            raw_lane = lanes[review_lane] if policy_source == "repository" else reference_review_config(review_lane, enforce_role=False)
+            if not isinstance(raw_lane, Mapping):
                 raise ConfigError(f"lane {review_lane!r} must be a mapping")
-            lane = normalize_lane(review_lane, lane, config=config)
+            if policy_source == "starter":
+                lane = normalize_lane(review_lane, raw_lane, config=config, enforce_role=False)
+                merge_auth = bool(lane.get("merge_authority"))
+                eligibility = decide_role(
+                    name, "reviewer", transport=transports.get(name), config=config,
+                    merge_authority=merge_auth,
+                    qualification=lane.get("role_qualification"),
+                )
+                explicit_qual = role_policy(config).get(name, {}).get("reviewer", {}).get("qualification")
+                if (
+                    merge_auth
+                    and explicit_qual is None
+                    and lane.get("role_qualification") is None
+                    and eligibility["reason"] in {"qualification_missing", "qualification_stale"}
+                ):
+                    merge_auth = False
+                    eligibility = decide_role(
+                        name, "reviewer", transport=transports.get(name), config=config,
+                        merge_authority=False,
+                    )
+                require_role(eligibility)
+                info_flag = True if not merge_auth else bool(lane.get("informational"))
+            else:
+                lane = normalize_lane(review_lane, raw_lane, config=config)
+                merge_auth = bool(lane.get("merge_authority"))
+                info_flag = bool(lane.get("informational"))
+                eligibility = decide_role(
+                    name, "reviewer", transport=transports.get(name), config=config,
+                    merge_authority=merge_auth,
+                    qualification=lane.get("role_qualification"),
+                )
+                require_role(eligibility)
             review = {
                 "lane": review_lane,
-                "merge_authority": bool(lane.get("merge_authority")),
-                "informational": bool(lane.get("informational")),
-                "policy_source": "repository" if review_lane in lanes else "starter",
+                "merge_authority": merge_auth,
+                "informational": info_flag,
+                "policy_source": policy_source,
                 "readiness": "unchecked",
+                "eligibility": eligibility,
             }
-            review["eligibility"] = decide_role(
-                name, "reviewer", transport=transports.get(name), config=config,
-                merge_authority=review["merge_authority"],
-                qualification=lane.get("role_qualification"),
-            )
-            require_role(review["eligibility"])
         coordinator_role = decide_role(
             name, "orchestrator", transport=transports.get(name), config=config,
         )

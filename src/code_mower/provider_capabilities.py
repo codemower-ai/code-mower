@@ -93,6 +93,59 @@ TRANSPORT_ALIASES = MappingProxyType({
     "devin_api_v3": "devin_api_v3",
     "devin_cli": "devin_cli",
 })
+ANTIGRAVITY_IDENTITIES = ("antigravity", "antigravity_cli")
+_NON_LOCAL_PROVIDER_KEYS = ("bot_authors", "check_runs", "api_base_env", "protocol", "campaign_transport")
+
+
+def _is_antigravity_lane(lane_id: str, lane: Mapping[str, Any]) -> bool:
+    return any(
+        isinstance(v, str) and v.strip().lower() in ANTIGRAVITY_IDENTITIES
+        for v in (lane_id, lane.get("provider"), lane.get("product"), lane.get("trailer_lane"), lane.get("lane_config"), lane.get("transport"))
+    )
+
+
+def _validate_antigravity_lane(
+    lane_id: str, lane: Mapping[str, Any], *, config: Mapping[str, Any] | None = None, enforce_role: bool = True,
+) -> None:
+    from .provider_registry import REFERENCE_PROVIDERS
+
+    if lane_id in REFERENCE_PROVIDERS and lane_id != "antigravity_cli":
+        raise ConfigError(f"Keep existing provider lane identities: {lane_id} cannot be repurposed as an Antigravity lane")
+    for key in ("merge_authority", "informational"):
+        if key in lane and not isinstance(lane[key], bool):
+            raise ConfigError("Antigravity merge_authority and informational must be true or false")
+    if lane.get("informational") and lane.get("merge_authority"):
+        raise ConfigError("informational lanes must not also have merge_authority")
+    if not lane.get("merge_authority"):
+        return
+    pc, rq = lane.get("provider_config"), lane.get("role_qualification")
+    tl, lc = lane.get("trailer_lane"), lane.get("lane_config")
+    valid_pc = pc is None or (
+        isinstance(pc, Mapping)
+        and pc.get("local_audit_eligible") is not False
+        and pc.get("command", "agy") in ("agy", "antigravity")
+        and not any(k in pc for k in _NON_LOCAL_PROVIDER_KEYS)
+    )
+    if not (
+        (lane.get("type"), lane.get("driver"), lane.get("provider")) == ("audit", "local_cli", "antigravity")
+        and lane.get("product") in (None, "antigravity")
+        and lane.get("transport") in (None, "antigravity_cli")
+        and lane.get("adapter") is None
+        and not lane.get("events")
+        and lane.get("author_lane") in (None, "antigravity")
+        and tl in (None, "antigravity_cli")
+        and lc in (None, "antigravity_cli")
+        and (lane_id in ANTIGRAVITY_IDENTITIES or (tl or lc) == "antigravity_cli")
+        and (rq is None or isinstance(rq, str))
+        and valid_pc
+    ):
+        raise ConfigError("Antigravity merge_authority requires canonical local_cli Antigravity audit declaration")
+    if enforce_role:
+        from .role_eligibility import decide_role, require_role
+        require_role(decide_role(
+            "antigravity", "reviewer", transport="antigravity_cli",
+            merge_authority=True, qualification=rq, config=config,
+        ))
 
 
 def resolve_transport(value: Any) -> ProviderTransport:
@@ -105,7 +158,11 @@ def resolve_transport(value: Any) -> ProviderTransport:
 
 
 def lane_transport(
-    lane_id: str, lane: Mapping[str, Any], *, config: Mapping[str, Any] | None = None,
+    lane_id: str,
+    lane: Mapping[str, Any],
+    *,
+    config: Mapping[str, Any] | None = None,
+    enforce_role: bool = True,
 ) -> ProviderTransport | None:
     """Infer legacy lane identities, rejecting contradictory declarations."""
     provider = lane.get("provider")
@@ -116,6 +173,8 @@ def lane_transport(
         for value in (lane_id, provider, raw_transport)
     )
     if not is_devin:
+        if _is_antigravity_lane(lane_id, lane):
+            _validate_antigravity_lane(lane_id, lane, config=config, enforce_role=enforce_role)
         return None
     if product is not None and product != "devin":
         raise ConfigError("Devin lanes require product: devin; keep provider as the execution identity")
@@ -148,7 +207,7 @@ def lane_transport(
             "informational: true. Only retain promotion after independent calibration and "
             "explicit product: devin plus transport: devin_cli or devin_api_v3."
         )
-    if lane.get("merge_authority"):
+    if lane.get("merge_authority") and enforce_role:
         from .role_eligibility import decide_role, require_role
         require_role(decide_role(
             "devin", "reviewer", transport=transport.transport,
@@ -181,14 +240,22 @@ def devin_lane_transport_name(
 
 
 def normalize_lane(
-    lane_id: str, lane: Mapping[str, Any], *, config: Mapping[str, Any] | None = None,
+    lane_id: str,
+    lane: Mapping[str, Any],
+    *,
+    config: Mapping[str, Any] | None = None,
+    enforce_role: bool = True,
 ) -> dict[str, Any]:
     result = dict(lane)
-    transport = lane_transport(lane_id, lane, config=config)
+    transport = lane_transport(lane_id, lane, config=config, enforce_role=enforce_role)
     if transport:
         result.update(transport.declaration())
         result.setdefault("merge_authority", False)
         result.setdefault("informational", not result["merge_authority"])
+    elif lane_id == "antigravity" and result.get("merge_authority") and not (
+        result.get("trailer_lane") or result.get("lane_config")
+    ):
+        result["trailer_lane"] = "antigravity_cli"
     return result
 
 
