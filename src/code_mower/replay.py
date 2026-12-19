@@ -15,8 +15,13 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import __version__, audit_publication, calibration_suite, preflight, prompts as review_prompts
+from .provider_registry import REFERENCE_PROVIDERS
+from .providers import provenance as provider_provenance
 
 REPLAY_SCHEMA, REPLAY_ERROR_SCHEMA = "code_mower.replayReport.v1", "code_mower.replayError.v1"
+VERSION_CHECK_SCHEMA = "code_mower.calibrationVersionCheck.v1"
+_BENCH_PROVIDER_LANE_IDS: Mapping[str, str] = {"codex": "codex", "claude": "claude_audit", "antigravity": "antigravity_cli"}
+_LANE_CLI_ENV_VARS: Mapping[str, tuple[str, ...]] = {"codex": ("CODEX_CLI_PATH",), "claude": ("CLAUDE_CLI_PATH",), "antigravity": ("ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_PATH")}
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 EMPTY_TREE_SHA256 = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
 _HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -696,7 +701,48 @@ class _ReplayArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         raise ReplayError("INVALID_ARGS", "invalid replay CLI arguments; run 'code-mower replay --help' for usage")
 
-def _parse_live_provenance(selected: Sequence[str], raw_models: Sequence[str], harness_version: str | None) -> dict[str, calibration_suite.VendorProvenance]:
+def _format_harness_version(base_version: str, tool_version: str | None) -> str:
+    base = str(base_version or "").strip() or __version__
+    raw_tv = " ".join(str(tool_version or "").split()).replace("`", "").replace("|", "").strip()
+    if not raw_tv:
+        return base
+    prefix = f"{base}+cli:"
+    max_tv = calibration_suite._MAX_META_CHARS - len(prefix)
+    if max_tv <= 0:
+        return base[: calibration_suite._MAX_META_CHARS]
+    try:
+        return calibration_suite._opt_meta(f"{prefix}{raw_tv[:max_tv].rstrip()}", "harness_version") or base
+    except ValueError:
+        return base
+
+
+def _extract_cli_tool_version(harness_version: str | None) -> str | None:
+    return (harness_version.split("+cli:", 1)[1].strip() or None) if (harness_version and "+cli:" in harness_version) else None
+
+
+def _sanitize_detected_model(raw_model: Any) -> str | None:
+    text = str(raw_model or "").strip()
+    if not text or text.startswith("-") or any(c.isspace() for c in text):
+        return None
+    try:
+        return calibration_suite._opt_meta(text, "model")
+    except ValueError:
+        return None
+
+
+def _lane_spec_for_provenance(lane: str) -> tuple[str, Any]:
+    ref_id = _BENCH_PROVIDER_LANE_IDS.get(lane, lane)
+    base_spec = REFERENCE_PROVIDERS.get(ref_id)
+    override = next((os.environ.get(k, "").strip() for k in _LANE_CLI_ENV_VARS.get(lane, ()) if os.environ.get(k, "").strip()), "")
+    if not override or base_spec is None:
+        return ref_id, base_spec if base_spec is not None else {"provider": lane, "driver": "local_cli", "provider_config": {"command": lane}}
+    cfg = {k: v for k, v in base_spec.provider_config.items() if k not in {"command_env", "alternate_commands"}}
+    cand = Path(override).expanduser()
+    cfg["command"] = str(cand.resolve()) if cand.is_file() else override
+    return ref_id, {"provider": base_spec.provider, "driver": base_spec.driver, "adapter": base_spec.adapter, "provider_config": cfg}
+
+
+def _detect_live_provenance(selected: Sequence[str], raw_models: Sequence[str], harness_version: str | None, *, source: str = "code-mower calibration bench", force_probe: bool = False) -> tuple[dict[str, calibration_suite.VendorProvenance], dict[str, str | None]]:
     models: dict[str, str] = {}
     for part in (p.strip() for entry in raw_models for p in entry.split(",") if p.strip()):
         if "=" not in part:
@@ -705,33 +751,131 @@ def _parse_live_provenance(selected: Sequence[str], raw_models: Sequence[str], h
         if lane not in selected or lane in models or not model_val or model_val.startswith("-") or any(c.isspace() for c in model_val):
             raise ReplayError("INVALID_ARGS", f"invalid or duplicate --model override for lane {lane!r}")
         models[lane] = model_val
-    hv = __version__ if harness_version is None else harness_version
-    return {ln: calibration_suite.VendorProvenance(ln, models.get(ln), hv) for ln in selected}
+    prov: dict[str, calibration_suite.VendorProvenance] = {}
+    tool_versions: dict[str, str | None] = {}
+    for ln in selected:
+        detected_model, detected_tv = None, None
+        if force_probe or (ln not in models) or (harness_version is None):
+            ref_id, lane_spec = _lane_spec_for_provenance(ln)
+            tool, detail = provider_provenance.build_provider_lane_tool_provenance(ref_id, lane_spec, source=source, include_version_probe=True)
+            if isinstance(tool, Mapping):
+                detected_model = _sanitize_detected_model(tool.get("model"))
+                if not isinstance(detail, Mapping) or detail.get("tool_version_available") is not False:
+                    detected_tv = " ".join(str(tool.get("tool_version") or "").split()).strip() or None
+        hv = _format_harness_version(__version__, detected_tv) if harness_version is None else harness_version
+        prov[ln] = calibration_suite.VendorProvenance(ln, models[ln] if ln in models else detected_model, hv)
+        tool_versions[ln] = _extract_cli_tool_version(prov[ln].harness_version)
+    return prov, tool_versions
 
 
-def _run_benchmark_cli(args: argparse.Namespace, *, runner: preflight.RunnerCallable | None = None) -> tuple[str, int]:
-    if (args.json and args.markdown) or (args.list and (args.results_file or args.live)) or (args.results_file and (args.live or args.dry_run)) or ((args.model or args.harness_version is not None) and not args.live):
-        raise ReplayError("INVALID_ARGS", "conflicting or invalid --benchmark flags")
+def _parse_live_provenance(selected: Sequence[str], raw_models: Sequence[str], harness_version: str | None) -> dict[str, calibration_suite.VendorProvenance]:
+    return _detect_live_provenance(selected, raw_models, harness_version)[0]
+
+
+def evaluate_calibration_gate(scorecard: calibration_suite.CalibrationScorecard, *, baseline: Mapping[str, calibration_suite.VendorBaseline] | None = None) -> tuple[bool, list[str]]:
+    """Return ``(passed, failure_reasons)`` under strict continuous-calibration gate rules."""
+    missing_base = bool(baseline and (set(baseline) - {v.vendor_id for v in scorecard.report.vendors}))
+    reasons = [tag for failed, tag in ((not scorecard.parity_summary().get("all_passed", False), "parity_failed"), (bool(scorecard.drift.get("any_invalidated")), "calibration_invalidated"), (bool(scorecard.drift.get("any_drift_detected")), "calibration_drift_detected"), (missing_base, "missing_baseline_vendor")) if failed]
+    return not reasons, reasons
+
+
+def _atomic_write_baseline(path: Path | str, scorecard: calibration_suite.CalibrationScorecard) -> None:
+    """Validate and atomically write a ``code_mower.calibrationScorecard.v1`` baseline JSON file."""
+    target, tmp_path = Path(path), None
+    try:
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ValueError(f"baseline output path must be a regular non-symlink file: {target}")
+        if not scorecard.parity_summary().get("all_passed", False) or scorecard.drift.get("any_drift_detected", False):
+            raise ValueError("refusing to save baseline for a scorecard that failed parity or detected drift")
+        payload = scorecard.to_dict()
+        calibration_suite.parse_baseline_payload(payload)
+        content = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, prefix=".cm-baseline-", suffix=".tmp", delete=False) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if target.is_symlink():
+            raise ValueError(f"baseline output path must not be a symlink: {target}")
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except OSError as exc:
+        raise ValueError(f"failed to write baseline file {target}: {exc}") from exc
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _check_version_bump(selected: Sequence[str], baseline: Mapping[str, calibration_suite.VendorBaseline], provenance: Mapping[str, calibration_suite.VendorProvenance], tool_versions: Mapping[str, str | None]) -> dict[str, Any]:
+    rows, bumped_lanes = [], []
+    for ln in selected:
+        prov, base = provenance[ln], baseline.get(ln)
+        cur_model, cur_hv, cur_tv = prov.model, prov.harness_version, tool_versions.get(ln)
+        base_model, base_hv = (base.model, base.harness_version) if base else (None, None)
+        base_tv = _extract_cli_tool_version(base_hv)
+        reasons: list[str] = []
+        if base is None:
+            reasons.append("uncalibrated_new_vendor")
+        else:
+            if cur_model != base_model and (cur_model is not None or base_model is not None):
+                reasons.append("model_provenance_missing" if cur_model is None else ("uncalibrated_model_rollout" if base_model is None else "model_changed"))
+            if cur_hv != base_hv and (cur_hv is not None or base_hv is not None):
+                reasons.append("harness_provenance_missing" if cur_hv is None else ("uncalibrated_harness_rollout" if base_hv is None else "harness_changed"))
+                if cur_hv is not None and base_hv is not None and cur_tv != base_tv:
+                    reasons.insert(-1, "cli_version_changed")
+        if reasons:
+            bumped_lanes.append(ln)
+        rows.append({"vendor_id": ln, "bumped": bool(reasons), "reasons": reasons, "model": cur_model, "baseline_model": base_model, "tool_version": cur_tv, "baseline_tool_version": base_tv, "harness_version": cur_hv, "baseline_harness_version": base_hv})
+    return {"schema": VERSION_CHECK_SCHEMA, "version_bump_detected": bool(bumped_lanes), "live_triggered": False, "lanes": list(selected), "bumped_lanes": bumped_lanes, "vendors": rows}
+
+
+def _render_version_check(report: Mapping[str, Any], *, markdown: bool = False) -> str:
+    bumped = str(bool(report.get("version_bump_detected"))).lower()
+    if markdown:
+        rows = [f"| `{r['vendor_id']}` | `{'bumped' if r['bumped'] else 'unchanged'}` | `{r['model'] or 'unknown'}` (`{r['baseline_model'] or 'none'}`) | `{r['harness_version'] or 'unknown'}` (`{r['baseline_harness_version'] or 'none'}`) | {', '.join(r['reasons']) or 'none'} |" for r in report.get("vendors", ())]
+        return "\n".join(["# Code Mower Calibration Version Check", "", f"- **Version bump detected:** `{bumped}`", f"- **Lanes:** {', '.join(f'`{ln}`' for ln in report.get('lanes', ())) or 'none'}", "", "| Vendor | Status | Model (Baseline) | Harness / CLI Version (Baseline) | Reasons |", "| --- | --- | --- | --- | --- |", *rows]) + "\n"
+    rows = [f"- {r['vendor_id']} [{'bumped' if r['bumped'] else 'unchanged'}]: model={r['model'] or 'unknown'} (baseline={r['baseline_model'] or 'none'}), harness={r['harness_version'] or 'unknown'} (baseline={r['baseline_harness_version'] or 'none'}){(' reasons=' + ','.join(r['reasons'])) if r['reasons'] else ''}" for r in report.get("vendors", ())]
+    return "\n".join([f"Code Mower Calibration Version Check (version_bump_detected={bumped})", *rows]) + "\n"
+
+
+def _run_benchmark_cli(args: argparse.Namespace, *, runner: preflight.RunnerCallable | None = None, source: str = "code-mower replay --benchmark") -> tuple[str, int]:
+    gate, save_baseline, check_bump, dry_run = bool(getattr(args, "gate", False)), getattr(args, "save_baseline", None), bool(getattr(args, "check_version_bump", False)), bool(getattr(args, "dry_run", False))
+    if (args.json and args.markdown) or (args.list and any((args.results_file, args.live, check_bump, gate, save_baseline))) or (args.results_file and any((args.live, check_bump, dry_run))) or (check_bump and not args.baseline) or (dry_run and any((check_bump, gate, save_baseline))) or ((args.model or args.harness_version is not None or args.lanes is not None) and not (args.live or check_bump)) or (save_baseline and not (args.results_file or args.live)) or (gate and not (args.results_file or args.live or check_bump)):
+        raise ReplayError("INVALID_ARGS", "conflicting or invalid benchmark flags")
     tol = LINE_TOLERANCE if args.line_tolerance is None else args.line_tolerance
     try:
         calibration_suite.cb._require_int(tol, "line_tolerance", min_value=0)
+        if args.live and not dry_run:
+            _check_int(args.timeout, "timeout", 1, preflight.MAX_TIMEOUT_SECONDS, "INVALID_TIMEOUT")
         cases = calibration_suite.load_cases_file(args.cases_file) if args.cases_file else None
         if args.results_file:
             loaded = calibration_suite.load_results_file(args.results_file)
             base, base_fp = calibration_suite.load_baseline_file(args.baseline) if args.baseline else (loaded["baseline"], loaded["baseline_fingerprint"])
             scorecard = calibration_suite.evaluate_calibration_suite(cases or loaded["cases"] or calibration_suite.default_seeded_suite_cases(), loaded["runs"], cost_records=loaded["costs"], cost_unit=loaded["cost_unit"], provenance=loaded["provenance"], baseline=base, baseline_fingerprint=base_fp, execution=loaded["execution"], attempted_run_ids=loaded["attempted_run_ids"], repo_label=args.repo_label or loaded["repo"] or calibration_suite.DEFAULT_REPO_LABEL, suite_id=loaded["suite_id"] or ("custom" if (cases or loaded["cases"]) else calibration_suite.DEFAULT_SUITE_ID), line_tolerance=tol)
             exit_code = EXIT_OK
-        elif args.live and not args.dry_run:
-            selected = _normalize_lanes([x.strip() for x in args.lanes.split(",")])
-            _check_int(args.timeout, "timeout", 1, preflight.MAX_TIMEOUT_SECONDS, "INVALID_TIMEOUT")
+        elif check_bump or (args.live and not dry_run):
             base, base_fp = calibration_suite.load_baseline_file(args.baseline) if args.baseline else (None, None)
-            prov = _parse_live_provenance(selected, args.model, args.harness_version)
+            if check_bump:
+                calibration_suite._check_baseline_fp(base_fp, suite_id=("custom" if cases else calibration_suite.DEFAULT_SUITE_ID), line_tolerance=tol, cases=cases or calibration_suite.default_seeded_suite_cases())
+            selected = _normalize_lanes([x.strip() for x in args.lanes.split(",")]) if args.lanes is not None else (_normalize_lanes(list(base.keys())) if (check_bump and base) else DEFAULT_LANES)
+            prov, tool_versions = _detect_live_provenance(selected, args.model, args.harness_version, source=source, force_probe=check_bump)
+            if check_bump:
+                vcheck = _check_version_bump(selected, base or {}, prov, tool_versions)
+                if not vcheck["version_bump_detected"] or not args.live:
+                    out = json.dumps(vcheck, indent=2, sort_keys=True) + "\n" if args.json else _render_version_check(vcheck, markdown=args.markdown)
+                    return out, (EXIT_FAILED if vcheck["version_bump_detected"] else EXIT_OK)
             live_runner = (lambda req: default_replay_lane_runner(req, model=prov[req.lane].model)) if runner is None else runner
             scorecard, live_stats = calibration_suite.run_seeded_benchmark(lanes=selected, runner=live_runner, cases=cases, repo_label=args.repo_label or calibration_suite.DEFAULT_REPO_LABEL, timeout_seconds=args.timeout, line_tolerance=tol, baseline=base, baseline_fingerprint=base_fp, provenance=prov)
-            exit_code = EXIT_FAILED if (live_stats["attempted"] > 0 and live_stats["succeeded"] == 0) else EXIT_OK
+            failed_live = (live_stats["attempted"] > 0 and live_stats["succeeded"] == 0) or (check_bump and (not scorecard.parity_summary().get("all_passed", False) or bool(scorecard.drift.get("any_drift_detected"))))
+            exit_code = EXIT_FAILED if failed_live else EXIT_OK
         else:
             catalog = calibration_suite.build_suite_catalog(cases)
             return (json.dumps(catalog, indent=2, sort_keys=True) + "\n" if args.json else calibration_suite.render_suite_catalog(catalog, markdown=args.markdown)), EXIT_OK
+        if gate and not evaluate_calibration_gate(scorecard, baseline=base)[0]:
+            exit_code = EXIT_FAILED
+        if save_baseline and exit_code == EXIT_OK:
+            _atomic_write_baseline(save_baseline, scorecard)
     except ReplayError:
         raise
     except ValueError as exc:
@@ -743,7 +887,7 @@ def main(argv: list[str] | None = None, *, runner: preflight.RunnerCallable | No
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     want_json = "--json" in raw_argv
     p = _ReplayArgumentParser(prog="code-mower replay", description="Run read-only local retroactive PR replay or cross-vendor calibration benchmark (--benchmark).")
-    for flag, kw in (("--repo", {"default": "."}), ("--last", {"type": int, "default": DEFAULT_LAST}), ("--ref", {"default": DEFAULT_REF}), ("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--max-diff-bytes", {"type": int, "default": DEFAULT_MAX_DIFF_BYTES}), ("--timeout", {"type": int, "default": preflight.DEFAULT_TIMEOUT_SECONDS}), ("--dry-run", {"action": "store_true"}), ("--json", {"action": "store_true"}), ("--benchmark", {"action": "store_true"}), ("--list", {"action": "store_true"}), ("--live", {"action": "store_true"}), ("--markdown", {"action": "store_true"}), ("--results-file", {"default": None}), ("--cases-file", {"default": None}), ("--baseline", {"default": None}), ("--repo-label", {"default": None}), ("--line-tolerance", {"type": int, "default": None}), ("--model", {"action": "append", "default": []}), ("--harness-version", {"default": None})):
+    for flag, kw in (("--repo", {"default": "."}), ("--last", {"type": int, "default": DEFAULT_LAST}), ("--ref", {"default": DEFAULT_REF}), ("--lanes", {"default": None}), ("--max-diff-bytes", {"type": int, "default": DEFAULT_MAX_DIFF_BYTES}), ("--timeout", {"type": int, "default": preflight.DEFAULT_TIMEOUT_SECONDS}), ("--dry-run", {"action": "store_true"}), ("--json", {"action": "store_true"}), ("--benchmark", {"action": "store_true"}), ("--list", {"action": "store_true"}), ("--live", {"action": "store_true"}), ("--markdown", {"action": "store_true"}), ("--results-file", {"default": None}), ("--cases-file", {"default": None}), ("--baseline", {"default": None}), ("--save-baseline", {"default": None}), ("--gate", {"action": "store_true"}), ("--repo-label", {"default": None}), ("--line-tolerance", {"type": int, "default": None}), ("--model", {"action": "append", "default": []}), ("--harness-version", {"default": None})):
         p.add_argument(flag, **kw)
     try:
         args = p.parse_args(raw_argv)
@@ -752,9 +896,10 @@ def main(argv: list[str] | None = None, *, runner: preflight.RunnerCallable | No
             output, exit_code = _run_benchmark_cli(args, runner=runner)
             print(output, end="")
             return exit_code
-        if any((args.list, args.live, args.markdown, args.results_file, args.cases_file, args.baseline, args.repo_label, args.line_tolerance is not None, args.model, args.harness_version is not None)):
+        if any((args.list, args.live, args.markdown, args.results_file, args.cases_file, args.baseline, args.save_baseline, args.gate, args.repo_label, args.line_tolerance is not None, args.model, args.harness_version is not None)):
             raise ReplayError("INVALID_ARGS", "benchmark-only flags require --benchmark")
-        report = run_replay(args.repo, last=args.last, ref=args.ref, lanes=[x.strip() for x in args.lanes.split(",")], dry_run=args.dry_run, max_diff_bytes=args.max_diff_bytes, timeout_seconds=args.timeout, runner=runner)
+        replay_lanes = list(DEFAULT_LANES) if args.lanes is None else [x.strip() for x in args.lanes.split(",")]
+        report = run_replay(args.repo, last=args.last, ref=args.ref, lanes=replay_lanes, dry_run=args.dry_run, max_diff_bytes=args.max_diff_bytes, timeout_seconds=args.timeout, runner=runner)
     except Exception as exc:
         code, msg = (exc.code, exc.message) if isinstance(exc, ReplayError) else ("INTERNAL_ERROR", "unexpected internal error during replay execution")
         print(json.dumps({"schema": REPLAY_ERROR_SCHEMA, "read_only": True, "error_code": code, "message": msg, "exit_code": EXIT_ERROR}, indent=2, sort_keys=True)) if want_json else print(f"replay error [{code}]: {msg}", file=sys.stderr)
