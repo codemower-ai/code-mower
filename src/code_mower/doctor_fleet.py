@@ -1081,11 +1081,15 @@ def _workflow_pin_conflict(gh_api: GhApiFn, repo: str, base_sha: str, skip_wfs: 
                     cur_u = u.rsplit("@", 1)[1].strip() if "@" in u else ""
                     rr = str(j["with"]["runtime_ref"]).strip() if (isinstance(j.get("with"), Mapping) and j["with"].get("runtime_ref") is not None) else ""
                     if cur_u != target_ref or (rr and rr != target_ref): return f"conflicting workflow pin in {wf_p}"  # noqa: E701
-        env_maps = [e for e in (doc.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for j in jobs.values() if isinstance(j, Mapping) and isinstance(j.get("steps"), list) for s in j["steps"] if isinstance(s, Mapping))) if isinstance(e, Mapping)]
+        steps = [s for j in jobs.values() if isinstance(j, Mapping) and isinstance(j.get("steps"), list) for s in j["steps"] if isinstance(s, Mapping)]
+        env_maps = [e for e in (doc.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for s in steps)) if isinstance(e, Mapping)]
         for em in env_maps:
             if any(isinstance(em.get(k), str) and em[k].strip() for k in (*_STANDALONE_OVR_KEYS, "CODE_MOWER_STANDALONE_PIN_FILE", "CODE_MOWER_STANDALONE_VENV")): return f"standalone override in {wf_p}"  # noqa: E701
             if isinstance(su := em.get("CODE_MOWER_STANDALONE_REPO_URL"), str) and (su_c := su.strip()) and ("${{" in su_c or su_c.rstrip("/").lower() not in _UPSTREAM_URLS): return f"unexpected standalone repo URL in {wf_p}"  # noqa: E701
             if isinstance(sr := em.get("CODE_MOWER_STANDALONE_REF"), str) and (sr_c := sr.strip()) and sr_c != target_ref: return f"conflicting CODE_MOWER_STANDALONE_REF in {wf_p}"  # noqa: E701
+        for st in steps:
+            if isinstance(su := st.get("uses"), str) and su.lower().startswith("codemower-ai/code-mower") and (su.rsplit("@", 1)[1].strip() if "@" in su else "") != target_ref: return f"conflicting workflow pin in {wf_p}"  # noqa: E701
+            if isinstance(run_s := st.get("run"), str) and ("CODE_MOWER_STANDALONE_" in run_s or "codemower-ai/code-mower@" in run_s.lower() or upgrade.WORKFLOW_LITERAL_PIN_RE.search(run_s)): return f"workflow shell pin/override in {wf_p}"  # noqa: E701
     return None
 def _repo_has_embedded_identity_files(gh_api: GhApiFn, repo: str, base_sha: str, *, timeout: float) -> bool:
     wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows?ref={url_parse.quote(base_sha, safe='')}", timeout=timeout)
