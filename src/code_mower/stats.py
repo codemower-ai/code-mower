@@ -24,13 +24,10 @@ DEFAULT_REVERT_WINDOW_DAYS, MAX_REVERT_WINDOW_DAYS = 14, 90
 GQL_PR_PAGE_SIZE, MAX_PR_PAGES, MAX_COMMIT_PAGES, MAX_MARKER_BYTES = 20, 15, 5, 64 * 1024
 PUBLICATION_AUTHORS = audit_findings.PUBLICATION_AUTHORS
 APP_AUDIT_AUTHORS = PUBLICATION_AUTHORS | frozenset({"code-mower[bot]", "code-mower-gate[bot]", "code-mower-cloud-gate[bot]", "code-mower-app[bot]"})
-LANE_TRUSTED_AUTHORS: dict[str, frozenset[str]] = {
-    lane: APP_AUDIT_AUTHORS | frozenset({f"{bot}-audit-bot", f"{bot}-audit-bot[bot]"})
-    for lane, bot in (("claude", "claude"), ("codex", "codex"), ("antigravity_cli", "antigravity"), ("devin_cli", "devin"))
-}
+LANE_TRUSTED_AUTHORS: dict[str, frozenset[str]] = {lane: APP_AUDIT_AUTHORS | frozenset({f"{bot}-audit-bot", f"{bot}-audit-bot[bot]"}) for lane, bot in (("claude", "claude"), ("codex", "codex"), ("antigravity_cli", "antigravity"), ("devin_cli", "devin"))}
 _AUDIT_STATE_RE = re.compile(r"<!--\s*(?P<prefix>[A-Z0-9_]+)_AUDIT_STATE:\s*(?P<state>[a-z0-9-]+)\s*-->")
 _PUB_RUN_DIGEST_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_RUN:\s*run_id=\d+\s+comment_id=(\d+)\s+body_sha256=([0-9a-f]{64})\s*-->")
-_REVERT_COMMIT_RE = re.compile(r"^this reverts commit\s+([0-9a-f]{7,40})\.?$", re.IGNORECASE)
+_REVERT_COMMIT_RE = re.compile(r"^this reverts commit\s+([0-9a-f]{7,40})(?:\.?|,\s*reversing\s+changes\s+made\s+to\s+[0-9a-f]{7,40}\.?)$", re.IGNORECASE)
 _HOTFIX_OR_REVERT_TITLE_RE = re.compile(r"^\s*(?:revert|hotfix)(?=$|[\s:(\[/-])", re.IGNORECASE)
 _PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_])#([1-9][0-9]*)\b")
 _HEX_SHA_REF_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{10,40}(?![0-9a-f])", re.IGNORECASE)
@@ -38,12 +35,10 @@ _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SYNTHETIC_FID_RE = re.compile(r"^F[1-9][0-9]*$")
 _POS_U64_RE = re.compile(r"^[1-9][0-9]{0,19}$")
 _PR_HISTORY_QUERY = (
-    "query($owner:String!,$name:String!,$first:Int!,$after:String){"
-    "repository(owner:$owner,name:$name){databaseId pullRequests(first:$first,after:$after,"
-    "orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor}"
-    "nodes{number title body state createdAt mergedAt updatedAt additions deletions "
-    "mergeCommit{oid} comments(first:50){pageInfo{hasNextPage}"
-    "nodes{fullDatabaseId author{__typename login} body createdAt updatedAt}}}}}}"
+    "query($owner:String!,$name:String!,$first:Int!,$after:String){repository(owner:$owner,name:$name){databaseId "
+    "pullRequests(first:$first,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor}"
+    "nodes{number title body state createdAt mergedAt updatedAt additions deletions mergeCommit{oid} "
+    "comments(first:50){pageInfo{hasNextPage}nodes{fullDatabaseId author{__typename login} body createdAt updatedAt}}}}}}"
 )
 
 
@@ -160,7 +155,9 @@ def _is_reverted_or_hotfixed(pr: Mapping[str, Any], *, pr_number: int, merged_at
     pr_title_lower, merge_sha = str(pr.get("title") or "").strip().lower(), _valid_sha(pr.get("merge_commit_sha"))
 
     def _matches(head_line: str, text: str) -> bool:
-        shas, fence = [], ""
+        if not _HOTFIX_OR_REVERT_TITLE_RE.match(head_line):
+            return False
+        plain_lines, shas, fence = [], [], ""
         for line in text.splitlines():
             s = line.strip()
             if fence:
@@ -168,13 +165,16 @@ def _is_reverted_or_hotfixed(pr: Mapping[str, Any], *, pr_number: int, merged_at
                     fence = ""
             elif len(s) >= 3 and s[0] in {"`", "~"} and s[:3] == s[0] * 3 and (s[0] != "`" or "`" not in s.lstrip("`")):
                 fence = s[0] * (len(s) - len(s.lstrip(s[0])))
-            elif s and not line.startswith(("    ", "\t")) and not s.startswith(">") and (m := _REVERT_COMMIT_RE.fullmatch(s)):
-                shas.append(m.group(1).lower())
+            elif s and not line.startswith(("    ", "\t")) and not s.startswith(">"):
+                plain_lines.append(s)
+                if m := _REVERT_COMMIT_RE.fullmatch(s):
+                    shas.append(m.group(1).lower())
         if merge_sha and shas:
             return any(merge_sha.startswith(tok) for tok in shas)
         if pr_title_lower and head_line.strip().lower().startswith(f'revert "{pr_title_lower}"'):
             return True
-        return bool(_HOTFIX_OR_REVERT_TITLE_RE.match(head_line) and (any(int(m) == pr_number for m in _PR_REF_RE.findall(text)) or (merge_sha and any(merge_sha.startswith(tok.lower()) for tok in _HEX_SHA_REF_RE.findall(text)))))
+        plain = "\n".join(plain_lines)
+        return any(int(m) == pr_number for m in _PR_REF_RE.findall(plain)) or bool(merge_sha and any(merge_sha.startswith(tok.lower()) for tok in _HEX_SHA_REF_RE.findall(plain)))
 
     if any(other_num != pr_number and merged_at <= other_merged <= window_end and _matches(other_title, f"{other_title}\n{other_body}" if other_body else other_title) for other_num, other_merged, other_title, other_body, _ in merged_prs):
         return True

@@ -110,19 +110,19 @@ class StatsRoiComputationTests(unittest.TestCase):
             {"number": 20, "title": "hotfix: fix crash from #11", "created_at": _iso(m_old + timedelta(days=2)), "merged_at": _iso(m_old + timedelta(days=2))},
             {"number": 21, "title": 'Revert "Refactor token parser"', "created_at": _iso(m_old + timedelta(days=3)), "merged_at": _iso(m_old + timedelta(days=3))},
             {"number": 22, "title": f"hotfix(queue): repair {MSHA4[:10]}", "created_at": _iso(m_old + timedelta(days=4)), "merged_at": _iso(m_old + timedelta(days=4))},
-            {"number": 23, "title": "docs: note about #140", "body": f'Please do not Revert "Stable feature"\n> This reverts commit {"5" * 40}.\n```\nThis reverts commit {"5" * 40}.\n```\n~~~text\nThis reverts commit {"5" * 40}.\n~~~\n    This reverts commit {"5" * 40}.', "created_at": _iso(m_old + timedelta(days=2)), "merged_at": _iso(m_old + timedelta(days=2))},
+            {"number": 23, "title": "hotfix: unrelated #140", "body": f'Please do not Revert "Stable feature"\n> #14 This reverts commit {"5" * 40}.\n```\nThis reverts commit {"5" * 40}.\n```\n~~~text\n#14 {"5" * 40}\n~~~\n    This reverts commit {"5" * 40}.', "created_at": _iso(m_old + timedelta(days=2)), "merged_at": _iso(m_old + timedelta(days=2))},
             {"number": 24, "title": "hotfix: abandoned fix for #14", "created_at": _iso(m_old + timedelta(days=2)), "merged_at": None},
         ]
         commits = [
-            {"sha": "e" * 40, "commit": {"message": f"Revert billing\n\nThis reverts commit {MSHA1}.", "committer": {"date": _iso(m_old + timedelta(days=5))}}},
+            {"sha": "e" * 40, "commit": {"message": f"Revert billing\n\nThis reverts commit {MSHA1}, reversing changes made to {'5' * 40}.", "committer": {"date": _iso(m_old + timedelta(days=5))}}},
             {"sha": "a" * 40, "commit": {"message": "hotfix: direct commit patch for #14", "committer": {"date": _iso(m_old + timedelta(days=1))}}},
             {"sha": "f" * 40, "commit": {"message": 'Revert "Stable feature"', "committer": {"date": _iso(m_old + timedelta(days=15))}}},
             {"sha": "9" * 40, "commit": {"message": 'Revert "Too recent PR"', "committer": {"date": _iso(m_recent + timedelta(days=1))}}},
         ]
         res = stats.compute_repo_stats(prs, comments_by_pr={}, default_branch_commits=commits, now=NOW)
         self.assertEqual((res["mature_merged_prs"], res["reverted_or_hotfixed_prs"], res["post_merge_revert_hotfix_rate"]), (9, 5, round(5 / 9, 4)))
-        incidental = stats.compute_repo_stats([prs[4], prs[9]], comments_by_pr={}, now=NOW)
-        self.assertEqual((incidental["mature_merged_prs"], incidental["reverted_or_hotfixed_prs"]), (2, 0))
+        incidental = stats.compute_repo_stats([prs[0], prs[4], prs[9]], comments_by_pr={}, default_branch_commits=[commits[0]], now=NOW)
+        self.assertEqual((incidental["mature_merged_prs"], incidental["reverted_or_hotfixed_prs"]), (3, 1))
         trunc = stats.compute_repo_stats(prs, comments_by_pr={}, default_branch_commits=commits, now=NOW, commits_truncated=True)
         self.assertIsNone(trunc["post_merge_revert_hotfix_rate"])
         self.assertTrue(trunc["commits_truncated"])
