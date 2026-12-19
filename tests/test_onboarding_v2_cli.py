@@ -296,6 +296,40 @@ class OnboardingCliTests(unittest.TestCase):
         self.assertTrue(any(str(ops) in warning and "local-audit-request.yml is absent" in warning for warning in report["warnings"]))
         self.assertTrue(any(str(req_link) in warning and "symlink" in warning for warning in report["warnings"]))
 
+        # Partial local-audit-request.yml (covers codex only, omits claude) must still retain code-mower-pr-ops.yml.
+        req_link.unlink()
+        (full_req,) = self.seed_standard("local-audit-request.yml")
+        full_req_text = full_req.read_text()
+        full_req.write_text(full_req_text.replace('\\"needs-claude-audit\\":\\"claude\\",', ""))
+        partial = self.upgrade("--keep-local-cli-audits", "--apply")
+        self.assertEqual(partial["files_removed"], [])
+        self.assertTrue(ops.exists())
+        self.assertTrue(any(str(ops) in warning and "does not cover all active local_cli lanes" in warning for warning in partial["warnings"]))
+
+        # Restoring full coverage allows code-mower-pr-ops.yml to be removed cleanly.
+        full_req.write_text(full_req_text)
+        complete = self.upgrade("--keep-local-cli-audits", "--apply")
+        self.assertEqual(complete["files_removed"], [str(ops)])
+        self.assertFalse(ops.exists())
+
+    def test_keep_local_cli_audits_exact_gate_filename_warning(self):
+        starter = package.packaged_starter_config_path().read_text()
+        Path("code-mower.yml").write_text(starter + "\ngate:\n  publisher: cloud_app\n")
+        gate_yml, local_audit = self.seed_standard("code-mower-gate.yml", "local-cli-audit.yml")
+        custom_yaml = self.workflows / "code-mower-gate.yaml"
+        custom_yaml.write_text("name: Custom Gate\non: workflow_dispatch\njobs: {g: {runs-on: ubuntu-latest, steps: [{run: date}]}}\n")
+
+        # Deleting code-mower-gate.yml while retaining code-mower-gate.yaml must still warn for gh workflow run code-mower-gate.yml.
+        report = self.upgrade("--keep-local-cli-audits", "--apply")
+        self.assertEqual(report["files_removed"], [str(gate_yml)])
+        self.assertTrue(custom_yaml.exists())
+        self.assertTrue(any(str(local_audit) in w and "code-mower-gate.yml" in w for w in report["warnings"]))
+
+        # Referencing the exact retained filename (code-mower-gate.yaml) must not warn falsely.
+        local_audit.write_text(local_audit.read_text().replace("code-mower-gate.yml", "code-mower-gate.yaml"))
+        after = self.upgrade("--keep-local-cli-audits", "--check", code=0)
+        self.assertFalse(any(str(local_audit) in w and "recompute_gate" in w for w in after["warnings"]))
+
     def test_keep_local_cli_audits_yaml_variant_and_symlink_safety(self):
         starter = package.packaged_starter_config_path().read_text()
         Path("code-mower.yml").write_text(starter + "\ngate:\n  publisher: cloud_app\n")
