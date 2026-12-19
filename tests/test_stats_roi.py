@@ -114,7 +114,7 @@ class StatsRoiComputationTests(unittest.TestCase):
             {"number": 24, "title": "hotfix: abandoned fix for #14", "created_at": _iso(m_old + timedelta(days=2)), "merged_at": None},
         ]
         commits = [
-            {"sha": "e" * 40, "commit": {"message": f"Revert billing\n\nThis reverts commit {MSHA1}, reversing changes made to {'5' * 40}.", "committer": {"date": _iso(m_old + timedelta(days=5))}}},
+            {"sha": "e" * 40, "commit": {"message": f"Roll back billing\n\nThis reverts commit {MSHA1},\nreversing changes made to {'5' * 40}.", "committer": {"date": _iso(m_old + timedelta(days=5))}}},
             {"sha": "a" * 40, "commit": {"message": "hotfix: direct commit patch for #14", "committer": {"date": _iso(m_old + timedelta(days=1))}}},
             {"sha": "f" * 40, "commit": {"message": 'Revert "Stable feature"', "committer": {"date": _iso(m_old + timedelta(days=15))}}},
             {"sha": "9" * 40, "commit": {"message": 'Revert "Too recent PR"', "committer": {"date": _iso(m_recent + timedelta(days=1))}}},

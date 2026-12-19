@@ -27,7 +27,7 @@ APP_AUDIT_AUTHORS = PUBLICATION_AUTHORS | frozenset({"code-mower[bot]", "code-mo
 LANE_TRUSTED_AUTHORS: dict[str, frozenset[str]] = {lane: APP_AUDIT_AUTHORS | frozenset({f"{bot}-audit-bot", f"{bot}-audit-bot[bot]"}) for lane, bot in (("claude", "claude"), ("codex", "codex"), ("antigravity_cli", "antigravity"), ("devin_cli", "devin"))}
 _AUDIT_STATE_RE = re.compile(r"<!--\s*(?P<prefix>[A-Z0-9_]+)_AUDIT_STATE:\s*(?P<state>[a-z0-9-]+)\s*-->")
 _PUB_RUN_DIGEST_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_RUN:\s*run_id=\d+\s+comment_id=(\d+)\s+body_sha256=([0-9a-f]{64})\s*-->")
-_REVERT_COMMIT_RE = re.compile(r"^this reverts commit\s+([0-9a-f]{7,40})(?:\.?|,\s*reversing\s+changes\s+made\s+to\s+[0-9a-f]{7,40}\.?)$", re.IGNORECASE)
+_REVERT_COMMIT_RE = re.compile(r"^this reverts commit\s+([0-9a-f]{7,40})(?:\.?|,.*)$", re.IGNORECASE)
 _HOTFIX_OR_REVERT_TITLE_RE = re.compile(r"^\s*(?:revert|hotfix)(?=$|[\s:(\[/-])", re.IGNORECASE)
 _PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_])#([1-9][0-9]*)\b")
 _HEX_SHA_REF_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{10,40}(?![0-9a-f])", re.IGNORECASE)
@@ -155,8 +155,6 @@ def _is_reverted_or_hotfixed(pr: Mapping[str, Any], *, pr_number: int, merged_at
     pr_title_lower, merge_sha = str(pr.get("title") or "").strip().lower(), _valid_sha(pr.get("merge_commit_sha"))
 
     def _matches(head_line: str, text: str) -> bool:
-        if not _HOTFIX_OR_REVERT_TITLE_RE.match(head_line):
-            return False
         plain_lines, shas, fence = [], [], ""
         for line in text.splitlines():
             s = line.strip()
@@ -166,19 +164,20 @@ def _is_reverted_or_hotfixed(pr: Mapping[str, Any], *, pr_number: int, merged_at
             elif len(s) >= 3 and s[0] in {"`", "~"} and s[:3] == s[0] * 3 and (s[0] != "`" or "`" not in s.lstrip("`")):
                 fence = s[0] * (len(s) - len(s.lstrip(s[0])))
             elif s and not line.startswith(("    ", "\t")) and not s.startswith(">"):
-                plain_lines.append(s)
                 if m := _REVERT_COMMIT_RE.fullmatch(s):
                     shas.append(m.group(1).lower())
-        if merge_sha and shas:
-            return any(merge_sha.startswith(tok) for tok in shas)
+                else:
+                    plain_lines.append(s)
+        if shas:
+            return bool(merge_sha and any(merge_sha.startswith(tok) for tok in shas))
+        if not _HOTFIX_OR_REVERT_TITLE_RE.match(head_line):
+            return False
         if pr_title_lower and head_line.strip().lower().startswith(f'revert "{pr_title_lower}"'):
             return True
         plain = "\n".join(plain_lines)
         return any(int(m) == pr_number for m in _PR_REF_RE.findall(plain)) or bool(merge_sha and any(merge_sha.startswith(tok.lower()) for tok in _HEX_SHA_REF_RE.findall(plain)))
 
-    if any(other_num != pr_number and merged_at <= other_merged <= window_end and _matches(other_title, f"{other_title}\n{other_body}" if other_body else other_title) for other_num, other_merged, other_title, other_body, _ in merged_prs):
-        return True
-    return any(not (merge_sha and c_sha == merge_sha) and merged_at <= c_ts <= window_end and _matches(c_msg.splitlines()[0] if c_msg else "", c_msg) for c_sha, c_ts, c_msg in commits)
+    return any(other_num != pr_number and merged_at <= other_merged <= window_end and _matches(other_title, f"{other_title}\n{other_body}" if other_body else other_title) for other_num, other_merged, other_title, other_body, _ in merged_prs) or any(not (merge_sha and c_sha == merge_sha) and merged_at <= c_ts <= window_end and _matches(c_msg.splitlines()[0] if c_msg else "", c_msg) for c_sha, c_ts, c_msg in commits)
 
 
 def compute_repo_stats(
