@@ -130,7 +130,7 @@ def _valid_entry(data: Any) -> bool:
     return isinstance(data, dict) and isinstance(st_val, str) and st_val in VALID_STATUSES and isinstance(data.get("fingerprint"), str) and bool(data["fingerprint"]) and (data.get("last_notified_at") is None or _parse_utc(data.get("last_notified_at")) is not None) and (data.get("checked_at") is None or _parse_utc(data.get("checked_at")) is not None) and _is_str_list(data.get("failing_checks")) and _is_str_list(data.get("warning_checks")) and _valid_scope(data.get("scope"))
 def _scope_covers(cur: Mapping[str, Any], prev: Any) -> bool:
     if not isinstance(prev, Mapping): return False  # noqa: E701
-    return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and (not prev.get("runners_host") or cur.get("runners_host") == prev.get("runners_host")) and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url"))
+    return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and str(cur.get("runners_host") or "") == str(prev.get("runners_host") or "") and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url"))
 def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None) -> bool:
     if cid in {"smoke.runner", "smoke.venv"}: return bool(cur["skip_smoke"])  # noqa: E701
     if cid.startswith("smoke."): return bool(cur["skip_smoke"]) or cid[6:] not in set(cur["smoke_providers"])  # noqa: E701
@@ -140,20 +140,16 @@ def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | N
 def _merge_scope(cur: Mapping[str, Any], prev: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(prev, Mapping): return dict(cur)  # noqa: E701
     return {**cur, "offline": bool(cur["offline"] and prev.get("offline")), "skip_smoke": bool(cur["skip_smoke"] and prev.get("skip_smoke")), "smoke_providers": sorted(set(cur["smoke_providers"]) | set(prev.get("smoke_providers") or ()))}
-def _encode_bounded_state(state: Mapping[str, Any]) -> str:
+def _encode_bounded_state(state: Mapping[str, Any], *, keep_key: str | None = None) -> str:
     payload = json.loads(json.dumps(dict(state)))
-    if isinstance(tmap := payload.get("targets"), dict) and len(tmap) > MAX_TARGET_SLOTS:
-        keep = sorted(tmap, key=lambda k: str(tmap[k].get("checked_at") or ""), reverse=True)[:MAX_TARGET_SLOTS]
-        payload["targets"] = {k: tmap[k] for k in keep}
-    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    if len(encoded.encode("utf-8")) > MAX_STATE_BYTES:
-        for cap in (100, 0):
-            for entry in [payload, *(payload.get("targets").values() if isinstance(payload.get("targets"), dict) else ())]:
-                for key in ("failing_checks", "warning_checks"):
-                    if isinstance(entry.get(key), list): entry[key] = entry[key][:cap]  # noqa: E701
-            encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-            if len(encoded.encode("utf-8")) <= MAX_STATE_BYTES: break  # noqa: E701
-        if len(encoded.encode("utf-8")) > MAX_STATE_BYTES: raise ValueError("heartbeat state exceeds 64KB limit")  # noqa: E701
+    if isinstance(tmap := payload.get("targets"), dict):
+        ok_keys = sorted((k for k, v in tmap.items() if k != keep_key and v.get("status") == STATUS_OK), key=lambda k: str(tmap[k].get("checked_at") or ""))
+        while len(tmap) > MAX_TARGET_SLOTS and ok_keys: tmap.pop(ok_keys.pop(0), None)  # noqa: E701
+        encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        while len(encoded.encode("utf-8")) > MAX_STATE_BYTES and ok_keys: tmap.pop(ok_keys.pop(0), None); encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"  # noqa: E701, E702
+    else:
+        encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > MAX_STATE_BYTES: raise ValueError("heartbeat state exceeds 64KB limit")  # noqa: E701
     return encoded
 
 def load_heartbeat_state(path: Path) -> dict[str, Any] | None:
@@ -177,9 +173,9 @@ def load_heartbeat_state(path: Path) -> dict[str, Any] | None:
         raise ValueError("invalid heartbeat state schema")
     return data
 
-def save_heartbeat_state(path: Path, state: Mapping[str, Any]) -> None:
+def save_heartbeat_state(path: Path, state: Mapping[str, Any], *, keep_key: str | None = None) -> None:
     _check_parent_and_target(path, "write")
-    encoded = _encode_bounded_state(state)
+    encoded = _encode_bounded_state(state, keep_key=keep_key)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     pst = os.lstat(path.parent)
     if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode): raise ValueError("refusing to write heartbeat state: parent path is a symlink")  # noqa: E701
@@ -303,10 +299,12 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
             smoke_report = runners_smoke_fn(host=smoke_host, providers=valid_providers, timeout=smoke_timeout) if runners_smoke_fn is not None else runners.run_runners_smoke(host=smoke_host, providers=valid_providers, timeout=smoke_timeout, env=eff_env, home=home)
         except runners.RunnerError: smoke_report = {"ok": False, "status": "error", "checks": []}  # noqa: E701
     raw_repos = doctor_report.repos if isinstance(doctor_report, doctor_fleet.FleetReport) else (doctor_report.get("repos") if isinstance(doctor_report, Mapping) else ())
-    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": eff_runners or "", "cloud_gate_url": eff_gate, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "smoke_providers": sorted(valid_providers or ())}
+    obs_provs = sorted({_sanitize_id(str(it.get("provider") or "").lower()) for it in (smoke_report.get("checks") or ()) if isinstance(it, Mapping) and str(it.get("provider") or "").strip()}) if (smoke_report is not None and isinstance(smoke_report.get("checks"), Sequence) and not isinstance(smoke_report.get("checks"), (str, bytes))) else []
+    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": eff_runners or "", "cloud_gate_url": eff_gate, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "smoke_providers": obs_provs}
     res_key = hashlib.sha256(json.dumps([cur_scope["repos"], cur_scope["runners_host"], cur_scope["cloud_gate_url"]], separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
     target_str, read_only = (f"{issue_target[0]}#{issue_target[1]}" if issue_target is not None else None), bool(dry_run or (issue_target is not None and not apply))
-    target_prefix = f"issue:{target_str}" if target_str is not None else "local"
+    gh_host = runners.validate_host(str(eff_env.get("GH_HOST") or "github.com").strip() or "github.com").lower() if issue_target is not None else ""
+    target_prefix = f"issue:{gh_host}/{target_str}" if target_str is not None else "local"
     slot_key = f"{target_prefix}::{res_key}"
     with (nullcontext() if read_only else _state_lock(resolved_state, timeout=timeout)):
         root_state = load_heartbeat_state(resolved_state)
@@ -341,12 +339,12 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
             new_targets = {k: v for k, v in targets_map.items() if not (status == STATUS_OK and k in covered_keys)}
             new_targets[slot_key] = entry
             next_state_obj = {"schema_version": SCHEMA_VERSION, **entry, "targets": new_targets}
-            _encode_bounded_state(next_state_obj)
+            _encode_bounded_state(next_state_obj, keep_key=slot_key)
         if issue_target is not None and should_notify and apply and not dry_run and not offline:
             err = (_default_post_github_issue_comment if notify_issue_fn is None else notify_issue_fn)(issue_target[0], issue_target[1], render_heartbeat_markdown(payload), timeout=timeout, env=eff_env)
             notification["sent"], notification["error"] = err is None, err
         if will_persist and notification["error"] is None and next_state_obj is not None:
-            save_heartbeat_state(resolved_state, next_state_obj)
+            save_heartbeat_state(resolved_state, next_state_obj, keep_key=slot_key)
             payload["state_updated"] = True
         return payload
 

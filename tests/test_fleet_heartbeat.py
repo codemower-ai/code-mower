@@ -88,8 +88,9 @@ class FleetHeartbeatTests(unittest.TestCase):
             other_deg = fleet_heartbeat.run_fleet_heartbeat(state_file=state, github_issue="owner/repo#99", apply=True, fleet_doctor_fn=bad_doc, runners_smoke_fn=ok_smoke, notify_issue_fn=ok_post, now_fn=lambda: T0 + timedelta(hours=1), env={})
             self.assertEqual((chk["transition"], other_deg["transition"], other_deg["notification"]["sent"], len(posted)), ("recovered", "degraded", True, 2))
             rec42 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, github_issue="owner/repo#42", apply=True, fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, notify_issue_fn=ok_post, now_fn=lambda: T0 + timedelta(hours=2), env={})
+            ghe42 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, github_issue="owner/repo#42", apply=True, fleet_doctor_fn=bad_doc, runners_smoke_fn=ok_smoke, notify_issue_fn=ok_post, now_fn=lambda: T0 + timedelta(hours=2), env={"GH_HOST": "ghe.example.com"})
             rec99 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, github_issue="owner/repo#99", apply=True, fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, notify_issue_fn=ok_post, now_fn=lambda: T0 + timedelta(hours=2), env={})
-            self.assertEqual((rec42["transition"], rec42["notification"]["sent"], rec99["transition"], rec99["notification"]["sent"], len(posted)), ("recovered", True, "recovered", True, 4))
+            self.assertEqual((rec42["transition"], ghe42["transition"], rec99["transition"], len(posted)), ("recovered", "degraded", "recovered", 5))
 
     def test_offline_skip_smoke_no_false_recovery_and_secret_hygiene(self) -> None:
         secret_a, secret_b = "ghp_" + "SecretTokenValue9876543210", "sk-ant-" + "VerySecretProviderKey12345"
@@ -108,12 +109,14 @@ class FleetHeartbeatTests(unittest.TestCase):
             inc1 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=ok_doc, now_fn=lambda: T0 + timedelta(hours=1), env={})
             inc_p = fleet_heartbeat.run_fleet_heartbeat(state_file=state, providers="codex", fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("codex", True, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env={})
             other_ok = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok"), repos=("owner/other",)), runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), ("codex", True, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env={})
-            self.assertEqual((inc1["transition"], inc_p["transition"], other_ok["transition"], other_ok["should_notify"]), ("incomplete", "incomplete", "initial_ok", False))
+            rem_ok = fleet_heartbeat.run_fleet_heartbeat(state_file=state, runners_host="remote.example", fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), ("codex", True, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env={})
+            self.assertEqual((inc1["transition"], inc_p["transition"], other_ok["transition"], rem_ok["transition"]), ("incomplete", "incomplete", "initial_ok", "initial_ok"))
             part_doc = lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "down"))  # noqa: E731
             new_fail = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=part_doc, now_fn=lambda: T0 + timedelta(hours=1), env={})
             dup_fail = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=part_doc, now_fn=lambda: T0 + timedelta(hours=2), env={})
             still_inc = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=ok_doc, now_fn=lambda: T0 + timedelta(hours=3), env={})
-            self.assertEqual((new_fail["transition"], new_fail["failing_checks"], dup_fail["transition"], dup_fail["should_notify"], still_inc["transition"]), ("changed", ["fleet.runners", "smoke.claude"], "steady_unhealthy", False, "incomplete"))
+            run_err = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: (_ for _ in ()).throw(runners.RunnerError("ssh timeout")), now_fn=lambda: T0 + timedelta(hours=3), env={})
+            self.assertEqual((new_fail["transition"], new_fail["failing_checks"], dup_fail["transition"], still_inc["transition"], run_err["failing_checks"]), ("changed", ["fleet.runners", "smoke.claude"], "steady_unhealthy", "incomplete", ["smoke.claude", "smoke.runner"]))
             broader_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok"), repos=("owner/repo", "owner/other")), runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), ("codex", True, "ok")), now_fn=lambda: T0 + timedelta(hours=4), env={})
             self.assertEqual((broader_rec["transition"], broader_rec["should_notify"], broader_rec["state_updated"]), ("recovered", True, True))
             off_state, smoke_called = Path(tmp) / "off.json", []
@@ -148,10 +151,13 @@ class FleetHeartbeatTests(unittest.TestCase):
                 (p := root / name).write_text(content, encoding="utf-8")
                 with self.assertRaises(ValueError):
                     fleet_heartbeat.load_heartbeat_state(p)
-            # Oversized check list is bounded so saved state is always readable on next run.
-            huge_state = root / "huge.json"
-            fleet_heartbeat.save_heartbeat_state(huge_state, {**sample, "status": "fail", "fingerprint": "sha256:abc", "failing_checks": [f"fleet.repo.owner/r{i}.pin" + "x" * 100 for i in range(900)]})
-            self.assertEqual(fleet_heartbeat.load_heartbeat_state(huge_state)["fingerprint"], "sha256:abc")
+            # Oversized unhealthy state fails closed (never truncates checks); old ok slots are evicted instead.
+            with self.assertRaises(ValueError):
+                fleet_heartbeat.save_heartbeat_state(root / "huge.json", {**sample, "status": "fail", "fingerprint": "sha256:abc", "failing_checks": [f"fleet.repo.owner/r{i}.pin" + "x" * 100 for i in range(900)]})
+            many_ok = {f"local::ok{i}": {"status": "ok", "fingerprint": "ok", "checked_at": f"2026-04-{i+1:02d}T09:00:00Z"} for i in range(20)}
+            many_ok["local::bad"] = {"status": "fail", "fingerprint": "sha256:x", "failing_checks": ["smoke.claude"], "checked_at": "2026-01-01T00:00:00Z"}
+            fleet_heartbeat.save_heartbeat_state(pruned := root / "pruned.json", {**sample, "targets": many_ok}, keep_key="local::bad")
+            self.assertIn("local::bad", fleet_heartbeat.load_heartbeat_state(pruned)["targets"])
 
     def test_launchd_plist_gh_comment_and_cli_routing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
