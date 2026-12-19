@@ -69,6 +69,7 @@ Trailer protocol (mirrors Devin/local LLM):
 from __future__ import annotations
 
 from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit, delta_prompt as code_mower_delta_prompt, policy_profiles as code_mower_policy_profiles
+from code_mower.audit_retry import run_with_infra_retry
 from code_mower.context_contract import ContextError
 from code_mower.review_authority import AuthorityRequest as ReviewAuthorityRequest
 
@@ -1673,17 +1674,17 @@ def run_codex_review(
         }
         if prompt:
             run_kwargs["input"] = prompt
-        result = run_subprocess_with_progress(
-            command,
-            **run_kwargs,
+        def _run_review_once() -> subprocess.CompletedProcess[str]:
+            review_path.unlink(missing_ok=True)
+            completed = run_subprocess_with_progress(command, **run_kwargs)
+            if completed.returncode != 0:
+                raise subprocess.CalledProcessError(completed.returncode, command, output=completed.stdout, stderr=completed.stderr)
+            return completed
+
+        result, _ = run_with_infra_retry(
+            _run_review_once,
+            on_retry=lambda attempt, reason: print(f"  transient Codex CLI infra failure ({reason}); retrying (attempt {attempt + 1})", file=sys.stderr, flush=True),
         )
-        if result.returncode != 0:
-            raise subprocess.CalledProcessError(
-                result.returncode,
-                command,
-                output=result.stdout,
-                stderr=result.stderr,
-            )
         diagnostics = result.stderr
         if context_omission_notice:
             prefix = diagnostics.rstrip()

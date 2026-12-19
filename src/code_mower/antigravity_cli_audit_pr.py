@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import json
 import math
 import os
@@ -25,13 +26,17 @@ if __package__ in {None, ""}:
     if module_dir.name == "code_mower":  # pragma: no cover - extracted direct CLI.
         from code_mower import gemini_cli_audit_pr
         from code_mower import prompts as code_mower_prompts
+        from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
     else:
+        from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
         from tools import gemini_cli_audit_pr, code_mower_prompts
 elif __package__ == "tools":
+    from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
     from tools import gemini_cli_audit_pr, code_mower_prompts
 else:  # pragma: no cover - exercised after package extraction.
     from . import gemini_cli_audit_pr
     from . import prompts as code_mower_prompts
+    from .audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
 
 
 DEFAULT_ANTIGRAVITY_COMMAND = "agy"
@@ -808,10 +813,44 @@ def verify_antigravity_cli_contract(
     )
 
 
-def _finalize_antigravity_payload(payload: dict[str, Any], *, effort: str | None, delta_enabled: bool, delta_text: str, delta_source: str, output_dir: Path | None) -> dict[str, Any]:
+def _extract_antigravity_error_envelope(*streams: str) -> tuple[str, int | None]:
+    payloads: list[Mapping[str, Any]] = []
+    for loaded in iter_json_objects(*streams):
+        if bool(loaded.get("is_error")) or str(loaded.get("status") or "").strip().upper() != "SUCCESS":
+            payloads.append(loaded)
+            if isinstance(nested := loaded.get("error"), Mapping):
+                payloads.append(nested)
+    if not payloads:
+        return "", None
+    codes = [int(s) for p in payloads for k in ("http_status", "status_code", "code", "status") if (v := p.get(k)) is not None and not isinstance(v, bool) and (s := str(v).strip()).isascii() and s.isdigit() and 100 <= int(s) <= 599]
+    http_status = next((c for c in codes if not is_transient_infra_failure(http_status=c)[0]), codes[0] if codes else None)
+    parts = [p[k].strip() for p in payloads for k in ("code", "status") if isinstance(p.get(k), str) and p[k].strip() and not p[k].strip().isdigit()]
+    parts.extend(str(p[k]) for p in payloads for k in ("type", "error", "message", "detail", "result", "subtype", "terminal_reason") if p.get(k) is not None and not isinstance(p.get(k), Mapping))
+    return "\n".join(parts), http_status
+
+
+def _is_retryable_antigravity_payload(payload: Mapping[str, Any]) -> tuple[bool, str]:
+    verdict_obj = payload.get("verdict")
+    verdict_val = str(verdict_obj.get("verdict") or "").strip().lower() if isinstance(verdict_obj, Mapping) else ""
+    raw_rc = payload.get("returncode")
+    returncode = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
+    if returncode == 0 and verdict_val in ("pass", "blocked"):
+        return False, "terminal_verdict"
+    summary, http_status = "", None
+    if payload.get("parsed_response") is None:
+        response_text, stderr_text = str(payload.get("response_text") or ""), str(payload.get("stderr") or "")
+        summary, http_status = _extract_antigravity_error_envelope(response_text, stderr_text)
+        if not summary and http_status is None and returncode not in (None, 0):
+            summary = response_text
+    return is_transient_infra_failure(returncode=returncode, stderr=str(payload.get("stderr") or ""), summary=summary, http_status=http_status)
+
+
+def _finalize_antigravity_payload(payload: dict[str, Any], *, effort: str | None, delta_enabled: bool, delta_text: str, delta_source: str, output_dir: Path | None, retry_meta: Mapping[str, Any] | None = None) -> dict[str, Any]:
     payload["effort"] = effort
     if isinstance(diag := payload.get("diagnostics"), dict):
         diag.update({"effort": effort, "delta_context_enabled": delta_enabled, "delta_context_included": bool(delta_text), "delta_mode": "advisory" if delta_text else "full", "delta_source": delta_source, "delta_context_bytes": len(delta_text.encode("utf-8"))})
+        if retry_meta is not None:
+            diag.update({"infra_retry_attempts": retry_meta["attempts"], "infra_retry_attempted": retry_meta["infra_retry_attempted"], "infra_retry_reason": retry_meta["infra_retry_reason"]})
     if output_dir is not None and isinstance(payload.get("output_paths"), Mapping) and isinstance(summary_path := payload["output_paths"].get("summary"), str):
         Path(summary_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return payload
@@ -879,12 +918,14 @@ def run_antigravity_cli_audit(
         raise ValueError("Cannot pass source_home when isolate_home=False")
     raw_home = os.environ.get("HOME", "").strip() or os.environ.get("USERPROFILE", "").strip()
     resolved_source_home = source_home if source_home is not None else (Path(raw_home) if raw_home else None)
-    payload = gemini_cli_audit_pr.run_gemini_cli_audit(
+    initial_expected_head_sha = expected_head_sha.strip() or None if isinstance(expected_head_sha, str) else None
+    retry_head_sha = initial_expected_head_sha
+    run_audit_base = partial(
+        gemini_cli_audit_pr.run_gemini_cli_audit,
         repo=repo,
         pr_number=pr_number,
         github_token=github_token,
         command=resolve_antigravity_command(command),
-        expected_head_sha=expected_head_sha,
         prompt_lenses=prompt_lenses,
         prompt_dir=prompt_dir,
         max_diff_bytes=max_diff_bytes,
@@ -917,7 +958,44 @@ def run_antigravity_cli_audit(
         envelope_parser=parse_antigravity_json_envelope,
         session_settings=ANTIGRAVITY_SESSION_SETTINGS_OBJECT,
     )
-    return _finalize_antigravity_payload(payload, effort=resolved_effort, delta_enabled=delta_enabled, delta_text=resolved_delta_text, delta_source=delta_source, output_dir=output_dir)
+    attempt_index = 0
+
+    def _run_audit_once() -> dict[str, Any]:
+        nonlocal attempt_index, retry_head_sha
+        attempt_index += 1
+        if attempt_index == 1 and retry_head_sha is None:
+            if repo_path is None or (not allow_historical_head and not historical_calibration):
+                pr_meta = gemini_cli_audit_pr.fetch_pull_request(repo, pr_number, token=github_token)
+                head_obj = pr_meta.get("head") if isinstance(pr_meta, Mapping) else None
+                retry_head_sha = str(head_obj.get("sha") or "").strip() or None if isinstance(head_obj, Mapping) else None
+            else:
+                try:
+                    retry_head_sha = gemini_cli_audit_pr._local_head_sha(repo_path.expanduser().resolve()).strip() or None
+                except (OSError, subprocess.SubprocessError):
+                    retry_head_sha = None
+        attempt_expected = retry_head_sha if (repo_path is None or attempt_index > 1) else initial_expected_head_sha
+        result = run_audit_base(expected_head_sha=attempt_expected)
+        if isinstance(result, Mapping) and (observed := str(result.get("head_sha") or "").strip()):
+            retry_head_sha = observed
+        return result
+
+    def _is_retryable_antigravity_exc(exc: BaseException) -> tuple[bool, str]:
+        if not isinstance(exc, subprocess.TimeoutExpired) or retry_head_sha is None:
+            return False, ("non_retryable_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "non_timeout_exception")
+        raw_out = exc.stdout if exc.stdout is not None else exc.output
+        out_text = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else str(raw_out or "")
+        err_text = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
+        summary, http_status = _extract_antigravity_error_envelope(out_text, err_text)
+        summary = "\n".join(p for p in (summary, out_text) if p)
+        return is_transient_infra_failure(exc=exc, stderr=err_text, summary=summary, http_status=http_status)
+
+    payload, retry_meta = run_with_infra_retry(
+        _run_audit_once,
+        is_retryable_result=_is_retryable_antigravity_payload,
+        is_retryable_exception=_is_retryable_antigravity_exc,
+        on_retry=lambda attempt, reason: print(f"  transient Antigravity CLI infra failure ({reason}); retrying (attempt {attempt + 1})", file=sys.stderr, flush=True),
+    )
+    return _finalize_antigravity_payload(payload, effort=resolved_effort, delta_enabled=delta_enabled, delta_text=resolved_delta_text, delta_source=delta_source, output_dir=output_dir, retry_meta=retry_meta)
 
 
 def render_text(payload: dict[str, object]) -> str:

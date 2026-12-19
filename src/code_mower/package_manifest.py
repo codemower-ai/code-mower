@@ -522,6 +522,7 @@ PACKAGE_FILES = (
     ("tools/audit_labeler_lib.py", "src/code_mower/audit_labeler_lib.py", "core"),
     ("src/code_mower/audit_limits.py", "src/code_mower/audit_limits.py", "core"),
     ("src/code_mower/audit_progress.py", "src/code_mower/audit_progress.py", "core"),
+    ("src/code_mower/audit_retry.py", "src/code_mower/audit_retry.py", "core"),
     (
         "src/code_mower/provider_runners/__init__.py",
         "src/code_mower/provider_runners/__init__.py",

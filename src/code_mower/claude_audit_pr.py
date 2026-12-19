@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit, delta_prompt as code_mower_delta_prompt, policy_profiles as code_mower_policy_profiles
+from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
 from code_mower.review_authority import AuthorityRequest as ReviewAuthorityRequest
 
 if __package__ in {None, "", "tools"}:
@@ -1482,6 +1483,38 @@ def run_claude_audit(
             "--max-budget-usd", max_budget_usd,
             "--json-schema", json.dumps(CLAUDE_VERDICT_SCHEMA, separators=(",", ":")),
         ]
+    effective_roots = tuple(dict.fromkeys((*worktree_roots, *config.worktree_roots, *((str(worktree_path),) if worktree_path is not None else ()))))
+    (parsed, stdout, stderr, _, _), _ = run_with_infra_retry(
+        lambda: _run_claude_audit_once(config, command, prompt, effective_roots=effective_roots, worktree_path=worktree_path),
+        is_retryable_result=_is_retryable_claude_outcome,
+        on_retry=lambda attempt, reason: print(f"  transient Claude CLI infra failure ({reason}); retrying (attempt {attempt + 1})", file=sys.stderr, flush=True),
+    )
+    return parsed, stdout, stderr
+
+
+def _is_retryable_claude_outcome(outcome: Tuple[ClaudeVerdict, str, str, Optional[int], Optional[BaseException]]) -> Tuple[bool, str]:
+    verdict, stdout, stderr, returncode, exc = outcome
+    if verdict.verdict != "UNKNOWN":
+        return False, "terminal_verdict"
+    payloads = [q for p in iter_json_objects(stdout, stderr) for q in ((p, p["error"]) if isinstance(p.get("error"), dict) else (p,))]
+    if _claude_cli_budget_exhausted(stdout, stderr) or any(tok in str(p.get(f) or "").lower() for p in payloads for f in ("type", "result", "terminal_reason", "subtype", "error", "message") for tok in ("budget_exhausted", "error_max_budget_usd")):
+        return False, "budget_exhausted"
+    codes = [int(s) for p in payloads for k in ("api_error_status", "http_status", "status_code") if (v := p.get(k)) is not None and not isinstance(v, bool) and (s := str(v).strip()).isascii() and s.isdigit() and 100 <= int(s) <= 599]
+    status_code = next((c for c in codes if not is_transient_infra_failure(http_status=c)[0]), codes[0] if codes else None)
+    summary = "\n".join(str(p[k]) for p in payloads for k in ("type", "result", "terminal_reason", "subtype", "error", "message") if p.get(k) is not None and not isinstance(p.get(k), dict))
+    if exc is not None and stdout:
+        summary = f"{summary}\n{stdout}" if summary else stdout
+    return is_transient_infra_failure(exc=exc, returncode=returncode, stderr=stderr, summary=summary, http_status=status_code)
+
+
+def _run_claude_audit_once(
+    config: ClaudeAuditConfig,
+    command: List[str],
+    prompt: str,
+    *,
+    effective_roots: Tuple[str, ...],
+    worktree_path: Optional[Path] = None,
+) -> Tuple[ClaudeVerdict, str, str, Optional[int], Optional[BaseException]]:
     tmp_dir = Path(tempfile.mkdtemp(prefix="claude-audit-")) if worktree_path is None else None
     ephemeral_home_root = Path(tempfile.mkdtemp(prefix="claude-audit-home-"))
     run_cwd = str(worktree_path if worktree_path is not None else tmp_dir)
@@ -1505,6 +1538,8 @@ def run_claude_audit(
                 _unknown_structured_verdict(f"Claude CLI timed out after {config.timeout}s"),
                 _timeout_output(exc.stdout),
                 _timeout_output(exc.stderr),
+                None,
+                exc,
             )
     finally:
         if tmp_dir is not None:
@@ -1516,8 +1551,9 @@ def run_claude_audit(
             _unknown_structured_verdict(f"Claude CLI exited {result.returncode}"),
             result.stdout,
             result.stderr,
+            result.returncode,
+            None,
         )
-    effective_roots = tuple(dict.fromkeys((*worktree_roots, *config.worktree_roots, *((str(worktree_path),) if worktree_path is not None else ()))))
     return (
         _extract_structured_output(
             result.stdout,
@@ -1527,6 +1563,8 @@ def run_claude_audit(
         ),
         result.stdout,
         result.stderr,
+        0,
+        None,
     )
 
 
