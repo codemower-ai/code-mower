@@ -319,6 +319,20 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
                 "name: Code Mower\njobs:\n  gate:\n"
                 "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14\n"
             ),
+            ".github/workflows/js-explicit-gate.yml": (
+                "name: JS Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/github-script@v7\n"
+                "        with:\n"
+                "          script: |\n"
+                "            await github.rest.repos.createCommitStatus({ context: 'code-mower/gate', state: 'success' })\n"
+            ),
+            ".github/workflows/js-explicit-object-post.yml": (
+                "name: JS Object Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/github-script@v7\n"
+                "        with:\n"
+                "          script: |\n"
+                "            await github.request({ method: 'POST', url: '/repos/{owner}/{repo}/statuses/{sha}', context: 'code-mower/gate' })\n"
+            ),
         }
         for rel, body in gate_bodies.items():
             with TemporaryDirectory() as tmp:
@@ -354,18 +368,19 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
                 "            await github.rest.repos.createCommitStatus({ context: process.env.GATE_CTX, state: 'success' })\n"
             ),
             ".github/workflows/js-post-gate.yml": (
-                "name: JS Object Request\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "name: JS Unrelated Status\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - uses: actions/github-script@v7\n"
                 "        with:\n"
                 "          script: |\n"
-                "            await github.request({ method: 'POST', url: '/repos/{owner}/{repo}/statuses/{sha}', context: 'code-mower/gate' })\n"
+                "            const gate = statuses.find(s => s.context === 'code-mower/gate');\n"
+                "            await github.rest.repos.createCommitStatus({ context: 'ci/lint', state: 'success' })\n"
             ),
             ".github/workflows/js-read-statuses.yml": (
-                "name: JS Read Statuses\njobs:\n  inspect:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "name: JS Object Dynamic\njobs:\n  inspect:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - uses: actions/github-script@v7\n"
                 "        with:\n"
                 "          script: |\n"
-                "            await github.request('GET /repos/{owner}/{repo}/statuses/{sha}')\n"
+                "            await github.request({ method: 'POST', url: '/repos/{owner}/{repo}/statuses/{sha}', context: target })\n"
             ),
         }
         for rel, body in unverified_bodies.items():
