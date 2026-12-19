@@ -39,6 +39,7 @@ class AgentRulesTests(unittest.TestCase):
         self.assertEqual(first, agent_rules.render_agent_rules_markdown())
         for expected in (
             "CODE_MOWER_BUILDER:<vendor>", "code-mower preflight --builder <vendor>", "<= 600",
+            "`antigravity`, `claude`, `codex`, `cursor`, `devin`",
             "Do not hand-roll complex parsers", "focused local tests", "docs/upgrade-existing-repo.md", "setup-drift", "Never self-audit", "`team`",
         ):
             self.assertIn(expected, first)
