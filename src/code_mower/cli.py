@@ -581,6 +581,7 @@ def _init_main(argv: list[str]) -> int:
         or _has_flag(argv, "--packaged-starter")
         or _has_flag(argv, "--v2")
         or _has_flag(argv, "--zero-workflow")
+        or _has_flag(argv, "--thin")
         or _has_option(argv, "--preset")
         or _has_positional_config(argv, options_with_values)
     ):

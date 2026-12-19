@@ -73,23 +73,30 @@ class OnboardingCliTests(unittest.TestCase):
         self.assertTrue(self.policy.is_symlink())
         self.assertEqual(self.outside.read_text(), "untouched")
 
-    def test_preset_alone_writes_thin_caller(self):
+    def test_preset_defaults_to_zero_workflow_and_thin_opt_in_writes_caller(self):
         result = self.invoke("init", "--preset", "solo", "--apply")
-        self.assertEqual(result["workflow_mode"], "thin")
+        self.assertEqual(result["workflow_mode"], "zero_workflow")
+        self.assertEqual(result["written_files"], [str(self.policy)])
         self.assertEqual(policy_spec.load_policy_spec(self.policy).preset, "solo")
         caller = self.workflows / "code-mower.yml"
+        self.assertFalse(caller.exists())
+        self.policy.unlink()
+        thin = self.invoke("init", "--preset", "solo", "--thin", "--apply")
+        self.assertEqual(thin["workflow_mode"], "thin")
+        self.assertEqual(policy_spec.load_policy_spec(self.policy).preset, "solo")
         original = caller.read_text()
         self.policy.unlink()
-        self.assertIn(str(caller), self.invoke("init", "--preset", "team", "--apply", code=1))
+        self.assertIn(str(caller), self.invoke("init", "--preset", "team", "--thin", "--apply", code=1))
         self.assertFalse(self.policy.exists())
         self.assertEqual(caller.read_text(), original)
+        self.assertIn("incompatible", self.invoke("init", "--thin", "--zero-workflow", code=1))
 
     def test_init_rolls_back_new_files_and_directories(self):
         output = Path("existing/new/nested")
         Path("existing").mkdir()
         # Fail UTF-8 encoding after both the policy and the caller have been created.
         with mock.patch.object(agent_rules, "render_thin_gate_caller_workflow", return_value="\ud800"):
-            error = self.invoke("init", "--preset", "team", "--apply", "--output-dir", str(output), code=1)
+            error = self.invoke("init", "--preset", "team", "--thin", "--apply", "--output-dir", str(output), code=1)
         self.assertIn("encode", error)
         self.assertEqual(list(Path("existing").iterdir()), [])
 
@@ -106,14 +113,14 @@ class OnboardingCliTests(unittest.TestCase):
             return real_open(dest, flags, mode, **kwargs)
 
         with mock.patch.object(os, "open", side_effect=race):
-            self.invoke("init", "--preset", "team", "--apply", code=1)
+            self.invoke("init", "--preset", "team", "--thin", "--apply", code=1)
         self.assertEqual(caller.read_text(), "concurrent writer")
         self.assertFalse(self.policy.parent.exists())
 
     def test_upgrade_modes_and_retained_files(self):
         obsolete = self.seed_standard("code-mower-gate.yml", "weekly-status.yml", "local-audit-request.yml",
                                       "code-mower-gate-health.yml", "codex-audit-labeler.yml")
-        self.invoke("init", "--preset", "team", "--apply")
+        self.invoke("init", "--preset", "team", "--thin", "--apply")
         ops = self.workflows / "code-mower-pr-ops.yaml"
         ops.write_text(pr_ops.render_pr_ops_caller_workflow(reusable_ref=f"v{__version__}"))
         obsolete.extend([Path(agent_rules.THIN_WORKFLOW_RELPATH), ops])
@@ -442,7 +449,7 @@ class OnboardingCliTests(unittest.TestCase):
         self.assertEqual(root_cfg.read_text(encoding="utf-8"), custom)
 
     def test_legacy_v1_and_positional_config_fail_closed_with_v2_flags(self):
-        for flag in ("--v2", "--zero-workflow", "--preset=team"):
+        for flag in ("--v2", "--zero-workflow", "--thin", "--preset=team"):
             err = self.invoke("init", "--legacy-v1", flag, code=1)
             self.assertIn("--legacy-v1", err)
             self.assertIn("incompatible", err)
@@ -453,10 +460,17 @@ class OnboardingCliTests(unittest.TestCase):
         for argv in (
             ("init", "--legacy-v1", "--v2"),
             ("init", "--legacy-v1", "--zero-workflow"),
+            ("init", "--legacy-v1", "--thin"),
+            ("init", "--thin", "--zero-workflow"),
             ("init", "code-mower.yml", "--v2"),
         ):
             self.assertIn("incompatible", self.invoke(*argv, code=1))
         self.assertFalse(self.policy.exists())
+        # --preset and --thin route to v2 even alongside tracked code-mower.yml without touching it.
+        preset_dry = self.invoke("init", "--preset", "solo")
+        self.assertEqual((preset_dry["preset"], preset_dry["workflow_mode"], preset_dry["workflows_to_write"]), ("solo", "zero_workflow", []))
+        thin_dry = self.invoke("init", "--thin")
+        self.assertEqual((thin_dry["preset"], thin_dry["workflow_mode"], thin_dry["workflows_to_write"]), ("team", "thin", [".github/workflows/code-mower.yml"]))
 
     def test_help_text_leads_with_cold_adopter_flow(self):
         with redirect_stdout(io.StringIO()) as top_help:

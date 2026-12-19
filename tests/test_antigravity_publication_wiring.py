@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import copy, io, json, os, shutil, subprocess, tempfile, time, unittest  # noqa: E401
+import copy, io, json, os, shutil, subprocess, sys, tempfile, time, unittest  # noqa: E401
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -141,6 +141,101 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
         self.assertIn("antigravity", audit_dispatch._lanes(github_app_cli.DEFAULT_AUDIT_VERDICT_TRUSTED_LANES))
         for name, wf in (("antigravity-cli-audit-labeler", ".github/workflows/antigravity-cli-audit-labeler.yml"), ("antigravity-cli-clear-stale", ".github/workflows/antigravity-cli-clear-stale.yml")):
             self.assertTrue(reconciler._is_internal_code_mower_check(name, app_slug="github-actions", verified_workflow_path=wf), name)
+
+    def test_antigravity_lane_config_and_gate_opt_in_trigger_policy(self) -> None:
+        self.assertIn("github-actions[bot]", ag_lane_config.CONFIG.default_authors)
+        self.assertTrue(ag_lane_config.CONFIG.decision_coverage)
+        self.assertEqual((ROOT / "tools/lane_configs/antigravity_cli.py").read_bytes(), (ROOT / "src/code_mower/lane_configs/antigravity_cli.py").read_bytes())
+
+        base_cfg = cm_config.load_config(ROOT / "src/code_mower/templates/code-mower.example.yml")
+        codex_entry = cm_init._gate_lane_entry("codex", base_cfg["lanes"]["codex"])
+        self.assertFalse(any(k in codex_entry for k in ("needs", "enabled_by_default", "trigger_policy")))
+        ag_base = {"type": "audit", "driver": "local_cli", "provider": "antigravity", "merge_authority": True, "labels": {"needs": "needs-antigravity-cli-audit", "done": "antigravity-cli-audit-done", "blocked": "antigravity-cli-audit-blocked"}, "token_env": ["GITHUB_TOKEN"]}
+        ag_entry = cm_init._gate_lane_entry("antigravity_cli", {**ag_base, "enabled_by_default": False, "trigger_policy": "label"})
+        self.assertIn("github-actions[bot]", ag_entry["bot_authors"])
+        self.assertTrue(ag_entry["decision_coverage"])
+        self.assertEqual((ag_entry["needs"], ag_entry["enabled_by_default"], ag_entry["trigger_policy"]), ("needs-antigravity-cli-audit", False, "label"))
+        manual_entry = cm_init._gate_lane_entry("antigravity_cli", {**ag_base, "trigger_policy": "manual"})
+        self.assertEqual((manual_entry["enabled_by_default"], manual_entry["trigger_policy"]), (False, "manual"))
+
+        gate_tmpl = (ROOT / "src/code_mower/templates/workflows/code-mower-gate.yml.j2").read_text("utf-8")
+        py_script = gate_tmpl.split('python3 - "${labels_file}" "${comments_file}" "${events_file}" "${pr_file}" "${audit_runs_file}" <<\'PY\'\n', 1)[1].split("\n          PY\n", 1)[0]
+        py_script = "\n".join(line[10:] if line.startswith("          ") else line for line in py_script.splitlines()) + "\n"
+        lanes = [
+            {"id": "codex", "author_lane": "codex", "display_name": "Codex", "done": "codex-audit-done", "blocked": "codex-audit-blocked", "bot_authors": "codex-audit-bot", "authors_env": "CODEX_BOT_AUTHORS"},
+            {"id": "claude_audit", "author_lane": "claude", "display_name": "Claude", "done": "claude-audit-done", "blocked": "claude-audit-blocked", "bot_authors": "claude-audit-bot", "authors_env": "CLAUDE_AUDIT_BOT_AUTHORS"},
+            {**ag_entry, "bot_authors": "antigravity-cli-audit-bot"},
+        ]
+        pass_cmts = [
+            {"id": 1, "user": {"login": "codex-audit-bot"}, "created_at": "2026-01-01T00:00:00Z", "body": f"Head SHA: `{HEAD_SHA}`\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"},
+            {"id": 2, "user": {"login": "claude-audit-bot"}, "created_at": "2026-01-01T00:00:00Z", "body": f"Head SHA: `{HEAD_SHA}`\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->"},
+        ]
+        ag_cmt = {"id": 3, "user": {"login": "antigravity-cli-audit-bot"}, "created_at": "2026-01-01T00:00:01Z", "body": f"Head SHA: `{HEAD_SHA}`\n<!-- ANTIGRAVITY_CLI_AUDIT_STATE: antigravity-cli-audit-done -->"}
+
+        def run_gate(pr_labels, comments, *, lane_list=lanes, audit_runs=()):
+            with tempfile.TemporaryDirectory() as td:
+                tp = Path(td)
+                paths = [tp / n for n in ("labels.json", "comments.json", "events.json", "pr.json", "runs.json")]
+                payloads = ([[{"name": x} for x in pr_labels]], [comments], [[]], {"number": 42, "user": {"login": "dev"}, "head": {"sha": HEAD_SHA, "ref": "feat/x"}, "base": {"sha": BASE_SHA, "ref": "main", "repo": {"full_name": "owner/repo"}}, "labels": [{"name": x} for x in pr_labels], "commits": 1}, list(audit_runs))
+                for p, data in zip(paths, payloads, strict=True):
+                    p.write_text(json.dumps(data), encoding="utf-8")
+                env = {**os.environ, "GITHUB_ACTIONS": "", "GITHUB_EVENT_PATH": "", "PYTHONPATH": str(ROOT / "src"), "GITHUB_REPOSITORY": "owner/repo", "HEAD_SHA": HEAD_SHA, "PR_NUMBER": "42", "CODE_MOWER_GATE_LANES_JSON": json.dumps(lane_list), "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": True, "labels": {"builder:antigravity": "antigravity"}, "authors": {}, "branch_prefixes": {}, "trailers": {}}), "CODE_MOWER_OWNER_LOGIN": "owner", "CODE_MOWER_GATE_OVERRIDE_LABEL": "gate:override", "CODE_MOWER_OWNER_LABEL": "needs-owner"}
+                proc = subprocess.run([sys.executable, "-c", py_script, *(str(p) for p in paths)], env=env, capture_output=True, text=True, check=True)
+                return dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+
+        out_not_opted = run_gate(["codex-audit-done", "claude-audit-done"], pass_cmts)
+        self.assertEqual(out_not_opted["gate_state"], "success")
+        out_needs = run_gate(["codex-audit-done", "claude-audit-done", "needs-antigravity-cli-audit"], pass_cmts)
+        self.assertEqual(out_needs["gate_state"], "pending")
+        self.assertIn("Antigravity Cli", out_needs["gate_description"])
+        out_done = run_gate(["codex-audit-done", "claude-audit-done", "antigravity-cli-audit-done"], [*pass_cmts, ag_cmt])
+        self.assertEqual(out_done["gate_state"], "success")
+        out_verdict_no_label = run_gate(["codex-audit-done", "claude-audit-done"], [*pass_cmts, ag_cmt])
+        self.assertEqual(out_verdict_no_label["gate_state"], "pending")
+        out_author_excluded = run_gate(["codex-audit-done", "claude-audit-done", "builder:antigravity", "needs-antigravity-cli-audit"], pass_cmts)
+        self.assertEqual(out_author_excluded["gate_state"], "success")
+        manual_lanes = [lanes[0], lanes[1], {k: v for k, v in lanes[2].items() if k != "enabled_by_default"} | {"trigger_policy": "manual"}]
+        self.assertEqual(run_gate(["codex-audit-done", "claude-audit-done"], pass_cmts, lane_list=manual_lanes)["gate_state"], "success")
+        opt_in_only = run_gate([], [], lane_list=[lanes[2]])
+        self.assertEqual((opt_in_only["gate_state"], opt_in_only["gate_description"]), ("pending", "'waiting for opt-in audit lane'"))
+        in_flight_ag = [{"run": {"id": 99, "status": "in_progress", "created_at": "2026-01-01T00:00:02Z", "path": ".github/workflows/local-cli-audit.yml", "head_sha": HEAD_SHA, "pull_requests": [{"number": 42}]}, "jobs": [{"id": 100, "name": "audit (antigravity_cli)", "status": "in_progress"}], "jobs_fetch_failed": False}]
+        out_inflight = run_gate(["codex-audit-done", "claude-audit-done"], pass_cmts, audit_runs=in_flight_ag)
+        self.assertEqual(out_inflight["gate_state"], "pending")
+        self.assertIn("audit in flight: Antigravity Cli", out_inflight["gate_description"])
+        out_inflight_excluded = run_gate(["codex-audit-done", "claude-audit-done", "builder:antigravity"], pass_cmts, audit_runs=in_flight_ag)
+        self.assertEqual(out_inflight_excluded["gate_state"], "success")
+
+        # Verify unmodified v2.1.0 gate + labeler workflows with opt-in antigravity_cli match prior upgrade baselines.
+        from code_mower import upgrade
+        pkg_root = ROOT / "src/code_mower"
+        baselines = upgrade._load_workflow_baselines(ROOT, pkg_root)
+        opt_cfg = copy.deepcopy(base_cfg)
+        opt_cfg["lanes"]["antigravity_cli"] = {**ag_base, "enabled_by_default": False, "trigger_policy": "label"}
+        opt_cfg["profiles"]["recommended"]["lanes"] = ["codex", "claude_audit", "antigravity_cli"]
+        opt_plan = cm_init.render_init_plan(opt_cfg, package_mode=True, package_command="code-mower")
+        entries_by_path = {e["path"]: e for e in opt_plan.data["generated_files"]}
+        gate_entry = entries_by_path[".github/workflows/code-mower-gate.yml"]
+        v210_gate_raw = dict(upgrade._reconstruct_prior_workflow_templates("code-mower-gate.yml.j2", gate_tmpl, baselines))["v2.1.0"]
+        v210_gate_rendered = upgrade._render_workflow_template_text(cm_init, v210_gate_raw, gate_entry, prior_version="v2.1.0", baselines=baselines)
+        v210_ag_lane = next(ln for ln in json.loads(yaml.safe_load(v210_gate_rendered)["env"]["CODE_MOWER_GATE_LANES_JSON"]) if ln["id"] == "antigravity_cli")
+        self.assertEqual((v210_ag_lane["decision_coverage"], v210_ag_lane["bot_authors"]), (False, "antigravity-cli-audit-bot,antigravity-cli-audit-bot[bot]"))
+        self.assertFalse(any(k in v210_ag_lane for k in ("needs", "enabled_by_default", "trigger_policy")))
+        match_gate = upgrade._match_prior_workflow_baseline(v210_gate_rendered, rel_path=gate_entry["path"], entry=gate_entry, init_mod=cm_init, source_root=ROOT, pkg_root=pkg_root, baselines=baselines, replace_workflows=False, builders_explicit=False, default_env_vals={}, default_crons={}, migrated_pin_vals={}, pin=None)
+        self.assertIsNotNone(match_gate)
+        lbl_entry = entries_by_path[".github/workflows/antigravity-cli-audit-labeler.yml"]
+        lbl_tmpl = (pkg_root / "templates/workflows/trailer-comment-labeler.yml.j2").read_text("utf-8")
+        v210_lbl = cm_init._render_workflow_template(lbl_tmpl, {**lbl_entry, "bot_authors": "antigravity-cli-audit-bot,antigravity-cli-audit-bot[bot]"})
+        match_lbl = upgrade._match_prior_workflow_baseline(v210_lbl, rel_path=lbl_entry["path"], entry=lbl_entry, init_mod=cm_init, source_root=ROOT, pkg_root=pkg_root, baselines=baselines, replace_workflows=False, builders_explicit=False, default_env_vals={}, default_crons={}, migrated_pin_vals={}, pin=None)
+        self.assertIsNotNone(match_lbl)
+
+        # Reusable gate migration accepts legacy v2.1.0 CODE_MOWER_GATE_LANES_JSON payloads without false drift errors.
+        with tempfile.TemporaryDirectory() as mig_tmp:
+            mig_root = Path(mig_tmp)
+            (mig_root / ".github/workflows").mkdir(parents=True)
+            (mig_root / ".github/workflows/code-mower-gate.yml").write_text(v210_gate_rendered, encoding="utf-8")
+            reusable_plan = cm_init.render_init_plan(opt_cfg, repo_root=mig_root, package_mode=True, package_command="code-mower", reusable_gate_ref="v2.1.0")
+            reusable_gate = next(e for e in reusable_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(reusable_gate["source"], "thin-reusable-gate-caller")
 
 
 if __name__ == "__main__":

@@ -4336,6 +4336,17 @@ def _render_workflow_template_text(
                 }
                 if overrides:
                     render_entry = {**entry, **overrides}
+        if src == "code-mower-gate-workflow-template" and "def _lreq(" not in raw_text:
+            try:
+                raw_lanes = json.loads(str(render_entry.get("gate_lanes_json") or "[]"))
+                if isinstance(raw_lanes, list):
+                    legacy_lanes = init_mod._legacy_gate_lanes_payload(raw_lanes)
+                    render_entry = {**render_entry, "gate_lanes_json": json.dumps(legacy_lanes, separators=(",", ":"), sort_keys=True)}
+            except (TypeError, ValueError):
+                pass
+        if src == "trailer-comment-labeler-workflow-template" and prior_version and render_entry.get("trailer_lane") == "antigravity_cli":
+            legacy_authors = ",".join(a for a in str(render_entry.get("bot_authors") or "").split(",") if a and a != "github-actions[bot]")
+            render_entry = {**render_entry, "bot_authors": legacy_authors}
         if src == "code-mower-gate-workflow-template" and prior_version == "v1.11.0":
             v1110_ov: dict[str, Any] = {"p2_cap_enabled": True}
             if isinstance(entry.get("v1110_p2_cap_json"), str):
@@ -4783,6 +4794,10 @@ def _match_prior_workflow_baseline(
                 candidates.append(("v1.11.0-p2-disabled", prior_raw, {k: v for k, v in entry.items() if k not in {"v1110_p2_cap_json", "v1110_workflow_run_workflows_yaml"}}, prior_version))
     else:
         candidates = [(prior_version, prior_raw, entry, prior_version) for prior_version, prior_raw in priors]
+        if entry.get("source") == "trailer-comment-labeler-workflow-template" and entry.get("trailer_lane") == "antigravity_cli":
+            legacy_authors = ",".join(a for a in str(entry.get("bot_authors") or "").split(",") if a and a != "github-actions[bot]")
+            if legacy_authors != str(entry.get("bot_authors") or ""):
+                candidates.insert(0, ("v2.1.0-legacy-authors", current_raw_text, {**entry, "bot_authors": legacy_authors}, None))
     best_match: tuple[str, list[dict[str, str]], Any] | None = None
     for cand_label, prior_raw, cand_entry, prior_version in candidates:
         try:

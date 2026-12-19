@@ -1555,7 +1555,7 @@ def _gate_lane_entry(lane_id: str, lane: Mapping[str, Any]) -> dict[str, Any]:
     labels = _labels_for(lane)
     trailer_lane = _trailer_lane_name(lane_id, lane)
     github_actions_workflows = _audit_workflow_paths(trailer_lane, lane) if lane.get("driver") == "local_cli" else ""
-    return {
+    entry: dict[str, Any] = {
         "id": lane_id,
         "author_lane": _author_lane_name(lane_id, lane),
         "display_name": _display_name(trailer_lane),
@@ -1567,6 +1567,34 @@ def _gate_lane_entry(lane_id: str, lane: Mapping[str, Any]) -> dict[str, Any]:
         "authors_env": _authors_env_for_lane(lane_id, lane),
         "github_actions_workflows": github_actions_workflows,
     }
+    trigger_policy = str(lane.get("trigger_policy") or "").strip().lower()
+    if lane.get("enabled_by_default") is False or trigger_policy == "manual":
+        entry["needs"] = str(labels["needs"])
+        entry["enabled_by_default"] = False
+        if trigger_policy:
+            entry["trigger_policy"] = trigger_policy
+    return entry
+
+
+def _legacy_gate_lanes_payload(
+    lanes: Sequence[Mapping[str, Any]],
+    *,
+    strip_antigravity_v220: bool = True,
+) -> list[dict[str, Any]]:
+    legacy: list[dict[str, Any]] = []
+    for ln in lanes:
+        if not isinstance(ln, Mapping):
+            continue
+        item = {k: v for k, v in ln.items() if k not in {"needs", "enabled_by_default", "trigger_policy"}}
+        if strip_antigravity_v220 and (
+            item.get("builder_label") == "builder:antigravity_cli" or item.get("id") == "antigravity_cli"
+        ):
+            item["bot_authors"] = ",".join(
+                a for a in str(item.get("bot_authors") or "").split(",") if a and a != "github-actions[bot]"
+            )
+            item["decision_coverage"] = False
+        legacy.append(item)
+    return legacy
 
 
 def _identity_section(
@@ -3928,10 +3956,16 @@ def render_init_plan(
                             json.dumps({**cand_data, "ci_workflows": []}, separators=(",", ":"), sort_keys=True)
                         )
             _ctx_pol = _normalize_context_policy(config.get("context"))
-            gate_lanes_json = json.dumps(
-                [_gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")],
-                sort_keys=True,
-                separators=(",", ":"),
+            gate_lane_entries = [_gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")]
+            accepted_gate_lanes_jsons = tuple(
+                dict.fromkeys(
+                    json.dumps(payload, sort_keys=True, separators=(",", ":"))
+                    for payload in (
+                        gate_lane_entries,
+                        _legacy_gate_lanes_payload(gate_lane_entries, strip_antigravity_v220=False),
+                        _legacy_gate_lanes_payload(gate_lane_entries, strip_antigravity_v220=True),
+                    )
+                )
             )
             expected_standalone_env: dict[str, str | tuple[str, ...]] = {
                 "CODE_MOWER_CONTEXT_REQUIRED": "true" if (_ctx_pol and _ctx_pol.get("required")) else "false",
@@ -3946,7 +3980,7 @@ def render_init_plan(
                 ),
                 "CODE_MOWER_DECISION_AUTHORITIES": decision_authorities,
                 "CODE_MOWER_AUTHOR_EXCLUSION_JSON": author_exclusion_json,
-                "CODE_MOWER_GATE_LANES_JSON": gate_lanes_json,
+                "CODE_MOWER_GATE_LANES_JSON": accepted_gate_lanes_jsons,
                 "CODE_MOWER_P2_CAP_JSON": tuple(dict.fromkeys(accepted_p2_jsons)),
             }
             try:
@@ -4571,17 +4605,17 @@ def _init_v2(args: argparse.Namespace) -> None:
     if args.apply and args.dry_run:
         raise ValueError("choose either --dry-run or --apply")
     if args.legacy_v1:
-        raise ValueError("--legacy-v1 is incompatible with --v2, --zero-workflow or --preset")
+        raise ValueError("--legacy-v1 is incompatible with --v2, --zero-workflow, --thin or --preset")
+    if args.thin and args.zero_workflow:
+        raise ValueError("--thin is incompatible with --zero-workflow")
     if args.config is not None or _has_legacy_init_options(args):
-        raise ValueError("legacy init options and custom configs are incompatible with --v2, --zero-workflow or --preset")
+        raise ValueError("legacy init options and custom configs are incompatible with --v2, --zero-workflow, --thin or --preset")
     repo_root = Path.cwd().resolve()
     env = onboarding_v2.detect_repo_environment(repo_root)
     preset = args.preset or onboarding_v2.prompt_preset_selection(
         default="team", output=sys.stderr, is_interactive=False if args.json else None,
     )
-    workflow_mode = (
-        "thin" if (args.preset is not None and not (args.v2 or args.zero_workflow)) else "zero_workflow"
-    )
+    workflow_mode = "thin" if args.thin else "zero_workflow"
     plan = onboarding_v2.build_zero_guesswork_plan(env, preset=preset, workflow_mode=workflow_mode)
     mode = "apply" if args.apply else "dry-run"
     workflows = [path for path, _ in plan.workflows_to_write]
@@ -4660,12 +4694,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--v2",
         action="store_true",
-        help="explicitly select v2 zero-workflow onboarding (.code-mower/policy.yml only; default on clean repos)",
+        help="explicitly select v2 onboarding (.code-mower/policy.yml only by default; pass --thin for a thin caller)",
     )
     parser.add_argument(
         "--zero-workflow",
         action="store_true",
         help="use v2 onboarding without GitHub Actions workflows (default on clean repos)",
+    )
+    parser.add_argument(
+        "--thin",
+        action="store_true",
+        help="emit the thin reusable .github/workflows/code-mower.yml caller alongside .code-mower/policy.yml",
     )
     parser.add_argument(
         "--legacy-v1",
@@ -4676,7 +4715,7 @@ def main(argv: list[str] | None = None) -> int:
         "--preset",
         choices=("solo", "team", "regulated"),
         default=None,
-        help="choose a v2 policy preset (writes a thin caller unless --v2 or --zero-workflow is set)",
+        help="choose a v2 policy preset (zero-workflow .code-mower/policy.yml by default; pass --thin to also write a thin caller)",
     )
     parser.add_argument("--profile", default=None)
     parser.add_argument(
@@ -4803,7 +4842,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="emit dry-run plan as JSON")
     args = parser.parse_args(argv)
 
-    explicit_v2 = bool(args.v2 or args.zero_workflow or args.preset is not None)
+    explicit_v2 = bool(args.v2 or args.zero_workflow or args.thin or args.preset is not None)
     has_root_config = root_adoption_config_present()
     default_v2 = (
         not explicit_v2

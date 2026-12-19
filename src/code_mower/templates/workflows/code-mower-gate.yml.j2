@@ -799,6 +799,8 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                       break
               return names
 
+          _adm = lambda l: lineage_core.admit(lineage, str(l.get("author_lane") or l.get("id") or ""))
+          def _lreq(l): return _adm(l) and ((l.get("enabled_by_default") is not False and str(l.get("trigger_policy") or "").strip().lower() != "manual") or any((v := str(l.get(k) or "")) and v in labels for k in ("needs", "done", "blocked")) or bool(latest_current_verdict_detail(l) or in_flight_lanes([l])))
           blocked = [
               lane_display(lane)
               for lane in lanes
@@ -895,7 +897,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           elif gate_override_label and gate_override_label in labels:
               emit("success", "owner gate override")
           elif blocked:
-              required = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get("author_lane") or ln.get("id") or ""))]
+              required = [ln for ln in lanes if _lreq(ln)]
               grad_lanes = [ln for ln in lanes if ln in required or latest_current_verdict(ln) == "blocked"]
               in_flight = in_flight_lanes(grad_lanes)
               audit_runs_failed = os.environ.get("AUDIT_RUNS_FETCH_FAILED", "").lower() == "true"
@@ -920,11 +922,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               emit(p2_dec.gate_state, p2_dec.gate_description) if p2_dec is not None else emit("failure", "blocked audit: " + ", ".join(blocked))
           else:
               excluded_builder = builder_matches[0] if builder_matches else ""
-              required = [
-                  lane
-                  for lane in lanes
-                  if lineage_core.admit(lineage, str(lane.get("author_lane") or lane.get("id") or ""))
-              ]
+              required = [ln for ln in lanes if _lreq(ln)]
               in_flight = in_flight_lanes(required)
               missing = [
                   lane_display(lane)
@@ -933,10 +931,9 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                   or latest_current_verdict(lane) != "done"
               ]
               if not required:
-                  if excluded_builder:
-                      emit("failure", "no independent Code Mower audit lane remains")
-                  else:
-                      emit("failure", "no Code Mower merge-authority lanes configured")
+                  if any(_adm(l) for l in lanes): emit("pending", "waiting for opt-in audit lane")
+                  elif excluded_builder: emit("failure", "no independent Code Mower audit lane remains")
+                  else: emit("failure", "no Code Mower merge-authority lanes configured")
               elif in_flight:
                   emit("pending", "audit in flight: " + ", ".join(in_flight))
               elif _arf: emit("pending", "unable to verify in-flight audit runs")
@@ -947,7 +944,7 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
               else:
                   emit("success", "Code Mower merge gate passed")
           if (event_base_changed or stale_base_verdicts or bc_ts is not None) and not bc_unp and not _arf and not ((owner_label in labels and not bot_checkin_hold) or (owner_sitting_label and owner_sitting_label in labels) or (gate_override_label and gate_override_label in labels)):
-              _req, _cfg_needs = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get("author_lane") or ln.get("id") or ""))], {}
+              _req, _cfg_needs = [ln for ln in lanes if _lreq(ln)], {}
               try: from tools.yaml_subset import _YamlSubsetParser as _YP
               except ImportError: from code_mower.yaml_subset import _YamlSubsetParser as _YP
               if not os.path.islink("code-mower.yml") and os.path.isfile("code-mower.yml"):
