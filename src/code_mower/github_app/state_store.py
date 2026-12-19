@@ -1,0 +1,390 @@
+"""Durable SQLite audit job queue, worker heartbeats, and repo policy store."""
+from __future__ import annotations
+
+import errno, hashlib, hmac, json, math, os, re, secrets, sqlite3, stat, sys, threading, time  # noqa: E401
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from .. import audit_publication as publication, vendor_families as vendors
+from .audit_dispatch import AuditDispatchError, AuditDispatchKey, AuditVerdictPayload
+from .auth import GitHubAppAuthError, normalize_repo_slug
+from .policy_parity import parse_repo_policy_projection
+
+SCHEMA_VERSION, BUSY_TIMEOUT_MS, DEFAULT_LEASE_TTL_SECONDS, DEFAULT_MAX_INFRA_RETRIES, DEFAULT_WORKER_STALE_SECONDS = 1, 5000, 90.0, 1, 120.0
+MAX_WAIT_SECONDS, MAX_POLICY_BYTES, _SUPERSEDED_TTL, _CROSS_CONN_POLL_SECONDS = 30.0, 128 * 1024, 86_400.0, 0.25
+_JOB_STATUSES, _SIDECARS = ("queued", "leased", "completed", "superseded", "failed"), ("-wal", "-shm", "-journal")
+_LANE_RE, _PRINTABLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z"), re.compile(r"^[ -~]+\Z")
+_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}\Z")
+_REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
+    "audit_jobs": frozenset({"dispatch_id", "repo", "pr_number", "head_sha", "lane", "status", "lease_token", "worker_id", "leased_at", "lease_expires_at", "attempts", "infra_retries", "verdict", "digest", "summary", "findings_count", "error_code", "created_at", "updated_at"}),
+    "worker_heartbeats": frozenset({"worker_id", "version", "lanes_json", "host", "last_seen_at", "active_jobs", "status"}),
+    "repo_policies": frozenset({"repo", "policy_json", "updated_at", "updated_by"}),
+    "superseded_leases": frozenset({"token_hash", "worker_id", "superseded_at"}),
+    "pr_lane_heads": frozenset({"repo", "pr_number", "lane", "head_sha", "observed_at"}),
+}
+_SCHEMA_STMTS = (
+    "CREATE TABLE audit_jobs (dispatch_id TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('queued','leased','completed','superseded','failed')), lease_token TEXT, worker_id TEXT, leased_at REAL, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), infra_retries INTEGER NOT NULL DEFAULT 0 CHECK (infra_retries >= 0), verdict TEXT, digest TEXT, summary TEXT, findings_count INTEGER, error_code TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, lane))",
+    "CREATE INDEX idx_audit_jobs_queue ON audit_jobs (status, lane, created_at)",
+    "CREATE INDEX idx_audit_jobs_pr_lane ON audit_jobs (repo, pr_number, lane, status)",
+    "CREATE UNIQUE INDEX idx_audit_jobs_lease_token ON audit_jobs (lease_token) WHERE lease_token IS NOT NULL",
+    "CREATE TABLE worker_heartbeats (worker_id TEXT PRIMARY KEY, version TEXT NOT NULL, lanes_json TEXT NOT NULL, host TEXT NOT NULL, last_seen_at REAL NOT NULL, active_jobs INTEGER NOT NULL DEFAULT 0 CHECK (active_jobs >= 0), status TEXT NOT NULL DEFAULT 'online')",
+    "CREATE TABLE repo_policies (repo TEXT PRIMARY KEY, policy_json TEXT NOT NULL, updated_at REAL NOT NULL, updated_by TEXT NOT NULL)",
+    "CREATE TABLE superseded_leases (token_hash TEXT PRIMARY KEY, worker_id TEXT NOT NULL, superseded_at REAL NOT NULL)",
+    "CREATE INDEX idx_superseded_leases_ts ON superseded_leases (superseded_at)",
+    "CREATE TABLE pr_lane_heads (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), lane TEXT NOT NULL, head_sha TEXT NOT NULL, observed_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, lane))",
+)
+
+class GateStateStoreError(RuntimeError): ...
+class GateStateStoreSecurityError(GateStateStoreError): ...
+class GateStateStoreValidationError(GateStateStoreError, ValueError): ...
+
+def _req(cond: object, msg: str) -> None:
+    if not cond:
+        raise GateStateStoreValidationError(msg)
+def _req_float(name: str, value: Any, *, positive: bool = False) -> float:
+    _req(not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(num := float(value)) and (num > 0.0 if positive else num >= 0.0), f"invalid {name}")
+    return float(value)
+def _req_int(name: str, value: Any, *, minimum: int = 0, maximum: int | None = None) -> int:
+    _req(not isinstance(value, bool) and isinstance(value, int) and value >= minimum and (maximum is None or value <= maximum), f"invalid {name}")
+    return value
+def _req_str(name: str, value: Any, *, max_len: int = 128, allow_empty: bool = False) -> str:
+    _req(isinstance(value, str) and len(value) <= max_len and (bool(value) or allow_empty) and (not value or (value == value.strip() and _PRINTABLE_RE.fullmatch(value) is not None)), f"invalid {name}")
+    return value
+def _normalize_lanes(lanes: Sequence[str]) -> tuple[str, ...]:
+    _req(isinstance(lanes, Iterable) and not isinstance(lanes, (str, bytes)), "lanes must be a sequence")
+    raw_list = list(lanes)
+    out = [lane for raw in raw_list if isinstance(lane := vendors.canonicalize_lane_alias(raw), str) and _LANE_RE.fullmatch(lane)]
+    _req(len(out) == len(raw_list), "invalid lane")
+    return tuple(dict.fromkeys(out))
+def _normalize_repo(repo: str) -> str:
+    _req(isinstance(repo, str), "repo must be a string")
+    try:
+        return normalize_repo_slug(repo)
+    except GitHubAppAuthError as exc:
+        raise GateStateStoreValidationError(str(exc)) from None
+def _hash_token(token: str) -> str: return hashlib.sha256(token.encode("utf-8")).hexdigest()
+def _to_plain_json(v: Any) -> Any: return {str(k): _to_plain_json(x) for k, x in v.items()} if isinstance(v, Mapping) else ([_to_plain_json(x) for x in v] if isinstance(v, (list, tuple)) else v)
+def _is_darwin_alias(p: Path) -> bool: return sys.platform == "darwin" and len(p.parts) == 2 and p.parts[0] == "/" and p.parts[1] in {"var", "tmp", "etc"} and os.readlink(p) == f"private/{p.parts[1]}"
+def _loads_json(raw: Any, label: str) -> Any:
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise GateStateStoreError(f"corrupt {label} JSON: {exc}") from None
+def _assert_private_file(st: os.stat_result, path: Path) -> None:
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+        raise GateStateStoreSecurityError(f"unsafe or unowned store file: {path}")
+def _harden_file(path: Path) -> None:
+    if os.path.lexists(path):
+        _assert_private_file(st := os.lstat(path), path)
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            os.chmod(path, 0o600)
+def _harden_sidecars(path: Path) -> None:
+    for suffix in _SIDECARS:
+        _harden_file(Path(f"{path}{suffix}"))
+def _prepare_file_path(raw_path: str | Path) -> Path:
+    raw = os.fspath(raw_path)
+    _req(isinstance(raw, str) and bool(raw) and "\x00" not in raw and not raw.startswith("file:"), "db_path must be ':memory:' or a local filesystem path")
+    path = Path(os.path.abspath(raw))
+    if os.path.islink(path) or (os.path.islink(path.parent) and not _is_darwin_alias(path.parent)):
+        raise GateStateStoreSecurityError(f"symlink rejected for store path: {path}")
+    cur = Path(path.parent.anchor)
+    for part in path.parent.parts[1:]:
+        cur = cur / part
+        if not os.path.lexists(cur):
+            try:
+                os.mkdir(cur, 0o700)
+                os.chmod(cur, 0o700)
+            except FileExistsError:
+                pass
+        st = os.lstat(cur)
+        if (stat.S_ISLNK(st.st_mode) and not _is_darwin_alias(cur)) or (not stat.S_ISLNK(st.st_mode) and not stat.S_ISDIR(st.st_mode)):
+            raise GateStateStoreSecurityError(f"unsafe ancestor for store path: {cur}")
+    _harden_sidecars(path)
+    if os.path.lexists(path):
+        _harden_file(path)
+        return path
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise GateStateStoreSecurityError(f"symlink rejected: {path}") from exc
+        if exc.errno == errno.EEXIST:
+            _harden_file(path)
+            return path
+        raise
+    try:
+        _assert_private_file(os.fstat(fd), path)
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    return path
+
+class GateStateStore:
+    """Thread-safe SQLite store for audit jobs, worker heartbeats, and repo policies."""
+    schema_version: int = SCHEMA_VERSION
+    def __init__(self, db_path: str | Path = ":memory:", *, lease_ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS, max_infra_retries: int = DEFAULT_MAX_INFRA_RETRIES, clock: Callable[[], float] = time.time) -> None:
+        self._lease_ttl_seconds, self._max_infra_retries = _req_float("lease_ttl_seconds", lease_ttl_seconds, positive=True), _req_int("max_infra_retries", max_infra_retries, minimum=0)
+        _req(callable(clock), "clock must be callable")
+        self._clock, self._lock = clock, threading.RLock()
+        self._job_available, self._is_memory = threading.Condition(self._lock), (raw := os.fspath(db_path)) == ":memory:"
+        self._path: Path | None = None if self._is_memory else _prepare_file_path(raw)
+        self._conn: sqlite3.Connection | None = sqlite3.connect(":memory:" if self._is_memory else str(self._path), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        try:
+            self._configure_and_init()
+            if self._path is not None:
+                _harden_sidecars(self._path)
+        except sqlite3.DatabaseError as exc:
+            self.close()
+            raise GateStateStoreError(f"corrupt or unreadable SQLite store: {exc}") from exc
+        except BaseException:
+            self.close()
+            raise
+    @property
+    def db_path(self) -> Path | str: return ":memory:" if self._path is None else self._path
+    def __enter__(self) -> GateStateStore: return self
+    def __exit__(self, *_exc: object) -> None: self.close()
+    def _now_ts(self, now: float | None) -> float: return _req_float("now", self._clock() if now is None else now)
+    def _ttl(self, ttl: float | None) -> float: return self._lease_ttl_seconds if ttl is None else _req_float("lease_ttl_seconds", ttl, positive=True)
+    def _expiry(self, ts: float, ttl: float) -> float:
+        _req(math.isfinite(exp := ts + ttl) and exp > ts, "invalid lease expiry")
+        return exp
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+            self._job_available.notify_all()
+    def _conn_or_raise(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise GateStateStoreError("gate state store is closed")
+        return self._conn
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        conn = self._conn_or_raise()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    def _configure_and_init(self) -> None:
+        conn = self._conn_or_raise()
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA foreign_keys = ON")
+        if not self._is_memory:
+            if (mode := conn.execute("PRAGMA journal_mode = WAL").fetchone()) is None or str(mode[0]).lower() != "wal":
+                raise GateStateStoreError("failed to enable SQLite WAL journal mode")
+            conn.execute("PRAGMA synchronous = FULL")
+        with self._write_tx() as tx:
+            version = int(tx.execute("PRAGMA user_version").fetchone()[0])
+            existing = {r[0] for r in tx.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()}
+            if version == 0 and not existing:
+                for stmt in _SCHEMA_STMTS:
+                    tx.execute(stmt)
+                tx.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif version == SCHEMA_VERSION:
+                for table, cols in _REQUIRED_COLUMNS.items():
+                    if not cols.issubset({r[1] for r in tx.execute(f"PRAGMA table_info({table})").fetchall()}):
+                        raise GateStateStoreError(f"incomplete schema for table {table!r}")
+            else:
+                raise GateStateStoreError(f"unsupported schema_version: {version}")
+    @staticmethod
+    def _job_dict(row: sqlite3.Row, *, include_lease_token: bool = False) -> dict[str, Any]:
+        return dict(row) if include_lease_token else {k: row[k] for k in row.keys() if k != "lease_token"}
+    @staticmethod
+    def _supersede_others(conn: sqlite3.Connection, key: AuditDispatchKey, ts: float) -> None:
+        if stale := conn.execute("SELECT lease_token, worker_id FROM audit_jobs WHERE repo=? AND pr_number=? AND lane=? AND head_sha!=? AND status='leased' AND lease_token IS NOT NULL AND worker_id IS NOT NULL", (key.repo, key.pr_number, key.lane, key.head_sha)).fetchall():
+            conn.executemany("INSERT OR REPLACE INTO superseded_leases (token_hash, worker_id, superseded_at) VALUES (?, ?, ?)", [(_hash_token(r["lease_token"]), r["worker_id"], ts) for r in stale])
+            conn.execute("DELETE FROM superseded_leases WHERE superseded_at < ?", (ts - _SUPERSEDED_TTL,))
+        conn.execute("UPDATE audit_jobs SET status='superseded', lease_token=NULL, updated_at=? WHERE repo=? AND pr_number=? AND lane=? AND head_sha!=? AND status IN ('queued','leased')", (ts, key.repo, key.pr_number, key.lane, key.head_sha))
+        conn.execute("INSERT INTO pr_lane_heads (repo, pr_number, lane, head_sha, observed_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(repo, pr_number, lane) DO UPDATE SET head_sha=excluded.head_sha, observed_at=MAX(pr_lane_heads.observed_at, excluded.observed_at)", (key.repo, key.pr_number, key.lane, key.head_sha, ts))
+    def enqueue_job(self, key: AuditDispatchKey, *, force_retry: bool = False, now: float | None = None) -> tuple[bool, dict[str, Any]]:
+        _req(isinstance(key, AuditDispatchKey) and type(force_retry) is bool, "invalid enqueue_job arguments")
+        kargs = (key.repo, key.pr_number, key.head_sha, key.lane)
+        with self._lock:
+            with self._write_tx() as conn:
+                ts = self._now_ts(now)
+                existing = conn.execute("SELECT * FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", kargs).fetchone()
+                cur_head = conn.execute("SELECT head_sha, observed_at FROM pr_lane_heads WHERE repo=? AND pr_number=? AND lane=?", (key.repo, key.pr_number, key.lane)).fetchone()
+                head_ts = None if cur_head is None else float(cur_head["observed_at"])
+                if head_ts is not None and ts < head_ts:
+                    if existing is None:
+                        conn.execute("INSERT INTO audit_jobs (dispatch_id, repo, pr_number, head_sha, lane, status, attempts, infra_retries, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'superseded', 0, 0, ?, ?)", (key.dispatch_id(), *kargs, ts, ts))
+                        existing = conn.execute("SELECT * FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", kargs).fetchone()
+                    return False, self._job_dict(existing)
+                if existing is not None:
+                    st = existing["status"]
+                    if st in ("queued", "leased") or (not force_retry and st in ("completed", "failed")):
+                        self._supersede_others(conn, key, ts)
+                        conn.execute("UPDATE audit_jobs SET updated_at=MAX(updated_at, ?) WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", (ts, *kargs))
+                        return False, self._job_dict(conn.execute("SELECT * FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", kargs).fetchone())
+                    can_requeue = (
+                        (force_retry and ts >= max(float(existing["created_at"]), float(existing["updated_at"])))
+                        or (st == "superseded" and (cur_head is None or (cur_head["head_sha"] != key.head_sha and ts > head_ts and ts > float(existing["updated_at"]))))
+                    )
+                    if not can_requeue:
+                        return False, self._job_dict(existing)
+                self._supersede_others(conn, key, ts)
+                sql, params = (
+                    ("UPDATE audit_jobs SET status='queued', lease_token=NULL, worker_id=NULL, leased_at=NULL, lease_expires_at=NULL, infra_retries=0, verdict=NULL, digest=NULL, summary=NULL, findings_count=NULL, error_code=NULL, created_at=?, updated_at=? WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", (ts, ts, *kargs))
+                    if existing is not None else
+                    ("INSERT INTO audit_jobs (dispatch_id, repo, pr_number, head_sha, lane, status, attempts, infra_retries, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'queued', 0, 0, ?, ?)", (key.dispatch_id(), *kargs, ts, ts))
+                )
+                conn.execute(sql, params)
+                row = conn.execute("SELECT * FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", kargs).fetchone()
+            self._job_available.notify_all()
+            return True, self._job_dict(row)
+    def claim_job(self, worker_id: str, lanes: Sequence[str], *, lease_ttl_seconds: float | None = None, now: float | None = None) -> dict[str, Any] | None:
+        wid, norm_lanes, ttl, claimed_row = _req_str("worker_id", worker_id), _normalize_lanes(lanes), self._ttl(lease_ttl_seconds), None
+        with self._lock:
+            with self._write_tx() as conn:
+                ts = self._now_ts(now)
+                expires_at = self._expiry(ts, ttl)
+                conn.execute("UPDATE audit_jobs SET status='failed', lease_token=NULL, error_code='lease_expired', updated_at=? WHERE status='leased' AND lease_expires_at<=? AND infra_retries>=?", (ts, ts, self._max_infra_retries))
+                reclaimed = conn.execute("UPDATE audit_jobs SET status='queued', lease_token=NULL, worker_id=NULL, leased_at=NULL, lease_expires_at=NULL, infra_retries=infra_retries+1, error_code='lease_expired', updated_at=? WHERE status='leased' AND lease_expires_at<=?", (ts, ts)).rowcount
+                if norm_lanes and (cand := conn.execute(f"SELECT dispatch_id FROM audit_jobs WHERE status='queued' AND lane IN ({','.join('?' for _ in norm_lanes)}) ORDER BY created_at ASC, dispatch_id ASC LIMIT 1", norm_lanes).fetchone()) is not None:
+                    conn.execute("UPDATE audit_jobs SET status='leased', lease_token=?, worker_id=?, leased_at=?, lease_expires_at=?, attempts=attempts+1, updated_at=? WHERE dispatch_id=? AND status='queued'", (secrets.token_urlsafe(32), wid, ts, expires_at, ts, cand["dispatch_id"]))
+                    claimed_row = conn.execute("SELECT * FROM audit_jobs WHERE dispatch_id=?", (cand["dispatch_id"],)).fetchone()
+            if reclaimed > 0:
+                self._job_available.notify_all()
+            return None if claimed_row is None else self._job_dict(claimed_row, include_lease_token=True)
+    def wait_for_job(self, worker_id: str, lanes: Sequence[str], *, timeout_seconds: float = 0.0, lease_ttl_seconds: float | None = None) -> dict[str, Any] | None:
+        wid, norm_lanes, ttl, timeout = _req_str("worker_id", worker_id), _normalize_lanes(lanes), self._ttl(lease_ttl_seconds), min(_req_float("timeout_seconds", timeout_seconds), MAX_WAIT_SECONDS)
+        deadline, ph = time.monotonic() + timeout, ",".join("?" for _ in norm_lanes)
+        with self._job_available:
+            self._conn_or_raise()
+            while self._conn is not None:
+                if (job := self.claim_job(wid, norm_lanes, lease_ttl_seconds=ttl)) is not None or timeout <= 0.0 or not norm_lanes:
+                    return job
+                if (remaining := deadline - time.monotonic()) <= 0.0:
+                    return None
+                row = self._conn.execute(f"SELECT MIN(lease_expires_at) FROM audit_jobs WHERE status='leased' AND lane IN ({ph})", norm_lanes).fetchone()
+                wait_slice = remaining if self._is_memory else min(remaining, _CROSS_CONN_POLL_SECONDS)
+                if row is not None and row[0] is not None:
+                    if (until_expiry := float(row[0]) - self._now_ts(None)) <= 0.0:
+                        continue
+                    wait_slice = min(wait_slice, max(0.001, until_expiry))
+                self._job_available.wait(timeout=wait_slice)
+        return None
+    def _lookup_lease(self, conn: sqlite3.Connection, lease_token: str, worker_id: str, ts: float) -> tuple[sqlite3.Row | None, str]:
+        if (row := conn.execute("SELECT * FROM audit_jobs WHERE lease_token=?", (lease_token,)).fetchone()) is None:
+            srow = conn.execute("SELECT token_hash, worker_id FROM superseded_leases WHERE token_hash=?", (th := _hash_token(lease_token),)).fetchone()
+            return (None, "superseded") if (srow is not None and hmac.compare_digest(srow["token_hash"], th) and hmac.compare_digest(srow["worker_id"], worker_id)) else (None, "lease_invalid_or_expired")
+        if not (row["lease_token"] and row["worker_id"] and hmac.compare_digest(row["lease_token"], lease_token) and hmac.compare_digest(row["worker_id"], worker_id)):
+            return None, "lease_invalid_or_expired"
+        return (row, "active") if (row["status"] == "leased" and row["lease_expires_at"] is not None and float(row["lease_expires_at"]) > ts) else (None, "lease_invalid_or_expired")
+    def heartbeat_job(self, lease_token: str, worker_id: str, *, lease_ttl_seconds: float | None = None, now: float | None = None) -> dict[str, Any]:
+        _req(isinstance(lease_token, str), "lease_token must be a string")
+        wid, ttl = _req_str("worker_id", worker_id), self._ttl(lease_ttl_seconds)
+        if not lease_token:
+            return {"ok": False, "cancelled": True, "reason": "lease_invalid_or_expired"}
+        shortened = False
+        with self._lock:
+            with self._write_tx() as conn:
+                ts = self._now_ts(now)
+                new_expiry = self._expiry(ts, ttl)
+                row, state = self._lookup_lease(conn, lease_token, wid, ts)
+                if state == "superseded" or row is None:
+                    return {"ok": state == "superseded", "cancelled": True, "reason": state}
+                shortened = new_expiry < float(row["lease_expires_at"])
+                conn.execute("UPDATE audit_jobs SET lease_expires_at=?, updated_at=? WHERE dispatch_id=? AND status='leased'", (new_expiry, ts, row["dispatch_id"]))
+            if shortened:
+                self._job_available.notify_all()
+            return {"ok": True, "cancelled": False, "reason": "active", "lease_expires_at": new_expiry}
+    def complete_job(self, lease_token: str, worker_id: str, *, verdict: str | None = None, digest: str | None = None, summary: str | None = None, findings_count: int = 0, infra_error: bool = False, error_code: str | None = None, now: float | None = None) -> dict[str, Any]:
+        _req(isinstance(lease_token, str) and type(infra_error) is bool, "invalid complete_job arguments")
+        wid = _req_str("worker_id", worker_id)
+        if error_code is not None:
+            _req(isinstance(error_code, str) and _ERROR_CODE_RE.fullmatch(error_code) is not None and not publication.contains_unsafe_finding_text(error_code), "invalid error_code")
+        if infra_error:
+            _req(verdict is None and digest is None and summary is None and findings_count == 0, "verdict metadata not allowed on infra_error")
+        else:
+            _req(error_code is None, "error_code not allowed on non-error completion")
+            _req(isinstance(verdict, str) and isinstance(digest, str) and isinstance(summary, str), "verdict, digest, and summary are required")
+        if not lease_token:
+            return {"ok": False, "status": "rejected", "reason": "lease_invalid_or_expired"}
+        requeued = False
+        with self._lock:
+            with self._write_tx() as conn:
+                ts = self._now_ts(now)
+                row, state = self._lookup_lease(conn, lease_token, wid, ts)
+                if state == "superseded" or row is None:
+                    return {"ok": False, "status": "superseded" if state == "superseded" else "rejected", "reason": state}
+                did = row["dispatch_id"]
+                if infra_error:
+                    retries, code = int(row["infra_retries"]), error_code or "infra_error"
+                    if retries < self._max_infra_retries:
+                        conn.execute("UPDATE audit_jobs SET status='queued', lease_token=NULL, worker_id=NULL, leased_at=NULL, lease_expires_at=NULL, infra_retries=?, error_code=?, updated_at=? WHERE dispatch_id=? AND status='leased'", (retries + 1, code, ts, did))
+                        requeued, result = True, {"ok": True, "status": "requeued", "infra_retries": retries + 1}
+                    else:
+                        conn.execute("UPDATE audit_jobs SET status='failed', lease_token=NULL, error_code=?, updated_at=? WHERE dispatch_id=? AND status='leased'", (code, ts, did))
+                        result = {"ok": True, "status": "failed", "infra_retries": retries, "error_code": code}
+                else:
+                    try:
+                        payload = AuditVerdictPayload(row["repo"], int(row["pr_number"]), row["head_sha"], row["lane"], verdict=verdict, digest=digest, summary=summary, findings_count=findings_count)
+                    except (AuditDispatchError, TypeError, ValueError) as exc:
+                        raise GateStateStoreValidationError(str(exc)) from None
+                    conn.execute("UPDATE audit_jobs SET status='completed', lease_token=NULL, verdict=?, digest=?, summary=?, findings_count=?, error_code=NULL, updated_at=? WHERE dispatch_id=? AND status='leased'", (payload.verdict, payload.digest, payload.summary, payload.findings_count, ts, did))
+                    result = {"ok": True, "status": "completed"}
+                result["job"] = self._job_dict(conn.execute("SELECT * FROM audit_jobs WHERE dispatch_id=?", (did,)).fetchone())
+            if requeued:
+                self._job_available.notify_all()
+            return result
+    def has_dispatched(self, key: AuditDispatchKey) -> bool:
+        _req(isinstance(key, AuditDispatchKey), "key must be an AuditDispatchKey")
+        with self._lock:
+            return self._conn_or_raise().execute("SELECT 1 FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=? AND status IN ('queued','leased','completed')", (key.repo, key.pr_number, key.head_sha, key.lane)).fetchone() is not None
+    def record_worker_heartbeat(self, worker_id: str, *, version: str, lanes: Sequence[str], host: str = "", active_jobs: int = 0, now: float | None = None) -> dict[str, Any]:
+        wid, ver, norm_lanes = _req_str("worker_id", worker_id), _req_str("version", version, max_len=64), _normalize_lanes(lanes)
+        host_val, active = _req_str("host", host, max_len=253, allow_empty=True), _req_int("active_jobs", active_jobs, minimum=0)
+        with self._lock, self._write_tx() as conn:
+            ts = self._now_ts(now)
+            conn.execute("INSERT INTO worker_heartbeats (worker_id, version, lanes_json, host, last_seen_at, active_jobs, status) VALUES (?, ?, ?, ?, ?, ?, 'online') ON CONFLICT(worker_id) DO UPDATE SET version=excluded.version, lanes_json=excluded.lanes_json, host=excluded.host, last_seen_at=excluded.last_seen_at, active_jobs=excluded.active_jobs, status='online'", (wid, ver, json.dumps(list(norm_lanes), separators=(",", ":")), host_val, ts, active))
+        return {"worker_id": wid, "version": ver, "lanes": list(norm_lanes), "host": host_val, "last_seen_at": ts, "active_jobs": active, "status": "online"}
+    def list_workers(self, *, stale_after_seconds: float = DEFAULT_WORKER_STALE_SECONDS, now: float | None = None) -> list[dict[str, Any]]:
+        stale_after = _req_float("stale_after_seconds", stale_after_seconds, positive=True)
+        with self._lock:
+            ts = self._now_ts(now)
+            rows = self._conn_or_raise().execute("SELECT worker_id, version, lanes_json, host, last_seen_at, active_jobs FROM worker_heartbeats ORDER BY worker_id ASC").fetchall()
+        return [{"worker_id": r["worker_id"], "version": r["version"], "lanes": _loads_json(r["lanes_json"], "worker lanes"), "host": r["host"], "last_seen_at": (seen := float(r["last_seen_at"])), "active_jobs": int(r["active_jobs"]), "status": "stale" if (is_stale := (ts - seen) >= stale_after) else "online", "stale": is_stale, "age_seconds": round(max(0.0, ts - seen), 3)} for r in rows]
+    def queue_summary(self, *, now: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            ts, conn = self._now_ts(now), self._conn_or_raise()
+            counts = {s: 0 for s in _JOB_STATUSES}
+            counts.update({r["status"]: int(r["cnt"]) for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM audit_jobs GROUP BY status").fetchall() if r["status"] in counts})
+            oldest = conn.execute("SELECT MIN(created_at) FROM audit_jobs WHERE status='queued'").fetchone()
+            expired = conn.execute("SELECT COUNT(*) FROM audit_jobs WHERE status='leased' AND lease_expires_at<=?", (ts,)).fetchone()
+        return {"schema_version": SCHEMA_VERSION, "counts": counts, "total": sum(counts.values()), "expired_leases": int(expired[0]) if expired is not None else 0, "oldest_queued_age_seconds": None if oldest is None or oldest[0] is None else round(max(0.0, ts - float(oldest[0])), 3)}
+    def upsert_repo_policy(self, repo: str, policy_projection: Mapping[str, Any], *, updated_by: str = "policy-sync", now: float | None = None) -> dict[str, Any]:
+        slug, actor = _normalize_repo(repo), _req_str("updated_by", updated_by)
+        _req(isinstance(policy_projection, Mapping) and parse_repo_policy_projection(policy_projection).policy_error is None, "invalid repo policy projection")
+        try:
+            encoded = json.dumps(_to_plain_json(policy_projection), allow_nan=False, separators=(",", ":"), sort_keys=True)
+        except (TypeError, ValueError) as exc:
+            raise GateStateStoreValidationError(f"policy_projection is not JSON-serializable: {exc}") from None
+        _req(len(encoded.encode("utf-8")) <= MAX_POLICY_BYTES, f"policy_projection exceeds {MAX_POLICY_BYTES} bytes")
+        with self._lock, self._write_tx() as conn:
+            ts = self._now_ts(now)
+            conn.execute("INSERT INTO repo_policies (repo, policy_json, updated_at, updated_by) VALUES (?, ?, ?, ?) ON CONFLICT(repo) DO UPDATE SET policy_json=excluded.policy_json, updated_at=excluded.updated_at, updated_by=excluded.updated_by", (slug, encoded, ts, actor))
+        return {"repo": slug, "policy": json.loads(encoded), "updated_at": ts, "updated_by": actor}
+    @staticmethod
+    def _decode_policy(row: sqlite3.Row) -> dict[str, Any]:
+        policy = _loads_json(row["policy_json"], "repo policy")
+        if not isinstance(policy, Mapping) or parse_repo_policy_projection(policy).policy_error is not None:
+            raise GateStateStoreError("corrupt persisted repo policy projection")
+        return {"repo": row["repo"], "policy": dict(policy), "updated_at": float(row["updated_at"]), "updated_by": row["updated_by"]}
+    def get_repo_policy(self, repo: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn_or_raise().execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies WHERE repo=?", (_normalize_repo(repo),)).fetchone()
+        return None if row is None else self._decode_policy(row)
+    def list_repo_policies(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {r["repo"]: self._decode_policy(r) for r in self._conn_or_raise().execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies ORDER BY repo ASC").fetchall()}
+    def delete_repo_policy(self, repo: str) -> bool:
+        with self._lock, self._write_tx() as conn:
+            return conn.execute("DELETE FROM repo_policies WHERE repo=?", (_normalize_repo(repo),)).rowcount > 0
