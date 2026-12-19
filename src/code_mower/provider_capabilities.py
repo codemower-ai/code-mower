@@ -94,7 +94,20 @@ TRANSPORT_ALIASES = MappingProxyType({
     "devin_cli": "devin_cli",
 })
 ANTIGRAVITY_IDENTITIES = ("antigravity", "antigravity_cli")
+_ANTIGRAVITY_SIGNALS = ("antigravity", "antigravity_cli", "antigravity-cli", "agy")
+_DEVIN_SIGNALS = (*TRANSPORT_ALIASES, "devin-cli", "devin-cloud", "devin-api-v3")
 _NON_LOCAL_PROVIDER_KEYS = ("bot_authors", "check_runs", "api_base_env", "protocol", "campaign_transport")
+
+
+def _lane_identity_tokens(lane_id: str, lane: Mapping[str, Any]) -> tuple[str, ...]:
+    pc = lane.get("provider_config")
+    cmd = pc.get("command") if isinstance(pc, Mapping) else None
+    camp = pc.get("campaign_transport") if isinstance(pc, Mapping) else None
+    return tuple(
+        v.strip().lower()
+        for v in (lane_id, lane.get("product"), lane.get("provider"), lane.get("transport"), lane.get("trailer_lane"), lane.get("lane_config"), cmd, camp)
+        if isinstance(v, str) and v.strip()
+    )
 
 
 def _is_antigravity_lane(lane_id: str, lane: Mapping[str, Any]) -> bool:
@@ -172,6 +185,14 @@ def lane_transport(
         isinstance(value, str) and value in TRANSPORT_ALIASES
         for value in (lane_id, provider, raw_transport)
     )
+    tokens = _lane_identity_tokens(lane_id, lane)
+    author_tok = lane.get("author_lane").strip().lower() if isinstance(lane.get("author_lane"), str) else ""
+    has_devin_signal = is_devin or any(t in _DEVIN_SIGNALS for t in tokens)
+    has_antigravity_signal = any(t in _ANTIGRAVITY_SIGNALS for t in tokens)
+    if (has_devin_signal and (has_antigravity_signal or author_tok in _ANTIGRAVITY_SIGNALS)) or (
+        has_antigravity_signal and author_tok in _DEVIN_SIGNALS
+    ):
+        raise ConfigError("Conflicting Devin and Antigravity lane identities; declare a single product and execution lane")
     if not is_devin:
         if _is_antigravity_lane(lane_id, lane):
             _validate_antigravity_lane(lane_id, lane, config=config, enforce_role=enforce_role)

@@ -397,6 +397,17 @@ class SessionTests(unittest.TestCase):
         specs = {spec.id: spec for spec in pr_ops.extract_lane_specs(configured)}
         self.assertFalse(specs["antigravity_cli"].manual)
         self.assertEqual(specs["antigravity_cli"].dispatch_lane, "antigravity_cli")
+        self.assertEqual((specs["codex"].dispatch_lane, specs["claude_audit"].dispatch_lane), ("codex", "claude"))
+
+        from code_mower.github_app import pr_ops_parity
+
+        omitted_tl = copy.deepcopy(configured)
+        omitted_tl["lanes"]["antigravity_cli"].pop("trailer_lane", None)
+        omitted_specs = pr_ops.extract_lane_specs(omitted_tl)
+        omitted_by_id = {spec.id: spec for spec in omitted_specs}
+        self.assertEqual(omitted_by_id["antigravity_cli"].dispatch_lane, "antigravity_cli")
+        self.assertEqual(pr_ops_parity._resolve_lane_verdicts(omitted_specs, {"antigravity": "PASS"}), {"antigravity_cli": "PASS"})
+        self.assertEqual(pr_ops_parity._resolve_lane_verdicts(omitted_specs, {"antigravity_cli": "BLOCKED"}), {"antigravity_cli": "BLOCKED"})
 
         plan = init.render_init_plan(minimal, config_path=str(STARTER), package_mode=True, participants=("claude", "codex", "antigravity"))
         self.assertIn("antigravity_cli", plan.data["merge_authority_lanes"])

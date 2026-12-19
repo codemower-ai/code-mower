@@ -64,8 +64,9 @@ def extract_lane_specs(cfg: Mapping[str, Any], *, lane_profile: str = "", env: M
         needs, done, blocked = (str(labels.get(k) or "").strip() for k in ("needs", "done", "blocked"))
         if not isinstance(lane, Mapping) or lane.get("type") != "audit" or (not include_non_authority and not lane.get("merge_authority")) or not (needs and done and blocked):
             continue
-        raw_dlane = str(lane.get("trailer_lane") or lane.get("lane_config") or lane.get("provider") or lid).strip().lower()
-        dlane, driver, adapter_name = (raw_dlane if raw_dlane in pub.SUPPORTED_LANES else raw_dlane.replace("_", "-")), str(lane.get("driver") or ""), str(lane.get("adapter") or "").strip().lower()
+        driver, raw_dlane = str(lane.get("driver") or ""), str(lane.get("trailer_lane") or lane.get("lane_config") or lane.get("provider") or lid).strip().lower()
+        raw_dlane = "antigravity_cli" if (driver == "local_cli" and raw_dlane == "antigravity") else raw_dlane
+        dlane, adapter_name = (raw_dlane if raw_dlane in pub.SUPPORTED_LANES else raw_dlane.replace("_", "-")), str(lane.get("adapter") or "").strip().lower()
         alane, adp = _norm_lane(lane.get("author_lane") or lane.get("provider") or dlane), _load_optional_adapter(adapter_name)
         trusted: set[str] = ({"github-actions[bot]"} if driver in {"local_cli", "api_model"} else set()) | (set(adp.review_authors()) if adp else set())
         for lookup in (dlane, lid):

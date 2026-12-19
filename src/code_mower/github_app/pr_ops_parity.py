@@ -73,12 +73,13 @@ def _resolve_lane_verdicts(lanes: Sequence[pr_ops.LaneSpec], raw: Mapping[str, s
         if not token or v_norm not in _VALID_VERDICTS or (token in normalized and normalized[token] != v_norm):
             raise ValueError(f"invalid or conflicting fresh verdict entry: {key!r}={verdict!r}")
         normalized[token] = v_norm
-    id_counts, d_counts = {}, {}
+    id_counts, d_counts, a_counts = {}, {}, {}
     for ln in lanes:
-        nid, d = ln.id.strip().lower().replace("_", "-"), ln.dispatch_lane.strip().lower().replace("_", "-")
-        id_counts[nid], d_counts[d] = id_counts.get(nid, 0) + 1, d_counts.get(d, 0) + 1
+        nid, d, a = ln.id.strip().lower().replace("_", "-"), ln.dispatch_lane.strip().lower().replace("_", "-"), ln.author_lane.strip().lower().replace("_", "-")
+        id_counts[nid], d_counts[d], a_counts[a] = id_counts.get(nid, 0) + 1, d_counts.get(d, 0) + 1, a_counts.get(a, 0) + 1
     key_to_lane = {ln.id.strip().lower().replace("_", "-"): ln.id for ln in lanes if id_counts[ln.id.strip().lower().replace("_", "-")] == 1}
     key_to_lane.update({d: ln.id for ln in lanes if d_counts[d := ln.dispatch_lane.strip().lower().replace("_", "-")] == 1 and d not in id_counts})
+    key_to_lane.update({a: ln.id for ln in lanes if a and a_counts[a := ln.author_lane.strip().lower().replace("_", "-")] == 1 and a not in key_to_lane and a not in id_counts and a not in d_counts})
     resolved: dict[str, str] = {}
     for token, verdict in normalized.items():
         if (tid := key_to_lane.get(token)) is not None:

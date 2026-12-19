@@ -301,6 +301,23 @@ class RoleDecisionTests(unittest.TestCase):
             with self.subTest(bad_lane_id=bad_lane_id, bad_lane=bad_lane), self.assertRaises(config.ConfigError):
                 normalize_lane(bad_lane_id, bad_lane)
 
+        # Conflicting Devin and Antigravity identity fields fail closed in both directions.
+        devin_base = participants.reference_review_config("devin_cli")
+        ag_info = {**lane, "merge_authority": False, "informational": True}
+        for mixed_id, mixed_lane in (
+            ("devin_cli", {**devin_base, "trailer_lane": "antigravity_cli"}),
+            ("devin_cli", {**devin_base, "lane_config": "antigravity_cli"}),
+            ("devin_cli", {**devin_base, "author_lane": "antigravity"}),
+            ("devin_cli", {**devin_base, "provider_config": {**devin_base["provider_config"], "command": "agy"}}),
+            ("antigravity_cli", {**ag_info, "trailer_lane": "devin_cli"}),
+            ("antigravity_cli", {**ag_info, "lane_config": "devin"}),
+            ("antigravity_cli", {**ag_info, "author_lane": "devin"}),
+            ("antigravity_cli", {**ag_info, "provider_config": {**ag_info["provider_config"], "command": "devin"}}),
+            ("antigravity_cli", {**ag_info, "provider_config": {**ag_info["provider_config"], "campaign_transport": "devin_api_v3"}}),
+        ):
+            with self.subTest(mixed_id=mixed_id, mixed_lane=mixed_lane), self.assertRaises(config.ConfigError):
+                normalize_lane(mixed_id, mixed_lane)
+
         # Revoking the reviewer qualification narrows starter/informational sessions without disabling them,
         # while explicit repository merge_authority declarations still fail closed.
         with mock.patch.object(roles, "QUALIFICATIONS", {**roles.QUALIFICATIONS, key: replace(record, active=False)}):
