@@ -89,6 +89,7 @@ from . import runners as code_mower_runners
 from . import self_update as code_mower_self_update
 from . import session as code_mower_session
 from . import smoke as code_mower_smoke
+from . import stats as code_mower_stats
 from . import saas_reviewer_labeler
 from . import trailer_comment_labeler
 from . import upgrade as code_mower_upgrade
@@ -504,6 +505,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "saas-reviewer-labeler": "Apply labels from hosted reviewer comments.",
     "self-update": "Check for or install updates to the packaged code-mower CLI.",
     "smoke": "Verify end-to-end red -> fixed -> green seeded-defect gate enforcement.",
+    "stats": "Report privacy-safe repository ROI telemetry (latency, round-1 pass, P0/P1 caught, 14d reverts).",
     "telemetry": "Inspect benchmark telemetry/event helpers.",
     "trailer-comment-labeler": "Apply labels from structured audit trailers.",
     "tracker": "Plan or apply guarded, idempotent Jira Cloud work-tracker mutations.",
@@ -766,6 +768,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "session": code_mower_session.main,
     "slack": _make_optional_integration_handler("slack"),
     "smoke": code_mower_smoke.main,
+    "stats": code_mower_stats.main,
     "telemetry": _make_optional_integration_handler("telemetry"),
     "trailer-comment-labeler": trailer_comment_labeler.main,
     "tracker": _make_optional_integration_handler("tracker"),

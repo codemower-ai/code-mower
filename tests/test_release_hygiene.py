@@ -571,6 +571,7 @@ class ReleaseHygieneTests(unittest.TestCase):
                 "session",
                 "slack",
                 "smoke",
+                "stats",
                 "telemetry",
                 "trailer-comment-labeler",
                 "tracker",
