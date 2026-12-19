@@ -1,16 +1,8 @@
 """Unit tests for durable SQLite audit job queue and repo policy store."""
 from __future__ import annotations
 
-import json
-import os
+import json, os, sqlite3, stat, sys, tempfile, threading, time, unittest  # noqa: E401
 from pathlib import Path
-import sqlite3
-import stat
-import sys
-import tempfile
-import threading
-import time
-import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -32,6 +24,9 @@ class GateStateStoreTests(unittest.TestCase):
             self.assertTrue(store.has_dispatched(k_a))
             self.assertFalse(store.enqueue_job(k_a, now=101.0)[0])
             self.assertFalse(store.enqueue_job(k_a, force_retry=True, now=102.0)[0])
+            # Out-of-order unseen SHA older than duplicate active enqueue (101.5 < 102) must NOT supersede SHA_A.
+            self.assertEqual(store.enqueue_job(k_old, now=101.5)[0], False)
+            self.assertTrue(store.has_dispatched(k_a))
             # SHA_B supersedes queued SHA_A; SHA_C supersedes leased SHA_B.
             self.assertTrue(store.enqueue_job(k_b, now=105.0)[0])
             self.assertFalse(store.has_dispatched(k_a))
@@ -79,9 +74,12 @@ class GateStateStoreTests(unittest.TestCase):
             self.assertEqual(store.heartbeat_job(first["lease_token"], "w1", now=75.0)["ok"], False)
             self.assertEqual(store.complete_job(first["lease_token"], "w1", verdict="pass", digest=DIGEST_1, summary="Clean", now=75.0)["ok"], False)
             reclaimed = store.claim_job("w3", ["claude"], now=75.0)
-            assert reclaimed is not None
-            self.assertEqual((reclaimed["pr_number"], reclaimed["attempts"], reclaimed["worker_id"]), (1, 2, "w3"))
+            assert reclaimed is not None and (reclaimed["pr_number"], reclaimed["attempts"], reclaimed["worker_id"]) == (1, 2, "w3")
             self.assertNotEqual(reclaimed["lease_token"], first["lease_token"])
+            # Second expiry exhausts PR #1's retry budget -> PR #1 fails terminally and unblocks PR #2.
+            next_job = store.claim_job("w4", ["claude"], now=200.0)
+            assert next_job is not None and next_job["pr_number"] == 2
+            self.assertEqual(store.queue_summary(now=200.0)["counts"]["failed"], 1)
 
     def test_complete_verdict_and_infra_retry_then_terminal_failure(self) -> None:
         with GateStateStore(":memory:", max_infra_retries=1) as store:
@@ -89,16 +87,15 @@ class GateStateStoreTests(unittest.TestCase):
             store.enqueue_job(k, now=100.0)
             j1 = store.claim_job("w1", ["codex"], now=105.0)
             assert j1 is not None
-            with self.assertRaises(GateStateStoreValidationError):
-                store.complete_job(j1["lease_token"], "w1", verdict="invalid", digest=DIGEST_1, summary="Clean", now=106.0)
-            with self.assertRaises(GateStateStoreValidationError):
-                store.complete_job(j1["lease_token"], "w1", verdict="pass", now=106.0)
-            with self.assertRaises(GateStateStoreValidationError):
-                store.complete_job(j1["lease_token"], "w1", verdict="pass", digest=DIGEST_1, summary="ghp_" + "A" * 36, now=106.0)
-            with self.assertRaises(GateStateStoreValidationError):
-                store.complete_job(j1["lease_token"], "w1", infra_error=True, error_code="ghp_" + "a" * 36, now=106.0)
-            with self.assertRaises(GateStateStoreValidationError):
-                store.complete_job(j1["lease_token"], "w1", infra_error=True, error_code="bad error code", now=106.0)
+            for bad in (
+                dict(verdict="invalid", digest=DIGEST_1, summary="Clean"),
+                dict(verdict="pass"),
+                dict(verdict="pass", digest=DIGEST_1, summary="ghp_" + "A" * 36),
+                dict(infra_error=True, error_code="ghp_" + "a" * 36),
+                dict(infra_error=True, error_code="bad error code"),
+            ):
+                with self.assertRaises(GateStateStoreValidationError):
+                    store.complete_job(j1["lease_token"], "w1", now=106.0, **bad)
             # First infra_error re-queues job cleanly.
             r1 = store.complete_job(j1["lease_token"], "w1", infra_error=True, error_code="cli_timeout", now=110.0)
             self.assertEqual((r1["ok"], r1["status"], r1["infra_retries"]), (True, "requeued", 1))
@@ -109,9 +106,15 @@ class GateStateStoreTests(unittest.TestCase):
             self.assertEqual((r2["ok"], r2["status"], r2["error_code"]), (True, "failed", "cli_timeout"))
             self.assertIsNone(store.claim_job("w2", ["codex"], now=125.0))
             self.assertFalse(store.has_dispatched(k))
-            # Routine enqueue stays idempotent on failed; force_retry re-queues and completes cleanly.
+            # Stale force_retry (head_ts=100 <= 119 < updated_at=120) is rejected by updated_at guard; routine enqueue stays idempotent.
+            self.assertFalse(store.enqueue_job(k, force_retry=True, now=119.0)[0])
             self.assertFalse(store.enqueue_job(k, now=126.0)[0])
-            self.assertTrue(store.enqueue_job(k, force_retry=True, now=127.0)[0])
+            # Reverting to a failed head supersedes an obsolete newer head without re-queuing the failed head.
+            k_newer = AuditDispatchKey(REPO, 7, SHA_B, "codex")
+            self.assertTrue(store.enqueue_job(k_newer, now=127.0)[0])
+            self.assertFalse(store.enqueue_job(k, now=128.0)[0])
+            self.assertFalse(store.has_dispatched(k_newer))
+            self.assertTrue(store.enqueue_job(k, force_retry=True, now=129.0)[0])
             j3 = store.claim_job("w2", ["codex"], now=130.0)
             assert j3 is not None
             done = store.complete_job(j3["lease_token"], "w2", verdict="PASS", digest=DIGEST_1, summary="Clean audit", findings_count=0, now=135.0)
@@ -122,22 +125,27 @@ class GateStateStoreTests(unittest.TestCase):
     def test_wait_for_job_wakes_on_background_enqueue_and_lease_expiry(self) -> None:
         with GateStateStore(":memory:") as store:
             result: dict[str, object] = {}
-            def waiter() -> None:
-                result["job"] = store.wait_for_job("w-bg", ["codex"], timeout_seconds=5.0)
-            t = threading.Thread(target=waiter)
+            t = threading.Thread(target=lambda: result.__setitem__("job", store.wait_for_job("w-bg", ["codex"], timeout_seconds=5.0)))
             t.start()
             time.sleep(0.05)
             store.enqueue_job(AuditDispatchKey(REPO, 9, SHA_A, "codex"))
             t.join(timeout=2.0)
-            self.assertFalse(t.is_alive())
-            assert isinstance(result.get("job"), dict)
-            self.assertEqual(result["job"]["pr_number"], 9)
-            # Reclaim via wait_for_job when lease expires quickly.
+            assert not t.is_alive() and isinstance(result.get("job"), dict) and result["job"]["pr_number"] == 9
             store.enqueue_job(AuditDispatchKey(REPO, 10, SHA_A, "claude"))
-            leased = store.claim_job("w1", ["claude"], lease_ttl_seconds=0.06)
-            assert leased is not None
+            assert store.claim_job("w1", ["claude"], lease_ttl_seconds=0.06) is not None
             reclaimed = store.wait_for_job("w2", ["claude"], timeout_seconds=1.5)
             assert reclaimed is not None and reclaimed["pr_number"] == 10 and reclaimed["attempts"] == 2
+            with tempfile.TemporaryDirectory() as tmp:
+                db = Path(tmp) / "shared.db"
+                with GateStateStore(db) as s1, GateStateStore(db) as s2:
+                    found: dict[str, object] = {}
+                    t2 = threading.Thread(target=lambda: found.__setitem__("job", s1.wait_for_job("w-x", ["codex"], timeout_seconds=10.0)))
+                    t2.start()
+                    time.sleep(0.1)
+                    self.assertTrue(t2.is_alive())
+                    s2.enqueue_job(AuditDispatchKey(REPO, 11, SHA_A, "codex"))
+                    t2.join(timeout=1.5)
+                    assert not t2.is_alive() and isinstance(found.get("job"), dict) and found["job"]["pr_number"] == 11
 
     def test_worker_heartbeats_staleness_and_metadata_only_queue_summary(self) -> None:
         with GateStateStore(":memory:") as store:

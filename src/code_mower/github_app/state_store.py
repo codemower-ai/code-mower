@@ -13,7 +13,7 @@ from .auth import GitHubAppAuthError, normalize_repo_slug
 from .policy_parity import parse_repo_policy_projection
 
 SCHEMA_VERSION, BUSY_TIMEOUT_MS, DEFAULT_LEASE_TTL_SECONDS, DEFAULT_MAX_INFRA_RETRIES, DEFAULT_WORKER_STALE_SECONDS = 1, 5000, 90.0, 1, 120.0
-MAX_WAIT_SECONDS, MAX_POLICY_BYTES, _SUPERSEDED_TTL = 30.0, 128 * 1024, 86_400.0
+MAX_WAIT_SECONDS, MAX_POLICY_BYTES, _SUPERSEDED_TTL, _CROSS_CONN_POLL_SECONDS = 30.0, 128 * 1024, 86_400.0, 0.25
 _JOB_STATUSES, _SIDECARS = ("queued", "leased", "completed", "superseded", "failed"), ("-wal", "-shm", "-journal")
 _LANE_RE, _PRINTABLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z"), re.compile(r"^[ -~]+\Z")
 _ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}\Z")
@@ -22,6 +22,7 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
     "worker_heartbeats": frozenset({"worker_id", "version", "lanes_json", "host", "last_seen_at", "active_jobs", "status"}),
     "repo_policies": frozenset({"repo", "policy_json", "updated_at", "updated_by"}),
     "superseded_leases": frozenset({"token_hash", "worker_id", "superseded_at"}),
+    "pr_lane_heads": frozenset({"repo", "pr_number", "lane", "head_sha", "observed_at"}),
 }
 _SCHEMA_STMTS = (
     "CREATE TABLE audit_jobs (dispatch_id TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('queued','leased','completed','superseded','failed')), lease_token TEXT, worker_id TEXT, leased_at REAL, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), infra_retries INTEGER NOT NULL DEFAULT 0 CHECK (infra_retries >= 0), verdict TEXT, digest TEXT, summary TEXT, findings_count INTEGER, error_code TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, lane))",
@@ -32,6 +33,7 @@ _SCHEMA_STMTS = (
     "CREATE TABLE repo_policies (repo TEXT PRIMARY KEY, policy_json TEXT NOT NULL, updated_at REAL NOT NULL, updated_by TEXT NOT NULL)",
     "CREATE TABLE superseded_leases (token_hash TEXT PRIMARY KEY, worker_id TEXT NOT NULL, superseded_at REAL NOT NULL)",
     "CREATE INDEX idx_superseded_leases_ts ON superseded_leases (superseded_at)",
+    "CREATE TABLE pr_lane_heads (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), lane TEXT NOT NULL, head_sha TEXT NOT NULL, observed_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, lane))",
 )
 
 class GateStateStoreError(RuntimeError): ...
@@ -200,6 +202,7 @@ class GateStateStore:
             conn.executemany("INSERT OR REPLACE INTO superseded_leases (token_hash, worker_id, superseded_at) VALUES (?, ?, ?)", [(_hash_token(r["lease_token"]), r["worker_id"], ts) for r in stale])
             conn.execute("DELETE FROM superseded_leases WHERE superseded_at < ?", (ts - _SUPERSEDED_TTL,))
         conn.execute("UPDATE audit_jobs SET status='superseded', lease_token=NULL, updated_at=? WHERE repo=? AND pr_number=? AND lane=? AND head_sha!=? AND status IN ('queued','leased')", (ts, key.repo, key.pr_number, key.lane, key.head_sha))
+        conn.execute("INSERT INTO pr_lane_heads (repo, pr_number, lane, head_sha, observed_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(repo, pr_number, lane) DO UPDATE SET head_sha=excluded.head_sha, observed_at=MAX(pr_lane_heads.observed_at, excluded.observed_at)", (key.repo, key.pr_number, key.lane, key.head_sha, ts))
     def enqueue_job(self, key: AuditDispatchKey, *, force_retry: bool = False, now: float | None = None) -> tuple[bool, dict[str, Any]]:
         _req(isinstance(key, AuditDispatchKey) and type(force_retry) is bool, "invalid enqueue_job arguments")
         kargs = (key.repo, key.pr_number, key.head_sha, key.lane)
@@ -207,22 +210,25 @@ class GateStateStore:
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
                 existing = conn.execute("SELECT * FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", kargs).fetchone()
-                latest_other_row = conn.execute("SELECT MAX(created_at) FROM audit_jobs WHERE repo=? AND pr_number=? AND lane=? AND head_sha!=?", (key.repo, key.pr_number, key.lane, key.head_sha)).fetchone()
-                latest_other = None if latest_other_row is None or latest_other_row[0] is None else float(latest_other_row[0])
+                cur_head = conn.execute("SELECT head_sha, observed_at FROM pr_lane_heads WHERE repo=? AND pr_number=? AND lane=?", (key.repo, key.pr_number, key.lane)).fetchone()
+                head_ts = None if cur_head is None else float(cur_head["observed_at"])
+                if head_ts is not None and ts < head_ts:
+                    if existing is None:
+                        conn.execute("INSERT INTO audit_jobs (dispatch_id, repo, pr_number, head_sha, lane, status, attempts, infra_retries, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'superseded', 0, 0, ?, ?)", (key.dispatch_id(), *kargs, ts, ts))
+                        existing = conn.execute("SELECT * FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", kargs).fetchone()
+                    return False, self._job_dict(existing)
                 if existing is not None:
-                    if existing["status"] == "completed" and not force_retry and (latest_other is None or ts >= latest_other):
+                    st = existing["status"]
+                    if st in ("queued", "leased") or (not force_retry and st in ("completed", "failed")):
                         self._supersede_others(conn, key, ts)
-                        conn.execute("UPDATE audit_jobs SET created_at=MAX(created_at, ?), updated_at=MAX(updated_at, ?) WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", (ts, ts, *kargs))
+                        conn.execute("UPDATE audit_jobs SET updated_at=MAX(updated_at, ?) WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", (ts, *kargs))
                         return False, self._job_dict(conn.execute("SELECT * FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", kargs).fetchone())
                     can_requeue = (
-                        (force_retry and existing["status"] in ("failed", "completed", "superseded") and (latest_other is None or ts >= latest_other))
-                        or (existing["status"] == "superseded" and (latest_other is None or ts > latest_other))
+                        (force_retry and ts >= max(float(existing["created_at"]), float(existing["updated_at"])))
+                        or (st == "superseded" and (cur_head is None or (cur_head["head_sha"] != key.head_sha and ts > head_ts and ts > float(existing["updated_at"]))))
                     )
                     if not can_requeue:
                         return False, self._job_dict(existing)
-                elif latest_other is not None and ts < latest_other:
-                    conn.execute("INSERT INTO audit_jobs (dispatch_id, repo, pr_number, head_sha, lane, status, attempts, infra_retries, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'superseded', 0, 0, ?, ?)", (key.dispatch_id(), *kargs, ts, ts))
-                    return False, self._job_dict(conn.execute("SELECT * FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", kargs).fetchone())
                 self._supersede_others(conn, key, ts)
                 sql, params = (
                     ("UPDATE audit_jobs SET status='queued', lease_token=NULL, worker_id=NULL, leased_at=NULL, lease_expires_at=NULL, infra_retries=0, verdict=NULL, digest=NULL, summary=NULL, findings_count=NULL, error_code=NULL, created_at=?, updated_at=? WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", (ts, ts, *kargs))
@@ -239,7 +245,8 @@ class GateStateStore:
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
                 expires_at = self._expiry(ts, ttl)
-                reclaimed = conn.execute("UPDATE audit_jobs SET status='queued', lease_token=NULL, worker_id=NULL, leased_at=NULL, lease_expires_at=NULL, updated_at=? WHERE status='leased' AND lease_expires_at<=?", (ts, ts)).rowcount
+                conn.execute("UPDATE audit_jobs SET status='failed', lease_token=NULL, error_code='lease_expired', updated_at=? WHERE status='leased' AND lease_expires_at<=? AND infra_retries>=?", (ts, ts, self._max_infra_retries))
+                reclaimed = conn.execute("UPDATE audit_jobs SET status='queued', lease_token=NULL, worker_id=NULL, leased_at=NULL, lease_expires_at=NULL, infra_retries=infra_retries+1, error_code='lease_expired', updated_at=? WHERE status='leased' AND lease_expires_at<=?", (ts, ts)).rowcount
                 if norm_lanes and (cand := conn.execute(f"SELECT dispatch_id FROM audit_jobs WHERE status='queued' AND lane IN ({','.join('?' for _ in norm_lanes)}) ORDER BY created_at ASC, dispatch_id ASC LIMIT 1", norm_lanes).fetchone()) is not None:
                     conn.execute("UPDATE audit_jobs SET status='leased', lease_token=?, worker_id=?, leased_at=?, lease_expires_at=?, attempts=attempts+1, updated_at=? WHERE dispatch_id=? AND status='queued'", (secrets.token_urlsafe(32), wid, ts, expires_at, ts, cand["dispatch_id"]))
                     claimed_row = conn.execute("SELECT * FROM audit_jobs WHERE dispatch_id=?", (cand["dispatch_id"],)).fetchone()
@@ -257,11 +264,11 @@ class GateStateStore:
                 if (remaining := deadline - time.monotonic()) <= 0.0:
                     return None
                 row = self._conn.execute(f"SELECT MIN(lease_expires_at) FROM audit_jobs WHERE status='leased' AND lane IN ({ph})", norm_lanes).fetchone()
-                wait_slice = remaining
+                wait_slice = remaining if self._is_memory else min(remaining, _CROSS_CONN_POLL_SECONDS)
                 if row is not None and row[0] is not None:
                     if (until_expiry := float(row[0]) - self._now_ts(None)) <= 0.0:
                         continue
-                    wait_slice = min(remaining, max(0.001, until_expiry))
+                    wait_slice = min(wait_slice, max(0.001, until_expiry))
                 self._job_available.wait(timeout=wait_slice)
         return None
     def _lookup_lease(self, conn: sqlite3.Connection, lease_token: str, worker_id: str, ts: float) -> tuple[sqlite3.Row | None, str]:
@@ -270,8 +277,6 @@ class GateStateStore:
             return (None, "superseded") if (srow is not None and hmac.compare_digest(srow["token_hash"], th) and hmac.compare_digest(srow["worker_id"], worker_id)) else (None, "lease_invalid_or_expired")
         if not (row["lease_token"] and row["worker_id"] and hmac.compare_digest(row["lease_token"], lease_token) and hmac.compare_digest(row["worker_id"], worker_id)):
             return None, "lease_invalid_or_expired"
-        if row["status"] == "superseded":
-            return row, "superseded"
         return (row, "active") if (row["status"] == "leased" and row["lease_expires_at"] is not None and float(row["lease_expires_at"]) > ts) else (None, "lease_invalid_or_expired")
     def heartbeat_job(self, lease_token: str, worker_id: str, *, lease_ttl_seconds: float | None = None, now: float | None = None) -> dict[str, Any]:
         _req(isinstance(lease_token, str), "lease_token must be a string")
