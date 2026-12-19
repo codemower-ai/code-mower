@@ -407,7 +407,10 @@ def _trailer_lane_name(lane_id: str, lane: Mapping[str, Any]) -> str:
 
 
 def _author_lane_name(lane_id: str, lane: Mapping[str, Any]) -> str:
-    return str(lane.get("author_lane") or _trailer_lane_name(lane_id, lane))
+    if explicit := lane.get("author_lane"):
+        return str(explicit)
+    trailer = _trailer_lane_name(lane_id, lane)
+    return "antigravity" if trailer == "antigravity_cli" else trailer
 
 
 def _lane_module_name(lane_id: str) -> str:
@@ -3596,7 +3599,9 @@ def render_init_plan(
                 # real package helper. Keep the fix deliberately scoped to
                 # those two duplicate entries; other lane templates retain
                 # their established placeholder behavior.
-                if trailer_module in ATTESTED_LOCAL_AUDIT_LANES:
+                if trailer_module in {"claude", "codex"} or (
+                    trailer_module == "antigravity_cli" and _lane_uses_attested_publication(trailer_lane, lane)
+                ):
                     entry.update(
                         {
                             "copy_from": f"src/code_mower/lane_configs/{trailer_module}.py",

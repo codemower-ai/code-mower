@@ -11,29 +11,21 @@ from code_mower import antigravity_cli_audit_pr as ag_pr, audit_publication as p
 from code_mower.github_app import audit_dispatch, cli as github_app_cli, reconciler
 from code_mower.lane_configs import antigravity_cli as ag_lane_config
 
-ROOT, HEAD_SHA, WF_SHA = Path(__file__).resolve().parents[1], "a" * 40, "b" * 40
+ROOT, HEAD_SHA, WF_SHA, BASE_SHA = Path(__file__).resolve().parents[1], "a" * 40, "b" * 40, "c" * 40
 
 
 class _FakePubIO:
     def __init__(self) -> None:
-        self.repo, self.repo_id, self.pr_number, self.head_sha = "owner/repo", 101, 42, HEAD_SHA
-        self.seal_digest: str | None = None
-        self.comments: dict[int, dict[str, object]] = {}
-        self.next_cid, self.pub_run_id, self.src_run_id, self.src_job_id = 700, 9001, 8001, 8101
+        self.repo, self.repo_id, self.pr_number, self.head_sha, self.seal_digest = "owner/repo", 101, 42, HEAD_SHA, None
+        self.comments, self.next_cid, self.pub_run_id, self.src_run_id, self.src_job_id = {}, 700, 9001, 8001, 8101
         rr = {"id": 101, "full_name": "owner/repo"}
-        self._get = {
-            "": {**rr, "default_branch": "main"},
-            "/pulls/42": {"number": 42, "state": "open", "base": {"ref": "main", "repo": {"id": 101}}, "head": {"sha": HEAD_SHA, "repo": {"id": 101}}},
-            "/actions/runs/8001": {"id": 8001, "run_attempt": 1, "path": pub.SOURCE_WORKFLOW, "event": "repository_dispatch", "head_branch": "main", "head_sha": WF_SHA, "repository": rr, "head_repository": {"id": 101}},
-            "/actions/runs/9001": {"id": 9001, "name": pub.WORKFLOW_NAME, "path": pub.WORKFLOW, "event": "repository_dispatch", "run_attempt": 1, "status": "completed", "conclusion": "success", "head_branch": "main", "head_sha": WF_SHA, "repository": rr, "head_repository": {"id": 101}},
-        }
+        self._get = {"": {**rr, "default_branch": "main"}, "/pulls/42": {"number": 42, "state": "open", "base": {"ref": "main", "repo": {"id": 101}}, "head": {"sha": HEAD_SHA, "repo": {"id": 101}}}, "/actions/runs/8001": {"id": 8001, "run_attempt": 1, "path": pub.SOURCE_WORKFLOW, "event": "repository_dispatch", "head_branch": "main", "head_sha": WF_SHA, "repository": rr, "head_repository": {"id": 101}}, "/actions/runs/9001": {"id": 9001, "name": pub.WORKFLOW_NAME, "path": pub.WORKFLOW, "event": "repository_dispatch", "run_attempt": 1, "status": "completed", "conclusion": "success", "head_branch": "main", "head_sha": WF_SHA, "repository": rr, "head_repository": {"id": 101}}}
 
     def request(self, path: str, *, method: str = "GET", body: dict | None = None):
         if method == "GET" and path in self._get:
             return dict(self._get[path])
         if path == "/issues/42/comments" and method == "POST":
-            cid = self.next_cid
-            self.next_cid += 1
+            cid, self.next_cid = self.next_cid, self.next_cid + 1
             self.comments[cid] = {"id": cid, "body": body["body"], "user": {"login": "github-actions[bot]"}}
             return dict(self.comments[cid])
         if path.startswith("/issues/comments/") and method == "PATCH":
@@ -65,17 +57,10 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
                 payload = {"mode": ag_pr.DEFAULT_ANTIGRAVITY_MODE, "repo": "owner/repo", "pr_number": 42, "head_sha": HEAD_SHA, "head_sha_end": HEAD_SHA, "returncode": 0, "duration_seconds": 4.2, "diagnostics": {"diff_truncated": False}, "verdict": {"verdict": verdict_val, "summary": "Reviewed diff.", "findings": findings, "parse_failed": False}}
                 senv = {"GITHUB_EVENT_NAME": "repository_dispatch", "GITHUB_WORKFLOW_REF": f"owner/repo/{pub.SOURCE_WORKFLOW}@refs/heads/main", "GITHUB_RUN_ID": "8001", "GITHUB_RUN_ATTEMPT": "1", "RUNNER_NAME": "mac-audit-1", "CODE_MOWER_LOCAL_AUDIT_LANE": "antigravity_cli", "PR_HEAD_SHA": HEAD_SHA, "CODE_MOWER_AUDIT_STAGE_PATH": str(stage_path), "CODE_MOWER_VERDICT_ARTIFACT_DIR": str(tp / "verdicts")}
                 orig_stage = pub.stage
-                with (
-                    mock.patch.dict(os.environ, senv, clear=False),
-                    mock.patch.object(ag_pr.gemini_cli_audit_pr, "fetch_pull_request", return_value={"base": {"ref": "trunk"}}),
-                    mock.patch.object(ag_pr, "run_antigravity_cli_audit", return_value=payload) as mock_run,
-                    mock.patch.object(ag_pr._pr, "validate_repo_path_for_wrapper"),
-                    mock.patch.object(pub, "stage", side_effect=lambda p, *, token, lane, _o=orig_stage, _e=senv, _i=io_stub, **_: _o(p, token=token, lane=lane, env=_e, io=_i, include_structured_findings=True)),
-                    mock.patch.object(ag_pr._pr, "resolve_github_token_from_stdin_or_env", return_value="tok-123"),
-                    redirect_stdout(io.StringIO()),
-                ):
+                with mock.patch.dict(os.environ, senv, clear=False), mock.patch.object(ag_pr.gemini_cli_audit_pr, "fetch_pull_request", return_value={"base": {"ref": "trunk", "sha": BASE_SHA}}), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=BASE_SHA) as mock_base, mock.patch("code_mower.config.load_trusted_audit_policy", return_value=(frozenset({"P0", "P1", "P2"}), None)), mock.patch.object(ag_pr, "run_antigravity_cli_audit", return_value=payload) as mock_run, mock.patch.object(ag_pr._pr, "validate_repo_path_for_wrapper"), mock.patch.object(pub, "stage", side_effect=lambda p, *, token, lane, _o=orig_stage, _e=senv, _i=io_stub, **_: _o(p, token=token, lane=lane, env=_e, io=_i, include_structured_findings=True)), mock.patch.object(ag_pr._pr, "resolve_github_token_from_stdin_or_env", return_value="tok-123"), redirect_stdout(io.StringIO()):
                     self.assertEqual(ag_pr.main(["--read-token-from-stdin", "--repo", "owner/repo", "--pr", "42", "--repo-paths", f"owner/repo:{repo_dir}"]), 0)
-                self.assertEqual(mock_run.call_args.kwargs["base_ref"], "origin/trunk")
+                self.assertEqual(mock_base.call_args.kwargs["expected_base_sha"], BASE_SHA)
+                self.assertEqual(mock_run.call_args.kwargs["base_ref"], BASE_SHA)
                 staged_raw = stage_path.read_text(encoding="ascii")
                 staged_digest = pub.digest(staged_raw)
                 staged_val = pub.validate(staged_raw, staged_digest, now=now_ts)
@@ -103,9 +88,14 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
             self.assertEqual(ag_pr.main(["--repo", "owner/repo", "--pr", "7", "--json"]), 0)
         self.assertEqual(mock_run.call_args.kwargs["max_diff_bytes"], 500000)
         mock_post.assert_not_called()
-        with mock.patch.object(ag_pr.gemini_cli_audit_pr, "resolve_github_token", return_value="tok"), mock.patch("sys.stderr", io.StringIO()):
+        with mock.patch.dict(os.environ, {"CODE_MOWER_AUDIT_STAGE_PATH": ""}, clear=False), mock.patch.object(ag_pr.gemini_cli_audit_pr, "resolve_github_token", return_value="tok"), mock.patch.object(ag_pr, "run_antigravity_cli_audit") as mock_never, mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(ag_pr.main(["--repo", "owner/repo", "--pr", "7", "--publication", "workflow", "--historical-calibration"]), 1)
+            self.assertEqual(ag_pr.main(["--repo", "owner/repo", "--pr", "7", "--publication", "workflow"]), 1)
             self.assertEqual(ag_pr.main(["--publish-verdict-artifact", "/tmp/a.json", "--dry-run"]), 1)
+        mock_never.assert_not_called()
+        p2_payload = {**payload, "verdict": {"verdict": "blocked", "summary": "p2", "findings": [{"severity": "P2", "title": "minor", "file": "a.py", "line": 1}], "parse_failed": False}}
+        self.assertEqual(ag_pr.format_antigravity_audit_comment(p2_payload, blocker_severities=frozenset({"P0", "P1"}))[0], "PASS")
+        self.assertEqual(ag_pr.format_antigravity_audit_comment(p2_payload, blocker_severities=frozenset({"P0", "P1", "P2"}))[0], "BLOCKED")
         for bad_diag in ({"diff_truncated": True}, {}):
             verdict, trailer, body = ag_pr.format_antigravity_audit_comment({**payload, "diagnostics": bad_diag})
             self.assertEqual((verdict, trailer), ("UNKNOWN", ag_pr.STALE_TRAILER))

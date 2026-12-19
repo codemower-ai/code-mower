@@ -1010,6 +1010,7 @@ def format_antigravity_audit_comment(
     *,
     merge_authority: bool = True,
     actions_run_id: str | None = None,
+    blocker_severities: frozenset[str] | None = None,
 ) -> tuple[str, str, str]:
     """Format canonical PR comment body and state trailer for an Antigravity CLI audit."""
     header = _pr.format_audit_comment_header(
@@ -1023,6 +1024,10 @@ def format_antigravity_audit_comment(
     usable = payload.get("returncode") == 0 and isinstance(verdict_obj, Mapping) and gemini_cli_audit_pr._verdict_is_usable(verdict_obj)
     verdict_raw = str(verdict_obj.get("verdict") or "").strip().lower() if usable else ""
     insufficient_input = usable and str(verdict_obj.get("result_category") or "").strip().lower() == gemini_cli_audit_pr.AUDIT_INPUT_INSUFFICIENT_CATEGORY
+    findings = verdict_obj.get("findings") if isinstance(verdict_obj, Mapping) else None
+    if usable and blocker_severities is not None and isinstance(findings, list) and findings:
+        has_blocker = any(str(f.get("severity") or "").strip().upper() in blocker_severities for f in findings if isinstance(f, Mapping))
+        verdict_raw = "blocked" if has_blocker else "pass"
     incomplete_diff_pass = verdict_raw == "pass" and diag.get("diff_truncated") is not False
     if not usable or insufficient_input or incomplete_diff_pass:
         reason_line = (
@@ -1038,7 +1043,6 @@ def format_antigravity_audit_comment(
     parts = [f"{header}Verdict: {verdict_upper}\n"]
     if summary := _pr.clip_text(str(verdict_obj.get("summary") or "").strip(), 4_000):
         parts.append(f"\n{summary}\n")
-    findings = verdict_obj.get("findings")
     if isinstance(findings, list) and findings:
         lines = ["\n### Findings\n"]
         for item in findings[:50]:
@@ -1179,6 +1183,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if publication_mode != "none" and (args.historical_calibration or args.allow_historical_head):
             raise ValueError("Cannot publish merge-authority verdicts during historical calibration runs")
+        if publication_mode == "workflow" and not os.environ.get("CODE_MOWER_AUDIT_STAGE_PATH", "").strip():
+            raise ValueError("workflow publication requires CODE_MOWER_AUDIT_STAGE_PATH; use --publish-verdict-artifact for saved artifacts")
         resolved_repo_path = args.repo_path
         if args.repo_paths:
             if resolved_repo_path is not None:
@@ -1186,14 +1192,26 @@ def main(argv: list[str] | None = None) -> int:
             repo_paths = _pr.parse_repo_paths(args.repo_paths)
             _pr.validate_repo_path_for_wrapper(repo_paths, args.repo)
             resolved_repo_path = repo_paths[args.repo]
-        resolved_base_ref = args.base_ref
-        if resolved_base_ref is None:
-            if resolved_repo_path is not None and not (args.historical_calibration or args.allow_historical_head):
-                pr_meta = gemini_cli_audit_pr.fetch_pull_request(args.repo, args.pr, token=token)
-                base_branch = str((pr_meta.get("base") or {}).get("ref") or "").strip() if isinstance(pr_meta, Mapping) else ""
-                resolved_base_ref = f"origin/{base_branch}" if base_branch else gemini_cli_audit_pr.DEFAULT_BASE_REF
-            else:
-                resolved_base_ref = gemini_cli_audit_pr.DEFAULT_BASE_REF
+        resolved_base_ref, effective_blockers = args.base_ref, None
+        if resolved_repo_path is not None and not (args.historical_calibration or args.allow_historical_head):
+            pr_meta = gemini_cli_audit_pr.fetch_pull_request(args.repo, args.pr, token=token)
+            pr_base = pr_meta.get("base") if isinstance(pr_meta, Mapping) else None
+            base_branch = str((pr_base or {}).get("ref") or "").strip() if isinstance(pr_base, Mapping) else ""
+            base_sha = str((pr_base or {}).get("sha") or "").strip() if isinstance(pr_base, Mapping) else ""
+            resolved_base_ref = resolved_base_ref or (f"origin/{base_branch}" if base_branch else gemini_cli_audit_pr.DEFAULT_BASE_REF)
+            if publication_mode != "none":
+                from . import config as cm_config
+                from .provider_runners import pr_worktree
+                if not base_sha:
+                    raise ValueError("GitHub pull request response did not include base.sha")
+                verified_base = pr_worktree.fetch_base_ref_sha(resolved_repo_path, resolved_base_ref, expected_base_sha=base_sha, expected_base_ref=base_branch or None)
+                if verified_base.lower() != base_sha.lower():
+                    raise ValueError(f"local base revision {verified_base} does not match PR base SHA {base_sha}")
+                resolved_base_ref = verified_base
+                t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, lambda rp, a: pr_worktree.run_git_text(rp, a))
+                _, effective_blockers = cm_config.resolve_effective_blocker_severities(t_blockers, t_profile)
+        elif resolved_base_ref is None:
+            resolved_base_ref = gemini_cli_audit_pr.DEFAULT_BASE_REF
         context_pack_text = "\n\n".join(
             path.read_text(encoding="utf-8") for path in args.context_pack_file
         )
@@ -1248,7 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
     usable = payload.get("returncode") == 0 and gemini_cli_audit_pr._verdict_is_usable(payload.get("verdict"))
     if publication_mode != "none":
         actions_run_id = os.environ.get("GITHUB_RUN_ID", "").strip() or None if publication_mode == "direct" else None
-        verdict_upper, trailer_text, comment_body = format_antigravity_audit_comment(payload, merge_authority=True, actions_run_id=actions_run_id)
+        verdict_upper, trailer_text, comment_body = format_antigravity_audit_comment(payload, merge_authority=True, actions_run_id=actions_run_id, blocker_severities=effective_blockers)
         publishable = usable and verdict_upper in ("PASS", "BLOCKED")
         verdict_obj = payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}
         duration_val = payload.get("duration_seconds")
