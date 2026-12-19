@@ -7,7 +7,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 if __package__ in {None, ""}:
     module_dir = Path(__file__).resolve().parent
@@ -347,13 +347,24 @@ _LEGACY_RUNNER_EXPORTS = (
 
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _load_replay_module() -> Any:
+    if __package__ and __package__ != "tools":
+        from . import replay as replay_mod
+        return replay_mod
+    from code_mower import replay as replay_mod
+    return replay_mod
+
+
+def main(argv: Sequence[str] | None = None, *, runner: Any = None) -> int:
     args_seq = sys.argv[1:] if argv is None else list(argv)
     if args_seq and args_seq[0] == "shadow-graduation":
         return shadow_graduation.main(args_seq[1:], prog="code-mower calibration shadow-graduation")
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("shadow-graduation", add_help=False, help="Evaluate Antigravity shadow telemetry for graduation.")
+    bench_parser = subparsers.add_parser("bench", help="Run or gate the seeded cross-vendor calibration benchmark.")
+    for flag, kw in (("--list", {"action": "store_true"}), ("--live", {"action": "store_true"}), ("--lanes", {"default": None}), ("--results-file", {"default": None}), ("--cases-file", {"default": None}), ("--baseline", {"default": None}), ("--save-baseline", {"default": None}), ("--gate", {"action": "store_true"}), ("--check-version-bump", {"action": "store_true"}), ("--model", {"action": "append", "default": []}), ("--harness-version", {"default": None}), ("--repo-label", {"default": None}), ("--line-tolerance", {"type": int, "default": None}), ("--timeout", {"type": int, "default": 180}), ("--json", {"action": "store_true"}), ("--markdown", {"action": "store_true"})):
+        bench_parser.add_argument(flag, **kw)
     plan_parser = subparsers.add_parser("plan")
     plan_parser.add_argument("corpus", type=Path)
     plan_parser.add_argument("--replicates", type=int, default=1)
@@ -503,6 +514,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(args_seq)
 
     try:
+        if args.command == "bench":
+            replay_mod = _load_replay_module()
+            try:
+                output, exit_code = replay_mod._run_benchmark_cli(args, runner=runner, source="code-mower calibration bench")
+            except replay_mod.ReplayError as exc:
+                print(f"error [{exc.code}]: {exc.message}", file=sys.stderr)
+                return replay_mod.EXIT_ERROR
+            print(output, end="")
+            return exit_code
         if args.command == "plan":
             payload = build_pilot_plan(
                 load_corpus(args.corpus),
