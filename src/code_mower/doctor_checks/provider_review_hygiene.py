@@ -19,11 +19,9 @@ from .common import (
 _CANONICAL_REUSABLE_GATE_PREFIX = "codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@"
 _RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)\Z")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z", re.IGNORECASE)
+_GATE_CTX_RE = re.compile(r"(?:^|[^A-Za-z0-9_./-])(?:code-mower/gate|CODE_MOWER_GATE_CONTEXT)(?:$|[^A-Za-z0-9_./-])")
 _JS_CREATE_STATUS_RE = re.compile(r"\bcreateCommitStatus\b")
-_JS_POST_STATUS_RE = re.compile(
-    r"""(?:\bPOST\s+[^\s'"`]*?/statuses/|\bmethod\s*:\s*['"`]POST['"`])""",
-    re.IGNORECASE,
-)
+_JS_POST_STATUS_RE = re.compile(r"""\bPOST\s+[^\s'"`]*?/statuses/""", re.IGNORECASE)
 
 
 def _has_direct_gate_status_post(parsed: Any) -> bool:
@@ -32,7 +30,6 @@ def _has_direct_gate_status_post(parsed: Any) -> bool:
     if not isinstance(jobs, Mapping):
         return False
     write_verbs = ("-X POST", "-XPOST", "--method POST", "--method=POST", "createCommitStatus", '"POST"', "'POST'")
-    gate_ctx_re = re.compile(r"(?:^|[^A-Za-z0-9_./-])(?:code-mower/gate|CODE_MOWER_GATE_CONTEXT)(?:$|[^A-Za-z0-9_./-])")
     for job in jobs.values():
         if not isinstance(job, Mapping) or cm_agent_rules._is_disabled_gha_if(job.get("if")):
             continue
@@ -44,7 +41,7 @@ def _has_direct_gate_status_post(parsed: Any) -> bool:
                 continue
             active_lines = "\n".join(ln for ln in run_text.splitlines() if not ln.lstrip().startswith("#"))
             for cmd in re.split(r"(?:\r?\n|&&|\|\||;)", re.sub(r"\\\r?\n", " ", active_lines)):
-                if "/statuses/" in cmd and gate_ctx_re.search(cmd):
+                if "/statuses/" in cmd and _GATE_CTX_RE.search(cmd):
                     explicit_post = any(v in cmd for v in write_verbs)
                     gh_post = "gh api" in cmd and not any(g in cmd for g in ("-X GET", "-XGET", "--method GET", "--method=GET")) and any(f in cmd for f in (" -f ", " -f\"", " -f'", " -F ", " -F\"", " -F'", "--field", "--raw-field", "--input"))
                     curl_post = "curl " in cmd and not any(g in cmd for g in ("-X GET", "-XGET", "--request GET", " -G ")) and any(f in cmd for f in (" -d ", " -d'", " -d\"", "--data", "--json"))
@@ -53,11 +50,12 @@ def _has_direct_gate_status_post(parsed: Any) -> bool:
     return False
 
 
-def _has_js_status_write(parsed: Any) -> bool:
+def _classify_js_status_write(parsed: Any) -> str | None:
     from .. import agent_rules as cm_agent_rules
     jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
     if not isinstance(jobs, Mapping):
-        return False
+        return None
+    saw_unverified = False
     for job in jobs.values():
         if not isinstance(job, Mapping) or cm_agent_rules._is_disabled_gha_if(job.get("if")):
             continue
@@ -68,8 +66,10 @@ def _has_js_status_write(parsed: Any) -> bool:
             if isinstance(script_text, str):
                 js_active = "\n".join(ln for ln in script_text.splitlines() if not ln.lstrip().startswith("//"))
                 if _JS_CREATE_STATUS_RE.search(js_active) or ("/statuses/" in js_active and _JS_POST_STATUS_RE.search(js_active)):
-                    return True
-    return False
+                    if _GATE_CTX_RE.search(js_active):
+                        return "competing"
+                    saw_unverified = True
+    return "unverified" if saw_unverified else None
 
 
 def _is_parsed_gate_publisher(text: str) -> bool:
@@ -95,6 +95,9 @@ def _classify_cloud_app_workflow(rel: str, text: str) -> str:
     except Exception:
         return "competing" if rel in (*cm_agent_rules.GATE_WORKFLOW_RELPATHS, *cm_agent_rules.THIN_WORKFLOW_RELPATHS) else "ok"
     if _has_direct_gate_status_post(parsed):
+        return "competing"
+    js_verdict = _classify_js_status_write(parsed)
+    if js_verdict == "competing":
         return "competing"
     jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
     if not isinstance(jobs, Mapping):
@@ -137,10 +140,10 @@ def _classify_cloud_app_workflow(rel: str, text: str) -> str:
                         needs_verify = True
                     else:
                         return "competing"
-        return "unverified" if (needs_verify or _has_js_status_write(parsed)) else "ok"
+        return "unverified" if (needs_verify or js_verdict == "unverified") else "ok"
     if rel in cm_agent_rules.GATE_WORKFLOW_RELPATHS and enabled_jobs and "Deferred to Hosted Cloud Gate" not in text:
         return "competing"
-    return "unverified" if _has_js_status_write(parsed) else "ok"
+    return "unverified" if js_verdict == "unverified" else "ok"
 
 
 def _inspect_cloud_app_gate_workflows(repo_root: Path) -> tuple[list[str], list[str], list[str]]:
