@@ -76,8 +76,8 @@ class StatsRoiComputationTests(unittest.TestCase):
         t0 = NOW - timedelta(days=3)
         prs = [{"number": 10, "created_at": _iso(t0), "merged_at": _iso(t0 + timedelta(hours=4)), "additions": 400, "deletions": 100}, {"number": 11, "created_at": _iso(t0), "merged_at": _iso(t0 + timedelta(hours=2)), "additions": 500, "deletions": 0}]
         f_p0 = {"finding_id": "codex:1111aaaa", "severity": "P0", "file": "src/a.py", "line": 12, "title": "SQL injection"}
-        f_fb = {"severity": "P1", "file": "src/b.py", "line": 44, "title": "Auth bypass"}
-        f_r2 = {"finding_id": "codex:2222bbbb", "severity": "P1", "file": "src/c.py", "line": 9, "title": "Race condition"}
+        f_fb = {"finding_id": "F1", "severity": "P1", "file": "src/b.py", "line": 44, "title": "Auth bypass"}
+        f_r2 = {"finding_id": "F1", "severity": "P1", "file": "src/c.py", "line": 9, "title": "Race condition"}
         f_p2 = {"finding_id": "codex:3333cccc", "severity": "P2", "file": "src/d.py", "line": 5, "title": "Minor lint"}
         comments = {
             10: [_marker(sha=SHA1, lane="codex", verdict="BLOCKED", ts=t0 + timedelta(hours=1), findings=[f_p0, f_fb, f_p2], cid=1), _marker(sha=SHA2, lane="codex", verdict="BLOCKED", ts=t0 + timedelta(hours=2), findings=[f_p0, f_fb, f_r2], cid=2), _marker(sha=SHA3, lane="codex", verdict="PASS", ts=t0 + timedelta(hours=3), findings=[], cid=3)],
@@ -89,9 +89,11 @@ class StatsRoiComputationTests(unittest.TestCase):
         meta_only = stats.compute_repo_stats([{"number": 12, "created_at": _iso(t0), "merged_at": _iso(t0 + timedelta(hours=2)), "additions": 200, "deletions": 0}], comments_by_pr={12: [_pub(pr=12, sha=SHA1, lane="claude", verdict="BLOCKED", ts=t0 + timedelta(minutes=10), findings=[], truncated=True), _pub(pr=12, sha=SHA2, lane="claude", verdict="PASS", ts=t0 + timedelta(hours=1))]}, now=NOW)
         self.assertIsNone(meta_only["confirmed_p0_p1_per_kloc"])
         self.assertFalse(meta_only["findings_coverage_complete"])
-        # Legacy P2-only blocked comment + unmerged audited PR LOC exclusion
-        p2_only = stats.compute_repo_stats([{"number": 14, "created_at": _iso(t0), "merged_at": _iso(t0 + timedelta(hours=2)), "additions": 100, "deletions": 0}, {"number": 15, "created_at": _iso(t0), "merged_at": None, "additions": 900, "deletions": 0}], comments_by_pr={14: [{"id": 5, "user": {"login": "claude-audit-bot[bot]"}, "body": f"Head SHA: `{SHA1}`\nFindings: P0=0, P1=0, P2=1, P3=0\n<!-- CLAUDE_AUDIT_STATE: claude-audit-blocked -->\n", "created_at": _iso(t0 + timedelta(minutes=10))}], 15: [_state(sha=SHA1, lane="antigravity_cli", verdict="PASS", ts=t0 + timedelta(minutes=10))]}, now=NOW)
+        # Legacy P2-only blocked comment + unmerged/post-merge unobservable comments don't poison completeness; missing legacy P0/P1 bullets DO
+        p2_only = stats.compute_repo_stats([{"number": 14, "created_at": _iso(t0), "merged_at": _iso(t0 + timedelta(hours=2)), "additions": 100, "deletions": 0}, {"number": 15, "created_at": _iso(t0), "merged_at": None, "additions": 900, "deletions": 0}], comments_by_pr={14: [{"id": 5, "user": {"login": "claude-audit-bot[bot]"}, "body": f"Head SHA: `{SHA1}`\nFindings: P0=0, P1=0, P2=1, P3=0\n<!-- CLAUDE_AUDIT_STATE: claude-audit-blocked -->\n", "created_at": _iso(t0 + timedelta(minutes=10))}, _pub(pr=14, sha=SHA2, lane="claude", verdict="PASS", ts=t0 + timedelta(hours=1)), _pub(pr=14, sha=SHA3, lane="claude", verdict="BLOCKED", ts=t0 + timedelta(hours=3))], 15: [_pub(pr=15, sha=SHA1, lane="claude", verdict="BLOCKED", ts=t0 + timedelta(minutes=10))]}, now=NOW)
         self.assertEqual((p2_only["audited_changed_loc"], p2_only["findings_coverage_complete"], p2_only["confirmed_p0_p1_per_kloc"]), (100, True, 0.0))
+        missing_p0 = stats.compute_repo_stats([{"number": 16, "created_at": _iso(t0), "merged_at": _iso(t0 + timedelta(hours=2)), "additions": 100, "deletions": 0}], comments_by_pr={16: [{"id": 6, "user": {"login": "claude-audit-bot[bot]"}, "body": f"Head SHA: `{SHA1}`\nFindings: P0=1, P1=0, P2=0, P3=0\n<!-- CLAUDE_AUDIT_STATE: claude-audit-blocked -->\n", "created_at": _iso(t0 + timedelta(minutes=10))}, _pub(pr=16, sha=SHA2, lane="claude", verdict="PASS", ts=t0 + timedelta(hours=1))]}, now=NOW)
+        self.assertEqual((missing_p0["findings_coverage_complete"], missing_p0["confirmed_p0_p1_per_kloc"]), (False, None))
         # Late BLOCKED comment on SHA1 after SHA2 PASS must override latest pre-merge verdict
         late_blk = stats.compute_repo_stats([{"number": 13, "created_at": _iso(t0), "merged_at": _iso(t0 + timedelta(hours=4)), "additions": 100, "deletions": 0}], comments_by_pr={13: [_marker(sha=SHA1, lane="codex", verdict="BLOCKED", ts=t0 + timedelta(hours=1), findings=[f_p0], cid=1), _marker(sha=SHA2, lane="codex", verdict="PASS", ts=t0 + timedelta(hours=2), findings=[], cid=2), _marker(sha=SHA1, lane="codex", verdict="BLOCKED", ts=t0 + timedelta(hours=3), findings=[f_p0], cid=3)]}, now=NOW)
         self.assertEqual(late_blk["confirmed_p0_p1_count"], 0)
@@ -108,7 +110,7 @@ class StatsRoiComputationTests(unittest.TestCase):
             {"number": 20, "title": "hotfix: fix crash from #11", "created_at": _iso(m_old + timedelta(days=2)), "merged_at": _iso(m_old + timedelta(days=2))},
             {"number": 21, "title": 'Revert "Refactor token parser"', "created_at": _iso(m_old + timedelta(days=3)), "merged_at": _iso(m_old + timedelta(days=3))},
             {"number": 22, "title": f"hotfix(queue): repair {MSHA4[:10]}", "created_at": _iso(m_old + timedelta(days=4)), "merged_at": _iso(m_old + timedelta(days=4))},
-            {"number": 23, "title": "hotfix: unrelated #140", "created_at": _iso(m_old + timedelta(days=2)), "merged_at": _iso(m_old + timedelta(days=2))},
+            {"number": 23, "title": "docs: note about #140", "body": 'Please do not Revert "Stable feature" or say this reverts commit ' + "5" * 40, "created_at": _iso(m_old + timedelta(days=2)), "merged_at": _iso(m_old + timedelta(days=2))},
             {"number": 24, "title": "hotfix: abandoned fix for #14", "created_at": _iso(m_old + timedelta(days=2)), "merged_at": None},
         ]
         commits = [
@@ -119,6 +121,8 @@ class StatsRoiComputationTests(unittest.TestCase):
         ]
         res = stats.compute_repo_stats(prs, comments_by_pr={}, default_branch_commits=commits, now=NOW)
         self.assertEqual((res["mature_merged_prs"], res["reverted_or_hotfixed_prs"], res["post_merge_revert_hotfix_rate"]), (9, 5, round(5 / 9, 4)))
+        incidental = stats.compute_repo_stats([prs[4], prs[9]], comments_by_pr={}, now=NOW)
+        self.assertEqual((incidental["mature_merged_prs"], incidental["reverted_or_hotfixed_prs"]), (2, 0))
         trunc = stats.compute_repo_stats(prs, comments_by_pr={}, default_branch_commits=commits, now=NOW, commits_truncated=True)
         self.assertIsNone(trunc["post_merge_revert_hotfix_rate"])
         self.assertTrue(trunc["commits_truncated"])
@@ -133,7 +137,7 @@ class StatsFetcherAndCliTests(unittest.TestCase):
         def runner(args: list[str]) -> object:
             calls.append(list(args))
             if args[0] == "graphql":
-                return {"data": {"repository": {"databaseId": 100, "pullRequests": {"pageInfo": None if rest_comments else {"hasNextPage": False, "endCursor": None}, "nodes": [{"number": 7, "title": "SECRET_TITLE_DO_NOT_LEAK", "body": "SECRET_BODY_PROSE", "state": "MERGED", "createdAt": _iso(t_merge - timedelta(hours=3)), "mergedAt": _iso(t_merge), "updatedAt": _iso(t_merge), "additions": 120, "deletions": 80, "mergeCommit": {"oid": MSHA1}, "comments": {"pageInfo": {"hasNextPage": rest_comments}, "nodes": [] if rest_comments else [{"databaseId": 77, "author": {"__typename": "Bot", "login": "github-actions"}, "body": pub["body"], "createdAt": pub["created_at"], "updatedAt": pub["created_at"]}]}}]}}}}
+                return {"data": {"repository": {"databaseId": 100, "pullRequests": {"pageInfo": None if rest_comments else {"hasNextPage": False, "endCursor": None}, "nodes": [{"number": 7, "title": "SECRET_TITLE_DO_NOT_LEAK", "body": "SECRET_BODY_PROSE", "state": "MERGED", "createdAt": _iso(t_merge - timedelta(hours=3)), "mergedAt": _iso(t_merge), "updatedAt": _iso(t_merge), "additions": 120, "deletions": 80, "mergeCommit": {"oid": MSHA1}, "comments": {"pageInfo": {"hasNextPage": rest_comments}, "nodes": [] if rest_comments else [{"fullDatabaseId": "7875378856", "author": {"__typename": "Bot", "login": "github-actions"}, "body": pub["body"], "createdAt": pub["created_at"], "updatedAt": pub["created_at"]}]}}]}}}}
             if args[-1].startswith("repos/acme/demo/issues/7/comments"):
                 return [[pub]]
             if args[0].startswith("repos/acme/demo/commits?"):
@@ -163,6 +167,7 @@ class StatsFetcherAndCliTests(unittest.TestCase):
 
     def test_cli_infers_repo_handles_errors_and_cli_dispatch(self) -> None:
         _, runner = self._mock_gh()
+        self.assertEqual(stats.fetch_repo_pr_history("acme/demo", gh_api=runner, now=NOW)["comments_by_pr"][7][0]["id"], 7875378856)
         with mock.patch.object(stats.policy_sync, "infer_repo_slug", return_value="acme/demo"), redirect_stdout(StringIO()) as out:
             self.assertEqual(stats.main(["--json"], gh_api=runner, now=NOW), 0)
         self.assertEqual(json.loads(out.getvalue())["repo"], "acme/demo")

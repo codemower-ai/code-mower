@@ -30,18 +30,20 @@ LANE_TRUSTED_AUTHORS: dict[str, frozenset[str]] = {
 }
 _AUDIT_STATE_RE = re.compile(r"<!--\s*(?P<prefix>[A-Z0-9_]+)_AUDIT_STATE:\s*(?P<state>[a-z0-9-]+)\s*-->")
 _PUB_RUN_DIGEST_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_RUN:\s*run_id=\d+\s+comment_id=(\d+)\s+body_sha256=([0-9a-f]{64})\s*-->")
-_REVERT_COMMIT_RE = re.compile(r"this reverts commit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
+_REVERT_COMMIT_RE = re.compile(r"(?m)^\s*this reverts commit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
 _HOTFIX_OR_REVERT_TITLE_RE = re.compile(r"^\s*(?:revert|hotfix)(?=$|[\s:(\[/-])", re.IGNORECASE)
 _PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_])#([1-9][0-9]*)\b")
 _HEX_SHA_REF_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{10,40}(?![0-9a-f])", re.IGNORECASE)
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_SYNTHETIC_FID_RE = re.compile(r"^F[1-9][0-9]*$")
+_POS_U64_RE = re.compile(r"^[1-9][0-9]{0,19}$")
 _PR_HISTORY_QUERY = (
     "query($owner:String!,$name:String!,$first:Int!,$after:String){"
     "repository(owner:$owner,name:$name){databaseId pullRequests(first:$first,after:$after,"
     "orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor}"
     "nodes{number title body state createdAt mergedAt updatedAt additions deletions "
     "mergeCommit{oid} comments(first:50){pageInfo{hasNextPage}"
-    "nodes{databaseId author{__typename login} body createdAt updatedAt}}}}}}"
+    "nodes{fullDatabaseId author{__typename login} body createdAt updatedAt}}}}}}"
 )
 
 
@@ -67,9 +69,13 @@ def _valid_sha(value: Any) -> str:
     return low if isinstance(value, str) and _SHA40_RE.fullmatch(low := value.strip().lower()) else ""
 
 
+def _parse_u64_id(value: Any) -> int | None:
+    n = value if type(value) is int else (int(value) if isinstance(value, str) and _POS_U64_RE.fullmatch(value) else 0)
+    return n if 1 <= n < 2**64 else None
+
+
 def _parse_audit_state(body: str, *, expected_lane: str | None = None) -> tuple[str, str] | None:
-    matches = list(_AUDIT_STATE_RE.finditer(body))
-    if len(matches) != 1:
+    if len(matches := list(_AUDIT_STATE_RE.finditer(body))) != 1:
         return None
     prefix, state = matches[0].group("prefix"), matches[0].group("state")
     for suffix, verdict in (("-audit-done", "PASS"), ("-audit-blocked", "BLOCKED")):
@@ -86,7 +92,9 @@ def _normalize_p0_p1(items: Sequence[Any]) -> tuple[dict[str, Any], ...]:
 
 
 def _finding_dedup_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
-    return ("id", fid.strip()) if isinstance(fid := item.get("finding_id"), str) and fid.strip() else ("fallback", str(item.get("severity") or "").strip().upper(), str(item.get("file") or "").strip().lower(), item.get("line") if type(item.get("line")) is int else 0, re.sub(r"\s+", " ", str(item.get("title") or "").strip().lower()))
+    if isinstance(fid := item.get("finding_id"), str) and (sfid := fid.strip()) and _SYNTHETIC_FID_RE.fullmatch(sfid) is None:
+        return ("id", sfid)
+    return ("fallback", str(item.get("severity") or "").strip().upper(), str(item.get("file") or "").strip().lower(), item.get("line") if type(item.get("line")) is int else 0, re.sub(r"\s+", " ", str(item.get("title") or "").strip().lower()))
 
 
 def _decode_findings_marker(body: str) -> tuple[str, str, str, tuple[dict[str, Any], ...], bool] | None:
@@ -102,10 +110,7 @@ def _decode_findings_marker(body: str) -> tuple[str, str, str, tuple[dict[str, A
     if not isinstance(payload, dict) or not isinstance(payload.get("schema"), str) or payload["schema"] not in delta_audit.VALID_FINDINGS_SCHEMAS or not isinstance(payload.get("lane"), str) or not payload["lane"].strip() or not isinstance(payload.get("findings"), list):
         return None
     lane, p_sha, h_shas = payload["lane"].strip().lower().replace("-", "_"), payload.get("head_sha"), delta_audit.HEAD_SHA_LINE_RE.findall(body)
-    if (p_sha is not None and not _valid_sha(p_sha)) or len(h_shas) > 1 or (p_sha and h_shas and p_sha != h_shas[0]):
-        return None
-    head_sha = _valid_sha(p_sha or (h_shas[0] if h_shas else ""))
-    if not head_sha or (parsed_state := _parse_audit_state(body, expected_lane=lane)) is None:
+    if (p_sha is not None and not _valid_sha(p_sha)) or len(h_shas) > 1 or (p_sha and h_shas and p_sha != h_shas[0]) or not (head_sha := _valid_sha(p_sha or (h_shas[0] if h_shas else ""))) or (parsed_state := _parse_audit_state(body, expected_lane=lane)) is None:
         return None
     p0_p1 = _normalize_p0_p1(payload["findings"])
     verdict = "BLOCKED" if p0_p1 else parsed_state[1]
@@ -118,7 +123,7 @@ def _extract_audit_records(comments: Sequence[Mapping[str, Any]], *, pr_number: 
     for idx, comment in enumerate(comments):
         if not isinstance(comment, Mapping) or not isinstance(body := comment.get("body"), str) or not body or not (author := audit_findings._comment_author_login(comment)):
             continue
-        cid, comment_ts = audit_findings._parse_positive_id(comment.get("id")) or 0, _parse_utc(comment.get("created_at"))
+        cid, comment_ts = _parse_u64_id(comment.get("id")) or 0, _parse_utc(comment.get("created_at"))
         if audit_publication.MARKER in body:
             if author not in pub_authors:
                 continue
@@ -135,7 +140,8 @@ def _extract_audit_records(comments: Sequence[Mapping[str, Any]], *, pr_number: 
                 if hashlib.sha256(body.replace(f"comment_id={rcid} body_sha256={exp} -->", f"comment_id={rcid} -->", 1).encode("utf-8")).hexdigest() != exp:
                     continue
             ts, has_f = comment_ts or datetime.fromtimestamp(meta["created_at"], tz=timezone.utc), isinstance(meta.get("findings"), list)
-            obs = meta["verdict"] == "PASS" or (has_f and meta.get("findings_truncated") is not True)
+            imp_trunc = has_f and type(ft := meta.get("findings_total")) is int and ft > len(meta["findings"])
+            obs = meta["verdict"] == "PASS" or (has_f and meta.get("findings_truncated") is not True and not imp_trunc)
             records.append(_AuditRecord(meta["lane"], meta["head_sha_start"], meta["verdict"], ts, cid, idx, _normalize_p0_p1(meta["findings"] if has_f else ()), obs))
         elif comment_ts is not None:
             if delta_audit.ANY_FINDINGS_MARKER_RE.search(body) is not None or "CODE_MOWER_AUDIT_FINDINGS" in body:
@@ -143,8 +149,10 @@ def _extract_audit_records(comments: Sequence[Mapping[str, Any]], *, pr_number: 
                     records.append(_AuditRecord(dec[0], dec[1], dec[2], comment_ts, cid, idx, dec[3], dec[4]))
             elif len(h_shas := delta_audit.HEAD_SHA_LINE_RE.findall(body)) == 1 and (st := _parse_audit_state(body)) is not None and author in (custom_trusted if custom_trusted is not None else LANE_TRUSTED_AUTHORS.get(st[0], APP_AUDIT_AUTHORS)):
                 raw_bullets = audit_publication._extract_bullet_findings(body)
-                obs = st[1] == "PASS" or bool(raw_bullets) or (audit_publication.FINDING_COUNTS_HEADER_RE.search(body) is not None)
-                records.append(_AuditRecord(st[0], h_shas[0], st[1], comment_ts, cid, idx, _normalize_p0_p1(raw_bullets), obs))
+                p0_p1, hdr = _normalize_p0_p1(raw_bullets), audit_publication.FINDING_COUNTS_HEADER_RE.search(body)
+                trunc = audit_publication.OMITTED_FINDINGS_RE.search(body) is not None or audit_publication.COMMENT_TRUNCATED_RE.search(body) is not None
+                obs = st[1] == "PASS" or (not trunc and ((len(p0_p1) >= int(hdr.group(1)) + int(hdr.group(2))) if hdr is not None else bool(raw_bullets)))
+                records.append(_AuditRecord(st[0], h_shas[0], st[1], comment_ts, cid, idx, p0_p1, obs))
     return sorted(records, key=lambda r: (r.timestamp, r.comment_id, r.order))
 
 
@@ -152,12 +160,10 @@ def _is_reverted_or_hotfixed(pr: Mapping[str, Any], *, pr_number: int, merged_at
     pr_title_lower, merge_sha = str(pr.get("title") or "").strip().lower(), _valid_sha(pr.get("merge_commit_sha"))
 
     def _matches(head_line: str, text: str) -> bool:
-        low = text.lower()
-        shas = _REVERT_COMMIT_RE.findall(low)
+        shas = _REVERT_COMMIT_RE.findall(text.lower())
         if merge_sha and shas:
-            if any(merge_sha.startswith(tok) for tok in shas):
-                return True
-        elif pr_title_lower and f'revert "{pr_title_lower}"' in low:
+            return any(merge_sha.startswith(tok) for tok in shas)
+        if pr_title_lower and head_line.strip().lower().startswith(f'revert "{pr_title_lower}"'):
             return True
         return bool(_HOTFIX_OR_REVERT_TITLE_RE.match(head_line) and (any(int(m) == pr_number for m in _PR_REF_RE.findall(text)) or (merge_sha and any(merge_sha.startswith(tok.lower()) for tok in _HEX_SHA_REF_RE.findall(text)))))
 
@@ -213,21 +219,22 @@ def compute_repo_stats(
             round_idx = {grp[0].head_sha: i for i, grp in enumerate(ordered_rounds)}
             if (fv := {r.lane: r.verdict for r in ordered_rounds[0]}) and all(v == "PASS" for v in fv.values()):
                 round_1_passed_prs += 1
-            last_pre_merge, reported_keys, blocked_p0_p1, has_unobs = {}, set(), {}, False
+            last_pre_merge, reported_keys, blocked_p0_p1, unobs_pre_merge = {}, set(), {}, []
             for rec in records:
                 r_idx = round_idx[rec.head_sha]
                 if merged_at is not None and rec.timestamp <= merged_at:
                     last_pre_merge[rec.lane] = (r_idx, rec.verdict, rec.timestamp)
-                if rec.verdict == "BLOCKED" and not rec.findings_observable:
-                    has_unobs = True
+                    if rec.verdict == "BLOCKED" and not rec.findings_observable:
+                        unobs_pre_merge.append((r_idx, rec.lane, rec.timestamp))
                 for item in rec.findings:
                     key = _finding_dedup_key(item)
                     reported_keys.add(key)
                     if rec.verdict == "BLOCKED":
                         blocked_p0_p1.setdefault(key, []).append((r_idx, rec.lane, rec.timestamp))
-            unobservable_blocked_prs += int(has_unobs)
             total_p0_p1_reported += len(reported_keys)
             if merged_at is not None and last_pre_merge and all(v == "PASS" for _, v, _ in last_pre_merge.values()):
+                if any(ln in last_pre_merge and last_pre_merge[ln][0] > r_idx and last_pre_merge[ln][2] > ts for r_idx, ln, ts in unobs_pre_merge):
+                    unobservable_blocked_prs += 1
                 confirmed_p0_p1_count += sum(1 for occs in blocked_p0_p1.values() if any(ln in last_pre_merge and last_pre_merge[ln][1] == "PASS" and last_pre_merge[ln][0] > r_idx and last_pre_merge[ln][2] > ts for r_idx, ln, ts in occs))
         if merged_at is not None and merged_at <= mature_cutoff:
             mature_merged_prs += 1
@@ -302,7 +309,7 @@ def fetch_repo_pr_history(repo: str, *, since_days: int = DEFAULT_SINCE_DAYS, li
                 except audit_findings.AuditFindingsError as exc:
                     raise StatsError(exc.code, exc.message) from exc
             else:
-                comments_by_pr[num] = [{"id": c.get("databaseId"), "user": {"login": (f"{lg}[bot]" if lg and isinstance(au, Mapping) and au.get("__typename") == "Bot" and not lg.endswith("[bot]") else lg)}, "body": c.get("body") or "", "created_at": c.get("createdAt"), "updated_at": c.get("updatedAt")} for c in (c_conn.get("nodes") or ()) if isinstance(c, Mapping) for au in (c.get("author"),) for lg in (str(au.get("login") or "").strip() if isinstance(au, Mapping) else "",)]
+                comments_by_pr[num] = [{"id": _parse_u64_id(c.get("fullDatabaseId") if c.get("fullDatabaseId") is not None else c.get("databaseId")), "user": {"login": (f"{lg}[bot]" if lg and isinstance(au, Mapping) and au.get("__typename") == "Bot" and not lg.endswith("[bot]") else lg)}, "body": c.get("body") or "", "created_at": c.get("createdAt"), "updated_at": c.get("updatedAt")} for c in (c_conn.get("nodes") or ()) if isinstance(c, Mapping) for au in (c.get("author"),) for lg in (str(au.get("login") or "").strip() if isinstance(au, Mapping) else "",)]
             if len(prs) >= limit:
                 stop = True
                 break
