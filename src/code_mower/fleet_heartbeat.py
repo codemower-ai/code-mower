@@ -150,9 +150,7 @@ def _is_covered_entry_fresh(entry: Mapping[str, Any], own_entries: Sequence[Mapp
         if own_dt is None:
             continue
         own_vscope = own.get("scope") if own.get("status") == STATUS_OK else own.get("verified_scope")
-        if own.get("status") != STATUS_OK and not isinstance(own_vscope, Mapping):
-            continue
-        if isinstance(own_vscope, Mapping) and not _scope_covers(own_vscope, entry.get("scope")):
+        if not isinstance(own_vscope, Mapping) or not _scope_covers(own_vscope, entry.get("scope")):
             continue
         if cov_dt is None or cov_dt <= own_dt:
             return False

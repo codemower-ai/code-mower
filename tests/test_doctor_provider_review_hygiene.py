@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from code_mower.doctor_checks.provider_review_hygiene import check_review_hygiene
 
@@ -205,6 +207,67 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
         self.assertEqual(check.detail["gate_publisher"], "cloud_app")
         self.assertEqual(check.detail["unreadable_gate_workflows"], [".github/workflows/code-mower-gate.yml"])
 
+    def test_cloud_app_warns_when_workflows_directory_unreadable(self) -> None:
+        cloud_cfg = {"gate": {"publisher": "cloud_app"}}
+        with TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            wf_dir = repo_root / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            with patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+                check = check_review_hygiene(
+                    "codex",
+                    {"merge_authority": True},
+                    repo_root=repo_root,
+                    config=cloud_cfg,
+                )
+
+        self.assertEqual(check.status, "warn")
+        self.assertEqual(check.detail["gate_publisher"], "cloud_app")
+        self.assertEqual(check.detail["unreadable_gate_workflows"], [".github/workflows"])
+        if os.name == "posix":
+            with TemporaryDirectory() as tmp:
+                repo_root = Path(tmp)
+                wf_dir = repo_root / ".github/workflows"
+                wf_dir.mkdir(parents=True)
+                wf_dir.chmod(0o000)
+                try:
+                    perm_check = check_review_hygiene(
+                        "codex",
+                        {"merge_authority": True},
+                        repo_root=repo_root,
+                        config=cloud_cfg,
+                    )
+                finally:
+                    wf_dir.chmod(0o755)
+                if os.geteuid() != 0:
+                    self.assertEqual(perm_check.status, "warn")
+                    self.assertEqual(perm_check.detail["unreadable_gate_workflows"], [".github/workflows"])
+
+    def test_cloud_app_ignores_read_only_github_script_status_check(self) -> None:
+        cloud_cfg = {"gate": {"publisher": "cloud_app"}}
+        with TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            wf = repo_root / ".github/workflows/read-statuses.yml"
+            wf.parent.mkdir(parents=True)
+            wf.write_text(
+                "name: Read statuses\njobs:\n  inspect:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/github-script@v7\n"
+                "        with:\n"
+                "          script: |\n"
+                "            const res = await github.request('GET /repos/{owner}/{repo}/commits/{ref}/statuses');\n"
+                "            return res.data.find(s => s.context === 'code-mower/gate');\n",
+                encoding="utf-8",
+            )
+            check = check_review_hygiene(
+                "codex",
+                {"merge_authority": True},
+                repo_root=repo_root,
+                config=cloud_cfg,
+            )
+
+        self.assertEqual(check.status, "pass")
+        self.assertEqual(check.detail["gate_publisher"], "cloud_app")
+
     def test_cloud_app_passes_with_cloud_aware_reusable_caller(self) -> None:
         cloud_cfg = {"gate": {"publisher": "cloud_app"}}
         reusable_bodies = (
@@ -249,16 +312,13 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
                 "    with:\n"
                 "      gate_publisher: actions\n"
             ),
-            ".github/workflows/sha-pinned.yml": (
+            ".github/workflows/prerelease-tag.yml": (
                 "name: Code Mower\njobs:\n  gate:\n"
-                "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@" + ("a" * 40) + "\n"
+                "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14.0-rc1\n"
             ),
-            ".github/workflows/js-gate.yml": (
-                "name: JS Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
-                "      - uses: actions/github-script@v7\n"
-                "        with:\n"
-                "          script: |\n"
-                "            await github.rest.repos.createCommitStatus({ context: 'code-mower/gate', state: 'success' })\n"
+            ".github/workflows/floating-minor.yml": (
+                "name: Code Mower\njobs:\n  gate:\n"
+                "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14\n"
             ),
         }
         for rel, body in gate_bodies.items():
@@ -279,6 +339,46 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
             self.assertEqual(check.detail["gate_publisher"], "cloud_app")
             self.assertEqual(check.detail["competing_gate_workflows"], [rel])
             self.assertIn("conflicts with competing Actions gate workflow", check.message)
+
+    def test_cloud_app_warns_on_sha_pinned_reusable_and_js_status_writers(self) -> None:
+        cloud_cfg = {"gate": {"publisher": "cloud_app"}}
+        unverified_bodies = {
+            ".github/workflows/sha-pinned.yml": (
+                "name: Code Mower\njobs:\n  gate:\n"
+                "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@" + ("a" * 40) + "\n"
+            ),
+            ".github/workflows/js-gate.yml": (
+                "name: JS Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/github-script@v7\n"
+                "        with:\n"
+                "          script: |\n"
+                "            await github.rest.repos.createCommitStatus({ context: process.env.GATE_CTX, state: 'success' })\n"
+            ),
+            ".github/workflows/js-post-gate.yml": (
+                "name: JS POST Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/github-script@v7\n"
+                "        with:\n"
+                "          script: |\n"
+                "            await github.request('POST /repos/{owner}/{repo}/statuses/{sha}', { context: 'other', state: 'success' })\n"
+            ),
+        }
+        for rel, body in unverified_bodies.items():
+            with TemporaryDirectory() as tmp:
+                repo_root = Path(tmp)
+                wf = repo_root / rel
+                wf.parent.mkdir(parents=True)
+                wf.write_text(body, encoding="utf-8")
+
+                check = check_review_hygiene(
+                    "codex",
+                    {"merge_authority": True},
+                    repo_root=repo_root,
+                    config=cloud_cfg,
+                )
+
+            self.assertEqual(check.status, "warn", rel)
+            self.assertEqual(check.detail["gate_publisher"], "cloud_app")
+            self.assertEqual(check.detail["unverified_gate_workflows"], [rel])
 
 
 if __name__ == "__main__":
