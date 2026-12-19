@@ -124,6 +124,7 @@ class FleetHeartbeatTests(unittest.TestCase):
             off_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=off_state, offline=False, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), ("codex", True, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
             self.assertEqual((off_rec["transition"], off_rec["should_notify"], smoke_called), ("recovered", True, []))
             loc_state = Path(tmp) / "loc.json"
+            fleet_heartbeat.run_fleet_heartbeat(state_file=loc_state, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok"), repos=("owner/repo", "owner/other")), runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok")), now_fn=lambda: T0 - timedelta(hours=1), env=base_env)
             fleet_heartbeat.run_fleet_heartbeat(state_file=loc_state, runners_host="local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "down")), runners_smoke_fn=bad_smoke, now_fn=lambda: T0, env=base_env)
             fleet_heartbeat.run_fleet_heartbeat(state_file=loc_state, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.agent_rules", STATUS_FAIL, "drift"), repos=("owner/other",)), runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok")), now_fn=lambda: T0, env=base_env)
             ghe_loc = fleet_heartbeat.run_fleet_heartbeat(state_file=loc_state, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env={**base_env, "GH_HOST": "ghe.example.com"})
