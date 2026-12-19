@@ -1576,6 +1576,13 @@ class CodexAuditPrTests(unittest.TestCase):
                 self.assertIn("breaks pin consistency", rule)
                 self.assertIn("introduces defects through local edits", rule)
                 self.assertIn("pins a mutable or unverified ref", rule)
+                self.assertIn("Exotic defensive hardening outside normal caller contracts", rule)
+                self.assertIn("unpaired Unicode surrogates (`\\ud800`)", rule)
+                self.assertIn("deep-nesting `RecursionError` or YAML anchor/alias/merge expansion", rule)
+                self.assertIn("lazy-expiration eviction order in bounded TTL caches", rule)
+                self.assertIn("obscure CLI disambiguation flags (`^{object}`)", rule)
+                self.assertIn("MUST be classified as P3 (advisory, non-blocking), NEVER blocking P0-P2", rule)
+                self.assertIn("do NOT invent new speculative hardening P2s", rule)
 
     def test_codex_prompts_include_p2_vs_p3_rubric_and_preserve_solo_policy(self) -> None:
         review_ctx = cap._CodexWrapperReviewContext(

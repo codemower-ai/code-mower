@@ -1062,6 +1062,11 @@ class ClaudeAuditPrTests(unittest.TestCase):
                 self.assertIn("logic and boundary bugs", prompt)
                 self.assertIn("state and concurrency races", prompt)
                 self.assertIn("test coverage gaps for modified behavior", prompt)
+                self.assertIn("auth, host, origin, and URL parser bypasses", prompt)
+                self.assertIn("symlink, TOCTOU, and path-containment escapes", prompt)
+                self.assertIn("secret, token, and data-egress leaks", prompt)
+                self.assertIn("state-machine, ordering, and scope-coverage regressions", prompt)
+                self.assertIn("unvalidated remote, webhook, or untrusted payloads", prompt)
                 self.assertIn("flagged at P0-P2", prompt)
                 self.assertIn("never omit a real defect or silently downgrade it to P3", prompt)
                 self.assertIn("unless explicitly covered by an exact match in the trusted decision registry", prompt)
@@ -1135,6 +1140,41 @@ class ClaudeAuditPrTests(unittest.TestCase):
                     cap._claude_env(ephemeral_base_dir=Path(tmp) / "unused")
                 with mock.patch.object(cap.shutil, "which", return_value="/usr/bin/claude"):
                     self.assertFalse(cap._claude_supports_readonly_worktree("claude"))
+
+    def test_claude_effort_validation_resolution_and_argv(self) -> None:
+        self.assertEqual(cap.resolve_claude_effort(env={}), "high")
+        self.assertEqual(cap.resolve_claude_effort(env={"CLAUDE_AUDIT_EFFORT": "Medium"}), "medium")
+        self.assertEqual(cap.resolve_claude_effort("XHIGH", env={"CLAUDE_AUDIT_EFFORT": "low"}), "xhigh")
+        self.assertIsNone(cap.resolve_claude_effort("default", env={"CLAUDE_AUDIT_EFFORT": "high"}))
+        self.assertIsNone(cap.resolve_claude_effort("", env={"CLAUDE_AUDIT_EFFORT": "high"}))
+        self.assertIsNone(cap.resolve_claude_effort(env={"CLAUDE_AUDIT_EFFORT": ""}))
+        self.assertIsNone(cap.resolve_claude_effort(env={"CLAUDE_AUDIT_EFFORT": "DEFAULT"}))
+        for bad in ("none", "ultra", 123):
+            with self.assertRaises(ValueError):
+                cap.validate_claude_effort(bad)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            cap.ClaudeAuditConfig("tok", {"owner/repo": Path.cwd()}, effort="bogus")
+        seen_cmds: list[list[str]] = []
+        def _fake(cmd: list[str], **_kw: object) -> SimpleNamespace:
+            seen_cmds.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout=json.dumps(_payload(verdict="pass", summary="OK.", findings=[])), stderr="")
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp)
+            with mock.patch.object(cap.shutil, "which", return_value="/usr/bin/claude"), mock.patch.object(cap, "run_subprocess_with_progress", side_effect=_fake):
+                cap.run_claude_audit(cap.ClaudeAuditConfig("tok", {"owner/repo": wt}), "prompt")
+                cap.run_claude_audit(cap.ClaudeAuditConfig("tok", {"owner/repo": wt}, effort="max"), "prompt", worktree_path=wt)
+                cap.run_claude_audit(cap.ClaudeAuditConfig("tok", {"owner/repo": wt}, effort="default"), "prompt")
+                cap.run_claude_audit(cap.ClaudeAuditConfig("tok", {"owner/repo": wt}, effort=None), "prompt", worktree_path=wt)
+        self.assertEqual(seen_cmds[0][seen_cmds[0].index("--effort") + 1], "high")
+        self.assertEqual(seen_cmds[1][seen_cmds[1].index("--effort") + 1], "max")
+        self.assertNotIn("--effort", seen_cmds[2])
+        self.assertNotIn("--effort", seen_cmds[3])
+        args_default = cap._parse_args(["--repo", "owner/repo", "--pr", "42"])
+        self.assertIsNone(args_default.effort)
+        args_explicit = cap._parse_args(["--repo", "owner/repo", "--pr", "42", "--effort", "medium"])
+        self.assertEqual(args_explicit.effort, "medium")
+        pos_cfg = cap.ClaudeAuditConfig("tok", {"owner/repo": Path.cwd()}, "claude", "sonnet", "3.00")
+        self.assertEqual((pos_cfg.max_budget_usd, pos_cfg.effort), ("3.00", "high"))
 
 
 if __name__ == "__main__":

@@ -821,6 +821,20 @@ Usage of agy:
             with self.assertRaises(ValueError):
                 antigravity_cli_audit_pr._resolve_isolate_home(env={"CODE_MOWER_EPHEMERAL_RUNNER_HOME": "bogus"})
 
+    def test_live_prompt_includes_recall_floor_reminder(self) -> None:
+        prompt, _ = gemini_cli_audit_pr.build_prompt(
+            repo="owner/repo",
+            pr_number=42,
+            pr_meta={"title": "Fix check", "body": "Body"},
+            head_sha="a" * 40,
+            diff="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+x = 1\n",
+            prompt_lenses=("base-audit",),
+            display_name=antigravity_cli_audit_pr.DEFAULT_ANTIGRAVITY_DISPLAY_NAME,
+        )
+        self.assertIn(gemini_cli_audit_pr.RECALL_FLOOR_REMINDER, prompt)
+        self.assertIn("flag every concrete, reproducible P0-P2 regression", prompt)
+        self.assertIn("keep speculative hardening beyond the PR's stated contract as advisory P3", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

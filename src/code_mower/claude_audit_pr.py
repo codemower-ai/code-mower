@@ -23,7 +23,7 @@ import urllib.error
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit, delta_prompt as code_mower_delta_prompt, policy_profiles as code_mower_policy_profiles
 from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
@@ -157,6 +157,10 @@ else:  # pragma: no cover - exercised after package extraction.
 
 DEFAULT_CLAUDE_CLI_PATH = "claude"
 DEFAULT_CLAUDE_MODEL = "sonnet"
+CLAUDE_EFFORT_ENV_VAR = "CLAUDE_AUDIT_EFFORT"
+DEFAULT_CLAUDE_EFFORT = "high"
+CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+_CLAUDE_EFFORT_OMIT_VALUES = frozenset({"", "default"})
 DEFAULT_CLAUDE_TIMEOUT = 900
 DEFAULT_BASE_REF = "origin/main"
 DEFAULT_MAX_DIFF_BYTES = code_mower_audit_limits.DEFAULT_MAX_DIFF_BYTES
@@ -182,13 +186,53 @@ CLAUDE_RECALL_FLOOR_GUIDANCE = (
     "Recall-floor calibration: Audit the reviewed diff thoroughly for concrete, "
     "reproducible defects across security and fail-open paths, logic and boundary "
     "bugs, error handling, state and concurrency races, and test coverage gaps for "
-    "modified behavior. Every concrete, reproducible bug in the reviewed diff MUST "
-    "be flagged at P0-P2 with exact file and line; never omit a real defect or "
+    "modified behavior. Explicitly check multi-file changes against this adversarial "
+    "checklist: (1) auth, host, origin, and URL parser bypasses; (2) symlink, "
+    "TOCTOU, and path-containment escapes; (3) secret, token, and data-egress leaks "
+    "in logs, errors, or outputs; (4) state-machine, ordering, and scope-coverage "
+    "regressions across callers and callees; and (5) unvalidated remote, webhook, "
+    "or untrusted payloads. Every concrete, reproducible bug in the reviewed diff "
+    "MUST be flagged at P0-P2 with exact file and line; never omit a real defect or "
     "silently downgrade it to P3 or an unflagged PASS just to keep the PR moving, "
     "unless explicitly covered by an exact match in the trusted decision registry "
     "(which downgrades that finding to P3 with `acknowledged by decision <id>`). "
     "Active Verdict policy above governs which severities block merge."
 )
+
+
+def validate_claude_effort(effort: str) -> Optional[str]:
+    """Validate Claude reasoning effort; return None for ''/'default' (omit --effort)."""
+    if not isinstance(effort, str):
+        raise ValueError(
+            f"Unsupported Claude reasoning effort {effort!r}; expected one of: "
+            f"{', '.join(CLAUDE_EFFORT_LEVELS)}, or ''/'default' to omit"
+        )
+    cleaned = effort.strip().lower()
+    if cleaned in _CLAUDE_EFFORT_OMIT_VALUES:
+        return None
+    if cleaned not in CLAUDE_EFFORT_LEVELS:
+        raise ValueError(
+            f"Unsupported Claude reasoning effort {effort!r}; expected one of: "
+            f"{', '.join(CLAUDE_EFFORT_LEVELS)}, or ''/'default' to omit"
+        )
+    return cleaned
+
+
+def resolve_claude_effort(
+    effort: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    default: Optional[str] = DEFAULT_CLAUDE_EFFORT,
+) -> Optional[str]:
+    """Resolve Claude reasoning effort from explicit arg, CLAUDE_AUDIT_EFFORT, or default."""
+    if effort is not None:
+        return validate_claude_effort(effort)
+    source_env = os.environ if env is None else env
+    if CLAUDE_EFFORT_ENV_VAR in source_env:
+        return validate_claude_effort(source_env[CLAUDE_EFFORT_ENV_VAR])
+    if default is None:
+        return None
+    return validate_claude_effort(default)
 DEFAULT_CLAUDE_CLI_FAILURE_DIR = (
     Path.home() / ".cache" / "code-mower-audits" / "cli-failures"
 )
@@ -293,6 +337,10 @@ class ClaudeAuditConfig:
     context_revision: Optional[str] = None
     context_state_dir: Optional[Path] = None
     worktree_roots: Tuple[str, ...] = ()
+    effort: Optional[str] = DEFAULT_CLAUDE_EFFORT
+
+    def __post_init__(self) -> None:
+        self.effort = validate_claude_effort(self.effort) if self.effort is not None else None
 
 
 @dataclass
@@ -1449,6 +1497,8 @@ def run_claude_audit(
             "Install Claude Code or override CLAUDE_CLI_PATH."
         )
 
+    resolved_effort = validate_claude_effort(config.effort) if config.effort is not None else None
+    effort_args = ["--effort", resolved_effort] if resolved_effort is not None else []
     command = [
         resolved_cli,
         "--print",
@@ -1465,6 +1515,7 @@ def run_claude_audit(
         "",
         "--model",
         config.model,
+        *effort_args,
         "--max-budget-usd",
         max_budget_usd,
         "--json-schema",
@@ -1479,7 +1530,7 @@ def run_claude_audit(
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
             "--disable-slash-commands", "--tools", CLAUDE_READONLY_WORKTREE_TOOLS,
             "--allowed-tools", scoped_allowed_tools, "--permission-mode", "dontAsk",
-            "--permission-prompts", "none", "--model", config.model,
+            "--permission-prompts", "none", "--model", config.model, *effort_args,
             "--max-budget-usd", max_budget_usd,
             "--json-schema", json.dumps(CLAUDE_VERDICT_SCHEMA, separators=(",", ":")),
         ]
@@ -1936,7 +1987,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         current_policy_digest = code_mower_delta_prompt.compute_live_policy_digest(
             lane="claude", blocker_severities=effective_blockers, policy_profile=config.policy_profile,
             prompt_inputs=(review_doctrine, plan_text, decision_registry_context, CLAUDE_RECALL_FLOOR_GUIDANCE),
-            audit_config={"schema": CLAUDE_AUDIT_SCHEMA_ID, "model": config.model, "prompt_lenses": list(config.prompt_lenses), "merge_authority": config.merge_authority},
+            audit_config={"schema": CLAUDE_AUDIT_SCHEMA_ID, "model": config.model, "effort": config.effort, "prompt_lenses": list(config.prompt_lenses), "merge_authority": config.merge_authority},
         )
         delta_plan = (
             code_mower_delta_prompt.full_fallback_plan(reason_code="CONTEXT_REVIEW_ACTIVE", reason="attached context review active; running full audit", lane="claude", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
@@ -2374,6 +2425,15 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--context-state-dir", type=Path, help="Private context store outside the repository")
     ap.add_argument("--claude-cli-path", default=os.environ.get("CLAUDE_CLI_PATH", DEFAULT_CLAUDE_CLI_PATH))
     ap.add_argument("--model", default=os.environ.get("CLAUDE_AUDIT_MODEL", DEFAULT_CLAUDE_MODEL))
+    ap.add_argument(
+        "--effort",
+        default=None,
+        help=(
+            f"Reasoning effort passed to `claude --effort` "
+            f"({', '.join(CLAUDE_EFFORT_LEVELS)}, or ''/'default' to omit; "
+            f"env: {CLAUDE_EFFORT_ENV_VAR}, default: {DEFAULT_CLAUDE_EFFORT})."
+        ),
+    )
     ap.add_argument("--max-budget-usd", default=_env_text("CLAUDE_AUDIT_MAX_BUDGET_USD"))
     ap.add_argument("--base-ref", default=os.environ.get("CLAUDE_AUDIT_BASE_REF", DEFAULT_BASE_REF))
     ap.add_argument("--timeout", type=int, default=_env_int("CLAUDE_AUDIT_TIMEOUT", DEFAULT_CLAUDE_TIMEOUT))
@@ -2614,6 +2674,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             repo_paths=repo_paths,
             claude_cli_path=args.claude_cli_path,
             model=args.model,
+            effort=resolve_claude_effort(args.effort),
             max_budget_usd=str(args.max_budget_usd) if args.max_budget_usd else None,
             base_ref=args.base_ref,
             timeout=args.timeout,

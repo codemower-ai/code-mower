@@ -1380,6 +1380,13 @@ class PreflightTests(unittest.TestCase):
                     cap_rep = preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude", env=cap_env, runner=z_runner)
             self.assertEqual((cap_rep["ratchet_churn"]["detected"], cap_rep["ratchet_churn"]["files"]), (True, [{"path": "z_target.py", "consecutive_p2_rounds": 2, "loc_trend": [2, 4]}]))
 
+    def test_antigravity_diff_only_instruction_avoids_clean_control_false_incompletes(self) -> None:
+        instr = preflight.ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION
+        self.assertIn("ONLY when an unmounted external symbol, helper, or caller contract is genuinely required to verify a suspected concrete defect", instr)
+        self.assertIn("NEVER return INSUFFICIENT_CONTEXT on self-contained clean functions or classes", instr)
+        self.assertIn("standard library modules/builtins or defined in the diff", instr)
+        self.assertIn("if the visible code is clean and sound, return verdict='pass'", instr)
+
 
 if __name__ == "__main__":
     unittest.main()
