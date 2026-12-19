@@ -775,18 +775,19 @@ def _parse_live_provenance(selected: Sequence[str], raw_models: Sequence[str], h
 def evaluate_calibration_gate(scorecard: calibration_suite.CalibrationScorecard, *, baseline: Mapping[str, calibration_suite.VendorBaseline] | None = None) -> tuple[bool, list[str]]:
     """Return ``(passed, failure_reasons)`` under strict continuous-calibration gate rules."""
     missing_base = bool(baseline and (set(baseline) - {v.vendor_id for v in scorecard.report.vendors}))
-    reasons = [tag for failed, tag in ((not scorecard.parity_summary().get("all_passed", False), "parity_failed"), (bool(scorecard.drift.get("any_invalidated")), "calibration_invalidated"), (bool(scorecard.drift.get("any_drift_detected")), "calibration_drift_detected"), (missing_base, "missing_baseline_vendor")) if failed]
+    missing_prov = any("missing_provenance" in d.get("reasons", ()) for d in scorecard.drift.get("vendors", ()))
+    reasons = [tag for failed, tag in ((not scorecard.parity_summary().get("all_passed", False), "parity_failed"), (bool(scorecard.drift.get("any_invalidated")), "calibration_invalidated"), (bool(scorecard.drift.get("any_drift_detected")), "calibration_drift_detected"), (missing_prov, "missing_provenance"), (missing_base, "missing_baseline_vendor")) if failed]
     return not reasons, reasons
 
 
-def _atomic_write_baseline(path: Path | str, scorecard: calibration_suite.CalibrationScorecard) -> None:
+def _atomic_write_baseline(path: Path | str, scorecard: calibration_suite.CalibrationScorecard, *, baseline: Mapping[str, calibration_suite.VendorBaseline] | None = None) -> None:
     """Validate and atomically write a ``code_mower.calibrationScorecard.v1`` baseline JSON file."""
     target, tmp_path = Path(path), None
     try:
         if target.is_symlink() or (target.exists() and not target.is_file()):
             raise ValueError(f"baseline output path must be a regular non-symlink file: {target}")
-        if not scorecard.parity_summary().get("all_passed", False) or scorecard.drift.get("any_drift_detected", False):
-            raise ValueError("refusing to save baseline for a scorecard that failed parity or detected drift")
+        if not scorecard.parity_summary().get("all_passed", False) or scorecard.drift.get("any_drift_detected", False) or (baseline and (set(baseline) - {v.vendor_id for v in scorecard.report.vendors})):
+            raise ValueError("refusing to save baseline for a scorecard that failed parity, detected drift, or dropped baseline vendors")
         payload = scorecard.to_dict()
         calibration_suite.parse_baseline_payload(payload)
         content = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
@@ -808,7 +809,7 @@ def _atomic_write_baseline(path: Path | str, scorecard: calibration_suite.Calibr
 
 
 def _check_version_bump(selected: Sequence[str], baseline: Mapping[str, calibration_suite.VendorBaseline], provenance: Mapping[str, calibration_suite.VendorProvenance], tool_versions: Mapping[str, str | None]) -> dict[str, Any]:
-    rows, bumped_lanes = [], []
+    rows, bumped_lanes, gate_reasons = [], [], []
     for ln in selected:
         prov, base = provenance[ln], baseline.get(ln)
         cur_model, cur_hv, cur_tv = prov.model, prov.harness_version, tool_versions.get(ln)
@@ -818,25 +819,48 @@ def _check_version_bump(selected: Sequence[str], baseline: Mapping[str, calibrat
         if base is None:
             reasons.append("uncalibrated_new_vendor")
         else:
-            if cur_model != base_model and (cur_model is not None or base_model is not None):
-                reasons.append("model_provenance_missing" if cur_model is None else ("uncalibrated_model_rollout" if base_model is None else "model_changed"))
-            if cur_hv != base_hv and (cur_hv is not None or base_hv is not None):
-                reasons.append("harness_provenance_missing" if cur_hv is None else ("uncalibrated_harness_rollout" if base_hv is None else "harness_changed"))
-                if cur_hv is not None and base_hv is not None and cur_tv != base_tv:
+            if not cur_model:
+                reasons.append("model_provenance_missing")
+            elif cur_model != base_model:
+                reasons.append("uncalibrated_model_rollout" if base_model is None else "model_changed")
+            if not cur_hv:
+                reasons.append("harness_provenance_missing")
+            elif cur_hv != base_hv:
+                reasons.append("uncalibrated_harness_rollout" if base_hv is None else "harness_changed")
+                if base_hv is not None and cur_tv != base_tv:
                     reasons.insert(-1, "cli_version_changed")
+            if not cur_tv:
+                reasons.append("cli_version_missing")
         if reasons:
             bumped_lanes.append(ln)
+            gate_reasons.extend(r for r in reasons if r not in gate_reasons)
         rows.append({"vendor_id": ln, "bumped": bool(reasons), "reasons": reasons, "model": cur_model, "baseline_model": base_model, "tool_version": cur_tv, "baseline_tool_version": base_tv, "harness_version": cur_hv, "baseline_harness_version": base_hv})
-    return {"schema": VERSION_CHECK_SCHEMA, "version_bump_detected": bool(bumped_lanes), "live_triggered": False, "lanes": list(selected), "bumped_lanes": bumped_lanes, "vendors": rows}
+    missing_baseline = sorted(set(baseline) - set(selected))
+    for vid in missing_baseline:
+        base = baseline[vid]
+        bumped_lanes.append(vid)
+        if "missing_baseline_vendor" not in gate_reasons:
+            gate_reasons.append("missing_baseline_vendor")
+        rows.append({"vendor_id": vid, "bumped": True, "reasons": ["missing_baseline_vendor"], "model": None, "baseline_model": base.model, "tool_version": None, "baseline_tool_version": _extract_cli_tool_version(base.harness_version), "harness_version": None, "baseline_harness_version": base.harness_version})
+    return {"schema": VERSION_CHECK_SCHEMA, "version_bump_detected": bool(bumped_lanes), "gate_passed": not bumped_lanes, "gate_failure_reasons": gate_reasons, "live_triggered": False, "lanes": list(selected), "bumped_lanes": bumped_lanes, "missing_baseline_vendors": missing_baseline, "vendors": rows}
 
 
 def _render_version_check(report: Mapping[str, Any], *, markdown: bool = False) -> str:
-    bumped = str(bool(report.get("version_bump_detected"))).lower()
+    bumped, g_pass = str(bool(report.get("version_bump_detected"))).lower(), bool(report.get("gate_passed", not report.get("version_bump_detected")))
+    g_reasons = list(report.get("gate_failure_reasons", ()))
     if markdown:
         rows = [f"| `{r['vendor_id']}` | `{'bumped' if r['bumped'] else 'unchanged'}` | `{r['model'] or 'unknown'}` (`{r['baseline_model'] or 'none'}`) | `{r['harness_version'] or 'unknown'}` (`{r['baseline_harness_version'] or 'none'}`) | {', '.join(r['reasons']) or 'none'} |" for r in report.get("vendors", ())]
-        return "\n".join(["# Code Mower Calibration Version Check", "", f"- **Version bump detected:** `{bumped}`", f"- **Lanes:** {', '.join(f'`{ln}`' for ln in report.get('lanes', ())) or 'none'}", "", "| Vendor | Status | Model (Baseline) | Harness / CLI Version (Baseline) | Reasons |", "| --- | --- | --- | --- | --- |", *rows]) + "\n"
+        reason_md = ", ".join(f"`{r}`" for r in g_reasons) if g_reasons else "none"
+        return "\n".join(["# Code Mower Calibration Version Check", "", f"- **Version bump detected:** `{bumped}`", f"- **Gate passed:** `{str(g_pass).lower()}`", f"- **Gate failure reasons:** {reason_md}", f"- **Lanes:** {', '.join(f'`{ln}`' for ln in report.get('lanes', ())) or 'none'}", "", "| Vendor | Status | Model (Baseline) | Harness / CLI Version (Baseline) | Reasons |", "| --- | --- | --- | --- | --- |", *rows]) + "\n"
     rows = [f"- {r['vendor_id']} [{'bumped' if r['bumped'] else 'unchanged'}]: model={r['model'] or 'unknown'} (baseline={r['baseline_model'] or 'none'}), harness={r['harness_version'] or 'unknown'} (baseline={r['baseline_harness_version'] or 'none'}){(' reasons=' + ','.join(r['reasons'])) if r['reasons'] else ''}" for r in report.get("vendors", ())]
-    return "\n".join([f"Code Mower Calibration Version Check (version_bump_detected={bumped})", *rows]) + "\n"
+    return "\n".join([f"Code Mower Calibration Version Check (version_bump_detected={bumped}, gate_passed={str(g_pass).lower()}, reasons={','.join(g_reasons) or 'none'})", *rows]) + "\n"
+
+
+def _render_gate_footer(gate_passed: bool, reasons: Sequence[str], *, markdown: bool = False) -> str:
+    if markdown:
+        reason_md = ", ".join(f"`{r}`" for r in reasons) if reasons else "none"
+        return f"\n## Calibration Gate\n\n- **Gate passed:** `{str(gate_passed).lower()}`\n- **Gate failure reasons:** {reason_md}\n"
+    return f"Gate: {'PASS' if gate_passed else 'FAIL'} (gate_passed={str(gate_passed).lower()}, reasons={','.join(reasons) or 'none'})\n"
 
 
 def _run_benchmark_cli(args: argparse.Namespace, *, runner: preflight.RunnerCallable | None = None, source: str = "code-mower replay --benchmark") -> tuple[str, int]:
@@ -849,6 +873,7 @@ def _run_benchmark_cli(args: argparse.Namespace, *, runner: preflight.RunnerCall
         if args.live and not dry_run:
             _check_int(args.timeout, "timeout", 1, preflight.MAX_TIMEOUT_SECONDS, "INVALID_TIMEOUT")
         cases = calibration_suite.load_cases_file(args.cases_file) if args.cases_file else None
+        gate_result: tuple[bool, list[str]] | None = None
         if args.results_file:
             loaded = calibration_suite.load_results_file(args.results_file)
             base, base_fp = calibration_suite.load_baseline_file(args.baseline) if args.baseline else (loaded["baseline"], loaded["baseline_fingerprint"])
@@ -867,20 +892,35 @@ def _run_benchmark_cli(args: argparse.Namespace, *, runner: preflight.RunnerCall
                     return out, (EXIT_FAILED if vcheck["version_bump_detected"] else EXIT_OK)
             live_runner = (lambda req: default_replay_lane_runner(req, model=prov[req.lane].model)) if runner is None else runner
             scorecard, live_stats = calibration_suite.run_seeded_benchmark(lanes=selected, runner=live_runner, cases=cases, repo_label=args.repo_label or calibration_suite.DEFAULT_REPO_LABEL, timeout_seconds=args.timeout, line_tolerance=tol, baseline=base, baseline_fingerprint=base_fp, provenance=prov)
-            failed_live = (live_stats["attempted"] > 0 and live_stats["succeeded"] == 0) or (check_bump and (not scorecard.parity_summary().get("all_passed", False) or bool(scorecard.drift.get("any_drift_detected"))))
-            exit_code = EXIT_FAILED if failed_live else EXIT_OK
+            exit_code = EXIT_FAILED if (live_stats["attempted"] > 0 and live_stats["succeeded"] == 0) else EXIT_OK
+            if check_bump and not gate:
+                _, all_reasons = evaluate_calibration_gate(scorecard, baseline=base)
+                live_reasons = [r for r in all_reasons if r != "calibration_invalidated"]
+                gate_result = (not live_reasons and exit_code == EXIT_OK, live_reasons)
+                if not gate_result[0]:
+                    exit_code = EXIT_FAILED
         else:
             catalog = calibration_suite.build_suite_catalog(cases)
             return (json.dumps(catalog, indent=2, sort_keys=True) + "\n" if args.json else calibration_suite.render_suite_catalog(catalog, markdown=args.markdown)), EXIT_OK
-        if gate and not evaluate_calibration_gate(scorecard, baseline=base)[0]:
-            exit_code = EXIT_FAILED
+        if gate:
+            gate_result = evaluate_calibration_gate(scorecard, baseline=base)
+            if not gate_result[0]:
+                exit_code = EXIT_FAILED
         if save_baseline and exit_code == EXIT_OK:
-            _atomic_write_baseline(save_baseline, scorecard)
+            _atomic_write_baseline(save_baseline, scorecard, baseline=base)
     except ReplayError:
         raise
     except ValueError as exc:
         raise ReplayError("INVALID_BENCHMARK_INPUT", str(exc)) from exc
-    return (scorecard.to_json() + "\n" if args.json else calibration_suite.render_scorecard(scorecard, markdown=args.markdown)), exit_code
+    if args.json:
+        if gate_result is not None:
+            payload = {**scorecard.to_dict(), "gate_passed": gate_result[0], "gate_failure_reasons": gate_result[1]}
+            return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n", exit_code
+        return scorecard.to_json() + "\n", exit_code
+    rendered = calibration_suite.render_scorecard(scorecard, markdown=args.markdown)
+    if gate_result is not None:
+        rendered += _render_gate_footer(gate_result[0], gate_result[1], markdown=args.markdown)
+    return rendered, exit_code
 
 
 def main(argv: list[str] | None = None, *, runner: preflight.RunnerCallable | None = None) -> int:

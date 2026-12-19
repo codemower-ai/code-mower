@@ -65,7 +65,7 @@ class CalibrationBenchCliTests(unittest.TestCase):
             self.assertEqual((rc_save, err_save, saved["schema"], saved["parity"]["all_passed"], saved["suite_digest"]), (0, "", cs.SCORECARD_SCHEMA, True, json.loads(out_save)["suite_digest"]))
             rc_ok, out_ok, _ = _run_bench(["--results-file", str(healthy_p), "--baseline", str(base_p), "--gate", "--json"])
             ok_sc = json.loads(out_ok)
-            self.assertEqual((rc_ok, ok_sc["parity"]["all_passed"], ok_sc["drift"]["any_invalidated"], ok_sc["drift"]["any_drift_detected"]), (0, True, False, False))
+            self.assertEqual((rc_ok, ok_sc["parity"]["all_passed"], ok_sc["drift"]["any_invalidated"], ok_sc["drift"]["any_drift_detected"], ok_sc["gate_passed"], ok_sc["gate_failure_reasons"]), (0, True, False, False, True, []))
             # Recall drop -> gate fails closed (exit 1) and does not write --save-baseline.
             drop_p, blocked_save_p = t / "drop.json", t / "blocked_base.json"
             drop_p.write_text(json.dumps(_two_case_fixture(claude_findings=[], harness_version=hv)), encoding="utf-8")
@@ -97,7 +97,18 @@ class CalibrationBenchCliTests(unittest.TestCase):
             self.assertEqual((rc_rep, json.loads(rep_out.getvalue())["drift"]["any_invalidated"], rc_dry, json.loads(dry_out.getvalue())["error_code"]), (1, True, replay.EXIT_ERROR, "INVALID_ARGS"))
             two_v_base_p = t / "two_v_base.json"
             two_v_base_p.write_text(json.dumps({"vendors": [{"vendor_id": "claude", "model": "sonnet", "harness_version": hv, "recall": 1.0, "clean_control_fpr": 0.0}, {"vendor_id": "codex", "model": "gpt-5.4", "harness_version": hv, "recall": 1.0, "clean_control_fpr": 0.0}]}), encoding="utf-8")
-            self.assertEqual(_run_bench(["--results-file", str(healthy_p), "--baseline", str(two_v_base_p), "--gate", "--json"])[0], 1)
+            rc_miss, out_miss, _ = _run_bench(["--results-file", str(healthy_p), "--baseline", str(two_v_base_p), "--gate", "--json"])
+            miss_sc = json.loads(out_miss)
+            self.assertEqual((rc_miss, miss_sc["gate_passed"], miss_sc["gate_failure_reasons"]), (1, False, ["missing_baseline_vendor"]))
+            rc_mtxt, out_mtxt, _ = _run_bench(["--results-file", str(healthy_p), "--baseline", str(two_v_base_p), "--gate"])
+            rc_mmd, out_mmd, _ = _run_bench(["--results-file", str(healthy_p), "--baseline", str(two_v_base_p), "--gate", "--markdown"])
+            self.assertEqual((rc_mtxt, "Gate: FAIL" in out_mtxt, "missing_baseline_vendor" in out_mtxt, rc_mmd, "## Calibration Gate" in out_mmd, "`missing_baseline_vendor`" in out_mmd), (1, True, True, 1, True, True))
+            # Saving baseline against multi-vendor baseline refuses to drop missing vendors; missing provenance fails --gate.
+            rc_drop_v, _, err_drop_v = _run_bench(["--results-file", str(healthy_p), "--baseline", str(two_v_base_p), "--save-baseline", str(t / "dropped.json")])
+            noprov_p = t / "noprov.json"
+            noprov_p.write_text(json.dumps(_two_case_fixture(claude_findings=hit, model=None, harness_version=None)), encoding="utf-8")
+            rc_np, out_np, _ = _run_bench(["--results-file", str(noprov_p), "--gate", "--json"])
+            self.assertEqual((rc_drop_v, "dropped baseline vendors" in err_drop_v, rc_np, json.loads(out_np)["gate_passed"], "missing_provenance" in json.loads(out_np)["gate_failure_reasons"]), (replay.EXIT_ERROR, True, 1, False, True))
             with mock.patch.object(provider_provenance, "build_provider_lane_tool_provenance", return_value=({"model": "sonnet", "tool_version": "err text"}, {"tool_version_available": False})):
                 self.assertEqual(replay._detect_live_provenance(("claude",), (), None)[0]["claude"].harness_version, __version__)
 
@@ -113,13 +124,32 @@ class CalibrationBenchCliTests(unittest.TestCase):
                 rc_same, out_same, _ = _run_bench(["--check-version-bump", "--live", "--baseline", str(base_p), "--json"], runner=lambda _r: (_ for _ in ()).throw(AssertionError("live runner must not execute when unchanged")))
                 rc_md, out_md, _ = _run_bench(["--check-version-bump", "--baseline", str(base_p), "--markdown"])
             same = json.loads(out_same)
-            self.assertEqual((rc_same, same["schema"], same["version_bump_detected"], same["live_triggered"], rc_md, "# Code Mower Calibration Version Check" in out_md), (0, replay.VERSION_CHECK_SCHEMA, False, False, 0, True))
+            self.assertEqual((rc_same, same["schema"], same["version_bump_detected"], same["gate_passed"], same["gate_failure_reasons"], same["live_triggered"], rc_md, "# Code Mower Calibration Version Check" in out_md, "**Gate passed:** `true`" in out_md), (0, replay.VERSION_CHECK_SCHEMA, False, True, [], False, 0, True, True))
 
-            # CLI tool_version bumped (without --live): exits 1 with cli_version_changed.
+            # CLI tool_version bumped (without --live): exits 1 with cli_version_changed and gate_failure_reasons.
             with mock.patch.object(provider_provenance, "build_provider_lane_tool_provenance", side_effect=_fake_provenance("sonnet", "2.2.0")):
                 rc_cli, out_cli, _ = _run_bench(["--check-version-bump", "--baseline", str(base_p), "--json"])
             cli_rep = json.loads(out_cli)
-            self.assertEqual((rc_cli, cli_rep["version_bump_detected"], cli_rep["bumped_lanes"], "cli_version_changed" in cli_rep["vendors"][0]["reasons"]), (1, True, ["claude"], True))
+            self.assertEqual((rc_cli, cli_rep["version_bump_detected"], cli_rep["gate_passed"], cli_rep["bumped_lanes"], "cli_version_changed" in cli_rep["gate_failure_reasons"]), (1, True, False, ["claude"], True))
+
+            # Missing baseline vendor in --lanes fails closed and does NOT skip live calibration; missing model provenance is indeterminate.
+            two_p, nomodel_p = t / "two_base.json", t / "nomodel_base.json"
+            two_p.write_text(json.dumps({"vendors": [{"vendor_id": "claude", "model": "sonnet", "harness_version": hv, "recall": 0.9, "clean_control_fpr": 0.0}, {"vendor_id": "codex", "model": "gpt-5.4", "harness_version": hv, "recall": 0.9, "clean_control_fpr": 0.0}]}), encoding="utf-8")
+            nomodel_p.write_text(json.dumps({"vendors": [{"vendor_id": "codex", "model": None, "harness_version": hv, "recall": 0.9, "clean_control_fpr": 0.0}]}), encoding="utf-8")
+            with mock.patch.object(provider_provenance, "build_provider_lane_tool_provenance", side_effect=_fake_provenance("sonnet", "2.1.12")):
+                rc_cov, out_cov, _ = _run_bench(["--check-version-bump", "--lanes", "claude", "--baseline", str(two_p), "--json"])
+                cov_runs = 0
+                def _cov_runner(_req):
+                    nonlocal cov_runs
+                    cov_runs += 1
+                    return {"verdict": "pass", "findings": []}
+                rc_cov_live, _, _ = _run_bench(["--check-version-bump", "--live", "--lanes", "claude", "--baseline", str(two_p), "--json"], runner=_cov_runner)
+            cov = json.loads(out_cov)
+            self.assertEqual((rc_cov, cov["version_bump_detected"], cov["gate_passed"], cov["missing_baseline_vendors"], "missing_baseline_vendor" in cov["gate_failure_reasons"], rc_cov_live, cov_runs), (1, True, False, ["codex"], True, 1, 51))
+            with mock.patch.object(provider_provenance, "build_provider_lane_tool_provenance", side_effect=_fake_provenance("", "2.1.12")):
+                rc_nm, out_nm, _ = _run_bench(["--check-version-bump", "--lanes", "codex", "--baseline", str(nomodel_p), "--json"])
+            nm = json.loads(out_nm)
+            self.assertEqual((rc_nm, nm["version_bump_detected"], nm["gate_passed"], "model_provenance_missing" in nm["gate_failure_reasons"]), (1, True, False, True))
 
             # Model bumped + --live without --gate still fails closed and refuses to overwrite --save-baseline on parity failure.
             invoked, bad_save_p = 0, t / "rebased.json"
@@ -130,7 +160,13 @@ class CalibrationBenchCliTests(unittest.TestCase):
             with mock.patch.object(provider_provenance, "build_provider_lane_tool_provenance", side_effect=_fake_provenance("opus-4-6", "2.1.12")):
                 rc_live, out_live, _ = _run_bench(["--check-version-bump", "--live", "--baseline", str(base_p), "--save-baseline", str(bad_save_p), "--json"], runner=fake_live_runner)
             live_sc = json.loads(out_live)
-            self.assertEqual((rc_live, invoked, bad_save_p.exists(), live_sc["schema"], live_sc["drift"]["vendors"][0]["model"], live_sc["drift"]["vendors"][0]["harness_version"]), (1, 51, False, cs.SCORECARD_SCHEMA, "opus-4-6", hv))
+            self.assertEqual((rc_live, invoked, bad_save_p.exists(), live_sc["schema"], live_sc["gate_passed"], "parity_failed" in live_sc["gate_failure_reasons"], live_sc["drift"]["vendors"][0]["model"], live_sc["drift"]["vendors"][0]["harness_version"]), (1, 51, False, cs.SCORECARD_SCHEMA, False, True, "opus-4-6", hv))
+            # Missing CLI version probe fails closed (does not report unchanged even if baseline lacks +cli suffix).
+            nocliv_p = t / "nocliv.json"
+            nocliv_p.write_text(json.dumps({"vendors": [{"vendor_id": "claude", "model": "sonnet", "harness_version": __version__, "recall": 0.9, "clean_control_fpr": 0.0}]}), encoding="utf-8")
+            with mock.patch.object(provider_provenance, "build_provider_lane_tool_provenance", side_effect=_fake_provenance("sonnet", "")):
+                rc_ncv, out_ncv, _ = _run_bench(["--check-version-bump", "--baseline", str(nocliv_p), "--json"])
+            self.assertEqual((rc_ncv, json.loads(out_ncv)["version_bump_detected"], "cli_version_missing" in json.loads(out_ncv)["gate_failure_reasons"]), (1, True, True))
 
             # Explicit --model / --harness-version override; CLI env override flows to version probe; stale suite baseline fails closed.
             seen_cmds: list[str] = []
