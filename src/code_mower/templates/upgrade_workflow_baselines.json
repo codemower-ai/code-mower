@@ -368,6 +368,12 @@
     ],
     "code-mower-gate.yml.j2": [
       {
+        "version": "v2.1.0",
+        "base_sha256": "9195f3f028694160ea1ecb23cfcef51f2ec3ad65b1ca362a73e375cbcfb40051",
+        "target_sha256": "0ef5d84e4147d615e0178200e2ae5d577062e192303c27b213f54a661b377168",
+        "hunks": [[801, 804, []], [900, 901, ["              required = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get(\"author_lane\") or ln.get(\"id\") or \"\"))]\n"]], [925, 926, ["              required = [\n", "                  lane\n", "                  for lane in lanes\n", "                  if lineage_core.admit(lineage, str(lane.get(\"author_lane\") or lane.get(\"id\") or \"\"))\n", "              ]\n"]], [934, 937, ["                  if excluded_builder:\n"]], [950, 951, ["              _req, _cfg_needs = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get(\"author_lane\") or ln.get(\"id\") or \"\"))], {}\n"]]]
+      },
+      {
         "version": "v2.0.0",
         "base_sha256": "0ef5d84e4147d615e0178200e2ae5d577062e192303c27b213f54a661b377168",
         "target_sha256": "c16564cc80a284e90f4aca923dd1cb04ca8bd6ea3012c1953d7a1fdcd817791d",

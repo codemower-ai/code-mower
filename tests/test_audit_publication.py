@@ -2364,6 +2364,7 @@ urllib.request.urlopen=response
             "audit_labeler_lib.py",
             "trailer_comment_labeler.py",
             "lane_configs/__init__.py",
+            "lane_configs/antigravity_cli.py",
             "lane_configs/claude.py",
             "lane_configs/codex.py",
         ):

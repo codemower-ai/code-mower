@@ -630,7 +630,7 @@ PACKAGE_FILES = (
     ("src/code_mower/lane_configs/local_llm.py", "src/code_mower/lane_configs/local_llm.py", "lane-config"),
     ("src/code_mower/lane_configs/aider.py", "src/code_mower/lane_configs/aider.py", "lane-config"),
     ("src/code_mower/lane_configs/gemini_cli.py", "src/code_mower/lane_configs/gemini_cli.py", "lane-config"),
-    ("src/code_mower/lane_configs/antigravity_cli.py", "src/code_mower/lane_configs/antigravity_cli.py", "lane-config"),
+    ("tools/lane_configs/antigravity_cli.py", "src/code_mower/lane_configs/antigravity_cli.py", "lane-config"),
     ("src/code_mower/lane_configs/hermes_cli.py", "src/code_mower/lane_configs/hermes_cli.py", "lane-config"),
     ("src/code_mower/lane_configs/grok_build.py", "src/code_mower/lane_configs/grok_build.py", "lane-config"),
     ("src/code_mower/lane_configs/muse_cli.py", "src/code_mower/lane_configs/muse_cli.py", "lane-config"),

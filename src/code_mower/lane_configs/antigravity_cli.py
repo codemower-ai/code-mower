@@ -17,7 +17,7 @@ CONFIG = LaneConfig(
     done_label="antigravity-cli-audit-done",
     blocked_label="antigravity-cli-audit-blocked",
     trailer_prefix="ANTIGRAVITY_CLI_AUDIT_STATE",
-    default_authors=("antigravity-cli-audit-bot", "antigravity-cli-audit-bot[bot]"),
+    default_authors=("antigravity-cli-audit-bot", "antigravity-cli-audit-bot[bot]", "github-actions[bot]"),
     authors_env_var="ANTIGRAVITY_CLI_BOT_AUTHORS",
     pass_patterns=(
         re.compile(
@@ -31,5 +31,6 @@ CONFIG = LaneConfig(
             flags=re.IGNORECASE,
         ),
     ),
+    decision_coverage=True,
     token_env_vars=("ANTIGRAVITY_CLI_AUDIT_LABEL_TOKEN", "GITHUB_TOKEN"),
 )
