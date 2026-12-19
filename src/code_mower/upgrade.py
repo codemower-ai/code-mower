@@ -4935,53 +4935,35 @@ _ANTIGRAVITY_IDENTITY_ENTRIES: tuple[tuple[str, str, str], ...] = (
 
 def sync_antigravity_builder_identity(text: str) -> tuple[str, bool]:
     """Safely add missing `antigravity` entries to standard block-YAML `builder_identity` mappings."""
-    if not isinstance(text, str) or not text or "\r" in text.replace("\r\n", "") or any(ch in text for ch in "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"):
-        return text, False
-    yaml_mod = _load_yaml_module()
-    if yaml_mod is None:
+    if not isinstance(text, str) or not text or "\r" in text.replace("\r\n", "") or any(ch in text for ch in "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029") or (yaml_mod := _load_yaml_module()) is None:
         return text, False
     try:
         if any(isinstance(ev, yaml_mod.AliasEvent) or getattr(ev, "anchor", None) for ev in yaml_mod.parse(text, Loader=yaml_mod.BaseLoader)):
             return text, False
-        root = yaml_mod.compose(text, Loader=yaml_mod.BaseLoader)
-        before = yaml_mod.safe_load(text)
+        root, before = yaml_mod.compose(text, Loader=yaml_mod.BaseLoader), yaml_mod.safe_load(text)
     except (yaml_mod.YAMLError, ValueError, TypeError, RecursionError):
         return text, False
-    if not isinstance(root, yaml_mod.MappingNode) or root.flow_style or not isinstance(before, dict) or before.get("version") in (2, "2"):
-        return text, False
     def _has_dup(node: Any) -> bool:
-        seen: set[str] = set()
-        for k, _ in node.value:
-            if not isinstance(k, yaml_mod.ScalarNode) or k.value in seen:
-                return True
-            seen.add(k.value)
-        return False
+        keys = [k.value for k, _ in node.value if isinstance(k, yaml_mod.ScalarNode)]
+        return len(keys) != len(node.value) or len(set(keys)) != len(keys)
     def _find_pair(node: Any, key: str) -> tuple[Any, Any] | None:
         hits = [(k, v) for k, v in node.value if isinstance(k, yaml_mod.ScalarNode) and k.value == key]
         return hits[0] if len(hits) == 1 else None
-    if _has_dup(root) or (bi_pair := _find_pair(root, "builder_identity")) is None:
+    if not isinstance(root, yaml_mod.MappingNode) or root.flow_style or not isinstance(before, dict) or before.get("version") in (2, "2") or _has_dup(root) or (bi_pair := _find_pair(root, "builder_identity")) is None:
         return text, False
-    _, bi_node = bi_pair
+    bi_node = bi_pair[1]
     if not isinstance(bi_node, yaml_mod.MappingNode) or bi_node.flow_style or _has_dup(bi_node) or not isinstance(before.get("builder_identity"), dict):
         return text, False
     eol, lines, insertions, expected_adds = ("\r\n" if "\r\n" in text else "\n"), text.splitlines(keepends=True), [], []
     for sec_name, entry_key, entry_val in _ANTIGRAVITY_IDENTITY_ENTRIES:
-        sec_pair = _find_pair(bi_node, sec_name)
-        if sec_pair is None:
+        if (sec_pair := _find_pair(bi_node, sec_name)) is None:
             continue
         sec_key, sec_node = sec_pair
-        if not isinstance(sec_node, yaml_mod.MappingNode) or sec_node.flow_style or not sec_node.value or _has_dup(sec_node):
-            return text, False
         sec_dict = before["builder_identity"].get(sec_name)
-        if not isinstance(sec_dict, dict):
+        if not isinstance(sec_node, yaml_mod.MappingNode) or sec_node.flow_style or not sec_node.value or _has_dup(sec_node) or not isinstance(sec_dict, dict):
             return text, False
         if sec_name == "trailers":
-            def _norm_trailer(raw_k: Any) -> str:
-                if not isinstance(raw_k, str):
-                    return ""
-                m = cm_config._BUILDER_TRAILER_KEY_RE.match(raw_k.strip())
-                return re.sub(r"[\s_]+", "-", m.group(1).strip().lower()) if m is not None else ""
-            matched_vals = [v for k, v in sec_dict.items() if _norm_trailer(k) == "antigravity"]
+            matched_vals = [v for k, v in sec_dict.items() if isinstance(k, str) and (m := cm_config._BUILDER_TRAILER_KEY_RE.match(k.strip())) is not None and re.sub(r"[\s_]+", "-", m.group(1).strip().lower()) == "antigravity"]
         else:
             matched_vals = [v for k, v in sec_dict.items() if isinstance(k, str) and k.strip().lower() == entry_key.lower()]
         if matched_vals:
@@ -4992,65 +4974,36 @@ def sync_antigravity_builder_identity(text: str) -> tuple[str, bool]:
             return text, False
         last_k, last_v = sec_node.value[-1]
         indent, line_idx = last_k.start_mark.column, last_k.start_mark.line
-        if (
-            indent <= sec_key.start_mark.column
-            or sec_key.start_mark.line >= line_idx
-            or last_k.end_mark.line != line_idx
-            or last_v.start_mark.line != line_idx
-            or last_v.end_mark.line != line_idx
-            or last_k.style not in (None, "", "'", '"')
-            or last_v.style not in (None, "", "'", '"')
-            or any(k.start_mark.column != indent for k, _ in sec_node.value)
-            or line_idx >= len(lines)
-            or not lines[line_idx].startswith(" " * indent)
-            or len(lines[line_idx]) <= indent
-            or lines[line_idx][indent] in (" ", "\t", "?")
-        ):
+        if (indent <= sec_key.start_mark.column or sec_key.start_mark.line >= line_idx or last_k.end_mark.line != line_idx or last_v.start_mark.line != line_idx or last_v.end_mark.line != line_idx or last_k.style not in (None, "", "'", '"') or last_v.style not in (None, "", "'", '"') or any(k.start_mark.column != indent for k, _ in sec_node.value) or line_idx >= len(lines) or not lines[line_idx].startswith(" " * indent) or len(lines[line_idx]) <= indent or lines[line_idx][indent] in (" ", "\t", "?")):
             return text, False
         insertions.append((line_idx, f"{' ' * indent}{entry_key}: {entry_val}{eol}"))
         expected_adds.append((sec_name, entry_key, entry_val))
     if not insertions:
         return text, False
     for line_idx, new_line in sorted(insertions, key=lambda item: item[0], reverse=True):
-        if not lines[line_idx].endswith(("\n", "\r\n")):
-            lines[line_idx] = lines[line_idx] + eol
+        if not lines[line_idx].endswith(("\n", "\r\n")): lines[line_idx] += eol  # noqa: E701
         lines.insert(line_idx + 1, new_line)
     updated = "".join(lines)
-    try:
-        after_root = yaml_mod.compose(updated, Loader=yaml_mod.BaseLoader)
-        after = yaml_mod.safe_load(updated)
-    except (yaml_mod.YAMLError, ValueError, TypeError, RecursionError):
-        return text, False
+    try: after_root, after = yaml_mod.compose(updated, Loader=yaml_mod.BaseLoader), yaml_mod.safe_load(updated)  # noqa: E701
+    except (yaml_mod.YAMLError, ValueError, TypeError, RecursionError): return text, False  # noqa: E701
     expected = copy.deepcopy(before)
-    for sec_name, entry_key, entry_val in expected_adds:
-        expected["builder_identity"][sec_name][entry_key] = entry_val
-    if not isinstance(after, dict) or after != expected or not isinstance(after_root, yaml_mod.MappingNode) or _has_dup(after_root):
-        return text, False
-    after_bi = _find_pair(after_root, "builder_identity")
-    if after_bi is None or not isinstance(after_bi[1], yaml_mod.MappingNode) or _has_dup(after_bi[1]):
-        return text, False
-    for sec_name, _, _ in expected_adds:
-        after_sec = _find_pair(after_bi[1], sec_name)
-        if after_sec is None or not isinstance(after_sec[1], yaml_mod.MappingNode) or _has_dup(after_sec[1]):
-            return text, False
+    for sec_name, entry_key, entry_val in expected_adds: expected["builder_identity"][sec_name][entry_key] = entry_val  # noqa: E701
+    if not isinstance(after, dict) or after != expected or not isinstance(after_root, yaml_mod.MappingNode) or _has_dup(after_root): return text, False  # noqa: E701
+    if (after_bi := _find_pair(after_root, "builder_identity")) is None or not isinstance(after_bi[1], yaml_mod.MappingNode) or _has_dup(after_bi[1]): return text, False  # noqa: E701
+    if any((as_p := _find_pair(after_bi[1], sn)) is None or not isinstance(as_p[1], yaml_mod.MappingNode) or _has_dup(as_p[1]) for sn, _, _ in expected_adds): return text, False  # noqa: E701
     return updated, True
 
 
 def _plan_config_antigravity_sync(config_path: Path, config_rel: str | None) -> tuple[Mapping[str, Any] | None, tuple[str, str, str, int, str] | None]:
-    if config_rel != "code-mower.yml" or config_path.is_symlink() or not config_path.is_file():
-        return None, None
+    if config_rel != "code-mower.yml" or config_path.is_symlink() or not config_path.is_file(): return None, None  # noqa: E701
     raw_bytes = config_path.read_bytes()
-    try:
-        raw_cfg = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        return None, None
+    try: raw_cfg = raw_bytes.decode("utf-8")  # noqa: E701
+    except UnicodeDecodeError: return None, None  # noqa: E701
     synced_cfg, changed = sync_antigravity_builder_identity(raw_cfg)
-    if not changed:
-        return None, None
+    if not changed: return None, None  # noqa: E701
     try:
         synced_loaded = cm_config.load_config_text(synced_cfg)
-        if cm_config.validate_config(synced_loaded):
-            return None, None
+        if cm_config.validate_config(synced_loaded): return None, None  # noqa: E701
     except (cm_config.ConfigError, ValueError, TypeError):
         return None, None
     eff_mode = _effective_update_mode(stat.S_IMODE(config_path.stat().st_mode), 0o644)

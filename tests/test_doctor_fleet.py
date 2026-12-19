@@ -84,6 +84,24 @@ class FakeFleetEnv:
             return ({"object": {"sha": br["commit"]["sha"]}}, 200, None) if br else (None, 404, "HTTP 404")
         if tail.startswith("git/commits/") and method == "GET":
             return {"sha": tail[len("git/commits/"):], "tree": {"sha": "2" * 40}}, 200, None
+        if tail.startswith("git/trees/") and method == "GET":
+            req_sha = tail[len("git/trees/"):]
+            trees: dict[str, list[dict[str, str]]] = {"2" * 40: []}
+            dir_shas: dict[str, str] = {"": "2" * 40}
+            for fpath, fval in sorted(repo["files"].items()):
+                parts_f = fpath.split("/")
+                for idx in range(len(parts_f) - 1):
+                    par, cur = "/".join(parts_f[:idx]), "/".join(parts_f[: idx + 1])
+                    if cur not in dir_shas:
+                        dsha = hashlib.sha1(cur.encode()).hexdigest()
+                        dir_shas[cur] = dsha
+                        trees.setdefault(dsha, [])
+                        is_sym_d = cur in repo.get("symlink_dirs", ())
+                        trees[dir_shas[par]].append({"path": parts_f[idx], "mode": "120000" if is_sym_d else "040000", "type": "blob" if is_sym_d else "tree", "sha": dsha})
+                par = "/".join(parts_f[:-1])
+                fmode = fval.get("mode", "120000" if fval.get("type") == "symlink" else "100644") if isinstance(fval, dict) else "100644"
+                trees[dir_shas[par]].append({"path": parts_f[-1], "mode": fmode, "type": "blob", "sha": "5" * 40})
+            return ({"sha": req_sha, "tree": trees[req_sha], "truncated": False}, 200, None) if req_sha in trees else (None, 404, "HTTP 404")
         if tail == "git/trees" and method == "POST":
             return (None, *self.tree_errors[slug]) if slug in self.tree_errors else ({"sha": "3" * 40}, 201, None)
         if tail == "git/commits" and method == "POST":
@@ -655,8 +673,12 @@ class DoctorFleetTests(unittest.TestCase):
         env.add_repo("owner/full-sync", files={".github/workflows/code-mower.yml": wf_old, "tools/code_mower_standalone_pin.env": '# pin\nCODE_MOWER_STANDALONE_REPO_URL="https://github.com/codemower-ai/code-mower.git"\nCODE_MOWER_STANDALONE_REF="v1.15.0" # v1.15.0 release pin\n', "code-mower.yml": legacy_cfg})
         env.add_repo("owner/embedded-skip", files={".github/workflows/code-mower.yml": wf_old, ".github/workflows/claude-audit-labeler.yml": "env:\n  CODE_MOWER_AUTHOR_EXCLUSION_JSON: '{}'\n", "code-mower.yml": legacy_cfg})
         env.add_repo("owner/custom-cfg-skip", files={".github/workflows/code-mower.yml": wf_old + '      config_path: "custom/code-mower.yml"\n', "code-mower.yml": legacy_cfg})
-        env.add_repo("owner/pin-symlink", files={".github/workflows/code-mower.yml": wf_old, "tools/code_mower_standalone_pin.env": {**_b64("CODE_MOWER_STANDALONE_REF=v1.15.0\n"), "type": "symlink"}})
-        env.add_repo("owner/cfg-symlink", files={".github/workflows/code-mower.yml": wf_old, "code-mower.yml": {**_b64(legacy_cfg), "type": "symlink"}})
+        env.add_repo("owner/pin-symlink", files={".github/workflows/code-mower.yml": wf_old, "tools/code_mower_standalone_pin.env": {**_b64("CODE_MOWER_STANDALONE_REF=v1.15.0\n"), "type": "file", "mode": "120000"}})
+        env.add_repo("owner/pin-dir-symlink", files={".github/workflows/code-mower.yml": wf_old, "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"})
+        env.repos["owner/pin-dir-symlink"]["symlink_dirs"] = {"tools"}
+        env.add_repo("owner/cfg-symlink", files={".github/workflows/code-mower.yml": wf_old, "code-mower.yml": {**_b64(legacy_cfg), "type": "file", "mode": "120000"}})
+        env.add_repo("owner/pin-nonutf8", files={"tools/code_mower_standalone_pin.env": {"encoding": "base64", "content": base64.b64encode(b"CODE_MOWER_STANDALONE_REF=v1.15.0 # \xff\xfe\n").decode("ascii"), "sha": "6" * 40}})
+        env.add_repo("owner/pin-wf-conflict", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n", ".github/workflows/local-cli-audit.yml": "env:\n  CODE_MOWER_STANDALONE_REF: v1.15.0\n"})
         env.add_repo("owner/sha-sync", files={".github/workflows/code-mower.yml": wf_sha_old, "tools/code_mower_standalone_pin.env": f'export CODE_MOWER_STANDALONE_REF="{SHA_OLD}" # v1.15.0\n'})
         env.add_repo("owner/pin-up-to-date", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.17.0\n", "code-mower.yml": flow_cfg})
         env.add_repo("owner/pin-only", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"})
@@ -668,13 +690,13 @@ class DoctorFleetTests(unittest.TestCase):
         env.add_repo("owner/pin-unreadable", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"})
         env.file_errors[("owner/pin-unreadable", "tools/code_mower_standalone_pin.env")] = (500, "HTTP 500")
 
-        dry = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/full-sync", "owner/embedded-skip", "owner/custom-cfg-skip", "owner/pin-symlink", "owner/cfg-symlink", "owner/sha-sync", "owner/pin-up-to-date", "owner/pin-only", "owner/pin-bad-shell", "owner/pin-missing-ref", "owner/pin-dup-ref", "owner/pin-bad-url", "owner/pin-override", "owner/pin-unreadable"], apply=False, gh_api=env.gh_api, env={})
+        dry = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/full-sync", "owner/embedded-skip", "owner/custom-cfg-skip", "owner/pin-symlink", "owner/pin-dir-symlink", "owner/cfg-symlink", "owner/pin-nonutf8", "owner/pin-wf-conflict", "owner/sha-sync", "owner/pin-up-to-date", "owner/pin-only", "owner/pin-bad-shell", "owner/pin-missing-ref", "owner/pin-dup-ref", "owner/pin-bad-url", "owner/pin-override", "owner/pin-unreadable"], apply=False, gh_api=env.gh_api, env={})
         by_repo = {r["repo"]: r for r in dry["repos"]}
         self.assertEqual((by_repo["owner/full-sync"]["status"], by_repo["owner/embedded-skip"]["status"], by_repo["owner/custom-cfg-skip"]["status"], by_repo["owner/pin-up-to-date"]["status"], by_repo["owner/pin-only"]["status"], env.mutations), ("needs_upgrade", "needs_upgrade", "needs_upgrade", "up_to_date", "needs_upgrade", []))
         self.assertEqual({f["path"] for f in by_repo["owner/full-sync"]["files"]}, {".github/workflows/code-mower.yml", "tools/code_mower_standalone_pin.env", "code-mower.yml"})
         self.assertEqual({f["path"] for f in by_repo["owner/embedded-skip"]["files"]}, {".github/workflows/code-mower.yml"})
         self.assertEqual({f["path"] for f in by_repo["owner/custom-cfg-skip"]["files"]}, {".github/workflows/code-mower.yml"})
-        for bad_repo, token in (("owner/pin-symlink", "non-regular file type: symlink"), ("owner/cfg-symlink", "non-regular file type: symlink"), ("owner/sha-sync", "sha_pin_requires_sha_target"), ("owner/pin-bad-shell", "unsupported shell syntax"), ("owner/pin-missing-ref", "missing CODE_MOWER_STANDALONE_REF"), ("owner/pin-dup-ref", "duplicate CODE_MOWER_STANDALONE_REF"), ("owner/pin-bad-url", "unexpected standalone repo URL"), ("owner/pin-override", "unsupported override key"), ("owner/pin-unreadable", "HTTP 500")):
+        for bad_repo, token in (("owner/pin-symlink", "non-regular file mode 120000"), ("owner/pin-dir-symlink", "non-directory parent 'tools'"), ("owner/cfg-symlink", "non-regular file mode 120000"), ("owner/pin-nonutf8", "invalid UTF-8 content"), ("owner/pin-wf-conflict", "conflicting CODE_MOWER_STANDALONE_REF"), ("owner/sha-sync", "sha_pin_requires_sha_target"), ("owner/pin-bad-shell", "unsupported shell syntax"), ("owner/pin-missing-ref", "missing CODE_MOWER_STANDALONE_REF"), ("owner/pin-dup-ref", "duplicate CODE_MOWER_STANDALONE_REF"), ("owner/pin-bad-url", "unexpected standalone repo URL"), ("owner/pin-override", "unsupported override key"), ("owner/pin-unreadable", "HTTP 500")):
             self.assertEqual(by_repo[bad_repo]["status"], "error")
             self.assertIn(token, by_repo[bad_repo]["error"])
 
