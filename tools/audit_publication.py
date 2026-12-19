@@ -218,6 +218,7 @@ REFUSAL_CODES = {
     "invalid dispatch schema": "INVALID_DISPATCH_SCHEMA",
     "invalid local artifact": "INVALID_LOCAL_ARTIFACT",
     "invalid local artifact timestamp": "INVALID_LOCAL_ARTIFACT_TIMESTAMP",
+    "invalid local audit lanes config": "INVALID_LOCAL_AUDIT_LANES_CONFIG",
     "invalid publication config": "INVALID_PUBLICATION_CONFIG",
     "invalid publication findings": "INVALID_PUBLICATION_FINDINGS",
     "invalid publication schema": "INVALID_PUBLICATION_SCHEMA",
@@ -250,6 +251,7 @@ REFUSAL_CODES = {
     "source reviewer seal missing or ambiguous": "SOURCE_REVIEWER_SEAL_MISSING_OR_AMBIGUOUS",
     "source reviewer job missing or ambiguous": "SOURCE_REVIEWER_JOB_MISSING_OR_AMBIGUOUS",
     "structured findings not enabled": "STRUCTURED_FINDINGS_NOT_ENABLED",
+    "unconfigured reviewer lane": "UNCONFIGURED_REVIEWER_LANE",
     "unexpected publishing identity": "UNEXPECTED_PUBLISHING_IDENTITY",
     "unsafe finding payload": "UNSAFE_FINDING_PAYLOAD",
     "unsupported publication command": "UNSUPPORTED_PUBLICATION_COMMAND",
@@ -1936,6 +1938,25 @@ def prepare_label_event(event, env, io, *, sleep=time.sleep):
     return {"action": "edited", "issue": {**pr, "pull_request": {}}, "comment": accepted[0]}
 
 
+def _parse_configured_local_audit_lanes(raw):
+    """Strictly parse configured local-CLI lane entries from LOCAL_AUDIT_LANES_JSON."""
+    try:
+        parsed = decode(raw, MAX_CONFIG_BYTES)
+    except Refused:
+        raise Refused("invalid local audit lanes config") from None
+    require(isinstance(parsed, list), "invalid local audit lanes config")
+    lanes = set()
+    for item in parsed:
+        require(isinstance(item, dict), "invalid local audit lanes config")
+        lane = item.get("lane")
+        require(
+            isinstance(lane, str) and bool(lane) and lane == lane.strip(),
+            "invalid local audit lanes config",
+        )
+        lanes.add(lane)
+    return frozenset(lanes)
+
+
 def prepare_review(event, env, io):
     repository = io.request("")
     default_ref = "refs/heads/" + repository["default_branch"]
@@ -1974,6 +1995,11 @@ def prepare_review(event, env, io):
         and SHA.fullmatch(payload["head_sha"]),
         "invalid review request",
     )
+    if event.get("action") != CLOUD_REVIEW_EVENT and "LOCAL_AUDIT_LANES_JSON" in env:
+        configured_lanes = _parse_configured_local_audit_lanes(env["LOCAL_AUDIT_LANES_JSON"])
+        requested_lane = payload.get("lane") or ""
+        if requested_lane:
+            require(requested_lane in configured_lanes, "unconfigured reviewer lane")
     pr = current_pr(
         io,
         dict(
