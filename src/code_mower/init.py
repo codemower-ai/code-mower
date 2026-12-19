@@ -360,8 +360,9 @@ DEFAULT_OWNER_LABEL = "needs-owner"
 LEGACY_V1_DEPRECATION_WARNING = (
     "warning: legacy v1 multi-workflow scaffolding (--legacy-v1, root code-mower.yml, "
     "and legacy init options) is deprecated in v2.2.0; migrate to v2 .code-mower/policy.yml "
-    "with `code-mower init --v2 --apply` (then remove obsolete v1 workflows with "
-    "`code-mower upgrade --to-zero-workflow --apply`; see docs/v2-zero-workflow-onboarding.md)."
+    "with `code-mower init --v2 --apply`, then preview workflow removal with "
+    "`code-mower upgrade --to-zero-workflow` before applying with `--apply` "
+    "(see docs/v2-zero-workflow-onboarding.md)."
 )
 
 

@@ -519,7 +519,8 @@ class OnboardingCliTests(unittest.TestCase):
             "v2.2.0",
             ".code-mower/policy.yml",
             "code-mower init --v2 --apply",
-            "code-mower upgrade --to-zero-workflow --apply",
+            "preview workflow removal with `code-mower upgrade --to-zero-workflow`",
+            "before applying with `--apply`",
             "docs/v2-zero-workflow-onboarding.md",
         ):
             self.assertIn(token, err)
