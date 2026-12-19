@@ -66,20 +66,15 @@ class WorkerDaemonTests(unittest.TestCase):
             os.chmod(env_file, 0o600)
             parsed = worker.load_worker_env(env_file, env={})
             self.assertEqual((parsed[worker.WORKER_TOKEN_ENV_KEY], parsed["OPENAI_API_KEY"]), (SYNTHETIC_CRED, "synthetic-key"))
-            os.chmod(env_file, 0o644)
-            (link := root / "link.env").symlink_to(env_file)
-            (bad := root / "bad.env").write_bytes(b"CODE_MOWER_WORKER_TOKEN=abc\r\n")
-            os.chmod(bad, 0o600)
+            os.chmod(env_file, 0o644); (link := root / "link.env").symlink_to(env_file)  # noqa: E702
+            (bad := root / "bad.env").write_bytes(b"CODE_MOWER_WORKER_TOKEN=abc\r\n"); os.chmod(bad, 0o600)  # noqa: E702
             for path, pat in ((env_file, "unsafe owner/mode"), (link, "symlink"), (bad, "NUL or CR")):
-                with self.assertRaisesRegex(worker.WorkerError, pat):
-                    worker.load_worker_env(path, env={})
+                with self.assertRaisesRegex(worker.WorkerError, pat): worker.load_worker_env(path, env={})  # noqa: E701
     def test_validation_argv_and_strict_artifact_binding(self) -> None:
         for bad_url, allow_local in (("http://example.com", False), ("http://127.0.0.1:8080", False), ("https://user:pw@example.com", False)):
-            with self.assertRaises(worker.WorkerError):
-                worker.WorkerControlPlaneClient(bad_url, SYNTHETIC_CRED, allow_insecure_localhost=allow_local)
+            with self.assertRaises(worker.WorkerError): worker.WorkerControlPlaneClient(bad_url, SYNTHETIC_CRED, allow_insecure_localhost=allow_local)  # noqa: E701
         for bad in ("../etc", "owner/..", "-bad/repo", "owner/-bad", "a/b/c"):
-            with self.assertRaises(worker.WorkerError):
-                worker.validate_repo_slug(bad)
+            with self.assertRaises(worker.WorkerError): worker.validate_repo_slug(bad)  # noqa: E701
         wt, art, sha = Path("/tmp/wt"), Path("/tmp/art"), "a" * 40
         for lane in ("codex", "claude", "antigravity"):
             self.assertEqual(worker.build_auditor_argv(lane, repo="acme/demo", pr_number=7, head_sha=sha, worktree_path=wt, artifact_dir=art)[1:6], ["-P", "-m", "code_mower.worker", "--exec-lane", lane])
@@ -88,8 +83,7 @@ class WorkerDaemonTests(unittest.TestCase):
             adir = Path(tmp)
             for body, err_pat, ln in (({"verdict": "PASS"}, "invalid_verdict_artifact", "codex"), ({"repo": "acme/demo", "pr_number": 7, "head_sha": sha, "verdict": "PASS", "diff_truncated": True}, "inconclusive_verdict", "antigravity")):
                 (adir / "verdict.json").write_text(json.dumps(body), encoding="utf-8")
-                with self.assertRaisesRegex(worker.WorkerError, err_pat):
-                    worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=7, head_sha=sha, lane=ln)
+                with self.assertRaisesRegex(worker.WorkerError, err_pat): worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=7, head_sha=sha, lane=ln)  # noqa: E701
     def test_end_to_end_claim_checkout_verdict_retry_and_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -122,8 +116,15 @@ class WorkerDaemonTests(unittest.TestCase):
                 self.assertEqual((res.status, cp.bad_auth, [b for p, b in cp.requests if p == "/audit-verdicts"]), ("cancelled", [], []))
                 self.assertTrue(any(p == "/worker/heartbeat" for p, _ in cp.requests))
             for pid in json.loads(pids_file.read_text(encoding="utf-8")):
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(pid, 0)
+                with self.assertRaises(ProcessLookupError): os.kill(pid, 0)  # noqa: E701
+            orphan_file = root / "orphan.pid"
+            orphan_script = f"import pathlib, subprocess, sys; gc = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)']); pathlib.Path({str(orphan_file)!r}).write_text(str(gc.pid))"
+            p = subprocess.Popen([sys.executable, "-P", "-c", orphan_script], start_new_session=True)
+            self.assertEqual(p.wait(timeout=5.0), 0)
+            orphan_pid = int(orphan_file.read_text(encoding="utf-8"))
+            os.kill(orphan_pid, 0)
+            worker._terminate_process_group(p, grace_seconds=0.1)
+            with self.assertRaises(ProcessLookupError): os.kill(orphan_pid, 0)  # noqa: E701
     def test_infra_error_on_crash_missing_artifact_and_token_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -139,22 +140,30 @@ class WorkerDaemonTests(unittest.TestCase):
                 with self.assertRaisesRegex(worker.WorkerControlPlaneError, "rejected verdict"):
                     worker._submit_with_retry(type("_C", (), {"submit_verdict": lambda _s, _p: {"ok": False}})(), {})  # type: ignore[arg-type]
             env_f, ran, orig_run = root / "w.env", [], worker.WorkerDaemon.run
-            env_f.write_text(f"CODE_MOWER_WORKER_TOKEN={SYNTHETIC_CRED}\n", encoding="utf-8")
-            os.chmod(env_f, 0o600)
+            env_f.write_text(f"CODE_MOWER_WORKER_TOKEN={SYNTHETIC_CRED}\n", encoding="utf-8"); os.chmod(env_f, 0o600)  # noqa: E702
             try:
                 worker.WorkerDaemon.run = lambda self, *, once=False: (ran.append(once) or [])  # type: ignore[method-assign]
                 self.assertEqual(worker.run_worker_main(["--control-plane-url", "https://cp.example.com", "--env-file", str(env_f), "--lanes", "codex"]), 0)
-            finally:
-                worker.WorkerDaemon.run = orig_run  # type: ignore[method-assign]
+            finally: worker.WorkerDaemon.run = orig_run  # type: ignore[method-assign]  # noqa: E701
             self.assertEqual(ran, [False])
     def test_private_git_auth_lane_rejection_cancel_retry_and_bounded_results(self) -> None:
         mgr = worker.BareMirrorManager()
-        gh_env = mgr._git_env(github_https=True, github_token=SYNTHETIC_CRED)
-        local_env = mgr._git_env(github_https=False, github_token=SYNTHETIC_CRED)
+        gh_env, local_env = mgr._git_env(github_https=True, github_token=SYNTHETIC_CRED), mgr._git_env(github_https=False, github_token=SYNTHETIC_CRED)
         self.assertEqual((gh_env["GIT_CONFIG_COUNT"], gh_env["GIT_CONFIG_VALUE_0"], gh_env["GIT_CONFIG_VALUE_1"], gh_env["GH_TOKEN"]), ("2", "", "!gh auth git-credential", SYNTHETIC_CRED))
-        self.assertNotIn("GITHUB_TOKEN", gh_env)
-        self.assertNotIn("GIT_CONFIG_COUNT", local_env)
+        self.assertTrue("GITHUB_TOKEN" not in gh_env and "GIT_CONFIG_COUNT" not in local_env)
         self.assertEqual(worker.build_auditor_env("codex", home_env={"HOME": "/tmp/h"}, artifact_dir=Path("/tmp/a"), worker_env={"GH_TOKEN": SYNTHETIC_CRED})["GITHUB_TOKEN"], SYNTHETIC_CRED)
+        with tempfile.TemporaryDirectory() as tmp:
+            root, seen_fetch, orig_sub = Path(tmp), [], worker.subprocess.run
+            (gh_dir := root / ".config" / "gh").mkdir(parents=True)
+            self.assertEqual(worker.build_auditor_env("codex", home_env={"HOME": "/tmp/h"}, artifact_dir=root, worker_env={}, ambient_env={}, source_home=root)["GH_CONFIG_DIR"], str(gh_dir))
+            fake_pw = type("_PW", (), {"run_git": staticmethod(lambda _rp, a, **_k: subprocess.CompletedProcess(a, 0, "https://github.com/acme/private.git\n" if a[:2] == ["remote", "get-url"] else "ok\n", ""))})()
+            try:
+                worker.subprocess.run = lambda cmd, **kw: seen_fetch.append((cmd, kw["env"])) or subprocess.CompletedProcess(cmd, 0, "", "")  # type: ignore[assignment]
+                with worker._authenticated_pr_worktree_git(fake_pw, root, token=SYNTHETIC_CRED, gh_config_dir=str(gh_dir)):
+                    fake_pw.run_git(root, ["fetch", "origin", "main"])
+                    fake_pw.run_git(root, ["rev-parse", "HEAD"])
+            finally: worker.subprocess.run = orig_sub  # type: ignore[assignment]  # noqa: E701
+            self.assertEqual((len(seen_fetch), seen_fetch[0][1]["GIT_CONFIG_VALUE_1"], seen_fetch[0][1]["GH_TOKEN"]), (1, "!gh auth git-credential", SYNTHETIC_CRED))
         cancel_ev, calls = threading.Event(), []
         class _FakeClient:
             def __init__(self, code: int, trigger_cancel: bool = False) -> None: self.code, self.trigger_cancel = code, trigger_cancel  # noqa: E704
@@ -163,28 +172,19 @@ class WorkerDaemonTests(unittest.TestCase):
                 if self.trigger_cancel: cancel_ev.set()  # noqa: E701
                 raise worker.WorkerControlPlaneError("err", status_code=self.code)
         self.assertIsNone(worker._submit_with_retry(_FakeClient(503, True), {}, cancel_event=cancel_ev))  # type: ignore[arg-type]
-        with self.assertRaises(worker.WorkerControlPlaneError):
-            worker._submit_with_retry(_FakeClient(409), {})  # type: ignore[arg-type]
+        with self.assertRaises(worker.WorkerControlPlaneError): worker._submit_with_retry(_FakeClient(409), {})  # type: ignore[arg-type]  # noqa: E701
         self.assertEqual(calls, [503, 409])
         with tempfile.TemporaryDirectory() as tmp:
-            root, sha, invoked, orig_max = Path(tmp), "b" * 40, [], worker.MAX_RETAINED_RESULTS
+            root, sha, invoked, orig_max, stop_ev = Path(tmp), "b" * 40, [], worker.MAX_RETAINED_RESULTS, threading.Event()
             jobs = [{"lease_token": f"l-{i}", "repo": "acme/demo", "pr_number": 50 + i, "head_sha": sha, "lane": "claude"} for i in range(3)]
-            stop_ev = threading.Event()
             with _MockControlPlane(cred=SYNTHETIC_CRED, jobs=jobs) as cp:
                 client = worker.WorkerControlPlaneClient(cp.url, SYNTHETIC_CRED, allow_insecure_localhost=True)
                 orig_claim = client.claim
-                def _claim(*a: Any, **kw: Any) -> dict[str, Any] | None:
-                    res = orig_claim(*a, **kw)
-                    if res is None: stop_ev.set()  # noqa: E701
-                    return res
-                client.claim = _claim  # type: ignore[method-assign]
+                client.claim = lambda *a, **kw: (res if (res := orig_claim(*a, **kw)) is not None else (stop_ev.set() or None))  # type: ignore[method-assign]
                 try:
                     worker.MAX_RETAINED_RESULTS = 2
-                    daemon = worker.WorkerDaemon(client=client, mirror_manager=worker.BareMirrorManager(root / "m"), worker_id="w-bound", lanes=["codex"], worker_env={worker.WORKER_TOKEN_ENV_KEY: SYNTHETIC_CRED}, concurrency=1, wait_seconds=1, stop_event=stop_ev, command_builder=lambda *_a, **_k: invoked.append(1) or ["true"])
-                    results = daemon.run(once=False)
-                finally:
-                    worker.MAX_RETAINED_RESULTS = orig_max
+                    results = worker.WorkerDaemon(client=client, mirror_manager=worker.BareMirrorManager(root / "m"), worker_id="w-bound", lanes=["codex"], worker_env={worker.WORKER_TOKEN_ENV_KEY: SYNTHETIC_CRED}, concurrency=1, wait_seconds=1, stop_event=stop_ev, command_builder=lambda *_a, **_k: invoked.append(1) or ["true"]).run(once=False)
+                finally: worker.MAX_RETAINED_RESULTS = orig_max  # noqa: E701
                 verdicts = [b for p, b in cp.requests if p == "/audit-verdicts"]
                 self.assertEqual((invoked, len(results), len(verdicts), all(b["error_code"] == "unsupported_lane" and b["infra_error"] for b in verdicts)), ([], 2, 3, True))
-if __name__ == "__main__":
-    unittest.main()
+if __name__ == "__main__": unittest.main()  # noqa: E701
