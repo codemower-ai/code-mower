@@ -243,19 +243,18 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
                     self.assertEqual(perm_check.status, "warn")
                     self.assertEqual(perm_check.detail["unreadable_gate_workflows"], [".github/workflows"])
 
-    def test_cloud_app_ignores_read_only_github_script_status_check(self) -> None:
+    def test_cloud_app_ignores_unrelated_github_script_workflow(self) -> None:
         cloud_cfg = {"gate": {"publisher": "cloud_app"}}
         with TemporaryDirectory() as tmp:
             repo_root = Path(tmp)
-            wf = repo_root / ".github/workflows/read-statuses.yml"
+            wf = repo_root / ".github/workflows/label-pr.yml"
             wf.parent.mkdir(parents=True)
             wf.write_text(
-                "name: Read statuses\njobs:\n  inspect:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "name: Label PR\njobs:\n  label:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - uses: actions/github-script@v7\n"
                 "        with:\n"
                 "          script: |\n"
-                "            const res = await github.request('GET /repos/{owner}/{repo}/statuses/{sha}');\n"
-                "            return res.data.find(s => s.context === 'code-mower/gate');\n",
+                "            await github.rest.issues.addLabels({ issue_number: 1, labels: ['triage'] });\n",
                 encoding="utf-8",
             )
             check = check_review_hygiene(
@@ -320,20 +319,6 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
                 "name: Code Mower\njobs:\n  gate:\n"
                 "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14\n"
             ),
-            ".github/workflows/js-explicit-gate.yml": (
-                "name: JS Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
-                "      - uses: actions/github-script@v7\n"
-                "        with:\n"
-                "          script: |\n"
-                "            await github.rest.repos.createCommitStatus({ context: 'code-mower/gate', state: 'success' })\n"
-            ),
-            ".github/workflows/js-explicit-post.yml": (
-                "name: JS POST\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
-                "      - uses: actions/github-script@v7\n"
-                "        with:\n"
-                "          script: |\n"
-                "            await github.request('POST /repos/{owner}/{repo}/statuses/{sha}', { context: 'code-mower/gate', state: 'success' })\n"
-            ),
         }
         for rel, body in gate_bodies.items():
             with TemporaryDirectory() as tmp:
@@ -369,11 +354,18 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
                 "            await github.rest.repos.createCommitStatus({ context: process.env.GATE_CTX, state: 'success' })\n"
             ),
             ".github/workflows/js-post-gate.yml": (
-                "name: JS POST Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "name: JS Object Request\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - uses: actions/github-script@v7\n"
                 "        with:\n"
                 "          script: |\n"
-                "            await github.request('POST /repos/{owner}/{repo}/statuses/{sha}', { context: 'other', state: 'success' })\n"
+                "            await github.request({ method: 'POST', url: '/repos/{owner}/{repo}/statuses/{sha}', context: 'code-mower/gate' })\n"
+            ),
+            ".github/workflows/js-read-statuses.yml": (
+                "name: JS Read Statuses\njobs:\n  inspect:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/github-script@v7\n"
+                "        with:\n"
+                "          script: |\n"
+                "            await github.request('GET /repos/{owner}/{repo}/statuses/{sha}')\n"
             ),
         }
         for rel, body in unverified_bodies.items():
