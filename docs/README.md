@@ -45,6 +45,6 @@ historical release evidence and are not current operating guidance.
 
 ## Lifecycle
 
-The manifest currently classifies 69 supporting, 101 frozen, and 5 archived document(s).
+The manifest currently classifies 69 supporting, 104 frozen, and 5 archived document(s).
 See [Documentation lifecycle](documentation-lifecycle.md) before adding, moving,
 or changing release-sensitive documentation.
