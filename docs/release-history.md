@@ -107,7 +107,7 @@ guidance; use [Install And Bootstrap](install.md) instead.
 - [v1.0.0 release notes](v10-release-notes.md)
 - [v1.0.1 effectiveness assessment](v101-effectiveness-assessment.md)
 - [v1.0 acceptance checklist](oss-v1-checklist.md)
-- [v1.0.3 installation documentation audit](v103-installation-documentation-audit.md)
+- [v1.0.3 installation documentation audit](archive/v103-installation-documentation-audit.md)
 
 ## Prerelease Records
 
@@ -115,11 +115,11 @@ guidance; use [Install And Bootstrap](install.md) instead.
 - [v0.8 release notes](v08-release-notes.md)
 - [v0.6 release notes](v06-release-notes.md)
 - [v0.6 provider-contract truth baseline](v06-truth-baseline.md)
-- [post-v0.8 effectiveness assessment](post-v08-effectiveness-assessment.md)
+- [post-v0.8 effectiveness assessment](archive/post-v08-effectiveness-assessment.md)
 - [v0.5 early-adopter plan](early-adopter-v05.md)
-- [v0.5 PRD addendum](prd-addendum-v05-beta.md)
+- [v0.5 PRD addendum](archive/prd-addendum-v05-beta.md)
 
-Older alpha install transcripts are under [`docs/archive/`](archive/README.md).
+Older alpha install transcripts and archived pre-v2 records live under [`docs/archive/`](archive/README.md).
 
 ## Durable Runbooks
 

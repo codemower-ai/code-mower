@@ -17,6 +17,9 @@ documents:
   subject: architecture
 - path: docs/archive/README.md
   status: supporting
+- path: docs/archive/doctrine-lens-proof-v2.md
+  status: archived
+  sha256: 14082991fc58f80303b9a7b8652b43a66dadfa48bc50726442b81849ea0bb2d6
 - path: docs/archive/first-user-install-rehearsal-alpha4.md
   status: archived
   sha256: 9b79f8f18bd432845b97b93e125d0ac20abdd05deebd0b2447577d0267ef9ab3
@@ -32,6 +35,21 @@ documents:
 - path: docs/archive/first-user-install-rehearsal-alpha9.md
   status: archived
   sha256: 4184e69d00cf20b6564d9216c5d46cfed180188d5659e9ac107e24a58dcec560
+- path: docs/archive/post-v08-effectiveness-assessment.md
+  status: archived
+  sha256: 33462da70471db670d918b739a8018d75fc2fd0883df5ca01b80f91377c6e1ba
+- path: docs/archive/prd-addendum-v05-beta.md
+  status: archived
+  sha256: 12578ac5dd922612217adc5d35e64d9fbaac816631748a8d1e4c660c3310bcc0
+- path: docs/archive/provider-diversity-provenance.md
+  status: archived
+  sha256: 6eda838329dd6245868b02ba6d5d7007d17ff578a319c8391d770c12bbd0f011
+- path: docs/archive/v103-installation-documentation-audit.md
+  status: archived
+  sha256: 1f1c8b2d3a999f56cd4ef652eeabfb49d64212694909fbb11583876a8c00e55f
+- path: docs/archive/v104-installation-documentation-audit.md
+  status: archived
+  sha256: ab285ccf0d34ada649c0742781ea7741bd7876fb11f69a3f8529119a8f4b3b36
 - path: docs/authoring-intelligence.md
   status: supporting
 - path: docs/board-data-contract.md
@@ -97,9 +115,6 @@ documents:
   status: supporting
 - path: docs/devin-work-orders.md
   status: supporting
-- path: docs/doctrine-lens-proof-v2.md
-  status: frozen
-  sha256: 14082991fc58f80303b9a7b8652b43a66dadfa48bc50726442b81849ea0bb2d6
 - path: docs/documentation-lifecycle.md
   status: canonical
   subject: documentation-lifecycle
@@ -177,17 +192,9 @@ documents:
   status: supporting
 - path: docs/planning-work-orders.md
   status: supporting
-- path: docs/post-v08-effectiveness-assessment.md
-  status: frozen
-  sha256: 33462da70471db670d918b739a8018d75fc2fd0883df5ca01b80f91377c6e1ba
-- path: docs/prd-addendum-v05-beta.md
-  status: frozen
-  sha256: 12578ac5dd922612217adc5d35e64d9fbaac816631748a8d1e4c660c3310bcc0
 - path: docs/privacy-threat-model.md
   status: supporting
 - path: docs/provider-calibration-scorecard.md
-  status: supporting
-- path: docs/provider-diversity-provenance.md
   status: supporting
 - path: docs/provider-matrix.md
   status: canonical
@@ -282,15 +289,9 @@ documents:
 - path: docs/v102-release-notes.md
   status: frozen
   sha256: 79c18c2fd777516d2b2b87a712655d94615568adaed9b08eebb73ec4e6b0b873
-- path: docs/v103-installation-documentation-audit.md
-  status: frozen
-  sha256: 1f1c8b2d3a999f56cd4ef652eeabfb49d64212694909fbb11583876a8c00e55f
 - path: docs/v103-release-notes.md
   status: frozen
   sha256: bcdb0058288b539e54adaa61ed182c3d17714d34cf6211066e7a85c49d2225a7
-- path: docs/v104-installation-documentation-audit.md
-  status: frozen
-  sha256: ab285ccf0d34ada649c0742781ea7741bd7876fb11f69a3f8529119a8f4b3b36
 - path: docs/v104-release-notes.md
   status: frozen
   sha256: a5f8ac8b3c5cddf06f263bdb1666aaeb6e1037a562f3014631458923fe2c4f26

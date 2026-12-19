@@ -66,7 +66,7 @@ Code Mower now has a reusable `calibration effect-report` command for comparing
 provider/runtime effects against doctrine-lens effects. The checked-in
 metadata-only v2 corpus lives at
 `examples/doctrine-lens-proof-v2/calibration-corpus.json`, and the generated
-report is `docs/doctrine-lens-proof-v2.md`.
+report is `docs/archive/doctrine-lens-proof-v2.md`.
 
 The v2 proof defines:
 
