@@ -240,6 +240,74 @@ class ReleaseHygieneTests(unittest.TestCase):
         self.assertNotIn("--allow-package-index", workflow)
         self.assertNotIn("--upgrade-pip", workflow)
 
+    def test_ci_docs_only_fast_path_is_fail_closed_and_preserves_doc_checks(self) -> None:
+        parsed = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        triggers = parsed.get("on", parsed.get(True))
+        self.assertNotIn("paths-ignore", triggers.get("pull_request") or {})
+        jobs = parsed["jobs"]
+        self.assertEqual(jobs["classify"]["outputs"]["docs_only"], "${{ steps.scope.outputs.docs_only }}")
+        self.assertEqual(jobs["classify"]["steps"][0]["if"], "github.event_name == 'pull_request'")
+        self.assertEqual(jobs["classify"]["steps"][0]["with"]["fetch-depth"], 2)
+        self.assertIn('git show "$base_parent:scripts/classify_ci_scope.py"', jobs["classify"]["steps"][1]["run"])
+        self.assertIn("python3 -I -", jobs["classify"]["steps"][1]["run"])
+        for job_name in ("package_matrix", "release_rehearsal", "board_qualification", "graph_containment", "graph_containment_macos"):
+            self.assertIn("classify", jobs[job_name]["needs"])
+        for job_name in ("graph_containment", "graph_containment_macos"):
+            self.assertEqual(jobs[job_name]["if"], "success() && needs.classify.outputs.docs_only != 'true'")
+        for job_name in ("release_rehearsal", "board_qualification"):
+            self.assertTrue(all("needs.classify.outputs.docs_only != 'true'" in str(s.get("if", "")) for s in jobs[job_name]["steps"]))
+        steps_by_name = {s["name"]: s for s in jobs["package_matrix"]["steps"]}
+        for kept in ("Privacy scan", "Documentation lifecycle", "Current release documentation", "Guard package workflow templates", "Release readiness"):
+            self.assertNotIn("docs_only != 'true'", str(steps_by_name[kept].get("if", "")))
+        self.assertIn("tests.test_docs_lifecycle tests.test_documented_commands", steps_by_name["Documentation unit tests"]["run"])
+        for skipped in ("Unit tests", "Compile sources", "Fresh-clone rehearsal", "Package-install first-user rehearsal"):
+            self.assertIn("needs.classify.outputs.docs_only != 'true'", str(steps_by_name[skipped].get("if", "")))
+
+    def test_classify_ci_scope_script_is_fail_closed(self) -> None:
+        spec = importlib.util.spec_from_file_location("classify_ci_scope", ROOT / "scripts/classify_ci_scope.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for ok in ("README.md", "CHANGELOG.md", "CONTRIBUTING.md", "AGENTS.md", "LICENSE", "NOTICE", "docs/guide.md", "docs/a/b.md", "docs/docs-manifest.yml"):
+            self.assertTrue(mod.is_docs_only_path(ok), ok)
+        for bad in ("src/code_mower/templates/lane_prompts/base-audit.md", "integrations/devin-bot/playbook.md", ".github/PULL_REQUEST_TEMPLATE.md", "docs/script.py", "docs/../src/a.py", "docs/.hidden.md", ".md", ""):
+            self.assertFalse(mod.is_docs_only_path(bad), bad)
+        sha = "a" * 40
+        self.assertFalse(mod.classify_raw_diff(b"")[0])
+        self.assertTrue(mod.classify_raw_diff(f":100644 100644 {sha} {sha} M\0README.md\0:000000 100644 {'0'*40} {sha} A\0docs/docs-manifest.yml\0".encode())[0])
+        for bad_raw in (
+            f":100644 000000 {sha} {'0'*40} D\0docs/old.md\0",
+            f":000000 120000 {'0'*40} {sha} A\0docs/link.md\0",
+            f":100644 100755 {sha} {sha} M\0docs/guide.md\0",
+            f":100644 100644 {sha} {sha} M\0README.md\0:100644 100644 {sha} {sha} M\0src/a.py\0",
+        ):
+            self.assertFalse(mod.classify_raw_diff(bad_raw.encode())[0], bad_raw)
+        self.assertFalse(mod.classify_pull_request("push", "docs/x", sha)[0])
+        self.assertFalse(mod.classify_pull_request("workflow_dispatch", "docs/x", sha)[0])
+        self.assertFalse(mod.classify_pull_request("pull_request", "release/v2.2.0", sha)[0])
+        self.assertFalse(mod.classify_pull_request("pull_request", "docs/x", sha, base_ref="release-2.2.0")[0])
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            def git(*args: str) -> str:
+                return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+            git("init", "-b", "main")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            (repo / "README.md").write_text("v1\n", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "-m", "init")
+            git("checkout", "-b", "docs/update")
+            (repo / "README.md").write_text("v2\n", encoding="utf-8")
+            git("commit", "-am", "docs edit")
+            pr_sha = git("rev-parse", "HEAD")
+            git("checkout", "main")
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            git("add", "app.py")
+            git("commit", "-m", "main code change")
+            git("merge", "--no-ff", "docs/update", "-m", "merge pr")
+            self.assertTrue(mod.classify_pull_request("pull_request", "docs/update", pr_sha, "main", repo)[0])
+            self.assertFalse(mod.classify_pull_request("pull_request", "docs/update", "b" * 40, "main", repo)[0])
+
     def test_contributing_default_checks_are_offline_friendly(self) -> None:
         contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
         contributing_flat = " ".join(contributing.split())
