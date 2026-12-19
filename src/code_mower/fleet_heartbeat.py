@@ -350,7 +350,7 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         next_state_obj: dict[str, Any] | None = None
         if will_persist:
             entry = {"status": status, "fingerprint": fingerprint, "failing_checks": failing_checks, "warning_checks": warning_checks, "checked_at": now_iso, "last_notified_at": now_iso if should_notify else (prev_state.get("last_notified_at") if prev_state else None), "scope": saved_scope}
-            new_targets = {k: v for k, v in targets_map.items() if k not in legacy_same and not (status == STATUS_OK and k in covered_keys)}
+            new_targets = {k: v for k, v in targets_map.items() if k not in legacy_same and k not in covered_keys}
             new_targets[slot_key] = entry
             next_state_obj = {"schema_version": SCHEMA_VERSION, **entry, "targets": new_targets}
             _encode_bounded_state(next_state_obj, keep_key=slot_key)
