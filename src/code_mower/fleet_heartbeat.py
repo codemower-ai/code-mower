@@ -316,10 +316,18 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         targets_map = dict(root_state.get("targets") or {}) if root_state is not None else {}
         status, fingerprint, failing_checks, warning_checks, counts, skipped_checks = _normalize_health(doctor_report, smoke_report)
         same_res = lambda sc: isinstance(sc, Mapping) and sorted(sc.get("repos") or ()) == cur_scope["repos"] and _norm_host(sc.get("runners_host")) == cur_scope["runners_host"] and str(sc.get("cloud_gate_url") or "") == cur_scope["cloud_gate_url"] and str(sc.get("gh_host") or "github.com").lower() == gh_host  # noqa: E731
-        legacy_same = next((k for k, v in targets_map.items() if legacy_prefix and (k == legacy_prefix or k.startswith(f"{legacy_prefix}::")) and same_res(v.get("scope"))), None)
-        covered_keys = [k for k, v in targets_map.items() if any(k == p or k.startswith(f"{p}::") for p in prefixes) and k not in {slot_key, legacy_same} and v.get("status") != STATUS_OK and _scope_covers(cur_scope, v.get("scope"))]
+        legacy_same = [k for k, v in targets_map.items() if legacy_prefix and (k == legacy_prefix or k.startswith(f"{legacy_prefix}::")) and same_res(v.get("scope"))]
+        slot_entries = [targets_map[k] for k in (slot_key, *legacy_same) if k in targets_map]
+        covered_keys = [k for k, v in targets_map.items() if any(k == p or k.startswith(f"{p}::") for p in prefixes) and k not in {slot_key, *legacy_same} and v.get("status") != STATUS_OK and _scope_covers(cur_scope, v.get("scope"))]
         unv_covered = [k for k in covered_keys if any(_is_unverified(c, cur_scope, targets_map[k].get("scope"), skipped_checks) for c in [*(targets_map[k].get("failing_checks") or ()), *(targets_map[k].get("warning_checks") or ())])]
-        prev_state = targets_map.get(slot_key) or (targets_map[legacy_same] if legacy_same else None)
+        if len(slot_entries) == 1: prev_state = slot_entries[0]  # noqa: E701
+        elif len(slot_entries) > 1:
+            pf, msc = sorted({c for e in slot_entries for c in (e.get("failing_checks") or ())}), slot_entries[0].get("scope")
+            pw = sorted({c for e in slot_entries for c in (e.get("warning_checks") or ())} - set(pf))
+            for e in slot_entries[1:]: msc = _merge_scope(msc or cur_scope, e.get("scope"))  # noqa: E701
+            pst = STATUS_FAIL if pf else (STATUS_WARN if pw else STATUS_OK)
+            prev_state = {"status": pst, "fingerprint": STATUS_OK if pst == STATUS_OK else f"sha256:{hashlib.sha256(json.dumps({'fail': pf, 'warn': pw}, separators=(',', ':'), sort_keys=True).encode('utf-8')).hexdigest()}", "failing_checks": pf, "warning_checks": pw, "checked_at": max((str(e.get("checked_at") or "") for e in slot_entries), default="") or None, "last_notified_at": max((str(e.get("last_notified_at") or "") for e in slot_entries), default="") or None, "scope": msc}
+        else: prev_state = None  # noqa: E701
         if prev_state is None and target_prefix in targets_map and _scope_covers(cur_scope, targets_map[target_prefix].get("scope")): prev_state = targets_map[target_prefix]  # noqa: E701
         if (prev_state is None or prev_state.get("status") == STATUS_OK) and (unv_covered or covered_keys): prev_state = targets_map[(unv_covered or covered_keys)[0]]  # noqa: E701
         if prev_state is None and root_state is not None and "targets" not in root_state and issue_target is None and _scope_covers(cur_scope, root_state.get("scope")): prev_state = root_state  # noqa: E701
@@ -327,8 +335,9 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         prev_scope = prev_state.get("scope") if prev_state is not None else None
-        unv_fail = [c for c in (prev_state.get("failing_checks") or ()) if _is_unverified(c, cur_scope, prev_scope, skipped_checks)] if (prev_state and prev_state.get("status") != STATUS_OK) else []
-        unv_warn = [c for c in (prev_state.get("warning_checks") or ()) if _is_unverified(c, cur_scope, prev_scope, skipped_checks)] if (prev_state and prev_state.get("status") != STATUS_OK) else []
+        src_entries = slot_entries if (slot_entries and prev_state is not None) else ([prev_state] if prev_state is not None else [])
+        unv_fail = sorted({c for e in src_entries if e.get("status") != STATUS_OK for c in (e.get("failing_checks") or ()) if _is_unverified(c, cur_scope, e.get("scope"), skipped_checks)})
+        unv_warn = sorted({c for e in src_entries if e.get("status") != STATUS_OK for c in (e.get("warning_checks") or ()) if _is_unverified(c, cur_scope, e.get("scope"), skipped_checks)} - set(unv_fail))
         incomplete_ok = status == STATUS_OK and bool(unv_fail or unv_warn or unv_covered)
         saved_scope = cur_scope
         if not incomplete_ok and (unv_fail or unv_warn):
@@ -344,7 +353,7 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         next_state_obj: dict[str, Any] | None = None
         if will_persist:
             entry = {"status": status, "fingerprint": fingerprint, "failing_checks": failing_checks, "warning_checks": warning_checks, "checked_at": now_iso, "last_notified_at": now_iso if should_notify else (prev_state.get("last_notified_at") if prev_state else None), "scope": saved_scope}
-            new_targets = {k: v for k, v in targets_map.items() if k != legacy_same and not (status == STATUS_OK and k in covered_keys)}
+            new_targets = {k: v for k, v in targets_map.items() if k not in legacy_same and not (status == STATUS_OK and k in covered_keys)}
             new_targets[slot_key] = entry
             next_state_obj = {"schema_version": SCHEMA_VERSION, **entry, "targets": new_targets}
             _encode_bounded_state(next_state_obj, keep_key=slot_key)

@@ -133,7 +133,9 @@ class FleetHeartbeatTests(unittest.TestCase):
             big_md = fleet_heartbeat.render_heartbeat_markdown({**res, "failing_checks": [f"fleet.repo.owner/r{i}.pin" for i in range(60)]})
             self.assertTrue("... and 30 more" in big_md and len(big_md.encode("utf-8")) <= fleet_heartbeat.MAX_COMMENT_BYTES)
             leg_state, leg_entry = Path(tmp) / "leg.json", {"status": "fail", "fingerprint": "sha256:old", "failing_checks": ["smoke.claude"], "warning_checks": [], "checked_at": "2026-04-16T08:00:00Z", "scope": {"repos": ["owner/repo"], "runners_host": "local", "cloud_gate_url": "", "offline": False, "skip_smoke": False, "smoke_providers": ["claude"]}}
-            fleet_heartbeat.save_heartbeat_state(leg_state, {"schema_version": fleet_heartbeat.SCHEMA_VERSION, **leg_entry, "targets": {"local::old": leg_entry, "issue:owner/repo#42::old": leg_entry}})
+            fleet_heartbeat.run_fleet_heartbeat(state_file=leg_state, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok")), now_fn=lambda: T0 - timedelta(hours=1), env=base_env)
+            cur_leg = fleet_heartbeat.load_heartbeat_state(leg_state)
+            fleet_heartbeat.save_heartbeat_state(leg_state, {**cur_leg, "targets": {**cur_leg["targets"], "local::old": leg_entry, "issue:owner/repo#42::old": leg_entry}})
             leg_inc = fleet_heartbeat.run_fleet_heartbeat(state_file=leg_state, skip_smoke=True, fleet_doctor_fn=ok_doc, now_fn=lambda: T0, env=base_env)
             leg_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=leg_state, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
             leg_iss = fleet_heartbeat.run_fleet_heartbeat(state_file=leg_state, github_issue="owner/repo#42", apply=True, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok")), notify_issue_fn=lambda *_a, **_k: None, now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
@@ -147,24 +149,14 @@ class FleetHeartbeatTests(unittest.TestCase):
             root, real = Path(tmp), Path(tmp) / "real.json"
             real.write_text("{}", encoding="utf-8")
             sym_file, sym_dir, fifo = root / "link.json", root / "link_dir", root / "pipe.json"
-            sym_file.symlink_to(real)
-            sym_dir.symlink_to(root)
-            os.mkfifo(fifo)
+            sym_file.symlink_to(real); sym_dir.symlink_to(root); os.mkfifo(fifo)  # noqa: E702
             sample = {"schema_version": fleet_heartbeat.SCHEMA_VERSION, "status": "ok", "fingerprint": "ok"}
-            for fn in (
-                lambda: fleet_heartbeat.load_heartbeat_state(sym_file), lambda: fleet_heartbeat.save_heartbeat_state(sym_file, sample),
-                lambda: fleet_heartbeat.load_heartbeat_state(sym_dir / "s.json"), lambda: fleet_heartbeat.save_heartbeat_state(sym_dir / "s.json", sample),
-                lambda: fleet_heartbeat.load_heartbeat_state(fifo),
-            ):
-                with self.assertRaises(ValueError):
-                    fn()
+            for fn in (lambda: fleet_heartbeat.load_heartbeat_state(sym_file), lambda: fleet_heartbeat.save_heartbeat_state(sym_file, sample), lambda: fleet_heartbeat.load_heartbeat_state(sym_dir / "s.json"), lambda: fleet_heartbeat.save_heartbeat_state(sym_dir / "s.json", sample), lambda: fleet_heartbeat.load_heartbeat_state(fifo)):
+                with self.assertRaises(ValueError): fn()  # noqa: E701
             for name, content in (("corrupt.json", "{bad"), ("unhashable.json", json.dumps({"schema_version": fleet_heartbeat.SCHEMA_VERSION, "status": [], "fingerprint": "ok"})), ("badlist.json", json.dumps({"schema_version": fleet_heartbeat.SCHEMA_VERSION, "status": "fail", "fingerprint": "sha256:x", "failing_checks": 123})), ("big.json", "x" * (fleet_heartbeat.MAX_STATE_BYTES + 10))):
                 (p := root / name).write_text(content, encoding="utf-8")
-                with self.assertRaises(ValueError):
-                    fleet_heartbeat.load_heartbeat_state(p)
-            # Oversized unhealthy state fails closed (never truncates checks); old ok slots are evicted instead.
-            with self.assertRaises(ValueError):
-                fleet_heartbeat.save_heartbeat_state(root / "huge.json", {**sample, "status": "fail", "fingerprint": "sha256:abc", "failing_checks": [f"fleet.repo.owner/r{i}.pin" + "x" * 100 for i in range(900)]})
+                with self.assertRaises(ValueError): fleet_heartbeat.load_heartbeat_state(p)  # noqa: E701
+            with self.assertRaises(ValueError): fleet_heartbeat.save_heartbeat_state(root / "huge.json", {**sample, "status": "fail", "fingerprint": "sha256:abc", "failing_checks": [f"fleet.repo.owner/r{i}.pin" + "x" * 100 for i in range(900)]})  # noqa: E701
             many_ok = {f"local::ok{i}": {"status": "ok", "fingerprint": "ok", "checked_at": f"2026-04-{i+1:02d}T09:00:00Z"} for i in range(20)}
             many_ok["local::bad"] = {"status": "fail", "fingerprint": "sha256:x", "failing_checks": ["smoke.claude"], "checked_at": "2026-01-01T00:00:00Z"}
             fleet_heartbeat.save_heartbeat_state(pruned := root / "pruned.json", {**sample, "targets": many_ok}, keep_key="local::bad")
