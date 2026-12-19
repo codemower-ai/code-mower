@@ -494,6 +494,188 @@ class ContractTests(unittest.TestCase):
             pub.prepare_review(event, env, api)
         self.assertEqual(api.writes, [])
 
+    def test_prepare_review_enforces_configured_local_audit_lanes(self):
+        def make_api():
+            api = MemoryGitHub()
+            api.pr["head"]["repo"] = REPOSITORY
+            api.pr["base"]["ref"] = "main"
+            return api
+
+        base_env = environment() | {
+            "GITHUB_WORKFLOW_REF": f"{REPO}/{pub.SOURCE_WORKFLOW}@refs/heads/main",
+        }
+        configured_json = json.dumps(
+            [{"lane": "codex"}, {"lane": "claude"}, {"lane": "devin_cli"}]
+        )
+        base_event = dict(
+            action="code-mower-local-review",
+            repository=REPOSITORY,
+            client_payload=dict(pr_number=42, head_sha=HEAD),
+        )
+
+        # Configured lanes pass, as do empty/omitted lane (all-lanes requests).
+        for lane_patch in (
+            {},
+            {"lane": ""},
+            {"lane": "codex"},
+            {"lane": "claude"},
+        ):
+            with self.subTest(configured_pass=lane_patch):
+                api = make_api()
+                payload = base_event["client_payload"] | lane_patch
+                result = pub.prepare_review(
+                    base_event | {"client_payload": payload},
+                    base_env | {"LOCAL_AUDIT_LANES_JSON": configured_json},
+                    api,
+                )
+                self.assertEqual(result, payload)
+                self.assertEqual(api.pr_reads, 1)
+
+        # Empty configured list still allows all-lanes requests, but rejects any specific lane.
+        self.assertEqual(
+            pub.prepare_review(
+                base_event | {"client_payload": base_event["client_payload"] | {"lane": ""}},
+                base_env | {"LOCAL_AUDIT_LANES_JSON": "[]"},
+                make_api(),
+            ),
+            base_event["client_payload"] | {"lane": ""},
+        )
+
+        # Globally supported but unconfigured lanes fail closed before fetching the PR.
+        for lanes_json, requested in (
+            (configured_json, "antigravity_cli"),
+            (json.dumps([{"lane": "codex"}]), "claude"),
+            ("[]", "codex"),
+        ):
+            with self.subTest(unconfigured=(lanes_json, requested)):
+                api = make_api()
+                with self.assertRaises(pub.Refused) as ctx:
+                    pub.prepare_review(
+                        base_event | {"client_payload": base_event["client_payload"] | {"lane": requested}},
+                        base_env | {"LOCAL_AUDIT_LANES_JSON": lanes_json},
+                        api,
+                    )
+                self.assertEqual(pub.refusal_code(ctx.exception), "UNCONFIGURED_REVIEWER_LANE")
+                self.assertEqual(api.pr_reads, 0)
+
+        # Malformed LOCAL_AUDIT_LANES_JSON fails closed even for empty/omitted lane requests.
+        malformed_cases = (
+            "",
+            "{not-json",
+            "{}",
+            '["codex"]',
+            "[{}]",
+            '[{"lane": ""}]',
+            '[{"lane": " codex"}]',
+            '[{"lane": 123}]',
+            '[{"lane": true}]',
+            '[{"lane": "codex", "lane": "claude"}]',
+            "[" + ",".join(['{"lane":"codex"}'] * 10000) + "]",
+        )
+        for bad_json in malformed_cases:
+            for lane_patch in ({}, {"lane": ""}, {"lane": "codex"}):
+                with self.subTest(malformed=bad_json[:32], lane=lane_patch):
+                    api = make_api()
+                    with self.assertRaises(pub.Refused) as ctx:
+                        pub.prepare_review(
+                            base_event | {"client_payload": base_event["client_payload"] | lane_patch},
+                            base_env | {"LOCAL_AUDIT_LANES_JSON": bad_json},
+                            api,
+                        )
+                    self.assertEqual(
+                        pub.refusal_code(ctx.exception),
+                        "INVALID_LOCAL_AUDIT_LANES_CONFIG",
+                    )
+                    self.assertEqual(api.pr_reads, 0)
+
+        # CLI main() emits stable refusal codes and writes nothing to GITHUB_OUTPUT.
+        for lanes_json, requested, expected_code in (
+            (configured_json, "antigravity_cli", "UNCONFIGURED_REVIEWER_LANE"),
+            ("{bad", "codex", "INVALID_LOCAL_AUDIT_LANES_CONFIG"),
+        ):
+            with self.subTest(cli_code=expected_code), tempfile.TemporaryDirectory() as tmp:
+                event_path = Path(tmp) / "event.json"
+                output_path = Path(tmp) / "output.txt"
+                event_path.write_text(
+                    json.dumps(
+                        base_event
+                        | {"client_payload": base_event["client_payload"] | {"lane": requested}}
+                    ),
+                    encoding="utf-8",
+                )
+                stdout, stderr = StringIO(), StringIO()
+                with (
+                    patch.dict(
+                        os.environ,
+                        base_env
+                        | {
+                            "GITHUB_REPOSITORY": REPO,
+                            "GH_TOKEN": "fixture-token",
+                            "GITHUB_EVENT_PATH": str(event_path),
+                            "GITHUB_OUTPUT": str(output_path),
+                            "LOCAL_AUDIT_LANES_JSON": lanes_json,
+                        },
+                        clear=True,
+                    ),
+                    patch.object(sys, "argv", ["audit_publication.py", "prepare-review"]),
+                    patch.object(pub, "GitHub", return_value=make_api()),
+                    redirect_stdout(stdout),
+                    redirect_stderr(stderr),
+                ):
+                    self.assertEqual(pub.main(), 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(
+                    stderr.getvalue(),
+                    f"Local audit publication refused [{expected_code}].\n",
+                )
+                self.assertFalse(output_path.exists())
+
+        # Rendered local-cli-audit workflow passes LOCAL_AUDIT_LANES_JSON to validate step.
+        starter = ROOT / "src/code_mower/templates/code-mower.example.yml"
+        plan = init.render_init_plan(config.load_config(starter), config_path=str(starter))
+        local_entry = next(
+            row for row in plan.data["generated_files"] if row["path"] == init.LOCAL_AUDIT_WORKFLOW_PATH
+        )
+        rendered = init._render_workflow_template(
+            (ROOT / "src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2").read_text(
+                encoding="utf-8"
+            ),
+            local_entry,
+        )
+        import yaml
+
+        parsed_wf = yaml.safe_load(rendered)
+        steps = {s.get("id"): s for s in parsed_wf["jobs"]["prepare"]["steps"]}
+        self.assertEqual(
+            steps["validate"]["env"]["LOCAL_AUDIT_LANES_JSON"],
+            steps["select_lanes"]["env"]["LOCAL_AUDIT_LANES_JSON"],
+        )
+
+        # Standalone tools/audit_publication.py stays byte-identical and stdlib-only under -I -S.
+        self.assertEqual(
+            (ROOT / "src/code_mower/audit_publication.py").read_bytes(),
+            (ROOT / "tools/audit_publication.py").read_bytes(),
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                (
+                    "import importlib.util; "
+                    f"spec = importlib.util.spec_from_file_location('ap', {str(ROOT / 'tools/audit_publication.py')!r}); "
+                    "mod = importlib.util.module_from_spec(spec); "
+                    "spec.loader.exec_module(mod); "
+                    "assert 'UNCONFIGURED_REVIEWER_LANE' in mod.REFUSAL_CODES.values()"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
     def test_fabricated_or_mismatched_source_proof_never_publishes(self):
         mutations = [
             lambda s: s.update(id=701),

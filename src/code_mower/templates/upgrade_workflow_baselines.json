@@ -958,6 +958,12 @@
     ],
     "self-hosted-local-audit.yml.j2": [
       {
+        "version": "v2.1.0",
+        "base_sha256": "d37fa6d94923c2b44a0f10670c55a1bfe8e9c0dda5ee4b1a13c54e4d58323f9f",
+        "target_sha256": "c52bc4507457f3430105848621acb289431003514bfb94abf2cdaaa3048750e4",
+        "hunks": [[69, 70, []]]
+      },
+      {
         "version": "v2.0.0",
         "base_sha256": "c52bc4507457f3430105848621acb289431003514bfb94abf2cdaaa3048750e4",
         "target_sha256": "0ffcf90331f9af29629c336ceeeec229b3330377f0296c9ab5e52382fd26c6c2",

@@ -67,6 +67,7 @@ jobs:
         id: validate
         env:
           GH_TOKEN: {% raw %}${{ steps.app-token.outputs.token || github.token }}{% endraw %}
+          LOCAL_AUDIT_LANES_JSON: __LOCAL_AUDIT_LANES_JSON_YAML__
         run: python3 tools/audit_publication.py prepare-review
       - name: Select matching local audit lanes
         id: select_lanes
