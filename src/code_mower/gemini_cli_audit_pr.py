@@ -70,6 +70,13 @@ DEFAULT_GEMINI_COMMAND = "gemini"
 DEFAULT_GEMINI_MODE = "gemini-cli-audit"
 DEFAULT_GEMINI_OUTPUT_STEM = "gemini-cli"
 DEFAULT_GEMINI_DISPLAY_NAME = "Gemini CLI"
+RECALL_FLOOR_REMINDER = (
+    "Recall floor: audit the full diff thoroughly and flag every concrete, "
+    "reproducible P0-P2 regression (security/auth bypass, fail-open validation, "
+    "path/symlink escape, secret leak, data loss, race/state corruption, or "
+    "broken contract) with exact file and line; keep speculative hardening "
+    "beyond the PR's stated contract as advisory P3 rather than blocking P2."
+)
 DEFAULT_BASE_REF = "origin/main"
 DEFAULT_MAX_DIFF_BYTES = 140_000
 DEFAULT_TIMEOUT_SECONDS = 900
@@ -407,7 +414,7 @@ Return exactly one JSON object with this shape and no markdown:
 
 Use verdict "blocked" if any P0, P1, or P2 finding is present. Use "pass" only
 when there are no P0/P1/P2 findings. Keep PASS terse and do not pad it with
-low-signal notes.
+low-signal notes. {RECALL_FLOOR_REMINDER}
 
 # Pull Request
 

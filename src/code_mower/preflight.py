@@ -771,11 +771,15 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
 ANTIGRAVITY_DIFF_ONLY_CONTEXT_INSTRUCTION = (
     "Review the supplied git diff thoroughly in this isolated diff-only workspace "
     "(unchanged repo files are not mounted to prevent PR-controlled instruction/rule loading); "
-    "do not edit files or run mutating commands. If unmounted surrounding code is required to "
-    "verify correctness or safety of any hunk, return verdict='blocked', prefix summary with "
-    "'INSUFFICIENT_CONTEXT:' noting the missing context, and still include any confirmed defects "
-    "from visible hunks in findings[] (or findings=[] if none were confirmed) rather than inventing "
-    "a defect for the missing context or returning pass.\n"
+    "do not edit files or run mutating commands. Return verdict='blocked' with summary "
+    "prefixed 'INSUFFICIENT_CONTEXT:' ONLY when an unmounted external symbol, helper, or "
+    "caller contract is genuinely required to verify a suspected concrete defect in the diff "
+    "(still include any confirmed defects from visible hunks in findings[], or findings=[] if "
+    "none were confirmed). NEVER return INSUFFICIENT_CONTEXT on self-contained clean functions "
+    "or classes where all referenced helpers are standard library modules/builtins or defined "
+    "in the diff (assume top-of-file stdlib imports exist when not shown in the hunk, as "
+    "CI/linters verify missing imports); if the visible code is clean and sound, return "
+    "verdict='pass'.\n"
 )
 
 

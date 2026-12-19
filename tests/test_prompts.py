@@ -47,6 +47,14 @@ class PromptDoctrineTests(unittest.TestCase):
         self.assertIn("shell/SQL/command injection", normalized_prompt)
         self.assertIn("exact file and line, unless covered by an exact match in the trusted decision registry", normalized_prompt)
         self.assertIn("downgrades that finding to P3 with `acknowledged by decision <id>`", normalized_prompt)
+        self.assertIn("Exotic defensive hardening outside normal caller contracts", normalized_prompt)
+        self.assertIn("unpaired Unicode surrogates (`\\ud800`)", normalized_prompt)
+        self.assertIn("deep-nesting `RecursionError` or YAML anchor/alias/merge expansion", normalized_prompt)
+        self.assertIn("lazy-expiration eviction order in bounded TTL caches", normalized_prompt)
+        self.assertIn("obscure CLI disambiguation flags (`^{object}`)", normalized_prompt)
+        self.assertIn("MUST be classified as P3 (advisory, non-blocking), NEVER blocking P0-P2", normalized_prompt)
+        self.assertIn("Delta / fix-round anti-ratchet:", normalized_prompt)
+        self.assertIn("do NOT invent new speculative hardening P2s", normalized_prompt)
 
 
 if __name__ == "__main__":
