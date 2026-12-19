@@ -110,7 +110,7 @@ class StatsRoiComputationTests(unittest.TestCase):
             {"number": 20, "title": "hotfix: fix crash from #11", "created_at": _iso(m_old + timedelta(days=2)), "merged_at": _iso(m_old + timedelta(days=2))},
             {"number": 21, "title": 'Revert "Refactor token parser"', "created_at": _iso(m_old + timedelta(days=3)), "merged_at": _iso(m_old + timedelta(days=3))},
             {"number": 22, "title": f"hotfix(queue): repair {MSHA4[:10]}", "created_at": _iso(m_old + timedelta(days=4)), "merged_at": _iso(m_old + timedelta(days=4))},
-            {"number": 23, "title": "docs: note about #140", "body": 'Please do not Revert "Stable feature" or say this reverts commit ' + "5" * 40, "created_at": _iso(m_old + timedelta(days=2)), "merged_at": _iso(m_old + timedelta(days=2))},
+            {"number": 23, "title": "docs: note about #140", "body": f'Please do not Revert "Stable feature"\n> This reverts commit {"5" * 40}.\n```\nThis reverts commit {"5" * 40}.\n```\n~~~text\nThis reverts commit {"5" * 40}.\n~~~\n    This reverts commit {"5" * 40}.', "created_at": _iso(m_old + timedelta(days=2)), "merged_at": _iso(m_old + timedelta(days=2))},
             {"number": 24, "title": "hotfix: abandoned fix for #14", "created_at": _iso(m_old + timedelta(days=2)), "merged_at": None},
         ]
         commits = [

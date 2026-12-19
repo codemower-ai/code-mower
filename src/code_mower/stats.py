@@ -30,7 +30,7 @@ LANE_TRUSTED_AUTHORS: dict[str, frozenset[str]] = {
 }
 _AUDIT_STATE_RE = re.compile(r"<!--\s*(?P<prefix>[A-Z0-9_]+)_AUDIT_STATE:\s*(?P<state>[a-z0-9-]+)\s*-->")
 _PUB_RUN_DIGEST_RE = re.compile(r"<!--\s*CODE_MOWER_AUDIT_RUN:\s*run_id=\d+\s+comment_id=(\d+)\s+body_sha256=([0-9a-f]{64})\s*-->")
-_REVERT_COMMIT_RE = re.compile(r"(?m)^\s*this reverts commit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
+_REVERT_COMMIT_RE = re.compile(r"^this reverts commit\s+([0-9a-f]{7,40})\.?$", re.IGNORECASE)
 _HOTFIX_OR_REVERT_TITLE_RE = re.compile(r"^\s*(?:revert|hotfix)(?=$|[\s:(\[/-])", re.IGNORECASE)
 _PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_])#([1-9][0-9]*)\b")
 _HEX_SHA_REF_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{10,40}(?![0-9a-f])", re.IGNORECASE)
@@ -160,7 +160,16 @@ def _is_reverted_or_hotfixed(pr: Mapping[str, Any], *, pr_number: int, merged_at
     pr_title_lower, merge_sha = str(pr.get("title") or "").strip().lower(), _valid_sha(pr.get("merge_commit_sha"))
 
     def _matches(head_line: str, text: str) -> bool:
-        shas = _REVERT_COMMIT_RE.findall(text.lower())
+        shas, fence = [], ""
+        for line in text.splitlines():
+            s = line.strip()
+            if fence:
+                if s.startswith(fence) and not s.strip(fence[0]):
+                    fence = ""
+            elif len(s) >= 3 and s[0] in {"`", "~"} and s[:3] == s[0] * 3 and (s[0] != "`" or "`" not in s.lstrip("`")):
+                fence = s[0] * (len(s) - len(s.lstrip(s[0])))
+            elif s and not line.startswith(("    ", "\t")) and not s.startswith(">") and (m := _REVERT_COMMIT_RE.fullmatch(s)):
+                shas.append(m.group(1).lower())
         if merge_sha and shas:
             return any(merge_sha.startswith(tok) for tok in shas)
         if pr_title_lower and head_line.strip().lower().startswith(f'revert "{pr_title_lower}"'):
