@@ -29,7 +29,8 @@ fixed by [GitHub App Setup](github-app-setup.md):
   `(repo_id, pr_number, head_sha)`.
 
 For bounded label and comment writes, owner notifications and audit dispatch,
-operators can opt into `active_pr_ops` with `issues: write`. Keep a single gate
+operators can opt into `active_pr_ops` with `issues: write` and
+`pull_requests: write`. Keep a single gate
 publisher. Check the selected profile before installing.
 
 ```sh

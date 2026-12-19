@@ -100,7 +100,7 @@ DB_FREE_POST_BOUNDED_STATUS_ADDENDUM: Mapping[str, Any] = MappingProxyType(
     }
 )
 
-# Explicit opt-in ADR-1096 v2 bounded `issues: write` addendum (Ref #1159).
+# Explicit opt-in ADR-1096 v2 bounded `issues: write` + `pull_requests: write` addendum (Ref #1159, #1384).
 # Frozen v1 defaults (`shadow`, `active`) remain unchanged unless owner opts in.
 DB_FREE_PR_OPS_ADDENDUM: Mapping[str, Any] = MappingProxyType({
     "schema": "code_mower.operatorAddendum.v2", "addendum_version": "1.15-db-free-pr-ops", "status": "opt_in_addendum",
@@ -109,7 +109,8 @@ DB_FREE_PR_OPS_ADDENDUM: Mapping[str, Any] = MappingProxyType({
     "exempted_mutations": ("post_bounded_status", *_PR_OPS),
     "allowed_status_contexts": (GATE_STATUS_CONTEXT, GATE_SHADOW_STATUS_CONTEXT),
     "managed_label_patterns": MANAGED_PR_OPS_LABEL_PATTERNS, "forbidden_labels": ("gate:override",),
-    "issues_permission": "write", "contents_permission": "none", "workflows_permission": "none",
+    "issues_permission": "write", "pull_requests_permission": "write",
+    "contents_permission": "none", "workflows_permission": "none",
     "administration_permission": "none", "client_boundary_patch_stripping": True, "operator_merge": False, "merge_approval": "human_required",
 })
 
@@ -168,8 +169,13 @@ class PermissionProfile:
             raise PermissionProfileError(
                 f"profile attempted to allow denied operations: {sorted(forbidden_mutations)}"
             )
-        if (self.allowed_mutations & PR_OPS_MUTATIONS) and self.required_permissions.get("issues") != "write":
-            raise PermissionProfileError("PR ops mutations require explicit 'issues: write' permission")
+        if (self.allowed_mutations & PR_OPS_MUTATIONS) and (
+            self.required_permissions.get("issues") != "write"
+            or self.required_permissions.get("pull_requests") != "write"
+        ):
+            raise PermissionProfileError(
+                "PR ops mutations require explicit 'issues: write' and 'pull_requests: write' permissions"
+            )
         if "publish_audit_check_run" in self.allowed_mutations and not any(
             permissions.get("checks") == "write" for permissions in (self.required_permissions, self.optional_permissions)
         ):
@@ -281,10 +287,10 @@ PROFILE_ACTIVE = PermissionProfile(
 
 PROFILE_ACTIVE_PR_OPS = PermissionProfile(
     name="active_pr_ops", mutations_enabled=True,
-    required_permissions=MappingProxyType({"metadata": "read", "pull_requests": "read", "issues": "write", "checks": "read", "statuses": "write"}),
+    required_permissions=MappingProxyType({"metadata": "read", "pull_requests": "write", "issues": "write", "checks": "read", "statuses": "write"}),
     optional_permissions=MappingProxyType({"checks": "write", "actions": "read"}),
     allowed_mutations=frozenset({"post_bounded_status", *PR_OPS_MUTATIONS}), allows_merge=False,
-    description="Opt-in ADR-1096 v2 profile adding bounded PR label/housekeeping operations (issues: write, managed-label allowlist only) without contents, workflows, administration, or merge authority.",
+    description="Opt-in ADR-1096 v2 profile adding bounded PR label/housekeeping operations (issues: write, pull_requests: write, managed-label allowlist only) without contents, workflows, administration, or merge authority.",
 )
 
 PROFILES: Mapping[str, PermissionProfile] = MappingProxyType(
@@ -398,7 +404,7 @@ def validate_granted_permissions(
     - Any required permission is missing or below the required level.
     - Any permission exceeds the maximum level permitted by the profile (for
       example ``statuses: write`` in ``shadow`` or ``pull_requests: write`` in
-      either profile).
+      ``shadow`` or ``active``).
     """
 
     if not isinstance(granted_permissions, Mapping):

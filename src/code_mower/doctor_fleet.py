@@ -775,10 +775,14 @@ def _check_cloud_gate_app_permissions(gh_api: GhApiFn, *, app_slug: Any, profile
     if missing_req:
         lbl = prof_key or "unknown"
         return DoctorCheck(cname, STATUS_FAIL, f"GitHub App '{slug}' missing required permission(s) for {lbl}: {', '.join(missing_req)}{org_note}{unv_note}", detail=detail, remediation=f"Grant {', '.join(missing_req)} in GitHub App settings ({settings_url}) and approve updated permissions on installed organizations.")
-    if prof_key != "shadow" and not _perm_satisfies(effective, "issues", "write"):
-        lag_i = [o for o, p in org_installations.items() if not _perm_satisfies(p, "issues", "write")]
+    pr_ops_missing = [s for s in ("issues", "pull_requests") if not _perm_satisfies(effective, s, "write")]
+    if prof_key != "shadow" and pr_ops_missing:
+        missing_pr_ops = [f"{s}:write" for s in pr_ops_missing]
+        lag_i = [o for o, p in org_installations.items() if any(not _perm_satisfies(p, s, "write") for s in pr_ops_missing)]
         lag_note = f" (org installation lagging: {', '.join(sorted(lag_i))})" if lag_i else ""
-        return DoctorCheck(cname, STATUS_WARN, f"GitHub App '{slug}' lacks issues:write (current: {effective['issues'] or 'none'}); issues:write is required before activating active_pr_ops{lag_note}{unv_note}", detail={**detail, "missing_for_active_pr_ops": ["issues:write"]}, remediation=f"Grant issues:write in GitHub App settings ({settings_url}) before activating active_pr_ops.")
+        miss_csv = ", ".join(missing_pr_ops)
+        cur_csv = ", ".join(f"{s}:{effective[s] or 'none'}" for s in pr_ops_missing)
+        return DoctorCheck(cname, STATUS_WARN, f"GitHub App '{slug}' lacks {miss_csv} (current: {cur_csv}); {miss_csv} {'are' if len(missing_pr_ops) > 1 else 'is'} required before activating active_pr_ops{lag_note}{unv_note}", detail={**detail, "missing_for_active_pr_ops": missing_pr_ops}, remediation=f"Grant {miss_csv} in GitHub App settings ({settings_url}) and approve updated permissions on installed organizations before activating active_pr_ops.")
     if org_unverified or personal_owners:
         notes = [*([f"unverified org(s): {', '.join(f'{o}: {e}' for o, e in sorted(org_unverified.items()))}"] if org_unverified else []), *([f"personal owner(s) not verifiable via user PAT: {', '.join(personal_owners)}"] if personal_owners else [])]
         rems = [*([f"Verify org installation permissions at {settings_url}."] if org_unverified else []), *([f"Confirm personal installation acceptance at https://{gh_host}/settings/installations."] if personal_owners else [])]
