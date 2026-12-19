@@ -408,6 +408,9 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(omitted_by_id["antigravity_cli"].dispatch_lane, "antigravity_cli")
         self.assertEqual(pr_ops_parity._resolve_lane_verdicts(omitted_specs, {"antigravity": "PASS"}), {"antigravity_cli": "PASS"})
         self.assertEqual(pr_ops_parity._resolve_lane_verdicts(omitted_specs, {"antigravity_cli": "BLOCKED"}), {"antigravity_cli": "BLOCKED"})
+        unrelated_spec = pr_ops.LaneSpec("claude_review", "claude", "claude-review", "manual", "needs-claude-review", "claude-review-done", "claude-review-blocked", frozenset(), frozenset())
+        gemini_ag_author = pr_ops.LaneSpec("gemini_cli", "antigravity", "gemini", "local_cli", "needs-gemini-cli-audit", "gemini-cli-audit-done", "gemini-cli-audit-blocked", frozenset(), frozenset())
+        self.assertEqual(pr_ops_parity._resolve_lane_verdicts((unrelated_spec, gemini_ag_author), {"claude": "PASS", "antigravity": "PASS"}), {})
 
         plan = init.render_init_plan(minimal, config_path=str(STARTER), package_mode=True, participants=("claude", "codex", "antigravity"))
         self.assertIn("antigravity_cli", plan.data["merge_authority_lanes"])
