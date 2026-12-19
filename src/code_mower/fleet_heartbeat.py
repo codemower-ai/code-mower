@@ -129,7 +129,7 @@ def _valid_scope(val: Any) -> bool:
     return val is None or (isinstance(val, dict) and _is_str_list(val.get("repos")) and _is_str_list(val.get("smoke_providers")) and isinstance(val.get("runners_host", ""), str) and isinstance(val.get("cloud_gate_url", ""), str) and isinstance(val.get("gh_host", ""), str) and isinstance(val.get("offline", False), bool) and isinstance(val.get("skip_smoke", False), bool))
 def _valid_entry(data: Any) -> bool:
     st_val = data.get("status") if isinstance(data, dict) else None
-    return isinstance(data, dict) and isinstance(st_val, str) and st_val in VALID_STATUSES and isinstance(data.get("fingerprint"), str) and bool(data["fingerprint"]) and (data.get("last_notified_at") is None or _parse_utc(data.get("last_notified_at")) is not None) and (data.get("checked_at") is None or _parse_utc(data.get("checked_at")) is not None) and _is_str_list(data.get("failing_checks")) and _is_str_list(data.get("warning_checks")) and _valid_scope(data.get("scope"))
+    return isinstance(data, dict) and isinstance(st_val, str) and st_val in VALID_STATUSES and isinstance(data.get("fingerprint"), str) and bool(data["fingerprint"]) and (data.get("last_notified_at") is None or _parse_utc(data.get("last_notified_at")) is not None) and (data.get("checked_at") is None or _parse_utc(data.get("checked_at")) is not None) and _is_str_list(data.get("failing_checks")) and _is_str_list(data.get("warning_checks")) and _valid_scope(data.get("scope")) and _valid_scope(data.get("verified_scope"))
 def _scope_covers(cur: Mapping[str, Any], prev: Any) -> bool:
     if not isinstance(prev, Mapping): return False  # noqa: E701
     return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and _norm_host(cur.get("runners_host")) == _norm_host(prev.get("runners_host")) and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
@@ -143,6 +143,18 @@ def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | N
 def _merge_scope(cur: Mapping[str, Any], prev: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(prev, Mapping): return dict(cur)  # noqa: E701
     return {**cur, "offline": bool(cur["offline"] and prev.get("offline")), "skip_smoke": bool(cur["skip_smoke"] and prev.get("skip_smoke")), "smoke_providers": sorted(set(cur["smoke_providers"]) | set(prev.get("smoke_providers") or ()))}
+def _is_covered_entry_fresh(entry: Mapping[str, Any], own_entries: Sequence[Mapping[str, Any]]) -> bool:
+    cov_dt = _parse_utc(entry.get("checked_at"))
+    for own in own_entries:
+        own_dt = _parse_utc(own.get("checked_at"))
+        if own_dt is None:
+            continue
+        own_vscope = own.get("scope") if own.get("status") == STATUS_OK else own.get("verified_scope")
+        if not isinstance(own_vscope, Mapping) or not _scope_covers(own_vscope, entry.get("scope")):
+            continue
+        if cov_dt is None or cov_dt <= own_dt:
+            return False
+    return True
 def _encode_bounded_state(state: Mapping[str, Any], *, keep_key: str | None = None) -> str:
     payload = json.loads(json.dumps(dict(state)))
     if isinstance(tmap := payload.get("targets"), dict):
@@ -318,7 +330,10 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         same_res = lambda sc: isinstance(sc, Mapping) and sorted(sc.get("repos") or ()) == cur_scope["repos"] and _norm_host(sc.get("runners_host")) == cur_scope["runners_host"] and str(sc.get("cloud_gate_url") or "") == cur_scope["cloud_gate_url"] and str(sc.get("gh_host") or "github.com").lower() == gh_host  # noqa: E731
         legacy_same = [k for k, v in targets_map.items() if legacy_prefix and (k == legacy_prefix or k.startswith(f"{legacy_prefix}::")) and same_res(v.get("scope"))]
         covered_keys = [k for k, v in targets_map.items() if any(k == p or k.startswith(f"{p}::") for p in prefixes) and k not in {slot_key, *legacy_same} and v.get("status") != STATUS_OK and _scope_covers(cur_scope, v.get("scope"))]
-        src_entries = [targets_map[k] for k in dict.fromkeys([*(k for k in (slot_key, *legacy_same) if k in targets_map), *covered_keys])]
+        own_keys = list(dict.fromkeys(k for k in (slot_key, *legacy_same) if k in targets_map))
+        own_entries = [targets_map[k] for k in own_keys]
+        active_covered_keys = [k for k in covered_keys if _is_covered_entry_fresh(targets_map[k], own_entries)]
+        src_entries = [targets_map[k] for k in dict.fromkeys([*own_keys, *active_covered_keys])]
         if not src_entries and target_prefix in targets_map and _scope_covers(cur_scope, targets_map[target_prefix].get("scope")): src_entries = [targets_map[target_prefix]]  # noqa: E701
         if not src_entries and root_state is not None and "targets" not in root_state and issue_target is None and _scope_covers(cur_scope, root_state.get("scope")): src_entries = [root_state]  # noqa: E701
         if len(src_entries) == 1: prev_state = src_entries[0]  # noqa: E701
@@ -349,7 +364,7 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         will_persist = not read_only and not incomplete_ok
         next_state_obj: dict[str, Any] | None = None
         if will_persist:
-            entry = {"status": status, "fingerprint": fingerprint, "failing_checks": failing_checks, "warning_checks": warning_checks, "checked_at": now_iso, "last_notified_at": now_iso if should_notify else (prev_state.get("last_notified_at") if prev_state else None), "scope": saved_scope}
+            entry = {"status": status, "fingerprint": fingerprint, "failing_checks": failing_checks, "warning_checks": warning_checks, "checked_at": now_iso, "last_notified_at": now_iso if should_notify else (prev_state.get("last_notified_at") if prev_state else None), "scope": saved_scope, **({"verified_scope": cur_scope} if status != STATUS_OK else {})}
             new_targets = {k: v for k, v in targets_map.items() if k not in legacy_same and k not in covered_keys}
             new_targets[slot_key] = entry
             next_state_obj = {"schema_version": SCHEMA_VERSION, **entry, "targets": new_targets}

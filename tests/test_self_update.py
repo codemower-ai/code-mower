@@ -158,7 +158,7 @@ class SelfUpdateTests(unittest.TestCase):
                 (env_roots[0] / "uv-receipt.toml").write_text(bad_receipt, encoding="utf-8")
                 self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), opener=latest_opener, run=no_run_custom, which=lambda n: f"/usr/bin/{n}")
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("pip", str(env_roots[3] / "bin/python"), "pip", direct_url="https://example.invalid/code_mower.whl"), opener=latest_opener, run=no_run_custom)
-            for bad_pipx in ({"main_package": {"package": "code-mower"}, "injected_packages": {"rich": {}}}, {"main_package": {"package": "code-mower", "pip_args": ["--no-cache-dir"]}}, {"main_package": {"package": "code-mower", "include_dependencies": True}}, {"main_package": {"package": "code-mower", "package_or_url": "/opt/wheels/code_mower-1.8.0-py3-none-any.whl"}}, {"main_package": {"package": "code-mower", "package_or_url": "git+https://example.invalid/code-mower.git"}}):
+            for bad_pipx in ({"main_package": {"package": "code-mower"}, "injected_packages": {"rich": {}}}, {"main_package": {"package": "code-mower", "pip_args": ["--no-deps"]}}, {"main_package": {"package": "code-mower", "pip_args": ["--no-cache-dir", "--no-deps"]}}, {"main_package": {"package": "code-mower", "pip_args": ["--index-url=https://example.invalid/simple"]}}, {"main_package": {"package": "code-mower", "include_dependencies": True}}, {"main_package": {"package": "code-mower", "package_or_url": "/opt/wheels/code_mower-1.8.0-py3-none-any.whl"}}, {"main_package": {"package": "code-mower", "package_or_url": "git+https://example.invalid/code-mower.git"}}):
                 (pipx_alt / "pipx_metadata.json").write_text(json.dumps(bad_pipx), encoding="utf-8")
                 self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), opener=latest_opener, run=no_run_custom, which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)})
             no_run_custom.assert_not_called()
@@ -445,9 +445,15 @@ class SelfUpdateTests(unittest.TestCase):
                 (venv_root / "pipx_metadata.json").write_text(json.dumps(meta), encoding="utf-8")
                 cmd = self_update.build_update_command(info, "1.16.0", which=lambda n: f"/usr/bin/{n}", env=env_map)
                 self.assertEqual((cmd[: len(exp_head)], cmd[-1]), (exp_head, exp_spec))
+                self.assertFalse(any(tok.startswith("--pip-args") for tok in cmd))
+            for preserved_pip_args in (["--no-cache-dir"], ["--no-cache-dir", "", " --no-cache-dir "], "--no-cache-dir"):
+                (venv_root / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower", "package_or_url": "code-mower==1.15.0", "pip_args": preserved_pip_args}, "injected_packages": {}}), encoding="utf-8")
+                cmd = self_update.build_update_command(info, "1.16.0", which=lambda n: f"/usr/bin/{n}", env=env_map)
+                self.assertEqual((cmd[-2:], cmd.count("--pip-args=--no-cache-dir")), (["--pip-args=--no-cache-dir", "code-mower==1.16.0"], 1))
             for meta in (
                 {"backend": "custom", "main_package": {"package": "code-mower"}}, {"main_package": {"package": "code-mower", "pinned": True}}, {"main_package": {"package": "code-mower"}, "pinned": True},
                 {"main_package": {"package": "code-mower"}, "venv_args": ["--system-site-packages"]}, {"main_package": {"package": "code-mower"}, "venv_args": ["--without-pip", "--system-site-packages"]},
+                {"main_package": {"package": "code-mower", "pip_args": ["--no-deps"]}}, {"main_package": {"package": "code-mower", "pip_args": ["--no-cache-dir", "--no-deps"]}}, {"main_package": {"package": "code-mower", "pip_args": "--no-cache-dir --no-deps"}},
                 {"main_package": {"package": "code-mower", "package_or_url": "code-mower >= 1.14.0, < 2.0"}}, {"main_package": {"package": "code-mower", "package_or_url": "code-mower==1.15.0+local"}},
                 {"main_package": {"package": "code-mower", "package_or_url": "code-mower==1.15.0; python_version >= '3.12'"}}, {"main_package": {"package": "code-mower", "package_or_url": 123}},
             ):

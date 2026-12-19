@@ -203,6 +203,66 @@ class FleetHeartbeatTests(unittest.TestCase):
                 self.assertEqual(fleet_heartbeat.main(["--github-issue", "bad"]), 1)
             self.assertIn("invalid --github-issue", ebuf.getvalue())
 
+    def test_stale_covered_entries_do_not_retrigger_transitions_and_prune_on_persist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state, base_env = Path(tmp) / "stale.json", {"CODE_MOWER_CONFIG_DIR": tmp}
+            broad_ok = lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok"), repos=("owner/repo", "owner/other"))  # noqa: E731
+            narrow_fail = lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "down"), repos=("owner/repo",))  # noqa: E731
+            ok_smoke = lambda **_k: _smoke(("claude", True, "ok"))  # noqa: E731
+            bad_smoke = lambda **_k: _smoke(("claude", False, "auth_error"))  # noqa: E731
+
+            # Seed broader OK slot at T0, then inject older and equal-timestamp covered fail entries.
+            fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env=base_env)
+            saved = fleet_heartbeat.load_heartbeat_state(state)
+            stale_scope = {"repos": ["owner/repo"], "runners_host": "local", "cloud_gate_url": "", "gh_host": "github.com", "offline": False, "skip_smoke": False, "smoke_providers": ["claude"]}
+            stale_old = {"status": "fail", "fingerprint": "sha256:old", "failing_checks": ["fleet.runners", "smoke.claude"], "warning_checks": [], "checked_at": (T0 - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"), "scope": stale_scope}
+            stale_eq = {**stale_old, "checked_at": T0.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            fleet_heartbeat.save_heartbeat_state(state, {**saved, "targets": {**saved["targets"], "local:github.com::staleold": stale_old, "local:github.com::staleeq": stale_eq}})
+
+            # Repeated read-only dry-run checks must stay steady_ok (no repeated recovery notifications).
+            dr1 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, dry_run=True, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
+            dr2 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, dry_run=True, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=2), env=base_env)
+            self.assertEqual((dr1["transition"], dr1["should_notify"], dr1["state_updated"], dr2["transition"], dr2["should_notify"], dr2["state_updated"]), ("steady_ok", False, False, "steady_ok", False, False))
+
+            # Persisting run stays steady_ok and prunes stale covered keys from targets.
+            persisted = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=3), env=base_env)
+            targets_after = fleet_heartbeat.load_heartbeat_state(state)["targets"]
+            self.assertEqual((persisted["transition"], persisted["should_notify"], persisted["state_updated"], "local:github.com::staleold" in targets_after, "local:github.com::staleeq" in targets_after), ("steady_ok", False, True, False, False))
+
+            # Issue-target check-only (apply=False) repeated runs also ignore stale covered entries.
+            posted: list[str] = []
+            fleet_heartbeat.run_fleet_heartbeat(state_file=state, github_issue="owner/repo#42", apply=True, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, notify_issue_fn=lambda _r, _n, b, **_k: posted.append(b) or None, now_fn=lambda: T0 + timedelta(hours=4), env=base_env)
+            cur_iss = fleet_heartbeat.load_heartbeat_state(state)
+            fleet_heartbeat.save_heartbeat_state(state, {**cur_iss, "targets": {**cur_iss["targets"], "issue:github.com/owner/repo#42::staleold": stale_old}})
+            chk1 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, github_issue="owner/repo#42", apply=False, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=5), env=base_env)
+            chk2 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, github_issue="owner/repo#42", apply=False, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=6), env=base_env)
+            self.assertEqual((chk1["transition"], chk1["should_notify"], chk2["transition"], chk2["should_notify"], len(posted)), ("steady_ok", False, "steady_ok", False, 0))
+
+            # Narrower skip_smoke=True slot at T0-1h must NOT hide an earlier T0-2h smoke failure once full smoke runs.
+            cov_state = Path(tmp) / "cov_scope.json"
+            fleet_heartbeat.run_fleet_heartbeat(state_file=cov_state, fleet_doctor_fn=narrow_fail, runners_smoke_fn=bad_smoke, now_fn=lambda: T0 - timedelta(hours=2), env=base_env)
+            fleet_heartbeat.run_fleet_heartbeat(state_file=cov_state, skip_smoke=True, fleet_doctor_fn=broad_ok, now_fn=lambda: T0 - timedelta(hours=1), env=base_env)
+            full_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=cov_state, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env=base_env)
+            self.assertEqual((full_rec["transition"], full_rec["should_notify"], len(fleet_heartbeat.load_heartbeat_state(cov_state)["targets"])), ("recovered", True, 1))
+
+            # Merged non-OK slot (skip_smoke=True carrying forward an older smoke failure) must NOT suppress a covered full-scope failure.
+            mrg_state = Path(tmp) / "merged_scope.json"
+            broad_fail_runners = lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "down"), repos=("owner/repo", "owner/other"))  # noqa: E731
+            narrow_fail_rules = lambda **_k: _doc(DoctorCheck("fleet.agent_rules", STATUS_FAIL, "drift"), repos=("owner/repo",))  # noqa: E731
+            broad_skip_rules = lambda **_k: _doc(DoctorCheck("fleet.agent_rules", STATUS_SKIP, "skip"), repos=("owner/repo", "owner/other"))  # noqa: E731
+            fleet_heartbeat.run_fleet_heartbeat(state_file=mrg_state, fleet_doctor_fn=broad_ok, runners_smoke_fn=bad_smoke, now_fn=lambda: T0 - timedelta(hours=3), env=base_env)
+            fleet_heartbeat.run_fleet_heartbeat(state_file=mrg_state, fleet_doctor_fn=narrow_fail_rules, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 - timedelta(hours=2), env=base_env)
+            fleet_heartbeat.run_fleet_heartbeat(state_file=mrg_state, skip_smoke=True, fleet_doctor_fn=broad_fail_runners, now_fn=lambda: T0 - timedelta(hours=1), env=base_env)
+            mrg_inc = fleet_heartbeat.run_fleet_heartbeat(state_file=mrg_state, fleet_doctor_fn=broad_skip_rules, runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env=base_env)
+            self.assertEqual((mrg_inc["transition"], mrg_inc["should_notify"]), ("incomplete", False))
+
+            # Legacy-slot (pre-GH_HOST key) newer OK entry also suppresses stale covered entries on read-only runs.
+            mig_state = Path(tmp) / "mig.json"
+            broad_scope = {**stale_scope, "repos": ["owner/repo", "owner/other"]}
+            fleet_heartbeat.save_heartbeat_state(mig_state, {"schema_version": fleet_heartbeat.SCHEMA_VERSION, "status": "ok", "fingerprint": "ok", "checked_at": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "targets": {"local::legacybroad": {"status": "ok", "fingerprint": "ok", "failing_checks": [], "warning_checks": [], "checked_at": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "scope": broad_scope}, "local::staleold": stale_old}})
+            mig_dr = fleet_heartbeat.run_fleet_heartbeat(state_file=mig_state, dry_run=True, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
+            self.assertEqual((mig_dr["transition"], mig_dr["should_notify"]), ("steady_ok", False))
+
 
 if __name__ == "__main__":
     unittest.main()

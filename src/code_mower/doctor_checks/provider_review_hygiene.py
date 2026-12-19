@@ -16,6 +16,97 @@ from .common import (
 )
 
 
+_CANONICAL_REUSABLE_GATE_PREFIX = "codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@"
+_RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)\Z")
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z", re.IGNORECASE)
+_GATE_CTX_RE = re.compile(r"(?:^|[^A-Za-z0-9_./-])(?:code-mower/gate|CODE_MOWER_GATE_CONTEXT)(?:$|[^A-Za-z0-9_./-])")
+_JS_STATUS_CALL_RE = re.compile(r"\b(createCommitStatus|request|fetch)\s*\(")
+_JS_GATE_CTX_ARG_RE = re.compile(
+    r"""(?:['"]context['"]|\bcontext)\s*:\s*(?:['"`]code-mower/gate['"`]|process\.env\.CODE_MOWER_GATE_CONTEXT\b)"""
+)
+
+
+def _has_direct_gate_status_post(parsed: Any) -> bool:
+    from .. import agent_rules as cm_agent_rules
+    jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
+    if not isinstance(jobs, Mapping):
+        return False
+    write_verbs = ("-X POST", "-XPOST", "--method POST", "--method=POST", "createCommitStatus", '"POST"', "'POST'")
+    for job in jobs.values():
+        if not isinstance(job, Mapping) or cm_agent_rules._is_disabled_gha_if(job.get("if")):
+            continue
+        for step in job.get("steps") if isinstance(job.get("steps"), list) else ():
+            if not isinstance(step, Mapping) or cm_agent_rules._is_disabled_gha_if(step.get("if")):
+                continue
+            run_text = step.get("run")
+            if not isinstance(run_text, str):
+                continue
+            active_lines = "\n".join(ln for ln in run_text.splitlines() if not ln.lstrip().startswith("#"))
+            for cmd in re.split(r"(?:\r?\n|&&|\|\||;)", re.sub(r"\\\r?\n", " ", active_lines)):
+                if "/statuses/" in cmd and _GATE_CTX_RE.search(cmd):
+                    explicit_post = any(v in cmd for v in write_verbs)
+                    gh_post = "gh api" in cmd and not any(g in cmd for g in ("-X GET", "-XGET", "--method GET", "--method=GET")) and any(f in cmd for f in (" -f ", " -f\"", " -f'", " -F ", " -F\"", " -F'", "--field", "--raw-field", "--input"))
+                    curl_post = "curl " in cmd and not any(g in cmd for g in ("-X GET", "-XGET", "--request GET", " -G ")) and any(f in cmd for f in (" -d ", " -d'", " -d\"", "--data", "--json"))
+                    if explicit_post or gh_post or curl_post:
+                        return True
+    return False
+
+
+def _iter_js_call_args(script: str) -> list[tuple[str, str]]:
+    calls: list[tuple[str, str]] = []
+    n = len(script)
+    for match in _JS_STATUS_CALL_RE.finditer(script):
+        name, idx, depth, quote = match.group(1), match.end(), 1, ""
+        start = idx
+        while idx < n and depth > 0:
+            ch = script[idx]
+            if quote:
+                if ch == "\\" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if ch == quote:
+                    quote = ""
+            elif ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            idx += 1
+        calls.append((name, script[start:idx]))
+    return calls
+
+
+def _classify_github_script_status_api(parsed: Any) -> str | None:
+    from .. import agent_rules as cm_agent_rules
+    jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
+    if not isinstance(jobs, Mapping):
+        return None
+    saw_unverified = False
+    for job in jobs.values():
+        if not isinstance(job, Mapping) or cm_agent_rules._is_disabled_gha_if(job.get("if")):
+            continue
+        for step in job.get("steps") if isinstance(job.get("steps"), list) else ():
+            if not isinstance(step, Mapping) or cm_agent_rules._is_disabled_gha_if(step.get("if")):
+                continue
+            uses = str(step.get("uses") or "").strip().lower()
+            if not uses.startswith("actions/github-script@") and uses != "actions/github-script":
+                continue
+            script_text = step.get("with").get("script") if isinstance(step.get("with"), Mapping) else None
+            if not isinstance(script_text, str):
+                continue
+            js_active = "\n".join(ln for ln in script_text.splitlines() if not ln.lstrip().startswith("//"))
+            if "createCommitStatus" not in js_active and "/statuses/" not in js_active:
+                continue
+            for name, call_args in _iter_js_call_args(js_active):
+                if (name == "createCommitStatus" or "/statuses/" in call_args) and _JS_GATE_CTX_ARG_RE.search(call_args):
+                    return "competing"
+            saw_unverified = True
+    return "unverified" if saw_unverified else None
+
+
 def _is_parsed_gate_publisher(text: str) -> bool:
     from .. import agent_rules as cm_agent_rules
     try:
@@ -28,29 +119,102 @@ def _is_parsed_gate_publisher(text: str) -> bool:
         parsed = yaml.safe_load(text)
     except Exception:
         return False
+    return _has_direct_gate_status_post(parsed)
+
+
+def _classify_cloud_app_workflow(rel: str, text: str) -> str:
+    from .. import agent_rules as cm_agent_rules
+    try:
+        import yaml
+        parsed = yaml.safe_load(text)
+    except Exception:
+        return "competing" if rel in (*cm_agent_rules.GATE_WORKFLOW_RELPATHS, *cm_agent_rules.THIN_WORKFLOW_RELPATHS) else "ok"
+    if _has_direct_gate_status_post(parsed):
+        return "competing"
+    js_verdict = _classify_github_script_status_api(parsed)
+    if js_verdict == "competing":
+        return "competing"
     jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
     if not isinstance(jobs, Mapping):
-        return False
-    write_verbs = ("-X POST", "-XPOST", "--method POST", "--method=POST", "createCommitStatus", '"POST"', "'POST'")
-    gate_ctx_re = re.compile(r"(?:^|[^A-Za-z0-9_./-])(?:code-mower/gate|CODE_MOWER_GATE_CONTEXT)(?:$|[^A-Za-z0-9_./-])")
-    for job in jobs.values():
-        if not isinstance(job, Mapping) or cm_agent_rules._is_disabled_gha_if(job.get("if")):
+        return "ok"
+    enabled_jobs = [j for j in jobs.values() if isinstance(j, Mapping) and not cm_agent_rules._is_disabled_gha_if(j.get("if"))]
+    reusable_jobs = [j for j in enabled_jobs if "code-mower-gate-reusable.yml" in str(j.get("uses") or "").lower()]
+    if reusable_jobs:
+        needs_verify = False
+        for job in reusable_jobs:
+            uses_str = str(job.get("uses") or "").strip()
+            if not uses_str.lower().startswith(_CANONICAL_REUSABLE_GATE_PREFIX):
+                return "competing"
+            ref = uses_str[len(_CANONICAL_REUSABLE_GATE_PREFIX) :]
+            raw_with = job.get("with")
+            if raw_with is not None and not isinstance(raw_with, Mapping):
+                return "competing"
+            with_map = raw_with if isinstance(raw_with, Mapping) else {}
+            raw_pub = with_map.get("gate_publisher")
+            if raw_pub is not None and (not isinstance(raw_pub, str) or (raw_pub.strip() and raw_pub.strip() != "cloud_app")):
+                return "competing"
+            m = _RELEASE_TAG_RE.match(ref)
+            if m is not None:
+                if (int(m.group(1)), int(m.group(2))) < (1, 14):
+                    return "competing"
+            elif _SHA40_RE.match(ref):
+                needs_verify = True
+            else:
+                return "competing"
+            raw_rr = with_map.get("runtime_ref")
+            if raw_rr is not None:
+                if not isinstance(raw_rr, str):
+                    return "competing"
+                rr = raw_rr.strip()
+                if rr:
+                    rm = _RELEASE_TAG_RE.match(rr)
+                    if rm is not None:
+                        if (int(rm.group(1)), int(rm.group(2))) < (1, 14):
+                            return "competing"
+                    elif _SHA40_RE.match(rr):
+                        needs_verify = True
+                    else:
+                        return "competing"
+        return "unverified" if (needs_verify or js_verdict == "unverified") else "ok"
+    if rel in cm_agent_rules.GATE_WORKFLOW_RELPATHS and enabled_jobs and "Deferred to Hosted Cloud Gate" not in text:
+        return "competing"
+    return "unverified" if js_verdict == "unverified" else "ok"
+
+
+def _inspect_cloud_app_gate_workflows(repo_root: Path) -> tuple[list[str], list[str], list[str]]:
+    gh_dir = repo_root / ".github"
+    wf_dir = gh_dir / "workflows"
+    try:
+        if gh_dir.is_symlink() or wf_dir.is_symlink():
+            return [], [], [".github/workflows"]
+        if not wf_dir.exists():
+            return [], [], []
+        if not wf_dir.is_dir():
+            return [], [], [".github/workflows"]
+        entries = sorted(wf_dir.iterdir())
+    except OSError:
+        return [], [], [".github/workflows"]
+    competing, unverified, unreadable = [], [], []
+    for path in entries:
+        if path.suffix.lower() not in {".yml", ".yaml"}:
             continue
-        for step in job.get("steps") if isinstance(job.get("steps"), list) else ():
-            if not isinstance(step, Mapping) or cm_agent_rules._is_disabled_gha_if(step.get("if")):
+        rel = f".github/workflows/{path.name}"
+        try:
+            if path.is_symlink():
+                unreadable.append(rel)
                 continue
-            run_text = step.get("run")
-            if not isinstance(run_text, str):
+            if not path.is_file():
                 continue
-            active_lines = "\n".join(ln for ln in run_text.splitlines() if not ln.lstrip().startswith("#"))
-            for cmd in re.split(r"(?:\r?\n|&&|\|\||;)", re.sub(r"\\\r?\n", " ", active_lines)):
-                if "/statuses/" in cmd and gate_ctx_re.search(cmd):
-                    explicit_post = any(v in cmd for v in write_verbs)
-                    gh_post = "gh api" in cmd and not any(g in cmd for g in ("-X GET", "-XGET", "--method GET", "--method=GET")) and any(f in cmd for f in (" -f ", " -f\"", " -f'", " -F ", " -F\"", " -F'", "--field", "--raw-field", "--input"))
-                    curl_post = "curl " in cmd and not any(g in cmd for g in ("-X GET", "-XGET", "--request GET", " -G ")) and any(f in cmd for f in (" -d ", " -d'", " -d\"", "--data", "--json"))
-                    if explicit_post or gh_post or curl_post:
-                        return True
-    return False
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            unreadable.append(rel)
+            continue
+        verdict = _classify_cloud_app_workflow(rel, text)
+        if verdict == "competing":
+            competing.append(rel)
+        elif verdict == "unverified":
+            unverified.append(rel)
+    return competing, unverified, unreadable
 
 
 def _inspect_gate_workflows(repo_root: Path) -> tuple[list[str], list[str]]:
@@ -93,16 +257,86 @@ def check_review_hygiene(
             lane=lane_id,
             message="lane is not merge authority; stale terminal-label guard is optional",
         )
+    gate_publisher: str | None = None
+    if config is not None:
+        from .. import config as cm_config
+        try:
+            gate_publisher = cm_config.gate_publisher_from_config(config)
+        except ValueError:
+            gate_publisher = None
+
+    gate_workflows: list[str] = []
+    unverified_workflows: list[str] = []
     unreadable_workflows: list[str] = []
     if repo_root is not None:
-        gate_workflows, unreadable_workflows = _inspect_gate_workflows(repo_root)
-        if len(gate_workflows) > 1:
-            return DoctorCheck(name="provider.review_hygiene", status=STATUS_FAIL, lane=lane_id, message="competing Code Mower gate workflows are co-installed: " + ", ".join(gate_workflows), detail={"merge_authority": True, "competing_gate_workflows": gate_workflows}, remediation="Remove duplicate gate workflows so only one workflow publishes code-mower/gate.")
+        if gate_publisher == "cloud_app":
+            gate_workflows, unverified_workflows, unreadable_workflows = _inspect_cloud_app_gate_workflows(repo_root)
+        else:
+            gate_workflows, unreadable_workflows = _inspect_gate_workflows(repo_root)
 
     def _with_unreadable_warning(check: DoctorCheck) -> DoctorCheck:
         if check.status != STATUS_PASS or not unreadable_workflows:
             return check
         return DoctorCheck(name="provider.review_hygiene", status=STATUS_WARN, lane=lane_id, message="unable to read candidate gate workflow file(s) to verify competing publishers: " + ", ".join(unreadable_workflows), detail={**(check.detail or {}), "merge_authority": True, "unreadable_gate_workflows": unreadable_workflows}, remediation="Restore readable UTF-8 permissions/contents on the candidate gate workflow file(s), then rerun doctor.")
+
+    if gate_publisher == "cloud_app":
+        if gate_workflows:
+            return DoctorCheck(
+                name="provider.review_hygiene",
+                status=STATUS_FAIL,
+                lane=lane_id,
+                message=(
+                    "gate.publisher=cloud_app conflicts with competing Actions "
+                    "gate workflow(s): " + ", ".join(gate_workflows)
+                ),
+                detail={
+                    "merge_authority": True,
+                    "gate_publisher": "cloud_app",
+                    "competing_gate_workflows": gate_workflows,
+                },
+                remediation=(
+                    "Remove the competing Actions gate workflow(s) or switch "
+                    "gate.publisher to `actions`, then rerun doctor."
+                ),
+            )
+        if unverified_workflows:
+            detail: dict[str, Any] = {
+                "merge_authority": True,
+                "gate_publisher": "cloud_app",
+                "unverified_gate_workflows": unverified_workflows,
+            }
+            if unreadable_workflows:
+                detail["unreadable_gate_workflows"] = unreadable_workflows
+            return DoctorCheck(
+                name="provider.review_hygiene",
+                status=STATUS_WARN,
+                lane=lane_id,
+                message=(
+                    "unable to verify offline whether workflow(s) compete with "
+                    "gate.publisher=cloud_app: " + ", ".join(unverified_workflows)
+                ),
+                detail=detail,
+                remediation=(
+                    "Pin reusable gate callers to a release tag >= v1.14.0, "
+                    "confirm actions/github-script status calls do not target code-mower/gate, "
+                    "or verify live writers with `code-mower doctor --github`."
+                ),
+            )
+        return _with_unreadable_warning(
+            DoctorCheck(
+                name="provider.review_hygiene",
+                status=STATUS_PASS,
+                lane=lane_id,
+                message=(
+                    "Hosted Cloud Gate (gate.publisher=cloud_app) handles "
+                    "revision-bound verification and stale terminal-label cleanup"
+                ),
+                detail={"merge_authority": True, "gate_publisher": "cloud_app"},
+            )
+        )
+
+    if len(gate_workflows) > 1:
+        return DoctorCheck(name="provider.review_hygiene", status=STATUS_FAIL, lane=lane_id, message="competing Code Mower gate workflows are co-installed: " + ", ".join(gate_workflows), detail={"merge_authority": True, "competing_gate_workflows": gate_workflows}, remediation="Remove duplicate gate workflows so only one workflow publishes code-mower/gate.")
 
     thin_prof = config.get("profiles").get("thin") if profile_id is None and isinstance(config, Mapping) and isinstance(config.get("profiles"), Mapping) else None
     if (profile_id == "thin" or (profile_id is None and isinstance(thin_prof, Mapping) and isinstance(thin_prof.get("lanes"), (list, tuple)) and lane_id in thin_prof["lanes"])) and repo_root is not None:
