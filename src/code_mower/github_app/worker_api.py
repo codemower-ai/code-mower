@@ -57,23 +57,24 @@ class _StateStoreAuditDispatcher(IdempotentAuditDispatcher):
         enqueued, job = self._store.enqueue_job(key, force_retry=force_retry)
         return DispatchReceipt(True, "queued" if enqueued else "deduped", task.task_id, result=job)
 def build_state_store_audit_dispatcher(state_store: GateStateStore, reconciler: Reconciler | None = None, trusted_lanes: Sequence[str] | None = None) -> IdempotentAuditDispatcher: return _StateStoreAuditDispatcher(state_store, reconciler, trusted_lanes)  # noqa: E701
+def _has_matching_check_run(client: Any, repo: str, payload: Mapping[str, Any], app_slug: str) -> bool:
+    out = payload.get("output") or {}
+    return any(isinstance(r, Mapping) and isinstance(app := r.get("app"), Mapping) and str(app.get("slug") or "").strip().lower() == app_slug and r.get("name") == payload["name"] and r.get("status") == payload["status"] and r.get("conclusion") == payload["conclusion"] and isinstance(ro := r.get("output"), Mapping) and ro.get("title") == out.get("title") and ro.get("summary") == out.get("summary") for r in client.list_check_runs(repo, payload["head_sha"]))
 def make_verdict_callback(reconciler: Reconciler) -> Callable[[AuditVerdictPayload], None]:
     def _on_verdict(verdict: AuditVerdictPayload) -> None:
         if not _can_publish_verdict(reconciler, verdict.repo):
-            if reconciler.client.profile.name == "shadow" or reconciler.repo_publish_mode(verdict.repo) != "active" or reconciler._effective_publish_context(verdict.repo, reconciler.publish_context_for_repo(verdict.repo), reconciler.get_repo_policy(verdict.repo)) != "code-mower/gate":
-                raise _ShadowModeBlockedError("shadow_mode_blocked")
+            if reconciler.client.profile.name == "shadow" or reconciler.repo_publish_mode(verdict.repo) != "active" or reconciler._effective_publish_context(verdict.repo, reconciler.publish_context_for_repo(verdict.repo), reconciler.get_repo_policy(verdict.repo)) != "code-mower/gate": raise _ShadowModeBlockedError("shadow_mode_blocked")  # noqa: E701
             raise RuntimeError("audit check-run publication requires active_pr_ops with allow_checks_write and trusted app_slug")
-        reconciler.client.create_audit_check_run(verdict.repo, **verdict.to_check_run_payload())
+        payload, app_slug = verdict.to_check_run_payload(), (getattr(reconciler.client.token_provider.config, "app_slug", None) or "").strip().lower()
+        if not _has_matching_check_run(reconciler.client, verdict.repo, payload, app_slug): reconciler.client.create_audit_check_run(verdict.repo, **payload)  # noqa: E701
         reconciler.invalidate_poll_freshness(verdict.repo, verdict.pr_number)
         try: reconciler.dispatcher.dispatch(ReconciliationTask.create(repo=verdict.repo, pr_number=verdict.pr_number, head_sha=verdict.head_sha, source="webhook", lane=verdict.lane, action="audit_verdict"))  # noqa: E701
         except Exception: pass  # noqa: E701
     return _on_verdict
 def wire_state_store(reconciler: Reconciler, state_store: GateStateStore, on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None, *, enable_dispatch: bool = True, trusted_lanes: Sequence[str] | None = None) -> Callable[[AuditVerdictPayload], Any]:
     for slug, entry in state_store.list_repo_policies().items():
-        if reconciler.client.allowlist.contains(slug) and (parsed := policy_parity.parse_repo_policy_projection(entry["policy"])).policy_error is None:
-            reconciler.set_repo_policy(slug, parsed)
-    if enable_dispatch and reconciler.audit_dispatcher is None and (on_audit_verdict is not None or _can_publish_verdict(reconciler)):
-        reconciler.set_audit_dispatcher(build_state_store_audit_dispatcher(state_store, reconciler, trusted_lanes))
+        if reconciler.client.allowlist.contains(slug) and (parsed := policy_parity.parse_repo_policy_projection(entry["policy"])).policy_error is None: reconciler.set_repo_policy(slug, parsed)  # noqa: E701
+    if enable_dispatch and reconciler.audit_dispatcher is None and (on_audit_verdict is not None or _can_publish_verdict(reconciler)): reconciler.set_audit_dispatcher(build_state_store_audit_dispatcher(state_store, reconciler, trusted_lanes))  # noqa: E701
     return make_verdict_callback(reconciler) if on_audit_verdict is None else on_audit_verdict
 def handle_worker_status(auth_headers: Sequence[str], *, state_store: GateStateStore, worker_token: str) -> tuple[int, dict[str, Any], dict[str, str] | None]:
     if not verify_bearer_token(auth_headers, worker_token): return 401, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"}  # noqa: E701
@@ -134,9 +135,7 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
         except (GateStateStoreValidationError, ValueError, TypeError, RepositoryNotAllowedError, RecursionError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
         published = False
-        try:
-            (on_audit_verdict or make_verdict_callback(reconciler))(verdict)
-            published = True
+        try: (on_audit_verdict or make_verdict_callback(reconciler))(verdict); published = True  # noqa: E701,E702
         except _ShadowModeBlockedError: return (409, {"ok": False, "status": "superseded", "reason": "shadow_mode_blocked"}) if _release(state_store, lease_token, worker_id, "shadow_mode_blocked") else _STORE_503  # noqa: E701
         except Exception as exc:
             if not published: _release(state_store, lease_token, worker_id)  # noqa: E701
