@@ -306,6 +306,16 @@ class OnboardingCliTests(unittest.TestCase):
         self.assertTrue(ops.exists())
         self.assertTrue(any(str(ops) in warning and "does not cover all active local_cli lanes" in warning for warning in partial["warnings"]))
 
+        # Misrouted lane or missing pull_request_target labeled event must retain PR ops.
+        for bad_text in (
+            full_req_text.replace('\\"needs-claude-audit\\":\\"claude\\"', '\\"needs-claude-audit\\":\\"codex\\"'),
+            full_req_text.replace(", labeled]", "]"),
+        ):
+            full_req.write_text(bad_text)
+            bad_res = self.upgrade("--keep-local-cli-audits", "--apply")
+            self.assertEqual(bad_res["files_removed"], [])
+            self.assertTrue(ops.exists())
+
         # Restoring full coverage allows code-mower-pr-ops.yml to be removed cleanly.
         full_req.write_text(full_req_text)
         complete = self.upgrade("--keep-local-cli-audits", "--apply")

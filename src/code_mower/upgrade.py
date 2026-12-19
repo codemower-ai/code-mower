@@ -6915,8 +6915,8 @@ def _plan_retired_tool_pruning(repo_root: Path, *, managed_workflows: Sequence[t
 
 def _zero_workflow_config(
     repo_root: Path, config: str | None, profile: str | None, *, keep_local_cli_audits: bool = False,
-) -> tuple[str, Mapping[str, Any] | None, str | None, bool, tuple[str, ...] | None]:
-    from . import agent_rules as cm_agent_rules, policy_spec
+) -> tuple[str, Mapping[str, Any] | None, str | None, bool, dict[str, str] | None]:
+    from . import agent_rules as cm_agent_rules, policy_spec, pr_ops
 
     policy = _validate_managed_path(repo_root, policy_spec.POLICY_SPEC_PATH)
     has_policy = policy.exists()
@@ -6934,7 +6934,7 @@ def _zero_workflow_config(
         source = policy_spec.POLICY_SPEC_PATH if has_policy else "code-mower.yml"
         if not legacy.exists():
             if has_policy:
-                return source, None, None, False, ()
+                return source, None, None, False, {}
             raise UpgradeError(f"missing {policy_spec.POLICY_SPEC_PATH} or code-mower.yml with gate.publisher: cloud_app")
     if not legacy.is_file():
         raise UpgradeError(f"expected a regular config file: {legacy}")
@@ -6973,11 +6973,21 @@ def _zero_workflow_config(
     active_local_cli = [name for name in active if lanes.get(name, {}).get("driver") == "local_cli"]
     if not keep_local_cli_audits and active_local_cli:
         raise UpgradeError(f"--to-zero-workflow cannot remove workflows needed by active local_cli lane {active_local_cli[0]}")
-    local_cli_needs: tuple[str, ...] | None = ()
+    local_cli_routes: dict[str, str] | None = {}
     if active_local_cli:
-        needs_list = [str((lanes[name].get("labels") or {}).get("needs") or "").strip() for name in active_local_cli]
-        local_cli_needs = tuple(dict.fromkeys(needs_list)) if all(needs_list) else None
-    return source or str(legacy), cfg, profile_id, bool(active_local_cli), local_cli_needs
+        spec_by_id = {spec.id: spec for spec in pr_ops.extract_lane_specs(cfg)}
+        routes: dict[str, str] = {}
+        valid_routes = True
+        for name in active_local_cli:
+            needs_lbl = str((lanes[name].get("labels") or {}).get("needs") or "").strip()
+            spec = spec_by_id.get(name)
+            dispatch_lane = (spec.dispatch_lane if spec is not None else ("claude" if name == "claude_audit" else name)).strip()
+            if not needs_lbl or not dispatch_lane or (needs_lbl in routes and routes[needs_lbl] != dispatch_lane):
+                valid_routes = False
+                break
+            routes[needs_lbl] = dispatch_lane
+        local_cli_routes = routes if valid_routes else None
+    return source or str(legacy), cfg, profile_id, bool(active_local_cli), local_cli_routes
 
 
 def _zero_workflow_standard_entries(
@@ -7056,8 +7066,8 @@ def _workflow_dispatched_gate_filenames(wf_text: str) -> list[str]:
     return found
 
 
-def _local_audit_request_covers_lanes(wf_text: str, required_needs_labels: set[str] | None) -> bool:
-    if required_needs_labels is None or (yaml_mod := _load_yaml_module()) is None:
+def _local_audit_request_covers_lanes(wf_text: str, required_routes: Mapping[str, str] | None) -> bool:
+    if required_routes is None or (yaml_mod := _load_yaml_module()) is None:
         return False
     try:
         doc = _safe_load_yaml(yaml_mod, wf_text)
@@ -7066,11 +7076,11 @@ def _local_audit_request_covers_lanes(wf_text: str, required_needs_labels: set[s
     if not isinstance(doc, Mapping):
         return False
     on_cfg = doc.get("on") if "on" in doc else doc.get(True)
-    has_prt = on_cfg == "pull_request_target" or (
-        isinstance(on_cfg, (list, Mapping)) and "pull_request_target" in on_cfg
-    )
+    prt_cfg = on_cfg.get("pull_request_target") if isinstance(on_cfg, Mapping) else None
+    prt_types = prt_cfg.get("types") if isinstance(prt_cfg, Mapping) else None
+    has_labeled_prt = prt_types == "labeled" or (isinstance(prt_types, list) and "labeled" in prt_types)
     jobs = doc.get("jobs")
-    if not has_prt or not isinstance(jobs, Mapping):
+    if not has_labeled_prt or not isinstance(jobs, Mapping):
         return False
     for job in jobs.values():
         if not isinstance(job, Mapping) or not isinstance(steps := job.get("steps"), list):
@@ -7080,7 +7090,7 @@ def _local_audit_request_covers_lanes(wf_text: str, required_needs_labels: set[s
             for s in steps
         ):
             continue
-        mapped: set[str] = set()
+        mapped: dict[str, str] = {}
         for env_map in (doc.get("env"), job.get("env"), *(s.get("env") for s in steps if isinstance(s, Mapping))):
             if not isinstance(env_map, Mapping) or "LOCAL_AUDIT_LANE_LABELS_JSON" not in env_map:
                 continue
@@ -7092,14 +7102,13 @@ def _local_audit_request_covers_lanes(wf_text: str, required_needs_labels: set[s
             elif isinstance(raw_val, Mapping):
                 parsed = raw_val
             if isinstance(parsed, Mapping):
-                mapped.update(
-                    k.strip() for k, v in parsed.items()
-                    if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
-                )
-        if not mapped or not required_needs_labels.issubset(mapped):
+                for k, v in parsed.items():
+                    if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip():
+                        mapped[k.strip()] = v.strip()
+        if not mapped or any(mapped.get(lbl) != lane for lbl, lane in required_routes.items()):
             continue
         job_if = job.get("if")
-        if isinstance(job_if, str) and not all(f"'{lbl}'" in job_if or f'"{lbl}"' in job_if for lbl in required_needs_labels):
+        if isinstance(job_if, str) and not all(f"'{lbl}'" in job_if or f'"{lbl}"' in job_if for lbl in required_routes):
             continue
         return True
     return False
@@ -7113,7 +7122,7 @@ def _run_zero_workflow_upgrade(
     directory = repo_root / ".github/workflows"
     if directory.parent.is_symlink() or directory.is_symlink():
         raise UpgradeError("refusing symlink at .github or .github/workflows")
-    source, loaded_cfg, profile_id, has_active_local_cli, local_cli_needs = _zero_workflow_config(
+    source, loaded_cfg, profile_id, has_active_local_cli, local_cli_routes = _zero_workflow_config(
         repo_root, config, profile, keep_local_cli_audits=keep_local_cli_audits,
     )
     init_mod = cm_migration._load_init_module()
@@ -7155,7 +7164,6 @@ def _run_zero_workflow_upgrade(
     needs_local_dispatcher = keep_local_cli_audits and (
         has_active_local_cli or "local-cli-audit.yml" in regular_canonicals
     )
-    required_needs_set = None if local_cli_needs is None else set(local_cli_needs)
     local_audit_request_covers_all = False
     if needs_local_dispatcher:
         for entry in workflow_entries:
@@ -7166,7 +7174,7 @@ def _run_zero_workflow_upgrade(
                 req_text = _validate_managed_path(repo_root, rel).read_bytes().decode("utf-8")
             except UnicodeDecodeError:
                 continue
-            if _local_audit_request_covers_lanes(req_text, required_needs_set):
+            if _local_audit_request_covers_lanes(req_text, local_cli_routes):
                 local_audit_request_covers_all = True
                 break
     kept_local_audit_texts: list[tuple[str, str]] = []
