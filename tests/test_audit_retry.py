@@ -141,7 +141,7 @@ class AuditRetryTests(unittest.TestCase):
                     subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "api_error_status": 0, "http_status": 401, "result": "Request failed"}) + "\n" + json.dumps({"type": "heartbeat"})),
                     subprocess.TimeoutExpired(["claude"], 60, output='log\n{\n  "is_error": true,\n  "api_error_status": 401\n}\ntrailing'),
                     subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "result": "Request failed · 401 unauthorized"})),
-                    SimpleNamespace(returncode=1, stdout=json.dumps({"is_error": True, "error": {"type": "permission_error"}}), stderr=""),
+                    SimpleNamespace(returncode=137, stdout=json.dumps({"is_error": True, "error": {"type": "permission_error"}}), stderr="HTTP 503 Service Unavailable"),
                     subprocess.TimeoutExpired(["claude"], 60, output='{"is_error": true, "error": {"type": "authentication_error"'),
                     subprocess.TimeoutExpired(["claude"], 60, output=json.dumps({"is_error": True, "subtype": "error_max_budget_usd"})),
                 ):
@@ -211,7 +211,7 @@ class AuditRetryTests(unittest.TestCase):
                 antigravity_cli_audit_pr.AntigravityCliHeadChangedError("head moved"),
                 urllib.error.URLError("head recheck failed"),
                 subprocess.TimeoutExpired(["agy"], 60, output=b"x" * 40000 + b'{\n  "error": {"code": 401, "status": "UNAUTHENTICATED"}\n}' + b"y" * 40000, stderr=b"warning: trailing stderr"),
-                subprocess.TimeoutExpired(["agy"], 60, output=b'{"status":"ERROR","code":"UNAUTHENTICATED","message":"partial'),
+                subprocess.TimeoutExpired(["agy"], 60, output=b'{"status": 401, "message": "partial'),
                 subprocess.TimeoutExpired(["agy"], 60, output=json.dumps({"status": "ERROR", "message": "x" * 600 + " budget_exhausted"}).encode()),
             ):
                 with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=non_retry_exc) as run_mock:
