@@ -10,22 +10,23 @@ It is not a drop-in unattended merge gate. Humans still own credentials,
 repository policy, reviewer promotion, and exceptional decisions.
 
 <!-- code-mower:release-facts:start -->
-This source defines Code Mower `v2.0.0`, with package spec
-`code-mower==2.0.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v2.1.0`, with package spec
+`code-mower==2.1.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source version
 and publication state are separate facts.
 Python 3.12 or newer is required.
-See the [release notes](https://github.com/codemower-ai/code-mower/blob/main/docs/v200-release-notes.md)
-and [qualification contract](https://github.com/codemower-ai/code-mower/blob/main/docs/v200-qualification.md).
+See the [release notes](https://github.com/codemower-ai/code-mower/blob/main/docs/v210-release-notes.md)
+and [qualification contract](https://github.com/codemower-ai/code-mower/blob/main/docs/v210-qualification.md).
 <!-- code-mower:release-facts:end -->
 Historical v1.4.x artifacts and qualification records remain unchanged.
 The v1.4.2 release did not claim the bounded hosted Devin canary tracked by
 [#951](https://github.com/codemower-ai/code-mower/issues/951); that result is
 not claimed by its immutable qualification record.
 
-Documentation on `main` follows the source on `main`. For the published
-`v2.0.0` release, read its immutable versioned
-[`v2.0.0` guide](https://github.com/codemower-ai/code-mower/blob/v2.0.0/docs/try-in-10-minutes.md).
+Documentation on `main` follows the source on `main`. For an installed
+release, read its immutable versioned guide. After v2.1.0 publication, use the
+[`v2.1.0` guide](https://github.com/codemower-ai/code-mower/blob/v2.1.0/docs/try-in-10-minutes.md).
+Confirm the tag and package exist before using pinned install commands.
 
 ## What Code Mower Adds
 
@@ -45,7 +46,23 @@ The default setup is deliberately small: Claude Code and Codex. Additional
 participants are opt-in and keep their own execution, privacy, cost, and
 promotion requirements.
 
-### What's New In v2.0.0
+### What's New In v2.1.0
+
+- **v2-by-default onboarding and cloud policy sync.** Bare `code-mower init`
+  previews `.code-mower/policy.yml` (`--legacy-v1` preserves v1 workflow
+  generation), and `code-mower policy sync-cloud` exports full `pr_ops_config`
+  and `builder_identity` projections.
+- **Hybrid zero-workflow `active_pr_ops` migration.** The Hosted Cloud App
+  profile validates `pull_requests: write` + `issues: write` permissions, and
+  `code-mower upgrade --to-zero-workflow --keep-local-cli-audits` retires
+  GitHub-hosted control-plane workflows while keeping self-hosted local-CLI
+  audit workflows.
+- **Calibrated Antigravity 3rd merge-authority peer lane.** Calibrated across
+  the 51-case seeded-defect benchmark corpus (`calibration_parity_passed()`),
+  `antigravity_cli` supports attested local-CLI publication and opt-in
+  `merge_authority: true` alongside Claude Code and Codex.
+
+### Core v2.0 Platform Highlights
 
 - **6 Control Knobs** fit in about 20 lines of `.code-mower/policy.yml`
   (`preset`, `blocking`, `lanes`, `gate_publisher`, `protected_paths`, and `budgets`).
@@ -261,7 +278,7 @@ and the [Cloud Data Contract](https://github.com/codemower-ai/code-mower/blob/ma
 
 ## Optional Hosted Slack
 
-v2.0.0 retains the basic Slack control surface introduced in v1.5.0 for one
+v2.1.0 retains the basic Slack control surface introduced in v1.5.0 for one
 private workspace and one authorized private, unshared channel. A Code Mower
 team administrator opens
 **Setup → Manage Slack integration** in the hosted dashboard and completes OAuth
@@ -290,9 +307,9 @@ for both workflows, supported behavior, and the trust boundary.
 
 ## Current Capabilities And Limits
 
-| Area | v2.0.0 posture |
+| Area | v2.1.0 posture |
 | --- | --- |
-| Default builders and reviewers | Claude Code + Codex |
+| Default builders and reviewers | Claude Code + Codex (plus opt-in calibrated Antigravity reviewer lane) |
 | Qualified session hosts | Codex, Claude Code, Grok Build (formerly Cursor), and Antigravity (owner-directed) |
 | Other session hosts | Devin, Grok Bot, Muse, and custom hosts are recognized for briefs and provenance. Execution requires an explicit handoff or provider-specific transport. |
 | Devin | Maintained local builder lane and an exact PR-bound hosted work-order library seam (`code_mower.devin_work_orders`, no packaged CLI command); local review remains informational and Devin is not yet a qualified peer orchestrator |
@@ -305,7 +322,7 @@ for both workflows, supported behavior, and the trust boundary.
 
 GitLab, Bitbucket, broad unattended rollout, uncalibrated merge gates, Devin
 peer-orchestrator/reviewer parity, a hosted work-order CLI, a required Graphify
-dependency, Slack-to-Board links, and rich Slack UX are outside v2.0.0. The current priorities
+dependency, Slack-to-Board links, and rich Slack UX are outside v2.1.0. The current priorities
 and boundaries are recorded in
 [Current State And Roadmap](https://github.com/codemower-ai/code-mower/blob/main/docs/current-state-and-roadmap.md).
 
@@ -313,7 +330,7 @@ and boundaries are recorded in
 
 Graphify's optional bounded provider foundation landed in v1.4.0; its complete
 qualified integration, scorecard and query behavior shipped in v1.4.1 and
-remain available in v2.0.0. It is separately installed into an operator-owned
+remain available in v2.1.0. It is separately installed into an operator-owned
 environment, explicitly activated, and outside the base dependency set: a
 default Claude + Codex install adds no Graphify dependency, no indexer, no
 background service, and no watcher.

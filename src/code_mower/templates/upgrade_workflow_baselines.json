@@ -368,6 +368,12 @@
     ],
     "code-mower-gate.yml.j2": [
       {
+        "version": "v2.0.0",
+        "base_sha256": "0ef5d84e4147d615e0178200e2ae5d577062e192303c27b213f54a661b377168",
+        "target_sha256": "c16564cc80a284e90f4aca923dd1cb04ca8bd6ea3012c1953d7a1fdcd817791d",
+        "hunks": [[140, 141, ["                export CODE_MOWER_STANDALONE_REF=\"${CODE_MOWER_STANDALONE_REF:-v2.0.0}\"\n"]]]
+      },
+      {
         "version": "v1.17.0",
         "base_sha256": "c16564cc80a284e90f4aca923dd1cb04ca8bd6ea3012c1953d7a1fdcd817791d",
         "target_sha256": "d3f233d65ceb9b70c61fa770fbb8e2d866d55c388ddaabb519d8c5de3d08f5e8",
@@ -1173,6 +1179,12 @@
       }
     ],
     "trailer-comment-labeler.yml.j2": [
+      {
+        "version": "v2.0.0",
+        "base_sha256": "581448eaefc45eae7d292a92d08c3afa8722df843c717da33ebfeaa342a47f15",
+        "target_sha256": "1c6f5ad8704cdfc4c514f215e495b947f81a66803f016fcebd03d0c8cb83056a",
+        "hunks": [[122, 123, ["            export CODE_MOWER_STANDALONE_REF=\"${CODE_MOWER_STANDALONE_REF:-v2.0.0}\"\n"]]]
+      },
       {
         "version": "v1.17.0",
         "base_sha256": "1c6f5ad8704cdfc4c514f215e495b947f81a66803f016fcebd03d0c8cb83056a",

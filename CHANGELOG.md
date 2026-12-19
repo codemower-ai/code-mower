@@ -7,6 +7,48 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 2.1.0 — Live Lever-3 Hosted Cloud Gate (`active_pr_ops`), Hybrid Zero-Workflow Migration, Calibrated Antigravity 3rd Merge-Authority Peer Lane, and v2-by-Default Onboarding
+
+Code Mower 2.1.0 activates the Hosted Cloud Gate `active_pr_ops` hybrid
+zero-workflow migration path, calibrates cross-vendor reviewer recall parity to
+promote `antigravity_cli` as an opt-in 3rd merge-authority peer lane, and
+defaults `code-mower init` to `.code-mower/policy.yml`. The
+[release notes](docs/v210-release-notes.md) and
+[qualification contract](docs/v210-qualification.md) cover all 15 merges since
+v2.0.0 (Ref #1384).
+
+- **Live Lever-3 Hosted Cloud Gate (`active_pr_ops`) and hybrid zero-workflow migration.**
+  `PROFILE_ACTIVE_PR_OPS` requires `pull_requests: write` alongside
+  `issues: write` while keeping `contents`, `workflows`, and `administration`
+  forbidden and merge authority disabled (#1400). `doctor --fleet` adds GitHub
+  App permission checks (`fleet.cloud_gate.app_permissions`), 30-day
+  `CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT` pre-expiry checks
+  (`fleet.claude_oauth_expiry`), and linear-time JS release-facts export
+  parsing (#1329, #1388). `code-mower upgrade --to-zero-workflow --keep-local-cli-audits`
+  retires obsolete GitHub-hosted control-plane workflows while retaining
+  `local-cli-audit.yml`, `local-audit-request.yml`, and
+  `local-audit-publication.yml` (#1397).
+- **Reviewer-recall parity and calibrated Antigravity 3rd merge-authority lane.**
+  Expanded the seeded-defect benchmark corpus to 51 cases (`35` P0/P1
+  regressions, `1` P2, `15` clean controls) with exact `Fraction`-based
+  `calibration_parity_passed()` (#1387, #1392). Calibrated the base audit
+  rubric, Codex anti-ratchet guidance, Claude `--effort high` multi-file
+  checklist, and Antigravity diff-context handling (#1396). Wired attested
+  local-CLI execution, default-branch publication, and Cloud Gate extraction
+  for `antigravity_cli` (#1399) and promoted `antigravity_cli` to calibrated
+  opt-in `merge_authority: true` (`"antigravity-reviewer-v210"`, fail-closed
+  `provider_capabilities.normalize_lane`, `review_hygiene`, and `pr_ops`
+  dispatch; #1401).
+- **v2-by-default onboarding, cloud policy sync, and fleet operations.**
+  Defaulted bare `code-mower init` to `.code-mower/policy.yml` (`--legacy-v1`
+  fallback; #1393). Added `code-mower policy sync-cloud` and full v2
+  `pr_ops_config` / `builder_identity` projection parity (#1390),
+  `code-mower runners sync-env [--host]` (#1389), bounded 1x transient infra
+  retry (`CODE_MOWER_AUDIT_INFRA_RETRIES`; #1391), daily transition-only
+  `code-mower fleet heartbeat` (#1394), automatic standalone pin and
+  `builder:antigravity` sync in `fleet upgrade` and `upgrade` (#1395), and
+  published v2.0.0 baseline docs (#1385).
+
 ## 2.0.0 — Zero-Workflow Control Plane, Open Merge-Bar Policy Spec v2, Zero-Guesswork Onboarding, Slimmed CLI, Calibration-Earned Auto-Approve, and Mechanical PR-Size Guardrails
 
 Code Mower 2.0.0 adds a zero-workflow path for repositories that use the
