@@ -59,7 +59,7 @@ class _StateStoreAuditDispatcher(IdempotentAuditDispatcher):
 def build_state_store_audit_dispatcher(state_store: GateStateStore, reconciler: Reconciler | None = None, trusted_lanes: Sequence[str] | None = None) -> IdempotentAuditDispatcher: return _StateStoreAuditDispatcher(state_store, reconciler, trusted_lanes)  # noqa: E701
 def _has_matching_check_run(client: Any, repo: str, payload: Mapping[str, Any], app_slug: str) -> bool:
     out = payload.get("output") or {}
-    return any(isinstance(r, Mapping) and isinstance(app := r.get("app"), Mapping) and str(app.get("slug") or "").strip().lower() == app_slug and r.get("name") == payload["name"] and r.get("status") == payload["status"] and r.get("conclusion") == payload["conclusion"] and isinstance(ro := r.get("output"), Mapping) and ro.get("title") == out.get("title") and ro.get("summary") == out.get("summary") for r in client.list_check_runs(repo, payload["head_sha"]))
+    return any(isinstance(r, Mapping) and isinstance(app := r.get("app"), Mapping) and str(app.get("slug") or "").strip().lower() == app_slug and r.get("name") == payload["name"] and r.get("status") == payload["status"] and r.get("conclusion") == payload["conclusion"] and (r.get("details_url") or "") == (payload.get("details_url") or "") and isinstance(ro := r.get("output"), Mapping) and ro.get("title") == out.get("title") and ro.get("summary") == out.get("summary") for r in client.list_check_runs(repo, payload["head_sha"]))
 def make_verdict_callback(reconciler: Reconciler) -> Callable[[AuditVerdictPayload], None]:
     def _on_verdict(verdict: AuditVerdictPayload) -> None:
         if not _can_publish_verdict(reconciler, verdict.repo):
@@ -70,6 +70,7 @@ def make_verdict_callback(reconciler: Reconciler) -> Callable[[AuditVerdictPaylo
         reconciler.invalidate_poll_freshness(verdict.repo, verdict.pr_number)
         try: reconciler.dispatcher.dispatch(ReconciliationTask.create(repo=verdict.repo, pr_number=verdict.pr_number, head_sha=verdict.head_sha, source="webhook", lane=verdict.lane, action="audit_verdict"))  # noqa: E701
         except Exception: pass  # noqa: E701
+    _on_verdict._dedupes_check_runs = True  # type: ignore[attr-defined]
     return _on_verdict
 def wire_state_store(reconciler: Reconciler, state_store: GateStateStore, on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None, *, enable_dispatch: bool = True, trusted_lanes: Sequence[str] | None = None) -> Callable[[AuditVerdictPayload], Any]:
     for slug, entry in state_store.list_repo_policies().items():
@@ -134,11 +135,11 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
             if not (rsv := state_store.reserve_lease_for_completion(lease_token, worker_id, expected_key=ekey))["ok"]: return _lease_409(rsv)  # noqa: E701
         except (GateStateStoreValidationError, ValueError, TypeError, RepositoryNotAllowedError, RecursionError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
-        published = False
-        try: (on_audit_verdict or make_verdict_callback(reconciler))(verdict); published = True  # noqa: E701,E702
+        cb = on_audit_verdict or make_verdict_callback(reconciler)
+        try: cb(verdict)  # noqa: E701
         except _ShadowModeBlockedError: return (409, {"ok": False, "status": "superseded", "reason": "shadow_mode_blocked"}) if _release(state_store, lease_token, worker_id, "shadow_mode_blocked") else _STORE_503  # noqa: E701
         except Exception as exc:
-            if not published: _release(state_store, lease_token, worker_id)  # noqa: E701
+            if isinstance(exc, ValueError) or getattr(cb, "_dedupes_check_runs", False): _release(state_store, lease_token, worker_id)  # noqa: E701
             return (400, {"error": "invalid_audit_verdict"}) if isinstance(exc, ValueError) else (503, {"error": "audit_verdict_handler_failed", "retryable": True})
         try: res = state_store.complete_job(lease_token, worker_id, verdict=verdict.verdict, digest=verdict.digest, summary=verdict.summary, findings_count=verdict.findings_count or 0, expected_key=ekey, from_publishing=True)  # noqa: E701
         except (GateStateStoreValidationError, ValueError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701

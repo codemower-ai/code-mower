@@ -88,7 +88,9 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             v4 = base_v | {"lease_token": job4["lease_token"], "worker_id": "w2", "pr_number": 12, "lane": "claude"}
             with mock.patch.object(store, "complete_job", side_effect=worker_api.sqlite3.OperationalError("disk full")):
                 st_db_err = self._req(port, "POST", "/audit-verdicts", v4)[0]
-            self.assertEqual((dup_status, st_ok, pl_ok["status"], len(checks), st_sh, pl_sh["status"], pl_sh["reason"], shadow_skip, re_active, forced, st_db_err, self._req(port, "POST", "/audit-verdicts", v4)[0]), ([409], 202, "completed", 2, 409, "superseded", "shadow_mode_blocked", False, "queued", "queued", 503, 409))
+            port_c, j5 = self._start_server(rec, store, on_audit_verdict=lambda _v: (_ for _ in ()).throw(OSError("ambiguous"))), store.claim_job("w2", ["codex"])
+            v5 = base_v | {"lease_token": j5["lease_token"], "worker_id": "w2", "pr_number": j5["pr_number"]}
+            self.assertEqual((dup_status, st_ok, pl_ok["status"], len(checks), worker_api._has_matching_check_run(rec.client, REPO, checks[0], "code-mower-gate"), worker_api._has_matching_check_run(rec.client, REPO, checks[0] | {"details_url": "https://example.com/run/2"}, "code-mower-gate"), st_sh, pl_sh["status"], pl_sh["reason"], shadow_skip, re_active, forced, st_db_err, self._req(port, "POST", "/audit-verdicts", v4)[0], self._req(port_c, "POST", "/audit-verdicts", v5)[0], self._req(port_c, "POST", "/audit-verdicts", v5)), ([409], 202, "completed", 2, True, False, 409, "superseded", "shadow_mode_blocked", False, "queued", "queued", 503, 409, 503, (409, {"ok": False, "status": "rejected", "reason": "lease_in_progress"})))
     def test_status_readyz_policy_sync_and_cli_e2e(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root, db_path, pol_file, rec = (r := Path(tmp)), r / "state" / "gate.db", r / "policy.yml", _make_reconciler()
