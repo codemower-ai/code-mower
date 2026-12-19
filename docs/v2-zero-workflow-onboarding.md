@@ -2,7 +2,7 @@
 
 This guide takes a cold adopter from an unprotected repository to an enforced
 `code-mower/gate` merge bar in under 15 minutes, without copying control-plane
-workflows into the repository. Verify the v2.0.0 tag and `code-mower==2.0.0` on
+workflows into the repository. Verify the v2.1.0 tag and `code-mower==2.1.0` on
 the selected index before following [Install And Bootstrap](install.md).
 For prepublication work, use the [contributor checkout](install.md#contributor-checkout).
 The direction behind these defaults is in
@@ -51,10 +51,12 @@ verdicts to evaluate. Choose one path from
 
 ### Step 2: Commit `.code-mower/policy.yml` (The 6 Control Knobs)
 
-Preview `code-mower init --v2 --preset team` in a new checkout. Review the
+Preview `code-mower init --v2 --preset team` in a new checkout (or bare
+`code-mower init` in a clean checkout without `code-mower.yml`). Review the
 plan before adding `--apply`. For an existing cloud setup, preview
-`code-mower upgrade --to-zero-workflow` and verify reviewer coverage before
-applying any removals.
+`code-mower upgrade --to-zero-workflow` (or add `--keep-local-cli-audits` when
+keeping self-hosted local-CLI audit workflows) and verify reviewer coverage
+before applying any removals.
 
 Set `version: 2`. The six controls are `preset`, `blocking`, `lanes`,
 `gate_publisher`, `protected_paths` and `budgets`. The optional `auto_approve`

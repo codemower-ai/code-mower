@@ -31,14 +31,14 @@ agent hosting a session is the default orchestrator.
 
 The lease, shared Jira brief, and explicit Cursor qualification have been
 available since `code-mower==1.4.0` and are present in
-`code-mower==2.0.0`; see [Participants And Sessions](sessions.md) for
+`code-mower==2.1.0`; see [Participants And Sessions](sessions.md) for
 the operating contract.
 
 ## Provider Classes
 
 | Class | Examples | Private repo support | Source exposure | Current posture |
 |---|---|---|---|---|
-| Local CLI | Codex, Claude Code, Antigravity CLI, Muse Code, Grok Build, Hermes CLI, Aider, CodeRabbit CLI | Yes, if local auth can read the repo | Usually sent to the provider behind the CLI unless provider is local-only | Codex/Claude default; others informational |
+| Local CLI | Codex, Claude Code, Antigravity CLI, Muse Code, Grok Build, Hermes CLI, Aider, CodeRabbit CLI | Yes, if local auth can read the repo | Usually sent to the provider behind the CLI unless provider is local-only | Codex/Claude default; Antigravity calibrated opt-in merge-authority (`antigravity-reviewer-v210`); others informational |
 | API/local model | Qwen, Gemma, DeepSeek, Grok-compatible endpoints | Yes | Sent to configured endpoint; local endpoints can keep code local | Informational calibration |
 | SaaS reviewer | Gitar, CodeRabbit hosted, Cursor BugBot, Greptile, Qodo | Yes, if GitHub App and plan allow | Provider sees PR diff/source context | Manual or informational until calibrated |
 | Hosted async builder | Devin, Jules, Cursor Cloud Agents, Grok Bot-orchestrated runs | Yes, if app/API is authorized | Provider may clone or modify repo | Opt-in, paid, explicit trust boundary; record as `builder_run` metadata first |
@@ -71,7 +71,7 @@ the live catalog is untouched.
 | `local_llm` | OpenAI-compatible endpoint | local runner | local or endpoint cost | endpoint receives selected code context | informational |
 | `aider` | Aider CLI | local runner | local/provider account | local checkout plus model auth | informational |
 | `gemini_cli` | Gemini CLI compatibility | local runner | provider account | local checkout plus API/auth | legacy informational |
-| `antigravity_cli` | Antigravity CLI | local runner | provider account | local checkout plus local auth | informational |
+| `antigravity_cli` | Antigravity CLI | local runner | provider account | local checkout plus local auth | calibrated opt-in merge-gating eligible (`antigravity-reviewer-v210`, 51-case benchmark verified) |
 | `muse_cli` | Muse Code | local runner | provider account | local checkout plus local auth or Meta API key | informational |
 | `grok_build` | Grok Build (formerly Cursor) | local runner | provider account | local checkout plus local auth or xAI API key | informational (`xai` vendor family; author-excluded from `cursor*`/`grok-build` PRs) |
 | `hermes_cli` | Hermes Agent | local runner | provider account | local checkout plus local auth | informational |
