@@ -4340,16 +4340,7 @@ def _render_workflow_template_text(
             try:
                 raw_lanes = json.loads(str(render_entry.get("gate_lanes_json") or "[]"))
                 if isinstance(raw_lanes, list):
-                    legacy_lanes = []
-                    for ln in raw_lanes:
-                        if not isinstance(ln, Mapping):
-                            legacy_lanes.append(ln)
-                            continue
-                        item = {k: v for k, v in ln.items() if k not in {"needs", "enabled_by_default", "trigger_policy"}}
-                        if item.get("builder_label") == "builder:antigravity_cli" or item.get("id") == "antigravity_cli":
-                            item["bot_authors"] = ",".join(a for a in str(item.get("bot_authors") or "").split(",") if a and a != "github-actions[bot]")
-                            item["decision_coverage"] = False
-                        legacy_lanes.append(item)
+                    legacy_lanes = init_mod._legacy_gate_lanes_payload(raw_lanes)
                     render_entry = {**render_entry, "gate_lanes_json": json.dumps(legacy_lanes, separators=(",", ":"), sort_keys=True)}
             except (TypeError, ValueError):
                 pass

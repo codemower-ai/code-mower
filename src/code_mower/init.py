@@ -1576,6 +1576,27 @@ def _gate_lane_entry(lane_id: str, lane: Mapping[str, Any]) -> dict[str, Any]:
     return entry
 
 
+def _legacy_gate_lanes_payload(
+    lanes: Sequence[Mapping[str, Any]],
+    *,
+    strip_antigravity_v220: bool = True,
+) -> list[dict[str, Any]]:
+    legacy: list[dict[str, Any]] = []
+    for ln in lanes:
+        if not isinstance(ln, Mapping):
+            continue
+        item = {k: v for k, v in ln.items() if k not in {"needs", "enabled_by_default", "trigger_policy"}}
+        if strip_antigravity_v220 and (
+            item.get("builder_label") == "builder:antigravity_cli" or item.get("id") == "antigravity_cli"
+        ):
+            item["bot_authors"] = ",".join(
+                a for a in str(item.get("bot_authors") or "").split(",") if a and a != "github-actions[bot]"
+            )
+            item["decision_coverage"] = False
+        legacy.append(item)
+    return legacy
+
+
 def _identity_section(
     raw_identity: Mapping[str, Any],
     section: str,
@@ -3935,10 +3956,16 @@ def render_init_plan(
                             json.dumps({**cand_data, "ci_workflows": []}, separators=(",", ":"), sort_keys=True)
                         )
             _ctx_pol = _normalize_context_policy(config.get("context"))
-            gate_lanes_json = json.dumps(
-                [_gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")],
-                sort_keys=True,
-                separators=(",", ":"),
+            gate_lane_entries = [_gate_lane_entry(lid, lane) for lid, lane in selected_lanes.items() if lane.get("merge_authority")]
+            accepted_gate_lanes_jsons = tuple(
+                dict.fromkeys(
+                    json.dumps(payload, sort_keys=True, separators=(",", ":"))
+                    for payload in (
+                        gate_lane_entries,
+                        _legacy_gate_lanes_payload(gate_lane_entries, strip_antigravity_v220=False),
+                        _legacy_gate_lanes_payload(gate_lane_entries, strip_antigravity_v220=True),
+                    )
+                )
             )
             expected_standalone_env: dict[str, str | tuple[str, ...]] = {
                 "CODE_MOWER_CONTEXT_REQUIRED": "true" if (_ctx_pol and _ctx_pol.get("required")) else "false",
@@ -3953,7 +3980,7 @@ def render_init_plan(
                 ),
                 "CODE_MOWER_DECISION_AUTHORITIES": decision_authorities,
                 "CODE_MOWER_AUTHOR_EXCLUSION_JSON": author_exclusion_json,
-                "CODE_MOWER_GATE_LANES_JSON": gate_lanes_json,
+                "CODE_MOWER_GATE_LANES_JSON": accepted_gate_lanes_jsons,
                 "CODE_MOWER_P2_CAP_JSON": tuple(dict.fromkeys(accepted_p2_jsons)),
             }
             try:

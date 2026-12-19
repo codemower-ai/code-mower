@@ -172,11 +172,11 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
         ]
         ag_cmt = {"id": 3, "user": {"login": "antigravity-cli-audit-bot"}, "created_at": "2026-01-01T00:00:01Z", "body": f"Head SHA: `{HEAD_SHA}`\n<!-- ANTIGRAVITY_CLI_AUDIT_STATE: antigravity-cli-audit-done -->"}
 
-        def run_gate(pr_labels, comments, *, lane_list=lanes):
+        def run_gate(pr_labels, comments, *, lane_list=lanes, audit_runs=()):
             with tempfile.TemporaryDirectory() as td:
                 tp = Path(td)
                 paths = [tp / n for n in ("labels.json", "comments.json", "events.json", "pr.json", "runs.json")]
-                payloads = ([[{"name": x} for x in pr_labels]], [comments], [[]], {"number": 42, "user": {"login": "dev"}, "head": {"sha": HEAD_SHA, "ref": "feat/x"}, "base": {"sha": BASE_SHA, "ref": "main", "repo": {"full_name": "owner/repo"}}, "labels": [{"name": x} for x in pr_labels], "commits": 1}, [])
+                payloads = ([[{"name": x} for x in pr_labels]], [comments], [[]], {"number": 42, "user": {"login": "dev"}, "head": {"sha": HEAD_SHA, "ref": "feat/x"}, "base": {"sha": BASE_SHA, "ref": "main", "repo": {"full_name": "owner/repo"}}, "labels": [{"name": x} for x in pr_labels], "commits": 1}, list(audit_runs))
                 for p, data in zip(paths, payloads, strict=True):
                     p.write_text(json.dumps(data), encoding="utf-8")
                 env = {**os.environ, "GITHUB_ACTIONS": "", "GITHUB_EVENT_PATH": "", "PYTHONPATH": str(ROOT / "src"), "GITHUB_REPOSITORY": "owner/repo", "HEAD_SHA": HEAD_SHA, "PR_NUMBER": "42", "CODE_MOWER_GATE_LANES_JSON": json.dumps(lane_list), "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": True, "labels": {"builder:antigravity": "antigravity"}, "authors": {}, "branch_prefixes": {}, "trailers": {}}), "CODE_MOWER_OWNER_LOGIN": "owner", "CODE_MOWER_GATE_OVERRIDE_LABEL": "gate:override", "CODE_MOWER_OWNER_LABEL": "needs-owner"}
@@ -198,6 +198,12 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
         self.assertEqual(run_gate(["codex-audit-done", "claude-audit-done"], pass_cmts, lane_list=manual_lanes)["gate_state"], "success")
         opt_in_only = run_gate([], [], lane_list=[lanes[2]])
         self.assertEqual((opt_in_only["gate_state"], opt_in_only["gate_description"]), ("pending", "'waiting for opt-in audit lane'"))
+        in_flight_ag = [{"run": {"id": 99, "status": "in_progress", "created_at": "2026-01-01T00:00:02Z", "path": ".github/workflows/local-cli-audit.yml", "head_sha": HEAD_SHA, "pull_requests": [{"number": 42}]}, "jobs": [{"id": 100, "name": "audit (antigravity_cli)", "status": "in_progress"}], "jobs_fetch_failed": False}]
+        out_inflight = run_gate(["codex-audit-done", "claude-audit-done"], pass_cmts, audit_runs=in_flight_ag)
+        self.assertEqual(out_inflight["gate_state"], "pending")
+        self.assertIn("audit in flight: Antigravity Cli", out_inflight["gate_description"])
+        out_inflight_excluded = run_gate(["codex-audit-done", "claude-audit-done", "builder:antigravity"], pass_cmts, audit_runs=in_flight_ag)
+        self.assertEqual(out_inflight_excluded["gate_state"], "success")
 
         # Verify unmodified v2.1.0 gate + labeler workflows with opt-in antigravity_cli match prior upgrade baselines.
         from code_mower import upgrade
@@ -221,6 +227,15 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
         v210_lbl = cm_init._render_workflow_template(lbl_tmpl, {**lbl_entry, "bot_authors": "antigravity-cli-audit-bot,antigravity-cli-audit-bot[bot]"})
         match_lbl = upgrade._match_prior_workflow_baseline(v210_lbl, rel_path=lbl_entry["path"], entry=lbl_entry, init_mod=cm_init, source_root=ROOT, pkg_root=pkg_root, baselines=baselines, replace_workflows=False, builders_explicit=False, default_env_vals={}, default_crons={}, migrated_pin_vals={}, pin=None)
         self.assertIsNotNone(match_lbl)
+
+        # Reusable gate migration accepts legacy v2.1.0 CODE_MOWER_GATE_LANES_JSON payloads without false drift errors.
+        with tempfile.TemporaryDirectory() as mig_tmp:
+            mig_root = Path(mig_tmp)
+            (mig_root / ".github/workflows").mkdir(parents=True)
+            (mig_root / ".github/workflows/code-mower-gate.yml").write_text(v210_gate_rendered, encoding="utf-8")
+            reusable_plan = cm_init.render_init_plan(opt_cfg, repo_root=mig_root, package_mode=True, package_command="code-mower", reusable_gate_ref="v2.1.0")
+            reusable_gate = next(e for e in reusable_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            self.assertEqual(reusable_gate["source"], "thin-reusable-gate-caller")
 
 
 if __name__ == "__main__":

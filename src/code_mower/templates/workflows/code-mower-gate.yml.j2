@@ -799,9 +799,8 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                       break
               return names
 
-          _adm = lambda ln: lineage_core.admit(lineage, str(ln.get("author_lane") or ln.get("id") or ""))
-          def _lreq(ln):
-              return ((ln.get("enabled_by_default") is not False and str(ln.get("trigger_policy") or "").strip().lower() != "manual") or any((v := str(ln.get(k) or "")) and v in labels for k in ("needs", "done", "blocked")) or latest_current_verdict_detail(ln) is not None) and _adm(ln)
+          _adm = lambda l: lineage_core.admit(lineage, str(l.get("author_lane") or l.get("id") or ""))
+          def _lreq(l): return _adm(l) and ((l.get("enabled_by_default") is not False and str(l.get("trigger_policy") or "").strip().lower() != "manual") or any((v := str(l.get(k) or "")) and v in labels for k in ("needs", "done", "blocked")) or bool(latest_current_verdict_detail(l) or in_flight_lanes([l])))
           blocked = [
               lane_display(lane)
               for lane in lanes
@@ -932,12 +931,9 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
                   or latest_current_verdict(lane) != "done"
               ]
               if not required:
-                  if any(_adm(ln) for ln in lanes):
-                      emit("pending", "waiting for opt-in audit lane")
-                  elif excluded_builder:
-                      emit("failure", "no independent Code Mower audit lane remains")
-                  else:
-                      emit("failure", "no Code Mower merge-authority lanes configured")
+                  if any(_adm(l) for l in lanes): emit("pending", "waiting for opt-in audit lane")
+                  elif excluded_builder: emit("failure", "no independent Code Mower audit lane remains")
+                  else: emit("failure", "no Code Mower merge-authority lanes configured")
               elif in_flight:
                   emit("pending", "audit in flight: " + ", ".join(in_flight))
               elif _arf: emit("pending", "unable to verify in-flight audit runs")
