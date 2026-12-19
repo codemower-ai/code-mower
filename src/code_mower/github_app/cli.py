@@ -21,6 +21,7 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -32,8 +33,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .. import pr_budget
-from ..context_store import strict_json
-from . import audit_dispatch
+from . import audit_dispatch, worker_api
 from .audit_dispatch import AuditVerdictPayload, IdempotentAuditDispatchLedger
 from .auth import (
     DEFAULT_API_BASE_URL,
@@ -65,7 +65,8 @@ from .reconciler import (
     RepoPollResult,
     validate_trusted_audit_identities,
 )
-from .webhook import MAX_WEBHOOK_BYTES, WebhookPayloadError, WebhookVerificationError, verify_webhook_signature
+from .state_store import GateStateStore, GateStateStoreError
+from .webhook import MAX_WEBHOOK_BYTES, WebhookPayloadError, WebhookVerificationError
 
 ENV_APP_ID = "CODE_MOWER_GITHUB_APP_ID"
 ENV_APP_SLUG = "CODE_MOWER_GITHUB_APP_SLUG"
@@ -103,6 +104,9 @@ ENV_ACTIONS_READ = "CODE_MOWER_GITHUB_APP_ACTIONS_READ"
 ENV_ALLOW_CHECKS_WRITE = "CODE_MOWER_GITHUB_APP_ALLOW_CHECKS_WRITE"
 ENV_AUDIT_VERDICT_SECRET: str = "CODE_MOWER_AUDIT_VERDICT_SECRET"
 ENV_AUDIT_VERDICT_TRUSTED_LANES = "CODE_MOWER_AUDIT_VERDICT_TRUSTED_LANES"
+ENV_GATE_STATE_DB = "CODE_MOWER_GATE_STATE_DB"
+ENV_WORKER_TOKEN: str = "CODE_MOWER_WORKER_TOKEN"
+ENV_POLICY_SYNC_TOKEN: str = "CODE_MOWER_POLICY_SYNC_TOKEN"
 PROFILE_CHOICES = ("shadow", "active", "active_pr_ops")
 DEFAULT_AUDIT_VERDICT_TRUSTED_LANES = ("codex", "claude", "antigravity")
 MAX_AUDIT_VERDICT_BYTES = 65_536
@@ -1361,12 +1365,19 @@ def create_webhook_http_server(
     audit_verdict_trusted_lanes: Sequence[str] | None = None,
     audit_dispatch_ledger: IdempotentAuditDispatchLedger | None = None,
     on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None = None,
+    state_store: GateStateStore | None = None,
+    worker_token: str | None = None,
+    policy_sync_token: str | None = None,
 ) -> ThreadingHTTPServer:
-    """Serve health checks, GitHub webhooks and optionally signed audit verdicts."""
+    """Serve health checks, GitHub webhooks, signed audit verdicts, and worker/policy APIs."""
 
-    if audit_verdict_secret is not None and not isinstance(audit_verdict_secret, str):
-        raise ValueError("audit_verdict_secret must be a string")
-    resolved_secret = (audit_verdict_secret or "").strip()
+    if (audit_verdict_secret is not None and not isinstance(audit_verdict_secret, str)) or (worker_token is not None and not isinstance(worker_token, str)) or (policy_sync_token is not None and not isinstance(policy_sync_token, str)):
+        raise ValueError("audit/worker/policy_sync secret must be a string")
+    if state_store is not None and not isinstance(state_store, GateStateStore):
+        raise ValueError("invalid state_store")
+    resolved_secret, resolved_worker_token, resolved_policy_token = (audit_verdict_secret or "").strip(), (worker_token or "").strip(), (policy_sync_token or "").strip()
+    worker_api_enabled, policy_sync_enabled = state_store is not None and bool(resolved_worker_token), state_store is not None and bool(resolved_policy_token or resolved_worker_token)
+    verdict_enabled = bool(resolved_secret) or worker_api_enabled
     lanes = DEFAULT_AUDIT_VERDICT_TRUSTED_LANES if audit_verdict_trusted_lanes is None else audit_verdict_trusted_lanes
     if not isinstance(lanes, Sequence) or isinstance(lanes, (str, bytes)):
         raise ValueError("audit_verdict_trusted_lanes must be a sequence of lane names")
@@ -1431,6 +1442,10 @@ def create_webhook_http_server(
                 self.close_connection = True
 
         def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/worker/status" and worker_api_enabled:
+                assert state_store is not None
+                st, pl, extra = worker_api.handle_worker_status(self.headers.get_all("Authorization", []), state_store=state_store, worker_token=resolved_worker_token)
+                return self._send_json(st, pl, extra_headers=extra)
             if self.path in HEALTHCHECK_ENDPOINTS:
                 halted = reconciler.client.token_provider.is_halted
                 owner_action = reconciler.client.token_provider.owner_action
@@ -1463,48 +1478,35 @@ def create_webhook_http_server(
                     if self.path == "/readyz":
                         body["repositories"] = poll_dict["repositories"]
                         body["shadow_status_context"] = reconciler.shadow_status_context
+                if self.path == "/readyz" and state_store is not None:
+                    try:
+                        body["worker_pool"] = worker_api.build_readyz_worker_pool(state_store)
+                    except (GateStateStoreError, sqlite3.Error):
+                        body["status"], http_status = "degraded", 503
                 self._send_json(http_status, body)
                 return
             self._send_json(404, {"error": "not_found"})
 
-        def _audit_verdict(self, raw_body: bytes) -> None:
-            signatures = self.headers.get_all("X-Code-Mower-Signature-256", [])
-            if len(signatures) != 1 or not verify_webhook_signature(raw_body, signatures[0], resolved_secret):
-                return self._send_json(403, {"error": "invalid_signature"})
-            try:
-                payload = strict_json(raw_body.decode("utf-8"))
-                if not isinstance(payload.get("repo"), str):
-                    raise ValueError("invalid repository")
-                repo = reconciler.client.allowlist.assert_allowed(payload["repo"])
-                verdict = audit_dispatch.validate_cloud_audit_publication_payload(
-                    payload, trusted_lanes=trusted_lanes, expected_repo=repo, ledger=audit_dispatch_ledger,
-                )
-            except (ValueError, RepositoryNotAllowedError, RecursionError):
-                return self._send_json(400, {"error": "invalid_audit_verdict"})
-            try:
-                if on_audit_verdict is not None:
-                    on_audit_verdict(verdict)
-            except ValueError:
-                return self._send_json(400, {"error": "invalid_audit_verdict"})
-            except Exception:
-                return self._send_json(503, {"error": "audit_verdict_handler_failed", "retryable": True})
-            self._send_json(202, {"ok": True, "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha})
-
         def do_POST(self) -> None:  # noqa: N802
-            is_verdict = self.path == "/audit-verdicts" and bool(resolved_secret)
-            if self.path != "/webhook" and not is_verdict:
+            is_verdict = self.path == "/audit-verdicts" and verdict_enabled
+            route_ok = policy_sync_enabled if self.path == "/policy-sync" else worker_api_enabled
+            worker_limit = worker_api.WORKER_POST_LIMITS.get(self.path) if route_ok else None
+            is_worker_route = worker_limit is not None
+            strict_framing = is_verdict or is_worker_route
+            if self.path != "/webhook" and not strict_framing:
                 self._send_json(404, {"error": "not_found"})
                 return
             raw_len = self.headers.get("Content-Length", "")
             try:
-                if is_verdict and ("Transfer-Encoding" in self.headers or len(self.headers.get_all("Content-Length", [])) != 1
-                                   or not re.fullmatch(r"-?[0-9]+", raw_len.strip())):
+                if strict_framing and ("Transfer-Encoding" in self.headers or len(self.headers.get_all("Content-Length", [])) != 1
+                                       or not re.fullmatch(r"-?[0-9]+", raw_len.strip())):
                     raise ValueError("invalid content length")
                 content_length = int(raw_len)
             except ValueError:
                 self._send_json(400, {"error": "invalid_content_length"})
                 return
-            if content_length < 0 or content_length > (MAX_AUDIT_VERDICT_BYTES if is_verdict else MAX_WEBHOOK_BYTES):
+            max_bytes = MAX_AUDIT_VERDICT_BYTES if is_verdict else (worker_limit if is_worker_route else MAX_WEBHOOK_BYTES)
+            if content_length < 0 or content_length > max_bytes:
                 self._send_json(413, {"error": "payload_too_large"})
                 return
 
@@ -1529,7 +1531,10 @@ def create_webhook_http_server(
                     pass
                 return
             if is_verdict:
-                return self._audit_verdict(raw_body)
+                return self._send_json(*worker_api.handle_audit_verdict(self.headers.get_all("X-Code-Mower-Signature-256", []), raw_body, reconciler=reconciler, audit_verdict_secret=resolved_secret, worker_token=resolved_worker_token, state_store=state_store, trusted_lanes=trusted_lanes, audit_dispatch_ledger=audit_dispatch_ledger, on_audit_verdict=on_audit_verdict))
+            if is_worker_route:
+                assert state_store is not None
+                return self._send_json(*worker_api.dispatch_worker_post(self.path, self.headers.get_all("X-Code-Mower-Signature-256", []), raw_body, state_store=state_store, worker_token=resolved_worker_token, reconciler=reconciler, policy_sync_token=resolved_policy_token))
             header_map = {k: v for k, v in self.headers.items()}
             try:
                 result = reconciler.handle_webhook(header_map, raw_body)
@@ -2045,30 +2050,44 @@ def main(
         if poll_interval < 10:
             print("error: --poll-interval-seconds must be >= 10", file=sys.stderr)
             return 2
+        state_store: GateStateStore | None = None
         try:
+            state_db_path = source.get(ENV_GATE_STATE_DB, "").strip() or None
+            worker_token = source.get(ENV_WORKER_TOKEN, "").strip() or None
+            policy_sync_token = source.get(ENV_POLICY_SYNC_TOKEN, "").strip() or None
             audit_verdict_secret = source.get(ENV_AUDIT_VERDICT_SECRET, "").strip() or None
             if audit_verdict_secret and (on_audit_verdict is None or audit_dispatch_ledger is None):
                 raise ValueError(f"{ENV_AUDIT_VERDICT_SECRET} requires both on_audit_verdict and audit_dispatch_ledger")
             serve_host = resolve_serve_host(args.host, env=source)
             serve_port = resolve_serve_port(args.port, env=source)
+            if state_db_path:
+                state_store = GateStateStore(state_db_path)
             active_reconciler = reconciler or _build_reconciler_from_args(
                 args,
                 env=source,
                 webhook_secret=secret,
                 async_webhooks=True,
             )
+            effective_on_verdict = (
+                worker_api.wire_state_store(active_reconciler, state_store, on_audit_verdict)
+                if state_store is not None else on_audit_verdict
+            )
         except (
+            GateStateStoreError,
             GitHubAppAuthError,
             PermissionProfileError,
             RepositoryNotAllowedError,
             TaskDispatchError,
             ValueError,
+            OSError,
         ) as exc:
+            if state_store is not None:
+                state_store.close()
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
-        stop_event = threading.Event()
-        poll_status = BackgroundPollStatus()
+        stop_event, poll_status = threading.Event(), BackgroundPollStatus()
+        server_kwargs = {k: v for k, v in (("state_store", state_store), ("worker_token", worker_token), ("policy_sync_token", policy_sync_token)) if v is not None}
         try:
             server = create_webhook_http_server(
                 active_reconciler,
@@ -2076,14 +2095,17 @@ def main(
                 port=serve_port,
                 poll_status=poll_status,
                 audit_verdict_secret=audit_verdict_secret,
-                on_audit_verdict=on_audit_verdict,
+                on_audit_verdict=effective_on_verdict,
                 audit_dispatch_ledger=audit_dispatch_ledger,
                 audit_verdict_trusted_lanes=(_parse_csv_or_repeated(None, source[ENV_AUDIT_VERDICT_TRUSTED_LANES])
                                              if ENV_AUDIT_VERDICT_TRUSTED_LANES in source else None),
+                **server_kwargs,
             )
         except (OSError, ValueError) as exc:
             if reconciler is None and isinstance(active_reconciler.dispatcher, QueuedTaskDispatcher):
                 active_reconciler.dispatcher.close(timeout=1.0)
+            if state_store is not None:
+                state_store.close()
             print(
                 f"error: {exc}" if isinstance(exc, ValueError) else
                 f"error: failed to bind webhook server on {serve_host}:{serve_port}: {exc}",
@@ -2156,6 +2178,8 @@ def main(
             server.server_close()
             if isinstance(active_reconciler.dispatcher, QueuedTaskDispatcher):
                 active_reconciler.dispatcher.close(timeout=5.0, drain=True)
+            if state_store is not None:
+                state_store.close()
         return 0
 
     return 2

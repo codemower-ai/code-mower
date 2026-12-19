@@ -34,7 +34,10 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     CODE_MOWER_GITHUB_APP_POLL_INTERVAL_SECONDS="120"
 
 RUN groupadd --gid 10001 --system codemower \
-    && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin codemower
+    && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin codemower \
+    && mkdir -p /data \
+    && chown 10001:10001 /data \
+    && chmod 0700 /data
 
 COPY --from=builder --chown=root:root /opt/venv /opt/venv
 

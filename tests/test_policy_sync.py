@@ -64,13 +64,18 @@ class PolicySyncCloudTests(unittest.TestCase):
             p2, existing, out_file = root / "policy.yml", root / "existing.json", root / "out" / "policies.json"
             p2.write_text(policy_spec.render_policy_yml("regulated", protected_paths=["ledger/"]), encoding="utf-8")
             existing.write_text(json.dumps({"z-org/keep": {"gate_publisher": "cloud_app"}}), encoding="utf-8")
+            clean_env = {k: v for k, v in os.environ.items() if k not in {policy_sync.CLOUD_GATE_URL_ENV, policy_sync.DEFAULT_WORKER_TOKEN_ENV}} | {"CODE_MOWER_CONFIG_DIR": str(root / "empty-cfg")}
+            self.enterContext(mock.patch.dict(os.environ, clean_env, clear=True))
             for argv, expected_msg in (
                 (["--repo", "acme/widget", "--policy", str(p2), "--apply"], "requires exactly one target"),
                 (["--repo", "acme/widget", "--policy", str(p2), "--existing-json", str(existing), "--output", str(out_file), "--railway-service", "cloud-gate", "--apply"], "requires exactly one target"),
+                (["--repo", "acme/widget", "--policy", str(p2), "--output", str(out_file), "--cloud-gate-url", "https://gate.example.com", "--apply"], "requires exactly one target"),
                 (["--repo", "acme/widget", "--policy", str(p2), "--railway-service", "cloud-gate", "--apply"], "requires --existing-json"),
                 (["--repo", "acme/widget", "--policy", str(p2), "--output", str(existing), "--apply"], "will not overwrite existing output file"),
                 (["--repo", "acme/widget", "--policy", str(p2), "--existing-json", str(existing), "--output", str(p2), "--apply"], "must not overwrite source policy file"),
                 (["--repo", "acme/widget", "--policy", str(p2), "--existing-json", str(p2), "--dry-run"], "must not match source policy file"),
+                (["--repo", "acme/widget", "--policy", str(p2), "--cloud-gate-url", "http://gate.example.com", "--dry-run"], "clean https://"),
+                (["--repo", "acme/widget", "--policy", str(p2), "--cloud-gate-url", "https://u:p@gate.example.com", "--dry-run"], "embedded credentials"),
             ):
                 rc_bad, _, err_bad = _run_sync(argv)
                 self.assertEqual((rc_bad, expected_msg in err_bad), (1, True))
@@ -116,6 +121,19 @@ class PolicySyncCloudTests(unittest.TestCase):
             with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as r2:
                 code_mower_cli.main(["policy", "--help"])
             self.assertEqual((r1.exception.code, r2.exception.code, "sync-cloud" in out.getvalue()), (2, 0, True))
+
+    def test_cloud_gate_url_and_worker_env_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, wenv = Path(tmp) / "cfg", Path(tmp) / "cfg" / "worker.env"
+            cfg.mkdir(mode=0o700)
+            (cfg / "fleet.json").write_text(json.dumps({"cloud_gate_url": "https://gate.example.com/"}), encoding="utf-8")
+            env = {"CODE_MOWER_CONFIG_DIR": str(cfg)}
+            wenv.write_text('export CODE_MOWER_WORKER_TOKEN="tok-from-file"\n', encoding="utf-8")
+            os.chmod(wenv, 0o644)
+            self.assertRaisesRegex(policy_sync.PolicySyncError, "0600", policy_sync.resolve_worker_token, env=env)
+            os.chmod(wenv, 0o600)
+            self.assertEqual((policy_sync.resolve_cloud_gate_url(None, env=env), policy_sync.resolve_cloud_gate_url(None, env=env | {policy_sync.CLOUD_GATE_URL_ENV: "http://127.0.0.1:8080/"}), policy_sync.resolve_worker_token(env=env), policy_sync.resolve_worker_token(env=env | {"CODE_MOWER_WORKER_TOKEN": "tok-env"})), ("https://gate.example.com", "http://127.0.0.1:8080", "tok-from-file", "tok-env"))
+            self.assertRaises(policy_sync.PolicySyncError, policy_sync.resolve_worker_token, "bad-env", env=env)
 
 
 if __name__ == "__main__":

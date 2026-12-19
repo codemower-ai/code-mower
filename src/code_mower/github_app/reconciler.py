@@ -2157,6 +2157,7 @@ class Reconciler:
         )
         self._decision_authorities_override = decision_authorities is None and bool(os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip())
         self._decision_authorities = policy_parity.merge_decision_authorities(() if self._decision_authorities_override else self._owner_logins, include_env=True) if decision_authorities is None else policy_parity.merge_decision_authorities(self._owner_logins, decision_authorities)
+        self._policy_lock = threading.RLock()
         self._repo_policies, self._p2_diff_provider = {normalize_repo_slug(k): v for k, v in (policy_parity.load_repo_policies_from_env() if repo_policies is None else repo_policies).items()}, (policy_parity.load_p2_diff_provider_from_env() if p2_diff_provider is None else p2_diff_provider)
         self._gate_override_label = (
             DEFAULT_GATE_OVERRIDE_LABEL if gate_override_label is None else str(gate_override_label).strip().lower()
@@ -2595,6 +2596,21 @@ class Reconciler:
     @property
     def audit_dispatcher(self) -> IdempotentAuditDispatcher | None:
         return self._audit_dispatcher
+
+    def set_audit_dispatcher(self, audit_dispatcher: IdempotentAuditDispatcher | None) -> None:
+        if audit_dispatcher is not None and not isinstance(audit_dispatcher, IdempotentAuditDispatcher):
+            raise TypeError("audit_dispatcher must be an IdempotentAuditDispatcher")
+        self._audit_dispatcher = audit_dispatcher
+    def get_repo_policy(self, repo: str) -> policy_parity.RepoPolicy | None:
+        with self._policy_lock:
+            return self._repo_policies.get(normalize_repo_slug(repo))
+    def set_repo_policy(self, repo: str, policy: policy_parity.RepoPolicy) -> None:
+        if not isinstance(policy, policy_parity.RepoPolicy) or policy.policy_error is not None:
+            raise ValueError("policy must be a valid RepoPolicy without policy_error")
+        slug = self._client.allowlist.assert_allowed(repo)
+        with self._policy_lock:
+            self._repo_policies[slug] = policy
+        self.invalidate_poll_freshness(slug)
 
     def invalidate_poll_freshness(self, repo: str, pr_number: int | None = None) -> None:
         slug = normalize_repo_slug(repo)
@@ -3224,8 +3240,9 @@ class Reconciler:
     def _effective_publish_context(self, slug: str, publish_context: str | None, repo_policy: policy_parity.RepoPolicy | None) -> str | None:
         return (self._shadow_status_context if (self._shadow_status_context and ((rc := getattr(self._client, "_repo_status_contexts", None)) is None or rc.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app") else publish_context
     def _resolve_repo_policy(self, slug: str, default_branch: str, *, repo_private: bool | None = None) -> policy_parity.RepoPolicy | None:
-        if slug in self._repo_policies or not getattr(self._client, "allow_single_file_config_read", False):
-            return self._repo_policies.get(slug)
+        with self._policy_lock:
+            if slug in self._repo_policies or not getattr(self._client, "allow_single_file_config_read", False):
+                return self._repo_policies.get(slug)
         if not default_branch:
             return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")
         try:
@@ -3352,8 +3369,9 @@ class Reconciler:
 
         slug = self._client.allowlist.assert_allowed(repo)
         repo_mode = self.repo_publish_mode(slug)
-        publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), self._repo_policies.get(slug))
-        last_policy: list[policy_parity.RepoPolicy | None] = [self._repo_policies.get(slug)]
+        cached_policy = self.get_repo_policy(slug)
+        publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), cached_policy)
+        last_policy: list[policy_parity.RepoPolicy | None] = [cached_policy]
 
         try:
             self._client.token_provider.assert_not_halted()

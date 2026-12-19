@@ -239,27 +239,30 @@ class GateStateStore:
                 row = conn.execute("SELECT * FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", kargs).fetchone()
             self._job_available.notify_all()
             return True, self._job_dict(row)
-    def claim_job(self, worker_id: str, lanes: Sequence[str], *, lease_ttl_seconds: float | None = None, now: float | None = None) -> dict[str, Any] | None:
+    def claim_job(self, worker_id: str, lanes: Sequence[str], *, lease_ttl_seconds: float | None = None, allowed_repos: Sequence[str] | None = None, now: float | None = None) -> dict[str, Any] | None:
         wid, norm_lanes, ttl, claimed_row = _req_str("worker_id", worker_id), _normalize_lanes(lanes), self._ttl(lease_ttl_seconds), None
+        norm_repos = None if allowed_repos is None else tuple(dict.fromkeys(_normalize_repo(r) for r in allowed_repos))
         with self._lock:
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
                 expires_at = self._expiry(ts, ttl)
                 conn.execute("UPDATE audit_jobs SET status='failed', lease_token=NULL, error_code='lease_expired', updated_at=? WHERE status='leased' AND lease_expires_at<=? AND infra_retries>=?", (ts, ts, self._max_infra_retries))
                 reclaimed = conn.execute("UPDATE audit_jobs SET status='queued', lease_token=NULL, worker_id=NULL, leased_at=NULL, lease_expires_at=NULL, infra_retries=infra_retries+1, error_code='lease_expired', updated_at=? WHERE status='leased' AND lease_expires_at<=?", (ts, ts)).rowcount
-                if norm_lanes and (cand := conn.execute(f"SELECT dispatch_id FROM audit_jobs WHERE status='queued' AND lane IN ({','.join('?' for _ in norm_lanes)}) ORDER BY created_at ASC, dispatch_id ASC LIMIT 1", norm_lanes).fetchone()) is not None:
+                repo_clause = f" AND repo IN ({','.join('?' for _ in norm_repos)})" if norm_repos else ""
+                if norm_lanes and (norm_repos is None or norm_repos) and (cand := conn.execute(f"SELECT dispatch_id FROM audit_jobs WHERE status='queued' AND lane IN ({','.join('?' for _ in norm_lanes)}){repo_clause} ORDER BY created_at ASC, dispatch_id ASC LIMIT 1", (*norm_lanes, *(norm_repos or ()))).fetchone()) is not None:
                     conn.execute("UPDATE audit_jobs SET status='leased', lease_token=?, worker_id=?, leased_at=?, lease_expires_at=?, attempts=attempts+1, updated_at=? WHERE dispatch_id=? AND status='queued'", (secrets.token_urlsafe(32), wid, ts, expires_at, ts, cand["dispatch_id"]))
                     claimed_row = conn.execute("SELECT * FROM audit_jobs WHERE dispatch_id=?", (cand["dispatch_id"],)).fetchone()
             if reclaimed > 0:
                 self._job_available.notify_all()
             return None if claimed_row is None else self._job_dict(claimed_row, include_lease_token=True)
-    def wait_for_job(self, worker_id: str, lanes: Sequence[str], *, timeout_seconds: float = 0.0, lease_ttl_seconds: float | None = None) -> dict[str, Any] | None:
+    def wait_for_job(self, worker_id: str, lanes: Sequence[str], *, timeout_seconds: float = 0.0, lease_ttl_seconds: float | None = None, allowed_repos: Sequence[str] | None = None) -> dict[str, Any] | None:
         wid, norm_lanes, ttl, timeout = _req_str("worker_id", worker_id), _normalize_lanes(lanes), self._ttl(lease_ttl_seconds), min(_req_float("timeout_seconds", timeout_seconds), MAX_WAIT_SECONDS)
+        norm_repos = None if allowed_repos is None else tuple(dict.fromkeys(_normalize_repo(r) for r in allowed_repos))
         deadline, ph = time.monotonic() + timeout, ",".join("?" for _ in norm_lanes)
         with self._job_available:
             self._conn_or_raise()
             while self._conn is not None:
-                if (job := self.claim_job(wid, norm_lanes, lease_ttl_seconds=ttl)) is not None or timeout <= 0.0 or not norm_lanes:
+                if (job := self.claim_job(wid, norm_lanes, lease_ttl_seconds=ttl, allowed_repos=norm_repos)) is not None or timeout <= 0.0 or not norm_lanes or (norm_repos is not None and not norm_repos):
                     return job
                 if (remaining := deadline - time.monotonic()) <= 0.0:
                     return None
@@ -296,8 +299,24 @@ class GateStateStore:
             if shortened:
                 self._job_available.notify_all()
             return {"ok": True, "cancelled": False, "reason": "active", "lease_expires_at": new_expiry}
-    def complete_job(self, lease_token: str, worker_id: str, *, verdict: str | None = None, digest: str | None = None, summary: str | None = None, findings_count: int = 0, infra_error: bool = False, error_code: str | None = None, now: float | None = None) -> dict[str, Any]:
+    def validate_lease(self, lease_token: str, worker_id: str, *, expected_key: AuditDispatchKey | None = None, now: float | None = None) -> dict[str, Any]:
+        _req(isinstance(lease_token, str) and (expected_key is None or isinstance(expected_key, AuditDispatchKey)), "invalid validate_lease arguments")
+        wid = _req_str("worker_id", worker_id)
+        if not lease_token:
+            return {"ok": False, "status": "rejected", "reason": "lease_invalid_or_expired"}
+        with self._lock, self._write_tx() as conn:
+            ts = self._now_ts(now)
+            row, state = self._lookup_lease(conn, lease_token, wid, ts)
+            if state == "superseded" or row is None:
+                return {"ok": False, "status": "superseded" if state == "superseded" else "rejected", "reason": state}
+            if expected_key is not None:
+                _req((row["repo"], int(row["pr_number"]), row["head_sha"], row["lane"]) == (expected_key.repo, expected_key.pr_number, expected_key.head_sha, expected_key.lane), "verdict key does not match leased job")
+            new_expiry = self._expiry(ts, self._lease_ttl_seconds)
+            conn.execute("UPDATE audit_jobs SET lease_expires_at=?, updated_at=? WHERE dispatch_id=? AND status='leased'", (new_expiry, ts, row["dispatch_id"]))
+            return {"ok": True, "status": "active", "lease_expires_at": new_expiry}
+    def complete_job(self, lease_token: str, worker_id: str, *, verdict: str | None = None, digest: str | None = None, summary: str | None = None, findings_count: int = 0, infra_error: bool = False, error_code: str | None = None, expected_key: AuditDispatchKey | None = None, now: float | None = None) -> dict[str, Any]:
         _req(isinstance(lease_token, str) and type(infra_error) is bool, "invalid complete_job arguments")
+        _req(expected_key is None or isinstance(expected_key, AuditDispatchKey), "expected_key must be an AuditDispatchKey")
         wid = _req_str("worker_id", worker_id)
         if error_code is not None:
             _req(isinstance(error_code, str) and _ERROR_CODE_RE.fullmatch(error_code) is not None and not publication.contains_unsafe_finding_text(error_code), "invalid error_code")
@@ -315,6 +334,8 @@ class GateStateStore:
                 row, state = self._lookup_lease(conn, lease_token, wid, ts)
                 if state == "superseded" or row is None:
                     return {"ok": False, "status": "superseded" if state == "superseded" else "rejected", "reason": state}
+                if expected_key is not None:
+                    _req((row["repo"], int(row["pr_number"]), row["head_sha"], row["lane"]) == (expected_key.repo, expected_key.pr_number, expected_key.head_sha, expected_key.lane), "verdict key does not match leased job")
                 did = row["dispatch_id"]
                 if infra_error:
                     retries, code = int(row["infra_retries"]), error_code or "infra_error"
