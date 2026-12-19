@@ -577,6 +577,7 @@ class ReleaseHygieneTests(unittest.TestCase):
                 "tracker",
                 "upgrade",
                 "work-order",
+                "worker",
             ),
         )
         self.assertTrue(

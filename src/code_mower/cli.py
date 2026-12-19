@@ -94,6 +94,7 @@ from . import saas_reviewer_labeler
 from . import trailer_comment_labeler
 from . import upgrade as code_mower_upgrade
 from . import work_orders as code_mower_work_orders
+from . import worker_service as code_mower_worker_service
 from .provider_registry import REFERENCE_PROVIDERS
 from .providers import build_provider_model_env_report
 
@@ -511,6 +512,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "tracker": "Plan or apply guarded, idempotent Jira Cloud work-tracker mutations.",
     "upgrade": "Upgrade managed workflows in place while preserving repository settings.",
     "work-order": "Draft implementation work orders and builder experiment seeds.",
+    "worker": "Initialize, run, smoke-test, update, and manage the audit worker daemon.",
 }
 
 
@@ -774,6 +776,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "tracker": _make_optional_integration_handler("tracker"),
     "upgrade": code_mower_upgrade.main,
     "work-order": code_mower_work_orders.work_order_main,
+    "worker": code_mower_worker_service.main,
 }
 
 
