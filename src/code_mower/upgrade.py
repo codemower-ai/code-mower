@@ -6915,7 +6915,7 @@ def _plan_retired_tool_pruning(repo_root: Path, *, managed_workflows: Sequence[t
 
 def _zero_workflow_config(
     repo_root: Path, config: str | None, profile: str | None, *, keep_local_cli_audits: bool = False,
-) -> tuple[str, Mapping[str, Any] | None, str | None, bool]:
+) -> tuple[str, Mapping[str, Any] | None, str | None, bool, tuple[str, ...]]:
     from . import agent_rules as cm_agent_rules, policy_spec
 
     policy = _validate_managed_path(repo_root, policy_spec.POLICY_SPEC_PATH)
@@ -6934,7 +6934,7 @@ def _zero_workflow_config(
         source = policy_spec.POLICY_SPEC_PATH if has_policy else "code-mower.yml"
         if not legacy.exists():
             if has_policy:
-                return source, None, None, False
+                return source, None, None, False, ()
             raise UpgradeError(f"missing {policy_spec.POLICY_SPEC_PATH} or code-mower.yml with gate.publisher: cloud_app")
     if not legacy.is_file():
         raise UpgradeError(f"expected a regular config file: {legacy}")
@@ -6973,21 +6973,37 @@ def _zero_workflow_config(
     active_local_cli = [name for name in active if lanes.get(name, {}).get("driver") == "local_cli"]
     if not keep_local_cli_audits and active_local_cli:
         raise UpgradeError(f"--to-zero-workflow cannot remove workflows needed by active local_cli lane {active_local_cli[0]}")
-    return source or str(legacy), cfg, profile_id, bool(active_local_cli)
+    return source or str(legacy), cfg, profile_id, bool(active_local_cli), tuple(dict.fromkeys(active))
 
 
 def _zero_workflow_standard_entries(
     repo_root: Path, init_mod: Any, loaded_cfg: Mapping[str, Any] | None, profile_id: str | None,
+    active_lanes: Sequence[str] = (),
 ) -> tuple[list[dict[str, Mapping[str, Any]]], dict[str, Mapping[str, Any]] | None]:
     from . import package
 
     # Reconstruct pre-migration workflows without changing the validated cloud config.
     candidates: list[tuple[Mapping[str, Any], str, bool]] = []
     if loaded_cfg is not None:
-        selected = profile_id if profile_id and profile_id != init_mod.THIN_PROFILE_ID else "recommended"
-        if selected in loaded_cfg["profiles"]:
+        resolved_exact = bool(profile_id and profile_id != init_mod.THIN_PROFILE_ID)
+        selected = profile_id if resolved_exact else "recommended"
+        if resolved_exact and selected in loaded_cfg["profiles"]:
             cfg = {**loaded_cfg, "gate": {"publisher": "actions"}}
             candidates.append((cfg, selected, True))
+        else:
+            if active_lanes and all(lane in loaded_cfg["lanes"] for lane in active_lanes):
+                exact_prof = "__zero_workflow_active__"
+                exact_cfg = {
+                    **loaded_cfg,
+                    "gate": {"publisher": "actions"},
+                    "profiles": {**loaded_cfg["profiles"], exact_prof: {"description": "resolved active lanes", "lanes": list(active_lanes)}},
+                }
+                candidates.append((exact_cfg, exact_prof, True))
+            if selected in loaded_cfg["profiles"]:
+                cfg = {**loaded_cfg, "gate": {"publisher": "actions"}}
+                candidates.append((cfg, selected, False))
+        if selected in loaded_cfg["profiles"]:
+            cfg = {**loaded_cfg, "gate": {"publisher": "actions"}}
             active = cfg["profiles"][selected]["lanes"]
             local_lanes = {
                 name: {**lane, "driver": "local_cli"} if name in active and lane["type"] == "audit" else lane
@@ -7063,7 +7079,7 @@ def _run_zero_workflow_upgrade(
     directory = repo_root / ".github/workflows"
     if directory.parent.is_symlink() or directory.is_symlink():
         raise UpgradeError("refusing symlink at .github or .github/workflows")
-    source, loaded_cfg, profile_id, has_active_local_cli = _zero_workflow_config(
+    source, loaded_cfg, profile_id, has_active_local_cli, active_lanes = _zero_workflow_config(
         repo_root, config, profile, keep_local_cli_audits=keep_local_cli_audits,
     )
     init_mod = cm_migration._load_init_module()
@@ -7072,7 +7088,7 @@ def _run_zero_workflow_upgrade(
     baselines = _load_workflow_baselines(source_root, pkg_root)
     default_env_vals = _default_owner_surface_env_values(init_mod)
     default_crons = _default_owner_surface_crons(init_mod)
-    variants, primary_entries = _zero_workflow_standard_entries(repo_root, init_mod, loaded_cfg, profile_id)
+    variants, primary_entries = _zero_workflow_standard_entries(repo_root, init_mod, loaded_cfg, profile_id, active_lanes)
 
     def retention_reason(canonical: str, raw: bytes) -> str | None:
         try:
