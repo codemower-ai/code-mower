@@ -73,7 +73,7 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             job2 = self._req(port, "POST", "/worker/claim", {"worker_id": "w2", "version": "2.2.0", "lanes": ["codex"]})[1]["job"]
             v2, dup_status, orig_pub = base_v | {"lease_token": job2["lease_token"], "worker_id": "w2"}, [], rec.client.create_audit_check_run
             def _ambiguous_timeout(*a: Any, **kw: Any) -> Any:
-                dup_status.append(self._req(port, "POST", "/audit-verdicts", v2)[0]); orig_pub(*a, **kw); raise OSError("timeout")  # noqa: E702
+                dup_status.append(self._req(port, "POST", "/audit-verdicts", v2)[0]); orig_pub(*a, **kw); raise json.JSONDecodeError("truncated", "{", 1)  # noqa: E702
             with mock.patch.object(rec.client, "create_audit_check_run", side_effect=_ambiguous_timeout):
                 st_amb = self._req(port, "POST", "/audit-verdicts", v2)
             st_amb_retry = self._req(port, "POST", "/audit-verdicts", v2)
