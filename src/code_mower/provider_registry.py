@@ -44,9 +44,12 @@ class ProviderLane:
     product: str | None = None
     transport: str | None = None
     vendor_family: str | None = None
+    trailer_lane: str | None = None
+    review_hygiene: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provider_config", _freeze_mapping(self.provider_config))
+        object.__setattr__(self, "review_hygiene", _freeze_mapping(self.review_hygiene))
         if self.vendor_family is None:
             resolved = (
                 vendor_families.resolve_vendor_family(self.lane_id)
@@ -168,6 +171,10 @@ REFERENCE_PROVIDERS: dict[str, ProviderLane] = {
             # an unsupported value fails closed in both.
             "campaign_auth_mode_env": "CODE_MOWER_CODEX_CAMPAIGN_AUTH_MODE",
         },
+        review_hygiene={
+            "workflow": ".github/workflows/codex-clear-stale.yml",
+            "token_env": "GITHUB_TOKEN",
+        },
     ),
     "claude_review": ProviderLane(
         lane_id="claude_review",
@@ -197,6 +204,7 @@ REFERENCE_PROVIDERS: dict[str, ProviderLane] = {
         token_env=("DISPATCH_TOKEN", "GITHUB_TOKEN"),
         result_sources=("trailer_comment",),
         merge_authority=True,
+        trailer_lane="claude",
         provider_config={
             "command": "claude",
             "model_env": "CLAUDE_AUDIT_MODEL",
@@ -228,6 +236,10 @@ REFERENCE_PROVIDERS: dict[str, ProviderLane] = {
             "doctor_probe_auth_status_fields": ("api_error_status",),
             "campaign_adapter_argv": _maintained_campaign_adapter_argv("claude"),
             "campaign_adapter_timeout_seconds": 900,
+        },
+        review_hygiene={
+            "workflow": ".github/workflows/claude-clear-stale.yml",
+            "token_env": "GITHUB_TOKEN",
         },
     ),
     "devin": ProviderLane(
@@ -490,10 +502,12 @@ REFERENCE_PROVIDERS: dict[str, ProviderLane] = {
         ),
         token_env=("GITHUB_TOKEN",),
         result_sources=("trailer_comment",),
-        informational=True,
+        informational=False,
+        merge_authority=True,
         enabled_by_default=False,
-        trigger_policy="manual",
+        trigger_policy="label",
         spend_policy="included",
+        trailer_lane="antigravity_cli",
         provider_config={
             "command": "agy",
             "alternate_commands": ("antigravity",),
@@ -510,11 +524,15 @@ REFERENCE_PROVIDERS: dict[str, ProviderLane] = {
                 "state in trusted environments"
             ),
             "status": (
-                "forward Google CLI research lane; not merge authority until "
-                "calibrated against Gemini compatibility records"
+                "calibrated opt-in merge-authority third-peer CLI lane "
+                "(v2.1.0, 51-case seeded benchmark verified)"
             ),
             "campaign_adapter_argv": _maintained_campaign_adapter_argv("antigravity"),
             "campaign_adapter_timeout_seconds": 900,
+        },
+        review_hygiene={
+            "workflow": ".github/workflows/antigravity-cli-clear-stale.yml",
+            "token_env": "GITHUB_TOKEN",
         },
     ),
     "hermes_cli": ProviderLane(

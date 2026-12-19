@@ -54,16 +54,16 @@ provider_templates:
     driver: "local_cli"
     type: "audit"
     adapter: null
-    trailer_lane: null
+    trailer_lane: "antigravity_cli"
     spend_policy: "included"
-    merge_authority: false
-    informational: true
+    merge_authority: true
+    informational: false
     enabled_by_default: false
     events: []
     token_env:
       - "GITHUB_TOKEN"
     token_env_any: []
-    trigger_policy: "manual"
+    trigger_policy: "label"
     provider_config:
       command: "agy"
       alternate_commands:
@@ -80,8 +80,10 @@ provider_templates:
       doctor_probe_args:
         - "--version"
       auth: "run `agy` login/install locally; set ANTIGRAVITY_CLI_USE_AMBIENT_HOME=1 to opt into local OAuth state in trusted environments"
-      status: "forward Google CLI research lane; not merge authority until calibrated"
-    review_hygiene: {}
+      status: "calibrated opt-in merge-authority third-peer CLI lane (v2.1.0, 51-case seeded benchmark verified)"
+    review_hygiene:
+      workflow: ".github/workflows/antigravity-cli-clear-stale.yml"
+      token_env: "GITHUB_TOKEN"
   claude_audit:
     provider: "claude"
     driver: "local_cli"
@@ -670,7 +672,7 @@ profiles:
       - "aider"
     source: "repo"
   third_peer:
-    description: "Optional third local CLI reviewer calibration profile; Google, Grok, Hermes, and Muse CLI lanes stay informational until catch rate and false positives are measured."
+    description: "Optional third local CLI reviewer profile; Antigravity CLI is a calibrated opt-in merge-authority third-peer lane (v2.1.0), while Gemini, Grok, Hermes, and Muse CLI lanes stay informational until calibrated."
     lanes:
       - "antigravity_cli"
       - "gemini_cli"
@@ -681,7 +683,6 @@ profiles:
   cli_research:
     description: "Optional local CLI and protocol research profile; use for on-demand review capture, not routine merge gates."
     lanes:
-      - "antigravity_cli"
       - "gemini_cli"
       - "grok_build"
       - "hermes_cli"

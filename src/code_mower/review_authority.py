@@ -121,10 +121,15 @@ def review_authority(
     declared = lanes.get(lane_id) if isinstance(lanes, Mapping) else None
     if isinstance(declared, Mapping):
         policy_source = "repository"
-        declaration = normalize_lane(lane_id, declared, config=config)
+        declaration = normalize_lane(lane_id, declared, config=config, enforce_role=False)
     elif lane_id in REFERENCE_PROVIDERS:
         policy_source = "starter"
-        declaration = normalize_lane(lane_id, reference_review_config(lane_id), config=config)
+        declaration = normalize_lane(
+            lane_id,
+            reference_review_config(lane_id, enforce_role=False),
+            config=config,
+            enforce_role=False,
+        )
     else:
         raise ConfigError(f"unknown review lane {lane_id!r}")
     configured = bool(declaration.get("merge_authority")) and not bool(

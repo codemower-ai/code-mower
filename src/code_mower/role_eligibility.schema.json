@@ -49,6 +49,7 @@
     "transport": {
       "enum": [
         "agent_handoff",
+        "antigravity_cli",
         "devin_cli",
         "devin_api_v3"
       ],

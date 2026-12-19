@@ -55,11 +55,16 @@ QUALIFICATIONS = MappingProxyType({
         "antigravity", "orchestrator", "agent_handoff", "agent_handoff", "unrestricted",
         "https://github.com/codemower-ai/code-mower/pull/1135",
     ),
+    "antigravity-reviewer-v210": Qualification(
+        "antigravity", "reviewer", "antigravity_cli", "local_runner", "unrestricted",
+        "https://github.com/codemower-ai/code-mower/issues/1384",
+    ),
 })
 DEFAULT_QUALIFICATIONS = MappingProxyType({
     ("devin", "builder", "devin_cli"): "devin-cli-builder-v1",
     ("devin", "builder", "devin_api_v3"): "devin-hosted-builder-v140",
     ("antigravity", "orchestrator", "agent_handoff"): "antigravity-orchestrator-v1",
+    ("antigravity", "reviewer", "antigravity_cli"): "antigravity-reviewer-v210",
 })
 
 
@@ -129,10 +134,16 @@ def decide_role(
         capable = mode != "unavailable" and not (merge_authority and mode == "evidence_only")
         if role == "builder":
             scope = "bounded"
+    elif (product, role) == ("antigravity", "reviewer"):
+        if transport is not None and transport != "antigravity_cli":
+            raise ConfigError("Antigravity reviewer transport must be antigravity_cli")
+        selected_transport = "antigravity_cli"
+        mode = "local_runner"
     qualification_state = "repository_policy"
     if (
         product == "devin"
         or (product, role) == ("antigravity", "orchestrator")
+        or ((product, role) == ("antigravity", "reviewer") and merge_authority)
         or qualification is not None
         or settings.get("qualification") is not None
     ):

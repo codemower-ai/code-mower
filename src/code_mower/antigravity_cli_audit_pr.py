@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Antigravity CLI as an informational Code Mower calibration reviewer."""
+"""Run Antigravity CLI as an attested Code Mower peer reviewer."""
 
 from __future__ import annotations
 

@@ -79,6 +79,9 @@ def _resolve_lane_verdicts(lanes: Sequence[pr_ops.LaneSpec], raw: Mapping[str, s
         id_counts[nid], d_counts[d] = id_counts.get(nid, 0) + 1, d_counts.get(d, 0) + 1
     key_to_lane = {ln.id.strip().lower().replace("_", "-"): ln.id for ln in lanes if id_counts[ln.id.strip().lower().replace("_", "-")] == 1}
     key_to_lane.update({d: ln.id for ln in lanes if d_counts[d := ln.dispatch_lane.strip().lower().replace("_", "-")] == 1 and d not in id_counts})
+    ag_cli = [ln.id for ln in lanes if ln.dispatch_lane.strip().lower() == "antigravity_cli"]
+    if len(ag_cli) == 1 and "antigravity" not in key_to_lane and "antigravity" not in id_counts and "antigravity" not in d_counts:
+        key_to_lane["antigravity"] = ag_cli[0]
     resolved: dict[str, str] = {}
     for token, verdict in normalized.items():
         if (tid := key_to_lane.get(token)) is not None:

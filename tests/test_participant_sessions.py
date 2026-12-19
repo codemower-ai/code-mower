@@ -342,6 +342,103 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(builder_lineage.admit(lineage, "codex"))
         self.assertTrue(builder_lineage.admit(lineage, "claude"))
 
+    def test_antigravity_opt_in_merge_authority_third_peer_parity_and_workflows(self):
+        from code_mower import package, pr_ops
+        from code_mower.doctor_checks.provider_review_hygiene import check_review_hygiene
+        from code_mower.provider_registry import REFERENCE_PROVIDERS
+
+        expected_hygiene = {
+            "workflow": ".github/workflows/antigravity-cli-clear-stale.yml",
+            "token_env": "GITHUB_TOKEN",
+        }
+        lane = REFERENCE_PROVIDERS["antigravity_cli"]
+        self.assertEqual(
+            (lane.merge_authority, lane.informational, lane.enabled_by_default, lane.trigger_policy, lane.trailer_lane),
+            (True, False, False, "label", "antigravity_cli"),
+        )
+        self.assertEqual(dict(lane.review_hygiene), expected_hygiene)
+        self.assertIsNone(REFERENCE_PROVIDERS["codex"].trailer_lane)
+        self.assertNotIn("trailer_lane", participants.reference_review_config("codex"))
+        self.assertEqual(participants.reference_review_config("claude_audit")["trailer_lane"], "claude")
+        self.assertIn("merge-authority", lane.provider_config["status"])
+        self.assertIn("v2.1.0", lane.provider_config["status"])
+
+        catalog = package.load_provider_templates(STARTER.parent / "providers.yml")
+        starter = config.load_config(STARTER)
+        ref_cfg = participants.reference_review_config("antigravity_cli")
+        self.assertEqual(config.validate_config(starter), [])
+        for name, entry in (
+            ("providers.yml", catalog["provider_templates"]["antigravity_cli"]),
+            ("code-mower.example.yml", starter["lanes"]["antigravity_cli"]),
+            ("reference_review_config", ref_cfg),
+        ):
+            with self.subTest(source=name):
+                self.assertTrue(entry["merge_authority"])
+                self.assertFalse(entry["informational"])
+                self.assertFalse(entry["enabled_by_default"])
+                self.assertEqual(entry["trigger_policy"], "label")
+                self.assertEqual(entry["trailer_lane"], "antigravity_cli")
+                self.assertEqual(entry["review_hygiene"], expected_hygiene)
+
+        for profile in ("recommended", "public_oss", "cli_research"):
+            self.assertNotIn("antigravity_cli", starter["profiles"][profile]["lanes"])
+            self.assertNotIn("antigravity_cli", catalog["profiles"][profile]["lanes"])
+        self.assertNotIn("antigravity_cli", starter["profiles"]["thin"]["lanes"])
+        self.assertIn("antigravity_cli", starter["profiles"]["third_peer"]["lanes"])
+        self.assertIn("antigravity_cli", catalog["profiles"]["third_peer"]["lanes"])
+
+        # Minimal config without antigravity_cli in lanes still receives review_hygiene and workflows.
+        minimal = copy.deepcopy(starter)
+        minimal["lanes"] = {"codex": starter["lanes"]["codex"], "claude_audit": starter["lanes"]["claude_audit"]}
+        minimal["profiles"] = {"recommended": starter["profiles"]["recommended"]}
+        configured = participants.config_with_participants(minimal, ("claude", "codex", "antigravity"))
+        self.assertEqual(config.validate_config(configured), [])
+        self.assertEqual(configured["lanes"]["antigravity_cli"]["review_hygiene"], expected_hygiene)
+        specs = {spec.id: spec for spec in pr_ops.extract_lane_specs(configured)}
+        self.assertFalse(specs["antigravity_cli"].manual)
+        self.assertEqual(specs["antigravity_cli"].dispatch_lane, "antigravity_cli")
+        self.assertEqual((specs["codex"].dispatch_lane, specs["claude_audit"].dispatch_lane), ("codex", "claude"))
+
+        from code_mower.github_app import pr_ops_parity
+
+        omitted_tl = copy.deepcopy(configured)
+        omitted_tl["lanes"]["antigravity_cli"].pop("trailer_lane", None)
+        omitted_specs = pr_ops.extract_lane_specs(omitted_tl)
+        omitted_by_id = {spec.id: spec for spec in omitted_specs}
+        self.assertEqual(omitted_by_id["antigravity_cli"].dispatch_lane, "antigravity_cli")
+        self.assertEqual(pr_ops_parity._resolve_lane_verdicts(omitted_specs, {"antigravity": "PASS"}), {"antigravity_cli": "PASS"})
+        self.assertEqual(pr_ops_parity._resolve_lane_verdicts(omitted_specs, {"antigravity_cli": "BLOCKED"}), {"antigravity_cli": "BLOCKED"})
+        unrelated_spec = pr_ops.LaneSpec("claude_review", "claude", "claude-review", "manual", "needs-claude-review", "claude-review-done", "claude-review-blocked", frozenset(), frozenset())
+        gemini_ag_author = pr_ops.LaneSpec("gemini_cli", "antigravity", "gemini", "local_cli", "needs-gemini-cli-audit", "gemini-cli-audit-done", "gemini-cli-audit-blocked", frozenset(), frozenset())
+        self.assertEqual(pr_ops_parity._resolve_lane_verdicts((unrelated_spec, gemini_ag_author), {"claude": "PASS", "antigravity": "PASS"}), {})
+
+        plan = init.render_init_plan(minimal, config_path=str(STARTER), package_mode=True, participants=("claude", "codex", "antigravity"))
+        self.assertIn("antigravity_cli", plan.data["merge_authority_lanes"])
+        self.assertNotIn("antigravity_cli", plan.data["informational_lanes"])
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "generated"
+            init.apply_init_plan(plan, output)
+            for wf in (
+                ".github/workflows/local-cli-audit.yml",
+                ".github/workflows/local-audit-publication.yml",
+                ".github/workflows/antigravity-cli-clear-stale.yml",
+            ):
+                self.assertTrue((output / wf).is_file(), wf)
+            self.assertIn("tools/run_antigravity_audit_pr.sh", (output / ".github/workflows/local-cli-audit.yml").read_text("utf-8"))
+            hygiene = check_review_hygiene(
+                "antigravity_cli",
+                configured["lanes"]["antigravity_cli"],
+                repo_root=output,
+                config=configured,
+            )
+            self.assertEqual(hygiene.status, "pass")
+
+        brief = session.build_session(repo="team/project", host="codex", selected=("claude", "codex", "antigravity"), config={})
+        antigravity_member = next(m for m in brief["participants"] if m["id"] == "antigravity")
+        self.assertTrue(antigravity_member["reviewer"]["merge_authority"])
+        self.assertFalse(antigravity_member["reviewer"]["informational"])
+        self.assertEqual(antigravity_member["reviewer"]["eligibility"]["qualification"], "qualified")
+
 
 JIRA_TRACKER_CONFIG = {
     "tracker": {
