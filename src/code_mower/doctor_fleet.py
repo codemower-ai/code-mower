@@ -828,7 +828,7 @@ def _check_worker_fleet(*, worker_pool: Mapping[str, Any] | None, worker_enabled
         online = raw_on if (isinstance(raw_on, int) and not isinstance(raw_on, bool)) else sum(1 for w in workers_list if str(w.get("status") or "").lower() == "online")
         out.append(DoctorCheck("fleet.worker_online", STATUS_PASS, f"{online} audit worker(s) online", detail={"source": "readyz", "online_workers": online}) if online >= 1 else DoctorCheck("fleet.worker_online", STATUS_FAIL, "0 audit workers online", detail={"source": "readyz", "online_workers": online}, remediation="Install or restart the worker daemon with `code-mower worker init --apply` or `code-mower worker service restart`."))
         raw_vers = worker_pool.get("versions")
-        vers = [str(v) for v in (raw_vers.keys() if isinstance(raw_vers, Mapping) else raw_vers) if isinstance(v, str) and v.strip()] if isinstance(raw_vers, (list, Mapping)) else [w.get("version") if isinstance(w.get("version"), str) and w.get("version").strip() else "" for w in workers_list if str(w.get("status") or "").lower() == "online"]
+        vers = [v.strip() if isinstance(v, str) and v.strip() else "" for v in (raw_vers.keys() if isinstance(raw_vers, Mapping) else raw_vers)] if isinstance(raw_vers, (list, Mapping)) else [w.get("version") if isinstance(w.get("version"), str) and w.get("version").strip() else "" for w in workers_list if str(w.get("status") or "").lower() == "online"]
         if not vers:
             out.append(DoctorCheck("fleet.worker_version", STATUS_FAIL, "no online worker versions reported", detail={"source": "readyz", "target_version": target_ver, "versions": []}))
         else:
@@ -843,8 +843,9 @@ def _check_worker_fleet(*, worker_pool: Mapping[str, Any] | None, worker_enabled
         except (worker_service.WorkerServiceError, runners.RunnerError) as exc:
             st = {"ok": False, "healthy": False, "error": str(exc)}
         host_lbl = remote_host or "local"
-        ok_svc = st.get("ok") is True and st.get("healthy") is True and st.get("running") is not False and (not st.get("launchctl_checked") or st.get("running") is True)
-        out.append(DoctorCheck("fleet.worker_online", STATUS_PASS, f"worker service healthy on {host_lbl}", detail={"source": "service_status", "host": host_lbl}) if ok_svc else DoctorCheck("fleet.worker_online", STATUS_FAIL, f"worker service unhealthy on {host_lbl}: {st.get('error') or '; '.join(st.get('issues') or ()) or 'not running'}", detail={"source": "service_status", "host": host_lbl}, remediation="Run `code-mower worker service status` or `code-mower worker init --apply`."))
+        ok_svc = st.get("ok") is True and st.get("healthy") is True and st.get("running") is True
+        svc_reason = st.get("error") or "; ".join(st.get("issues") or ()) or ("runtime status unverified (running!=true)" if st.get("running") is not True else "not running")
+        out.append(DoctorCheck("fleet.worker_online", STATUS_PASS, f"worker service healthy on {host_lbl}", detail={"source": "service_status", "host": host_lbl}) if ok_svc else DoctorCheck("fleet.worker_online", STATUS_FAIL, f"worker service unhealthy on {host_lbl}: {svc_reason}", detail={"source": "service_status", "host": host_lbl}, remediation="Run `code-mower worker service status` or `code-mower worker init --apply`."))
         w_ver = _norm_ver(st.get("version")) if isinstance(st.get("version"), str) else None
         out.append(DoctorCheck("fleet.worker_version", STATUS_PASS, f"worker version aligned at v{w_ver}", detail={"source": "service_status", "host": host_lbl, "version": w_ver}) if (w_ver and _vers_equal(w_ver, target_ver)) else DoctorCheck("fleet.worker_version", STATUS_FAIL, f"worker version ({w_ver or 'unknown'}) != v{target_ver}", detail={"source": "service_status", "host": host_lbl, "version": w_ver, "target_version": target_ver}, remediation="Run `code-mower worker self-update --apply` on the worker host."))
     if skip_smoke or offline:
@@ -853,7 +854,8 @@ def _check_worker_fleet(*, worker_pool: Mapping[str, Any] | None, worker_enabled
         out.append(DoctorCheck("fleet.worker_smoke", STATUS_SKIP, "skipped (no local worker.env or --runners-host configured)"))
     else:
         try:
-            sm = worker_smoke_fn(remote_host, timeout) if worker_smoke_fn is not None else worker_service.run_worker_smoke(host=remote_host, timeout=timeout, env=env, home=home)
+            smoke_timeout = min(runners.MAX_SMOKE_TIMEOUT, max(timeout, runners.DEFAULT_SMOKE_TIMEOUT))
+            sm = worker_smoke_fn(remote_host, smoke_timeout) if worker_smoke_fn is not None else worker_service.run_worker_smoke(host=remote_host, timeout=smoke_timeout, env=env, home=home)
         except (worker_service.WorkerServiceError, runners.RunnerError) as exc:
             out.append(DoctorCheck("fleet.worker_smoke", STATUS_FAIL, f"worker smoke failed: {exc}"))
         else:

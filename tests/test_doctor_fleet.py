@@ -764,6 +764,11 @@ class DoctorFleetTests(unittest.TestCase):
             rules_check_fn=_OK_RULES, env={},
         ))
         self.assertEqual((cm_fail["fleet.worker_online"].status, cm_fail["fleet.worker_version"].status, cm_fail["fleet.worker_smoke"].status), (STATUS_FAIL, STATUS_FAIL, STATUS_SKIP))
+        # Local worker service status without running=True runtime evidence must fail fleet.worker_online.
+        with tempfile.TemporaryDirectory() as tmp:
+            (cfg := Path(tmp) / "fleet.json").write_text(json.dumps({"worker_enabled": True}), encoding="utf-8")
+            cm_unv = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg, target_version="2.2.0", skip_smoke=True, gh_api=env.gh_api, worker_status_fn=lambda _h, _t: {"ok": True, "healthy": True, "running": None, "version": "2.2.0"}, rules_check_fn=_OK_RULES, env={}))
+            self.assertEqual((cm_unv["fleet.worker_online"].status, cm_unv["fleet.worker_version"].status), (STATUS_FAIL, STATUS_PASS))
 
 if __name__ == "__main__":
     unittest.main()
