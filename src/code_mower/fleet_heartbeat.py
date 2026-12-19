@@ -1,0 +1,379 @@
+"""Transition-only daily fleet health heartbeat (`code-mower fleet heartbeat`)."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext, suppress
+from datetime import datetime, timezone
+import errno
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import plistlib
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+from . import doctor_fleet, file_locks, runners
+from .doctor_checks.github_api import _sanitized_http_status
+from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
+
+SCHEMA_VERSION, STATUS_OK, VALID_STATUSES = "code_mower.fleet_heartbeat.v1", "ok", frozenset({"ok", STATUS_WARN, STATUS_FAIL})
+LAUNCHD_LABEL, DEFAULT_LAUNCHD_HOUR, DEFAULT_LAUNCHD_MINUTE = "ai.codemower.fleet-heartbeat", 9, 0
+MAX_STATE_BYTES, MAX_COMMENT_BYTES, MAX_COMMENT_CHECKS, MAX_TARGET_SLOTS = 64 * 1024, 32 * 1024, 30, 16
+_DEFAULT_LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+_LAUNCHD_ENV_KEYS = ("CODE_MOWER_STATE_DIR", "CODE_MOWER_CONFIG_DIR", "XDG_CONFIG_HOME", "CODE_MOWER_FLEET_REPOS", "CODE_MOWER_FLEET_RUNNERS_HOST", "CODE_MOWER_CLOUD_GATE_URL", "GH_HOST")
+_ISSUE_NUM_RE, _SAFE_CHECK_ID_RE, _SAFE_LABEL_RE = re.compile(r"^[1-9][0-9]{0,9}\Z"), re.compile(r"[^A-Za-z0-9._:/-]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+FleetDoctorFn, RunnersSmokeFn, NotifyIssueFn = Callable[..., doctor_fleet.FleetReport | Mapping[str, Any]], Callable[..., Mapping[str, Any]], Callable[..., str | None]
+
+def default_state_path(*, state_file: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
+    if state_file is not None: return state_file.expanduser()  # noqa: E701
+    if raw_dir := str((os.environ if env is None else env).get("CODE_MOWER_STATE_DIR") or "").strip(): return Path(raw_dir).expanduser() / "fleet-heartbeat-state.json"  # noqa: E701
+    return (home if home is not None else Path.home()) / ".cache" / "code-mower" / "fleet-heartbeat-state.json"
+
+def parse_github_issue(raw: str) -> tuple[str, int]:
+    text = raw.strip()
+    if not text or "#" not in text or any(ch.isspace() or ord(ch) < 32 for ch in text): raise ValueError(f"invalid --github-issue {raw!r}: expected owner/repo#N")  # noqa: E701
+    repo_part, num_part = text.split("#", 1)
+    if "#" in num_part or not _ISSUE_NUM_RE.fullmatch(num_part): raise ValueError(f"invalid --github-issue {raw!r}: expected owner/repo#N")  # noqa: E701
+    return runners.validate_repo(repo_part), int(num_part)
+
+def _sanitize_id(raw: Any) -> str: return (_SAFE_CHECK_ID_RE.sub("_", str(raw or "").strip()).strip("_")[:160]) or "unknown"  # noqa: E701
+def _parse_utc(raw: Any) -> datetime | None:
+    if isinstance(raw, str) and (text := raw.strip()):
+        with suppress(ValueError):
+            dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+            return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return None
+def _validate_finite(name: str, value: float, *, max_value: float | None = None, allow_zero: bool = True) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 or (not allow_zero and value == 0) or (max_value is not None and value > max_value):
+        raise ValueError(f"{name} must be a valid finite number")
+    return float(value)
+def _no_ctrl(name: str, value: str) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value): raise ValueError(f"{name} contains control characters")  # noqa: E701
+    return value
+def _write_private_exclusive(path: Path, text: str, *, fsync: bool = False) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1; fh.write(text)  # noqa: E702
+            if fsync: fh.flush(); os.fsync(fh.fileno())  # noqa: E701, E702
+    finally:
+        if fd >= 0: os.close(fd)  # noqa: E701
+def _check_parent_and_target(path: Path, action: str) -> None:
+    for check_p, kind in ((path.parent, "parent"), (path, "target")):
+        with suppress(FileNotFoundError):
+            st = os.lstat(check_p)
+            if stat.S_ISLNK(st.st_mode) or (kind == "parent" and not stat.S_ISDIR(st.st_mode)) or (kind == "target" and not stat.S_ISREG(st.st_mode)):
+                raise ValueError(f"refusing to {action} heartbeat state: {kind} path is a symlink or invalid type")
+
+@contextmanager
+def _state_lock(path: Path, *, timeout: float) -> Iterator[None]:
+    _check_parent_and_target(path, "lock")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    pst = os.lstat(path.parent)
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode): raise ValueError("refusing to lock heartbeat state: parent path is a symlink")  # noqa: E701
+    lock_path = path.parent / f".{path.name}.lock"
+    try: fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)  # noqa: E701
+    except OSError as exc: raise ValueError("refusing to lock heartbeat state: lock path is a symlink" if exc.errno == errno.ELOOP else f"cannot open heartbeat lock: {exc.strerror or exc.__class__.__name__}") from exc  # noqa: E701
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError("refusing to lock heartbeat state: lock path is not a regular file")  # noqa: E701
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "r+", encoding="utf-8") as fh:
+            fd = -1
+            with file_locks.exclusive_handle_lock(fh, timeout_seconds=max(timeout * 2.0, 30.0)): yield  # noqa: E701
+    finally:
+        if fd >= 0: os.close(fd)  # noqa: E701
+
+def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any], smoke_report: Mapping[str, Any] | None) -> tuple[str, str, list[str], list[str], dict[str, int], set[str]]:
+    failing, warning, skipped = set(), set(), set()
+    doc_checks = doctor_report.checks if isinstance(doctor_report, doctor_fleet.FleetReport) else doctor_report.get("checks")
+    counts = {"doctor_total": 0, "doctor_passed": 0, "doctor_warnings": 0, "doctor_failures": 0, "smoke_total": 0, "smoke_passed": 0, "smoke_failed": 0}
+    if isinstance(doc_checks, Sequence) and not isinstance(doc_checks, (str, bytes)):
+        for item in doc_checks:
+            name = (item.get("name") or item.get("id")) if isinstance(item, Mapping) else getattr(item, "name", None)
+            st = str((item.get("status") if isinstance(item, Mapping) else getattr(item, "status", "")) or "").strip().lower()
+            counts["doctor_total"] += 1
+            if st == STATUS_PASS: counts["doctor_passed"] += 1  # noqa: E701
+            elif st == STATUS_WARN: counts["doctor_warnings"] += 1; warning.add(_sanitize_id(name))  # noqa: E701, E702
+            elif st == STATUS_SKIP: skipped.add(_sanitize_id(name))  # noqa: E701
+            else: counts["doctor_failures"] += 1; failing.add(_sanitize_id(name))  # noqa: E701, E702
+    elif isinstance(doctor_report, Mapping) and str(doctor_report.get("status") or "").lower() not in {STATUS_PASS, STATUS_OK}:
+        counts["doctor_failures"] += 1; failing.add("fleet.doctor")  # noqa: E702
+    if smoke_report is not None:
+        raw_checks, had_fail = smoke_report.get("checks"), False
+        if isinstance(raw_checks, Sequence) and not isinstance(raw_checks, (str, bytes)):
+            for item in raw_checks:
+                counts["smoke_total"] += 1
+                if isinstance(item, Mapping) and item.get("ok") is True and str(item.get("status") or "").strip().lower() == STATUS_OK: counts["smoke_passed"] += 1  # noqa: E701
+                else: counts["smoke_failed"], had_fail = counts["smoke_failed"] + 1, True; failing.add(f"smoke.{_sanitize_id(str(item.get('provider') or 'unknown').lower()) if isinstance(item, Mapping) else 'runner'}")  # noqa: E701, E702
+        if smoke_report.get("ok") is not True and not had_fail: counts["smoke_failed"] += 1; failing.add("smoke.runner")  # noqa: E701, E702
+        if isinstance(vi := smoke_report.get("venv_issues"), Sequence) and not isinstance(vi, (str, bytes)) and len(vi) > 0: warning.add("smoke.venv")  # noqa: E701
+    failing_checks, warning_checks = sorted(failing), sorted(warning - failing)
+    status = STATUS_FAIL if failing_checks else (STATUS_WARN if warning_checks else STATUS_OK)
+    canonical = json.dumps({"fail": failing_checks, "warn": warning_checks}, separators=(",", ":"), sort_keys=True)
+    return status, (STATUS_OK if status == STATUS_OK else f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"), failing_checks, warning_checks, counts, skipped
+
+def _norm_host(h: Any) -> str: return "local" if (s := str(h or "").strip()) in {"", "local"} else s  # noqa: E701
+def _is_str_list(val: Any) -> bool: return val is None or (isinstance(val, list) and all(isinstance(x, str) for x in val))  # noqa: E701
+def _valid_scope(val: Any) -> bool:
+    return val is None or (isinstance(val, dict) and _is_str_list(val.get("repos")) and _is_str_list(val.get("smoke_providers")) and isinstance(val.get("runners_host", ""), str) and isinstance(val.get("cloud_gate_url", ""), str) and isinstance(val.get("gh_host", ""), str) and isinstance(val.get("offline", False), bool) and isinstance(val.get("skip_smoke", False), bool))
+def _valid_entry(data: Any) -> bool:
+    st_val = data.get("status") if isinstance(data, dict) else None
+    return isinstance(data, dict) and isinstance(st_val, str) and st_val in VALID_STATUSES and isinstance(data.get("fingerprint"), str) and bool(data["fingerprint"]) and (data.get("last_notified_at") is None or _parse_utc(data.get("last_notified_at")) is not None) and (data.get("checked_at") is None or _parse_utc(data.get("checked_at")) is not None) and _is_str_list(data.get("failing_checks")) and _is_str_list(data.get("warning_checks")) and _valid_scope(data.get("scope"))
+def _scope_covers(cur: Mapping[str, Any], prev: Any) -> bool:
+    if not isinstance(prev, Mapping): return False  # noqa: E701
+    return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and _norm_host(cur.get("runners_host")) == _norm_host(prev.get("runners_host")) and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
+def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None, skipped: set[str]) -> bool:
+    if cid in skipped or any(cid.startswith(f"{s}.") for s in skipped) or ("fleet.repos" in skipped and cid.startswith(("fleet.repo.", "fleet.credentials.", "fleet.vars."))): return True  # noqa: E701
+    if cid in {"smoke.runner", "smoke.venv"}: return bool(cur["skip_smoke"])  # noqa: E701
+    if cid.startswith("smoke."): return bool(cur["skip_smoke"]) or cid[6:] not in set(cur["smoke_providers"])  # noqa: E701
+    if cur["offline"] and not (isinstance(prev, Mapping) and prev.get("offline")):
+        return (cur["runners_host"] != "local") if cid == "fleet.runners" else (cid not in {"fleet.config", "fleet.release_target", "fleet.agent_rules"})
+    return False
+def _merge_scope(cur: Mapping[str, Any], prev: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(prev, Mapping): return dict(cur)  # noqa: E701
+    return {**cur, "offline": bool(cur["offline"] and prev.get("offline")), "skip_smoke": bool(cur["skip_smoke"] and prev.get("skip_smoke")), "smoke_providers": sorted(set(cur["smoke_providers"]) | set(prev.get("smoke_providers") or ()))}
+def _encode_bounded_state(state: Mapping[str, Any], *, keep_key: str | None = None) -> str:
+    payload = json.loads(json.dumps(dict(state)))
+    if isinstance(tmap := payload.get("targets"), dict):
+        ok_keys = sorted((k for k, v in tmap.items() if k != keep_key and v.get("status") == STATUS_OK), key=lambda k: str(tmap[k].get("checked_at") or ""))
+        while len(tmap) > MAX_TARGET_SLOTS and ok_keys: tmap.pop(ok_keys.pop(0), None)  # noqa: E701
+        encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        while len(encoded.encode("utf-8")) > MAX_STATE_BYTES and ok_keys: tmap.pop(ok_keys.pop(0), None); encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"  # noqa: E701, E702
+    else:
+        encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > MAX_STATE_BYTES: raise ValueError("heartbeat state exceeds 64KB limit")  # noqa: E701
+    return encoded
+
+def load_heartbeat_state(path: Path) -> dict[str, Any] | None:
+    try: pst = os.lstat(path.parent)  # noqa: E701
+    except FileNotFoundError: return None  # noqa: E701
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode): raise ValueError("refusing to read heartbeat state: parent path must be a non-symlink directory")  # noqa: E701
+    try: fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))  # noqa: E701
+    except FileNotFoundError: return None  # noqa: E701
+    except OSError as exc: raise ValueError("refusing to read heartbeat state: target path is a symlink" if exc.errno == errno.ELOOP else f"cannot read heartbeat state: {exc.strerror or exc.__class__.__name__}") from exc  # noqa: E701
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_STATE_BYTES: raise ValueError("refusing to read heartbeat state: target must be a regular file <= 64KB")  # noqa: E701
+        with os.fdopen(fd, "rb") as fh: fd, raw = -1, fh.read(MAX_STATE_BYTES + 1)  # noqa: E701
+    finally:
+        if fd >= 0: os.close(fd)  # noqa: E701
+    if len(raw) > MAX_STATE_BYTES: raise ValueError("refusing to read heartbeat state: file exceeds 64KB limit")  # noqa: E701
+    try: data = json.loads(raw.decode("utf-8"))  # noqa: E701
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc: raise ValueError("invalid heartbeat state JSON") from exc  # noqa: E701
+    targets = data.get("targets") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION or not _valid_entry(data) or (targets is not None and (not isinstance(targets, dict) or any(not isinstance(k, str) or not _valid_entry(v) for k, v in targets.items()))):
+        raise ValueError("invalid heartbeat state schema")
+    return data
+
+def save_heartbeat_state(path: Path, state: Mapping[str, Any], *, keep_key: str | None = None) -> None:
+    _check_parent_and_target(path, "write")
+    encoded = _encode_bounded_state(state, keep_key=keep_key)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    pst = os.lstat(path.parent)
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode): raise ValueError("refusing to write heartbeat state: parent path is a symlink")  # noqa: E701
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    try:
+        _write_private_exclusive(tmp_path, encoded, fsync=True)
+        with suppress(FileNotFoundError):
+            tst = os.lstat(path)
+            if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode): raise ValueError("refusing to write heartbeat state: target path is a symlink or non-regular file")  # noqa: E701
+        os.replace(tmp_path, path)
+    except Exception:
+        with suppress(OSError): os.unlink(tmp_path)  # noqa: E701
+        raise
+
+def evaluate_transition(prev_state: Mapping[str, Any] | None, *, status: str, fingerprint: str, now: datetime, remind_after_hours: float = 0.0) -> tuple[str, bool, bool]:
+    prev_status, prev_fp = (str(prev_state.get("status")), str(prev_state.get("fingerprint"))) if prev_state is not None else (None, None)
+    if status == STATUS_OK: return ("initial_ok", False, False) if prev_status is None else (("steady_ok", False, False) if prev_status == STATUS_OK else ("recovered", True, False))  # noqa: E701
+    if prev_status is None or prev_status == STATUS_OK: return "degraded", True, False  # noqa: E701
+    if prev_fp != fingerprint: return "changed", True, False  # noqa: E701
+    if remind_after_hours > 0.0:
+        last_dt = _parse_utc(prev_state.get("last_notified_at") if prev_state else None) or _parse_utc(prev_state.get("checked_at") if prev_state else None)
+        if last_dt is None or (now - last_dt).total_seconds() >= remind_after_hours * 3600.0: return "steady_unhealthy", True, True  # noqa: E701
+    return "steady_unhealthy", False, False
+
+def render_heartbeat_markdown(payload: Mapping[str, Any]) -> str:
+    c = payload.get("counts") or {}
+    sec_lines: list[str] = []
+    for heading, key in (("**Failing checks (IDs only):**", "failing_checks"), ("**Warning checks (IDs only):**", "warning_checks")):
+        if items := list(payload.get(key) or []):
+            sec_lines.extend(["", heading, *(f"- `{cid}`" for cid in items[:MAX_COMMENT_CHECKS]), *([f"- ... and {len(items) - MAX_COMMENT_CHECKS} more"] if len(items) > MAX_COMMENT_CHECKS else [])])
+    body = "\n".join([f"### Code Mower Fleet Heartbeat: `{str(payload['status']).upper()}` (`{payload['transition']}`)", "", f"- Checked at: `{payload['checked_at']}`", f"- Transition: `{payload.get('previous_status') or 'none'} -> {payload['status']}` (`{payload['transition']}`)", f"- Fingerprint: `{payload['fingerprint']}`", f"- Checks: doctor {c.get('doctor_passed', 0)}/{c.get('doctor_total', 0)} passed ({c.get('doctor_warnings', 0)} warn, {c.get('doctor_failures', 0)} fail); smoke {c.get('smoke_passed', 0)}/{c.get('smoke_total', 0)} passed ({c.get('smoke_failed', 0)} fail)", *(["- Reminder: steady unhealthy state exceeded `--remind-after-hours` threshold."] if payload.get("reminder_due") else []), *sec_lines, "", "Run `code-mower doctor --fleet` and `code-mower runners smoke` locally for diagnostics."]) + "\n"
+    suffix = "\n... (truncated to 32KB limit)\n"
+    return body if len(body.encode("utf-8")) <= MAX_COMMENT_BYTES else body.encode("utf-8")[: MAX_COMMENT_BYTES - len(suffix.encode("utf-8"))].decode("utf-8", errors="ignore").rstrip() + suffix
+
+def render_heartbeat_text(payload: Mapping[str, Any]) -> str:
+    n = payload.get("notification") or {}
+    return "\n".join(["Code Mower fleet heartbeat", f"Status: {payload['status']} (transition: {payload['transition']}, should_notify: {payload['should_notify']})", f"Fingerprint: {payload['fingerprint']}", f"State updated: {payload['state_updated']} ({payload['state_file']})", f"Notification: mode={n.get('mode', 'none')} sent={n.get('sent', False)}" + (f" target={n['target']}" if n.get("target") else "") + (f" error={n['error']}" if n.get("error") else ""), *(f"{lbl}: {', '.join(items)}" for lbl, key in (("Failing check IDs", "failing_checks"), ("Warning check IDs", "warning_checks")) if (items := payload.get(key) or []))]) + "\n"
+
+def _default_post_github_issue_comment(repo: str, issue_number: int, body: str, *, timeout: float, env: Mapping[str, str] | None = None, run: Callable[..., subprocess.CompletedProcess[str]] | None = None) -> str | None:
+    gh_path = shutil.which("gh")
+    if run is None and not gh_path: return "gh CLI not found on PATH"  # noqa: E701
+    eff_env = dict(os.environ if env is None else env)
+    try:
+        if raw_host := str(eff_env.get("GH_HOST") or "").strip(): eff_env["GH_HOST"] = runners.validate_host(raw_host)  # noqa: E701
+    except runners.RunnerError as exc: return str(exc)  # noqa: E701
+    with tempfile.TemporaryDirectory(prefix="cm-heartbeat-") as tmp_dir:
+        body_path = Path(tmp_dir) / "heartbeat.md"
+        _write_private_exclusive(body_path, body)
+        try: proc = (subprocess.run if run is None else run)([gh_path or "gh", "issue", "comment", str(issue_number), "--repo", repo, "--body-file", str(body_path)], shell=False, capture_output=True, text=True, check=False, timeout=timeout, env=eff_env)  # noqa: E701
+        except (OSError, subprocess.SubprocessError) as exc: return f"gh issue comment failed: {exc.__class__.__name__}"  # noqa: E701
+    if proc.returncode == 0: return None  # noqa: E701
+    status = _sanitized_http_status(proc.stderr or "", proc.stdout or "")
+    return f"HTTP {status}" if status is not None else f"gh issue comment failed (exit {proc.returncode})"
+
+def _validated_launchd_env(eff_env: Mapping[str, str]) -> dict[str, str]:
+    out = {"PATH": _no_ctrl("PATH", str(eff_env.get("PATH") or "").strip() or _DEFAULT_LAUNCHD_PATH)}
+    for key in _LAUNCHD_ENV_KEYS:
+        if not (val := str(eff_env.get(key) or "").strip()): continue  # noqa: E701
+        if key == "CODE_MOWER_CLOUD_GATE_URL": out[key] = doctor_fleet._validate_cloud_gate_url(val)  # noqa: E701
+        elif key == "CODE_MOWER_FLEET_RUNNERS_HOST": out[key] = "local" if val == "local" else runners.validate_host(val)  # noqa: E701
+        elif key == "GH_HOST": out[key] = runners.validate_host(val)  # noqa: E701
+        else: out[key] = _no_ctrl(key, val)  # noqa: E701
+    return out
+
+def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, runners_host: str | None = None, cloud_gate_url: str | None = None, target_version: str | None = None, providers: str | Sequence[str] | None = None, skip_smoke: bool = False, offline: bool = False, timeout: float = doctor_fleet.DEFAULT_TIMEOUT, smoke_timeout: float = runners.DEFAULT_SMOKE_TIMEOUT, state_file: Path | None = None, remind_after_hours: float = 0.0, github_issue: str | None = None, apply: bool = False, dry_run: bool = False, strict: bool = False, hour: int = DEFAULT_LAUNCHD_HOUR, minute: int = DEFAULT_LAUNCHD_MINUTE, label: str = LAUNCHD_LABEL, log_dir: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> str:
+    if isinstance(hour, bool) or not isinstance(hour, int) or not (0 <= hour <= 23) or isinstance(minute, bool) or not isinstance(minute, int) or not (0 <= minute <= 59) or not _SAFE_LABEL_RE.fullmatch(label):
+        raise ValueError("invalid launchd schedule or label")
+    _validate_finite("--timeout", timeout, max_value=doctor_fleet.MAX_TIMEOUT, allow_zero=False)
+    _validate_finite("--remind-after-hours", remind_after_hours)
+    if not (skip_smoke or offline): runners.validate_smoke_timeout(smoke_timeout)  # noqa: E701
+    if offline and apply and not dry_run and github_issue is not None and github_issue.strip(): raise ValueError("--offline cannot be combined with --github-issue --apply")  # noqa: E701
+    eff_env = os.environ if env is None else env
+    base_prog = [_no_ctrl("program", str(a)) for a in program if str(a)] if program is not None else ([os.path.abspath(c)] if (c := shutil.which("code-mower")) else [sys.executable, "-m", "code_mower.cli"])
+    if not base_prog: raise ValueError("launchd program must not be empty")  # noqa: E701
+    rh = runners_host.strip() if runners_host is not None else ""
+    tver = doctor_fleet._norm_ver(target_version) if target_version is not None else None
+    if target_version is not None and tver is None: raise ValueError(f"invalid --target-version: {target_version!r}")  # noqa: E701
+    issue_str = f"{rn[0]}#{rn[1]}" if (github_issue is not None and github_issue.strip() and (rn := parse_github_issue(github_issue))) else ""
+    args = [*base_prog, "fleet", "heartbeat", *(tok for flag, val in (
+        ("--fleet-repos", ",".join(doctor_fleet._parse_repo_list(fleet_repos)) if fleet_repos is not None else ""),
+        ("--fleet-config", _no_ctrl("--fleet-config", os.path.abspath(str(fleet_config.expanduser()))) if fleet_config is not None else ""),
+        ("--runners-host", ("local" if rh == "local" else runners.validate_host(rh)) if rh else ""),
+        ("--cloud-gate-url", doctor_fleet._validate_cloud_gate_url(cloud_gate_url) if (cloud_gate_url is not None and cloud_gate_url.strip()) else ""),
+        ("--target-version", tver or ""),
+        ("--providers", ",".join(runners.validate_smoke_providers(providers)) if (not (skip_smoke or offline) and providers is not None) else ""),
+        ("--timeout", f"{timeout:g}" if timeout != doctor_fleet.DEFAULT_TIMEOUT else ""),
+        ("--smoke-timeout", f"{smoke_timeout:g}" if (not (skip_smoke or offline) and smoke_timeout != runners.DEFAULT_SMOKE_TIMEOUT) else ""),
+        ("--state-file", _no_ctrl("--state-file", os.path.abspath(str(state_file.expanduser()))) if state_file is not None else ""),
+        ("--remind-after-hours", f"{remind_after_hours:g}" if remind_after_hours > 0.0 else ""),
+        ("--github-issue", issue_str),
+    ) if val for tok in (flag, val)), *(["--skip-smoke"] if skip_smoke else []), *(["--offline"] if offline else []), *(["--strict"] if strict else []), *(["--dry-run"] if dry_run else (["--apply"] if apply else []))]
+    resolved_log_dir = Path(os.path.abspath(str((log_dir if log_dir is not None else ((home if home is not None else Path.home()) / "Library" / "Logs")).expanduser())))
+    plist_env = {**_validated_launchd_env(eff_env), **({"PYTHONPATH": str(Path(__file__).resolve().parent.parent)} if "-m" in base_prog else {})}
+    return plistlib.dumps({"Label": label, "ProgramArguments": args, "StartCalendarInterval": {"Hour": hour, "Minute": minute}, "RunAtLoad": False, "ProcessType": "Background", "EnvironmentVariables": plist_env, "StandardOutPath": _no_ctrl("StandardOutPath", str(resolved_log_dir / "code-mower-fleet-heartbeat.out.log")), "StandardErrorPath": _no_ctrl("StandardErrorPath", str(resolved_log_dir / "code-mower-fleet-heartbeat.err.log"))}, sort_keys=True).decode("utf-8")
+
+def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, runners_host: str | None = None, cloud_gate_url: str | None = None, target_version: str | None = None, providers: str | Sequence[str] | None = None, skip_smoke: bool = False, offline: bool = False, timeout: float = doctor_fleet.DEFAULT_TIMEOUT, smoke_timeout: float = runners.DEFAULT_SMOKE_TIMEOUT, state_file: Path | None = None, remind_after_hours: float = 0.0, github_issue: str | None = None, apply: bool = False, dry_run: bool = False, fleet_doctor_fn: FleetDoctorFn | None = None, runners_smoke_fn: RunnersSmokeFn | None = None, notify_issue_fn: NotifyIssueFn | None = None, now_fn: Callable[[], datetime] | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> dict[str, Any]:
+    _validate_finite("--timeout", timeout, max_value=doctor_fleet.MAX_TIMEOUT, allow_zero=False)
+    _validate_finite("--remind-after-hours", remind_after_hours)
+    eff_skip_smoke = bool(skip_smoke or offline)
+    valid_providers = None if eff_skip_smoke else runners.validate_smoke_providers(providers)
+    if not eff_skip_smoke: runners.validate_smoke_timeout(smoke_timeout)  # noqa: E701
+    if runners_host is not None and runners_host.strip() and runners_host.strip() != "local": runners.validate_host(runners_host.strip())  # noqa: E701
+    issue_target = parse_github_issue(github_issue) if (github_issue is not None and github_issue.strip()) else None
+    if offline and apply and not dry_run and issue_target is not None: raise ValueError("--offline cannot be combined with --github-issue --apply")  # noqa: E701
+    eff_env = os.environ if env is None else env
+    resolved_state = default_state_path(state_file=state_file, env=eff_env, home=home)
+    load_heartbeat_state(resolved_state)
+    doctor_report = (doctor_fleet.run_fleet_doctor if fleet_doctor_fn is None else fleet_doctor_fn)(fleet_repos=fleet_repos, fleet_config=fleet_config, runners_host=runners_host, cloud_gate_url=cloud_gate_url, target_version=target_version, offline=offline, timeout=timeout, env=eff_env, home=home, cwd=cwd)
+    cfg, _ = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=eff_env, home=home)
+    cfg_host = cfg.get("runners_host") if isinstance(cfg.get("runners_host"), str) else ""
+    cfg_gate = cfg.get("cloud_gate_url") if isinstance(cfg.get("cloud_gate_url"), str) else ""
+    eff_runners = runners_host.strip() if (runners_host is not None and runners_host.strip()) else (str(eff_env.get("CODE_MOWER_FLEET_RUNNERS_HOST") or cfg_host).strip() or None)
+    raw_gate = cloud_gate_url.strip() if (cloud_gate_url is not None and cloud_gate_url.strip()) else str(eff_env.get("CODE_MOWER_CLOUD_GATE_URL") or cfg_gate).strip()
+    eff_gate = ""
+    if raw_gate:
+        with suppress(ValueError): eff_gate = doctor_fleet._validate_cloud_gate_url(raw_gate)  # noqa: E701
+    smoke_report: Mapping[str, Any] | None = None
+    if not eff_skip_smoke:
+        try:
+            smoke_host = None if eff_runners in {None, "local"} else runners.validate_host(eff_runners)
+            smoke_report = runners_smoke_fn(host=smoke_host, providers=valid_providers, timeout=smoke_timeout) if runners_smoke_fn is not None else runners.run_runners_smoke(host=smoke_host, providers=valid_providers, timeout=smoke_timeout, env=eff_env, home=home)
+        except runners.RunnerError: smoke_report = {"ok": False, "status": "error", "checks": []}  # noqa: E701
+    raw_repos = doctor_report.repos if isinstance(doctor_report, doctor_fleet.FleetReport) else (doctor_report.get("repos") if isinstance(doctor_report, Mapping) else ())
+    obs_provs = sorted({_sanitize_id(str(it.get("provider") or "").lower()) for it in (smoke_report.get("checks") or ()) if isinstance(it, Mapping) and str(it.get("provider") or "").strip()}) if (smoke_report is not None and isinstance(smoke_report.get("checks"), Sequence) and not isinstance(smoke_report.get("checks"), (str, bytes))) else []
+    gh_host = runners.validate_host(str(eff_env.get("GH_HOST") or "github.com").strip() or "github.com").lower()
+    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": _norm_host(eff_runners), "cloud_gate_url": eff_gate, "gh_host": gh_host, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "smoke_providers": obs_provs}
+    res_key = hashlib.sha256(json.dumps([cur_scope["repos"], cur_scope["runners_host"], cur_scope["cloud_gate_url"], gh_host], separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+    target_str, read_only = (f"{issue_target[0]}#{issue_target[1]}" if issue_target is not None else None), bool(dry_run or (issue_target is not None and not apply))
+    target_prefix = f"issue:{gh_host}/{target_str}" if target_str is not None else f"local:{gh_host}"
+    legacy_prefix = ("local" if target_str is None else f"issue:{target_str}") if gh_host == "github.com" else ""
+    prefixes = (target_prefix, legacy_prefix) if legacy_prefix else (target_prefix,)
+    slot_key = f"{target_prefix}::{res_key}"
+    with (nullcontext() if read_only else _state_lock(resolved_state, timeout=timeout)):
+        root_state = load_heartbeat_state(resolved_state)
+        targets_map = dict(root_state.get("targets") or {}) if root_state is not None else {}
+        status, fingerprint, failing_checks, warning_checks, counts, skipped_checks = _normalize_health(doctor_report, smoke_report)
+        same_res = lambda sc: isinstance(sc, Mapping) and sorted(sc.get("repos") or ()) == cur_scope["repos"] and _norm_host(sc.get("runners_host")) == cur_scope["runners_host"] and str(sc.get("cloud_gate_url") or "") == cur_scope["cloud_gate_url"] and str(sc.get("gh_host") or "github.com").lower() == gh_host  # noqa: E731
+        legacy_same = [k for k, v in targets_map.items() if legacy_prefix and (k == legacy_prefix or k.startswith(f"{legacy_prefix}::")) and same_res(v.get("scope"))]
+        covered_keys = [k for k, v in targets_map.items() if any(k == p or k.startswith(f"{p}::") for p in prefixes) and k not in {slot_key, *legacy_same} and v.get("status") != STATUS_OK and _scope_covers(cur_scope, v.get("scope"))]
+        src_entries = [targets_map[k] for k in dict.fromkeys([*(k for k in (slot_key, *legacy_same) if k in targets_map), *covered_keys])]
+        if not src_entries and target_prefix in targets_map and _scope_covers(cur_scope, targets_map[target_prefix].get("scope")): src_entries = [targets_map[target_prefix]]  # noqa: E701
+        if not src_entries and root_state is not None and "targets" not in root_state and issue_target is None and _scope_covers(cur_scope, root_state.get("scope")): src_entries = [root_state]  # noqa: E701
+        if len(src_entries) == 1: prev_state = src_entries[0]  # noqa: E701
+        elif len(src_entries) > 1:
+            pf, msc = sorted({c for e in src_entries for c in (e.get("failing_checks") or ())}), src_entries[0].get("scope")
+            pw = sorted({c for e in src_entries for c in (e.get("warning_checks") or ())} - set(pf))
+            for e in src_entries[1:]: msc = _merge_scope(msc or cur_scope, e.get("scope"))  # noqa: E701
+            pst = STATUS_FAIL if pf else (STATUS_WARN if pw else STATUS_OK)
+            prev_state = {"status": pst, "fingerprint": STATUS_OK if pst == STATUS_OK else f"sha256:{hashlib.sha256(json.dumps({'fail': pf, 'warn': pw}, separators=(',', ':'), sort_keys=True).encode('utf-8')).hexdigest()}", "failing_checks": pf, "warning_checks": pw, "checked_at": max((str(e.get("checked_at") or "") for e in src_entries), default="") or None, "last_notified_at": max((str(e.get("last_notified_at") or "") for e in src_entries), default="") or None, "scope": msc}
+        else: prev_state = None  # noqa: E701
+        now = datetime.now(timezone.utc) if now_fn is None else now_fn()
+        now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+        now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        prev_scope = prev_state.get("scope") if prev_state is not None else None
+        unv_fail = sorted({c for e in src_entries if e.get("status") != STATUS_OK for c in (e.get("failing_checks") or ()) if _is_unverified(c, cur_scope, e.get("scope"), skipped_checks)})
+        unv_warn = sorted({c for e in src_entries if e.get("status") != STATUS_OK for c in (e.get("warning_checks") or ()) if _is_unverified(c, cur_scope, e.get("scope"), skipped_checks)} - set(unv_fail))
+        incomplete_ok = status == STATUS_OK and bool(unv_fail or unv_warn)
+        saved_scope = cur_scope
+        if not incomplete_ok and (unv_fail or unv_warn):
+            failing_checks = sorted(set(failing_checks) | set(unv_fail))
+            warning_checks = sorted((set(warning_checks) | set(unv_warn)) - set(failing_checks))
+            status = STATUS_FAIL if failing_checks else (STATUS_WARN if warning_checks else STATUS_OK)
+            fingerprint = f"sha256:{hashlib.sha256(json.dumps({'fail': failing_checks, 'warn': warning_checks}, separators=(',', ':'), sort_keys=True).encode('utf-8')).hexdigest()}"
+            saved_scope = _merge_scope(cur_scope, prev_scope)
+        transition, should_notify, reminder_due = ("incomplete", False, False) if incomplete_ok else evaluate_transition(prev_state, status=status, fingerprint=fingerprint, now=now, remind_after_hours=remind_after_hours)
+        notification: dict[str, Any] = {"mode": "dry_run" if read_only else ("apply" if issue_target else "none"), "target": target_str, "sent": False, "error": None}
+        payload: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "mode": "dry_run" if dry_run else ("apply" if apply else "check"), "checked_at": now_iso, "status": status, "previous_status": prev_state.get("status") if prev_state else None, "transition": transition, "should_notify": should_notify, "reminder_due": reminder_due, "fingerprint": fingerprint, "previous_fingerprint": prev_state.get("fingerprint") if prev_state else None, "failing_checks": failing_checks, "warning_checks": warning_checks, "counts": counts, "state_file": str(resolved_state), "state_updated": False, "notification": notification}
+        will_persist = not read_only and not incomplete_ok
+        next_state_obj: dict[str, Any] | None = None
+        if will_persist:
+            entry = {"status": status, "fingerprint": fingerprint, "failing_checks": failing_checks, "warning_checks": warning_checks, "checked_at": now_iso, "last_notified_at": now_iso if should_notify else (prev_state.get("last_notified_at") if prev_state else None), "scope": saved_scope}
+            new_targets = {k: v for k, v in targets_map.items() if k not in legacy_same and k not in covered_keys}
+            new_targets[slot_key] = entry
+            next_state_obj = {"schema_version": SCHEMA_VERSION, **entry, "targets": new_targets}
+            _encode_bounded_state(next_state_obj, keep_key=slot_key)
+        if issue_target is not None and should_notify and apply and not dry_run and not offline:
+            err = (_default_post_github_issue_comment if notify_issue_fn is None else notify_issue_fn)(issue_target[0], issue_target[1], render_heartbeat_markdown(payload), timeout=timeout, env=eff_env)
+            notification["sent"], notification["error"] = err is None, err
+        if will_persist and notification["error"] is None and next_state_obj is not None:
+            save_heartbeat_state(resolved_state, next_state_obj, keep_key=slot_key)
+            payload["state_updated"] = True
+        return payload
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="code-mower fleet heartbeat", description="Run a transition-only daily fleet health heartbeat.")
+    for flags, kw in ((("--fleet-repos",), {"action": "append", "default": None}), (("--fleet-config",), {"type": Path, "default": None}), (("--runners-host",), {"default": None}), (("--cloud-gate-url",), {"default": None}), (("--target-version",), {"default": None}), (("--providers",), {"default": None}), (("--skip-smoke",), {"action": "store_true"}), (("--offline",), {"action": "store_true"}), (("--timeout", "--http-timeout"), {"dest": "timeout", "type": float, "default": doctor_fleet.DEFAULT_TIMEOUT}), (("--smoke-timeout",), {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), (("--state-file",), {"type": Path, "default": None}), (("--remind-after-hours",), {"type": float, "default": 0.0}), (("--github-issue", "--status-issue"), {"dest": "github_issue", "default": None}), (("--apply",), {"action": "store_true"}), (("--dry-run",), {"action": "store_true"}), (("--print-launchd-plist",), {"action": "store_true"}), (("--strict",), {"action": "store_true"}), (("--json",), {"action": "store_true"})):
+        p.add_argument(*flags, **kw)
+    args = p.parse_args(argv)
+    try:
+        if args.print_launchd_plist:
+            print(render_launchd_plist(fleet_repos=args.fleet_repos, fleet_config=args.fleet_config, runners_host=args.runners_host, cloud_gate_url=args.cloud_gate_url, target_version=args.target_version, providers=args.providers, skip_smoke=bool(args.skip_smoke), offline=bool(args.offline), timeout=float(args.timeout), smoke_timeout=float(args.smoke_timeout), state_file=args.state_file, remind_after_hours=float(args.remind_after_hours), github_issue=args.github_issue, apply=bool(args.apply), dry_run=bool(args.dry_run), strict=bool(args.strict)), end="")
+            return 0
+        payload = run_fleet_heartbeat(fleet_repos=args.fleet_repos, fleet_config=args.fleet_config, runners_host=args.runners_host, cloud_gate_url=args.cloud_gate_url, target_version=args.target_version, providers=args.providers, skip_smoke=bool(args.skip_smoke), offline=bool(args.offline), timeout=float(args.timeout), smoke_timeout=float(args.smoke_timeout), state_file=args.state_file, remind_after_hours=float(args.remind_after_hours), github_issue=args.github_issue, apply=bool(args.apply), dry_run=bool(args.dry_run))
+    except (ValueError, OSError, runners.RunnerError, file_locks.FileLockError) as exc:
+        print(json.dumps({"schema_version": SCHEMA_VERSION, "status": STATUS_FAIL, "error": str(exc)}, indent=2, sort_keys=True) if (args.json and not args.print_launchd_plist) else f"error: {exc}", file=sys.stdout if (args.json and not args.print_launchd_plist) else sys.stderr)
+        return 1
+    print(json.dumps(payload, indent=2, sort_keys=True) if args.json else render_heartbeat_text(payload), end="\n" if args.json else "")
+    return 1 if (payload["status"] == STATUS_FAIL or (args.strict and payload["status"] == STATUS_WARN) or payload["notification"].get("error")) else 0
