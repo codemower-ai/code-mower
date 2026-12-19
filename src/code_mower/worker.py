@@ -193,7 +193,7 @@ def build_auditor_env(lane: str, *, home_env: Mapping[str, str], artifact_dir: P
     canonical, src = normalize_lane(lane), (os.environ if ambient_env is None else ambient_env)
     child = {**{k: v for k in _BASE_CHILD_ENV_KEYS if (v := src.get(k))}, **home_env, **{k: v for k in _LANE_PROVIDER_ENV_KEYS[canonical] if (v := worker_env.get(k))}, "CODE_MOWER_VERDICT_ARTIFACT_DIR": str(artifact_dir), VERDICT_PATH_ENV_KEY: str(artifact_dir / "verdict.json")}
     if path_override := worker_env.get("PATH"): child["PATH"] = path_override  # noqa: E701
-    if gh_tok := (worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN")): child["GITHUB_TOKEN"] = gh_tok  # noqa: E701
+    if gh_tok := (worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN") or src.get("GITHUB_TOKEN") or src.get("GH_TOKEN")): child["GITHUB_TOKEN"] = gh_tok  # noqa: E701
     elif gh_cfg := (src.get("GH_CONFIG_DIR") or (str(p) if (p := (source_home or Path.home()) / ".config/gh").is_dir() else "")): child["GH_CONFIG_DIR"] = gh_cfg  # noqa: E701
     child.pop(WORKER_TOKEN_ENV_KEY, None)
     return child
@@ -389,7 +389,7 @@ def run_worker_main(argv: Sequence[str] | None = None) -> int:
         if args.exec_lane is not None: return _exec_lane_job(args.exec_lane, repo=validate_repo_slug(str(args.repo or "")), pr_number=validate_pr_number(args.pr), head_sha=validate_head_sha(str(args.head_sha or "")), repo_path=_req(args.repo_path is not None, "missing --repo-path", args.repo_path), verdict_out=_req(args.verdict_out is not None, "missing --verdict-out", args.verdict_out))  # noqa: E701
         worker_env = load_worker_env(args.env_file)
         base_url, stop_event = (args.control_plane_url or worker_env.get(CONTROL_PLANE_URL_ENV_KEY) or os.environ.get(CONTROL_PLANE_URL_ENV_KEY, "")), threading.Event()
-        daemon = WorkerDaemon(client=WorkerControlPlaneClient(base_url, worker_env[WORKER_TOKEN_ENV_KEY], allow_insecure_localhost=args.allow_insecure_localhost), mirror_manager=BareMirrorManager(args.mirrors_dir, github_token=worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN")), worker_id=args.worker_id, lanes=[x.strip() for x in args.lanes.split(",") if x.strip()], worker_env=worker_env, concurrency=args.concurrency, wait_seconds=args.wait_seconds, heartbeat_interval_seconds=args.heartbeat_interval, job_timeout_seconds=args.job_timeout, stop_event=stop_event, source_home=Path.home())
+        daemon = WorkerDaemon(client=WorkerControlPlaneClient(base_url, worker_env[WORKER_TOKEN_ENV_KEY], allow_insecure_localhost=args.allow_insecure_localhost), mirror_manager=BareMirrorManager(args.mirrors_dir, github_token=worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")), worker_id=args.worker_id, lanes=[x.strip() for x in args.lanes.split(",") if x.strip()], worker_env=worker_env, concurrency=args.concurrency, wait_seconds=args.wait_seconds, heartbeat_interval_seconds=args.heartbeat_interval, job_timeout_seconds=args.job_timeout, stop_event=stop_event, source_home=Path.home())
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGINT, signal.SIGTERM): prev_handlers[sig] = signal.getsignal(sig); signal.signal(sig, lambda _s, _f: stop_event.set())  # noqa: E701, E702
         results = daemon.run(once=args.once)

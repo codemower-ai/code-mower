@@ -151,7 +151,7 @@ class WorkerDaemonTests(unittest.TestCase):
         gh_env, local_env = mgr._git_env(github_https=True, github_token=SYNTHETIC_CRED), mgr._git_env(github_https=False, github_token=SYNTHETIC_CRED)
         self.assertEqual((gh_env["GIT_CONFIG_COUNT"], gh_env["GIT_CONFIG_VALUE_0"], gh_env["GIT_CONFIG_VALUE_1"], gh_env["GH_TOKEN"]), ("2", "", "!gh auth git-credential", SYNTHETIC_CRED))
         self.assertTrue("GITHUB_TOKEN" not in gh_env and "GIT_CONFIG_COUNT" not in local_env)
-        self.assertEqual(worker.build_auditor_env("codex", home_env={"HOME": "/tmp/h"}, artifact_dir=Path("/tmp/a"), worker_env={"GH_TOKEN": SYNTHETIC_CRED})["GITHUB_TOKEN"], SYNTHETIC_CRED)
+        self.assertEqual((worker.build_auditor_env("codex", home_env={"HOME": "/tmp/h"}, artifact_dir=Path("/tmp/a"), worker_env={"GH_TOKEN": SYNTHETIC_CRED})["GITHUB_TOKEN"], worker.build_auditor_env("codex", home_env={"HOME": "/tmp/h"}, artifact_dir=Path("/tmp/a"), worker_env={}, ambient_env={"GH_TOKEN": SYNTHETIC_CRED})["GITHUB_TOKEN"]), (SYNTHETIC_CRED, SYNTHETIC_CRED))
         with tempfile.TemporaryDirectory() as tmp:
             root, seen_fetch, orig_sub = Path(tmp), [], worker.subprocess.run
             (gh_dir := root / ".config" / "gh").mkdir(parents=True)
