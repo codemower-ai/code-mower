@@ -70,7 +70,6 @@ def make_verdict_callback(reconciler: Reconciler) -> Callable[[AuditVerdictPaylo
         reconciler.invalidate_poll_freshness(verdict.repo, verdict.pr_number)
         try: reconciler.dispatcher.dispatch(ReconciliationTask.create(repo=verdict.repo, pr_number=verdict.pr_number, head_sha=verdict.head_sha, source="webhook", lane=verdict.lane, action="audit_verdict"))  # noqa: E701
         except Exception: pass  # noqa: E701
-    _on_verdict._dedupes_check_runs = True  # type: ignore[attr-defined]
     return _on_verdict
 def wire_state_store(reconciler: Reconciler, state_store: GateStateStore, on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None, *, enable_dispatch: bool = True, trusted_lanes: Sequence[str] | None = None) -> Callable[[AuditVerdictPayload], Any]:
     for slug, entry in state_store.list_repo_policies().items():
@@ -135,12 +134,10 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
             if not (rsv := state_store.reserve_lease_for_completion(lease_token, worker_id, expected_key=ekey))["ok"]: return _lease_409(rsv)  # noqa: E701
         except (GateStateStoreValidationError, ValueError, TypeError, RepositoryNotAllowedError, RecursionError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
-        cb = on_audit_verdict or make_verdict_callback(reconciler)
-        try: cb(verdict)  # noqa: E701
+        try: (on_audit_verdict or make_verdict_callback(reconciler))(verdict)  # noqa: E701
         except _ShadowModeBlockedError: return (409, {"ok": False, "status": "superseded", "reason": "shadow_mode_blocked"}) if _release(state_store, lease_token, worker_id, "shadow_mode_blocked") else _STORE_503  # noqa: E701
-        except Exception as exc:
-            if isinstance(exc, ValueError) or getattr(cb, "_dedupes_check_runs", False): _release(state_store, lease_token, worker_id)  # noqa: E701
-            return (400, {"error": "invalid_audit_verdict"}) if isinstance(exc, ValueError) else (503, {"error": "audit_verdict_handler_failed", "retryable": True})
+        except ValueError: _release(state_store, lease_token, worker_id); return 400, {"error": "invalid_audit_verdict"}  # noqa: E701,E702
+        except Exception: return 503, {"error": "audit_verdict_handler_failed", "retryable": False}  # noqa: E701
         try: res = state_store.complete_job(lease_token, worker_id, verdict=verdict.verdict, digest=verdict.digest, summary=verdict.summary, findings_count=verdict.findings_count or 0, expected_key=ekey, from_publishing=True)  # noqa: E701
         except (GateStateStoreValidationError, ValueError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701

@@ -61,9 +61,9 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             unlisted = self._req(port, "POST", "/worker/claim", claim | {"lanes": ["claude"]})[1]["job"]
             self.assertEqual((box[0][0], job["repo"], job["pr_number"], st, hb["ok"], hb["cancelled"], w_seen["last_seen_at"], w_seen["active_jobs"], st2, hb2["cancelled"], hb2["reason"], unlisted), (200, REPO, 10, 200, True, False, 1050.0, 1, 200, True, "superseded", None))
     def test_verdict_reservation_shadow_reconcile_and_secret_isolation(self) -> None:
-        checks, tasks = [], []; rec = _make_reconciler(check_runs=checks)  # noqa: E702
+        now, checks, tasks = [1000.0], [], []; rec = _make_reconciler(check_runs=checks)  # noqa: E702
         rec._dispatcher = mock.Mock(dispatch=mock.Mock(side_effect=lambda t: tasks.append(t) or mock.Mock(accepted=True)))
-        with GateStateStore(":memory:") as store:
+        with GateStateStore(":memory:", clock=lambda: now[0]) as store:
             port = self._start_server(rec, store, audit_verdict_secret=AUDIT_FIXTURE, on_audit_verdict=worker_api.wire_state_store(rec, store, None, trusted_lanes=("codex", "claude")))
             self.assertFalse(rec.audit_dispatcher.dispatch(worker_api.ReconciliationTask.create(repo=REPO, pr_number=11, head_sha=SHA_A, source="poll", lane="muse")).accepted)
             rec.audit_dispatcher.dispatch(worker_api.ReconciliationTask.create(repo=REPO, pr_number=11, head_sha=SHA_A, source="poll", lane="codex"))
@@ -75,22 +75,24 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             def _ambiguous_timeout(*a: Any, **kw: Any) -> Any:
                 dup_status.append(self._req(port, "POST", "/audit-verdicts", v2)[0]); orig_pub(*a, **kw); raise OSError("timeout")  # noqa: E702
             with mock.patch.object(rec.client, "create_audit_check_run", side_effect=_ambiguous_timeout):
-                self.assertEqual(self._req(port, "POST", "/audit-verdicts", v2)[0], 503)
-            rec._dispatcher.dispatch.side_effect = RuntimeError("queue full")
-            st_ok, pl_ok = self._req(port, "POST", "/audit-verdicts", v2)
+                st_amb = self._req(port, "POST", "/audit-verdicts", v2)
+            st_amb_retry = self._req(port, "POST", "/audit-verdicts", v2)
+            now[0] += 1000.0; reap_none = store.claim_job("w2", ["codex"])  # noqa: E702
+            row_unc = store._conn_or_raise().execute("SELECT status, error_code FROM audit_jobs WHERE dispatch_id=?", (job2["dispatch_id"],)).fetchone()
             store.enqueue_job(AuditDispatchKey(REPO, 12, SHA_A, "claude"))
             job3 = self._req(port, "POST", "/worker/claim", {"worker_id": "w2", "version": "2.2.0", "lanes": ["claude"]})[1]["job"]
             rec._repo_modes[REPO] = "shadow"; st_sh, pl_sh = self._req(port, "POST", "/audit-verdicts", base_v | {"lease_token": job3["lease_token"], "worker_id": "w2", "pr_number": 12, "lane": "claude"})  # noqa: E702
             shadow_skip = rec.audit_dispatcher.dispatch(worker_api.ReconciliationTask.create(repo=REPO, pr_number=13, head_sha=SHA_A, source="poll", lane="codex")).accepted
             rec._repo_modes[REPO] = "active"; re_active = rec.audit_dispatcher.dispatch(worker_api.ReconciliationTask.create(repo=REPO, pr_number=12, head_sha=SHA_A, source="poll", lane="claude")).mode  # noqa: E702
             forced = rec.audit_dispatcher.dispatch(worker_api.ReconciliationTask.create(repo=REPO, pr_number=11, head_sha=SHA_A, source="poll", lane="codex"), force_retry=True).mode
+            rec._dispatcher.dispatch.side_effect = RuntimeError("queue full")
+            j5 = self._req(port, "POST", "/worker/claim", {"worker_id": "w2", "version": "2.2.0", "lanes": ["codex"]})[1]["job"]
+            st_ok, pl_ok = self._req(port, "POST", "/audit-verdicts", base_v | {"lease_token": j5["lease_token"], "worker_id": "w2"})
             job4 = self._req(port, "POST", "/worker/claim", {"worker_id": "w2", "version": "2.2.0", "lanes": ["claude"]})[1]["job"]
             v4 = base_v | {"lease_token": job4["lease_token"], "worker_id": "w2", "pr_number": 12, "lane": "claude"}
             with mock.patch.object(store, "complete_job", side_effect=worker_api.sqlite3.OperationalError("disk full")):
                 st_db_err = self._req(port, "POST", "/audit-verdicts", v4)[0]
-            port_c, j5 = self._start_server(rec, store, on_audit_verdict=lambda _v: (_ for _ in ()).throw(OSError("ambiguous"))), store.claim_job("w2", ["codex"])
-            v5 = base_v | {"lease_token": j5["lease_token"], "worker_id": "w2", "pr_number": j5["pr_number"]}
-            self.assertEqual((dup_status, st_ok, pl_ok["status"], len(checks), worker_api._has_matching_check_run(rec.client, REPO, checks[0], "code-mower-gate"), worker_api._has_matching_check_run(rec.client, REPO, checks[0] | {"details_url": "https://example.com/run/2"}, "code-mower-gate"), st_sh, pl_sh["status"], pl_sh["reason"], shadow_skip, re_active, forced, st_db_err, self._req(port, "POST", "/audit-verdicts", v4)[0], self._req(port_c, "POST", "/audit-verdicts", v5)[0], self._req(port_c, "POST", "/audit-verdicts", v5)), ([409], 202, "completed", 2, True, False, 409, "superseded", "shadow_mode_blocked", False, "queued", "queued", 503, 409, 503, (409, {"ok": False, "status": "rejected", "reason": "lease_in_progress"})))
+            self.assertEqual((dup_status, st_amb, st_amb_retry, reap_none, tuple(row_unc), st_ok, pl_ok["status"], len(checks), worker_api._has_matching_check_run(rec.client, REPO, checks[0], "code-mower-gate"), worker_api._has_matching_check_run(rec.client, REPO, checks[0] | {"details_url": "https://example.com/run/2"}, "code-mower-gate"), st_sh, pl_sh["status"], pl_sh["reason"], shadow_skip, re_active, forced, st_db_err, self._req(port, "POST", "/audit-verdicts", v4)[0]), ([409], (503, {"error": "audit_verdict_handler_failed", "retryable": False}), (409, {"ok": False, "status": "rejected", "reason": "lease_in_progress"}), None, ("failed", "publication_state_uncertain"), 202, "completed", 2, True, False, 409, "superseded", "shadow_mode_blocked", False, "queued", "queued", 503, 409))
     def test_status_readyz_policy_sync_and_cli_e2e(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root, db_path, pol_file, rec = (r := Path(tmp)), r / "state" / "gate.db", r / "policy.yml", _make_reconciler()
