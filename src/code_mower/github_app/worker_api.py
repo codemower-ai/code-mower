@@ -21,8 +21,8 @@ _CLAIM_KEYS, _HEARTBEAT_KEYS = frozenset({"worker_id", "version", "lanes", "host
 _POLICY_SYNC_KEYS, _KEY_FIELDS = frozenset({"repo", "projection", "updated_by"}), ("repo", "pr_number", "head_sha", "lane")
 _INFRA_ERR_KEYS, _STORE_ERRORS = frozenset({"lease_token", "worker_id", "infra_error", "error_code", *_KEY_FIELDS}), (GateStateStoreError, sqlite3.Error)
 _STORE_503 = (503, {"error": "state_store_unavailable", "retryable": True})
-
 class _ShadowModeBlockedError(RuntimeError): ...
+class _PrePublishLookupError(RuntimeError): ...
 class _StateStoreDispatchLedger(IdempotentAuditDispatchLedger):
     def __init__(self, state_store: GateStateStore) -> None: super().__init__(); self._store = state_store  # noqa: E701,E702
     def has_dispatched(self, key: AuditDispatchKey) -> bool: return self._store.has_dispatched(key)  # noqa: E701
@@ -66,7 +66,9 @@ def make_verdict_callback(reconciler: Reconciler) -> Callable[[AuditVerdictPaylo
             if reconciler.client.profile.name == "shadow" or reconciler.repo_publish_mode(verdict.repo) != "active" or reconciler._effective_publish_context(verdict.repo, reconciler.publish_context_for_repo(verdict.repo), reconciler.get_repo_policy(verdict.repo)) != "code-mower/gate": raise _ShadowModeBlockedError("shadow_mode_blocked")  # noqa: E701
             raise RuntimeError("audit check-run publication requires active_pr_ops with allow_checks_write and trusted app_slug")
         payload, app_slug = verdict.to_check_run_payload(), (getattr(reconciler.client.token_provider.config, "app_slug", None) or "").strip().lower()
-        if not _has_matching_check_run(reconciler.client, verdict.repo, payload, app_slug): reconciler.client.create_audit_check_run(verdict.repo, **payload)  # noqa: E701
+        try: exists = _has_matching_check_run(reconciler.client, verdict.repo, payload, app_slug)  # noqa: E701
+        except Exception as exc: raise _PrePublishLookupError(str(exc)) from exc  # noqa: E701
+        if not exists: reconciler.client.create_audit_check_run(verdict.repo, **payload)  # noqa: E701
         reconciler.invalidate_poll_freshness(verdict.repo, verdict.pr_number)
         try: reconciler.dispatcher.dispatch(ReconciliationTask.create(repo=verdict.repo, pr_number=verdict.pr_number, head_sha=verdict.head_sha, source="webhook", lane=verdict.lane, action="audit_verdict"))  # noqa: E701
         except Exception: pass  # noqa: E701
@@ -81,8 +83,7 @@ def handle_worker_status(auth_headers: Sequence[str], *, state_store: GateStateS
     try: return 200, {"schema": WORKER_STATUS_SCHEMA, "workers": state_store.list_workers(), "queue": state_store.queue_summary(), "policy_count": len(state_store.list_repo_policies())}, None  # noqa: E701
     except _STORE_ERRORS: return *_STORE_503, None  # noqa: E701
 def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes, *, state_store: GateStateStore, worker_token: str, reconciler: Reconciler, policy_sync_token: str = "") -> tuple[int, dict[str, Any]]:
-    if not verify_hmac_headers(sig_headers, raw_body, policy_sync_token if path == "/policy-sync" else worker_token):
-        return 403, {"error": "invalid_signature"}
+    if not verify_hmac_headers(sig_headers, raw_body, policy_sync_token if path == "/policy-sync" else worker_token): return 403, {"error": "invalid_signature"}  # noqa: E701
     try:
         if path == "/worker/claim":
             pl = _parse_json(raw_body, _CLAIM_KEYS)
@@ -136,6 +137,7 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
         try: (on_audit_verdict or make_verdict_callback(reconciler))(verdict)  # noqa: E701
         except _ShadowModeBlockedError: return (409, {"ok": False, "status": "superseded", "reason": "shadow_mode_blocked"}) if _release(state_store, lease_token, worker_id, "shadow_mode_blocked") else _STORE_503  # noqa: E701
+        except _PrePublishLookupError: return (503, {"error": "audit_verdict_handler_failed", "retryable": True}) if _release(state_store, lease_token, worker_id) else _STORE_503  # noqa: E701
         except Exception: return 503, {"error": "audit_verdict_handler_failed", "retryable": False}  # noqa: E701
         try: res = state_store.complete_job(lease_token, worker_id, verdict=verdict.verdict, digest=verdict.digest, summary=verdict.summary, findings_count=verdict.findings_count or 0, expected_key=ekey, from_publishing=True)  # noqa: E701
         except (GateStateStoreValidationError, ValueError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
@@ -147,8 +149,7 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
         if audit_dispatch_ledger is None and state_store is not None and not state_store.has_dispatched(AuditDispatchKey(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane)): raise ValueError("undispatched")  # noqa: E701
     except (ValueError, RepositoryNotAllowedError, RecursionError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
     except _STORE_ERRORS: return _STORE_503  # noqa: E701
-    try:
-        if on_audit_verdict is not None: on_audit_verdict(verdict)  # noqa: E701
+    try: on_audit_verdict(verdict) if on_audit_verdict is not None else None  # noqa: E701
     except ValueError: return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
     except Exception: return 503, {"error": "audit_verdict_handler_failed", "retryable": True}  # noqa: E701
     return 202, {"ok": True, "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha}
