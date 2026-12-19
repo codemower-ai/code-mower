@@ -132,8 +132,13 @@ class FleetHeartbeatTests(unittest.TestCase):
             self.assertEqual((ghe_loc["transition"], mix_inc["transition"], sym_rec["transition"], sym_rec["should_notify"]), ("initial_ok", "incomplete", "recovered", True))
             big_md = fleet_heartbeat.render_heartbeat_markdown({**res, "failing_checks": [f"fleet.repo.owner/r{i}.pin" for i in range(60)]})
             self.assertTrue("... and 30 more" in big_md and len(big_md.encode("utf-8")) <= fleet_heartbeat.MAX_COMMENT_BYTES)
-            with self.assertRaises(ValueError):
-                fleet_heartbeat.run_fleet_heartbeat(state_file=state, offline=True, github_issue="owner/repo#1", apply=True, fleet_doctor_fn=ok_doc, env={})
+            leg_state, leg_entry = Path(tmp) / "leg.json", {"status": "fail", "fingerprint": "sha256:old", "failing_checks": ["smoke.claude"], "warning_checks": [], "checked_at": "2026-04-16T08:00:00Z", "scope": {"repos": ["owner/repo"], "runners_host": "local", "cloud_gate_url": "", "offline": False, "skip_smoke": False, "smoke_providers": ["claude"]}}
+            fleet_heartbeat.save_heartbeat_state(leg_state, {"schema_version": fleet_heartbeat.SCHEMA_VERSION, **leg_entry, "targets": {"local::old": leg_entry, "issue:owner/repo#42::old": leg_entry}})
+            leg_inc = fleet_heartbeat.run_fleet_heartbeat(state_file=leg_state, skip_smoke=True, fleet_doctor_fn=ok_doc, now_fn=lambda: T0, env=base_env)
+            leg_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=leg_state, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
+            leg_iss = fleet_heartbeat.run_fleet_heartbeat(state_file=leg_state, github_issue="owner/repo#42", apply=True, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok")), notify_issue_fn=lambda *_a, **_k: None, now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
+            self.assertEqual((leg_inc["transition"], leg_rec["transition"], leg_iss["transition"], "local::old" in fleet_heartbeat.load_heartbeat_state(leg_state)["targets"]), ("incomplete", "recovered", "recovered", False))
+            with self.assertRaises(ValueError): fleet_heartbeat.run_fleet_heartbeat(state_file=state, offline=True, github_issue="owner/repo#1", apply=True, fleet_doctor_fn=ok_doc, env={})  # noqa: E701
             res_err = fleet_heartbeat.run_fleet_heartbeat(state_file=Path(tmp) / "err.json", fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: (_ for _ in ()).throw(runners.RunnerError("ssh timeout")), now_fn=lambda: T0, env={})
             self.assertEqual((res_err["status"], res_err["failing_checks"]), ("fail", ["smoke.runner"]))
 
@@ -170,21 +175,13 @@ class FleetHeartbeatTests(unittest.TestCase):
             xml = fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], runners_host="runner.example.internal", target_version="2.1.0", providers="claude,codex", timeout=20.0, smoke_timeout=45.0, state_file=Path("rel-state.json"), github_issue="owner/repo#1384", apply=True, dry_run=True, strict=True, log_dir=Path(tmp), env={"PATH": "/usr/bin:/bin", "CODE_MOWER_STATE_DIR": tmp, "GITHUB_TOKEN": "ignored"})
             data = plistlib.loads(xml.encode("utf-8"))
             self.assertEqual((data["Label"], data["StartCalendarInterval"], data["RunAtLoad"]), (fleet_heartbeat.LAUNCHD_LABEL, {"Hour": 9, "Minute": 0}, False))
-            self.assertIn("--dry-run", data["ProgramArguments"])
-            self.assertNotIn("--apply", data["ProgramArguments"])
-            self.assertIn("--strict", data["ProgramArguments"])
-            self.assertIn("--target-version", data["ProgramArguments"])
-            self.assertIn(os.path.abspath("rel-state.json"), data["ProgramArguments"])
-            self.assertEqual(data["EnvironmentVariables"]["CODE_MOWER_STATE_DIR"], tmp)
-            self.assertNotIn("GITHUB_TOKEN", data["EnvironmentVariables"])
+            pargs = data["ProgramArguments"]
+            self.assertTrue({"--dry-run", "--strict", "--target-version", os.path.abspath("rel-state.json")} <= set(pargs) and "--apply" not in pargs)
+            self.assertTrue(data["EnvironmentVariables"]["CODE_MOWER_STATE_DIR"] == tmp and "GITHUB_TOKEN" not in data["EnvironmentVariables"])
             def_plist = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], home=Path(tmp), env={"PATH": "/usr/bin:/bin"}).encode("utf-8"))
             self.assertTrue(def_plist["StandardOutPath"].endswith("/Library/Logs/code-mower-fleet-heartbeat.out.log"))
-            with self.assertRaises(ValueError):
-                fleet_heartbeat.render_launchd_plist(hour=24)
-            with self.assertRaises(ValueError):
-                fleet_heartbeat.render_launchd_plist(env={"CODE_MOWER_CLOUD_GATE_URL": "https://u:p@gate.example.com"})
-            with self.assertRaises(ValueError):
-                fleet_heartbeat.parse_github_issue("owner/repo")
+            for bad_fn in (lambda: fleet_heartbeat.render_launchd_plist(hour=24), lambda: fleet_heartbeat.render_launchd_plist(env={"CODE_MOWER_CLOUD_GATE_URL": "https://u:p@gate.example.com"}), lambda: fleet_heartbeat.parse_github_issue("owner/repo")):
+                with self.assertRaises(ValueError): bad_fn()  # noqa: E701
 
             seen: list[tuple[list[str], str, int]] = []
             def _fake_run(argv, **_k):
