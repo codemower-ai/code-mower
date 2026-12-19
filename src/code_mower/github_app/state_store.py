@@ -127,7 +127,7 @@ class GateStateStore:
     def __init__(self, db_path: str | Path = ":memory:", *, lease_ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS, max_infra_retries: int = DEFAULT_MAX_INFRA_RETRIES, clock: Callable[[], float] = time.time) -> None:
         self._lease_ttl_seconds, self._max_infra_retries = _req_float("lease_ttl_seconds", lease_ttl_seconds, positive=True), _req_int("max_infra_retries", max_infra_retries, minimum=0)
         _req(callable(clock), "clock must be callable")
-        self._clock, self._lock = clock, threading.RLock()
+        self._clock, self._lock, self._publishing = clock, threading.RLock(), set()
         self._job_available, self._is_memory = threading.Condition(self._lock), (raw := os.fspath(db_path)) == ":memory:"
         self._path: Path | None = None if self._is_memory else _prepare_file_path(raw)
         self._conn: sqlite3.Connection | None = sqlite3.connect(":memory:" if self._is_memory else str(self._path), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None, check_same_thread=False)
@@ -299,23 +299,30 @@ class GateStateStore:
             if shortened:
                 self._job_available.notify_all()
             return {"ok": True, "cancelled": False, "reason": "active", "lease_expires_at": new_expiry}
-    def validate_lease(self, lease_token: str, worker_id: str, *, expected_key: AuditDispatchKey | None = None, now: float | None = None) -> dict[str, Any]:
-        _req(isinstance(lease_token, str) and (expected_key is None or isinstance(expected_key, AuditDispatchKey)), "invalid validate_lease arguments")
+    def reserve_lease_for_completion(self, lease_token: str, worker_id: str, *, expected_key: AuditDispatchKey | None = None, now: float | None = None) -> dict[str, Any]:
+        _req(isinstance(lease_token, str) and (expected_key is None or isinstance(expected_key, AuditDispatchKey)), "invalid reserve arguments")
         wid = _req_str("worker_id", worker_id)
-        if not lease_token:
-            return {"ok": False, "status": "rejected", "reason": "lease_invalid_or_expired"}
+        if not lease_token: return {"ok": False, "status": "rejected", "reason": "lease_invalid_or_expired"}  # noqa: E701
         with self._lock, self._write_tx() as conn:
+            if lease_token in self._publishing: return {"ok": False, "status": "rejected", "reason": "lease_in_progress"}  # noqa: E701
             ts = self._now_ts(now)
             row, state = self._lookup_lease(conn, lease_token, wid, ts)
-            if state == "superseded" or row is None:
-                return {"ok": False, "status": "superseded" if state == "superseded" else "rejected", "reason": state}
-            if expected_key is not None:
-                _req((row["repo"], int(row["pr_number"]), row["head_sha"], row["lane"]) == (expected_key.repo, expected_key.pr_number, expected_key.head_sha, expected_key.lane), "verdict key does not match leased job")
+            if state != "active" or row is None: return {"ok": False, "status": "superseded" if state == "superseded" else "rejected", "reason": state}  # noqa: E701
+            if expected_key is not None: _req((row["repo"], int(row["pr_number"]), row["head_sha"], row["lane"]) == (expected_key.repo, expected_key.pr_number, expected_key.head_sha, expected_key.lane), "verdict key mismatch")  # noqa: E701
             new_expiry = self._expiry(ts, self._lease_ttl_seconds)
             conn.execute("UPDATE audit_jobs SET lease_expires_at=?, updated_at=? WHERE dispatch_id=? AND status='leased'", (new_expiry, ts, row["dispatch_id"]))
-            return {"ok": True, "status": "active", "lease_expires_at": new_expiry}
-    def complete_job(self, lease_token: str, worker_id: str, *, verdict: str | None = None, digest: str | None = None, summary: str | None = None, findings_count: int = 0, infra_error: bool = False, error_code: str | None = None, expected_key: AuditDispatchKey | None = None, now: float | None = None) -> dict[str, Any]:
-        _req(isinstance(lease_token, str) and type(infra_error) is bool, "invalid complete_job arguments")
+            self._publishing.add(lease_token)
+            return {"ok": True, "status": "publishing", "lease_expires_at": new_expiry}
+    def release_publication_reservation(self, lease_token: str, worker_id: str, *, fail_error_code: str | None = None, now: float | None = None) -> bool:
+        _req(isinstance(lease_token, str) and (fail_error_code is None or (isinstance(fail_error_code, str) and _ERROR_CODE_RE.fullmatch(fail_error_code) is not None)), "invalid release arguments")
+        wid = _req_str("worker_id", worker_id)
+        with self._lock:
+            self._publishing.discard(lease_token)
+            if fail_error_code is None: return True  # noqa: E701
+            with self._write_tx() as conn:
+                return conn.execute("UPDATE audit_jobs SET status='failed', lease_token=NULL, error_code=?, updated_at=? WHERE lease_token=? AND worker_id=? AND status='leased'", (fail_error_code, self._now_ts(now), lease_token, wid)).rowcount > 0
+    def complete_job(self, lease_token: str, worker_id: str, *, verdict: str | None = None, digest: str | None = None, summary: str | None = None, findings_count: int = 0, infra_error: bool = False, error_code: str | None = None, expected_key: AuditDispatchKey | None = None, from_publishing: bool = False, now: float | None = None) -> dict[str, Any]:
+        _req(isinstance(lease_token, str) and type(infra_error) is bool and type(from_publishing) is bool, "invalid complete_job arguments")
         _req(expected_key is None or isinstance(expected_key, AuditDispatchKey), "expected_key must be an AuditDispatchKey")
         wid = _req_str("worker_id", worker_id)
         if error_code is not None:
@@ -329,13 +336,16 @@ class GateStateStore:
             return {"ok": False, "status": "rejected", "reason": "lease_invalid_or_expired"}
         requeued = False
         with self._lock:
+            if from_publishing and lease_token not in self._publishing: return {"ok": False, "status": "rejected", "reason": "lease_invalid_or_expired"}  # noqa: E701
+            if not from_publishing and lease_token in self._publishing: return {"ok": False, "status": "rejected", "reason": "lease_in_progress"}  # noqa: E701
+            if from_publishing: self._publishing.discard(lease_token)  # noqa: E701
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
                 row, state = self._lookup_lease(conn, lease_token, wid, ts)
                 if state == "superseded" or row is None:
                     return {"ok": False, "status": "superseded" if state == "superseded" else "rejected", "reason": state}
                 if expected_key is not None:
-                    _req((row["repo"], int(row["pr_number"]), row["head_sha"], row["lane"]) == (expected_key.repo, expected_key.pr_number, expected_key.head_sha, expected_key.lane), "verdict key does not match leased job")
+                    _req((row["repo"], int(row["pr_number"]), row["head_sha"], row["lane"]) == (expected_key.repo, expected_key.pr_number, expected_key.head_sha, expected_key.lane), "verdict key mismatch")
                 did = row["dispatch_id"]
                 if infra_error:
                     retries, code = int(row["infra_retries"]), error_code or "infra_error"
@@ -360,6 +370,12 @@ class GateStateStore:
         _req(isinstance(key, AuditDispatchKey), "key must be an AuditDispatchKey")
         with self._lock:
             return self._conn_or_raise().execute("SELECT 1 FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=? AND status IN ('queued','leased','completed')", (key.repo, key.pr_number, key.head_sha, key.lane)).fetchone() is not None
+    def touch_worker_heartbeat(self, worker_id: str, *, active_jobs: int | None = None, now: float | None = None) -> bool:
+        wid, active = _req_str("worker_id", worker_id), (None if active_jobs is None else _req_int("active_jobs", active_jobs, minimum=0))
+        with self._lock, self._write_tx() as conn:
+            ts = self._now_ts(now)
+            sql, params = (("UPDATE worker_heartbeats SET last_seen_at=?, status='online' WHERE worker_id=?", (ts, wid)) if active is None else ("UPDATE worker_heartbeats SET last_seen_at=?, active_jobs=?, status='online' WHERE worker_id=?", (ts, active, wid)))
+            return conn.execute(sql, params).rowcount > 0
     def record_worker_heartbeat(self, worker_id: str, *, version: str, lanes: Sequence[str], host: str = "", active_jobs: int = 0, now: float | None = None) -> dict[str, Any]:
         wid, ver, norm_lanes = _req_str("worker_id", worker_id), _req_str("version", version, max_len=64), _normalize_lanes(lanes)
         host_val, active = _req_str("host", host, max_len=253, allow_empty=True), _req_int("active_jobs", active_jobs, minimum=0)

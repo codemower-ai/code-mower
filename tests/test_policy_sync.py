@@ -128,11 +128,11 @@ class PolicySyncCloudTests(unittest.TestCase):
             cfg.mkdir(mode=0o700)
             (cfg / "fleet.json").write_text(json.dumps({"cloud_gate_url": "https://gate.example.com/"}), encoding="utf-8")
             env = {"CODE_MOWER_CONFIG_DIR": str(cfg)}
-            wenv.write_text('export CODE_MOWER_WORKER_TOKEN="tok-from-file"\n', encoding="utf-8")
+            wenv.write_text('export CODE_MOWER_POLICY_SYNC_TOKEN="tok-from-file"\n', encoding="utf-8")
             os.chmod(wenv, 0o644)
             self.assertRaisesRegex(policy_sync.PolicySyncError, "0600", policy_sync.resolve_worker_token, env=env)
             os.chmod(wenv, 0o600)
-            self.assertEqual((policy_sync.resolve_cloud_gate_url(None, env=env), policy_sync.resolve_cloud_gate_url(None, env=env | {policy_sync.CLOUD_GATE_URL_ENV: "http://127.0.0.1:8080/"}), policy_sync.resolve_worker_token(env=env), policy_sync.resolve_worker_token(env=env | {"CODE_MOWER_WORKER_TOKEN": "tok-env"})), ("https://gate.example.com", "http://127.0.0.1:8080", "tok-from-file", "tok-env"))
+            self.assertEqual((policy_sync.resolve_cloud_gate_url(None, env=env), policy_sync.resolve_cloud_gate_url(None, env=env | {policy_sync.CLOUD_GATE_URL_ENV: "http://127.0.0.1:8080/"}), policy_sync.resolve_worker_token(env=env), policy_sync.resolve_worker_token(env=env | {"CODE_MOWER_POLICY_SYNC_TOKEN": "tok-env"})), ("https://gate.example.com", "http://127.0.0.1:8080", "tok-from-file", "tok-env"))
             self.assertRaises(policy_sync.PolicySyncError, policy_sync.resolve_worker_token, "bad-env", env=env)
 
 

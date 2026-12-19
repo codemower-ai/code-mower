@@ -1376,7 +1376,7 @@ def create_webhook_http_server(
     if state_store is not None and not isinstance(state_store, GateStateStore):
         raise ValueError("invalid state_store")
     resolved_secret, resolved_worker_token, resolved_policy_token = (audit_verdict_secret or "").strip(), (worker_token or "").strip(), (policy_sync_token or "").strip()
-    worker_api_enabled, policy_sync_enabled = state_store is not None and bool(resolved_worker_token), state_store is not None and bool(resolved_policy_token or resolved_worker_token)
+    worker_api_enabled, policy_sync_enabled = state_store is not None and bool(resolved_worker_token), state_store is not None and bool(resolved_policy_token)
     verdict_enabled = bool(resolved_secret) or worker_api_enabled
     lanes = DEFAULT_AUDIT_VERDICT_TRUSTED_LANES if audit_verdict_trusted_lanes is None else audit_verdict_trusted_lanes
     if not isinstance(lanes, Sequence) or isinstance(lanes, (str, bytes)):
@@ -2052,26 +2052,21 @@ def main(
             return 2
         state_store: GateStateStore | None = None
         try:
-            state_db_path = source.get(ENV_GATE_STATE_DB, "").strip() or None
-            worker_token = source.get(ENV_WORKER_TOKEN, "").strip() or None
-            policy_sync_token = source.get(ENV_POLICY_SYNC_TOKEN, "").strip() or None
+            state_db_path, worker_token, policy_sync_token = source.get(ENV_GATE_STATE_DB, "").strip() or None, source.get(ENV_WORKER_TOKEN, "").strip() or None, source.get(ENV_POLICY_SYNC_TOKEN, "").strip() or None
             audit_verdict_secret = source.get(ENV_AUDIT_VERDICT_SECRET, "").strip() or None
             if audit_verdict_secret and (on_audit_verdict is None or audit_dispatch_ledger is None):
                 raise ValueError(f"{ENV_AUDIT_VERDICT_SECRET} requires both on_audit_verdict and audit_dispatch_ledger")
             serve_host = resolve_serve_host(args.host, env=source)
             serve_port = resolve_serve_port(args.port, env=source)
-            if state_db_path:
-                state_store = GateStateStore(state_db_path)
+            state_store = GateStateStore(state_db_path) if state_db_path else None
             active_reconciler = reconciler or _build_reconciler_from_args(
                 args,
                 env=source,
                 webhook_secret=secret,
                 async_webhooks=True,
             )
-            effective_on_verdict = (
-                worker_api.wire_state_store(active_reconciler, state_store, on_audit_verdict)
-                if state_store is not None else on_audit_verdict
-            )
+            trusted_verdict_lanes = _parse_csv_or_repeated(None, source[ENV_AUDIT_VERDICT_TRUSTED_LANES]) if ENV_AUDIT_VERDICT_TRUSTED_LANES in source else None
+            effective_on_verdict = worker_api.wire_state_store(active_reconciler, state_store, on_audit_verdict, enable_dispatch=bool(worker_token), trusted_lanes=trusted_verdict_lanes or DEFAULT_AUDIT_VERDICT_TRUSTED_LANES) if state_store is not None else on_audit_verdict
         except (
             GateStateStoreError,
             GitHubAppAuthError,
@@ -2081,8 +2076,7 @@ def main(
             ValueError,
             OSError,
         ) as exc:
-            if state_store is not None:
-                state_store.close()
+            if state_store is not None: state_store.close()  # noqa: E701
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
@@ -2097,8 +2091,7 @@ def main(
                 audit_verdict_secret=audit_verdict_secret,
                 on_audit_verdict=effective_on_verdict,
                 audit_dispatch_ledger=audit_dispatch_ledger,
-                audit_verdict_trusted_lanes=(_parse_csv_or_repeated(None, source[ENV_AUDIT_VERDICT_TRUSTED_LANES])
-                                             if ENV_AUDIT_VERDICT_TRUSTED_LANES in source else None),
+                audit_verdict_trusted_lanes=trusted_verdict_lanes,
                 **server_kwargs,
             )
         except (OSError, ValueError) as exc:

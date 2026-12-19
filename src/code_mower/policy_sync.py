@@ -14,8 +14,8 @@ from .github_app.webhook import compute_webhook_signature
 
 SYNC_CLOUD_SCHEMA = "code_mower.policySyncCloud.v1"
 RAILWAY_ENV_VAR = "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON"
-CLOUD_GATE_URL_ENV = "CODE_MOWER_CLOUD_GATE_URL"
-DEFAULT_WORKER_TOKEN_ENV = "CODE_MOWER_WORKER_TOKEN"
+CLOUD_GATE_URL_ENV, DEFAULT_POLICY_SYNC_TOKEN_ENV = "CODE_MOWER_CLOUD_GATE_URL", "CODE_MOWER_POLICY_SYNC_TOKEN"
+DEFAULT_WORKER_TOKEN_ENV = DEFAULT_POLICY_SYNC_TOKEN_ENV
 MAX_POLICIES_JSON_BYTES, MAX_ENV_FILE_BYTES, MAX_RESPONSE_BYTES = 2 * 1024 * 1024, 65_536, 65_536
 _REPO_SLUG_RE = re.compile(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _RAILWAY_SERVICE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
@@ -44,64 +44,45 @@ def validate_railway_service(raw: str) -> str:
 
 def validate_cloud_gate_url(raw: str) -> str:
     cleaned = raw.strip().rstrip("/") if isinstance(raw, str) else ""
-    try:
-        parts = urlsplit(cleaned)
-        _ = parts.port
-    except ValueError:
-        raise PolicySyncError("--cloud-gate-url must be a clean https:// (or http://localhost) base URL") from None
-    if parts.username or parts.password:
-        raise PolicySyncError("--cloud-gate-url must not contain embedded credentials")
+    try: parts = urlsplit(cleaned); _ = parts.port  # noqa: E701,E702
+    except ValueError: raise PolicySyncError("--cloud-gate-url must be a clean https:// (or http://localhost) base URL") from None  # noqa: E701
+    if parts.username or parts.password: raise PolicySyncError("--cloud-gate-url must not contain embedded credentials")  # noqa: E701
     if not cleaned or not (host := (parts.hostname or "").lower()) or parts.query or parts.fragment or ".." in parts.path or "//" in parts.path or any(ch.isspace() or ord(ch) < 32 for ch in cleaned) or not (parts.scheme == "https" or (parts.scheme == "http" and host in _LOOPBACK_HOSTS)):
         raise PolicySyncError("--cloud-gate-url must be a clean https:// (or http://localhost) base URL")
     return cleaned
 def _default_config_dir(env: Mapping[str, str]) -> Path:
     return Path(raw).expanduser() if (raw := str(env.get("CODE_MOWER_CONFIG_DIR") or "").strip()) else ((Path(xdg).expanduser() / "code-mower") if (xdg := str(env.get("XDG_CONFIG_HOME") or "").strip()) else (Path.home() / ".config" / "code-mower"))
 def resolve_cloud_gate_url(explicit: str | None, *, env: Mapping[str, str] | None = None) -> str | None:
-    if explicit is not None:
-        return validate_cloud_gate_url(explicit)
+    if explicit is not None: return validate_cloud_gate_url(explicit)  # noqa: E701
     source = os.environ if env is None else env
-    if env_url := str(source.get(CLOUD_GATE_URL_ENV) or "").strip():
-        return validate_cloud_gate_url(env_url)
-    if not os.path.lexists(fleet_path := _default_config_dir(source) / "fleet.json"):
-        return None
-    try:
-        data = json.loads(_read_regular_file(fleet_path, label="fleet config", max_bytes=MAX_ENV_FILE_BYTES))
-    except (PolicySyncError, ValueError):
-        return None
+    if env_url := str(source.get(CLOUD_GATE_URL_ENV) or "").strip(): return validate_cloud_gate_url(env_url)  # noqa: E701
+    if not os.path.lexists(fleet_path := _default_config_dir(source) / "fleet.json"): return None  # noqa: E701
+    try: data = json.loads(_read_regular_file(fleet_path, label="fleet config", max_bytes=MAX_ENV_FILE_BYTES))  # noqa: E701
+    except (PolicySyncError, ValueError): return None  # noqa: E701
     return validate_cloud_gate_url(raw_url) if isinstance(data, Mapping) and isinstance(raw_url := data.get("cloud_gate_url"), str) and raw_url.strip() else None
-def resolve_worker_token(token_env: str = DEFAULT_WORKER_TOKEN_ENV, *, env: Mapping[str, str] | None = None) -> str:
-    if not isinstance(token_env, str) or not _ENV_NAME_RE.fullmatch(token_env):
-        raise PolicySyncError(f"invalid --worker-token-env {token_env!r}")
+def resolve_worker_token(token_env: str = DEFAULT_POLICY_SYNC_TOKEN_ENV, *, env: Mapping[str, str] | None = None) -> str:
+    if not isinstance(token_env, str) or not _ENV_NAME_RE.fullmatch(token_env): raise PolicySyncError(f"invalid --worker-token-env {token_env!r}")  # noqa: E701
     source = os.environ if env is None else env
-    if val := str(source.get(token_env) or "").strip():
-        return val
+    if val := str(source.get(token_env) or "").strip(): return val  # noqa: E701
     if os.path.lexists(worker_env := _default_config_dir(source) / "worker.env"):
         for raw_line in _read_regular_file(worker_env, label="worker env file", max_bytes=MAX_ENV_FILE_BYTES, require_private=True).splitlines():
             line = raw_line.strip().removeprefix("export ").strip()
             if line and not line.startswith("#") and "=" in line and (kv := line.split("=", 1))[0].strip() == token_env:
                 val = kv[1].strip()
-                if stripped := (val[1:-1] if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'} else val).strip():
-                    return stripped
+                if stripped := (val[1:-1] if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'} else val).strip(): return stripped  # noqa: E701
     raise PolicySyncError(f"missing worker token; set {token_env} or store it in 0600 {worker_env}")
 class _NoRedirectHandler(url_request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        raise url_error.HTTPError(req.full_url, code, "redirects are disallowed", headers, fp)
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any: raise url_error.HTTPError(req.full_url, code, "redirects are disallowed", headers, fp)  # noqa: E701
 def apply_cloud_gate_policy(cloud_gate_url: str, repo_slug: str, projection: Mapping[str, Any], *, worker_token: str, updated_by: str = "policy-sync", timeout: float = 15.0) -> dict[str, Any]:
     body = json.dumps({"repo": repo_slug, "projection": dict(projection), "updated_by": updated_by}, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
     req = url_request.Request(f"{validate_cloud_gate_url(cloud_gate_url)}/policy-sync", data=body, method="POST", headers={"Content-Type": "application/json", "Accept": "application/json", "X-Code-Mower-Signature-256": compute_webhook_signature(body, worker_token)})
     try:
-        with url_request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout) as resp:
-            status, raw = int(resp.status), resp.read(MAX_RESPONSE_BYTES + 1)
-    except url_error.HTTPError as exc:
-        raise PolicySyncError(f"cloud gate /policy-sync rejected update (HTTP {exc.code})") from None
-    except (url_error.URLError, OSError) as exc:
-        raise PolicySyncError(f"cloud gate /policy-sync request failed ({type(exc).__name__})") from None
-    try:
-        parsed = json.loads(raw.decode("utf-8")) if (status == 200 and len(raw) <= MAX_RESPONSE_BYTES) else None
-    except (UnicodeDecodeError, ValueError):
-        parsed = None
-    if not isinstance(parsed, Mapping) or parsed.get("ok") is not True:
-        raise PolicySyncError(f"cloud gate /policy-sync failed validation (HTTP {status})")
+        with url_request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout) as resp: status, raw = int(resp.status), resp.read(MAX_RESPONSE_BYTES + 1)  # noqa: E701
+    except url_error.HTTPError as exc: raise PolicySyncError(f"cloud gate /policy-sync rejected update (HTTP {exc.code})") from None  # noqa: E701
+    except (url_error.URLError, OSError) as exc: raise PolicySyncError(f"cloud gate /policy-sync request failed ({type(exc).__name__})") from None  # noqa: E701
+    try: parsed = json.loads(raw.decode("utf-8")) if (status == 200 and len(raw) <= MAX_RESPONSE_BYTES) else None  # noqa: E701
+    except (UnicodeDecodeError, ValueError): parsed = None  # noqa: E701
+    if not isinstance(parsed, Mapping) or parsed.get("ok") is not True: raise PolicySyncError(f"cloud gate /policy-sync failed validation (HTTP {status})")  # noqa: E701
     return dict(parsed)
 
 
@@ -410,7 +391,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--policy", default=None, help="Path to .code-mower/policy.yml or code-mower.yml.")
     parser.add_argument("--existing-json", default=None, help="Existing CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON file to merge into.")
     parser.add_argument("--cloud-gate-url", default=None, help=f"Hosted Cloud Gate base URL for signed /policy-sync (fallback: {CLOUD_GATE_URL_ENV} or fleet.json).")
-    parser.add_argument("--worker-token-env", default=DEFAULT_WORKER_TOKEN_ENV, help=f"Env var / worker.env key for HMAC worker token (default: {DEFAULT_WORKER_TOKEN_ENV}).")
+    parser.add_argument("--policy-sync-token-env", "--worker-token-env", dest="worker_token_env", default=DEFAULT_POLICY_SYNC_TOKEN_ENV, help=f"Env var / worker.env key for HMAC policy-sync token (default: {DEFAULT_POLICY_SYNC_TOKEN_ENV}).")
     parser.add_argument("--output", default=None, help="File path to atomically write merged JSON when --apply is set.")
     parser.add_argument("--railway-service", default=None, help="Railway service name to update when --apply is set.")
     mode = parser.add_mutually_exclusive_group()

@@ -2607,9 +2607,14 @@ class Reconciler:
     def set_repo_policy(self, repo: str, policy: policy_parity.RepoPolicy) -> None:
         if not isinstance(policy, policy_parity.RepoPolicy) or policy.policy_error is not None:
             raise ValueError("policy must be a valid RepoPolicy without policy_error")
-        slug = self._client.allowlist.assert_allowed(repo)
+        slug, prefix = self._client.allowlist.assert_allowed(repo), f"/repos/{normalize_repo_slug(repo)}/"
         with self._policy_lock:
             self._repo_policies[slug] = policy
+        if (etag_lock := getattr(self._client, "_etag_lock", None)) is not None and isinstance(etags := getattr(self._client, "_etags", None), dict):
+            with etag_lock:
+                for k in [k for k in etags if k.lower().startswith(prefix)]: etags.pop(k, None)  # noqa: E701
+        with self._checkpoint_lock:
+            for k in [k for k in self._checkpoint.etags if k.lower().startswith(prefix)]: self._checkpoint.etags.pop(k, None)  # noqa: E701
         self.invalidate_poll_freshness(slug)
 
     def invalidate_poll_freshness(self, repo: str, pr_number: int | None = None) -> None:
