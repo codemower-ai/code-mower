@@ -94,8 +94,8 @@ def _state_lock(path: Path, *, timeout: float) -> Iterator[None]:
     finally:
         if fd >= 0: os.close(fd)  # noqa: E701
 
-def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any], smoke_report: Mapping[str, Any] | None) -> tuple[str, str, list[str], list[str], dict[str, int]]:
-    failing, warning = set(), set()
+def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any], smoke_report: Mapping[str, Any] | None) -> tuple[str, str, list[str], list[str], dict[str, int], set[str]]:
+    failing, warning, skipped = set(), set(), set()
     doc_checks = doctor_report.checks if isinstance(doctor_report, doctor_fleet.FleetReport) else doctor_report.get("checks")
     counts = {"doctor_total": 0, "doctor_passed": 0, "doctor_warnings": 0, "doctor_failures": 0, "smoke_total": 0, "smoke_passed": 0, "smoke_failed": 0}
     if isinstance(doc_checks, Sequence) and not isinstance(doc_checks, (str, bytes)):
@@ -105,7 +105,8 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
             counts["doctor_total"] += 1
             if st == STATUS_PASS: counts["doctor_passed"] += 1  # noqa: E701
             elif st == STATUS_WARN: counts["doctor_warnings"] += 1; warning.add(_sanitize_id(name))  # noqa: E701, E702
-            elif st != STATUS_SKIP: counts["doctor_failures"] += 1; failing.add(_sanitize_id(name))  # noqa: E701, E702
+            elif st == STATUS_SKIP: skipped.add(_sanitize_id(name))  # noqa: E701
+            else: counts["doctor_failures"] += 1; failing.add(_sanitize_id(name))  # noqa: E701, E702
     elif isinstance(doctor_report, Mapping) and str(doctor_report.get("status") or "").lower() not in {STATUS_PASS, STATUS_OK}:
         counts["doctor_failures"] += 1; failing.add("fleet.doctor")  # noqa: E702
     if smoke_report is not None:
@@ -120,8 +121,9 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
     failing_checks, warning_checks = sorted(failing), sorted(warning - failing)
     status = STATUS_FAIL if failing_checks else (STATUS_WARN if warning_checks else STATUS_OK)
     canonical = json.dumps({"fail": failing_checks, "warn": warning_checks}, separators=(",", ":"), sort_keys=True)
-    return status, (STATUS_OK if status == STATUS_OK else f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"), failing_checks, warning_checks, counts
+    return status, (STATUS_OK if status == STATUS_OK else f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"), failing_checks, warning_checks, counts, skipped
 
+def _norm_host(h: Any) -> str: return "local" if (s := str(h or "").strip()) == "" or s.lower() == "local" else s  # noqa: E701
 def _is_str_list(val: Any) -> bool: return val is None or (isinstance(val, list) and all(isinstance(x, str) for x in val))  # noqa: E701
 def _valid_scope(val: Any) -> bool:
     return val is None or (isinstance(val, dict) and _is_str_list(val.get("repos")) and _is_str_list(val.get("smoke_providers")) and isinstance(val.get("runners_host", ""), str) and isinstance(val.get("cloud_gate_url", ""), str) and isinstance(val.get("offline", False), bool) and isinstance(val.get("skip_smoke", False), bool))
@@ -130,9 +132,9 @@ def _valid_entry(data: Any) -> bool:
     return isinstance(data, dict) and isinstance(st_val, str) and st_val in VALID_STATUSES and isinstance(data.get("fingerprint"), str) and bool(data["fingerprint"]) and (data.get("last_notified_at") is None or _parse_utc(data.get("last_notified_at")) is not None) and (data.get("checked_at") is None or _parse_utc(data.get("checked_at")) is not None) and _is_str_list(data.get("failing_checks")) and _is_str_list(data.get("warning_checks")) and _valid_scope(data.get("scope"))
 def _scope_covers(cur: Mapping[str, Any], prev: Any) -> bool:
     if not isinstance(prev, Mapping): return False  # noqa: E701
-    cur_h, prev_h = str(cur.get("runners_host") or ""), str(prev.get("runners_host") or "")
-    return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and (cur_h == prev_h or (not prev_h and cur_h == "local")) and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url"))
-def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None) -> bool:
+    return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and _norm_host(cur.get("runners_host")) == _norm_host(prev.get("runners_host")) and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url"))
+def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None, skipped: set[str]) -> bool:
+    if cid in skipped or any(cid.startswith(f"{s}.") for s in skipped): return True  # noqa: E701
     if cid in {"smoke.runner", "smoke.venv"}: return bool(cur["skip_smoke"])  # noqa: E701
     if cid.startswith("smoke."): return bool(cur["skip_smoke"]) or cid[6:] not in set(cur["smoke_providers"])  # noqa: E701
     if cur["offline"] and not (isinstance(prev, Mapping) and prev.get("offline")):
@@ -301,7 +303,7 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         except runners.RunnerError: smoke_report = {"ok": False, "status": "error", "checks": []}  # noqa: E701
     raw_repos = doctor_report.repos if isinstance(doctor_report, doctor_fleet.FleetReport) else (doctor_report.get("repos") if isinstance(doctor_report, Mapping) else ())
     obs_provs = sorted({_sanitize_id(str(it.get("provider") or "").lower()) for it in (smoke_report.get("checks") or ()) if isinstance(it, Mapping) and str(it.get("provider") or "").strip()}) if (smoke_report is not None and isinstance(smoke_report.get("checks"), Sequence) and not isinstance(smoke_report.get("checks"), (str, bytes))) else []
-    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": eff_runners or "", "cloud_gate_url": eff_gate, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "smoke_providers": obs_provs}
+    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": _norm_host(eff_runners), "cloud_gate_url": eff_gate, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "smoke_providers": obs_provs}
     res_key = hashlib.sha256(json.dumps([cur_scope["repos"], cur_scope["runners_host"], cur_scope["cloud_gate_url"]], separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
     target_str, read_only = (f"{issue_target[0]}#{issue_target[1]}" if issue_target is not None else None), bool(dry_run or (issue_target is not None and not apply))
     gh_host = runners.validate_host(str(eff_env.get("GH_HOST") or "github.com").strip() or "github.com").lower() if issue_target is not None else ""
@@ -318,10 +320,10 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         now = datetime.now(timezone.utc) if now_fn is None else now_fn()
         now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-        status, fingerprint, failing_checks, warning_checks, counts = _normalize_health(doctor_report, smoke_report)
+        status, fingerprint, failing_checks, warning_checks, counts, skipped_checks = _normalize_health(doctor_report, smoke_report)
         prev_scope = prev_state.get("scope") if prev_state is not None else None
-        unv_fail = [c for c in (prev_state.get("failing_checks") or ()) if _is_unverified(c, cur_scope, prev_scope)] if (prev_state and prev_state.get("status") != STATUS_OK) else []
-        unv_warn = [c for c in (prev_state.get("warning_checks") or ()) if _is_unverified(c, cur_scope, prev_scope)] if (prev_state and prev_state.get("status") != STATUS_OK) else []
+        unv_fail = [c for c in (prev_state.get("failing_checks") or ()) if _is_unverified(c, cur_scope, prev_scope, skipped_checks)] if (prev_state and prev_state.get("status") != STATUS_OK) else []
+        unv_warn = [c for c in (prev_state.get("warning_checks") or ()) if _is_unverified(c, cur_scope, prev_scope, skipped_checks)] if (prev_state and prev_state.get("status") != STATUS_OK) else []
         incomplete_ok = status == STATUS_OK and bool(unv_fail or unv_warn)
         saved_scope = cur_scope
         if not incomplete_ok and (unv_fail or unv_warn):

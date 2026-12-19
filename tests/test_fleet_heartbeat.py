@@ -126,6 +126,11 @@ class FleetHeartbeatTests(unittest.TestCase):
             fleet_heartbeat.run_fleet_heartbeat(state_file=off_state, offline=True, fleet_doctor_fn=bad_doc, runners_smoke_fn=lambda **_k: smoke_called.append(1) or {}, now_fn=lambda: T0, env=base_env)
             off_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=off_state, offline=False, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), ("codex", True, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
             self.assertEqual((off_rec["transition"], off_rec["should_notify"], smoke_called), ("recovered", True, []))
+            loc_state = Path(tmp) / "loc.json"
+            fleet_heartbeat.run_fleet_heartbeat(state_file=loc_state, runners_host="local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "down")), runners_smoke_fn=bad_smoke, now_fn=lambda: T0, env=base_env)
+            skip_doc = fleet_heartbeat.run_fleet_heartbeat(state_file=loc_state, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_SKIP, "skip")), runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
+            sym_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=loc_state, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok")), now_fn=lambda: T0 + timedelta(hours=2), env=base_env)
+            self.assertEqual((skip_doc["transition"], sym_rec["transition"], sym_rec["should_notify"]), ("incomplete", "recovered", True))
             big_md = fleet_heartbeat.render_heartbeat_markdown({**res, "failing_checks": [f"fleet.repo.owner/r{i}.pin" for i in range(60)]})
             self.assertIn("... and 30 more", big_md)
             self.assertLessEqual(len(big_md.encode("utf-8")), fleet_heartbeat.MAX_COMMENT_BYTES)
