@@ -20,6 +20,10 @@ _CANONICAL_REUSABLE_GATE_PREFIX = "codemower-ai/code-mower/.github/workflows/cod
 _RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)\Z")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z", re.IGNORECASE)
 _GATE_CTX_RE = re.compile(r"(?:^|[^A-Za-z0-9_./-])(?:code-mower/gate|CODE_MOWER_GATE_CONTEXT)(?:$|[^A-Za-z0-9_./-])")
+_JS_STATUS_CALL_RE = re.compile(r"\b(createCommitStatus|request|fetch)\s*\(")
+_JS_GATE_CTX_ARG_RE = re.compile(
+    r"""(?:['"]context['"]|\bcontext)\s*:\s*(?:['"`]code-mower/gate['"`]|process\.env\.CODE_MOWER_GATE_CONTEXT\b)"""
+)
 
 
 def _has_direct_gate_status_post(parsed: Any) -> bool:
@@ -48,6 +52,61 @@ def _has_direct_gate_status_post(parsed: Any) -> bool:
     return False
 
 
+def _iter_js_call_args(script: str) -> list[tuple[str, str]]:
+    calls: list[tuple[str, str]] = []
+    n = len(script)
+    for match in _JS_STATUS_CALL_RE.finditer(script):
+        name, idx, depth, quote = match.group(1), match.end(), 1, ""
+        start = idx
+        while idx < n and depth > 0:
+            ch = script[idx]
+            if quote:
+                if ch == "\\" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if ch == quote:
+                    quote = ""
+            elif ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            idx += 1
+        calls.append((name, script[start:idx]))
+    return calls
+
+
+def _classify_github_script_status_api(parsed: Any) -> str | None:
+    from .. import agent_rules as cm_agent_rules
+    jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
+    if not isinstance(jobs, Mapping):
+        return None
+    saw_unverified = False
+    for job in jobs.values():
+        if not isinstance(job, Mapping) or cm_agent_rules._is_disabled_gha_if(job.get("if")):
+            continue
+        for step in job.get("steps") if isinstance(job.get("steps"), list) else ():
+            if not isinstance(step, Mapping) or cm_agent_rules._is_disabled_gha_if(step.get("if")):
+                continue
+            uses = str(step.get("uses") or "").strip().lower()
+            if not uses.startswith("actions/github-script@") and uses != "actions/github-script":
+                continue
+            script_text = step.get("with").get("script") if isinstance(step.get("with"), Mapping) else None
+            if not isinstance(script_text, str):
+                continue
+            js_active = "\n".join(ln for ln in script_text.splitlines() if not ln.lstrip().startswith("//"))
+            if "createCommitStatus" not in js_active and "/statuses/" not in js_active:
+                continue
+            for name, call_args in _iter_js_call_args(js_active):
+                if (name == "createCommitStatus" or "/statuses/" in call_args) and _JS_GATE_CTX_ARG_RE.search(call_args):
+                    return "competing"
+            saw_unverified = True
+    return "unverified" if saw_unverified else None
+
+
 def _is_parsed_gate_publisher(text: str) -> bool:
     from .. import agent_rules as cm_agent_rules
     try:
@@ -71,6 +130,9 @@ def _classify_cloud_app_workflow(rel: str, text: str) -> str:
     except Exception:
         return "competing" if rel in (*cm_agent_rules.GATE_WORKFLOW_RELPATHS, *cm_agent_rules.THIN_WORKFLOW_RELPATHS) else "ok"
     if _has_direct_gate_status_post(parsed):
+        return "competing"
+    js_verdict = _classify_github_script_status_api(parsed)
+    if js_verdict == "competing":
         return "competing"
     jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
     if not isinstance(jobs, Mapping):
@@ -113,10 +175,10 @@ def _classify_cloud_app_workflow(rel: str, text: str) -> str:
                         needs_verify = True
                     else:
                         return "competing"
-        return "unverified" if needs_verify else "ok"
+        return "unverified" if (needs_verify or js_verdict == "unverified") else "ok"
     if rel in cm_agent_rules.GATE_WORKFLOW_RELPATHS and enabled_jobs and "Deferred to Hosted Cloud Gate" not in text:
         return "competing"
-    return "ok"
+    return "unverified" if js_verdict == "unverified" else "ok"
 
 
 def _inspect_cloud_app_gate_workflows(repo_root: Path) -> tuple[list[str], list[str], list[str]]:
@@ -255,7 +317,8 @@ def check_review_hygiene(
                 ),
                 detail=detail,
                 remediation=(
-                    "Pin reusable gate callers to a release tag >= v1.14.0 "
+                    "Pin reusable gate callers to a release tag >= v1.14.0, "
+                    "confirm actions/github-script status calls do not target code-mower/gate, "
                     "or verify live writers with `code-mower doctor --github`."
                 ),
             )

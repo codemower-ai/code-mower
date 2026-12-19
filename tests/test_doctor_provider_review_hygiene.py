@@ -295,6 +295,18 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
                 "name: Code Mower\njobs:\n  gate:\n"
                 "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14\n"
             ),
+            ".github/workflows/js-quoted-gate.yml": (
+                "name: JS Quoted Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/github-script@v7\n"
+                "        with:\n"
+                '          script: |\n            await github.rest.repos.createCommitStatus({ "context": "code-mower/gate", state: "success" })\n'
+            ),
+            ".github/workflows/js-object-post.yml": (
+                "name: JS Object Gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/github-script@v7\n"
+                "        with:\n"
+                '          script: |\n            await github.request({ method: "POST", url: "/repos/o/r/statuses/abc", "context": "code-mower/gate" })\n'
+            ),
         }
         for rel, body in gate_bodies.items():
             with TemporaryDirectory() as tmp:
@@ -315,29 +327,46 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
             self.assertEqual(check.detail["competing_gate_workflows"], [rel])
             self.assertIn("conflicts with competing Actions gate workflow", check.message)
 
-    def test_cloud_app_warns_on_sha_pinned_reusable_caller(self) -> None:
+    def test_cloud_app_warns_on_sha_pinned_reusable_and_unverified_js_status(self) -> None:
         cloud_cfg = {"gate": {"publisher": "cloud_app"}}
-        rel = ".github/workflows/sha-pinned.yml"
-        body = (
-            "name: Code Mower\njobs:\n  gate:\n"
-            "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@" + ("a" * 40) + "\n"
-        )
-        with TemporaryDirectory() as tmp:
-            repo_root = Path(tmp)
-            wf = repo_root / rel
-            wf.parent.mkdir(parents=True)
-            wf.write_text(body, encoding="utf-8")
+        cases = {
+            ".github/workflows/sha-pinned.yml": (
+                "name: Code Mower\njobs:\n  gate:\n"
+                "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@" + ("a" * 40) + "\n"
+            ),
+            ".github/workflows/js-unrelated-obj.yml": (
+                "name: JS Unrelated\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/github-script@v7\n"
+                "        with:\n"
+                "          script: |\n"
+                "            const x = { context: 'code-mower/gate' };\n"
+                "            await github.rest.repos.createCommitStatus({ context: 'ci/lint', state: 'success' })\n"
+            ),
+            ".github/workflows/js-dynamic-post.yml": (
+                "name: JS Dynamic\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/github-script@v7\n"
+                "        with:\n"
+                "          script: |\n"
+                "            await github.request({ method: 'POST', url: '/repos/o/r/statuses/abc', context: ctx })\n"
+            ),
+        }
+        for rel, body in cases.items():
+            with TemporaryDirectory() as tmp:
+                repo_root = Path(tmp)
+                wf = repo_root / rel
+                wf.parent.mkdir(parents=True)
+                wf.write_text(body, encoding="utf-8")
 
-            check = check_review_hygiene(
-                "codex",
-                {"merge_authority": True},
-                repo_root=repo_root,
-                config=cloud_cfg,
-            )
+                check = check_review_hygiene(
+                    "codex",
+                    {"merge_authority": True},
+                    repo_root=repo_root,
+                    config=cloud_cfg,
+                )
 
-        self.assertEqual(check.status, "warn")
-        self.assertEqual(check.detail["gate_publisher"], "cloud_app")
-        self.assertEqual(check.detail["unverified_gate_workflows"], [rel])
+            self.assertEqual(check.status, "warn", rel)
+            self.assertEqual(check.detail["gate_publisher"], "cloud_app")
+            self.assertEqual(check.detail["unverified_gate_workflows"], [rel])
 
 
 if __name__ == "__main__":
