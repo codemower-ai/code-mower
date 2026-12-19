@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import ExitStack, contextmanager, suppress
@@ -34,7 +35,7 @@ from .provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephe
 DEFAULT_WORKER_ENV_REL, DEFAULT_MIRRORS_REL = Path(".config/code-mower/worker.env"), Path(".local/share/code-mower/mirrors")
 WORKER_TOKEN_ENV_KEY, CONTROL_PLANE_URL_ENV_KEY, SIGNATURE_HEADER, VERDICT_PATH_ENV_KEY = "CODE_MOWER_WORKER_TOKEN", "CODE_MOWER_CONTROL_PLANE_URL", "X-Code-Mower-Signature-256", "CODE_MOWER_WORKER_VERDICT_PATH"
 MAX_WORKER_ENV_BYTES, MAX_RESPONSE_BYTES, MAX_ARTIFACT_BYTES = 262_144, 1_048_576, 1_048_576
-DEFAULT_CONCURRENCY, MAX_CONCURRENCY, DEFAULT_CLAIM_WAIT_SECONDS = 4, 16, 25
+DEFAULT_CONCURRENCY, MAX_CONCURRENCY, DEFAULT_CLAIM_WAIT_SECONDS, MAX_RETAINED_RESULTS = 4, 16, 25, 100
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS, DEFAULT_JOB_TIMEOUT_SECONDS, DEFAULT_KILL_GRACE_SECONDS = 30.0, 900.0, 5.0
 DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_GIT_TIMEOUT_SECONDS, DEFAULT_LOCK_TIMEOUT_SECONDS = 15.0, 180.0, 120.0
 LANE_MODULES: Mapping[str, str] = {"codex": "code_mower.codex_audit_pr", "claude": "code_mower.claude_audit_pr", "antigravity": "code_mower.antigravity_cli_audit_pr"}
@@ -98,12 +99,10 @@ def load_worker_env(path: str | Path | None = None, *, env: Mapping[str, str] | 
     if explicit or os.path.lexists(target):
         raw = _read_strict_file_bytes(target, label="worker.env", max_bytes=MAX_WORKER_ENV_BYTES, require_0600=True)
         _req(b"\x00" not in raw and b"\r" not in raw, "worker.env contains forbidden NUL or CR character")
-        with _guard("worker.env is not valid UTF-8", UnicodeDecodeError):
-            text = raw.decode("utf-8")
+        with _guard("worker.env is not valid UTF-8", UnicodeDecodeError): text = raw.decode("utf-8")  # noqa: E701
         for lineno, line in enumerate(text.split("\n"), start=1):
             _req(not any(c in _UNICODE_LINE_SEPS for c in line), f"worker.env:{lineno}: forbidden multiline separator")
-            if not (stripped := line.strip()) or stripped.startswith("#"):
-                continue
+            if not (stripped := line.strip()) or stripped.startswith("#"): continue  # noqa: E701
             key, raw_val = _req("=" in line, f"worker.env:{lineno}: malformed line (missing '=')", line).split("=", 1)
             _req(_STRICT_ENV_KEY_RE.fullmatch(key) and key not in parsed and not any(ord(c) < 32 or ord(c) == 127 for c in raw_val), f"worker.env:{lineno}: invalid, duplicate, or control-char env entry")
             q = raw_val[0] if raw_val.startswith(('"', "'")) else ""
@@ -116,8 +115,7 @@ def load_worker_env(path: str | Path | None = None, *, env: Mapping[str, str] | 
 def _validate_control_plane_url(base_url: str, *, allow_insecure_localhost: bool) -> str:
     raw = _req((s := base_url.strip() if isinstance(base_url, str) else "") and "\\" not in s and not any(ord(c) <= 32 or ord(c) >= 127 for c in s), "control-plane URL must be a valid non-empty URL", base_url.strip() if isinstance(base_url, str) else "")
     parsed = urlparse.urlsplit(raw)
-    with _guard("control-plane URL has invalid port", ValueError):
-        port = parsed.port
+    with _guard("control-plane URL has invalid port", ValueError): port = parsed.port  # noqa: E701
     _req(parsed.username is None and parsed.password is None and not parsed.query and not parsed.fragment and parsed.hostname and port != 0 and not parsed.netloc.endswith(":") and ".." not in parsed.path.split("/"), "control-plane URL must not include credentials, query, fragment, or invalid path/port")
     return _req(parsed.scheme == "https" or (parsed.scheme == "http" and allow_insecure_localhost and parsed.hostname.lower() in _LOCALHOST_HOSTS), "control-plane URL must use https:// (or http://localhost with allow_insecure_localhost=True)", raw.rstrip("/"))
 class WorkerControlPlaneClient:
@@ -132,8 +130,7 @@ class WorkerControlPlaneClient:
             with self._opener.open(req, timeout=self._timeout if timeout is None else timeout) as resp:
                 raw_resp = b"" if getattr(resp, "status", 200) == 204 else resp.read(MAX_RESPONSE_BYTES + 1)
         except urlerror.HTTPError as exc:
-            with suppress(Exception):
-                exc.close()
+            with suppress(Exception): exc.close()  # noqa: E701
             raise WorkerControlPlaneError(f"control-plane POST {endpoint} failed with HTTP {exc.code}", status_code=exc.code) from None
         except (urlerror.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
             raise WorkerControlPlaneError(f"control-plane POST {endpoint} failed: {type(exc).__name__}") from None
@@ -148,23 +145,29 @@ class WorkerControlPlaneClient:
     def submit_verdict(self, payload: Mapping[str, Any]) -> dict[str, Any]: return self._post_json("/audit-verdicts", payload) or {"ok": True}  # noqa: E704
 class BareMirrorManager:
     """Thread/process-safe local bare git mirror cache with ephemeral detached worktrees."""
-    def __init__(self, mirrors_dir: str | Path | None = None, *, url_builder: Callable[[str], str] | None = None, git_timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, lock_timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS) -> None:
+    def __init__(self, mirrors_dir: str | Path | None = None, *, url_builder: Callable[[str], str] | None = None, git_timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, lock_timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS, github_token: str | None = None) -> None:
         self.mirrors_dir = Path(mirrors_dir).expanduser() if mirrors_dir is not None else Path.home() / DEFAULT_MIRRORS_REL
-        self._url_builder, self._git_timeout, self._lock_timeout = url_builder, git_timeout_seconds, lock_timeout_seconds
+        self._url_builder, self._git_timeout, self._lock_timeout, self._github_token = url_builder, git_timeout_seconds, lock_timeout_seconds, github_token
     def mirror_path(self, repo: str) -> Path:
         owner, name = validate_repo_slug(repo).split("/", 1)
         return self.mirrors_dir / f"{owner}__{name}.git"
-    def _run_git(self, args: Sequence[str], *, check: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    def _git_env(self, *, github_https: bool = False, github_token: str | None = None) -> dict[str, str]:
         env = {**{k: v for k, v in os.environ.items() if k not in _GIT_UNSET_ENV_KEYS}, "GIT_TERMINAL_PROMPT": "0"}
+        if github_https:
+            env.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "", "GIT_CONFIG_KEY_1": "credential.helper", "GIT_CONFIG_VALUE_1": "!gh auth git-credential"})
+            if tok := (github_token or self._github_token):
+                env.pop("GITHUB_TOKEN", None); env["GH_TOKEN"] = tok  # noqa: E702
+        return env
+    def _run_git(self, args: Sequence[str], *, check: bool = True, timeout: float | None = None, github_https: bool = False, github_token: str | None = None) -> subprocess.CompletedProcess[str]:
         with _guard("git command failed", OSError, subprocess.SubprocessError):
-            proc = subprocess.run(["git", "-c", "protocol.ext.allow=never", *args], shell=False, capture_output=True, text=True, check=False, timeout=min(self._git_timeout, max(1.0, timeout)) if timeout is not None else self._git_timeout, env=env, stdin=subprocess.DEVNULL)
+            proc = subprocess.run(["git", "-c", "protocol.ext.allow=never", *args], shell=False, capture_output=True, text=True, check=False, timeout=min(self._git_timeout, max(1.0, timeout)) if timeout is not None else self._git_timeout, env=self._git_env(github_https=github_https, github_token=github_token), stdin=subprocess.DEVNULL)
         return _req(not check or proc.returncode == 0, f"git exited with code {proc.returncode}", proc)
     @contextmanager
-    def checkout(self, repo: str, *, pr_number: int, head_sha: str, worktree_root: Path | None = None, timeout_seconds: float | None = None) -> Iterator[Path]:
+    def checkout(self, repo: str, *, pr_number: int, head_sha: str, worktree_root: Path | None = None, timeout_seconds: float | None = None, github_token: str | None = None) -> Iterator[Path]:
         valid_repo, valid_pr, valid_sha = validate_repo_slug(repo), validate_pr_number(pr_number), validate_head_sha(head_sha)
         remote_url = f"https://github.com/{valid_repo}.git" if self._url_builder is None else self._url_builder(valid_repo)
         _req(isinstance(remote_url, str) and remote_url.strip() and not remote_url.startswith("-") and not any(c in remote_url for c in ("\x00", "\r", "\n")) and not self.mirrors_dir.is_symlink(), "invalid mirror remote URL or symlinked mirrors dir")
-        deadline = (time.monotonic() + timeout_seconds) if timeout_seconds is not None else None
+        deadline, gh_https = ((time.monotonic() + timeout_seconds) if timeout_seconds is not None else None), remote_url.startswith("https://github.com/")
         def _rem() -> float | None: return None if deadline is None else _req((r := deadline - time.monotonic()) > 0, "checkout timed out", r)  # noqa: E704
         with _guard("cannot prepare mirror/worktree directory", OSError):
             self.mirrors_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -176,16 +179,13 @@ class BareMirrorManager:
             _req(not mirror.is_symlink() and not lock_path.is_symlink(), "refusing symlinked mirror or lock path")
             lock_wait = min(self._lock_timeout, rem) if (rem := _rem()) is not None else self._lock_timeout
             with _guard("mirror lock failed", file_locks.FileLockError, OSError), file_locks.exclusive_file_lock(lock_path, timeout_seconds=lock_wait):
-                if not mirror.exists():
-                    self._run_git(["clone", "--bare", "--no-tags", "--", remote_url, str(mirror)], timeout=_rem())
+                if not mirror.exists(): self._run_git(["clone", "--bare", "--no-tags", "--", remote_url, str(mirror)], timeout=_rem(), github_https=gh_https, github_token=github_token)  # noqa: E701
                 _req(mirror.is_dir(), f"mirror path is not a directory: {mirror}")
                 self._run_git([*git_m, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], timeout=_rem())
-                self._run_git([*git_m, "fetch", "--no-tags", "--prune", "origin"], check=False, timeout=_rem())
+                self._run_git([*git_m, "fetch", "--no-tags", "--prune", "origin"], check=False, timeout=_rem(), github_https=gh_https, github_token=github_token)
                 for refspec in (None, valid_sha, f"+refs/pull/{valid_pr}/head:refs/pull/{valid_pr}/head"):
-                    if self._run_git([*git_m, "cat-file", "-e", f"{valid_sha}^{{commit}}"], check=False, timeout=_rem()).returncode == 0:
-                        break
-                    if refspec is not None:
-                        self._run_git([*git_m, "fetch", "--no-tags", "origin", refspec], check=False, timeout=_rem())
+                    if self._run_git([*git_m, "cat-file", "-e", f"{valid_sha}^{{commit}}"], check=False, timeout=_rem()).returncode == 0: break  # noqa: E701
+                    if refspec is not None: self._run_git([*git_m, "fetch", "--no-tags", "origin", refspec], check=False, timeout=_rem(), github_https=gh_https, github_token=github_token)  # noqa: E701
                 self._run_git([*git_m, "cat-file", "-e", f"{valid_sha}^{{commit}}"], timeout=_rem())
                 self._run_git([*git_m, "worktree", "add", "--detach", str(worktree_path), valid_sha], timeout=_rem())
                 added_worktree = True
@@ -196,15 +196,14 @@ class BareMirrorManager:
                 with suppress(Exception), file_locks.exclusive_file_lock(lock_path, timeout_seconds=30.0):
                     self._run_git([*git_m, "worktree", "remove", "--force", str(worktree_path)], check=False)
                     self._run_git([*git_m, "worktree", "prune"], check=False)
-            with suppress(OSError):
-                cleanup_ephemeral_audit_home(wt_container)
+            with suppress(OSError): cleanup_ephemeral_audit_home(wt_container)  # noqa: E701
             shutil.rmtree(wt_container, ignore_errors=True)
 def build_auditor_argv(lane: str, *, repo: str, pr_number: int, head_sha: str, worktree_path: Path, artifact_dir: Path) -> list[str]: return [sys.executable, "-P", "-m", "code_mower.worker", "--exec-lane", normalize_lane(lane), "--repo", repo, "--pr", str(pr_number), "--head-sha", head_sha, "--repo-path", str(worktree_path), "--verdict-out", str(artifact_dir / "verdict.json")]  # noqa: E704
 def build_auditor_env(lane: str, *, home_env: Mapping[str, str], artifact_dir: Path, worker_env: Mapping[str, str], ambient_env: Mapping[str, str] | None = None) -> dict[str, str]:
     canonical, src = normalize_lane(lane), (os.environ if ambient_env is None else ambient_env)
     child = {**{k: v for k in _BASE_CHILD_ENV_KEYS if (v := src.get(k))}, **home_env, **{k: v for k in _LANE_PROVIDER_ENV_KEYS[canonical] if (v := worker_env.get(k))}, "CODE_MOWER_VERDICT_ARTIFACT_DIR": str(artifact_dir), VERDICT_PATH_ENV_KEY: str(artifact_dir / "verdict.json")}
-    if path_override := worker_env.get("PATH"):
-        child["PATH"] = path_override
+    if path_override := worker_env.get("PATH"): child["PATH"] = path_override  # noqa: E701
+    if gh_tok := (worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN")): child["GITHUB_TOKEN"] = gh_tok  # noqa: E701
     child.pop(WORKER_TOKEN_ENV_KEY, None)
     return child
 def _sanitize_summary(raw: Any, *, lane: str, verdict: str, findings_count: int) -> str:
@@ -213,7 +212,8 @@ def _sanitize_summary(raw: Any, *, lane: str, verdict: str, findings_count: int)
     return fallback if (not cleaned or _SUMMARY_PROSE_RE.search(cleaned) or any(p.search(cleaned) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.contains_unsafe_finding_text(cleaned)) else cleaned
 def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, head_sha: str, lane: str) -> AuditVerdictPayload:
     root_resolved, preferred = artifact_dir.resolve(), artifact_dir / "verdict.json"
-    cands = [preferred] if (preferred.exists() and not preferred.is_symlink() and preferred.is_file() and preferred.resolve().is_relative_to(root_resolved)) else sorted((p for p in artifact_dir.rglob("*.json") if not p.is_symlink() and p.is_file() and p.resolve().is_relative_to(root_resolved)), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    _req(not preferred.is_symlink(), "invalid_verdict_artifact")
+    cands = [preferred] if (preferred.exists() and preferred.is_file() and preferred.resolve().is_relative_to(root_resolved)) else sorted((p for p in artifact_dir.rglob("*.json") if not p.is_symlink() and p.is_file() and p.resolve().is_relative_to(root_resolved)), key=lambda p: p.stat().st_mtime_ns, reverse=True)
     with _guard("invalid_verdict_artifact", UnicodeDecodeError, json.JSONDecodeError):
         data = json.loads(_read_strict_file_bytes(_req(bool(cands), "missing_verdict_artifact", cands[0] if cands else None), label="verdict artifact", max_bytes=MAX_ARTIFACT_BYTES, require_0600=False).decode("utf-8"))
     _req(isinstance(data, dict) and data.get("quarantined") is not True and not data.get("quarantine_reason") and data.get("returncode") in (None, 0), "invalid_verdict_artifact")
@@ -229,56 +229,51 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
     with _guard("invalid_verdict_artifact", AuditDispatchError):
         return AuditVerdictPayload(repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane, verdict=raw_verdict, digest=digest_hex, summary=summary, findings_count=findings_count)
 def _terminate_process_group(proc: subprocess.Popen[bytes], *, grace_seconds: float) -> None:
-    if proc.poll() is None:
-        with suppress(ProcessLookupError, OSError, subprocess.TimeoutExpired):
-            os.killpg(proc.pid, signal.SIGTERM) if os.name == "posix" else proc.terminate()
-            proc.wait(timeout=max(0.05, grace_seconds))
+    if proc.poll() is not None: return  # noqa: E701
+    with suppress(ProcessLookupError, OSError, subprocess.TimeoutExpired):
+        os.killpg(proc.pid, signal.SIGTERM) if os.name == "posix" else proc.terminate()
+        proc.wait(timeout=max(0.05, grace_seconds))
     with suppress(ProcessLookupError, OSError, subprocess.TimeoutExpired):
         os.killpg(proc.pid, signal.SIGKILL) if os.name == "posix" else proc.kill()
         proc.wait(timeout=5.0)
-def _submit_with_retry(client: WorkerControlPlaneClient, payload: Mapping[str, Any], *, attempts: int = 3) -> dict[str, Any]:
+def _submit_with_retry(client: WorkerControlPlaneClient, payload: Mapping[str, Any], *, attempts: int = 3, cancel_event: threading.Event | None = None) -> dict[str, Any] | None:
     for idx in range(attempts):
+        if cancel_event is not None and cancel_event.is_set(): return None  # noqa: E701
         try:
             resp = client.submit_verdict(payload)
             _req(resp.get("ok") is not False, "control-plane rejected verdict", err=WorkerControlPlaneError)
             return resp
         except WorkerControlPlaneError as exc:
-            if (exc.status_code is not None and 400 <= exc.status_code < 500) or str(exc) == "control-plane rejected verdict" or idx + 1 >= attempts:
-                raise
-            time.sleep(0.5 * (idx + 1))
+            if cancel_event is not None and cancel_event.is_set(): return None  # noqa: E701
+            if (exc.status_code is not None and 400 <= exc.status_code < 500) or str(exc) == "control-plane rejected verdict" or idx + 1 >= attempts: raise  # noqa: E701
+            if cancel_event.wait(0.5 * (idx + 1)) if cancel_event is not None else time.sleep(0.5 * (idx + 1)): return None  # noqa: E701
     raise WorkerControlPlaneError("verdict submission exhausted retries")
 @contextmanager
 def _heartbeat_guard(*, client: WorkerControlPlaneClient, lease_token: str, worker_id: str, version: str, host: str, active_jobs_fn: Callable[[], int], interval: float) -> Iterator[threading.Event]:
     done_event, cancel_event = threading.Event(), threading.Event()
     def _loop() -> None:
         while not done_event.wait(interval):
-            try:
-                cancelled = client.heartbeat(lease_token, worker_id, version=version, host=host, active_jobs=active_jobs_fn()).get("cancelled") is True
-            except WorkerControlPlaneError as exc:
-                cancelled = exc.status_code in {404, 409, 410}
-            if cancelled:
-                cancel_event.set()
-                return
+            try: cancelled = client.heartbeat(lease_token, worker_id, version=version, host=host, active_jobs=active_jobs_fn()).get("cancelled") is True  # noqa: E701
+            except WorkerControlPlaneError as exc: cancelled = exc.status_code in {404, 409, 410}  # noqa: E701
+            if cancelled: cancel_event.set(); return  # noqa: E701, E702
     hb = threading.Thread(target=_loop, daemon=True)
     hb.start()
-    try:
-        yield cancel_event
-    finally:
-        done_event.set()
-        hb.join(timeout=2.0)
-def run_job(job: Mapping[str, Any], *, client: WorkerControlPlaneClient, mirror_manager: BareMirrorManager, worker_id: str, worker_env: Mapping[str, str], version: str = __version__, host: str | None = None, active_jobs_fn: Callable[[], int] = lambda: 1, heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS, job_timeout_seconds: float = DEFAULT_JOB_TIMEOUT_SECONDS, kill_grace_seconds: float = DEFAULT_KILL_GRACE_SECONDS, command_builder: Callable[..., Sequence[str]] | None = None, source_home: Path | None = None) -> JobResult:
+    try: yield cancel_event  # noqa: E701
+    finally: done_event.set(); hb.join(timeout=2.0)  # noqa: E701, E702
+def run_job(job: Mapping[str, Any], *, client: WorkerControlPlaneClient, mirror_manager: BareMirrorManager, worker_id: str, worker_env: Mapping[str, str], version: str = __version__, host: str | None = None, active_jobs_fn: Callable[[], int] = lambda: 1, heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS, job_timeout_seconds: float = DEFAULT_JOB_TIMEOUT_SECONDS, kill_grace_seconds: float = DEFAULT_KILL_GRACE_SECONDS, command_builder: Callable[..., Sequence[str]] | None = None, source_home: Path | None = None, allowed_lanes: Sequence[str] | None = None) -> JobResult:
     """Execute one claimed audit job with isolated checkout/HOME, continuous heartbeat cancellation, and verdict POST."""
     resolved_host, lease_token = host or socket.gethostname(), _req(bool(tok := str(job.get("lease_token") or "").strip()), "claimed job missing lease_token", tok)
     repo, pr_number, head_sha, raw_lane = validate_repo_slug(str(job.get("repo") or "")), validate_pr_number(job.get("pr_number")), validate_head_sha(str(job.get("head_sha") or "")), str(job.get("lane") or "")
-    def _infra(code: str, lane_name: str) -> JobResult:
+    def _infra(code: str, lane_name: str, cancel_ev: threading.Event | None = None) -> JobResult:
         safe = code if _ERROR_CODE_RE.fullmatch(code) else "worker_infra_error"
+        submitted: dict[str, Any] | None = {"ok": True}
         with suppress(WorkerControlPlaneError):
-            _submit_with_retry(client, {"lease_token": lease_token, "worker_id": worker_id, "repo": repo, "pr_number": pr_number, "head_sha": head_sha, "lane": lane_name, "infra_error": True, "error_code": safe})
-        return JobResult("infra_error", repo, pr_number, head_sha, lane_name, error_code=safe)
+            submitted = _submit_with_retry(client, {"lease_token": lease_token, "worker_id": worker_id, "repo": repo, "pr_number": pr_number, "head_sha": head_sha, "lane": lane_name, "infra_error": True, "error_code": safe}, cancel_event=cancel_ev)
+        return JobResult("cancelled", repo, pr_number, head_sha, lane_name) if submitted is None else JobResult("infra_error", repo, pr_number, head_sha, lane_name, error_code=safe)
     try:
         lane = normalize_lane(raw_lane)
-    except WorkerError:
-        return _infra("unsupported_lane", raw_lane)
+        _req(allowed_lanes is None or lane in {normalize_lane(x) for x in allowed_lanes}, "lane not enabled on worker")
+    except WorkerError: return _infra("unsupported_lane", raw_lane)  # noqa: E701
     job_root, deadline = Path(tempfile.mkdtemp(prefix="cm-job-")), time.monotonic() + job_timeout_seconds
     os.chmod(job_root, 0o700)
     try:
@@ -289,33 +284,26 @@ def run_job(job: Mapping[str, Any], *, client: WorkerControlPlaneClient, mirror_
                 home_env, artifact_dir = prepare_ephemeral_audit_home(job_root / "env", provider=lane, source_home=source_home), job_root / "verdicts"
                 artifact_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                 stage = "checkout_failed"
-                worktree_path = stack.enter_context(mirror_manager.checkout(repo, pr_number=pr_number, head_sha=head_sha, worktree_root=job_root, timeout_seconds=max(1.0, deadline - time.monotonic())))
+                worktree_path = stack.enter_context(mirror_manager.checkout(repo, pr_number=pr_number, head_sha=head_sha, worktree_root=job_root, timeout_seconds=max(1.0, deadline - time.monotonic()), github_token=worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN")))
                 if cancel_event.is_set() or time.monotonic() >= deadline:
-                    return JobResult("cancelled", repo, pr_number, head_sha, lane) if cancel_event.is_set() else _infra("executor_timeout", lane)
+                    return JobResult("cancelled", repo, pr_number, head_sha, lane) if cancel_event.is_set() else _infra("executor_timeout", lane, cancel_event)
                 stage = "executor_launch_failed"
                 argv = list((command_builder or build_auditor_argv)(lane, repo=repo, pr_number=pr_number, head_sha=head_sha, worktree_path=worktree_path, artifact_dir=artifact_dir))
                 proc = subprocess.Popen(argv, shell=False, cwd=str(job_root), env=build_auditor_env(lane, home_env=home_env, artifact_dir=artifact_dir, worker_env=worker_env), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=(os.name == "posix"))
             except (WorkerError, OSError, ValueError):
-                return JobResult("cancelled", repo, pr_number, head_sha, lane) if cancel_event.is_set() else _infra(stage, lane)
+                return JobResult("cancelled", repo, pr_number, head_sha, lane) if cancel_event.is_set() else _infra(stage, lane, cancel_event)
             timed_out = False
             try:
-                while proc.poll() is None and not (cancel_event.is_set() or (timed_out := time.monotonic() >= deadline)):
-                    cancel_event.wait(0.05)
-            finally:
-                _terminate_process_group(proc, grace_seconds=kill_grace_seconds)
+                while proc.poll() is None and not (cancel_event.is_set() or (timed_out := time.monotonic() >= deadline)): cancel_event.wait(0.05)  # noqa: E701
+            finally: _terminate_process_group(proc, grace_seconds=kill_grace_seconds)  # noqa: E701
             if cancel_event.is_set() or timed_out or proc.returncode != 0:
-                return JobResult("cancelled", repo, pr_number, head_sha, lane) if cancel_event.is_set() else _infra("executor_timeout" if timed_out else "executor_failed", lane)
-            try:
-                verdict = _parse_verdict_artifact(artifact_dir, repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane)
-            except WorkerError as exc:
-                return _infra(str(exc), lane)
-            if cancel_event.is_set():
-                return JobResult("cancelled", repo, pr_number, head_sha, lane)
-            _submit_with_retry(client, {"schema": AUDIT_VERDICT_SCHEMA, "lease_token": lease_token, "worker_id": worker_id, "repo": verdict.repo, "pr_number": verdict.pr_number, "head_sha": verdict.head_sha, "lane": verdict.lane, "verdict": verdict.verdict, "digest": verdict.digest, "summary": verdict.summary, "findings_count": verdict.findings_count})
-            return JobResult("completed", verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, verdict=verdict.verdict)
+                return JobResult("cancelled", repo, pr_number, head_sha, lane) if cancel_event.is_set() else _infra("executor_timeout" if timed_out else "executor_failed", lane, cancel_event)
+            try: verdict = _parse_verdict_artifact(artifact_dir, repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane)  # noqa: E701
+            except WorkerError as exc: return _infra(str(exc), lane, cancel_event)  # noqa: E701
+            submitted = _submit_with_retry(client, {"schema": AUDIT_VERDICT_SCHEMA, "lease_token": lease_token, "worker_id": worker_id, "repo": verdict.repo, "pr_number": verdict.pr_number, "head_sha": verdict.head_sha, "lane": verdict.lane, "verdict": verdict.verdict, "digest": verdict.digest, "summary": verdict.summary, "findings_count": verdict.findings_count}, cancel_event=cancel_event)
+            return JobResult("cancelled", repo, pr_number, head_sha, lane) if submitted is None else JobResult("completed", verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, verdict=verdict.verdict)
     finally:
-        with suppress(OSError):
-            cleanup_ephemeral_audit_home(job_root)
+        with suppress(OSError): cleanup_ephemeral_audit_home(job_root)  # noqa: E701
         shutil.rmtree(job_root, ignore_errors=True)
 class WorkerDaemon:
     """Concurrent long-polling worker daemon with graceful shutdown and exponential backoff."""
@@ -328,42 +316,33 @@ class WorkerDaemon:
         self._command_builder, self._source_home, self._lock, self._active = command_builder, source_home, threading.Lock(), 0
     def _run_tracked(self, job: Mapping[str, Any]) -> JobResult:
         with self._lock: self._active += 1  # noqa: E701
-        try: return run_job(job, client=self.client, mirror_manager=self.mirror_manager, worker_id=self.worker_id, worker_env=self.worker_env, version=self.version, host=self.host, active_jobs_fn=lambda: self._active, heartbeat_interval_seconds=self.heartbeat_interval_seconds, job_timeout_seconds=self.job_timeout_seconds, kill_grace_seconds=self.kill_grace_seconds, command_builder=self._command_builder, source_home=self._source_home)  # noqa: E701
+        try: return run_job(job, client=self.client, mirror_manager=self.mirror_manager, worker_id=self.worker_id, worker_env=self.worker_env, version=self.version, host=self.host, active_jobs_fn=lambda: self._active, heartbeat_interval_seconds=self.heartbeat_interval_seconds, job_timeout_seconds=self.job_timeout_seconds, kill_grace_seconds=self.kill_grace_seconds, command_builder=self._command_builder, source_home=self._source_home, allowed_lanes=self.lanes)  # noqa: E701
         finally:
             with self._lock: self._active -= 1  # noqa: E701
     def run(self, *, once: bool = False) -> list[JobResult]:
-        results, in_flight, backoff = [], set(), 1.0
+        results: deque[JobResult] = deque(maxlen=MAX_RETAINED_RESULTS)
+        in_flight, backoff = set(), 1.0
         def _collect(futs: Any) -> None:
             for fut in futs:
                 in_flight.discard(fut)
-                try:
-                    results.append(fut.result())
+                try: results.append(fut.result())  # noqa: E701
                 except Exception as exc:
-                    if once:
-                        raise
+                    if once: raise  # noqa: E701
                     print(f"worker job error: {exc}", file=sys.stderr)
         with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
             try:
                 while not self.stop_event.is_set():
                     _collect([f for f in in_flight if f.done()])
                     if len(in_flight) >= self.concurrency:
-                        wait(in_flight, timeout=0.5, return_when=FIRST_COMPLETED)
-                        continue
-                    try:
-                        job, backoff = self.client.claim(self.worker_id, self.lanes, version=self.version, host=self.host, active_jobs=self._active, wait_seconds=self.wait_seconds), 1.0
+                        wait(in_flight, timeout=0.5, return_when=FIRST_COMPLETED); continue  # noqa: E702
+                    try: job, backoff = self.client.claim(self.worker_id, self.lanes, version=self.version, host=self.host, active_jobs=self._active, wait_seconds=self.wait_seconds), 1.0  # noqa: E701
                     except WorkerControlPlaneError:
-                        if once:
-                            raise
-                        self.stop_event.wait(backoff)
-                        backoff = min(backoff * 2.0, 30.0)
-                        continue
-                    if job is not None:
-                        in_flight.add(pool.submit(self._run_tracked, job))
-                    if once:
-                        break
-            finally:
-                _collect(as_completed(list(in_flight)))
-        return results
+                        if once: raise  # noqa: E701
+                        self.stop_event.wait(backoff); backoff = min(backoff * 2.0, 30.0); continue  # noqa: E702
+                    if job is not None: in_flight.add(pool.submit(self._run_tracked, job))  # noqa: E701
+                    if once: break  # noqa: E701
+            finally: _collect(as_completed(list(in_flight)))  # noqa: E701
+        return list(results)
 def _exec_lane_job(lane: str, *, repo: str, pr_number: int, head_sha: str, repo_path: Path, verdict_out: Path) -> int:
     from . import config as cm_config, policy_profiles as cm_policy_profiles
     from .provider_runners import github_pr, pr_worktree
@@ -373,21 +352,23 @@ def _exec_lane_job(lane: str, *, repo: str, pr_number: int, head_sha: str, repo_
     pr_base = pr_meta.get("base") if isinstance(pr_meta, Mapping) else {}
     base_branch, base_sha = str((pr_base or {}).get("ref") or "").strip(), str((pr_base or {}).get("sha") or "").strip()
     _req(bool(base_sha), "GitHub pull request response did not include base.sha")
-    verified_base = pr_worktree.fetch_base_ref_sha(repo_path, f"origin/{base_branch}" if base_branch else "origin/main", expected_base_sha=base_sha, expected_base_ref=base_branch or None)
+    base_ref_name = f"origin/{base_branch}" if base_branch else "origin/main"
+    verified_base = pr_worktree.fetch_base_ref_sha(repo_path, base_ref_name, expected_base_sha=base_sha, expected_base_ref=base_branch or None)
     _req(verified_base.lower() == base_sha.lower(), "local base revision does not match PR base SHA")
+    run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
+    t_blockers, t_profile = cm_config.load_trusted_audit_policy(repo_path, verified_base, run_git)
+    raw_cfg, _ = cm_config.read_trusted_repo_config(repo_path, verified_base, run_git)
+    raw_rules = (raw_cfg.get("audit") or {}).get("path_profile_rules") if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("audit"), Mapping) else None
+    path_rules = cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else {}
     if canonical in {"codex", "claude"}:
         from . import claude_audit_pr, codex_audit_pr
-        res = codex_audit_pr.audit_pr(codex_audit_pr.AuditConfig(github_token=token, repo_paths={repo: repo_path}, codex_cli_path=os.environ.get("CODEX_CLI_PATH", codex_audit_pr.DEFAULT_CODEX_CLI_PATH), base_ref=verified_base, disable_venv=True, dry_run=True), repo, pr_number) if canonical == "codex" else claude_audit_pr.audit_pr(claude_audit_pr.ClaudeAuditConfig(github_token=token, repo_paths={repo: repo_path}, claude_cli_path=os.environ.get("CLAUDE_CLI_PATH", claude_audit_pr.DEFAULT_CLAUDE_CLI_PATH), model=os.environ.get("CLAUDE_AUDIT_MODEL", claude_audit_pr.DEFAULT_CLAUDE_MODEL), effort=claude_audit_pr.resolve_claude_effort(None), base_ref=verified_base, dry_run=True), repo, pr_number)
+        res = codex_audit_pr.audit_pr(codex_audit_pr.AuditConfig(github_token=token, repo_paths={repo: repo_path}, codex_cli_path=os.environ.get("CODEX_CLI_PATH", codex_audit_pr.DEFAULT_CODEX_CLI_PATH), base_ref=base_ref_name, policy_profile=t_profile, path_profile_rules=path_rules, blocker_severities=t_blockers, disable_venv=True, dry_run=True), repo, pr_number) if canonical == "codex" else claude_audit_pr.audit_pr(claude_audit_pr.ClaudeAuditConfig(github_token=token, repo_paths={repo: repo_path}, claude_cli_path=os.environ.get("CLAUDE_CLI_PATH", claude_audit_pr.DEFAULT_CLAUDE_CLI_PATH), model=os.environ.get("CLAUDE_AUDIT_MODEL", claude_audit_pr.DEFAULT_CLAUDE_MODEL), effort=claude_audit_pr.resolve_claude_effort(None), base_ref=base_ref_name, policy_profile=t_profile, path_profile_rules=path_rules, blocker_severities=t_blockers, dry_run=True), repo, pr_number)
         findings = list(res.parsed.structured_findings if canonical == "codex" else res.parsed.findings) if res.parsed else []
         artifact = {"lane_id": canonical, "repo": res.repo, "pr_number": res.pr_number, "head_sha_start": res.head_sha_start, "head_sha_end": res.head_sha_end, "verdict": res.verdict, "findings": findings, "findings_total": len(findings)}
     else:
         from . import antigravity_cli_audit_pr as agy
-        run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
-        t_blockers, t_profile = cm_config.load_trusted_audit_policy(repo_path, verified_base, run_git)
-        raw_cfg, _ = cm_config.read_trusted_repo_config(repo_path, verified_base, run_git)
-        raw_rules = (raw_cfg.get("audit") or {}).get("path_profile_rules") if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("audit"), Mapping) else None
         changed = [p for p in pr_worktree.run_git_text(repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
-        _, eff_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else None, t_blockers, changed)
+        _, eff_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules or None, t_blockers, changed)
         payload = agy.run_antigravity_cli_audit(repo=repo, pr_number=pr_number, github_token=token, command=os.environ.get("ANTIGRAVITY_CLI_COMMAND", agy.DEFAULT_ANTIGRAVITY_COMMAND), expected_head_sha=head_sha, repo_path=repo_path, base_ref=verified_base, allow_ambient_home=True, isolate_home=False)
         verdict_upper, _, _ = agy.format_antigravity_audit_comment(payload, merge_authority=True, blocker_severities=eff_blockers)
         v_obj, diag = (payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}), (payload.get("diagnostics") if isinstance(payload.get("diagnostics"), Mapping) else {})
@@ -396,7 +377,7 @@ def _exec_lane_job(lane: str, *, repo: str, pr_number: int, head_sha: str, repo_
     verdict_out.write_text(json.dumps(artifact, sort_keys=True) + "\n", encoding="utf-8")
     return 0
 def run_worker_main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="code-mower worker run", description="Run the Code Mower audit worker daemon.")
+    parser = argparse.ArgumentParser(prog="python -m code_mower.worker", description="Run the Code Mower audit worker daemon.")
     default_id = f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', socket.gethostname()).strip('.-') or 'worker')[:96]}-{os.getpid()}"
     for flag, kw in (("--control-plane-url", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--worker-id", {"default": default_id}), ("--lanes", {"default": ",".join(LANE_MODULES)}), ("--concurrency", {"type": int, "default": DEFAULT_CONCURRENCY}), ("--wait-seconds", {"type": int, "default": DEFAULT_CLAIM_WAIT_SECONDS}), ("--heartbeat-interval", {"type": float, "default": DEFAULT_HEARTBEAT_INTERVAL_SECONDS}), ("--job-timeout", {"type": float, "default": DEFAULT_JOB_TIMEOUT_SECONDS}), ("--mirrors-dir", {"type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}), ("--once", {"action": "store_true"}), ("--exec-lane", {"default": None, "help": argparse.SUPPRESS}), ("--repo", {"default": None, "help": argparse.SUPPRESS}), ("--pr", {"type": int, "default": None, "help": argparse.SUPPRESS}), ("--head-sha", {"default": None, "help": argparse.SUPPRESS}), ("--repo-path", {"type": Path, "default": None, "help": argparse.SUPPRESS}), ("--verdict-out", {"type": Path, "default": None, "help": argparse.SUPPRESS})):
         parser.add_argument(flag, **kw)
@@ -406,7 +387,7 @@ def run_worker_main(argv: Sequence[str] | None = None) -> int:
             return _exec_lane_job(args.exec_lane, repo=validate_repo_slug(str(args.repo or "")), pr_number=validate_pr_number(args.pr), head_sha=validate_head_sha(str(args.head_sha or "")), repo_path=_req(args.repo_path is not None, "missing --repo-path", args.repo_path), verdict_out=_req(args.verdict_out is not None, "missing --verdict-out", args.verdict_out))
         worker_env = load_worker_env(args.env_file)
         base_url, stop_event = (args.control_plane_url or worker_env.get(CONTROL_PLANE_URL_ENV_KEY) or os.environ.get(CONTROL_PLANE_URL_ENV_KEY, "")), threading.Event()
-        daemon = WorkerDaemon(client=WorkerControlPlaneClient(base_url, worker_env[WORKER_TOKEN_ENV_KEY], allow_insecure_localhost=args.allow_insecure_localhost), mirror_manager=BareMirrorManager(args.mirrors_dir), worker_id=args.worker_id, lanes=[x.strip() for x in args.lanes.split(",") if x.strip()], worker_env=worker_env, concurrency=args.concurrency, wait_seconds=args.wait_seconds, heartbeat_interval_seconds=args.heartbeat_interval, job_timeout_seconds=args.job_timeout, stop_event=stop_event, source_home=Path.home())
+        daemon = WorkerDaemon(client=WorkerControlPlaneClient(base_url, worker_env[WORKER_TOKEN_ENV_KEY], allow_insecure_localhost=args.allow_insecure_localhost), mirror_manager=BareMirrorManager(args.mirrors_dir, github_token=worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN")), worker_id=args.worker_id, lanes=[x.strip() for x in args.lanes.split(",") if x.strip()], worker_env=worker_env, concurrency=args.concurrency, wait_seconds=args.wait_seconds, heartbeat_interval_seconds=args.heartbeat_interval, job_timeout_seconds=args.job_timeout, stop_event=stop_event, source_home=Path.home())
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGINT, signal.SIGTERM):
                 prev_handlers[sig] = signal.getsignal(sig)
