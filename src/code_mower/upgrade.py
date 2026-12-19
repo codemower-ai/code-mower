@@ -5570,7 +5570,8 @@ def _wf_runs_text(wf_t: str) -> list[str]:
     if (ym := _load_yaml_module()) is None: return []  # noqa: E701
     with contextlib.suppress(ym.YAMLError):
         if isinstance(doc := _safe_load_yaml(ym, wf_t), Mapping):
-            sls = [*(j.get("steps") for j in (doc.get("jobs") or {}).values() if isinstance(j, Mapping) and isinstance(j.get("steps"), list)), *([doc["runs"]["steps"]] if isinstance(doc.get("runs"), Mapping) and isinstance(doc["runs"].get("steps"), list) else ())]
+            jobs = doc.get("jobs")
+            sls = [*((j.get("steps") for j in jobs.values() if isinstance(j, Mapping) and isinstance(j.get("steps"), list)) if isinstance(jobs, Mapping) else ()), *([doc["runs"]["steps"]] if isinstance(doc.get("runs"), Mapping) and isinstance(doc["runs"].get("steps"), list) else ())]
             return [str(st["run"]) for sl in sls for st in sl if isinstance(st, Mapping) and isinstance(st.get("run"), str)]
     return []
 
@@ -6913,8 +6914,8 @@ def _plan_retired_tool_pruning(repo_root: Path, *, managed_workflows: Sequence[t
 
 
 def _zero_workflow_config(
-    repo_root: Path, config: str | None, profile: str | None,
-) -> tuple[str, Mapping[str, Any] | None, str | None]:
+    repo_root: Path, config: str | None, profile: str | None, *, keep_local_cli_audits: bool = False,
+) -> tuple[str, Mapping[str, Any] | None, str | None, bool, tuple[str, ...]]:
     from . import agent_rules as cm_agent_rules, policy_spec
 
     policy = _validate_managed_path(repo_root, policy_spec.POLICY_SPEC_PATH)
@@ -6933,7 +6934,7 @@ def _zero_workflow_config(
         source = policy_spec.POLICY_SPEC_PATH if has_policy else "code-mower.yml"
         if not legacy.exists():
             if has_policy:
-                return source, None, None
+                return source, None, None, False, ()
             raise UpgradeError(f"missing {policy_spec.POLICY_SPEC_PATH} or code-mower.yml with gate.publisher: cloud_app")
     if not legacy.is_file():
         raise UpgradeError(f"expected a regular config file: {legacy}")
@@ -6969,35 +6970,51 @@ def _zero_workflow_config(
                 _, parsed = _extract_workflow_env_json(text, "CODE_MOWER_GATE_LANES_JSON")
                 if isinstance(parsed, list):
                     active.extend(str(item["id"]) for item in parsed if isinstance(item, Mapping) and item.get("id"))
-    for name in active:
-        if lanes.get(name, {}).get("driver") == "local_cli":
-            raise UpgradeError(f"--to-zero-workflow cannot remove workflows needed by active local_cli lane {name}")
-    return source or str(legacy), cfg, profile_id
+    active_local_cli = [name for name in active if lanes.get(name, {}).get("driver") == "local_cli"]
+    if not keep_local_cli_audits and active_local_cli:
+        raise UpgradeError(f"--to-zero-workflow cannot remove workflows needed by active local_cli lane {active_local_cli[0]}")
+    return source or str(legacy), cfg, profile_id, bool(active_local_cli), tuple(dict.fromkeys(active))
 
 
 def _zero_workflow_standard_entries(
     repo_root: Path, init_mod: Any, loaded_cfg: Mapping[str, Any] | None, profile_id: str | None,
-) -> list[dict[str, Mapping[str, Any]]]:
+    active_lanes: Sequence[str] = (),
+) -> tuple[list[dict[str, Mapping[str, Any]]], dict[str, Mapping[str, Any]] | None]:
     from . import package
 
     # Reconstruct pre-migration workflows without changing the validated cloud config.
-    candidates = []
+    candidates: list[tuple[Mapping[str, Any], str, bool]] = []
     if loaded_cfg is not None:
-        selected = profile_id if profile_id and profile_id != init_mod.THIN_PROFILE_ID else "recommended"
+        resolved_exact = bool(profile_id and profile_id != init_mod.THIN_PROFILE_ID)
+        selected = profile_id if resolved_exact else "recommended"
+        if resolved_exact and selected in loaded_cfg["profiles"]:
+            cfg = {**loaded_cfg, "gate": {"publisher": "actions"}}
+            candidates.append((cfg, selected, True))
+        else:
+            if active_lanes and all(lane in loaded_cfg["lanes"] for lane in active_lanes):
+                exact_prof = "__zero_workflow_active__"
+                exact_cfg = {
+                    **loaded_cfg,
+                    "gate": {"publisher": "actions"},
+                    "profiles": {**loaded_cfg["profiles"], exact_prof: {"description": "resolved active lanes", "lanes": list(active_lanes)}},
+                }
+                candidates.append((exact_cfg, exact_prof, True))
+            if selected in loaded_cfg["profiles"]:
+                cfg = {**loaded_cfg, "gate": {"publisher": "actions"}}
+                candidates.append((cfg, selected, False))
         if selected in loaded_cfg["profiles"]:
             cfg = {**loaded_cfg, "gate": {"publisher": "actions"}}
-            candidates.append((cfg, selected))
             active = cfg["profiles"][selected]["lanes"]
             local_lanes = {
                 name: {**lane, "driver": "local_cli"} if name in active and lane["type"] == "audit" else lane
                 for name, lane in cfg["lanes"].items()
             }
             if local_lanes != cfg["lanes"]:
-                candidates.append(({**cfg, "lanes": local_lanes}, selected))
-    candidates.append((cm_config.load_config(package.packaged_starter_config_path()), "recommended"))
+                candidates.append(({**cfg, "lanes": local_lanes}, selected, False))
+    candidates.append((cm_config.load_config(package.packaged_starter_config_path()), "recommended", False))
 
-    variants = []
-    for cfg, selected in candidates:
+    variants, primary_entries = [], None
+    for cfg, selected, is_primary in candidates:
         # Existing thin callers or alternate filenames can prevent repo-aware rendering.
         for root in (repo_root, None):
             try:
@@ -7007,12 +7024,15 @@ def _zero_workflow_standard_entries(
                 )
             except cm_config.ConfigError:
                 continue
-            variants.append({
+            entries = {
                 entry["path"]: entry for entry in plan.data["generated_files"]
                 if _is_github_workflow_path(entry["path"]) and entry["source"] != "thin-reusable-gate-caller"
-            })
+            }
+            variants.append(entries)
+            if is_primary:
+                primary_entries = entries
             break
-    return variants
+    return variants, primary_entries
 
 
 def _zero_workflow_thin_caller(canonical: str, wf_text: str) -> bool:
@@ -7036,20 +7056,39 @@ def _zero_workflow_thin_caller(canonical: str, wf_text: str) -> bool:
         return False
 
 
-def _run_zero_workflow_upgrade(repo_root: Path, mode: str, config: str | None, profile: str | None) -> tuple[dict[str, Any], int]:
-    from .onboarding_v2 import ZERO_WORKFLOW_OBSOLETE_WORKFLOWS
+def _workflow_dispatched_gate_filenames(wf_text: str) -> list[str]:
+    found: list[str] = []
+    for run_text in _wf_runs_text(wf_text):
+        for target in _extract_gh_workflow_run_targets(run_text):
+            raw = target.strip()
+            lower = raw.lower()
+            if lower.startswith("./"):
+                raw, lower = raw[2:], lower[2:]
+            if lower.startswith(".github/workflows/"):
+                raw, lower = raw[len(".github/workflows/"):], lower[len(".github/workflows/"):]
+            if lower in {"code-mower-gate.yml", "code-mower-gate.yaml"} and raw not in found:
+                found.append(raw)
+    return found
+
+
+def _run_zero_workflow_upgrade(
+    repo_root: Path, mode: str, config: str | None, profile: str | None, *, keep_local_cli_audits: bool = False,
+) -> tuple[dict[str, Any], int]:
+    from .onboarding_v2 import ZERO_WORKFLOW_LOCAL_CLI_AUDIT_WORKFLOWS, ZERO_WORKFLOW_OBSOLETE_WORKFLOWS
 
     directory = repo_root / ".github/workflows"
     if directory.parent.is_symlink() or directory.is_symlink():
         raise UpgradeError("refusing symlink at .github or .github/workflows")
-    source, loaded_cfg, profile_id = _zero_workflow_config(repo_root, config, profile)
+    source, loaded_cfg, profile_id, has_active_local_cli, active_lanes = _zero_workflow_config(
+        repo_root, config, profile, keep_local_cli_audits=keep_local_cli_audits,
+    )
     init_mod = cm_migration._load_init_module()
     source_root = _resolve_template_source_root(init_mod, repo_root)
     pkg_root = Path(init_mod.__file__).resolve().parent
     baselines = _load_workflow_baselines(source_root, pkg_root)
     default_env_vals = _default_owner_surface_env_values(init_mod)
     default_crons = _default_owner_surface_crons(init_mod)
-    variants = _zero_workflow_standard_entries(repo_root, init_mod, loaded_cfg, profile_id)
+    variants, primary_entries = _zero_workflow_standard_entries(repo_root, init_mod, loaded_cfg, profile_id, active_lanes)
 
     def retention_reason(canonical: str, raw: bytes) -> str | None:
         try:
@@ -7069,15 +7108,69 @@ def _run_zero_workflow_upgrade(repo_root: Path, mode: str, config: str | None, p
 
     removals, retained, warnings, files = {}, [], [], []
     obsolete_names = ZERO_WORKFLOW_OBSOLETE_WORKFLOWS | {"code-mower.yml"}
-    for entry in sorted(directory.iterdir()) if directory.is_dir() else ():
-        if entry.suffix.lower() not in {".yml", ".yaml"}:
-            continue
+    if keep_local_cli_audits:
+        obsolete_names -= ZERO_WORKFLOW_LOCAL_CLI_AUDIT_WORKFLOWS
+    workflow_entries = [
+        entry for entry in (sorted(directory.iterdir()) if directory.is_dir() else ())
+        if entry.suffix.lower() in {".yml", ".yaml"}
+    ]
+    regular_canonicals = {
+        f"{entry.stem.lower()}.yml" for entry in workflow_entries
+        if not entry.is_symlink() and entry.is_file()
+    }
+    needs_local_dispatcher = keep_local_cli_audits and (
+        has_active_local_cli or "local-cli-audit.yml" in regular_canonicals
+    )
+    local_audit_request_covers_all = False
+    if needs_local_dispatcher and primary_entries is not None and ".github/workflows/local-audit-request.yml" in primary_entries:
+        for entry in workflow_entries:
+            if entry.is_symlink() or not entry.is_file() or f"{entry.stem.lower()}.yml" != "local-audit-request.yml":
+                continue
+            rel = entry.relative_to(repo_root).as_posix()
+            try:
+                req_text = _validate_managed_path(repo_root, rel).read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if _is_verified_unmodified_managed_workflow(
+                ".github/workflows/local-audit-request.yml", req_text, entries=primary_entries,
+                init_mod=init_mod, source_root=source_root, pkg_root=pkg_root,
+                baselines=baselines, default_env_vals=default_env_vals, default_crons=default_crons,
+            ):
+                local_audit_request_covers_all = True
+                break
+    kept_local_audit_texts: list[tuple[str, str]] = []
+    remaining_regular_names: set[str] = set()
+    for entry in workflow_entries:
         path = entry.relative_to(repo_root).as_posix()
         canonical = f"{entry.stem.lower()}.yml"
-        if canonical not in obsolete_names:
+        warn = False
+        if keep_local_cli_audits and canonical in ZERO_WORKFLOW_LOCAL_CLI_AUDIT_WORKFLOWS:
+            if entry.is_symlink() or not entry.is_file():
+                reason = "symlink or non-regular workflow"
+                warn = True
+            else:
+                remaining_regular_names.add(entry.name)
+                reason = "retained self-hosted local_cli audit workflow (--keep-local-cli-audits)"
+                if canonical == "local-cli-audit.yml":
+                    try:
+                        kept_local_audit_texts.append((path, _validate_managed_path(repo_root, path).read_bytes().decode("utf-8")))
+                    except UnicodeDecodeError:
+                        reason = "non-UTF-8 workflow; retained for manual review"
+                        warn = True
+        elif needs_local_dispatcher and not local_audit_request_covers_all and canonical == "code-mower-pr-ops.yml":
+            if entry.is_symlink() or not entry.is_file():
+                reason = "symlink or non-regular workflow"
+            else:
+                remaining_regular_names.add(entry.name)
+                reason = "retained local_cli audit dispatcher because local-audit-request.yml is absent or does not cover all active local_cli lanes; update or restore local-audit-request.yml before removing"
+            warn = True
+        elif canonical not in obsolete_names:
+            if not entry.is_symlink() and entry.is_file():
+                remaining_regular_names.add(entry.name)
             reason = "unrelated workflow"
         elif entry.is_symlink() or not entry.is_file():
             reason = "symlink or non-regular workflow"
+            warn = True
         else:
             raw = _validate_managed_path(repo_root, path).read_bytes()
             reason = retention_reason(canonical, raw)
@@ -7086,10 +7179,19 @@ def _run_zero_workflow_upgrade(repo_root: Path, mode: str, config: str | None, p
                 files.append({"path": path, "status": "remove", "added_lines": 0, "removed_lines": len(raw.splitlines()),
                               "reason": "obsolete control-plane workflow superseded by cloud_app zero-workflow"})
                 continue
-        if canonical in obsolete_names:
+            remaining_regular_names.add(entry.name)
+            warn = True
+        if warn:
             warnings.append(f"{path}: {reason}")
         retained.append(path)
         files.append({"path": path, "status": "retained", "reason": reason, "added_lines": 0, "removed_lines": 0})
+    for path, wf_text in kept_local_audit_texts:
+        missing_gates = [name for name in _workflow_dispatched_gate_filenames(wf_text) if name not in remaining_regular_names]
+        if missing_gates:
+            warnings.append(
+                f"{path}: dispatches deleted or missing {', '.join(missing_gates)} on audit failure (recompute_gate); "
+                "remove recompute_gate for cloud_app zero-workflow"
+            )
     if mode == "apply":
         def checked_removal(path: str) -> Path:
             target = _validate_managed_path(repo_root, path)
@@ -7102,7 +7204,8 @@ def _run_zero_workflow_upgrade(repo_root: Path, mode: str, config: str | None, p
             checked_removal(path).unlink()
     drift = mode == "check" and bool(removals)
     return {
-        "schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "to_zero_workflow": True, "status": "drift" if drift else "ok",
+        "schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "to_zero_workflow": True,
+        "keep_local_cli_audits": keep_local_cli_audits, "status": "drift" if drift else "ok",
         "repo_root": str(repo_root), "config_source": source, "gate_publisher": "cloud_app",
         "files_removed": list(removals), "files_retained": retained, "warnings": warnings, "files": files,
         "summary": {"removed": len(removals), "retained": len(retained),
@@ -7117,10 +7220,12 @@ def run_upgrade(
     no_actionlint: bool = False, replace_wrappers: bool = False, replace_docs: bool = False,
     replace_workflows: bool = False, pin_only: bool = False, force: bool = False,
     to_thin_reusable: bool = False, reusable_ref: str | None = None, check_bot_authors: bool = True,
-    to_zero_workflow: bool = False, sync_builder_identity: bool = False,
+    to_zero_workflow: bool = False, keep_local_cli_audits: bool = False, sync_builder_identity: bool = False,
 ) -> tuple[dict[str, Any], int]:
     if sum(bool(x) for x in (apply, dry_run, check)) > 1:
         raise UpgradeError("cannot combine --apply, --dry-run, and --check")
+    if keep_local_cli_audits and not to_zero_workflow:
+        raise UpgradeError("--keep-local-cli-audits is only supported with --to-zero-workflow")
     raw_repo = Path(repo).expanduser()
     if raw_repo.is_symlink() or not raw_repo.is_dir():
         raise UpgradeError(f"invalid or symlinked repo root: {raw_repo}")
@@ -7133,7 +7238,7 @@ def run_upgrade(
         if bad := [flag for flag, enabled in conflicts.items() if enabled]:
             raise UpgradeError(f"--to-zero-workflow cannot be combined with {', '.join(bad)}")
         mode = "check" if check else "apply" if apply else "dry-run"
-        return _run_zero_workflow_upgrade(repo_root, mode, config, profile)
+        return _run_zero_workflow_upgrade(repo_root, mode, config, profile, keep_local_cli_audits=keep_local_cli_audits)
     if to_thin_reusable:
         return _run_thin_reusable_upgrade(repo_root=repo_root, mode="check" if check else ("apply" if apply else "dry-run"), config=config, profile=profile, reusable_ref=reusable_ref, pin=pin, builders=builders, no_actionlint=no_actionlint, replace_wrappers=replace_wrappers, replace_docs=replace_docs, replace_workflows=replace_workflows, pin_only=pin_only, force=force, check_bot_authors=check_bot_authors, sync_builder_identity=sync_builder_identity)
     if reusable_ref is not None:
@@ -7669,8 +7774,9 @@ def run_upgrade(
 def render_upgrade_text(report: Mapping[str, Any]) -> str:
     s, v = report["summary"], report["validation"]
     if report.get("to_zero_workflow"):
+        mode_label = "to-zero-workflow, keep-local-cli-audits" if report.get("keep_local_cli_audits") else "to-zero-workflow"
         return "\n".join([
-            f"Code Mower upgrade ({report['mode']}, to-zero-workflow)  cloud_app via {report['config_source']}",
+            f"Code Mower upgrade ({report['mode']}, {mode_label})  cloud_app via {report['config_source']}",
             f"Workflows {s['workflows_before']} -> {s['workflows_after']} ({s['removed']} removed, {s['retained']} retained)",
             *(f"  {item['status'].upper()} {item['path']}" for item in report["files"]),
             *(f"  WARNING {warning}" for warning in report["warnings"]),
@@ -7753,6 +7859,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     mg.add_argument("--dry-run", action="store_true", help="Preview changes without modifying disk")
     mg.add_argument("--check", action="store_true", help="Exit 1 on drift without modifying disk")
     p.add_argument("--to-zero-workflow", action="store_true", help="Preview obsolete cloud_app workflow removals, or delete them with --apply")
+    p.add_argument("--keep-local-cli-audits", action="store_true", help="With --to-zero-workflow, retain self-hosted local_cli audit workflows (local-cli-audit.yml, local-audit-request.yml, local-audit-publication.yml)")
     mg.add_argument("--apply", action="store_true", help="Apply planned changes to disk (required to write/delete with --to-thin-reusable)")
     p.add_argument("--to-thin-reusable", action="store_true", help="Migrate copied workflows to 2 thin reusable callers (code-mower-gate.yml + code-mower-pr-ops.yml) and prune superseded label-bus workflows and unused tools/*.py mirrors; defaults to dry-run preview until --apply is passed.")
     p.add_argument("--pin-only", action="store_true", help="Update only tools/code_mower_standalone_pin.env (when present) and .code-mower/AGENT_RULES.md without requiring code-mower.yml. Custom workflows are never modified; any manual_review entries are advisory best-effort hints and do not affect --check exit status.")
@@ -7766,7 +7873,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = p.parse_args(argv)
     mode = "check" if args.check else ("apply" if args.apply else ("dry-run" if (args.dry_run or args.to_thin_reusable or args.to_zero_workflow) else "apply"))
     try:
-        report, code = run_upgrade(repo=args.repo, config=args.config, profile=args.profile, pin=args.pin, builders=args.builders, dry_run=args.dry_run, check=args.check, apply=args.apply, no_actionlint=args.no_actionlint, replace_wrappers=args.replace_wrappers, replace_docs=args.replace_docs, replace_workflows=args.replace_workflows, pin_only=args.pin_only, force=args.force, to_thin_reusable=args.to_thin_reusable, reusable_ref=args.reusable_ref, to_zero_workflow=args.to_zero_workflow, sync_builder_identity=args.sync_builder_identity)
+        report, code = run_upgrade(repo=args.repo, config=args.config, profile=args.profile, pin=args.pin, builders=args.builders, dry_run=args.dry_run, check=args.check, apply=args.apply, no_actionlint=args.no_actionlint, replace_wrappers=args.replace_wrappers, replace_docs=args.replace_docs, replace_workflows=args.replace_workflows, pin_only=args.pin_only, force=args.force, to_thin_reusable=args.to_thin_reusable, reusable_ref=args.reusable_ref, to_zero_workflow=args.to_zero_workflow, keep_local_cli_audits=args.keep_local_cli_audits, sync_builder_identity=args.sync_builder_identity)
     except (UpgradeError, OSError) as exc:
         cfg_ok, lint_st = (exc.config_valid, exc.actionlint) if isinstance(exc, UpgradeError) else (False, "skipped")
         if args.json:

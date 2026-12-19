@@ -124,6 +124,7 @@ class OnboardingCliTests(unittest.TestCase):
         for flags, code in (([], 0), (["--dry-run"], 0), (["--check"], 1)):
             report = self.upgrade(*flags, code=code)
             self.assertEqual(report["mode"], "check" if code else "dry-run")
+            self.assertFalse(report["keep_local_cli_audits"])
             self.assertEqual(report["files_removed"], sorted(map(str, obsolete)))
             self.assertTrue(all(p.exists() for p in obsolete))
         report = self.upgrade("--apply")
@@ -203,6 +204,160 @@ class OnboardingCliTests(unittest.TestCase):
         gate.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref=f"v{__version__}"))
         self.assertEqual(self.upgrade("--apply")["files_removed"], [str(gate)])
         self.assertFalse(gate.exists())
+
+    def test_keep_local_cli_audits_flag_validation_and_cloud_gate_required(self):
+        for argv in (
+            ("upgrade", "--keep-local-cli-audits"),
+            ("upgrade", "--to-thin-reusable", "--keep-local-cli-audits"),
+            ("upgrade", "--pin-only", "--keep-local-cli-audits"),
+        ):
+            self.assertIn("--to-zero-workflow", self.invoke(*argv, code=2)["error"])
+        starter = package.packaged_starter_config_path().read_text()
+        Path("code-mower.yml").write_text(starter)
+        self.assertIn("gate.publisher", self.upgrade("--keep-local-cli-audits", code=2)["error"])
+
+    def test_upgrade_zero_workflow_keep_local_cli_audits(self):
+        starter = package.packaged_starter_config_path().read_text()
+        Path("code-mower.yml").write_text(starter + "\ngate:\n  publisher: cloud_app\n")
+        obsolete = self.seed_standard(
+            "code-mower-gate.yml", "code-mower-agent-pr-labeler.yml", "codex-clear-stale.yml",
+            "claude-clear-stale.yml", "codex-audit-labeler.yml", "weekly-status.yml", "code-mower-gate-health.yml",
+        )
+        ops = self.workflows / "code-mower-pr-ops.yml"
+        ops.write_text(pr_ops.render_pr_ops_caller_workflow(reusable_ref=f"v{__version__}"))
+        obsolete.append(ops)
+        kept_local = self.seed_standard("local-cli-audit.yml", "local-audit-request.yml", "local-audit-publication.yml")
+        custom_notify = self.workflows / "needs-owner-notify.yml"
+        custom_notify.write_text("name: Custom notify\non: workflow_dispatch\njobs: {n: {runs-on: ubuntu-latest, steps: [{run: date}]}}\n")
+        ci = self.workflows / "ci.yml"
+        ci.write_text("name: CI\n")
+
+        # Without --keep-local-cli-audits, active local_cli lanes still fail closed.
+        self.assertIn("local_cli", self.upgrade("--dry-run", code=2)["error"])
+
+        # With --keep-local-cli-audits: dry-run previews, --check returns drift (1).
+        for flags, code in (([], 0), (["--dry-run"], 0), (["--check"], 1)):
+            report = self.upgrade("--keep-local-cli-audits", *flags, code=code)
+            self.assertTrue(report["keep_local_cli_audits"])
+            self.assertEqual(report["files_removed"], sorted(map(str, obsolete)))
+            self.assertTrue(all(p.exists() for p in obsolete))
+            self.assertTrue(all(p.exists() for p in kept_local))
+
+        # Text output reflects keep-local-cli-audits mode.
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.main(["upgrade", "--to-zero-workflow", "--keep-local-cli-audits", "--dry-run"]), 0, err.getvalue())
+        self.assertIn("to-zero-workflow, keep-local-cli-audits", out.getvalue())
+
+        # Apply removes obsolete control-plane workflows while retaining local_cli audits cleanly.
+        # Legacy local-cli-audit.yml containing recompute_gate warns about dispatching deleted code-mower-gate.yml.
+        report = self.upgrade("--keep-local-cli-audits", "--apply")
+        self.assertEqual(report["files_removed"], sorted(map(str, obsolete)))
+        self.assertFalse(any(p.exists() for p in obsolete))
+        self.assertCountEqual(report["files_retained"], [*(map(str, kept_local)), str(custom_notify), str(ci)])
+        reasons = {entry["path"]: entry["reason"] for entry in report["files"]}
+        for path in kept_local:
+            self.assertTrue(path.exists())
+            self.assertEqual(reasons[str(path)], "retained self-hosted local_cli audit workflow (--keep-local-cli-audits)")
+        self.assertTrue(any(str(kept_local[0]) in warning and "recompute_gate" in warning for warning in report["warnings"]))
+        for path in kept_local[1:]:
+            self.assertFalse(any(str(path) in warning for warning in report["warnings"]))
+        self.assertTrue(custom_notify.exists())
+        self.assertTrue(any(str(custom_notify) in warning for warning in report["warnings"]))
+        self.assertTrue(ci.exists())
+        self.assertFalse(any(str(ci) in warning for warning in report["warnings"]))
+
+        # Once recompute_gate is removed from local-cli-audit.yml, all 3 local_cli workflows retain with zero warnings.
+        kept_local[0].write_text(kept_local[0].read_text().split("\n  recompute_gate:\n", 1)[0] + "\n")
+        after = self.upgrade("--keep-local-cli-audits", "--check", code=0)
+        self.assertEqual(after["files_removed"], [])
+        self.assertEqual(after["status"], "ok")
+        for path in kept_local:
+            self.assertFalse(any(str(path) in warning for warning in after["warnings"]))
+
+    def test_keep_local_cli_audits_retains_pr_ops_when_local_audit_request_absent(self):
+        starter = package.packaged_starter_config_path().read_text()
+        Path("code-mower.yml").write_text(starter + "\ngate:\n  publisher: cloud_app\n")
+        gate = self.workflows / "code-mower-gate.yml"
+        ops = self.workflows / "code-mower-pr-ops.yml"
+        local_audit, local_pub = self.seed_standard("local-cli-audit.yml", "local-audit-publication.yml")
+        local_audit.write_text(local_audit.read_text().split("\n  recompute_gate:\n", 1)[0] + "\n")
+        gate.write_text(agent_rules.render_thin_gate_caller_workflow(reusable_ref=f"v{__version__}"))
+        ops.write_text(pr_ops.render_pr_ops_caller_workflow(reusable_ref=f"v{__version__}"))
+        # Symlinked local-audit-request.yml must not satisfy the regular-file dispatcher check.
+        req_link = self.workflows / "local-audit-request.yml"
+        req_link.symlink_to(self.outside)
+
+        report = self.upgrade("--keep-local-cli-audits", "--apply")
+        self.assertEqual(report["files_removed"], [str(gate)])
+        self.assertFalse(gate.exists())
+        self.assertTrue(ops.exists())
+        self.assertTrue(local_audit.exists() and local_pub.exists())
+        self.assertIn(str(ops), report["files_retained"])
+        self.assertTrue(any(str(ops) in warning and "local-audit-request.yml is absent" in warning for warning in report["warnings"]))
+        self.assertTrue(any(str(req_link) in warning and "symlink" in warning for warning in report["warnings"]))
+
+        # Partial local-audit-request.yml (covers codex only, omits claude) must still retain code-mower-pr-ops.yml.
+        req_link.unlink()
+        (full_req,) = self.seed_standard("local-audit-request.yml")
+        full_req_text = full_req.read_text()
+        full_req.write_text(full_req_text.replace('\\"needs-claude-audit\\":\\"claude\\",', ""))
+        partial = self.upgrade("--keep-local-cli-audits", "--apply")
+        self.assertEqual(partial["files_removed"], [])
+        self.assertTrue(ops.exists())
+        self.assertTrue(any(str(ops) in warning and "does not cover all active local_cli lanes" in warning for warning in partial["warnings"]))
+
+        # Misrouted lane or missing pull_request_target labeled event must retain PR ops.
+        for bad_text in (
+            full_req_text.replace('\\"needs-claude-audit\\":\\"claude\\"', '\\"needs-claude-audit\\":\\"codex\\"'),
+            full_req_text.replace(", labeled]", "]"),
+        ):
+            full_req.write_text(bad_text)
+            bad_res = self.upgrade("--keep-local-cli-audits", "--apply")
+            self.assertEqual(bad_res["files_removed"], [])
+            self.assertTrue(ops.exists())
+
+        # Restoring full coverage allows code-mower-pr-ops.yml to be removed cleanly.
+        full_req.write_text(full_req_text)
+        complete = self.upgrade("--keep-local-cli-audits", "--apply")
+        self.assertEqual(complete["files_removed"], [str(ops)])
+        self.assertFalse(ops.exists())
+
+    def test_keep_local_cli_audits_exact_gate_filename_warning(self):
+        starter = package.packaged_starter_config_path().read_text()
+        Path("code-mower.yml").write_text(starter + "\ngate:\n  publisher: cloud_app\n")
+        gate_yml, local_audit = self.seed_standard("code-mower-gate.yml", "local-cli-audit.yml")
+        custom_yaml = self.workflows / "code-mower-gate.yaml"
+        custom_yaml.write_text("name: Custom Gate\non: workflow_dispatch\njobs: {g: {runs-on: ubuntu-latest, steps: [{run: date}]}}\n")
+
+        # Deleting code-mower-gate.yml while retaining code-mower-gate.yaml must still warn for gh workflow run code-mower-gate.yml.
+        report = self.upgrade("--keep-local-cli-audits", "--apply")
+        self.assertEqual(report["files_removed"], [str(gate_yml)])
+        self.assertTrue(custom_yaml.exists())
+        self.assertTrue(any(str(local_audit) in w and "code-mower-gate.yml" in w for w in report["warnings"]))
+
+        # Referencing the exact retained filename (code-mower-gate.yaml) must not warn falsely.
+        local_audit.write_text(local_audit.read_text().replace("code-mower-gate.yml", "code-mower-gate.yaml"))
+        after = self.upgrade("--keep-local-cli-audits", "--check", code=0)
+        self.assertFalse(any(str(local_audit) in w and "recompute_gate" in w for w in after["warnings"]))
+
+    def test_keep_local_cli_audits_yaml_variant_and_symlink_safety(self):
+        starter = package.packaged_starter_config_path().read_text()
+        Path("code-mower.yml").write_text(starter + "\ngate:\n  publisher: cloud_app\n")
+        self.workflows.mkdir(parents=True)
+        yaml_variant = self.workflows / "LOCAL-AUDIT-REQUEST.YAML"
+        yaml_variant.write_text("name: local audit request\n")
+        link = self.workflows / "local-audit-publication.yaml"
+        link.symlink_to(self.outside)
+        report = self.upgrade("--keep-local-cli-audits", "--apply")
+        self.assertEqual(report["files_removed"], [])
+        self.assertCountEqual(report["files_retained"], [str(yaml_variant), str(link)])
+        reasons = {entry["path"]: entry["reason"] for entry in report["files"]}
+        self.assertEqual(reasons[str(yaml_variant)], "retained self-hosted local_cli audit workflow (--keep-local-cli-audits)")
+        self.assertFalse(any(str(yaml_variant) in warning for warning in report["warnings"]))
+        self.assertEqual(reasons[str(link)], "symlink or non-regular workflow")
+        self.assertTrue(any(str(link) in warning for warning in report["warnings"]))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self.outside.read_text(), "untouched")
 
     def test_bare_init_defaults_to_v2_policy_in_clean_repo(self):
         # Plain text preview does not write any files and leads with the <5 min cold-adopter flow.

@@ -22,6 +22,10 @@ ZERO_WORKFLOW_OBSOLETE_WORKFLOWS: frozenset[str] = frozenset({
     "local-audit-request.yml", "local-audit-publication.yml",
 })
 
+ZERO_WORKFLOW_LOCAL_CLI_AUDIT_WORKFLOWS: frozenset[str] = frozenset({
+    "local-cli-audit.yml", "local-audit-request.yml", "local-audit-publication.yml",
+})
+
 
 @dataclass(frozen=True)
 class RepoEnvironment:

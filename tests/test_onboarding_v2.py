@@ -24,6 +24,9 @@ class OnboardingTests(unittest.TestCase):
             "audit-label-cleanup.yml", "hosted-bridge.yml", "weekly-status.yml",
             "code-mower-gate-health.yml", "local-audit-request.yml", "local-audit-publication.yml",
         })
+        self.assertEqual(onboarding.ZERO_WORKFLOW_LOCAL_CLI_AUDIT_WORKFLOWS, {
+            "local-cli-audit.yml", "local-audit-request.yml", "local-audit-publication.yml",
+        })
 
     def test_git_origin(self):
         def git(*args):
