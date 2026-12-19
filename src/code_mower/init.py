@@ -357,6 +357,12 @@ THIN_PROFILE_ID = "thin"
 THIN_WORKFLOW_PATH = code_mower_agent_rules.THIN_WORKFLOW_RELPATH
 THIN_WORKFLOW_TEMPLATE = "templates/workflows/code-mower-thin.yml.j2"
 DEFAULT_OWNER_LABEL = "needs-owner"
+LEGACY_V1_DEPRECATION_WARNING = (
+    "warning: legacy v1 multi-workflow scaffolding (--legacy-v1, root code-mower.yml, "
+    "and legacy init options) is deprecated in v2.2.0; migrate to v2 .code-mower/policy.yml "
+    "with `code-mower init --v2 --apply` (then remove obsolete v1 workflows with "
+    "`code-mower upgrade --to-zero-workflow --apply`; see docs/v2-zero-workflow-onboarding.md)."
+)
 
 
 @dataclass(frozen=True)
@@ -4685,7 +4691,7 @@ def main(argv: list[str] | None = None) -> int:
             "Cold-adopter quickstart (<5 min): "
             "code-mower replay --last 5 (optional; sends local commit diffs to configured reviewer CLIs) "
             "-> code-mower init --apply -> code-mower smoke. "
-            "Pass --legacy-v1 for legacy v1 multi-workflow scaffolding."
+            "Pass --legacy-v1 (deprecated in v2.2.0) for legacy v1 multi-workflow scaffolding."
         ),
     )
     # Defaulted after parsing so that an explicit positional selection stays
@@ -4709,7 +4715,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--legacy-v1",
         action="store_true",
-        help="opt into legacy v1 multi-workflow scaffolding (code-mower.yml + .github/workflows/*)",
+        help=(
+            "deprecated in v2.2.0: opt into legacy v1 multi-workflow scaffolding "
+            "(code-mower.yml + .github/workflows/*); prefer v2 .code-mower/policy.yml "
+            "via `code-mower init --v2 --apply`"
+        ),
     )
     parser.add_argument(
         "--preset",
@@ -5027,6 +5037,7 @@ def main(argv: list[str] | None = None) -> int:
         print(_init_config_error_message(exc, config_arg=args.config), file=sys.stderr)
         return 1
 
+    print(LEGACY_V1_DEPRECATION_WARNING, file=sys.stderr)
     if args.json:
         print(json.dumps(apply_result or plan.data, indent=2, sort_keys=True))
     elif apply_result:

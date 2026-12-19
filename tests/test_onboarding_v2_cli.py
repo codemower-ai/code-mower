@@ -490,9 +490,55 @@ class OnboardingCliTests(unittest.TestCase):
         normalized_init_help = " ".join(init_help.getvalue().split())
         for snippet in (
             "--legacy-v1",
+            "deprecated in v2.2.0",
             "code-mower replay --last 5",
             "sends local commit diffs to configured reviewer CLIs",
             "code-mower init --apply",
             "code-mower smoke",
         ):
             self.assertIn(snippet, normalized_init_help)
+
+    def test_legacy_v1_scaffolding_emits_v220_deprecation_warning(self):
+        def run_init(*argv):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdin.isatty", return_value=False), redirect_stdout(out), redirect_stderr(err):
+                code = cli.main(["init", *argv])
+            return code, out.getvalue(), err.getvalue()
+
+        # Default v2 onboarding emits no legacy deprecation warning.
+        code, _, err = run_init("--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("deprecated", err.lower())
+
+        # Explicit --legacy-v1 dry-run and --json emit the deprecation notice on stderr while keeping stdout valid JSON.
+        code, out, err = run_init("--legacy-v1", "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["mode"], "dry-run")
+        self.assertIn(init.LEGACY_V1_DEPRECATION_WARNING, err)
+        for token in (
+            "v2.2.0",
+            ".code-mower/policy.yml",
+            "code-mower init --v2 --apply",
+            "code-mower upgrade --to-zero-workflow --apply",
+            "docs/v2-zero-workflow-onboarding.md",
+        ):
+            self.assertIn(token, err)
+
+        # --legacy-v1 --apply also emits the deprecation warning without breaking staged writes.
+        staged = Path(".code-mower.deprecated-out")
+        code, _, err = run_init(
+            "--legacy-v1", "--apply", "--output-dir", str(staged),
+            "--skip-actionlint", "--skip-github-labels",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(init.LEGACY_V1_DEPRECATION_WARNING, err)
+        self.assertTrue((staged / "code-mower.yml").is_file())
+
+        # Legacy root code-mower.yml scaffolding (without --legacy-v1) also emits the deprecation warning.
+        Path("code-mower.yml").write_text(
+            package.packaged_starter_config_path().read_text(encoding="utf-8"), encoding="utf-8",
+        )
+        code, out, err = run_init("--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["config_source"]["kind"], "explicit_repository_config")
+        self.assertIn(init.LEGACY_V1_DEPRECATION_WARNING, err)

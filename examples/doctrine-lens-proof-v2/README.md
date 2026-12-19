@@ -31,7 +31,7 @@ From the repository root:
 ```bash
 code-mower calibration effect-report \
   examples/doctrine-lens-proof-v2/calibration-corpus.json \
-  --output docs/doctrine-lens-proof-v2.md
+  --output docs/archive/doctrine-lens-proof-v2.md
 ```
 
 For local source checkouts without an installed console script:
@@ -39,7 +39,7 @@ For local source checkouts without an installed console script:
 ```bash
 scripts/dev-python -m code_mower.cli calibration effect-report \
   examples/doctrine-lens-proof-v2/calibration-corpus.json \
-  --output docs/doctrine-lens-proof-v2.md
+  --output docs/archive/doctrine-lens-proof-v2.md
 ```
 
 The corpus intentionally stores reviewer dispositions and timing metadata, not
