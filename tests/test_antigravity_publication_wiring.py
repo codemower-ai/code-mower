@@ -22,26 +22,21 @@ class _FakePubIO:
         self._get = {"": {**rr, "default_branch": "main"}, "/pulls/42": {"number": 42, "state": "open", "base": {"ref": "main", "repo": {"id": 101}}, "head": {"sha": HEAD_SHA, "repo": {"id": 101}}}, "/actions/runs/8001": {"id": 8001, "run_attempt": 1, "path": pub.SOURCE_WORKFLOW, "event": "repository_dispatch", "head_branch": "main", "head_sha": WF_SHA, "repository": rr, "head_repository": {"id": 101}}, "/actions/runs/9001": {"id": 9001, "name": pub.WORKFLOW_NAME, "path": pub.WORKFLOW, "event": "repository_dispatch", "run_attempt": 1, "status": "completed", "conclusion": "success", "head_branch": "main", "head_sha": WF_SHA, "repository": rr, "head_repository": {"id": 101}}}
 
     def request(self, path: str, *, method: str = "GET", body: dict | None = None):
-        if method == "GET" and path in self._get:
-            return dict(self._get[path])
+        if method == "GET" and path in self._get: return dict(self._get[path])  # noqa: E701
         if path == "/issues/42/comments" and method == "POST":
             cid, self.next_cid = self.next_cid, self.next_cid + 1
             self.comments[cid] = {"id": cid, "body": body["body"], "user": {"login": "github-actions[bot]"}}
             return dict(self.comments[cid])
         if path.startswith("/issues/comments/") and method == "PATCH":
-            cid = int(path.rsplit("/", 1)[1])
-            self.comments[cid]["body"] = body["body"]
-            return dict(self.comments[cid])
+            cid = int(path.rsplit("/", 1)[1]); self.comments[cid]["body"] = body["body"]; return dict(self.comments[cid])  # noqa: E702
         raise AssertionError(f"unexpected request: {method} {path}")
 
     def pages(self, path: str, key: str | None = None):
         if path == "/actions/runs/8001/attempts/1/jobs":
             steps = [{"name": pub.SEAL_PREFIX + self.seal_digest, "status": "completed", "conclusion": "success"}] if self.seal_digest else []
             return [{"id": 8101, "run_id": 8001, "run_attempt": 1, "name": "audit (antigravity_cli)", "runner_name": "mac-audit-1", "status": "in_progress", "steps": steps}]
-        if path.startswith(f"/actions/workflows/{pub.WORKFLOW.rsplit('/', 1)[1]}/runs"):
-            return []
-        if path == "/issues/42/comments":
-            return [dict(c) for c in self.comments.values()]
+        if path.startswith(f"/actions/workflows/{pub.WORKFLOW.rsplit('/', 1)[1]}/runs"): return []  # noqa: E701
+        if path == "/issues/42/comments": return [dict(c) for c in self.comments.values()]  # noqa: E701
         raise AssertionError(f"unexpected pages: {path} ({key})")
 
 
@@ -53,11 +48,11 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
                 tp, io_stub = Path(tmp), _FakePubIO()
                 repo_dir, stage_path = tp / "repo", tp / "stage.json"
                 repo_dir.mkdir()
-                findings = [{"severity": "P1", "title": "Null check missing", "file": "src/app.py", "line": 12, "detail": "Guard None."}] if verdict_val == "blocked" else []
+                findings = [{"severity": "P2", "title": "Auth check missing", "file": "auth/login.py", "line": 12, "detail": "Guard auth."}] if verdict_val == "blocked" else []
                 payload = {"mode": ag_pr.DEFAULT_ANTIGRAVITY_MODE, "repo": "owner/repo", "pr_number": 42, "head_sha": HEAD_SHA, "head_sha_end": HEAD_SHA, "returncode": 0, "duration_seconds": 4.2, "diagnostics": {"diff_truncated": False}, "verdict": {"verdict": verdict_val, "summary": "Reviewed diff.", "findings": findings, "parse_failed": False}}
                 senv = {"GITHUB_EVENT_NAME": "repository_dispatch", "GITHUB_WORKFLOW_REF": f"owner/repo/{pub.SOURCE_WORKFLOW}@refs/heads/main", "GITHUB_RUN_ID": "8001", "GITHUB_RUN_ATTEMPT": "1", "RUNNER_NAME": "mac-audit-1", "CODE_MOWER_LOCAL_AUDIT_LANE": "antigravity_cli", "PR_HEAD_SHA": HEAD_SHA, "CODE_MOWER_AUDIT_STAGE_PATH": str(stage_path), "CODE_MOWER_VERDICT_ARTIFACT_DIR": str(tp / "verdicts")}
                 orig_stage = pub.stage
-                with mock.patch.dict(os.environ, senv, clear=False), mock.patch.object(ag_pr.gemini_cli_audit_pr, "fetch_pull_request", return_value={"base": {"ref": "trunk", "sha": BASE_SHA}}), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=BASE_SHA) as mock_base, mock.patch("code_mower.config.load_trusted_audit_policy", return_value=(frozenset({"P0", "P1", "P2"}), None)), mock.patch.object(ag_pr, "run_antigravity_cli_audit", return_value=payload) as mock_run, mock.patch.object(ag_pr._pr, "validate_repo_path_for_wrapper"), mock.patch.object(pub, "stage", side_effect=lambda p, *, token, lane, _o=orig_stage, _e=senv, _i=io_stub, **_: _o(p, token=token, lane=lane, env=_e, io=_i, include_structured_findings=True)), mock.patch.object(ag_pr._pr, "resolve_github_token_from_stdin_or_env", return_value="tok-123"), redirect_stdout(io.StringIO()):
+                with mock.patch.dict(os.environ, senv, clear=False), mock.patch.object(ag_pr.gemini_cli_audit_pr, "fetch_pull_request", return_value={"base": {"ref": "trunk", "sha": BASE_SHA}}), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=BASE_SHA) as mock_base, mock.patch("code_mower.provider_runners.pr_worktree.run_git_text", return_value="auth/login.py\n"), mock.patch("code_mower.config.load_trusted_audit_policy", return_value=(frozenset({"P0", "P1"}), "solo")), mock.patch("code_mower.config.read_trusted_repo_config", return_value=(None, None)), mock.patch.object(ag_pr, "run_antigravity_cli_audit", return_value=payload) as mock_run, mock.patch.object(ag_pr._pr, "validate_repo_path_for_wrapper"), mock.patch.object(pub, "stage", side_effect=lambda p, *, token, lane, _o=orig_stage, _e=senv, _i=io_stub, **_: _o(p, token=token, lane=lane, env=_e, io=_i, include_structured_findings=True)), mock.patch.object(ag_pr._pr, "resolve_github_token_from_stdin_or_env", return_value="tok-123"), redirect_stdout(io.StringIO()):
                     self.assertEqual(ag_pr.main(["--read-token-from-stdin", "--repo", "owner/repo", "--pr", "42", "--repo-paths", f"owner/repo:{repo_dir}"]), 0)
                 self.assertEqual(mock_base.call_args.kwargs["expected_base_sha"], BASE_SHA)
                 self.assertEqual(mock_run.call_args.kwargs["base_ref"], BASE_SHA)

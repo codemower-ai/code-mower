@@ -1192,6 +1192,8 @@ def main(argv: list[str] | None = None) -> int:
             repo_paths = _pr.parse_repo_paths(args.repo_paths)
             _pr.validate_repo_path_for_wrapper(repo_paths, args.repo)
             resolved_repo_path = repo_paths[args.repo]
+        if publication_mode != "none" and resolved_repo_path is None:
+            raise ValueError("publishing Antigravity verdicts requires --repo-path or --repo-paths")
         resolved_base_ref, effective_blockers = args.base_ref, None
         if resolved_repo_path is not None and not (args.historical_calibration or args.allow_historical_head):
             pr_meta = gemini_cli_audit_pr.fetch_pull_request(args.repo, args.pr, token=token)
@@ -1200,7 +1202,7 @@ def main(argv: list[str] | None = None) -> int:
             base_sha = str((pr_base or {}).get("sha") or "").strip() if isinstance(pr_base, Mapping) else ""
             resolved_base_ref = resolved_base_ref or (f"origin/{base_branch}" if base_branch else gemini_cli_audit_pr.DEFAULT_BASE_REF)
             if publication_mode != "none":
-                from . import config as cm_config
+                from . import config as cm_config, policy_profiles as cm_policy_profiles
                 from .provider_runners import pr_worktree
                 if not base_sha:
                     raise ValueError("GitHub pull request response did not include base.sha")
@@ -1208,8 +1210,13 @@ def main(argv: list[str] | None = None) -> int:
                 if verified_base.lower() != base_sha.lower():
                     raise ValueError(f"local base revision {verified_base} does not match PR base SHA {base_sha}")
                 resolved_base_ref = verified_base
-                t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, lambda rp, a: pr_worktree.run_git_text(rp, a))
-                _, effective_blockers = cm_config.resolve_effective_blocker_severities(t_blockers, t_profile)
+                run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
+                t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, run_git)
+                raw_cfg, _ = cm_config.read_trusted_repo_config(resolved_repo_path, verified_base, run_git)
+                raw_rules = (raw_cfg.get("audit") or {}).get("path_profile_rules") if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("audit"), Mapping) else None
+                path_rules = cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else None
+                changed_paths = [p.strip() for p in pr_worktree.run_git_text(resolved_repo_path, ["diff", "--name-only", f"{verified_base}...HEAD"]).splitlines() if p.strip()]
+                _, effective_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules, t_blockers, changed_paths)
         elif resolved_base_ref is None:
             resolved_base_ref = gemini_cli_audit_pr.DEFAULT_BASE_REF
         context_pack_text = "\n\n".join(
