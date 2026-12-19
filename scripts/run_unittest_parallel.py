@@ -176,6 +176,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-s", "--start-dir", default="tests")
     parser.add_argument("-p", "--pattern", default="test*.py")
+    parser.add_argument(
+        "--modules",
+        nargs="+",
+        help="Optional explicit test module paths relative to --start-dir.",
+    )
     parser.add_argument("-j", "--workers", type=_positive_int, default=min(os.cpu_count() or 4, 8))
     parser.add_argument("--top", type=int, default=10)
     args = parser.parse_args(argv)
@@ -187,7 +192,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: unsupported non-empty package __init__.py (may define TestCase/load_tests): {joined}", file=sys.stderr)
         return 1
 
-    files = discover_test_files(start_dir, args.pattern)
+    if args.modules:
+        files = []
+        for rel in args.modules:
+            candidate = (start_dir / rel).resolve()
+            if (
+                candidate.suffix != ".py"
+                or not candidate.is_file()
+                or not candidate.is_relative_to(start_dir)
+                or not _is_discoverable(candidate, start_dir)
+            ):
+                print(f"ERROR: test module not found under {start_dir}: {rel}", file=sys.stderr)
+                return 1
+            files.append(candidate)
+        files = sorted(set(files))
+    else:
+        files = discover_test_files(start_dir, args.pattern)
     if not files:
         print(f"ERROR: no test modules matched {args.pattern!r} under {start_dir}", file=sys.stderr)
         return 1

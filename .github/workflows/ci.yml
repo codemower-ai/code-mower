@@ -42,6 +42,7 @@ jobs:
 
   package_matrix:
     needs: [classify]
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -86,7 +87,24 @@ jobs:
 
       - name: Documentation unit tests
         if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only == 'true'
-        run: python -m unittest tests.test_docs_lifecycle tests.test_documented_commands
+        run: |
+          python scripts/run_unittest_parallel.py --modules \
+            test_adoption_polish_955.py \
+            test_adoption_polish_1015.py \
+            test_docs_lifecycle.py \
+            test_documentation.py \
+            test_documented_commands.py \
+            test_init_builders_cold_start.py \
+            test_lane_delivery_contract.py \
+            test_operator_contract_v1.py \
+            test_release_contract.py \
+            test_release_hygiene.py \
+            test_release_identity.py \
+            test_release_v141.py \
+            test_release_v142.py
+          PYTHONPATH=tests python -m unittest \
+            test_container_runtime.ContainerDocsAndPackagingTests \
+            test_devin_builder_lane.DevinLaneDocTests
 
       - name: Unit tests
         run: python scripts/run_unittest_parallel.py
@@ -146,6 +164,7 @@ jobs:
   release_rehearsal:
     name: release wheel rehearsal
     needs: [classify]
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     env:
       SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -190,7 +209,7 @@ jobs:
     # that skip into a failure.
     name: graph containment
     needs: [classify]
-    if: success() && needs.classify.outputs.docs_only != 'true'
+    if: always() && !cancelled() && needs.classify.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Check out
@@ -245,7 +264,7 @@ jobs:
     # one-round fix.
     name: graph containment (macOS)
     needs: [classify]
-    if: success() && needs.classify.outputs.docs_only != 'true'
+    if: always() && !cancelled() && needs.classify.outputs.docs_only != 'true'
     runs-on: macos-latest
     steps:
       - name: Check out
@@ -270,6 +289,7 @@ jobs:
   board_qualification:
     name: Board qualification
     needs: [classify]
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     env:
       QUALIFICATION_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

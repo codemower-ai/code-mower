@@ -252,14 +252,28 @@ class ReleaseHygieneTests(unittest.TestCase):
         self.assertIn("python3 -I -", jobs["classify"]["steps"][1]["run"])
         for job_name in ("package_matrix", "release_rehearsal", "board_qualification", "graph_containment", "graph_containment_macos"):
             self.assertIn("classify", jobs[job_name]["needs"])
+        for job_name in ("package_matrix", "release_rehearsal", "board_qualification"):
+            self.assertEqual(jobs[job_name]["if"], "always() && !cancelled()")
         for job_name in ("graph_containment", "graph_containment_macos"):
-            self.assertEqual(jobs[job_name]["if"], "success() && needs.classify.outputs.docs_only != 'true'")
+            self.assertEqual(jobs[job_name]["if"], "always() && !cancelled() && needs.classify.outputs.docs_only != 'true'")
         for job_name in ("release_rehearsal", "board_qualification"):
             self.assertTrue(all("needs.classify.outputs.docs_only != 'true'" in str(s.get("if", "")) for s in jobs[job_name]["steps"]))
         steps_by_name = {s["name"]: s for s in jobs["package_matrix"]["steps"]}
         for kept in ("Privacy scan", "Documentation lifecycle", "Current release documentation", "Guard package workflow templates", "Release readiness"):
             self.assertNotIn("docs_only != 'true'", str(steps_by_name[kept].get("if", "")))
-        self.assertIn("tests.test_docs_lifecycle tests.test_documented_commands", steps_by_name["Documentation unit tests"]["run"])
+        doc_tests_run = steps_by_name["Documentation unit tests"]["run"]
+        for expected in (
+            "run_unittest_parallel.py --modules",
+            "test_documentation.py",
+            "test_docs_lifecycle.py",
+            "test_documented_commands.py",
+            "test_release_contract.py",
+            "test_release_hygiene.py",
+            "test_release_identity.py",
+            "test_container_runtime.ContainerDocsAndPackagingTests",
+            "test_devin_builder_lane.DevinLaneDocTests",
+        ):
+            self.assertIn(expected, doc_tests_run)
         for skipped in ("Unit tests", "Compile sources", "Fresh-clone rehearsal", "Package-install first-user rehearsal"):
             self.assertIn("needs.classify.outputs.docs_only != 'true'", str(steps_by_name[skipped].get("if", "")))
 

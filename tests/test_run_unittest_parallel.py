@@ -263,6 +263,21 @@ class RunUnittestParallelTests(unittest.TestCase):
         self.assertIn("no test modules matched", err_empty)
         self.assertIn("0 unittest cases executed", err_zero)
 
+    def test_modules_flag_runs_selected_subset_and_fails_closed_on_invalid_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("test_a.py", "test_b.py"):
+                (root / name).write_text(
+                    "import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n",
+                    encoding="utf-8",
+                )
+            rc, out, err = _run_main(["-s", str(root), "-j", "1", "--modules", "test_a.py"])
+            self.assertEqual(rc, 0, msg=err)
+            self.assertIn("Ran 1 tests across 1 modules", out)
+            rc_bad, _, err_bad = _run_main(["-s", str(root), "-j", "1", "--modules", "../escape.py"])
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("test module not found", err_bad)
+
 
 if __name__ == "__main__":
     unittest.main()
