@@ -29,8 +29,7 @@ def _make_reconciler(*, check_runs: list | None = None, repo_modes: dict[str, st
 class WorkerApiIntegrationTests(unittest.TestCase):
     def _start_server(self, rec: Reconciler, store: GateStateStore, **kwargs: Any) -> int:
         srv = cli.create_webhook_http_server(rec, host="127.0.0.1", port=0, state_store=store, worker_token=TOKEN_FIXTURE, **kwargs)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
+        t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()  # noqa: E702
         self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), t.join(timeout=3)))
         return int(srv.server_address[1])
     def _req(self, port: int, method: str, path: str, body: dict | bytes | None = None, *, sign: str | None = TOKEN_FIXTURE, headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
@@ -39,10 +38,7 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             hdrs.setdefault("Content-Type", "application/json")
             if sign is not None and "X-Code-Mower-Signature-256" not in hdrs: hdrs["X-Code-Mower-Signature-256"] = compute_webhook_signature(raw, sign)  # noqa: E701
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-        try:
-            conn.request(method, path, body=raw if method == "POST" else None, headers=hdrs)
-            resp = conn.getresponse()
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+        try: conn.request(method, path, body=raw if method == "POST" else None, headers=hdrs); resp = conn.getresponse(); return resp.status, json.loads(resp.read().decode("utf-8"))  # noqa: E701,E702
         finally: conn.close()  # noqa: E701
     def test_claim_auth_long_poll_and_heartbeat_liveness(self) -> None:
         now = [1000.0]
@@ -117,7 +113,8 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             with GateStateStore(db_path) as reopened, GateStateStore(db_path) as peer_conn:
                 rec2, shadow_rec = _make_reconciler(), _make_reconciler(profile="shadow")
                 worker_api.wire_state_store(rec2, reopened, None); worker_api.wire_state_store(shadow_rec, reopened, None)  # noqa: E702
-                j = reopened.claim_job("w1", ["codex"])
-                r1 = reopened.reserve_lease_for_completion(j["lease_token"], "w1")
-                r2 = peer_conn.reserve_lease_for_completion(j["lease_token"], "w1")
-                self.assertEqual((rec2.get_repo_policy(REPO).max_pr_lines, rec2.audit_dispatcher is not None, shadow_rec.audit_dispatcher, r1["ok"], r2["ok"], r2["reason"]), (450, True, None, True, False, "lease_in_progress"))
+                j = reopened.claim_job("w1", ["codex"], now=100.0)
+                r1, r2 = reopened.reserve_lease_for_completion(j["lease_token"], "w1", now=100.0), peer_conn.reserve_lease_for_completion(j["lease_token"], "w1", now=100.0)
+                hb_ext, r3 = reopened.heartbeat_job(j["lease_token"], "w1", now=150.0), peer_conn.reserve_lease_for_completion(j["lease_token"], "w1", now=200.0)
+                not_requeued, row_err = reopened.claim_job("w2", ["codex"], now=300.0), reopened._conn_or_raise().execute("SELECT status, error_code FROM audit_jobs WHERE dispatch_id=?", (j["dispatch_id"],)).fetchone()
+                self.assertEqual((rec2.get_repo_policy(REPO).max_pr_lines, rec2.audit_dispatcher is not None, shadow_rec.audit_dispatcher, r1["ok"], r2["ok"], r2["reason"], hb_ext["ok"], r3["reason"], not_requeued, row_err["status"], row_err["error_code"]), (450, True, None, True, False, "lease_in_progress", True, "lease_in_progress", None, "failed", "publication_state_uncertain"))

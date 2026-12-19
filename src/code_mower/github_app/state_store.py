@@ -242,6 +242,10 @@ class GateStateStore:
                 row = conn.execute("SELECT * FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", kargs).fetchone()
             self._job_available.notify_all()
             return True, self._job_dict(row)
+    @staticmethod
+    def _reap_uncertain_publications(conn: sqlite3.Connection, ts: float) -> None:
+        conn.execute("UPDATE audit_jobs SET status='failed', lease_token=NULL, worker_id=NULL, error_code='publication_state_uncertain', updated_at=? WHERE status='leased' AND lease_expires_at<=? AND lease_token IN (SELECT lease_token FROM audit_job_publications)", (ts, ts))
+        conn.execute("DELETE FROM audit_job_publications WHERE expires_at<=?", (ts,))
     def claim_job(self, worker_id: str, lanes: Sequence[str], *, lease_ttl_seconds: float | None = None, allowed_repos: Sequence[str] | None = None, now: float | None = None) -> dict[str, Any] | None:
         wid, norm_lanes, ttl, claimed_row = _req_str("worker_id", worker_id), _normalize_lanes(lanes), self._ttl(lease_ttl_seconds), None
         norm_repos = None if allowed_repos is None else tuple(dict.fromkeys(_normalize_repo(r) for r in allowed_repos))
@@ -249,7 +253,7 @@ class GateStateStore:
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
                 expires_at = self._expiry(ts, ttl)
-                conn.execute("DELETE FROM audit_job_publications WHERE expires_at<=?", (ts,))
+                self._reap_uncertain_publications(conn, ts)
                 conn.execute("UPDATE audit_jobs SET status='failed', lease_token=NULL, error_code='lease_expired', updated_at=? WHERE status='leased' AND lease_expires_at<=? AND infra_retries>=?", (ts, ts, self._max_infra_retries))
                 reclaimed = conn.execute("UPDATE audit_jobs SET status='queued', lease_token=NULL, worker_id=NULL, leased_at=NULL, lease_expires_at=NULL, infra_retries=infra_retries+1, error_code='lease_expired', updated_at=? WHERE status='leased' AND lease_expires_at<=?", (ts, ts)).rowcount
                 repo_clause = f" AND repo IN ({','.join('?' for _ in norm_repos)})" if norm_repos else ""
@@ -300,6 +304,7 @@ class GateStateStore:
                     return {"ok": state == "superseded", "cancelled": True, "reason": state}
                 shortened = new_expiry < float(row["lease_expires_at"])
                 conn.execute("UPDATE audit_jobs SET lease_expires_at=?, updated_at=? WHERE dispatch_id=? AND status='leased'", (new_expiry, ts, row["dispatch_id"]))
+                conn.execute("UPDATE audit_job_publications SET expires_at=? WHERE lease_token=? AND worker_id=?", (new_expiry, lease_token, wid))
             if shortened:
                 self._job_available.notify_all()
             return {"ok": True, "cancelled": False, "reason": "active", "lease_expires_at": new_expiry}
@@ -309,7 +314,7 @@ class GateStateStore:
         if not lease_token: return {"ok": False, "status": "rejected", "reason": "lease_invalid_or_expired"}  # noqa: E701
         with self._lock, self._write_tx() as conn:
             ts = self._now_ts(now)
-            conn.execute("DELETE FROM audit_job_publications WHERE expires_at<=?", (ts,))
+            self._reap_uncertain_publications(conn, ts)
             row, state = self._lookup_lease(conn, lease_token, wid, ts)
             if state != "active" or row is None: return {"ok": False, "status": "superseded" if state == "superseded" else "rejected", "reason": state}  # noqa: E701
             if expected_key is not None: _req((row["repo"], int(row["pr_number"]), row["head_sha"], row["lane"]) == (expected_key.repo, expected_key.pr_number, expected_key.head_sha, expected_key.lane), "verdict key mismatch")  # noqa: E701
@@ -342,7 +347,7 @@ class GateStateStore:
         with self._lock:
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
-                conn.execute("DELETE FROM audit_job_publications WHERE expires_at<=?", (ts,))
+                self._reap_uncertain_publications(conn, ts)
                 has_pub = conn.execute("SELECT 1 FROM audit_job_publications WHERE lease_token=? AND worker_id=?", (lease_token, wid)).fetchone() is not None
                 if from_publishing and not has_pub: return {"ok": False, "status": "rejected", "reason": "lease_invalid_or_expired"}  # noqa: E701
                 if not from_publishing and has_pub: return {"ok": False, "status": "rejected", "reason": "lease_in_progress"}  # noqa: E701
