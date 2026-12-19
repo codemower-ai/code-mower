@@ -198,6 +198,8 @@ __LOCAL_AUDIT_TOKEN_ENV_ASSIGNMENTS__
           CODEX_AUDIT_MAX_BUDGET_USD: {% raw %}${{ matrix.lane.audit_budget_usd }}{% endraw %}
           CODEX_AUDIT_MAX_DIFF_BYTES: {% raw %}${{ matrix.lane.audit_max_diff_bytes }}{% endraw %}
           CODEX_AUDIT_MAX_DIFF_HARD_LIMIT_BYTES: {% raw %}${{ matrix.lane.audit_max_diff_hard_limit_bytes }}{% endraw %}
+          ANTIGRAVITY_AUDIT_MAX_DIFF_BYTES: {% raw %}${{ matrix.lane.audit_max_diff_bytes }}{% endraw %}
+          ANTIGRAVITY_AUDIT_MAX_DIFF_HARD_LIMIT_BYTES: {% raw %}${{ matrix.lane.audit_max_diff_hard_limit_bytes }}{% endraw %}
         run: |
           set -euo pipefail
           export PATH="${CODE_MOWER_LOCAL_AUDIT_PATH}:${PATH}"
@@ -205,9 +207,9 @@ __LOCAL_AUDIT_TOKEN_ENV_ASSIGNMENTS__
             export CODE_MOWER_DELTA_CONTEXT="${CODE_MOWER_DELTA_CONTEXT_VAR}"
           fi
 
-          # Only Claude/Codex use authenticated default-branch publication.
+          # Only attested local-CLI lanes use default-branch publication.
           case "${CODE_MOWER_LOCAL_AUDIT_LANE}:${GITHUB_EVENT_NAME}" in
-            codex:repository_dispatch|claude:repository_dispatch|devin_cli:pull_request_target) ;;
+            codex:repository_dispatch|claude:repository_dispatch|antigravity_cli:repository_dispatch|devin_cli:pull_request_target) ;;
             *) echo "audited=false" >> "${GITHUB_OUTPUT}"; exit 0 ;;
           esac
 
@@ -237,6 +239,10 @@ __LOCAL_AUDIT_TOKEN_ENV_ASSIGNMENTS__
             codex|claude) token="${GITHUB_TOKEN:-}"
                          unset DISPATCH_TOKEN "${CODE_MOWER_LOCAL_AUDIT_TOKEN_ENV}"
                          rm -f "${CODE_MOWER_AUDIT_STAGE_PATH}" ;;
+            antigravity_cli) token="${GITHUB_TOKEN:-}"
+                         unset DISPATCH_TOKEN "${CODE_MOWER_LOCAL_AUDIT_TOKEN_ENV}"
+                         rm -f "${CODE_MOWER_AUDIT_STAGE_PATH}"
+                         export BROWSER="${BROWSER:-false}" ;;
             *) token="${!CODE_MOWER_LOCAL_AUDIT_TOKEN_ENV:-}"
                token="${token:-${GITHUB_TOKEN:-}}" ;;
           esac
@@ -269,7 +275,7 @@ __LOCAL_AUDIT_TOKEN_ENV_ASSIGNMENTS__
         id: prepare_seal
         if: >-
           steps.run_audit.outputs.audited == 'true' &&
-          (matrix.lane.lane == 'codex' || matrix.lane.lane == 'claude')
+          (matrix.lane.lane == 'codex' || matrix.lane.lane == 'claude' || matrix.lane.lane == 'antigravity_cli')
         env:
           GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}
         run: python3 "${SUPPORT_PATH}/tools/audit_publication.py" prepare-seal
