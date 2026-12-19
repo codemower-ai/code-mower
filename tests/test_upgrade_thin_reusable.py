@@ -255,3 +255,26 @@ class ThinReusableUpgradeTests(unittest.TestCase):
             with mock.patch.object(upgrade.os, "walk", side_effect=lambda *a, onerror=None, **kw: (onerror(PermissionError("denied")) if onerror else None, iter(()))[1]):
                 _, scan_ok = upgrade._collect_retained_tool_references(repo, {}, managed_tool_paths=set())
             self.assertFalse(scan_ok)
+
+    @mock.patch.object(upgrade, "_verify_thin_reusable_ref", return_value=None)
+    def test_thin_reusable_sync_builder_identity_reconciles_or_fails_closed(self, _mock_v: mock.MagicMock) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_cloud = config.load_config(EXAMPLE_CONFIG)
+            for lid in ("codex", "claude_audit"):
+                legacy_cloud["lanes"][lid]["driver"] = "hosted_bridge"
+                legacy_cloud["lanes"][lid].pop("review_hygiene", None)
+            for sec, k in (("labels", "builder:antigravity"), ("branch_prefixes", "antigravity/"), ("trailers", "CODE_MOWER_BUILDER:antigravity")):
+                legacy_cloud["builder_identity"][sec].pop(k, None)
+            cloud = _init_repo(Path(tmp), "cloud_ag", cfg_override=legacy_cloud)
+            [(cloud / ".github/workflows" / x).unlink(missing_ok=True) for x in ("claude-audit-labeler.yml", "codex-audit-labeler.yml", "claude-clear-stale.yml", "codex-clear-stale.yml")]
+            rep, rc = upgrade.run_upgrade(repo=cloud, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", apply=True, sync_builder_identity=True, no_actionlint=True, check_bot_authors=False)
+            self.assertEqual(rc, 0)
+            self.assertIn("code-mower.yml", rep["files_written"])
+            self.assertNotIn("code-mower.yml", rep["preserved_customizations"])
+            self.assertIn("builder:antigravity: antigravity", (cloud / "code-mower.yml").read_text(encoding="utf-8"))
+            legacy_local = config.load_config(EXAMPLE_CONFIG)
+            for sec, k in (("labels", "builder:antigravity"), ("branch_prefixes", "antigravity/"), ("trailers", "CODE_MOWER_BUILDER:antigravity")):
+                legacy_local["builder_identity"][sec].pop(k, None)
+            local = _init_repo(Path(tmp), "local_ag", cfg_override=legacy_local)
+            with self.assertRaisesRegex(upgrade.UpgradeError, "embed builder identity"):
+                upgrade.run_upgrade(repo=local, profile="recommended", to_thin_reusable=True, reusable_ref="v1.14.0", sync_builder_identity=True, no_actionlint=True, check_bot_authors=False)

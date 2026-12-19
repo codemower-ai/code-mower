@@ -6806,10 +6806,6 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
         else:
             added, removed = _count_diff_lines(existing, rendered)
             counts["updated"] += 1; counts["written"] += 1; writes.append((rel_path, rendered, eff_mode, hashlib.sha256(raw_bytes).hexdigest())); files_written.append(rel_path); planned_files.append({"path": rel_path, "status": "update", "added_lines": added, "removed_lines": removed})  # noqa: E702
-    if cfg_sync is not None:
-        cfg_rp, cfg_old, cfg_new, cfg_mode, cfg_sha = cfg_sync
-        cfg_add, cfg_rem = _count_diff_lines(cfg_old, cfg_new)
-        counts["updated"] += 1; counts["written"] += 1; writes.append((cfg_rp, cfg_new, cfg_mode, cfg_sha)); files_written.append(cfg_rp); planned_files.append({"path": cfg_rp, "status": "update", "added_lines": cfg_add, "removed_lines": cfg_rem})  # noqa: E702
     superseded_stems, pr_ops_ev_map = _superseded_workflow_stems_for_config(loaded_cfg, profile_id=profile_id, has_local_cli_lanes=has_local_cli), (_parse_workflow_meta(rendered_pr_ops)[0] or {})
     hygiene_wfs = set() if profile_id == thin_prof_id else {str(hyg.get("workflow") or "").strip().lstrip("./") for lid in prof_lanes if isinstance(ln := lanes_map.get(lid), Mapping) and ln.get("merge_authority") and isinstance(hyg := ln.get("review_hygiene"), Mapping) and hyg.get("workflow")}
     retained_workflows, wf_candidates, workflows_before, wf_scan_ok = {THIN_REUSABLE_GATE_PATH: rendered_gate, THIN_REUSABLE_PR_OPS_PATH: rendered_pr_ops}, {}, 0, True
@@ -6881,6 +6877,14 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
             elif not can_prune_tools: _retain(rel_tool, "retained fail-closed because workflow/tool dependency scan was incomplete")  # noqa: E701
             elif _is_verified_code_mower_tool_mirror(rel_tool, tool_text, pkg_root=pkg_root, source_root=source_root, init_mod=init_mod): _remove(rel_tool, "obsolete Code Mower tools/*.py mirror unused by retained workflows", tool_bytes, len(tool_text.splitlines()))  # noqa: E701
             else: _retain(rel_tool, "locally modified or non-Code-Mower file; refused to delete", warn=True)  # noqa: E701
+    if cfg_sync is not None:
+        mac_p = repo_root / "tools" / "lanes" / "run_mac_lane.sh"
+        has_embedded = (not wf_scan_ok) or tools_dir.is_symlink() or (repo_root / "tools" / "lanes").is_symlink() or mac_p.exists() or mac_p.is_symlink() or any(any(tok in wf_t for tok in ("CODE_MOWER_AUTHOR_EXCLUSION_JSON", "CODE_MOWER_AGENT_PR_RULES_JSON")) for wf_t in retained_workflows.values())
+        if has_embedded:
+            raise UpgradeError("--sync-builder-identity cannot update code-mower.yml while retained workflows or tools/lanes/run_mac_lane.sh embed builder identity rules; reconcile them first", config_valid=True)
+        cfg_rp, cfg_old, cfg_new, cfg_mode, cfg_sha = cfg_sync
+        cfg_add, cfg_rem = _count_diff_lines(cfg_old, cfg_new)
+        counts["updated"] += 1; counts["written"] += 1; writes.append((cfg_rp, cfg_new, cfg_mode, cfg_sha)); files_written.append(cfg_rp); planned_files.append({"path": cfg_rp, "status": "update", "added_lines": cfg_add, "removed_lines": cfg_rem})  # noqa: E702
     wf_after = workflows_before - sum(1 for p, *_ in removals if _is_github_workflow_path(p)) + sum(1 for item in planned_files if item["status"] == "create" and _is_github_workflow_path(item["path"]))
     net_reduction = workflows_before - wf_after
     counts.update({"workflows_before": workflows_before, "workflows_after": wf_after, "net_workflow_reduction": net_reduction})
@@ -6912,7 +6916,7 @@ def _run_thin_reusable_upgrade(*, repo_root: Path, mode: str, config: str | None
         except (UpgradeError, OSError) as exc: raise (UpgradeError(f"{exc} (partial apply; already mutated: {', '.join(applied_paths)})", config_valid=True, actionlint=lint_status) if applied_paths else (exc if isinstance(exc, UpgradeError) else UpgradeError(str(exc), config_valid=True, actionlint=lint_status))) from exc  # noqa: E701
     check_bot_authors and warnings.extend(_check_upgrade_bot_authors(repo_root, loaded_cfg))
     has_changes = bool(files_written or files_removed)
-    return {"schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "to_thin_reusable": True, "status": "drift" if (mode == "check" and has_changes) else "ok", "repo_root": str(repo_root), "profile": profile_id, "pin_ref": pinned_ref, "reusable_ref": pinned_ref, "has_local_cli_lanes": has_local_cli, "builders": [], "preserved_customizations": sorted({portable_config_path, *(r for r in THIN_REUSABLE_LOCAL_AUDIT_WORKFLOWS if r in files_retained)}), "preserved_overrides": [], "obsolete_managed_workflows": [], "files_written": files_written, "files_removed": files_removed, "files_retained": files_retained, "removed_dirs": removed_dirs, "net_workflow_reduction": net_reduction, "warnings": warnings, "summary": counts, "files": planned_files, "validation": {"config_valid": True, "actionlint": lint_status}}, (EXIT_DRIFT if (mode == "check" and has_changes) else EXIT_OK)
+    return {"schema": UPGRADE_REPORT_SCHEMA, "mode": mode, "to_thin_reusable": True, "status": "drift" if (mode == "check" and has_changes) else "ok", "repo_root": str(repo_root), "profile": profile_id, "pin_ref": pinned_ref, "reusable_ref": pinned_ref, "has_local_cli_lanes": has_local_cli, "builders": [], "preserved_customizations": sorted({*([] if cfg_sync is not None else [portable_config_path]), *(r for r in THIN_REUSABLE_LOCAL_AUDIT_WORKFLOWS if r in files_retained)}), "preserved_overrides": [], "obsolete_managed_workflows": [], "files_written": files_written, "files_removed": files_removed, "files_retained": files_retained, "removed_dirs": removed_dirs, "net_workflow_reduction": net_reduction, "warnings": warnings, "summary": counts, "files": planned_files, "validation": {"config_valid": True, "actionlint": lint_status}}, (EXIT_DRIFT if (mode == "check" and has_changes) else EXIT_OK)
 
 
 def _plan_retired_tool_pruning(repo_root: Path, *, managed_workflows: Sequence[tuple[str, str]], pending_writes: Mapping[str, str], pkg_root: Path, source_root: Path, init_mod: Any) -> tuple[list[tuple[str, str]], list[dict[str, Any]], list[str]]:

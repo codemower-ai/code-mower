@@ -188,7 +188,9 @@ def _fetch_file_with_sha(gh_api: GhApiFn, repo: str, path: str, *, timeout: floa
     q = f"?ref={url_parse.quote(ref, safe='')}" if ref else ""
     payload, status, err = gh_api(f"repos/{repo}/contents/{url_parse.quote(path, safe='/')}{q}", timeout=timeout)
     if err is not None or isinstance(payload, str): return (payload[:MAX_FILE_BYTES], None, 200, None) if err is None else (None, None, status, err)  # noqa: E701
-    if not isinstance(payload, Mapping) or not isinstance(raw := payload.get("content"), str): return None, None, status, "missing or invalid file content"  # noqa: E701
+    if not isinstance(payload, Mapping): return None, None, status, "missing or invalid file content"  # noqa: E701
+    if (ftype := payload.get("type")) is not None and ftype != "file": return None, None, status, f"non-regular file type: {ftype}"  # noqa: E701
+    if not isinstance(raw := payload.get("content"), str): return None, None, status, "missing or invalid file content"  # noqa: E701
     blob_sha = raw_sha.lower() if isinstance(raw_sha := payload.get("sha"), str) and _SHA40_RE.fullmatch(raw_sha) else None
     if payload.get("encoding") != "base64": return raw[:MAX_FILE_BYTES], blob_sha, 200, None  # noqa: E701
     with suppress(ValueError, UnicodeEncodeError):
@@ -949,7 +951,10 @@ def _plan_thin_workflow_upgrade(path: str, text: str, target_ref: str) -> dict[s
         return val if isinstance(val, (bool, int, float, str)) else None
     secrets_inherit = isinstance(sec_node, yaml.ScalarNode) and sec_node.value.strip().lower() == "inherit"
     req_secrets = {k.value: (v.value.strip() if isinstance(v, yaml.ScalarNode) else "") for k, v in sec_node.value if isinstance(k, yaml.ScalarNode)} if isinstance(sec_node, yaml.MappingNode) else {}
-    if updated == text: return {"path": path, "state": "up_to_date", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel}  # noqa: E701
+    cfg_in_node, dup_cfg_in = _mapping_unique_value(with_node, "config_path")
+    if dup_cfg_in: return {"path": path, "state": "unsupported", "reason": f"duplicate config_path in job {job_name}"}  # noqa: E701
+    cfg_path_val = (cfg_in_node.value.strip() if isinstance(cfg_in_node, yaml.ScalarNode) else ("<non-scalar>" if cfg_in_node is not None else None))
+    if updated == text: return {"path": path, "state": "up_to_date", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel, "config_path": cfg_path_val}  # noqa: E701
     try:
         vjob, _ = _mapping_unique_value(_mapping_unique_value(yaml.compose(updated, Loader=yaml.BaseLoader), "jobs")[0], job_name)
         vuses, vwith = _mapping_unique_value(vjob, "uses")[0], _mapping_unique_value(vjob, "with")[0]
@@ -957,7 +962,7 @@ def _plan_thin_workflow_upgrade(path: str, text: str, target_ref: str) -> dict[s
         ok = isinstance(vuses, yaml.ScalarNode) and vuses.value == f"{u_path}@{target_ref}" and isinstance(vrr, yaml.ScalarNode) and vrr.value == target_ref
         req_inputs = {k.value: _typed_scalar(v) for k, v in vwith.value if isinstance(k, yaml.ScalarNode)} if (ok and isinstance(vwith, yaml.MappingNode)) else {}
     except (yaml.YAMLError, ValueError, TypeError, RecursionError): ok, req_inputs = False, {}  # noqa: E701
-    return {"path": path, "state": "needs_upgrade", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel, "req_inputs": req_inputs, "req_secrets": req_secrets, "secrets_inherit": secrets_inherit, "updated_text": updated} if ok else {"path": path, "state": "unsupported", "reason": "post-rewrite YAML verification failed"}
+    return {"path": path, "state": "needs_upgrade", "current_ref": cur_ref, "target_ref": target_ref, "reusable_path": wf_rel, "config_path": cfg_path_val, "req_inputs": req_inputs, "req_secrets": req_secrets, "secrets_inherit": secrets_inherit, "updated_text": updated} if ok else {"path": path, "state": "unsupported", "reason": "post-rewrite YAML verification failed"}
 def _rewrite_pin_version_comment(comment: str, cur_ref: str, target_ref: str) -> str:
     if (m := re.match(r"^([ \t]*#[ \t]*)(\S+)(.*)", comment)) and (cmt_ver := _norm_ver(m.group(2))) is not None:
         tgt_ver = _norm_ver(target_ref)
@@ -1035,6 +1040,8 @@ def _repo_has_embedded_identity_files(gh_api: GhApiFn, repo: str, base_sha: str,
     wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows?ref={url_parse.quote(base_sha, safe='')}", timeout=timeout)
     if wf_err is not None or not isinstance(wf_entries, list):
         return wf_st != 404
+    if any(isinstance(e, Mapping) and e.get("type") != "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml")) for e in wf_entries):
+        return True
     all_wfs = [str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))]
     if len(all_wfs) > MAX_WORKFLOW_FILES:
         return True
@@ -1120,7 +1127,7 @@ def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[st
         ref_obj, _, ref_err = eff_gh(f"repos/{repo}/git/ref/heads/{url_parse.quote(default_branch, safe='/')}", timeout=timeout)
         base_sha = str((ref_obj.get("object") or {}).get("sha") or "") if (ref_err is None and isinstance(ref_obj, Mapping) and isinstance(ref_obj.get("object"), Mapping)) else ""
         if ref_err is not None or not _SHA40_RE.fullmatch(base_sha): planned.append(({"repo": repo, "status": "error", "files": [], "applied": False, "error": f"cannot resolve {default_branch} head SHA: {ref_err or 'invalid ref'}"}, "", [])); continue  # noqa: E701, E702
-        file_rows, updates, repo_contracts, repo_err, repo_pin_upgrade = [], [], [], None, False
+        file_rows, updates, repo_contracts, repo_err, repo_pin_upgrade, thin_cfg_paths = [], [], [], None, False, []
         for wf_path in FLEET_UPGRADE_WORKFLOWS:
             text, _, st_code, err = _fetch_file_with_sha(eff_gh, repo, wf_path, timeout=timeout, ref=base_sha)
             if err is not None:
@@ -1129,6 +1136,7 @@ def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[st
             plan = _plan_thin_workflow_upgrade(wf_path, text or "", resolved_ref)
             if plan["state"] == "unsupported": repo_err = f"{wf_path}: {plan.get('reason', 'unsupported thin-caller pattern')}"; break  # noqa: E701, E702
             if plan["state"] == "non_thin": file_rows.append({"path": wf_path, "state": "non_thin"}); continue  # noqa: E701, E702
+            if plan.get("config_path") is not None: thin_cfg_paths.append(plan["config_path"])  # noqa: E701
             file_rows.append({"path": wf_path, "state": plan["state"], "current_ref": plan["current_ref"], "target_ref": plan["target_ref"]})
             if plan["state"] == "needs_upgrade":
                 repo_contracts.append((repo, wf_path, plan["reusable_path"], plan["req_inputs"], plan["req_secrets"], plan["secrets_inherit"]))
@@ -1147,19 +1155,22 @@ def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[st
                     if pin_plan["state"] == "needs_upgrade":
                         updates.append((STANDALONE_PIN_PATH, pin_plan["updated_text"]))
                         repo_pin_upgrade = True
-        if repo_err is None and thin_wf_paths and not has_non_thin_wf:
-            cfg_text, _, cfg_st, cfg_err = _fetch_file_with_sha(eff_gh, repo, "code-mower.yml", timeout=timeout, ref=base_sha)
-            if cfg_err is not None:
-                if cfg_st != 404: repo_err = f"code-mower.yml: {cfg_err}"  # noqa: E701
-            else:
-                synced_cfg, cfg_changed = upgrade.sync_antigravity_builder_identity(cfg_text or "")
-                if cfg_changed and not _repo_has_embedded_identity_files(eff_gh, repo, base_sha, timeout=timeout):
-                    cfg_valid = False
-                    with suppress(cm_config.ConfigError, ValueError, TypeError):
-                        cfg_valid = not cm_config.validate_config(cm_config.load_config_text(cfg_text or "")) and not cm_config.validate_config(cm_config.load_config_text(synced_cfg))
-                    if cfg_valid:
-                        file_rows.append({"path": "code-mower.yml", "state": "needs_upgrade", "reason": "sync_builder_antigravity"})
-                        updates.append(("code-mower.yml", synced_cfg))
+        uses_default_cfg = all(p in {"code-mower.yml", "./code-mower.yml"} for p in thin_cfg_paths)
+        if repo_err is None and thin_wf_paths and not has_non_thin_wf and uses_default_cfg:
+            _, _, pol_st, pol_err = _fetch_file_with_sha(eff_gh, repo, ".code-mower/policy.yml", timeout=timeout, ref=base_sha)
+            if pol_err is not None and pol_st == 404:
+                cfg_text, _, cfg_st, cfg_err = _fetch_file_with_sha(eff_gh, repo, "code-mower.yml", timeout=timeout, ref=base_sha)
+                if cfg_err is not None:
+                    if cfg_st != 404: repo_err = f"code-mower.yml: {cfg_err}"  # noqa: E701
+                else:
+                    synced_cfg, cfg_changed = upgrade.sync_antigravity_builder_identity(cfg_text or "")
+                    if cfg_changed and not _repo_has_embedded_identity_files(eff_gh, repo, base_sha, timeout=timeout):
+                        cfg_valid = False
+                        with suppress(cm_config.ConfigError, ValueError, TypeError):
+                            cfg_valid = not cm_config.validate_config(cm_config.load_config_text(cfg_text or "")) and not cm_config.validate_config(cm_config.load_config_text(synced_cfg))
+                        if cfg_valid:
+                            file_rows.append({"path": "code-mower.yml", "state": "needs_upgrade", "reason": "sync_builder_antigravity"})
+                            updates.append(("code-mower.yml", synced_cfg))
         if repo_err is not None: planned.append(({"repo": repo, "status": "error", "files": file_rows, "applied": False, "error": repo_err}, base_sha, [])); continue  # noqa: E701, E702
         thin_states = {f["state"] for f in file_rows if f["state"] in {"up_to_date", "needs_upgrade"}}
         status = "needs_upgrade" if "needs_upgrade" in thin_states else ("up_to_date" if "up_to_date" in thin_states else "non_thin_or_missing")
