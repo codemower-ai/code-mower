@@ -110,7 +110,7 @@ def _validate_verdict(reconciler: Reconciler, fields: Mapping[str, Any], trusted
     if not isinstance(fields.get("repo"), str): raise ValueError("invalid repository")  # noqa: E701
     return audit_dispatch.validate_cloud_audit_publication_payload(fields, trusted_lanes=trusted_lanes, expected_repo=reconciler.client.allowlist.assert_allowed(fields["repo"]), ledger=ledger)
 def _release(store: GateStateStore, token: str, wid: str, err_code: str | None = None) -> bool:
-    try: store.release_publication_reservation(token, wid, fail_error_code=err_code); return True  # noqa: E701,E702
+    try: store.release_publication_reservation(token, wid, abort_error_code=err_code); return True  # noqa: E701,E702
     except _STORE_ERRORS: return False  # noqa: E701
 def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconciler: Reconciler, audit_verdict_secret: str, worker_token: str, state_store: GateStateStore | None, trusted_lanes: Sequence[str], audit_dispatch_ledger: IdempotentAuditDispatchLedger | None, on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None) -> tuple[int, dict[str, Any]]:
     sig_audit, sig_worker = verify_hmac_headers(sig_headers, raw_body, audit_verdict_secret), state_store is not None and verify_hmac_headers(sig_headers, raw_body, worker_token)
@@ -133,11 +133,14 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
             if not (rsv := state_store.reserve_lease_for_completion(lease_token, worker_id, expected_key=ekey))["ok"]: return _lease_409(rsv)  # noqa: E701
         except (GateStateStoreValidationError, ValueError, TypeError, RepositoryNotAllowedError, RecursionError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
+        published = False
         try:
             (on_audit_verdict or make_verdict_callback(reconciler))(verdict)
-        except _ShadowModeBlockedError: return (409, {"ok": False, "status": "failed", "reason": "shadow_mode_blocked"}) if _release(state_store, lease_token, worker_id, "shadow_mode_blocked") else _STORE_503  # noqa: E701
-        except ValueError: _release(state_store, lease_token, worker_id); return 400, {"error": "invalid_audit_verdict"}  # noqa: E701,E702
-        except Exception: _release(state_store, lease_token, worker_id); return 503, {"error": "audit_verdict_handler_failed", "retryable": True}  # noqa: E701,E702
+            published = True
+        except _ShadowModeBlockedError: return (409, {"ok": False, "status": "superseded", "reason": "shadow_mode_blocked"}) if _release(state_store, lease_token, worker_id, "shadow_mode_blocked") else _STORE_503  # noqa: E701
+        except Exception as exc:
+            if not published: _release(state_store, lease_token, worker_id)  # noqa: E701
+            return (400, {"error": "invalid_audit_verdict"}) if isinstance(exc, ValueError) else (503, {"error": "audit_verdict_handler_failed", "retryable": True})
         try: res = state_store.complete_job(lease_token, worker_id, verdict=verdict.verdict, digest=verdict.digest, summary=verdict.summary, findings_count=verdict.findings_count or 0, expected_key=ekey, from_publishing=True)  # noqa: E701
         except (GateStateStoreValidationError, ValueError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701

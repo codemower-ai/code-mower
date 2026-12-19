@@ -24,6 +24,7 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
     "superseded_leases": frozenset({"token_hash", "worker_id", "superseded_at"}),
     "pr_lane_heads": frozenset({"repo", "pr_number", "lane", "head_sha", "observed_at"}),
 }
+_PUB_TABLE_SQL = "CREATE TABLE IF NOT EXISTS audit_job_publications (lease_token TEXT PRIMARY KEY, worker_id TEXT NOT NULL, reserved_at REAL NOT NULL, expires_at REAL NOT NULL)"
 _SCHEMA_STMTS = (
     "CREATE TABLE audit_jobs (dispatch_id TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('queued','leased','completed','superseded','failed')), lease_token TEXT, worker_id TEXT, leased_at REAL, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), infra_retries INTEGER NOT NULL DEFAULT 0 CHECK (infra_retries >= 0), verdict TEXT, digest TEXT, summary TEXT, findings_count INTEGER, error_code TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, lane))",
     "CREATE INDEX idx_audit_jobs_queue ON audit_jobs (status, lane, created_at)",
@@ -127,7 +128,7 @@ class GateStateStore:
     def __init__(self, db_path: str | Path = ":memory:", *, lease_ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS, max_infra_retries: int = DEFAULT_MAX_INFRA_RETRIES, clock: Callable[[], float] = time.time) -> None:
         self._lease_ttl_seconds, self._max_infra_retries = _req_float("lease_ttl_seconds", lease_ttl_seconds, positive=True), _req_int("max_infra_retries", max_infra_retries, minimum=0)
         _req(callable(clock), "clock must be callable")
-        self._clock, self._lock, self._publishing = clock, threading.RLock(), set()
+        self._clock, self._lock = clock, threading.RLock()
         self._job_available, self._is_memory = threading.Condition(self._lock), (raw := os.fspath(db_path)) == ":memory:"
         self._path: Path | None = None if self._is_memory else _prepare_file_path(raw)
         self._conn: sqlite3.Connection | None = sqlite3.connect(":memory:" if self._is_memory else str(self._path), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None, check_same_thread=False)
@@ -193,6 +194,7 @@ class GateStateStore:
                         raise GateStateStoreError(f"incomplete schema for table {table!r}")
             else:
                 raise GateStateStoreError(f"unsupported schema_version: {version}")
+            tx.execute(_PUB_TABLE_SQL)
     @staticmethod
     def _job_dict(row: sqlite3.Row, *, include_lease_token: bool = False) -> dict[str, Any]:
         return dict(row) if include_lease_token else {k: row[k] for k in row.keys() if k != "lease_token"}
@@ -200,6 +202,7 @@ class GateStateStore:
     def _supersede_others(conn: sqlite3.Connection, key: AuditDispatchKey, ts: float) -> None:
         if stale := conn.execute("SELECT lease_token, worker_id FROM audit_jobs WHERE repo=? AND pr_number=? AND lane=? AND head_sha!=? AND status='leased' AND lease_token IS NOT NULL AND worker_id IS NOT NULL", (key.repo, key.pr_number, key.lane, key.head_sha)).fetchall():
             conn.executemany("INSERT OR REPLACE INTO superseded_leases (token_hash, worker_id, superseded_at) VALUES (?, ?, ?)", [(_hash_token(r["lease_token"]), r["worker_id"], ts) for r in stale])
+            conn.executemany("DELETE FROM audit_job_publications WHERE lease_token=?", [(r["lease_token"],) for r in stale])
             conn.execute("DELETE FROM superseded_leases WHERE superseded_at < ?", (ts - _SUPERSEDED_TTL,))
         conn.execute("UPDATE audit_jobs SET status='superseded', lease_token=NULL, updated_at=? WHERE repo=? AND pr_number=? AND lane=? AND head_sha!=? AND status IN ('queued','leased')", (ts, key.repo, key.pr_number, key.lane, key.head_sha))
         conn.execute("INSERT INTO pr_lane_heads (repo, pr_number, lane, head_sha, observed_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(repo, pr_number, lane) DO UPDATE SET head_sha=excluded.head_sha, observed_at=MAX(pr_lane_heads.observed_at, excluded.observed_at)", (key.repo, key.pr_number, key.lane, key.head_sha, ts))
@@ -225,7 +228,7 @@ class GateStateStore:
                         return False, self._job_dict(conn.execute("SELECT * FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=?", kargs).fetchone())
                     can_requeue = (
                         (force_retry and ts >= max(float(existing["created_at"]), float(existing["updated_at"])))
-                        or (st == "superseded" and (cur_head is None or (cur_head["head_sha"] != key.head_sha and ts > head_ts and ts > float(existing["updated_at"]))))
+                        or (st == "superseded" and (existing["error_code"] == "shadow_mode_blocked" or cur_head is None or (cur_head["head_sha"] != key.head_sha and ts > head_ts and ts > float(existing["updated_at"]))))
                     )
                     if not can_requeue:
                         return False, self._job_dict(existing)
@@ -246,6 +249,7 @@ class GateStateStore:
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
                 expires_at = self._expiry(ts, ttl)
+                conn.execute("DELETE FROM audit_job_publications WHERE expires_at<=?", (ts,))
                 conn.execute("UPDATE audit_jobs SET status='failed', lease_token=NULL, error_code='lease_expired', updated_at=? WHERE status='leased' AND lease_expires_at<=? AND infra_retries>=?", (ts, ts, self._max_infra_retries))
                 reclaimed = conn.execute("UPDATE audit_jobs SET status='queued', lease_token=NULL, worker_id=NULL, leased_at=NULL, lease_expires_at=NULL, infra_retries=infra_retries+1, error_code='lease_expired', updated_at=? WHERE status='leased' AND lease_expires_at<=?", (ts, ts)).rowcount
                 repo_clause = f" AND repo IN ({','.join('?' for _ in norm_repos)})" if norm_repos else ""
@@ -304,23 +308,23 @@ class GateStateStore:
         wid = _req_str("worker_id", worker_id)
         if not lease_token: return {"ok": False, "status": "rejected", "reason": "lease_invalid_or_expired"}  # noqa: E701
         with self._lock, self._write_tx() as conn:
-            if lease_token in self._publishing: return {"ok": False, "status": "rejected", "reason": "lease_in_progress"}  # noqa: E701
             ts = self._now_ts(now)
+            conn.execute("DELETE FROM audit_job_publications WHERE expires_at<=?", (ts,))
             row, state = self._lookup_lease(conn, lease_token, wid, ts)
             if state != "active" or row is None: return {"ok": False, "status": "superseded" if state == "superseded" else "rejected", "reason": state}  # noqa: E701
             if expected_key is not None: _req((row["repo"], int(row["pr_number"]), row["head_sha"], row["lane"]) == (expected_key.repo, expected_key.pr_number, expected_key.head_sha, expected_key.lane), "verdict key mismatch")  # noqa: E701
             new_expiry = self._expiry(ts, self._lease_ttl_seconds)
+            try: conn.execute("INSERT INTO audit_job_publications (lease_token, worker_id, reserved_at, expires_at) VALUES (?, ?, ?, ?)", (lease_token, wid, ts, new_expiry))  # noqa: E701
+            except sqlite3.IntegrityError: return {"ok": False, "status": "rejected", "reason": "lease_in_progress"}  # noqa: E701
             conn.execute("UPDATE audit_jobs SET lease_expires_at=?, updated_at=? WHERE dispatch_id=? AND status='leased'", (new_expiry, ts, row["dispatch_id"]))
-            self._publishing.add(lease_token)
             return {"ok": True, "status": "publishing", "lease_expires_at": new_expiry}
-    def release_publication_reservation(self, lease_token: str, worker_id: str, *, fail_error_code: str | None = None, now: float | None = None) -> bool:
-        _req(isinstance(lease_token, str) and (fail_error_code is None or (isinstance(fail_error_code, str) and _ERROR_CODE_RE.fullmatch(fail_error_code) is not None)), "invalid release arguments")
+    def release_publication_reservation(self, lease_token: str, worker_id: str, *, abort_error_code: str | None = None, now: float | None = None) -> bool:
+        _req(isinstance(lease_token, str) and (abort_error_code is None or (isinstance(abort_error_code, str) and _ERROR_CODE_RE.fullmatch(abort_error_code) is not None)), "invalid release arguments")
         wid = _req_str("worker_id", worker_id)
-        with self._lock:
-            self._publishing.discard(lease_token)
-            if fail_error_code is None: return True  # noqa: E701
-            with self._write_tx() as conn:
-                return conn.execute("UPDATE audit_jobs SET status='failed', lease_token=NULL, error_code=?, updated_at=? WHERE lease_token=? AND worker_id=? AND status='leased'", (fail_error_code, self._now_ts(now), lease_token, wid)).rowcount > 0
+        with self._lock, self._write_tx() as conn:
+            deleted = conn.execute("DELETE FROM audit_job_publications WHERE lease_token=? AND worker_id=?", (lease_token, wid)).rowcount > 0
+            if abort_error_code is None: return deleted  # noqa: E701
+            return conn.execute("UPDATE audit_jobs SET status='superseded', lease_token=NULL, error_code=?, updated_at=? WHERE lease_token=? AND worker_id=? AND status='leased'", (abort_error_code, self._now_ts(now), lease_token, wid)).rowcount > 0
     def complete_job(self, lease_token: str, worker_id: str, *, verdict: str | None = None, digest: str | None = None, summary: str | None = None, findings_count: int = 0, infra_error: bool = False, error_code: str | None = None, expected_key: AuditDispatchKey | None = None, from_publishing: bool = False, now: float | None = None) -> dict[str, Any]:
         _req(isinstance(lease_token, str) and type(infra_error) is bool and type(from_publishing) is bool, "invalid complete_job arguments")
         _req(expected_key is None or isinstance(expected_key, AuditDispatchKey), "expected_key must be an AuditDispatchKey")
@@ -336,11 +340,12 @@ class GateStateStore:
             return {"ok": False, "status": "rejected", "reason": "lease_invalid_or_expired"}
         requeued = False
         with self._lock:
-            if from_publishing and lease_token not in self._publishing: return {"ok": False, "status": "rejected", "reason": "lease_invalid_or_expired"}  # noqa: E701
-            if not from_publishing and lease_token in self._publishing: return {"ok": False, "status": "rejected", "reason": "lease_in_progress"}  # noqa: E701
-            if from_publishing: self._publishing.discard(lease_token)  # noqa: E701
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
+                conn.execute("DELETE FROM audit_job_publications WHERE expires_at<=?", (ts,))
+                has_pub = conn.execute("SELECT 1 FROM audit_job_publications WHERE lease_token=? AND worker_id=?", (lease_token, wid)).fetchone() is not None
+                if from_publishing and not has_pub: return {"ok": False, "status": "rejected", "reason": "lease_invalid_or_expired"}  # noqa: E701
+                if not from_publishing and has_pub: return {"ok": False, "status": "rejected", "reason": "lease_in_progress"}  # noqa: E701
                 row, state = self._lookup_lease(conn, lease_token, wid, ts)
                 if state == "superseded" or row is None:
                     return {"ok": False, "status": "superseded" if state == "superseded" else "rejected", "reason": state}
@@ -362,6 +367,7 @@ class GateStateStore:
                         raise GateStateStoreValidationError(str(exc)) from None
                     conn.execute("UPDATE audit_jobs SET status='completed', lease_token=NULL, verdict=?, digest=?, summary=?, findings_count=?, error_code=NULL, updated_at=? WHERE dispatch_id=? AND status='leased'", (payload.verdict, payload.digest, payload.summary, payload.findings_count, ts, did))
                     result = {"ok": True, "status": "completed"}
+                if from_publishing: conn.execute("DELETE FROM audit_job_publications WHERE lease_token=?", (lease_token,))  # noqa: E701
                 result["job"] = self._job_dict(conn.execute("SELECT * FROM audit_jobs WHERE dispatch_id=?", (did,)).fetchone())
             if requeued:
                 self._job_available.notify_all()

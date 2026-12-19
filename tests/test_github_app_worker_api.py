@@ -85,8 +85,13 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             st_sh, pl_sh = self._req(port, "POST", "/audit-verdicts", base_v | {"lease_token": job3["lease_token"], "worker_id": "w2", "pr_number": 12, "lane": "claude"})
             shadow_skip = rec.audit_dispatcher.dispatch(worker_api.ReconciliationTask.create(repo=REPO, pr_number=13, head_sha=SHA_A, source="poll", lane="codex")).accepted
             rec._repo_modes[REPO] = "active"
+            re_active = rec.audit_dispatcher.dispatch(worker_api.ReconciliationTask.create(repo=REPO, pr_number=12, head_sha=SHA_A, source="poll", lane="claude")).mode
             forced = rec.audit_dispatcher.dispatch(worker_api.ReconciliationTask.create(repo=REPO, pr_number=11, head_sha=SHA_A, source="poll", lane="codex"), force_retry=True).mode
-            self.assertEqual((dup_status, st_ok, pl_ok["status"], len(checks), st_sh, pl_sh["reason"], shadow_skip, forced), ([409], 202, "completed", 1, 409, "shadow_mode_blocked", False, "queued"))
+            job4 = self._req(port, "POST", "/worker/claim", {"worker_id": "w2", "version": "2.2.0", "lanes": ["claude"]})[1]["job"]
+            v4 = base_v | {"lease_token": job4["lease_token"], "worker_id": "w2", "pr_number": 12, "lane": "claude"}
+            with mock.patch.object(store, "complete_job", side_effect=worker_api.sqlite3.OperationalError("disk full")):
+                st_db_err = self._req(port, "POST", "/audit-verdicts", v4)[0]
+            self.assertEqual((dup_status, st_ok, pl_ok["status"], len(checks), st_sh, pl_sh["status"], pl_sh["reason"], shadow_skip, re_active, forced, st_db_err, self._req(port, "POST", "/audit-verdicts", v4)[0]), ([409], 202, "completed", 2, 409, "superseded", "shadow_mode_blocked", False, "queued", "queued", 503, 409))
     def test_status_readyz_policy_sync_and_cli_e2e(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -109,7 +114,10 @@ class WorkerApiIntegrationTests(unittest.TestCase):
                     rc = root_cli.main(["policy", "sync-cloud", "--repo", REPO, "--policy", str(pol_file), "--cloud-gate-url", f"http://127.0.0.1:{port}", "--apply", "--json"])
                 res = json.loads(out.getvalue())
                 self.assertEqual((rc, err.getvalue(), res["applied"], res["cloud_gate_response"]["ok"], rec.get_repo_policy(REPO).max_pr_lines, store.get_repo_policy(REPO)["policy"]["max_pr_lines"]), (0, "", True, True, 450, 450))
-            with GateStateStore(db_path) as reopened:
+            with GateStateStore(db_path) as reopened, GateStateStore(db_path) as peer_conn:
                 rec2, shadow_rec = _make_reconciler(), _make_reconciler(profile="shadow")
                 worker_api.wire_state_store(rec2, reopened, None); worker_api.wire_state_store(shadow_rec, reopened, None)  # noqa: E702
-                self.assertEqual((rec2.get_repo_policy(REPO).max_pr_lines, rec2.audit_dispatcher is not None, shadow_rec.audit_dispatcher), (450, True, None))
+                j = reopened.claim_job("w1", ["codex"])
+                r1 = reopened.reserve_lease_for_completion(j["lease_token"], "w1")
+                r2 = peer_conn.reserve_lease_for_completion(j["lease_token"], "w1")
+                self.assertEqual((rec2.get_repo_policy(REPO).max_pr_lines, rec2.audit_dispatcher is not None, shadow_rec.audit_dispatcher, r1["ok"], r2["ok"], r2["reason"]), (450, True, None, True, False, "lease_in_progress"))
