@@ -1202,8 +1202,8 @@ def main(argv: list[str] | None = None) -> int:
             base_sha = str((pr_base or {}).get("sha") or "").strip() if isinstance(pr_base, Mapping) else ""
             resolved_base_ref = resolved_base_ref or (f"origin/{base_branch}" if base_branch else gemini_cli_audit_pr.DEFAULT_BASE_REF)
             if publication_mode != "none":
-                from . import config as cm_config, policy_profiles as cm_policy_profiles
-                from .provider_runners import pr_worktree
+                from code_mower import config as cm_config, policy_profiles as cm_policy_profiles
+                from code_mower.provider_runners import pr_worktree
                 if not base_sha:
                     raise ValueError("GitHub pull request response did not include base.sha")
                 verified_base = pr_worktree.fetch_base_ref_sha(resolved_repo_path, resolved_base_ref, expected_base_sha=base_sha, expected_base_ref=base_branch or None)
@@ -1215,7 +1215,7 @@ def main(argv: list[str] | None = None) -> int:
                 raw_cfg, _ = cm_config.read_trusted_repo_config(resolved_repo_path, verified_base, run_git)
                 raw_rules = (raw_cfg.get("audit") or {}).get("path_profile_rules") if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("audit"), Mapping) else None
                 path_rules = cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else None
-                changed_paths = [p.strip() for p in pr_worktree.run_git_text(resolved_repo_path, ["diff", "--name-only", f"{verified_base}...HEAD"]).splitlines() if p.strip()]
+                changed_paths = [p for p in pr_worktree.run_git_text(resolved_repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
                 _, effective_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules, t_blockers, changed_paths)
         elif resolved_base_ref is None:
             resolved_base_ref = gemini_cli_audit_pr.DEFAULT_BASE_REF
