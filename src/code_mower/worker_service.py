@@ -164,7 +164,7 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
     if host is not None: return _run_remote(host, ["code-mower", "worker", "service", "status", "--json", *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--env-file": env_file, "--plist-path": plist_path}, expected_action="service.status")  # noqa: E701
     base_home = _home(home, env)
     target_plist, issues = _plist_path(plist_path, home=base_home), []
-    plist_exists, plist_ok, session_create, plist_lanes, plist_conc, plist_url, plist_env_arg, daemon_py, daemon_ver, prog = os.path.lexists(target_plist), False, False, None, None, None, None, None, None, []
+    plist_exists, plist_ok, session_create, plist_lanes, plist_conc, plist_url, safe_url, plist_env_arg, daemon_py, daemon_ver, prog = os.path.lexists(target_plist), False, False, None, None, None, None, None, None, None, []
     if plist_exists:
         _, pl, pl_err = runners._load_plist_checked(target_plist)
         if pl_err or pl is None: issues.append(pl_err or f"unreadable plist: {target_plist}")  # noqa: E701
@@ -193,7 +193,7 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
     else: issues.append(f"worker.env not found: {target_env}")  # noqa: E701
     if plist_exists and prog:
         eff_url = plist_url or parsed_env.get(worker.CONTROL_PLANE_URL_ENV_KEY) or parsed_env.get(CLOUD_GATE_URL_ENV_KEY)
-        try: worker._validate_control_plane_url(str(eff_url or ""), allow_insecure_localhost=("--allow-insecure-localhost" in prog))  # noqa: E701
+        try: safe_url = worker._validate_control_plane_url(str(eff_url or ""), allow_insecure_localhost=("--allow-insecure-localhost" in prog))  # noqa: E701
         except worker.WorkerError as exc: issues.append(f"LaunchAgent control-plane URL invalid: {exc}")  # noqa: E701
     launchctl_checked, loaded, running, pid = False, None, None, None
     if sys.platform == "darwin" and not no_launchctl:
@@ -204,7 +204,7 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
             running = bool(_RUN_STATE_RE.search(out) or pid is not None)
             if not running: issues.append(f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded but not running")  # noqa: E701
         else: running = False; issues.append(f"LaunchAgent {LAUNCHAGENT_LABEL} is not loaded in launchctl")  # noqa: E701, E702
-    return {"schema_version": SCHEMA_VERSION, "action": "service.status", "ok": True, "healthy": not issues, "host": "local", "label": LAUNCHAGENT_LABEL, "version": daemon_ver, "cli_version": __version__, "daemon_python": daemon_py, "plist_path": str(target_plist), "plist_exists": plist_exists, "plist_ok": plist_ok, "session_create": session_create, "lanes": plist_lanes, "concurrency": plist_conc, "control_plane_url": plist_url, "env_file": str(target_env), "env_exists": env_exists, "env_ok": env_ok, "token_present": token_present, "env_keys": env_keys, "launchctl_checked": launchctl_checked, "loaded": loaded, "running": running, "pid": pid, "issues": issues}
+    return {"schema_version": SCHEMA_VERSION, "action": "service.status", "ok": True, "healthy": not issues, "host": "local", "label": LAUNCHAGENT_LABEL, "version": daemon_ver, "cli_version": __version__, "daemon_python": daemon_py, "plist_path": str(target_plist), "plist_exists": plist_exists, "plist_ok": plist_ok, "session_create": session_create, "lanes": plist_lanes, "concurrency": plist_conc, "control_plane_url": safe_url, "env_file": str(target_env), "env_exists": env_exists, "env_ok": env_ok, "token_present": token_present, "env_keys": env_keys, "launchctl_checked": launchctl_checked, "loaded": loaded, "running": running, "pid": pid, "issues": issues}
 def run_worker_service_restart(*, plist_path: str | Path | None = None, host: str | None = None, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
     if host is not None: return _run_remote(host, ["code-mower", "worker", "service", "restart", "--json", *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--plist-path": plist_path}, expected_action="service.restart")  # noqa: E701
