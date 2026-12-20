@@ -166,4 +166,20 @@ class WorkerServiceTests(unittest.TestCase):
                 self.assertTrue(child_env["TMPDIR"] and child_env["TMPDIR"] == cwd and not Path(child_env["TMPDIR"]).is_relative_to(home))
                 for forbidden in (worker.WORKER_TOKEN_ENV_KEY, "GITHUB_TOKEN", "GH_TOKEN"):
                     self.assertNotIn(forbidden, child_env)
+
+    def test_default_init_apply_smoke_passes_and_remote_smoke_timeout_covers_three_lanes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            def fake_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if argv[0] == "claude": return subprocess.CompletedProcess(argv, 0, json.dumps({"result": "ok", "is_error": False}), "")  # noqa: E701
+                if argv[0] == "codex": return subprocess.CompletedProcess(argv, 0, "codex 0.25.0\n" if argv[1] == "--version" else "ok\n", "")  # noqa: E701
+                raise AssertionError(f"unexpected default-init smoke argv: {argv}")
+            applied = worker_service.run_worker_init(control_plane_url="https://cp.example.com", apply=True, skip_smoke=False, no_launchctl=True, run=fake_run, env={"PATH": "/usr/bin:/bin"}, home=home)
+            self.assertEqual((applied["ok"], applied["lanes"], applied["smoke"]["ok"], [c["provider"] for c in applied["smoke"]["checks"]]), (True, ["codex", "claude"], True, ["codex", "claude"]))
+            seen_timeouts: list[float] = []
+            def fake_ssh(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+                seen_timeouts.append(float(kw["timeout"]))  # type: ignore[arg-type]
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"action": "smoke", "ok": True, "checks": [{"provider": p, "ok": True, "status": "ok"} for p in ("codex", "claude", "antigravity")]}), "")
+            rem = worker_service.run_worker_smoke(host="worker.example.internal", timeout=60.0, run=fake_ssh)
+            self.assertTrue(rem["ok"] and seen_timeouts and seen_timeouts[0] >= worker_service.runners.SSH_TIMEOUT + len(worker.LANE_MODULES) * 60.0 + 30.0)
 if __name__ == "__main__": unittest.main()  # noqa: E701

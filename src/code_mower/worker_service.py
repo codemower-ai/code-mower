@@ -10,7 +10,7 @@ from typing import Any
 from . import __version__, runners, self_update, worker
 
 SCHEMA_VERSION, LAUNCHAGENT_LABEL, DEFAULT_PLIST_REL, DEFAULT_LOG_DIR_REL = "code_mower.worker_service.v1", "com.codemower.worker", Path("Library/LaunchAgents/com.codemower.worker.plist"), Path(".local/state/code-mower")
-DEFAULT_LANES, CLOUD_GATE_URL_ENV_KEY, DEFAULT_AGY_COMMAND = ("codex", "claude"), "CODE_MOWER_CLOUD_GATE_URL", "agy"
+DEFAULT_LANES, CLOUD_GATE_URL_ENV_KEY, DEFAULT_AGY_COMMAND = worker.DEFAULT_LANES, "CODE_MOWER_CLOUD_GATE_URL", "agy"
 SAFE_IMPORT_ENV_KEYS: frozenset[str] = frozenset().union(*worker._LANE_PROVIDER_ENV_KEYS.values()) | frozenset({"PATH", "GH_TOKEN"})
 _DEFAULT_LAUNCHD_PATH, _PID_RE, _RUN_STATE_RE, _NOT_LOADED_RE, _PY_NAME_RE = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", re.compile(r"\bpid\s*=\s*(\d+)\b"), re.compile(r"\bstate\s*=\s*running\b"), re.compile(r"(?:could not find|not found|no such process|not loaded)", re.IGNORECASE), re.compile(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", re.IGNORECASE)
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
@@ -288,7 +288,7 @@ def run_worker_smoke(*, lanes: str | Sequence[str] | None = None, env_file: str 
     except runners.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
     if host is not None:
         exp_lanes = _validate_lanes(lanes) if lanes is not None else None
-        payload = _run_remote(host, ["code-mower", "worker", "smoke", "--json", "--timeout", f"{valid_timeout:g}", *(["--lanes", ",".join(exp_lanes)] if exp_lanes is not None else [])], run=runner, extras={"--env-file": env_file}, timeout=max(90.0, runners.SSH_TIMEOUT + len(exp_lanes or DEFAULT_LANES) * valid_timeout + 30.0), expected_action="smoke")
+        payload = _run_remote(host, ["code-mower", "worker", "smoke", "--json", "--timeout", f"{valid_timeout:g}", *(["--lanes", ",".join(exp_lanes)] if exp_lanes is not None else [])], run=runner, extras={"--env-file": env_file}, timeout=max(90.0, runners.SSH_TIMEOUT + len(exp_lanes or worker.LANE_MODULES) * valid_timeout + 30.0), expected_action="smoke")
         if payload.get("ok") is False and isinstance(payload.get("error"), str): return payload  # noqa: E701
         chks = payload.get("checks")
         _req(isinstance(chks, list) and all(isinstance(c, Mapping) and isinstance(c.get("provider"), str) and isinstance(c.get("ok"), bool) and isinstance(c.get("status"), str) for c in chks), f"remote smoke response from {host} is malformed")
