@@ -734,5 +734,41 @@ class DoctorFleetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot verify target ref"):
             doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/pin-only"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
 
+    def test_worker_pool_readyz_online_version_drift_and_skip_when_absent(self) -> None:
+        env = FakeFleetEnv()
+        def _probe(readyz_extra: dict[str, object]):
+            def _fn(url: str, _t: float) -> tuple[int, str, None]:
+                body: dict[str, object] = {"schema": "code_mower.githubAppHealth.v1", "status": "ok"}
+                if url.endswith("/readyz"):
+                    body.update(readyz_extra)
+                return 200, json.dumps(body), None
+            return _fn
+
+        # Absent worker_pool skips gracefully.
+        cm_skip = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="2.2.0", cloud_gate_url="https://gate.example.com", gh_api=env.gh_api, http_probe=_probe({}), rules_check_fn=_OK_RULES, env={}))
+        self.assertEqual((cm_skip["fleet.worker_online"].status, cm_skip["fleet.worker_version"].status), (STATUS_SKIP, STATUS_SKIP))
+
+        # Online worker matching target version + mocked smoke passes.
+        cm_ok = _cmap(doctor_fleet.run_fleet_doctor(
+            fleet_repos=[], target_version="2.2.0", cloud_gate_url="https://gate.example.com", gh_api=env.gh_api,
+            http_probe=_probe({"worker_pool": {"online_workers": 1, "versions": ["2.2.0"]}}),
+            worker_smoke_fn=lambda _h, _t: {"ok": True, "status": "ok", "checks": [{"provider": "codex", "ok": True, "status": "ok"}, {"provider": "claude", "ok": True, "status": "ok"}]},
+            rules_check_fn=_OK_RULES, env={},
+        ))
+        self.assertEqual((cm_ok["fleet.worker_online"].status, cm_ok["fleet.worker_version"].status, cm_ok["fleet.worker_smoke"].status), (STATUS_PASS, STATUS_PASS, STATUS_PASS))
+
+        # 0 online workers and version drift fail; --skip-smoke skips smoke check.
+        cm_fail = _cmap(doctor_fleet.run_fleet_doctor(
+            fleet_repos=[], target_version="2.2.0", cloud_gate_url="https://gate.example.com", skip_smoke=True, gh_api=env.gh_api,
+            http_probe=_probe({"worker_pool": {"online_workers": 0, "versions": ["2.1.0"]}}),
+            rules_check_fn=_OK_RULES, env={},
+        ))
+        self.assertEqual((cm_fail["fleet.worker_online"].status, cm_fail["fleet.worker_version"].status, cm_fail["fleet.worker_smoke"].status), (STATUS_FAIL, STATUS_FAIL, STATUS_SKIP))
+        # Local worker service status without running=True runtime evidence must fail fleet.worker_online.
+        with tempfile.TemporaryDirectory() as tmp:
+            (cfg := Path(tmp) / "fleet.json").write_text(json.dumps({"worker_enabled": True}), encoding="utf-8")
+            cm_unv = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg, target_version="2.2.0", skip_smoke=True, gh_api=env.gh_api, worker_status_fn=lambda _h, _t: {"ok": True, "healthy": True, "running": None, "version": "2.2.0"}, rules_check_fn=_OK_RULES, env={}))
+            self.assertEqual((cm_unv["fleet.worker_online"].status, cm_unv["fleet.worker_version"].status), (STATUS_FAIL, STATUS_PASS))
+
 if __name__ == "__main__":
     unittest.main()

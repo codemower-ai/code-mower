@@ -2804,6 +2804,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/worker_service.py",
+      "target": "src/code_mower/worker_service.py"
+    },
+    {
+      "kind": "core",
       "source": "tools/workflow_actionlint.py",
       "target": "src/code_mower/workflow_actionlint.py"
     },

@@ -431,6 +431,7 @@ PACKAGE_FILES = (
     ("src/code_mower/onboarding_v2.py", "src/code_mower/onboarding_v2.py", "core"),
     ("src/code_mower/runners.py", "src/code_mower/runners.py", "core"),
     ("src/code_mower/worker.py", "src/code_mower/worker.py", "core"),
+    ("src/code_mower/worker_service.py", "src/code_mower/worker_service.py", "core"),
     ("src/code_mower/self_update.py", "src/code_mower/self_update.py", "core"),
     ("src/code_mower/upgrade.py", "src/code_mower/upgrade.py", "core"),
     (
