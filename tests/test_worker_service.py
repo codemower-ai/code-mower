@@ -12,14 +12,14 @@ class WorkerServiceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home, cfg_dir = Path(tmp), Path(tmp) / ".config/code-mower"
             cfg_dir.mkdir(parents=True, mode=0o700); (cfg_dir / "fleet.json").write_text(json.dumps({"cloud_gate_url": "https://gate.example.com"}), encoding="utf-8")  # noqa: E702
-            (import_env := home / "import.env").write_text("OPENAI_API_KEY=dummy-key\nUNSAFE_EXTRA=ignored\n", encoding="utf-8"); os.chmod(import_env, 0o600)  # noqa: E702
+            (import_env := home / "import.env").write_text("OPENAI_API_KEY=dummy-key\nCODE_MOWER_ANTIGRAVITY_MODEL=gemini-3.1-pro\nCODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME=1\nUNSAFE_EXTRA=ignored\n", encoding="utf-8"); os.chmod(import_env, 0o600)  # noqa: E702
             dry = worker_service.run_worker_init(import_env=import_env, apply=False, skip_smoke=True, no_launchctl=True, env={}, home=home)
-            self.assertTrue(dry["dry_run"] and dry["ok"] and dry["control_plane_url"] == "https://gate.example.com" and not (cfg_dir / "worker.env").exists() and not (home / worker_service.DEFAULT_PLIST_REL).exists())
+            self.assertTrue(dry["dry_run"] and dry["ok"] and dry["lanes"] == ["codex", "claude"] and dry["control_plane_url"] == "https://gate.example.com" and not (cfg_dir / "worker.env").exists() and not (home / worker_service.DEFAULT_PLIST_REL).exists())
             applied = worker_service.run_worker_init(import_env=import_env, lanes="codex,claude", concurrency=3, apply=True, skip_smoke=True, no_launchctl=True, env={}, home=home)
             env_path, plist_path = cfg_dir / "worker.env", home / worker_service.DEFAULT_PLIST_REL
             parsed = worker.load_worker_env(env_path, env={})
             first_token, pl = parsed[worker.WORKER_TOKEN_ENV_KEY], plistlib.loads(plist_path.read_bytes())
-            self.assertEqual((applied["dry_run"], applied["token_action"], stat.S_IMODE(os.lstat(env_path).st_mode), stat.S_IMODE(os.lstat(plist_path).st_mode), parsed["OPENAI_API_KEY"], "UNSAFE_EXTRA" in parsed), (False, "generated", 0o600, 0o644, "dummy-key", False))
+            self.assertEqual((applied["dry_run"], applied["token_action"], stat.S_IMODE(os.lstat(env_path).st_mode), stat.S_IMODE(os.lstat(plist_path).st_mode), parsed["OPENAI_API_KEY"], parsed["CODE_MOWER_ANTIGRAVITY_MODEL"], parsed["CODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME"], "UNSAFE_EXTRA" in parsed), (False, "generated", 0o600, 0o644, "dummy-key", "gemini-3.1-pro", "1", False))
             self.assertTrue(all(first_token not in t and "dummy-key" not in t for t in (json.dumps(applied), worker_service.render_worker_text(applied))))
             self.assertEqual((pl["Label"], "SessionCreate" in pl, pl["ProgramArguments"][1:4]), (worker_service.LAUNCHAGENT_LABEL, False, ["-P", "-m", "code_mower.worker"]))
             rerun = worker_service.run_worker_init(apply=True, skip_smoke=True, no_launchctl=True, env={}, home=home)
@@ -59,7 +59,7 @@ class WorkerServiceTests(unittest.TestCase):
     def test_worker_smoke_strips_secrets_and_exercises_antigravity_auth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home, env_path, seen_envs, seen_argvs = Path(tmp), Path(tmp) / ".config/code-mower/worker.env", [], []
-            env_path.parent.mkdir(parents=True, mode=0o700); env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-1234\nGITHUB_TOKEN=gh-dummy\nOPENAI_API_KEY=dummy-k\nCLAUDE_CODE_OAUTH_TOKEN=dummy-o\n", encoding="utf-8"); os.chmod(env_path, 0o600)  # noqa: E702
+            env_path.parent.mkdir(parents=True, mode=0o700); env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-1234\nGITHUB_TOKEN=gh-dummy\nOPENAI_API_KEY=dummy-k\nCLAUDE_CODE_OAUTH_TOKEN=dummy-o\nCODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME=1\n", encoding="utf-8"); os.chmod(env_path, 0o600)  # noqa: E702
             def fake_run(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
                 seen_envs.append(dict(kw.get("env") or {})); seen_argvs.append(list(argv))  # type: ignore[arg-type]  # noqa: E702
                 if argv[0] == "claude": return subprocess.CompletedProcess(argv, 0, json.dumps({"result": "ok", "is_error": False}), "")  # noqa: E701
@@ -90,4 +90,96 @@ class WorkerServiceTests(unittest.TestCase):
             with mock.patch.object(worker, "run_worker_main", return_value=0) as run_mock: self.assertEqual(cli.main(["worker", "run", "--once"]), 0); run_mock.assert_called_once_with(["--once"])  # noqa: E701, E702
             with redirect_stdout(buf := io.StringIO()): rc = cli.main(["worker", "service", "status", "--env-file", str(home / ".config/code-mower/worker.env"), "--plist-path", str(home / worker_service.DEFAULT_PLIST_REL), "--no-launchctl", "--json"])  # noqa: E701
             self.assertEqual((rc, json.loads(buf.getvalue())["plist_exists"]), (0, True))
+
+    def test_launchctl_bootout_polls_until_unloaded_before_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home, env_path = Path(tmp), Path(tmp) / ".config/code-mower/worker.env"
+            env_path.parent.mkdir(parents=True, mode=0o700)
+            env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-boot\n", encoding="utf-8")
+            os.chmod(env_path, 0o600)
+            target = f"{worker_service._launchd_domain()}/{worker_service.LAUNCHAGENT_LABEL}"
+            for mode in ("install", "restart"):
+                cmds: list[list[str]] = []
+                print_rcs = iter([0, 113])
+                def fake_run(argv: list[str], *, _cmds: list[list[str]] = cmds, _rcs: object = print_rcs, **_kw: object) -> subprocess.CompletedProcess[str]:
+                    _cmds.append(list(argv))
+                    if argv[:2] == ["launchctl", "kickstart"]: return subprocess.CompletedProcess(argv, 1, "", "not loaded")  # noqa: E701
+                    if argv[:2] == ["launchctl", "print"]: return subprocess.CompletedProcess(argv, next(_rcs), "", "")  # type: ignore[arg-type]  # noqa: E701
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                with mock.patch.object(worker_service.sys, "platform", "darwin"), mock.patch.object(worker_service.time, "sleep"):
+                    if mode == "install":
+                        res = worker_service.run_worker_service_install(env_file=env_path, control_plane_url="https://cp.example.com", no_launchctl=False, run=fake_run, env={}, home=home)
+                    else:
+                        res = worker_service.run_worker_service_restart(no_launchctl=False, run=fake_run, env={}, home=home)
+                self.assertTrue(res["ok"])
+                expected_tail = [["launchctl", "bootout", target], ["launchctl", "print", target], ["launchctl", "print", target], ["launchctl", "bootstrap", worker_service._launchd_domain(), str(home / worker_service.DEFAULT_PLIST_REL)]]
+                self.assertEqual(cmds[-4:], expected_tail)
+            self.assertFalse(worker_service._wait_until_unloaded(target, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, "", ""), timeout=0.0, interval=0.0))
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "launchctl print failed", worker_service._wait_until_unloaded, target, run=lambda a, **_kw: subprocess.CompletedProcess(a, 1, "", "permission denied"), timeout=0.0, interval=0.0)
+            stuck_cmds: list[list[str]] = []
+            with mock.patch.object(worker_service.sys, "platform", "darwin"), mock.patch.object(worker_service, "_wait_until_unloaded", return_value=False):
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "still loaded", worker_service.run_worker_service_install, env_file=env_path, control_plane_url="https://cp.example.com", no_launchctl=False, run=lambda a, **_kw: (stuck_cmds.append(list(a)), subprocess.CompletedProcess(a, 0, "", ""))[1], env={}, home=home)
+            self.assertFalse(any(c[:2] == ["launchctl", "bootstrap"] for c in stuck_cmds))
+
+    def test_install_plist_populates_launchd_path_and_honors_worker_env_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home, env_path = Path(tmp), Path(tmp) / ".config/code-mower/worker.env"
+            env_path.parent.mkdir(parents=True, mode=0o700)
+            env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-path\n", encoding="utf-8")
+            os.chmod(env_path, 0o600)
+            worker_service.run_worker_service_install(env_file=env_path, control_plane_url="https://cp.example.com", no_launchctl=True, env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}, home=home)
+            parts = plistlib.loads((home / worker_service.DEFAULT_PLIST_REL).read_bytes())["EnvironmentVariables"]["PATH"].split(os.pathsep)
+            local_bin = os.path.abspath(str(home / ".local/bin"))
+            self.assertEqual(parts, ["/opt/homebrew/bin", local_bin, "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+            env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-path\nPATH=/custom/bin:.:/opt/homebrew/bin\n", encoding="utf-8")
+            os.chmod(env_path, 0o600)
+            worker_service.run_worker_service_install(env_file=env_path, control_plane_url="https://cp.example.com", no_launchctl=True, env={"PATH": "/usr/bin:/bin"}, home=home)
+            custom_parts = plistlib.loads((home / worker_service.DEFAULT_PLIST_REL).read_bytes())["EnvironmentVariables"]["PATH"].split(os.pathsep)
+            self.assertEqual(custom_parts[:3], ["/custom/bin", "/opt/homebrew/bin", local_bin])
+            self.assertNotIn(".", custom_parts)
+            self.assertEqual(len(custom_parts), len(set(custom_parts)))
+            child_env = worker.build_auditor_env("codex", home_env={"HOME": str(home)}, artifact_dir=home, worker_env={"PATH": "/custom/bin:."}, ambient_env={"PATH": "/opt/homebrew/bin:/usr/bin"})
+            self.assertEqual(child_env["PATH"], "/custom/bin:/opt/homebrew/bin:/usr/bin")
+
+    def test_antigravity_smoke_requires_opt_in_and_uses_ambient_home_when_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home, env_path, seen_envs, seen_argvs, seen_cwds = Path(tmp), Path(tmp) / ".config/code-mower/worker.env", [], [], []
+            env_path.parent.mkdir(parents=True, mode=0o700)
+            env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-agy\nGITHUB_TOKEN=gh-secret\nGH_TOKEN=gh-secret-2\nCODE_MOWER_ANTIGRAVITY_MODEL=gemini-3.1-pro\n", encoding="utf-8")
+            os.chmod(env_path, 0o600)
+            def fake_run(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+                seen_envs.append(dict(kw.get("env") or {}))  # type: ignore[arg-type]
+                seen_argvs.append(list(argv))
+                seen_cwds.append(str(kw.get("cwd") or ""))
+                return subprocess.CompletedProcess(argv, 0, "agy 1.5.30\n" if "--version" in argv else json.dumps({"status": "SUCCESS", "is_error": False, "result": "ok"}), "")
+            denied = worker_service.run_worker_smoke(lanes="antigravity", env_file=env_path, run=fake_run, env={"PATH": "/usr/bin:/bin"}, home=home)
+            self.assertEqual((denied["ok"], denied["checks"][0]["status"], denied["checks"][0]["isolated_home"], seen_envs), (False, "auth_error", "ephemeral", []))
+            self.assertIn("CODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME=1", denied["checks"][0]["detail"])
+            env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-agy\nGITHUB_TOKEN=gh-secret\nGH_TOKEN=gh-secret-2\nCODE_MOWER_ANTIGRAVITY_MODEL=gemini-3.1-pro\nCODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME=1\n", encoding="utf-8")
+            os.chmod(env_path, 0o600)
+            res = worker_service.run_worker_smoke(lanes="antigravity", env_file=env_path, run=fake_run, env={"PATH": "/usr/bin:/bin", "GH_TOKEN": "ambient-gh"}, home=home)
+            self.assertTrue(res["ok"] and res["checks"][0]["isolated_home"] == "ambient" and seen_envs)
+            self.assertTrue(any("--model" in a and "gemini-3.1-pro" in a for a in seen_argvs))
+            for child_env, cwd in zip(seen_envs, seen_cwds, strict=True):
+                self.assertEqual(child_env["HOME"], str(home))
+                self.assertIn("/opt/homebrew/bin", child_env["PATH"].split(os.pathsep))
+                self.assertTrue(child_env["TMPDIR"] and child_env["TMPDIR"] == cwd and not Path(child_env["TMPDIR"]).is_relative_to(home))
+                for forbidden in (worker.WORKER_TOKEN_ENV_KEY, "GITHUB_TOKEN", "GH_TOKEN"):
+                    self.assertNotIn(forbidden, child_env)
+
+    def test_default_init_apply_smoke_passes_and_remote_smoke_timeout_covers_three_lanes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            def fake_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if argv[0] == "claude": return subprocess.CompletedProcess(argv, 0, json.dumps({"result": "ok", "is_error": False}), "")  # noqa: E701
+                if argv[0] == "codex": return subprocess.CompletedProcess(argv, 0, "codex 0.25.0\n" if argv[1] == "--version" else "ok\n", "")  # noqa: E701
+                raise AssertionError(f"unexpected default-init smoke argv: {argv}")
+            applied = worker_service.run_worker_init(control_plane_url="https://cp.example.com", apply=True, skip_smoke=False, no_launchctl=True, run=fake_run, env={"PATH": "/usr/bin:/bin"}, home=home)
+            self.assertEqual((applied["ok"], applied["lanes"], applied["smoke"]["ok"], [c["provider"] for c in applied["smoke"]["checks"]]), (True, ["codex", "claude"], True, ["codex", "claude"]))
+            seen_timeouts: list[float] = []
+            def fake_ssh(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+                seen_timeouts.append(float(kw["timeout"]))  # type: ignore[arg-type]
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"action": "smoke", "ok": True, "checks": [{"provider": p, "ok": True, "status": "ok"} for p in ("codex", "claude", "antigravity")]}), "")
+            rem = worker_service.run_worker_smoke(host="worker.example.internal", timeout=60.0, run=fake_ssh)
+            self.assertTrue(rem["ok"] and seen_timeouts and seen_timeouts[0] >= worker_service.runners.SSH_TIMEOUT + len(worker.LANE_MODULES) * 60.0 + 30.0)
 if __name__ == "__main__": unittest.main()  # noqa: E701

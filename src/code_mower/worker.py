@@ -34,16 +34,18 @@ from .provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephe
 
 DEFAULT_WORKER_ENV_REL, DEFAULT_MIRRORS_REL = Path(".config/code-mower/worker.env"), Path(".local/share/code-mower/mirrors")
 WORKER_TOKEN_ENV_KEY, CONTROL_PLANE_URL_ENV_KEY, SIGNATURE_HEADER, VERDICT_PATH_ENV_KEY = "CODE_MOWER_WORKER_TOKEN", "CODE_MOWER_CONTROL_PLANE_URL", "X-Code-Mower-Signature-256", "CODE_MOWER_WORKER_VERDICT_PATH"
+AMBIENT_ANTIGRAVITY_HOME_ENV_KEY = "CODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME"
 MAX_WORKER_ENV_BYTES, MAX_RESPONSE_BYTES, MAX_ARTIFACT_BYTES = 262_144, 1_048_576, 1_048_576
 DEFAULT_CONCURRENCY, MAX_CONCURRENCY, DEFAULT_CLAIM_WAIT_SECONDS, MAX_RETAINED_RESULTS = 4, 16, 25, 100
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS, DEFAULT_JOB_TIMEOUT_SECONDS, DEFAULT_KILL_GRACE_SECONDS = 30.0, 900.0, 5.0
 DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_GIT_TIMEOUT_SECONDS, DEFAULT_LOCK_TIMEOUT_SECONDS = 15.0, 180.0, 120.0
 LANE_MODULES: Mapping[str, str] = {"codex": "code_mower.codex_audit_pr", "claude": "code_mower.claude_audit_pr", "antigravity": "code_mower.antigravity_cli_audit_pr"}
+DEFAULT_LANES: tuple[str, ...] = ("codex", "claude")
 _STRICT_ENV_KEY_RE, _REPO_SLUG_RE, _SHA40_RE = re.compile(r"^[A-Z_][A-Z0-9_]*\Z"), re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z"), re.compile(r"^[0-9a-f]{40}\Z")
 _WORKER_ID_RE, _ERROR_CODE_RE, _SUMMARY_PROSE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z"), re.compile(r"^[a-z0-9_]{1,64}\Z"), re.compile(r"[|`]|\b(?:def|class|function) \w+[:(]|\b(?:print|console\.log)\(")
 _UNICODE_LINE_SEPS, _LOCALHOST_HOSTS = frozenset("\x85\u2028\u2029"), frozenset({"localhost", "127.0.0.1", "::1"})
 _BASE_CHILD_ENV_KEYS = frozenset({"PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "PYTHONPATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"})
-_LANE_PROVIDER_ENV_KEYS: Mapping[str, frozenset[str]] = {"codex": frozenset({"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT", "CODEX_MODEL", "OPENAI_MODEL", "CODE_MOWER_CODEX_MODEL", "CODEX_CLI_PATH", "GITHUB_TOKEN"}), "claude": frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT", "ANTHROPIC_API_KEY", "CLAUDE_AUDIT_MODEL", "CLAUDE_AUDIT_EFFORT", "CLAUDE_CLI_PATH", "GITHUB_TOKEN"}), "antigravity": frozenset({"CODE_MOWER_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL", "CODE_MOWER_ANTIGRAVITY_EFFORT", "ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_USE_AMBIENT_HOME", "GITHUB_TOKEN"})}
+_LANE_PROVIDER_ENV_KEYS: Mapping[str, frozenset[str]] = {"codex": frozenset({"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT", "CODEX_MODEL", "OPENAI_MODEL", "CODE_MOWER_CODEX_MODEL", "CODEX_CLI_PATH", "GITHUB_TOKEN"}), "claude": frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT", "ANTHROPIC_API_KEY", "CLAUDE_AUDIT_MODEL", "CLAUDE_AUDIT_EFFORT", "CLAUDE_CLI_PATH", "GITHUB_TOKEN"}), "antigravity": frozenset({"CODE_MOWER_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL", "CODE_MOWER_ANTIGRAVITY_EFFORT", "ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_USE_AMBIENT_HOME", AMBIENT_ANTIGRAVITY_HOME_ENV_KEY, "GITHUB_TOKEN"})}
 _GIT_UNSET_ENV_KEYS = (WORKER_TOKEN_ENV_KEY, "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR")
 class WorkerError(RuntimeError): ...
 class WorkerControlPlaneError(WorkerError):
@@ -70,6 +72,9 @@ def validate_repo_slug(repo: str) -> str:
 def validate_head_sha(head_sha: str) -> str: return _req(_SHA40_RE.fullmatch(norm := (head_sha.strip().lower() if isinstance(head_sha, str) else "")), f"invalid head_sha: {head_sha!r}", norm)  # noqa: E704
 def validate_pr_number(pr_number: Any) -> int: return _req(type(pr_number) is int and pr_number > 0, f"invalid pr_number: {pr_number!r}", pr_number)  # noqa: E704
 def normalize_lane(lane: str) -> str: return _req((canonical := vendors.canonicalize_lane_alias(lane)) in LANE_MODULES, f"unsupported worker lane: {lane!r}", canonical)  # noqa: E704
+def allow_ambient_antigravity_home(env: Mapping[str, str] | None = None) -> bool:
+    raw = (os.environ if env is None else env).get(AMBIENT_ANTIGRAVITY_HOME_ENV_KEY)
+    return isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes", "on"}
 def validate_worker_id(raw: str) -> str: return _req((c := raw.strip() if isinstance(raw, str) else "") and _WORKER_ID_RE.fullmatch(c) and ".." not in c, f"invalid worker_id: {raw!r}", c)  # noqa: E704
 def _validate_secret_token(raw: str, label: str) -> str: return _req(isinstance(raw, str) and raw and not any(ord(c) <= 32 or ord(c) >= 127 for c in raw), f"{label} must be a non-empty printable ASCII token without whitespace", raw)  # noqa: E704
 def _read_strict_file_bytes(path: Path, *, label: str, max_bytes: int, require_0600: bool) -> bytes:
@@ -133,7 +138,10 @@ class WorkerControlPlaneClient:
     def claim(self, worker_id: str, lanes: Sequence[str], *, version: str, host: str, active_jobs: int, wait_seconds: int = DEFAULT_CLAIM_WAIT_SECONDS) -> dict[str, Any] | None:
         resp = self._post_json("/worker/claim", {"worker_id": worker_id, "lanes": list(lanes), "version": version, "host": host, "active_jobs": active_jobs, "wait_seconds": wait_seconds}, timeout=max(self._timeout, float(wait_seconds) + 10.0))
         return None if not resp else ((dict(resp["job"]) if isinstance(resp["job"], Mapping) else None) if "job" in resp else (resp if {"repo", "head_sha"} <= resp.keys() else None))
-    def heartbeat(self, lease_token: str, worker_id: str, *, version: str, host: str, active_jobs: int) -> dict[str, Any]: return self._post_json("/worker/heartbeat", {"lease_token": lease_token, "worker_id": worker_id, "version": version, "host": host, "active_jobs": active_jobs}) or {"ok": True, "cancelled": False}  # noqa: E704
+    def heartbeat(self, lease_token: str, worker_id: str, *, version: str, host: str, active_jobs: int, lanes: Sequence[str] | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"lease_token": lease_token, "worker_id": worker_id, "version": version, "host": host, "active_jobs": active_jobs}
+        if lanes is not None: body["lanes"] = list(lanes)  # noqa: E701
+        return self._post_json("/worker/heartbeat", body) or {"ok": True, "cancelled": False}
     def submit_verdict(self, payload: Mapping[str, Any]) -> dict[str, Any]: return self._post_json("/audit-verdicts", payload) or {"ok": True}  # noqa: E704
 def _github_git_env(*, github_https: bool = False, github_token: str | None = None, gh_config_dir: str | None = None, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
     env = {**{k: v for k, v in (os.environ if base_env is None else base_env).items() if k not in _GIT_UNSET_ENV_KEYS}, "GIT_TERMINAL_PROMPT": "0"}
@@ -192,7 +200,7 @@ def build_auditor_argv(lane: str, *, repo: str, pr_number: int, head_sha: str, w
 def build_auditor_env(lane: str, *, home_env: Mapping[str, str], artifact_dir: Path, worker_env: Mapping[str, str], ambient_env: Mapping[str, str] | None = None, source_home: Path | None = None) -> dict[str, str]:
     canonical, src = normalize_lane(lane), (os.environ if ambient_env is None else ambient_env)
     child = {**{k: v for k in _BASE_CHILD_ENV_KEYS if (v := src.get(k))}, **home_env, **{k: v for k in _LANE_PROVIDER_ENV_KEYS[canonical] if (v := worker_env.get(k))}, "CODE_MOWER_VERDICT_ARTIFACT_DIR": str(artifact_dir), VERDICT_PATH_ENV_KEY: str(artifact_dir / "verdict.json")}
-    if path_override := worker_env.get("PATH"): child["PATH"] = path_override  # noqa: E701
+    if path_override := worker_env.get("PATH"): child["PATH"] = os.pathsep.join(dict.fromkeys(p for p in [*(path_override.split(os.pathsep)), *(str(child.get("PATH") or "").split(os.pathsep))] if p and os.path.isabs(p) and not any(ord(c) < 32 or ord(c) == 127 for c in p)))  # noqa: E701
     if gh_tok := (worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN") or src.get("GITHUB_TOKEN") or src.get("GH_TOKEN")): child["GITHUB_TOKEN"] = gh_tok  # noqa: E701
     elif gh_cfg := (src.get("GH_CONFIG_DIR") or (str(p) if (p := (source_home or Path.home()) / ".config/gh").is_dir() else "")): child["GH_CONFIG_DIR"] = gh_cfg  # noqa: E701
     child.pop(WORKER_TOKEN_ENV_KEY, None)
@@ -248,11 +256,11 @@ def _submit_with_retry(client: WorkerControlPlaneClient, payload: Mapping[str, A
             if cancel_event.wait(0.5 * (idx + 1)) if cancel_event is not None else time.sleep(0.5 * (idx + 1)): return None  # noqa: E701
     raise WorkerControlPlaneError("verdict submission exhausted retries")
 @contextmanager
-def _heartbeat_guard(*, client: WorkerControlPlaneClient, lease_token: str, worker_id: str, version: str, host: str, active_jobs_fn: Callable[[], int], interval: float) -> Iterator[threading.Event]:
+def _heartbeat_guard(*, client: WorkerControlPlaneClient, lease_token: str, worker_id: str, version: str, host: str, active_jobs_fn: Callable[[], int], interval: float, lanes: Sequence[str] | None = None) -> Iterator[threading.Event]:
     done_event, cancel_event = threading.Event(), threading.Event()
     def _loop() -> None:
         while not done_event.wait(interval):
-            try: cancelled = client.heartbeat(lease_token, worker_id, version=version, host=host, active_jobs=active_jobs_fn()).get("cancelled") is True  # noqa: E701
+            try: cancelled = client.heartbeat(lease_token, worker_id, version=version, host=host, active_jobs=active_jobs_fn(), lanes=lanes).get("cancelled") is True  # noqa: E701
             except WorkerControlPlaneError as exc: cancelled = exc.status_code in {404, 409, 410}  # noqa: E701
             if cancelled: cancel_event.set(); return  # noqa: E701, E702
     hb = threading.Thread(target=_loop, daemon=True); hb.start()  # noqa: E702
@@ -266,15 +274,22 @@ def run_job(job: Mapping[str, Any], *, client: WorkerControlPlaneClient, mirror_
         safe, submitted = (code if _ERROR_CODE_RE.fullmatch(code) else "worker_infra_error"), {"ok": True}
         with suppress(WorkerControlPlaneError): submitted = _submit_with_retry(client, {"lease_token": lease_token, "worker_id": worker_id, "repo": repo, "pr_number": pr_number, "head_sha": head_sha, "lane": lane_name, "infra_error": True, "error_code": safe}, cancel_event=cancel_ev)  # noqa: E701
         return JobResult("cancelled", repo, pr_number, head_sha, lane_name) if submitted is None else JobResult("infra_error", repo, pr_number, head_sha, lane_name, error_code=safe)
-    try: lane = normalize_lane(raw_lane); _req(allowed_lanes is None or lane in {normalize_lane(x) for x in allowed_lanes}, "lane not enabled on worker")  # noqa: E701, E702
+    try:
+        lane = normalize_lane(raw_lane)
+        norm_lanes = tuple(dict.fromkeys(normalize_lane(x) for x in allowed_lanes)) if allowed_lanes is not None else None
+        _req(norm_lanes is None or lane in norm_lanes, "lane not enabled on worker")
     except WorkerError: return _infra("unsupported_lane", raw_lane)  # noqa: E701
     job_root, deadline = Path(tempfile.mkdtemp(prefix="cm-job-")), time.monotonic() + job_timeout_seconds; os.chmod(job_root, 0o700)  # noqa: E702
     try:
         with ExitStack() as stack:
-            cancel_event = stack.enter_context(_heartbeat_guard(client=client, lease_token=lease_token, worker_id=worker_id, version=version, host=resolved_host, active_jobs_fn=active_jobs_fn, interval=heartbeat_interval_seconds))
+            cancel_event = stack.enter_context(_heartbeat_guard(client=client, lease_token=lease_token, worker_id=worker_id, version=version, host=resolved_host, active_jobs_fn=active_jobs_fn, interval=heartbeat_interval_seconds, lanes=norm_lanes))
             stage = "env_setup_failed"
             try:
-                home_env, artifact_dir = prepare_ephemeral_audit_home(job_root / "env", provider=lane, source_home=source_home), job_root / "verdicts"
+                use_ambient_agy = lane == "antigravity" and allow_ambient_antigravity_home(worker_env)
+                home_env, artifact_dir = prepare_ephemeral_audit_home(job_root / "env", provider=lane, source_home=None if use_ambient_agy else source_home, auth_relpaths=() if use_ambient_agy else None), job_root / "verdicts"
+                if use_ambient_agy:
+                    home_env["HOME"] = str(source_home if source_home is not None else Path.home())
+                    if os.name != "posix": home_env["USERPROFILE"] = home_env["HOME"]  # noqa: E701
                 artifact_dir.mkdir(mode=0o700, parents=True, exist_ok=True); stage = "checkout_failed"  # noqa: E702
                 worktree_path = stack.enter_context(mirror_manager.checkout(repo, pr_number=pr_number, head_sha=head_sha, worktree_root=job_root, timeout_seconds=max(1.0, deadline - time.monotonic()), github_token=worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN")))
                 if cancel_event.is_set() or time.monotonic() >= deadline: return JobResult("cancelled", repo, pr_number, head_sha, lane) if cancel_event.is_set() else _infra("executor_timeout", lane, cancel_event)  # noqa: E701
@@ -373,7 +388,7 @@ def _exec_lane_job(lane: str, *, repo: str, pr_number: int, head_sha: str, repo_
             from . import antigravity_cli_audit_pr as agy
             changed = [p for p in pr_worktree.run_git_text(repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
             _, eff_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules or None, t_blockers, changed)
-            payload = agy.run_antigravity_cli_audit(repo=repo, pr_number=pr_number, github_token=token, command=os.environ.get("ANTIGRAVITY_CLI_COMMAND", agy.DEFAULT_ANTIGRAVITY_COMMAND), expected_head_sha=head_sha, repo_path=repo_path, base_ref=verified_base, allow_ambient_home=True, isolate_home=False)
+            payload = agy.run_antigravity_cli_audit(repo=repo, pr_number=pr_number, github_token=token, command=os.environ.get("ANTIGRAVITY_CLI_COMMAND", agy.DEFAULT_ANTIGRAVITY_COMMAND), expected_head_sha=head_sha, repo_path=repo_path, base_ref=verified_base, allow_ambient_home=allow_ambient_antigravity_home(os.environ), isolate_home=True)
             verdict_upper, _, _ = agy.format_antigravity_audit_comment(payload, merge_authority=True, blocker_severities=eff_blockers)
             v_obj, diag = (payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}), (payload.get("diagnostics") if isinstance(payload.get("diagnostics"), Mapping) else {})
             artifact = {"lane_id": "antigravity", "repo": repo, "pr_number": pr_number, "head_sha_start": str(payload.get("head_sha") or ""), "head_sha_end": str(payload.get("head_sha_end") or payload.get("head_sha") or ""), "verdict": verdict_upper, "findings": list(v_obj.get("findings") or []) if isinstance(v_obj.get("findings"), list) else [], "diff_truncated": diag.get("diff_truncated") is not False, "returncode": payload.get("returncode")}
@@ -383,7 +398,7 @@ def _exec_lane_job(lane: str, *, repo: str, pr_number: int, head_sha: str, repo_
 def run_worker_main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m code_mower.worker", description="Run the Code Mower audit worker daemon.")
     default_id = f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', socket.gethostname()).strip('.-') or 'worker')[:96]}-{os.getpid()}"
-    for flag, kw in (("--control-plane-url", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--worker-id", {"default": default_id}), ("--lanes", {"default": ",".join(LANE_MODULES)}), ("--concurrency", {"type": int, "default": DEFAULT_CONCURRENCY}), ("--wait-seconds", {"type": int, "default": DEFAULT_CLAIM_WAIT_SECONDS}), ("--heartbeat-interval", {"type": float, "default": DEFAULT_HEARTBEAT_INTERVAL_SECONDS}), ("--job-timeout", {"type": float, "default": DEFAULT_JOB_TIMEOUT_SECONDS}), ("--mirrors-dir", {"type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}), ("--once", {"action": "store_true"}), ("--exec-lane", {"default": None, "help": argparse.SUPPRESS}), ("--repo", {"default": None, "help": argparse.SUPPRESS}), ("--pr", {"type": int, "default": None, "help": argparse.SUPPRESS}), ("--head-sha", {"default": None, "help": argparse.SUPPRESS}), ("--repo-path", {"type": Path, "default": None, "help": argparse.SUPPRESS}), ("--verdict-out", {"type": Path, "default": None, "help": argparse.SUPPRESS})): parser.add_argument(flag, **kw)  # noqa: E701
+    for flag, kw in (("--control-plane-url", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--worker-id", {"default": default_id}), ("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--concurrency", {"type": int, "default": DEFAULT_CONCURRENCY}), ("--wait-seconds", {"type": int, "default": DEFAULT_CLAIM_WAIT_SECONDS}), ("--heartbeat-interval", {"type": float, "default": DEFAULT_HEARTBEAT_INTERVAL_SECONDS}), ("--job-timeout", {"type": float, "default": DEFAULT_JOB_TIMEOUT_SECONDS}), ("--mirrors-dir", {"type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}), ("--once", {"action": "store_true"}), ("--exec-lane", {"default": None, "help": argparse.SUPPRESS}), ("--repo", {"default": None, "help": argparse.SUPPRESS}), ("--pr", {"type": int, "default": None, "help": argparse.SUPPRESS}), ("--head-sha", {"default": None, "help": argparse.SUPPRESS}), ("--repo-path", {"type": Path, "default": None, "help": argparse.SUPPRESS}), ("--verdict-out", {"type": Path, "default": None, "help": argparse.SUPPRESS})): parser.add_argument(flag, **kw)  # noqa: E701
     args, prev_handlers = parser.parse_args(argv), {}
     try:
         if args.exec_lane is not None: return _exec_lane_job(args.exec_lane, repo=validate_repo_slug(str(args.repo or "")), pr_number=validate_pr_number(args.pr), head_sha=validate_head_sha(str(args.head_sha or "")), repo_path=_req(args.repo_path is not None, "missing --repo-path", args.repo_path), verdict_out=_req(args.verdict_out is not None, "missing --verdict-out", args.verdict_out))  # noqa: E701

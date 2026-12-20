@@ -93,9 +93,10 @@ def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes,
             return 200, {"ok": True, "job": state_store.wait_for_job(pl["worker_id"], pl["lanes"], timeout_seconds=min(MAX_CLAIM_WAIT_SECONDS, max(0.0, float(raw_wait))), allowed_repos=reconciler.client.allowlist.repositories)}
         if path == "/worker/heartbeat":
             pl = _parse_json(raw_body, _HEARTBEAT_KEYS)
-            if not {"lease_token", "worker_id"}.issubset(pl) or (pl.get("version") is not None) != (pl.get("lanes") is not None): raise ValueError("invalid heartbeat")  # noqa: E701
-            if pl.get("version") is not None: state_store.record_worker_heartbeat(pl["worker_id"], version=pl["version"], lanes=pl["lanes"], host=pl.get("host", ""), active_jobs=pl.get("active_jobs", 0))  # noqa: E701
-            else: state_store.touch_worker_heartbeat(pl["worker_id"], active_jobs=pl.get("active_jobs"))  # noqa: E701
+            ver, lanes, host, active = pl.get("version"), pl.get("lanes"), pl.get("host"), pl.get("active_jobs")
+            if not {"lease_token", "worker_id"}.issubset(pl) or (ver is not None and (not isinstance(ver, str) or not ver.strip() or len(ver.strip()) > 64)) or (lanes is not None and (ver is None or not isinstance(lanes, list) or not all(isinstance(x, str) for x in lanes))) or (host is not None and (not isinstance(host, str) or len(host) > 253)) or (active is not None and (type(active) is not int or active < 0)): raise ValueError("invalid heartbeat")  # noqa: E701
+            if ver is not None and lanes is not None: state_store.record_worker_heartbeat(pl["worker_id"], version=ver, lanes=lanes, host=host or "", active_jobs=0 if active is None else active)  # noqa: E701
+            else: state_store.touch_worker_heartbeat(pl["worker_id"], active_jobs=active)  # noqa: E701
             return 200, state_store.heartbeat_job(pl["lease_token"], pl["worker_id"])
         if path == "/policy-sync":
             pl = _parse_json(raw_body, _POLICY_SYNC_KEYS)

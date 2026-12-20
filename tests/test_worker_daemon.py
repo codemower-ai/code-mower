@@ -187,4 +187,25 @@ class WorkerDaemonTests(unittest.TestCase):
                 finally: worker.MAX_RETAINED_RESULTS = orig_max  # noqa: E701
                 verdicts = [b for p, b in cp.requests if p == "/audit-verdicts"]
                 self.assertEqual((invoked, len(results), len(verdicts), all(b["error_code"] == "unsupported_lane" and b["infra_error"] for b in verdicts)), ([], 2, 3, True))
+
+    def test_antigravity_ambient_home_requires_explicit_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote, sha = _create_remote_bare_repo(root, pr_number=44)
+            src_home = root / "real-home"
+            src_home.mkdir(mode=0o700)
+            for opt_in in (False, True):
+                probe_path = root / f"probe-{opt_in}.json"
+                wenv = {worker.WORKER_TOKEN_ENV_KEY: SYNTHETIC_CRED, **({worker.AMBIENT_ANTIGRAVITY_HOME_ENV_KEY: "1"} if opt_in else {})}
+                job = {"lease_token": f"lease-agy-{opt_in}", "repo": "acme/demo", "pr_number": 44, "head_sha": sha, "lane": "antigravity"}
+                script = f"import json, os, pathlib; pathlib.Path({str(probe_path)!r}).write_text(json.dumps({{'home': os.environ['HOME'], 'tmp': os.environ['TMPDIR'], 'flag': os.environ.get({worker.AMBIENT_ANTIGRAVITY_HOME_ENV_KEY!r})}})); pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'antigravity', 'repo': 'acme/demo', 'pr_number': 44, 'head_sha_start': {sha!r}, 'head_sha_end': {sha!r}, 'verdict': 'PASS', 'findings': [], 'diff_truncated': False, 'returncode': 0}}))"
+                with _MockControlPlane(cred=SYNTHETIC_CRED, jobs=[]) as cp:
+                    res = worker.run_job(job, client=worker.WorkerControlPlaneClient(cp.url, SYNTHETIC_CRED, allow_insecure_localhost=True), mirror_manager=worker.BareMirrorManager(root / "mirrors", url_builder=lambda _r: remote.as_uri()), worker_id="w-agy", worker_env=wenv, heartbeat_interval_seconds=5.0, command_builder=lambda _l, _s=script, **_kw: [sys.executable, "-P", "-c", _s], source_home=src_home, allowed_lanes=["antigravity"])
+                self.assertEqual((res.status, res.verdict), ("completed", "pass"))
+                probe = json.loads(probe_path.read_text(encoding="utf-8"))
+                self.assertFalse(Path(probe["tmp"]).exists() or Path(probe["tmp"]).is_relative_to(src_home))
+                if opt_in:
+                    self.assertEqual((probe["home"], probe["flag"], src_home.exists()), (str(src_home), "1", True))
+                else:
+                    self.assertEqual((probe["home"] != str(src_home), Path(probe["home"]).exists(), probe["flag"]), (True, False, None))
 if __name__ == "__main__": unittest.main()  # noqa: E701
