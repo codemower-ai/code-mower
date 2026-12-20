@@ -369,9 +369,9 @@
     "code-mower-gate.yml.j2": [
       {
         "version": "v2.1.0",
-        "base_sha256": "5516d1a78e293fc51f1c59461e3397d7086a62e9f485922b27fd36bb9eebc05e",
+        "base_sha256": "488fbfcc265f9ae5a6fc1cbd5eb262fe5b54493e1a393bf32cb6e9e663c46f33",
         "target_sha256": "0ef5d84e4147d615e0178200e2ae5d577062e192303c27b213f54a661b377168",
-        "hunks": [[801, 803, []], [899, 900, ["              required = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get(\"author_lane\") or ln.get(\"id\") or \"\"))]\n"]], [924, 925, ["              required = [\n", "                  lane\n", "                  for lane in lanes\n", "                  if lineage_core.admit(lineage, str(lane.get(\"author_lane\") or lane.get(\"id\") or \"\"))\n", "              ]\n"]], [933, 936, ["                  if excluded_builder:\n", "                      emit(\"failure\", \"no independent Code Mower audit lane remains\")\n", "                  else:\n", "                      emit(\"failure\", \"no Code Mower merge-authority lanes configured\")\n"]], [946, 947, ["              _req, _cfg_needs = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get(\"author_lane\") or ln.get(\"id\") or \"\"))], {}\n"]]]
+        "hunks": [[140, 141, ["                export CODE_MOWER_STANDALONE_REF=\"${CODE_MOWER_STANDALONE_REF:-v2.1.0}\"\n"]], [801, 803, []], [899, 900, ["              required = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get(\"author_lane\") or ln.get(\"id\") or \"\"))]\n"]], [924, 925, ["              required = [\n", "                  lane\n", "                  for lane in lanes\n", "                  if lineage_core.admit(lineage, str(lane.get(\"author_lane\") or lane.get(\"id\") or \"\"))\n", "              ]\n"]], [933, 936, ["                  if excluded_builder:\n", "                      emit(\"failure\", \"no independent Code Mower audit lane remains\")\n", "                  else:\n", "                      emit(\"failure\", \"no Code Mower merge-authority lanes configured\")\n"]], [946, 947, ["              _req, _cfg_needs = [ln for ln in lanes if lineage_core.admit(lineage, str(ln.get(\"author_lane\") or ln.get(\"id\") or \"\"))], {}\n"]]]
       },
       {
         "version": "v2.0.0",
@@ -1191,6 +1191,12 @@
       }
     ],
     "trailer-comment-labeler.yml.j2": [
+      {
+        "version": "v2.1.0",
+        "base_sha256": "130811869f3e850e397cdfb7fb60af651827024f38a39761fe8a826fad442b86",
+        "target_sha256": "581448eaefc45eae7d292a92d08c3afa8722df843c717da33ebfeaa342a47f15",
+        "hunks": [[122, 123, ["            export CODE_MOWER_STANDALONE_REF=\"${CODE_MOWER_STANDALONE_REF:-v2.1.0}\"\n"]]]
+      },
       {
         "version": "v2.0.0",
         "base_sha256": "581448eaefc45eae7d292a92d08c3afa8722df843c717da33ebfeaa342a47f15",

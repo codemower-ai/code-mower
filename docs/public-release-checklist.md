@@ -1,10 +1,10 @@
 # Code Mower Public Release Checklist
 
-v2.1.0 uses the exact install pin `code-mower==2.1.0`. Verify the command path
-and version after installing. Use the [v2.1.0 qualification contract](v210-qualification.md)
-for required observations and the [candidate runbook](v210-release-runbook.md)
+v2.2.0 uses the exact install pin `code-mower==2.2.0`. Verify the command path
+and version after installing. Use the [v2.2.0 qualification contract](v220-qualification.md)
+for required observations and the [candidate runbook](v220-release-runbook.md)
 for prepublication local-wheel rehearsals and publication. Sanitized observed
-results belong on #1384 and the GitHub Release. Index commands select the release
+results belong on #1386 and the GitHub Release. Index commands select the release
 after publication; offline preparation does not establish live Slack readiness.
 
 
@@ -19,8 +19,8 @@ not know the original reference repos.
 - Apache-2.0 `LICENSE` and `NOTICE` are present.
 - The package has public releases and reports its version with
   `code-mower --version`.
-- The v2.1.0 source defines package-index entrypoint `code-mower==2.1.0`
-  (GitHub tag `v2.1.0`). Confirm that the tag and package version are published
+- The v2.2.0 source defines package-index entrypoint `code-mower==2.2.0`
+  (GitHub tag `v2.2.0`). Confirm that the tag and package version are published
   before using the index command. Its first-run setup diagnostic is
   `code-mower doctor --adoption --repo OWNER/REPO`, and
   `code-mower lanes status --repo OWNER/REPO`
@@ -29,7 +29,7 @@ not know the original reference repos.
   [#952](https://github.com/codemower-ai/code-mower/issues/952) closed;
   `doctor --preflight` and `doctor --v05` remain compatibility presets for
   scripts.
-- The v2.1.0 supervised-pilot source includes Python 3.12+ install hardening,
+- The v2.2.0 supervised-pilot source includes Python 3.12+ install hardening,
   hosted-builder doctor postures, non-expiring token diagnostics, native
   redacted lane status, local Board, Board history, spend/verdict timelines,
   owner queue, optional metadata-only agent cards, Board doctor, Board reset,
@@ -143,9 +143,9 @@ Before tagging a public release, run these from a clean standalone checkout:
 
 First finalize the README opening release statement and the matching CHANGELOG
 entry, release notes, qualification contract and publication instructions in
-the reviewed final release preparation PR. For v2.1.0 verify ancestry
-from v2.0.0 (#1382, `aaafa183`) through #1401 (`97f41a09`), including all
-15 merges in the [source inventory](v210-qualification.md#source-inventory).
+the reviewed final release preparation PR. For v2.2.0 verify ancestry
+from v2.1.0 (#1402, `e7a92096`) through #1419 (`a08c0206`), including all
+12 merges in the [source inventory](v220-qualification.md#source-inventory).
 Retain #1063/#1109, #1104/#1107 and #1119/#1120 as ancestors.
 Recheck the completed hosted entry evidence before
 building: PR #542 at `bcddaa25c633f2dcf8fa2077d6ecb8004c1d8f88`, GitHub

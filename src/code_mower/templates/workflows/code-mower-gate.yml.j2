@@ -138,7 +138,7 @@ jobs:
                 export CODE_MOWER_STANDALONE_REPO_URL="${CODE_MOWER_STANDALONE_REPO_URL:-https://github.com/codemower-ai/code-mower.git}"
               fi
               if [ ! -f "${pin_file}" ] || grep -Eq '^[[:space:]]*(export[[:space:]]+)?CODE_MOWER_STANDALONE_REF=["'\'']?<pin-a-reviewed-code-mower-commit-or-tag>["'\'']?([[:space:]]*(#.*)?)?$' "${pin_file}"; then
-                export CODE_MOWER_STANDALONE_REF="${CODE_MOWER_STANDALONE_REF:-v2.1.0}"
+                export CODE_MOWER_STANDALONE_REF="${CODE_MOWER_STANDALONE_REF:-v2.2.0}"
               fi
               CODE_MOWER_STANDALONE_VENV="${venv_dir}" tools/code_mower --version >/dev/null
             ); then
