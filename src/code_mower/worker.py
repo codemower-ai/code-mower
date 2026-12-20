@@ -192,7 +192,7 @@ def build_auditor_argv(lane: str, *, repo: str, pr_number: int, head_sha: str, w
 def build_auditor_env(lane: str, *, home_env: Mapping[str, str], artifact_dir: Path, worker_env: Mapping[str, str], ambient_env: Mapping[str, str] | None = None, source_home: Path | None = None) -> dict[str, str]:
     canonical, src = normalize_lane(lane), (os.environ if ambient_env is None else ambient_env)
     child = {**{k: v for k in _BASE_CHILD_ENV_KEYS if (v := src.get(k))}, **home_env, **{k: v for k in _LANE_PROVIDER_ENV_KEYS[canonical] if (v := worker_env.get(k))}, "CODE_MOWER_VERDICT_ARTIFACT_DIR": str(artifact_dir), VERDICT_PATH_ENV_KEY: str(artifact_dir / "verdict.json")}
-    if path_override := worker_env.get("PATH"): child["PATH"] = path_override  # noqa: E701
+    if path_override := worker_env.get("PATH"): child["PATH"] = os.pathsep.join(dict.fromkeys([*(p for p in path_override.split(os.pathsep) if p), *(p for p in str(child.get("PATH") or "").split(os.pathsep) if p)]))  # noqa: E701
     if gh_tok := (worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN") or src.get("GITHUB_TOKEN") or src.get("GH_TOKEN")): child["GITHUB_TOKEN"] = gh_tok  # noqa: E701
     elif gh_cfg := (src.get("GH_CONFIG_DIR") or (str(p) if (p := (source_home or Path.home()) / ".config/gh").is_dir() else "")): child["GH_CONFIG_DIR"] = gh_cfg  # noqa: E701
     child.pop(WORKER_TOKEN_ENV_KEY, None)
@@ -274,7 +274,10 @@ def run_job(job: Mapping[str, Any], *, client: WorkerControlPlaneClient, mirror_
             cancel_event = stack.enter_context(_heartbeat_guard(client=client, lease_token=lease_token, worker_id=worker_id, version=version, host=resolved_host, active_jobs_fn=active_jobs_fn, interval=heartbeat_interval_seconds))
             stage = "env_setup_failed"
             try:
-                home_env, artifact_dir = prepare_ephemeral_audit_home(job_root / "env", provider=lane, source_home=source_home), job_root / "verdicts"
+                home_env, artifact_dir = prepare_ephemeral_audit_home(job_root / "env", provider=lane, source_home=None if lane == "antigravity" else source_home, auth_relpaths=() if lane == "antigravity" else None), job_root / "verdicts"
+                if lane == "antigravity":
+                    home_env["HOME"] = str(source_home if source_home is not None else Path.home())
+                    if os.name != "posix": home_env["USERPROFILE"] = home_env["HOME"]  # noqa: E701
                 artifact_dir.mkdir(mode=0o700, parents=True, exist_ok=True); stage = "checkout_failed"  # noqa: E702
                 worktree_path = stack.enter_context(mirror_manager.checkout(repo, pr_number=pr_number, head_sha=head_sha, worktree_root=job_root, timeout_seconds=max(1.0, deadline - time.monotonic()), github_token=worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN")))
                 if cancel_event.is_set() or time.monotonic() >= deadline: return JobResult("cancelled", repo, pr_number, head_sha, lane) if cancel_event.is_set() else _infra("executor_timeout", lane, cancel_event)  # noqa: E701

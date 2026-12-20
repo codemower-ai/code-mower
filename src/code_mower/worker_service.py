@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, runners, self_update, worker
-from .provider_runners.process import prepare_ephemeral_audit_home
 
 SCHEMA_VERSION, LAUNCHAGENT_LABEL, DEFAULT_PLIST_REL, DEFAULT_LOG_DIR_REL = "code_mower.worker_service.v1", "com.codemower.worker", Path("Library/LaunchAgents/com.codemower.worker.plist"), Path(".local/state/code-mower")
 DEFAULT_LANES, CLOUD_GATE_URL_ENV_KEY, DEFAULT_AGY_COMMAND = ("codex", "claude", "antigravity"), "CODE_MOWER_CLOUD_GATE_URL", "agy"
@@ -132,6 +131,19 @@ def _bootout_checked(target: str, *, run: RunFn) -> bool:
     detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
     if proc.returncode in {3, 113} or _NOT_LOADED_RE.search(detail): return False  # noqa: E701
     raise WorkerServiceError(f"launchctl bootout failed (exit {proc.returncode}): {detail or 'unknown error'}")
+def _wait_until_unloaded(target: str, *, run: RunFn, timeout: float = 5.0, interval: float = 0.2) -> bool:
+    deadline, step = time.monotonic() + max(0.0, timeout), max(0.0, interval)
+    while True:
+        proc = _run_cmd(["launchctl", "print", target], run=run)
+        if proc.returncode != 0:
+            detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+            if proc.returncode in {3, 113} or _NOT_LOADED_RE.search(detail): return True  # noqa: E701
+            raise WorkerServiceError(f"launchctl print failed (exit {proc.returncode}): {detail or 'unknown error'}")
+        if (rem := deadline - time.monotonic()) <= 0: return False  # noqa: E701
+        time.sleep(min(step, rem))
+def _resolve_launchd_path(parsed_env: Mapping[str, str], *, eff_env: Mapping[str, str], home: Path) -> str:
+    raw = [*(p for p in str(parsed_env.get("PATH") or "").split(os.pathsep) if p), "/opt/homebrew/bin", os.path.abspath(str(home / ".local/bin")), "/usr/local/bin", *(p for p in str(eff_env.get("PATH") or "").split(os.pathsep) if p), *_DEFAULT_LAUNCHD_PATH.split(":")]
+    return os.pathsep.join(dict.fromkeys(p for p in raw if os.path.isabs(p) and not any(ord(c) < 32 or ord(c) == 127 for c in p)))
 def _run_remote(host: str, argv: Sequence[str], *, run: RunFn, extras: Mapping[str, str | Path | None] | None = None, timeout: float = runners.SSH_TIMEOUT, expected_action: str) -> dict[str, Any]:
     try: payload = runners._run_ssh_json(host, argv, run=run, extras=extras, timeout=timeout)  # noqa: E701
     except runners.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
@@ -147,14 +159,15 @@ def run_worker_service_install(*, env_file: str | Path | None = None, control_pl
     exe = _req(bool(x := (str(_expand(python_exe, home=base_home)) if python_exe is not None else os.path.abspath(sys.executable))) and not any(ord(c) < 32 or ord(c) == 127 for c in x), f"invalid python executable: {python_exe!r}", x)
     log_dir = Path(os.path.abspath(str(base_home / DEFAULT_LOG_DIR_REL)))
     _ensure_safe_dir(log_dir, mode=0o700, label="worker log directory", anchor=base_home)
-    path_env = os.pathsep.join(dict.fromkeys([*(p for p in str(eff_env.get("PATH") or "").split(os.pathsep) if p), str(base_home / ".local/bin"), *_DEFAULT_LAUNCHD_PATH.split(":")]))
+    path_env = _resolve_launchd_path(parsed_env, eff_env=eff_env, home=base_home)
     prog_args = [exe, "-P", "-m", "code_mower.worker", "--env-file", str(target_env), "--lanes", ",".join(valid_lanes), "--concurrency", str(valid_conc), "--control-plane-url", resolved_url, *(["--allow-insecure-localhost"] if allow_insecure_localhost and resolved_url.startswith("http://") else [])]
     # Omit SessionCreate so macOS LaunchAgent retains user Keychain access.
     _write_plist_atomic(target_plist, {"Label": LAUNCHAGENT_LABEL, "ProgramArguments": prog_args, "RunAtLoad": True, "KeepAlive": True, "StandardOutPath": str(log_dir / "worker.out.log"), "StandardErrorPath": str(log_dir / "worker.err.log"), "EnvironmentVariables": {"PATH": path_env}}, home=base_home)
     launchctl_applied = False
     if sys.platform == "darwin" and not no_launchctl:
         domain = _launchd_domain()
-        if _bootout_checked(f"{domain}/{LAUNCHAGENT_LABEL}", run=runner): time.sleep(0.1)  # noqa: E701
+        target = f"{domain}/{LAUNCHAGENT_LABEL}"
+        if _bootout_checked(target, run=runner): _req(_wait_until_unloaded(target, run=runner), f"LaunchAgent {LAUNCHAGENT_LABEL} is still loaded after bootout; refusing to bootstrap")  # noqa: E701
         proc = _run_cmd(["launchctl", "bootstrap", domain, str(target_plist)], run=runner)
         _req(proc.returncode == 0, f"launchctl bootstrap failed (exit {proc.returncode}): {(proc.stderr or proc.stdout or '').strip()}")
         launchctl_applied = True
@@ -215,7 +228,7 @@ def run_worker_service_restart(*, plist_path: str | Path | None = None, host: st
     if _run_cmd(["launchctl", "kickstart", "-k", (target := f"{domain}/{LAUNCHAGENT_LABEL}")], run=runner).returncode == 0: return {**base, "restarted": True, "method": "kickstart"}  # noqa: E701
     pl_r = _load_owned_plist(target_plist, "restart")
     _req(pl_r.get("Program") is None and _is_worker_prog(pl_r.get("ProgramArguments")), f"LaunchAgent plist invalid for bootstrap fallback: {target_plist}")
-    if _bootout_checked(target, run=runner): time.sleep(0.1)  # noqa: E701
+    if _bootout_checked(target, run=runner): _req(_wait_until_unloaded(target, run=runner), f"LaunchAgent {LAUNCHAGENT_LABEL} is still loaded after bootout; refusing to bootstrap")  # noqa: E701
     boot = _run_cmd(["launchctl", "bootstrap", domain, str(target_plist)], run=runner)
     _req(boot.returncode == 0, f"launchctl restart failed (exit {boot.returncode}): {(boot.stderr or boot.stdout or '').strip()}")
     return {**base, "restarted": True, "method": "bootstrap"}
@@ -241,27 +254,31 @@ def run_worker_service_remove(*, env_file: str | Path | None = None, plist_path:
     return {"schema_version": SCHEMA_VERSION, "action": "service.remove", "ok": True, "host": "local", "label": LAUNCHAGENT_LABEL, "plist_path": str(target_plist), "plist_removed": removed["plist"], "env_file": str(target_env), "env_removed": removed["worker.env"]}
 def _smoke_check_antigravity(env_map: Mapping[str, str], *, run: RunFn, timeout: float, source_home: Path | None) -> dict[str, Any]:
     def _body(tmp_root: Path, started: float) -> dict[str, Any]:
-        deadline = started + timeout
-        try: isolated = prepare_ephemeral_audit_home(tmp_root, provider="antigravity", source_home=source_home)  # noqa: E701
-        except (ValueError, OSError): return runners._smoke_result("antigravity", "error", "antigravity isolated environment setup failed", started, isolated_home="ephemeral")  # noqa: E701
+        deadline, home_mode, tmp_dir = started + timeout, "ambient", tmp_root / "tmp"
+        try:
+            tmp_dir.mkdir(mode=0o700, exist_ok=True)
+            if os.name == "posix": os.chmod(tmp_dir, 0o700)  # noqa: E701
+        except OSError: return runners._smoke_result("antigravity", "error", "antigravity smoke temp directory setup failed", started, isolated_home=home_mode)  # noqa: E701
+        ambient_home = str(source_home if source_home is not None else Path.home())
         agy_keys = (runners._SMOKE_BASE_ENV_KEYS | worker._LANE_PROVIDER_ENV_KEYS["antigravity"]) - {"GITHUB_TOKEN", "GH_TOKEN"}
-        child_env = {**{k: v for k, v in env_map.items() if k in agy_keys}, **isolated}
+        child_env = {**{k: v for k, v in env_map.items() if k in agy_keys}, "HOME": ambient_home, "TMPDIR": str(tmp_dir), "TEMP": str(tmp_dir), "TMP": str(tmp_dir)}
+        if os.name != "posix": child_env["USERPROFILE"] = ambient_home  # noqa: E701
         for k in (worker.WORKER_TOKEN_ENV_KEY, "GITHUB_TOKEN", "GH_TOKEN"): child_env.pop(k, None)  # noqa: E701
         cmd = str(child_env.get("ANTIGRAVITY_CLI_COMMAND") or DEFAULT_AGY_COMMAND).strip() or DEFAULT_AGY_COMMAND
-        if any(c.isspace() or ord(c) < 32 for c in cmd): return runners._smoke_result("antigravity", "error", "invalid ANTIGRAVITY_CLI_COMMAND", started, isolated_home="ephemeral")  # noqa: E701
-        v_proc, err = runners._exec_smoke_cmd("antigravity", [cmd, "--version"], run=run, timeout=(vt := min(10.0, timeout)), env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home="ephemeral", timeout_label=vt)
-        if err is not None or v_proc is None: return err or runners._smoke_result("antigravity", "error", "antigravity --version failed", started, isolated_home="ephemeral")  # noqa: E701
-        if v_proc.returncode != 0: return runners._smoke_result("antigravity", "auth_error" if runners._is_auth_error_text(f"{v_proc.stdout or ''}\n{v_proc.stderr or ''}") else "error", f"antigravity --version failed (exit {v_proc.returncode})", started, isolated_home="ephemeral", exit_code=v_proc.returncode)  # noqa: E701
+        if any(c.isspace() or ord(c) < 32 for c in cmd): return runners._smoke_result("antigravity", "error", "invalid ANTIGRAVITY_CLI_COMMAND", started, isolated_home=home_mode)  # noqa: E701
+        v_proc, err = runners._exec_smoke_cmd("antigravity", [cmd, "--version"], run=run, timeout=(vt := min(10.0, timeout)), env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home=home_mode, timeout_label=vt)
+        if err is not None or v_proc is None: return err or runners._smoke_result("antigravity", "error", "antigravity --version failed", started, isolated_home=home_mode)  # noqa: E701
+        if v_proc.returncode != 0: return runners._smoke_result("antigravity", "auth_error" if runners._is_auth_error_text(f"{v_proc.stdout or ''}\n{v_proc.stderr or ''}") else "error", f"antigravity --version failed (exit {v_proc.returncode})", started, isolated_home=home_mode, exit_code=v_proc.returncode)  # noqa: E701
         ver = m.group(1) if (m := runners._CLI_VERSION_RE.search(v_proc.stdout or "")) else None
-        if (rem := deadline - time.monotonic()) <= 0: return runners._smoke_result("antigravity", "timeout", f"antigravity smoke probe timed out after {timeout:g}s", started, isolated_home="ephemeral", version=ver)  # noqa: E701
+        if (rem := deadline - time.monotonic()) <= 0: return runners._smoke_result("antigravity", "timeout", f"antigravity smoke probe timed out after {timeout:g}s", started, isolated_home=home_mode, version=ver)  # noqa: E701
         model = str(child_env.get("CODE_MOWER_ANTIGRAVITY_MODEL") or child_env.get("ANTIGRAVITY_MODEL") or "").strip()
-        proc, err = runners._exec_smoke_cmd("antigravity", [cmd, "--sandbox", "--new-project", "--output-format", "json", "--print-timeout", f"{max(5, int(rem))}s", *(["--model", model] if model else []), "--print", "Reply with exactly: ok"], run=run, timeout=rem, env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home="ephemeral", timeout_label=timeout, version=ver)
-        if err is not None or proc is None: return err or runners._smoke_result("antigravity", "error", "antigravity smoke probe failed", started, isolated_home="ephemeral", version=ver)  # noqa: E701
+        proc, err = runners._exec_smoke_cmd("antigravity", [cmd, "--sandbox", "--new-project", "--output-format", "json", "--print-timeout", f"{max(5, int(rem))}s", *(["--model", model] if model else []), "--print", "Reply with exactly: ok"], run=run, timeout=rem, env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home=home_mode, timeout_label=timeout, version=ver)
+        if err is not None or proc is None: return err or runners._smoke_result("antigravity", "error", "antigravity smoke probe failed", started, isolated_home=home_mode, version=ver)  # noqa: E701
         parsed = None
         with suppress(ValueError, TypeError): parsed = json.loads(proc.stdout or "")  # noqa: E701
-        if proc.returncode == 0 and isinstance(parsed, Mapping) and not bool(parsed.get("is_error")) and (parsed.get("status") is None or str(parsed.get("status")).strip().upper() == "SUCCESS") and str(parsed.get("result") or parsed.get("response") or "").strip().rstrip(".!").lower() == "ok": return runners._smoke_result("antigravity", "ok", f"antigravity isolated smoke probe succeeded{f' (v{ver})' if ver else ''}", started, isolated_home="ephemeral", exit_code=0, version=ver)  # noqa: E701
+        if proc.returncode == 0 and isinstance(parsed, Mapping) and not bool(parsed.get("is_error")) and (parsed.get("status") is None or str(parsed.get("status")).strip().upper() == "SUCCESS") and str(parsed.get("result") or parsed.get("response") or "").strip().rstrip(".!").lower() == "ok": return runners._smoke_result("antigravity", "ok", f"antigravity smoke probe succeeded{f' (v{ver})' if ver else ''}", started, isolated_home=home_mode, exit_code=0, version=ver)  # noqa: E701
         st = "auth_error" if runners._is_auth_error_text(f"{proc.stdout or ''}\n{proc.stderr or ''}") else "error"
-        return runners._smoke_result("antigravity", st, f"antigravity {'authentication' if st == 'auth_error' else 'smoke probe'} failed (exit {proc.returncode})", started, isolated_home="ephemeral", exit_code=proc.returncode, version=ver)
+        return runners._smoke_result("antigravity", st, f"antigravity {'authentication' if st == 'auth_error' else 'smoke probe'} failed (exit {proc.returncode})", started, isolated_home=home_mode, exit_code=proc.returncode, version=ver)
     return runners._run_with_smoke_tmp("antigravity", _body)
 def run_worker_smoke(*, lanes: str | Sequence[str] | None = None, env_file: str | Path | None = None, host: str | None = None, timeout: float = runners.DEFAULT_SMOKE_TIMEOUT, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
@@ -281,6 +298,7 @@ def run_worker_smoke(*, lanes: str | Sequence[str] | None = None, env_file: str 
     _req(os.path.lexists(target_env), f"worker.env not found: {target_env}")
     worker_env = _load_env(target_env)
     probe_env = {**{k: v for k, v in eff_env.items() if k in runners._SMOKE_BASE_ENV_KEYS}, **{k: v for k, v in worker_env.items() if k in (SAFE_IMPORT_ENV_KEYS - {"GITHUB_TOKEN", "GH_TOKEN"})}}
+    probe_env["PATH"] = _resolve_launchd_path(worker_env, eff_env=eff_env, home=base_home)
     for k in (worker.WORKER_TOKEN_ENV_KEY, "GITHUB_TOKEN", "GH_TOKEN"): probe_env.pop(k, None)  # noqa: E701
     probe_env.setdefault("HOME", str(base_home))
     cli_ovr = {k: v.strip() for k, ek in (("codex", "CODEX_CLI_PATH"), ("claude", "CLAUDE_CLI_PATH")) if isinstance(v := worker_env.get(ek), str) and v.strip()}
