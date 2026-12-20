@@ -12,14 +12,14 @@ class WorkerServiceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home, cfg_dir = Path(tmp), Path(tmp) / ".config/code-mower"
             cfg_dir.mkdir(parents=True, mode=0o700); (cfg_dir / "fleet.json").write_text(json.dumps({"cloud_gate_url": "https://gate.example.com"}), encoding="utf-8")  # noqa: E702
-            (import_env := home / "import.env").write_text("OPENAI_API_KEY=dummy-key\nCODE_MOWER_ANTIGRAVITY_MODEL=gemini-3.1-pro\nUNSAFE_EXTRA=ignored\n", encoding="utf-8"); os.chmod(import_env, 0o600)  # noqa: E702
+            (import_env := home / "import.env").write_text("OPENAI_API_KEY=dummy-key\nCODE_MOWER_ANTIGRAVITY_MODEL=gemini-3.1-pro\nCODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME=1\nUNSAFE_EXTRA=ignored\n", encoding="utf-8"); os.chmod(import_env, 0o600)  # noqa: E702
             dry = worker_service.run_worker_init(import_env=import_env, apply=False, skip_smoke=True, no_launchctl=True, env={}, home=home)
             self.assertTrue(dry["dry_run"] and dry["ok"] and dry["control_plane_url"] == "https://gate.example.com" and not (cfg_dir / "worker.env").exists() and not (home / worker_service.DEFAULT_PLIST_REL).exists())
             applied = worker_service.run_worker_init(import_env=import_env, lanes="codex,claude", concurrency=3, apply=True, skip_smoke=True, no_launchctl=True, env={}, home=home)
             env_path, plist_path = cfg_dir / "worker.env", home / worker_service.DEFAULT_PLIST_REL
             parsed = worker.load_worker_env(env_path, env={})
             first_token, pl = parsed[worker.WORKER_TOKEN_ENV_KEY], plistlib.loads(plist_path.read_bytes())
-            self.assertEqual((applied["dry_run"], applied["token_action"], stat.S_IMODE(os.lstat(env_path).st_mode), stat.S_IMODE(os.lstat(plist_path).st_mode), parsed["OPENAI_API_KEY"], parsed["CODE_MOWER_ANTIGRAVITY_MODEL"], "UNSAFE_EXTRA" in parsed), (False, "generated", 0o600, 0o644, "dummy-key", "gemini-3.1-pro", False))
+            self.assertEqual((applied["dry_run"], applied["token_action"], stat.S_IMODE(os.lstat(env_path).st_mode), stat.S_IMODE(os.lstat(plist_path).st_mode), parsed["OPENAI_API_KEY"], parsed["CODE_MOWER_ANTIGRAVITY_MODEL"], parsed["CODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME"], "UNSAFE_EXTRA" in parsed), (False, "generated", 0o600, 0o644, "dummy-key", "gemini-3.1-pro", "1", False))
             self.assertTrue(all(first_token not in t and "dummy-key" not in t for t in (json.dumps(applied), worker_service.render_worker_text(applied))))
             self.assertEqual((pl["Label"], "SessionCreate" in pl, pl["ProgramArguments"][1:4]), (worker_service.LAUNCHAGENT_LABEL, False, ["-P", "-m", "code_mower.worker"]))
             rerun = worker_service.run_worker_init(apply=True, skip_smoke=True, no_launchctl=True, env={}, home=home)
@@ -59,7 +59,7 @@ class WorkerServiceTests(unittest.TestCase):
     def test_worker_smoke_strips_secrets_and_exercises_antigravity_auth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home, env_path, seen_envs, seen_argvs = Path(tmp), Path(tmp) / ".config/code-mower/worker.env", [], []
-            env_path.parent.mkdir(parents=True, mode=0o700); env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-1234\nGITHUB_TOKEN=gh-dummy\nOPENAI_API_KEY=dummy-k\nCLAUDE_CODE_OAUTH_TOKEN=dummy-o\n", encoding="utf-8"); os.chmod(env_path, 0o600)  # noqa: E702
+            env_path.parent.mkdir(parents=True, mode=0o700); env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-1234\nGITHUB_TOKEN=gh-dummy\nOPENAI_API_KEY=dummy-k\nCLAUDE_CODE_OAUTH_TOKEN=dummy-o\nCODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME=1\n", encoding="utf-8"); os.chmod(env_path, 0o600)  # noqa: E702
             def fake_run(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
                 seen_envs.append(dict(kw.get("env") or {})); seen_argvs.append(list(argv))  # type: ignore[arg-type]  # noqa: E702
                 if argv[0] == "claude": return subprocess.CompletedProcess(argv, 0, json.dumps({"result": "ok", "is_error": False}), "")  # noqa: E701
@@ -141,7 +141,7 @@ class WorkerServiceTests(unittest.TestCase):
             child_env = worker.build_auditor_env("codex", home_env={"HOME": str(home)}, artifact_dir=home, worker_env={"PATH": "/custom/bin:."}, ambient_env={"PATH": "/opt/homebrew/bin:/usr/bin"})
             self.assertEqual(child_env["PATH"], "/custom/bin:/opt/homebrew/bin:/usr/bin")
 
-    def test_antigravity_smoke_uses_ambient_home_ephemeral_tmp_and_strips_secrets(self) -> None:
+    def test_antigravity_smoke_requires_opt_in_and_uses_ambient_home_when_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home, env_path, seen_envs, seen_argvs, seen_cwds = Path(tmp), Path(tmp) / ".config/code-mower/worker.env", [], [], []
             env_path.parent.mkdir(parents=True, mode=0o700)
@@ -152,6 +152,11 @@ class WorkerServiceTests(unittest.TestCase):
                 seen_argvs.append(list(argv))
                 seen_cwds.append(str(kw.get("cwd") or ""))
                 return subprocess.CompletedProcess(argv, 0, "agy 1.5.30\n" if "--version" in argv else json.dumps({"status": "SUCCESS", "is_error": False, "result": "ok"}), "")
+            denied = worker_service.run_worker_smoke(lanes="antigravity", env_file=env_path, run=fake_run, env={"PATH": "/usr/bin:/bin"}, home=home)
+            self.assertEqual((denied["ok"], denied["checks"][0]["status"], denied["checks"][0]["isolated_home"], seen_envs), (False, "auth_error", "ephemeral", []))
+            self.assertIn("CODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME=1", denied["checks"][0]["detail"])
+            env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-agy\nGITHUB_TOKEN=gh-secret\nGH_TOKEN=gh-secret-2\nCODE_MOWER_ANTIGRAVITY_MODEL=gemini-3.1-pro\nCODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME=1\n", encoding="utf-8")
+            os.chmod(env_path, 0o600)
             res = worker_service.run_worker_smoke(lanes="antigravity", env_file=env_path, run=fake_run, env={"PATH": "/usr/bin:/bin", "GH_TOKEN": "ambient-gh"}, home=home)
             self.assertTrue(res["ok"] and res["checks"][0]["isolated_home"] == "ambient" and seen_envs)
             self.assertTrue(any("--model" in a and "gemini-3.1-pro" in a for a in seen_argvs))

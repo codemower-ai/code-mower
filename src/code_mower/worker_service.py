@@ -254,6 +254,8 @@ def run_worker_service_remove(*, env_file: str | Path | None = None, plist_path:
     return {"schema_version": SCHEMA_VERSION, "action": "service.remove", "ok": True, "host": "local", "label": LAUNCHAGENT_LABEL, "plist_path": str(target_plist), "plist_removed": removed["plist"], "env_file": str(target_env), "env_removed": removed["worker.env"]}
 def _smoke_check_antigravity(env_map: Mapping[str, str], *, run: RunFn, timeout: float, source_home: Path | None) -> dict[str, Any]:
     def _body(tmp_root: Path, started: float) -> dict[str, Any]:
+        if not worker.allow_ambient_antigravity_home(env_map):
+            return runners._smoke_result("antigravity", "auth_error", f"set {worker.AMBIENT_ANTIGRAVITY_HOME_ENV_KEY}=1 in worker.env to allow Antigravity ambient HOME auth", started, isolated_home="ephemeral")
         deadline, home_mode, tmp_dir = started + timeout, "ambient", tmp_root / "tmp"
         try:
             tmp_dir.mkdir(mode=0o700, exist_ok=True)

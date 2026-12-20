@@ -34,6 +34,7 @@ from .provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephe
 
 DEFAULT_WORKER_ENV_REL, DEFAULT_MIRRORS_REL = Path(".config/code-mower/worker.env"), Path(".local/share/code-mower/mirrors")
 WORKER_TOKEN_ENV_KEY, CONTROL_PLANE_URL_ENV_KEY, SIGNATURE_HEADER, VERDICT_PATH_ENV_KEY = "CODE_MOWER_WORKER_TOKEN", "CODE_MOWER_CONTROL_PLANE_URL", "X-Code-Mower-Signature-256", "CODE_MOWER_WORKER_VERDICT_PATH"
+AMBIENT_ANTIGRAVITY_HOME_ENV_KEY = "CODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME"
 MAX_WORKER_ENV_BYTES, MAX_RESPONSE_BYTES, MAX_ARTIFACT_BYTES = 262_144, 1_048_576, 1_048_576
 DEFAULT_CONCURRENCY, MAX_CONCURRENCY, DEFAULT_CLAIM_WAIT_SECONDS, MAX_RETAINED_RESULTS = 4, 16, 25, 100
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS, DEFAULT_JOB_TIMEOUT_SECONDS, DEFAULT_KILL_GRACE_SECONDS = 30.0, 900.0, 5.0
@@ -43,7 +44,7 @@ _STRICT_ENV_KEY_RE, _REPO_SLUG_RE, _SHA40_RE = re.compile(r"^[A-Z_][A-Z0-9_]*\Z"
 _WORKER_ID_RE, _ERROR_CODE_RE, _SUMMARY_PROSE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z"), re.compile(r"^[a-z0-9_]{1,64}\Z"), re.compile(r"[|`]|\b(?:def|class|function) \w+[:(]|\b(?:print|console\.log)\(")
 _UNICODE_LINE_SEPS, _LOCALHOST_HOSTS = frozenset("\x85\u2028\u2029"), frozenset({"localhost", "127.0.0.1", "::1"})
 _BASE_CHILD_ENV_KEYS = frozenset({"PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "PYTHONPATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"})
-_LANE_PROVIDER_ENV_KEYS: Mapping[str, frozenset[str]] = {"codex": frozenset({"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT", "CODEX_MODEL", "OPENAI_MODEL", "CODE_MOWER_CODEX_MODEL", "CODEX_CLI_PATH", "GITHUB_TOKEN"}), "claude": frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT", "ANTHROPIC_API_KEY", "CLAUDE_AUDIT_MODEL", "CLAUDE_AUDIT_EFFORT", "CLAUDE_CLI_PATH", "GITHUB_TOKEN"}), "antigravity": frozenset({"CODE_MOWER_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL", "CODE_MOWER_ANTIGRAVITY_EFFORT", "ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_USE_AMBIENT_HOME", "GITHUB_TOKEN"})}
+_LANE_PROVIDER_ENV_KEYS: Mapping[str, frozenset[str]] = {"codex": frozenset({"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT", "CODEX_MODEL", "OPENAI_MODEL", "CODE_MOWER_CODEX_MODEL", "CODEX_CLI_PATH", "GITHUB_TOKEN"}), "claude": frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT", "ANTHROPIC_API_KEY", "CLAUDE_AUDIT_MODEL", "CLAUDE_AUDIT_EFFORT", "CLAUDE_CLI_PATH", "GITHUB_TOKEN"}), "antigravity": frozenset({"CODE_MOWER_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL", "CODE_MOWER_ANTIGRAVITY_EFFORT", "ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_USE_AMBIENT_HOME", AMBIENT_ANTIGRAVITY_HOME_ENV_KEY, "GITHUB_TOKEN"})}
 _GIT_UNSET_ENV_KEYS = (WORKER_TOKEN_ENV_KEY, "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR")
 class WorkerError(RuntimeError): ...
 class WorkerControlPlaneError(WorkerError):
@@ -70,6 +71,9 @@ def validate_repo_slug(repo: str) -> str:
 def validate_head_sha(head_sha: str) -> str: return _req(_SHA40_RE.fullmatch(norm := (head_sha.strip().lower() if isinstance(head_sha, str) else "")), f"invalid head_sha: {head_sha!r}", norm)  # noqa: E704
 def validate_pr_number(pr_number: Any) -> int: return _req(type(pr_number) is int and pr_number > 0, f"invalid pr_number: {pr_number!r}", pr_number)  # noqa: E704
 def normalize_lane(lane: str) -> str: return _req((canonical := vendors.canonicalize_lane_alias(lane)) in LANE_MODULES, f"unsupported worker lane: {lane!r}", canonical)  # noqa: E704
+def allow_ambient_antigravity_home(env: Mapping[str, str] | None = None) -> bool:
+    raw = (os.environ if env is None else env).get(AMBIENT_ANTIGRAVITY_HOME_ENV_KEY)
+    return isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes", "on"}
 def validate_worker_id(raw: str) -> str: return _req((c := raw.strip() if isinstance(raw, str) else "") and _WORKER_ID_RE.fullmatch(c) and ".." not in c, f"invalid worker_id: {raw!r}", c)  # noqa: E704
 def _validate_secret_token(raw: str, label: str) -> str: return _req(isinstance(raw, str) and raw and not any(ord(c) <= 32 or ord(c) >= 127 for c in raw), f"{label} must be a non-empty printable ASCII token without whitespace", raw)  # noqa: E704
 def _read_strict_file_bytes(path: Path, *, label: str, max_bytes: int, require_0600: bool) -> bytes:
@@ -280,8 +284,9 @@ def run_job(job: Mapping[str, Any], *, client: WorkerControlPlaneClient, mirror_
             cancel_event = stack.enter_context(_heartbeat_guard(client=client, lease_token=lease_token, worker_id=worker_id, version=version, host=resolved_host, active_jobs_fn=active_jobs_fn, interval=heartbeat_interval_seconds, lanes=norm_lanes))
             stage = "env_setup_failed"
             try:
-                home_env, artifact_dir = prepare_ephemeral_audit_home(job_root / "env", provider=lane, source_home=None if lane == "antigravity" else source_home, auth_relpaths=() if lane == "antigravity" else None), job_root / "verdicts"
-                if lane == "antigravity":
+                use_ambient_agy = lane == "antigravity" and allow_ambient_antigravity_home(worker_env)
+                home_env, artifact_dir = prepare_ephemeral_audit_home(job_root / "env", provider=lane, source_home=None if use_ambient_agy else source_home, auth_relpaths=() if use_ambient_agy else None), job_root / "verdicts"
+                if use_ambient_agy:
                     home_env["HOME"] = str(source_home if source_home is not None else Path.home())
                     if os.name != "posix": home_env["USERPROFILE"] = home_env["HOME"]  # noqa: E701
                 artifact_dir.mkdir(mode=0o700, parents=True, exist_ok=True); stage = "checkout_failed"  # noqa: E702
@@ -382,7 +387,7 @@ def _exec_lane_job(lane: str, *, repo: str, pr_number: int, head_sha: str, repo_
             from . import antigravity_cli_audit_pr as agy
             changed = [p for p in pr_worktree.run_git_text(repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
             _, eff_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules or None, t_blockers, changed)
-            payload = agy.run_antigravity_cli_audit(repo=repo, pr_number=pr_number, github_token=token, command=os.environ.get("ANTIGRAVITY_CLI_COMMAND", agy.DEFAULT_ANTIGRAVITY_COMMAND), expected_head_sha=head_sha, repo_path=repo_path, base_ref=verified_base, allow_ambient_home=True, isolate_home=True)
+            payload = agy.run_antigravity_cli_audit(repo=repo, pr_number=pr_number, github_token=token, command=os.environ.get("ANTIGRAVITY_CLI_COMMAND", agy.DEFAULT_ANTIGRAVITY_COMMAND), expected_head_sha=head_sha, repo_path=repo_path, base_ref=verified_base, allow_ambient_home=allow_ambient_antigravity_home(os.environ), isolate_home=True)
             verdict_upper, _, _ = agy.format_antigravity_audit_comment(payload, merge_authority=True, blocker_severities=eff_blockers)
             v_obj, diag = (payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}), (payload.get("diagnostics") if isinstance(payload.get("diagnostics"), Mapping) else {})
             artifact = {"lane_id": "antigravity", "repo": repo, "pr_number": pr_number, "head_sha_start": str(payload.get("head_sha") or ""), "head_sha_end": str(payload.get("head_sha_end") or payload.get("head_sha") or ""), "verdict": verdict_upper, "findings": list(v_obj.get("findings") or []) if isinstance(v_obj.get("findings"), list) else [], "diff_truncated": diag.get("diff_truncated") is not False, "returncode": payload.get("returncode")}
