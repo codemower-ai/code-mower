@@ -13,7 +13,7 @@ from .provider_runners.process import prepare_ephemeral_audit_home
 SCHEMA_VERSION, LAUNCHAGENT_LABEL, DEFAULT_PLIST_REL, DEFAULT_LOG_DIR_REL = "code_mower.worker_service.v1", "com.codemower.worker", Path("Library/LaunchAgents/com.codemower.worker.plist"), Path(".local/state/code-mower")
 DEFAULT_LANES, CLOUD_GATE_URL_ENV_KEY, DEFAULT_AGY_COMMAND = ("codex", "claude", "antigravity"), "CODE_MOWER_CLOUD_GATE_URL", "agy"
 SAFE_IMPORT_ENV_KEYS: frozenset[str] = frozenset().union(*worker._LANE_PROVIDER_ENV_KEYS.values()) | frozenset({"PATH", "GH_TOKEN"})
-_DEFAULT_LAUNCHD_PATH, _PID_RE, _RUN_STATE_RE, _NOT_LOADED_RE = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", re.compile(r"\bpid\s*=\s*(\d+)\b"), re.compile(r"\bstate\s*=\s*running\b"), re.compile(r"(?:could not find|not found|no such process|not loaded)", re.IGNORECASE)
+_DEFAULT_LAUNCHD_PATH, _PID_RE, _RUN_STATE_RE, _NOT_LOADED_RE, _PY_NAME_RE = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", re.compile(r"\bpid\s*=\s*(\d+)\b"), re.compile(r"\bstate\s*=\s*running\b"), re.compile(r"(?:could not find|not found|no such process|not loaded)", re.IGNORECASE), re.compile(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", re.IGNORECASE)
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 class WorkerServiceError(RuntimeError): ...
 def _req(cond: object, msg: str, val: Any = None) -> Any:
@@ -112,7 +112,7 @@ def _run_cmd(argv: Sequence[str], *, run: RunFn, timeout: float = 15.0, env: Map
 def _launchd_domain() -> str: return f"gui/{os.getuid() if hasattr(os, 'getuid') else 0}"  # noqa: E704
 def _plist_flag(argv: Sequence[Any], flag: str) -> str | None: return next((argv[i + 1] for i in range(len(argv) - 1) if argv[i] == flag and isinstance(argv[i + 1], str)), None)  # noqa: E704
 def _assert_distinct_paths(a: Path, *others: Path) -> None: _req(all(a != b and os.path.realpath(a) != os.path.realpath(b) for b in others), "plist path and worker.env path must be distinct")  # noqa: E704
-def _is_worker_prog(prog: Any) -> bool: return isinstance(prog, list) and bool(prog) and all(isinstance(x, str) and x.strip() for x in prog) and (prog[1:3] == ["-m", "code_mower.worker"] or prog[1:4] == ["-P", "-m", "code_mower.worker"])  # noqa: E704
+def _is_worker_prog(prog: Any) -> bool: return isinstance(prog, list) and bool(prog) and all(isinstance(x, str) and x.strip() for x in prog) and os.path.isabs(prog[0]) and bool(_PY_NAME_RE.fullmatch(Path(prog[0]).name)) and (prog[1:3] == ["-m", "code_mower.worker"] or prog[1:4] == ["-P", "-m", "code_mower.worker"]) and not any(a.split("=", 1)[0] in {"--exec-lane", "--once", "--help", "-h", "--version"} for a in prog[1:])  # noqa: E704
 def _bootout_checked(target: str, *, run: RunFn) -> bool:
     proc = _run_cmd(["launchctl", "bootout", target], run=run)
     if proc.returncode == 0: return True  # noqa: E701
@@ -207,9 +207,12 @@ def run_worker_service_restart(*, plist_path: str | Path | None = None, host: st
 def run_worker_service_remove(*, env_file: str | Path | None = None, plist_path: str | Path | None = None, remove_env: bool = False, host: str | None = None, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
     if host is not None: return _run_remote(host, ["code-mower", "worker", "service", "remove", "--json", *(["--remove-env"] if remove_env else []), *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--env-file": env_file, "--plist-path": plist_path}, expected_action="service.remove")  # noqa: E701
-    base_home = _home(home, env)
+    base_home, pl_dict = _home(home, env), None
     target_plist = _plist_path(plist_path, home=base_home)
-    plist_env_arg = _plist_flag(loaded[1]["ProgramArguments"], "--env-file") if (os.path.lexists(target_plist) and (loaded := runners._load_plist(target_plist)) and isinstance(loaded[1].get("ProgramArguments"), list)) else None
+    if os.path.lexists(target_plist):
+        _, pl_dict, pl_err = runners._load_plist_checked(target_plist)
+        _req(target_plist.suffix == ".plist" and pl_err is None and isinstance(pl_dict, Mapping) and pl_dict.get("Label") == LAUNCHAGENT_LABEL, pl_err or f"refusing to remove non-worker LaunchAgent file: {target_plist}")
+    plist_env_arg = _plist_flag(pl_dict["ProgramArguments"], "--env-file") if (isinstance(pl_dict, Mapping) and isinstance(pl_dict.get("ProgramArguments"), list)) else None
     if remove_env and env_file is None: _req(plist_env_arg is not None, "refusing --remove-env without explicit --env-file when plist is missing, unreadable, or omits --env-file")  # noqa: E701
     target_env = _env_path(env_file if env_file is not None else plist_env_arg, home=base_home)
     _assert_distinct_paths(target_plist, target_env, _env_path(None, home=base_home))
@@ -310,14 +313,15 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
     pl_prog = pl_dict["ProgramArguments"] if (isinstance(pl_dict, Mapping) and _is_worker_prog(pl_dict.get("ProgramArguments"))) else []
     if self_update_fn is None: _req(pl_err is None and bool(pl_prog), pl_err or f"LaunchAgent plist invalid or missing worker ProgramArguments: {tp}")  # noqa: E701
     d_py = Path(os.path.abspath(pl_prog[0])) if pl_prog else None
-    inst = self_update.detect_installation(env=env) if (self_update_fn is None and d_py is not None and str(d_py) == os.path.abspath(sys.executable)) else None
-    if self_update_fn is None and d_py is not None and not (inst is not None and inst.method in {"uv", "pipx", "pip"} and os.path.abspath(inst.executable) == str(d_py)):
+    env_ovr = home is not None or (env is not None and any(env.get(k) != os.environ.get(k) for k in ("HOME", "PATH", "PIPX_HOME", "PIPX_LOCAL_VENVS", "PIPX_GLOBAL_HOME", "UV_TOOL_DIR")))
+    inst = self_update.detect_installation(env=env) if (self_update_fn is None and d_py is not None and not env_ovr and str(d_py) == os.path.abspath(sys.executable)) else None
+    if self_update_fn is None and d_py is not None and not (inst is not None and inst.method in {"uv", "pipx"} and os.path.abspath(inst.executable) == str(d_py)):
         try: target_ver = version if version is not None else self_update.fetch_pypi_version()  # noqa: E701
         except (self_update.SelfUpdateError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
         before_ver = runners._probe_python_version(d_py, run=runner, env=env)
         already_ok = version is None and before_ver is not None and self_update._parse_version(before_ver) >= self_update._parse_version(target_ver)
         pip_argv = [str(d_py), "-P", "-m", "pip", "install", "--upgrade", "--no-cache-dir", f"{self_update.PACKAGE_NAME}=={target_ver}"]
-        proc = None if (not apply or already_ok) else _run_cmd(pip_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env={k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"})
+        proc = None if (not apply or already_ok) else _run_cmd(pip_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env={k: v for k, v in (os.environ if env is None else env).items() if k not in {"PYTHONPATH", "PIP_USER", "PIP_TARGET", "PIP_PREFIX"}})
         upd = {"ok": True if proc is None else proc.returncode == 0, "status": ("up_to_date" if already_ok else "dry_run") if proc is None else (("updated" if before_ver != target_ver else "up_to_date") if proc.returncode == 0 else "error"), "current_version": before_ver or "unknown", "new_version": before_ver if already_ok else target_ver, "command": None if already_ok else pip_argv, "daemon_python": str(d_py), **({"error": f"pip upgrade failed (exit {proc.returncode})"} if (proc is not None and proc.returncode != 0) else {})}
     else:
         try: upd = (self_update.run_self_update if self_update_fn is None else self_update_fn)(version=version, dry_run=not apply, skip_runner_venv=True, run=runner, env=env, home=home, **({"install_info": inst} if self_update_fn is None else {}))  # noqa: E701
