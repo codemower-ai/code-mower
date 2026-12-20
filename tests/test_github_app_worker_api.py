@@ -8,7 +8,7 @@ from typing import Any
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from code_mower import cli as root_cli, policy_spec
+from code_mower import cli as root_cli, policy_spec, worker
 from code_mower.github_app import GitHubAppClient, GitHubAppConfig, InstallationTokenProvider, RawHttpResponse, Reconciler, RepositoryAllowlist, cli, compute_webhook_signature, get_profile, worker_api
 from code_mower.github_app.audit_dispatch import AuditDispatchKey
 from code_mower.github_app.state_store import GateStateStore
@@ -60,6 +60,21 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             store.enqueue_job(AuditDispatchKey(OTHER_REPO, 9, SHA_A, "claude"))
             unlisted = self._req(port, "POST", "/worker/claim", claim | {"lanes": ["claude"]})[1]["job"]
             self.assertEqual((box[0][0], job["repo"], job["pr_number"], st, hb["ok"], hb["cancelled"], w_seen["last_seen_at"], w_seen["active_jobs"], st2, hb2["cancelled"], hb2["reason"], unlisted), (200, REPO, 10, 200, True, False, 1050.0, 1, 200, True, "superseded", None))
+    def test_worker_client_heartbeat_wire_compatibility(self) -> None:
+        with GateStateStore(":memory:") as store:
+            port = self._start_server(_make_reconciler(), store)
+            client = worker.WorkerControlPlaneClient(f"http://127.0.0.1:{port}", TOKEN_FIXTURE, allow_insecure_localhost=True)
+            store.enqueue_job(AuditDispatchKey(REPO, 15, SHA_A, "codex"))
+            job = client.claim("w-wire", ["codex"], version="2.2.0", host="mac-1", active_jobs=0, wait_seconds=1)
+            self.assertIsNotNone(job)
+            assert job is not None
+            hb_no_lanes = client.heartbeat(job["lease_token"], "w-wire", version="2.2.0", host="mac-1", active_jobs=1)
+            hb_with_lanes = client.heartbeat(job["lease_token"], "w-wire", version="2.2.0", host="mac-1", active_jobs=1, lanes=["codex", "claude"])
+            store.enqueue_job(AuditDispatchKey(REPO, 15, SHA_B, "codex"))
+            hb_superseded = client.heartbeat(job["lease_token"], "w-wire", version="2.2.0", host="mac-1", active_jobs=1, lanes=["codex", "claude"])
+            bad_lanes_only = self._req(port, "POST", "/worker/heartbeat", {"lease_token": job["lease_token"], "worker_id": "w-wire", "lanes": ["codex"]})[0]
+            bad_ver = self._req(port, "POST", "/worker/heartbeat", {"lease_token": job["lease_token"], "worker_id": "w-wire", "version": 123})[0]
+            self.assertEqual((hb_no_lanes["ok"], hb_no_lanes["cancelled"], hb_with_lanes["ok"], hb_with_lanes["cancelled"], hb_superseded["cancelled"], hb_superseded["reason"], store.list_workers()[0]["lanes"], bad_lanes_only, bad_ver), (True, False, True, False, True, "superseded", ["codex", "claude"], 400, 400))
     def test_verdict_reservation_shadow_reconcile_and_secret_isolation(self) -> None:
         now, checks, tasks = [1000.0], [], []; rec = _make_reconciler(check_runs=checks)  # noqa: E702
         rec._dispatcher = mock.Mock(dispatch=mock.Mock(side_effect=lambda t: tasks.append(t) or mock.Mock(accepted=True)))

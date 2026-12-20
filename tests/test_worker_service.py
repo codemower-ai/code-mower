@@ -138,7 +138,7 @@ class WorkerServiceTests(unittest.TestCase):
             self.assertEqual(custom_parts[:3], ["/custom/bin", "/opt/homebrew/bin", local_bin])
             self.assertNotIn(".", custom_parts)
             self.assertEqual(len(custom_parts), len(set(custom_parts)))
-            child_env = worker.build_auditor_env("codex", home_env={"HOME": str(home)}, artifact_dir=home, worker_env={"PATH": "/custom/bin"}, ambient_env={"PATH": "/opt/homebrew/bin:/usr/bin"})
+            child_env = worker.build_auditor_env("codex", home_env={"HOME": str(home)}, artifact_dir=home, worker_env={"PATH": "/custom/bin:."}, ambient_env={"PATH": "/opt/homebrew/bin:/usr/bin"})
             self.assertEqual(child_env["PATH"], "/custom/bin:/opt/homebrew/bin:/usr/bin")
 
     def test_antigravity_smoke_uses_ambient_home_ephemeral_tmp_and_strips_secrets(self) -> None:
