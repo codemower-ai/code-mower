@@ -48,13 +48,15 @@ class WorkerServiceTests(unittest.TestCase):
             st = worker_service.run_worker_service_status(env_file=env_path, no_launchctl=True, env={}, home=home)
             self.assertEqual((st["healthy"], st["plist_ok"], st["env_ok"], st["token_present"], st["session_create"], st["lanes"], st["concurrency"], st["version"], "--allow-insecure-localhost" in pl["ProgramArguments"]), (True, True, True, True, False, ["codex", "antigravity"], 2, __version__, True))
             self.assertNotIn("cmw-unit-tok-0001", json.dumps(st))
-            for bad_prog in (["/bin/echo", "-m", "code_mower.worker"], [sys.executable, "-P", "-m", "code_mower.worker", "--once"]):
+            for bad_prog in (["/bin/echo", "-m", "code_mower.worker"], [sys.executable, "-P", "-m", "code_mower.worker", "--once"], [sys.executable, "-P", "-m", "code_mower.worker", "--exec-lane=codex"]):
                 (bad_pl := home / "bad.plist").write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": bad_prog}))
                 self.assertFalse(worker_service.run_worker_service_status(env_file=env_path, plist_path=bad_pl, no_launchctl=True, env={}, home=home)["healthy"])
             with mock.patch.object(worker_service.sys, "platform", "darwin"):
                 self.assertFalse(worker_service.run_worker_service_status(env_file=env_path, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, "code-mower 2.1.0\n" if "--version" in a else "state = waiting\n", ""), env={}, home=home)["healthy"])
             (custom_env := home / "custom.env").write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-9999\n", encoding="utf-8")
             self.assertRaises(worker_service.WorkerServiceError, worker_service.run_worker_service_remove, plist_path=custom_env, remove_env=False, no_launchctl=True, env={}, home=home)
+            worker_service.run_worker_service_install(env_file=env_path, plist_path=(custom_pl := home / "custom-agent"), control_plane_url="https://cp.example.com", no_launchctl=True, env={}, home=home)
+            self.assertTrue(worker_service.run_worker_service_remove(plist_path=custom_pl, no_launchctl=True, env={}, home=home)["plist_removed"] and not custom_pl.exists())
             pl_path.unlink()
             self.assertRaisesRegex(worker_service.WorkerServiceError, "refusing --remove-env", worker_service.run_worker_service_remove, remove_env=True, no_launchctl=True, env={}, home=home)
             self.assertTrue(env_path.exists() and custom_env.exists())
@@ -62,9 +64,7 @@ class WorkerServiceTests(unittest.TestCase):
     def test_worker_smoke_strips_secrets_and_exercises_antigravity_auth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home, env_path, seen_envs, seen_argvs = Path(tmp), Path(tmp) / ".config/code-mower/worker.env", [], []
-            env_path.parent.mkdir(parents=True, mode=0o700)
-            env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-1234\nGITHUB_TOKEN=gh-dummy\nOPENAI_API_KEY=dummy-k\nCLAUDE_CODE_OAUTH_TOKEN=dummy-o\n", encoding="utf-8")
-            os.chmod(env_path, 0o600)
+            env_path.parent.mkdir(parents=True, mode=0o700); env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-1234\nGITHUB_TOKEN=gh-dummy\nOPENAI_API_KEY=dummy-k\nCLAUDE_CODE_OAUTH_TOKEN=dummy-o\n", encoding="utf-8"); os.chmod(env_path, 0o600)  # noqa: E702
             def fake_run(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
                 seen_envs.append(dict(kw.get("env") or {})); seen_argvs.append(list(argv))  # type: ignore[arg-type]  # noqa: E702
                 if argv[0] == "claude": return subprocess.CompletedProcess(argv, 0, json.dumps({"result": "ok", "is_error": False}), "")  # noqa: E701
@@ -72,10 +72,8 @@ class WorkerServiceTests(unittest.TestCase):
                 if argv[0] == "agy": return subprocess.CompletedProcess(argv, 0, "agy 1.5.30\n" if "--version" in argv else json.dumps({"status": "SUCCESS", "is_error": False, "result": "ok"}), "")  # noqa: E701
                 raise AssertionError(f"unexpected argv: {argv}")
             res = worker_service.run_worker_smoke(lanes="codex,claude,antigravity", env_file=env_path, run=fake_run, env={"PATH": "/usr/bin:/bin"}, home=home)
-            self.assertEqual((res["ok"], res["summary"]["passed"], [c["provider"] for c in res["checks"]]), (True, 3, ["codex", "claude", "antigravity"]))
-            self.assertTrue(any(a[0] == "agy" and "--print" in a for a in seen_argvs))
+            self.assertEqual((res["ok"], res["summary"]["passed"], [c["provider"] for c in res["checks"]], any(a[0] == "agy" and "--print" in a for a in seen_argvs), "cmw-tok-1234" in json.dumps(res)), (True, 3, ["codex", "claude", "antigravity"], True, False))
             self.assertTrue(seen_envs and all(worker.WORKER_TOKEN_ENV_KEY not in e and "GITHUB_TOKEN" not in e for e in seen_envs))
-            self.assertNotIn("cmw-tok-1234", json.dumps(res))
 
     def test_self_update_separate_interpreter_remote_ssh_and_cli_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -83,24 +81,18 @@ class WorkerServiceTests(unittest.TestCase):
             worker_service.run_worker_init(control_plane_url="https://cp.example.com", python_exe=home / "worker-venv/bin/python", apply=True, skip_smoke=True, no_launchctl=True, env={}, home=home)
             def sep_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
                 sep_cmds.append(list(argv))
-                if "--version" in argv: return subprocess.CompletedProcess(argv, 0, f"code-mower {'2.2.0' if any('pip' in c for c in sep_cmds) else '2.1.0'}\n", "")  # noqa: E701
-                return subprocess.CompletedProcess(argv, 0, "", "")
+                return subprocess.CompletedProcess(argv, 0, f"code-mower {'2.2.0' if any('pip' in c for c in sep_cmds) else '2.1.0'}\n" if "--version" in argv else "", "")
             sep_res = worker_service.run_worker_self_update(version="2.2.0", apply=True, no_launchctl=True, run=sep_run, env={}, home=home)
             self.assertTrue(sep_res["ok"] and sep_res["after_version"] == "2.2.0" and any(c[:5] == [str(home / "worker-venv/bin/python"), "-P", "-m", "pip", "install"] for c in sep_cmds))
             (bad_pl := home / "empty.plist").write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": []}))
             self.assertRaisesRegex(worker_service.WorkerServiceError, "ProgramArguments", worker_service.run_worker_self_update, version="2.2.0", plist_path=bad_pl, no_launchctl=True, env={}, home=home)
             worker_service.run_worker_init(control_plane_url="https://cp.example.com", python_exe=sys.executable, apply=True, skip_smoke=True, no_launchctl=True, env={}, home=home)
-            with mock.patch.object(self_update, "detect_installation", return_value=self_update.InstallInfo("pipx", sys.executable, "pipx")), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("wrong")):
-                dry_same = worker_service.run_worker_self_update(version="2.2.0", apply=False, no_launchctl=True, run=sep_run, env={"HOME": str(home), "PATH": "/usr/bin"}, home=home)
+            with mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("wrong")):
+                dry_same = worker_service.run_worker_self_update(version="2.2.0", apply=False, no_launchctl=True, run=sep_run, env={"XDG_DATA_HOME": str(home), "HOME": str(home)}, home=home)
             self.assertEqual(dry_same["update"]["command"][:5], [os.path.abspath(sys.executable), "-P", "-m", "pip", "install"])
             rem = worker_service.run_worker_service_status(host="worker.example.internal", run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, json.dumps({"action": "service.status", "ok": True, "healthy": True, "version": "2.2.0"}), ""))
             self.assertEqual((rem["host"], rem["healthy"], rem["version"]), ("worker.example.internal", True, "2.2.0"))
-            with mock.patch.object(worker, "run_worker_main", return_value=0) as run_mock:
-                self.assertEqual(cli.main(["worker", "run", "--once"]), 0); run_mock.assert_called_once_with(["--once"])  # noqa: E702
-            with redirect_stdout(buf := io.StringIO()):
-                rc = cli.main(["worker", "service", "status", "--env-file", str(home / ".config/code-mower/worker.env"), "--plist-path", str(home / worker_service.DEFAULT_PLIST_REL), "--no-launchctl", "--json"])
+            with mock.patch.object(worker, "run_worker_main", return_value=0) as run_mock: self.assertEqual(cli.main(["worker", "run", "--once"]), 0); run_mock.assert_called_once_with(["--once"])  # noqa: E701, E702
+            with redirect_stdout(buf := io.StringIO()): rc = cli.main(["worker", "service", "status", "--env-file", str(home / ".config/code-mower/worker.env"), "--plist-path", str(home / worker_service.DEFAULT_PLIST_REL), "--no-launchctl", "--json"])  # noqa: E701
             self.assertEqual((rc, json.loads(buf.getvalue())["plist_exists"]), (0, True))
-
-
-if __name__ == "__main__":
-    unittest.main()
+if __name__ == "__main__": unittest.main()  # noqa: E701
