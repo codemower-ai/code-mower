@@ -10,7 +10,7 @@ from typing import Any
 from . import __version__, runners, self_update, worker
 
 SCHEMA_VERSION, LAUNCHAGENT_LABEL, DEFAULT_PLIST_REL, DEFAULT_LOG_DIR_REL = "code_mower.worker_service.v1", "com.codemower.worker", Path("Library/LaunchAgents/com.codemower.worker.plist"), Path(".local/state/code-mower")
-DEFAULT_LANES, CLOUD_GATE_URL_ENV_KEY, DEFAULT_AGY_COMMAND = ("codex", "claude", "antigravity"), "CODE_MOWER_CLOUD_GATE_URL", "agy"
+DEFAULT_LANES, CLOUD_GATE_URL_ENV_KEY, DEFAULT_AGY_COMMAND = ("codex", "claude"), "CODE_MOWER_CLOUD_GATE_URL", "agy"
 SAFE_IMPORT_ENV_KEYS: frozenset[str] = frozenset().union(*worker._LANE_PROVIDER_ENV_KEYS.values()) | frozenset({"PATH", "GH_TOKEN"})
 _DEFAULT_LAUNCHD_PATH, _PID_RE, _RUN_STATE_RE, _NOT_LOADED_RE, _PY_NAME_RE = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", re.compile(r"\bpid\s*=\s*(\d+)\b"), re.compile(r"\bstate\s*=\s*running\b"), re.compile(r"(?:could not find|not found|no such process|not loaded)", re.IGNORECASE), re.compile(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", re.IGNORECASE)
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
