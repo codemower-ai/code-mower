@@ -6,9 +6,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "src") not in sys.path: sys.path.insert(0, str(ROOT / "src"))  # noqa: E701
-from code_mower import __version__, cli, worker, worker_service  # noqa: E402
+if str(p := Path(__file__).resolve().parents[1] / "src") not in sys.path: sys.path.insert(0, str(p))  # noqa: E701
+from code_mower import __version__, cli, self_update, worker, worker_service  # noqa: E402
 
 
 class WorkerServiceTests(unittest.TestCase):
@@ -17,19 +16,16 @@ class WorkerServiceTests(unittest.TestCase):
             home, cfg_dir = Path(tmp), Path(tmp) / ".config/code-mower"
             cfg_dir.mkdir(parents=True, mode=0o700)
             (cfg_dir / "fleet.json").write_text(json.dumps({"cloud_gate_url": "https://gate.example.com"}), encoding="utf-8")
-            (import_env := home / "import.env").write_text("OPENAI_API_KEY=dummy-key\nUNSAFE_EXTRA=ignored\n", encoding="utf-8")
-            os.chmod(import_env, 0o600)
+            (import_env := home / "import.env").write_text("OPENAI_API_KEY=dummy-key\nUNSAFE_EXTRA=ignored\n", encoding="utf-8"); os.chmod(import_env, 0o600)  # noqa: E702
             dry = worker_service.run_worker_init(import_env=import_env, apply=False, skip_smoke=True, no_launchctl=True, env={}, home=home)
-            self.assertTrue(dry["dry_run"] and dry["ok"] and dry["control_plane_url"] == "https://gate.example.com")
-            self.assertFalse((cfg_dir / "worker.env").exists() or (home / worker_service.DEFAULT_PLIST_REL).exists())
+            self.assertTrue(dry["dry_run"] and dry["ok"] and dry["control_plane_url"] == "https://gate.example.com" and not (cfg_dir / "worker.env").exists() and not (home / worker_service.DEFAULT_PLIST_REL).exists())
             applied = worker_service.run_worker_init(import_env=import_env, lanes="codex,claude", concurrency=3, apply=True, skip_smoke=True, no_launchctl=True, env={}, home=home)
             env_path, plist_path = cfg_dir / "worker.env", home / worker_service.DEFAULT_PLIST_REL
             self.assertEqual((applied["dry_run"], applied["token_action"], stat.S_IMODE(os.lstat(env_path).st_mode), stat.S_IMODE(os.lstat(plist_path).st_mode)), (False, "generated", 0o600, 0o644))
             parsed = worker.load_worker_env(env_path, env={})
             first_token = parsed[worker.WORKER_TOKEN_ENV_KEY]
             self.assertEqual((parsed["OPENAI_API_KEY"], "UNSAFE_EXTRA" in parsed), ("dummy-key", False))
-            for text in (json.dumps(applied), worker_service.render_worker_text(applied)):
-                self.assertNotIn(first_token, text); self.assertNotIn("dummy-key", text)  # noqa: E702
+            self.assertTrue(all(first_token not in t and "dummy-key" not in t for t in (json.dumps(applied), worker_service.render_worker_text(applied))))
             pl = plistlib.loads(plist_path.read_bytes())
             self.assertEqual((pl["Label"], "SessionCreate" in pl, pl["ProgramArguments"][1:4]), (worker_service.LAUNCHAGENT_LABEL, False, ["-P", "-m", "code_mower.worker"]))
             rerun = worker_service.run_worker_init(apply=True, skip_smoke=True, no_launchctl=True, env={}, home=home)
@@ -39,36 +35,26 @@ class WorkerServiceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home, env_path = Path(tmp), Path(tmp) / ".config/code-mower/worker.env"
             env_path.parent.mkdir(parents=True, mode=0o700)
-            env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-unit-tok-0001\n", encoding="utf-8")
-            os.chmod(env_path, 0o644)
-            with self.assertRaisesRegex(worker_service.WorkerServiceError, "unsafe owner/mode"):
-                worker_service.run_worker_service_install(env_file=env_path, no_launchctl=True, env={}, home=home)
+            env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-unit-tok-0001\n", encoding="utf-8"); os.chmod(env_path, 0o644)  # noqa: E702
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "unsafe owner/mode", worker_service.run_worker_service_install, env_file=env_path, no_launchctl=True, env={}, home=home)
             (link_env := home / "link.env").symlink_to(env_path)
-            with self.assertRaisesRegex(worker_service.WorkerServiceError, "symlink"):
-                worker_service.run_worker_service_install(env_file=link_env, no_launchctl=True, env={}, home=home)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "symlink", worker_service.run_worker_service_install, env_file=link_env, no_launchctl=True, env={}, home=home)
             os.chmod(env_path, 0o600)
-            with self.assertRaisesRegex(worker_service.WorkerServiceError, "control-plane URL is required"):
-                worker_service.run_worker_service_install(env_file=env_path, no_launchctl=True, env={}, home=home)
-            with self.assertRaisesRegex(worker_service.WorkerServiceError, "distinct"):
-                worker_service.run_worker_service_install(env_file=env_path, plist_path=env_path, control_plane_url="https://cp.example.com", no_launchctl=True, env={}, home=home)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "control-plane URL is required", worker_service.run_worker_service_install, env_file=env_path, no_launchctl=True, env={}, home=home)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "distinct", worker_service.run_worker_service_install, env_file=env_path, plist_path=env_path, control_plane_url="https://cp.example.com", no_launchctl=True, env={}, home=home)
             self.assertTrue(worker_service.run_worker_service_install(env_file=env_path, control_plane_url="http://127.0.0.1:8080", lanes="codex,antigravity", concurrency=2, no_launchctl=True, allow_insecure_localhost=True, env={}, home=home)["ok"])
-            pl_path = home / worker_service.DEFAULT_PLIST_REL
-            pl = plistlib.loads(pl_path.read_bytes())
-            # Non-POSIX plist write initializes temp candidate cleanly without UnboundLocalError.
+            pl = plistlib.loads((pl_path := home / worker_service.DEFAULT_PLIST_REL).read_bytes())
             with mock.patch.object(worker_service.os, "name", "nt"): worker_service._write_plist_atomic(pl_path, pl, home=home)  # noqa: E701
-            self.assertIn("--allow-insecure-localhost", pl["ProgramArguments"])
             st = worker_service.run_worker_service_status(env_file=env_path, no_launchctl=True, env={}, home=home)
-            self.assertEqual((st["healthy"], st["plist_ok"], st["env_ok"], st["token_present"], st["session_create"], st["lanes"], st["concurrency"], st["version"]), (True, True, True, True, False, ["codex", "antigravity"], 2, __version__))
+            self.assertEqual((st["healthy"], st["plist_ok"], st["env_ok"], st["token_present"], st["session_create"], st["lanes"], st["concurrency"], st["version"], "--allow-insecure-localhost" in pl["ProgramArguments"]), (True, True, True, True, False, ["codex", "antigravity"], 2, __version__, True))
             self.assertNotIn("cmw-unit-tok-0001", json.dumps(st))
-            # Bad plist program and stopped macOS LaunchAgent must both report unhealthy.
-            (bad_pl := home / "bad.plist").write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [sys.executable, "-c", "pass"]}))
+            (bad_pl := home / "bad.plist").write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [sys.executable, "-c", "pass", "-m", "code_mower.worker"]}))
             self.assertFalse(worker_service.run_worker_service_status(env_file=env_path, plist_path=bad_pl, no_launchctl=True, env={}, home=home)["healthy"])
             with mock.patch.object(worker_service.sys, "platform", "darwin"):
                 self.assertFalse(worker_service.run_worker_service_status(env_file=env_path, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, "code-mower 2.1.0\n" if "--version" in a else "state = waiting\n", ""), env={}, home=home)["healthy"])
-            # Missing/unreadable default plist must refuse --remove-env without explicit --env-file.
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "distinct", worker_service.run_worker_service_remove, plist_path=env_path, remove_env=False, no_launchctl=True, env={}, home=home)
             pl_path.unlink()
-            with self.assertRaisesRegex(worker_service.WorkerServiceError, "refusing --remove-env"):
-                worker_service.run_worker_service_remove(remove_env=True, no_launchctl=True, env={}, home=home)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "refusing --remove-env", worker_service.run_worker_service_remove, remove_env=True, no_launchctl=True, env={}, home=home)
             self.assertTrue(env_path.exists())
 
     def test_worker_smoke_strips_secrets_and_exercises_antigravity_auth(self) -> None:
@@ -99,6 +85,13 @@ class WorkerServiceTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, "", "")
             sep_res = worker_service.run_worker_self_update(version="2.2.0", apply=True, no_launchctl=True, run=sep_run, env={}, home=home)
             self.assertTrue(sep_res["ok"] and sep_res["after_version"] == "2.2.0" and any(c[:5] == [str(home / "worker-venv/bin/python"), "-P", "-m", "pip", "install"] for c in sep_cmds))
+            (bad_pl := home / "empty.plist").write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": []}))
+            with self.assertRaisesRegex(worker_service.WorkerServiceError, "ProgramArguments"):
+                worker_service.run_worker_self_update(version="2.2.0", plist_path=bad_pl, no_launchctl=True, env={}, home=home)
+            worker_service.run_worker_init(control_plane_url="https://cp.example.com", python_exe=sys.executable, apply=True, skip_smoke=True, no_launchctl=True, env={}, home=home)
+            with mock.patch.object(self_update, "detect_installation", return_value=self_update.InstallInfo("pipx", "/other/pipx/bin/python", "pipx")), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("wrong")):
+                dry_same = worker_service.run_worker_self_update(version="2.2.0", apply=False, no_launchctl=True, run=sep_run, env={}, home=home)
+            self.assertEqual(dry_same["update"]["command"][:5], [os.path.abspath(sys.executable), "-P", "-m", "pip", "install"])
             rem = worker_service.run_worker_service_status(host="worker.example.internal", run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, json.dumps({"action": "service.status", "ok": True, "healthy": True, "version": "2.2.0"}), ""))
             self.assertEqual((rem["host"], rem["healthy"], rem["version"]), ("worker.example.internal", True, "2.2.0"))
             with mock.patch.object(worker, "run_worker_main", return_value=0) as run_mock:
