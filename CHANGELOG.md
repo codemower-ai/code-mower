@@ -7,6 +7,66 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 2.2.0 — Single `code-mower worker` Daemon, Durable SQLite Queue & DB Policy Store, Continuous Calibration Gate, Built-In ROI Telemetry, and v1 Retirement Prep
+
+Code Mower 2.2.0 introduces the single-process `code-mower worker` daemon and
+durable SQLite worker queue / DB policy store on the Hosted Cloud Gate, ships
+continuous calibration gating (`code-mower calibration bench`) and built-in ROI
+telemetry (`code-mower stats --repo`), archives pre-v2 planning docs with v1
+`init` deprecation guidance, and closes post-v2.1.0 DX carry-overs. The
+[release notes](docs/v220-release-notes.md) and
+[qualification contract](docs/v220-qualification.md) cover all 12 merges since
+v2.1.0 (Ref #1386).
+
+- **Single `code-mower worker` daemon and lifecycle CLI.**
+  Added an outbound HTTPS long-poll audit worker executor (`worker.py`) with
+  `--concurrency`, local bare-mirror + ephemeral worktree checkouts, isolated
+  `HOME`/`TMPDIR` reviewer execution, 30s heartbeats with immediate stale-SHA
+  process-group cancellation, private-repo Git auth, and HMAC-signed
+  `/audit-verdicts` reporting (#1414). Added `worker_service.py` and the
+  `code-mower worker` lifecycle CLI (`init`, `run`, `smoke`, `self-update`,
+  `service install|status|restart|remove` for a single macOS LaunchAgent +
+  mode-`0600` `~/.config/code-mower/worker.env`), plus `doctor --fleet` worker
+  health checks (`fleet.worker_online`, `fleet.worker_version`,
+  `fleet.worker_smoke`; #1417). Fixed `/worker/heartbeat` wire-protocol
+  compatibility between `worker.py` and `worker_api.py`, waited for
+  `launchctl bootout` unload before `bootstrap`, populated
+  Homebrew/`~/.local/bin` `PATH` in LaunchAgent plists, defaulted worker lanes
+  to `("codex", "claude")`, and gated ambient `HOME` exposure for Antigravity
+  behind explicit `CODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME=1` opt-in (#1419).
+- **Railway durable SQLite job queue, worker HTTP API, and DB policy store.**
+  Added stdlib SQLite `GateStateStore` (`github_app/state_store.py`) for
+  durable audit job queuing (lease tokens/TTL, stale-SHA supersession, 1x
+  `infra_error` retry), worker heartbeats, and persistent per-repo policy
+  projections (#1412). Wired `github_app/worker_api.py` into the Hosted Cloud
+  Gate HTTP server (`POST /worker/claim`, `POST /worker/heartbeat`,
+  `GET /worker/status`, `POST /policy-sync`, lease-validated
+  `POST /audit-verdicts`, anonymized `/readyz` `worker_pool`), live
+  `Reconciler` queue dispatch and DB policy overlay, signed
+  `code-mower policy sync-cloud --apply --cloud-gate-url`, and non-root `/data`
+  volume support in `docker/gate.Dockerfile` (#1415).
+- **Continuous calibration gate and built-in ROI telemetry.**
+  Added `code-mower calibration bench` with live reviewer CLI/model provenance
+  version-bump detection, atomic baseline persistence, and strict `--gate`
+  exit-code enforcement (#1410). Added `code-mower stats --repo` (`stats.py`)
+  computing median open-to-merge latency, Round-1 pass rate, confirmed P0/P1
+  defects caught per kLOC, and 14-day post-merge revert/hotfix rate from
+  attested PR history (#1413).
+- **v1 retirement prep, pre-v2 docs archive, and post-v2.1.0 fixes.**
+  Archived pre-v2 historical planning/audit docs cleanly under `docs/archive/`
+  and added v2.2.0 deprecation guidance on `--legacy-v1` `init` scaffolding
+  (#1416). Defaulted `code-mower init --preset` to v2 zero-workflow
+  `.code-mower/policy.yml` with explicit `--thin` opt-in and wired
+  `antigravity_cli` lane config (`github-actions[bot]`,
+  `decision_coverage=True`) plus opt-in `trigger_policy` / `enabled_by_default`
+  support in Actions-mode gate templates (#1405, #1411). Rejected
+  `audit_publication.prepare_review` for unconfigured local lanes (#1404,
+  #1407), exempted `gate.publisher=cloud_app` from workflow-based
+  `provider.review_hygiene` checks while failing closed on competing Actions
+  gate publishers (#1403), fixed stale covered entries in `fleet_heartbeat.py`
+  (#1398), preserved `--no-cache-dir` during `pipx` `self-update` (#1409), and
+  aligned canonical guides with the published v2.1.0 baseline (#1406).
+
 ## 2.1.0 — Live Lever-3 Hosted Cloud Gate (`active_pr_ops`), Hybrid Zero-Workflow Migration, Calibrated Antigravity 3rd Merge-Authority Peer Lane, and v2-by-Default Onboarding
 
 Code Mower 2.1.0 activates the Hosted Cloud Gate `active_pr_ops` hybrid

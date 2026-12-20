@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 2.1.0
-previous_version: 2.0.0
-previous_wheel_sha256: 3e69a0243b22afdcf1330b32e33b8b8282809c49de80689a5547dee852acf36c
-tag: v2.1.0
-package_spec: code-mower==2.1.0
+version: 2.2.0
+previous_version: 2.1.0
+previous_wheel_sha256: 065088d6f97719a6ac724e692a1236de137b754bd2f0b428d874a718ae0ff465
+tag: v2.2.0
+package_spec: code-mower==2.2.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v210-release-notes.md
-  qualification: docs/v210-qualification.md
-  runbook: docs/v210-release-runbook.md
+  notes: docs/v220-release-notes.md
+  qualification: docs/v220-qualification.md
+  runbook: docs/v220-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -36,6 +36,9 @@ required_modules:
   - agent_sync_rules.py
   - audit_findings.py
   - runners.py
+  - worker.py
+  - worker_service.py
+  - stats.py
   - upgrade.py
   - agent_rules.py
   - vendor_families.py
@@ -81,6 +84,8 @@ required_modules:
   - github_app/dispatcher.py
   - github_app/owner_and_fix_ops.py
   - github_app/reconciler.py
+  - github_app/state_store.py
+  - github_app/worker_api.py
   - github_app/policy_parity.py
   - github_app/pr_ops_parity.py
   - acp/client.py
@@ -105,9 +110,9 @@ required_modules:
   - templates/workflows/code-mower-agent-pr-labeler.yml.j2
   - templates/workflows/cloud-audit-ubuntu.yml.j2
 required_docs:
-  - docs/v210-release-notes.md
-  - docs/v210-qualification.md
-  - docs/v210-release-runbook.md
+  - docs/v220-release-notes.md
+  - docs/v220-qualification.md
+  - docs/v220-release-runbook.md
   - docs/v2-zero-workflow-onboarding.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md

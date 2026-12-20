@@ -22,12 +22,12 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v2.1.0`, with package spec
-`code-mower==2.1.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v2.2.0`, with package spec
+`code-mower==2.2.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
-The published release on this line is
+The published baseline for this upgrade is
 [v2.1.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.1.0)
 (`e7a92096`, [PR #1402](https://github.com/codemower-ai/code-mower/pull/1402),
 closed [Epic #1384](https://github.com/codemower-ai/code-mower/issues/1384)),
@@ -35,13 +35,11 @@ building on
 [v2.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0)
 (`aaafa183`, [PR #1380](https://github.com/codemower-ai/code-mower/pull/1380),
 [PR #1382](https://github.com/codemower-ai/code-mower/pull/1382), closed
-[Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)). See the
-`v2.1.0` [release notes](v210-release-notes.md),
-[qualification contract](v210-qualification.md) and
-[publication runbook](v210-release-runbook.md). The next planned milestone is
-`v2.2.0` ([Epic #1386](https://github.com/codemower-ai/code-mower/issues/1386),
-self-hosted worker daemon eliminating the remaining 3 local-CLI
-Actions workflows).
+[Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)).
+[Epic #1386](https://github.com/codemower-ai/code-mower/issues/1386) tracks the
+`v2.2.0` [release notes](v220-release-notes.md),
+[qualification contract](v220-qualification.md) and
+[publication runbook](v220-release-runbook.md).
 
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
@@ -156,7 +154,7 @@ future hosted-service work.
 - Graphify's bounded provider foundation shipped in v1.4.0; its complete
   qualified integration, scorecard and query behavior shipped in v1.4.1. It
   remains optional and has no default dependency.
-- Slack in v2.1.0 retains one private workspace with explicit member, repository
+- Slack in v2.2.0 retains one private workspace with explicit member, repository
   and private-channel mappings plus private start, status, answer and
   confirmed-cancel interactions. Metadata-only lifecycle summaries remain
   disabled until the hosted service advertises the exact accepted contract.
@@ -170,18 +168,21 @@ future hosted-service work.
 - Broad unattended rollout and uncalibrated merge gates are outside the current
   product posture.
 
-## What Changes In v2.1.0
+## What Changes In v2.2.0
 
-`v2.1.0` activates the Hosted GitHub App `active_pr_ops` permission contract
-(`pull_requests: write` + `issues: write`, zero `contents`/merge authority) and
-adds `code-mower upgrade --to-zero-workflow --keep-local-cli-audits` for hybrid
-self-hosted local-CLI repositories. Bare `code-mower init` defaults to
-`.code-mower/policy.yml` (`--legacy-v1` fallback), `code-mower policy sync-cloud`
-exports full cloud policy projections, and `antigravity_cli` is promoted to a
-calibrated opt-in `merge_authority: true` 3rd peer lane across the 51-case
-benchmark corpus. Fleet operations gain `runners sync-env`, bounded 1x transient
-audit infra retry, `fleet heartbeat`, App permission and Claude OAuth expiry
-checks, and automatic standalone-pin / `builder:antigravity` upgrades.
+`v2.2.0` introduces the single-process outbound HTTPS `code-mower worker` daemon
+(`worker.py`, `worker_service.py`: `worker init|run|smoke|self-update|service`,
+bare-mirror ephemeral worktrees, isolated `HOME`/`TMPDIR`, 30s stale-SHA
+cancellation heartbeats, and `doctor --fleet` worker health checks) paired with
+a durable SQLite job queue and persistent DB policy store on the Hosted Cloud
+Gate (`github_app/state_store.py`, `github_app/worker_api.py`, signed
+`code-mower policy sync-cloud --apply --cloud-gate-url`, and `/data` volume
+support in `docker/gate.Dockerfile`). It also ships `code-mower calibration bench`
+for provenance version-bump gating, `code-mower stats --repo` for built-in ROI
+telemetry, pre-v2 docs archival with `--legacy-v1` deprecation guidance, v2
+defaulting for `init --preset`, and post-v2.1.0 fixes across `doctor`,
+`fleet heartbeat`, `audit_publication`, `antigravity_cli`, and `pipx`
+`self-update`.
 
 ## Near-Term Roadmap
 
@@ -191,10 +192,10 @@ direction, and phased execution plan, see
 
 ### Active Epics
 
-1. **`v2.2.0` self-hosted worker daemon ([#1386](https://github.com/codemower-ai/code-mower/issues/1386)).**
-   Eliminate the remaining 3 local-CLI GitHub Actions workflows
-   (`local-cli-audit.yml`, `local-audit-request.yml`, and
-   `local-audit-publication.yml`) via a direct self-hosted worker daemon.
+1. **`v2.2.0` release qualification ([#1386](https://github.com/codemower-ai/code-mower/issues/1386)).**
+   Verify all 12 merges through #1419, qualify the retained artifacts from the
+   reviewed merge SHA, record soak and adoption evidence, and obtain the owner
+   decision before tagging and publishing.
 2. **Deferred platform tracks.** Supervised Operator execution and additional
    ACP provider pilots remain deferred pending qualification.
 
