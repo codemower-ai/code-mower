@@ -111,7 +111,7 @@ def _run_cmd(argv: Sequence[str], *, run: RunFn, timeout: float = 15.0, env: Map
     except (OSError, subprocess.SubprocessError) as exc: raise WorkerServiceError(f"command failed ({argv[0]}): {exc}") from exc  # noqa: E701
 def _launchd_domain() -> str: return f"gui/{os.getuid() if hasattr(os, 'getuid') else 0}"  # noqa: E704
 _DAEMON_VALUE_FLAGS, _DAEMON_BOOL_FLAGS = frozenset({"--control-plane-url", "--env-file", "--worker-id", "--lanes", "--concurrency", "--wait-seconds", "--heartbeat-interval", "--job-timeout", "--mirrors-dir"}), frozenset({"--allow-insecure-localhost"})
-def _plist_flag(argv: Sequence[Any], flag: str) -> str | None: return next((argv[i + 1] if argv[i] == flag else argv[i][len(flag) + 1:] for i in range(len(argv)) if isinstance(argv[i], str) and ((argv[i] == flag and i + 1 < len(argv) and isinstance(argv[i + 1], str)) or argv[i].startswith(f"{flag}="))), None)  # noqa: E704
+def _plist_flag(argv: Sequence[Any], flag: str) -> str | None: return next((argv[i + 1] if argv[i] == flag else argv[i][len(flag) + 1:] for i in range(len(argv) - 1, -1, -1) if isinstance(argv[i], str) and ((argv[i] == flag and i + 1 < len(argv) and isinstance(argv[i + 1], str)) or argv[i].startswith(f"{flag}="))), None)  # noqa: E704
 def _assert_distinct_paths(a: Path, *others: Path) -> None: _req(all(a != b and os.path.realpath(a) != os.path.realpath(b) for b in others), "plist path and worker.env path must be distinct")  # noqa: E704
 def _load_owned_plist(path: Path, verb: str) -> dict[str, Any]:
     _, pl_dict, pl_err = runners._load_plist_checked(path)
@@ -119,10 +119,11 @@ def _load_owned_plist(path: Path, verb: str) -> dict[str, Any]:
 def _is_worker_prog(prog: Any) -> bool:
     if not (isinstance(prog, list) and prog and all(isinstance(x, str) and x.strip() for x in prog) and os.path.isabs(prog[0]) and _PY_NAME_RE.fullmatch(Path(prog[0]).name)): return False  # noqa: E701
     if (idx := 3 if prog[1:3] == ["-m", "code_mower.worker"] else (4 if prog[1:4] == ["-P", "-m", "code_mower.worker"] else -1)) < 0: return False  # noqa: E701
+    seen: set[str] = set()
     while idx < len(prog):
-        if (tok := prog[idx]) in _DAEMON_BOOL_FLAGS: idx += 1  # noqa: E701
-        elif tok in _DAEMON_VALUE_FLAGS and idx + 1 < len(prog) and not prog[idx + 1].startswith("-"): idx += 2  # noqa: E701
-        elif "=" in tok and (k := tok.split("=", 1))[0] in _DAEMON_VALUE_FLAGS and k[1].strip(): idx += 1  # noqa: E701
+        if (tok := prog[idx]) in _DAEMON_BOOL_FLAGS and tok not in seen: seen.add(tok); idx += 1  # noqa: E701, E702
+        elif tok in _DAEMON_VALUE_FLAGS and tok not in seen and idx + 1 < len(prog) and not prog[idx + 1].startswith("-"): seen.add(tok); idx += 2  # noqa: E701, E702
+        elif "=" in tok and (k := tok.split("=", 1))[0] in _DAEMON_VALUE_FLAGS and k[0] not in seen and k[1].strip(): seen.add(k[0]); idx += 1  # noqa: E701, E702
         else: return False  # noqa: E701
     return True
 def _bootout_checked(target: str, *, run: RunFn) -> bool:
@@ -212,8 +213,8 @@ def run_worker_service_restart(*, plist_path: str | Path | None = None, host: st
     if no_launchctl or sys.platform != "darwin": return {**base, "restarted": False, "method": "skipped"}  # noqa: E701
     domain = _launchd_domain()
     if _run_cmd(["launchctl", "kickstart", "-k", (target := f"{domain}/{LAUNCHAGENT_LABEL}")], run=runner).returncode == 0: return {**base, "restarted": True, "method": "kickstart"}  # noqa: E701
-    pst = os.lstat(target_plist) if os.path.lexists(target_plist) else None
-    _req(pst is not None and not stat.S_ISLNK(pst.st_mode) and stat.S_ISREG(pst.st_mode), f"LaunchAgent plist missing or invalid for bootstrap fallback: {target_plist}")
+    pl_r = _load_owned_plist(target_plist, "restart")
+    _req(pl_r.get("Program") is None and _is_worker_prog(pl_r.get("ProgramArguments")), f"LaunchAgent plist invalid for bootstrap fallback: {target_plist}")
     if _bootout_checked(target, run=runner): time.sleep(0.1)  # noqa: E701
     boot = _run_cmd(["launchctl", "bootstrap", domain, str(target_plist)], run=runner)
     _req(boot.returncode == 0, f"launchctl restart failed (exit {boot.returncode}): {(boot.stderr or boot.stdout or '').strip()}")
@@ -224,9 +225,10 @@ def run_worker_service_remove(*, env_file: str | Path | None = None, plist_path:
     base_home = _home(home, env)
     target_plist = _plist_path(plist_path, home=base_home)
     pl_dict = _load_owned_plist(target_plist, "remove") if os.path.lexists(target_plist) else None
-    plist_env_arg = _plist_flag(pl_dict["ProgramArguments"], "--env-file") if (isinstance(pl_dict, Mapping) and isinstance(pl_dict.get("ProgramArguments"), list)) else None
+    plist_env_arg = _plist_flag(pl_dict["ProgramArguments"], "--env-file") if (isinstance(pl_dict, Mapping) and pl_dict.get("Program") is None and _is_worker_prog(pl_dict.get("ProgramArguments"))) else None
     if remove_env and env_file is None: _req(plist_env_arg is not None, "refusing --remove-env without explicit --env-file when plist is missing, unreadable, or omits --env-file")  # noqa: E701
     target_env = _env_path(env_file if env_file is not None else plist_env_arg, home=base_home)
+    if remove_env and env_file is not None and plist_env_arg is not None: _req(os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)), "explicit --env-file does not match LaunchAgent plist --env-file")  # noqa: E701
     _assert_distinct_paths(target_plist, target_env, _env_path(None, home=base_home))
     if remove_env and os.path.lexists(target_env): _load_env(target_env, require_token=True)  # noqa: E701
     if sys.platform == "darwin" and not no_launchctl: _bootout_checked(f"{_launchd_domain()}/{LAUNCHAGENT_LABEL}", run=runner)  # noqa: E701
@@ -326,8 +328,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         try: upd = self_update_fn(version=version, dry_run=not apply, skip_runner_venv=True, run=runner, env=env, home=home)  # noqa: E701
         except (self_update.SelfUpdateError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
     else:
-        _req(os.path.lexists(tp := _plist_path(plist_path, home=base_home)), f"LaunchAgent plist not found: {tp}")
-        pl_dict = _load_owned_plist(tp, "update")
+        pl_dict = _load_owned_plist(tp := _plist_path(plist_path, home=base_home), "update")
         pl_prog = pl_dict["ProgramArguments"] if (pl_dict.get("Program") is None and _is_worker_prog(pl_dict.get("ProgramArguments"))) else []
         _req(bool(pl_prog), f"LaunchAgent plist invalid or missing worker ProgramArguments: {tp}")
         d_py = Path(os.path.abspath(pl_prog[0]))

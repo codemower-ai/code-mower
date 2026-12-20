@@ -42,19 +42,19 @@ class WorkerServiceTests(unittest.TestCase):
             st = worker_service.run_worker_service_status(env_file=env_path, no_launchctl=True, env={}, home=home)
             self.assertEqual((st["healthy"], st["plist_ok"], st["env_ok"], st["token_present"], st["session_create"], st["lanes"], st["concurrency"], st["version"], "--allow-insecure-localhost" in pl["ProgramArguments"]), (True, True, True, True, False, ["codex", "antigravity"], 2, __version__, True))
             self.assertNotIn("cmw-unit-tok-0001", json.dumps(st))
-            for bad_pl_obj in ({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": ["/bin/echo", "-m", "code_mower.worker"]}, {"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [sys.executable, "-P", "-m", "code_mower.worker", "--exec-lane=codex"]}, {"Label": worker_service.LAUNCHAGENT_LABEL, "Program": "/bin/sh", "ProgramArguments": [sys.executable, "-P", "-m", "code_mower.worker"]}):
+            for bad_pl_obj, want in (({**pl, "ProgramArguments": ["/bin/echo", "-m", "code_mower.worker"]}, "ProgramArguments"), ({**pl, "ProgramArguments": [sys.executable, "-P", "-m", "code_mower.worker", "--exec-lane=codex"]}, "ProgramArguments"), ({**pl, "Program": "/bin/sh"}, "Program")):
                 (bad_pl := home / "bad.plist").write_bytes(plistlib.dumps(bad_pl_obj))
-                self.assertFalse(worker_service.run_worker_service_status(env_file=env_path, plist_path=bad_pl, no_launchctl=True, env={}, home=home)["healthy"])
+                bad_st = worker_service.run_worker_service_status(env_file=env_path, plist_path=bad_pl, no_launchctl=True, env={}, home=home)
+                self.assertTrue(not bad_st["healthy"] and want in " ".join(bad_st["issues"]))
             with mock.patch.object(worker_service.sys, "platform", "darwin"):
                 self.assertFalse(worker_service.run_worker_service_status(env_file=env_path, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, "code-mower 2.1.0\n" if "--version" in a else "state = waiting\n", ""), env={}, home=home)["healthy"])
-            (custom_env := home / "custom.env").write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-9999\n", encoding="utf-8")
-            self.assertRaises(worker_service.WorkerServiceError, worker_service.run_worker_service_install, env_file=env_path, plist_path=custom_env, control_plane_url="https://cp.example.com", no_launchctl=True, env={}, home=home)
-            self.assertRaises(worker_service.WorkerServiceError, worker_service.run_worker_service_remove, plist_path=custom_env, remove_env=False, no_launchctl=True, env={}, home=home)
+                self.assertRaises(worker_service.WorkerServiceError, worker_service.run_worker_service_restart, plist_path=bad_pl, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 1, "", ""), env={}, home=home)
+            (custom_env := home / "custom.env").write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-9999\n", encoding="utf-8"); os.chmod(custom_env, 0o600)  # noqa: E702
+            for fn, kw in ((worker_service.run_worker_service_install, {"env_file": env_path, "plist_path": custom_env, "control_plane_url": "https://cp.example.com"}), (worker_service.run_worker_service_remove, {"plist_path": custom_env, "remove_env": False}), (worker_service.run_worker_service_remove, {"plist_path": pl_path, "env_file": custom_env, "remove_env": True}), (worker_service.run_worker_service_remove, {"plist_path": bad_pl, "remove_env": True})):
+                self.assertRaises(worker_service.WorkerServiceError, fn, no_launchctl=True, env={}, home=home, **kw)
             worker_service.run_worker_service_install(env_file=env_path, plist_path=(custom_pl := home / "custom-agent"), control_plane_url="https://cp.example.com", no_launchctl=True, env={}, home=home)
             self.assertTrue(worker_service.run_worker_service_remove(plist_path=custom_pl, no_launchctl=True, env={}, home=home)["plist_removed"] and not custom_pl.exists())
-            pl_path.unlink()
-            self.assertRaisesRegex(worker_service.WorkerServiceError, "refusing --remove-env", worker_service.run_worker_service_remove, remove_env=True, no_launchctl=True, env={}, home=home)
-            self.assertTrue(env_path.exists() and custom_env.exists())
+            pl_path.unlink(); self.assertRaisesRegex(worker_service.WorkerServiceError, "refusing --remove-env", worker_service.run_worker_service_remove, remove_env=True, no_launchctl=True, env={}, home=home); self.assertTrue(env_path.exists() and custom_env.exists())  # noqa: E702
 
     def test_worker_smoke_strips_secrets_and_exercises_antigravity_auth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
