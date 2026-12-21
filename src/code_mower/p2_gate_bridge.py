@@ -198,13 +198,12 @@ def _normalize_ci_workflows(raw: Any) -> tuple[str, ...]:
 
 _UNSUPPORTED_BRANCH_GLOB_CHARS = frozenset("?[]+\\")
 _CONDITIONAL_CI_KEYS = frozenset({"path", "branches", "branches_ignore", "paths", "paths_ignore"})
+_CONDITIONAL_CI_P2_CAP_SUPPORT = True
 
 
 def _gha_glob_to_regex(pat: str) -> str:
-    collapsed = re.sub(r"\*{2,}", "**", pat)
-    while "**/**" in collapsed:
-        collapsed = collapsed.replace("**/**", "**")
-    return re.sub(r"\*\*/|\*\*|\*|.", lambda m: "(?:.*/)?" if m.group(0) == "**/" else (".*" if m.group(0) == "**" else ("[^/]*" if m.group(0) == "*" else re.escape(m.group(0)))), collapsed, flags=re.S)
+    collapsed = re.sub(r"(^|/)\*\*(?:/\*\*)+(/|$)", r"\1**\2", re.sub(r"\*{2,}", "**", pat))
+    return re.sub(r"(?:^|(?<=/))\*\*/|\*\*|\*|.", lambda m: "(?:.*/)?" if m.group(0) == "**/" else (".*" if m.group(0) == "**" else ("[^/]*" if m.group(0) == "*" else re.escape(m.group(0)))), collapsed, flags=re.S)
 
 
 def _gha_branches_match(patterns: Sequence[str], target_branch: str) -> bool:

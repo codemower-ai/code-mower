@@ -554,6 +554,8 @@ class P2CapEvaluatorTests(unittest.TestCase):
         self.assertEqual(m(wfs, base_ref="release/v1", changed_files=("backend/api.go",)), (".github/workflows/not-docs.yml", ".github/workflows/rel.yml", ".github/workflows/not-ghp.yml"))
         self.assertEqual(m(wfs, base_ref="gh-pages", changed_files=()), ())
         self.assertEqual((m([{"path": ".github/workflows/docs.yml", "paths": ["docs/**"]}], base_ref="main", changed_files=(" docs/a.md",)), m([{"path": ".github/workflows/docs.yml", "paths": ["docs/*.md"]}], base_ref="main", changed_files=("docs/a.md ",))), ((), ()))
+        # Non-segment ** does not make literal '/' optional; repeated /**/**/ segments collapse cleanly.
+        self.assertEqual((m([{"path": ".github/workflows/a.yml", "paths": ["foo**/bar.py"]}], base_ref="main", changed_files=("foobar.py",)), m([{"path": ".github/workflows/a.yml", "paths": ["foo**/bar.py"]}], base_ref="main", changed_files=("foox/y/bar.py",)), m([{"path": ".github/workflows/a.yml", "paths": ["a**/**b"]}], base_ref="main", changed_files=("ab",)), m([{"path": ".github/workflows/a.yml", "paths": ["a/**/**/b"]}], base_ref="main", changed_files=("a/b",))), ((), (".github/workflows/a.yml",), (), (".github/workflows/a.yml",)))
         # Branch mismatch does not require changed_files; missing changed_files or missing base_ref when needed fails closed (None).
         rel_be = [{"path": ".github/workflows/rel-be.yml", "branches": ["release/*"], "paths": ["backend/**"]}]
         self.assertEqual(m(rel_be, base_ref="main", changed_files=None), ())
@@ -562,17 +564,10 @@ class P2CapEvaluatorTests(unittest.TestCase):
         self.assertIsNone(m([{"path": ".github/workflows/docs.yml", "paths": ["docs/**"]}], base_ref="main", changed_files=None))
         # Strict validation rejects malformed descriptors in both matching and parse_p2_cap_json.
         for bad_cond in (
-            "not-a-list",
-            [{"path": ".github/workflows/a.yml"}],
-            [{"path": "scripts/a.yml", "paths": ["src/**"]}],
+            "not-a-list", [{"path": ".github/workflows/a.yml"}], [{"path": "scripts/a.yml", "paths": ["src/**"]}],
             [{"path": ".github/workflows/a.yml", "paths": ["src/**"], "paths_ignore": ["docs/**"]}],
             [{"path": ".github/workflows/a.yml", "branches": ["main"], "branches_ignore": ["dev"]}],
-            [{"path": ".github/workflows/a.yml", "paths": ["src/[a-z].py"]}],
-            [{"path": ".github/workflows/a.yml", "paths": ["src/a?.py"]}],
-            [{"path": ".github/workflows/a.yml", "paths": ["/abs/path"]}],
-            [{"path": ".github/workflows/a.yml", "paths": ["../escape"]}],
-            [{"path": ".github/workflows/a.yml", "paths": ["!!neg"]}],
-            [{"path": ".github/workflows/a.yml", "paths": ["!docs/**"]}],
+            *([{"path": ".github/workflows/a.yml", "paths": [p]}] for p in ("src/[a-z].py", "src/a?.py", "/abs/path", "../escape", "!!neg", "!docs/**")),
             [{"path": ".github/workflows/a.yml", "paths": ["src/**"], "unknown": 1}],
             [{"path": ".github/workflows/a.yml", "paths": ["a/**"]}, {"path": ".github/workflows/a.yml", "paths": ["b/**"]}],
         ):
@@ -580,13 +575,7 @@ class P2CapEvaluatorTests(unittest.TestCase):
             self.assertIsNone(p2_gate_bridge.parse_p2_cap_json({"p2_round_limit": 6, "conditional_ci_workflows": bad_cond}), msg=bad_cond)
         self.assertIsNone(p2_gate_bridge.parse_p2_cap_json({"p2_round_limit": 6, "ci_discovery_incomplete": "yes"}))
         # Renamed files require valid previous_filename; invalid/missing previous_filename fails closed.
-        for bad_items in (
-            [{"filename": "src/new.py", "status": "renamed"}],
-            [{"filename": "src/new.py", "status": "renamed", "previous_filename": None}],
-            [{"filename": "src/new.py", "status": "renamed", "previous_filename": "   "}],
-            [{"filename": "src/new.py", "previous_filename": 123}],
-            [{"filename": "src/new.py", "previous_filename": "bad\npath"}],
-        ):
+        for bad_items in ([{"filename": "src/new.py", "status": "renamed"}], [{"filename": "src/new.py", "status": "renamed", "previous_filename": None}], [{"filename": "src/new.py", "status": "renamed", "previous_filename": "   "}], [{"filename": "src/new.py", "previous_filename": 123}], [{"filename": "src/new.py", "previous_filename": "bad\npath"}]):
             self.assertIsNone(p2_gate_bridge._extract_file_paths(bad_items), msg=bad_items)
         self.assertEqual(p2_gate_bridge._extract_file_paths([{"filename": "src/new.py", "status": "renamed", "previous_filename": "backend/old.py"}]), ("backend/old.py", "src/new.py"))
         valid_json = p2_gate_bridge.p2_cap_json_from_config(cfg_mod.load_config(STARTER_CONFIG), ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=wfs[:1])

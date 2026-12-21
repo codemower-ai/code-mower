@@ -2057,6 +2057,26 @@ def _discover_conditional_pr_ci_workflows(repo_root: str | Path | None, *, defau
     return tuple(out), complete
 
 
+def _local_bridge_supports_conditional_ci(root: Path) -> bool:
+    import ast
+    pkg, bridge, decisions = root / "src" / "code_mower", root / "src" / "code_mower" / "p2_gate_bridge.py", root / "src" / "code_mower" / "decisions.py"
+    if any(p.is_symlink() for p in (root / "src", pkg, pkg / "__init__.py", bridge, decisions)) or not (bridge.is_file() and decisions.is_file()):
+        return False
+    try:
+        btree, dtree = ast.parse(bridge.read_text(encoding="utf-8")), ast.parse(decisions.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return False
+    has_cap = any(isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "_CONDITIONAL_CI_P2_CAP_SUPPORT" for t in n.targets) and isinstance(n.value, ast.Constant) and n.value.value is True for n in btree.body)
+    bfuncs = {n.name for n in btree.body if isinstance(n, ast.FunctionDef)}
+    dec_fn = next((n for n in dtree.body if isinstance(n, ast.FunctionDef) and n.name == "collect_decision_records_from_comments"), None)
+    dec_args = {a.arg for a in (*dec_fn.args.posonlyargs, *dec_fn.args.args, *dec_fn.args.kwonlyargs)} if dec_fn else set()
+    return has_cap and {"is_bot_p2_checkin_hold", "evaluate_and_graduate_from_gate", "parse_p2_cap_json", "_matching_conditional_ci_workflows"}.issubset(bfuncs) and "head_sha" in dec_args
+
+
+def _needs_conditional_ci_runtime(all_pr_paths: Sequence[str], req_pr_paths: Sequence[str], cond_wfs: Sequence[Mapping[str, Any]], cond_complete: bool) -> bool:
+    return (not cond_complete) or (bool(cond_wfs) and (bool(req_pr_paths) or len(all_pr_paths) > 1))
+
+
 def _ref_supports_conditional_ci(ref: str | None) -> bool:
     m = re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", ref.strip()) if isinstance(ref, str) else None
     return bool(m) and (int(m.group(1)), int(m.group(2))) >= (2, 3)
@@ -2066,17 +2086,20 @@ def _standalone_runtime_supports_conditional_ci(repo_root: str | Path | None) ->
     if repo_root is None:
         return False
     root = Path(repo_root)
-    bridge = root / "src" / "code_mower" / "p2_gate_bridge.py"
-    if not bridge.is_symlink() and bridge.is_file():
-        return True
-    pin_path = root / "tools" / "code_mower_standalone_pin.env"
-    if not pin_path.is_symlink() and pin_path.is_file():
+    bridge, pin_path = root / "src" / "code_mower" / "p2_gate_bridge.py", root / "tools" / "code_mower_standalone_pin.env"
+    if bridge.is_symlink() or bridge.exists():
+        return _local_bridge_supports_conditional_ci(root)
+    if pin_path.is_symlink() or pin_path.exists():
+        if (root / "tools").is_symlink() or pin_path.is_symlink() or not pin_path.is_file():
+            return False
         from .migration import _is_standalone_pin_placeholder, _parse_standalone_pin_ref
         try:
             pin_ref = _parse_standalone_pin_ref(pin_path.read_text(encoding="utf-8"))
         except OSError:
             return False
-        if pin_ref and not _is_standalone_pin_placeholder(pin_ref):
+        if not pin_ref:
+            return False
+        if not _is_standalone_pin_placeholder(pin_ref):
             return _ref_supports_conditional_ci(pin_ref)
     try:
         tmpl_text = (Path(__file__).resolve().parent / GATE_WORKFLOW_TEMPLATE).read_text(encoding="utf-8")
@@ -2153,8 +2176,7 @@ def _gate_workflow_entry(
     pr_ci_presence = tuple(dict.fromkeys(w for w in all_pr_ci_paths if w)) if all_pr_ci_paths is not None else pr_ci_wfs
     req_ci_wfs = () if not p2_enabled else (pr_ci_wfs if required_ci_workflows is None else tuple(dict.fromkeys(w for w in required_ci_workflows if w and w != "Code Mower Local CLI Audits")))
     p2_ci_wfs = _required_p2_ci_workflows(pr_ci_presence, req_ci_wfs, repo_inspected=ci_discovery_inspected, has_push_ci=has_push_ci, conditional_ci_complete=conditional_ci_complete) if p2_enabled else ()
-    needs_cond_rt = bool(conditional_ci_workflows) and (bool(p2_ci_wfs) or len(pr_ci_presence) > 1)
-    cond_rt_fail_closed = p2_enabled and needs_cond_rt and not standalone_runtime_supports_conditional_ci
+    cond_rt_fail_closed = p2_enabled and _needs_conditional_ci_runtime(pr_ci_presence, req_ci_wfs, conditional_ci_workflows or (), conditional_ci_complete) and not standalone_runtime_supports_conditional_ci
     wf_names = list(dict.fromkeys(("Code Mower Local CLI Audits", *pr_ci_wfs)))
     entry: dict[str, Any] = {
         "path": GATE_WORKFLOW_PATH,
@@ -3644,7 +3666,11 @@ def render_init_plan(
         eff_app, eff_am = (use_github_app_token if use_github_app_token is not None else (detected_gate["use_github_app_token"] if detected_gate else True)), (detected_gate["enable_auto_merge"] if detected_gate else True)
         gate_author_vars = tuple(dict.fromkeys(_authors_env_for_lane(lid, ln) for lid, ln in selected_lanes.items() if ln.get("merge_authority") and _authors_env_for_lane(lid, ln)))
         thin_p2_enabled = _p2_cap_enabled_for_config(config)
+        thin_default_branches = _default_branches_from_config(config)
         thin_cur_ci_wfs = _discover_pr_ci_workflows(repo_root)
+        thin_cur_ci_paths = _discover_pr_ci_workflows(repo_root, return_paths=True)
+        thin_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True, default_branches=thin_default_branches)
+        thin_cond_wfs, thin_cond_ok = _discover_conditional_pr_ci_workflows(repo_root, default_branches=thin_default_branches)
         thin_legacy_ci_wfs = _discover_pr_ci_workflows(repo_root, legacy_v1110=True)
         thin_ci_wfs = thin_cur_ci_wfs if thin_p2_enabled else ()
         wf_runs = _reconcile_thin_workflow_run_workflows(
@@ -3662,6 +3688,8 @@ def render_init_plan(
                 raise ValueError(f"gate.publisher=cloud_app requires reusable_gate_ref >= v1.14.0 (got {pinned_ref!r})")
             if cloud_audit_ubuntu and (m := re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", pinned_ref)) and (int(m.group(1)), int(m.group(2))) < (1, 15):
                 raise ValueError(f"--cloud-audit-ubuntu requires reusable_gate_ref >= v1.15.0 or pinned commit SHA (got {pinned_ref!r})")
+            if thin_p2_enabled and _needs_conditional_ci_runtime(thin_cur_ci_paths, thin_req_ci_wfs, thin_cond_wfs, thin_cond_ok) and not _ref_supports_conditional_ci(pinned_ref):
+                raise ValueError(f"conditional P2-cap CI workflows require reusable_gate_ref >= v2.3.0 (got {pinned_ref!r}); pass --reusable-gate-ref v2.3.0+ or disable audit.p2_round_limit")
             wf_runs = (tuple(w for w in wf_runs if w != "Code Mower Cloud Audits (Ubuntu)") or ("Code Mower Local CLI Audits",)) if cloud_audit_ubuntu else wf_runs
             v_wf_runs, v_auths = code_mower_agent_rules._validate_workflow_run_workflows(wf_runs), code_mower_agent_rules._validate_decision_authorities(decision_authority_list)
             ref_caller = code_mower_agent_rules.render_thin_gate_caller_workflow(reusable_ref=pinned_ref, use_github_app_token=v_app, enable_auto_merge=v_am, policy_profile=policy_profile_name, lane_profile=profile.profile_id, author_env_vars=gate_author_vars, decision_authorities=decision_authority_list, secrets_map=preserved_secrets, fill_default_app_secrets=fill_default_app, author_inputs=preserved_authors, workflow_run_workflows=v_wf_runs, include_checks_token=thin_p2_enabled, gate_publisher=detected_gate.get("gate_publisher") if detected_gate is not None else None)
@@ -4154,6 +4182,8 @@ def render_init_plan(
                 legacy_ref_ci_wfs=legacy_ref_ci_wfs,
                 target_ci_wfs=reusable_ci_wfs,
             )
+            if reusable_p2_enabled and _needs_conditional_ci_runtime(cur_ci_paths, cur_req_ci_wfs, cur_cond_ci_wfs, cur_cond_complete) and not _ref_supports_conditional_ci(effective_reusable_ref):
+                raise ConfigError(f"conditional P2-cap CI workflows require reusable_gate_ref >= v2.3.0 (got {effective_reusable_ref!r}); pass --reusable-gate-ref v2.3.0+ or disable audit.p2_round_limit")
             try:
                 thin_text = code_mower_agent_rules.render_thin_gate_caller_workflow(
                     reusable_ref=effective_reusable_ref, use_github_app_token=effective_use_app_token,
