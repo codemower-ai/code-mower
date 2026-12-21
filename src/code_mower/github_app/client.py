@@ -1527,16 +1527,14 @@ class GitHubAppClient:
         max_b64 = ((max_bytes + 2) // 3) * 4 + (max_bytes // 40) + 1024
         if not isinstance(pl, Mapping) or pl.get("type") != "file" or pl.get("path") != expected_path or pl.get("encoding") != "base64" or not isinstance(content := pl.get("content"), str) or len(content) > max_b64 or (type(pl.get("size")) is int and not 0 <= pl["size"] <= max_bytes):
             raise ValueError(f"invalid or oversized default-branch {expected_path} payload")
-        raw_sha, blob_sha = pl.get("sha"), ""
-        if raw_sha is not None:
-            if not isinstance(raw_sha, str) or _SHA40_RE.fullmatch(raw_sha.strip()) is None:
-                raise ValueError(f"invalid blob sha in default-branch {expected_path} payload")
-            blob_sha = raw_sha.strip().lower()
+        raw_sha = pl.get("sha")
+        if raw_sha is not None and (not isinstance(raw_sha, str) or _SHA40_RE.fullmatch(raw_sha.strip()) is None):
+            raise ValueError(f"invalid blob sha in default-branch {expected_path} payload")
         try:
             raw = base64.b64decode(content.encode("ascii"), validate=False)
             if len(raw) > max_bytes:
                 raise ValueError(f"oversized default-branch {expected_path} payload")
-            return raw.decode("utf-8"), blob_sha
+            return raw.decode("utf-8"), (raw_sha.strip().lower() if raw_sha is not None else "")
         except (ValueError, UnicodeError) as exc:
             raise ValueError(f"invalid default-branch {expected_path} payload") from exc
 
@@ -1555,8 +1553,7 @@ class GitHubAppClient:
             try:
                 pl = self.request("GET", f"{prefix}/contents/{rel_path}?ref={ref_q}", halt_on_not_found=False, halt_on_forbidden=False).payload
             except GitHubAPIError as exc:
-                if exc.status == 404:
-                    continue
+                if exc.status == 404: continue  # noqa: E701
                 raise
             text, blob_sha = self._decode_policy_file_payload(pl, rel_path, max_bytes=max_bytes)
             return text, rel_path, blob_sha

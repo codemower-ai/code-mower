@@ -430,6 +430,10 @@ class GateStateStore:
         with self._lock:
             row = self._conn_or_raise().execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies WHERE repo=?", (_normalize_repo(repo),)).fetchone()
         return None if row is None else self._decode_policy(row)
+    def get_repo_policy_actor(self, repo: str) -> str | None:
+        with self._lock:
+            row = self._conn_or_raise().execute("SELECT updated_by FROM repo_policies WHERE repo=?", (_normalize_repo(repo),)).fetchone()
+        return None if row is None else str(row["updated_by"])
     def list_repo_policies(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             return {r["repo"]: self._decode_policy(r) for r in self._conn_or_raise().execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies ORDER BY repo ASC").fetchall()}
