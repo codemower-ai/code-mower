@@ -250,7 +250,8 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             def __init__(self) -> None:
                 self._chunks = [b"abc", b"def"]
                 self.fp = type("_FP", (), {"raw": type("_Raw", (), {"_sock": type("_S", (), {"settimeout": staticmethod(seen_so_timeouts.append)})()})()})()
-            def read(self, _n: int) -> bytes:
+            def read(self, _n: int) -> bytes: raise AssertionError("must prefer read1")  # noqa: E701
+            def read1(self, _n: int) -> bytes:
                 trickle_t[0] += 0.6
                 return self._chunks.pop(0) if self._chunks else b""
         with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"):

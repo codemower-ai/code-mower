@@ -497,11 +497,12 @@ def _open_no_redirect(request: urllib.request.Request, *, timeout: float) -> Any
 def _read_bounded_deadline(stream: Any, *, max_bytes: int, deadline: float, monotonic: Callable[[], float] = time.monotonic) -> bytes:
     buf, fp = bytearray(), getattr(stream, "fp", None)
     raw_sock = getattr(getattr(fp, "raw", None) or getattr(getattr(fp, "fp", None), "raw", None), "_sock", None)
+    read_fn = getattr(stream, "read1", None) or (getattr(fp, "read1", None) if isinstance(stream, urllib.error.HTTPError) else None) or stream.read
     while len(buf) < max_bytes:
         if (rem := deadline - monotonic()) <= 0: raise GitHubAppAuthError("GitHub auth transport exceeded timeout budget")  # noqa: E701
         if raw_sock is not None:
             with suppress(Exception): raw_sock.settimeout(rem)  # noqa: E701
-        chunk = stream.read(min(8192, max_bytes - len(buf)))
+        chunk = read_fn(min(8192, max_bytes - len(buf)))
         if deadline - monotonic() <= 0: raise GitHubAppAuthError("GitHub auth transport exceeded timeout budget")  # noqa: E701
         if not chunk: break  # noqa: E701
         buf.extend(chunk)
