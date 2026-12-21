@@ -229,7 +229,6 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
     ver, src = (pypi_ver or gh_ver or __version__), ("pypi" if pypi_ver else ("github_release" if gh_ver else "local_fallback"))
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
 _CM_RUN_TOKEN_RE = re.compile(r"\b(?:code[-_.]mower|codemower-ai/code-mower)\b|CODE_MOWER_", re.IGNORECASE)
-_CM_ENV_PIN_RE = re.compile(r"(?i)(?:\bcode[-_.]mower(?:\[[^\]]+\])?[ \t]*(?:==|>=|<=|~=|!=|@)|codemower-ai/code-mower)")
 _SIMPLE_INFO_CMD_RE = re.compile(r"^[ \t]*(?:echo|printf)(?:[ \t]+|$)", re.IGNORECASE)
 _STEP_SUMMARY_REDIR_RE = re.compile(r'>>?[ \t]*(?:"(?:\$GITHUB_STEP_SUMMARY|\$\{GITHUB_STEP_SUMMARY\})"|\$(?:GITHUB_STEP_SUMMARY|\{GITHUB_STEP_SUMMARY\}))[ \t]*\Z')
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
@@ -301,7 +300,7 @@ def _workflow_has_cm_invocation(doc: Any, *, raw_text: str = "") -> bool:
                 if _is_cm_uses(s.get("uses")) or (isinstance(run_s := s.get("run"), str) and _text_has_cm_exec(run_s)):
                     return True
         env_maps = [e for e in (doc.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for s in steps_all)) if isinstance(e, Mapping)]
-        return any((isinstance(k, str) and k.strip().upper().startswith("CODE_MOWER_")) or (isinstance(v, str) and bool(_CM_ENV_PIN_RE.search(v))) for em in env_maps for k, v in em.items())
+        return any((isinstance(k, str) and k.strip().upper().startswith("CODE_MOWER_")) or (isinstance(v, str) and bool(_CM_RUN_TOKEN_RE.search(v))) for em in env_maps for k, v in em.items())
     return bool(raw_text and _text_has_cm_exec(raw_text))
 
 
