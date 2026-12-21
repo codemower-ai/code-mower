@@ -8,7 +8,41 @@ on:
   workflow_dispatch:
 
 jobs:
+  classify:
+    name: classify CI scope
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+    steps:
+      - name: Check out PR merge ref
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Classify changed files
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_HEAD_SHA" ] && \
+             read -r _ base_parent head_parent extra < <(git rev-list --parents -n 1 HEAD 2>/dev/null) && \
+             [ -z "$extra" ] && [ -n "$base_parent" ] && [ "$head_parent" = "$PR_HEAD_SHA" ] && \
+             script="$(git show "$base_parent:scripts/classify_ci_scope.py" 2>/dev/null)" && \
+             out="$(printf '%s\n' "$script" | python3 -I -)" && \
+             [ "$out" = "docs_only=true" ]; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+          fi
+
   package_matrix:
+    needs: [classify]
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -23,7 +57,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Install docs check dependencies
+        if: needs.classify.outputs.docs_only == 'true'
+        run: python -m pip install -e .
+
       - name: Install package
+        if: needs.classify.outputs.docs_only != 'true'
         run: |
           python -m pip install --upgrade pip
           python -m pip install ruff
@@ -32,6 +71,7 @@ jobs:
           python -c 'from code_mower import coworker_mcp; import keyring'
 
       - name: Ruff lint
+        if: needs.classify.outputs.docs_only != 'true'
         run: python -m ruff check .
 
       - name: Privacy scan
@@ -45,23 +85,46 @@ jobs:
         if: matrix.python-version == '3.12'
         run: python scripts/render_release.py --check
 
+      - name: Documentation unit tests
+        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only == 'true'
+        run: |
+          python scripts/run_unittest_parallel.py --modules \
+            test_adoption_polish_955.py \
+            test_adoption_polish_1015.py \
+            test_docs_lifecycle.py \
+            test_documentation.py \
+            test_documented_commands.py \
+            test_init_builders_cold_start.py \
+            test_lane_delivery_contract.py \
+            test_operator_contract_v1.py \
+            test_release_contract.py \
+            test_release_hygiene.py \
+            test_release_identity.py \
+            test_release_v141.py \
+            test_release_v142.py
+          PYTHONPATH=tests python -m unittest \
+            test_container_runtime.ContainerDocsAndPackagingTests \
+            test_devin_builder_lane.DevinLaneDocTests
+
       - name: Unit tests
         run: python scripts/run_unittest_parallel.py
+        if: needs.classify.outputs.docs_only != 'true'
 
       - name: Compile sources
+        if: needs.classify.outputs.docs_only != 'true'
         run: python -m compileall src scripts
 
       - name: Guard package workflow templates
         run: python scripts/guard_package_workflows.py
 
       - name: Install actionlint
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true'
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Actionlint generated workflows
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true'
         run: python scripts/actionlint_generated_workflows.py --code-mower-bin code-mower
 
       - name: Release readiness
@@ -69,18 +132,18 @@ jobs:
         run: python -m code_mower.migration release-readiness --json
 
       - name: Verify the base install without optional dependencies
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true'
         run: |
           python -m venv "$RUNNER_TEMP/code-mower-base"
           "$RUNNER_TEMP/code-mower-base/bin/python" -m pip install "$GITHUB_WORKSPACE"
           "$RUNNER_TEMP/code-mower-base/bin/python" -c 'import importlib.util; assert all(importlib.util.find_spec(name) is None for name in ("mcp", "keyring", "httpx2", "jwt"))'
 
       - name: Easy-mode smoke with the base install
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true'
         run: python scripts/smoke_easy_mode.py --code-mower-bin "$RUNNER_TEMP/code-mower-base/bin/code-mower" --work-dir "$RUNNER_TEMP/code-mower-smoke" --json
 
       - name: Fresh-clone rehearsal
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true'
         run: >-
           python scripts/fresh_clone_rehearsal.py
           --repo-url "$GITHUB_WORKSPACE"
@@ -89,7 +152,7 @@ jobs:
           --json
 
       - name: Package-install first-user rehearsal
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true'
         run: >-
           python -m code_mower.migration package-install-rehearsal
           --package-spec "$GITHUB_WORKSPACE"
@@ -100,29 +163,36 @@ jobs:
 
   release_rehearsal:
     name: release wheel rehearsal
+    needs: [classify]
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     env:
       SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Check out the exact rehearsal source
+        if: needs.classify.outputs.docs_only != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.SOURCE_SHA }}
       - name: Set up Python
+        if: needs.classify.outputs.docs_only != 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
       - name: Build a pre-merge rehearsal pair
+        if: needs.classify.outputs.docs_only != 'true'
         # No --release-pr: these bytes are explicitly ineligible for publication.
         run: |
           python -m pip install build twine PyYAML packaging
           python scripts/release_candidate.py build --source "$GITHUB_WORKSPACE" \
             --source-sha "$SOURCE_SHA" --dist "$RUNNER_TEMP/rehearsal-dist"
       - name: Rehearse the exact installed wheel offline
+        if: needs.classify.outputs.docs_only != 'true'
         run: |
           python scripts/rehearse_release.py --dist "$RUNNER_TEMP/rehearsal-dist" \
             --source-sha "$SOURCE_SHA" --work-dir "$RUNNER_TEMP/rehearsal"
       - name: Upload sanitized pre-merge evidence
+        if: needs.classify.outputs.docs_only != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: release-rehearsal-evidence
@@ -138,6 +208,8 @@ jobs:
     # installs bubblewrap and sets CODE_MOWER_REQUIRE_CONTAINMENT, which turns
     # that skip into a failure.
     name: graph containment
+    needs: [classify]
+    if: always() && !cancelled() && needs.classify.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Check out
@@ -191,6 +263,8 @@ jobs:
     # said, which is what turned the equivalent bubblewrap failure into a
     # one-round fix.
     name: graph containment (macOS)
+    needs: [classify]
+    if: always() && !cancelled() && needs.classify.outputs.docs_only != 'true'
     runs-on: macos-latest
     steps:
       - name: Check out
@@ -214,34 +288,40 @@ jobs:
 
   board_qualification:
     name: Board qualification
+    needs: [classify]
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     env:
       QUALIFICATION_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Check out
+        if: needs.classify.outputs.docs_only != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Set up Python
+        if: needs.classify.outputs.docs_only != 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
       - name: Install package and browser test tool
+        if: needs.classify.outputs.docs_only != 'true'
         run: |
           python -m pip install -e .
           npm install --prefix "$RUNNER_TEMP/board-browser" --no-audit --no-fund playwright@1.63.0
           node "$RUNNER_TEMP/board-browser/node_modules/playwright/cli.js" install --with-deps chromium
       - name: Local contract scorecard
+        if: needs.classify.outputs.docs_only != 'true'
         run: >-
           python scripts/qualify_board.py --head-sha "$QUALIFICATION_HEAD_SHA"
           --output "$RUNNER_TEMP/board-qualification/scorecard.json"
       - name: Desktop and phone Board fixtures
-        if: always()
+        if: always() && needs.classify.outputs.docs_only != 'true'
         run: |
           python tests/board_qualification_fixtures.py "$RUNNER_TEMP/board-qualification"
           NODE_PATH="$RUNNER_TEMP/board-browser/node_modules" node tests/board_qualification_browser.cjs "$RUNNER_TEMP/board-qualification"
       - name: Upload allowlisted qualification metadata
-        if: always()
+        if: always() && needs.classify.outputs.docs_only != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: board-qualification
