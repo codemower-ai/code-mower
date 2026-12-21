@@ -129,28 +129,21 @@ jobs:
             echo "::error::lanes input must be a comma-separated list of canonical lanes (claude, codex, antigravity)" >&2
             exit 1
           fi
-          codex_selected=0
-          if [[ ",${BENCH_LANES}," == *",codex,"* ]]; then
-            codex_selected=1
-          fi
-          if [ -n "${BENCH_CODEX_MODEL}" ] && [[ ! "${BENCH_CODEX_MODEL}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$ ]]; then
-            echo "::error::codex_model input contains unsupported characters" >&2
-            exit 1
-          fi
-          if [ "$codex_selected" -eq 1 ] && [ -z "${BENCH_CODEX_MODEL}${CODE_MOWER_CODEX_MODEL:-}${CODEX_MODEL:-}${OPENAI_MODEL:-}" ]; then
-            echo "::error::codex lane requires codex_model input, vars.CALIBRATION_BENCH_CODEX_MODEL, or runner CODEX model env" >&2
-            exit 1
-          fi
-          venv_dir="$RUNNER_TEMP/calibration-bench-venv"
-          rm -rf "$venv_dir"
-          ./scripts/dev-python -m venv "$venv_dir"
-          "$venv_dir/bin/python" -m pip install --no-cache-dir .
-          out_dir="$RUNNER_TEMP/calibration-bench"
-          mkdir -p "$out_dir"
-          scorecard_md="$out_dir/scorecard.md"
           args=(calibration bench --live --lanes "${BENCH_LANES}")
-          if [ "$codex_selected" -eq 1 ] && [ -n "${BENCH_CODEX_MODEL}" ]; then
-            args+=(--model "codex=${BENCH_CODEX_MODEL}")
+          if [[ ",${BENCH_LANES}," == *",codex,"* ]]; then
+            if [ -n "${BENCH_CODEX_MODEL}" ] && [[ ! "${BENCH_CODEX_MODEL}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$ ]]; then
+              echo "::error::codex_model input contains unsupported characters" >&2
+              exit 1
+            fi
+            if [ -z "${BENCH_CODEX_MODEL}${CODE_MOWER_CODEX_MODEL:-}${CODEX_MODEL:-}${OPENAI_MODEL:-}" ]; then
+              echo "::error::codex lane requires codex_model input, vars.CALIBRATION_BENCH_CODEX_MODEL, or runner CODEX model env" >&2
+              exit 1
+            fi
+            if [ -n "${BENCH_CODEX_MODEL}" ]; then
+              args+=(--model "codex=${BENCH_CODEX_MODEL}")
+            fi
+          else
+            unset BENCH_CODEX_MODEL || true
           fi
           baseline_file=".code-mower/calibration-baseline.json"
           if [ -L "$baseline_file" ]; then
@@ -162,6 +155,13 @@ jobs:
           else
             args+=(--gate)
           fi
+          venv_dir="$RUNNER_TEMP/calibration-bench-venv"
+          rm -rf "$venv_dir"
+          ./scripts/dev-python -m venv "$venv_dir"
+          "$venv_dir/bin/python" -m pip install --no-cache-dir .
+          out_dir="$RUNNER_TEMP/calibration-bench"
+          mkdir -p "$out_dir"
+          scorecard_md="$out_dir/scorecard.md"
           set +e
           "$venv_dir/bin/code-mower" "${args[@]}" --markdown > "$scorecard_md"
           bench_rc=$?

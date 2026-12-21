@@ -252,7 +252,12 @@ class CalibrationBenchCiAndRehearsalTests(unittest.TestCase):
         self.assertIn("^(claude|codex|antigravity)(,(claude|codex|antigravity))*$", live_run)
         self.assertIn("BENCH_CODEX_MODEL", live_run)
         self.assertIn('[[ ",${BENCH_LANES}," == *",codex,"* ]]', live_run)
-        self.assertIn('[ "$codex_selected" -eq 1 ] && [ -n "${BENCH_CODEX_MODEL}" ]', live_run)
+        self.assertIn("unset BENCH_CODEX_MODEL || true", live_run)
+        pre_venv = live_run.split('venv_dir="$RUNNER_TEMP/calibration-bench-venv"', 1)[0]
+        base_env = {"USER": "ci", "LOGNAME": "ci", "SHELL": "/bin/bash", "LANG": "C.UTF-8"}
+        for lanes, c_model, want_ok, want_arg in (("claude", "bad model!", True, False), ("claude", "gpt-5.4", True, False), ("claude,codex", "gpt-5.4", True, True), ("claude,codex", "", False, False)):
+            res = subprocess.run(["/bin/bash", "-c", f'{pre_venv}\nprintf "%s\\n" "${{args[@]}}"'], env={**base_env, "BENCH_LANES": lanes, "BENCH_CODEX_MODEL": c_model}, capture_output=True, text=True, check=False)
+            self.assertEqual((res.returncode == 0, "--model" in res.stdout), (want_ok, want_arg), (lanes, c_model))
         upload = next(s for s in live["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
         self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/calibration-bench/scorecard.md")
 
