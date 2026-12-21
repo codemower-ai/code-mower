@@ -202,7 +202,6 @@ class WorkerApiIntegrationTests(unittest.TestCase):
         with self.assertRaises(GitHubAppRateLimitError): provider.mint_worker_clone_token(REPO)  # noqa: E701
         self.assertEqual((len(calls), signer_calls[0]), (c_before, s_before))
         mode[0] = "ctrl"; self.assertEqual(provider.get_token(repo=REPO).token, "ghs_ctrl_tok"); now[0] += 35.0  # noqa: E702
-        # Non-halting discovery failure, shared discovery+exchange budget, over-budget, post-parse, trickle body/header, and lock deadlines.
         disc_cfg = GitHubAppConfig(app_id="123", private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile("active_pr_ops"), allow_worker_clone_tokens=True)
         disc_prov = InstallationTokenProvider(disc_cfg, transport=lambda *_a: RawHttpResponse(404, {}, b"{}"), signer=lambda _d: b"sig")
         with self.assertRaises(GitHubAppAuthError): disc_prov.mint_worker_clone_token(REPO)  # noqa: E701
@@ -228,7 +227,6 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             def read1(self, _n: int) -> bytes: trickle_t[0] += 0.6; return self._c.pop(0) if self._c else b""  # noqa: E702, E704
         with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"): _read_bounded_deadline(_TrickleStream(), max_bytes=1024, deadline=101.0, monotonic=lambda: trickle_t[0])  # noqa: E701
         self.assertEqual([round(x, 2) for x in seen_so], [1.0, 0.4])
-        # Real localhost trickle-header server must abort within absolute deadline.
         srv, stop_hdr = socket.socket(socket.AF_INET, socket.SOCK_STREAM), threading.Event()
         srv.bind(("127.0.0.1", 0)); srv.listen(1); hdr_port = srv.getsockname()[1]  # noqa: E702
         def _trickle_headers() -> None:
@@ -246,7 +244,6 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             with self.assertRaises(GitHubAppAuthError): default_http_transport("GET", f"http://127.0.0.1:{hdr_port}/slow", {}, None, 0.18)  # noqa: E701
             self.assertLess(time.monotonic() - t_hdr, 1.5)
         finally: stop_hdr.set(); srv.close(); hdr_t.join(timeout=2.0)  # noqa: E701, E702
-        # Multi-address TCP connect must share one deadline and stop before trying remaining addresses once expired.
         tcp_t, tcp_attempts = [500.0], []
         class _SlowFailSock:
             def settimeout(self, t: float) -> None: tcp_attempts.append(round(t, 2))  # noqa: E704
@@ -255,6 +252,12 @@ class WorkerApiIntegrationTests(unittest.TestCase):
         with mock.patch("code_mower.github_app.auth.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 1)), (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 2)), (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 3))]), mock.patch("code_mower.github_app.auth.socket.socket", side_effect=lambda *_a: _SlowFailSock()), self.assertRaises(TimeoutError):
             _connect_tcp_deadline("example.test", 443, 501.0, monotonic=lambda: tcp_t[0])
         self.assertEqual(tcp_attempts, [1.0, 0.4])
+        dns_unblock, t_dns = threading.Event(), time.monotonic()
+        try:
+            with mock.patch("code_mower.github_app.auth.socket.getaddrinfo", side_effect=lambda *_a: (dns_unblock.wait(2.0), [])[1]), self.assertRaisesRegex(TimeoutError, "DNS resolution"):
+                _connect_tcp_deadline("hung.example.test", 443, time.monotonic() + 0.05)
+            self.assertLess(time.monotonic() - t_dns, 0.5)
+        finally: dns_unblock.set()  # noqa: E701
         lock_prov, acq, rel = InstallationTokenProvider(cfg, transport=_auth_transport, signer=lambda _d: b"sig"), threading.Event(), threading.Event()
         holder = threading.Thread(target=lambda: (lock_prov._lock.acquire(), acq.set(), rel.wait(2.0), lock_prov._lock.release()), daemon=True)
         holder.start(); acq.wait(2.0); t0 = time.monotonic()  # noqa: E702

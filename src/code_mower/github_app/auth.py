@@ -514,10 +514,25 @@ class _DeadlineSock:
     def __getattr__(self, name: str) -> Any: return getattr(self._sock, name)  # noqa: E704
 
 
-def _connect_tcp_deadline(host: str, port: int, deadline: float, source_address: Any = None, *, monotonic: Callable[[], float] = time.monotonic) -> socket.socket:
+_DNS_SLOTS = threading.BoundedSemaphore(4)
+def _resolve_addrs_deadline(host: str, port: int, deadline: float, *, monotonic: Callable[[], float] = time.monotonic) -> list[Any]:
+    if (rem := deadline - monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+    if not _DNS_SLOTS.acquire(timeout=rem): raise TimeoutError("DNS resolution pool saturated")  # noqa: E701
+    done, box = threading.Event(), []
+    def _lookup() -> None:
+        try: box.append((socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM), None))  # noqa: E701
+        except BaseException as exc: box.append((None, exc))  # noqa: E701
+        finally: done.set(); _DNS_SLOTS.release()  # noqa: E701, E702
+    try: threading.Thread(target=_lookup, name="cm-auth-dns", daemon=True).start()  # noqa: E701
+    except BaseException: _DNS_SLOTS.release(); raise  # noqa: E701, E702
+    if (rem := deadline - monotonic()) <= 0 or not done.wait(timeout=rem): raise TimeoutError("DNS resolution exceeded deadline")  # noqa: E701
     if deadline - monotonic() <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+    addrs, err = box[0]
+    if err is not None: raise err  # noqa: E701
+    return addrs
+def _connect_tcp_deadline(host: str, port: int, deadline: float, source_address: Any = None, *, monotonic: Callable[[], float] = time.monotonic) -> socket.socket:
     last_err: OSError | None = None
-    for af, socktype, proto, _canon, sa in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+    for af, socktype, proto, _canon, sa in _resolve_addrs_deadline(host, port, deadline, monotonic=monotonic):
         if (rem := deadline - monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
         sock: socket.socket | None = None
         try:
