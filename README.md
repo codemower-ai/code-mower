@@ -316,7 +316,7 @@ for both workflows, supported behavior, and the trust boundary.
 | Qualified session hosts | Codex, Claude Code, Grok Build (formerly Cursor), and Antigravity (owner-directed) |
 | Other session hosts | Devin, Grok Bot, Muse, and custom hosts are recognized for briefs and provenance. Execution requires an explicit handoff or provider-specific transport. |
 | Devin | Maintained local builder lane and an exact PR-bound hosted work-order library seam (`code_mower.devin_work_orders`, no packaged CLI command); local review remains informational and Devin is not yet a qualified peer orchestrator |
-| Organizational context | Optional Coworker delivery to approved Claude/Codex/Devin roles |
+| Organizational context | Optional Coworker delivery to approved Claude/Codex/Devin/Antigravity roles |
 | Work trackers | GitHub Issues by default; Jira Cloud is optional and guarded |
 | Forge and merge gate | GitHub |
 | Cloud | Optional metadata/report upload; no upload by default |

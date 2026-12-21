@@ -70,16 +70,24 @@ owner has intentionally published the underlying corpus.
 
 Every Markdown file under `docs/` is classified in
 `docs/docs-manifest.yml`. Read `docs/documentation-lifecycle.md` before adding,
-moving, or changing release-sensitive documentation. Run these checks before
-opening a documentation pull request:
+moving, or changing release-sensitive documentation. Using the repo-root `.venv`
+created in [Development Setup](#development-setup) above, run these checks
+before opening a documentation pull request:
 
 ```bash
-python -m code_mower.docs_lifecycle
-python -m code_mower.migration release-readiness --json
+.venv/bin/python -m code_mower.docs_lifecycle
+.venv/bin/python -m code_mower.migration release-readiness --json
 ```
 
 After changing canonical ownership, regenerate the committed documentation
-index with `python -m code_mower.docs_lifecycle --write-index`.
+index with `.venv/bin/python -m code_mower.docs_lifecycle --write-index`.
+
+Pull requests that modify only root documentation (`*.md`, `LICENSE`, `NOTICE`)
+or `docs/**/*.md` / `docs/docs-manifest.yml` use the fail-closed docs-only CI
+fast-path (`scripts/classify_ci_scope.py`), which runs the full privacy,
+documentation-lifecycle, release-readiness, and documentation unit-test checks
+while skipping unrelated build/rehearsal jobs; any non-doc file, deletion,
+symlink/mode change, or release branch falls back to full CI automatically.
 
 ## Pull Request Shape
 

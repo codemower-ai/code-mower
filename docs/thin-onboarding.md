@@ -1,10 +1,27 @@
 # Thin 1-File Onboarding (<3 Minutes)
 
-Adopt Code Mower's merge gate with **1 thin workflow** (`.github/workflows/code-mower.yml`), minimal `code-mower.yml`, and `.code-mower/AGENT_RULES.md` — zero `tools/*.py` mirrors or 14-workflow sprawl. See [install.md](install.md) for CLI installation; the reusable workflow ref pin is upgraded independently.
+Adopt Code Mower's merge gate with **1 thin workflow** (`.github/workflows/code-mower.yml`) — zero `tools/*.py` mirrors or 14-workflow sprawl. See [install.md](install.md) for CLI installation; the reusable workflow ref pin is upgraded independently.
 
-> **Thin vs recommended:** `--profile thin` installs **only** `.github/workflows/code-mower.yml` (no `local-cli-audit.yml` or labelers) for external/direct publishers. For **GitHub-Actions-dispatched Mac Studio runners**, use `code-mower init --profile recommended` + `code-mower runners add` ([self-hosted-mac-runner.md](self-hosted-mac-runner.md)).
+> **v2 thin (recommended) vs legacy v1 `--profile thin`:** On clean repositories in `v2.2.0`, run `code-mower init --preset <solo|team|regulated> --thin` (with `--apply` after preview) to write `.code-mower/policy.yml` plus the single thin `.github/workflows/code-mower.yml` caller (or omit `--thin` for [zero-workflow cloud onboarding](v2-zero-workflow-onboarding.md)). Legacy `--profile thin` (below, deprecated in `v2.2.0`) installs `.github/workflows/code-mower.yml`, minimal `code-mower.yml`, and `.code-mower/AGENT_RULES.md` without `local-cli-audit.yml` or labelers for external/direct publishers. For **GitHub-Actions-dispatched Mac Studio runners**, use `code-mower init --legacy-v1 --profile recommended` + `code-mower runners add` ([self-hosted-mac-runner.md](self-hosted-mac-runner.md)), or prefer `code-mower worker` with the Hosted Cloud Gate.
 
-## 3-Step Onboarding Flow
+## v2 Thin Setup (Recommended)
+
+```sh
+code-mower init --preset team --thin
+code-mower init --preset team --thin --apply
+code-mower policy validate
+```
+
+Commit `.code-mower/policy.yml` and `.github/workflows/code-mower.yml`.
+`init --preset <solo|team|regulated> --thin` is Cloud-Gate-backed
+(`gate_publisher: cloud_app` in both files), so install the Hosted GitHub App
+to publish `code-mower/gate` and protect the default branch following
+[v2 Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md) and
+[GitHub App Setup](github-app-setup.md). For an Actions-hosted thin gate
+(which requires root `code-mower.yml` on the default branch), use the legacy v1
+`--profile thin` flow below.
+
+## Legacy v1 3-Step Onboarding Flow (`--profile thin`)
 
 ### 1. Configure Optional Workflow GitHub App Secrets
 1. For dedicated `code-mower/gate` attribution, install a GitHub App on `owner/repo` with **`Actions: read`**, **`Contents: read`**, **`Issues: write`**, **`Pull requests: write`**, and **`Commit statuses: write`**, and add `CODE_MOWER_APP_ID` + `CODE_MOWER_APP_PRIVATE_KEY` secrets (plus optional `CODE_MOWER_GATE_AUTOMERGE_TOKEN` / `DISPATCH_TOKEN` for auto-merge); or omit those App secrets (or pass `--no-use-github-app-token`) to fall back to `GITHUB_TOKEN`.

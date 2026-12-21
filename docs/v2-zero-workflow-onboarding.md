@@ -51,9 +51,16 @@ verdicts to evaluate. Choose one path from
 
 ### Step 2: Commit `.code-mower/policy.yml` (The 6 Control Knobs)
 
-Preview `code-mower init --v2 --preset team` in a new checkout (or bare
-`code-mower init` in a clean checkout without `code-mower.yml`). Review the
-plan before adding `--apply`. For an existing cloud setup, preview
+As of `v2.2.0`, `code-mower init --preset <solo|team|regulated>` (and bare
+`code-mower init` in a clean checkout without `code-mower.yml`) defaults to v2
+zero-workflow `.code-mower/policy.yml` without passing `--v2` (which remains
+supported as an explicit alias). Pass `--thin` (`code-mower init --preset team --thin`)
+to also emit the single thin reusable `.github/workflows/code-mower.yml` caller.
+Legacy multi-workflow scaffolding (`--legacy-v1` or an existing root
+`code-mower.yml`) is deprecated in `v2.2.0` and emits a deprecation warning.
+
+Preview `code-mower init --preset team` in a new checkout, then review the plan
+before adding `--apply`. For an existing cloud setup, preview
 `code-mower upgrade --to-zero-workflow` (or add `--keep-local-cli-audits` when
 keeping self-hosted local-CLI audit workflows) and verify reviewer coverage
 before applying any removals.
@@ -86,7 +93,7 @@ Knob rules:
 - `blocking.severities` may add to the preset but never weaken it; only `P0`,
   `P1`, and `P2` can block. Omitting `blocking.p2_round_limit` in a hand-written
   `.code-mower/policy.yml` defaults it to `6`, even for `solo`.
-  `code-mower init --v2 --preset solo` explicitly emits `p2_round_limit: null`
+  `code-mower init --preset solo` explicitly emits `p2_round_limit: null`
   because `P2` is advisory.
 - `lanes` (default `[codex, claude]`; `antigravity` also allowed) must span the
   preset's minimum number of independent vendor families.
@@ -121,12 +128,20 @@ not change the Hosted GitHub App. The compact projection omits budgets and
 auto-approval. The App also accepts a v2 policy object or an extended
 projection with explicit limits (`max_pr_lines` and `max_pr_files`).
 `max_pr_files` is a projection field, outside the v2 YAML `budgets` keys.
-To load policy into the App with zero
-`contents: read`, the operator supplies a `{"owner/repo": <projection>}` JSON
-map via `CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` or
-`CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE`. Populate `owner_logins` and
-`decision_authorities` in that projection, or set owner logins with
-`CODE_MOWER_GITHUB_APP_OWNER_LOGINS`.
+To load policy into the App with zero `contents: read`, use either:
+
+- **Signed DB policy sync (recommended when `CODE_MOWER_GATE_STATE_DB` and `CODE_MOWER_POLICY_SYNC_TOKEN` are enabled on the Hosted Cloud Gate; export the same `CODE_MOWER_POLICY_SYNC_TOKEN` locally or store it in `~/.config/code-mower/worker.env`):**
+  ```sh
+  code-mower policy sync-cloud --cloud-gate-url https://<your-gate-host>
+  code-mower policy sync-cloud --apply --cloud-gate-url https://<your-gate-host>
+  ```
+- **Manual DB-free env/file map:** Supply a `{"owner/repo": <projection>}` JSON
+  map via `CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` or
+  `CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE`.
+
+In either mode, set `CODE_MOWER_GITHUB_APP_OWNER_LOGINS` on the Hosted Cloud
+Gate (or populate `owner_logins` and `decision_authorities` in the policy
+projection) so repository owner approvals can unblock protected-path guardrails.
 
 ### Step 3 (Optional): Preview Existing Governance Translation
 
@@ -229,7 +244,7 @@ to the App that publishes `code-mower/gate`:
 code-mower doctor --packaged-starter --repo owner/repo --gate-app-id <app-id> --fix-branch-protection
 ```
 
-## Slimmed v2.0 Core CLI Surface
+## Slimmed v2 Core CLI Surface
 
 `code-mower --help` lists only the 11 core commands:
 
@@ -252,7 +267,7 @@ Run `code-mower --help-all` to list the optional plugin-ready integrations
 `release`, `builder-experiment`, `telemetry`, `productivity`,
 `reviewer-metrics`) and the legacy/internal workflow commands. Optional
 integrations load lazily. A missing integration reports which one to install
-instead of breaking the core CLI. Cloud-first v2.0 workflows do not require
+instead of breaking the core CLI. Cloud-first v2 workflows do not require
 the local Board LaunchAgent daemon.
 
 ## Calibration-Earned Auto-Approve & Optional Self-Hosted Runners
@@ -273,13 +288,61 @@ the local Board LaunchAgent daemon.
   evaluate eligibility. The App reports it as advisory and still requires
   independent peer review.
 
-### Optional Mac Studio / self-hosted runners
+### Optional Mac Studio / self-hosted audit worker
 
-Hosted review needs no local hardware. To add a dedicated audit host such as a
-Mac Studio, follow [Self-Hosted Mac Audit Runner](self-hosted-mac-runner.md):
+Hosted review needs no local hardware. To attach a dedicated audit host (such as
+a Mac Studio) to a Hosted Cloud Gate with `GateStateStore`, enable worker
+dispatch and check-run publication on the Cloud Gate (`active_pr_ops`,
+`CODE_MOWER_GITHUB_APP_ALLOW_CHECKS_WRITE=true`, the App's slug in
+`CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_APP_SLUGS`, `CODE_MOWER_GATE_STATE_DB`, and
+`CODE_MOWER_WORKER_TOKEN`; see [GitHub App Setup](github-app-setup.md)), then
+run the single outbound-HTTPS `code-mower worker` daemon instead of registering
+one GitHub Actions runner per repository.
+
+**Initial setup:** `worker init --apply` creates mode-`0600`
+`~/.config/code-mower/worker.env` (generating `CODE_MOWER_WORKER_TOKEN` if
+absent; pass `--import-env <path>` to import provider credentials), installs the
+LaunchAgent, and runs provider smoke probes. Copy the generated
+`CODE_MOWER_WORKER_TOKEN` into the Hosted Cloud Gate environment (for example
+using the `Railway sync:` command printed by `worker init`) so the worker and
+control plane share the same HMAC token, then restart the service if needed:
 
 ```sh
-code-mower runners smoke --host <host>
-code-mower runners status --host <host>
-code-mower runners add --host <host> --repo owner/repo --name <name>
+code-mower worker init --control-plane-url https://<your-gate-host> --lanes codex,claude --apply
 ```
+
+**Day-2 lifecycle & manual operations:**
+
+```sh
+# Re-run provider smoke probes or inspect/restart/reinstall the LaunchAgent:
+code-mower worker smoke
+code-mower worker service status
+code-mower worker service restart
+code-mower worker service install --control-plane-url https://<your-gate-host> --lanes codex,claude
+
+# Upgrade code-mower on the worker host and restart the LaunchAgent:
+code-mower worker self-update --apply
+
+# Run in the foreground without LaunchAgent (e.g., Linux/Docker or debugging):
+code-mower worker run --control-plane-url https://<your-gate-host>
+
+# Teardown only (unloads and removes the LaunchAgent plist; add --remove-env to also delete worker.env):
+code-mower worker service remove
+```
+
+Verify worker liveness, version alignment, and provider smoke health across the
+fleet with `code-mower doctor --fleet`, which reports `fleet.worker_online`,
+`fleet.worker_version`, and `fleet.worker_smoke` checks. Supply
+`--cloud-gate-url` (or persist `cloud_gate_url` in `~/.config/code-mower/fleet.json`
+via `code-mower fleet init-config`, or export `CODE_MOWER_CLOUD_GATE_URL`) so
+`doctor --fleet` queries `/readyz` instead of skipping worker checks, and pass
+`--runners-host <worker-host>` when running from a different machine than the
+worker host so `fleet.worker_smoke` runs remotely (omit `--runners-host` on the
+worker host itself):
+
+```sh
+code-mower doctor --fleet --cloud-gate-url https://<your-gate-host> --runners-host <worker-host>
+```
+
+For legacy GitHub-Actions-dispatched hosts, `code-mower runners smoke|status|add`
+remains available in [Self-Hosted Mac Audit Runner](self-hosted-mac-runner.md).

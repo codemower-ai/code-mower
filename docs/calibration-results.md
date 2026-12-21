@@ -8,10 +8,13 @@ GitHub App:
    read-only analysis of recent commits in any local git checkout. `--dry-run`
    is offline with zero code egress; live replay sends commit diffs to the
    configured vendor CLIs (`claude`, `codex`).
-2. **Offline calibration benchmark** (`src/code_mower/calibration_benchmark.py`)
-   — 100% offline (zero code egress) deterministic scoring of recall,
-   clean-control false-positive rate (FPR), Wilson 95% confidence intervals,
-   and cross-vendor orthogonality.
+2. **Calibration benchmark CLI** (`code-mower calibration bench`, backed by
+   `src/code_mower/calibration_benchmark.py` and `calibration_suite.py`) —
+   deterministic scoring of recall, clean-control false-positive rate (FPR),
+   Wilson 95% confidence intervals, cross-vendor orthogonality, and model /
+   harness version-bump gating. `--list` and `--results-file` are 100% offline
+   (zero code egress); `--live` sends only the synthetic seeded diffs to the
+   selected local reviewer CLIs.
 
 ## Day-1 Zero-Setup Local Replay
 
@@ -29,12 +32,49 @@ temporary directory without mutating the repository or `.git/worktrees`),
 `120000`) marked `skipped_oversized`, and per-commit errors isolated cleanly.
 Live replay transmits commit diffs to the selected vendor CLIs' model providers.
 
+## Calibration Benchmark CLI (`code-mower calibration bench`)
+
+Inspect the seeded suite offline, run live vendor CLIs, persist baselines with
+model/harness provenance, and gate reviewer upgrades on recall/FPR or version
+bumps:
+
+```bash
+# List the 51 seeded cases offline (zero egress):
+code-mower calibration bench --list
+
+# Run live reviewer CLIs and save a provenance-pinned baseline scorecard
+# (pin Codex with --model codex=<model> or CODE_MOWER_CODEX_MODEL / CODEX_MODEL / OPENAI_MODEL,
+# since the codex provider template has no default_model and --gate/--check-version-bump require model provenance):
+code-mower calibration bench --live --lanes claude,codex --model codex=<codex-model> \
+  --save-baseline .code-mower/calibration-baseline.json
+
+# Gate a run (or offline --results-file) against a saved baseline (exits non-zero on regression/drift):
+code-mower calibration bench --live --lanes claude,codex --model codex=<codex-model> \
+  --baseline .code-mower/calibration-baseline.json --gate --markdown
+
+# Check whether installed model or harness CLI versions drifted from the saved baseline (exits non-zero on bump):
+code-mower calibration bench --baseline .code-mower/calibration-baseline.json \
+  --model codex=<codex-model> --check-version-bump
+# Combine with --live to automatically re-benchmark and re-gate only when a version bump is detected:
+code-mower calibration bench --baseline .code-mower/calibration-baseline.json \
+  --model codex=<codex-model> --check-version-bump --live --json
+```
+
+Additional supported flags include `--results-file`, `--cases-file`,
+`--model <lane=model>`, `--harness-version`, `--repo-label`,
+`--line-tolerance`, `--timeout`, `--json`, and `--markdown`.
+
 ## Calibration Methodology (`code_mower.calibrationBenchmark.v1`)
 
-- **Corpus (`default_seeded_benchmark_cases()`)**: 8 synthetic sanitized cases
-  covering 6 defect classes (`deadlock`, `bundle_leak`, `readonly_container`,
-  `fail_open_validation`, `snapshot_race`, `rate_limit_starvation`) plus 2
-  clean controls (0 defects; target clean-control FPR `<5%`).
+- **Corpus (`default_seeded_benchmark_cases()`, suite `seeded-v1`):** 51
+  synthetic sanitized cases covering 36 defective diffs across 21 defect classes
+  (`auth_bypass`, `bundle_leak`, `command_injection`, `crypto_weakness`,
+  `data_loss`, `deadlock`, `dos_backtracking`, `fail_open_auth`,
+  `fail_open_validation`, `path_traversal`, `race_condition`,
+  `rate_limit_starvation`, `readonly_container`, `resource_leak`, `secret_leak`,
+  `snapshot_race`, `sql_injection`, `ssrf`, `state_corruption`,
+  `symlink_escape`, `webhook_forgery`) plus 15 clean controls (0 defects; target
+  clean-control FPR `<5%`).
 - **Matching**: exact max-cardinality min-cost bipartite matching within
   `line_tolerance=5`; duplicates, `line=0`, and `[redacted-path]` never inflate recall.
 - **Statistics**: `wilson_95_interval(tp, total_defects)` for 95% CIs (`None`
@@ -43,7 +83,7 @@ Live replay transmits commit diffs to the selected vendor CLIs' model providers.
 
 ## Synthetic Reference Baseline
 
-Deterministic offline output on the 8 synthetic cases (each vendor catches 4/6
+Deterministic offline output on the original 8-case synthetic subset (each vendor catches 4/6
 defects with 2 shared, 2 unique catches each, and 0 clean-control false positives):
 
 | Reviewer / Pair | Recall | Wilson 95% CI | Precision | Clean-Control FPR | Orthogonality / Combined |
@@ -59,7 +99,7 @@ python3 -c "
 from code_mower.calibration_benchmark import (
     VendorRunInput, default_seeded_benchmark_cases, evaluate_calibration_benchmark,
 )
-cases = default_seeded_benchmark_cases()
+cases = default_seeded_benchmark_cases()[:8]
 d = [c.defects[0] for c in cases[:6]]
 def mk(v, hits):
     return [VendorRunInput(v, c.case_id, 'BLOCKED' if i in hits else 'PASS',
