@@ -228,35 +228,98 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
         return chosen, chosen_sha, DoctorCheck("fleet.release_target", STATUS_PASS if ok_all else STATUS_WARN, msg, detail={"pypi_version": pypi_ver, "github_version": gh_ver, "target_sha": chosen_sha})
     ver, src = (pypi_ver or gh_ver or __version__), ("pypi" if pypi_ver else ("github_release" if gh_ver else "local_fallback"))
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
-_CM_WORKFLOW_TEXT_RE = re.compile(r"code[-_.]?mower", re.IGNORECASE)
+_CM_EXEC_INSTALLERS = frozenset({"pip", "pip3", "uv", "pipx", "python", "python3", "poetry", "pdm", "git", "curl", "wget", "gh", "sh", "bash", "zsh"})
+_SHELL_SEPS, _SHELL_WRAPPERS = frozenset({";", "&&", "||", "|", "&", "(", ")"}), frozenset({"env", "export", "exec", "command", "time", "sudo", "nohup"})
+_POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
+_POLICY_SCHEMA_ERR_MAP = (("exceeds maximum allowed size", "exceeds maximum allowed size"), ("top-level document must be a mapping", "top-level document must be a mapping"), ("unknown policy spec key", "unknown policy spec key(s)"), ("unknown blocking key", "unknown blocking key(s)"), ("unknown budgets key", "unknown budgets key(s)"), ("unknown auto_approve key", "unknown auto_approve key(s)"), ("version must be", f"version must be {policy_spec.POLICY_SPEC_VERSION}"), ("blocking.severities", "invalid blocking.severities"), ("blocking.p2_round_limit", "invalid blocking.p2_round_limit"), ("blocking must be", "blocking must be a mapping"), ("lanes", "invalid lanes configuration"), ("gate_publisher", "invalid gate_publisher (expected cloud_app or github_actions)"), ("auto_approve", "invalid auto_approve configuration"), ("protected_paths", "invalid protected_paths"), ("budgets.max_diff_bytes", "invalid budgets.max_diff_bytes"), ("budgets.max_pr_lines", "invalid budgets.max_pr_lines"), ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"), ("preset", "invalid preset (expected solo, team, or regulated)"))
+
+
+def _is_cm_uses(raw: Any) -> bool:
+    return isinstance(raw, str) and raw.strip().lower().startswith(("codemower-ai/code-mower/", "codemower-ai/code-mower@"))
+
+
+def _cmd_seg_has_cm_exec(seg: Sequence[str]) -> bool:
+    idx = 0
+    while idx < len(seg):
+        tok = seg[idx]
+        if tok in _SHELL_WRAPPERS:
+            idx += 1
+            continue
+        if "=" in tok and not tok.startswith("="):
+            k, _, v = tok.partition("=")
+            if k.upper().startswith("CODE_MOWER_") or "codemower-ai/code-mower" in v.lower() or upgrade.WORKFLOW_LITERAL_PIN_RE.search(v):
+                return True
+            idx += 1
+            continue
+        break
+    if idx >= len(seg):
+        return False
+    cmd, args = Path(seg[idx]).name.lower(), seg[idx + 1 :]
+    if cmd in {"code-mower", "code_mower"}:
+        return True
+    if cmd in {"echo", "printf"}:
+        return False
+    if cmd in _CM_EXEC_INSTALLERS or cmd.startswith(("python3.", "pip3.")):
+        return any(any(t in a.lower() for t in ("codemower-ai/code-mower", "code-mower", "code_mower")) or upgrade.WORKFLOW_LITERAL_PIN_RE.search(a) for a in args)
+    return any("codemower-ai/code-mower@" in a.lower() or "codemower-ai/code-mower.git" in a.lower() or upgrade.WORKFLOW_LITERAL_PIN_RE.search(a) for a in args)
+
+
+def _text_has_cm_exec(text: str) -> bool:
+    for raw_ln in text.splitlines():
+        if not (ln := raw_ln.strip()) or ln.startswith("#"):
+            continue
+        lexer = shlex.shlex(ln, posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            if "codemower-ai/code-mower" in ln.lower() or "code_mower_" in ln.lower() or upgrade.WORKFLOW_LITERAL_PIN_RE.search(ln):
+                return True
+            continue
+        seg: list[str] = []
+        for tok in (*tokens, ";"):
+            if tok in _SHELL_SEPS:
+                if seg and _cmd_seg_has_cm_exec(seg):
+                    return True
+                seg = []
+            else:
+                seg.append(tok)
+    return False
+
+
+def _workflow_has_cm_invocation(doc: Any, *, raw_text: str = "") -> bool:
+    if isinstance(doc, Mapping) and isinstance(jobs := doc.get("jobs"), Mapping):
+        steps_all: list[Mapping[str, Any]] = []
+        for j in (jv for jv in jobs.values() if isinstance(jv, Mapping)):
+            if _is_cm_uses(j.get("uses")) or (isinstance(w := j.get("with"), Mapping) and any(isinstance(v, str) and "codemower-ai/code-mower" in v.lower() for v in w.values())):
+                return True
+            for s in (sv for sv in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(sv, Mapping)):
+                steps_all.append(s)
+                if _is_cm_uses(s.get("uses")) or (isinstance(sw := s.get("with"), Mapping) and any(isinstance(v, str) and "codemower-ai/code-mower" in v.lower() for v in sw.values())) or (isinstance(run_s := s.get("run"), str) and _text_has_cm_exec(run_s)):
+                    return True
+        env_maps = [e for e in (doc.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for s in steps_all)) if isinstance(e, Mapping)]
+        return any((isinstance(k, str) and k.strip().upper().startswith("CODE_MOWER_") and isinstance(v, str) and v.strip()) or (isinstance(v, str) and ("codemower-ai/code-mower" in v.lower() or upgrade.WORKFLOW_LITERAL_PIN_RE.search(v))) for em in env_maps for k, v in em.items())
+    return bool(raw_text and _text_has_cm_exec(raw_text))
+
+
+def _sanitize_policy_error(exc: BaseException) -> str:
+    msg = " ".join(str(exc).split())
+    low = msg.lower()
+    if isinstance(exc, yaml.YAMLError) or msg.startswith(f"{policy_spec.POLICY_SPEC_PATH}:"):
+        return next((safe for needle, safe in _POLICY_YAML_ERR_MAP if needle in low), "YAML parse error")
+    return next((safe for needle, safe in _POLICY_SCHEMA_ERR_MAP if needle in low), "schema validation failed")
 
 
 def _is_legacy_cm_workflow_name(path: str) -> bool:
     name = Path(path).name.lower()
-    if name.endswith(".yaml"):
-        stem = name[:-5]
-    elif name.endswith(".yml"):
-        stem = name[:-4]
-    else:
+    if not name.endswith((".yml", ".yaml")):
         return False
+    stem = name[:-5] if name.endswith(".yaml") else name[:-4]
     canonical = f"{stem}.yml"
-    if canonical in onboarding_v2.ZERO_WORKFLOW_OBSOLETE_WORKFLOWS or canonical in onboarding_v2.ZERO_WORKFLOW_LOCAL_CLI_AUDIT_WORKFLOWS or name in CREDENTIAL_WORKFLOW_NAMES:
-        return True
-    if stem.startswith(("code-mower", "local-audit-")) or stem == "local-cli-audit":
-        return True
-    return stem.startswith(("codex-", "claude-")) and any(tok in stem for tok in ("audit", "labeler", "clear-stale"))
+    return canonical in onboarding_v2.ZERO_WORKFLOW_OBSOLETE_WORKFLOWS or canonical in onboarding_v2.ZERO_WORKFLOW_LOCAL_CLI_AUDIT_WORKFLOWS or name in CREDENTIAL_WORKFLOW_NAMES or stem.startswith(("code-mower", "local-audit-")) or stem == "local-cli-audit" or (stem.startswith(("codex-", "claude-")) and any(tok in stem for tok in ("audit", "labeler", "clear-stale")))
 
 
-def _fetch_policy_spec(
-    gh_api: GhApiFn,
-    repo: str,
-    *,
-    timeout: float,
-    default_branch: str | None = None,
-    ref: str | None = None,
-    base_tree: str | None = None,
-    tree_cache: dict[str, Mapping[str, Mapping[str, Any]]] | None = None,
-) -> tuple[policy_spec.PolicySpec | None, str | None, bool, str | None]:
+def _fetch_policy_spec(gh_api: GhApiFn, repo: str, *, timeout: float, default_branch: str | None = None, ref: str | None = None, base_tree: str | None = None, tree_cache: dict[str, Mapping[str, Mapping[str, Any]]] | None = None) -> tuple[policy_spec.PolicySpec | None, str | None, bool, str | None]:
     pol_text, _, pol_st, pol_err = _fetch_file_with_sha(gh_api, repo, policy_spec.POLICY_SPEC_PATH, timeout=timeout, ref=ref, strict_utf8=True)
     if pol_err is not None:
         return (None, None, False, ref) if pol_st == 404 else (None, pol_err, False, ref)
@@ -284,7 +347,7 @@ def _fetch_policy_spec(
     try:
         return policy_spec.load_policy_spec_text(pol_text), None, False, verified_ref
     except (policy_spec.PolicySpecError, cm_config.ConfigError, ValueError) as exc:
-        return None, " ".join(str(exc).split()), True, verified_ref
+        return None, _sanitize_policy_error(exc), True, verified_ref
 
 
 def _check_legacy_config_conflict(gh_api: GhApiFn, repo: str, *, timeout: float, ref: str | None = None) -> str | None:
@@ -314,10 +377,10 @@ def _has_legacy_cm_workflows_at_ref(gh_api: GhApiFn, repo: str, base_sha: str, *
         if err is not None or wf_t is None:
             return False, f"unreadable {wf_p}: {err or 'empty'}"
         try:
-            yaml.load(wf_t, Loader=yaml.BaseLoader)
+            doc = yaml.load(wf_t, Loader=yaml.BaseLoader)
         except (yaml.YAMLError, ValueError, TypeError, RecursionError):
             return False, f"invalid YAML in {wf_p}"
-        if _CM_WORKFLOW_TEXT_RE.search(wf_t):
+        if _workflow_has_cm_invocation(doc, raw_text=wf_t):
             return True, None
     return False, None
 
@@ -541,7 +604,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     continue
                 if is_lbl_wf and not _workflow_has_app_secrets(parsed_wf):
                     legacy_pat_labeler = True
-                if _CM_WORKFLOW_TEXT_RE.search(text):
+                if _workflow_has_cm_invocation(parsed_wf, raw_text=text):
                     has_step_cm_uses = True
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
                     wf_pins = []
@@ -582,10 +645,32 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
         or any(_is_legacy_cm_workflow_name(wf) for wf in all_wf)
         or any(str(p.get("source") or "").startswith(".github/workflows/") for p in pins)
     )
+    if (
+        pol_spec is not None
+        and pol_err is None
+        and pol_spec.gate_publisher == "cloud_app"
+        and pol_ref is not None
+        and not has_legacy_cm_wf
+        and not has_standalone_pin
+        and not pins
+        and not pin_errs
+    ):
+        _, _, pin_ref_st, pin_ref_err = _fetch_file_with_sha(gh_api, repo, STANDALONE_PIN_PATH, timeout=timeout, ref=pol_ref)
+        if pin_ref_err is None or (isinstance(pin_ref_err, str) and pin_ref_err.startswith("non-regular file type:")):
+            pin_errs[STANDALONE_PIN_PATH] = "standalone pin detected at policy revision (repository changed during inspection)"
+        elif pin_ref_st != 404:
+            pin_errs[STANDALONE_PIN_PATH] = pin_ref_err
+        else:
+            has_wf_at_ref, wf_ref_err = _has_legacy_cm_workflows_at_ref(gh_api, repo, pol_ref, timeout=timeout)
+            if wf_ref_err is not None:
+                pin_errs[".github/workflows"] = wf_ref_err
+            elif has_wf_at_ref:
+                pin_errs[".github/workflows"] = "legacy workflow detected at policy revision (repository changed during inspection)"
     is_pure_zero_workflow = (
         pol_spec is not None
         and pol_err is None
         and pol_spec.gate_publisher == "cloud_app"
+        and pol_ref is not None
         and not has_legacy_cm_wf
         and not has_standalone_pin
         and not pins
