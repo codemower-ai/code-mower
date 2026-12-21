@@ -59,7 +59,7 @@ class _StateStoreAuditDispatcher(IdempotentAuditDispatcher):
 def build_state_store_audit_dispatcher(state_store: GateStateStore, reconciler: Reconciler | None = None, trusted_lanes: Sequence[str] | None = None) -> IdempotentAuditDispatcher: return _StateStoreAuditDispatcher(state_store, reconciler, trusted_lanes)  # noqa: E701
 def _has_matching_check_run(client: Any, repo: str, payload: Mapping[str, Any], app_slug: str) -> bool:
     out = payload.get("output") or {}
-    return any(isinstance(r, Mapping) and isinstance(app := r.get("app"), Mapping) and str(app.get("slug") or "").strip().lower() == app_slug and r.get("name") == payload["name"] and r.get("status") == payload["status"] and r.get("conclusion") == payload["conclusion"] and (r.get("details_url") or "") == (payload.get("details_url") or "") and isinstance(ro := r.get("output"), Mapping) and ro.get("title") == out.get("title") and ro.get("summary") == out.get("summary") for r in client.list_check_runs(repo, payload["head_sha"]))
+    return any(isinstance(r, Mapping) and isinstance(app := r.get("app"), Mapping) and str(app.get("slug") or "").strip().lower() == app_slug and r.get("name") == payload["name"] and r.get("status") == payload["status"] and r.get("conclusion") == payload["conclusion"] and (r.get("details_url") or "") == (payload.get("details_url") or "") and isinstance(ro := r.get("output"), Mapping) and ro.get("title") == out.get("title") and ro.get("summary") == out.get("summary") and (ro.get("text") or "") == (out.get("text") or "") for r in client.list_check_runs(repo, payload["head_sha"]))
 def make_verdict_callback(reconciler: Reconciler) -> Callable[[AuditVerdictPayload], None]:
     def _on_verdict(verdict: AuditVerdictPayload) -> None:
         if not _can_publish_verdict(reconciler, verdict.repo):
@@ -140,7 +140,7 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
         except _ShadowModeBlockedError: return (409, {"ok": False, "status": "superseded", "reason": "shadow_mode_blocked"}) if _release(state_store, lease_token, worker_id, "shadow_mode_blocked") else _STORE_503  # noqa: E701
         except _PrePublishLookupError: return (503, {"error": "audit_verdict_handler_failed", "retryable": True}) if _release(state_store, lease_token, worker_id) else _STORE_503  # noqa: E701
         except Exception: return 503, {"error": "audit_verdict_handler_failed", "retryable": False}  # noqa: E701
-        try: res = state_store.complete_job(lease_token, worker_id, verdict=verdict.verdict, digest=verdict.digest, summary=verdict.summary, findings_count=verdict.findings_count or 0, expected_key=ekey, from_publishing=True)  # noqa: E701
+        try: res = state_store.complete_job(lease_token, worker_id, verdict=verdict.verdict, digest=verdict.digest, summary=verdict.summary, findings_count=verdict.findings_count if verdict.findings_count is not None else len(verdict.findings or ()), expected_key=ekey, from_publishing=True)  # noqa: E701
         except (GateStateStoreValidationError, ValueError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
         return (202, {"ok": True, "status": res["status"], "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha}) if res["ok"] else _lease_409(res)

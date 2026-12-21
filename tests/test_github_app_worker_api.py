@@ -135,3 +135,29 @@ class WorkerApiIntegrationTests(unittest.TestCase):
                 hb_ext, r3 = reopened.heartbeat_job(j["lease_token"], "w1", now=150.0), peer_conn.reserve_lease_for_completion(j["lease_token"], "w1", now=200.0)
                 not_requeued, row_err = reopened.claim_job("w2", ["codex"], now=300.0), reopened._conn_or_raise().execute("SELECT status, error_code FROM audit_jobs WHERE dispatch_id=?", (j["dispatch_id"],)).fetchone()
                 self.assertEqual((rec2.get_repo_policy(REPO).max_pr_lines, rec2.audit_dispatcher is not None, shadow_rec.audit_dispatcher, r1["ok"], r2["ok"], r2["reason"], hb_ext["ok"], r3["reason"], not_requeued, row_err["status"], row_err["error_code"]), (450, True, None, True, False, "lease_in_progress", True, "lease_in_progress", None, "failed", "publication_state_uncertain"))
+
+    def test_blocked_verdict_forwards_findings_and_check_run_text_idempotency(self) -> None:
+        checks: list[dict[str, Any]] = []
+        rec = _make_reconciler(check_runs=checks)
+        with GateStateStore(":memory:") as store:
+            port = self._start_server(rec, store, on_audit_verdict=worker_api.wire_state_store(rec, store, None, trusted_lanes=("codex",)))
+            store.enqueue_job(AuditDispatchKey(REPO, 30, SHA_A, "codex"))
+            job = self._req(port, "POST", "/worker/claim", {"worker_id": "w-f", "version": "2.3.0", "lanes": ["codex"]})[1]["job"]
+            finding = {"finding_id": "F1", "severity": "P1", "file": "src/app.py", "line": 12, "title": "Null dereference on empty body", "fix_hint": "Guard against None before decoding"}
+            bad_v = {"lease_token": job["lease_token"], "worker_id": "w-f", "repo": REPO, "pr_number": 30, "head_sha": SHA_A, "lane": "codex", "verdict": "blocked", "digest": DIGEST, "summary": "Blocked with findings", "findings": [{**finding, "fix_hint": "Bearer " + "x" * 20}]}
+            self.assertEqual(self._req(port, "POST", "/audit-verdicts", bad_v), (400, {"error": "invalid_audit_verdict"}))
+            self.assertEqual(checks, [])
+            # Pre-seed a legacy blocked check run lacking output.text; idempotency must NOT treat it as matching.
+            legacy = {"name": "code-mower/audit/codex", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "output": {"title": "PR #30 codex audit - blocked", "summary": f"PR #30 codex audit - blocked. Digest: {DIGEST}\n\nBlocked with findings", "text": None}}
+            checks.append(legacy)
+            blocked_v = {"lease_token": job["lease_token"], "worker_id": "w-f", "repo": REPO, "pr_number": 30, "head_sha": SHA_A, "lane": "codex", "verdict": "blocked", "digest": DIGEST, "summary": "Blocked with findings", "findings": [finding], "findings_truncated": True}
+            st, body = self._req(port, "POST", "/audit-verdicts", blocked_v)
+            self.assertEqual((st, body["ok"], body["status"], len(checks)), (202, True, "completed", 2))
+            posted = checks[-1]
+            self.assertIn("| F1 | P1 | `src/app.py` | 12 | Null dereference on empty body | Guard against None before decoding |", posted["output"]["text"])
+            self.assertIn("Showing 1 of 1+ findings (truncated).", posted["output"]["text"])
+            self.assertEqual(posted["output"]["annotations"], [{"path": "src/app.py", "start_line": 12, "end_line": 12, "annotation_level": "failure", "title": "[P1] F1", "message": "Null dereference on empty body\nFix hint: Guard against None before decoding"}])
+            self.assertTrue(worker_api._has_matching_check_run(rec.client, REPO, posted, "code-mower-gate"))
+            self.assertFalse(worker_api._has_matching_check_run(rec.client, REPO, posted | {"output": {**posted["output"], "text": "different"}}, "code-mower-gate"))
+            row = store._conn_or_raise().execute("SELECT status, verdict, findings_count FROM audit_jobs WHERE dispatch_id=?", (job["dispatch_id"],)).fetchone()
+            self.assertEqual(tuple(row), ("completed", "blocked", 1))
