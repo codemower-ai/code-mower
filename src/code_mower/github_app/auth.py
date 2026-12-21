@@ -701,7 +701,7 @@ class InstallationTokenProvider:
         with self._lock:
             return self._token_refresh_count
 
-    def _default_iid(self) -> int | None: return self._config.installation_id if (self._config.installation_id is not None and not ((set(self._config.installation_ids) | set(self._config.repo_installations.values())) - {self._config.installation_id})) else None  # noqa: E701
+    def _default_iid(self) -> int | None: return self._config.installation_id if (self._config.installation_id is not None and self._config.repository_allowlist.single_owner_repo_names() is not None and not ((set(self._config.installation_ids) | set(self._config.repo_installations.values())) - {self._config.installation_id})) else None  # noqa: E701
     def _pinned_iids(self) -> set[int] | None: return ({i for i in (self._config.installation_id, *self._config.installation_ids, *self._config.repo_installations.values()) if i is not None} if (self._config.installation_id is not None or self._config.installation_ids) else None)  # noqa: E701
     def _slot_locked(self, iid: int) -> _InstallationSlot: return self._slots.setdefault(iid, _InstallationSlot(iid))  # noqa: E701
     def _call_unlocked(self, fn: Callable[..., Any], *args: Any) -> Any:
@@ -898,7 +898,7 @@ class InstallationTokenProvider:
         with self._lock:
             if self._global_owner_action is not None: raise MutationsHaltedError(self._global_owner_action)  # noqa: E701
             return self._repo_installations.get(slug) or self._default_iid() or self._discover_installation_id_locked(slug)
-    def _scoped_repo_names_locked(self, inst_id: int, slug: str | None) -> tuple[str, ...] | None:
+    def _scoped_repo_names_locked(self, inst_id: int, slug: str | None) -> tuple[str, ...]:
         owners = ({slug.split("/", 1)[0]} if slug is not None else set()) | {r.split("/", 1)[0] for r, iid in self._repo_installations.items() if iid == inst_id}
         if len(owners) == 1 and (repos := tuple(r.split("/", 1)[1] for r in self._config.repository_allowlist.repositories if r.split("/", 1)[0] == next(iter(owners)) and (self._repo_installations.get(r) == inst_id if (slug is None and self._default_iid() != inst_id) else self._repo_installations.get(r, inst_id) == inst_id))): return repos  # noqa: E701
         if not owners and self._default_iid() == inst_id and (single := self._config.repository_allowlist.single_owner_repo_names()) is not None: return single  # noqa: E701
@@ -988,6 +988,7 @@ class InstallationTokenProvider:
                 self._timeout_seconds,
             )
             slot = self._slot_locked(inst_id) if response.status == 401 else self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)
+            if response.status != 401 and self._scoped_repo_names_locked(inst_id, slug) != scoped_repo_names: raise GitHubAppAuthError(f"installation {inst_id} repository scope changed during token exchange")  # noqa: E701
             if _is_auth_rate_limit_response(response.status, response.headers, response.body):
                 retry_after = _parse_auth_retry_after_seconds(
                     response.headers,
