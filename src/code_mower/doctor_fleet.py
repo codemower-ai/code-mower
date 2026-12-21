@@ -228,8 +228,7 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
         return chosen, chosen_sha, DoctorCheck("fleet.release_target", STATUS_PASS if ok_all else STATUS_WARN, msg, detail={"pypi_version": pypi_ver, "github_version": gh_ver, "target_sha": chosen_sha})
     ver, src = (pypi_ver or gh_ver or __version__), ("pypi" if pypi_ver else ("github_release" if gh_ver else "local_fallback"))
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
-_CM_EXEC_INSTALLERS = frozenset({"pip", "pip3", "uv", "pipx", "python", "python3", "poetry", "pdm", "git", "curl", "wget", "gh", "sh", "bash", "zsh"})
-_SHELL_SEPS, _SHELL_WRAPPERS = frozenset({";", "&&", "||", "|", "&", "(", ")"}), frozenset({"env", "export", "exec", "command", "time", "sudo", "nohup"})
+_CM_RUN_TOKEN_RE = re.compile(r"\b(?:code[-_.]mower|codemower-ai/code-mower)\b|CODE_MOWER_", re.IGNORECASE)
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
 _POLICY_SCHEMA_ERR_MAP = (("exceeds maximum allowed size", "exceeds maximum allowed size"), ("top-level document must be a mapping", "top-level document must be a mapping"), ("unknown policy spec key", "unknown policy spec key(s)"), ("unknown blocking key", "unknown blocking key(s)"), ("unknown budgets key", "unknown budgets key(s)"), ("unknown auto_approve key", "unknown auto_approve key(s)"), ("version must be", f"version must be {policy_spec.POLICY_SPEC_VERSION}"), ("blocking.severities", "invalid blocking.severities"), ("blocking.p2_round_limit", "invalid blocking.p2_round_limit"), ("blocking must be", "blocking must be a mapping"), ("lanes", "invalid lanes configuration"), ("gate_publisher", "invalid gate_publisher (expected cloud_app or github_actions)"), ("auto_approve", "invalid auto_approve configuration"), ("protected_paths", "invalid protected_paths"), ("budgets.max_diff_bytes", "invalid budgets.max_diff_bytes"), ("budgets.max_pr_lines", "invalid budgets.max_pr_lines"), ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"), ("preset", "invalid preset (expected solo, team, or regulated)"))
 
@@ -238,67 +237,23 @@ def _is_cm_uses(raw: Any) -> bool:
     return isinstance(raw, str) and raw.strip().lower().startswith(("codemower-ai/code-mower/", "codemower-ai/code-mower@"))
 
 
-def _cmd_seg_has_cm_exec(seg: Sequence[str]) -> bool:
-    idx = 0
-    while idx < len(seg):
-        tok = seg[idx]
-        if tok in _SHELL_WRAPPERS:
-            idx += 1
-            continue
-        if "=" in tok and not tok.startswith("="):
-            k, _, v = tok.partition("=")
-            if k.upper().startswith("CODE_MOWER_") or "codemower-ai/code-mower" in v.lower() or upgrade.WORKFLOW_LITERAL_PIN_RE.search(v):
-                return True
-            idx += 1
-            continue
-        break
-    if idx >= len(seg):
-        return False
-    cmd, args = Path(seg[idx]).name.lower(), seg[idx + 1 :]
-    if cmd in {"code-mower", "code_mower"}:
-        return True
-    if cmd in {"echo", "printf"}:
-        return False
-    if cmd in _CM_EXEC_INSTALLERS or cmd.startswith(("python3.", "pip3.")):
-        return any(any(t in a.lower() for t in ("codemower-ai/code-mower", "code-mower", "code_mower")) or upgrade.WORKFLOW_LITERAL_PIN_RE.search(a) for a in args)
-    return any("codemower-ai/code-mower@" in a.lower() or "codemower-ai/code-mower.git" in a.lower() or upgrade.WORKFLOW_LITERAL_PIN_RE.search(a) for a in args)
-
-
 def _text_has_cm_exec(text: str) -> bool:
-    for raw_ln in text.splitlines():
-        if not (ln := raw_ln.strip()) or ln.startswith("#"):
-            continue
-        lexer = shlex.shlex(ln, posix=True, punctuation_chars=";&|()")
-        lexer.whitespace_split = True
-        try:
-            tokens = list(lexer)
-        except ValueError:
-            if "codemower-ai/code-mower" in ln.lower() or "code_mower_" in ln.lower() or upgrade.WORKFLOW_LITERAL_PIN_RE.search(ln):
-                return True
-            continue
-        seg: list[str] = []
-        for tok in (*tokens, ";"):
-            if tok in _SHELL_SEPS:
-                if seg and _cmd_seg_has_cm_exec(seg):
-                    return True
-                seg = []
-            else:
-                seg.append(tok)
-    return False
+    active = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    return bool(_CM_RUN_TOKEN_RE.search(re.sub(r"\\\r?\n", "", active)))
 
 
 def _workflow_has_cm_invocation(doc: Any, *, raw_text: str = "") -> bool:
     if isinstance(doc, Mapping) and isinstance(jobs := doc.get("jobs"), Mapping):
         steps_all: list[Mapping[str, Any]] = []
         for j in (jv for jv in jobs.values() if isinstance(jv, Mapping)):
-            if _is_cm_uses(j.get("uses")) or (isinstance(w := j.get("with"), Mapping) and any(isinstance(v, str) and "codemower-ai/code-mower" in v.lower() for v in w.values())):
+            if _is_cm_uses(j.get("uses")):
                 return True
             for s in (sv for sv in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(sv, Mapping)):
                 steps_all.append(s)
-                if _is_cm_uses(s.get("uses")) or (isinstance(sw := s.get("with"), Mapping) and any(isinstance(v, str) and "codemower-ai/code-mower" in v.lower() for v in sw.values())) or (isinstance(run_s := s.get("run"), str) and _text_has_cm_exec(run_s)):
+                if _is_cm_uses(s.get("uses")) or (isinstance(run_s := s.get("run"), str) and _text_has_cm_exec(run_s)):
                     return True
         env_maps = [e for e in (doc.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for s in steps_all)) if isinstance(e, Mapping)]
-        return any((isinstance(k, str) and k.strip().upper().startswith("CODE_MOWER_") and isinstance(v, str) and v.strip()) or (isinstance(v, str) and ("codemower-ai/code-mower" in v.lower() or upgrade.WORKFLOW_LITERAL_PIN_RE.search(v))) for em in env_maps for k, v in em.items())
+        return any(isinstance(k, str) and k.strip().upper().startswith("CODE_MOWER_") for em in env_maps for k in em)
     return bool(raw_text and _text_has_cm_exec(raw_text))
 
 
