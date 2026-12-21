@@ -760,7 +760,7 @@ class GitHubAppClient:
                 token = self._token_provider.get_token(repo=slug, force_refresh=force_refresh_next)
             except GitHubAppRateLimitError as exc:
                 if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
-                    self._record_rate_limit_deadline(exc.retry_after_seconds, repo=slug)
+                    self._record_rate_limit_deadline(exc.retry_after_seconds, repo=slug, installation_id=getattr(exc, "installation_id", None))
                 raise
             req_iid = getattr(token, "installation_id", None)
             self._check_shared_rate_limit(upper_method, path, repo=slug, installation_id=req_iid)

@@ -71,10 +71,12 @@ class GitHubAppRateLimitError(GitHubAppAuthError):
         *,
         http_status: int,
         retry_after_seconds: float | None = None,
+        installation_id: int | None = None,
     ) -> None:
         super().__init__(message)
         self.http_status = http_status
         self.retry_after_seconds = retry_after_seconds
+        self.installation_id = installation_id
 
 
 class RepositoryNotAllowedError(GitHubAppAuthError):
@@ -923,11 +925,11 @@ class InstallationTokenProvider:
             if (pinned := self._pinned_iids()) is not None and inst_id not in pinned: raise GitHubAppAuthError(f"installation_id {inst_id} is not in configured installations")  # noqa: E701
             if installation_id is not None and (inst_id not in ((pinned or set()) | ({self._default_iid()} - {None}) | set(self._repo_installations.values())) or (slug is not None and self._repo_installations.get(slug, self._default_iid()) != inst_id)): raise GitHubAppAuthError(f"unknown installation_id {inst_id}")  # noqa: E701
             scoped_repo_names, slot = self._scoped_repo_names_locked(inst_id, slug), self._check_active_for_token_locked(inst_id, slug)
-            prior_cached = slot.cached
+            prior_cached, had_map = slot.cached, (slug is not None and self._repo_installations.get(slug) == inst_id)
             if not force_refresh and prior_cached is not None and slot.cached_scope == scoped_repo_names and not prior_cached.is_expiring(now=datetime.fromtimestamp(self._clock(), tz=timezone.utc), refresh_skew_seconds=self._config.refresh_skew_seconds): return prior_cached  # noqa: E701
 
         with slot.exchange_lock, self._lock:
-            slot, scoped_repo_names = self._check_active_for_token_locked(inst_id, slug), self._scoped_repo_names_locked(inst_id, slug)
+            slot, scoped_repo_names = self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map), self._scoped_repo_names_locked(inst_id, slug)
             now_ts = self._clock()
             now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
             if (
@@ -950,6 +952,7 @@ class InstallationTokenProvider:
                         f"({remaining:.1f}s remaining)",
                         http_status=429,
                         retry_after_seconds=remaining,
+                        installation_id=inst_id,
                     )
                 slot.rate_limit_until = None
 
@@ -972,7 +975,6 @@ class InstallationTokenProvider:
             if scoped_repo_names:
                 request_payload["repositories"] = list(scoped_repo_names)
 
-            had_map = slug is not None and self._repo_installations.get(slug) == inst_id
             response = self._call_unlocked(
                 self._transport,
                 "POST",
@@ -1002,6 +1004,7 @@ class InstallationTokenProvider:
                     f"installation token exchange rate-limited with HTTP {response.status}",
                     http_status=response.status,
                     retry_after_seconds=retry_after,
+                    installation_id=inst_id,
                 )
 
             if response.status in {401, 403, 404}:
