@@ -83,14 +83,12 @@ def parse_repo_policy_text(text: str | None) -> RepoPolicy:
     if text is None or not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > cm_config.MAX_TRUSTED_CONFIG_BYTES:
         return RepoPolicy() if text is None else RepoPolicy(policy_error="repo_policy_invalid")
     try:
-        try:
-            parsed = cm_config.load_config_text(text)
-        except cm_config.ConfigError:
-            parsed = {}
-        if str(parsed.get("version")) == "1":
-            return _policy_from_config(parsed)
         raw = policy_spec._parse_strict_yaml(text)
-        if not isinstance(raw, Mapping) or not policy_spec._is_v2_version(raw.get("version")):
+        if not isinstance(raw, Mapping):
+            return RepoPolicy(policy_error="repo_policy_invalid")
+        if type(raw.get("version")) in {int, str} and raw.get("version") in {1, "1"}:
+            return _policy_from_config(raw)
+        if not policy_spec._is_v2_version(raw.get("version")):
             return RepoPolicy(policy_error="repo_policy_invalid")
         return parse_repo_policy_projection(raw)
     except (cm_config.ConfigError, ValueError, TypeError):

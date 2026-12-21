@@ -477,6 +477,10 @@ class PolicyParityTests(unittest.TestCase):
         v1 = policy_parity.parse_repo_policy_text("version: 1\nowner_surface:\n  auto_merge_label: code-mower:auto-merge\n")
         self.assertEqual((legacy.policy_error, legacy.auto_merge, v1.policy_error, v1.auto_merge), (None, default_am, None, default_am))
         self.assertEqual(policy_parity.parse_repo_policy_text("version: 1\nauto_merge: null\n").policy_error, "repo_policy_invalid")
+        v1_flow = 'version: 1\nauto_merge: {enabled: true, method: squash, require_label: "code-mower:auto-merge", delete_branch: false}\n'
+        v1_flow_pol = policy_parity.parse_repo_policy_text(v1_flow)
+        self.assertEqual(v1_flow_pol.auto_merge, policy_parity.AutoMergePolicy(enabled=True, method="squash", require_label="code-mower:auto-merge", delete_branch=False))
+        self.assertEqual(policy_parity.parse_repo_policy_projection(policy_parity.export_repo_policy_projection(v1_flow)), v1_flow_pol)
         self.assertNotIn("auto_merge", policy_parity.export_repo_policy_projection("version: 1\n"))
 
         v2_yml = "version: 2\npreset: team\nauto_merge:\n  enabled: true\n  method: squash\n  require_label: code-mower:auto-merge\n  delete_branch: true\n"
