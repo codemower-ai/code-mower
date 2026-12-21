@@ -32,21 +32,18 @@ class MultiInstallationGateTests(unittest.TestCase):
             return _tok(f"ghs_{iid}_{len(calls) if calls is not None else 0}", clock())
         return tx
     def test_discovery_scoping_isolation_and_nonblocking_health(self) -> None:
-        clock, calls = _Clock(), []
-        tp = InstallationTokenProvider(self._cfg(), transport=self._auth_tx(clock, calls=calls, rl_org=[True]), signer=lambda _: b"sig", clock=clock)
+        clock, calls = _Clock(), []; tp = InstallationTokenProvider(self._cfg(), transport=self._auth_tx(clock, calls=calls, rl_org=[True]), signer=lambda _: b"sig", clock=clock)  # noqa: E702
         with self.assertRaises(RepositoryNotAllowedError): tp.resolve_installation_id("evil/unallowlisted")  # noqa: E701
         tok_p = tp.get_token(repo=P_REPO); self.assertEqual((calls[0][1], tp.get_token(repo=P_REPO_2).token), (f"/repos/{P_REPO}/installation", tok_p.token))  # noqa: E702
         with self.assertRaises(GitHubAppRateLimitError): tp.get_token(repo=O_REPO)  # noqa: E701
         clock.advance(31); tok_o = tp.get_token(repo=O_REPO); posts, n = {p: b["repositories"] for m, p, b in calls if m == "POST"}, len(calls)  # noqa: E702
-        self.assertEqual((tp.installation_ids(), posts[f"/app/installations/{P_IID}/access_tokens"], posts[f"/app/installations/{O_IID}/access_tokens"], tp.get_token(repo=P_REPO).token, tp.get_token(repo=O_REPO).token, len(calls)), ((P_IID, O_IID), ["app-a", "app-b"], ["code-mower"], tok_p.token, tok_o.token, n))
-        tp.invalidate_repo_installation(O_REPO)
+        self.assertEqual((tp.installation_ids(), posts[f"/app/installations/{P_IID}/access_tokens"], posts[f"/app/installations/{O_IID}/access_tokens"], tp.get_token(repo=P_REPO).token, tp.get_token(repo=O_REPO).token, len(calls)), ((P_IID, O_IID), ["app-a", "app-b"], ["code-mower"], tok_p.token, tok_o.token, n)); tp.invalidate_repo_installation(O_REPO)  # noqa: E702
         for bad_kw in ({"installation_id": O_IID}, {"repo": O_REPO, "installation_id": P_IID}, {"installation_id": 999999}, {"repo": P_REPO, "installation_id": O_IID}):
             with self.assertRaises(GitHubAppAuthError): tp.get_token(**bad_kw)  # noqa: E701
         self.assertTrue(tp.get_token(repo=P_REPO).token == tok_p.token and tp.get_token(repo=O_REPO).token != tok_o.token and tp.record_installation_event("suspend", installation_id=O_IID) is not None)
         with self.assertRaises(MutationsHaltedError): tp.get_token(repo=O_REPO)  # noqa: E701
-        snap = tp.health_snapshot(); self.assertEqual((tp.is_halted, tp.is_halted_for(repo=O_REPO), tp.is_halted_for(repo=P_REPO), tp.get_token(repo=P_REPO).token, snap["mode"], snap["installation_count"], snap["halted_count"], P_REPO in json.dumps(snap)), (False, True, False, tok_p.token, "multi", 2, 1, False))  # noqa: E702
-        tp.record_auth_failure(403, endpoint=f"/repos/{P_REPO}/pulls", repo=P_REPO); self.assertTrue(tp.is_halted); tp.reset_after_owner_recovery(installation_id=P_IID)  # noqa: E702
-        self.assertEqual((tp.is_halted, tp.is_halted_for(installation_id=O_IID), GitHubAppConfig("12345", P_IID, "dummy-pem", RepositoryAllowlist((P_REPO,))).installation_id), (False, True, P_IID))
+        snap, p_tok_c = tp.health_snapshot(), tp.get_token(repo=P_REPO).token; tp.record_auth_failure(403, endpoint=f"/repos/{P_REPO}/pulls", repo=P_REPO); all_h = tp.is_halted; tp.reset_after_owner_recovery(installation_id=P_IID)  # noqa: E702
+        self.assertEqual((all_h, tp.is_halted, tp.is_halted_for(repo=O_REPO), tp.is_halted_for(repo=P_REPO), p_tok_c, snap["mode"], snap["installation_count"], snap["halted_count"], P_REPO in json.dumps(snap), GitHubAppConfig("12345", P_IID, "dummy-pem", RepositoryAllowlist((P_REPO,))).installation_id), (True, False, True, False, tok_p.token, "multi", 2, 1, False, P_IID))
         bad_jwt = InstallationTokenProvider(self._cfg((P_REPO, O_REPO), repo_installations={P_REPO: P_IID, O_REPO: O_IID}), transport=lambda *a: _resp(401, {"message": "bad"}), signer=lambda _: b"sig", clock=clock)
         with self.assertRaises(InstallationRevokedError): bad_jwt.get_token(repo=O_REPO)  # noqa: E701
         bsnap = bad_jwt.health_snapshot(); self.assertTrue(bad_jwt.is_halted and bad_jwt.is_halted_for(repo=P_REPO) and bsnap["global_halted"] and bsnap["halted_count"] == 2 and P_REPO not in json.dumps(bsnap) and O_REPO not in json.dumps(bsnap) and all(s["halted"] and s["owner_action_reason"] == "credentials_unavailable" for s in bsnap["installations"].values()))  # noqa: E702
@@ -75,20 +72,19 @@ class MultiInstallationGateTests(unittest.TestCase):
         t2 = threading.Thread(target=_run, daemon=True); t2.start(); self.assertTrue(e2.wait(2.0)); slow2.record_installation_event("suspend", installation_id=P_IID); r2.set(); t2.join(timeout=2.0)  # noqa: E702
         tp4 = InstallationTokenProvider(self._cfg((O_REPO,), repo_installations={O_REPO: O_IID}), transport=lambda *a: _tok("ghs_old", clock()), signer=lambda _: b"sig", clock=clock)
         with self.assertRaises(InstallationRevokedError): GitHubAppClient(tp4, transport=lambda *a: (tp4.register_repo_installation(O_REPO, 300303), _resp(403, {"message": "revoked"}))[1], clock=clock, sleep=lambda _: None).request("GET", f"/repos/{O_REPO}/pulls")  # noqa: E701
-        tp_sc_calls: list[Any] = []; InstallationTokenProvider(self._cfg((P_REPO, P_REPO_2), repo_installations={P_REPO: P_IID}), transport=self._auth_tx(clock, calls=tp_sc_calls), signer=lambda _: b"sig", clock=clock).get_token(installation_id=P_IID)  # noqa: E702
-        self.assertEqual((len(err), type(err[0]), slow2.health_snapshot()["installations"][str(P_IID)]["has_cached_token"], tp4.is_halted_for(installation_id=O_IID), tp4.is_halted_for(installation_id=300303), tp_sc_calls[0][2]["repositories"]), (1, MutationsHaltedError, False, True, False, ["app-a"]))
+        sc_calls: list[Any] = []; tp_sc = InstallationTokenProvider(self._cfg((P_REPO, P_REPO_2), repo_installations={P_REPO: P_IID}), transport=self._auth_tx(clock, calls=sc_calls), signer=lambda _: b"sig", clock=clock)  # noqa: E702
+        t_n = tp_sc.get_token(installation_id=P_IID); tp_sc.register_repo_installation(P_REPO_2, P_IID); t_w = tp_sc.get_token(repo=P_REPO_2)  # noqa: E702
+        sc2: list[Any] = []; tp_sc2 = InstallationTokenProvider(self._cfg((P_REPO, P_REPO_2), repo_installations={P_REPO: P_IID}), transport=self._auth_tx(clock, calls=sc2), signer=lambda _: b"sig", clock=clock); t_w2, t_n2 = tp_sc2.get_token(repo=P_REPO), tp_sc2.get_token(installation_id=P_IID)  # noqa: E702
+        self.assertEqual((len(err), type(err[0]), slow2.health_snapshot()["installations"][str(P_IID)]["has_cached_token"], tp4.is_halted_for(installation_id=O_IID), tp4.is_halted_for(installation_id=300303), sc_calls[0][2]["repositories"], sc_calls[1][2]["repositories"], t_n.token != t_w.token, sc2[0][2]["repositories"], sc2[1][2]["repositories"], t_w2.token != t_n2.token), (1, MutationsHaltedError, False, True, False, ["app-a"], ["app-a", "app-b"], True, ["app-a", "app-b"], ["app-a"], True))
     def test_reconciler_multi_install_poll_webhooks_and_cli_readyz(self) -> None:
         clock, auth_headers = _Clock(), {}
         def api_tx(m: str, url: str, hdr: Any, body: bytes | None, to: float) -> RawHttpResponse:
-            del m, body, to
-            parts = urlsplit(url).path.strip("/").split("/"); slug = f"{parts[1]}/{parts[2]}"; auth_headers.setdefault(slug, []).append(hdr["Authorization"])  # noqa: E702
+            del m, body, to; parts = urlsplit(url).path.strip("/").split("/"); slug = f"{parts[1]}/{parts[2]}"; auth_headers.setdefault(slug, []).append(hdr["Authorization"])  # noqa: E702
             pr = {"number": 1, "state": "open", "draft": False, "updated_at": "2026-12-20T00:00:00Z", "user": {"login": "dev"}, "labels": [], "head": {"sha": SHA_A if slug == P_REPO else SHA_B, "ref": "feat"}, "base": {"ref": "main", "sha": "0" * 40, "repo": {"id": 1, "default_branch": "main", "private": True}}}
             return _resp(200, [pr] if parts[-1] == "pulls" else (pr if parts[-2:] == ["pulls", "1"] else ({"check_runs": []} if parts[-1] == "check-runs" else [])))
-        tp = InstallationTokenProvider(self._cfg((P_REPO, O_REPO)), transport=self._auth_tx(clock), signer=lambda _: b"sig", clock=clock)
-        rec = Reconciler(GitHubAppClient(tp, transport=api_tx, clock=clock, sleep=lambda _: None), webhook_secret=SECRET, clock=clock, fetch_files_metadata=False)
+        tp = InstallationTokenProvider(self._cfg((P_REPO, O_REPO)), transport=self._auth_tx(clock), signer=lambda _: b"sig", clock=clock); rec = Reconciler(GitHubAppClient(tp, transport=api_tx, clock=clock, sleep=lambda _: None), webhook_secret=SECRET, clock=clock, fetch_files_metadata=False)  # noqa: E702
         wh, wh_bad = json.dumps({"action": "opened", "installation": {"id": P_IID}, "repository": {"id": 1, "full_name": P_REPO}, "pull_request": {"number": 1, "head": {"sha": SHA_A}}}).encode(), json.dumps({"action": "opened", "installation": {"id": O_IID}, "repository": {"id": 1, "full_name": P_REPO}, "pull_request": {"number": 1, "head": {"sha": SHA_A}}}).encode()
-        self.assertEqual((rec.handle_webhook(self._hdrs(wh, "pull_request", "d-1"), wh).status, rec.handle_webhook(self._hdrs(wh_bad, "pull_request", "d-1b"), wh_bad).status, tp.mapped_installation_id(P_REPO)), ("dispatched", "ignored_event", P_IID))
-        sweep = rec.poll_once(force=True)
+        self.assertEqual((rec.handle_webhook(self._hdrs(wh, "pull_request", "d-1"), wh).status, rec.handle_webhook(self._hdrs(wh_bad, "pull_request", "d-1b"), wh_bad).status, tp.mapped_installation_id(P_REPO)), ("dispatched", "ignored_event", P_IID)); sweep = rec.poll_once(force=True)  # noqa: E702
         rem, wh_o = json.dumps({"action": "removed", "installation": {"id": O_IID}, "repositories_removed": [{"full_name": O_REPO}]}).encode(), json.dumps({"action": "opened", "installation": {"id": O_IID}, "repository": {"id": 2, "full_name": O_REPO}, "pull_request": {"number": 1, "head": {"sha": SHA_B}}}).encode()
         self.assertEqual((sweep.halted, {r.repo: r.status for r in sweep.repositories}, set(auth_headers[P_REPO]), set(auth_headers[O_REPO]), rec.handle_webhook(self._hdrs(rem, "installation_repositories", "d-2"), rem).status, rec.handle_webhook(self._hdrs(wh_o, "pull_request", "d-2b"), wh_o).status, tp.is_halted_for(repo=O_REPO), tp.is_halted_for(repo=P_REPO), O_REPO in json.dumps(tp.health_snapshot())), (False, {P_REPO: "reconciled", O_REPO: "reconciled"}, {f"Bearer ghs_{P_IID}_0"}, {f"Bearer ghs_{O_IID}_0"}, "halted", "halted", True, False, False))
         sweep_p, ps = rec.poll_once(force=True), github_app_cli.BackgroundPollStatus(clock=clock); ps.record_sweep_report(sweep_p)  # noqa: E702
