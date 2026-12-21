@@ -528,8 +528,23 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
             def_prog = def_pl.get("ProgramArguments") if isinstance(def_pl.get("ProgramArguments"), list) else []
             if os.path.realpath(_env_path(_plist_flag(def_prog, "--env-file"), home=base_home)) == os.path.realpath(target_env):
                 raise WorkerServiceError(f"default LaunchAgent plist ({default_plist}) already uses {target_env}; pass a distinct --env-file or remove it with `code-mower worker service remove` first")
-    if existing_pl is not None and resolved_url is not None and pl_url and pl_url.rstrip("/") != resolved_url:
-        raise WorkerServiceError(f"existing LaunchAgent plist ({target_plist}) targets a different control-plane URL; run `code-mower worker service remove` first")
+    if existing_pl is not None and resolved_url is not None and (not pl_url or pl_url.rstrip("/") != resolved_url):
+        raise WorkerServiceError(f"existing LaunchAgent plist ({target_plist}) targets a different or unrecorded control-plane URL; run `code-mower worker service remove` first")
+    target_pl_real, target_env_real = os.path.realpath(target_plist), os.path.realpath(target_env)
+    for pl_dir in dict.fromkeys(d for d in (default_plist.parent, target_plist.parent) if os.path.lexists(d) and not os.path.islink(d) and os.path.isdir(d)):
+        for cand in sorted(pl_dir.iterdir()):
+            if cand.suffix != ".plist" or os.path.realpath(cand) in {target_pl_real, os.path.realpath(default_plist)}: continue  # noqa: E701
+            if cand.is_symlink():
+                _req(not cand.name.startswith(LAUNCHAGENT_LABEL), f"refusing symlinked worker LaunchAgent plist: {cand}")
+                continue
+            _, c_pl, c_err = runners._load_plist_checked(cand)
+            if c_err is not None or not isinstance(c_pl, Mapping):
+                _req(not cand.name.startswith(LAUNCHAGENT_LABEL), c_err or f"unreadable worker LaunchAgent plist: {cand}")
+                continue
+            if c_pl.get("Label") == LAUNCHAGENT_LABEL:
+                c_prog = c_pl.get("ProgramArguments") if isinstance(c_pl.get("ProgramArguments"), list) else []
+                if os.path.realpath(_env_path(_plist_flag(c_prog, "--env-file"), home=base_home)) == target_env_real:
+                    raise WorkerServiceError(f"LaunchAgent plist ({cand}) already uses {target_env}; pass a distinct --env-file or remove it first")
     if apply and sys.platform == "darwin" and not no_launchctl:
         for domain in _launchd_domains():
             proc = _run_cmd(["launchctl", "print", f"{domain}/{LAUNCHAGENT_LABEL}"], run=runner)
@@ -537,13 +552,15 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
                 out = proc.stdout or ""
                 m = _LAUNCHD_PATH_RE.search(out)
                 loaded_pl = Path(m.group(1).strip()) if m else None
-                if loaded_pl is None or os.path.realpath(loaded_pl) != os.path.realpath(target_plist):
+                if loaded_pl is None or os.path.realpath(loaded_pl) != target_pl_real:
                     raise WorkerServiceError(f"LaunchAgent {LAUNCHAGENT_LABEL} is already loaded in {domain} from an unverified or different plist{f' ({loaded_pl})' if loaded_pl else ''}; run `code-mower worker service remove` first")
-                if m_args := _LAUNCHD_ARGS_RE.search(out):
-                    l_args = [ln.strip() for ln in m_args.group(1).splitlines() if ln.strip()]
-                    l_url, l_env = _plist_flag(l_args, "--control-plane-url"), _plist_flag(l_args, "--env-file")
-                    if (l_url and resolved_url and l_url.rstrip("/") != resolved_url) or (l_env and os.path.realpath(_env_path(l_env, home=base_home)) != os.path.realpath(target_env)):
-                        raise WorkerServiceError(f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded in {domain} with different arguments; run `code-mower worker service remove` first")
+                m_args = _LAUNCHD_ARGS_RE.search(out)
+                _req(m_args is not None, f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded in {domain} without verifiable arguments; run `code-mower worker service remove` first")
+                assert m_args is not None
+                l_args = [ln.strip() for ln in m_args.group(1).splitlines() if ln.strip()]
+                l_url, l_env = (_plist_flag(l_args, "--control-plane-url") or "").strip(), _plist_flag(l_args, "--env-file")
+                if not l_url or (resolved_url is not None and l_url.rstrip("/") != resolved_url) or os.path.realpath(_env_path(l_env, home=base_home)) != target_env_real:
+                    raise WorkerServiceError(f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded in {domain} with different arguments; run `code-mower worker service remove` first")
                 continue
             detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
             clean_absent = proc.returncode in {3, 112, 113, 125} or bool(_NOT_LOADED_RE.search(detail) or _GUI_DOMAIN_UNAVAILABLE_RE.search(detail))
