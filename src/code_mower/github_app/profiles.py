@@ -190,6 +190,7 @@ class PermissionProfile:
         *,
         allow_checks_write: bool = False,
         allow_actions_read: bool = False,
+        allow_contents_read: bool = False,
     ) -> dict[str, str]:
         """Return the downscoped permission payload for installation token exchange."""
 
@@ -198,6 +199,13 @@ class PermissionProfile:
             requested["checks"] = self.optional_permissions["checks"]
         if allow_actions_read and "actions" in self.optional_permissions:
             requested["actions"] = self.optional_permissions["actions"]
+        if allow_contents_read:
+            if not self.allows_pr_ops:
+                raise PermissionProfileError(
+                    f"profile {self.name!r} does not allow opt-in 'contents: read' policy auto-read; "
+                    "requires 'active_pr_ops'"
+                )
+            requested["contents"] = "read"
         return requested
 
     def assert_mutation_allowed(self, operation: str) -> None:
@@ -396,6 +404,7 @@ def validate_granted_permissions(
     *,
     allow_checks_write: bool = False,
     allow_actions_read: bool = False,
+    allow_contents_read: bool = False,
 ) -> PermissionValidationResult:
     """Validate installation token permissions against the least-privilege profile.
 
@@ -434,12 +443,15 @@ def validate_granted_permissions(
         allowed_max["checks"] = profile.optional_permissions["checks"]
     if allow_actions_read and "actions" in profile.optional_permissions:
         allowed_max["actions"] = profile.optional_permissions["actions"]
+    allow_bounded_contents = bool(allow_contents_read) and profile.allows_pr_ops
+    if allow_bounded_contents:
+        allowed_max["contents"] = "read"
 
-    # 1. Reject forbidden permissions (including contents: read or contents: write).
+    # 1. Reject forbidden permissions (including contents unless explicitly opted in on active_pr_ops).
     for key, level in sorted(normalized_grants.items()):
         if level == "none":
             continue
-        if key in FORBIDDEN_PERMISSIONS:
+        if key in FORBIDDEN_PERMISSIONS and not (allow_bounded_contents and key == "contents"):
             errors.append(
                 f"forbidden permission {key}:{level} is granted; remove {key!r} from GitHub App"
             )

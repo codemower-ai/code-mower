@@ -38,6 +38,7 @@ _SCHEMA_STMTS = (
 )
 
 class GateStateStoreError(RuntimeError): ...
+class GateStateStoreCorruptError(GateStateStoreError): ...
 class GateStateStoreSecurityError(GateStateStoreError): ...
 class GateStateStoreValidationError(GateStateStoreError, ValueError): ...
 
@@ -408,7 +409,7 @@ class GateStateStore:
             oldest = conn.execute("SELECT MIN(created_at) FROM audit_jobs WHERE status='queued'").fetchone()
             expired = conn.execute("SELECT COUNT(*) FROM audit_jobs WHERE status='leased' AND lease_expires_at<=?", (ts,)).fetchone()
         return {"schema_version": SCHEMA_VERSION, "counts": counts, "total": sum(counts.values()), "expired_leases": int(expired[0]) if expired is not None else 0, "oldest_queued_age_seconds": None if oldest is None or oldest[0] is None else round(max(0.0, ts - float(oldest[0])), 3)}
-    def upsert_repo_policy(self, repo: str, policy_projection: Mapping[str, Any], *, updated_by: str = "policy-sync", now: float | None = None) -> dict[str, Any]:
+    def upsert_repo_policy(self, repo: str, policy_projection: Mapping[str, Any], *, updated_by: str = "policy-sync", now: float | None = None, preserve_pinned: bool = False) -> dict[str, Any]:
         slug, actor = _normalize_repo(repo), _req_str("updated_by", updated_by)
         _req(isinstance(policy_projection, Mapping) and parse_repo_policy_projection(policy_projection).policy_error is None, "invalid repo policy projection")
         try:
@@ -416,23 +417,40 @@ class GateStateStore:
         except (TypeError, ValueError) as exc:
             raise GateStateStoreValidationError(f"policy_projection is not JSON-serializable: {exc}") from None
         _req(len(encoded.encode("utf-8")) <= MAX_POLICY_BYTES, f"policy_projection exceeds {MAX_POLICY_BYTES} bytes")
+        sql = "INSERT INTO repo_policies (repo, policy_json, updated_at, updated_by) VALUES (?, ?, ?, ?) ON CONFLICT(repo) DO UPDATE SET policy_json=excluded.policy_json, updated_at=excluded.updated_at, updated_by=excluded.updated_by" + (" WHERE repo_policies.updated_by='github_api_auto_read' OR substr(repo_policies.updated_by, 1, 21)='github_api_auto_read:'" if preserve_pinned else "")
         with self._lock, self._write_tx() as conn:
             ts = self._now_ts(now)
-            conn.execute("INSERT INTO repo_policies (repo, policy_json, updated_at, updated_by) VALUES (?, ?, ?, ?) ON CONFLICT(repo) DO UPDATE SET policy_json=excluded.policy_json, updated_at=excluded.updated_at, updated_by=excluded.updated_by", (slug, encoded, ts, actor))
+            cur = conn.execute(sql, (slug, encoded, ts, actor))
+            if preserve_pinned and cur.rowcount == 0 and (row := conn.execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies WHERE repo=?", (slug,)).fetchone()) is not None:
+                return self._decode_policy(row)
         return {"repo": slug, "policy": json.loads(encoded), "updated_at": ts, "updated_by": actor}
     @staticmethod
     def _decode_policy(row: sqlite3.Row) -> dict[str, Any]:
-        policy = _loads_json(row["policy_json"], "repo policy")
+        try: policy = _loads_json(row["policy_json"], "repo policy")  # noqa: E701
+        except GateStateStoreError as exc: raise GateStateStoreCorruptError(str(exc)) from None  # noqa: E701
         if not isinstance(policy, Mapping) or parse_repo_policy_projection(policy).policy_error is not None:
-            raise GateStateStoreError("corrupt persisted repo policy projection")
+            raise GateStateStoreCorruptError("corrupt persisted repo policy projection")
         return {"repo": row["repo"], "policy": dict(policy), "updated_at": float(row["updated_at"]), "updated_by": row["updated_by"]}
     def get_repo_policy(self, repo: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn_or_raise().execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies WHERE repo=?", (_normalize_repo(repo),)).fetchone()
         return None if row is None else self._decode_policy(row)
+    def get_repo_policy_actor(self, repo: str) -> str | None:
+        with self._lock:
+            row = self._conn_or_raise().execute("SELECT updated_by FROM repo_policies WHERE repo=?", (_normalize_repo(repo),)).fetchone()
+        return None if row is None else str(row["updated_by"])
+    def purge_corrupt_auto_read_policies(self) -> int:
+        with self._lock, self._write_tx() as conn:
+            bad = []
+            for r in conn.execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies WHERE updated_by='github_api_auto_read' OR substr(updated_by, 1, 21)='github_api_auto_read:'").fetchall():
+                try: self._decode_policy(r)  # noqa: E701
+                except GateStateStoreError: bad.append((r["repo"],))  # noqa: E701
+            if bad: conn.executemany("DELETE FROM repo_policies WHERE repo=?", bad)  # noqa: E701
+            return len(bad)
     def list_repo_policies(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             return {r["repo"]: self._decode_policy(r) for r in self._conn_or_raise().execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies ORDER BY repo ASC").fetchall()}
-    def delete_repo_policy(self, repo: str) -> bool:
+    def delete_repo_policy(self, repo: str, *, auto_read_only: bool = False) -> bool:
+        sql = "DELETE FROM repo_policies WHERE repo=?" + (" AND (updated_by='github_api_auto_read' OR substr(updated_by, 1, 21)='github_api_auto_read:')" if auto_read_only else "")
         with self._lock, self._write_tx() as conn:
-            return conn.execute("DELETE FROM repo_policies WHERE repo=?", (_normalize_repo(repo),)).rowcount > 0
+            return conn.execute(sql, (_normalize_repo(repo),)).rowcount > 0

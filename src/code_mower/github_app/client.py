@@ -72,6 +72,10 @@ VALID_COMMIT_STATUS_STATES: frozenset[str] = frozenset(
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _COMPARE_SHA_PAIR_RE, _SAFE_DEFAULT_BRANCH_RE = re.compile(r"^[0-9a-fA-F]{40}\.\.\.[0-9a-fA-F]{40}$"), re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 MAX_SINGLE_FILE_CONFIG_BYTES, _COMPARE_FILES_TRUNCATION_LIMIT = 128 * 1024, 300
+ALLOWED_POLICY_CONTENT_PATHS: tuple[str, ...] = (".code-mower/policy.yml", "code-mower.yml")
+_ALLOWED_POLICY_SUBPATHS: frozenset[tuple[str, ...]] = frozenset(
+    {("contents", ".code-mower", "policy.yml"), ("contents", "code-mower.yml")}
+)
 
 def _is_safe_default_branch_ref(ref: str) -> bool:
     c = str(ref or "").strip()
@@ -79,6 +83,7 @@ def _is_safe_default_branch_ref(ref: str) -> bool:
 _LINK_NEXT_RE = re.compile(r';\s*rel="next"', re.IGNORECASE)
 _ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
 _FORBIDDEN_CONTENT_RESOURCES = frozenset({"contents", "tarball", "zipball"})
+_ALLOWED_GET_RESOURCE_ROOTS = frozenset({"pulls", "issues", "commits", "actions", "compare", "contents"})
 _MAX_DESCRIPTION_CHARS = 140
 
 
@@ -406,6 +411,8 @@ class GitHubAppClient:
         actions_read_enabled: bool | None = None,
         allow_checks_write: bool | None = None,
         allow_single_file_config_read: bool | None = None,
+        allow_policy_auto_read: bool | None = None,
+        allow_private_policy_read: bool | None = None,
         repo_default_branches: Mapping[str, str] | None = None,
         status_creator_login: str | None = None,
         shadow_status_context: str | None = None,
@@ -437,7 +444,15 @@ class GitHubAppClient:
             if actions_read_enabled is None
             else bool(actions_read_enabled)
         )
-        self._allow_single_file_config_read = os.environ.get("CODE_MOWER_GITHUB_APP_ALLOW_CONFIG_READ", "").strip().lower() in {"1", "true", "yes"} if allow_single_file_config_read is None else bool(allow_single_file_config_read)
+        env_auto = os.environ.get("CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ", "").strip().lower() in {"1", "true", "yes", "on"}
+        env_cfg = os.environ.get("CODE_MOWER_GITHUB_APP_ALLOW_CONFIG_READ", "").strip().lower() in {"1", "true", "yes", "on"}
+        self._allow_private_policy_read = token_provider.config.allow_contents_read is True if allow_private_policy_read is None else bool(allow_private_policy_read)
+        self._allow_policy_auto_read = (env_auto or self._allow_private_policy_read) if allow_policy_auto_read is None else bool(allow_policy_auto_read)
+        if self._allow_private_policy_read and (not self._profile.allows_pr_ops or token_provider.config.allow_contents_read is not True or allow_single_file_config_read is False or allow_policy_auto_read is False):
+            raise PermissionProfileError("allow_private_policy_read requires profile 'active_pr_ops' with allow_contents_read=True")
+        if self._allow_policy_auto_read and allow_single_file_config_read is False:
+            raise PermissionProfileError("allow_policy_auto_read requires allow_single_file_config_read")
+        self._allow_single_file_config_read = (env_cfg or self._allow_policy_auto_read or self._allow_private_policy_read) if allow_single_file_config_read is None else bool(allow_single_file_config_read)
         self._default_branch_lock, self._repo_private = threading.Lock(), {}
         self._repo_default_branches: dict[str, str] = {self._allowlist.assert_allowed(r): b for r, b in (repo_default_branches or {}).items() if _is_safe_default_branch_ref(b)}
         self._status_creator_lock = threading.Lock()
@@ -502,6 +517,14 @@ class GitHubAppClient:
     @property
     def allow_single_file_config_read(self) -> bool:
         return self._allow_single_file_config_read
+
+    @property
+    def allow_policy_auto_read(self) -> bool:
+        return self._allow_policy_auto_read
+
+    @property
+    def allow_private_policy_read(self) -> bool:
+        return self._allow_private_policy_read
 
     @property
     def backoff_events(self) -> tuple[dict[str, Any], ...]:
@@ -624,7 +647,8 @@ class GitHubAppClient:
         repo_subpath = tail_segments[3:]
         params = parse_qsl(_query, keep_blank_values=True) if (_query and not _ENCODED_TRAVERSAL_RE.search(_query)) else []
         expected_branch, known_private = self._known_repo_meta(slug)
-        allow_cfg = self._allow_single_file_config_read and upper_method == "GET" and repo_subpath == ["contents", "code-mower.yml"] and expected_branch is not None and params == [("ref", expected_branch)] and known_private is False
+        pr_ops = self._profile.name == self._token_provider.config.profile.name == "active_pr_ops" and self._profile.allows_pr_ops
+        allow_cfg = self._allow_single_file_config_read and upper_method == "GET" and tuple(repo_subpath) in _ALLOWED_POLICY_SUBPATHS and expected_branch is not None and params == [("ref", expected_branch)] and ((self._allow_private_policy_read and pr_ops and self._token_provider.config.allow_contents_read is True) or known_private is False)
         if not allow_cfg and repo_subpath and (
             repo_subpath[0] in _FORBIDDEN_CONTENT_RESOURCES
             or (
@@ -638,7 +662,6 @@ class GitHubAppClient:
             )
 
         resource = "/".join(repo_subpath)
-        pr_ops = self._profile.name == self._token_provider.config.profile.name == "active_pr_ops" and self._profile.allows_pr_ops
         if re.fullmatch(r"pulls/[^/]+/(?:commits|reviews/[^/]+/comments)", unquote(resource), re.I):
             valid_path = re.fullmatch(r"pulls/[1-9][0-9]*/(?:commits|reviews/[1-9][0-9]*/comments)", resource)
             if upper_method != "GET" or not pr_ops or not valid_path:
@@ -650,6 +673,8 @@ class GitHubAppClient:
             self._profile.assert_mutation_allowed(_pr_ops_mutation(upper_method, repo_subpath, body, self._allow_checks_write))
             return
         if upper_method in {"GET", "HEAD"}:
+            if not repo_subpath or repo_subpath[0] not in _ALLOWED_GET_RESOURCE_ROOTS:
+                raise PermissionProfileError(f"GitHub API endpoint {path!r} is outside metadata-only allowlist")
             if repo_subpath and repo_subpath[0] == "compare" and (len(repo_subpath) != 2 or not _COMPARE_SHA_PAIR_RE.fullmatch(repo_subpath[1]) or known_private is not False):
                 raise PermissionProfileError(f"GitHub compare endpoint {path!r} is forbidden or invalid")
             if repo_subpath and repo_subpath[0] == "commits":
@@ -1492,15 +1517,50 @@ class GitHubAppClient:
         run["publication_jobs"] = self.list_workflow_run_jobs(repo, run_id)
         return run
 
+    def _assert_policy_read_allowed(self, slug: str, default_branch: str, *, max_bytes: int, repo_private: bool | None = None) -> None:
+        if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_SINGLE_FILE_CONFIG_BYTES:
+            raise ValueError("invalid max_bytes")
+        known_branch, known_private = self._known_repo_meta(slug)
+        pr_ops = self._profile.name == self._token_provider.config.profile.name == "active_pr_ops" and self._profile.allows_pr_ops
+        privacy_ok = (self._allow_private_policy_read and pr_ops) or (repo_private is not True and known_private is False)
+        if not self._allow_single_file_config_read or not _is_safe_default_branch_ref(default_branch) or known_branch != default_branch or not privacy_ok:
+            raise PermissionProfileError(f"default-branch config read denied for {slug!r} ref={default_branch!r}")
+
+    def _decode_policy_file_payload(self, pl: Any, expected_path: str, *, max_bytes: int) -> tuple[str, str]:
+        max_b64 = ((max_bytes + 2) // 3) * 4 + (max_bytes // 40) + 1024
+        if not isinstance(pl, Mapping) or pl.get("type") != "file" or pl.get("path") != expected_path or pl.get("encoding") != "base64" or not isinstance(content := pl.get("content"), str) or len(content) > max_b64 or (type(pl.get("size")) is int and not 0 <= pl["size"] <= max_bytes):
+            raise ValueError(f"invalid or oversized default-branch {expected_path} payload")
+        raw_sha = pl.get("sha")
+        if raw_sha is not None and (not isinstance(raw_sha, str) or _SHA40_RE.fullmatch(raw_sha.strip()) is None):
+            raise ValueError(f"invalid blob sha in default-branch {expected_path} payload")
+        try:
+            raw = base64.b64decode(content.encode("ascii"), validate=False)
+            if len(raw) > max_bytes:
+                raise ValueError(f"oversized default-branch {expected_path} payload")
+            return raw.decode("utf-8"), (raw_sha.strip().lower() if raw_sha is not None else "")
+        except (ValueError, UnicodeError) as exc:
+            raise ValueError(f"invalid default-branch {expected_path} payload") from exc
+
     def get_default_branch_config_text(self, repo: str, default_branch: str, *, max_bytes: int = MAX_SINGLE_FILE_CONFIG_BYTES, repo_private: bool | None = None) -> str:
         slug = self._allowlist.assert_allowed(repo)
-        known_branch, known_private = self._known_repo_meta(slug)
-        if not self._allow_single_file_config_read or not _is_safe_default_branch_ref(default_branch) or known_branch != default_branch or repo_private is True or known_private is not False:
-            raise PermissionProfileError(f"default-branch config read denied for {slug!r} ref={default_branch!r}")
-        pl = self.request("GET", f"{self._repo_prefix(repo)}/contents/code-mower.yml?ref={quote(default_branch, safe='/')}", halt_on_not_found=False, halt_on_forbidden=False).payload
-        if not isinstance(pl, Mapping) or pl.get("type") != "file" or pl.get("path") != "code-mower.yml" or pl.get("encoding") != "base64" or not isinstance(pl.get("content"), str) or (type(pl.get("size")) is int and pl["size"] > max_bytes) or len(raw := base64.b64decode(pl["content"].encode("ascii"), validate=False)) > max_bytes:
-            raise ValueError("invalid or oversized default-branch code-mower.yml payload")
-        return raw.decode("utf-8")
+        self._assert_policy_read_allowed(slug, default_branch, max_bytes=max_bytes, repo_private=repo_private)
+        pl = self.request("GET", f"{self._repo_prefix(slug)}/contents/code-mower.yml?ref={quote(default_branch, safe='/')}", halt_on_not_found=False, halt_on_forbidden=False).payload
+        return self._decode_policy_file_payload(pl, "code-mower.yml", max_bytes=max_bytes)[0]
+
+    def get_default_branch_policy_text(self, repo: str, default_branch: str, *, max_bytes: int = MAX_SINGLE_FILE_CONFIG_BYTES, repo_private: bool | None = None) -> tuple[str, str, str] | None:
+        """Read bounded default-branch policy text (``.code-mower/policy.yml`` then ``code-mower.yml``)."""
+        slug = self._allowlist.assert_allowed(repo)
+        self._assert_policy_read_allowed(slug, default_branch, max_bytes=max_bytes, repo_private=repo_private)
+        prefix, ref_q = self._repo_prefix(slug), quote(default_branch, safe="/")
+        for rel_path in ALLOWED_POLICY_CONTENT_PATHS:
+            try:
+                pl = self.request("GET", f"{prefix}/contents/{rel_path}?ref={ref_q}", halt_on_not_found=False, halt_on_forbidden=False).payload
+            except GitHubAPIError as exc:
+                if exc.status == 404: continue  # noqa: E701
+                raise
+            text, blob_sha = self._decode_policy_file_payload(pl, rel_path, max_bytes=max_bytes)
+            return text, rel_path, blob_sha
+        return None
     def compare_commits_metadata(self, repo: str, base_sha: str, head_sha: str, *, repo_private: bool | None = None) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None:
         if not _SHA40_RE.match(str(base_sha or "")) or not _SHA40_RE.match(str(head_sha or "")):
             raise ValueError("base_sha and head_sha must be 40-char hex SHAs")
