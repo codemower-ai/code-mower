@@ -523,7 +523,7 @@ def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_en
     flat_items = [(s, s.replace('"', "").replace("'", "").replace("\\", "")) for s in (*all_prog, *env_vals)]
     has_cm = any("code-mower" in f or "code_mower" in f for _, f in flat_items)
     has_dyn = any(c in s for s, _ in flat_items for c in "$`")
-    has_unclassified_cm = any("code_mower" in f for _, f in flat_items) or any(not (re.search(r"(?:^|[;&|(\n])\s*(?:(?:then|else|do|exec|env|nohup)\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:[A-Za-z0-9_./~${}+-]*/)?\Z", f[:m.start()]) and re.match(r"\s+(?:doctor|status|stats|preflight|fleet|policy|init|upgrade|version|calibration|--version|--help)(?=$|[\s;|&)])", f[m.end():])) for _, f in flat_items for m in re.finditer(r"(?<![A-Za-z0-9_-])code-mower(?![A-Za-z0-9_/-])", f))
+    has_unclassified_cm = any("code_mower" in f for _, f in flat_items) or any(not (re.search(r"(?:^|[;&|(\n])\s*(?:(?:then|else|do|exec|nohup|env(?:\s+-[A-Za-z]+(?:\s+\S+)?)*|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)*(?:[A-Za-z0-9_./~${}+-]*/)?\Z", f[:m.start()]) and re.match(r"\s+(?:doctor|status|stats|preflight|fleet|policy|init|upgrade|version|calibration|--version|--help)(?=$|[\s;|&)])", f[m.end():])) for _, f in flat_items for m in re.finditer(r"(?<![A-Za-z0-9_])code-mower(?![A-Za-z0-9_/-])", f))
     return has_cm and (any("worker" in f or "eval" in f for _, f in flat_items) or (has_dyn and has_unclassified_cm))
 def _build_railway_hint(railway_cmd: Sequence[str], *, target_env: Path, env_has_active_token: bool, token_file: Path | None) -> str | None:
     if "--service" not in railway_cmd or "--environment" not in railway_cmd: return None  # noqa: E701
