@@ -2647,7 +2647,7 @@ class Reconciler:
         try:
             deleted = self._state_store.delete_repo_policy(slug, auto_read_only=auto_read_only)
             if auto_read_only and not deleted and (actor := self._state_store.get_repo_policy_actor(slug)) is not None and not self._auto_read_actor_tag(actor)[0]:
-                self._drop_mem_policy_locked(slug); self._pinned_policy_repos.add(slug); self._policy_generations[slug] = self._policy_generations.get(slug, 0) + 1  # noqa: E702
+                self._drop_mem_policy_locked(slug); self._pinned_policy_repos.add(slug); self._policy_generations[slug] = self._policy_generations.get(slug, 0) + 1; self._clear_repo_etags(slug); self.invalidate_poll_freshness(slug)  # noqa: E702
             self._dirty_store_policy_repos.discard(slug); return None  # noqa: E702
         except (GateStateStoreError, sqlite3.Error) as exc:
             self._dirty_store_policy_repos.add(slug); return exc  # noqa: E702
@@ -2698,7 +2698,7 @@ class Reconciler:
             else:
                 self._drop_mem_policy_locked(slug); self._repo_policies[slug] = policy; self._pinned_policy_repos.add(slug)  # noqa: E702
             self._policy_generations[slug] = self._policy_generations.get(slug, 0) + 1; self._dirty_store_policy_repos.discard(slug)  # noqa: E702
-        self._clear_repo_etags(slug); self.invalidate_poll_freshness(slug)  # noqa: E702
+            self._clear_repo_etags(slug); self.invalidate_poll_freshness(slug)  # noqa: E702
     def invalidate_repo_policy(self, repo: str, *, auto_read_only: bool = False) -> bool:
         slug = self._client.allowlist.assert_allowed(repo)
         with self._policy_lock:
@@ -2708,9 +2708,13 @@ class Reconciler:
             self._drop_mem_policy_locked(slug)
             if not auto_read_only: self._pinned_policy_repos.discard(slug)  # noqa: E701
             self._policy_generations[slug] = self._policy_generations.get(slug, 0) + 1
-        self._clear_repo_etags(slug); self.invalidate_poll_freshness(slug)  # noqa: E702
+            self._clear_repo_etags(slug); self.invalidate_poll_freshness(slug)  # noqa: E702
         if store_err is not None: raise store_err  # noqa: E701
         return True
+    def _record_pr_freshness_for_policy(self, slug: str, pr_number: int, head_sha: str, updated_at: str, state: str, policy_gen: int) -> bool:
+        with self._policy_lock:
+            if self._policy_generations.get(slug, 0) != policy_gen: return False  # noqa: E701
+            with self._checkpoint_lock: self._record_pr_freshness_locked(slug, pr_number, head_sha, updated_at, state); return True  # noqa: E701,E702
 
     def invalidate_poll_freshness(self, repo: str, pr_number: int | None = None) -> None:
         slug = normalize_repo_slug(repo)
@@ -3801,18 +3805,9 @@ class Reconciler:
                     effective_verdict = aggregate_shared_head_verdict(
                         [verdict, *peer_verdicts]
                     )
-                    with self._policy_lock:
-                        if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
-                            return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                     if publish_context is None:
-                        with self._checkpoint_lock:
-                            self._record_pr_freshness_locked(
-                                slug,
-                                pr_number,
-                                snapshot.head_sha,
-                                snapshot.updated_at,
-                                f"shadow:{effective_verdict.state}",
-                            )
+                        if not self._record_pr_freshness_for_policy(slug, pr_number, snapshot.head_sha, snapshot.updated_at, f"shadow:{effective_verdict.state}", snapshot_policy_gen):
+                            return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                         return PrReconcileResult(
                             repo=slug,
                             pr_number=pr_number,
@@ -3824,6 +3819,9 @@ class Reconciler:
                             stale_expected_head=is_stale_expected,
                         )
 
+                    with self._policy_lock:
+                        if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
+                            return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                     effective_verdict = replace(effective_verdict, context=publish_context)
                     pub = self._client.publish_commit_status_idempotent(
                         slug,
@@ -3848,14 +3846,8 @@ class Reconciler:
                             skip_audit_dispatch=size_exceeded,
                             event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,
                             base_ref_changed=False if pass_count > 1 else base_ref_changed, label_name="" if pass_count > 1 else label_name)
-                    with self._checkpoint_lock:
-                        self._record_pr_freshness_locked(
-                            slug,
-                            pr_number,
-                            snapshot.head_sha,
-                            snapshot.updated_at,
-                            f"{publish_context}:{effective_verdict.state}",
-                        )
+                    if not self._record_pr_freshness_for_policy(slug, pr_number, snapshot.head_sha, snapshot.updated_at, f"{publish_context}:{effective_verdict.state}", snapshot_policy_gen):
+                        return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                     return PrReconcileResult(
                         repo=slug,
                         pr_number=pr_number,
