@@ -1206,6 +1206,7 @@ class InstallationTokenProvider:
                 slot.clone_rate_limit_until = max(slot.clone_rate_limit_until or 0.0, self._monotonic() + retry_after)
                 raise GitHubAppRateLimitError(f"worker clone token exchange rate-limited with HTTP {response.status}", http_status=response.status, retry_after_seconds=retry_after, installation_id=inst_id)
             self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)
+            if deadline - self._monotonic() <= 0: raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")  # noqa: E701
 
         if response.status not in {200, 201}: raise GitHubAppAuthError(f"worker clone token exchange failed with HTTP {response.status}")  # noqa: E701
         try: payload = json.loads(response.body.decode("utf-8"))  # noqa: E701

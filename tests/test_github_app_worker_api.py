@@ -215,18 +215,24 @@ class WorkerApiIntegrationTests(unittest.TestCase):
         with self.assertRaises(GitHubAppAuthError): disc_prov.mint_worker_clone_token(REPO)  # noqa: E701
         self.assertEqual((disc_prov.is_halted, disc_prov.is_halted_for(repo=REPO)), (False, False))
         disc_timeouts: list[float] = []
-        disc_clock = [2000.0]
+        disc_clock, post_delay = [2000.0], [1.5]
         def _slow_disc_transport(method: str, _url: str, _h: Any, _b: bytes | None, timeout: float) -> RawHttpResponse:
             disc_timeouts.append(timeout)
-            disc_clock[0] += 3.0
+            disc_clock[0] += 3.0 if method == "GET" else post_delay[0]
             if method == "GET": return RawHttpResponse(200, {}, b'{"id": 456}')  # noqa: E701
             return RawHttpResponse(201, {}, json.dumps({"token": "ghs_budget_ok", "expires_at": "2099-01-01T00:00:00Z", "repository_selection": "selected", "repositories": [{"full_name": REPO}], "permissions": {"contents": "read", "pull_requests": "read"}}).encode())
         budget_prov = InstallationTokenProvider(disc_cfg, transport=_slow_disc_transport, signer=lambda _d: b"sig", clock=lambda: disc_clock[0])
         self.assertEqual(budget_prov.mint_worker_clone_token(REPO).token, "ghs_budget_ok")
         self.assertEqual(disc_timeouts, [5.0, 2.0])
+        # Over-budget exchange (6s total against 5s budget) must fail closed both directly and through /worker/claim.
+        post_delay[0] = 6.0
+        over_prov = InstallationTokenProvider(disc_cfg, transport=_slow_disc_transport, signer=lambda _d: b"sig", clock=lambda: disc_clock[0])
+        with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"): over_prov.mint_worker_clone_token(REPO)  # noqa: E701
+        self.assertFalse(over_prov.is_halted)
         mode[0] = "ok"
         rec = Reconciler(GitHubAppClient(provider, transport=lambda *_a: RawHttpResponse(200, {}, b"{}"), allow_checks_write=True), webhook_secret="webhook-secret", trusted_audit_app_slugs=("code-mower-gate",))
         disabled_rec = Reconciler(GitHubAppClient(disabled_prov, transport=lambda *_a: RawHttpResponse(200, {}, b"{}"), allow_checks_write=True), webhook_secret="webhook-secret", trusted_audit_app_slugs=("code-mower-gate",))
+        over_rec = Reconciler(GitHubAppClient(over_prov, transport=lambda *_a: RawHttpResponse(200, {}, b"{}"), allow_checks_write=True), webhook_secret="webhook-secret", trusted_audit_app_slugs=("code-mower-gate",))
         with GateStateStore(":memory:") as store:
             # Disabled by default: /worker/claim leases job cleanly without minting or setting clone_token_error.
             store.enqueue_job(AuditDispatchKey(REPO, 40, SHA_A, "codex"))
@@ -234,6 +240,10 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             sig = [compute_webhook_signature(raw_claim, TOKEN_FIXTURE)]
             st0, body0 = worker_api.dispatch_worker_post("/worker/claim", sig, raw_claim, state_store=store, worker_token=TOKEN_FIXTURE, reconciler=disabled_rec)
             self.assertEqual((st0, "clone_token" in body0["job"], "clone_token_error" in body0["job"]), (200, False, False))
+            # Over-budget exchange through /worker/claim returns sanitized clone_token_error without leaking token/expiry.
+            store.enqueue_job(AuditDispatchKey(REPO, 44, SHA_A, "codex"))
+            st_over, body_over = worker_api.dispatch_worker_post("/worker/claim", sig, raw_claim, state_store=store, worker_token=TOKEN_FIXTURE, reconciler=over_rec)
+            self.assertEqual((st_over, "clone_token" in body_over["job"], "clone_token_expires_at" in body_over["job"], body_over["job"]["clone_token_error"]), (200, False, False, "clone_token_auth_unavailable"))
             port = self._start_server(rec, store)
             store.enqueue_job(AuditDispatchKey(REPO, 41, SHA_A, "codex"))
             st, body = self._req(port, "POST", "/worker/claim", {"worker_id": "w-clone", "version": "2.3.0", "lanes": ["codex"]})
