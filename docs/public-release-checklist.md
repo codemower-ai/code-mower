@@ -1,10 +1,10 @@
 # Code Mower Public Release Checklist
 
-v2.2.0 uses the exact install pin `code-mower==2.2.0`. Verify the command path
-and version after installing. Use the [v2.2.0 qualification contract](v220-qualification.md)
-for required observations and the [candidate runbook](v220-release-runbook.md)
+v2.3.0 uses the exact install pin `code-mower==2.3.0`. Verify the command path
+and version after installing. Use the [v2.3.0 qualification contract](v230-qualification.md)
+for required observations and the [candidate runbook](v230-release-runbook.md)
 for prepublication local-wheel rehearsals and publication. Sanitized observed
-results belong on #1386 and the GitHub Release. Index commands select the release
+results belong on #1420 and the GitHub Release. Index commands select the release
 after publication; offline preparation does not establish live Slack readiness.
 
 
@@ -19,8 +19,8 @@ not know the original reference repos.
 - Apache-2.0 `LICENSE` and `NOTICE` are present.
 - The package has public releases and reports its version with
   `code-mower --version`.
-- The v2.2.0 source defines package-index entrypoint `code-mower==2.2.0`
-  (GitHub tag `v2.2.0`). Confirm that the tag and package version are published
+- The v2.3.0 source defines package-index entrypoint `code-mower==2.3.0`
+  (GitHub tag `v2.3.0`). Confirm that the tag and package version are published
   before using the index command. Its first-run setup diagnostic is
   `code-mower doctor --adoption --repo OWNER/REPO`, and
   `code-mower lanes status --repo OWNER/REPO`
@@ -29,7 +29,7 @@ not know the original reference repos.
   [#952](https://github.com/codemower-ai/code-mower/issues/952) closed;
   `doctor --preflight` and `doctor --v05` remain compatibility presets for
   scripts.
-- The v2.2.0 supervised-pilot source includes Python 3.12+ install hardening,
+- The v2.3.0 supervised-pilot source includes Python 3.12+ install hardening,
   hosted-builder doctor postures, non-expiring token diagnostics, native
   redacted lane status, local Board, Board history, spend/verdict timelines,
   owner queue, optional metadata-only agent cards, Board doctor, Board reset,

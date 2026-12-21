@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 2.2.0
-previous_version: 2.1.0
-previous_wheel_sha256: 065088d6f97719a6ac724e692a1236de137b754bd2f0b428d874a718ae0ff465
-tag: v2.2.0
-package_spec: code-mower==2.2.0
+version: 2.3.0
+previous_version: 2.2.0
+previous_wheel_sha256: 25f67a89acfbf5bdd2a950eb5575c27b771dfd1061d5f3991304481b2b9c967c
+tag: v2.3.0
+package_spec: code-mower==2.3.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v220-release-notes.md
-  qualification: docs/v220-qualification.md
-  runbook: docs/v220-release-runbook.md
+  notes: docs/v230-release-notes.md
+  qualification: docs/v230-qualification.md
+  runbook: docs/v230-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -110,9 +110,9 @@ required_modules:
   - templates/workflows/code-mower-agent-pr-labeler.yml.j2
   - templates/workflows/cloud-audit-ubuntu.yml.j2
 required_docs:
-  - docs/v220-release-notes.md
-  - docs/v220-qualification.md
-  - docs/v220-release-runbook.md
+  - docs/v230-release-notes.md
+  - docs/v230-qualification.md
+  - docs/v230-release-runbook.md
   - docs/v2-zero-workflow-onboarding.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md

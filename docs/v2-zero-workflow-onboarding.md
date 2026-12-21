@@ -2,7 +2,7 @@
 
 This guide takes a cold adopter from an unprotected repository to an enforced
 `code-mower/gate` merge bar in under 15 minutes, without copying control-plane
-workflows into the repository. Verify the v2.2.0 tag and `code-mower==2.2.0` on
+workflows into the repository. Verify the v2.3.0 tag and `code-mower==2.3.0` on
 the selected index before following [Install And Bootstrap](install.md).
 For prepublication work, use the [contributor checkout](install.md#contributor-checkout).
 The direction behind these defaults is in
@@ -128,15 +128,18 @@ not change the Hosted GitHub App. The compact projection omits budgets and
 auto-approval. The App also accepts a v2 policy object or an extended
 projection with explicit limits (`max_pr_lines` and `max_pr_files`).
 `max_pr_files` is a projection field, outside the v2 YAML `budgets` keys.
-To load policy into the App with zero `contents: read`, use either:
+To load policy into the Hosted Cloud Gate, use either:
 
-- **Signed DB policy sync (recommended when `CODE_MOWER_GATE_STATE_DB` and `CODE_MOWER_POLICY_SYNC_TOKEN` are enabled on the Hosted Cloud Gate; export the same `CODE_MOWER_POLICY_SYNC_TOKEN` locally or store it in `~/.config/code-mower/worker.env`):**
-  ```sh
-  code-mower policy sync-cloud --cloud-gate-url https://<your-gate-host>
-  code-mower policy sync-cloud --apply --cloud-gate-url https://<your-gate-host>
-  ```
-- **Manual DB-free env/file map:** Supply a `{"owner/repo": <projection>}` JSON
-  map via `CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` or
+- **Automatic `.code-mower/policy.yml` reading (recommended in `v2.3.0`):**
+  Enable `--allow-policy-auto-read` / `CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ=1`
+  on `active_pr_ops` (with explicit opt-in `contents: read`). The App reads
+  default-branch `.code-mower/policy.yml` via the GitHub App API, caches the
+  compiled projection in SQLite (`CODE_MOWER_GATE_STATE_DB`), and invalidates
+  it on default-branch `push` webhooks. (`POST /policy-sync` and
+  `CODE_MOWER_POLICY_SYNC_TOKEN` were retired in `v2.3.0`.)
+- **Manual zero-`contents: read` env/file map:** Supply a
+  `{"owner/repo": <projection>}` JSON map via
+  `CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` or
   `CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE`.
 
 In either mode, set `CODE_MOWER_GITHUB_APP_OWNER_LOGINS` on the Hosted Cloud

@@ -22,25 +22,26 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v2.2.0`, with package spec
-`code-mower==2.2.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v2.3.0`, with package spec
+`code-mower==2.3.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
 The current published baseline is
 [v2.2.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.2.0)
 (`4820e59f`, [PR #1418](https://github.com/codemower-ai/code-mower/pull/1418),
-closed [Epic #1386](https://github.com/codemower-ai/code-mower/issues/1386);
-see [release notes](v220-release-notes.md),
-[qualification contract](v220-qualification.md), and
-[publication runbook](v220-release-runbook.md)), building on
+closed [Epic #1386](https://github.com/codemower-ai/code-mower/issues/1386)),
+building on
 [v2.1.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.1.0)
 (`e7a92096`, [PR #1402](https://github.com/codemower-ai/code-mower/pull/1402),
 closed [Epic #1384](https://github.com/codemower-ai/code-mower/issues/1384))
 and [v2.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0)
 (`aaafa183`, [PR #1380](https://github.com/codemower-ai/code-mower/pull/1380),
 [PR #1382](https://github.com/codemower-ai/code-mower/pull/1382), closed
-[Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)).
+[Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)). For
+`v2.3.0`, see [release notes](v230-release-notes.md),
+[qualification contract](v230-qualification.md), and
+[publication runbook](v230-release-runbook.md).
 
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
@@ -156,7 +157,7 @@ future hosted-service work.
 - Graphify's bounded provider foundation shipped in v1.4.0; its complete
   qualified integration, scorecard and query behavior shipped in v1.4.1. It
   remains optional and has no default dependency.
-- Slack in v2.2.0 retains one private workspace with explicit member, repository
+- Slack in v2.3.0 retains one private workspace with explicit member, repository
   and private-channel mappings plus private start, status, answer and
   confirmed-cancel interactions. Metadata-only lifecycle summaries remain
   disabled until the hosted service advertises the exact accepted contract.
@@ -170,21 +171,27 @@ future hosted-service work.
 - Broad unattended rollout and uncalibrated merge gates are outside the current
   product posture.
 
-## What Changes In v2.2.0
+## What Changes In v2.3.0
 
-`v2.2.0` introduces the single-process outbound HTTPS `code-mower worker` daemon
-(`worker.py`, `worker_service.py`: `worker init|run|smoke|self-update|service`,
-bare-mirror ephemeral worktrees, isolated `HOME`/`TMPDIR`, 30s stale-SHA
-cancellation heartbeats, and `doctor --fleet` worker health checks) paired with
-a durable SQLite job queue and persistent DB policy store on the Hosted Cloud
-Gate (`github_app/state_store.py`, `github_app/worker_api.py`, signed
-`code-mower policy sync-cloud --apply --cloud-gate-url`, and `/data` volume
-support in `docker/gate.Dockerfile`). It also ships `code-mower calibration bench`
-for provenance version-bump gating, `code-mower stats --repo` for built-in ROI
-telemetry, pre-v2 docs archival with `--legacy-v1` deprecation guidance, v2
-defaulting for `init --preset`, and post-v2.1.0 fixes across `doctor`,
-`fleet heartbeat`, `audit_publication`, `antigravity_cli`, and `pipx`
-`self-update`.
+`v2.3.0` completes the zero-friction Hosted Cloud Gate and worker onboarding
+loop: multi-installation GitHub App support with per-installation token, halt,
+and rate-limit isolation plus App-JWT installation discovery; automatic
+`.code-mower/policy.yml` reading via the GitHub App API with SQLite caching and
+default-branch push-webhook invalidation (retiring `POST /policy-sync` and
+`CODE_MOWER_POLICY_SYNC_TOKEN`); short-lived per-lease read-only worker clone
+tokens minted inside `POST /worker/claim` (`--allow-worker-clone-tokens`);
+opt-in Cloud Gate squash auto-merge for non-protected PRs using a single-repo
+uncached token and strict `CODE_MOWER_BUILDER:<vendor>` trailer preservation;
+`code-mower worker pair` control-plane handshakes; and sanitized structured
+findings and annotations rendered into blocked `code-mower/audit/<lane>` Check
+Runs when enabled via `publication.include_structured_findings` (supported in
+both `code-mower.yml` and `.code-mower/policy.yml`). It also adds headless
+macOS LaunchAgent fallback and `UV_NO_CACHE=1` self-update hygiene, conditional
+multi-workflow CI discovery for the P2 cap (#1284), zero-workflow
+`.code-mower/policy.yml` Cloud Gate recognition in `doctor --fleet`, single
+auto-retry on transient GitHub comment-pagination drift during gate evaluation,
+and CI hardening across fail-closed docs-only PR fast paths, Playwright setup,
+and automated offline `calibration bench` verification.
 
 ## Near-Term Roadmap
 
