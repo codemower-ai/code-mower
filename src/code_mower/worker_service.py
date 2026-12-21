@@ -520,7 +520,10 @@ def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_en
         if _tokens_invoke_worker(all_prog) or any(_is_worker_name(a) for a in all_prog):
             return default_env_real == target_env_real
         return False
-    return (default_env_real == target_env_real or any(ch in s for s in all_prog for ch in "$`*?")) and any("code-mower" in (flat := s.replace('"', "").replace("'", "").replace("\\", "")) or "code_mower" in flat for s in (*all_prog, *env_vals))
+    flat_items = [(s, s.replace('"', "").replace("'", "").replace("\\", "")) for s in (*all_prog, *env_vals)]
+    has_cm = any("code-mower" in f or "code_mower" in f for _, f in flat_items)
+    has_worker_or_dyn = any("worker" in f or "eval" in f or any(c in s for c in "$`") for s, f in flat_items)
+    return has_cm and has_worker_or_dyn
 def _build_railway_hint(railway_cmd: Sequence[str], *, target_env: Path, env_has_active_token: bool, token_file: Path | None) -> str | None:
     if "--service" not in railway_cmd or "--environment" not in railway_cmd: return None  # noqa: E701
     if env_has_active_token: return f"grep '^{worker.WORKER_TOKEN_ENV_KEY}=' {shlex.quote(str(target_env))} | cut -d= -f2- | {shlex.join(railway_cmd)}"  # noqa: E701
@@ -576,7 +579,7 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
                 _req(not cand.name.startswith(LAUNCHAGENT_LABEL), c_err or f"unreadable worker LaunchAgent plist: {cand}")
                 continue
             if _plist_uses_target_env(c_pl, target_env=target_env, target_env_real=target_env_real, home=base_home):
-                raise WorkerServiceError(f"LaunchAgent plist ({cand}) already uses {target_env} or wraps code-mower; pass a distinct --env-file or remove that LaunchAgent first")
+                raise WorkerServiceError(f"LaunchAgent plist ({cand}) already uses {target_env} or wraps code-mower; remove that LaunchAgent first")
     if apply and initial_st is not None and not pl_env_matches:
         raise WorkerServiceError(f"refusing to overwrite existing unmanaged {target_env} without a matching LaunchAgent plist at {target_plist}; pass a distinct --env-file or remove that worker.env first")
     if apply and sys.platform == "darwin":
