@@ -2057,6 +2057,35 @@ def _discover_conditional_pr_ci_workflows(repo_root: str | Path | None, *, defau
     return tuple(out), complete
 
 
+def _ref_supports_conditional_ci(ref: str | None) -> bool:
+    m = re.fullmatch(r"v(\d+)\.(\d+)(?:\.(\d+))?", ref.strip()) if isinstance(ref, str) else None
+    return bool(m) and (int(m.group(1)), int(m.group(2))) >= (2, 3)
+
+
+def _standalone_runtime_supports_conditional_ci(repo_root: str | Path | None) -> bool:
+    if repo_root is None:
+        return False
+    root = Path(repo_root)
+    bridge = root / "src" / "code_mower" / "p2_gate_bridge.py"
+    if not bridge.is_symlink() and bridge.is_file():
+        return True
+    pin_path = root / "tools" / "code_mower_standalone_pin.env"
+    if not pin_path.is_symlink() and pin_path.is_file():
+        from .migration import _is_standalone_pin_placeholder, _parse_standalone_pin_ref
+        try:
+            pin_ref = _parse_standalone_pin_ref(pin_path.read_text(encoding="utf-8"))
+        except OSError:
+            return False
+        if pin_ref and not _is_standalone_pin_placeholder(pin_ref):
+            return _ref_supports_conditional_ci(pin_ref)
+    try:
+        tmpl_text = (Path(__file__).resolve().parent / GATE_WORKFLOW_TEMPLATE).read_text(encoding="utf-8")
+    except OSError:
+        return False
+    m = re.search(r'CODE_MOWER_STANDALONE_REF:-([^}"\'\s]+)', tmpl_text)
+    return _ref_supports_conditional_ci(m.group(1) if m else "")
+
+
 def _required_p2_ci_workflows(
     all_pr_ci: Sequence[str],
     unconditional_pr_ci: Sequence[str],
@@ -2109,6 +2138,7 @@ def _gate_workflow_entry(
     conditional_ci_workflows: Sequence[Mapping[str, Any]] | None = None,
     current_enabled_conditional_ci_workflows: Sequence[Mapping[str, Any]] | None = None,
     conditional_ci_complete: bool = True,
+    standalone_runtime_supports_conditional_ci: bool = True,
 ) -> dict[str, Any]:
     from .context_contract import normalize_policy
     from .p2_gate_bridge import p2_cap_json_from_config
@@ -2123,6 +2153,8 @@ def _gate_workflow_entry(
     pr_ci_presence = tuple(dict.fromkeys(w for w in all_pr_ci_paths if w)) if all_pr_ci_paths is not None else pr_ci_wfs
     req_ci_wfs = () if not p2_enabled else (pr_ci_wfs if required_ci_workflows is None else tuple(dict.fromkeys(w for w in required_ci_workflows if w and w != "Code Mower Local CLI Audits")))
     p2_ci_wfs = _required_p2_ci_workflows(pr_ci_presence, req_ci_wfs, repo_inspected=ci_discovery_inspected, has_push_ci=has_push_ci, conditional_ci_complete=conditional_ci_complete) if p2_enabled else ()
+    needs_cond_rt = bool(conditional_ci_workflows) and (bool(p2_ci_wfs) or len(pr_ci_presence) > 1)
+    cond_rt_fail_closed = p2_enabled and needs_cond_rt and not standalone_runtime_supports_conditional_ci
     wf_names = list(dict.fromkeys(("Code Mower Local CLI Audits", *pr_ci_wfs)))
     entry: dict[str, Any] = {
         "path": GATE_WORKFLOW_PATH,
@@ -2130,7 +2162,7 @@ def _gate_workflow_entry(
         "copy_from": GATE_WORKFLOW_TEMPLATE,
         "package_copy_from": GATE_WORKFLOW_TEMPLATE,
         "gate_lanes_json": json.dumps(gate_lanes, separators=(",", ":"), sort_keys=True),
-        "p2_cap_json": p2_cap_json_from_config(config, owner_decision_label=owner_decision_label, ci_workflows=p2_ci_wfs, ci_default_branches=ci_default_branches if (p2_enabled and p2_ci_wfs) else None, conditional_ci_workflows=(conditional_ci_workflows or None) if p2_enabled else None, ci_discovery_incomplete=not conditional_ci_complete if p2_enabled else False),
+        "p2_cap_json": p2_cap_json_from_config(config, owner_decision_label=owner_decision_label, ci_workflows=p2_ci_wfs, ci_default_branches=ci_default_branches if (p2_enabled and p2_ci_wfs) else None, conditional_ci_workflows=(conditional_ci_workflows or None) if p2_enabled else None, ci_discovery_incomplete=not conditional_ci_complete if p2_enabled else False, fail_closed_limit=cond_rt_fail_closed),
         "p2_cap_enabled": p2_enabled,
         "workflow_run_workflows_yaml": ", ".join(json.dumps(n) for n in wf_names),
         "context_required": 'true' if context_policy and context_policy['required'] else 'false',
@@ -2158,7 +2190,8 @@ def _gate_workflow_entry(
         cur_pr_presence = tuple(dict.fromkeys(w for w in all_pr_ci_paths if w)) if all_pr_ci_paths is not None else cur_pr_ci
         cur_req_ci = cur_pr_ci if current_enabled_required_ci_workflows is None else tuple(dict.fromkeys(w for w in current_enabled_required_ci_workflows if w and w != "Code Mower Local CLI Audits"))
         cur_p2_wfs = _required_p2_ci_workflows(cur_pr_presence, cur_req_ci, repo_inspected=ci_discovery_inspected, has_push_ci=has_push_ci, conditional_ci_complete=conditional_ci_complete)
-        entry["current_enabled_p2_cap_json"] = p2_cap_json_from_config(unfiltered_cfg, owner_decision_label=owner_decision_label, ci_workflows=cur_p2_wfs, ci_default_branches=ci_default_branches if cur_p2_wfs else None, conditional_ci_workflows=current_enabled_conditional_ci_workflows or None, ci_discovery_incomplete=not conditional_ci_complete)
+        cur_rt_fc = bool(current_enabled_conditional_ci_workflows) and (bool(cur_p2_wfs) or len(cur_pr_presence) > 1) and not standalone_runtime_supports_conditional_ci
+        entry["current_enabled_p2_cap_json"] = p2_cap_json_from_config(unfiltered_cfg, owner_decision_label=owner_decision_label, ci_workflows=cur_p2_wfs, ci_default_branches=ci_default_branches if cur_p2_wfs else None, conditional_ci_workflows=current_enabled_conditional_ci_workflows or None, ci_discovery_incomplete=not conditional_ci_complete, fail_closed_limit=cur_rt_fc)
         entry["current_enabled_workflow_run_workflows_yaml"] = ", ".join(json.dumps(n) for n in dict.fromkeys(("Code Mower Local CLI Audits", *cur_pr_ci)))
     if v1110_workflow_run_workflows is not None:
         v1110_pr_ci = tuple(dict.fromkeys(w for w in v1110_workflow_run_workflows if w and w != "Code Mower Local CLI Audits"))
@@ -3994,8 +4027,10 @@ def render_init_plan(
             legacy_ref_ci_paths = _discover_pr_ci_workflows(repo_root, return_paths=True, legacy_ref_strip=True)
             legacy_ref_req_ci_wfs = _discover_pr_ci_workflows(repo_root, unconditional_only=True, return_paths=True, legacy_ref_strip=True)
             ci_inspected = repo_root is not None
+            rt_ok = _standalone_runtime_supports_conditional_ci(repo_root)
             uses_branch_ci = _uses_pr_ci_branch_filter(repo_root, reusable_req_ci_wfs) if reusable_p2_enabled else False
             current_ci_wfs = _required_p2_ci_workflows(reusable_ci_paths, reusable_req_ci_wfs, repo_inspected=ci_inspected, has_push_ci=has_push_ci, conditional_ci_complete=cur_cond_complete) if reusable_p2_enabled else ()
+            cur_rt_fc = reusable_p2_enabled and bool(reusable_cond_ci_wfs) and (bool(current_ci_wfs) or len(reusable_ci_paths) > 1) and not rt_ok
             current_p2_json = _p2_cap_json_from_config(
                 config,
                 owner_decision_label=owner_surface["owner_decision_label"],
@@ -4003,10 +4038,14 @@ def render_init_plan(
                 ci_default_branches=default_branches if (uses_branch_ci and current_ci_wfs) else None,
                 conditional_ci_workflows=reusable_cond_ci_wfs or None,
                 ci_discovery_incomplete=(not cur_cond_complete) if reusable_p2_enabled else False,
+                fail_closed_limit=cur_rt_fc,
             )
             accepted_p2_jsons: list[str] = [current_p2_json]
             if reusable_p2_enabled:
                 from .config import effective_blocker_severities_from_config as _eff_blockers
+                if bool(reusable_cond_ci_wfs) or not cur_cond_complete:
+                    for fc in (False, True):
+                        accepted_p2_jsons.append(_p2_cap_json_from_config(config, owner_decision_label=owner_surface["owner_decision_label"], ci_workflows=current_ci_wfs, ci_default_branches=default_branches if (uses_branch_ci and current_ci_wfs) else None, conditional_ci_workflows=reusable_cond_ci_wfs or None, fail_closed_limit=fc))
                 for all_paths, req_wfs in ((legacy_ci_paths, legacy_req_ci_wfs), (legacy_ref_ci_paths, legacy_ref_req_ci_wfs)):
                     accepted_p2_jsons.append(
                         _p2_cap_json_from_config(
@@ -4036,23 +4075,15 @@ def render_init_plan(
                     (legacy_ref_ci_paths, legacy_ref_req_ci_wfs, (), True, False, False),
                 ):
                     cand_ci_wfs = _required_p2_ci_workflows(all_paths, req_wfs, repo_inspected=ci_inspected, has_push_ci=push_ci, conditional_ci_complete=cond_ok)
-                    accepted_p2_jsons.append(
-                        _p2_cap_json_from_config(
-                            unfiltered_cfg,
-                            owner_decision_label=owner_surface["owner_decision_label"],
-                            ci_workflows=cand_ci_wfs,
-                            ci_default_branches=default_branches if (use_br and cand_ci_wfs) else None,
-                            conditional_ci_workflows=cond_wfs or None,
-                            ci_discovery_incomplete=not cond_ok,
-                        )
-                    )
-            # Accept legacy standalone gate payloads whose empty ci_workflows list was either omitted (v1.11.x) or explicit [] (pre-fix conditional-only CI), or pre-v2.3.0 payloads without conditional_ci_workflows / ci_discovery_incomplete.
-            for candidate_json in list(accepted_p2_jsons):
-                cand_data = json.loads(candidate_json)
-                if isinstance(cand_data, Mapping) and cand_data.get("p2_round_limit") is not None and ("conditional_ci_workflows" in cand_data or "ci_discovery_incomplete" in cand_data):
-                    accepted_p2_jsons.append(
-                        json.dumps({k: v for k, v in cand_data.items() if k not in {"conditional_ci_workflows", "ci_discovery_incomplete"}}, separators=(",", ":"), sort_keys=True)
-                    )
+                    cand_rt_fc = bool(cond_wfs) and (bool(cand_ci_wfs) or len(all_paths) > 1) and not rt_ok
+                    for inc_flag, fc_flag in ((not cond_ok, cand_rt_fc), *(((False, False), (False, True)) if (cond_wfs or not cond_ok) else ())):
+                        accepted_p2_jsons.append(_p2_cap_json_from_config(unfiltered_cfg, owner_decision_label=owner_surface["owner_decision_label"], ci_workflows=cand_ci_wfs, ci_default_branches=default_branches if (use_br and cand_ci_wfs) else None, conditional_ci_workflows=cond_wfs or None, ci_discovery_incomplete=inc_flag, fail_closed_limit=fc_flag))
+            # Accept legacy standalone gate payloads whose optional CI metadata or empty ci_workflows differed across releases.
+            for strip_key in ("conditional_ci_workflows", "ci_discovery_incomplete", "ci_default_branches"):
+                for candidate_json in list(accepted_p2_jsons):
+                    cand_data = json.loads(candidate_json)
+                    if isinstance(cand_data, Mapping) and strip_key in cand_data:
+                        accepted_p2_jsons.append(json.dumps({k: v for k, v in cand_data.items() if k != strip_key}, separators=(",", ":"), sort_keys=True))
             for candidate_json in list(accepted_p2_jsons):
                 cand_data = json.loads(candidate_json)
                 if isinstance(cand_data, Mapping) and cand_data.get("p2_round_limit") is not None:
@@ -4192,6 +4223,7 @@ def render_init_plan(
                 conditional_ci_workflows=cur_cond_ci_wfs if p2_enabled else (),
                 current_enabled_conditional_ci_workflows=cur_cond_ci_wfs if not p2_enabled else None,
                 conditional_ci_complete=cur_cond_complete,
+                standalone_runtime_supports_conditional_ci=_standalone_runtime_supports_conditional_ci(repo_root),
             )
         generated_files.append(gate_entry)
 

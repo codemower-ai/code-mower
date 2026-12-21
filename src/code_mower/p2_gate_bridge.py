@@ -204,22 +204,7 @@ def _gha_glob_to_regex(pat: str) -> str:
     collapsed = re.sub(r"\*{2,}", "**", pat)
     while "**/**" in collapsed:
         collapsed = collapsed.replace("**/**", "**")
-    parts: list[str] = []
-    i, n = 0, len(collapsed)
-    while i < n:
-        if collapsed.startswith("**/", i):
-            parts.append("(?:.*/)?")
-            i += 3
-        elif collapsed.startswith("**", i):
-            parts.append(".*")
-            i += 2
-        elif collapsed[i] == "*":
-            parts.append("[^/]*")
-            i += 1
-        else:
-            parts.append(re.escape(collapsed[i]))
-            i += 1
-    return "".join(parts)
+    return re.sub(r"\*\*/|\*\*|\*|.", lambda m: "(?:.*/)?" if m.group(0) == "**/" else (".*" if m.group(0) == "**" else ("[^/]*" if m.group(0) == "*" else re.escape(m.group(0)))), collapsed, flags=re.S)
 
 
 def _gha_branches_match(patterns: Sequence[str], target_branch: str) -> bool:
@@ -305,38 +290,19 @@ def _matching_conditional_ci_workflows(
     norm_base = base_ref.strip() if isinstance(base_ref, str) else ""
     norm_files: tuple[str, ...] | None = None
     if changed_files is not None:
-        if isinstance(changed_files, (str, bytes, bytearray)):
+        if isinstance(changed_files, (str, bytes, bytearray)) or any(not _valid_file_path(f) or not f.removeprefix("./") for f in changed_files):
             return None
-        cleaned: list[str] = []
-        for raw_f in changed_files:
-            if not isinstance(raw_f, str) or not raw_f.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_f):
-                return None
-            if not (fn := raw_f.removeprefix("./")):
-                return None
-            cleaned.append(fn)
-        norm_files = tuple(cleaned)
+        norm_files = tuple(f.removeprefix("./") for f in changed_files)
     matched: list[str] = []
     for wf in entries:
-        if "branches" in wf:
-            if not norm_base:
-                return None
-            if not _gha_branches_match(wf["branches"], norm_base):
-                continue
-        elif "branches_ignore" in wf:
-            if not norm_base:
-                return None
-            if _gha_branches_match(wf["branches_ignore"], norm_base):
-                continue
-        if "paths" in wf:
-            if norm_files is None:
-                return None
-            if not any(_gha_branches_match(wf["paths"], fn) for fn in norm_files):
-                continue
-        elif "paths_ignore" in wf:
-            if norm_files is None:
-                return None
-            if not any(not _gha_branches_match(wf["paths_ignore"], fn) for fn in norm_files):
-                continue
+        if ("branches" in wf or "branches_ignore" in wf) and not norm_base:
+            return None
+        if ("branches" in wf and not _gha_branches_match(wf["branches"], norm_base)) or ("branches_ignore" in wf and _gha_branches_match(wf["branches_ignore"], norm_base)):
+            continue
+        if ("paths" in wf or "paths_ignore" in wf) and norm_files is None:
+            return None
+        if ("paths" in wf and not any(_gha_branches_match(wf["paths"], fn) for fn in norm_files or ())) or ("paths_ignore" in wf and not any(not _gha_branches_match(wf["paths_ignore"], fn) for fn in norm_files or ())):
+            continue
         matched.append(wf["path"])
     return tuple(matched)
 
@@ -347,14 +313,15 @@ def _normalize_ci_default_branches(raw: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(raw))
 
 
-def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] | None = None, ci_default_branches: Sequence[str] | None = None, conditional_ci_workflows: Sequence[Mapping[str, Any]] | None = None, ci_discovery_incomplete: bool = False) -> str:
+def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] | None = None, ci_default_branches: Sequence[str] | None = None, conditional_ci_workflows: Sequence[Mapping[str, Any]] | None = None, ci_discovery_incomplete: bool = False, fail_closed_limit: bool = False) -> str:
     """Serialize validated P2-cap gate configuration for workflow env injection."""
-    if not isinstance(ci_discovery_incomplete, bool):
-        raise ValueError("ci_discovery_incomplete must be a boolean")
+    if not isinstance(ci_discovery_incomplete, bool) or not isinstance(fail_closed_limit, bool):
+        raise ValueError("ci_discovery_incomplete and fail_closed_limit must be booleans")
     cfg = p2_cap_config_from_config(config)
     effective_limit = None if "P2" not in effective_blocker_severities_from_config(config) else cfg.p2_round_limit
+    emitted_limit = None if (effective_limit is None or ci_discovery_incomplete or fail_closed_limit) else effective_limit
     lbl = _check_owner_label(owner_decision_label.strip()) if owner_decision_label and owner_decision_label.strip() else ""
-    payload: dict[str, Any] = {"owner_decision_label": lbl, "p2_followup_issue": cfg.p2_followup_issue, "p2_limit_require_owner": cfg.p2_limit_require_owner, "p2_round_limit": effective_limit}
+    payload: dict[str, Any] = {"owner_decision_label": lbl, "p2_followup_issue": cfg.p2_followup_issue, "p2_limit_require_owner": cfg.p2_limit_require_owner, "p2_round_limit": emitted_limit}
     if effective_limit is not None and ci_workflows is not None:
         payload["ci_workflows"] = list(_normalize_ci_workflows(ci_workflows))
     if effective_limit is not None and ci_default_branches:
@@ -877,10 +844,22 @@ def _json_or_none(raw: str | None) -> Any:
     except json.JSONDecodeError:
         return None
 
+def _valid_file_path(val: object) -> bool:
+    return isinstance(val, str) and bool(val.strip()) and not any(ord(c) < 32 or ord(c) == 127 for c in val)
+
+
 def _extract_file_paths(items: Sequence[Any]) -> tuple[str, ...] | None:
-    if any(not isinstance(it, Mapping) or not isinstance(it.get("filename"), str) or not it["filename"].strip() or any(ord(c) < 32 or ord(c) == 127 for c in it["filename"]) for it in items):
-        return None
-    return tuple(sorted({fn for it in items for k in ("filename", "previous_filename") if isinstance(fn := it.get(k), str) and fn.strip() and not any(ord(c) < 32 or ord(c) == 127 for c in fn)}))
+    paths: set[str] = set()
+    for it in items:
+        if not isinstance(it, Mapping) or not _valid_file_path(fn := it.get("filename")):
+            return None
+        paths.add(fn)
+        is_renamed = str(it.get("status") or "").strip().lower() == "renamed"
+        if is_renamed or ("previous_filename" in it and it["previous_filename"] is not None):
+            if not _valid_file_path(prev := it.get("previous_filename")):
+                return None
+            paths.add(prev)
+    return tuple(sorted(paths))
 
 def _gh_fetch_pr_refs(repo: str, pr_number: int, *, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> tuple[str, str, str] | None:
     slug, num, run_cmd = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), (runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None))

@@ -579,6 +579,16 @@ class P2CapEvaluatorTests(unittest.TestCase):
             self.assertIsNone(m(bad_cond, base_ref="main", changed_files=("src/a.py",)), msg=bad_cond)  # type: ignore[arg-type]
             self.assertIsNone(p2_gate_bridge.parse_p2_cap_json({"p2_round_limit": 6, "conditional_ci_workflows": bad_cond}), msg=bad_cond)
         self.assertIsNone(p2_gate_bridge.parse_p2_cap_json({"p2_round_limit": 6, "ci_discovery_incomplete": "yes"}))
+        # Renamed files require valid previous_filename; invalid/missing previous_filename fails closed.
+        for bad_items in (
+            [{"filename": "src/new.py", "status": "renamed"}],
+            [{"filename": "src/new.py", "status": "renamed", "previous_filename": None}],
+            [{"filename": "src/new.py", "status": "renamed", "previous_filename": "   "}],
+            [{"filename": "src/new.py", "previous_filename": 123}],
+            [{"filename": "src/new.py", "previous_filename": "bad\npath"}],
+        ):
+            self.assertIsNone(p2_gate_bridge._extract_file_paths(bad_items), msg=bad_items)
+        self.assertEqual(p2_gate_bridge._extract_file_paths([{"filename": "src/new.py", "status": "renamed", "previous_filename": "backend/old.py"}]), ("backend/old.py", "src/new.py"))
         valid_json = p2_gate_bridge.p2_cap_json_from_config(cfg_mod.load_config(STARTER_CONFIG), ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=wfs[:1])
         self.assertEqual(json.loads(valid_json)["conditional_ci_workflows"], wfs[:1])
         self.assertIsNotNone(p2_gate_bridge.parse_p2_cap_json(valid_json))
