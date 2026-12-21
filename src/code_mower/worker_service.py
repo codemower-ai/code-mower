@@ -17,7 +17,7 @@ _DEFAULT_LAUNCHD_PATH, _PID_RE, _RUN_STATE_RE, _NOT_LOADED_RE, _PY_NAME_RE = "/o
 _REQUIRED_SESSION_TYPES = ("Aqua", "Background")
 _GUI_DOMAIN_UNAVAILABLE_RE = re.compile(r"(?:could not find domain|domain does not support specified action|bootstrap failed:\s*(?:112|113|125)\b)", re.IGNORECASE)
 _GUI_IO_ERROR_RE = re.compile(r"(?:input/output error|bootstrap failed:\s*5\b|boot-out failed:\s*5\b)", re.IGNORECASE)
-_RAILWAY_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_RAILWAY_NAME_RE, _LAUNCHD_PATH_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), re.compile(r"^\s*path\s*=\s*(.+?)\s*$", re.MULTILINE)
 _MAX_TOKEN_BYTES, _CLOUD_GATE_HEALTH_SCHEMA, _WORKER_STATUS_SCHEMA = 4096, "code_mower.githubAppHealth.v1", "code_mower.workerStatus.v1"
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 HttpGetFn = Callable[[str, Mapping[str, str], float], tuple[int | None, bytes, str | None]]
@@ -513,6 +513,8 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
     merged = dict(existing)
     resolved_url = _resolve_control_plane_url(control_plane_url, existing_env=merged, env=eff_env, home=base_home, allow_insecure_localhost=allow_insecure_localhost)
     if resolved_url: merged[CLOUD_GATE_URL_ENV_KEY] = merged[worker.CONTROL_PLANE_URL_ENV_KEY] = resolved_url  # noqa: E701
+    if resolved_url is not None and prior_raw_url is not None and prior_raw_url.rstrip("/") != resolved_url:
+        raise WorkerServiceError(f"existing {target_env} is configured for a different control-plane URL; pass a distinct --env-file or run `code-mower worker service remove --remove-env` first")
     if os.path.realpath(default_plist) != os.path.realpath(target_plist) and os.path.lexists(default_plist):
         _, def_pl, def_err = runners._load_plist_checked(default_plist)
         _req(def_err is None and isinstance(def_pl, Mapping), def_err or f"unreadable default LaunchAgent plist: {default_plist}")
@@ -525,6 +527,19 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
         pl_url = (_plist_flag(pl_prog, "--control-plane-url") or prior_raw_url or "").strip()
         if pl_url and pl_url.rstrip("/") != resolved_url:
             raise WorkerServiceError(f"existing LaunchAgent plist ({target_plist}) targets a different control-plane URL; run `code-mower worker service remove` first")
+    if apply and sys.platform == "darwin" and not no_launchctl:
+        for domain in _launchd_domains():
+            proc = _run_cmd(["launchctl", "print", f"{domain}/{LAUNCHAGENT_LABEL}"], run=runner)
+            if proc.returncode == 0:
+                m = _LAUNCHD_PATH_RE.search(proc.stdout or "")
+                loaded_pl = Path(m.group(1).strip()) if m else None
+                if (loaded_pl is not None and os.path.realpath(loaded_pl) != os.path.realpath(target_plist)) or (loaded_pl is None and existing_pl is None):
+                    raise WorkerServiceError(f"LaunchAgent {LAUNCHAGENT_LABEL} is already loaded in {domain} from another plist{f' ({loaded_pl})' if loaded_pl else ''}; run `code-mower worker service remove` first")
+                continue
+            detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+            clean_absent = proc.returncode in {3, 112, 113, 125} or bool(_NOT_LOADED_RE.search(detail) or _GUI_DOMAIN_UNAVAILABLE_RE.search(detail))
+            if not clean_absent and domain.startswith("gui/"): clean_absent = _is_gui_domain_unavailable(proc, gui_domain=domain, run=runner)  # noqa: E701
+            _req(clean_absent, f"launchctl print failed for {domain}/{LAUNCHAGENT_LABEL} (exit {proc.returncode}): {detail or 'unknown error'}")
     had_token, tok_path = bool(existing.get(worker.WORKER_TOKEN_ENV_KEY)), None
     if token_file is not None:
         tok_path = _expand(token_file, home=base_home)
