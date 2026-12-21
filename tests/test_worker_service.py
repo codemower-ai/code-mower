@@ -1,6 +1,6 @@
 """Offline unit tests for `code-mower worker` lifecycle CLI, LaunchAgent, smoke, and self-update."""
 from __future__ import annotations
-import io, json, os, plistlib, stat, subprocess, sys, tempfile, unittest  # noqa: E401
+import io, json, os, plistlib, shlex, stat, subprocess, sys, tempfile, unittest  # noqa: E401
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -377,18 +377,35 @@ class WorkerServiceTests(unittest.TestCase):
                 self.assertRaisesRegex(worker_service.WorkerServiceError, "already loaded", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, "state = running\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
                 self.assertRaisesRegex(worker_service.WorkerServiceError, "without verifiable arguments", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"state = running\n\tpath = {home / worker_service.DEFAULT_PLIST_REL}\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
                 self.assertRaisesRegex(worker_service.WorkerServiceError, "different arguments", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"state = running\n\tpath = {home / worker_service.DEFAULT_PLIST_REL}\n\targuments = {{\n\t\t--control-plane-url\n\t\thttps://other.example.com\n\t}}\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
-            # Unrelated code-mower doctor LaunchAgent does NOT block worker pair; sibling custom-labeled wrapper OR symlinked worker plist DOES fail closed.
-            (doc_pl := (home / worker_service.DEFAULT_PLIST_REL).parent / "com.example.doctor.plist").write_bytes(plistlib.dumps({"Label": "com.example.doctor", "ProgramArguments": ["/opt/homebrew/bin/code-mower", "doctor", "--fleet"]}))
-            doc_ok = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (404, b"", None))
-            self.assertEqual((doc_ok["ok"], doc_ok["control_plane"]["worker_status"]["status"]), (False, "worker_api_disabled"))
-            doc_pl.unlink()
-            (sib_pl := (home / worker_service.DEFAULT_PLIST_REL).parent / "com.example.wrapper.plist").write_bytes(plistlib.dumps({"Label": "com.example.wrapper", "ProgramArguments": ["/bin/sh", "-c", "code-mower", "worker", "run", "--env-file", str(env_path)]}))
-            self.assertRaisesRegex(worker_service.WorkerServiceError, "already uses", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
-            (ext_pl := home / "external-worker.plist").write_bytes(sib_pl.read_bytes())
-            sib_pl.unlink()
-            (sym_pl := (home / worker_service.DEFAULT_PLIST_REL).parent / "com.example.sym-worker.plist").symlink_to(ext_pl)
+            # Unrelated code-mower doctor LaunchAgent (direct or shell) does NOT block worker pair; custom-labeled shell worker LaunchAgents and symlinked worker plists DO fail closed.
+            la_dir = (home / worker_service.DEFAULT_PLIST_REL).parent
+            for ok_prog in (["/opt/homebrew/bin/code-mower", "doctor", "--fleet"], ["/bin/sh", "-c", "code-mower doctor --fleet"]):
+                (doc_pl := la_dir / "com.example.doctor.plist").write_bytes(plistlib.dumps({"Label": "com.example.doctor", "ProgramArguments": ok_prog}))
+                doc_ok = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (404, b"", None))
+                self.assertEqual((doc_ok["ok"], doc_ok["control_plane"]["worker_status"]["status"]), (False, "worker_api_disabled"))
+                doc_pl.unlink()
+            for bad_prog in (["/bin/sh", "-c", "exec /opt/homebrew/bin/code-mower worker --control-plane-url https://other"], ["/bin/zsh", "-lc", "python3 -m code_mower.worker"]):
+                (sib_pl := la_dir / "com.example.shell.plist").write_bytes(plistlib.dumps({"Label": "com.example.shell", "ProgramArguments": bad_prog}))
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "already uses", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+                sib_pl.unlink()
+            (ext_pl := home / "external-worker.plist").write_bytes(plistlib.dumps({"Label": "com.example.sym", "ProgramArguments": ["/bin/sh", "-c", f"code-mower worker run --env-file {env_path}"]}))
+            (sym_pl := la_dir / "com.example.sym-worker.plist").symlink_to(ext_pl)
             self.assertRaisesRegex(worker_service.WorkerServiceError, "already uses", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
             sym_pl.unlink()
+            # When existing_pl points to an old env_file and --sync-railway --rotate-token writes a new env_file with redeploy pending, retry chains `worker service install && worker pair --apply` and both succeed; sibling plist for worker.env.staging does NOT collide with worker.env.
+            (stg_pl := la_dir / "com.example.staging.plist").write_bytes(plistlib.dumps({"Label": "com.example.staging", "ProgramArguments": ["/bin/sh", "-c", f"code-mower worker run --env-file {env_path}.staging"]}))
+            new_env = home / "new-worker.env"
+            redeploy_swap = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", env_file=new_env, plist_path=home / worker_service.DEFAULT_PLIST_REL, railway_service="cloud-gate", railway_env="production", sync_railway=True, rotate_token=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (subprocess.CompletedProcess(a, 0, rw_domains, "") if a[:3] == ["railway", "domain", "list"] else subprocess.CompletedProcess(a, 0, "", "")), env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (401, b"", None))
+            stg_pl.unlink()
+            self.assertTrue(redeploy_swap.get("redeploy_pending") and "code-mower worker service install" in redeploy_swap["remediation"] and " && code-mower worker pair " in redeploy_swap["remediation"])
+            inst_str, pair_str = redeploy_swap["remediation"].split("`")[1].split(" && ", 1)
+            status_200 = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [], "queue": {}}).encode()
+            with redirect_stdout(io.StringIO()), mock.patch.object(worker_service, "_default_http_get", side_effect=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (200, status_200, None)), mock.patch.object(worker_service.subprocess, "run", side_effect=not_loaded):
+                self.assertEqual(cli.main(shlex.split(inst_str)[1:]), 0)
+                self.assertEqual(cli.main(shlex.split(pair_str)[1:]), 0)
+            self.assertEqual(worker_service._plist_flag(plistlib.loads((home / worker_service.DEFAULT_PLIST_REL).read_bytes())["ProgramArguments"], "--env-file"), str(new_env))
+            new_env.unlink()
+            worker_service.run_worker_service_install(env_file=env_path, control_plane_url="https://gate.example.com", no_launchctl=True, env={}, home=home)
             (def_pl_p := home / worker_service.DEFAULT_PLIST_REL).write_text("not-valid-plist", encoding="utf-8")
             self.assertRaises(worker_service.WorkerServiceError, worker_service.run_worker_pair, control_plane_url="https://gate.example.com", plist_path=home / "custom.plist", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
             def_pl_p.unlink()

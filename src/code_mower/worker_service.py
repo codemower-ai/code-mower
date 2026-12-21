@@ -18,6 +18,7 @@ _REQUIRED_SESSION_TYPES = ("Aqua", "Background")
 _GUI_DOMAIN_UNAVAILABLE_RE = re.compile(r"(?:could not find domain|domain does not support specified action|bootstrap failed:\s*(?:112|113|125)\b)", re.IGNORECASE)
 _GUI_IO_ERROR_RE = re.compile(r"(?:input/output error|bootstrap failed:\s*5\b|boot-out failed:\s*5\b)", re.IGNORECASE)
 _RAILWAY_NAME_RE, _LAUNCHD_PATH_RE, _LAUNCHD_ARGS_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), re.compile(r"^\s*path\s*=\s*(.+?)\s*$", re.MULTILINE), re.compile(r"\barguments\s*=\s*\{([^}]*)\}", re.DOTALL)
+_SHELL_WORKER_RE = re.compile(r"(?:^|[\s/'\";|&()])code-mower['\"]?\s+(?:[^\n]*?\s)?worker(?=$|[\s'\";|&()])", re.DOTALL)
 _MAX_TOKEN_BYTES, _CLOUD_GATE_HEALTH_SCHEMA, _WORKER_STATUS_SCHEMA = 4096, "code_mower.githubAppHealth.v1", "code_mower.workerStatus.v1"
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 HttpGetFn = Callable[[str, Mapping[str, str], float], tuple[int | None, bytes, str | None]]
@@ -491,7 +492,15 @@ def _sync_railway_worker_token(cmd: Sequence[str], *, token: str, run: RunFn, en
 def _is_worker_cli_prog(prog: Sequence[Any]) -> bool:
     if _is_worker_prog(prog): return True  # noqa: E701
     strs = [a for a in prog if isinstance(a, str)]
-    return any(a == "code_mower.worker" for a in strs) or any(Path(strs[i]).name == "code-mower" and i + 1 < len(strs) and strs[i + 1] == "worker" for i in range(len(strs)))
+    return any("code_mower.worker" in a or bool(_SHELL_WORKER_RE.search(a)) for a in strs) or any(Path(strs[i]).name == "code-mower" and i + 1 < len(strs) and strs[i + 1] == "worker" for i in range(len(strs)))
+def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_env_real: str, home: Path) -> bool:
+    prog_list = pl.get("ProgramArguments") if isinstance(pl.get("ProgramArguments"), list) else []
+    all_prog = [*([pl["Program"]] if isinstance(pl.get("Program"), str) else []), *(a for a in prog_list if isinstance(a, str))]
+    env_vals = [v for v in pl.get("EnvironmentVariables", {}).values() if isinstance(v, str)] if isinstance(pl.get("EnvironmentVariables"), Mapping) else []
+    path_re = re.compile(r"(?:^|[\s='\":,;()|&])(?:" + "|".join(re.escape(p) for p in dict.fromkeys((str(target_env), target_env_real))) + r")(?=$|[\s'\";|&(),])")
+    if any(path_re.search(s) for s in (*all_prog, *env_vals)): return True  # noqa: E701
+    c_env_flag = _plist_flag(prog_list, "--env-file")
+    return (c_env_flag is not None or pl.get("Label") == LAUNCHAGENT_LABEL or _is_worker_cli_prog(all_prog)) and os.path.realpath(_env_path(c_env_flag, home=home)) == target_env_real
 def _build_railway_hint(railway_cmd: Sequence[str], *, target_env: Path, env_has_active_token: bool, token_file: Path | None) -> str | None:
     if "--service" not in railway_cmd or "--environment" not in railway_cmd: return None  # noqa: E701
     if env_has_active_token: return f"grep '^{worker.WORKER_TOKEN_ENV_KEY}=' {shlex.quote(str(target_env))} | cut -d= -f2- | {shlex.join(railway_cmd)}"  # noqa: E701
@@ -527,8 +536,7 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
     if default_pl_real != target_pl_real and os.path.lexists(default_plist):
         _, def_pl, def_err = runners._load_plist_checked(default_plist)
         _req(def_err is None and isinstance(def_pl, Mapping), def_err or f"unreadable default LaunchAgent plist: {default_plist}")
-        def_prog = def_pl.get("ProgramArguments") if isinstance(def_pl.get("ProgramArguments"), list) else []
-        if (def_pl.get("Label") == LAUNCHAGENT_LABEL or _is_worker_cli_prog(def_prog)) and os.path.realpath(_env_path(_plist_flag(def_prog, "--env-file"), home=base_home)) == target_env_real:
+        if _plist_uses_target_env(def_pl, target_env=target_env, target_env_real=target_env_real, home=base_home):
             raise WorkerServiceError(f"default LaunchAgent plist ({default_plist}) already uses {target_env}; pass a distinct --env-file or remove it with `code-mower worker service remove --plist-path {shlex.quote(str(default_plist))}` first")
     if existing_pl is not None and resolved_url is not None and (not pl_url or pl_url.rstrip("/") != resolved_url):
         raise WorkerServiceError(f"existing LaunchAgent plist ({target_plist}) targets a different or unrecorded control-plane URL; remove it with `code-mower worker service remove --plist-path {shlex.quote(str(target_plist))}` first")
@@ -545,10 +553,7 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
             if c_err is not None or not isinstance(c_pl, Mapping):
                 _req(not cand.name.startswith(LAUNCHAGENT_LABEL), c_err or f"unreadable worker LaunchAgent plist: {cand}")
                 continue
-            c_prog = c_pl.get("ProgramArguments") if isinstance(c_pl.get("ProgramArguments"), list) else []
-            c_env_flag = _plist_flag(c_prog, "--env-file")
-            c_is_worker = c_pl.get("Label") == LAUNCHAGENT_LABEL or _is_worker_cli_prog(c_prog)
-            if ((c_env_flag is not None or c_is_worker) and os.path.realpath(_env_path(c_env_flag, home=base_home)) == target_env_real):
+            if _plist_uses_target_env(c_pl, target_env=target_env, target_env_real=target_env_real, home=base_home):
                 raise WorkerServiceError(f"LaunchAgent plist ({cand}) already uses {target_env}; pass a distinct --env-file or remove that LaunchAgent first")
     if apply and initial_st is not None and not pl_env_matches:
         raise WorkerServiceError(f"refusing to overwrite existing unmanaged {target_env} without a matching LaunchAgent plist at {target_plist}; pass a distinct --env-file or remove that worker.env first")
@@ -637,8 +642,12 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
         ws, rz = (cp.get("worker_status") or {}), cp["readyz"]
         retry_tok = (["--token-file", str(tok_path)] if (not env_written and tok_path is not None) else (["--token-stdin"] if (not env_written and token_stdin) else []))
         retry_common = ["--control-plane-url", resolved_url, "--lanes", ",".join(valid_lanes), "--concurrency", str(valid_conc), *(["--env-file", str(target_env)] if env_file is not None else []), *(["--plist-path", str(target_plist)] if plist_path is not None else []), *(["--allow-insecure-localhost"] if allow_insecure_localhost else []), *(["--no-launchctl"] if no_launchctl else [])]
-        retry_argv = ["code-mower", "worker", "service", "install", *retry_common] if (env_written and existing_pl is None) else ["code-mower", "worker", "pair", *retry_common, *retry_tok, *(["--skip-smoke"] if skip_smoke else []), "--apply"]
-        retry_text = f"`{shlex.join(retry_argv)}`" + (" (re-supplying the same token on stdin)" if retry_tok == ["--token-stdin"] else "")
+        pair_retry = ["code-mower", "worker", "pair", *retry_common, *retry_tok, *(["--skip-smoke"] if skip_smoke else []), "--apply"]
+        if env_written and not pl_env_matches:
+            inst_retry = ["code-mower", "worker", "service", "install", *retry_common, *(["--python", str(_expand(python_exe, home=base_home))] if python_exe is not None else [])]
+            retry_text = f"`{shlex.join(inst_retry)} && {shlex.join(pair_retry)}`"
+        else:
+            retry_text = f"`{shlex.join(pair_retry)}`" + (" (re-supplying the same token on stdin)" if retry_tok == ["--token-stdin"] else "")
         if ws.get("status") == "auth_mismatch":
             err_msg = ws["detail"]
             if sync_railway:
