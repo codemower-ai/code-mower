@@ -1,4 +1,4 @@
-"""Worker pool HTTP endpoints, signed DB policy sync, and state-store wiring."""
+"""Worker pool HTTP endpoints and state-store wiring."""
 from __future__ import annotations
 
 import hmac, math, sqlite3  # noqa: E401
@@ -14,11 +14,13 @@ from .reconciler import Reconciler
 from .state_store import GateStateStore, GateStateStoreError, GateStateStoreValidationError
 from .webhook import verify_webhook_signature
 
-WORKER_STATUS_SCHEMA, MAX_WORKER_REQUEST_BYTES, MAX_POLICY_SYNC_BYTES = "code_mower.workerStatus.v1", 65_536, 256 * 1024
+WORKER_STATUS_SCHEMA, MAX_WORKER_REQUEST_BYTES = "code_mower.workerStatus.v1", 65_536
 MAX_CLAIM_WAIT_SECONDS, DEFAULT_INFRA_ERROR_CODE = 25.0, "worker_infra_error"
-WORKER_POST_LIMITS: Mapping[str, int] = {"/worker/claim": MAX_WORKER_REQUEST_BYTES, "/worker/heartbeat": MAX_WORKER_REQUEST_BYTES, "/policy-sync": MAX_POLICY_SYNC_BYTES}
+WORKER_POST_LIMITS: Mapping[str, int] = {"/worker/claim": MAX_WORKER_REQUEST_BYTES, "/worker/heartbeat": MAX_WORKER_REQUEST_BYTES}
 _CLAIM_KEYS, _HEARTBEAT_KEYS = frozenset({"worker_id", "version", "lanes", "host", "active_jobs", "wait_seconds"}), frozenset({"lease_token", "worker_id", "version", "lanes", "host", "active_jobs"})
-_POLICY_SYNC_KEYS, _KEY_FIELDS = frozenset({"repo", "projection", "updated_by"}), ("repo", "pr_number", "head_sha", "lane")
+_KEY_FIELDS = ("repo", "pr_number", "head_sha", "lane")
+def policy_sync_retired_response() -> tuple[int, dict[str, str]]:
+    return 410, {"error": "policy_sync_retired", "detail": "POST /policy-sync is retired; commit .code-mower/policy.yml and enable CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ=1"}
 _INFRA_ERR_KEYS, _STORE_ERRORS = frozenset({"lease_token", "worker_id", "infra_error", "error_code", *_KEY_FIELDS}), (GateStateStoreError, sqlite3.Error)
 _STORE_503 = (503, {"error": "state_store_unavailable", "retryable": True})
 class _ShadowModeBlockedError(RuntimeError): ...
@@ -74,6 +76,7 @@ def make_verdict_callback(reconciler: Reconciler) -> Callable[[AuditVerdictPaylo
         except Exception: pass  # noqa: E701
     return _on_verdict
 def wire_state_store(reconciler: Reconciler, state_store: GateStateStore, on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None, *, enable_dispatch: bool = True, trusted_lanes: Sequence[str] | None = None) -> Callable[[AuditVerdictPayload], Any]:
+    if reconciler.state_store is None: reconciler.attach_state_store(state_store)  # noqa: E701
     for slug, entry in state_store.list_repo_policies().items():
         if reconciler.client.allowlist.contains(slug) and (parsed := policy_parity.parse_repo_policy_projection(entry["policy"])).policy_error is None: reconciler.set_repo_policy(slug, parsed)  # noqa: E701
     if enable_dispatch and reconciler.audit_dispatcher is None and (on_audit_verdict is not None or _can_publish_verdict(reconciler)): reconciler.set_audit_dispatcher(build_state_store_audit_dispatcher(state_store, reconciler, trusted_lanes))  # noqa: E701
@@ -107,7 +110,9 @@ def _sanitize_clone_token_error(exc: Exception) -> str:
         return "clone_token_auth_unavailable"
     return "clone_token_unavailable"
 def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes, *, state_store: GateStateStore, worker_token: str, reconciler: Reconciler, policy_sync_token: str = "", mint_clone_token: Callable[[str], Mapping[str, Any] | Any] | None = None) -> tuple[int, dict[str, Any]]:
-    if not verify_hmac_headers(sig_headers, raw_body, policy_sync_token if path == "/policy-sync" else worker_token): return 403, {"error": "invalid_signature"}  # noqa: E701
+    del policy_sync_token
+    if path == "/policy-sync": return policy_sync_retired_response()  # noqa: E701
+    if not verify_hmac_headers(sig_headers, raw_body, worker_token): return 403, {"error": "invalid_signature"}  # noqa: E701
     try:
         if path == "/worker/claim":
             pl = _parse_json(raw_body, _CLAIM_KEYS)
@@ -132,13 +137,6 @@ def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes,
             if ver is not None and lanes is not None: state_store.record_worker_heartbeat(pl["worker_id"], version=ver, lanes=lanes, host=host or "", active_jobs=0 if active is None else active)  # noqa: E701
             else: state_store.touch_worker_heartbeat(pl["worker_id"], active_jobs=active)  # noqa: E701
             return 200, state_store.heartbeat_job(pl["lease_token"], pl["worker_id"])
-        if path == "/policy-sync":
-            pl = _parse_json(raw_body, _POLICY_SYNC_KEYS)
-            if not isinstance(pl.get("repo"), str) or not isinstance(pl.get("projection"), Mapping): raise ValueError("missing repo or projection")  # noqa: E701
-            slug = reconciler.client.allowlist.assert_allowed(pl["repo"])
-            if (parsed := policy_parity.parse_repo_policy_projection(pl["projection"])).policy_error is not None: raise ValueError(parsed.policy_error)  # noqa: E701
-            with reconciler._policy_lock: saved = state_store.upsert_repo_policy(slug, pl["projection"], updated_by=pl.get("updated_by", "policy-sync")); reconciler.set_repo_policy(slug, parsed)  # noqa: E701,E702
-            return 200, {"ok": True, "repo": saved["repo"], "updated_at": saved["updated_at"]}
     except RepositoryNotAllowedError: return 403, {"error": "repo_not_allowed"}  # noqa: E701
     except (GateStateStoreValidationError, ValueError, TypeError, RecursionError): return 400, {"error": f"invalid_{path.strip('/').replace('/', '_').replace('-', '_')}"}  # noqa: E701
     except _STORE_ERRORS: return _STORE_503  # noqa: E701

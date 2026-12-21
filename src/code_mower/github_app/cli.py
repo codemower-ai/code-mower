@@ -106,6 +106,8 @@ ENV_ACTIONS_READ = "CODE_MOWER_GITHUB_APP_ACTIONS_READ"
 ENV_ALLOW_CHECKS_WRITE = "CODE_MOWER_GITHUB_APP_ALLOW_CHECKS_WRITE"
 ENV_ALLOW_CONFIG_READ = "CODE_MOWER_GITHUB_APP_ALLOW_CONFIG_READ"
 ENV_ALLOW_POLICY_AUTO_READ = "CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ"
+ENV_ALLOW_WORKER_CLONE_TOKENS = "CODE_MOWER_GITHUB_APP_ALLOW_WORKER_CLONE_TOKENS"
+ENV_REPO_POLICIES_JSON = "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON"
 ENV_AUDIT_VERDICT_SECRET: str = "CODE_MOWER_AUDIT_VERDICT_SECRET"
 ENV_AUDIT_VERDICT_TRUSTED_LANES = "CODE_MOWER_AUDIT_VERDICT_TRUSTED_LANES"
 ENV_GATE_STATE_DB = "CODE_MOWER_GATE_STATE_DB"
@@ -1003,6 +1005,7 @@ def build_config_from_env(
     allow_checks_write: bool | None = None,
     allow_actions_read: bool | None = None,
     allow_contents_read: bool | None = None,
+    allow_worker_clone_tokens: bool | None = None,
 ) -> GitHubAppConfig:
     """Build a validated GitHubAppConfig without reading any personal user PAT."""
 
@@ -1043,6 +1046,11 @@ def build_config_from_env(
         else source.get(ENV_ACTIONS_READ, "").strip().lower() in {"1", "true", "yes", "on"}
     )
     resolved_contents_read = allow_contents_read if allow_contents_read is not None else (profile.allows_pr_ops and source.get(ENV_ALLOW_POLICY_AUTO_READ, "").strip().lower() in {"1", "true", "yes", "on"})
+    resolved_worker_clone_tokens = (
+        allow_worker_clone_tokens
+        if allow_worker_clone_tokens is not None
+        else source.get(ENV_ALLOW_WORKER_CLONE_TOKENS, "").strip().lower() in {"1", "true", "yes", "on"}
+    )
     resolved_app_slug = app_slug if app_slug is not None else source.get(ENV_APP_SLUG)
 
     config = GitHubAppConfig(
@@ -1058,6 +1066,7 @@ def build_config_from_env(
         allow_actions_read=resolved_actions_read,
         app_slug=resolved_app_slug,
         allow_contents_read=resolved_contents_read,
+        allow_worker_clone_tokens=resolved_worker_clone_tokens,
     )
     if config.profile.mutations_enabled and not config.app_slug:
         raise GitHubAppAuthError(
@@ -1399,8 +1408,9 @@ def create_webhook_http_server(
         raise ValueError("audit/worker/policy_sync secret must be a string")
     if state_store is not None and not isinstance(state_store, GateStateStore):
         raise ValueError("invalid state_store")
-    resolved_secret, resolved_worker_token, resolved_policy_token = (audit_verdict_secret or "").strip(), (worker_token or "").strip(), (policy_sync_token or "").strip()
-    worker_api_enabled, policy_sync_enabled = state_store is not None and bool(resolved_worker_token), state_store is not None and bool(resolved_policy_token)
+    resolved_secret, resolved_worker_token = (audit_verdict_secret or "").strip(), (worker_token or "").strip()
+    del policy_sync_token
+    worker_api_enabled = state_store is not None and bool(resolved_worker_token)
     verdict_enabled = bool(resolved_secret) or worker_api_enabled
     lanes = DEFAULT_AUDIT_VERDICT_TRUSTED_LANES if audit_verdict_trusted_lanes is None else audit_verdict_trusted_lanes
     if not isinstance(lanes, Sequence) or isinstance(lanes, (str, bytes)):
@@ -1502,7 +1512,20 @@ def create_webhook_http_server(
                     if self.path == "/readyz":
                         body["repositories"] = poll_dict["repositories"]
                         body["shadow_status_context"] = reconciler.shadow_status_context
-                if self.path == "/readyz": body["installations"] = reconciler.client.token_provider.health_snapshot()  # noqa: E701
+                if self.path == "/readyz":
+                    body["installations"] = reconciler.client.token_provider.health_snapshot()
+                    body["policy_auto_read_enabled"] = (
+                        getattr(reconciler.client, "allow_policy_auto_read", False) is True
+                        or getattr(reconciler.client, "allow_private_policy_read", False) is True
+                    )
+                    body["worker_clone_tokens_enabled"] = (
+                        getattr(
+                            getattr(reconciler.client.token_provider, "config", None),
+                            "allow_worker_clone_tokens",
+                            False,
+                        )
+                        is True
+                    )
                 if self.path == "/readyz" and state_store is not None:
                     try:
                         body["worker_pool"] = worker_api.build_readyz_worker_pool(state_store)
@@ -1513,9 +1536,12 @@ def create_webhook_http_server(
             self._send_json(404, {"error": "not_found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if self.path == "/policy-sync":
+                self.close_connection = True
+                self._send_json(*worker_api.policy_sync_retired_response())
+                return
             is_verdict = self.path == "/audit-verdicts" and verdict_enabled
-            route_ok = policy_sync_enabled if self.path == "/policy-sync" else worker_api_enabled
-            worker_limit = worker_api.WORKER_POST_LIMITS.get(self.path) if route_ok else None
+            worker_limit = worker_api.WORKER_POST_LIMITS.get(self.path) if worker_api_enabled else None
             is_worker_route = worker_limit is not None
             strict_framing = is_verdict or is_worker_route
             if self.path != "/webhook" and not strict_framing:
@@ -1559,7 +1585,7 @@ def create_webhook_http_server(
                 return self._send_json(*worker_api.handle_audit_verdict(self.headers.get_all("X-Code-Mower-Signature-256", []), raw_body, reconciler=reconciler, audit_verdict_secret=resolved_secret, worker_token=resolved_worker_token, state_store=state_store, trusted_lanes=trusted_lanes, audit_dispatch_ledger=audit_dispatch_ledger, on_audit_verdict=on_audit_verdict))
             if is_worker_route:
                 assert state_store is not None
-                return self._send_json(*worker_api.dispatch_worker_post(self.path, self.headers.get_all("X-Code-Mower-Signature-256", []), raw_body, state_store=state_store, worker_token=resolved_worker_token, reconciler=reconciler, policy_sync_token=resolved_policy_token))
+                return self._send_json(*worker_api.dispatch_worker_post(self.path, self.headers.get_all("X-Code-Mower-Signature-256", []), raw_body, state_store=state_store, worker_token=resolved_worker_token, reconciler=reconciler))
             header_map = {k: v for k, v in self.headers.items()}
             try:
                 result = reconciler.handle_webhook(header_map, raw_body)
@@ -1699,6 +1725,15 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
                         help=f"Opt in to optional checks: write (env: {ENV_ALLOW_CHECKS_WRITE})")
     parser.add_argument("--allow-policy-auto-read", action="store_true", default=None,
                         help=f"Opt in to bounded default-branch .code-mower/policy.yml / code-mower.yml auto-read (env: {ENV_ALLOW_POLICY_AUTO_READ})")
+    parser.add_argument(
+        "--allow-worker-clone-tokens",
+        action="store_true",
+        default=None,
+        help=(
+            "Opt in to short-lived per-lease read-only worker clone tokens on active_pr_ops "
+            f"(env: {ENV_ALLOW_WORKER_CLONE_TOKENS})"
+        ),
+    )
     parser.add_argument(
         "--actions-read",
         action="store_true",
@@ -1881,6 +1916,7 @@ def _build_reconciler_from_args(
         allow_actions_read=True if args.actions_read else None,
         allow_checks_write=True if args.allow_checks_write else None,
         allow_contents_read=True if (allow_policy_auto_read and resolved_prof == "active_pr_ops") else None,
+        allow_worker_clone_tokens=True if getattr(args, "allow_worker_clone_tokens", None) else None,
     )
     _allowlist, repo_modes, shadow_status_context = _resolve_repo_allowlist_and_modes(
         source=source,
@@ -1964,6 +2000,27 @@ def _build_reconciler_from_args(
             is_result_incomplete=_is_queued_result_incomplete,
         )
     return reconciler
+
+
+def _warn_legacy_policy_env(
+    source: Mapping[str, str],
+    *,
+    allow_policy_auto_read: bool,
+    err_stream: TextIO | None = None,
+) -> None:
+    target_err = err_stream if err_stream is not None else sys.stderr
+    if source.get(ENV_POLICY_SYNC_TOKEN, "").strip():
+        print(
+            f"warning: {ENV_POLICY_SYNC_TOKEN} is retired (POST /policy-sync returns 410 Gone); "
+            f"remove it and enable {ENV_ALLOW_POLICY_AUTO_READ}=1 with .code-mower/policy.yml",
+            file=target_err,
+        )
+    if allow_policy_auto_read and source.get(ENV_REPO_POLICIES_JSON, "").strip():
+        print(
+            f"warning: {ENV_REPO_POLICIES_JSON} is legacy while {ENV_ALLOW_POLICY_AUTO_READ}=1 is enabled; "
+            "remove it once .code-mower/policy.yml auto-read is active",
+            file=target_err,
+        )
 
 
 def main(
@@ -2093,7 +2150,7 @@ def main(
             return 2
         state_store: GateStateStore | None = None
         try:
-            state_db_path, worker_token, policy_sync_token = source.get(ENV_GATE_STATE_DB, "").strip() or None, source.get(ENV_WORKER_TOKEN, "").strip() or None, source.get(ENV_POLICY_SYNC_TOKEN, "").strip() or None
+            state_db_path, worker_token = source.get(ENV_GATE_STATE_DB, "").strip() or None, source.get(ENV_WORKER_TOKEN, "").strip() or None
             audit_verdict_secret = source.get(ENV_AUDIT_VERDICT_SECRET, "").strip() or None
             if audit_verdict_secret and (on_audit_verdict is None or audit_dispatch_ledger is None):
                 raise ValueError(f"{ENV_AUDIT_VERDICT_SECRET} requires both on_audit_verdict and audit_dispatch_ledger")
@@ -2107,15 +2164,27 @@ def main(
                 async_webhooks=True,
                 state_store=state_store,
             )
+            auto_read_enabled = (
+                getattr(active_reconciler.client, "allow_policy_auto_read", False) is True
+                or getattr(active_reconciler.client, "allow_private_policy_read", False) is True
+            )
             if state_store is not None:
                 try: state_store.purge_corrupt_auto_read_policies()  # noqa: E701
                 except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
+                if auto_read_enabled:
+                    purged_legacy = state_store.purge_legacy_policy_sync_policies()
+                    if purged_legacy:
+                        print(
+                            f"warning: purged {purged_legacy} retired /policy-sync SQLite policy row(s) because {ENV_ALLOW_POLICY_AUTO_READ}=1 is enabled",
+                            file=sys.stderr,
+                        )
                 if active_reconciler.state_store is None:
                     active_reconciler.attach_state_store(state_store)
             trusted_verdict_lanes = _parse_csv_or_repeated(None, source[ENV_AUDIT_VERDICT_TRUSTED_LANES]) if ENV_AUDIT_VERDICT_TRUSTED_LANES in source else None
             effective_on_verdict = worker_api.wire_state_store(active_reconciler, state_store, on_audit_verdict, enable_dispatch=bool(worker_token), trusted_lanes=trusted_verdict_lanes or DEFAULT_AUDIT_VERDICT_TRUSTED_LANES) if state_store is not None else on_audit_verdict
         except (
             GateStateStoreError,
+            sqlite3.Error,
             GitHubAppAuthError,
             PermissionProfileError,
             RepositoryNotAllowedError,
@@ -2127,8 +2196,9 @@ def main(
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
+        _warn_legacy_policy_env(source, allow_policy_auto_read=auto_read_enabled)
         stop_event, poll_status = threading.Event(), BackgroundPollStatus()
-        server_kwargs = {k: v for k, v in (("state_store", state_store), ("worker_token", worker_token), ("policy_sync_token", policy_sync_token)) if v is not None}
+        server_kwargs = {k: v for k, v in (("state_store", state_store), ("worker_token", worker_token)) if v is not None}
         try:
             server = create_webhook_http_server(
                 active_reconciler,

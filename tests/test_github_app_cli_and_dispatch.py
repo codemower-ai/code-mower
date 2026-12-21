@@ -2,6 +2,7 @@ import io
 import json
 import socket
 import sys
+import tempfile
 import unittest
 from contextlib import closing, redirect_stderr, redirect_stdout
 from functools import partial
@@ -10,7 +11,7 @@ from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from code_mower.github_app import RawHttpResponse, audit_dispatch as audit, cli, compute_webhook_signature, dispatcher as d
+from code_mower.github_app import GitHubAppAuthError, RawHttpResponse, audit_dispatch as audit, cli, compute_webhook_signature, dispatcher as d
 
 REPO, SHA = "owner/repo", "a" * 40
 ENV = {cli.ENV_APP_ID: "123", cli.ENV_INSTALLATION_ID: "456", cli.ENV_APP_SLUG: "test-app",
@@ -138,3 +139,123 @@ class CliAndDispatchTests(unittest.TestCase):
         ledger.try_claim(audit.AuditDispatchKey(REPO, 7, SHA, "codex"))
         self.assertEqual(self.post(server), (400, {"error": "invalid_audit_verdict"}))
         self.assertEqual(self.post(server), (503, {"error": "audit_verdict_handler_failed", "retryable": True}))
+
+    def test_worker_clone_tokens_cli_and_fail_closed_profiles(self):
+        self.assertFalse(cli.build_config_from_env(env=ENV).allow_worker_clone_tokens)
+        pr_ops_env = ENV | {cli.ENV_PROFILE: "active_pr_ops"}
+        env_on = pr_ops_env | {cli.ENV_ALLOW_WORKER_CLONE_TOKENS: "1"}
+        self.assertTrue(cli.build_config_from_env(env=env_on).allow_worker_clone_tokens)
+        self.assertFalse(cli.build_config_from_env(env=env_on, allow_worker_clone_tokens=False).allow_worker_clone_tokens)
+        for command in ("reconcile", "serve"):
+            args = cli.build_parser().parse_args([command, "--profile", "active_pr_ops", "--allow-worker-clone-tokens"])
+            cfg = cli._build_reconciler_from_args(args, env=ENV).client.token_provider.config
+            self.assertEqual((cfg.profile.name, cfg.allow_worker_clone_tokens), ("active_pr_ops", True))
+        for bad_prof in ("shadow", "active"):
+            bad_env = ENV | {cli.ENV_PROFILE: bad_prof, cli.ENV_WEBHOOK_SIGNING_KEY: "webhook"}
+            with self.assertRaisesRegex(GitHubAppAuthError, "active_pr_ops"):
+                cli.build_config_from_env(env=bad_env | {cli.ENV_ALLOW_WORKER_CLONE_TOKENS: "1"})
+            for argv, src in (
+                (["serve"], bad_env | {cli.ENV_ALLOW_WORKER_CLONE_TOKENS: "1"}),
+                (["serve", "--allow-worker-clone-tokens"], bad_env),
+                (["reconcile", "--once", "--allow-worker-clone-tokens"], bad_env),
+            ):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = cli.main(argv, env=src)
+                self.assertEqual((rc, "active_pr_ops" in err.getvalue()), (2, True))
+
+    def test_three_credential_serve_readyz_flags_and_legacy_env_warnings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            min_env = {
+                cli.ENV_APP_ID: "123",
+                cli.ENV_APP_SLUG: "test-app",
+                cli.ENV_PRIVATE_KEY: "dummy-pem",
+                cli.ENV_WEBHOOK_SIGNING_KEY: "webhook-secret",
+                cli.ENV_WORKER_TOKEN: "worker-secret",
+                cli.ENV_REPO_ALLOWLIST: REPO,
+                cli.ENV_PROFILE: "active_pr_ops",
+                cli.ENV_GATE_STATE_DB: str(Path(tmp) / "gate.db"),
+                cli.ENV_ALLOW_POLICY_AUTO_READ: "1",
+                cli.ENV_ALLOW_WORKER_CLONE_TOKENS: "1",
+            }
+            captured: dict[str, object] = {}
+
+            def _capture_server(reconciler, **kwargs):
+                captured["reconciler"] = reconciler
+                captured["kwargs"] = kwargs
+                raise ValueError("stop-after-wire")
+
+            err = io.StringIO()
+            with redirect_stderr(err), patch.object(cli, "create_webhook_http_server", side_effect=_capture_server):
+                rc = cli.main(["serve"], env=min_env)
+            rec = captured["reconciler"]
+            self.assertEqual(
+                (
+                    rc,
+                    "warning:" in err.getvalue(),
+                    "policy_sync_token" in captured["kwargs"],
+                    rec.client.allow_policy_auto_read,
+                    rec.client.allow_private_policy_read,
+                    rec.client.token_provider.config.allow_contents_read,
+                    rec.client.token_provider.config.allow_worker_clone_tokens,
+                    rec.client.token_provider.config.installation_id,
+                ),
+                (2, False, False, True, True, True, True, None),
+            )
+
+            with patch.object(cli.ThreadingHTTPServer, "server_bind"), patch.object(cli.ThreadingHTTPServer, "server_activate"):
+                with cli.create_webhook_http_server(rec, port=0) as srv_on, cli.create_webhook_http_server(
+                    cli._build_reconciler_from_args(cli.build_parser().parse_args(["serve"]), env=ENV, webhook_secret="webhook"),
+                    port=0,
+                ) as srv_off:
+                    for srv, want_auto, want_clone in ((srv_on, True, True), (srv_off, False, False)):
+                        c_sock, p_sock = socket.socketpair()
+                        with c_sock, p_sock, closing(HTTPConnection("localhost")) as conn:
+                            c_sock.settimeout(3)
+                            conn.sock = c_sock
+                            conn.request("GET", "/readyz")
+                            srv.finish_request(p_sock, ("127.0.0.1", 0))
+                            resp = conn.getresponse()
+                            body = json.loads(resp.read())
+                            self.assertEqual(
+                                (resp.status, body["policy_auto_read_enabled"], body["worker_clone_tokens_enabled"]),
+                                (200, want_auto, want_clone),
+                            )
+
+            legacy_env = min_env | {
+                cli.ENV_POLICY_SYNC_TOKEN: "legacy-pol-val",
+                cli.ENV_REPO_POLICIES_JSON: '{"owner/repo":{"p2_round_limit":4}}',
+            }
+            warn_err = io.StringIO()
+            with redirect_stderr(warn_err), patch.object(cli, "create_webhook_http_server", side_effect=_capture_server):
+                cli.main(["serve"], env=legacy_env)
+            warn_text = warn_err.getvalue()
+            self.assertIn(cli.ENV_POLICY_SYNC_TOKEN, warn_text)
+            self.assertIn(cli.ENV_REPO_POLICIES_JSON, warn_text)
+            self.assertNotIn("legacy-pol-val", warn_text)
+            self.assertNotIn("p2_round_limit", warn_text)
+
+            # Retired /policy-sync rows in gate.db are purged when ALLOW_POLICY_AUTO_READ=1 so they cannot shadow auto-read.
+            from code_mower.github_app.state_store import GateStateStore
+
+            db_path = Path(tmp) / "gate.db"
+            with GateStateStore(db_path) as seed_store:
+                seed_store.upsert_repo_policy(REPO, {"p2_round_limit": 3}, updated_by="policy-sync")
+            no_auto_env = {k: v for k, v in min_env.items() if k != cli.ENV_ALLOW_POLICY_AUTO_READ}
+            with redirect_stderr(io.StringIO()), patch.object(cli, "create_webhook_http_server", side_effect=_capture_server):
+                cli.main(["serve"], env=no_auto_env)
+            with GateStateStore(db_path) as check_kept:
+                self.assertIsNotNone(check_kept.get_repo_policy(REPO))
+            purge_err = io.StringIO()
+            with redirect_stderr(purge_err), patch.object(cli, "create_webhook_http_server", side_effect=_capture_server):
+                cli.main(["serve"], env=min_env)
+            with GateStateStore(db_path) as check_purged:
+                self.assertIsNone(check_purged.get_repo_policy(REPO))
+            self.assertIn("purged 1 retired /policy-sync SQLite policy row(s)", purge_err.getvalue())
+            self.assertNotIn(REPO, purge_err.getvalue())
+            self.assertNotIn(REPO, captured["reconciler"]._pinned_policy_repos)
+            fail_err = io.StringIO()
+            with redirect_stderr(fail_err), patch.object(GateStateStore, "purge_legacy_policy_sync_policies", side_effect=cli.GateStateStoreError("db locked")), patch.object(cli, "create_webhook_http_server") as srv_mock:
+                self.assertEqual(cli.main(["serve"], env=min_env), 2)
+                srv_mock.assert_not_called()
+            self.assertIn("db locked", fail_err.getvalue())
