@@ -72,7 +72,7 @@ from .profiles import (
     PermissionProfileError,
     validate_shadow_status_context,
 )
-from .state_store import GateStateStore, GateStateStoreError
+from .state_store import GateStateStore, GateStateStoreCorruptError, GateStateStoreError
 from .webhook import (
     INSTALLATION_LIFECYCLE_EVENTS,
     POLICY_INVALIDATION_EVENTS,
@@ -3402,7 +3402,7 @@ class Reconciler:
                     try:
                         saved = self._state_store.upsert_repo_policy(slug, projection, updated_by=actor, now=now_ts, preserve_pinned=True)
                         self._dirty_store_policy_repos.discard(slug)
-                    except (GateStateStoreError, sqlite3.Error) as exc: return policy_parity.RepoPolicy(policy_error="repo_policy_invalid") if "corrupt" in str(exc) else policy  # noqa: E701
+                    except (GateStateStoreError, sqlite3.Error) as exc: return policy_parity.RepoPolicy(policy_error="repo_policy_invalid") if isinstance(exc, GateStateStoreCorruptError) else policy  # noqa: E701
                     if not self._auto_read_actor_tag(saved.get("updated_by"))[0]:
                         synced = policy_parity.parse_repo_policy_projection(saved["policy"])
                         if synced.policy_error is not None: return synced  # noqa: E701

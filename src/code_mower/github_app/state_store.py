@@ -38,6 +38,7 @@ _SCHEMA_STMTS = (
 )
 
 class GateStateStoreError(RuntimeError): ...
+class GateStateStoreCorruptError(GateStateStoreError): ...
 class GateStateStoreSecurityError(GateStateStoreError): ...
 class GateStateStoreValidationError(GateStateStoreError, ValueError): ...
 
@@ -416,7 +417,7 @@ class GateStateStore:
         except (TypeError, ValueError) as exc:
             raise GateStateStoreValidationError(f"policy_projection is not JSON-serializable: {exc}") from None
         _req(len(encoded.encode("utf-8")) <= MAX_POLICY_BYTES, f"policy_projection exceeds {MAX_POLICY_BYTES} bytes")
-        sql = "INSERT INTO repo_policies (repo, policy_json, updated_at, updated_by) VALUES (?, ?, ?, ?) ON CONFLICT(repo) DO UPDATE SET policy_json=excluded.policy_json, updated_at=excluded.updated_at, updated_by=excluded.updated_by" + (" WHERE repo_policies.updated_by='github_api_auto_read' OR repo_policies.updated_by LIKE 'github_api_auto_read:%'" if preserve_pinned else "")
+        sql = "INSERT INTO repo_policies (repo, policy_json, updated_at, updated_by) VALUES (?, ?, ?, ?) ON CONFLICT(repo) DO UPDATE SET policy_json=excluded.policy_json, updated_at=excluded.updated_at, updated_by=excluded.updated_by" + (" WHERE repo_policies.updated_by='github_api_auto_read' OR substr(repo_policies.updated_by, 1, 21)='github_api_auto_read:'" if preserve_pinned else "")
         with self._lock, self._write_tx() as conn:
             ts = self._now_ts(now)
             cur = conn.execute(sql, (slug, encoded, ts, actor))
@@ -425,9 +426,10 @@ class GateStateStore:
         return {"repo": slug, "policy": json.loads(encoded), "updated_at": ts, "updated_by": actor}
     @staticmethod
     def _decode_policy(row: sqlite3.Row) -> dict[str, Any]:
-        policy = _loads_json(row["policy_json"], "repo policy")
+        try: policy = _loads_json(row["policy_json"], "repo policy")  # noqa: E701
+        except GateStateStoreError as exc: raise GateStateStoreCorruptError(str(exc)) from None  # noqa: E701
         if not isinstance(policy, Mapping) or parse_repo_policy_projection(policy).policy_error is not None:
-            raise GateStateStoreError("corrupt persisted repo policy projection")
+            raise GateStateStoreCorruptError("corrupt persisted repo policy projection")
         return {"repo": row["repo"], "policy": dict(policy), "updated_at": float(row["updated_at"]), "updated_by": row["updated_by"]}
     def get_repo_policy(self, repo: str) -> dict[str, Any] | None:
         with self._lock:
@@ -440,7 +442,7 @@ class GateStateStore:
     def purge_corrupt_auto_read_policies(self) -> int:
         with self._lock, self._write_tx() as conn:
             bad = []
-            for r in conn.execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies WHERE updated_by='github_api_auto_read' OR updated_by LIKE 'github_api_auto_read:%'").fetchall():
+            for r in conn.execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies WHERE updated_by='github_api_auto_read' OR substr(updated_by, 1, 21)='github_api_auto_read:'").fetchall():
                 try: self._decode_policy(r)  # noqa: E701
                 except GateStateStoreError: bad.append((r["repo"],))  # noqa: E701
             if bad: conn.executemany("DELETE FROM repo_policies WHERE repo=?", bad)  # noqa: E701
@@ -449,6 +451,6 @@ class GateStateStore:
         with self._lock:
             return {r["repo"]: self._decode_policy(r) for r in self._conn_or_raise().execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies ORDER BY repo ASC").fetchall()}
     def delete_repo_policy(self, repo: str, *, auto_read_only: bool = False) -> bool:
-        sql = "DELETE FROM repo_policies WHERE repo=?" + (" AND (updated_by='github_api_auto_read' OR updated_by LIKE 'github_api_auto_read:%')" if auto_read_only else "")
+        sql = "DELETE FROM repo_policies WHERE repo=?" + (" AND (updated_by='github_api_auto_read' OR substr(updated_by, 1, 21)='github_api_auto_read:')" if auto_read_only else "")
         with self._lock, self._write_tx() as conn:
             return conn.execute(sql, (_normalize_repo(repo),)).rowcount > 0

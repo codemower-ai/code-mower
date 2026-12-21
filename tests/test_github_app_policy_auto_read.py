@@ -122,6 +122,9 @@ class PolicyAutoReadTests(unittest.TestCase):
                 self.assertEqual(Reconciler(cli, clock=server.clock, state_store=store)._resolve_repo_policy(REPO, default_branch=br_b, repo_private=True).p2_round_limit, 2)
             cli._record_repo_meta(REPO, {"default_branch": "main", "private": True}); rec.invalidate_repo_policy(REPO)  # noqa: E702
             self.assertEqual(rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, 2)
+            for lookalike in ("github-api-auto-read:pinned", "GITHUB_API_AUTO_READ:pinned"):
+                store.upsert_repo_policy(REPO, proj_v1, updated_by=lookalike)
+                self.assertEqual((store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_V2_A), updated_by=main_actor, preserve_pinned=True)["updated_by"], store.delete_repo_policy(REPO, auto_read_only=True), store.get_repo_policy(REPO)["updated_by"]), (lookalike, False, lookalike))
             store.upsert_repo_policy(REPO, proj_v1, updated_by="policy-sync")
             self.assertEqual((store.delete_repo_policy(REPO, auto_read_only=True), store.get_repo_policy(REPO)["updated_by"], rec.invalidate_repo_policy(REPO, auto_read_only=True), rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit), (False, "policy-sync", False, 5))
             cli.set_cached_etag(etag_key := f"/repos/{REPO}/pulls?state=open", 'W/"e1"')
