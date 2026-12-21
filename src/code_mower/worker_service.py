@@ -503,7 +503,7 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
     try: valid_timeout = worker._pos_float(timeout, "timeout")  # noqa: E701
     except worker.WorkerError as exc: raise WorkerServiceError(str(exc)) from None  # noqa: E701
     _req(sum(bool(x) for x in (token_stdin, token_file is not None, rotate_token)) <= 1, "pass at most one of --token-stdin, --token-file, or --rotate-token")
-    target_env, target_plist = _env_path(env_file, home=base_home), _plist_path(plist_path, home=base_home)
+    target_env, target_plist, default_plist = _env_path(env_file, home=base_home), _plist_path(plist_path, home=base_home), _plist_path(None, home=base_home)
     _assert_distinct_paths(target_plist, target_env, _env_path(None, home=base_home))
     existing_pl = _load_owned_plist(target_plist, "overwrite") if os.path.lexists(target_plist) else None
     initial_st = os.lstat(target_env) if os.path.lexists(target_env) else None
@@ -513,9 +513,12 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
     merged = dict(existing)
     resolved_url = _resolve_control_plane_url(control_plane_url, existing_env=merged, env=eff_env, home=base_home, allow_insecure_localhost=allow_insecure_localhost)
     if resolved_url: merged[CLOUD_GATE_URL_ENV_KEY] = merged[worker.CONTROL_PLANE_URL_ENV_KEY] = resolved_url  # noqa: E701
-    if existing_pl is not None and resolved_url is not None and isinstance(pl_prog := existing_pl.get("ProgramArguments"), list):
+    extra_pl = [(default_plist, runners._load_plist_checked(default_plist)[1])] if (os.path.realpath(default_plist) != os.path.realpath(target_plist) and os.path.lexists(default_plist)) else []
+    for pl_p, pl_obj in ((target_plist, existing_pl), *extra_pl):
+        if resolved_url is None or not isinstance(pl_obj, Mapping) or pl_obj.get("Label") != LAUNCHAGENT_LABEL or not isinstance(pl_prog := pl_obj.get("ProgramArguments"), list): continue  # noqa: E701
+        if pl_p != target_plist and os.path.realpath(_env_path(_plist_flag(pl_prog, "--env-file"), home=base_home)) != os.path.realpath(target_env): continue  # noqa: E701
         if (pl_url := _plist_flag(pl_prog, "--control-plane-url")) and pl_url.rstrip("/") != resolved_url:
-            raise WorkerServiceError("existing LaunchAgent plist targets a different control-plane URL; run `code-mower worker service remove` first")
+            raise WorkerServiceError(f"existing LaunchAgent plist ({pl_p}) targets a different control-plane URL; run `code-mower worker service remove` first")
     had_token, tok_path = bool(existing.get(worker.WORKER_TOKEN_ENV_KEY)), None
     if token_file is not None:
         tok_path = _expand(token_file, home=base_home)
@@ -581,16 +584,23 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
             report["control_plane"] = cp
     if not cp["ok"]:
         ws, rz = (cp.get("worker_status") or {}), cp["readyz"]
-        retry_argv = ["code-mower", "worker", "pair", "--control-plane-url", resolved_url, "--lanes", ",".join(valid_lanes), "--concurrency", str(valid_conc), *(["--env-file", str(target_env)] if env_file is not None else []), *(["--plist-path", str(target_plist)] if plist_path is not None else []), *(["--allow-insecure-localhost"] if allow_insecure_localhost else []), *(["--skip-smoke"] if skip_smoke else []), *(["--no-launchctl"] if no_launchctl else []), "--apply"]
+        retry_tok = (["--token-file", str(tok_path)] if (not env_written and tok_path is not None) else (["--token-stdin"] if (not env_written and token_stdin) else []))
+        retry_argv = ["code-mower", "worker", "pair", "--control-plane-url", resolved_url, "--lanes", ",".join(valid_lanes), "--concurrency", str(valid_conc), *(["--env-file", str(target_env)] if env_file is not None else []), *(["--plist-path", str(target_plist)] if plist_path is not None else []), *retry_tok, *(["--allow-insecure-localhost"] if allow_insecure_localhost else []), *(["--skip-smoke"] if skip_smoke else []), *(["--no-launchctl"] if no_launchctl else []), "--apply"]
         if ws.get("status") == "auth_mismatch":
             err_msg = ws["detail"]
             if sync_railway:
+                report["redeploy_pending"] = True
                 rem_msg = f"Wait for the Cloud Gate Railway redeploy to finish and re-run `{shlex.join(retry_argv)}`, or verify `CODE_MOWER_WORKER_TOKEN` on Railway."
             else:
                 report["railway_hint"] = None
                 rem_msg = "Pass the existing Cloud Gate CODE_MOWER_WORKER_TOKEN via --token-file or --token-stdin, or re-run with --rotate-token --sync-railway --railway-service <svc> --railway-env <env> --apply to intentionally rotate the shared token across all workers."
         elif ws.get("status") == "worker_api_disabled":
-            err_msg, rem_msg = ws["detail"], "Enable the worker API on Cloud Gate by setting CODE_MOWER_WORKER_TOKEN and CODE_MOWER_GATE_STATE_DB, then redeploy."
+            err_msg = ws["detail"]
+            if sync_railway:
+                report["redeploy_pending"] = True
+                rem_msg = f"Wait for the Cloud Gate Railway redeploy to finish enabling /worker/status and re-run `{shlex.join(retry_argv)}`, or verify `CODE_MOWER_WORKER_TOKEN` and `CODE_MOWER_GATE_STATE_DB` on Railway."
+            else:
+                rem_msg = "Enable the worker API on Cloud Gate by setting CODE_MOWER_WORKER_TOKEN and CODE_MOWER_GATE_STATE_DB, then redeploy."
         elif not rz["ok"]:
             err_msg, rem_msg = rz["detail"], f"Check Cloud Gate deployment health (/readyz) and retry `{shlex.join(retry_argv)}`."
         else:
