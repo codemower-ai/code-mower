@@ -291,6 +291,7 @@ def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes, *, timeout_secon
             "openssl pipe signing requires POSIX; install code-mower[github-app] for cryptography"
         )
     read_fd, write_fd = os.pipe()
+    end = time.monotonic() + max(0.01, float(timeout_seconds))
     writer_thread: threading.Thread | None = None
     proc: subprocess.Popen[bytes] | None = None
     try:
@@ -329,7 +330,7 @@ def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes, *, timeout_secon
         writer_thread = threading.Thread(target=_feed_key, name="openssl-key-feeder", daemon=True)
         writer_thread.start()
 
-        stdout, _stderr = proc.communicate(input=signing_input, timeout=max(0.01, float(timeout_seconds)))
+        stdout, _stderr = proc.communicate(input=signing_input, timeout=max(0.01, end - time.monotonic()))
     except FileNotFoundError as exc:
         raise GitHubAppAuthError(
             "neither 'cryptography' nor 'openssl' is available for RS256 JWT signing; "
@@ -339,7 +340,7 @@ def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes, *, timeout_secon
         if proc is not None:
             proc.kill()
             try:
-                proc.communicate(timeout=0.5)
+                proc.communicate(timeout=max(0.01, min(0.05, end - time.monotonic())))
             except subprocess.TimeoutExpired:
                 pass
         raise GitHubAppAuthError("openssl RS256 signing timed out") from exc
@@ -349,7 +350,7 @@ def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes, *, timeout_secon
         if read_fd >= 0:
             os.close(read_fd)
         if writer_thread is not None:
-            writer_thread.join(timeout=min(5.0, max(0.05, float(timeout_seconds))))
+            writer_thread.join(timeout=max(0.01, min(0.1, end - time.monotonic())))
 
     if proc is None or proc.returncode != 0 or not stdout:
         raise GitHubAppAuthError("openssl RS256 signing failed for GitHub App private key")
@@ -1186,11 +1187,12 @@ class InstallationTokenProvider:
 
         Requires explicit ``allow_worker_clone_tokens=True`` on ``active_pr_ops``,
         strictly requests ``contents: read`` and ``pull_requests: read`` scoped to
-        the single leased repository, enforces one shared bounded deadline (default
-        5s) before and after every step (``_lock_before``, ``mint_app_jwt`` with
-        ``timeout_seconds``, discovery/exchange transports with ``timeout_seconds``,
-        and pre-return validation) so ``POST /worker/claim`` never strands leases,
-        never caches the token, and never halts control-plane ops.
+        the single leased repository, never caches the token, and never halts
+        control-plane ops. Enforces a cooperative shared deadline (default 5s) by
+        passing remaining budget to ``_lock_before``, ``mint_app_jwt`` (openssl
+        subprocess timeout), and HTTP transports, and rejecting over-budget
+        completion after each step (without preempting custom blocking signers or
+        transports).
         """
 
         if not self._config.allow_worker_clone_tokens:
@@ -1213,7 +1215,6 @@ class InstallationTokenProvider:
                     raise GitHubAppRateLimitError(f"installation lookup deferred ({rem:.1f}s remaining)", http_status=429, retry_after_seconds=rem)
                 self._discovery_rate_limit_until = None
         now_ts = self._clock()
-        now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
         app_jwt = mint_app_jwt(self._config.app_id, self._config.private_key_pem, now=now_ts, ttl_seconds=self._config.jwt_ttl_seconds, signer=self._signer, backend=self._config.signing_backend, timeout_seconds=self._remaining_budget(deadline))
         self._remaining_budget(deadline)
         base_headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {app_jwt}", "User-Agent": "code-mower-github-app/1.7", "X-GitHub-Api-Version": GITHUB_API_VERSION}
@@ -1270,7 +1271,7 @@ class InstallationTokenProvider:
         token_value = raw_token.strip() if isinstance(raw_token, str) else ""
         if not token_value or any(ord(c) <= 32 or ord(c) >= 127 for c in token_value): raise GitHubAppAuthError("worker clone token response missing valid token value")  # noqa: E701
         expires_at = _parse_github_timestamp(str(payload.get("expires_at") or ""))
-        if expires_at <= now_dt: raise GitHubAppAuthError("received already-expired worker clone token")  # noqa: E701
+        if expires_at <= datetime.fromtimestamp(self._clock(), tz=timezone.utc): raise GitHubAppAuthError("received already-expired worker clone token")  # noqa: E701
 
         raw_perms = payload.get("permissions")
         if not isinstance(raw_perms, Mapping) or not raw_perms: raise GitHubAppAuthError("worker clone token response missing permissions")  # noqa: E701

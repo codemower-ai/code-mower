@@ -234,13 +234,15 @@ class WorkerApiIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"): over_prov.mint_worker_clone_token(REPO)  # noqa: E701
         self.assertFalse(over_prov.is_halted)
         # Expired deadline right after response parsing must fail closed without returning a token.
-        late_ticks = [0]
-        def _late_clock() -> float:
-            late_ticks[0] += 1
-            return 3006.0 if late_ticks[0] >= 15 else 3000.0
-        late_prov = InstallationTokenProvider(cfg, transport=lambda *_a: RawHttpResponse(201, {}, json.dumps({"token": "ghs_too_late", "expires_at": "2099-01-01T00:00:00Z", "repository_selection": "selected", "repositories": [{"full_name": REPO}], "permissions": {"contents": "read", "pull_requests": "read"}}).encode()), signer=lambda _d: b"sig", clock=_late_clock)
-        with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"): late_prov.mint_worker_clone_token(REPO)  # noqa: E701
-        self.assertEqual(late_ticks[0], 15)
+        late_now, parsed_flag, orig_loads = [3000.0], [False], json.loads
+        def _advance_on_parse(raw: str) -> Any:
+            parsed_flag[0] = True
+            late_now[0] = 3006.0
+            return orig_loads(raw)
+        late_prov = InstallationTokenProvider(cfg, transport=lambda *_a: RawHttpResponse(201, {}, json.dumps({"token": "ghs_too_late", "expires_at": "2099-01-01T00:00:00Z", "repository_selection": "selected", "repositories": [{"full_name": REPO}], "permissions": {"contents": "read", "pull_requests": "read"}}).encode()), signer=lambda _d: b"sig", clock=lambda: late_now[0])
+        with mock.patch("code_mower.github_app.auth.json.loads", side_effect=_advance_on_parse), self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"):
+            late_prov.mint_worker_clone_token(REPO)
+        self.assertTrue(parsed_flag[0])
         # Lock contention exceeding timeout_seconds must fail fast within the deadline rather than blocking.
         lock_prov = InstallationTokenProvider(cfg, transport=_auth_transport, signer=lambda _d: b"sig")
         acquired, release = threading.Event(), threading.Event()
