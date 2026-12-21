@@ -770,5 +770,124 @@ class DoctorFleetTests(unittest.TestCase):
             cm_unv = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg, target_version="2.2.0", skip_smoke=True, gh_api=env.gh_api, worker_status_fn=lambda _h, _t: {"ok": True, "healthy": True, "running": None, "version": "2.2.0"}, rules_check_fn=_OK_RULES, env={}))
             self.assertEqual((cm_unv["fleet.worker_online"].status, cm_unv["fleet.worker_version"].status), (STATUS_FAIL, STATUS_PASS))
 
+    def test_zero_workflow_cloud_gate_policy_doctor_and_fail_closed(self) -> None:
+        env = FakeFleetEnv(latest_ver="2.3.0")
+        valid_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"
+        actions_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: github_actions\n"
+        ci_wf = "jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+        base_vars = {"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"}
+
+        # 1. Pure zero-workflow Cloud Gate repo (no workflows, no pin, no pyproject.toml, no Actions secrets) passes with 0 failures/warnings.
+        env.add_repo("owner/zero-clean", files={".code-mower/policy.yml": valid_policy}, variables=base_vars, secrets=[])
+        # 2. Pure zero-workflow Cloud Gate repo with unrelated CI workflow also passes cleanly without fetching pyproject.toml.
+        env.add_repo("owner/zero-with-ci", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": ci_wf}, variables=base_vars, secrets=[])
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            rep_ok = doctor_fleet.run_fleet_doctor(
+                fleet_repos=["owner/zero-clean", "owner/zero-with-ci"],
+                gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "2.3.0", rules_check_fn=_OK_RULES, env={}, home=home,
+            )
+            self.assertEqual((rep_ok.status, rep_ok.failures, rep_ok.warnings), (STATUS_PASS, 0, 0))
+            cm_ok = _cmap(rep_ok)
+            for slug in ("owner/zero-clean", "owner/zero-with-ci"):
+                vp, cr = cm_ok[f"fleet.repo.{slug}.version_pin"], cm_ok[f"fleet.credentials.{slug}"]
+                self.assertEqual((vp.status, vp.detail["mode"], vp.detail["policy_preset"]), (STATUS_PASS, "cloud_zero_workflow", "team"), slug)
+                self.assertIn(".code-mower/policy.yml", vp.message)
+                self.assertEqual((cr.status, cr.detail["mode"]), (STATUS_SKIP, "cloud_zero_workflow"), slug)
+                self.assertFalse(any(ep == f"repos/{slug}/contents/pyproject.toml" for _, ep in env.calls), slug)
+
+            # 3. Malformed YAML, invalid schema, unreadable HTTP 500, symlinked policy/dir, and conflicting code-mower.yml all fail closed.
+            env.add_repo("owner/bad-yaml", files={".code-mower/policy.yml": "version: [unclosed\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/bad-schema", files={".code-mower/policy.yml": "version: 2\npreset: bogus\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/http-err", files={".code-mower/policy.yml": valid_policy}, variables=base_vars, secrets=[])
+            env.file_errors[("owner/http-err", ".code-mower/policy.yml")] = (500, "HTTP 500")
+            env.add_repo("owner/sym-policy", files={".code-mower/policy.yml": {"type": "symlink", "target": "../other.yml"}}, variables=base_vars, secrets=[])
+            env.add_repo("owner/sym-deref-file", files={".code-mower/policy.yml": {**_b64(valid_policy), "type": "file", "mode": "120000"}}, variables=base_vars, secrets=[])
+            env.add_repo("owner/sym-deref-dir", files={".code-mower/policy.yml": valid_policy}, variables=base_vars, secrets=[])
+            env.repos["owner/sym-deref-dir"]["symlink_dirs"] = {".code-mower"}
+            env.add_repo("owner/conflict-legacy-cfg", files={".code-mower/policy.yml": valid_policy, "code-mower.yml": "version: 1\n"}, variables=base_vars, secrets=[])
+            # 4. gate_publisher: github_actions with zero workflows is NOT a Cloud Gate zero-workflow repo (warns on missing pin).
+            env.add_repo("owner/actions-no-wf", files={".code-mower/policy.yml": actions_policy}, variables=base_vars, secrets=[])
+            # 5. Hybrid repos (policy.yml + legacy pin, legacy workflows, or shell/env standalone pin) still enforce pin checks strictly.
+            env.add_repo("owner/hybrid-pin-drift", files={".code-mower/policy.yml": valid_policy, "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v2.2.0\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-pin-ok", files={".code-mower/policy.yml": valid_policy, "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v2.3.0\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-wf-drift", files={".code-mower/policy.yml": valid_policy, ".github/workflows/code-mower.yml": 'jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v2.2.0\n    with:\n      runtime_ref: "v2.2.0"\n'}, variables=base_vars, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
+            env.add_repo("owner/hybrid-legacy-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/local-cli-audit.yml": ci_wf}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-codex-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/codex-audit-labeler.yml": ci_wf}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-shell-pin", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: pip install git+https://github.com/codemower-ai/code-mower.git@deadbeef\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-env-pinfile", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    env:\n      CODE_MOWER_PACKAGE_SPEC: code-mower==2.2.0\n"}, variables=base_vars, secrets=[])
+
+            rep_mix = doctor_fleet.run_fleet_doctor(
+                fleet_repos=[
+                    "owner/bad-yaml", "owner/bad-schema", "owner/http-err", "owner/sym-policy", "owner/sym-deref-file", "owner/sym-deref-dir", "owner/conflict-legacy-cfg",
+                    "owner/actions-no-wf", "owner/hybrid-pin-drift", "owner/hybrid-pin-ok", "owner/hybrid-wf-drift",
+                    "owner/hybrid-legacy-wf", "owner/hybrid-codex-wf", "owner/hybrid-shell-pin", "owner/hybrid-env-pinfile",
+                ],
+                gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "2.3.0", rules_check_fn=_OK_RULES, env={}, home=home,
+            )
+        cm = _cmap(rep_mix)
+        for bad in ("owner/bad-yaml", "owner/bad-schema", "owner/http-err", "owner/sym-policy", "owner/sym-deref-file", "owner/sym-deref-dir", "owner/conflict-legacy-cfg"):
+            self.assertEqual(cm[f"fleet.repo.{bad}.version_pin"].status, STATUS_FAIL, bad)
+            self.assertIn(".code-mower/policy.yml", cm[f"fleet.repo.{bad}.version_pin"].message, bad)
+        self.assertIn("ambiguous repo configuration", cm["fleet.repo.owner/conflict-legacy-cfg.version_pin"].message)
+        self.assertEqual(cm["fleet.repo.owner/actions-no-wf.version_pin"].status, STATUS_WARN)
+        self.assertEqual(cm["fleet.repo.owner/hybrid-pin-drift.version_pin"].status, STATUS_FAIL)
+        self.assertIn("drift", cm["fleet.repo.owner/hybrid-pin-drift.version_pin"].message)
+        self.assertEqual(cm["fleet.repo.owner/hybrid-pin-ok.version_pin"].status, STATUS_PASS)
+        self.assertNotEqual(cm["fleet.repo.owner/hybrid-pin-ok.version_pin"].detail.get("mode"), "cloud_zero_workflow")
+        self.assertEqual(cm["fleet.repo.owner/hybrid-wf-drift.version_pin"].status, STATUS_FAIL)
+        self.assertEqual(cm["fleet.repo.owner/hybrid-legacy-wf.version_pin"].status, STATUS_WARN)
+        self.assertEqual(cm["fleet.credentials.owner/hybrid-legacy-wf"].status, STATUS_FAIL)
+        for warn_slug in ("owner/hybrid-codex-wf", "owner/hybrid-shell-pin", "owner/hybrid-env-pinfile"):
+            self.assertEqual(cm[f"fleet.repo.{warn_slug}.version_pin"].status, STATUS_WARN, warn_slug)
+
+    def test_fleet_upgrade_zero_workflow_cloud_gate_repos(self) -> None:
+        env = FakeFleetEnv(latest_ver="2.3.0")
+        valid_policy = "version: 2\npreset: solo\nlanes: [codex, claude]\n"
+        actions_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: github_actions\n"
+        ci_wf = "jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+
+        env.add_repo("owner/zero-bare", files={".code-mower/policy.yml": valid_policy})
+        env.add_repo("owner/zero-ci", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": ci_wf})
+        env.add_repo("owner/zero-bad-policy", files={".code-mower/policy.yml": "version: 1\n"})
+        env.add_repo("owner/zero-sym-policy", files={".code-mower/policy.yml": {**_b64(valid_policy), "type": "file", "mode": "120000"}})
+        env.add_repo("owner/zero-conflict-cfg", files={".code-mower/policy.yml": valid_policy, "code-mower.yml": "version: 1\n"})
+        env.add_repo("owner/zero-actions-pub", files={".code-mower/policy.yml": actions_policy})
+        env.add_repo("owner/zero-plus-legacy", files={".code-mower/policy.yml": valid_policy, ".github/workflows/local-cli-audit.yml": ci_wf})
+        env.add_repo("owner/zero-plus-shell-pin", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\n"})
+        env.add_repo("owner/hybrid-pin", files={".code-mower/policy.yml": valid_policy, "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v2.2.0\n"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            dry = doctor_fleet.run_fleet_upgrade(
+                target_ref="v2.3.0",
+                fleet_repos=[
+                    "owner/zero-bare", "owner/zero-ci", "owner/zero-bad-policy", "owner/zero-sym-policy",
+                    "owner/zero-conflict-cfg", "owner/zero-actions-pub", "owner/zero-plus-legacy",
+                    "owner/zero-plus-shell-pin", "owner/hybrid-pin",
+                ],
+                apply=False, gh_api=env.gh_api, env={}, home=home,
+            )
+            by_repo = {r["repo"]: r for r in dry["repos"]}
+            for slug in ("owner/zero-bare", "owner/zero-ci"):
+                self.assertEqual((by_repo[slug]["status"], by_repo[slug].get("mode"), by_repo[slug]["applied"]), ("up_to_date", "cloud_zero_workflow", False), slug)
+            self.assertIn("up_to_date owner/zero-bare (zero-workflow Cloud Gate)", doctor_fleet.render_fleet_upgrade_text(dry))
+            self.assertEqual(by_repo["owner/zero-bad-policy"]["status"], "error")
+            self.assertIn("invalid policy spec", by_repo["owner/zero-bad-policy"]["error"])
+            self.assertEqual(by_repo["owner/zero-sym-policy"]["status"], "error")
+            self.assertIn("non-regular file mode 120000", by_repo["owner/zero-sym-policy"]["error"])
+            self.assertEqual(by_repo["owner/zero-conflict-cfg"]["status"], "error")
+            self.assertIn("ambiguous repo configuration", by_repo["owner/zero-conflict-cfg"]["error"])
+            for non_thin in ("owner/zero-actions-pub", "owner/zero-plus-legacy", "owner/zero-plus-shell-pin"):
+                self.assertEqual(by_repo[non_thin]["status"], "non_thin_or_missing", non_thin)
+            self.assertEqual(by_repo["owner/hybrid-pin"]["status"], "needs_upgrade")
+
+            # Apply mode on pure zero-workflow repos makes zero git mutations and exits cleanly as up_to_date.
+            applied = doctor_fleet.run_fleet_upgrade(
+                target_ref="v2.3.0", fleet_repos=["owner/zero-bare", "owner/zero-ci"],
+                apply=True, builder="antigravity", gh_api=env.gh_api, env={}, home=home,
+            )
+            self.assertEqual((applied["summary"]["up_to_date"], applied["summary"]["applied"], applied["summary"]["errors"], env.mutations), (2, 0, 0, []))
+
 if __name__ == "__main__":
     unittest.main()
