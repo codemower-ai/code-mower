@@ -5,13 +5,12 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 from code_mower.github_app import cli as github_app_cli
-from code_mower.github_app.auth import (GitHubAppAuthError, GitHubAppConfig, GitHubAppRateLimitError, InstallationRevokedError, InstallationTokenProvider, MutationsHaltedError, RawHttpResponse, RepositoryAllowlist, RepositoryNotAllowedError)
+from code_mower.github_app.auth import GitHubAppAuthError, GitHubAppConfig, GitHubAppRateLimitError, InstallationRevokedError, InstallationTokenProvider, MutationsHaltedError, RawHttpResponse, RepositoryAllowlist, RepositoryNotAllowedError
 from code_mower.github_app.client import GitHubAppClient
 from code_mower.github_app.dispatcher import ReconciliationTask
 from code_mower.github_app.profiles import PROFILE_SHADOW
 from code_mower.github_app.reconciler import Reconciler
 from code_mower.github_app.webhook import compute_webhook_signature
-
 P_REPO, P_REPO_2, O_REPO, P_IID, O_IID, SHA_A, SHA_B, SECRET = "alice/app-a", "alice/app-b", "acme-org/code-mower", 100101, 200202, "a" * 40, "b" * 40, "multi-install-secret"
 _resp = lambda st, pl, hdr=None: RawHttpResponse(status=st, headers=hdr or {}, body=json.dumps(pl).encode())  # noqa: E731
 _tok = lambda t, now: _resp(201, {"token": t, "expires_at": datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z"), "permissions": dict(PROFILE_SHADOW.required_permissions)})  # noqa: E731
@@ -25,50 +24,44 @@ class MultiInstallationGateTests(unittest.TestCase):
     def _auth_tx(self, clock: _Clock, *, calls: list[Any] | None = None, rl_org: list[bool] | None = None) -> Any:
         iids = {P_REPO: P_IID, P_REPO_2: P_IID, O_REPO: O_IID}
         def tx(m: str, url: str, hdr: Any, body: bytes | None, to: float) -> RawHttpResponse:
-            del hdr, to
-            path = urlsplit(url).path
+            del hdr, to; path = urlsplit(url).path  # noqa: E702
             if calls is not None: calls.append((m, path, json.loads(body.decode()) if body else None))  # noqa: E701
             if m == "GET" and path.endswith("/installation"): return _resp(200, {"id": iids["/".join(path.strip("/").split("/")[1:3])]})  # noqa: E701
             iid = int(path.strip("/").split("/")[2])
             if rl_org and rl_org[0] and iid == O_IID: rl_org[0] = False; return _resp(429, {"message": "rate limit"}, {"Retry-After": "30"})  # noqa: E701, E702
             return _tok(f"ghs_{iid}_{len(calls) if calls is not None else 0}", clock())
         return tx
-
     def test_discovery_scoping_isolation_and_nonblocking_health(self) -> None:
         clock, calls = _Clock(), []
         tp = InstallationTokenProvider(self._cfg(), transport=self._auth_tx(clock, calls=calls, rl_org=[True]), signer=lambda _: b"sig", clock=clock)
         with self.assertRaises(RepositoryNotAllowedError): tp.resolve_installation_id("evil/unallowlisted")  # noqa: E701
-        tok_p = tp.get_token(repo=P_REPO)
-        self.assertEqual((calls[0][1], tp.get_token(repo=P_REPO_2).token), (f"/repos/{P_REPO}/installation", tok_p.token))
+        tok_p = tp.get_token(repo=P_REPO); self.assertEqual((calls[0][1], tp.get_token(repo=P_REPO_2).token), (f"/repos/{P_REPO}/installation", tok_p.token))  # noqa: E702
         with self.assertRaises(GitHubAppRateLimitError): tp.get_token(repo=O_REPO)  # noqa: E701
-        clock.advance(31); tok_o = tp.get_token(repo=O_REPO)  # noqa: E702
-        posts, n = {p: b["repositories"] for m, p, b in calls if m == "POST"}, len(calls)
+        clock.advance(31); tok_o = tp.get_token(repo=O_REPO); posts, n = {p: b["repositories"] for m, p, b in calls if m == "POST"}, len(calls)  # noqa: E702
         self.assertEqual((tp.installation_ids(), posts[f"/app/installations/{P_IID}/access_tokens"], posts[f"/app/installations/{O_IID}/access_tokens"], tp.get_token(repo=P_REPO).token, tp.get_token(repo=O_REPO).token, len(calls)), ((P_IID, O_IID), ["app-a", "app-b"], ["code-mower"], tok_p.token, tok_o.token, n))
         tp.invalidate_repo_installation(O_REPO)
-        self.assertTrue(tp.get_token(repo=P_REPO).token == tok_p.token and tp.get_token(repo=O_REPO).token != tok_o.token)
-        for bad_kw in ({"installation_id": 999999}, {"repo": P_REPO, "installation_id": O_IID}):
+        for bad_kw in ({"installation_id": O_IID}, {"repo": O_REPO, "installation_id": P_IID}, {"installation_id": 999999}, {"repo": P_REPO, "installation_id": O_IID}):
             with self.assertRaises(GitHubAppAuthError): tp.get_token(**bad_kw)  # noqa: E701
-        self.assertIsNotNone(tp.record_installation_event("suspend", installation_id=O_IID))
+        self.assertTrue(tp.get_token(repo=P_REPO).token == tok_p.token and tp.get_token(repo=O_REPO).token != tok_o.token and tp.record_installation_event("suspend", installation_id=O_IID) is not None)
         with self.assertRaises(MutationsHaltedError): tp.get_token(repo=O_REPO)  # noqa: E701
-        snap = tp.health_snapshot()
-        self.assertEqual((tp.is_halted, tp.is_halted_for(repo=O_REPO), tp.is_halted_for(repo=P_REPO), tp.get_token(repo=P_REPO).token, snap["mode"], snap["installation_count"], snap["halted_count"], P_REPO in json.dumps(snap)), (False, True, False, tok_p.token, "multi", 2, 1, False))
+        snap = tp.health_snapshot(); self.assertEqual((tp.is_halted, tp.is_halted_for(repo=O_REPO), tp.is_halted_for(repo=P_REPO), tp.get_token(repo=P_REPO).token, snap["mode"], snap["installation_count"], snap["halted_count"], P_REPO in json.dumps(snap)), (False, True, False, tok_p.token, "multi", 2, 1, False))  # noqa: E702
         tp.record_auth_failure(403, endpoint=f"/repos/{P_REPO}/pulls", repo=P_REPO); self.assertTrue(tp.is_halted); tp.reset_after_owner_recovery(installation_id=P_IID)  # noqa: E702
         self.assertEqual((tp.is_halted, tp.is_halted_for(installation_id=O_IID), GitHubAppConfig("12345", P_IID, "dummy-pem", RepositoryAllowlist((P_REPO,))).installation_id), (False, True, P_IID))
         bad_jwt = InstallationTokenProvider(self._cfg((P_REPO, O_REPO), repo_installations={P_REPO: P_IID, O_REPO: O_IID}), transport=lambda *a: _resp(401, {"message": "bad"}), signer=lambda _: b"sig", clock=clock)
         with self.assertRaises(InstallationRevokedError): bad_jwt.get_token(repo=O_REPO)  # noqa: E701
-        bsnap = bad_jwt.health_snapshot()
-        self.assertTrue(bad_jwt.is_halted and bad_jwt.is_halted_for(repo=P_REPO) and bsnap["global_halted"] and bsnap["halted_count"] == 2 and all(s["halted"] and s["owner_action"] for s in bsnap["installations"].values()))
-        p_calls: list[Any] = []
-        pinned = InstallationTokenProvider(self._cfg((P_REPO, O_REPO), installation_ids=(P_IID, O_IID)), transport=lambda *a: (p_calls.append(a), _tok("ghs_x", clock()))[1], signer=lambda _: b"sig", clock=clock)
+        bsnap = bad_jwt.health_snapshot(); self.assertTrue(bad_jwt.is_halted and bad_jwt.is_halted_for(repo=P_REPO) and bsnap["global_halted"] and bsnap["halted_count"] == 2 and all(s["halted"] and s["owner_action"] for s in bsnap["installations"].values()))  # noqa: E702
+        p_calls: list[Any] = []; pinned = InstallationTokenProvider(self._cfg((P_REPO, O_REPO), installation_ids=(P_IID, O_IID)), transport=lambda *a: (p_calls.append(a), _tok("ghs_x", clock()))[1], signer=lambda _: b"sig", clock=clock)  # noqa: E702
         for fn in (lambda: pinned.register_repo_installation(P_REPO, 999999), lambda: pinned.get_token(installation_id=999999), lambda: pinned.get_token(repo=P_REPO, installation_id=999999)):
             with self.assertRaises(GitHubAppAuthError): fn()  # noqa: E701
         tp.reset_after_owner_recovery(); tp.register_repo_installation(O_REPO, 300303)  # noqa: E702
         self.assertEqual((p_calls, tp.record_installation_event("removed", removed_repositories=(O_REPO,), installation_id=O_IID), tp.mapped_installation_id(O_REPO), tp.is_halted_for(repo=O_REPO)), ([], None, 300303, False))
         e1, r1, ex_cnt, got = threading.Event(), threading.Event(), [0], []
         slow = InstallationTokenProvider(self._cfg((P_REPO,), repo_installations={P_REPO: P_IID}), transport=lambda *a: (ex_cnt.__setitem__(0, ex_cnt[0] + 1), e1.set(), r1.wait(2.0), _tok(f"ghs_sf_{ex_cnt[0]}", clock()))[3], signer=lambda _: b"sig", clock=clock)
-        ts = [threading.Thread(target=lambda: got.append(slow.get_token(repo=P_REPO).token), daemon=True) for _ in range(2)]
-        [t.start() for t in ts]; self.assertTrue(e1.wait(2.0) and slow.health_snapshot()["halted"] is False); r1.set(); [t.join(timeout=2.0) for t in ts]  # noqa: E702
-        self.assertEqual((ex_cnt[0], got), (1, ["ghs_sf_1", "ghs_sf_1"]))
+        for fr in (False, True):
+            e1.clear(); r1.clear(); got.clear()  # noqa: E702
+            ts = [threading.Thread(target=lambda f=fr: got.append(slow.get_token(repo=P_REPO, force_refresh=f).token), daemon=True) for _ in range(2)]
+            [t.start() for t in ts]; self.assertTrue(e1.wait(2.0) and slow.health_snapshot()["halted"] is False); r1.set(); [t.join(timeout=2.0) for t in ts]  # noqa: E702
+            self.assertEqual((ex_cnt[0], got), (2 if fr else 1, [f"ghs_sf_{2 if fr else 1}"] * 2))
         e2, r2, err = threading.Event(), threading.Event(), []
         slow2 = InstallationTokenProvider(self._cfg((P_REPO,), repo_installations={P_REPO: P_IID}), transport=lambda *a: (e2.set(), r2.wait(2.0), _tok("ghs_stale", clock()))[2], signer=lambda _: b"sig", clock=clock)
         def _run() -> None:
@@ -79,7 +72,6 @@ class MultiInstallationGateTests(unittest.TestCase):
         cli4 = GitHubAppClient(tp4, transport=lambda *a: (tp4.register_repo_installation(O_REPO, 300303), _resp(403, {"message": "revoked"}))[1], clock=clock, sleep=lambda _: None)
         with self.assertRaises(InstallationRevokedError): cli4.request("GET", f"/repos/{O_REPO}/pulls")  # noqa: E701
         self.assertEqual((len(err), type(err[0]), slow2.health_snapshot()["installations"][str(P_IID)]["has_cached_token"], tp4.is_halted_for(installation_id=O_IID), tp4.is_halted_for(installation_id=300303)), (1, MutationsHaltedError, False, True, False))
-
     def test_reconciler_multi_install_poll_webhooks_and_cli_readyz(self) -> None:
         clock, auth_headers = _Clock(), {}
         def api_tx(m: str, url: str, hdr: Any, body: bytes | None, to: float) -> RawHttpResponse:
@@ -90,7 +82,8 @@ class MultiInstallationGateTests(unittest.TestCase):
         tp = InstallationTokenProvider(self._cfg((P_REPO, O_REPO)), transport=self._auth_tx(clock), signer=lambda _: b"sig", clock=clock)
         rec = Reconciler(GitHubAppClient(tp, transport=api_tx, clock=clock, sleep=lambda _: None), webhook_secret=SECRET, clock=clock, fetch_files_metadata=False)
         wh = json.dumps({"action": "opened", "installation": {"id": P_IID}, "repository": {"id": 1, "full_name": P_REPO}, "pull_request": {"number": 1, "head": {"sha": SHA_A}}}).encode()
-        self.assertEqual((rec.handle_webhook(self._hdrs(wh, "pull_request", "d-1"), wh).status, tp.mapped_installation_id(P_REPO)), ("dispatched", P_IID))
+        wh_bad = json.dumps({"action": "opened", "installation": {"id": O_IID}, "repository": {"id": 1, "full_name": P_REPO}, "pull_request": {"number": 1, "head": {"sha": SHA_A}}}).encode()
+        self.assertEqual((rec.handle_webhook(self._hdrs(wh, "pull_request", "d-1"), wh).status, rec.handle_webhook(self._hdrs(wh_bad, "pull_request", "d-1b"), wh_bad).status, tp.mapped_installation_id(P_REPO)), ("dispatched", "ignored_event", P_IID))
         sweep = rec.poll_once(force=True)
         rem = json.dumps({"action": "removed", "installation": {"id": O_IID}, "repositories_removed": [{"full_name": O_REPO}]}).encode()
         self.assertEqual((sweep.halted, {r.repo: r.status for r in sweep.repositories}, set(auth_headers[P_REPO]), set(auth_headers[O_REPO]), rec.handle_webhook(self._hdrs(rem, "installation_repositories", "d-2"), rem).status, tp.is_halted_for(repo=O_REPO), tp.is_halted_for(repo=P_REPO)), (False, {P_REPO: "reconciled", O_REPO: "reconciled"}, {f"Bearer ghs_{P_IID}_0"}, {f"Bearer ghs_{O_IID}_0"}, "halted", True, False))
@@ -100,12 +93,11 @@ class MultiInstallationGateTests(unittest.TestCase):
         base = {github_app_cli.ENV_APP_ID: "12345", github_app_cli.ENV_PRIVATE_KEY: "dummy-pem", github_app_cli.ENV_REPO_ALLOWLIST: f"{P_REPO},{O_REPO}"}
         cfg = github_app_cli.build_config_from_env(env={**base, github_app_cli.ENV_INSTALLATION_IDS: f"{P_REPO}={P_IID},{O_REPO}={O_IID}"})
         self.assertEqual((github_app_cli.build_config_from_env(env=base).installation_id, cfg.installation_ids, dict(cfg.repo_installations)), (None, (P_IID, O_IID), {P_REPO: P_IID, O_REPO: O_IID}))
-        with self.assertRaises(RepositoryNotAllowedError): github_app_cli.build_config_from_env(env={**base, github_app_cli.ENV_INSTALLATION_IDS: "evil/repo=123"})  # noqa: E701
-        with self.assertRaises(GitHubAppAuthError): github_app_cli.build_config_from_env(env={**base, github_app_cli.ENV_INSTALLATION_ID: "bad"})  # noqa: E701
+        for exc_cls, extra in ((RepositoryNotAllowedError, {github_app_cli.ENV_INSTALLATION_IDS: "evil/repo=123"}), (GitHubAppAuthError, {github_app_cli.ENV_INSTALLATION_ID: "bad"})):
+            with self.assertRaises(exc_cls): github_app_cli.build_config_from_env(env={**base, **extra})  # noqa: E701
         server = github_app_cli.create_webhook_http_server(Reconciler(GitHubAppClient(InstallationTokenProvider(cfg, signer=lambda _: b"sig")), webhook_secret=SECRET), host="127.0.0.1", port=0)
         t = threading.Thread(target=server.serve_forever, daemon=True); t.start()  # noqa: E702
         try:
             conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5.0); conn.request("GET", "/readyz"); resp = conn.getresponse(); body = json.loads(resp.read().decode()); conn.close()  # noqa: E702
             self.assertEqual((resp.status, body["schema"], body["installations"]["mode"], body["installations"]["installation_count"], P_REPO in json.dumps(body)), (200, "code_mower.githubAppHealth.v1", "multi", 2, False))
-        finally:
-            server.shutdown(); server.server_close(); t.join(timeout=5.0)  # noqa: E702
+        finally: server.shutdown(); server.server_close(); t.join(timeout=5.0)  # noqa: E701, E702

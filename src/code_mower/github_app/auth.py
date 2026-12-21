@@ -917,16 +917,17 @@ class InstallationTokenProvider:
             inst_id = installation_id if installation_id is not None else ((self._repo_installations.get(slug) or self._default_iid() or self._discover_installation_id_locked(slug)) if slug is not None else self._default_iid())
             if inst_id is None: raise GitHubAppAuthError("repo or installation_id is required in multi-installation mode")  # noqa: E701
             if (pinned := self._pinned_iids()) is not None and inst_id not in pinned: raise GitHubAppAuthError(f"installation_id {inst_id} is not in configured installations")  # noqa: E701
-            if installation_id is not None and inst_id not in self._slots: raise GitHubAppAuthError(f"unknown installation_id {inst_id}")  # noqa: E701
+            if installation_id is not None and (inst_id not in ((pinned or set()) | ({self._default_iid()} - {None}) | set(self._repo_installations.values())) or (slug is not None and self._repo_installations.get(slug, self._default_iid()) != inst_id and (pinned is None or slug in self._repo_installations))): raise GitHubAppAuthError(f"unknown installation_id {inst_id}")  # noqa: E701
             scoped_repo_names, slot = self._scoped_repo_names_locked(inst_id, slug), self._check_active_for_token_locked(inst_id, slug)
-            if not force_refresh and slot.cached is not None and not slot.cached.is_expiring(now=datetime.fromtimestamp(self._clock(), tz=timezone.utc), refresh_skew_seconds=self._config.refresh_skew_seconds): return slot.cached  # noqa: E701
+            prior_cached = slot.cached
+            if not force_refresh and prior_cached is not None and not prior_cached.is_expiring(now=datetime.fromtimestamp(self._clock(), tz=timezone.utc), refresh_skew_seconds=self._config.refresh_skew_seconds): return prior_cached  # noqa: E701
 
         with slot.exchange_lock, self._lock:
             slot, scoped_repo_names = self._check_active_for_token_locked(inst_id, slug), self._scoped_repo_names_locked(inst_id, slug)
             now_ts = self._clock()
             now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
             if (
-                not force_refresh
+                (not force_refresh or slot.cached is not prior_cached)
                 and slot.cached is not None
                 and not slot.cached.is_expiring(
                     now=now_dt,
