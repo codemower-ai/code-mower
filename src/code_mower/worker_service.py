@@ -522,8 +522,9 @@ def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_en
         return False
     flat_items = [(s, s.replace('"', "").replace("'", "").replace("\\", "")) for s in (*all_prog, *env_vals)]
     has_cm = any("code-mower" in f or "code_mower" in f for _, f in flat_items)
-    has_worker_or_dyn = any("worker" in f or "eval" in f or any(c in s for c in "$`") for s, f in flat_items)
-    return has_cm and has_worker_or_dyn
+    has_dyn = any(c in s for s, _ in flat_items for c in "$`")
+    has_unclassified_cm = any("code_mower" in f for _, f in flat_items) or any(m.group(1) is None for _, f in flat_items for m in re.finditer(r"code-mower(?:\s+((?!worker(?=$|[\s;|&)]))[a-z][a-z0-9-]*)(?=$|[\s;|&)]))?", f))
+    return has_cm and (any("worker" in f or "eval" in f for _, f in flat_items) or (has_dyn and has_unclassified_cm))
 def _build_railway_hint(railway_cmd: Sequence[str], *, target_env: Path, env_has_active_token: bool, token_file: Path | None) -> str | None:
     if "--service" not in railway_cmd or "--environment" not in railway_cmd: return None  # noqa: E701
     if env_has_active_token: return f"grep '^{worker.WORKER_TOKEN_ENV_KEY}=' {shlex.quote(str(target_env))} | cut -d= -f2- | {shlex.join(railway_cmd)}"  # noqa: E701
