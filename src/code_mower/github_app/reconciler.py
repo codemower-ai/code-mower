@@ -3560,12 +3560,16 @@ class Reconciler:
         try:
             if policy_parity.cm_config.matched_protected_paths(changed_paths, eff_protected):
                 return False
+            if snapshot.owner_logins and _has_owner_changes_requested(self._client.list_pull_reviews(slug, snapshot.pr_number), owner_logins=snapshot.owner_logins):
+                return False
             live_pr = self._client.get_pull_request(slug, snapshot.pr_number)
         except _FATAL_AUTH_ERRORS:
             raise
         except (GitHubAPIError, GitHubAppAuthError, ValueError):
             return False
         if not isinstance(live_pr, Mapping) or str(live_pr.get("state") or "").lower() != "open" or bool(live_pr.get("draft", False)) or bool(live_pr.get("merged_at")):
+            return False
+        if snapshot.updated_at and (live_upd := str(live_pr.get("updated_at") or "")) and live_upd != snapshot.updated_at:
             return False
         live_head = live_pr.get("head") if isinstance(live_pr.get("head"), Mapping) else {}
         live_base = live_pr.get("base") if isinstance(live_pr.get("base"), Mapping) else {}
@@ -3586,14 +3590,6 @@ class Reconciler:
         _needs_audit = lambda ls: {str(x).strip().lower() for x in ls if str(x).strip().lower().startswith("needs-") and str(x).strip().lower().endswith(("-audit", "-review"))}  # noqa: E731
         if not _needs_audit(live_labels).issubset(_needs_audit(snapshot.labels)):
             return False
-        if snapshot.owner_logins:
-            try:
-                if _has_owner_changes_requested(self._client.list_pull_reviews(slug, snapshot.pr_number), owner_logins=snapshot.owner_logins):
-                    return False
-            except _FATAL_AUTH_ERRORS:
-                raise
-            except (GitHubAPIError, GitHubAppAuthError):
-                return False
         with self._policy_lock:
             if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
                 return False

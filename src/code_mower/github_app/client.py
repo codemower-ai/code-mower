@@ -790,12 +790,14 @@ class GitHubAppClient:
         self._validate_request_policy(upper_method, path, body)
         segs = path.partition("?")[0].split("/")
         slug = f"{unquote(segs[2])}/{unquote(segs[3])}".lower()
-        if upper_method == "PUT" and (
-            token_override is None
-            or token_override.repositories != (slug,)
-            or token_override.permissions.get("contents") != "write"
-        ):
-            raise PermissionProfileError("merge request requires an uncached single-repository auto-merge token")
+        if upper_method == "PUT":
+            if (
+                token_override is None
+                or token_override.repositories != (slug,)
+                or token_override.permissions.get("contents") != "write"
+            ):
+                raise PermissionProfileError("merge request requires an uncached single-repository auto-merge token")
+            allow_retry = False
 
         self._token_provider.assert_not_halted(repo=slug)
         self._check_shared_rate_limit(upper_method, path, repo=slug)

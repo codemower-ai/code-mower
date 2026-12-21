@@ -130,12 +130,18 @@ class CloudGateAutoMergeTests(unittest.TestCase):
         cli_shadow = _make_client(server, repo_status_contexts={REPO: None})
         self.assertRaises(PermissionProfileError, cli_shadow.merge_pull_request, REPO, 7, sha=SHA_A, commit_title="T (#7)", commit_message="M\n\nCODE_MOWER_BUILDER:antigravity")
         self.assertEqual(len(server.token_requests), before_tokens)
-        # Zero blind retries on 502, 503, and 429: transport called EXACTLY ONCE per merge_pull_request!
+        # Zero blind retries on 502, 503, and 429 (both merge_pull_request and raw request with token_override).
         for status, exc_cls, hdrs in ((502, GitHubAPIError, {}), (503, GitHubAPIError, {}), (429, RateLimitExceededError, {"retry-after": "1"})):
-            srv_r = _AutoMergeServer(); srv_r.merge_status = status; srv_r.merge_headers = hdrs  # noqa: E702
+            srv_r = _AutoMergeServer(); srv_r.merge_status = status; srv_r.merge_headers = hdrs; c_r = _make_client(srv_r)  # noqa: E702
             with self.assertRaises(exc_cls):
-                _make_client(srv_r).merge_pull_request(REPO, 7, sha=SHA_A, commit_title="T (#7)", commit_message="M\n\nCODE_MOWER_BUILDER:antigravity")
+                c_r.merge_pull_request(REPO, 7, sha=SHA_A, commit_title="T (#7)", commit_message="M\n\nCODE_MOWER_BUILDER:antigravity")
             self.assertEqual(len(srv_r.merge_calls), 1, f"expected 1 attempt for HTTP {status}")
+            if status in {502, 429}:
+                srv_raw = _AutoMergeServer(); srv_raw.merge_status = status; srv_raw.merge_headers = hdrs; c_raw = _make_client(srv_raw)  # noqa: E702
+                tok = c_raw.token_provider.mint_auto_merge_token(REPO)
+                with self.assertRaises(exc_cls):
+                    c_raw.request("PUT", f"/repos/{REPO}/pulls/7/merge", body={"sha": SHA_A, "commit_title": "T (#7)", "commit_message": "M", "merge_method": "squash"}, token_override=tok)
+                self.assertEqual(len(srv_raw.merge_calls), 1, f"expected 1 raw attempt for HTTP {status}")
         for status in (405, 409):
             server.merge_status = status; out = cli.merge_pull_request(REPO, 7, sha=SHA_A, commit_title="T (#7)", commit_message="M\n\nCODE_MOWER_BUILDER:antigravity")  # noqa: E702
             self.assertEqual((out["merged"], out["status"], cli.token_provider.is_halted), (False, status, False))
@@ -192,6 +198,22 @@ class CloudGateAutoMergeTests(unittest.TestCase):
             with mock.patch.object(rec_r, "_reconcile_active_pr_ops", side_effect=lambda *_a, _h=hook, _s=srv_r, _r=rec_r, **_kw: _h(_s, _r)):
                 rec_r.reconcile_pr(REPO, 12)
             self.assertEqual(srv_r.merge_calls, [])
+
+
+        # Reviews are fetched BEFORE live_pr; mutations during review retrieval (label or updated_at drift) abort merge.
+        for drift in (lambda s: s.prs[(REPO, 13)]["labels"].append({"name": "needs-owner"}), lambda s: s.prs[(REPO, 13)].__setitem__("updated_at", "2026-12-07T00:09:00Z")):
+            srv_d = _AutoMergeServer(); srv_d.setup_clean_pr(13); c_d = _make_client(srv_d); order: list[str] = []  # noqa: E702
+            orig_rev, orig_pr = c_d.list_pull_reviews, c_d.get_pull_request
+            def _rev(r: str, n: int, _o=orig_rev, _d=drift, _s=srv_d, _ord=order) -> list[dict[str, Any]]:
+                _ord.append("reviews")
+                if _ord.count("reviews") == 2: _d(_s)  # noqa: E701
+                return _o(r, n)
+            def _pr(r: str, n: int, _o=orig_pr, _ord=order, **kw: Any) -> dict[str, Any] | None:
+                _ord.append("pr")
+                return _o(r, n, **kw)
+            with mock.patch.object(c_d, "list_pull_reviews", side_effect=_rev), mock.patch.object(c_d, "get_pull_request", side_effect=_pr):
+                Reconciler(c_d, clock=srv_d.clock, repo_policies={REPO: _policy()}, owner_logins=("repo-owner",)).reconcile_pr(REPO, 13)
+            self.assertEqual((srv_d.merge_calls, order[-2:]), ([], ["reviews", "pr"]))
 
 
 if __name__ == "__main__":
