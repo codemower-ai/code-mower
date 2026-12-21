@@ -541,7 +541,7 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
             c_prog = c_pl.get("ProgramArguments") if isinstance(c_pl.get("ProgramArguments"), list) else []
             if (c_pl.get("Label") == LAUNCHAGENT_LABEL or _is_worker_prog(c_prog)) and os.path.realpath(_env_path(_plist_flag(c_prog, "--env-file"), home=base_home)) == target_env_real:
                 raise WorkerServiceError(f"LaunchAgent plist ({cand}) already uses {target_env}; pass a distinct --env-file or remove that LaunchAgent first")
-    if apply and sys.platform == "darwin" and not no_launchctl:
+    if apply and sys.platform == "darwin":
         for domain in _launchd_domains():
             proc = _run_cmd(["launchctl", "print", f"{domain}/{LAUNCHAGENT_LABEL}"], run=runner)
             if proc.returncode == 0:
