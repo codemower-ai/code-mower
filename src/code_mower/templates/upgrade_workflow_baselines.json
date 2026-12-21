@@ -368,6 +368,12 @@
     ],
     "code-mower-gate.yml.j2": [
       {
+        "version": "v2.2.0",
+        "base_sha256": "1fbbfa680510a1b729abf0671de3b9dfb19783a5ff0398b7ddb6f943ef29d9f3",
+        "target_sha256": "488fbfcc265f9ae5a6fc1cbd5eb262fe5b54493e1a393bf32cb6e9e663c46f33",
+        "hunks": [[228, 229, ["          import json\n", "          import os\n", "          import subprocess\n", "          import sys\n", "\n"]], [230, 231, ["              from tools.audit_labeler_lib import (\n", "                  GITHUB_COMMENT_RESPONSE_BYTES,\n", "                  GitHubCommentPage,\n", "                  decode_github_response,\n", "                  lineage_history,\n", "              )\n"]], [232, 233, ["              from code_mower.audit_labeler_lib import (\n", "                  GITHUB_COMMENT_RESPONSE_BYTES,\n", "                  GitHubCommentPage,\n", "                  decode_github_response,\n", "                  lineage_history,\n", "              )\n"]], [235, 238, ["              completed = subprocess.run(\n", "                  [\"gh\", \"api\", f\"repos/{os.environ['GITHUB_REPOSITORY']}/issues/\"\n", "                   f\"{os.environ['PR_NUMBER']}/comments?per_page={size}&page={page}\"],\n", "                  check=False,\n", "                  stdout=subprocess.PIPE,\n", "                  stderr=subprocess.DEVNULL,\n", "              )\n", "              if completed.returncode != 0:\n"]], [239, 240, ["              payload = decode_github_response(\n", "                  completed.stdout, maximum_bytes=GITHUB_COMMENT_RESPONSE_BYTES)\n", "              return GitHubCommentPage(payload, len(completed.stdout))\n"]], [242, 244, ["              comments = lineage_history(fetch, return_raw=True)\n", "              result = [comments]\n"]]]
+      },
+      {
         "version": "v2.1.0",
         "base_sha256": "488fbfcc265f9ae5a6fc1cbd5eb262fe5b54493e1a393bf32cb6e9e663c46f33",
         "target_sha256": "0ef5d84e4147d615e0178200e2ae5d577062e192303c27b213f54a661b377168",

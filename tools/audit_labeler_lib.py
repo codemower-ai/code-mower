@@ -14,8 +14,10 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import math
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -119,6 +121,8 @@ GITHUB_COMMENT_RESPONSE_BYTES = 8 * 1024 * 1024
 GITHUB_COMMENT_HISTORY_BYTES = 64 * 1024 * 1024
 GITHUB_COMMENT_PAGE_SIZE = 100
 GITHUB_COMMENT_HISTORY_ITEMS = 800
+MAX_COMMENT_HISTORY_DRIFT_RETRIES = 3
+MAX_COMMENT_HISTORY_DRIFT_RETRY_DELAY_SECONDS = 10.0
 
 
 class GitHubResponseTooLarge(RuntimeError):
@@ -337,13 +341,16 @@ def lineage_snapshot(repo, number, payload):
 
 def lineage_history(fetch_page, *, page_size=GITHUB_COMMENT_PAGE_SIZE, max_pages=8,
                     max_items=None, max_response_bytes=GITHUB_COMMENT_RESPONSE_BYTES,
-                    max_total_bytes=GITHUB_COMMENT_HISTORY_BYTES, return_raw=False):
+                    max_total_bytes=GITHUB_COMMENT_HISTORY_BYTES, return_raw=False,
+                    drift_retries=0, drift_retry_delay_seconds=0.0, sleep=None):
     """Fetch one complete, stable GitHub comment history within explicit bounds.
 
     Oversized multi-comment responses halve ``per_page`` and restart at page 1.
     Every successful attempt proves a short terminal page. The completed result
     is fetched a second time at the accepted page size so duplicate IDs,
     omissions, edits, insertions and deletions during pagination fail closed.
+    When ``drift_retries >= 1``, transient pagination/reread drift retries from
+    scratch with a fresh observed map up to ``drift_retries`` times.
     """
     if type(max_pages) is not int or not 1 <= max_pages <= 8:
         raise lineage_core.ContractError("Invalid lineage history page budget")
@@ -355,11 +362,23 @@ def lineage_history(fetch_page, *, page_size=GITHUB_COMMENT_PAGE_SIZE, max_pages
     if (type(max_response_bytes) is not int or max_response_bytes < 1
             or type(max_total_bytes) is not int or max_total_bytes < max_response_bytes):
         raise lineage_core.ContractError("Invalid lineage history byte budget")
+    if type(drift_retries) is not int or not 0 <= drift_retries <= MAX_COMMENT_HISTORY_DRIFT_RETRIES:
+        raise lineage_core.ContractError("Invalid lineage history drift retry budget")
+    if (type(drift_retry_delay_seconds) not in (int, float)
+            or not math.isfinite(drift_retry_delay_seconds)
+            or not 0 <= drift_retry_delay_seconds <= MAX_COMMENT_HISTORY_DRIFT_RETRY_DELAY_SECONDS):
+        raise lineage_core.ContractError("Invalid lineage history drift retry delay")
+    sleep_fn = time.sleep if sleep is None else sleep
+    if not callable(sleep_fn):
+        raise lineage_core.ContractError("Invalid lineage history sleep callable")
     # Eight data pages historically allowed 800 comments. This request budget
     # also covers terminal proofs, one stable reread, and several size restarts.
     request_budget = max_pages * 4 + 8
     requests = total_bytes = 0
     observed: dict[int, str] = {}
+
+    class _DriftError(Exception):
+        pass
 
     def encoded_size(value):
         try:
@@ -419,7 +438,7 @@ def lineage_history(fetch_page, *, page_size=GITHUB_COMMENT_PAGE_SIZE, max_pages
                 if comment_id in fingerprints:
                     raise CommentHistoryError("GitHub comment history contains duplicate ids")
                 if comment_id in observed and observed[comment_id] != fingerprint:
-                    raise CommentHistoryError("GitHub comment history changed during pagination")
+                    raise _DriftError("GitHub comment history changed during pagination")
                 fingerprints[comment_id] = fingerprint
                 observed[comment_id] = fingerprint
                 items.append(comment)
@@ -429,28 +448,40 @@ def lineage_history(fetch_page, *, page_size=GITHUB_COMMENT_PAGE_SIZE, max_pages
                 return items, fingerprints
             page += 1
 
-    accepted_size = page_size
-    while True:
+    for retry_index in range(drift_retries + 1):
+        # Reset per-attempt request/observed state while keeping total_bytes
+        # cumulative across retries to enforce the overall byte ceiling.
+        requests = 0
+        observed.clear()
+        accepted_size = page_size
         try:
-            first, first_fingerprints = attempt(accepted_size)
-            break
-        except GitHubResponseTooLarge:
-            if accepted_size == 1:
-                raise CommentHistoryError(
-                    "One GitHub comment exceeds the per-response byte budget"
-                ) from None
-            accepted_size = max(1, accepted_size // 2)
+            while True:
+                try:
+                    first, first_fingerprints = attempt(accepted_size)
+                    break
+                except GitHubResponseTooLarge:
+                    if accepted_size == 1:
+                        raise CommentHistoryError(
+                            "One GitHub comment exceeds the per-response byte budget"
+                        ) from None
+                    accepted_size = max(1, accepted_size // 2)
 
-    if set(observed) - set(first_fingerprints):
-        raise CommentHistoryError("GitHub comment history omitted ids after adaptive restart")
-    try:
-        second, second_fingerprints = attempt(accepted_size)
-    except GitHubResponseTooLarge:
-        raise CommentHistoryError("GitHub comment history changed during stable reread") from None
-    if ([item["id"] for item in first] != [item["id"] for item in second]
-            or first_fingerprints != second_fingerprints):
-        raise CommentHistoryError("GitHub comment history changed during stable reread")
-    return second if return_raw else lineage_core.History(second)
+            if set(observed) - set(first_fingerprints):
+                raise _DriftError("GitHub comment history omitted ids after adaptive restart")
+            try:
+                second, second_fingerprints = attempt(accepted_size)
+            except GitHubResponseTooLarge:
+                raise CommentHistoryError("GitHub comment history changed during stable reread") from None
+            if ([item["id"] for item in first] != [item["id"] for item in second]
+                    or first_fingerprints != second_fingerprints):
+                raise _DriftError("GitHub comment history changed during stable reread")
+            return second if return_raw else lineage_core.History(second)
+        except _DriftError as exc:
+            if retry_index >= drift_retries:
+                raise CommentHistoryError(str(exc)) from None
+            if drift_retry_delay_seconds > 0:
+                sleep_fn(drift_retry_delay_seconds)
+    raise CommentHistoryError("GitHub comment history changed during stable reread")
 
 
 def lineage_projection(decision):
@@ -1625,6 +1656,9 @@ def fetch_issue_comments(
     *,
     tokens: Sequence[GitHubToken],
     page_cap: int,
+    drift_retries: int = 0,
+    drift_retry_delay_seconds: float = 0.0,
+    sleep: Optional[Callable[[float], None]] = None,
 ) -> list[dict[str, Any]]:
     def fetch(page, size):
         return github_request_with_fallback(
@@ -1634,7 +1668,14 @@ def fetch_issue_comments(
             maximum_bytes=GITHUB_COMMENT_RESPONSE_BYTES,
             include_response_bytes=True,
         )
-    return lineage_history(fetch, max_pages=min(page_cap, 8), return_raw=True)
+    return lineage_history(
+        fetch,
+        max_pages=min(page_cap, 8),
+        return_raw=True,
+        drift_retries=drift_retries,
+        drift_retry_delay_seconds=drift_retry_delay_seconds,
+        sleep=sleep,
+    )
 
 
 def apply_label_decision(
