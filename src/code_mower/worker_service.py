@@ -502,14 +502,14 @@ def _tokens_invoke_worker(tokens: Sequence[str]) -> bool:
         if tok == "-c" and j + 1 < len(tokens) and "code_mower.worker" in tokens[j + 1]: return True  # noqa: E701
     return False
 def _shell_script_uses_env(script: str, *, default_env_real: str, target_env_real: str, home: Path) -> bool:
-    if "mower" not in script: return False  # noqa: E701
-    if any(x in script for x in ("`", "$(", "${", "#")): return True  # noqa: E701
     try:
         lex = shlex.shlex(script, posix=True, punctuation_chars="();<>|&\n")
         lex.commenters, lex.whitespace, lex.whitespace_split = "", " \t\r", True
         tokens = list(lex)
-    except ValueError: return True  # noqa: E701
-    if any(tok in _SHELL_UNSAFE_TOKENS or any(c in tok for c in "(){}<") for tok in tokens): return True  # noqa: E701
+    except ValueError: return any(w in script for w in ("code-mower", "code_mower", "mower"))  # noqa: E701
+    if not any("code-mower" in t or "code_mower" in t for t in tokens):
+        return "mower" in script and "worker" in script and any(x in script for x in ("`", "$(", "${", "$"))
+    if any(x in script for x in ("`", "$(", "${")) or any(tok in _SHELL_UNSAFE_TOKENS or any(c in tok for c in "(){}<") for tok in tokens): return True  # noqa: E701
     subs: list[list[str]] = []
     cur: list[str] = []
     for tok in tokens:
