@@ -1,7 +1,7 @@
 """Lifecycle CLI, LaunchAgent management, smoke probes, and self-update for `code-mower worker`."""
 from __future__ import annotations
 
-import argparse, http.client, json, os, plistlib, re, secrets, shlex, shutil, stat, subprocess, sys, time  # noqa: E401
+import argparse, http.client, io, json, os, plistlib, re, secrets, shlex, shutil, stat, subprocess, sys, time  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -501,14 +501,21 @@ def _tokens_invoke_worker(tokens: Sequence[str]) -> bool:
         if tok == "-m" and j + 1 < len(tokens) and (tokens[j + 1] == "code_mower.worker" or (tokens[j + 1] in {"code_mower", "code_mower.cli"} and j + 2 < len(tokens) and tokens[j + 2] == "worker")): return True  # noqa: E701
         if tok == "-c" and j + 1 < len(tokens) and "code_mower.worker" in tokens[j + 1]: return True  # noqa: E701
     return False
+class _KeepCommentNewline(io.StringIO):
+    def readline(self, size: int | None = -1) -> str:
+        line = super().readline(size)
+        if line.endswith("\n") and (size is None or size < 0): self.seek(self.tell() - 1)  # noqa: E701
+        return line
 def _shell_script_uses_env(script: str, *, default_env_real: str, target_env_real: str, home: Path) -> bool:
     try:
-        lex = shlex.shlex(script, posix=True, punctuation_chars="();<>|&\n")
-        lex.commenters, lex.whitespace, lex.whitespace_split = "", " \t\r", True
+        lex = shlex.shlex(_KeepCommentNewline(script), posix=True, punctuation_chars="();<>|&\n")
+        lex.whitespace, lex.whitespace_split = " \t\r", True
         tokens = list(lex)
     except ValueError: return any(w in script for w in ("code-mower", "code_mower", "mower"))  # noqa: E701
     if not any("code-mower" in t or "code_mower" in t for t in tokens):
         return "mower" in script and "worker" in script and any(x in script for x in ("`", "$(", "${", "$"))
+    if not (any("worker" in t for t in tokens) or "worker" in script):
+        return "eval" in tokens or any(Path(tokens[k]).name == "code-mower" and k + 1 < len(tokens) and any(ch in tokens[k + 1] for ch in "$`") for k in range(len(tokens)))
     if any(x in script for x in ("`", "$(", "${")) or any(tok in _SHELL_UNSAFE_TOKENS or any(c in tok for c in "(){}<") for tok in tokens): return True  # noqa: E701
     subs: list[list[str]] = []
     cur: list[str] = []
@@ -584,7 +591,9 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
     if existing_pl is not None and resolved_url is not None and (not pl_url or pl_url.rstrip("/") != resolved_url):
         raise WorkerServiceError(f"existing LaunchAgent plist ({target_plist}) targets a different or unrecorded control-plane URL; remove it with `code-mower worker service remove --plist-path {shlex.quote(str(target_plist))}` first")
     for pl_dir in dict.fromkeys(d for d in (default_plist.parent, target_plist.parent) if os.path.lexists(d) and not os.path.islink(d) and os.path.isdir(d)):
-        for cand in sorted(pl_dir.iterdir()):
+        try: cands = sorted(pl_dir.iterdir())  # noqa: E701
+        except OSError as exc: raise WorkerServiceError(f"unable to read LaunchAgents directory {pl_dir}: {exc}") from exc  # noqa: E701
+        for cand in cands:
             if cand.suffix != ".plist" or os.path.realpath(cand) in {target_pl_real, default_pl_real}: continue  # noqa: E701
             if cand.is_symlink():
                 _req(not cand.name.startswith(LAUNCHAGENT_LABEL), f"refusing symlinked worker LaunchAgent plist: {cand}")
