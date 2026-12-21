@@ -143,9 +143,10 @@ Before tagging a public release, run these from a clean standalone checkout:
 
 First finalize the README opening release statement and the matching CHANGELOG
 entry, release notes, qualification contract and publication instructions in
-the reviewed final release preparation PR. For v2.2.0 verify ancestry
-from v2.1.0 (#1402, `e7a92096`) through #1419 (`a08c0206`), including all
-12 merges in the [source inventory](v220-qualification.md#source-inventory).
+the reviewed final release preparation PR. For the published v2.2.0 release
+(`4820e59f`, PR `#1418`), ancestry was verified from v2.1.0 (#1402, `e7a92096`)
+through #1419 (`a08c0206`), including all 12 merges in the
+[source inventory](v220-qualification.md#source-inventory).
 Retain #1063/#1109, #1104/#1107 and #1119/#1120 as ancestors.
 Recheck the completed hosted entry evidence before
 building: PR #542 at `bcddaa25c633f2dcf8fa2077d6ecb8004c1d8f88`, GitHub

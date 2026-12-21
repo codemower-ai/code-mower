@@ -3,6 +3,13 @@
 For the full macOS service setup, use
 [Self-Hosted Mac Runner](self-hosted-mac-runner.md).
 
+> **Hosted Cloud Gate note:** Hosted Cloud Gate deployments can replace
+> per-repo self-hosted GitHub Actions audit runners with a single
+> `code-mower worker` daemon (preview with `code-mower worker init`, then apply
+> with `--apply`). See
+> [Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md) and
+> [GitHub App Setup](github-app-setup.md).
+
 Use `./run.sh` first from the macOS account that owns `gh`, Codex, and Claude
 logins. Install the GitHub runner as a service only after the generated local
 audit workflow passes the same smoke checks.

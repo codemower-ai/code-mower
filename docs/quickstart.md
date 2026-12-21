@@ -89,9 +89,11 @@ no default context. See [Optional Graphify Setup](graphify-setup.md) for the
 ramp-up flow.
 
 For a Hosted GitHub App setup without copied control-plane workflows, follow
-[Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md). Preview
-`code-mower init --v2 --preset team` before applying changes. The remaining
-steps cover the workflow-based setup.
+[Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md). As of v2.2.0,
+`code-mower init --preset <solo|team|regulated>` defaults to v2 zero-workflow
+`.code-mower/policy.yml` (preview `code-mower init --preset team` before
+applying changes; `--legacy-v1` multi-workflow scaffolding is deprecated). The
+remaining steps cover the workflow-based setup.
 
 ## 2. Authenticate GitHub
 
@@ -454,6 +456,14 @@ actions, provider scorecards, promotion caveats, cost/tokens, and
 cloud-provided merge/cycle metrics where known. Missing metrics mean unknown,
 not zero, and scorecard recommendations stay advisory until reviewed against
 [Lane Promotion Policy](lane-promotion-policy.md).
+
+For built-in, privacy-safe ROI telemetry across recent pull requests, run:
+
+```bash
+code-mower stats --repo OWNER/REPO
+```
+
+Pass `--json` or `--markdown` for machine-readable or copyable output.
 
 For a browser view of the same local-first metadata, run:
 

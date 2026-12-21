@@ -5,7 +5,7 @@ reports, and the local Board without a hosted account. CodeMower.com is an
 optional destination for longitudinal team reporting and future aggregate
 benchmarks.
 
-## Current v2.0.0 Client Surface
+## Current v2.2.0 Client Surface
 
 The current client can:
 
@@ -22,12 +22,17 @@ The current client can:
 Representative commands:
 
 ```bash
+code-mower stats --repo OWNER/REPO
 code-mower productivity report --repo OWNER/REPO --json
 code-mower cloud export --repo-slug OWNER/REPO --json
 code-mower cloud upload .code-mower/cloud-benchmark-bundle --dry-run --json
 code-mower cloud dogfood --json
 code-mower cloud board-snapshot --repo-slug OWNER/REPO --json
 ```
+
+For built-in, privacy-safe ROI telemetry across recent pull requests without
+building a cloud bundle, run `code-mower stats --repo OWNER/REPO` (add `--json`
+or `--markdown` for structured or paste-ready summaries).
 
 The dry run is the first operation. A network upload requires `--yes`. Report
 text is excluded unless the caller explicitly selects it; a Board snapshot

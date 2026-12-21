@@ -99,7 +99,7 @@ strict reproducible or air-gapped production deployments:
 
    ```bash
    CODE_MOWER_PYTHON_IMAGE=python:3.12.10-slim-bookworm@sha256:<verified-digest> \
-     CODE_MOWER_IMAGE=code-mower-runtime:v1.7.0 \
+     CODE_MOWER_IMAGE=code-mower-runtime:v2.2.0 \
      docker compose -f docker/compose.yaml --profile demonstrator build
    ```
 
@@ -115,14 +115,14 @@ Engine and Docker Compose v2:
 ### 1. Build a pinned image tag
 
 ```bash
-CODE_MOWER_IMAGE=code-mower-runtime:v1.7.0-rc1 \
+CODE_MOWER_IMAGE=code-mower-runtime:v2.2.0-rc1 \
   docker compose -f docker/compose.yaml --profile demonstrator build
 ```
 
 ### 2. Start the Compose service
 
 ```bash
-CODE_MOWER_IMAGE=code-mower-runtime:v1.7.0-rc1 \
+CODE_MOWER_IMAGE=code-mower-runtime:v2.2.0-rc1 \
   docker compose -f docker/compose.yaml --profile demonstrator up -d
 ```
 
@@ -155,16 +155,16 @@ docker compose -f docker/compose.yaml --profile demonstrator exec \
 ### 5. Upgrade to a newer pinned image tag
 
 ```bash
-CODE_MOWER_IMAGE=code-mower-runtime:v1.7.0-rc2 \
+CODE_MOWER_IMAGE=code-mower-runtime:v2.2.0-rc2 \
   docker compose -f docker/compose.yaml --profile demonstrator build
-CODE_MOWER_IMAGE=code-mower-runtime:v1.7.0-rc2 \
+CODE_MOWER_IMAGE=code-mower-runtime:v2.2.0-rc2 \
   docker compose -f docker/compose.yaml --profile demonstrator up -d --no-build
 ```
 
 ### 6. Roll back to the previous image tag
 
 ```bash
-CODE_MOWER_IMAGE=code-mower-runtime:v1.7.0-rc1 \
+CODE_MOWER_IMAGE=code-mower-runtime:v2.2.0-rc1 \
   docker compose -f docker/compose.yaml --profile demonstrator up -d --no-build
 ```
 
