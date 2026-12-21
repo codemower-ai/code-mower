@@ -408,7 +408,7 @@ class GateStateStore:
             oldest = conn.execute("SELECT MIN(created_at) FROM audit_jobs WHERE status='queued'").fetchone()
             expired = conn.execute("SELECT COUNT(*) FROM audit_jobs WHERE status='leased' AND lease_expires_at<=?", (ts,)).fetchone()
         return {"schema_version": SCHEMA_VERSION, "counts": counts, "total": sum(counts.values()), "expired_leases": int(expired[0]) if expired is not None else 0, "oldest_queued_age_seconds": None if oldest is None or oldest[0] is None else round(max(0.0, ts - float(oldest[0])), 3)}
-    def upsert_repo_policy(self, repo: str, policy_projection: Mapping[str, Any], *, updated_by: str = "policy-sync", now: float | None = None) -> dict[str, Any]:
+    def upsert_repo_policy(self, repo: str, policy_projection: Mapping[str, Any], *, updated_by: str = "policy-sync", now: float | None = None, preserve_pinned: bool = False) -> dict[str, Any]:
         slug, actor = _normalize_repo(repo), _req_str("updated_by", updated_by)
         _req(isinstance(policy_projection, Mapping) and parse_repo_policy_projection(policy_projection).policy_error is None, "invalid repo policy projection")
         try:
@@ -416,9 +416,12 @@ class GateStateStore:
         except (TypeError, ValueError) as exc:
             raise GateStateStoreValidationError(f"policy_projection is not JSON-serializable: {exc}") from None
         _req(len(encoded.encode("utf-8")) <= MAX_POLICY_BYTES, f"policy_projection exceeds {MAX_POLICY_BYTES} bytes")
+        sql = "INSERT INTO repo_policies (repo, policy_json, updated_at, updated_by) VALUES (?, ?, ?, ?) ON CONFLICT(repo) DO UPDATE SET policy_json=excluded.policy_json, updated_at=excluded.updated_at, updated_by=excluded.updated_by" + (" WHERE repo_policies.updated_by='github_api_auto_read' OR repo_policies.updated_by LIKE 'github_api_auto_read:%'" if preserve_pinned else "")
         with self._lock, self._write_tx() as conn:
             ts = self._now_ts(now)
-            conn.execute("INSERT INTO repo_policies (repo, policy_json, updated_at, updated_by) VALUES (?, ?, ?, ?) ON CONFLICT(repo) DO UPDATE SET policy_json=excluded.policy_json, updated_at=excluded.updated_at, updated_by=excluded.updated_by", (slug, encoded, ts, actor))
+            cur = conn.execute(sql, (slug, encoded, ts, actor))
+            if preserve_pinned and cur.rowcount == 0 and (row := conn.execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies WHERE repo=?", (slug,)).fetchone()) is not None:
+                return self._decode_policy(row)
         return {"repo": slug, "policy": json.loads(encoded), "updated_at": ts, "updated_by": actor}
     @staticmethod
     def _decode_policy(row: sqlite3.Row) -> dict[str, Any]:

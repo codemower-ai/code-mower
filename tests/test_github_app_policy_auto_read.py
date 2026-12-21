@@ -28,20 +28,16 @@ class _AutoReadServer(FakeGitHubServer):
         self.token_requests: list[dict[str, Any]] = []
         self.force_grant_contents: str | None = None
         self.on_content_fetch: Any = None
-
     def auth_transport(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
         req = json.loads(body.decode("utf-8")) if body else {}
         self.token_requests.append(req)
-        perms = dict(self.profile.required_permissions)
-        if self.allow_actions_read: perms["actions"] = "read"  # noqa: E701
+        perms = dict(self.profile.required_permissions) | ({"actions": "read"} if self.allow_actions_read else {})
         if self.force_grant_contents: perms["contents"] = self.force_grant_contents  # noqa: E701
         elif (req.get("permissions") or {}).get("contents") == "read": perms["contents"] = "read"  # noqa: E701
         return _token_response(expires_at=datetime.fromtimestamp(self.clock() + 3600, tz=timezone.utc), permissions=perms)
-
     def set_policy_file(self, repo: str, rel_path: str, ref: str, text: str, *, sha: str = BLOB_1, file_type: str = "file", status: int = 200, size: int | None = None) -> None:
         raw = text.encode("utf-8")
         self.files_by_key[(repo.lower(), rel_path, ref)] = (status, {"type": file_type, "path": rel_path, "encoding": "base64", "sha": sha, "size": len(raw) if size is None else size, "content": base64.b64encode(raw).decode("ascii")})
-
     def api_transport(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
         base, _, query = url.split("https://api.github.com", 1)[1].partition("?")
         parts = base.strip("/").split("/")
@@ -49,12 +45,10 @@ class _AutoReadServer(FakeGitHubServer):
         if method == "GET" and len(tail) >= 2 and tail[0] == "contents":
             rel_path, ref = "/".join(tail[1:]), parse_qs(query).get("ref", [""])[0]
             self.content_calls.append((rel_path, ref))
-            if callable(self.on_content_fetch):
-                self.on_content_fetch(rel_path, ref)
+            if callable(self.on_content_fetch): self.on_content_fetch(rel_path, ref)  # noqa: E701
             entry = self.files_by_key.get((slug, rel_path, ref))
             return _json_response(404, {"message": "Not Found"}) if entry is None else _json_response(entry[0], entry[1])
         return super().api_transport(method, url, headers, body, timeout)
-
 
 def _push_headers(body: bytes, delivery_id: str) -> dict[str, str]:
     return {"X-GitHub-Event": "push", "X-GitHub-Delivery": delivery_id, "X-Hub-Signature-256": compute_webhook_signature(body, WEBHOOK_HMAC_FIXTURE)}
@@ -101,7 +95,7 @@ class PolicyAutoReadTests(unittest.TestCase):
         with self.assertRaises(GitHubAPIError) as err_ctx: cli.get_default_branch_policy_text(REPO, "main", repo_private=True)  # noqa: E701
         self.assertEqual((err_ctx.exception.status, cli.token_provider.is_halted), (403, False))
 
-    def test_sqlite_cache_ttl_corrupt_eviction_long_branch_and_race_guards(self) -> None:
+    def test_sqlite_cache_ttl_corrupt_eviction_privacy_and_race_guards(self) -> None:
         server = _AutoReadServer()
         server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1)
         cli, ckpt = _make_client(server, allow_private=True, default_branches={REPO: "main"}), ReconciliationCheckpoint()
@@ -112,12 +106,18 @@ class PolicyAutoReadTests(unittest.TestCase):
             pol1 = rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
             assert pol1 is not None and pol1.policy_error is None
             self.assertEqual((pol1.p2_round_limit, "security/" in pol1.protected_paths, len(server.content_calls), store.get_repo_policy(REPO)["updated_by"]), (4, True, 1, main_actor))
-            # Auto-read disabled ignores persisted auto-read rows and never overwrites pinned policies.
+            # Auto-read disabled ignores persisted auto-read rows; private-unauthorized client rejects cached auto-read (memory + SQLite) but allows pinned.
             rec_off = Reconciler(_make_client(server, allow_cfg=False, allow_auto=False, allow_private=False), clock=server.clock, state_store=store)
             self.assertIsNone(rec_off._resolve_repo_policy(REPO, default_branch="main"))
+            cli_pub = _make_client(server, allow_auto=True, allow_private=False, default_branches={REPO: "main"})
+            cli_pub._record_repo_meta(REPO, {"default_branch": "main", "private": False})
+            rec_pub = Reconciler(cli_pub, clock=server.clock, state_store=store)
+            self.assertEqual(rec_pub._resolve_repo_policy(REPO, default_branch="main", repo_private=False).p2_round_limit, 4)
+            cli_pub._record_repo_meta(REPO, {"default_branch": "main", "private": True})
+            self.assertEqual((rec_pub._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error, rec_pub.get_repo_policy(REPO), Reconciler(cli_pub, clock=server.clock, state_store=store)._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error), ("repo_policy_private_config_required", None, "repo_policy_private_config_required"))
             pinned_v1 = policy_parity.parse_repo_policy_text(POLICY_V1)
-            rec_pinned = Reconciler(cli, clock=server.clock, state_store=store, repo_policies={REPO: pinned_v1})
-            rec_pinned.set_repo_policy(REPO, pol1); self.assertEqual(rec_pinned.get_repo_policy(REPO), pinned_v1)  # noqa: E702
+            rec_pinned = Reconciler(cli_pub, clock=server.clock, state_store=store, repo_policies={REPO: pinned_v1})
+            rec_pinned.set_repo_policy(REPO, pol1); self.assertEqual((rec_pinned.get_repo_policy(REPO), rec_pinned._resolve_repo_policy(REPO, default_branch="main", repo_private=True)), (pinned_v1, pinned_v1))  # noqa: E702
             rec2 = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, policy_auto_read_ttl_seconds=60.0); rec2.attach_state_store(store)  # noqa: E702
             self.assertEqual((rec2._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, len(server.content_calls)), (4, 1))
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_B, sha=BLOB_2); server.clock.sleep(60.0)  # noqa: E702
@@ -131,69 +131,54 @@ class PolicyAutoReadTests(unittest.TestCase):
             self.assertEqual(Reconciler(cli, clock=server.clock, state_store=store)._resolve_repo_policy(REPO, default_branch=br_b, repo_private=True).p2_round_limit, 2)
             store._conn_or_raise().execute("UPDATE repo_policies SET policy_json='{\"bad\":true}' WHERE repo=?", (REPO,))
             self.assertEqual(Reconciler(cli, clock=server.clock, state_store=store)._resolve_repo_policy(REPO, default_branch=br_b, repo_private=True).p2_round_limit, 2)
-            # Invalidation clears memory, DB, ETags, freshness; mid-flight race retries or fails closed.
-            cli._record_repo_meta(REPO, {"default_branch": "main", "private": True})
-            cli.set_cached_etag(etag_key := f"/repos/{REPO}/pulls?state=open", 'W/"e1"')
+            # Invalidation, mid-flight races (push invalidation + concurrent /policy-sync preservation), and SQLite error fail-closed.
+            cli._record_repo_meta(REPO, {"default_branch": "main", "private": True}); cli.set_cached_etag(etag_key := f"/repos/{REPO}/pulls?state=open", 'W/"e1"')  # noqa: E702
             ckpt.etags[etag_key], rec._pr_poll_freshness[f"{REPO}#1"] = 'W/"e1"', (SHA_A, "2026-12-21T00:00:00Z", "published", 10.0)
             rec.invalidate_repo_policy(REPO)
             self.assertEqual((store.get_repo_policy(REPO), cli.get_cached_etag(etag_key), etag_key in ckpt.etags, rec._pr_poll_freshness[f"{REPO}#1"][2]), (None, None, False, "error"))
             calls = [0]
             def _race(_rel: str, _ref: str) -> None:
                 calls[0] += 1
-                if calls[0] == 1:
-                    server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1); rec.invalidate_repo_policy(REPO)  # noqa: E702
+                if calls[0] == 1: server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1); rec.invalidate_repo_policy(REPO)  # noqa: E701,E702
             server.on_content_fetch = _race
             self.assertEqual((rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, calls[0]), (4, 2))
             server.on_content_fetch = lambda _rel, _ref: rec.invalidate_repo_policy(REPO); rec.invalidate_repo_policy(REPO)  # noqa: E702
             self.assertEqual(rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error, "repo_policy_invalidated")
-            server.on_content_fetch = None
-            # Failed SQLite lookup/delete during invalidation evicts memory & never restores stale DB policy.
+            proj_v1 = policy_parity.export_repo_policy_projection(POLICY_V1)
+            server.on_content_fetch = lambda _rel, _ref: store.upsert_repo_policy(REPO, proj_v1, updated_by="policy-sync"); rec.invalidate_repo_policy(REPO)  # noqa: E702
+            self.assertEqual((rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, store.get_repo_policy(REPO)["updated_by"]), (5, "policy-sync"))
+            server.on_content_fetch = None; rec.invalidate_repo_policy(REPO)  # noqa: E702
             self.assertEqual(rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, 4)
             with mock.patch.object(store, "get_repo_policy_actor", side_effect=GateStateStoreError("busy")):
-                self.assertRaises(GateStateStoreError, rec.invalidate_repo_policy, REPO, auto_read_only=True)
-                self.assertNotIn(REPO, rec._repo_policies)
+                self.assertRaises(GateStateStoreError, rec.invalidate_repo_policy, REPO, auto_read_only=True); self.assertNotIn(REPO, rec._repo_policies)  # noqa: E702
             with mock.patch.object(store, "delete_repo_policy", side_effect=GateStateStoreError("busy")):
-                self.assertIsNone(rec.get_repo_policy(REPO))
-                self.assertEqual(rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error, "repo_policy_invalid")
+                self.assertEqual((rec.get_repo_policy(REPO), rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error), (None, "repo_policy_invalid"))
 
     def test_push_webhook_invalidation_and_cli_wiring(self) -> None:
         server = _AutoReadServer()
         server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1)
-        cli = _make_client(server, allow_private=True, default_branches={REPO: "main"})
-        base_repo = {"id": 101, "full_name": REPO, "default_branch": "main"}
+        cli, base_repo = _make_client(server, allow_private=True, default_branches={REPO: "main"}), {"id": 101, "full_name": REPO, "default_branch": "main"}
         with GateStateStore(":memory:", clock=server.clock) as store:
             rec = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store)
             send = lambda d, p: rec.handle_webhook(_push_headers(b := json.dumps(p).encode(), d), b)  # noqa: E731
-            def _pl(commits: Any, *, ref: str = "refs/heads/main", repo: dict[str, Any] = base_repo, **kw: Any) -> dict[str, Any]:
-                return {"ref": ref, "repository": repo, "commits": commits, **kw}
-            clean = [{"added": [], "modified": ["src/app.py"], "removed": []}]
-            pol_add = [{"added": [".code-mower/policy.yml"], "modified": [], "removed": []}]
-            proj = policy_parity.export_repo_policy_projection(POLICY_V1)
-            store.upsert_repo_policy(REPO, proj, updated_by="policy-sync")
-            rec.set_repo_policy(REPO, policy_parity.parse_repo_policy_projection(proj))
-            self.assertEqual(send("d-pin", _pl(pol_add)).status, "ignored_non_policy_push")
-            self.assertIsNotNone(store.get_repo_policy(REPO)); rec.invalidate_repo_policy(REPO)  # noqa: E702
-            rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
-            self.assertEqual((send("d-1", _pl(pol_add, ref="refs/heads/feat/x")).status, send("d-2", _pl(clean)).status, send("d-3", _pl(pol_add, repo={"id": 202, "full_name": "other/repo", "default_branch": "main"})).status), ("ignored_non_policy_push", "ignored_non_policy_push", "repository_not_allowed"))
-            payloads = [
-                ("d-4", _pl(pol_add)), ("d-5", _pl([{"added": [], "modified": [], "removed": ["code-mower.yml"]}])),
-                ("d-6", _pl([{"modified": ["src/app.py"]}])), ("d-7", _pl(clean, forced=True)),
-                ("d-8", _pl([])), ("d-9", _pl(clean * 20)), ("d-10", _pl(clean, truncated=True)),
-            ]
+            pl = lambda c, r="refs/heads/main", rp=base_repo, **kw: {"ref": r, "repository": rp, "commits": c, **kw}  # noqa: E731
+            clean, pol_add = [{"added": [], "modified": ["src/app.py"], "removed": []}], [{"added": [".code-mower/policy.yml"], "modified": [], "removed": []}]
+            proj = policy_parity.export_repo_policy_projection(POLICY_V1); store.upsert_repo_policy(REPO, proj, updated_by="policy-sync"); rec.set_repo_policy(REPO, policy_parity.parse_repo_policy_projection(proj))  # noqa: E702
+            self.assertEqual((send("d-pin", pl(pol_add)).status, store.get_repo_policy(REPO) is not None), ("ignored_non_policy_push", True))
+            rec.invalidate_repo_policy(REPO); rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True)  # noqa: E702
+            self.assertEqual((send("d-1", pl(pol_add, "refs/heads/feat/x")).status, send("d-2", pl(clean)).status, send("d-3", pl(pol_add, rp={"id": 202, "full_name": "other/repo", "default_branch": "main"})).status), ("ignored_non_policy_push", "ignored_non_policy_push", "repository_not_allowed"))
+            payloads = [("d-4", pl(pol_add)), ("d-5", pl([{"added": [], "modified": [], "removed": ["code-mower.yml"]}])), ("d-6", pl([{"modified": ["src/app.py"]}])), ("d-7", pl(clean, forced=True)), ("d-8", pl([])), ("d-9", pl(clean * 20)), ("d-10", pl(clean, truncated=True))]
             for delivery_id, payload in payloads:
                 rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
                 self.assertEqual((send(delivery_id, payload).status, store.get_repo_policy(REPO)), ("policy_invalidated", None), delivery_id)
-            self.assertEqual(send("d-4", payloads[0][1]).status, "duplicate_delivery")
             parsed = parse_webhook_event(_push_headers(b := json.dumps(payloads[0][1]).encode(), "d-parse"), b, secret=WEBHOOK_HMAC_FIXTURE)
-            self.assertEqual((parsed.push_ref, parsed.default_branch, parsed.push_touches_policy), ("refs/heads/main", "main", True))
+            self.assertEqual((send("d-4", payloads[0][1]).status, parsed.push_ref, parsed.default_branch, parsed.push_touches_policy), ("duplicate_delivery", "refs/heads/main", "main", True))
             store.close(); raw_fail = json.dumps(payloads[0][1]).encode("utf-8")  # noqa: E702
             with mock.patch.object(github_app_cli.ThreadingHTTPServer, "server_bind"), mock.patch.object(github_app_cli.ThreadingHTTPServer, "server_activate"), github_app_cli.create_webhook_http_server(rec, port=0) as http_srv:
                 c_sock, s_sock = socket.socketpair()
                 with c_sock, s_sock, closing(HTTPConnection("localhost")) as conn:
-                    c_sock.settimeout(3); conn.sock = c_sock  # noqa: E702
-                    conn.request("POST", "/webhook", raw_fail, _push_headers(raw_fail, "d-retryable"))
-                    http_srv.finish_request(s_sock, ("127.0.0.1", 0))
-                    resp = conn.getresponse()
+                    c_sock.settimeout(3); conn.sock = c_sock; conn.request("POST", "/webhook", raw_fail, _push_headers(raw_fail, "d-retryable"))  # noqa: E702
+                    http_srv.finish_request(s_sock, ("127.0.0.1", 0)); resp = conn.getresponse()  # noqa: E702
                     self.assertEqual((resp.status, json.loads(resp.read())["error"]), (503, "state_store_unavailable"))
             self.assertFalse(rec.deduplicator.check_and_record("d-retryable"))
         base_env = {github_app_cli.ENV_APP_ID: "123", github_app_cli.ENV_INSTALLATION_ID: "456", github_app_cli.ENV_APP_SLUG: "test-app", github_app_cli.ENV_PRIVATE_KEY: "dummy-pem", github_app_cli.ENV_REPO_ALLOWLIST: REPO, github_app_cli.ENV_PROFILE: "active_pr_ops"}
@@ -206,6 +191,4 @@ class PolicyAutoReadTests(unittest.TestCase):
             rec_act = github_app_cli._build_reconciler_from_args(args, env=base_env | {github_app_cli.ENV_PROFILE: "active"}, webhook_secret="s")
             self.assertEqual((rec_act.client.allow_policy_auto_read, rec_act.client.allow_private_policy_read, rec_act.client.token_provider.config.allow_contents_read), (True, False, False))
 
-
-if __name__ == "__main__":
-    unittest.main()
+if __name__ == "__main__": unittest.main()  # noqa: E701

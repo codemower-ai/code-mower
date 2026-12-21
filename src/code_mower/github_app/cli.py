@@ -2108,7 +2108,8 @@ def main(
                 state_store=state_store,
             )
             if state_store is not None:
-                state_store.purge_corrupt_auto_read_policies()
+                try: state_store.purge_corrupt_auto_read_policies()  # noqa: E701
+                except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
                 if active_reconciler.state_store is None:
                     active_reconciler.attach_state_store(state_store)
             trusted_verdict_lanes = _parse_csv_or_repeated(None, source[ENV_AUDIT_VERDICT_TRUSTED_LANES]) if ENV_AUDIT_VERDICT_TRUSTED_LANES in source else None
