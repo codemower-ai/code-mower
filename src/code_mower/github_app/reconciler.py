@@ -2729,7 +2729,7 @@ class Reconciler:
                 pr_number=event.pr_number,
             )
 
-        if event.installation_id is not None:
+        if event.installation_id is not None and not self._client.token_provider.is_halted_for(repo=event.repo_full_name):
             mapped_iid = self._client.token_provider.mapped_installation_id(event.repo_full_name)
             try:
                 if mapped_iid is None: self._client.token_provider.register_repo_installation(event.repo_full_name, event.installation_id)  # noqa: E701

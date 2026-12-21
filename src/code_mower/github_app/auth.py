@@ -709,11 +709,9 @@ class InstallationTokenProvider:
         finally: self._lock.acquire()  # noqa: E701
     def _diag_locked(self, *, repo: str | None = None, installation_id: int | None = None) -> OwnerActionDiagnostic | None:
         if self._global_owner_action is not None: return self._global_owner_action  # noqa: E701
+        if repo is not None and (slug := normalize_repo_slug(repo)) in self._repo_discovery_errors: return self._repo_discovery_errors[slug]  # noqa: E701
         if installation_id is not None: return s.owner_action if (s := self._slots.get(installation_id)) is not None and s.halted else None  # noqa: E701
-        if repo is not None:
-            slug = normalize_repo_slug(repo)
-            if slug in self._repo_discovery_errors: return self._repo_discovery_errors[slug]  # noqa: E701
-            return s.owner_action if (iid := self._repo_installations.get(slug, self._default_iid())) is not None and (s := self._slots.get(iid)) is not None and s.halted else None
+        if repo is not None: return s.owner_action if (iid := self._repo_installations.get(normalize_repo_slug(repo), self._default_iid())) is not None and (s := self._slots.get(iid)) is not None and s.halted else None  # noqa: E701
         return next((self._slots[i].owner_action for i in sorted(self._slots) if self._slots[i].halted and self._slots[i].owner_action), None) or next((self._repo_discovery_errors[s] for s in sorted(self._repo_discovery_errors)), None)
     def _is_all_halted_locked(self) -> bool: return self._global_owner_action is not None or all(r in self._repo_discovery_errors or ((i := self._repo_installations.get(r, self._default_iid())) is not None and (s := self._slots.get(i)) is not None and s.halted) for r in self._config.repository_allowlist.repositories)  # noqa: E701
     def installation_ids(self) -> tuple[int, ...]:
@@ -730,7 +728,7 @@ class InstallationTokenProvider:
         if (pinned := self._pinned_iids()) is not None and installation_id not in pinned: raise GitHubAppAuthError(f"installation_id {installation_id} is not in configured installations")  # noqa: E701
         with self._lock:
             prev, self._repo_installations[slug] = self._repo_installations.get(slug), installation_id
-            self._slot_locked(installation_id); self._repo_discovery_errors.pop(slug, None)  # noqa: E702
+            self._slot_locked(installation_id)
             if prev is not None and prev != installation_id and prev in self._slots: self._slots[prev].cached = None  # noqa: E701
     def invalidate_repo_installation(self, repo: str) -> None:
         slug = normalize_repo_slug(repo)
@@ -740,7 +738,7 @@ class InstallationTokenProvider:
     def health_snapshot(self) -> dict[str, Any]:
         with self._lock:
             g, is_multi = self._global_owner_action, self._config.installation_id is None or len(self._slots) > 1 or bool(self._config.installation_ids or self._config.repo_installations)
-            return {"mode": "multi" if is_multi else "single", "halted": self._is_all_halted_locked(), "global_halted": g is not None, "installation_count": len(self._slots), "halted_count": len(self._slots) if g is not None else sum(1 for s in self._slots.values() if s.halted), "mapped_repo_count": len(self._repo_installations), "installations": {str(i): {"installation_id": i, "halted": g is not None or s.halted, "has_cached_token": s.cached is not None, "mapped_repo_count": sum(1 for v in self._repo_installations.values() if v == i), "owner_action": (s.owner_action or g).to_dict() if (s.owner_action or g) else None} for i, s in sorted(self._slots.items())}}
+            return {"mode": "multi" if is_multi else "single", "halted": self._is_all_halted_locked(), "global_halted": g is not None, "installation_count": len(self._slots), "halted_count": len(self._slots) if g is not None else sum(1 for s in self._slots.values() if s.halted), "mapped_repo_count": len(self._repo_installations), "installations": {str(i): {"installation_id": i, "halted": g is not None or s.halted, "has_cached_token": s.cached is not None, "mapped_repo_count": sum(1 for v in self._repo_installations.values() if v == i), "owner_action_reason": (d.reason if (d := s.owner_action or g) else None), "owner_action_http_status": (d.http_status if d else None)} for i, s in sorted(self._slots.items())}}
     def assert_not_halted(self, *, repo: str | None = None, installation_id: int | None = None) -> None:
         with self._lock:
             if (diag := self._diag_locked(repo=repo, installation_id=installation_id) if (repo is not None or installation_id is not None) else (self._diag_locked() if self._is_all_halted_locked() else None)) is not None: raise MutationsHaltedError(diag)  # noqa: E701
@@ -917,7 +915,7 @@ class InstallationTokenProvider:
             inst_id = installation_id if installation_id is not None else ((self._repo_installations.get(slug) or self._default_iid() or self._discover_installation_id_locked(slug)) if slug is not None else self._default_iid())
             if inst_id is None: raise GitHubAppAuthError("repo or installation_id is required in multi-installation mode")  # noqa: E701
             if (pinned := self._pinned_iids()) is not None and inst_id not in pinned: raise GitHubAppAuthError(f"installation_id {inst_id} is not in configured installations")  # noqa: E701
-            if installation_id is not None and (inst_id not in ((pinned or set()) | ({self._default_iid()} - {None}) | set(self._repo_installations.values())) or (slug is not None and self._repo_installations.get(slug, self._default_iid()) != inst_id and (pinned is None or slug in self._repo_installations))): raise GitHubAppAuthError(f"unknown installation_id {inst_id}")  # noqa: E701
+            if installation_id is not None and (inst_id not in ((pinned or set()) | ({self._default_iid()} - {None}) | set(self._repo_installations.values())) or (slug is not None and self._repo_installations.get(slug, self._default_iid()) != inst_id)): raise GitHubAppAuthError(f"unknown installation_id {inst_id}")  # noqa: E701
             scoped_repo_names, slot = self._scoped_repo_names_locked(inst_id, slug), self._check_active_for_token_locked(inst_id, slug)
             prior_cached = slot.cached
             if not force_refresh and prior_cached is not None and not prior_cached.is_expiring(now=datetime.fromtimestamp(self._clock(), tz=timezone.utc), refresh_skew_seconds=self._config.refresh_skew_seconds): return prior_cached  # noqa: E701
