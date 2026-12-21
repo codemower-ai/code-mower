@@ -49,15 +49,22 @@ DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS = 60.0
 MAX_PRIVATE_KEY_BYTES = 32_768
 MAX_AUTH_RESPONSE_BYTES = 1_048_576
 DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS = 5.0
-# Ephemeral single-repo worker clone tokens request strictly read-only contents + pull_requests.
-# Control-plane get_token() requests only profile.token_request_permissions() (no contents), so
-# GitHub downscopes control-plane tokens independently; installations without contents:read fail
-# soft with HTTP 422 here without halting control-plane operations.
+# Ephemeral single-repo tokens (worker clone and auto-merge) are minted uncached per repo.
+# Control-plane get_token() NEVER requests contents: write (and omits contents unless explicitly
+# opted into allow_contents_read on active_pr_ops); installations lacking single-repo permissions
+# fail soft here without halting control-plane operations.
 _WORKER_CLONE_REQUEST_PERMISSIONS: Mapping[str, str] = MappingProxyType(
     {"contents": "read", "pull_requests": "read"}
 )
-_WORKER_CLONE_ALLOWED_PERMISSIONS = frozenset({"contents", "pull_requests", "metadata"})
-_WORKER_CLONE_REQUIRED_PERMISSIONS = frozenset({"contents", "pull_requests"})
+_WORKER_CLONE_ALLOWED_PERMISSIONS: Mapping[str, str] = MappingProxyType(
+    {"contents": "read", "pull_requests": "read", "metadata": "read"}
+)
+_AUTO_MERGE_REQUEST_PERMISSIONS: Mapping[str, str] = MappingProxyType(
+    {"contents": "write", "pull_requests": "write", "metadata": "read"}
+)
+_AUTO_MERGE_REQUIRED_PERMISSIONS: Mapping[str, str] = MappingProxyType(
+    {"contents": "write", "pull_requests": "write"}
+)
 
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _APP_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -653,6 +660,7 @@ class GitHubAppConfig:
     repo_installations: Mapping[str, int] = field(default_factory=dict)
     allow_worker_clone_tokens: bool = False
     allow_contents_read: bool = False
+    allow_auto_merge: bool = False
 
     def __post_init__(self) -> None:
         cleaned_app_id = str(self.app_id or "").strip()
@@ -682,6 +690,10 @@ class GitHubAppConfig:
             raise GitHubAppAuthError("allow_contents_read must be a boolean")
         if self.allow_contents_read and self.profile.name != "active_pr_ops":
             raise GitHubAppAuthError("allow_contents_read requires profile 'active_pr_ops'")
+        if type(self.allow_auto_merge) is not bool:
+            raise GitHubAppAuthError("allow_auto_merge must be a boolean")
+        if self.allow_auto_merge and self.profile.name != "active_pr_ops":
+            raise GitHubAppAuthError("allow_auto_merge requires profile 'active_pr_ops'")
         object.__setattr__(self, "api_base_url", _validate_api_base_url(self.api_base_url))
         cleaned_slug: str | None = None
         if self.app_slug is not None:
@@ -1279,13 +1291,21 @@ class InstallationTokenProvider:
             if (rem := active_until - now_mono) > 0: raise GitHubAppRateLimitError(f"worker clone token exchange deferred by active rate-limit cooldown ({rem:.1f}s remaining)", http_status=429, retry_after_seconds=rem, installation_id=inst_id)  # noqa: E701
             if slot.rate_limit_until is not None and slot.rate_limit_until <= now_mono: slot.rate_limit_until = None  # noqa: E701
             if slot.clone_rate_limit_until is not None and slot.clone_rate_limit_until <= now_mono: slot.clone_rate_limit_until = None  # noqa: E701
-    def mint_worker_clone_token(self, repo: str, *, timeout_seconds: float | None = None) -> InstallationToken:
-        """Mint an uncached, single-repo read-only token (``contents:read``, ``pull_requests:read``) under a shared deadline without halting control-plane ops."""
-        if not self._config.allow_worker_clone_tokens: raise GitHubAppAuthError("worker clone tokens are not enabled")  # noqa: E701
+    def _mint_single_repo_token(
+        self,
+        repo: str,
+        *,
+        label: str,
+        request_permissions: Mapping[str, str],
+        allowed_permissions: Mapping[str, str],
+        required_permissions: Mapping[str, str],
+        timeout_seconds: float | None = None,
+    ) -> InstallationToken:
+        """Mint an uncached, single-repository downscoped token under a shared deadline without halting control-plane ops."""
         slug = self._config.repository_allowlist.assert_allowed(repo)
-        if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(float(timeout_seconds))): raise GitHubAppAuthError("worker clone token timeout must be a finite positive number")  # noqa: E701
+        if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(float(timeout_seconds))): raise GitHubAppAuthError(f"{label} token timeout must be a finite positive number")  # noqa: E701
         budget = min(self._timeout_seconds, DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds))
-        if budget <= 0: raise GitHubAppAuthError("worker clone token timeout must be positive")  # noqa: E701
+        if budget <= 0: raise GitHubAppAuthError(f"{label} token timeout must be positive")  # noqa: E701
         deadline = self._monotonic() + budget
         with self._lock_before(deadline):
             if self._global_owner_action is not None: raise MutationsHaltedError(self._global_owner_action)  # noqa: E701
@@ -1325,7 +1345,7 @@ class InstallationTokenProvider:
             assert inst_id is not None
             had_map = had_map or (self._repo_installations.get(slug) == inst_id) or (inst_id != self._default_iid())
             self._check_clone_slot_ready_locked(inst_id, slug, require_mapped=had_map)
-        request_body = json.dumps({"permissions": dict(_WORKER_CLONE_REQUEST_PERMISSIONS), "repositories": [slug.split("/", 1)[1]]}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        request_body = json.dumps({"permissions": dict(request_permissions), "repositories": [slug.split("/", 1)[1]]}, sort_keys=True, separators=(",", ":")).encode("utf-8")
         response = self._transport("POST", f"{self._config.api_base_url}/app/installations/{inst_id}/access_tokens", {**base_headers, "Content-Type": "application/json"}, request_body, self._remaining_budget(deadline))
         if _is_auth_rate_limit_response(response.status, response.headers, response.body):
             retry_after = _parse_auth_retry_after_seconds(response.headers, now=self._clock()) or DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS
@@ -1335,24 +1355,34 @@ class InstallationTokenProvider:
                     slot = self._slot_locked(inst_id)
                     slot.clone_rate_limit_until = max(slot.clone_rate_limit_until or 0.0, self._monotonic() + retry_after)
                 finally: self._lock.release()  # noqa: E701
-            raise GitHubAppRateLimitError(f"worker clone token exchange rate-limited with HTTP {response.status}", http_status=response.status, retry_after_seconds=retry_after, installation_id=inst_id)
+            raise GitHubAppRateLimitError(f"{label} token exchange rate-limited with HTTP {response.status}", http_status=response.status, retry_after_seconds=retry_after, installation_id=inst_id)
         self._remaining_budget(deadline)
         with self._lock_before(deadline): self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)  # noqa: E701
-        if response.status not in {200, 201}: raise GitHubAppAuthError(f"worker clone token exchange failed with HTTP {response.status}")  # noqa: E701
+        if response.status not in {200, 201}: raise GitHubAppAuthError(f"{label} token exchange failed with HTTP {response.status}")  # noqa: E701
         try: payload = json.loads(response.body.decode("utf-8"))  # noqa: E701
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc: raise GitHubAppAuthError("worker clone token response was not valid JSON") from exc  # noqa: E701
-        if not isinstance(payload, dict): raise GitHubAppAuthError("worker clone token response must be a JSON object")  # noqa: E701
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc: raise GitHubAppAuthError(f"{label} token response was not valid JSON") from exc  # noqa: E701
+        if not isinstance(payload, dict): raise GitHubAppAuthError(f"{label} token response must be a JSON object")  # noqa: E701
         raw_token = payload.get("token")
         token_value = raw_token.strip() if isinstance(raw_token, str) else ""
-        if not token_value or any(ord(c) <= 32 or ord(c) >= 127 for c in token_value): raise GitHubAppAuthError("worker clone token response missing valid token value")  # noqa: E701
+        if not token_value or any(ord(c) <= 32 or ord(c) >= 127 for c in token_value): raise GitHubAppAuthError(f"{label} token response missing valid token value")  # noqa: E701
         expires_at = _parse_github_timestamp(str(payload.get("expires_at") or ""))
-        if expires_at <= datetime.fromtimestamp(self._clock(), tz=timezone.utc): raise GitHubAppAuthError("received already-expired worker clone token")  # noqa: E701
+        if expires_at <= datetime.fromtimestamp(self._clock(), tz=timezone.utc): raise GitHubAppAuthError(f"received already-expired {label} token")  # noqa: E701
         raw_perms = payload.get("permissions")
-        if not isinstance(raw_perms, Mapping) or not raw_perms or any(not isinstance(k, str) or not isinstance(v, str) for k, v in raw_perms.items()): raise GitHubAppAuthError("worker clone token permissions are missing or invalid")  # noqa: E701
+        if not isinstance(raw_perms, Mapping) or not raw_perms or any(not isinstance(k, str) or not isinstance(v, str) for k, v in raw_perms.items()): raise GitHubAppAuthError(f"{label} token permissions are missing or invalid")  # noqa: E701
         granted = {k.strip().lower(): v.strip().lower() for k, v in raw_perms.items()}
-        if not set(granted).issubset(_WORKER_CLONE_ALLOWED_PERMISSIONS) or not _WORKER_CLONE_REQUIRED_PERMISSIONS.issubset(granted) or not all(v == "read" for v in granted.values()): raise GitHubAppAuthError("worker clone token granted unexpected or non-read-only permissions")  # noqa: E701
+        if any(allowed_permissions.get(k) != v for k, v in granted.items()) or any(granted.get(k) != v for k, v in required_permissions.items()): raise GitHubAppAuthError(f"{label} token granted unexpected or insufficient permissions")  # noqa: E701
         raw_sel, raw_repos = payload.get("repository_selection"), payload.get("repositories")
         if not isinstance(raw_sel, str) or raw_sel.strip().lower() != "selected" or not isinstance(raw_repos, list) or len(raw_repos) != 1 or not isinstance(raw_repos[0], Mapping) or not isinstance(raw_repos[0].get("full_name"), str) or raw_repos[0]["full_name"].strip().lower() != slug:
-            raise GitHubAppAuthError("worker clone token missing verified single-repository scope")
+            raise GitHubAppAuthError(f"{label} token missing verified single-repository scope")
         self._remaining_budget(deadline)
         return InstallationToken(token=token_value, expires_at=expires_at, permissions=MappingProxyType(granted), repository_selection="selected", repositories=(slug,), installation_id=inst_id)
+
+    def mint_worker_clone_token(self, repo: str, *, timeout_seconds: float | None = None) -> InstallationToken:
+        """Mint an uncached, single-repo read-only token (``contents:read``, ``pull_requests:read``) under a shared deadline without halting control-plane ops."""
+        if not self._config.allow_worker_clone_tokens: raise GitHubAppAuthError("worker clone tokens are not enabled")  # noqa: E701
+        return self._mint_single_repo_token(repo, label="worker clone", request_permissions=_WORKER_CLONE_REQUEST_PERMISSIONS, allowed_permissions=_WORKER_CLONE_ALLOWED_PERMISSIONS, required_permissions=_WORKER_CLONE_REQUEST_PERMISSIONS, timeout_seconds=timeout_seconds)
+
+    def mint_auto_merge_token(self, repo: str, *, timeout_seconds: float | None = None) -> InstallationToken:
+        """Mint an uncached, single-repo token (``contents:write``, ``pull_requests:write``, ``metadata:read``) for atomic squash-merge."""
+        if not self._config.allow_auto_merge or self._config.profile.name != "active_pr_ops": raise GitHubAppAuthError("auto-merge tokens are not enabled")  # noqa: E701
+        return self._mint_single_repo_token(repo, label="auto-merge", request_permissions=_AUTO_MERGE_REQUEST_PERMISSIONS, allowed_permissions=_AUTO_MERGE_REQUEST_PERMISSIONS, required_permissions=_AUTO_MERGE_REQUIRED_PERMISSIONS, timeout_seconds=timeout_seconds)
