@@ -4,19 +4,14 @@ This guide is for the macOS GitHub Actions runner that executes Code Mower
 local CLI audit lanes such as Codex and Claude and, in the build loop, local
 builder lanes such as Codex and Claude Code.
 
-> **Hosted Cloud Gate note:** For `codex` and `claude` local CLI **audit**
-> lanes (or `antigravity` via `--lanes`), Hosted Cloud Gate deployments can
-> replace per-repo self-hosted GitHub Actions audit runners with a single
-> `code-mower worker` daemon (`code-mower worker init --control-plane-url
-> https://<your-gate-host> --apply`, previewing without `--apply`).
-> Prerequisites: Hosted Cloud Gate in `active_pr_ops` with
-> `CODE_MOWER_GATE_STATE_DB`, `CODE_MOWER_WORKER_TOKEN`, GitHub App
-> `checks: write` (`CODE_MOWER_GITHUB_APP_ALLOW_CHECKS_WRITE=true` and the App
-> slug in `CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_APP_SLUGS`), and a verified
-> `code-mower worker smoke` pass. Local build-loop builder lanes and other
-> local audit lanes (such as `devin_cli`) still require a self-hosted runner.
-> See [Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md) and
-> [GitHub App Setup](github-app-setup.md).
+> **Hosted Cloud Gate note:** For repositories using the Hosted Cloud Gate
+> (`active_pr_ops`), a single `code-mower worker` daemon can replace per-repo
+> GitHub Actions audit runners for supported lanes (self-hosted runners are
+> still required for local build-loop builder lanes and unsupported local audit
+> lanes). See [v2 Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md) and
+> [GitHub App Setup](github-app-setup.md) for Hosted Cloud Gate setup, and run
+> `code-mower worker --help` for worker initialization, smoke checks, and
+> service management.
 
 ## Install
 
