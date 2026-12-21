@@ -4,6 +4,15 @@ This guide is for the macOS GitHub Actions runner that executes Code Mower
 local CLI audit lanes such as Codex and Claude and, in the build loop, local
 builder lanes such as Codex and Claude Code.
 
+> **Hosted Cloud Gate note:** For repositories using the Hosted Cloud Gate
+> (`active_pr_ops`), a single `code-mower worker` daemon can replace per-repo
+> GitHub Actions audit runners for supported lanes (self-hosted runners are
+> still required for local build-loop builder lanes and unsupported local audit
+> lanes). See [v2 Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md) and
+> [GitHub App Setup](github-app-setup.md) for Hosted Cloud Gate setup, and run
+> `code-mower worker --help` for worker initialization, smoke checks, and
+> service management.
+
 ## Install
 
 Create the runner from the repository settings page:
