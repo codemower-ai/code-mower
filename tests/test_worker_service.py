@@ -21,7 +21,7 @@ class WorkerServiceTests(unittest.TestCase):
             first_token, pl = parsed[worker.WORKER_TOKEN_ENV_KEY], plistlib.loads(plist_path.read_bytes())
             self.assertEqual((applied["dry_run"], applied["token_action"], stat.S_IMODE(os.lstat(env_path).st_mode), stat.S_IMODE(os.lstat(plist_path).st_mode), parsed["OPENAI_API_KEY"], parsed["CODE_MOWER_ANTIGRAVITY_MODEL"], parsed["CODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME"], "UNSAFE_EXTRA" in parsed), (False, "generated", 0o600, 0o644, "dummy-key", "gemini-3.1-pro", "1", False))
             self.assertTrue(all(first_token not in t and "dummy-key" not in t for t in (json.dumps(applied), worker_service.render_worker_text(applied))))
-            self.assertEqual((pl["Label"], "SessionCreate" in pl, pl["ProgramArguments"][1:4]), (worker_service.LAUNCHAGENT_LABEL, False, ["-P", "-m", "code_mower.worker"]))
+            self.assertEqual((pl["Label"], pl["LimitLoadToSessionType"], "SessionCreate" in pl, pl["ProgramArguments"][1:4]), (worker_service.LAUNCHAGENT_LABEL, ["Aqua", "Background"], False, ["-P", "-m", "code_mower.worker"]))
             rerun = worker_service.run_worker_init(apply=True, skip_smoke=True, no_launchctl=True, env={}, home=home)
             self.assertEqual((rerun["token_action"], worker.load_worker_env(env_path, env={})[worker.WORKER_TOKEN_ENV_KEY]), ("preserved", first_token))
 
@@ -97,13 +97,15 @@ class WorkerServiceTests(unittest.TestCase):
             env_path.parent.mkdir(parents=True, mode=0o700)
             env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-boot\n", encoding="utf-8")
             os.chmod(env_path, 0o600)
-            target = f"{worker_service._launchd_domain()}/{worker_service.LAUNCHAGENT_LABEL}"
+            gui_domain, user_domain = worker_service._launchd_domains()
+            target, user_target = f"{gui_domain}/{worker_service.LAUNCHAGENT_LABEL}", f"{user_domain}/{worker_service.LAUNCHAGENT_LABEL}"
             for mode in ("install", "restart"):
                 cmds: list[list[str]] = []
                 print_rcs = iter([0, 113])
-                def fake_run(argv: list[str], *, _cmds: list[list[str]] = cmds, _rcs: object = print_rcs, **_kw: object) -> subprocess.CompletedProcess[str]:
+                def fake_run(argv: list[str], *, _cmds: list[list[str]] = cmds, _rcs: object = print_rcs, _ut: str = user_target, **_kw: object) -> subprocess.CompletedProcess[str]:
                     _cmds.append(list(argv))
                     if argv[:2] == ["launchctl", "kickstart"]: return subprocess.CompletedProcess(argv, 1, "", "not loaded")  # noqa: E701
+                    if argv[:3] == ["launchctl", "bootout", _ut]: return subprocess.CompletedProcess(argv, 113, "", "not loaded")  # noqa: E701
                     if argv[:2] == ["launchctl", "print"]: return subprocess.CompletedProcess(argv, next(_rcs), "", "")  # type: ignore[arg-type]  # noqa: E701
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 with mock.patch.object(worker_service.sys, "platform", "darwin"), mock.patch.object(worker_service.time, "sleep"):
@@ -111,9 +113,9 @@ class WorkerServiceTests(unittest.TestCase):
                         res = worker_service.run_worker_service_install(env_file=env_path, control_plane_url="https://cp.example.com", no_launchctl=False, run=fake_run, env={}, home=home)
                     else:
                         res = worker_service.run_worker_service_restart(no_launchctl=False, run=fake_run, env={}, home=home)
-                self.assertTrue(res["ok"])
-                expected_tail = [["launchctl", "bootout", target], ["launchctl", "print", target], ["launchctl", "print", target], ["launchctl", "bootstrap", worker_service._launchd_domain(), str(home / worker_service.DEFAULT_PLIST_REL)]]
-                self.assertEqual(cmds[-4:], expected_tail)
+                self.assertEqual((res["ok"], res["launchd_domain"]), (True, gui_domain))
+                expected_tail = [["launchctl", "bootout", target], ["launchctl", "print", target], ["launchctl", "print", target], ["launchctl", "bootout", user_target], ["launchctl", "bootstrap", gui_domain, str(home / worker_service.DEFAULT_PLIST_REL)]]
+                self.assertEqual(cmds[-5:], expected_tail)
             self.assertFalse(worker_service._wait_until_unloaded(target, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, "", ""), timeout=0.0, interval=0.0))
             self.assertRaisesRegex(worker_service.WorkerServiceError, "launchctl print failed", worker_service._wait_until_unloaded, target, run=lambda a, **_kw: subprocess.CompletedProcess(a, 1, "", "permission denied"), timeout=0.0, interval=0.0)
             stuck_cmds: list[list[str]] = []
@@ -182,4 +184,76 @@ class WorkerServiceTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"action": "smoke", "ok": True, "checks": [{"provider": p, "ok": True, "status": "ok"} for p in ("codex", "claude", "antigravity")]}), "")
             rem = worker_service.run_worker_smoke(host="worker.example.internal", timeout=60.0, run=fake_ssh)
             self.assertTrue(rem["ok"] and seen_timeouts and seen_timeouts[0] >= worker_service.runners.SSH_TIMEOUT + len(worker.LANE_MODULES) * 60.0 + 30.0)
+
+    def test_headless_launchctl_user_domain_fallback_install_status_restart_remove(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home, env_path = Path(tmp), Path(tmp) / ".config/code-mower/worker.env"
+            env_path.parent.mkdir(parents=True, mode=0o700)
+            env_path.write_text("CODE_MOWER_WORKER_TOKEN=cmw-tok-headless\n", encoding="utf-8")
+            os.chmod(env_path, 0o600)
+            gui_domain, user_domain = worker_service._launchd_domains()
+            gui_target, user_target = f"{gui_domain}/{worker_service.LAUNCHAGENT_LABEL}", f"{user_domain}/{worker_service.LAUNCHAGENT_LABEL}"
+            pl_path = home / worker_service.DEFAULT_PLIST_REL
+            for rc, err, want in ((5, "", True), (112, "", True), (113, "", True), (125, "", True), (1, "Bootstrap failed: 5: Input/output error", True), (1, "Could not find domain for", True), (1, "Domain does not support specified action", True), (37, "Bootstrap failed: 37: Operation already in progress", False), (13, "Bootstrap failed: 13: Permission denied", False), (1, "permission denied", False)):
+                self.assertEqual(worker_service._is_gui_domain_unavailable(subprocess.CompletedProcess(["launchctl"], rc, "", err)), want)
+            install_cmds: list[list[str]] = []
+            user_prints = iter([0, 113])
+            def headless_install_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                install_cmds.append(list(argv))
+                if argv == ["launchctl", "bootout", gui_target]: return subprocess.CompletedProcess(argv, 5, "", "Boot-out failed: 5: Input/output error")  # noqa: E701
+                if argv == ["launchctl", "print", gui_domain]: return subprocess.CompletedProcess(argv, 112, "", f"Could not find domain for user {gui_domain}")  # noqa: E701
+                if argv == ["launchctl", "bootout", user_target]: return subprocess.CompletedProcess(argv, 0, "", "")  # noqa: E701
+                if argv == ["launchctl", "print", user_target]: return subprocess.CompletedProcess(argv, next(user_prints), "", "")  # noqa: E701
+                if argv == ["launchctl", "bootstrap", gui_domain, str(pl_path)]: return subprocess.CompletedProcess(argv, 5, "", "Bootstrap failed: 5: Input/output error")  # noqa: E701
+                if argv == ["launchctl", "bootstrap", user_domain, str(pl_path)]: return subprocess.CompletedProcess(argv, 0, "", "")  # noqa: E701
+                raise AssertionError(f"unexpected argv: {argv}")
+            with mock.patch.object(worker_service.sys, "platform", "darwin"), mock.patch.object(worker_service.time, "sleep"):
+                inst = worker_service.run_worker_service_install(env_file=env_path, control_plane_url="https://cp.example.com", no_launchctl=False, run=headless_install_run, env={}, home=home)
+            pl = plistlib.loads(pl_path.read_bytes())
+            self.assertEqual((inst["ok"], inst["launchctl_applied"], inst["launchd_domain"], pl["LimitLoadToSessionType"], "SessionCreate" in pl), (True, True, user_domain, ["Aqua", "Background"], False))
+            self.assertEqual(install_cmds, [["launchctl", "bootout", gui_target], ["launchctl", "print", gui_domain], ["launchctl", "bootout", user_target], ["launchctl", "print", user_target], ["launchctl", "print", user_target], ["launchctl", "bootstrap", gui_domain, str(pl_path)], ["launchctl", "print", gui_domain], ["launchctl", "bootstrap", user_domain, str(pl_path)]])
+            # Active GUI domain (print gui/<uid> rc=0) fails closed on I/O or generic bootstrap errors without starting a second worker in user/<uid>.
+            no_fb_cmds: list[list[str]] = []
+            with mock.patch.object(worker_service.sys, "platform", "darwin"):
+                for err_rc, err_msg in ((1, "permission denied"), (37, "Bootstrap failed: 37: Operation already in progress"), (5, "Bootstrap failed: 5: Input/output error")):
+                    no_fb_cmds.clear()
+                    self.assertRaisesRegex(worker_service.WorkerServiceError, "launchctl bootstrap failed", worker_service.run_worker_service_install, env_file=env_path, control_plane_url="https://cp.example.com", no_launchctl=False, run=lambda a, _rc=err_rc, _m=err_msg, **_kw: (no_fb_cmds.append(list(a)), subprocess.CompletedProcess(a, 0 if a == ["launchctl", "print", gui_domain] else (113 if a[1] == "bootout" else _rc), "", "" if a == ["launchctl", "print", gui_domain] else ("not loaded" if a[1] == "bootout" else _m)))[1], env={}, home=home)
+                    self.assertFalse(any(a[:3] == ["launchctl", "bootstrap", user_domain] for a in no_fb_cmds))
+                # Active GUI domain or inconclusive probe (rc=0 or rc=5) fails closed on bootout exit 5 (never silently removes plist while GUI job may still run).
+                for probe_rc, probe_err in ((0, ""), (5, "Input/output error")):
+                    self.assertRaisesRegex(worker_service.WorkerServiceError, "launchctl bootout failed", worker_service.run_worker_service_remove, no_launchctl=False, run=lambda a, _prc=probe_rc, _pe=probe_err, **_kw: subprocess.CompletedProcess(a, _prc if a == ["launchctl", "print", gui_domain] else 5, "", _pe if a == ["launchctl", "print", gui_domain] else "Boot-out failed: 5: Input/output error"), env={}, home=home)
+                self.assertTrue(pl_path.exists())
+                # Double failure across both domains reports both gui/<uid> and user/<uid>.
+                self.assertRaisesRegex(worker_service.WorkerServiceError, f"{gui_domain}.*{user_domain}", worker_service.run_worker_service_install, env_file=env_path, control_plane_url="https://cp.example.com", no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 112 if a == ["launchctl", "print", gui_domain] else (113 if a[1] == "bootout" else 5), "", "Could not find domain" if a == ["launchctl", "print", gui_domain] else ("not loaded" if a[1] == "bootout" else "Bootstrap failed: 5: Input/output error")), env={}, home=home)
+                # Status probes both domains, reports launchd_domain, flags duplicate workers, and preserves probe errors even when the other domain is running.
+                st_user = worker_service.run_worker_service_status(env_file=env_path, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"code-mower {__version__}\n", "") if "--version" in a else subprocess.CompletedProcess(a, 0 if a == ["launchctl", "print", user_target] else 113, "state = running\npid = 4242\n" if a == ["launchctl", "print", user_target] else "", "Could not find domain"), env={}, home=home)
+                self.assertEqual((st_user["healthy"], st_user["loaded"], st_user["running"], st_user["pid"], st_user["launchd_domain"]), (True, True, True, 4242, user_domain))
+                st_gui = worker_service.run_worker_service_status(env_file=env_path, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"code-mower {__version__}\n", "") if "--version" in a else subprocess.CompletedProcess(a, 0 if a == ["launchctl", "print", gui_target] else 113, "state = running\npid = 1234\n" if a == ["launchctl", "print", gui_target] else "", "not found"), env={}, home=home)
+                self.assertEqual((st_gui["healthy"], st_gui["launchd_domain"]), (True, gui_domain))
+                st_dup = worker_service.run_worker_service_status(env_file=env_path, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"code-mower {__version__}\n" if "--version" in a else "state = running\npid = 1234\n", ""), env={}, home=home)
+                self.assertTrue(not st_dup["healthy"] and st_dup["loaded"] and any("multiple launchd domains" in i for i in st_dup["issues"]))
+                st_partial_err = worker_service.run_worker_service_status(env_file=env_path, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"code-mower {__version__}\n", "") if "--version" in a else subprocess.CompletedProcess(a, 0 if a == ["launchctl", "print", user_target] else 1, "state = running\npid = 4242\n" if a == ["launchctl", "print", user_target] else "", "permission denied"), env={}, home=home)
+                self.assertTrue(not st_partial_err["healthy"] and st_partial_err["loaded"] and st_partial_err["launchd_domain"] == user_domain and any("permission denied" in i for i in st_partial_err["issues"]))
+                st_none = worker_service.run_worker_service_status(env_file=env_path, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"code-mower {__version__}\n", "") if "--version" in a else subprocess.CompletedProcess(a, 113, "", "not found"), env={}, home=home)
+                self.assertEqual((st_none["healthy"], st_none["loaded"], st_none["running"], st_none["launchd_domain"]), (False, False, False, None))
+                st_err = worker_service.run_worker_service_status(env_file=env_path, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"code-mower {__version__}\n", "") if "--version" in a else subprocess.CompletedProcess(a, 1, "", "permission denied"), env={}, home=home)
+                self.assertTrue(not st_err["healthy"] and any("permission denied" in i for i in st_err["issues"]))
+                # Restart kickstarts user/<uid> when gui/<uid> fails, deduplicates any duplicate job in the other domain, and upgrades legacy Aqua-only plists before user/<uid> bootstrap fallback.
+                rst_ks = worker_service.run_worker_service_restart(no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0 if a == ["launchctl", "kickstart", "-k", user_target] else 113, "", "Could not find domain"), env={}, home=home)
+                self.assertEqual((rst_ks["restarted"], rst_ks["method"], rst_ks["launchd_domain"]), (True, "kickstart", user_domain))
+                dedup_cmds: list[list[str]] = []
+                dedup_prints = iter([0, 113])
+                with mock.patch.object(worker_service.time, "sleep"):
+                    rst_dedup = worker_service.run_worker_service_restart(no_launchctl=False, run=lambda a, **_kw: (dedup_cmds.append(list(a)), subprocess.CompletedProcess(a, next(dedup_prints) if a == ["launchctl", "print", user_target] else 0, "", ""))[1], env={}, home=home)
+                self.assertEqual((rst_dedup["restarted"], rst_dedup["method"], rst_dedup["launchd_domain"], dedup_cmds), (True, "kickstart", gui_domain, [["launchctl", "kickstart", "-k", gui_target], ["launchctl", "bootout", user_target], ["launchctl", "print", user_target], ["launchctl", "print", user_target]]))
+                legacy_pl = {k: v for k, v in pl.items() if k != "LimitLoadToSessionType"}
+                pl_path.write_bytes(plistlib.dumps(legacy_pl, fmt=plistlib.FMT_XML, sort_keys=True))
+                os.chmod(pl_path, 0o600)
+                rst_boot = worker_service.run_worker_service_restart(no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0 if a == ["launchctl", "bootstrap", user_domain, str(pl_path)] else (112 if a == ["launchctl", "print", gui_domain] else (125 if gui_domain in " ".join(a) else 113)), "", "Could not find domain" if a == ["launchctl", "print", gui_domain] else ("Domain does not support specified action" if gui_domain in " ".join(a) else "not loaded")), env={}, home=home)
+                self.assertEqual((rst_boot["restarted"], rst_boot["method"], rst_boot["launchd_domain"], plistlib.loads(pl_path.read_bytes())["LimitLoadToSessionType"], stat.S_IMODE(os.lstat(pl_path).st_mode)), (True, "bootstrap", user_domain, ["Aqua", "Background"], 0o600))
+                # Remove boots out both gui/<uid> and user/<uid> cleanly over headless SSH, while failing closed on real user/<uid> errors.
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "permission denied", worker_service.run_worker_service_remove, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 112 if a == ["launchctl", "print", gui_domain] else (5 if a[-1] == gui_target else 1), "", "Could not find domain" if a == ["launchctl", "print", gui_domain] else ("Input/output error" if a[-1] == gui_target else "permission denied")), env={}, home=home)
+                rem_cmds: list[list[str]] = []
+                rem = worker_service.run_worker_service_remove(no_launchctl=False, run=lambda a, **_kw: (rem_cmds.append(list(a)), subprocess.CompletedProcess(a, 112 if a == ["launchctl", "print", gui_domain] else (5 if a[-1] == gui_target else 0), "", "Could not find domain" if a == ["launchctl", "print", gui_domain] else ("Input/output error" if a[-1] == gui_target else "")))[1], env={}, home=home)
+                self.assertEqual((rem["ok"], rem["plist_removed"], rem_cmds, pl_path.exists()), (True, True, [["launchctl", "bootout", gui_target], ["launchctl", "print", gui_domain], ["launchctl", "bootout", user_target]], False))
 if __name__ == "__main__": unittest.main()  # noqa: E701

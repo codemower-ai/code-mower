@@ -345,7 +345,8 @@ def build_update_command(
         if info.method == "uv":
             return ["uv", "tool", "install", "--python", _tool_python(info, which=resolve), "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
         suffix = _detect_pipx_suffix(info)
-        return ["pipx", "install", *(["--global"] if _detect_pipx_is_global(info, run=runner, env=env_map) else []), *(["--backend", pipx_backend] if pipx_backend else []), "--force", "--python", _tool_python(info, which=resolve), *([f"--suffix={suffix}"] if suffix else []), *([f"--pip-args={' '.join(preserved_pip_args)}"] if preserved_pip_args else []), spec]
+        pip_args = sorted({"--no-cache-dir", *preserved_pip_args})
+        return ["pipx", "install", *(["--global"] if _detect_pipx_is_global(info, run=runner, env=env_map) else []), *(["--backend", pipx_backend] if pipx_backend else []), "--force", "--python", _tool_python(info, which=resolve), *([f"--suffix={suffix}"] if suffix else []), f"--pip-args={' '.join(pip_args)}", spec]
     if info.method == "pip":
         is_user = os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())
         return [info.executable, "-m", "pip", "install", *(["--user"] if is_user else []), "--upgrade", spec]
@@ -634,13 +635,16 @@ def run_self_update(
 
     def _plan_install() -> tuple[list[str], dict[str, str] | None, dict[str, str] | None]:
         planned_argv = build_update_command(info, target, which=resolver, run=runner, env=env_map)
-        if info.method != "uv":
-            return planned_argv, None, run_env
-        uv_venv = Path(info.executable).parent.parent
-        if not uv_venv.parent.is_dir():
-            raise SelfUpdateError(f"uv tool directory not found: {uv_venv.parent}")
-        c_env = {"UV_TOOL_DIR": str(uv_venv.parent), "UV_TOOL_BIN_DIR": _uv_tool_bin_dir(uv_venv)}
-        return planned_argv, c_env, {**env_map, **c_env}
+        if info.method == "uv":
+            uv_venv = Path(info.executable).parent.parent
+            if not uv_venv.parent.is_dir():
+                raise SelfUpdateError(f"uv tool directory not found: {uv_venv.parent}")
+            c_env = {"UV_NO_CACHE": "1", "UV_TOOL_DIR": str(uv_venv.parent), "UV_TOOL_BIN_DIR": _uv_tool_bin_dir(uv_venv)}
+            return planned_argv, c_env, {**env_map, **c_env}
+        if info.method == "pipx":
+            c_env = {"UV_NO_CACHE": "1"}
+            return planned_argv, c_env, {**env_map, **c_env}
+        return planned_argv, None, run_env
 
     if dry_run:
         argv, cmd_env, _ = _plan_install()
@@ -671,7 +675,7 @@ def run_self_update(
         msg = f"installer succeeded, but post-install version verification failed (expected {target})" if verified is None else f"installer succeeded, but post-install verification {'still reported old version ' if _parse_version(verified) == _parse_version(current_version) else 'reported '}{verified} instead of target {target}"
         return _ver_fail_report(target, verified, msg, argv)
     rv, sr, rh = _run_chained(target, allow_downgrade=validated is not None, post_install=True)
-    return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, dry_run=False, cli_status="updated" if _parse_version(verified) != _parse_version(current_version) else "up_to_date", cli_avail=None, command=argv, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=validated is not None)
+    return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, dry_run=False, cli_status="updated" if _parse_version(verified) != _parse_version(current_version) else "up_to_date", cli_avail=None, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=validated is not None)
 def _emit_with_hosted_state(report: dict[str, Any], pending: dict[str, str], *, as_json: bool, out_stream: Any) -> int:
     from . import agent_sync_rules as _agent_sync_rules
     sp, emitted = _agent_sync_rules.resolve_state_path(), [False]
