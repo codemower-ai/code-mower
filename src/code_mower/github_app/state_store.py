@@ -447,6 +447,18 @@ class GateStateStore:
                 except GateStateStoreError: bad.append((r["repo"],))  # noqa: E701
             if bad: conn.executemany("DELETE FROM repo_policies WHERE repo=?", bad)  # noqa: E701
             return len(bad)
+    def purge_legacy_policy_sync_policies(self, repos: Iterable[str]) -> int:
+        slugs = sorted({_normalize_repo(r) for r in repos})
+        if not slugs: return 0  # noqa: E701
+        deleted = 0
+        with self._lock, self._write_tx() as conn:
+            for i in range(0, len(slugs), 500):
+                batch = slugs[i : i + 500]
+                deleted += conn.execute(
+                    f"DELETE FROM repo_policies WHERE repo IN ({','.join('?' for _ in batch)}) AND (updated_by='policy-sync' OR substr(updated_by, 1, 12)='policy-sync:')",
+                    batch,
+                ).rowcount
+        return deleted
     def list_repo_policies(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             return {r["repo"]: self._decode_policy(r) for r in self._conn_or_raise().execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies ORDER BY repo ASC").fetchall()}

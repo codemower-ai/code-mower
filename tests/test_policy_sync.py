@@ -139,6 +139,29 @@ class PolicySyncCloudTests(unittest.TestCase):
             self.assertEqual((policy_sync.resolve_cloud_gate_url(None, env=env), policy_sync.resolve_cloud_gate_url(None, env=env | {policy_sync.CLOUD_GATE_URL_ENV: "http://127.0.0.1:8080/"}), policy_sync.resolve_worker_token(env=env), policy_sync.resolve_worker_token(env=env | {"CODE_MOWER_POLICY_SYNC_TOKEN": "tok-env"})), ("https://gate.example.com", "http://127.0.0.1:8080", "tok-from-file", "tok-env"))
             self.assertRaises(policy_sync.PolicySyncError, policy_sync.resolve_worker_token, "bad-env", env=env)
 
+    def test_retired_policy_sync_410_and_cli_guidance(self) -> None:
+        from io import BytesIO
+        from urllib import error as url_error
+
+        def _err_410(body: bytes) -> url_error.HTTPError:
+            return url_error.HTTPError("https://gate.example.com/policy-sync", 410, "Gone", {}, BytesIO(body))
+
+        detail_body = json.dumps({"error": "policy_sync_retired", "detail": "POST /policy-sync is retired; commit .code-mower/policy.yml and enable CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ=1"}).encode()
+        for body, pat in ((detail_body, "CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ=1"), (b"gone", "commit .code-mower/policy.yml")):
+            opener = mock.Mock(open=mock.Mock(side_effect=_err_410(body)))
+            with mock.patch.object(policy_sync.url_request, "build_opener", return_value=opener), self.assertRaisesRegex(policy_sync.PolicySyncError, pat):
+                policy_sync.apply_cloud_gate_policy("https://gate.example.com", "acme/widget", {"p2_round_limit": 4}, worker_token="tok")
+        with redirect_stdout(StringIO()) as help_out, self.assertRaises(SystemExit) as r_help:
+            code_mower_cli.main(["policy", "sync-cloud", "--help"])
+        self.assertEqual((r_help.exception.code, "POST /policy-sync is retired" in help_out.getvalue()), (0, True))
+        with tempfile.TemporaryDirectory() as tmp:
+            pol = Path(tmp) / "policy.yml"
+            pol.write_text(policy_spec.render_policy_yml("team"), encoding="utf-8")
+            clean_env = {k: v for k, v in os.environ.items() if k != policy_sync.DEFAULT_POLICY_SYNC_TOKEN_ENV} | {"CODE_MOWER_CONFIG_DIR": str(Path(tmp) / "empty-cfg")}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc, _, err = _run_sync(["--repo", "acme/widget", "--policy", str(pol), "--cloud-gate-url", "https://gate.example.com", "--apply"])
+            self.assertEqual((rc, "POST /policy-sync is retired" in err), (1, True))
+
 
 if __name__ == "__main__":
     unittest.main()
