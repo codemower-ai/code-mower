@@ -377,10 +377,18 @@ class WorkerServiceTests(unittest.TestCase):
                 self.assertRaisesRegex(worker_service.WorkerServiceError, "already loaded", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, "state = running\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
                 self.assertRaisesRegex(worker_service.WorkerServiceError, "without verifiable arguments", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"state = running\n\tpath = {home / worker_service.DEFAULT_PLIST_REL}\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
                 self.assertRaisesRegex(worker_service.WorkerServiceError, "different arguments", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"state = running\n\tpath = {home / worker_service.DEFAULT_PLIST_REL}\n\targuments = {{\n\t\t--control-plane-url\n\t\thttps://other.example.com\n\t}}\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
-            # Sibling custom-labeled wrapper plist in LaunchAgents/ referencing the same worker.env fails closed even under --no-launchctl.
+            # Unrelated code-mower doctor LaunchAgent does NOT block worker pair; sibling custom-labeled wrapper OR symlinked worker plist DOES fail closed.
+            (doc_pl := (home / worker_service.DEFAULT_PLIST_REL).parent / "com.example.doctor.plist").write_bytes(plistlib.dumps({"Label": "com.example.doctor", "ProgramArguments": ["/opt/homebrew/bin/code-mower", "doctor", "--fleet"]}))
+            doc_ok = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (404, b"", None))
+            self.assertEqual((doc_ok["ok"], doc_ok["control_plane"]["worker_status"]["status"]), (False, "worker_api_disabled"))
+            doc_pl.unlink()
             (sib_pl := (home / worker_service.DEFAULT_PLIST_REL).parent / "com.example.wrapper.plist").write_bytes(plistlib.dumps({"Label": "com.example.wrapper", "ProgramArguments": ["/bin/sh", "-c", "code-mower", "worker", "run", "--env-file", str(env_path)]}))
             self.assertRaisesRegex(worker_service.WorkerServiceError, "already uses", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            (ext_pl := home / "external-worker.plist").write_bytes(sib_pl.read_bytes())
             sib_pl.unlink()
+            (sym_pl := (home / worker_service.DEFAULT_PLIST_REL).parent / "com.example.sym-worker.plist").symlink_to(ext_pl)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "already uses", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            sym_pl.unlink()
             (def_pl_p := home / worker_service.DEFAULT_PLIST_REL).write_text("not-valid-plist", encoding="utf-8")
             self.assertRaises(worker_service.WorkerServiceError, worker_service.run_worker_pair, control_plane_url="https://gate.example.com", plist_path=home / "custom.plist", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
             def_pl_p.unlink()
@@ -394,7 +402,7 @@ class WorkerServiceTests(unittest.TestCase):
             # Unhealthy /readyz in dry-run and 404 /worker/status in apply both fail closed.
             bad_dry = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", apply=False, env={}, home=home, http_get=lambda _u, _h, _t: (503, b"", None))
             self.assertTrue(not bad_dry["ok"] and bad_dry["control_plane"]["readyz"]["http_status"] == 503)
-            disabled = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (404, b"", None))
+            disabled = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", env_file=home / "fresh.env", apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (404, b"", None))
             self.assertEqual((disabled["ok"], disabled["control_plane"]["worker_status"]["status"]), (False, "worker_api_disabled"))
 
     def test_pair_token_sources_validation_and_cli_dispatch(self) -> None:
