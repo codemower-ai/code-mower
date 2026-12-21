@@ -8,7 +8,7 @@ from pathlib import Path
 import unittest
 
 from code_mower import config as cfg_mod
-from code_mower import decisions, p2_cap
+from code_mower import decisions, p2_cap, p2_gate_bridge
 
 STARTER_CONFIG = Path(__file__).resolve().parents[1] / "src" / "code_mower" / "templates" / "code-mower.example.yml"
 
@@ -533,6 +533,54 @@ class P2CapEvaluatorTests(unittest.TestCase):
         churn_partial_redacted = [_trec(h1, ((c1, "src/a.py", "Fix alpha edge case"),), "2026-04-03T17:01:00Z", changed=("src/a.py",)), _trec(h2, ((c2, "src/a.py", "Validate token signature"), (c3, "src/b.py", "Handle [redacted] safely")), "2026-04-03T17:02:00Z", changed=("src/a.py",))]
         self.assertEqual((ev_mix.counted_rounds, ev_mix.resolved_progress_count, ev_nd.counted_rounds, ev_nd.resolved_progress_count, ev_nr.counted_rounds, ev_nr.resolved_progress_count, p2_cap.evaluate_p2_cap(persist_other, current_head_sha=h2, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap(move_surviving, current_head_sha=h2, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap(rehash_no_repeat, current_head_sha=h4, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(rehash_cross_file, current_head_sha=h4, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(rehash_carry_gap, current_head_sha="7777777" + "9" * 33, p2_round_limit=4).counted_rounds, p2_cap.evaluate_p2_cap(credited_reloc_no_double, current_head_sha=h6, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(strict_drop_reloc_no_double, current_head_sha=h5, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(shared_src_dst_cred, current_head_sha=h5, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(shared_src_dst_genuine, current_head_sha=h5, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(shared_src_dst_rehash, current_head_sha=h5, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(cred_move_no_restore, current_head_sha=h6, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(cred_move_back_fix, current_head_sha=h7, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(cred_chain_no_double_sub, current_head_sha=h5, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(cred_move_existing_fix, current_head_sha=h5, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(cred_uncred_shared_existing, current_head_sha=h5, p2_round_limit=3).counted_rounds, p2_cap.evaluate_p2_cap(reloc_fuzzy_title, current_head_sha=h2, p2_round_limit=2).counted_rounds, p2_cap.evaluate_p2_cap(churn_partial_redacted, current_head_sha=h2, p2_round_limit=2).counted_rounds), (3, 2, 3, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 2, 3, 3, 3, 3, 1, 1))
         self.assertEqual(tuple(p2_cap.evaluate_p2_cap(s, current_head_sha=s[-1].head_sha, p2_round_limit=3).counted_rounds for s in (osc_revert, revert_strict, reintro_untouched, cleared_churn, diff_file_same, strict_cap, strict_then_churn_revert)), (2, 2, 2, 2, 3, 3, 2))
+
+    def test_conditional_ci_workflow_matching_and_validation(self) -> None:
+        wfs = [
+            {"path": ".github/workflows/docs.yml", "paths": ["docs/**", "!docs/internal/**"]},
+            {"path": ".github/workflows/py.yml", "paths": ["**/*.py"]},
+            {"path": ".github/workflows/src-tests.yml", "paths": ["src/**/test_*.py"]},
+            {"path": ".github/workflows/not-docs.yml", "paths_ignore": ["docs/**", "!docs/important.md"]},
+            {"path": ".github/workflows/rel.yml", "branches": ["release/*"]},
+            {"path": ".github/workflows/not-ghp.yml", "branches_ignore": ["gh-pages"]},
+            {"path": ".github/workflows/main-be.yml", "branches": ["main"], "paths": ["backend/**"]},
+        ]
+        m = p2_gate_bridge._matching_conditional_ci_workflows
+        self.assertEqual(m(wfs, base_ref="main", changed_files=("docs/guide.md",)), (".github/workflows/docs.yml", ".github/workflows/not-ghp.yml"))
+        self.assertEqual(m(wfs, base_ref="main", changed_files=("docs/internal/a.md",)), (".github/workflows/not-ghp.yml",))
+        self.assertEqual(m(wfs, base_ref="main", changed_files=("docs/important.md",)), (".github/workflows/docs.yml", ".github/workflows/not-docs.yml", ".github/workflows/not-ghp.yml"))
+        self.assertEqual(m(wfs, base_ref="main", changed_files=("app.py",)), (".github/workflows/py.yml", ".github/workflows/not-docs.yml", ".github/workflows/not-ghp.yml"))
+        self.assertEqual(m(wfs, base_ref="main", changed_files=("src/test_a.py",)), (".github/workflows/py.yml", ".github/workflows/src-tests.yml", ".github/workflows/not-docs.yml", ".github/workflows/not-ghp.yml"))
+        self.assertEqual(m(wfs, base_ref="main", changed_files=("backend/api.go",)), (".github/workflows/not-docs.yml", ".github/workflows/not-ghp.yml", ".github/workflows/main-be.yml"))
+        self.assertEqual(m(wfs, base_ref="release/v1", changed_files=("backend/api.go",)), (".github/workflows/not-docs.yml", ".github/workflows/rel.yml", ".github/workflows/not-ghp.yml"))
+        self.assertEqual(m(wfs, base_ref="gh-pages", changed_files=()), ())
+        self.assertEqual((m([{"path": ".github/workflows/docs.yml", "paths": ["docs/**"]}], base_ref="main", changed_files=(" docs/a.md",)), m([{"path": ".github/workflows/docs.yml", "paths": ["docs/*.md"]}], base_ref="main", changed_files=("docs/a.md ",))), ((), ()))
+        # Non-segment ** does not make literal '/' optional; repeated /**/**/ segments collapse cleanly.
+        self.assertEqual((m([{"path": ".github/workflows/a.yml", "paths": ["foo**/bar.py"]}], base_ref="main", changed_files=("foobar.py",)), m([{"path": ".github/workflows/a.yml", "paths": ["foo**/bar.py"]}], base_ref="main", changed_files=("foox/y/bar.py",)), m([{"path": ".github/workflows/a.yml", "paths": ["a**/**b"]}], base_ref="main", changed_files=("ab",)), m([{"path": ".github/workflows/a.yml", "paths": ["a/**/**/b"]}], base_ref="main", changed_files=("a/b",))), ((), (".github/workflows/a.yml",), (), (".github/workflows/a.yml",)))
+        # Branch mismatch does not require changed_files; missing changed_files or missing base_ref when needed fails closed (None).
+        rel_be = [{"path": ".github/workflows/rel-be.yml", "branches": ["release/*"], "paths": ["backend/**"]}]
+        self.assertEqual(m(rel_be, base_ref="main", changed_files=None), ())
+        self.assertIsNone(m(rel_be, base_ref="release/v1", changed_files=None))
+        self.assertIsNone(m(rel_be, base_ref=None, changed_files=("backend/api.go",)))
+        self.assertIsNone(m([{"path": ".github/workflows/docs.yml", "paths": ["docs/**"]}], base_ref="main", changed_files=None))
+        # Strict validation rejects malformed descriptors in both matching and parse_p2_cap_json.
+        for bad_cond in (
+            "not-a-list", [{"path": ".github/workflows/a.yml"}], [{"path": "scripts/a.yml", "paths": ["src/**"]}],
+            [{"path": ".github/workflows/a.yml", "paths": ["src/**"], "paths_ignore": ["docs/**"]}],
+            [{"path": ".github/workflows/a.yml", "branches": ["main"], "branches_ignore": ["dev"]}],
+            *([{"path": ".github/workflows/a.yml", "paths": [p]}] for p in ("src/[a-z].py", "src/a?.py", "/abs/path", "../escape", "!!neg", "!docs/**")),
+            [{"path": ".github/workflows/a.yml", "paths": ["src/**"], "unknown": 1}],
+            [{"path": ".github/workflows/a.yml", "paths": ["a/**"]}, {"path": ".github/workflows/a.yml", "paths": ["b/**"]}],
+        ):
+            self.assertIsNone(m(bad_cond, base_ref="main", changed_files=("src/a.py",)), msg=bad_cond)  # type: ignore[arg-type]
+            self.assertIsNone(p2_gate_bridge.parse_p2_cap_json({"p2_round_limit": 6, "conditional_ci_workflows": bad_cond}), msg=bad_cond)
+        self.assertIsNone(p2_gate_bridge.parse_p2_cap_json({"p2_round_limit": 6, "ci_discovery_incomplete": "yes"}))
+        # Renamed files require valid previous_filename; invalid/missing previous_filename fails closed.
+        for bad_items in ([{"filename": "src/new.py", "status": "renamed"}], [{"filename": "src/new.py", "status": "renamed", "previous_filename": None}], [{"filename": "src/new.py", "status": "renamed", "previous_filename": "   "}], [{"filename": "src/new.py", "previous_filename": 123}], [{"filename": "src/new.py", "previous_filename": "bad\npath"}]):
+            self.assertIsNone(p2_gate_bridge._extract_file_paths(bad_items), msg=bad_items)
+        self.assertEqual(p2_gate_bridge._extract_file_paths([{"filename": "src/new.py", "status": "renamed", "previous_filename": "backend/old.py"}]), ("backend/old.py", "src/new.py"))
+        valid_json = p2_gate_bridge.p2_cap_json_from_config(cfg_mod.load_config(STARTER_CONFIG), ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=wfs[:1])
+        self.assertEqual(json.loads(valid_json)["conditional_ci_workflows"], wfs[:1])
+        self.assertIsNotNone(p2_gate_bridge.parse_p2_cap_json(valid_json))
 
 
 if __name__ == "__main__":
