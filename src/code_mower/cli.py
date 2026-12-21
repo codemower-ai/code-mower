@@ -512,7 +512,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "tracker": "Plan or apply guarded, idempotent Jira Cloud work-tracker mutations.",
     "upgrade": "Upgrade managed workflows in place while preserving repository settings.",
     "work-order": "Draft implementation work orders and builder experiment seeds.",
-    "worker": "Initialize, run, smoke-test, update, and manage the audit worker daemon.",
+    "worker": "Initialize, pair, run, smoke-test, update, and manage the audit worker daemon.",
 }
 
 
