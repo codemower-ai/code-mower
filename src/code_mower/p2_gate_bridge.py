@@ -198,7 +198,6 @@ def _normalize_ci_workflows(raw: Any) -> tuple[str, ...]:
 
 _UNSUPPORTED_BRANCH_GLOB_CHARS = frozenset("?[]+\\")
 _CONDITIONAL_CI_KEYS = frozenset({"path", "branches", "branches_ignore", "paths", "paths_ignore"})
-_CONDITIONAL_CI_P2_CAP_SUPPORT = True
 
 
 def _gha_glob_to_regex(pat: str) -> str:

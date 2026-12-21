@@ -2057,22 +2057,6 @@ def _discover_conditional_pr_ci_workflows(repo_root: str | Path | None, *, defau
     return tuple(out), complete
 
 
-def _local_bridge_supports_conditional_ci(root: Path) -> bool:
-    import ast
-    pkg, bridge, decisions = root / "src" / "code_mower", root / "src" / "code_mower" / "p2_gate_bridge.py", root / "src" / "code_mower" / "decisions.py"
-    if any(p.is_symlink() for p in (root / "src", pkg, pkg / "__init__.py", bridge, decisions)) or not (bridge.is_file() and decisions.is_file()):
-        return False
-    try:
-        btree, dtree = ast.parse(bridge.read_text(encoding="utf-8")), ast.parse(decisions.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, SyntaxError):
-        return False
-    has_cap = any(isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "_CONDITIONAL_CI_P2_CAP_SUPPORT" for t in n.targets) and isinstance(n.value, ast.Constant) and n.value.value is True for n in btree.body)
-    bfuncs = {n.name for n in btree.body if isinstance(n, ast.FunctionDef)}
-    dec_fn = next((n for n in dtree.body if isinstance(n, ast.FunctionDef) and n.name == "collect_decision_records_from_comments"), None)
-    dec_args = {a.arg for a in (*dec_fn.args.posonlyargs, *dec_fn.args.args, *dec_fn.args.kwonlyargs)} if dec_fn else set()
-    return has_cap and {"is_bot_p2_checkin_hold", "evaluate_and_graduate_from_gate", "parse_p2_cap_json", "_matching_conditional_ci_workflows"}.issubset(bfuncs) and "head_sha" in dec_args
-
-
 def _needs_conditional_ci_runtime(all_pr_paths: Sequence[str], req_pr_paths: Sequence[str], cond_wfs: Sequence[Mapping[str, Any]], cond_complete: bool) -> bool:
     return (not cond_complete) or (bool(cond_wfs) and (bool(req_pr_paths) or len(all_pr_paths) > 1))
 
@@ -2088,7 +2072,13 @@ def _standalone_runtime_supports_conditional_ci(repo_root: str | Path | None) ->
     root = Path(repo_root)
     bridge, pin_path = root / "src" / "code_mower" / "p2_gate_bridge.py", root / "tools" / "code_mower_standalone_pin.env"
     if bridge.is_symlink() or bridge.exists():
-        return _local_bridge_supports_conditional_ci(root)
+        from . import p2_gate_bridge
+        if any(p.is_symlink() for p in (root / "src", root / "src" / "code_mower", bridge)) or not bridge.is_file():
+            return False
+        try:
+            return bridge.resolve() == Path(p2_gate_bridge.__file__).resolve()
+        except OSError:
+            return False
     if pin_path.is_symlink() or pin_path.exists():
         if (root / "tools").is_symlink() or pin_path.is_symlink() or not pin_path.is_file():
             return False

@@ -910,11 +910,12 @@ class P2GateWiringTests(unittest.TestCase):
             entry_old_rt = next(e for e in init.render_init_plan(base_cfg, "recommended", repo_root=root).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             (root / "tools").mkdir()
             (root / "tools/code_mower_standalone_pin.env").write_text('CODE_MOWER_STANDALONE_REF="v2.3.0"\n', encoding="utf-8")
-            # Outdated/incomplete local src/code_mower/p2_gate_bridge.py fails closed even with v2.3.0 pin.
+            # Any foreign/partial local src/code_mower/p2_gate_bridge.py fails closed even with v2.3.0 pin; explicit v2.3.0 pin (without foreign bridge) or the active repo checkout passes.
             (root / "src/code_mower").mkdir(parents=True)
-            (root / "src/code_mower/p2_gate_bridge.py").write_text("_CONDITIONAL_CI_P2_CAP_SUPPORT = True\ndef parse_p2_cap_json(raw): return None\n", encoding="utf-8")
+            (root / "src/code_mower/p2_gate_bridge.py").write_text("def parse_p2_cap_json(raw): return None\n", encoding="utf-8")
             self.assertEqual((json.loads(entry_old_rt["p2_cap_json"])["p2_round_limit"], init._standalone_runtime_supports_conditional_ci(root), init._standalone_runtime_supports_conditional_ci(ROOT), init._ref_supports_conditional_ci("v2.2.0"), init._ref_supports_conditional_ci(_sha(1)), init._ref_supports_conditional_ci("v2.3.0")), (None, False, True, False, False, True))
             (root / "src/code_mower/p2_gate_bridge.py").unlink()
+            self.assertTrue(init._standalone_runtime_supports_conditional_ci(root))
             entry = next(e for e in init.render_init_plan(base_cfg, "recommended", repo_root=root).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             p2_data = json.loads(entry["p2_cap_json"])
             self.assertEqual((p2_data["p2_round_limit"], p2_data["ci_workflows"], p2_data["conditional_ci_workflows"]), (6, [".github/workflows/ci.yml"], [{"branches": ["main"], "path": ".github/workflows/backend.yml", "paths": ["backend/**"]}, {"path": ".github/workflows/docs-ign.yml", "paths_ignore": ["docs/**"]}, {"branches": ["release/*"], "path": ".github/workflows/rel.yml"}]))
