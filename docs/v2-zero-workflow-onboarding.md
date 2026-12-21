@@ -2,7 +2,7 @@
 
 This guide takes a cold adopter from an unprotected repository to an enforced
 `code-mower/gate` merge bar in under 15 minutes, without copying control-plane
-workflows into the repository. Verify the v2.2.0 tag and `code-mower==2.2.0` on
+workflows into the repository. Verify the v2.3.0 tag and `code-mower==2.3.0` on
 the selected index before following [Install And Bootstrap](install.md).
 For prepublication work, use the [contributor checkout](install.md#contributor-checkout).
 The direction behind these defaults is in
@@ -19,19 +19,30 @@ The Hosted GitHub App replaces per-repository control-plane workflows. It is a
 fixed by [GitHub App Setup](github-app-setup.md):
 
 - **Zero personal PATs.** The App uses short-lived installation tokens only.
-- **Zero `contents` permission.** Neither `contents: read` nor
-  `contents: write` is granted, so the App cannot clone, push, or merge.
+- **Zero `contents` permission by default.** In `active` and base
+  `active_pr_ops`, neither `contents: read` nor `contents: write` is requested,
+  so the App cannot read repo files, clone, push, or merge. Operators on
+  `active_pr_ops` can explicitly opt into bounded `contents: read` for
+  default-branch `.code-mower/policy.yml` auto-read
+  (`CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ=1`, plus `push` webhook
+  subscription for cache invalidation) and/or per-lease worker clone tokens
+  (`CODE_MOWER_GITHUB_APP_ALLOW_WORKER_CLONE_TOKENS=1`), or bounded single-repo
+  `contents: write` solely for opt-in non-protected squash auto-merge
+  (`CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE=1` plus per-repo
+  `auto_merge.enabled: true`).
 - **Zero copied control-plane workflows** in the repository.
 - **Client-boundary diff stripping.** The client strips `patch` and
   `diff_hunk` keys at JSON decode.
-- **Status publication only.** In the `active` profile, the only remote write
-  is idempotent `code-mower/gate` commit-status publication keyed on
-  `(repo_id, pr_number, head_sha)`.
+- **Status publication only in `active`.** In the `active` profile, the only
+  remote write is idempotent `code-mower/gate` commit-status publication keyed
+  on `(repo_id, pr_number, head_sha)`.
 
-For bounded label and comment writes, owner notifications and audit dispatch,
-operators can opt into `active_pr_ops` with `issues: write` and
-`pull_requests: write`. Keep a single gate
-publisher. Check the selected profile before installing.
+For bounded label and comment writes, owner notifications, audit dispatch, and
+the explicit `active_pr_ops` opt-ins above (`--allow-policy-auto-read`,
+`--allow-worker-clone-tokens`, `--allow-auto-merge`), operators select
+`active_pr_ops` with `issues: write` and `pull_requests: write` (plus the
+corresponding GitHub App installation permissions and webhook subscriptions).
+Keep a single gate publisher. Check the selected profile before installing.
 
 ```sh
 code-mower github-app profile-check --profile active --json
@@ -128,15 +139,19 @@ not change the Hosted GitHub App. The compact projection omits budgets and
 auto-approval. The App also accepts a v2 policy object or an extended
 projection with explicit limits (`max_pr_lines` and `max_pr_files`).
 `max_pr_files` is a projection field, outside the v2 YAML `budgets` keys.
-To load policy into the App with zero `contents: read`, use either:
+To load policy into the Hosted Cloud Gate, use either:
 
-- **Signed DB policy sync (recommended when `CODE_MOWER_GATE_STATE_DB` and `CODE_MOWER_POLICY_SYNC_TOKEN` are enabled on the Hosted Cloud Gate; export the same `CODE_MOWER_POLICY_SYNC_TOKEN` locally or store it in `~/.config/code-mower/worker.env`):**
-  ```sh
-  code-mower policy sync-cloud --cloud-gate-url https://<your-gate-host>
-  code-mower policy sync-cloud --apply --cloud-gate-url https://<your-gate-host>
-  ```
-- **Manual DB-free env/file map:** Supply a `{"owner/repo": <projection>}` JSON
-  map via `CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` or
+- **Automatic `.code-mower/policy.yml` reading (recommended in `v2.3.0`):**
+  Grant `contents: read` and subscribe to `push` webhooks on the GitHub App
+  installation, then enable `--allow-policy-auto-read` /
+  `CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ=1` on `active_pr_ops`. The App
+  reads default-branch `.code-mower/policy.yml` via the GitHub App API, caches
+  the compiled projection in SQLite (`CODE_MOWER_GATE_STATE_DB`), and
+  invalidates it on default-branch `push` webhooks. (`POST /policy-sync` and
+  `CODE_MOWER_POLICY_SYNC_TOKEN` were retired in `v2.3.0`.)
+- **Manual zero-`contents` env/file map:** Keep `contents` ungranted on the
+  GitHub App installation and supply a `{"owner/repo": <projection>}` JSON map
+  via `CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` or
   `CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE`.
 
 In either mode, set `CODE_MOWER_GITHUB_APP_OWNER_LOGINS` on the Hosted Cloud

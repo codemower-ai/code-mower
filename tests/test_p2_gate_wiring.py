@@ -907,8 +907,9 @@ class P2GateWiringTests(unittest.TestCase):
                 ("greet.yml", "name: PR Greet\non:\n  pull_request:\n    types: [opened]\njobs: {}\n"),
             ):
                 (wf / fn).write_text(txt, encoding="utf-8")
-            entry_old_rt = next(e for e in init.render_init_plan(base_cfg, "recommended", repo_root=root).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             (root / "tools").mkdir()
+            (root / "tools/code_mower_standalone_pin.env").write_text('CODE_MOWER_STANDALONE_REF="v2.2.0"\n', encoding="utf-8")
+            entry_old_rt = next(e for e in init.render_init_plan(base_cfg, "recommended", repo_root=root).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             (root / "tools/code_mower_standalone_pin.env").write_text('CODE_MOWER_STANDALONE_REF="v2.3.0"\n', encoding="utf-8")
             # Any foreign/partial local src/code_mower/p2_gate_bridge.py fails closed even with v2.3.0 pin; explicit v2.3.0 pin (without foreign bridge) or the active repo checkout passes.
             (root / "src/code_mower").mkdir(parents=True)
