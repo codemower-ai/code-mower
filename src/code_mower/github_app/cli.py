@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .. import pr_budget
-from . import audit_dispatch, worker_api
+from . import audit_dispatch, policy_parity, worker_api
 from .audit_dispatch import AuditVerdictPayload, IdempotentAuditDispatchLedger
 from .auth import (
     DEFAULT_API_BASE_URL,
@@ -2172,7 +2172,12 @@ def main(
                 try: state_store.purge_corrupt_auto_read_policies()  # noqa: E701
                 except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
                 if auto_read_enabled:
-                    purged_legacy = state_store.purge_legacy_policy_sync_policies()
+                    pinned_repos = set(getattr(active_reconciler, "_pinned_policy_repos", ()))
+                    pinned_repos.update(policy_parity.load_repo_policies_from_env(source))
+                    migrated_repos = [
+                        r for r in active_reconciler.client.allowlist.repositories if r not in pinned_repos
+                    ]
+                    purged_legacy = state_store.purge_legacy_policy_sync_policies(migrated_repos)
                     if purged_legacy:
                         print(
                             f"warning: purged {purged_legacy} retired /policy-sync SQLite policy row(s) because {ENV_ALLOW_POLICY_AUTO_READ}=1 is enabled",

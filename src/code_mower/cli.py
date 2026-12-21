@@ -619,7 +619,7 @@ def _policy_main(argv: list[str]) -> int:
     sub.add_parser("show", help="Show the 6 effective control knobs.")
     sub.add_parser("validate", help="Validate .code-mower/policy.yml or code-mower.yml fail-closed.")
     sub.add_parser("preview-translate", help="Preview translating CODEOWNERS and .claude/approvals.yml into .code-mower/policy.yml.")
-    sub.add_parser("sync-cloud", help="Sync repo policy projection to Hosted Cloud Gate.")
+    sub.add_parser("sync-cloud", help="Validate/export repo policy projection for Cloud Gate (POST /policy-sync is retired; use .code-mower/policy.yml auto-read).")
     args = parser.parse_args(argv)
     raise AssertionError(f"unhandled policy command: {args.command}")
 

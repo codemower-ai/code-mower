@@ -235,22 +235,26 @@ class CliAndDispatchTests(unittest.TestCase):
             self.assertNotIn("legacy-pol-val", warn_text)
             self.assertNotIn("p2_round_limit", warn_text)
 
-            # Retired /policy-sync rows in gate.db are purged when ALLOW_POLICY_AUTO_READ=1 so they cannot shadow auto-read.
+            # Retired /policy-sync rows in gate.db are purged ONLY for allowlisted migrating repos when ALLOW_POLICY_AUTO_READ=1.
             from code_mower.github_app.state_store import GateStateStore
 
             db_path = Path(tmp) / "gate.db"
             with GateStateStore(db_path) as seed_store:
                 seed_store.upsert_repo_policy(REPO, {"p2_round_limit": 3}, updated_by="policy-sync")
+                seed_store.upsert_repo_policy("other/unlisted", {"p2_round_limit": 4}, updated_by="policy-sync")
             no_auto_env = {k: v for k, v in min_env.items() if k != cli.ENV_ALLOW_POLICY_AUTO_READ}
-            with redirect_stderr(io.StringIO()), patch.object(cli, "create_webhook_http_server", side_effect=_capture_server):
-                cli.main(["serve"], env=no_auto_env)
-            with GateStateStore(db_path) as check_kept:
-                self.assertIsNotNone(check_kept.get_repo_policy(REPO))
+            for preserve_env in (no_auto_env, legacy_env):
+                with redirect_stderr(io.StringIO()), patch.object(cli, "create_webhook_http_server", side_effect=_capture_server):
+                    cli.main(["serve"], env=preserve_env)
+                with GateStateStore(db_path) as check_kept:
+                    self.assertIsNotNone(check_kept.get_repo_policy(REPO))
+                    self.assertIsNotNone(check_kept.get_repo_policy("other/unlisted"))
             purge_err = io.StringIO()
             with redirect_stderr(purge_err), patch.object(cli, "create_webhook_http_server", side_effect=_capture_server):
                 cli.main(["serve"], env=min_env)
             with GateStateStore(db_path) as check_purged:
                 self.assertIsNone(check_purged.get_repo_policy(REPO))
+                self.assertIsNotNone(check_purged.get_repo_policy("other/unlisted"))
             self.assertIn("purged 1 retired /policy-sync SQLite policy row(s)", purge_err.getvalue())
             self.assertNotIn(REPO, purge_err.getvalue())
             self.assertNotIn(REPO, captured["reconciler"]._pinned_policy_repos)
