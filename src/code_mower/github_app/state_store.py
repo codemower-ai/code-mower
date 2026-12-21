@@ -434,6 +434,14 @@ class GateStateStore:
         with self._lock:
             row = self._conn_or_raise().execute("SELECT updated_by FROM repo_policies WHERE repo=?", (_normalize_repo(repo),)).fetchone()
         return None if row is None else str(row["updated_by"])
+    def purge_corrupt_auto_read_policies(self) -> int:
+        with self._lock, self._write_tx() as conn:
+            bad = []
+            for r in conn.execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies WHERE updated_by='github_api_auto_read' OR updated_by LIKE 'github_api_auto_read:%'").fetchall():
+                try: self._decode_policy(r)  # noqa: E701
+                except GateStateStoreError: bad.append((r["repo"],))  # noqa: E701
+            if bad: conn.executemany("DELETE FROM repo_policies WHERE repo=?", bad)  # noqa: E701
+            return len(bad)
     def list_repo_policies(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             return {r["repo"]: self._decode_policy(r) for r in self._conn_or_raise().execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies ORDER BY repo ASC").fetchall()}

@@ -83,6 +83,7 @@ def _is_safe_default_branch_ref(ref: str) -> bool:
 _LINK_NEXT_RE = re.compile(r';\s*rel="next"', re.IGNORECASE)
 _ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
 _FORBIDDEN_CONTENT_RESOURCES = frozenset({"contents", "tarball", "zipball"})
+_ALLOWED_GET_RESOURCE_ROOTS = frozenset({"pulls", "issues", "commits", "actions", "compare", "contents"})
 _MAX_DESCRIPTION_CHARS = 140
 
 
@@ -445,10 +446,10 @@ class GitHubAppClient:
         )
         env_auto = os.environ.get("CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ", "").strip().lower() in {"1", "true", "yes", "on"}
         env_cfg = os.environ.get("CODE_MOWER_GITHUB_APP_ALLOW_CONFIG_READ", "").strip().lower() in {"1", "true", "yes", "on"}
-        self._allow_private_policy_read = False if allow_private_policy_read is None else bool(allow_private_policy_read)
+        self._allow_private_policy_read = token_provider.config.allow_contents_read is True if allow_private_policy_read is None else bool(allow_private_policy_read)
         self._allow_policy_auto_read = (env_auto or self._allow_private_policy_read) if allow_policy_auto_read is None else bool(allow_policy_auto_read)
-        if self._allow_private_policy_read and (not self._profile.allows_pr_ops or allow_single_file_config_read is False or allow_policy_auto_read is False):
-            raise PermissionProfileError("allow_private_policy_read requires profile 'active_pr_ops' and allow_single_file_config_read")
+        if self._allow_private_policy_read and (not self._profile.allows_pr_ops or token_provider.config.allow_contents_read is not True or allow_single_file_config_read is False or allow_policy_auto_read is False):
+            raise PermissionProfileError("allow_private_policy_read requires profile 'active_pr_ops' with allow_contents_read=True")
         if self._allow_policy_auto_read and allow_single_file_config_read is False:
             raise PermissionProfileError("allow_policy_auto_read requires allow_single_file_config_read")
         self._allow_single_file_config_read = (env_cfg or self._allow_policy_auto_read or self._allow_private_policy_read) if allow_single_file_config_read is None else bool(allow_single_file_config_read)
@@ -647,7 +648,7 @@ class GitHubAppClient:
         params = parse_qsl(_query, keep_blank_values=True) if (_query and not _ENCODED_TRAVERSAL_RE.search(_query)) else []
         expected_branch, known_private = self._known_repo_meta(slug)
         pr_ops = self._profile.name == self._token_provider.config.profile.name == "active_pr_ops" and self._profile.allows_pr_ops
-        allow_cfg = self._allow_single_file_config_read and upper_method == "GET" and tuple(repo_subpath) in _ALLOWED_POLICY_SUBPATHS and expected_branch is not None and params == [("ref", expected_branch)] and ((self._allow_private_policy_read and pr_ops) or known_private is False)
+        allow_cfg = self._allow_single_file_config_read and upper_method == "GET" and tuple(repo_subpath) in _ALLOWED_POLICY_SUBPATHS and expected_branch is not None and params == [("ref", expected_branch)] and ((self._allow_private_policy_read and pr_ops and self._token_provider.config.allow_contents_read is True) or known_private is False)
         if not allow_cfg and repo_subpath and (
             repo_subpath[0] in _FORBIDDEN_CONTENT_RESOURCES
             or (
@@ -672,6 +673,8 @@ class GitHubAppClient:
             self._profile.assert_mutation_allowed(_pr_ops_mutation(upper_method, repo_subpath, body, self._allow_checks_write))
             return
         if upper_method in {"GET", "HEAD"}:
+            if not repo_subpath or repo_subpath[0] not in _ALLOWED_GET_RESOURCE_ROOTS:
+                raise PermissionProfileError(f"GitHub API endpoint {path!r} is outside metadata-only allowlist")
             if repo_subpath and repo_subpath[0] == "compare" and (len(repo_subpath) != 2 or not _COMPARE_SHA_PAIR_RE.fullmatch(repo_subpath[1]) or known_private is not False):
                 raise PermissionProfileError(f"GitHub compare endpoint {path!r} is forbidden or invalid")
             if repo_subpath and repo_subpath[0] == "commits":

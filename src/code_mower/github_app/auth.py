@@ -652,6 +652,7 @@ class GitHubAppConfig:
     installation_ids: tuple[int, ...] = ()
     repo_installations: Mapping[str, int] = field(default_factory=dict)
     allow_worker_clone_tokens: bool = False
+    allow_contents_read: bool = False
 
     def __post_init__(self) -> None:
         cleaned_app_id = str(self.app_id or "").strip()
@@ -677,6 +678,10 @@ class GitHubAppConfig:
             raise GitHubAppAuthError("allow_worker_clone_tokens must be a boolean")
         if self.allow_worker_clone_tokens and self.profile.name != "active_pr_ops":
             raise GitHubAppAuthError("allow_worker_clone_tokens requires profile 'active_pr_ops'")
+        if type(self.allow_contents_read) is not bool:
+            raise GitHubAppAuthError("allow_contents_read must be a boolean")
+        if self.allow_contents_read and self.profile.name != "active_pr_ops":
+            raise GitHubAppAuthError("allow_contents_read requires profile 'active_pr_ops'")
         object.__setattr__(self, "api_base_url", _validate_api_base_url(self.api_base_url))
         cleaned_slug: str | None = None
         if self.app_slug is not None:
@@ -1094,6 +1099,7 @@ class InstallationTokenProvider:
                 "permissions": self._config.profile.token_request_permissions(
                     allow_checks_write=self._config.allow_checks_write,
                     allow_actions_read=self._config.allow_actions_read,
+                    allow_contents_read=self._config.allow_contents_read,
                 )
             }
             if scoped_repo_names:
@@ -1219,6 +1225,7 @@ class InstallationTokenProvider:
                 payload.get("permissions"),
                 allow_checks_write=self._config.allow_checks_write,
                 allow_actions_read=self._config.allow_actions_read,
+                allow_contents_read=self._config.allow_contents_read,
             )
             if not validation.valid:
                 diagnostic = self._halt_locked(

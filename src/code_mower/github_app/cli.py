@@ -1002,6 +1002,7 @@ def build_config_from_env(
     api_base_url: str | None = None,
     allow_checks_write: bool | None = None,
     allow_actions_read: bool | None = None,
+    allow_contents_read: bool | None = None,
 ) -> GitHubAppConfig:
     """Build a validated GitHubAppConfig without reading any personal user PAT."""
 
@@ -1041,6 +1042,7 @@ def build_config_from_env(
         if allow_actions_read is not None
         else source.get(ENV_ACTIONS_READ, "").strip().lower() in {"1", "true", "yes", "on"}
     )
+    resolved_contents_read = allow_contents_read if allow_contents_read is not None else (profile.allows_pr_ops and source.get(ENV_ALLOW_POLICY_AUTO_READ, "").strip().lower() in {"1", "true", "yes", "on"})
     resolved_app_slug = app_slug if app_slug is not None else source.get(ENV_APP_SLUG)
 
     config = GitHubAppConfig(
@@ -1055,6 +1057,7 @@ def build_config_from_env(
         allow_checks_write=allow_checks_write,
         allow_actions_read=resolved_actions_read,
         app_slug=resolved_app_slug,
+        allow_contents_read=resolved_contents_read,
     )
     if config.profile.mutations_enabled and not config.app_slug:
         raise GitHubAppAuthError(
@@ -1861,6 +1864,8 @@ def _build_reconciler_from_args(
     state_store: GateStateStore | None = None,
 ) -> Reconciler:
     source = env if env is not None else os.environ
+    allow_policy_auto_read = bool(getattr(args, "allow_policy_auto_read", None)) or source.get(ENV_ALLOW_POLICY_AUTO_READ, "").strip().lower() in {"1", "true", "yes", "on"}
+    resolved_prof = (args.profile or source.get(ENV_PROFILE, "shadow")).strip().lower()
     config = build_config_from_env(
         env=source,
         app_id=args.app_id,
@@ -1875,6 +1880,7 @@ def _build_reconciler_from_args(
         api_base_url=args.api_base_url,
         allow_actions_read=True if args.actions_read else None,
         allow_checks_write=True if args.allow_checks_write else None,
+        allow_contents_read=True if (allow_policy_auto_read and resolved_prof == "active_pr_ops") else None,
     )
     _allowlist, repo_modes, shadow_status_context = _resolve_repo_allowlist_and_modes(
         source=source,
@@ -1898,7 +1904,6 @@ def _build_reconciler_from_args(
         if config.profile.mutations_enabled
         else None
     )
-    allow_policy_auto_read = bool(getattr(args, "allow_policy_auto_read", None)) or source.get(ENV_ALLOW_POLICY_AUTO_READ, "").strip().lower() in {"1", "true", "yes", "on"}
     allow_config_read = allow_policy_auto_read or source.get(ENV_ALLOW_CONFIG_READ, "").strip().lower() in {"1", "true", "yes", "on"}
     client = GitHubAppClient(
         token_provider,
@@ -1906,6 +1911,7 @@ def _build_reconciler_from_args(
         repo_status_contexts=repo_status_contexts,
         allow_single_file_config_read=allow_config_read,
         allow_policy_auto_read=allow_policy_auto_read,
+        allow_private_policy_read=config.allow_contents_read,
     )
     checkpoint = (
         ReconciliationCheckpoint.load(Path(args.checkpoint_file))
@@ -2101,8 +2107,10 @@ def main(
                 async_webhooks=True,
                 state_store=state_store,
             )
-            if state_store is not None and active_reconciler.state_store is None:
-                active_reconciler.attach_state_store(state_store)
+            if state_store is not None:
+                state_store.purge_corrupt_auto_read_policies()
+                if active_reconciler.state_store is None:
+                    active_reconciler.attach_state_store(state_store)
             trusted_verdict_lanes = _parse_csv_or_repeated(None, source[ENV_AUDIT_VERDICT_TRUSTED_LANES]) if ENV_AUDIT_VERDICT_TRUSTED_LANES in source else None
             effective_on_verdict = worker_api.wire_state_store(active_reconciler, state_store, on_audit_verdict, enable_dispatch=bool(worker_token), trusted_lanes=trusted_verdict_lanes or DEFAULT_AUDIT_VERDICT_TRUSTED_LANES) if state_store is not None else on_audit_verdict
         except (

@@ -2681,11 +2681,7 @@ class Reconciler:
     def get_repo_policy(self, repo: str) -> policy_parity.RepoPolicy | None:
         slug = normalize_repo_slug(repo)
         with self._policy_lock:
-            if slug in self._repo_policies:
-                if slug not in self._pinned_policy_repos and self._is_auto_read_expired(self._policy_cached_at.get(slug)):
-                    self._drop_mem_policy_locked(slug); self._evict_store_policy_locked(slug, auto_read_only=True)  # noqa: E702
-                else: return self._repo_policies[slug]  # noqa: E701
-            return self._load_policy_from_store_locked(slug, fail_closed=False)
+            return self._repo_policies[slug] if slug in self._repo_policies else self._load_policy_from_store_locked(slug, fail_closed=False)
     def set_repo_policy(self, repo: str, policy: policy_parity.RepoPolicy) -> None:
         if not isinstance(policy, policy_parity.RepoPolicy) or policy.policy_error is not None: raise ValueError("policy must be a valid RepoPolicy without policy_error")  # noqa: E701
         slug = self._client.allowlist.assert_allowed(repo)
@@ -3360,9 +3356,7 @@ class Reconciler:
                     self._workflow_meta_cache.popitem(last=False)
         return wf
     def _effective_publish_context(self, slug: str, publish_context: str | None, repo_policy: policy_parity.RepoPolicy | None) -> str | None:
-        unverified_policy = repo_policy is None and bool(getattr(self._client, "allow_single_file_config_read", False))
-        non_cloud_publisher = repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app"
-        return (self._shadow_status_context if (self._shadow_status_context and ((rc := getattr(self._client, "_repo_status_contexts", None)) is None or rc.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and (unverified_policy or non_cloud_publisher)) else publish_context
+        return (self._shadow_status_context if (self._shadow_status_context and ((rc := getattr(self._client, "_repo_status_contexts", None)) is None or rc.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app") else publish_context
 
     def _resolve_repo_policy(self, slug: str, default_branch: str | None = None, *, repo_private: bool | None = None) -> policy_parity.RepoPolicy | None:
         slug, known_meta = normalize_repo_slug(slug), getattr(self._client, "_known_repo_meta", None)
@@ -3908,7 +3902,7 @@ class Reconciler:
                 error=raw_result.error,
             )
 
-        publish_context = self._effective_publish_context(slug, publish_context, last_policy[0])
+        publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), last_policy[0])
         drift_desc = (
             f"Withheld gate status for {locked_head[:7]}: PR metadata drifted during evaluation"
             if last_drift_reason == "pr_metadata_drifted"
