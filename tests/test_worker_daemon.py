@@ -290,6 +290,27 @@ class WorkerDaemonTests(unittest.TestCase):
             _git(clone, "checkout", "feature-base")
             self.assertTrue(worker._read_default_branch_include_structured_findings(pr_meta_opt_out, clone, pr_worktree=pr_worktree, cm_config=cm_config))
 
+    def test_default_branch_structured_findings_opt_in_supports_policy_v2(self) -> None:
+        from code_mower import config as cm_config
+        from code_mower.provider_runners import pr_worktree
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote, _ = _create_remote_bare_repo(root, pr_number=51)
+            clone = root / "clone"
+            _git(root, "clone", "-b", "main", remote.as_uri(), str(clone))
+            pol = clone / ".code-mower" / "policy.yml"
+            pol.parent.mkdir(parents=True, exist_ok=True)
+            pr_meta = {"base": {"ref": "main", "repo": {"default_branch": "main"}}}
+            for label, body, expected in (
+                ("omitted", "version: 2\npreset: team\n", False),
+                ("false", "version: 2\npreset: team\npublication:\n  include_structured_findings: false\n", False),
+                ("true", "version: 2\npreset: team\npublication:\n  include_structured_findings: true\n", True),
+            ):
+                with self.subTest(case=label):
+                    pol.write_text(body, encoding="utf-8")
+                    _git(clone, "add", ".code-mower/policy.yml"); _git(clone, "commit", "-m", f"policy {label}"); _git(clone, "push", "origin", "HEAD:refs/heads/main")  # noqa: E702
+                    self.assertIs(worker._read_default_branch_include_structured_findings(pr_meta, clone, pr_worktree=pr_worktree, cm_config=cm_config), expected)
+
     def test_per_lease_clone_token_git_auth_isolation_and_redaction(self) -> None:
         import io
         from unittest import mock
