@@ -2168,10 +2168,11 @@ def main(
                 getattr(active_reconciler.client, "allow_policy_auto_read", False) is True
                 or getattr(active_reconciler.client, "allow_private_policy_read", False) is True
             )
+            private_auto_read_enabled = getattr(active_reconciler.client, "allow_private_policy_read", False) is True
             if state_store is not None:
                 try: state_store.purge_corrupt_auto_read_policies()  # noqa: E701
                 except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
-                if auto_read_enabled:
+                if private_auto_read_enabled:
                     pinned_repos = set(getattr(active_reconciler, "_pinned_policy_repos", ()))
                     pinned_repos.update(policy_parity.load_repo_policies_from_env(source))
                     migrated_repos = [

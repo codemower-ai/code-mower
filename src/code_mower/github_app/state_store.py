@@ -455,7 +455,7 @@ class GateStateStore:
             for i in range(0, len(slugs), 500):
                 batch = slugs[i : i + 500]
                 deleted += conn.execute(
-                    f"DELETE FROM repo_policies WHERE repo IN ({','.join('?' for _ in batch)}) AND NOT (updated_by='github_api_auto_read' OR substr(updated_by, 1, 21)='github_api_auto_read:')",
+                    f"DELETE FROM repo_policies WHERE repo IN ({','.join('?' for _ in batch)}) AND (updated_by='policy-sync' OR substr(updated_by, 1, 12)='policy-sync:')",
                     batch,
                 ).rowcount
         return deleted
