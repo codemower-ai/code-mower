@@ -11,6 +11,7 @@ from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, astuple, dataclass
 from pathlib import Path
+from types import MappingProxyType
 from urllib.parse import unquote, urlsplit
 from .. import audit_publication as publication, vendor_families as vendors
 from .auth import GitHubAppAuthError, normalize_repo_slug
@@ -21,7 +22,11 @@ AUDIT_DISPATCH_SCHEMA, AUDIT_VERDICT_SCHEMA = "code_mower.githubAppAuditDispatch
 ALLOWED_AUDIT_VERDICTS = frozenset({"pass", "blocked"})
 DEFAULT_LEDGER_MAX_ENTRIES, DEFAULT_LEDGER_TTL_SECONDS = 10_000, 86_400.0
 MAX_STATUS_DESCRIPTION_CHARS, MAX_LEDGER_STATE_BYTES = 140, 2 * 1024 * 1024
+MAX_FIX_HINT_CHARS, MAX_CHECK_RUN_TEXT_CHARS, MAX_CHECK_RUN_ANNOTATIONS = 200, 65_535, 50
 _LEDGER_SCHEMA = "code_mower.auditDispatchLedger.v1"
+_SUMMARY_PROSE_RE = re.compile(r"[|`]|\b(?:def|class|function) \w+[:(]|\b(?:print|console\.log)\(")
+_ANNOTATION_LEVELS = {"P0": "failure", "P1": "failure", "P2": "warning", "P3": "notice"}
+_ALLOWED_FINDING_KEYS = publication.FINDING_FIELDS | {"fix_hint"}
 
 class AuditDispatchError(ValueError): ...
 def _require(valid, field, value=None):
@@ -166,6 +171,33 @@ def plan_lane_audit_dispatches(repo, pr_number, head_sha, required_lanes, existi
             requests.append(AuditDispatchRequest(key.dispatch_id(), *identity, lane, stamp, force_retry))
     return tuple(requests)
 
+def _normalize_verdict_findings(raw_findings) -> tuple[Mapping[str, object], ...] | None:
+    if raw_findings is None:
+        return None
+    _require(isinstance(raw_findings, (list, tuple)) and len(raw_findings) <= publication.MAX_FINDINGS, "findings")
+    core_items, normalized = [], []
+    for item in raw_findings:
+        _require(isinstance(item, Mapping) and publication.FINDING_FIELDS <= set(item) <= _ALLOWED_FINDING_KEYS, "findings")
+        core = {key: item[key] for key in publication.FINDING_FIELDS}
+        core_items.append(core)
+        entry = dict(core)
+        if "fix_hint" in item:
+            hint = item["fix_hint"]
+            _require(
+                isinstance(hint, str)
+                and 1 <= len(hint) <= MAX_FIX_HINT_CHARS
+                and hint == hint.strip()
+                and all(32 <= ord(ch) <= 126 for ch in hint)
+                and not _SUMMARY_PROSE_RE.search(hint)
+                and not publication.contains_unsafe_finding_text(hint),
+                "fix_hint",
+            )
+            entry["fix_hint"] = hint
+        normalized.append(MappingProxyType(entry))
+    with _guard("findings", publication.Refused, ValueError):
+        publication.validate_findings(core_items)
+    return tuple(normalized)
+
 @dataclass(frozen=True)
 class AuditVerdictPayload(AuditDispatchKey):
     verdict: str
@@ -174,6 +206,8 @@ class AuditVerdictPayload(AuditDispatchKey):
     findings_count: int | None = None
     target_url: str | None = None
     schema: str = AUDIT_VERDICT_SCHEMA
+    findings: tuple[Mapping[str, object], ...] | None = None
+    findings_truncated: bool = False
     def __post_init__(self):
         super().__post_init__()
         _require(self.schema == AUDIT_VERDICT_SCHEMA, "schema")
@@ -182,8 +216,13 @@ class AuditVerdictPayload(AuditDispatchKey):
         _require(isinstance(self.digest, str) and publication.DIGEST.fullmatch(self.digest), "digest")
         s, count, url = self.summary, self.findings_count, self.target_url
         _require(isinstance(s, str) and re.fullmatch(r"[ -~]{1,240}", s) and s == s.strip()
-                 and not re.search(r"[|`]|\b(?:def|class|function) \w+[:(]|\b(?:print|console\.log)\(", s) and not publication.contains_unsafe_finding_text(s), "summary")
+                 and not _SUMMARY_PROSE_RE.search(s) and not publication.contains_unsafe_finding_text(s), "summary")
         _require(count is None or type(count) is int and 0 <= count <= 1_000_000, "findings_count")
+        _require(type(self.findings_truncated) is bool, "findings_truncated")
+        norm_findings = _normalize_verdict_findings(self.findings)
+        _require(norm_findings is not None or not self.findings_truncated, "findings_truncated")
+        _require(norm_findings is None or count is None or count >= len(norm_findings), "findings_count")
+        object.__setattr__(self, "findings", norm_findings)
         if url is not None:
             _require(isinstance(url, str) and len(url) <= 512 and re.fullmatch(r"https://[!-~]+", url) and "\\" not in url, "target_url")
             with _guard("target_url", ValueError):
@@ -195,15 +234,57 @@ class AuditVerdictPayload(AuditDispatchKey):
                      and not publication.contains_unsafe_finding_text(re.sub(r"[/#?&=]", " ", decoded)), "target_url")
     @property
     def status_context(self) -> str: return AUDIT_STATUS_PREFIX + self.lane
+    def __hash__(self) -> int:
+        findings_key = None if self.findings is None else tuple(tuple(sorted(item.items())) for item in self.findings)
+        return hash((self.repo, self.pr_number, self.head_sha, self.lane, self.verdict, self.digest, self.summary, self.findings_count, self.target_url, self.schema, findings_key, self.findings_truncated))
     def to_commit_status_payload(self) -> dict:
         description = f"{self.verdict} {self.digest[:12]} - {self.summary}"
         return {"context": self.status_context, "state": "success" if self.verdict == "pass" else "failure",
                 "description": description[:MAX_STATUS_DESCRIPTION_CHARS].rstrip(), **({"target_url": self.target_url} if self.target_url else {})}
+    def _render_findings_text(self) -> str:
+        items = self.findings or ()
+        has_hint = any("fix_hint" in item for item in items)
+        rows = [
+            "### Findings",
+            "",
+            "| ID | Severity | File | Line | Title | Fix Hint |" if has_hint else "| ID | Severity | File | Line | Title |",
+            "| --- | --- | --- | --- | --- | --- |" if has_hint else "| --- | --- | --- | --- | --- |",
+        ]
+        for item in items:
+            base = f"| {item['finding_id']} | {item['severity']} | `{item['file']}` | {item['line']} | {item['title']} |"
+            rows.append(f"{base} {item.get('fix_hint') or '-'} |" if has_hint else base)
+        is_truncated = self.findings_truncated or (self.findings_count is not None and self.findings_count > len(items))
+        if is_truncated:
+            total = self.findings_count if (self.findings_count is not None and self.findings_count > len(items)) else f"{len(items)}+"
+            rows.extend(["", f"Showing {len(items)} of {total} findings (truncated)."])
+        text = "\n".join(rows)
+        return text if len(text) <= MAX_CHECK_RUN_TEXT_CHARS else text[: MAX_CHECK_RUN_TEXT_CHARS - 3].rstrip() + "..."
+    def _build_check_run_annotations(self) -> list[dict]:
+        annotations = []
+        for item in (self.findings or ())[:MAX_CHECK_RUN_ANNOTATIONS]:
+            if item["file"] == publication.REDACTED_PATH or item["line"] < 1:
+                continue
+            message = f"{item['title']}\nFix hint: {item['fix_hint']}" if item.get("fix_hint") else item["title"]
+            annotations.append({
+                "path": item["file"],
+                "start_line": item["line"],
+                "end_line": item["line"],
+                "annotation_level": _ANNOTATION_LEVELS[item["severity"]],
+                "title": f"[{item['severity']}] {item['finding_id']}",
+                "message": message,
+            })
+        return annotations
     def to_check_run_payload(self) -> dict:
         title = f"PR #{self.pr_number} {self.lane} audit - {self.verdict}"
         count = "" if self.findings_count is None else f" Findings: {self.findings_count}."
+        output: dict[str, object] = {"title": title, "summary": f"{title}.{count} Digest: {self.digest}\n\n{self.summary}"}
+        if self.verdict != "pass" and self.findings:
+            output["text"] = self._render_findings_text()
+            annotations = self._build_check_run_annotations()
+            if annotations:
+                output["annotations"] = annotations
         return {"name": self.status_context, "head_sha": self.head_sha, "status": "completed",
-                "conclusion": "success" if self.verdict == "pass" else "failure", "output": {"title": title, "summary": f"{title}.{count} Digest: {self.digest}\n\n{self.summary}"},
+                "conclusion": "success" if self.verdict == "pass" else "failure", "output": output,
                 **({"details_url": self.target_url} if self.target_url else {})}
 
 def validate_cloud_audit_publication_payload(raw_payload, *, trusted_lanes, expected_repo,

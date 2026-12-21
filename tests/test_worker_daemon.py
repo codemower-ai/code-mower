@@ -32,8 +32,8 @@ def _create_remote_bare_repo(root: Path, *, pr_number: int = 42) -> tuple[Path, 
         _git(work, *args)
     return remote, _git(work, "rev-parse", "HEAD")
 class _MockControlPlane:
-    def __init__(self, *, cred: str, jobs: list[dict[str, Any]], cancel_fn: Callable[[], bool] | None = None, fail_verdicts_once: bool = False) -> None:
-        self.cred, self.jobs, self.cancel_fn, self.fail_verdicts_once, self.requests, self.bad_auth, self._lock = cred, list(jobs), cancel_fn, fail_verdicts_once, [], [], threading.Lock()
+    def __init__(self, *, cred: str, jobs: list[dict[str, Any]], cancel_fn: Callable[[], bool] | None = None, fail_verdicts_once: bool = False, reject_findings_400: bool = False) -> None:
+        self.cred, self.jobs, self.cancel_fn, self.fail_verdicts_once, self.reject_findings_400, self.requests, self.bad_auth, self._lock = cred, list(jobs), cancel_fn, fail_verdicts_once, reject_findings_400, [], [], threading.Lock()
         cp = self
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None: return  # noqa: A002, E704
@@ -44,9 +44,13 @@ class _MockControlPlane:
                     if not ok: cp.bad_auth.append(self.path); status, out = 401, b""  # noqa: E701, E702
                     elif self.path == "/audit-verdicts" and cp.fail_verdicts_once: cp.fail_verdicts_once, status, out = False, 503, b""  # noqa: E701
                     else:
-                        cp.requests.append((self.path, json.loads(raw.decode("utf-8"))))
-                        resp = {"job": cp.jobs.pop(0) if cp.jobs else None} if self.path == "/worker/claim" else ({"ok": True, "cancelled": bool(cp.cancel_fn and cp.cancel_fn())} if self.path == "/worker/heartbeat" else ({"ok": True} if self.path == "/audit-verdicts" else None))
-                        status, out = (404, b"") if resp is None else (200, json.dumps(resp).encode("utf-8"))
+                        body_obj = json.loads(raw.decode("utf-8"))
+                        cp.requests.append((self.path, body_obj))
+                        if self.path == "/audit-verdicts" and cp.reject_findings_400 and ("findings" in body_obj or "findings_truncated" in body_obj):
+                            status, out = 400, json.dumps({"error": "invalid_audit_verdict"}).encode("utf-8")
+                        else:
+                            resp = {"job": cp.jobs.pop(0) if cp.jobs else None} if self.path == "/worker/claim" else ({"ok": True, "cancelled": bool(cp.cancel_fn and cp.cancel_fn())} if self.path == "/worker/heartbeat" else ({"ok": True} if self.path == "/audit-verdicts" else None))
+                            status, out = (404, b"") if resp is None else (200, json.dumps(resp).encode("utf-8"))
                 self.send_response(status)
                 if out: self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(out)))  # noqa: E701, E702
                 self.end_headers()
@@ -208,4 +212,75 @@ class WorkerDaemonTests(unittest.TestCase):
                     self.assertEqual((probe["home"], probe["flag"], src_home.exists()), (str(src_home), "1", True))
                 else:
                     self.assertEqual((probe["home"] != str(src_home), Path(probe["home"]).exists(), probe["flag"]), (True, False, None))
+
+    def test_blocked_verdict_extracts_sanitized_findings_and_posts_to_control_plane(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sha = "d" * 40
+            adir = root / "art"
+            adir.mkdir()
+            raw_findings = [
+                {"severity": "P2", "title": "Low priority issue", "file": "/opt/private/mod.py", "line": 5, "fix_hint": "x = 1; print(2)"},
+                {"severity": "P0", "title": "Critical auth flaw", "file": "/tmp/codex-audit-abc123/wt/src/auth.py", "line": 21, "recommendation": "Verify HMAC before parsing JSON"},
+                {"severity": "INFO", "title": "Unknown severity note", "file": "src/info.py", "line": 2},
+                *[{"severity": "P3", "title": f"Minor note {i}", "file": f"src/f{i}.py", "line": i} for i in range(1, 11)],
+            ]
+            # Fail-closed default: without include_structured_findings=True, findings stay metadata-only.
+            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "codex", "verdict": {"verdict": "blocked", "summary": "Found critical issues", "findings": raw_findings}}), encoding="utf-8")
+            meta_only = worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=9, head_sha=sha, lane="codex")
+            self.assertEqual((meta_only.verdict, meta_only.findings_count, meta_only.findings, meta_only.findings_truncated), ("blocked", 13, None, False))
+            # Opt-in enabled: stable decision IDs preserved, worktree stripped, unsafe fix_hint dropped, unknown severity still counted.
+            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "codex", "include_structured_findings": True, "verdict": {"verdict": "blocked", "summary": "Found critical issues", "findings": raw_findings}}), encoding="utf-8")
+            parsed = worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=9, head_sha=sha, lane="codex")
+            self.assertEqual((parsed.verdict, parsed.findings_count, parsed.findings_truncated, len(parsed.findings or ())), ("blocked", 13, True, 10))
+            assert parsed.findings is not None
+            self.assertRegex(parsed.findings[0]["finding_id"], r"^codex:[0-9a-f]{12,24}$")
+            self.assertEqual({k: v for k, v in parsed.findings[0].items() if k != "finding_id"}, {"severity": "P0", "file": "src/auth.py", "line": 21, "title": "Critical auth flaw", "fix_hint": "Verify HMAC before parsing JSON"})
+            self.assertRegex(parsed.findings[1]["finding_id"], r"^codex:[0-9a-f]{12,24}$")
+            self.assertEqual({k: v for k, v in parsed.findings[1].items() if k != "finding_id"}, {"severity": "P2", "file": "[redacted-path]", "line": 5, "title": "Low priority issue"})
+            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "antigravity", "include_structured_findings": True, "verdict": "BLOCKED", "findings": [{"severity": "P1", "title": "Missing check", "file": "src/a.py", "line": 3}]}), encoding="utf-8")
+            agy_parsed = worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=9, head_sha=sha, lane="antigravity")
+            self.assertRegex((agy_parsed.findings or ())[0]["finding_id"], r"^antigravity-cli:[0-9a-f]{12,24}$")
+            remote, real_sha = _create_remote_bare_repo(root, pr_number=45)
+            job = {"lease_token": "lease-blocked-1", "repo": "acme/demo", "pr_number": 45, "head_sha": real_sha, "lane": "claude"}
+            script = f"import json, os, pathlib; pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'claude', 'repo': 'acme/demo', 'pr_number': 45, 'head_sha_start': {real_sha!r}, 'head_sha_end': {real_sha!r}, 'verdict': 'BLOCKED', 'summary': 'One blocking defect', 'include_structured_findings': True, 'findings': [{{'severity': 'P1', 'title': 'Unhandled error', 'file': 'hello.txt', 'line': 1, 'fix_hint': 'Handle empty input cleanly'}}], 'findings_total': 1}}))"
+            with _MockControlPlane(cred=SYNTHETIC_CRED, jobs=[]) as cp:
+                res = worker.run_job(job, client=worker.WorkerControlPlaneClient(cp.url, SYNTHETIC_CRED, allow_insecure_localhost=True), mirror_manager=worker.BareMirrorManager(root / "mirrors", url_builder=lambda _r: remote.as_uri()), worker_id="w-blk", worker_env={worker.WORKER_TOKEN_ENV_KEY: SYNTHETIC_CRED}, heartbeat_interval_seconds=5.0, command_builder=lambda _l, **_kw: [sys.executable, "-P", "-c", script], source_home=root / "empty-home")
+                self.assertEqual((res.status, res.verdict), ("completed", "blocked"))
+                posted = [b for p, b in cp.requests if p == "/audit-verdicts"][0]
+                self.assertEqual(posted["findings_truncated"], False)
+                self.assertRegex(posted["findings"][0]["finding_id"], r"^claude:[0-9a-f]{12,24}$")
+                self.assertEqual({k: v for k, v in posted["findings"][0].items() if k != "finding_id"}, {"severity": "P1", "file": "hello.txt", "line": 1, "title": "Unhandled error", "fix_hint": "Handle empty input cleanly"})
+            # Rolling-upgrade compatibility: un-upgraded control plane returning 400 falls back to metadata-only verdict.
+            with _MockControlPlane(cred=SYNTHETIC_CRED, jobs=[], reject_findings_400=True) as old_cp:
+                res_old = worker.run_job(job, client=worker.WorkerControlPlaneClient(old_cp.url, SYNTHETIC_CRED, allow_insecure_localhost=True), mirror_manager=worker.BareMirrorManager(root / "mirrors", url_builder=lambda _r: remote.as_uri()), worker_id="w-old", worker_env={worker.WORKER_TOKEN_ENV_KEY: SYNTHETIC_CRED}, heartbeat_interval_seconds=5.0, command_builder=lambda _l, **_kw: [sys.executable, "-P", "-c", script], source_home=root / "empty-home")
+                self.assertEqual((res_old.status, res_old.verdict), ("completed", "blocked"))
+                verdict_posts = [b for p, b in old_cp.requests if p == "/audit-verdicts"]
+                self.assertEqual((len(verdict_posts), "findings" in verdict_posts[0], "findings" in verdict_posts[1], verdict_posts[1]["findings_count"]), (2, True, False, 1))
+
+    def test_default_branch_structured_findings_opt_in_ignores_non_default_pr_base(self) -> None:
+        from code_mower import config as cm_config
+        from code_mower.provider_runners import pr_worktree
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote, _ = _create_remote_bare_repo(root, pr_number=50)
+            clone = root / "clone"
+            _git(root, "clone", "-b", "main", remote.as_uri(), str(clone))
+            # Default branch `main` has include_structured_findings: false; non-default PR base `feature-base` sets it true.
+            (clone / "code-mower.yml").write_text("version: 1\npublication:\n  include_structured_findings: false\n", encoding="utf-8")
+            _git(clone, "add", "code-mower.yml"); _git(clone, "commit", "-m", "main opt-out"); _git(clone, "push", "origin", "HEAD:refs/heads/main")  # noqa: E702
+            _git(clone, "checkout", "-b", "feature-base")
+            (clone / "code-mower.yml").write_text("version: 1\npublication:\n  include_structured_findings: true\n", encoding="utf-8")
+            _git(clone, "add", "code-mower.yml"); _git(clone, "commit", "-m", "feature opt-in"); _git(clone, "push", "origin", "HEAD:refs/heads/feature-base")  # noqa: E702
+            pr_meta_opt_out = {"base": {"ref": "feature-base", "repo": {"default_branch": "main"}}}
+            self.assertFalse(worker._read_default_branch_include_structured_findings(pr_meta_opt_out, clone, pr_worktree=pr_worktree, cm_config=cm_config))
+            # Missing, unsafe, or non-existent default branch fails closed to False.
+            for bad_meta in ({}, {"base": {"repo": {"default_branch": "../bad"}}}, {"base": {"repo": {"default_branch": "nonexistent"}}}):
+                self.assertFalse(worker._read_default_branch_include_structured_findings(bad_meta, clone, pr_worktree=pr_worktree, cm_config=cm_config))
+            # Opt-in on default branch `main` returns True even when PR base is a non-default branch.
+            _git(clone, "checkout", "main")
+            (clone / "code-mower.yml").write_text("version: 1\npublication:\n  include_structured_findings: true\n", encoding="utf-8")
+            _git(clone, "add", "code-mower.yml"); _git(clone, "commit", "-m", "main opt-in"); _git(clone, "push", "origin", "HEAD:refs/heads/main")  # noqa: E702
+            _git(clone, "checkout", "feature-base")
+            self.assertTrue(worker._read_default_branch_include_structured_findings(pr_meta_opt_out, clone, pr_worktree=pr_worktree, cm_config=cm_config))
 if __name__ == "__main__": unittest.main()  # noqa: E701

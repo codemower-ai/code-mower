@@ -73,3 +73,63 @@ class AuditDispatchTests(unittest.TestCase):
                                   target_url=["http://example.org", "https://x@y", "https://example.org/?token=test", "https://example.org/?client%5Fsecret=test"]).items():
             for value in values:
                 self.assertRaises(audit.AuditDispatchError, validate, RAW | {field: value})
+
+    def test_blocked_findings_check_run_rendering_and_validation(self):
+        f_p0 = {"finding_id": "F1", "severity": "P0", "file": "src/auth.py", "line": 18, "title": "Bypass check in token verifier", "fix_hint": "Require signature check before decoding payload"}
+        f_p2 = {"finding_id": "F2", "severity": "P2", "file": "src/api.py", "line": 44, "title": "Missing upper bound on retry loop"}
+        f_p3 = {"finding_id": "F3", "severity": "P3", "file": "src/util.py", "line": 7, "title": "Redundant branch in helper"}
+        f_redacted = {"finding_id": "F4", "severity": "P1", "file": "[redacted-path]", "line": 9, "title": "Unsafe host path omitted from annotations"}
+        f_line0 = {"finding_id": "F5", "severity": "P1", "file": "src/app.py", "line": 0, "title": "File-level issue without line number"}
+        blocked = validate(RAW | dict(verdict="blocked", findings_count=12, findings=[f_p0, f_p2, f_p3, f_redacted, f_line0], findings_truncated=True))
+        before_hash = hash(blocked)
+        f_p0_copy = dict(f_p0)
+        blocked_from_mutated = validate(RAW | dict(verdict="blocked", findings_count=12, findings=[f_p0_copy, f_p2, f_p3, f_redacted, f_line0], findings_truncated=True))
+        f_p0_copy["title"] = "mutated caller dict"
+        self.assertEqual((len({blocked, blocked_from_mutated}), hash(blocked_from_mutated), blocked.findings[0]["title"]), (1, before_hash, f_p0["title"]))
+        with self.assertRaises(TypeError):
+            blocked.findings[0]["title"] = "mutated"  # type: ignore[index]
+        check = blocked.to_check_run_payload()
+        out = check["output"]
+        self.assertEqual(check["conclusion"], "failure")
+        self.assertIn("| ID | Severity | File | Line | Title | Fix Hint |", out["text"])
+        self.assertIn("| F1 | P0 | `src/auth.py` | 18 | Bypass check in token verifier | Require signature check before decoding payload |", out["text"])
+        self.assertIn("| F2 | P2 | `src/api.py` | 44 | Missing upper bound on retry loop | - |", out["text"])
+        self.assertIn("Showing 5 of 12 findings (truncated).", out["text"])
+        self.assertLessEqual(len(out["text"]), 65_535)
+        self.assertEqual(out["annotations"], [
+            {"path": "src/auth.py", "start_line": 18, "end_line": 18, "annotation_level": "failure", "title": "[P0] F1", "message": "Bypass check in token verifier\nFix hint: Require signature check before decoding payload"},
+            {"path": "src/api.py", "start_line": 44, "end_line": 44, "annotation_level": "warning", "title": "[P2] F2", "message": "Missing upper bound on retry loop"},
+            {"path": "src/util.py", "start_line": 7, "end_line": 7, "annotation_level": "notice", "title": "[P3] F3", "message": "Redundant branch in helper"},
+        ])
+        no_hint = validate(RAW | dict(verdict="blocked", findings=[f_p2], findings_truncated=True)).to_check_run_payload()["output"]
+        self.assertIn("| ID | Severity | File | Line | Title |", no_hint["text"])
+        self.assertNotIn("Fix Hint", no_hint["text"])
+        self.assertIn("Showing 1 of 1+ findings (truncated).", no_hint["text"])
+        self.assertNotIn("annotations", validate(RAW | dict(verdict="blocked", findings=[f_redacted, f_line0])).to_check_run_payload()["output"])
+        for quiet in (
+            validate(RAW | dict(verdict="pass", findings=[f_p3])),
+            validate(RAW | dict(verdict="blocked", findings=[])),
+            validate(RAW | dict(verdict="blocked")),
+        ):
+            self.assertNotIn("text", quiet.to_check_run_payload()["output"])
+            self.assertNotIn("annotations", quiet.to_check_run_payload()["output"])
+        too_many = [{**f_p2, "finding_id": f"F{i}"} for i in range(1, 12)]
+        for bad_overrides in (
+            dict(findings="not-a-list"),
+            dict(findings=too_many),
+            dict(findings=[f_p2, f_p2]),
+            dict(findings=[{**f_p2, "extra": "nope"}]),
+            dict(findings=[{**f_p2, "file": "../etc/passwd"}]),
+            dict(findings=[{**f_p2, "file": "/tmp/a.py"}]),
+            dict(findings=[{**f_p2, "line": True}]),
+            dict(findings=[{**f_p2, "fix_hint": ""}]),
+            dict(findings=[{**f_p2, "fix_hint": "x = 1"}]),
+            dict(findings=[{**f_p2, "fix_hint": "a|b"}]),
+            dict(findings=[{**f_p2, "fix_hint": "line1\nline2"}]),
+            dict(findings=[{**f_p2, "fix_hint": "Bearer " + "x" * 20}]),
+            dict(findings=[{**f_p2, "fix_hint": "a" * 201}]),
+            dict(findings_truncated="yes"),
+            dict(findings_truncated=True),
+            dict(findings=[f_p0, f_p2], findings_count=1),
+        ):
+            self.assertRaises(audit.AuditDispatchError, validate, RAW | bad_overrides)

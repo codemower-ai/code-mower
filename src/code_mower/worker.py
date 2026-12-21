@@ -31,6 +31,7 @@ from . import __version__, audit_publication as publication, file_locks, vendor_
 from .github_app.audit_dispatch import AUDIT_VERDICT_SCHEMA, AuditDispatchError, AuditVerdictPayload
 from .github_app.webhook import compute_webhook_signature
 from .provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
+from .provider_runners.verdict_artifacts import collect_path_roots, normalize_structured_finding
 
 DEFAULT_WORKER_ENV_REL, DEFAULT_MIRRORS_REL = Path(".config/code-mower/worker.env"), Path(".local/share/code-mower/mirrors")
 WORKER_TOKEN_ENV_KEY, CONTROL_PLANE_URL_ENV_KEY, SIGNATURE_HEADER, VERDICT_PATH_ENV_KEY = "CODE_MOWER_WORKER_TOKEN", "CODE_MOWER_CONTROL_PLANE_URL", "X-Code-Mower-Signature-256", "CODE_MOWER_WORKER_VERDICT_PATH"
@@ -209,6 +210,41 @@ def _sanitize_summary(raw: Any, *, lane: str, verdict: str, findings_count: int)
     fallback = f"{lane} audit {verdict} ({findings_count} {'finding' if findings_count == 1 else 'findings'})"
     cleaned = re.sub(r"\s+", " ", re.sub(r"[^\x20-\x7e]+", " ", raw)).strip()[:240].strip() if isinstance(raw, str) else ""
     return fallback if (not cleaned or _SUMMARY_PROSE_RE.search(cleaned) or any(p.search(cleaned) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.contains_unsafe_finding_text(cleaned)) else cleaned
+def _sanitize_fix_hint(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip() or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS):
+        return None
+    cleaned = publication.sanitize_finding_title(raw)
+    if cleaned == publication.REDACTED_TITLE or publication.REDACTED_VALUE in cleaned or publication.REDACTED_PATH in cleaned or _SUMMARY_PROSE_RE.search(cleaned):
+        return None
+    return cleaned
+_FINDING_ID_LANES: Mapping[str, str] = {"antigravity": "antigravity-cli"}
+def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any], *, raw_verdict: str, lane: str) -> tuple[list[dict[str, Any]], int, bool]:
+    raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else None)
+    id_lane = _FINDING_ID_LANES.get(lane, lane)
+    norm_raw = [normalize_structured_finding(it, lane=id_lane) if isinstance(it, dict) else it for it in raw_findings] if raw_findings is not None else None
+    extract_input: dict[str, Any] = {
+        "verdict": raw_verdict.upper(),
+        "comment_body": data.get("comment_body") or nested.get("comment_body"),
+        "findings_total": data.get("findings_total", nested.get("findings_total")),
+        "findings_truncated": data.get("findings_truncated") is True or nested.get("findings_truncated") is True,
+    }
+    if norm_raw is not None:
+        extract_input["findings"] = norm_raw
+    sanitized, total_valid, truncated = publication.extract_sanitized_findings_with_metadata(extract_input, strip_worktree_prefix=True)
+    with _guard("invalid_verdict_artifact", publication.Refused, ValueError):
+        publication.validate_findings(sanitized)
+    raw_count = len(raw_findings) if raw_findings is not None else 0
+    total_count = max(total_valid, raw_count)
+    truncated = truncated or (len(sanitized) < total_count)
+    if norm_raw is not None:
+        valid_raw = [it for it in norm_raw if isinstance(it, dict) and str(it.get("severity") or "").strip().upper() in publication.FINDING_SEVERITIES]
+        valid_raw.sort(key=lambda it: publication.FINDING_SEVERITY_RANK.get(str(it.get("severity") or "").strip().upper(), 4))
+        if len(valid_raw[: publication.MAX_FINDINGS]) == len(sanitized):
+            for entry, raw_item in zip(sanitized, valid_raw[: publication.MAX_FINDINGS], strict=True):
+                raw_hint = raw_item.get("fix_hint") if isinstance(raw_item.get("fix_hint"), str) and raw_item["fix_hint"].strip() else raw_item.get("recommendation")
+                if (hint := _sanitize_fix_hint(raw_hint)) is not None:
+                    entry["fix_hint"] = hint
+    return sanitized, total_count, truncated
 def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, head_sha: str, lane: str) -> AuditVerdictPayload:
     root_resolved, preferred = artifact_dir.resolve(), artifact_dir / "verdict.json"
     _req(not preferred.is_symlink(), "invalid_verdict_artifact")
@@ -220,11 +256,19 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
     nested = data["verdict"] if isinstance(data.get("verdict"), Mapping) else data
     raw_verdict = _req((rv := str(nested.get("verdict") or "").strip().lower()) in {"pass", "blocked"}, "inconclusive_verdict", rv)
     _req(data.get("stale") is not True and not (raw_verdict == "pass" and (data.get("diff_truncated") is True or nested.get("diff_truncated") is True)), "inconclusive_verdict")
-    findings_list, raw_total, raw_digest = (nested.get("findings") if isinstance(nested.get("findings"), list) else []), data.get("findings_total", nested.get("findings_total")), data.get("digest")
-    findings_count = raw_total if type(raw_total) is int and raw_total >= len(findings_list) else len(findings_list)
+    include_findings = data.get("include_structured_findings") is True
+    if include_findings:
+        sanitized_findings, findings_count, findings_truncated = _extract_verdict_findings(data, nested, raw_verdict=raw_verdict, lane=lane)
+        payload_findings: tuple[dict[str, Any], ...] | None = tuple(sanitized_findings)
+    else:
+        raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else [])
+        raw_total = data.get("findings_total", nested.get("findings_total"))
+        findings_count = raw_total if type(raw_total) is int and 0 <= raw_total <= publication.MAX_FINDING_LINE and raw_total >= len(raw_findings) else len(raw_findings)
+        payload_findings, findings_truncated = None, False
+    raw_digest = data.get("digest")
     digest_hex = raw_digest if isinstance(raw_digest, str) and publication.DIGEST.fullmatch(raw_digest) else publication.digest(publication.canonical(data))
     summary = _sanitize_summary(nested.get("summary") or data.get("summary"), lane=lane, verdict=raw_verdict, findings_count=findings_count)
-    with _guard("invalid_verdict_artifact", AuditDispatchError): return AuditVerdictPayload(repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane, verdict=raw_verdict, digest=digest_hex, summary=summary, findings_count=findings_count)  # noqa: E701
+    with _guard("invalid_verdict_artifact", AuditDispatchError): return AuditVerdictPayload(repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane, verdict=raw_verdict, digest=digest_hex, summary=summary, findings_count=findings_count, findings=payload_findings, findings_truncated=findings_truncated)  # noqa: E701
 def _terminate_process_group(proc: subprocess.Popen[bytes], *, grace_seconds: float) -> None:
     proc.poll()
     if os.name != "posix":
@@ -303,7 +347,15 @@ def run_job(job: Mapping[str, Any], *, client: WorkerControlPlaneClient, mirror_
             if cancel_event.is_set() or timed_out or proc.returncode != 0: return JobResult("cancelled", repo, pr_number, head_sha, lane) if cancel_event.is_set() else _infra("executor_timeout" if timed_out else "executor_failed", lane, cancel_event)  # noqa: E701
             try: verdict = _parse_verdict_artifact(artifact_dir, repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane)  # noqa: E701
             except WorkerError as exc: return _infra(str(exc), lane, cancel_event)  # noqa: E701
-            submitted = _submit_with_retry(client, {"schema": AUDIT_VERDICT_SCHEMA, "lease_token": lease_token, "worker_id": worker_id, "repo": verdict.repo, "pr_number": verdict.pr_number, "head_sha": verdict.head_sha, "lane": verdict.lane, "verdict": verdict.verdict, "digest": verdict.digest, "summary": verdict.summary, "findings_count": verdict.findings_count}, cancel_event=cancel_event)
+            base_payload: dict[str, Any] = {"schema": AUDIT_VERDICT_SCHEMA, "lease_token": lease_token, "worker_id": worker_id, "repo": verdict.repo, "pr_number": verdict.pr_number, "head_sha": verdict.head_sha, "lane": verdict.lane, "verdict": verdict.verdict, "digest": verdict.digest, "summary": verdict.summary, "findings_count": verdict.findings_count}
+            if verdict.verdict != "pass" and verdict.findings:
+                try:
+                    submitted = _submit_with_retry(client, {**base_payload, "findings": [dict(item) for item in verdict.findings], "findings_truncated": verdict.findings_truncated}, cancel_event=cancel_event)
+                except WorkerControlPlaneError as exc:
+                    if exc.status_code != 400: raise  # noqa: E701
+                    submitted = _submit_with_retry(client, base_payload, cancel_event=cancel_event)
+            else:
+                submitted = _submit_with_retry(client, base_payload, cancel_event=cancel_event)
             return JobResult("cancelled", repo, pr_number, head_sha, lane) if submitted is None else JobResult("completed", verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, verdict=verdict.verdict)
     finally:
         with suppress(OSError): cleanup_ephemeral_audit_home(job_root)  # noqa: E701
@@ -356,6 +408,24 @@ def _authenticated_pr_worktree_git(pr_worktree: Any, repo_path: Path, *, token: 
     pr_worktree.run_git = _wrapped
     try: yield  # noqa: E701
     finally: pr_worktree.run_git = orig  # noqa: E701
+_DEFAULT_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}\Z")
+def _read_default_branch_include_structured_findings(pr_meta: Mapping[str, Any], repo_path: Path, *, pr_worktree: Any, cm_config: Any) -> bool:
+    pr_base = pr_meta.get("base") if isinstance(pr_meta, Mapping) else None
+    base_repo = pr_base.get("repo") if isinstance(pr_base, Mapping) else None
+    raw_branch = base_repo.get("default_branch") if isinstance(base_repo, Mapping) else None
+    if not isinstance(raw_branch, str) or raw_branch != raw_branch.strip() or not raw_branch or _SHA40_RE.fullmatch(raw_branch.lower()) or not _DEFAULT_BRANCH_RE.fullmatch(raw_branch) or ".." in raw_branch or "//" in raw_branch or raw_branch.startswith(("-", "/")) or raw_branch.endswith(("/", ".lock")) or raw_branch.lower().startswith(("refs/pull/", "pull/")):
+        return False
+    run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
+    try:
+        if pr_worktree.run_git(repo_path, ["fetch", "--no-tags", "origin", f"refs/heads/{raw_branch}"], check=False).returncode != 0:
+            return False
+        default_sha = pr_worktree.run_git_text(repo_path, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]).strip().lower()
+        if not _SHA40_RE.fullmatch(default_sha):
+            return False
+        default_cfg, _ = cm_config.read_trusted_repo_config(repo_path, default_sha, run_git)
+    except Exception:
+        return False
+    return isinstance(default_cfg, Mapping) and isinstance(pub_cfg := default_cfg.get("publication"), Mapping) and pub_cfg.get("include_structured_findings") is True
 def _exec_lane_job(lane: str, *, repo: str, pr_number: int, head_sha: str, repo_path: Path, verdict_out: Path) -> int:
     from . import config as cm_config, policy_profiles as cm_policy_profiles
     from .provider_runners import github_pr, pr_worktree
@@ -377,13 +447,16 @@ def _exec_lane_job(lane: str, *, repo: str, pr_number: int, head_sha: str, repo_
         run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
         t_blockers, t_profile = cm_config.load_trusted_audit_policy(repo_path, verified_base, run_git)
         raw_cfg, _ = cm_config.read_trusted_repo_config(repo_path, verified_base, run_git)
+        include_findings = _read_default_branch_include_structured_findings(pr_meta, repo_path, pr_worktree=pr_worktree, cm_config=cm_config)
+        wt_roots = collect_path_roots(repo_path)
         raw_rules = (raw_cfg.get("audit") or {}).get("path_profile_rules") if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("audit"), Mapping) else None
         path_rules = cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else {}
         if canonical in {"codex", "claude"}:
             from . import claude_audit_pr, codex_audit_pr
             res = codex_audit_pr.audit_pr(codex_audit_pr.AuditConfig(github_token=token, repo_paths={repo: repo_path}, codex_cli_path=os.environ.get("CODEX_CLI_PATH", codex_audit_pr.DEFAULT_CODEX_CLI_PATH), base_ref=base_ref_name, policy_profile=t_profile, path_profile_rules=path_rules, blocker_severities=t_blockers, disable_venv=True, dry_run=True), repo, pr_number) if canonical == "codex" else claude_audit_pr.audit_pr(claude_audit_pr.ClaudeAuditConfig(github_token=token, repo_paths={repo: repo_path}, claude_cli_path=os.environ.get("CLAUDE_CLI_PATH", claude_audit_pr.DEFAULT_CLAUDE_CLI_PATH), model=os.environ.get("CLAUDE_AUDIT_MODEL", claude_audit_pr.DEFAULT_CLAUDE_MODEL), effort=claude_audit_pr.resolve_claude_effort(None), base_ref=base_ref_name, policy_profile=t_profile, path_profile_rules=path_rules, blocker_severities=t_blockers, dry_run=True), repo, pr_number)
-            findings = list(res.parsed.structured_findings if canonical == "codex" else res.parsed.findings) if res.parsed else []
-            artifact = {"lane_id": canonical, "repo": res.repo, "pr_number": res.pr_number, "head_sha_start": res.head_sha_start, "head_sha_end": res.head_sha_end, "verdict": res.verdict, "findings": findings, "findings_total": len(findings)}
+            raw_list = list(res.parsed.structured_findings if canonical == "codex" else res.parsed.findings) if res.parsed else []
+            findings = [normalize_structured_finding(it, lane=canonical, roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list]
+            artifact = {"lane_id": canonical, "repo": res.repo, "pr_number": res.pr_number, "head_sha_start": res.head_sha_start, "head_sha_end": res.head_sha_end, "verdict": res.verdict, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings}
         else:
             from . import antigravity_cli_audit_pr as agy
             changed = [p for p in pr_worktree.run_git_text(repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
@@ -391,7 +464,9 @@ def _exec_lane_job(lane: str, *, repo: str, pr_number: int, head_sha: str, repo_
             payload = agy.run_antigravity_cli_audit(repo=repo, pr_number=pr_number, github_token=token, command=os.environ.get("ANTIGRAVITY_CLI_COMMAND", agy.DEFAULT_ANTIGRAVITY_COMMAND), expected_head_sha=head_sha, repo_path=repo_path, base_ref=verified_base, allow_ambient_home=allow_ambient_antigravity_home(os.environ), isolate_home=True)
             verdict_upper, _, _ = agy.format_antigravity_audit_comment(payload, merge_authority=True, blocker_severities=eff_blockers)
             v_obj, diag = (payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}), (payload.get("diagnostics") if isinstance(payload.get("diagnostics"), Mapping) else {})
-            artifact = {"lane_id": "antigravity", "repo": repo, "pr_number": pr_number, "head_sha_start": str(payload.get("head_sha") or ""), "head_sha_end": str(payload.get("head_sha_end") or payload.get("head_sha") or ""), "verdict": verdict_upper, "findings": list(v_obj.get("findings") or []) if isinstance(v_obj.get("findings"), list) else [], "diff_truncated": diag.get("diff_truncated") is not False, "returncode": payload.get("returncode")}
+            raw_list = list(v_obj.get("findings") or []) if isinstance(v_obj.get("findings"), list) else []
+            findings = [normalize_structured_finding(it, lane=_FINDING_ID_LANES["antigravity"], roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list]
+            artifact = {"lane_id": "antigravity", "repo": repo, "pr_number": pr_number, "head_sha_start": str(payload.get("head_sha") or ""), "head_sha_end": str(payload.get("head_sha_end") or payload.get("head_sha") or ""), "verdict": verdict_upper, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings, "diff_truncated": diag.get("diff_truncated") is not False, "returncode": payload.get("returncode")}
     verdict_out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     verdict_out.write_text(json.dumps(artifact, sort_keys=True) + "\n", encoding="utf-8")
     return 0
