@@ -376,6 +376,7 @@ def lineage_history(fetch_page, *, page_size=GITHUB_COMMENT_PAGE_SIZE, max_pages
     request_budget = max_pages * 4 + 8
     requests = total_bytes = 0
     observed: dict[int, str] = {}
+    pagination_drift = False
 
     class _DriftError(Exception):
         pass
@@ -418,6 +419,7 @@ def lineage_history(fetch_page, *, page_size=GITHUB_COMMENT_PAGE_SIZE, max_pages
         return raw
 
     def attempt(size):
+        nonlocal pagination_drift
         items = []
         fingerprints: dict[int, str] = {}
         page = 1
@@ -438,13 +440,16 @@ def lineage_history(fetch_page, *, page_size=GITHUB_COMMENT_PAGE_SIZE, max_pages
                 if comment_id in fingerprints:
                     raise CommentHistoryError("GitHub comment history contains duplicate ids")
                 if comment_id in observed and observed[comment_id] != fingerprint:
-                    raise _DriftError("GitHub comment history changed during pagination")
+                    pagination_drift = True
+                else:
+                    observed[comment_id] = fingerprint
                 fingerprints[comment_id] = fingerprint
-                observed[comment_id] = fingerprint
                 items.append(comment)
                 if len(items) > item_budget:
                     raise CommentHistoryError("GitHub comment history exceeds item budget")
             if len(raw) < size:
+                if pagination_drift:
+                    raise _DriftError("GitHub comment history changed during pagination")
                 return items, fingerprints
             page += 1
 
@@ -453,6 +458,7 @@ def lineage_history(fetch_page, *, page_size=GITHUB_COMMENT_PAGE_SIZE, max_pages
         # cumulative across retries to enforce the overall byte ceiling.
         requests = 0
         observed.clear()
+        pagination_drift = False
         accepted_size = page_size
         try:
             while True:

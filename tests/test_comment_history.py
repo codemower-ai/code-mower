@@ -210,6 +210,54 @@ class CommentHistoryTests(unittest.TestCase):
         self.assertEqual(reread_sleeps, [])
         self.assertEqual(len(reread_calls), 2)
 
+        # Duplicate IDs (same-page or cross-page) appearing after an edited comment
+        # on reread must fail closed immediately as duplicate IDs without retrying.
+        c1_v1 = {"id": 1, "body": "v1", "user": {"login": "f"}}
+        c1_v2 = {"id": 1, "body": "v2", "user": {"login": "f"}}
+        c2 = {"id": 2, "body": "ok", "user": {"login": "f"}}
+        for dup_case, psize, seq in (
+            ("same_page", 10, [[c1_v1, c2], [c1_v2, c1_v2]]),
+            ("cross_page", 2, [[c1_v1, c2], [], [c1_v2, c2], [c1_v2]]),
+        ):
+            with self.subTest(dup_after_edit=dup_case):
+                d_calls, d_sleeps = [], []
+
+                def fetch_dup(page, size, _seq=seq, _calls=d_calls):
+                    idx = len(_calls)
+                    _calls.append((page, size))
+                    return page_payload(_seq[min(idx, len(_seq) - 1)])
+
+                with self.assertRaisesRegex(CommentHistoryError, "duplicate ids"):
+                    lineage_history(
+                        fetch_dup, page_size=psize, return_raw=True,
+                        drift_retries=1, drift_retry_delay_seconds=0.5, sleep=d_sleeps.append,
+                    )
+                self.assertEqual(d_sleeps, [])
+                self.assertEqual(len(d_calls), len(seq))
+
+        # Drift observed before an oversized-page adaptive restart must remain detected
+        # even if the comment reverts to its initial value on a subsequent restart.
+        r_calls = 0
+
+        def fetch_flap(page, size):
+            nonlocal r_calls
+            r_calls += 1
+            if r_calls == 1:
+                return page_payload([c1_v1, c2, {"id": 3, "body": "c", "user": {"login": "f"}}, {"id": 4, "body": "d", "user": {"login": "f"}}])
+            if r_calls == 2:
+                return GitHubCommentPage([{"id": 5, "body": "e", "user": {"login": "f"}}], 900)
+            if r_calls == 3:
+                return page_payload([c1_v2, c2])
+            if r_calls == 4:
+                return GitHubCommentPage([{"id": 5, "body": "e", "user": {"login": "f"}}], 900)
+            return page_payload([c1_v1] if page == 1 else ([c2] if page == 2 else []))
+
+        with self.assertRaisesRegex(CommentHistoryError, "changed during pagination"):
+            lineage_history(
+                fetch_flap, page_size=4, max_response_bytes=800, max_total_bytes=20_000,
+                return_raw=True, drift_retries=0,
+            )
+
     def test_drift_retry_validation_and_fetch_issue_comments_forwarding(self):
         noop = self.fetcher(self.comments(1, body_bytes=1), [])
         for bad_kwargs in (
