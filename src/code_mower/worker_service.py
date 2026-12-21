@@ -497,7 +497,7 @@ def _tokens_invoke_worker(tokens: Sequence[str]) -> bool:
     non_worker_cm = any(Path(tokens[k]).name == "code-mower" and k + 1 < len(tokens) and not tokens[k + 1].startswith("-") and tokens[k + 1] != "worker" for k in range(len(tokens)))
     for j, tok in enumerate(tokens):
         if _is_worker_prog(list(tokens[j:])) or (not non_worker_cm and _is_worker_name(tok)): return True  # noqa: E701
-        if Path(tok).name == "code-mower" and j + 1 < len(tokens) and tokens[j + 1] == "worker": return True  # noqa: E701
+        if (Path(tok).name == "code-mower" or Path(tok).name.startswith("code-mower@")) and j + 1 < len(tokens) and tokens[j + 1] == "worker": return True  # noqa: E701
         if tok == "-m" and j + 1 < len(tokens) and (tokens[j + 1] == "code_mower.worker" or (tokens[j + 1] in {"code_mower", "code_mower.cli"} and j + 2 < len(tokens) and tokens[j + 2] == "worker")): return True  # noqa: E701
         if tok == "-c" and j + 1 < len(tokens) and "code_mower.worker" in tokens[j + 1]: return True  # noqa: E701
     return False
@@ -523,16 +523,18 @@ def _strip_posix_shell_comments(script: str) -> str:
     return "".join(out)
 def _shell_script_uses_env(script: str, *, default_env_real: str, target_env_real: str, home: Path) -> bool:
     cleaned = _strip_posix_shell_comments(script)
+    can_hit = default_env_real == target_env_real or any(ch in cleaned for ch in "$`*?")
     try:
         lex = shlex.shlex(cleaned, posix=True, punctuation_chars="();<>|&\n")
         lex.commenters, lex.whitespace, lex.whitespace_split = "", " \t\r", True
         tokens = list(lex)
-    except ValueError: return any(w in cleaned for w in ("code-mower", "code_mower", "mower"))  # noqa: E701
-    if not any(Path(t).name == "code-mower" or "code_mower" in t or _is_worker_name(t) for t in tokens):
-        return "mower" in cleaned and "worker" in cleaned and any(x in cleaned for x in ("`", "$(", "${", "$"))
-    if not any("worker" in t for t in tokens):
-        return "eval" in tokens or any(Path(tokens[k]).name == "code-mower" and k + 1 < len(tokens) and any(ch in tokens[k + 1] for ch in "$`") for k in range(len(tokens)))
-    if any(x in cleaned for x in ("`", "$(", "${")) or any(tok in _SHELL_UNSAFE_TOKENS or any(c in tok for c in "(){}<") for tok in tokens): return True  # noqa: E701
+    except ValueError: return can_hit and any(w in cleaned for w in ("code-mower", "code_mower", "mower"))  # noqa: E701
+    if not any("code-mower" in t or "code_mower" in t for t in tokens):
+        return can_hit and "mower" in cleaned and "worker" in cleaned and any(x in cleaned for x in ("`", "$(", "${", "$"))
+    if not any(t == "worker" or "code_mower.worker" in t or _is_worker_name(t) or (k > 0 and _SHELL_C_FLAG_RE.fullmatch(tokens[k - 1]) and "worker" in t) for k, t in enumerate(tokens)):
+        return can_hit and ("eval" in tokens or any((Path(tokens[k]).name == "code-mower" or Path(tokens[k]).name.startswith("code-mower@")) and k + 1 < len(tokens) and any(ch in tokens[k + 1] for ch in "$`") for k in range(len(tokens))))
+    if any(x in cleaned for x in ("`", "$(", "${")) or any(tok in _SHELL_UNSAFE_TOKENS or _SHELL_C_FLAG_RE.fullmatch(tok) or any(c in tok for c in "(){}<") for tok in tokens):
+        return can_hit
     subs: list[list[str]] = []
     cur: list[str] = []
     for tok in tokens:
@@ -548,7 +550,7 @@ def _shell_script_uses_env(script: str, *, default_env_real: str, target_env_rea
             elif any(ch in sub_env for ch in "$`*?") or not (os.path.isabs(sub_env) or sub_env.startswith("~")) or os.path.realpath(_env_path(sub_env, home=home)) == target_env_real:
                 return True
         elif any("code_mower.worker" in t for t in sub) or (any("mower" in t for t in sub) and any("worker" in t for t in sub) and not any(Path(sub[k]).name == "code-mower" and k + 1 < len(sub) and not sub[k + 1].startswith("-") and sub[k + 1] != "worker" for k in range(len(sub)))):
-            return True
+            return can_hit
     return False
 def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_env_real: str, home: Path) -> bool:
     prog_list = pl.get("ProgramArguments") if isinstance(pl.get("ProgramArguments"), list) else []
