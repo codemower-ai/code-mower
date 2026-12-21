@@ -488,13 +488,11 @@ def _sync_railway_worker_token(cmd: Sequence[str], *, token: str, run: RunFn, en
     except (OSError, subprocess.SubprocessError) as exc: return {"enabled": True, "applied": False, "ok": False, "command": list(cmd), "error": f"railway CLI failed ({type(exc).__name__})"}  # noqa: E701
     if proc.returncode != 0: return {"enabled": True, "applied": False, "ok": False, "command": list(cmd), "exit_code": proc.returncode, "error": f"railway variable set failed (exit {proc.returncode})"}  # noqa: E701
     return {"enabled": True, "applied": True, "ok": True, "command": list(cmd), "exit_code": 0}
-def _build_railway_hint(railway_cmd: Sequence[str], *, target_env: Path, env_has_active_token: bool, token_file: Path | None) -> str:
-    hint_cmd = list(railway_cmd)
-    if "--service" not in hint_cmd: hint_cmd.extend(["--service", "<RAILWAY_SERVICE>"])  # noqa: E701
-    if "--environment" not in hint_cmd: hint_cmd.extend(["--environment", "<RAILWAY_ENV>"])  # noqa: E701
-    if env_has_active_token: return f"grep '^{worker.WORKER_TOKEN_ENV_KEY}=' {shlex.quote(str(target_env))} | cut -d= -f2- | {shlex.join(hint_cmd)}"  # noqa: E701
-    if token_file is not None: return f"{shlex.join(hint_cmd)} < {shlex.quote(str(token_file))}"  # noqa: E701
-    return f"printf '%s' '<WORKER_TOKEN>' | {shlex.join(hint_cmd)}"
+def _build_railway_hint(railway_cmd: Sequence[str], *, target_env: Path, env_has_active_token: bool, token_file: Path | None) -> str | None:
+    if "--service" not in railway_cmd or "--environment" not in railway_cmd: return None  # noqa: E701
+    if env_has_active_token: return f"grep '^{worker.WORKER_TOKEN_ENV_KEY}=' {shlex.quote(str(target_env))} | cut -d= -f2- | {shlex.join(railway_cmd)}"  # noqa: E701
+    if token_file is not None: return f"{shlex.join(railway_cmd)} < {shlex.quote(str(token_file))}"  # noqa: E701
+    return None
 def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequence[str] | None = None, concurrency: int = worker.DEFAULT_CONCURRENCY, env_file: str | Path | None = None, plist_path: str | Path | None = None, railway_service: str | None = None, railway_env: str | None = None, sync_railway: bool = False, token_stdin: bool = False, token_file: str | Path | None = None, rotate_token: bool = False, apply: bool = False, skip_smoke: bool = False, no_launchctl: bool = False, allow_insecure_localhost: bool = False, python_exe: str | Path | None = None, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, stdin: TextIO | None = None, http_get: HttpGetFn | None = None) -> dict[str, Any]:
     eff_env, base_home, runner = (os.environ if env is None else env), _home(home, env), (subprocess.run if run is None else run)
     valid_lanes, valid_conc = _validate_lanes(lanes), _validate_concurrency(concurrency)
@@ -517,23 +515,22 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
     pl_prog = existing_pl.get("ProgramArguments") if (existing_pl is not None and isinstance(existing_pl.get("ProgramArguments"), list)) else []
     pl_url = (_plist_flag(pl_prog, "--control-plane-url") or "").strip() if existing_pl is not None else ""
     pl_env_matches = existing_pl is not None and os.path.realpath(_env_path(_plist_flag(pl_prog, "--env-file"), home=base_home)) == os.path.realpath(target_env)
+    target_pl_real, target_env_real, default_pl_real = os.path.realpath(target_plist), os.path.realpath(target_env), os.path.realpath(default_plist)
     if resolved_url is not None and prior_raw_url is not None and prior_raw_url.rstrip("/") != resolved_url:
-        raise WorkerServiceError(f"existing {target_env} is configured for a different control-plane URL; pass a distinct --env-file or run `code-mower worker service remove --remove-env` first")
+        raise WorkerServiceError(f"existing {target_env} is configured for a different control-plane URL; pass a distinct --env-file or remove that worker.env first")
     if resolved_url is not None and had_token and prior_raw_url is None and not (pl_env_matches and pl_url and pl_url.rstrip("/") == resolved_url):
-        raise WorkerServiceError(f"existing {target_env} contains a worker token without a recorded control-plane URL; pass a distinct --env-file or run `code-mower worker service remove --remove-env` first")
-    if os.path.realpath(default_plist) != os.path.realpath(target_plist) and os.path.lexists(default_plist):
+        raise WorkerServiceError(f"existing {target_env} contains a worker token without a recorded control-plane URL; pass a distinct --env-file or remove that worker.env first")
+    if default_pl_real != target_pl_real and os.path.lexists(default_plist):
         _, def_pl, def_err = runners._load_plist_checked(default_plist)
         _req(def_err is None and isinstance(def_pl, Mapping), def_err or f"unreadable default LaunchAgent plist: {default_plist}")
-        if def_pl.get("Label") == LAUNCHAGENT_LABEL:
-            def_prog = def_pl.get("ProgramArguments") if isinstance(def_pl.get("ProgramArguments"), list) else []
-            if os.path.realpath(_env_path(_plist_flag(def_prog, "--env-file"), home=base_home)) == os.path.realpath(target_env):
-                raise WorkerServiceError(f"default LaunchAgent plist ({default_plist}) already uses {target_env}; pass a distinct --env-file or remove it with `code-mower worker service remove` first")
+        def_prog = def_pl.get("ProgramArguments") if isinstance(def_pl.get("ProgramArguments"), list) else []
+        if (def_pl.get("Label") == LAUNCHAGENT_LABEL or _is_worker_prog(def_prog)) and os.path.realpath(_env_path(_plist_flag(def_prog, "--env-file"), home=base_home)) == target_env_real:
+            raise WorkerServiceError(f"default LaunchAgent plist ({default_plist}) already uses {target_env}; pass a distinct --env-file or remove it with `code-mower worker service remove --plist-path {shlex.quote(str(default_plist))}` first")
     if existing_pl is not None and resolved_url is not None and (not pl_url or pl_url.rstrip("/") != resolved_url):
-        raise WorkerServiceError(f"existing LaunchAgent plist ({target_plist}) targets a different or unrecorded control-plane URL; run `code-mower worker service remove` first")
-    target_pl_real, target_env_real = os.path.realpath(target_plist), os.path.realpath(target_env)
+        raise WorkerServiceError(f"existing LaunchAgent plist ({target_plist}) targets a different or unrecorded control-plane URL; remove it with `code-mower worker service remove --plist-path {shlex.quote(str(target_plist))}` first")
     for pl_dir in dict.fromkeys(d for d in (default_plist.parent, target_plist.parent) if os.path.lexists(d) and not os.path.islink(d) and os.path.isdir(d)):
         for cand in sorted(pl_dir.iterdir()):
-            if cand.suffix != ".plist" or os.path.realpath(cand) in {target_pl_real, os.path.realpath(default_plist)}: continue  # noqa: E701
+            if cand.suffix != ".plist" or os.path.realpath(cand) in {target_pl_real, default_pl_real}: continue  # noqa: E701
             if cand.is_symlink():
                 _req(not cand.name.startswith(LAUNCHAGENT_LABEL), f"refusing symlinked worker LaunchAgent plist: {cand}")
                 continue
@@ -541,10 +538,9 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
             if c_err is not None or not isinstance(c_pl, Mapping):
                 _req(not cand.name.startswith(LAUNCHAGENT_LABEL), c_err or f"unreadable worker LaunchAgent plist: {cand}")
                 continue
-            if c_pl.get("Label") == LAUNCHAGENT_LABEL:
-                c_prog = c_pl.get("ProgramArguments") if isinstance(c_pl.get("ProgramArguments"), list) else []
-                if os.path.realpath(_env_path(_plist_flag(c_prog, "--env-file"), home=base_home)) == target_env_real:
-                    raise WorkerServiceError(f"LaunchAgent plist ({cand}) already uses {target_env}; pass a distinct --env-file or remove it first")
+            c_prog = c_pl.get("ProgramArguments") if isinstance(c_pl.get("ProgramArguments"), list) else []
+            if (c_pl.get("Label") == LAUNCHAGENT_LABEL or _is_worker_prog(c_prog)) and os.path.realpath(_env_path(_plist_flag(c_prog, "--env-file"), home=base_home)) == target_env_real:
+                raise WorkerServiceError(f"LaunchAgent plist ({cand}) already uses {target_env}; pass a distinct --env-file or remove that LaunchAgent first")
     if apply and sys.platform == "darwin" and not no_launchctl:
         for domain in _launchd_domains():
             proc = _run_cmd(["launchctl", "print", f"{domain}/{LAUNCHAGENT_LABEL}"], run=runner)
@@ -553,14 +549,14 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
                 m = _LAUNCHD_PATH_RE.search(out)
                 loaded_pl = Path(m.group(1).strip()) if m else None
                 if loaded_pl is None or os.path.realpath(loaded_pl) != target_pl_real:
-                    raise WorkerServiceError(f"LaunchAgent {LAUNCHAGENT_LABEL} is already loaded in {domain} from an unverified or different plist{f' ({loaded_pl})' if loaded_pl else ''}; run `code-mower worker service remove` first")
+                    raise WorkerServiceError(f"LaunchAgent {LAUNCHAGENT_LABEL} is already loaded in {domain} from an unverified or different plist{f' ({loaded_pl})' if loaded_pl else ''}; unload and remove that LaunchAgent first")
                 m_args = _LAUNCHD_ARGS_RE.search(out)
-                _req(m_args is not None, f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded in {domain} without verifiable arguments; run `code-mower worker service remove` first")
+                _req(m_args is not None, f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded in {domain} without verifiable arguments; remove it with `code-mower worker service remove --plist-path {shlex.quote(str(target_plist))}` first")
                 assert m_args is not None
                 l_args = [ln.strip() for ln in m_args.group(1).splitlines() if ln.strip()]
                 l_url, l_env = (_plist_flag(l_args, "--control-plane-url") or "").strip(), _plist_flag(l_args, "--env-file")
                 if not l_url or (resolved_url is not None and l_url.rstrip("/") != resolved_url) or os.path.realpath(_env_path(l_env, home=base_home)) != target_env_real:
-                    raise WorkerServiceError(f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded in {domain} with different arguments; run `code-mower worker service remove` first")
+                    raise WorkerServiceError(f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded in {domain} with different arguments; remove it with `code-mower worker service remove --plist-path {shlex.quote(str(target_plist))}` first")
                 continue
             detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
             clean_absent = proc.returncode in {3, 112, 113, 125} or bool(_NOT_LOADED_RE.search(detail) or _GUI_DOMAIN_UNAVAILABLE_RE.search(detail))

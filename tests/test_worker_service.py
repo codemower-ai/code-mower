@@ -275,13 +275,13 @@ class WorkerServiceTests(unittest.TestCase):
             # --sync-railway requires explicit --railway-service and --railway-env (no ambient Railway deployment writes).
             self.assertRaisesRegex(worker_service.WorkerServiceError, "--railway-service and --railway-env", worker_service.run_worker_pair, sync_railway=True, env={}, home=home)
             dry = worker_service.run_worker_pair(railway_service="cloud-gate", railway_env="production", sync_railway=True, apply=False, skip_smoke=True, no_launchctl=True, env={}, home=home, http_get=fake_http)
-            self.assertEqual((dry["ok"], dry["dry_run"], dry["paired"], dry["control_plane_url"], dry["token_action"], dry["railway_sync"]["applied"], dry["control_plane"]["readyz"]["ok"], dry["control_plane"]["worker_status"]), (True, True, False, "https://gate.example.com", "generated", False, True, None))
+            self.assertEqual((dry["ok"], dry["dry_run"], dry["paired"], dry["control_plane_url"], dry["token_action"], dry["railway_sync"]["applied"], dry["railway_hint"], dry["control_plane"]["readyz"]["ok"], dry["control_plane"]["worker_status"]), (True, True, False, "https://gate.example.com", "generated", False, None, True, None))
             self.assertEqual(dry["railway_sync"]["command"], ["railway", "variable", "set", "CODE_MOWER_WORKER_TOKEN", "--stdin", "--service", "cloud-gate", "--environment", "production"])
-            self.assertTrue(len(seen_reqs) == 1 and "Authorization" not in seen_reqs[0][1] and not (cfg_dir / "worker.env").exists() and not (home / worker_service.DEFAULT_PLIST_REL).exists() and "worker.env" not in dry["railway_hint"])
+            self.assertTrue(len(seen_reqs) == 1 and "Authorization" not in seen_reqs[0][1] and not (cfg_dir / "worker.env").exists() and not (home / worker_service.DEFAULT_PLIST_REL).exists())
             self.assertIn("Paired: False", worker_service.render_worker_text(dry))
-            # Dry-run without --railway-service/--railway-env never emits an ambient un-targeted Railway command.
+            # Dry-run without --railway-service/--railway-env or active token file never emits a placeholder or untargeted Railway command.
             dry_no_rw = worker_service.run_worker_pair(apply=False, env={}, home=home, http_get=fake_http)
-            self.assertTrue("<RAILWAY_SERVICE>" in dry_no_rw["railway_hint"] and "<RAILWAY_ENV>" in dry_no_rw["railway_hint"])
+            self.assertIsNone(dry_no_rw["railway_hint"])
             # Bootstrap (--sync-railway --rotate-token on 404 with worker_pool present): verifies Railway service domain, writes 0600 env first, pushes token on stdin, verifies GET /worker/status Bearer auth, installs plist, runs smoke.
             seen_reqs.clear()
             seen_runs: list[tuple[list[str], object]] = []
@@ -372,8 +372,9 @@ class WorkerServiceTests(unittest.TestCase):
                 self.assertRaisesRegex(worker_service.WorkerServiceError, "already loaded", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, "state = running\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
                 self.assertRaisesRegex(worker_service.WorkerServiceError, "without verifiable arguments", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"state = running\n\tpath = {home / worker_service.DEFAULT_PLIST_REL}\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
                 self.assertRaisesRegex(worker_service.WorkerServiceError, "different arguments", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"state = running\n\tpath = {home / worker_service.DEFAULT_PLIST_REL}\n\targuments = {{\n\t\t--control-plane-url\n\t\thttps://other.example.com\n\t}}\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
-            # Sibling custom worker plist in LaunchAgents/ referencing the same worker.env fails closed even under --no-launchctl.
-            (sib_pl := (home / worker_service.DEFAULT_PLIST_REL).parent / "com.codemower.worker.custom.plist").write_bytes((home / worker_service.DEFAULT_PLIST_REL).read_bytes())
+            # Sibling custom-labeled worker plist in LaunchAgents/ referencing the same worker.env fails closed even under --no-launchctl.
+            sib_data = {**plistlib.loads((home / worker_service.DEFAULT_PLIST_REL).read_bytes()), "Label": "com.example.custom-worker"}
+            (sib_pl := (home / worker_service.DEFAULT_PLIST_REL).parent / "com.example.custom-worker.plist").write_bytes(plistlib.dumps(sib_data))
             self.assertRaisesRegex(worker_service.WorkerServiceError, "already uses", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
             sib_pl.unlink()
             (def_pl_p := home / worker_service.DEFAULT_PLIST_REL).write_text("not-valid-plist", encoding="utf-8")
