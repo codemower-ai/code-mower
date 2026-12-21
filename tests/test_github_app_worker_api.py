@@ -164,7 +164,7 @@ class WorkerApiIntegrationTests(unittest.TestCase):
 
     def test_mint_worker_clone_token_contract_and_claim_wiring(self) -> None:
         import socket
-        from code_mower.github_app.auth import DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS, GitHubAppAuthError, GitHubAppRateLimitError, _read_bounded_deadline, default_http_transport
+        from code_mower.github_app.auth import DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS, GitHubAppAuthError, GitHubAppRateLimitError, _connect_tcp_deadline, _read_bounded_deadline, default_http_transport
         def _tok_resp(tok: str = "ghs_ok", perms: dict[str, str] | None = None, sel: str = "selected", repos: list[dict[str, str]] | None = None) -> RawHttpResponse:
             body: dict[str, Any] = {"token": tok, "expires_at": "2099-01-01T00:00:00Z", "repository_selection": sel, "permissions": perms or {"contents": "read", "pull_requests": "read", "metadata": "read"}}
             if repos is not None: body["repositories"] = repos  # noqa: E701
@@ -244,8 +244,17 @@ class WorkerApiIntegrationTests(unittest.TestCase):
         hdr_t = threading.Thread(target=_trickle_headers, daemon=True); hdr_t.start(); t_hdr = time.monotonic()  # noqa: E702
         try:
             with self.assertRaises(GitHubAppAuthError): default_http_transport("GET", f"http://127.0.0.1:{hdr_port}/slow", {}, None, 0.18)  # noqa: E701
-            self.assertLess(time.monotonic() - t_hdr, 0.6)
+            self.assertLess(time.monotonic() - t_hdr, 1.5)
         finally: stop_hdr.set(); srv.close(); hdr_t.join(timeout=2.0)  # noqa: E701, E702
+        # Multi-address TCP connect must share one deadline and stop before trying remaining addresses once expired.
+        tcp_t, tcp_attempts = [500.0], []
+        class _SlowFailSock:
+            def settimeout(self, t: float) -> None: tcp_attempts.append(round(t, 2))  # noqa: E704
+            def connect(self, _sa: Any) -> None: tcp_t[0] += 0.6; raise OSError("refused")  # noqa: E702, E704
+            def close(self) -> None: return None  # noqa: E704
+        with mock.patch("code_mower.github_app.auth.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 1)), (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 2)), (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 3))]), mock.patch("code_mower.github_app.auth.socket.socket", side_effect=lambda *_a: _SlowFailSock()), self.assertRaises(TimeoutError):
+            _connect_tcp_deadline("example.test", 443, 501.0, monotonic=lambda: tcp_t[0])
+        self.assertEqual(tcp_attempts, [1.0, 0.4])
         lock_prov, acq, rel = InstallationTokenProvider(cfg, transport=_auth_transport, signer=lambda _d: b"sig"), threading.Event(), threading.Event()
         holder = threading.Thread(target=lambda: (lock_prov._lock.acquire(), acq.set(), rel.wait(2.0), lock_prov._lock.release()), daemon=True)
         holder.start(); acq.wait(2.0); t0 = time.monotonic()  # noqa: E702

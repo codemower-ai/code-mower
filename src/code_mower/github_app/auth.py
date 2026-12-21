@@ -514,19 +514,47 @@ class _DeadlineSock:
     def __getattr__(self, name: str) -> Any: return getattr(self._sock, name)  # noqa: E704
 
 
+def _connect_tcp_deadline(host: str, port: int, deadline: float, source_address: Any = None, *, monotonic: Callable[[], float] = time.monotonic) -> socket.socket:
+    if deadline - monotonic() <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+    last_err: OSError | None = None
+    for af, socktype, proto, _canon, sa in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+        if (rem := deadline - monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(rem)
+            if source_address: sock.bind(source_address)  # noqa: E701
+            sock.connect(sa)
+            if deadline - monotonic() <= 0: sock.close(); raise TimeoutError("deadline exceeded")  # noqa: E701, E702
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None: sock.close()  # noqa: E701
+    raise last_err if last_err is not None else OSError("getaddrinfo returns an empty list")
+
+
 def _open_no_redirect(request: urllib.request.Request, *, timeout: float, deadline: float | None = None) -> Any:
     """Open an HTTP request without following redirects, bounded by an absolute deadline."""
     eff_deadline = (time.monotonic() + max(0.01, float(timeout))) if deadline is None else deadline
-    def _connect_with_deadline(conn: Any, base_connect: Callable[[], None]) -> None:
-        if (rem := eff_deadline - time.monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
-        conn.timeout = rem
-        base_connect()
-        if eff_deadline - time.monotonic() <= 0: conn.close(); raise TimeoutError("deadline exceeded")  # noqa: E701, E702
-        conn.sock = _DeadlineSock(conn.sock, eff_deadline)
     class _HTTPConn(http.client.HTTPConnection):
-        def connect(self) -> None: _connect_with_deadline(self, super().connect)  # noqa: E704
+        def connect(self) -> None:
+            self.sock = _DeadlineSock(_connect_tcp_deadline(self.host, self.port, eff_deadline, self.source_address), eff_deadline)
+            if self._tunnel_host: self._tunnel()  # noqa: E701
     class _HTTPSConn(http.client.HTTPSConnection):
-        def connect(self) -> None: _connect_with_deadline(self, super().connect)  # noqa: E704
+        def connect(self) -> None:
+            raw: Any = _connect_tcp_deadline(self.host, self.port, eff_deadline, self.source_address)
+            try:
+                if self._tunnel_host:
+                    self.sock = _DeadlineSock(raw, eff_deadline); self._tunnel(); raw = self.sock._sock  # noqa: E702
+                if (rem := eff_deadline - time.monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+                raw.settimeout(rem)
+                raw = self._context.wrap_socket(raw, server_hostname=self._tunnel_host or self.host, do_handshake_on_connect=False)
+                if (rem := eff_deadline - time.monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+                raw.settimeout(rem); raw.do_handshake()  # noqa: E702
+                if eff_deadline - time.monotonic() <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+                self.sock = _DeadlineSock(raw, eff_deadline)
+            except BaseException:
+                raw.close(); self.sock = None; raise  # noqa: E702
     class _HTTPHandler(urllib.request.HTTPHandler):
         def http_open(self, req: urllib.request.Request) -> Any: return self.do_open(_HTTPConn, req)  # noqa: E704
     class _HTTPSHandler(urllib.request.HTTPSHandler):
