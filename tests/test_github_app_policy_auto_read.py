@@ -19,18 +19,14 @@ POLICY_V2_A = "version: 2\npreset: team\nblocking:\n  severities: [P0, P1, P2]\n
 POLICY_V2_B = "version: 2\npreset: team\nblocking:\n  severities: [P0, P1, P2]\n  p2_round_limit: 2\nlanes: [codex, claude]\ngate_publisher: cloud_app\nprotected_paths:\n  - .github/workflows/\n"
 POLICY_V1 = "version: 1\nowner_surface:\n  owner_login: repo-owner\naudit:\n  p2_round_limit: 5\ngate:\n  publisher: cloud_app\n"
 
-
 class _AutoReadServer(FakeGitHubServer):
     def __init__(self, *, profile_name: str = "active_pr_ops") -> None:
         super().__init__(profile_name=profile_name, allow_actions_read=True)
         self.files_by_key: dict[tuple[str, str, str], tuple[int, Any]] = {}
-        self.content_calls: list[tuple[str, str]] = []
-        self.token_requests: list[dict[str, Any]] = []
-        self.force_grant_contents: str | None = None
-        self.on_content_fetch: Any = None
+        self.content_calls: list[tuple[str, str]] = []; self.token_requests: list[dict[str, Any]] = []  # noqa: E702
+        self.force_grant_contents: str | None = None; self.on_content_fetch: Any = None  # noqa: E702
     def auth_transport(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
-        req = json.loads(body.decode("utf-8")) if body else {}
-        self.token_requests.append(req)
+        req = json.loads(body.decode("utf-8")) if body else {}; self.token_requests.append(req)  # noqa: E702
         perms = dict(self.profile.required_permissions) | ({"actions": "read"} if self.allow_actions_read else {})
         if self.force_grant_contents: perms["contents"] = self.force_grant_contents  # noqa: E701
         elif (req.get("permissions") or {}).get("contents") == "read": perms["contents"] = "read"  # noqa: E701
@@ -40,8 +36,7 @@ class _AutoReadServer(FakeGitHubServer):
         self.files_by_key[(repo.lower(), rel_path, ref)] = (status, {"type": file_type, "path": rel_path, "encoding": "base64", "sha": sha, "size": len(raw) if size is None else size, "content": base64.b64encode(raw).decode("ascii")})
     def api_transport(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
         base, _, query = url.split("https://api.github.com", 1)[1].partition("?")
-        parts = base.strip("/").split("/")
-        slug, tail = f"{parts[1]}/{parts[2]}".lower(), parts[3:]
+        parts = base.strip("/").split("/"); slug, tail = f"{parts[1]}/{parts[2]}".lower(), parts[3:]  # noqa: E702
         if method == "GET" and len(tail) >= 2 and tail[0] == "contents":
             rel_path, ref = "/".join(tail[1:]), parse_qs(query).get("ref", [""])[0]
             self.content_calls.append((rel_path, ref))
@@ -59,7 +54,6 @@ def _make_client(server: _AutoReadServer, *, profile_name: str = "active_pr_ops"
     prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
     return GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep, allow_single_file_config_read=allow_cfg, allow_policy_auto_read=allow_auto, allow_private_policy_read=allow_private, repo_default_branches=default_branches)
 
-
 class PolicyAutoReadTests(unittest.TestCase):
     def test_profiles_and_bounded_policy_file_read(self) -> None:
         self.assertEqual((DB_FREE_POST_BOUNDED_STATUS_ADDENDUM["contents_permission"], DB_FREE_PR_OPS_ADDENDUM["contents_permission"], "contents" in FORBIDDEN_PERMISSIONS), ("none", "none", True))
@@ -68,15 +62,12 @@ class PolicyAutoReadTests(unittest.TestCase):
             self.assertFalse(validate_granted_permissions(frozen, {**frozen.required_permissions, "contents": "read"}, allow_contents_read=True).valid)
             self.assertRaises(GitHubAppAuthError, replace, _make_config(profile_name=frozen.name, repos=(REPO,), app_slug="code-mower-app"), allow_contents_read=True)
         base = dict(PROFILE_ACTIVE_PR_OPS.required_permissions)
-        self.assertEqual(("contents" in PROFILE_ACTIVE_PR_OPS.token_request_permissions(), PROFILE_ACTIVE_PR_OPS.token_request_permissions(allow_contents_read=True)["contents"]), (False, "read"))
-        self.assertEqual((validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**base, "contents": "read"}).valid, validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**base, "contents": "read"}, allow_contents_read=True).valid, validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, base, allow_contents_read=True).valid), (False, True, True))
+        self.assertEqual(("contents" in PROFILE_ACTIVE_PR_OPS.token_request_permissions(), PROFILE_ACTIVE_PR_OPS.token_request_permissions(allow_contents_read=True)["contents"], validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**base, "contents": "read"}).valid, validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**base, "contents": "read"}, allow_contents_read=True).valid, validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, base, allow_contents_read=True).valid), (False, "read", False, True, True))
         self.assertFalse(any(validate_granted_permissions(PROFILE_ACTIVE_PR_OPS, {**base, "contents": over}, allow_contents_read=True).valid for over in ("write", "admin")))
         server, base_cfg = _AutoReadServer(), _make_config(profile_name="active_pr_ops", repos=(REPO,), allow_actions_read=True, app_slug="code-mower-app")
         tok_ok = InstallationTokenProvider(replace(base_cfg, allow_contents_read=True), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock).get_token(repo=REPO)
         self.assertEqual((server.token_requests[-1]["permissions"]["contents"], tok_ok.permissions["contents"]), ("read", "read"))
-        server.force_grant_contents = "read"
-        self.assertRaises(InstallationPermissionError, InstallationTokenProvider(base_cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock).get_token, repo=REPO)
-        server.force_grant_contents = None
+        server.force_grant_contents = "read"; self.assertRaises(InstallationPermissionError, InstallationTokenProvider(base_cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock).get_token, repo=REPO); server.force_grant_contents = None  # noqa: E702
         for bad_kw in (dict(profile_name="shadow", allow_private=True), dict(profile_name="active", allow_private=True), dict(allow_cfg=False, allow_private=True), dict(allow_private=True, allow_contents=False)):
             self.assertRaises(PermissionProfileError, _make_client, server, **bad_kw)
         cli = _make_client(server, allow_private=True, default_branches={REPO: "main"})
@@ -84,10 +75,8 @@ class PolicyAutoReadTests(unittest.TestCase):
         for bad_path in ("/repos/acme/widget/contents/README.md?ref=main", "/repos/acme/widget/contents/.code-mower/other.yml?ref=main", "/repos/acme/widget/contents/.code-mower/../code-mower.yml?ref=main", "/repos/acme/widget/contents/.code-mower/policy.yml?ref=feat/evil", f"/repos/acme/widget/contents/.code-mower/policy.yml?ref={SHA_A}", "/repos/acme/widget/contents/.code-mower/policy.yml?ref=main&extra=1", "/repos/acme/widget/readme", "/repos/acme/widget/license", "/repos/acme/widget/git/refs/heads/main", "/repos/acme/widget/branches/main"):
             self.assertRaises(PermissionProfileError, cli.request, "GET", bad_path)
         self.assertEqual((cli.get_default_branch_policy_text(REPO, "main", repo_private=True), server.content_calls), (None, [(".code-mower/policy.yml", "main"), ("code-mower.yml", "main")]))
-        server.set_policy_file(REPO, "code-mower.yml", "main", POLICY_V1, sha=BLOB_2)
-        self.assertEqual(cli.get_default_branch_policy_text(REPO, "main", repo_private=True), (POLICY_V1, "code-mower.yml", BLOB_2))
-        server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1)
-        self.assertEqual(cli.get_default_branch_policy_text(REPO, "main", repo_private=True), (POLICY_V2_A, ".code-mower/policy.yml", BLOB_1))
+        server.set_policy_file(REPO, "code-mower.yml", "main", POLICY_V1, sha=BLOB_2); self.assertEqual(cli.get_default_branch_policy_text(REPO, "main", repo_private=True), (POLICY_V1, "code-mower.yml", BLOB_2))  # noqa: E702
+        server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1); self.assertEqual(cli.get_default_branch_policy_text(REPO, "main", repo_private=True), (POLICY_V2_A, ".code-mower/policy.yml", BLOB_1))  # noqa: E702
         for kw, mb, pat in ((dict(file_type="symlink"), 4096, "invalid or oversized"), (dict(text="x" * 200, size=200), 100, "invalid or oversized"), (dict(sha="not-a-sha"), 4096, "invalid blob sha")):
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", kw.pop("text", POLICY_V2_A), **kw)
             self.assertRaisesRegex(ValueError, pat, cli.get_default_branch_policy_text, REPO, "main", max_bytes=mb, repo_private=True)
@@ -96,23 +85,19 @@ class PolicyAutoReadTests(unittest.TestCase):
         self.assertEqual((err_ctx.exception.status, cli.token_provider.is_halted), (403, False))
 
     def test_sqlite_cache_ttl_corrupt_eviction_privacy_and_race_guards(self) -> None:
-        server = _AutoReadServer()
-        server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1)
+        server = _AutoReadServer(); server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1)  # noqa: E702
         cli, ckpt = _make_client(server, allow_private=True, default_branches={REPO: "main"}), ReconciliationCheckpoint()
-        main_actor = f"github_api_auto_read:{hashlib.sha256(b'main').hexdigest()[:24]}"
+        main_actor, proj_v1 = f"github_api_auto_read:{hashlib.sha256(b'main').hexdigest()[:24]}", policy_parity.export_repo_policy_projection(POLICY_V1)
         with GateStateStore(":memory:", clock=server.clock) as store:
             rec = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, checkpoint=ckpt, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=60.0)
             self.assertEqual(rec._effective_publish_context(REPO, GATE_STATUS_CONTEXT, rec.get_repo_policy(REPO)), GATE_STATUS_CONTEXT)
             pol1 = rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
             assert pol1 is not None and pol1.policy_error is None
             self.assertEqual((pol1.p2_round_limit, "security/" in pol1.protected_paths, len(server.content_calls), store.get_repo_policy(REPO)["updated_by"]), (4, True, 1, main_actor))
-            # Auto-read disabled ignores persisted auto-read rows; private-unauthorized client rejects cached auto-read (memory + SQLite) but allows pinned.
             rec_off = Reconciler(_make_client(server, allow_cfg=False, allow_auto=False, allow_private=False), clock=server.clock, state_store=store)
-            self.assertIsNone(rec_off._resolve_repo_policy(REPO, default_branch="main"))
             cli_pub = _make_client(server, allow_auto=True, allow_private=False, default_branches={REPO: "main"})
-            cli_pub._record_repo_meta(REPO, {"default_branch": "main", "private": False})
-            rec_pub = Reconciler(cli_pub, clock=server.clock, state_store=store)
-            self.assertEqual(rec_pub._resolve_repo_policy(REPO, default_branch="main", repo_private=False).p2_round_limit, 4)
+            cli_pub._record_repo_meta(REPO, {"default_branch": "main", "private": False}); rec_pub = Reconciler(cli_pub, clock=server.clock, state_store=store)  # noqa: E702
+            self.assertEqual((rec_off._resolve_repo_policy(REPO, default_branch="main"), rec_pub._resolve_repo_policy(REPO, default_branch="main", repo_private=False).p2_round_limit), (None, 4))
             cli_pub._record_repo_meta(REPO, {"default_branch": "main", "private": True})
             self.assertEqual((rec_pub._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error, rec_pub.get_repo_policy(REPO), Reconciler(cli_pub, clock=server.clock, state_store=store)._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error), ("repo_policy_private_config_required", None, "repo_policy_private_config_required"))
             pinned_v1 = policy_parity.parse_repo_policy_text(POLICY_V1)
@@ -126,13 +111,20 @@ class PolicyAutoReadTests(unittest.TestCase):
             server.set_policy_file(REPO, ".code-mower/policy.yml", br_a, POLICY_V2_A, sha=BLOB_1); server.set_policy_file(REPO, ".code-mower/policy.yml", br_b, POLICY_V2_B, sha=BLOB_2)  # noqa: E702
             cli._record_repo_meta(REPO, {"default_branch": br_a, "private": True}); self.assertEqual(rec._resolve_repo_policy(REPO, default_branch=br_a, repo_private=True).p2_round_limit, 4)  # noqa: E702
             cli._record_repo_meta(REPO, {"default_branch": br_b, "private": True}); self.assertEqual(Reconciler(cli, clock=server.clock, state_store=store)._resolve_repo_policy(REPO, default_branch=br_b, repo_private=True).p2_round_limit, 2)  # noqa: E702
-            store._conn_or_raise().execute("UPDATE repo_policies SET policy_json='{\"bad\":true}' WHERE repo=?", (REPO,))
-            self.assertEqual((store.purge_corrupt_auto_read_policies(), store.list_repo_policies()), (1, {}))
+            rec.invalidate_repo_policy(REPO)
+            server.on_content_fetch = lambda _rel, _ref: (rec._repo_policies.__setitem__(REPO, pol1), rec._policy_branches.__setitem__(REPO, rec._branch_tag(br_a)), rec._policy_cached_at.__setitem__(REPO, server.clock()))
+            self.assertEqual(rec._resolve_repo_policy(REPO, default_branch=br_b, repo_private=True).policy_error, "repo_policy_invalidated")
+            server.on_content_fetch = None; rec.invalidate_repo_policy(REPO)  # noqa: E702
             self.assertEqual(Reconciler(cli, clock=server.clock, state_store=store)._resolve_repo_policy(REPO, default_branch=br_b, repo_private=True).p2_round_limit, 2)
-            store._conn_or_raise().execute("UPDATE repo_policies SET policy_json='{\"bad\":true}' WHERE repo=?", (REPO,))
-            self.assertEqual(Reconciler(cli, clock=server.clock, state_store=store)._resolve_repo_policy(REPO, default_branch=br_b, repo_private=True).p2_round_limit, 2)
-            # Invalidation, mid-flight races (push invalidation + concurrent /policy-sync preservation), and SQLite error fail-closed.
-            cli._record_repo_meta(REPO, {"default_branch": "main", "private": True}); cli.set_cached_etag(etag_key := f"/repos/{REPO}/pulls?state=open", 'W/"e1"')  # noqa: E702
+            for purge_first in (True, False):
+                store._conn_or_raise().execute("UPDATE repo_policies SET policy_json='{\"bad\":true}' WHERE repo=?", (REPO,))
+                if purge_first: self.assertEqual((store.purge_corrupt_auto_read_policies(), store.list_repo_policies()), (1, {}))  # noqa: E701
+                self.assertEqual(Reconciler(cli, clock=server.clock, state_store=store)._resolve_repo_policy(REPO, default_branch=br_b, repo_private=True).p2_round_limit, 2)
+            cli._record_repo_meta(REPO, {"default_branch": "main", "private": True}); rec.invalidate_repo_policy(REPO)  # noqa: E702
+            self.assertEqual(rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, 2)
+            store.upsert_repo_policy(REPO, proj_v1, updated_by="policy-sync")
+            self.assertEqual((store.delete_repo_policy(REPO, auto_read_only=True), store.get_repo_policy(REPO)["updated_by"], rec.invalidate_repo_policy(REPO, auto_read_only=True), rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit), (False, "policy-sync", False, 5))
+            cli.set_cached_etag(etag_key := f"/repos/{REPO}/pulls?state=open", 'W/"e1"')
             ckpt.etags[etag_key], rec._pr_poll_freshness[f"{REPO}#1"] = 'W/"e1"', (SHA_A, "2026-12-21T00:00:00Z", "published", 10.0)
             rec.invalidate_repo_policy(REPO)
             self.assertEqual((store.get_repo_policy(REPO), cli.get_cached_etag(etag_key), etag_key in ckpt.etags, rec._pr_poll_freshness[f"{REPO}#1"][2]), (None, None, False, "error"))
@@ -140,23 +132,19 @@ class PolicyAutoReadTests(unittest.TestCase):
             def _race(_rel: str, _ref: str) -> None:
                 calls[0] += 1
                 if calls[0] == 1: server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1); rec.invalidate_repo_policy(REPO)  # noqa: E701,E702
-            server.on_content_fetch = _race
-            self.assertEqual((rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, calls[0]), (4, 2))
+            server.on_content_fetch = _race; self.assertEqual((rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, calls[0]), (4, 2))  # noqa: E702
             server.on_content_fetch = lambda _rel, _ref: rec.invalidate_repo_policy(REPO); rec.invalidate_repo_policy(REPO)  # noqa: E702
             self.assertEqual(rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error, "repo_policy_invalidated")
-            proj_v1 = policy_parity.export_repo_policy_projection(POLICY_V1)
             server.on_content_fetch = lambda _rel, _ref: store.upsert_repo_policy(REPO, proj_v1, updated_by="policy-sync"); rec.invalidate_repo_policy(REPO)  # noqa: E702
             self.assertEqual((rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, store.get_repo_policy(REPO)["updated_by"]), (5, "policy-sync"))
             server.on_content_fetch = None; rec.invalidate_repo_policy(REPO)  # noqa: E702
             self.assertEqual(rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, 4)
-            with mock.patch.object(store, "get_repo_policy_actor", side_effect=GateStateStoreError("busy")):
-                self.assertRaises(GateStateStoreError, rec.invalidate_repo_policy, REPO, auto_read_only=True); self.assertNotIn(REPO, rec._repo_policies)  # noqa: E702
             with mock.patch.object(store, "delete_repo_policy", side_effect=GateStateStoreError("busy")):
-                self.assertEqual((rec.get_repo_policy(REPO), rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error), (None, "repo_policy_invalid"))
+                self.assertRaises(GateStateStoreError, rec.invalidate_repo_policy, REPO, auto_read_only=True)
+                self.assertEqual((REPO in rec._repo_policies, rec.get_repo_policy(REPO), rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error), (False, None, "repo_policy_invalid"))
 
     def test_push_webhook_invalidation_and_cli_wiring(self) -> None:
-        server = _AutoReadServer()
-        server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1)
+        server = _AutoReadServer(); server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1)  # noqa: E702
         cli, base_repo = _make_client(server, allow_private=True, default_branches={REPO: "main"}), {"id": 101, "full_name": REPO, "default_branch": "main"}
         with GateStateStore(":memory:", clock=server.clock) as store:
             rec = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store)
@@ -185,10 +173,8 @@ class PolicyAutoReadTests(unittest.TestCase):
         with GateStateStore(":memory:") as store:
             args = github_app_cli.build_parser().parse_args(["serve", "--allow-policy-auto-read"])
             rec = github_app_cli._build_reconciler_from_args(args, env=base_env, webhook_secret="s", state_store=store)
-            self.assertEqual((rec.client.allow_single_file_config_read, rec.client.allow_policy_auto_read, rec.client.allow_private_policy_read, rec.client.token_provider.config.allow_contents_read, rec.state_store is store), (True, True, True, True, True))
             rec_env = github_app_cli._build_reconciler_from_args(github_app_cli.build_parser().parse_args(["reconcile", "--once"]), env=base_env | {github_app_cli.ENV_ALLOW_POLICY_AUTO_READ: "true"})
-            self.assertEqual((rec_env.client.allow_single_file_config_read, rec_env.client.allow_policy_auto_read, rec_env.client.allow_private_policy_read), (True, True, True))
             rec_act = github_app_cli._build_reconciler_from_args(args, env=base_env | {github_app_cli.ENV_PROFILE: "active"}, webhook_secret="s")
-            self.assertEqual((rec_act.client.allow_policy_auto_read, rec_act.client.allow_private_policy_read, rec_act.client.token_provider.config.allow_contents_read), (True, False, False))
+            self.assertEqual((rec.client.allow_single_file_config_read, rec.client.allow_policy_auto_read, rec.client.allow_private_policy_read, rec.client.token_provider.config.allow_contents_read, rec.state_store is store, rec_env.client.allow_single_file_config_read, rec_env.client.allow_policy_auto_read, rec_env.client.allow_private_policy_read, rec_act.client.allow_policy_auto_read, rec_act.client.allow_private_policy_read, rec_act.client.token_provider.config.allow_contents_read), (True, True, True, True, True, True, True, True, True, False, False))
 
 if __name__ == "__main__": unittest.main()  # noqa: E701

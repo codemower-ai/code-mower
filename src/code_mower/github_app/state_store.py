@@ -448,6 +448,7 @@ class GateStateStore:
     def list_repo_policies(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             return {r["repo"]: self._decode_policy(r) for r in self._conn_or_raise().execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies ORDER BY repo ASC").fetchall()}
-    def delete_repo_policy(self, repo: str) -> bool:
+    def delete_repo_policy(self, repo: str, *, auto_read_only: bool = False) -> bool:
+        sql = "DELETE FROM repo_policies WHERE repo=?" + (" AND (updated_by='github_api_auto_read' OR updated_by LIKE 'github_api_auto_read:%')" if auto_read_only else "")
         with self._lock, self._write_tx() as conn:
-            return conn.execute("DELETE FROM repo_policies WHERE repo=?", (_normalize_repo(repo),)).rowcount > 0
+            return conn.execute(sql, (_normalize_repo(repo),)).rowcount > 0
