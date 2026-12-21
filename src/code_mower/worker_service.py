@@ -19,6 +19,7 @@ _GUI_DOMAIN_UNAVAILABLE_RE = re.compile(r"(?:could not find domain|domain does n
 _GUI_IO_ERROR_RE = re.compile(r"(?:input/output error|bootstrap failed:\s*5\b|boot-out failed:\s*5\b)", re.IGNORECASE)
 _RAILWAY_NAME_RE, _LAUNCHD_PATH_RE, _LAUNCHD_ARGS_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), re.compile(r"^\s*path\s*=\s*(.+?)\s*$", re.MULTILINE), re.compile(r"\barguments\s*=\s*\{([^}]*)\}", re.DOTALL)
 _SHELL_OP_TOKENS, _SHELL_WRAPPERS, _SHELL_C_FLAG_RE = frozenset({";", "&&", "||", "|", "&", "\n"}), frozenset({"env", "exec", "nohup", "command", "builtin"}), re.compile(r"\A-[A-Za-z]*c\Z")
+_SHELL_UNSAFE_TOKENS = frozenset({"if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "function", "eval", "source", ".", "!"})
 _MAX_TOKEN_BYTES, _CLOUD_GATE_HEALTH_SCHEMA, _WORKER_STATUS_SCHEMA = 4096, "code_mower.githubAppHealth.v1", "code_mower.workerStatus.v1"
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 HttpGetFn = Callable[[str, Mapping[str, str], float], tuple[int | None, bytes, str | None]]
@@ -489,34 +490,22 @@ def _sync_railway_worker_token(cmd: Sequence[str], *, token: str, run: RunFn, en
     except (OSError, subprocess.SubprocessError) as exc: return {"enabled": True, "applied": False, "ok": False, "command": list(cmd), "error": f"railway CLI failed ({type(exc).__name__})"}  # noqa: E701
     if proc.returncode != 0: return {"enabled": True, "applied": False, "ok": False, "command": list(cmd), "exit_code": proc.returncode, "error": f"railway variable set failed (exit {proc.returncode})"}  # noqa: E701
     return {"enabled": True, "applied": True, "ok": True, "command": list(cmd), "exit_code": 0}
-def _subcommands_from_shell(cmd: str) -> list[list[str]] | None:
-    try:
-        lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n")
-        lex.whitespace, lex.whitespace_split = " \t\r", True
-        tokens = list(lex)
-    except ValueError: return None  # noqa: E701
-    out: list[list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok in _SHELL_OP_TOKENS or (tok and set(tok) <= {"\n"}):
-            if cur: out.append(cur); cur = []  # noqa: E701, E702
-        else: cur.append(tok)  # noqa: E701
-    if cur: out.append(cur)  # noqa: E701
-    return out
-def _tokens_invoke_worker(tokens: Sequence[str]) -> bool:
-    if not tokens: return False  # noqa: E701
-    if _is_worker_prog(list(tokens)): return True  # noqa: E701
+def _is_worker_name(tok: str) -> bool:
+    name = Path(tok).name
+    return ("code-mower" in name or "code_mower" in name) and "worker" in name
+def _strip_shell_wrappers(tokens: Sequence[str]) -> list[str]:
     i = 0
     while i < len(tokens):
-        base = Path(tokens[i]).name
-        if base in _SHELL_WRAPPERS:
+        if Path(tokens[i]).name in _SHELL_WRAPPERS:
             i += 1
             while i < len(tokens) and tokens[i].startswith("-") and tokens[i] != "--": i += 1  # noqa: E701
             if i < len(tokens) and tokens[i] == "--": i += 1  # noqa: E701
             continue
         if "=" in tokens[i] and not tokens[i].startswith("-") and worker._STRICT_ENV_KEY_RE.fullmatch(tokens[i].split("=", 1)[0]): i += 1; continue  # noqa: E701, E702
         break
-    rem = list(tokens[i:])
+    return list(tokens[i:])
+def _tokens_invoke_worker(tokens: Sequence[str]) -> bool:
+    rem = _strip_shell_wrappers(tokens)
     if not rem: return False  # noqa: E701
     if _is_worker_prog(rem): return True  # noqa: E701
     head = Path(rem[0]).name
@@ -525,7 +514,34 @@ def _tokens_invoke_worker(tokens: Sequence[str]) -> bool:
         for j in range(1, len(rem) - 1):
             if rem[j] == "-m" and (rem[j + 1] == "code_mower.worker" or (rem[j + 1] in {"code_mower", "code_mower.cli"} and j + 2 < len(rem) and rem[j + 2] == "worker")): return True  # noqa: E701
             if rem[j] == "-c" and "code_mower.worker" in rem[j + 1]: return True  # noqa: E701
-    if head == "eval" and any(("code-mower" in a or "code_mower" in a) and "worker" in a for a in rem[1:]): return True  # noqa: E701
+    return False
+def _shell_script_uses_env(script: str, *, default_env_real: str, target_env_real: str, home: Path) -> bool:
+    if "code-mower" not in script and "code_mower" not in script: return False  # noqa: E701
+    if any(x in script for x in ("`", "$(", "${")): return True  # noqa: E701
+    try:
+        lex = shlex.shlex(script, posix=True, punctuation_chars="();<>|&\n")
+        lex.whitespace, lex.whitespace_split = " \t\r", True
+        tokens = list(lex)
+    except ValueError: return True  # noqa: E701
+    if any(tok in _SHELL_UNSAFE_TOKENS or any(c in tok for c in "(){}<") for tok in tokens): return True  # noqa: E701
+    subs: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_OP_TOKENS or (tok and set(tok) <= {";", "&", "|", "\n"}):
+            if cur: subs.append(cur); cur = []  # noqa: E701, E702
+        else: cur.append(tok)  # noqa: E701
+    if cur: subs.append(cur)  # noqa: E701
+    for sub in subs:
+        rem = _strip_shell_wrappers(sub)
+        if not rem: continue  # noqa: E701
+        if _tokens_invoke_worker(rem) or _is_worker_name(rem[0]):
+            sub_env = _plist_flag(rem, "--env-file")
+            if sub_env is None:
+                if default_env_real == target_env_real: return True  # noqa: E701
+            elif any(ch in sub_env for ch in "$`*?") or not (os.path.isabs(sub_env) or sub_env.startswith("~")) or os.path.realpath(_env_path(sub_env, home=home)) == target_env_real:
+                return True
+        elif any("code_mower.worker" in t for t in rem) or (any("code-mower" in t or "code_mower" in t for t in rem) and any("worker" in t for t in rem) and not (Path(rem[0]).name == "code-mower" and len(rem) >= 2 and not rem[1].startswith("-") and rem[1] != "worker")):
+            return True
     return False
 def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_env_real: str, home: Path) -> bool:
     prog_list = pl.get("ProgramArguments") if isinstance(pl.get("ProgramArguments"), list) else []
@@ -534,24 +550,13 @@ def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_en
     path_re = re.compile(r"(?:^|[\s='\":,;()|&])(?:" + "|".join(re.escape(p) for p in dict.fromkeys((str(target_env), target_env_real))) + r")(?=$|[\s'\";|&(),])")
     if any(path_re.search(s) for s in (*all_prog, *env_vals)): return True  # noqa: E701
     default_env_real = os.path.realpath(_env_path(None, home=home))
+    shell_idxs = {j + 1 for j in range(len(all_prog) - 1) if _SHELL_C_FLAG_RE.fullmatch(all_prog[j])}
+    if any(_shell_script_uses_env(all_prog[j], default_env_real=default_env_real, target_env_real=target_env_real, home=home) for j in shell_idxs): return True  # noqa: E701
     c_env_flag = _plist_flag(prog_list, "--env-file")
-    if (c_env_flag is not None or pl.get("Label") == LAUNCHAGENT_LABEL) and os.path.realpath(_env_path(c_env_flag, home=home)) == target_env_real: return True  # noqa: E701
-    def _sub_uses_env(sub: Sequence[str]) -> bool:
-        if not _tokens_invoke_worker(sub): return False  # noqa: E701
-        sub_env = _plist_flag(sub, "--env-file")
-        if sub_env is None: return default_env_real == target_env_real  # noqa: E701
-        if any(ch in sub_env for ch in "$`*?") or not (os.path.isabs(sub_env) or sub_env.startswith("~")): return True  # noqa: E701
-        return os.path.realpath(_env_path(sub_env, home=home)) == target_env_real
-    if _sub_uses_env(all_prog): return True  # noqa: E701
-    for j in range(len(all_prog) - 1):
-        if _SHELL_C_FLAG_RE.fullmatch(all_prog[j]):
-            script = all_prog[j + 1]
-            subs = _subcommands_from_shell(script)
-            if subs is None:
-                if "code-mower" in script or "code_mower" in script: return True  # noqa: E701
-                continue
-            if any(_sub_uses_env(sub) for sub in subs): return True  # noqa: E701
-    return default_env_real == target_env_real and any(("code-mower" in Path(a).name or "code_mower" in Path(a).name) and "worker" in Path(a).name for a in all_prog)
+    if c_env_flag is not None: return os.path.realpath(_env_path(c_env_flag, home=home)) == target_env_real  # noqa: E701
+    if default_env_real != target_env_real: return False  # noqa: E701
+    direct_args = [all_prog[i] for i in range(len(all_prog)) if i not in shell_idxs]
+    return pl.get("Label") == LAUNCHAGENT_LABEL or _tokens_invoke_worker(direct_args) or any(_is_worker_name(a) for a in direct_args)
 def _build_railway_hint(railway_cmd: Sequence[str], *, target_env: Path, env_has_active_token: bool, token_file: Path | None) -> str | None:
     if "--service" not in railway_cmd or "--environment" not in railway_cmd: return None  # noqa: E701
     if env_has_active_token: return f"grep '^{worker.WORKER_TOKEN_ENV_KEY}=' {shlex.quote(str(target_env))} | cut -d= -f2- | {shlex.join(railway_cmd)}"  # noqa: E701
