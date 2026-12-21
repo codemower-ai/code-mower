@@ -55,9 +55,11 @@ package. Never rewrite a published tag to correct the wording.
    ```
 
 5. Obtain independent review on the exact final preparation PR head, green CI,
-   and the authoritative Code Mower gate before merge. For the published v2.2.0
-   release (`4820e59f`, PR `#1418`), v2.1.0 (#1402, `e7a92096`) and the 12
-   subsequent merges through #1419 (`a08c0206`) were verified against the
+   and the authoritative Code Mower gate before merge. Verify ancestry from the
+   previous published tag through every subsequent merge listed in the release
+   source inventory. For example, published `v2.2.0` (`4820e59f`, PR `#1418`)
+   verified `v2.1.0` (`#1402`, `e7a92096`) and the 12 subsequent merges through
+   `#1419` (`a08c0206`) against its
    [source inventory](v220-qualification.md#source-inventory).
    Retain #1063/#1109, #1104/#1107 and #1119/#1120 as ancestors. Recheck the
    completed hosted entry evidence: PR #542 at

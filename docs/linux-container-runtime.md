@@ -110,7 +110,9 @@ strict reproducible or air-gapped production deployments:
 ## Clean Linux host lifecycle rehearsal
 
 Run these commands from the repository root on a clean Linux host with Docker
-Engine and Docker Compose v2:
+Engine and Docker Compose v2. The `v2.2.0-rc1` and `v2.2.0-rc2` tags below are
+placeholder local tags illustrating an upgrade and rollback rehearsal between
+two pinned image tags:
 
 ### 1. Build a pinned image tag
 
