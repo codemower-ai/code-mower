@@ -28,8 +28,9 @@ else:
 
 POLICY_SPEC_PATH, POLICY_SPEC_VERSION, REGULATED_BASELINE_PROTECTED_PATHS = ".code-mower/policy.yml", 2, ("migrations/", "auth/", "security/")
 POLICY_SPEC_SCHEMA, TRANSLATE_PREVIEW_SCHEMA = "code_mower.policySpec.v2", "code_mower.policyTranslatePreview.v1"
-ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "preset", "blocking", "lanes", "gate_publisher", "protected_paths", "budgets", "auto_approve", "auto_merge"})
+ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "preset", "blocking", "lanes", "gate_publisher", "protected_paths", "budgets", "auto_approve", "auto_merge", "publication"})
 ALLOWED_AUTO_MERGE_KEYS = frozenset({"enabled", "method", "require_label", "delete_branch"})
+ALLOWED_PUBLICATION_KEYS = frozenset({"include_structured_findings"})
 ALLOWED_AUTO_MERGE_METHODS, DEFAULT_AUTO_MERGE_METHOD, MAX_AUTO_MERGE_LABEL_LEN = frozenset({"squash"}), "squash", 50
 ALLOWED_BLOCKING_KEYS, ALLOWED_BUDGET_KEYS = frozenset({"severities", "p2_round_limit"}), frozenset({"max_diff_bytes", "max_pr_lines", "max_budget_usd"})
 ALLOWED_POLICY_GATE_PUBLISHERS, DEFAULT_POLICY_GATE_PUBLISHER = frozenset({"cloud_app", "github_actions"}), "cloud_app"
@@ -118,6 +119,32 @@ def parse_auto_merge_policy(raw: Mapping[str, Any] | None) -> AutoMergePolicy:
 
 
 @dataclass(frozen=True)
+class PublicationPolicy:
+    """Opt-in audit publication schema (metadata-only by default)."""
+
+    include_structured_findings: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.include_structured_findings) is not bool:
+            raise PolicySpecError("publication.include_structured_findings must be a boolean")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"include_structured_findings": self.include_structured_findings}
+
+
+def parse_publication_policy(raw: Mapping[str, Any] | None) -> PublicationPolicy:
+    """Strictly parse an opt-in `publication` mapping, failing closed on any unknown key or invalid type."""
+    if raw is None:
+        return PublicationPolicy()
+    if not isinstance(raw, Mapping):
+        raise PolicySpecError("publication must be a mapping")
+    _reject_unknown(raw, ALLOWED_PUBLICATION_KEYS, "publication")
+    return PublicationPolicy(
+        include_structured_findings=raw.get("include_structured_findings", False),
+    )
+
+
+@dataclass(frozen=True)
 class PolicySpec:
     version: int; preset: str; blocking_severities: tuple[str, ...]; p2_round_limit: int | None  # noqa: E702
     lanes: tuple[str, ...]; gate_publisher: str; protected_paths: tuple[str, ...]  # noqa: E702
@@ -125,12 +152,15 @@ class PolicySpec:
     auto_approve: cm_auto_approve.AutoApprovePolicy = field(default_factory=cm_auto_approve.AutoApprovePolicy)
     max_pr_lines_explicit: bool = field(default=True, compare=False, repr=False)
     auto_merge: AutoMergePolicy = field(default_factory=AutoMergePolicy)
+    publication: PublicationPolicy = field(default_factory=PublicationPolicy)
 
     def __post_init__(self) -> None:
         if not isinstance(self.auto_approve, cm_auto_approve.AutoApprovePolicy):
             raise PolicySpecError("auto_approve must be an AutoApprovePolicy")
         if not isinstance(self.auto_merge, AutoMergePolicy):
             raise PolicySpecError("auto_merge must be an AutoMergePolicy")
+        if not isinstance(self.publication, PublicationPolicy):
+            raise PolicySpecError("publication must be a PublicationPolicy")
         try:
             normalized = cm_auto_approve.parse_auto_approve_policy(
                 self.auto_approve.to_dict(), protected_paths=self.protected_paths
@@ -152,6 +182,7 @@ class PolicySpec:
             },
             "auto_approve": self.auto_approve.to_dict(),
             "auto_merge": self.auto_merge.to_dict(),
+            "publication": self.publication.to_dict(),
         }
 
 
@@ -288,6 +319,10 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         if "auto_merge" in raw and not isinstance(raw_auto_merge, Mapping):
             raise PolicySpecError("auto_merge must be a mapping")
         auto_merge = parse_auto_merge_policy(raw_auto_merge)
+        raw_publication = raw.get("publication")
+        if "publication" in raw and not isinstance(raw_publication, Mapping):
+            raise PolicySpecError("publication must be a mapping")
+        publication = parse_publication_policy(raw_publication)
         if "budgets" in raw and raw["budgets"] is None: raise PolicySpecError("budgets must be a mapping")  # noqa: E701
         max_diff, max_lines, max_budget = _parse_budgets(raw.get("budgets"))
         max_pr_lines_explicit = isinstance(raw_budgets := raw.get("budgets"), Mapping) and "max_pr_lines" in raw_budgets
@@ -296,7 +331,7 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
     return PolicySpec(
         POLICY_SPEC_VERSION, profile.name, severities, p2_limit, lanes, gate_pub,
         effective_protected_paths, max_diff, max_lines, max_budget, auto_approve=auto_approve,
-        auto_merge=auto_merge, max_pr_lines_explicit=max_pr_lines_explicit,
+        auto_merge=auto_merge, publication=publication, max_pr_lines_explicit=max_pr_lines_explicit,
     )
 
 
@@ -324,6 +359,7 @@ def compile_policy_spec_to_config(spec_or_mapping: PolicySpec | Mapping[str, Any
         },
         "auto_approve": spec.auto_approve.to_dict(),
         "auto_merge": spec.auto_merge.to_dict(),
+        "publication": spec.publication.to_dict(),
         "gate": {"publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"},
         "merge_authority_excludes_author": True,
         "builder_identity": _canonical_builder_identity(),

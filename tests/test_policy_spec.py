@@ -376,6 +376,38 @@ auto_merge:
             with self.subTest(invalid=invalid), self.assertRaises(policy_spec.PolicySpecError):
                 policy_spec.PolicySpec(**fields, auto_merge=invalid)  # type: ignore[arg-type]
 
+    def test_publication_defaults_compile_round_trip_and_fail_closed_validation(self) -> None:
+        omitted = policy_spec.load_policy_spec_text("version: 2\npreset: team\n")
+        self.assertEqual(omitted.publication, policy_spec.PublicationPolicy(include_structured_findings=False))
+        self.assertIs(policy_spec.compile_policy_spec_to_config(omitted)["publication"]["include_structured_findings"], False)
+        yml = "version: 2\npreset: team\npublication:\n  include_structured_findings: true\n"
+        spec = policy_spec.load_policy_spec_text(yml)
+        compiled = policy_spec.compile_policy_spec_to_config(spec)
+        self.assertEqual(spec.publication, policy_spec.PublicationPolicy(include_structured_findings=True))
+        self.assertIs(compiled["publication"]["include_structured_findings"], True)
+        self.assertEqual(policy_spec.parse_policy_spec(spec.to_dict()), spec)
+        self.assertEqual(cm_config.validate_config(compiled), [])
+        proj = policy_spec.export_cloud_gate_projection(spec)
+        self.assertNotIn("publication", proj)
+        self.assertEqual(policy_parity.parse_repo_policy_projection(proj), policy_parity.parse_repo_policy_text(yml))
+        for value in ("null", "true", "[]"):
+            with self.subTest(value=value), self.assertRaisesRegex(policy_spec.PolicySpecError, "publication must be a mapping"):
+                policy_spec.load_policy_spec_text(f"version: 2\npublication: {value}\n")
+        for setting in ("foo: true", 'include_structured_findings: "true"', "include_structured_findings: null", "include_structured_findings: 1"):
+            with self.subTest(setting=setting), self.assertRaises(policy_spec.PolicySpecError):
+                policy_spec.load_policy_spec_text(f"version: 2\npublication:\n  {setting}\n")
+        for raw_bad in ({"foo": True}, {"include_structured_findings": "true"}, {"include_structured_findings": 1}, {"include_structured_findings": 0}):
+            with self.subTest(raw_bad=raw_bad), self.assertRaises(policy_spec.PolicySpecError):
+                policy_spec.parse_publication_policy(raw_bad)
+        fields = dict(
+            version=2, preset="team", blocking_severities=("P0", "P1", "P2"), p2_round_limit=6,
+            lanes=("codex", "claude"), gate_publisher="cloud_app", protected_paths=cm_config.DEFAULT_PROTECTED_PATHS,
+            max_diff_bytes=180000, max_pr_lines=600,
+        )
+        for invalid in (None, {"include_structured_findings": True}):
+            with self.subTest(invalid=invalid), self.assertRaises(policy_spec.PolicySpecError):
+                policy_spec.PolicySpec(**fields, publication=invalid)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()
