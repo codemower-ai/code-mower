@@ -2729,8 +2729,9 @@ class Reconciler:
                 pr_number=event.pr_number,
             )
 
-        if event.installation_id is not None:
-            self._client.token_provider.register_repo_installation(event.repo_full_name, event.installation_id)
+        if event.installation_id is not None and self._client.token_provider.mapped_installation_id(event.repo_full_name) is None:
+            try: self._client.token_provider.register_repo_installation(event.repo_full_name, event.installation_id)  # noqa: E701
+            except GitHubAppAuthError: return WebhookHandleResult(status="ignored_event", delivery_id=event.delivery_id, event_type=event.event_type, repo=event.repo_full_name, pr_number=event.pr_number)  # noqa: E701
 
         # 4. If already halted on revocation/auth failure, stop without dispatching.
         if self._client.token_provider.is_halted_for(repo=event.repo_full_name, installation_id=event.installation_id):
@@ -2751,11 +2752,10 @@ class Reconciler:
                 repo=event.repo_full_name,
             )
 
-        task_iid = event.installation_id if (event.installation_id is not None and event.installation_id != self._client.token_provider.config.installation_id) else None
         task = ReconciliationTask.create(
             repo=event.repo_full_name,
             repo_id=event.repo_id,
-            installation_id=task_iid,
+            installation_id=(event.installation_id if event.installation_id != self._client.token_provider.config.installation_id else None),
             pr_number=event.pr_number,
             head_sha=event.head_sha,
             source="webhook",
@@ -3852,7 +3852,8 @@ class Reconciler:
         repo_count = max(1, len(self._client.allowlist.repositories))
         sweep_cost = max(1, repo_count + open_pr_count * ESTIMATED_REQUESTS_PER_PR)
 
-        rate_limit = self._client.last_rate_limit
+        rls = [rl for r in self._client.allowlist.repositories if not self._client.token_provider.is_halted_for(repo=r) and (rl := self._client.last_rate_limit_for(r)) is not None]
+        rate_limit = max(rls, key=lambda rl: rl.remaining if rl.remaining is not None else -1) if rls else self._client.last_rate_limit
         hourly_limit = (
             rate_limit.limit
             if rate_limit is not None and rate_limit.limit is not None and rate_limit.limit > 0
@@ -3985,8 +3986,7 @@ class Reconciler:
                         owner_action=self._client.token_provider.owner_action_for(repo=slug),
                     )
                 )
-                if self._client.token_provider.is_halted:
-                    break
+                if self._client.token_provider.is_halted: break  # noqa: E701
                 continue
 
             try:
@@ -4009,8 +4009,7 @@ class Reconciler:
                         owner_action=exc.diagnostic,
                     )
                 )
-                if self._client.token_provider.is_halted:
-                    break
+                if self._client.token_provider.is_halted: break  # noqa: E701
                 continue
             except RepositoryNotAllowedError:
                 raise
@@ -4067,9 +4066,8 @@ class Reconciler:
 
                 target_prs.sort(key=_poll_priority)
 
-            if not force and (scope := self._client.token_provider.mapped_installation_id(slug) or slug) not in sweep_pr_budget_by_scope:
-                sweep_pr_budget_by_scope[scope] = self._compute_sweep_pr_budget(slug)
             scope = self._client.token_provider.mapped_installation_id(slug) or slug
+            if not force and scope not in sweep_pr_budget_by_scope: sweep_pr_budget_by_scope[scope] = self._compute_sweep_pr_budget(slug)  # noqa: E701
             pr_results: list[PrReconcileResult] = []
             halted_diag: OwnerActionDiagnostic | None = None
 

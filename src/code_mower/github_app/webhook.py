@@ -263,23 +263,10 @@ def parse_webhook_event(
                 pr_number = _single_pr_number_or_none(commit_obj.get("pull_requests"))
     elif event_type == "status":
         head_sha = _sha_or_none(payload.get("sha"))
-    elif event_type == "installation_repositories":
-        for key, target in (("repositories_removed", removed_repos), ("repositories_added", added_repos)):
-            raw_list = payload.get(key)
-            if isinstance(raw_list, list):
-                for entry in raw_list:
-                    if isinstance(entry, Mapping):
-                        slug = str(entry.get("full_name") or "").strip().lower()
-                        if slug:
-                            target.append(slug)
-    elif event_type == "installation" and action == "created":
-        raw_repos = payload.get("repositories")
-        if isinstance(raw_repos, list):
-            for entry in raw_repos:
-                if isinstance(entry, Mapping):
-                    slug = str(entry.get("full_name") or "").strip().lower()
-                    if slug:
-                        added_repos.append(slug)
+    elif event_type == "installation_repositories" or (event_type == "installation" and action == "created"):
+        for key, target in ((("repositories_removed", removed_repos), ("repositories_added", added_repos)) if event_type == "installation_repositories" else (("repositories", added_repos),)):
+            for entry in (payload.get(key) if isinstance(payload.get(key), list) else ()):
+                if isinstance(entry, Mapping) and (slug := str(entry.get("full_name") or "").strip().lower()): target.append(slug)  # noqa: E701
 
     received_ts = time.time() if now is None else float(now)
     return WebhookEvent(

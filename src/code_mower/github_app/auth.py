@@ -425,6 +425,7 @@ class InstallationToken:
     permissions: Mapping[str, str]
     repository_selection: str = "selected"
     repositories: tuple[str, ...] = ()
+    installation_id: int | None = None
 
     def is_expiring(self, *, now: datetime, refresh_skew_seconds: int) -> bool:
         remaining = (self.expires_at - now).total_seconds()
@@ -654,6 +655,7 @@ class _InstallationSlot:
     halted: bool = False
     owner_action: OwnerActionDiagnostic | None = None
     rate_limit_until: float | None = None
+    exchange_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class InstallationTokenProvider:
@@ -699,6 +701,7 @@ class InstallationTokenProvider:
             return self._token_refresh_count
 
     def _default_iid(self) -> int | None: return self._config.installation_id if (self._config.installation_id is not None and not (set(self._config.installation_ids) - {self._config.installation_id})) else None  # noqa: E701
+    def _pinned_iids(self) -> set[int] | None: return ({i for i in (self._config.installation_id, *self._config.installation_ids, *self._config.repo_installations.values()) if i is not None} if (self._config.installation_id is not None or self._config.installation_ids) else None)  # noqa: E701
     def _slot_locked(self, iid: int) -> _InstallationSlot: return self._slots.setdefault(iid, _InstallationSlot(iid))  # noqa: E701
     def _call_unlocked(self, fn: Callable[..., Any], *args: Any) -> Any:
         self._lock.release()
@@ -710,12 +713,9 @@ class InstallationTokenProvider:
         if repo is not None:
             slug = normalize_repo_slug(repo)
             if slug in self._repo_discovery_errors: return self._repo_discovery_errors[slug]  # noqa: E701
-            iid = self._repo_installations.get(slug, self._default_iid())
-            return s.owner_action if iid is not None and (s := self._slots.get(iid)) is not None and s.halted else None
+            return s.owner_action if (iid := self._repo_installations.get(slug, self._default_iid())) is not None and (s := self._slots.get(iid)) is not None and s.halted else None
         return next((self._slots[i].owner_action for i in sorted(self._slots) if self._slots[i].halted and self._slots[i].owner_action), None) or next((self._repo_discovery_errors[s] for s in sorted(self._repo_discovery_errors)), None)
-    def _is_all_halted_locked(self) -> bool:
-        d = self._default_iid()
-        return self._global_owner_action is not None or all(r in self._repo_discovery_errors or ((i := self._repo_installations.get(r, d)) is not None and (s := self._slots.get(i)) is not None and s.halted) for r in self._config.repository_allowlist.repositories)
+    def _is_all_halted_locked(self) -> bool: return self._global_owner_action is not None or all(r in self._repo_discovery_errors or ((i := self._repo_installations.get(r, self._default_iid())) is not None and (s := self._slots.get(i)) is not None and s.halted) for r in self._config.repository_allowlist.repositories)  # noqa: E701
     def installation_ids(self) -> tuple[int, ...]:
         with self._lock: return tuple(sorted(self._slots))  # noqa: E701
     def mapped_installation_id(self, repo: str) -> int | None:
@@ -727,11 +727,10 @@ class InstallationTokenProvider:
     def register_repo_installation(self, repo: str, installation_id: int) -> None:
         slug = self._config.repository_allowlist.assert_allowed(repo)
         if type(installation_id) is not int or installation_id <= 0: raise GitHubAppAuthError("installation_id must be a positive integer")  # noqa: E701
+        if (pinned := self._pinned_iids()) is not None and installation_id not in pinned: raise GitHubAppAuthError(f"installation_id {installation_id} is not in configured installations")  # noqa: E701
         with self._lock:
-            prev = self._repo_installations.get(slug)
-            self._repo_installations[slug] = installation_id
-            self._slot_locked(installation_id)
-            self._repo_discovery_errors.pop(slug, None)
+            prev, self._repo_installations[slug] = self._repo_installations.get(slug), installation_id
+            self._slot_locked(installation_id); self._repo_discovery_errors.pop(slug, None)  # noqa: E702
             if prev is not None and prev != installation_id and prev in self._slots: self._slots[prev].cached = None  # noqa: E701
     def invalidate_repo_installation(self, repo: str) -> None:
         slug = normalize_repo_slug(repo)
@@ -740,8 +739,8 @@ class InstallationTokenProvider:
             if (prev := self._repo_installations.pop(slug, None)) is not None and prev in self._slots: self._slots[prev].cached = None  # noqa: E701
     def health_snapshot(self) -> dict[str, Any]:
         with self._lock:
-            is_multi = self._config.installation_id is None or len(self._slots) > 1 or bool(self._config.installation_ids or self._config.repo_installations)
-            return {"mode": "multi" if is_multi else "single", "halted": self._is_all_halted_locked(), "installation_count": len(self._slots), "halted_count": sum(1 for s in self._slots.values() if s.halted), "mapped_repo_count": len(self._repo_installations), "installations": {str(i): {"installation_id": i, "halted": s.halted, "has_cached_token": s.cached is not None, "mapped_repo_count": sum(1 for v in self._repo_installations.values() if v == i), "owner_action": s.owner_action.to_dict() if s.owner_action else None} for i, s in sorted(self._slots.items())}}
+            g, is_multi = self._global_owner_action, self._config.installation_id is None or len(self._slots) > 1 or bool(self._config.installation_ids or self._config.repo_installations)
+            return {"mode": "multi" if is_multi else "single", "halted": self._is_all_halted_locked(), "global_halted": g is not None, "installation_count": len(self._slots), "halted_count": len(self._slots) if g is not None else sum(1 for s in self._slots.values() if s.halted), "mapped_repo_count": len(self._repo_installations), "installations": {str(i): {"installation_id": i, "halted": g is not None or s.halted, "has_cached_token": s.cached is not None, "mapped_repo_count": sum(1 for v in self._repo_installations.values() if v == i), "owner_action": (s.owner_action or g).to_dict() if (s.owner_action or g) else None} for i, s in sorted(self._slots.items())}}
     def assert_not_halted(self, *, repo: str | None = None, installation_id: int | None = None) -> None:
         with self._lock:
             if (diag := self._diag_locked(repo=repo, installation_id=installation_id) if (repo is not None or installation_id is not None) else (self._diag_locked() if self._is_all_halted_locked() else None)) is not None: raise MutationsHaltedError(diag)  # noqa: E701
@@ -750,9 +749,7 @@ class InstallationTokenProvider:
         if installation_id is None or halt_all:
             for slot in self._slots.values(): slot.cached = None  # noqa: E701
             self._global_owner_action = self._global_owner_action or diag
-            if installation_id is not None:
-                s = self._slot_locked(installation_id)
-                s.halted, s.owner_action = True, s.owner_action or self._global_owner_action
+            if installation_id is not None: s = self._slot_locked(installation_id); s.halted, s.owner_action = True, s.owner_action or self._global_owner_action  # noqa: E701, E702
             return self._global_owner_action
         slot = self._slot_locked(installation_id)
         slot.cached, slot.halted, slot.owner_action = None, True, slot.owner_action or diag
@@ -813,6 +810,7 @@ class InstallationTokenProvider:
 
         normalized = str(action or "").strip().lower()
         iid = installation_id if installation_id is not None else self._default_iid()
+        if (pinned := self._pinned_iids()) is not None and iid is not None and iid not in pinned: return None  # noqa: E701
         iid_label = iid or 0
         if normalized in {"deleted", "suspend"}:
             with self._lock:
@@ -835,6 +833,8 @@ class InstallationTokenProvider:
             ]
             if affected:
                 with self._lock:
+                    active = [s for s in affected if iid is None or self._repo_installations.get(s) in {None, iid}]
+                    if not active: return None  # noqa: E701
                     diag = self._halt_locked(
                         installation_id=iid,
                         reason="credentials_unavailable",
@@ -842,18 +842,15 @@ class InstallationTokenProvider:
                         endpoint="webhook:installation_repositories",
                         owner_action=(
                             f"Allowlisted repository access was removed from installation "
-                            f"{iid_label} ({', '.join(sorted(affected))}). "
+                            f"{iid_label} ({', '.join(sorted(active))}). "
                             "Restore repository access or update the allowlist before resuming."
                         ),
                     )
-                    for slug in affected:
-                        if iid is None or self._repo_installations.get(slug) == iid: self._repo_installations.pop(slug, None)  # noqa: E701
-                        self._repo_discovery_errors[slug] = diag
+                    for slug in active: self._repo_installations.pop(slug, None); self._repo_discovery_errors[slug] = diag  # noqa: E701, E702
                     return diag
         if normalized in {"added", "created"} and iid is not None and added_repositories:
             with self._lock:
-                if [self._repo_installations.__setitem__(s, iid) or self._repo_discovery_errors.pop(s, None) for r in added_repositories if self._config.repository_allowlist.contains(r) and (s := normalize_repo_slug(r))]:
-                    self._slot_locked(iid).cached = None
+                if [self._repo_installations.__setitem__(s, iid) or self._repo_discovery_errors.pop(s, None) for r in added_repositories if self._config.repository_allowlist.contains(r) and (s := normalize_repo_slug(r))]: self._slot_locked(iid).cached = None  # noqa: E701
         return None
 
     def reset_after_owner_recovery(self, *, installation_id: int | None = None) -> None:
@@ -889,9 +886,9 @@ class InstallationTokenProvider:
         try: payload = json.loads(resp.body.decode("utf-8"))  # noqa: E701
         except (UnicodeDecodeError, json.JSONDecodeError) as exc: raise GitHubAppAuthError("installation lookup response was not valid JSON") from exc  # noqa: E701
         if not isinstance(payload, dict) or type(iid := payload.get("id")) is not int or iid <= 0: raise GitHubAppAuthError("installation lookup response missing positive integer id")  # noqa: E701
-        self._repo_installations[slug] = iid
-        self._slot_locked(iid)
-        return iid
+        if (pinned := self._pinned_iids()) is not None and iid not in pinned: raise GitHubAppAuthError(f"discovered installation_id {iid} for {slug} is not in configured installations")  # noqa: E701
+        if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
+        cur = self._repo_installations.setdefault(slug, iid); self._slot_locked(cur); return cur  # noqa: E702
     def resolve_installation_id(self, repo: str) -> int:
         slug = self._config.repository_allowlist.assert_allowed(repo)
         with self._lock:
@@ -899,29 +896,33 @@ class InstallationTokenProvider:
             return self._repo_installations.get(slug) or self._default_iid() or self._discover_installation_id_locked(slug)
     def _scoped_repo_names_locked(self, inst_id: int, slug: str | None) -> tuple[str, ...] | None:
         owners = ({slug.split("/", 1)[0]} if slug is not None else set()) | {r.split("/", 1)[0] for r, iid in self._repo_installations.items() if iid == inst_id}
-        if len(owners) == 1:
-            owner = next(iter(owners))
-            return tuple(r.split("/", 1)[1] for r in self._config.repository_allowlist.repositories if r.split("/", 1)[0] == owner and self._repo_installations.get(r, inst_id) == inst_id) or None
+        if len(owners) == 1: return tuple(r.split("/", 1)[1] for r in self._config.repository_allowlist.repositories if r.split("/", 1)[0] == next(iter(owners)) and self._repo_installations.get(r, inst_id) == inst_id) or None  # noqa: E701
         if not owners and (single := self._config.repository_allowlist.single_owner_repo_names()) is not None: return single  # noqa: E701
         raise GitHubAppAuthError(f"cannot scope installation {inst_id} token to allowlisted repositories; provide repo or repo_installations mapping")
+    def _check_active_for_token_locked(self, inst_id: int, slug: str | None, *, require_mapped: bool = False) -> _InstallationSlot:
+        if self._global_owner_action is not None: raise MutationsHaltedError(self._global_owner_action)  # noqa: E701
+        if slug is not None and slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
+        if slug is not None and (cur_iid := self._repo_installations.get(slug)) != inst_id and (require_mapped or cur_iid is not None): raise GitHubAppAuthError(f"installation_id {inst_id} does not match mapped installation {cur_iid} for {slug}")  # noqa: E701
+        if (slot := self._slot_locked(inst_id)).halted and slot.owner_action is not None: raise MutationsHaltedError(slot.owner_action)  # noqa: E701
+        return slot
 
     def get_token(self, repo: str | None = None, installation_id: int | None = None, *, force_refresh: bool = False) -> InstallationToken:
         """Return a valid cached installation token or mint and exchange a fresh one."""
 
         slug = self._config.repository_allowlist.assert_allowed(repo) if repo is not None else None
-        if installation_id is not None and (type(installation_id) is not int or installation_id <= 0):
-            raise GitHubAppAuthError("installation_id must be a positive integer")
+        if installation_id is not None and (type(installation_id) is not int or installation_id <= 0): raise GitHubAppAuthError("installation_id must be a positive integer")  # noqa: E701
         with self._lock:
             if self._global_owner_action is not None: raise MutationsHaltedError(self._global_owner_action)  # noqa: E701
             if slug is not None and slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
             inst_id = installation_id if installation_id is not None else ((self._repo_installations.get(slug) or self._default_iid() or self._discover_installation_id_locked(slug)) if slug is not None else self._default_iid())
             if inst_id is None: raise GitHubAppAuthError("repo or installation_id is required in multi-installation mode")  # noqa: E701
-            if slug is not None and (mapped_iid := self._repo_installations.get(slug)) is not None and mapped_iid != inst_id:
-                raise GitHubAppAuthError(f"installation_id {inst_id} does not match mapped installation {mapped_iid} for {slug}")
-            scoped_repo_names = self._scoped_repo_names_locked(inst_id, slug)
-            slot = self._slot_locked(inst_id)
-            if slot.halted and slot.owner_action is not None: raise MutationsHaltedError(slot.owner_action)  # noqa: E701
+            if (pinned := self._pinned_iids()) is not None and inst_id not in pinned: raise GitHubAppAuthError(f"installation_id {inst_id} is not in configured installations")  # noqa: E701
+            if installation_id is not None and inst_id not in self._slots: raise GitHubAppAuthError(f"unknown installation_id {inst_id}")  # noqa: E701
+            scoped_repo_names, slot = self._scoped_repo_names_locked(inst_id, slug), self._check_active_for_token_locked(inst_id, slug)
+            if not force_refresh and slot.cached is not None and not slot.cached.is_expiring(now=datetime.fromtimestamp(self._clock(), tz=timezone.utc), refresh_skew_seconds=self._config.refresh_skew_seconds): return slot.cached  # noqa: E701
 
+        with slot.exchange_lock, self._lock:
+            slot, scoped_repo_names = self._check_active_for_token_locked(inst_id, slug), self._scoped_repo_names_locked(inst_id, slug)
             now_ts = self._clock()
             now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
             if (
@@ -965,6 +966,7 @@ class InstallationTokenProvider:
             if scoped_repo_names:
                 request_payload["repositories"] = list(scoped_repo_names)
 
+            had_map = slug is not None and self._repo_installations.get(slug) == inst_id
             response = self._call_unlocked(
                 self._transport,
                 "POST",
@@ -979,7 +981,7 @@ class InstallationTokenProvider:
                 json.dumps(request_payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
                 self._timeout_seconds,
             )
-            slot = self._slot_locked(inst_id)
+            slot = self._slot_locked(inst_id) if response.status == 401 else self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)
             if _is_auth_rate_limit_response(response.status, response.headers, response.body):
                 retry_after = _parse_auth_retry_after_seconds(
                     response.headers,
@@ -1105,10 +1107,8 @@ class InstallationTokenProvider:
             if isinstance(raw_repos, list):
                 for item in raw_repos:
                     if isinstance(item, Mapping) and item.get("full_name"):
-                        full_name = str(item["full_name"]).lower()
-                        repo_entries.append(full_name)
-                        if self._config.repository_allowlist.contains(full_name):
-                            self._repo_installations.setdefault(full_name, inst_id)
+                        full_name = str(item["full_name"]).lower(); repo_entries.append(full_name)  # noqa: E702
+                        if self._config.repository_allowlist.contains(full_name): self._repo_installations.setdefault(full_name, inst_id)  # noqa: E701
 
             token = InstallationToken(
                 token=token_value,
@@ -1116,6 +1116,7 @@ class InstallationTokenProvider:
                 permissions=validation.granted_permissions,
                 repository_selection=str(payload.get("repository_selection") or "selected"),
                 repositories=tuple(sorted(set(repo_entries))),
+                installation_id=inst_id,
             )
             slot.cached = token
             self._token_refresh_count += 1

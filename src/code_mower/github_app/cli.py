@@ -974,12 +974,12 @@ def _parse_installation_ids_spec(raw: str | Sequence[int] | None, allowlist: Rep
     if not isinstance(raw, str):
         if any(type(i) is not int or i <= 0 for i in raw): raise GitHubAppAuthError(f"invalid {ENV_INSTALLATION_IDS}; expected positive integers")  # noqa: E701
         return tuple(dict.fromkeys(raw)), {}
-    ids, repo_map = [], {}
-    for token in (item.strip() for item in raw.split(",") if item.strip()):
-        raw_repo, sep, raw_id = token.partition("=")
-        try: iid = int(raw_id.strip() if sep else token)  # noqa: E701
-        except ValueError as exc: raise GitHubAppAuthError(f"invalid {ENV_INSTALLATION_IDS} entry {token!r}") from exc  # noqa: E701
-        if iid <= 0: raise GitHubAppAuthError(f"invalid {ENV_INSTALLATION_IDS} entry {token!r}; expected positive integer")  # noqa: E701
+    ids: list[int] = []; repo_map: dict[str, int] = {}  # noqa: E702
+    for tok in (item.strip() for item in raw.split(",") if item.strip()):
+        raw_repo, sep, raw_id = tok.partition("=")
+        try: iid = int(raw_id.strip() if sep else tok)  # noqa: E701
+        except ValueError as exc: raise GitHubAppAuthError(f"invalid {ENV_INSTALLATION_IDS} entry {tok!r}") from exc  # noqa: E701
+        if iid <= 0: raise GitHubAppAuthError(f"invalid {ENV_INSTALLATION_IDS} entry {tok!r}; expected positive integer")  # noqa: E701
         if sep: repo_map[allowlist.assert_allowed(raw_repo.strip())] = iid  # noqa: E701
         if iid not in ids: ids.append(iid)  # noqa: E701
     return tuple(ids), repo_map
@@ -1025,10 +1025,7 @@ def build_config_from_env(
         active_repos_csv=active_repos_csv,
         shadow_context=shadow_context,
     )
-    resolved_install_ids, resolved_repo_installs = _parse_installation_ids_spec(
-        installation_ids if installation_ids is not None else (source.get(ENV_INSTALLATION_IDS, "").strip() or None),
-        allowlist,
-    )
+    resolved_install_ids, resolved_repo_installs = _parse_installation_ids_spec(installation_ids if installation_ids is not None else (source.get(ENV_INSTALLATION_IDS, "").strip() or None), allowlist)
 
     private_key_pem = _load_private_key_pem(env=source, private_key_file=private_key_file)
     resolved_api_base = (
@@ -1200,8 +1197,7 @@ class BackgroundPollStatus:
                 any_rate_limited = any_rate_limited or any_deferred or err in {"deferred_rate_limit", "HTTP 429", "HTTP 403"}
                 if r.status == "halted":
                     st, err_cat = "halted", "halted"
-                    if not report.halted:
-                        halted_count += 1
+                    if not report.halted: halted_count += 1  # noqa: E701
                 elif err is not None:
                     st, err_cat = "degraded", _sanitize_repo_error_category(err)
                     failed_count += 1
@@ -1501,8 +1497,7 @@ def create_webhook_http_server(
                     if self.path == "/readyz":
                         body["repositories"] = poll_dict["repositories"]
                         body["shadow_status_context"] = reconciler.shadow_status_context
-                if self.path == "/readyz":
-                    body["installations"] = reconciler.client.token_provider.health_snapshot()
+                if self.path == "/readyz": body["installations"] = reconciler.client.token_provider.health_snapshot()  # noqa: E701
                 if self.path == "/readyz" and state_store is not None:
                     try:
                         body["worker_pool"] = worker_api.build_readyz_worker_pool(state_store)

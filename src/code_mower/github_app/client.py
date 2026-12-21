@@ -543,23 +543,23 @@ class GitHubAppClient:
             if isinstance(path, str) and isinstance(etag, str):
                 self.set_cached_etag(path, etag)
 
-    def _rate_limit_scope(self, repo: str | None) -> int | str:
-        return (self._token_provider.mapped_installation_id(repo) if repo is not None else None) or repo or self._token_provider.config.installation_id or "__default__"
+    def _rate_limit_scope(self, repo: str | None, installation_id: int | None = None) -> int | str:
+        return installation_id or (self._token_provider.mapped_installation_id(repo) if repo is not None else None) or repo or self._token_provider.config.installation_id or "__default__"
 
-    def _record_rate_limit_deadline(self, wait_seconds: float, *, repo: str | None = None) -> float:
+    def _record_rate_limit_deadline(self, wait_seconds: float, *, repo: str | None = None, installation_id: int | None = None) -> float:
         """Record a thread-safe shared rate-limit deadline across all client requests."""
 
         if wait_seconds <= 0:
             return 0.0
-        scope, now_mono = self._rate_limit_scope(repo), self._monotonic()
+        scope, now_mono = self._rate_limit_scope(repo, installation_id), self._monotonic()
         with self._rate_limit_lock:
             self._rate_limit_until[scope] = max(self._rate_limit_until.get(scope, 0.0), now_mono + wait_seconds)
             return max(0.0, self._rate_limit_until[scope] - now_mono)
 
-    def _check_shared_rate_limit(self, method: str, path: str, *, repo: str | None = None) -> None:
+    def _check_shared_rate_limit(self, method: str, path: str, *, repo: str | None = None, installation_id: int | None = None) -> None:
         """Fail fast without sending transport requests while a shared deadline is active."""
 
-        scope, now_mono = self._rate_limit_scope(repo), self._monotonic()
+        scope, now_mono = self._rate_limit_scope(repo, installation_id), self._monotonic()
         with self._rate_limit_lock:
             if (until := self._rate_limit_until.get(scope)) is None:
                 return
@@ -762,7 +762,8 @@ class GitHubAppClient:
                 if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
                     self._record_rate_limit_deadline(exc.retry_after_seconds, repo=slug)
                 raise
-            self._check_shared_rate_limit(upper_method, path, repo=slug)
+            req_iid = getattr(token, "installation_id", None)
+            self._check_shared_rate_limit(upper_method, path, repo=slug, installation_id=req_iid)
             force_refresh_next = False
             headers: dict[str, str] = {
                 "Accept": accept,
@@ -793,7 +794,7 @@ class GitHubAppClient:
             ):
                 with self._rate_limit_lock:
                     self._last_rate_limit = rate_limit
-                    self._last_rate_limit_by_scope[self._rate_limit_scope(slug)] = rate_limit
+                    self._last_rate_limit_by_scope[self._rate_limit_scope(slug, req_iid)] = rate_limit
             response_etag = raw_response.headers.get("etag")
 
             if raw_response.status == 304:
@@ -824,7 +825,7 @@ class GitHubAppClient:
                     attempt=rate_limit_attempt,
                 )
                 if required_wait is not None and required_wait > self._max_backoff_seconds:
-                    effective_wait = self._record_rate_limit_deadline(required_wait, repo=slug)
+                    effective_wait = self._record_rate_limit_deadline(required_wait, repo=slug, installation_id=req_iid)
                     # Honor server-provided rate-limit reset deadlines instead of sleeping a
                     # shorter capped duration and retrying prematurely.
                     raise GitHubAppRateLimitError(
@@ -842,7 +843,7 @@ class GitHubAppClient:
                     secondary=secondary_rl,
                 )
                 if delay > 0:
-                    self._record_rate_limit_deadline(delay, repo=slug)
+                    self._record_rate_limit_deadline(delay, repo=slug, installation_id=req_iid)
                 if rate_limit_attempt >= self._max_rate_limit_retries:
                     raise RateLimitExceededError(upper_method, path, raw_response.status, delay)
                 self._backoff_events.append(
@@ -857,7 +858,7 @@ class GitHubAppClient:
                 local_wait_until = self._monotonic() + delay
                 self._sleep(delay)
                 # If another thread recorded a longer deadline while we slept, honor it.
-                scope = self._rate_limit_scope(slug)
+                scope = self._rate_limit_scope(slug, req_iid)
                 with self._rate_limit_lock:
                     scope_until = self._rate_limit_until.get(scope)
                     extended = (
@@ -865,7 +866,7 @@ class GitHubAppClient:
                         and scope_until > local_wait_until + 0.05
                     )
                 if extended:
-                    self._check_shared_rate_limit(upper_method, path, repo=slug)
+                    self._check_shared_rate_limit(upper_method, path, repo=slug, installation_id=req_iid)
                 rate_limit_attempt += 1
                 continue
 
@@ -882,6 +883,7 @@ class GitHubAppClient:
                     raw_response.status,
                     endpoint=path,
                     repo=slug,
+                    installation_id=req_iid,
                 )
                 raise InstallationRevokedError(
                     f"GitHub API {upper_method} {path} rejected with HTTP {raw_response.status}",
@@ -909,7 +911,7 @@ class GitHubAppClient:
             if rate_limit.remaining == 0 and rate_limit.reset_at is not None:
                 required_wait = required_rate_limit_wait_seconds(rate_limit, now=now_ts)
                 if required_wait is not None and required_wait > 0:
-                    self._record_rate_limit_deadline(required_wait, repo=slug)
+                    self._record_rate_limit_deadline(required_wait, repo=slug, installation_id=req_iid)
                     if required_wait <= self._max_backoff_seconds:
                         self._backoff_events.append(
                             {
