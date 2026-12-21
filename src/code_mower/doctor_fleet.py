@@ -27,7 +27,7 @@ import tempfile
 import time
 import yaml
 
-from . import __version__, agent_setup, agent_sync_rules, config as cm_config, runners, self_update, upgrade, worker, worker_service
+from . import __version__, agent_setup, agent_sync_rules, config as cm_config, onboarding_v2, policy_spec, runners, self_update, upgrade, worker, worker_service
 from .doctor_checks import detect_repo_slug
 from .doctor_checks.github_api import _sanitized_http_status
 from .doctor_checks.github_branch import DEFAULT_GATE_STATUS_CONTEXT, GITHUB_ACTIONS_APP_ID
@@ -228,10 +228,193 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
         return chosen, chosen_sha, DoctorCheck("fleet.release_target", STATUS_PASS if ok_all else STATUS_WARN, msg, detail={"pypi_version": pypi_ver, "github_version": gh_ver, "target_sha": chosen_sha})
     ver, src = (pypi_ver or gh_ver or __version__), ("pypi" if pypi_ver else ("github_release" if gh_ver else "local_fallback"))
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
-def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_errors: Mapping[str, str], target_ver: str, target_sha: str | None) -> DoctorCheck:
+_CM_RUN_TOKEN_RE = re.compile(r"\b(?:code[-_.]mower|codemower-ai/code-mower)\b|CODE_MOWER_", re.IGNORECASE)
+_SIMPLE_INFO_CMD_RE = re.compile(r"^[ \t]*(?:echo|printf)(?:[ \t]+|$)", re.IGNORECASE)
+_STEP_SUMMARY_REDIR_RE = re.compile(r'>>?[ \t]*(?:"(?:\$GITHUB_STEP_SUMMARY|\$\{GITHUB_STEP_SUMMARY\})"|\$(?:GITHUB_STEP_SUMMARY|\{GITHUB_STEP_SUMMARY\}))[ \t]*\Z')
+_POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
+_POLICY_SCHEMA_ERR_MAP = (("exceeds maximum allowed size", "exceeds maximum allowed size"), ("top-level document must be a mapping", "top-level document must be a mapping"), ("unknown policy spec key", "unknown policy spec key(s)"), ("unknown blocking key", "unknown blocking key(s)"), ("unknown budgets key", "unknown budgets key(s)"), ("unknown auto_approve key", "unknown auto_approve key(s)"), ("version must be", f"version must be {policy_spec.POLICY_SPEC_VERSION}"), ("blocking.severities", "invalid blocking.severities"), ("blocking.p2_round_limit", "invalid blocking.p2_round_limit"), ("blocking must be", "blocking must be a mapping"), ("lanes", "invalid lanes configuration"), ("gate_publisher", "invalid gate_publisher (expected cloud_app or github_actions)"), ("auto_approve", "invalid auto_approve configuration"), ("protected_paths", "invalid protected_paths"), ("budgets.max_diff_bytes", "invalid budgets.max_diff_bytes"), ("budgets.max_pr_lines", "invalid budgets.max_pr_lines"), ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"), ("preset", "invalid preset (expected solo, team, or regulated)"))
+
+
+def _is_cm_uses(raw: Any) -> bool:
+    return isinstance(raw, str) and raw.strip().lower().startswith(("codemower-ai/code-mower/", "codemower-ai/code-mower@"))
+
+
+def _split_shell_statements(text: str) -> tuple[list[str], bool]:
+    out, cur, in_sq, in_dq, esc, i, n = [], [], False, False, False, 0, len(text)
+    while i < n:
+        ch = text[i]
+        if esc:
+            if ch == "\n": cur.pop()  # noqa: E701
+            elif ch == "\r" and i + 1 < n and text[i + 1] == "\n": cur.pop(); i += 1  # noqa: E701, E702
+            else: cur.append(ch)  # noqa: E701
+            esc = False; i += 1; continue  # noqa: E702
+        if ch == "\\" and not in_sq: cur.append(ch); esc = True; i += 1; continue  # noqa: E701, E702
+        if ch == "'" and not in_dq: in_sq = not in_sq; cur.append(ch); i += 1; continue  # noqa: E701, E702
+        if ch == '"' and not in_sq: in_dq = not in_dq; cur.append(ch); i += 1; continue  # noqa: E701, E702
+        if not in_sq and not in_dq:
+            if ch == "#" and (not cur or cur[-1] in (" ", "\t")):
+                while i < n and text[i] != "\n": i += 1  # noqa: E701
+                continue
+            nxt = text[i + 1] if i + 1 < n else ""
+            if ch in ("\n", ";"): out.append("".join(cur)); cur = []; i += 1; continue  # noqa: E701, E702
+            if (ch == "&" and nxt == "&") or (ch == "|" and nxt == "|"): out.append("".join(cur)); cur = []; i += 2; continue  # noqa: E701, E702
+            if ch == "&" and (not cur or cur[-1] not in (">", "&")): out.append("".join(cur)); cur = []; i += 1; continue  # noqa: E701, E702
+        cur.append(ch); i += 1  # noqa: E702
+    if cur: out.append("".join(cur))  # noqa: E701
+    return out, (in_sq or in_dq)
+
+
+def _has_unquoted_shell_op(stmt: str) -> bool:
+    in_sq = in_dq = esc = False
+    for ch in stmt:
+        if esc: esc = False  # noqa: E701
+        elif ch == "\\" and not in_sq: esc = True  # noqa: E701
+        elif ch == "'" and not in_dq: in_sq = not in_sq  # noqa: E701
+        elif ch == '"' and not in_sq: in_dq = not in_dq  # noqa: E701
+        elif not in_sq and not in_dq and ch in ("|", ">"): return True  # noqa: E701
+    return False
+
+
+def _text_has_cm_exec(text: str) -> bool:
+    stmts, unbalanced = _split_shell_statements(text)
+    if unbalanced and _CM_RUN_TOKEN_RE.search(text):
+        return True
+    for seg in stmts:
+        stmt = seg.strip()
+        if not stmt or not _CM_RUN_TOKEN_RE.search(stmt):
+            continue
+        if _SIMPLE_INFO_CMD_RE.match(stmt) and "$(" not in stmt and "`" not in stmt and not _has_unquoted_shell_op(_STEP_SUMMARY_REDIR_RE.sub("", stmt, count=1)):
+            continue
+        return True
+    return False
+
+
+def _workflow_has_cm_invocation(doc: Any, *, raw_text: str = "") -> bool:
+    if isinstance(doc, Mapping) and isinstance(jobs := doc.get("jobs"), Mapping):
+        steps_all: list[Mapping[str, Any]] = []
+        for j in (jv for jv in jobs.values() if isinstance(jv, Mapping)):
+            if _is_cm_uses(j.get("uses")):
+                return True
+            for s in (sv for sv in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(sv, Mapping)):
+                steps_all.append(s)
+                if _is_cm_uses(s.get("uses")) or (isinstance(run_s := s.get("run"), str) and _text_has_cm_exec(run_s)):
+                    return True
+        env_maps = [e for e in (doc.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for s in steps_all)) if isinstance(e, Mapping)]
+        return any((isinstance(k, str) and k.strip().upper().startswith("CODE_MOWER_")) or (isinstance(v, str) and bool(_CM_RUN_TOKEN_RE.search(v))) for em in env_maps for k, v in em.items())
+    return bool(raw_text and _text_has_cm_exec(raw_text))
+
+
+def _sanitize_policy_error(exc: BaseException) -> str:
+    msg = " ".join(str(exc).split())
+    low = msg.lower()
+    if isinstance(exc, yaml.YAMLError) or msg.startswith(f"{policy_spec.POLICY_SPEC_PATH}:"):
+        return next((safe for needle, safe in _POLICY_YAML_ERR_MAP if needle in low), "YAML parse error")
+    return next((safe for needle, safe in _POLICY_SCHEMA_ERR_MAP if needle in low), "schema validation failed")
+
+
+def _is_legacy_cm_workflow_name(path: str) -> bool:
+    name = Path(path).name.lower()
+    if not name.endswith((".yml", ".yaml")):
+        return False
+    stem = name[:-5] if name.endswith(".yaml") else name[:-4]
+    canonical = f"{stem}.yml"
+    return canonical in onboarding_v2.ZERO_WORKFLOW_OBSOLETE_WORKFLOWS or canonical in onboarding_v2.ZERO_WORKFLOW_LOCAL_CLI_AUDIT_WORKFLOWS or name in CREDENTIAL_WORKFLOW_NAMES or stem.startswith(("code-mower", "local-audit-")) or stem == "local-cli-audit" or (stem.startswith(("codex-", "claude-")) and any(tok in stem for tok in ("audit", "labeler", "clear-stale")))
+
+
+def _fetch_policy_spec(gh_api: GhApiFn, repo: str, *, timeout: float, default_branch: str | None = None, ref: str | None = None, base_tree: str | None = None, tree_cache: dict[str, Mapping[str, Mapping[str, Any]]] | None = None) -> tuple[policy_spec.PolicySpec | None, str | None, bool, str | None]:
+    pol_text, _, pol_st, pol_err = _fetch_file_with_sha(gh_api, repo, policy_spec.POLICY_SPEC_PATH, timeout=timeout, ref=ref, strict_utf8=True)
+    if pol_err is not None:
+        return (None, None, False, ref) if pol_st == 404 else (None, pol_err, False, ref)
+    verified_ref, eff_tree = ref, base_tree
+    if eff_tree is None and default_branch:
+        ref_obj, _, ref_err = gh_api(f"repos/{repo}/git/ref/heads/{url_parse.quote(default_branch, safe='/')}", timeout=timeout)
+        head_sha = str((ref_obj.get("object") or {}).get("sha") or "") if (ref_err is None and isinstance(ref_obj, Mapping) and isinstance(ref_obj.get("object"), Mapping)) else ""
+        if ref_err is not None or not _SHA40_RE.fullmatch(head_sha):
+            return None, f"cannot verify {policy_spec.POLICY_SPEC_PATH} git tree ({ref_err or 'invalid head ref'})", False, None
+        bc_obj, _, bc_err = gh_api(f"repos/{repo}/git/commits/{head_sha}", timeout=timeout)
+        eff_tree = str((bc_obj.get("tree") or {}).get("sha") or "") if (bc_err is None and isinstance(bc_obj, Mapping) and isinstance(bc_obj.get("tree"), Mapping)) else ""
+        if bc_err is not None or not _SHA40_RE.fullmatch(eff_tree):
+            return None, f"cannot verify {policy_spec.POLICY_SPEC_PATH} git tree ({bc_err or 'invalid commit payload'})", False, head_sha
+        verified_ref = head_sha
+    if eff_tree is not None:
+        pol_mode, pol_tree_err = _verify_regular_git_path(gh_api, repo, eff_tree, policy_spec.POLICY_SPEC_PATH, tree_cache=(tree_cache if tree_cache is not None else {}), timeout=timeout)
+        if pol_tree_err is not None or pol_mode is None:
+            return None, pol_tree_err or "non-regular file", False, verified_ref
+        if verified_ref != ref:
+            pol_text, _, _, pol_err = _fetch_file_with_sha(gh_api, repo, policy_spec.POLICY_SPEC_PATH, timeout=timeout, ref=verified_ref, strict_utf8=True)
+            if pol_err is not None:
+                return None, pol_err, False, verified_ref
+    if pol_text is None:
+        return None, "missing or invalid file content", False, verified_ref
+    try:
+        return policy_spec.load_policy_spec_text(pol_text), None, False, verified_ref
+    except (policy_spec.PolicySpecError, cm_config.ConfigError, ValueError) as exc:
+        return None, _sanitize_policy_error(exc), True, verified_ref
+
+
+def _check_legacy_config_conflict(gh_api: GhApiFn, repo: str, *, timeout: float, ref: str | None = None) -> str | None:
+    _, _, leg_st, leg_err = _fetch_file_with_sha(gh_api, repo, cm_config.LEGACY_CONFIG_REL_PATH, timeout=timeout, ref=ref)
+    if leg_err is None or (isinstance(leg_err, str) and leg_err.startswith("non-regular file type:")):
+        return f"ambiguous repo configuration: both {policy_spec.POLICY_SPEC_PATH} and {cm_config.LEGACY_CONFIG_REL_PATH} exist"
+    if leg_st != 404:
+        return f"cannot verify {cm_config.LEGACY_CONFIG_REL_PATH} absence: {leg_err}"
+    return None
+
+
+def _has_legacy_cm_workflows_at_ref(gh_api: GhApiFn, repo: str, base_sha: str, *, timeout: float) -> tuple[bool, str | None]:
+    wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows?ref={url_parse.quote(base_sha, safe='')}", timeout=timeout)
+    if wf_err is not None:
+        return (False, None) if wf_st == 404 else (False, f"cannot inspect .github/workflows: {wf_err}")
+    if not isinstance(wf_entries, list):
+        return False, "cannot inspect .github/workflows: invalid response"
+    if any(isinstance(e, Mapping) and e.get("type") != "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml")) for e in wf_entries):
+        return False, "non-regular workflow entry in .github/workflows"
+    wfs = [str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))]
+    if len(wfs) > MAX_WORKFLOW_FILES:
+        return False, f"workflow count ({len(wfs)}) exceeds scan limit"
+    for wf_p in wfs:
+        if _is_legacy_cm_workflow_name(wf_p):
+            return True, None
+        wf_t, _, _, err = _fetch_file_with_sha(gh_api, repo, wf_p, timeout=timeout, ref=base_sha, strict_utf8=True)
+        if err is not None or wf_t is None:
+            return False, f"unreadable {wf_p}: {err or 'empty'}"
+        try:
+            doc = yaml.load(wf_t, Loader=yaml.BaseLoader)
+        except (yaml.YAMLError, ValueError, TypeError, RecursionError):
+            return False, f"invalid YAML in {wf_p}"
+        if _workflow_has_cm_invocation(doc, raw_text=wf_t):
+            return True, None
+    return False, None
+
+
+def _evaluate_pins(
+    repo: str,
+    pins: Sequence[Mapping[str, str | None]],
+    read_errors: Mapping[str, str],
+    target_ver: str,
+    target_sha: str | None,
+    *,
+    zero_workflow_policy: policy_spec.PolicySpec | None = None,
+    policy_invalid_error: str | None = None,
+) -> DoctorCheck:
     cname, safe_ref = f"fleet.repo.{repo}.version_pin", (lambda r: r if (_SHA40_RE.fullmatch(r) or _norm_ver(r) is not None) else "<redacted>")
     safe_pins = [{"source": str(p.get("source") or ""), "ref": safe_ref(str(p.get("ref") or "")), "comment": _norm_ver(p.get("comment")), "kind": str(p.get("kind") or "version")} for p in pins]
-    if read_errors: return DoctorCheck(cname, STATUS_FAIL, f"unreadable pin file(s): {', '.join(f'{k} ({v})' for k, v in read_errors.items())}", detail={"repo": repo, "read_errors": dict(read_errors), "pins": safe_pins})  # noqa: E701
+    if policy_invalid_error is not None and not read_errors:
+        return DoctorCheck(
+            cname, STATUS_FAIL, f"invalid {policy_spec.POLICY_SPEC_PATH}: {policy_invalid_error}",
+            detail={"repo": repo, "mode": "policy_v2_invalid", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_error": policy_invalid_error, "read_errors": {policy_spec.POLICY_SPEC_PATH: policy_invalid_error}, "pins": safe_pins},
+            remediation=f"Fix `{policy_spec.POLICY_SPEC_PATH}` or regenerate it with `code-mower init --zero-workflow`.",
+        )
+    all_errors = dict(read_errors)
+    if policy_invalid_error is not None:
+        all_errors.setdefault(policy_spec.POLICY_SPEC_PATH, f"invalid policy spec: {policy_invalid_error}")
+    if all_errors: return DoctorCheck(cname, STATUS_FAIL, f"unreadable pin file(s): {', '.join(f'{k} ({v})' for k, v in all_errors.items())}", detail={"repo": repo, "read_errors": all_errors, "pins": safe_pins})  # noqa: E701
+    if zero_workflow_policy is not None and not pins:
+        return DoctorCheck(
+            cname, STATUS_PASS,
+            f"managed via {policy_spec.POLICY_SPEC_PATH} (Cloud Gate + worker, preset={zero_workflow_policy.preset}; zero workflow/pin files required)",
+            detail={"repo": repo, "mode": "cloud_zero_workflow", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_preset": zero_workflow_policy.preset, "gate_publisher": zero_workflow_policy.gate_publisher, "lanes": list(zero_workflow_policy.lanes), "pins": []},
+        )
     if not pins: return DoctorCheck(cname, STATUS_WARN, "no Code Mower workflow or standalone pin found", detail={"repo": repo, "pins": []})  # noqa: E701
     mismatches, unverified, shas_seen = [], [], set()
     for pin in pins:
@@ -387,15 +570,25 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
     default_branch, owner_login, owner_type, has_forks, pins, pin_errs, legacy_pat_labeler = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (str(meta["owner"].get("type") or "").strip().lower() if isinstance(meta.get("owner"), Mapping) else ""), (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}, False
     clone_host = (url_parse.urlsplit(str(meta.get("clone_url") or meta.get("html_url") or "")).hostname or "").lower()
     wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows", timeout=timeout)
-    all_wf = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if (wf_err is None and isinstance(wf_entries, list)) else []
-    if (wf_err is not None and wf_st != 404) or len(all_wf) > MAX_WORKFLOW_FILES:
-        pin_errs[".github/workflows"] = wf_err if (wf_err is not None and wf_st != 404) else f"workflow count ({len(all_wf)}) exceeds scan limit ({MAX_WORKFLOW_FILES})"
+    wf_list_ok = wf_err is None and isinstance(wf_entries, list)
+    all_wf = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if wf_list_ok else []
+    has_non_regular_wf = wf_list_ok and any(isinstance(e, Mapping) and e.get("type") != "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml")) for e in wf_entries)
+    if (wf_err is not None and wf_st != 404) or (wf_err is None and not isinstance(wf_entries, list)) or has_non_regular_wf or len(all_wf) > MAX_WORKFLOW_FILES:
+        pin_errs[".github/workflows"] = (
+            wf_err if (wf_err is not None and wf_st != 404)
+            else ("unexpected .github/workflows listing" if (wf_err is None and not isinstance(wf_entries, list))
+                  else ("non-regular workflow entry in .github/workflows" if has_non_regular_wf
+                        else f"workflow count ({len(all_wf)}) exceeds scan limit ({MAX_WORKFLOW_FILES})"))
+        )
+    has_standalone_pin, has_step_cm_uses = False, False
     for path in [*all_wf[:MAX_WORKFLOW_FILES], STANDALONE_PIN_PATH]:
         text, st_code, err = _fetch_file(gh_api, repo, path, timeout=timeout)
         if err is not None and (st_code != 404 or path != STANDALONE_PIN_PATH):
             pin_errs[path] = err
             if Path(path).name.lower() in LABELER_WORKFLOW_NAMES: legacy_pat_labeler = True  # noqa: E701
         elif err is None and text is not None:
+            if path == STANDALONE_PIN_PATH:
+                has_standalone_pin = True
             non_cmt = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
             if path.endswith(".env"):
                 if any(um.group("url").rstrip("/").lower() not in _UPSTREAM_URLS for um in _STANDALONE_URL_RE.finditer(non_cmt)):
@@ -413,6 +606,8 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     continue
                 if is_lbl_wf and not _workflow_has_app_secrets(parsed_wf):
                     legacy_pat_labeler = True
+                if _workflow_has_cm_invocation(parsed_wf, raw_text=text):
+                    has_step_cm_uses = True
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
                     wf_pins = []
                     for jn, j in jobs.items():
@@ -436,14 +631,70 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     wf_uses = [{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _WORKFLOW_USES_RE.finditer(non_cmt)]
                     wf_pins = wf_uses + ([{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _RUNTIME_REF_RE.finditer(non_cmt)] if wf_uses else [])
                 pins.extend(wf_pins)
-    if not pins and not pin_errs:
+    pol_spec, pol_err, pol_invalid, pol_ref = _fetch_policy_spec(gh_api, repo, timeout=timeout, default_branch=default_branch)
+    if pol_err is not None and not pol_invalid:
+        pin_errs[policy_spec.POLICY_SPEC_PATH] = pol_err
+    elif pol_spec is not None and (conflict_err := _check_legacy_config_conflict(gh_api, repo, timeout=timeout, ref=pol_ref)):
+        if conflict_err.startswith("ambiguous"):
+            pol_err, pol_invalid = conflict_err, True
+        else:
+            pin_errs[cm_config.LEGACY_CONFIG_REL_PATH] = conflict_err
+        pol_spec = None
+    has_legacy_cm_wf = (
+        (".github/workflows" in pin_errs)
+        or has_non_regular_wf
+        or has_step_cm_uses
+        or any(_is_legacy_cm_workflow_name(wf) for wf in all_wf)
+        or any(str(p.get("source") or "").startswith(".github/workflows/") for p in pins)
+    )
+    if (
+        pol_spec is not None
+        and pol_err is None
+        and pol_spec.gate_publisher == "cloud_app"
+        and pol_ref is not None
+        and not has_legacy_cm_wf
+        and not has_standalone_pin
+        and not pins
+        and not pin_errs
+    ):
+        _, _, pin_ref_st, pin_ref_err = _fetch_file_with_sha(gh_api, repo, STANDALONE_PIN_PATH, timeout=timeout, ref=pol_ref)
+        if pin_ref_err is None or (isinstance(pin_ref_err, str) and pin_ref_err.startswith("non-regular file type:")):
+            pin_errs[STANDALONE_PIN_PATH] = "standalone pin detected at policy revision (repository changed during inspection)"
+        elif pin_ref_st != 404:
+            pin_errs[STANDALONE_PIN_PATH] = pin_ref_err
+        else:
+            has_wf_at_ref, wf_ref_err = _has_legacy_cm_workflows_at_ref(gh_api, repo, pol_ref, timeout=timeout)
+            if wf_ref_err is not None:
+                pin_errs[".github/workflows"] = wf_ref_err
+            elif has_wf_at_ref:
+                pin_errs[".github/workflows"] = "legacy workflow detected at policy revision (repository changed during inspection)"
+    is_pure_zero_workflow = (
+        pol_spec is not None
+        and pol_err is None
+        and pol_spec.gate_publisher == "cloud_app"
+        and pol_ref is not None
+        and not has_legacy_cm_wf
+        and not has_standalone_pin
+        and not pins
+        and not pin_errs
+    )
+    if not is_pure_zero_workflow and not pins and not pin_errs and not pol_invalid:
         py_text, py_st, py_err = _fetch_file(gh_api, repo, "pyproject.toml", timeout=timeout)
         if py_err is not None and py_st != 404:
             pin_errs["pyproject.toml"] = py_err
         elif py_err is None and py_text and _PYPROJECT_NAME_RE.search(py_text) and (m := _PYPROJECT_VER_RE.search(py_text)):
             pins.append({"source": "pyproject.toml", "ref": m.group(1), "comment": None})
     has_cm_workflows = (".github/workflows" in pin_errs) or any(str(p.get("source") or "").startswith(".github/workflows/") for p in pins) or any(Path(wf).name.lower() in CREDENTIAL_WORKFLOW_NAMES for wf in all_wf)
-    checks.extend([_evaluate_pins(repo, pins, pin_errs, target_ver, target_sha), _check_branch_protection(gh_api, repo, default_branch, timeout=timeout), _check_repo_credentials(gh_api, repo, timeout=timeout, has_cm_workflows=has_cm_workflows, legacy_pat_labeler=legacy_pat_labeler), *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else [])])
+    checks.extend([
+        _evaluate_pins(
+            repo, pins, pin_errs, target_ver, target_sha,
+            zero_workflow_policy=(pol_spec if is_pure_zero_workflow else None),
+            policy_invalid_error=(pol_err if pol_invalid else None),
+        ),
+        _check_branch_protection(gh_api, repo, default_branch, timeout=timeout),
+        _check_repo_credentials(gh_api, repo, timeout=timeout, has_cm_workflows=has_cm_workflows, legacy_pat_labeler=legacy_pat_labeler, cloud_zero_workflow=is_pure_zero_workflow),
+        *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else []),
+    ])
     raw_vars, vars_trunc, vars_err = _gh_paginated(gh_api, f"repos/{repo}/actions/variables", timeout=timeout, item_key="variables")
     vars_err, repo_vars = ("repo variables list truncated", None) if vars_trunc else (vars_err, ({str(v["name"]): str(v.get("value", "")).strip() for v in raw_vars if isinstance(v, Mapping) and isinstance(v.get("name"), str)} if (vars_err is None and raw_vars is not None) else None))
     open_prs, open_trunc, open_err = _gh_paginated(gh_api, f"repos/{repo}/pulls?state=open", timeout=timeout)
@@ -547,9 +798,11 @@ def _workflow_has_app_secrets(parsed_wf: Any) -> bool:
             seen.add(oid)
             stack.extend(cur.values() if isinstance(cur, Mapping) else cur)
     return False
-def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, has_cm_workflows: bool = True, legacy_pat_labeler: bool = False) -> DoctorCheck:
+def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, has_cm_workflows: bool = True, legacy_pat_labeler: bool = False, cloud_zero_workflow: bool = False) -> DoctorCheck:
     cname = f"fleet.credentials.{repo}"
     if not has_cm_workflows:
+        if cloud_zero_workflow:
+            return DoctorCheck(cname, STATUS_SKIP, "skipped (zero-workflow Cloud Gate repo; no legacy Actions credentials required)", detail={"repo": repo, "mode": "cloud_zero_workflow"})
         return DoctorCheck(cname, STATUS_SKIP, "skipped (no Code Mower workflows found)", detail={"repo": repo, "mode": "not_applicable"})
     raw_secrets, trunc, err = _gh_paginated(gh_api, f"repos/{repo}/actions/secrets", timeout=timeout, item_key="secrets")
     if err is not None or raw_secrets is None: return DoctorCheck(cname, STATUS_WARN, f"could not inspect repository secrets: {err or 'unreadable'}", detail={"repo": repo, "mode": "unreadable", "error": err or "unreadable"})  # noqa: E701
@@ -1278,8 +1531,9 @@ def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[st
                                 updates.append((STANDALONE_PIN_PATH, pin_plan["updated_text"], pin_mode))
                                 repo_pin_upgrade = True
         uses_default_cfg = all(p in {"code-mower.yml", "./code-mower.yml"} for p in thin_cfg_paths)
+        zero_workflow_mode = False
         if repo_err is None and thin_wf_paths and not has_non_thin_wf and uses_default_cfg:
-            _, _, pol_st, pol_err = _fetch_file_with_sha(eff_gh, repo, ".code-mower/policy.yml", timeout=timeout, ref=base_sha)
+            _, _, pol_st, pol_err = _fetch_file_with_sha(eff_gh, repo, policy_spec.POLICY_SPEC_PATH, timeout=timeout, ref=base_sha)
             if pol_err is not None and pol_st == 404:
                 cfg_text, _, cfg_st, cfg_err = _fetch_file_with_sha(eff_gh, repo, "code-mower.yml", timeout=timeout, ref=base_sha, strict_utf8=True)
                 if cfg_err is not None:
@@ -1296,13 +1550,30 @@ def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[st
                             if cfg_valid:
                                 file_rows.append({"path": "code-mower.yml", "state": "needs_upgrade", "reason": "sync_builder_antigravity"})
                                 updates.append(("code-mower.yml", synced_cfg, cfg_mode))
+        elif repo_err is None and not file_rows:
+            pol_spec, pol_err, pol_invalid, _ = _fetch_policy_spec(eff_gh, repo, timeout=timeout, ref=base_sha, base_tree=base_tree, tree_cache=tree_cache)
+            if pol_err is not None:
+                repo_err = f"{policy_spec.POLICY_SPEC_PATH}: {'invalid policy spec: ' if pol_invalid else ''}{pol_err}"
+            elif pol_spec is not None:
+                if conflict_err := _check_legacy_config_conflict(eff_gh, repo, timeout=timeout, ref=base_sha):
+                    repo_err = f"{policy_spec.POLICY_SPEC_PATH}: {conflict_err}"
+                elif pol_spec.gate_publisher == "cloud_app":
+                    has_legacy_wf, wf_scan_err = _has_legacy_cm_workflows_at_ref(eff_gh, repo, base_sha, timeout=timeout)
+                    if wf_scan_err is not None:
+                        repo_err = wf_scan_err
+                    elif not has_legacy_wf:
+                        zero_workflow_mode = True
+                        file_rows.append({"path": policy_spec.POLICY_SPEC_PATH, "state": "up_to_date", "mode": "cloud_zero_workflow"})
         if repo_err is not None: planned.append(({"repo": repo, "status": "error", "files": file_rows, "applied": False, "error": repo_err}, base_sha, [])); continue  # noqa: E701, E702
         thin_states = {f["state"] for f in file_rows if f["state"] in {"up_to_date", "needs_upgrade"}}
         status = "needs_upgrade" if "needs_upgrade" in thin_states else ("up_to_date" if "up_to_date" in thin_states else "non_thin_or_missing")
         if status == "needs_upgrade":
             caller_contracts.extend(repo_contracts)
             need_upstream_commit = need_upstream_commit or repo_pin_upgrade
-        planned.append(({"repo": repo, "default_branch": default_branch, "status": status, "files": file_rows, "applied": False}, base_sha, updates))
+        row_entry: dict[str, Any] = {"repo": repo, "default_branch": default_branch, "status": status, "files": file_rows, "applied": False}
+        if zero_workflow_mode:
+            row_entry["mode"] = "cloud_zero_workflow"
+        planned.append((row_entry, base_sha, updates))
     if apply and (caller_contracts or need_upstream_commit): _verify_upstream_reusables(upstream_gh, resolved_ref, caller_contracts, timeout=timeout)  # noqa: E701
     results = []
     for row, base_sha, updates in planned:
@@ -1314,7 +1585,7 @@ def run_fleet_upgrade(*, target_ref: str | None = None, fleet_repos: Sequence[st
     return {"schema_version": FLEET_UPGRADE_SCHEMA, "mode": "apply" if apply else "dry_run", "target_ref": resolved_ref, "builder": clean_builder, "repos": results, "summary": summary}
 def render_fleet_upgrade_text(payload: Mapping[str, Any]) -> str:
     s = payload["summary"]
-    return "\n".join([f"Code Mower fleet upgrade ({payload['mode']}, target: {payload['target_ref']})", f"Repos: {s['total']} total, {s['up_to_date']} up_to_date, {s['needs_upgrade']} needs_upgrade, {s['non_thin_or_missing']} non_thin_or_missing, {s['applied']} applied, {s['errors']} errors", *(f"- {r['status']} {r['repo']}" + (f" -> PR {r.get('pr_url') or ('#' + str(r.get('pr_number')))}" if r.get("applied") else (f" ({r['error']})" if r.get("error") else "")) for r in payload["repos"])]) + "\n"
+    return "\n".join([f"Code Mower fleet upgrade ({payload['mode']}, target: {payload['target_ref']})", f"Repos: {s['total']} total, {s['up_to_date']} up_to_date, {s['needs_upgrade']} needs_upgrade, {s['non_thin_or_missing']} non_thin_or_missing, {s['applied']} applied, {s['errors']} errors", *(f"- {r['status']} {r['repo']}" + (f" -> PR {r.get('pr_url') or ('#' + str(r.get('pr_number')))}" if r.get("applied") else (f" ({r['error']})" if r.get("error") else (" (zero-workflow Cloud Gate)" if r.get("mode") == "cloud_zero_workflow" else ""))) for r in payload["repos"])]) + "\n"
 def main_fleet(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if raw_args[:1] == ["doctor"]: return main(raw_args[1:])  # noqa: E701
