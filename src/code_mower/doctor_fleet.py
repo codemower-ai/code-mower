@@ -230,7 +230,6 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
 _CM_RUN_TOKEN_RE = re.compile(r"\b(?:code[-_.]mower|codemower-ai/code-mower)\b|CODE_MOWER_", re.IGNORECASE)
 _CM_ENV_PIN_RE = re.compile(r"(?i)(?:\bcode[-_.]mower(?:\[[^\]]+\])?[ \t]*(?:==|>=|<=|~=|!=|@)|codemower-ai/code-mower)")
-_CM_RUN_SPLIT_RE = re.compile(r"(?:\r?\n|&&|\|\||;|(?<![>&])&(?!&))")
 _SIMPLE_INFO_CMD_RE = re.compile(r"^[ \t]*(?:echo|printf)(?:[ \t]+|$)", re.IGNORECASE)
 _STEP_SUMMARY_REDIR_RE = re.compile(r'>>?[ \t]*(?:"(?:\$GITHUB_STEP_SUMMARY|\$\{GITHUB_STEP_SUMMARY\})"|\$(?:GITHUB_STEP_SUMMARY|\{GITHUB_STEP_SUMMARY\}))[ \t]*\Z')
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
@@ -244,27 +243,51 @@ def _is_cm_uses(raw: Any) -> bool:
 def _strip_shell_comment(line: str) -> str:
     in_sq = in_dq = esc = False
     for i, ch in enumerate(line):
-        if esc:
-            esc = False
-        elif ch == "\\" and not in_sq:
-            esc = True
-        elif ch == "'" and not in_dq:
-            in_sq = not in_sq
-        elif ch == '"' and not in_sq:
-            in_dq = not in_dq
-        elif ch == "#" and not in_sq and not in_dq and (i == 0 or line[i - 1] in " \t"):
-            return line[:i]
+        if esc: esc = False  # noqa: E701
+        elif ch == "\\" and not in_sq: esc = True  # noqa: E701
+        elif ch == "'" and not in_dq: in_sq = not in_sq  # noqa: E701
+        elif ch == '"' and not in_sq: in_dq = not in_dq  # noqa: E701
+        elif ch == "#" and not in_sq and not in_dq and (i == 0 or line[i - 1] in " \t"): return line[:i]  # noqa: E701
     return line
+
+
+def _split_shell_statements(text: str) -> list[str]:
+    out, cur, in_sq, in_dq, esc, i, n = [], [], False, False, False, 0, len(text)
+    while i < n:
+        ch = text[i]
+        if esc: cur.append(ch); esc = False; i += 1; continue  # noqa: E701, E702
+        if ch == "\\" and not in_sq: cur.append(ch); esc = True; i += 1; continue  # noqa: E701, E702
+        if ch == "'" and not in_dq: in_sq = not in_sq; cur.append(ch); i += 1; continue  # noqa: E701, E702
+        if ch == '"' and not in_sq: in_dq = not in_dq; cur.append(ch); i += 1; continue  # noqa: E701, E702
+        if not in_sq and not in_dq:
+            nxt = text[i + 1] if i + 1 < n else ""
+            if ch in ("\n", ";"): out.append("".join(cur)); cur = []; i += 1; continue  # noqa: E701, E702
+            if (ch == "&" and nxt == "&") or (ch == "|" and nxt == "|"): out.append("".join(cur)); cur = []; i += 2; continue  # noqa: E701, E702
+            if ch == "&" and (not cur or cur[-1] not in (">", "&")): out.append("".join(cur)); cur = []; i += 1; continue  # noqa: E701, E702
+        cur.append(ch); i += 1  # noqa: E702
+    if cur: out.append("".join(cur))  # noqa: E701
+    return out
+
+
+def _has_unquoted_shell_op(stmt: str) -> bool:
+    in_sq = in_dq = esc = False
+    for ch in stmt:
+        if esc: esc = False  # noqa: E701
+        elif ch == "\\" and not in_sq: esc = True  # noqa: E701
+        elif ch == "'" and not in_dq: in_sq = not in_sq  # noqa: E701
+        elif ch == '"' and not in_sq: in_dq = not in_dq  # noqa: E701
+        elif not in_sq and not in_dq and ch in ("|", ">"): return True  # noqa: E701
+    return False
 
 
 def _text_has_cm_exec(text: str) -> bool:
     active = "\n".join(_strip_shell_comment(ln) for ln in text.splitlines())
     joined = re.sub(r"\\\r?\n", "", active)
-    for seg in _CM_RUN_SPLIT_RE.split(joined):
+    for seg in _split_shell_statements(joined):
         stmt = seg.strip()
         if not stmt or not _CM_RUN_TOKEN_RE.search(stmt):
             continue
-        if _SIMPLE_INFO_CMD_RE.match(stmt) and not any(tok in stmt for tok in ("$(", "`", "|")) and ">" not in _STEP_SUMMARY_REDIR_RE.sub("", stmt, count=1):
+        if _SIMPLE_INFO_CMD_RE.match(stmt) and "$(" not in stmt and "`" not in stmt and not _has_unquoted_shell_op(_STEP_SUMMARY_REDIR_RE.sub("", stmt, count=1)):
             continue
         return True
     return False

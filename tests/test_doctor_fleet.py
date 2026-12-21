@@ -774,7 +774,7 @@ class DoctorFleetTests(unittest.TestCase):
         env = FakeFleetEnv(latest_ver="2.3.0")
         valid_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"
         actions_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: github_actions\n"
-        ci_wf = "# Managed by Code Mower Cloud Gate\nname: CI (verified by Code Mower)\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: some-org/notify@v1\n        with:\n          message: \"Checked by codemower-ai/code-mower\"\n      - run: |\n          # Code Mower checks this PR (code-mower comment)\n          echo \"Managed by code-mower\" >> \"$GITHUB_STEP_SUMMARY\"\n          pytest # managed by code-mower\n"
+        ci_wf = "# Managed by Code Mower Cloud Gate\nname: CI (verified by Code Mower)\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: some-org/notify@v1\n        with:\n          message: \"Checked by codemower-ai/code-mower\"\n      - run: |\n          # Code Mower checks this PR (code-mower comment)\n          echo \"Step 1; managed by code-mower\"\n          echo \"a && code-mower\" >> \"$GITHUB_STEP_SUMMARY\"\n          pytest # managed by code-mower\n"
         base_vars = {"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"}
 
         # 1. Pure zero-workflow Cloud Gate repo (no workflows, no pin, no pyproject.toml, no Actions secrets) passes with 0 failures/warnings.
