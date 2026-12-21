@@ -161,6 +161,7 @@ def _projection_from_repo_policy(policy: policy_parity.RepoPolicy) -> dict[str, 
         **{k: v for k in policy_parity._PR_SIZE_KEYS if (v := getattr(policy, k)) is not None},
         **({"pr_ops_config": policy.pr_ops_config} if policy.pr_ops_config is not None else {}),
         **({"auto_approve": policy.auto_approve.to_dict()} if policy.auto_approve is not None else {}),
+        **({"auto_merge": policy.auto_merge.to_dict()} if policy.auto_merge != policy_parity.AutoMergePolicy() else {}),
     }
 
 
@@ -193,7 +194,7 @@ def load_validated_projection(policy_path: Path | None = None, *, repo_root: Pat
             raw_pr_ops = {k: v for k, v in raw.items() if k in policy_parity._PR_OPS_KEYS and (k != "owner_surface" or v is not None)}
             expected = policy_parity._policy_from_config(raw)
             if raw_pr_ops:
-                policy_parity._optional_fields({"pr_ops_config": raw_pr_ops, **({"auto_approve": raw["auto_approve"]} if "auto_approve" in raw else {})}, expected.protected_paths, projection=True)
+                policy_parity._optional_fields({"pr_ops_config": raw_pr_ops, **({"auto_approve": raw["auto_approve"]} if "auto_approve" in raw else {}), **({"auto_merge": raw["auto_merge"]} if "auto_merge" in raw else {})}, expected.protected_paths, projection=True)
             projection = _projection_from_repo_policy(expected)
     except PolicySyncError:
         raise
