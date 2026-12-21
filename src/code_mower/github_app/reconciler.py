@@ -2729,23 +2729,23 @@ class Reconciler:
                 pr_number=event.pr_number,
             )
 
-        if event.installation_id is not None and not self._client.token_provider.is_halted_for(repo=event.repo_full_name):
-            mapped_iid = self._client.token_provider.mapped_installation_id(event.repo_full_name)
-            try:
-                if mapped_iid is None: self._client.token_provider.register_repo_installation(event.repo_full_name, event.installation_id)  # noqa: E701
-                elif mapped_iid != event.installation_id: raise GitHubAppAuthError("mismatched installation_id")  # noqa: E701
-            except GitHubAppAuthError: return WebhookHandleResult(status="ignored_event", delivery_id=event.delivery_id, event_type=event.event_type, repo=event.repo_full_name, pr_number=event.pr_number)  # noqa: E701
-
         # 4. If already halted on revocation/auth failure, stop without dispatching.
-        if self._client.token_provider.is_halted_for(repo=event.repo_full_name, installation_id=event.installation_id):
+        if self._client.token_provider.is_halted_for(repo=event.repo_full_name):
             return WebhookHandleResult(
                 status="halted",
                 delivery_id=event.delivery_id,
                 event_type=event.event_type,
                 repo=event.repo_full_name,
                 pr_number=event.pr_number,
-                owner_action=self._client.token_provider.owner_action_for(repo=event.repo_full_name, installation_id=event.installation_id),
+                owner_action=self._client.token_provider.owner_action_for(repo=event.repo_full_name),
             )
+        if event.installation_id is not None:
+            mapped_iid = self._client.token_provider.mapped_installation_id(event.repo_full_name)
+            try:
+                if mapped_iid is None: self._client.token_provider.register_repo_installation(event.repo_full_name, event.installation_id)  # noqa: E701
+                elif mapped_iid != event.installation_id: raise GitHubAppAuthError("mismatched installation_id")  # noqa: E701
+            except GitHubAppAuthError: return WebhookHandleResult(status="ignored_event", delivery_id=event.delivery_id, event_type=event.event_type, repo=event.repo_full_name, pr_number=event.pr_number)  # noqa: E701
+            if self._client.token_provider.is_halted_for(repo=event.repo_full_name, installation_id=event.installation_id): return WebhookHandleResult(status="halted", delivery_id=event.delivery_id, event_type=event.event_type, repo=event.repo_full_name, pr_number=event.pr_number, owner_action=self._client.token_provider.owner_action_for(repo=event.repo_full_name, installation_id=event.installation_id))  # noqa: E701
 
         if event.pr_number is None and event.head_sha is None:
             return WebhookHandleResult(

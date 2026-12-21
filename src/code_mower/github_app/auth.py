@@ -709,9 +709,12 @@ class InstallationTokenProvider:
         finally: self._lock.acquire()  # noqa: E701
     def _diag_locked(self, *, repo: str | None = None, installation_id: int | None = None) -> OwnerActionDiagnostic | None:
         if self._global_owner_action is not None: return self._global_owner_action  # noqa: E701
-        if repo is not None and (slug := normalize_repo_slug(repo)) in self._repo_discovery_errors: return self._repo_discovery_errors[slug]  # noqa: E701
+        if repo is not None:
+            slug = normalize_repo_slug(repo)
+            if slug in self._repo_discovery_errors: return self._repo_discovery_errors[slug]  # noqa: E701
+            if (iid := self._repo_installations.get(slug, self._default_iid())) is not None and (s := self._slots.get(iid)) is not None and s.halted: return s.owner_action  # noqa: E701
         if installation_id is not None: return s.owner_action if (s := self._slots.get(installation_id)) is not None and s.halted else None  # noqa: E701
-        if repo is not None: return s.owner_action if (iid := self._repo_installations.get(normalize_repo_slug(repo), self._default_iid())) is not None and (s := self._slots.get(iid)) is not None and s.halted else None  # noqa: E701
+        if repo is not None: return None  # noqa: E701
         return next((self._slots[i].owner_action for i in sorted(self._slots) if self._slots[i].halted and self._slots[i].owner_action), None) or next((self._repo_discovery_errors[s] for s in sorted(self._repo_discovery_errors)), None)
     def _is_all_halted_locked(self) -> bool: return self._global_owner_action is not None or all(r in self._repo_discovery_errors or ((i := self._repo_installations.get(r, self._default_iid())) is not None and (s := self._slots.get(i)) is not None and s.halted) for r in self._config.repository_allowlist.repositories)  # noqa: E701
     def installation_ids(self) -> tuple[int, ...]:
