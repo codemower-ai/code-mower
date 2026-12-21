@@ -120,6 +120,8 @@ DEFAULT_PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
     "CODEOWNERS",
     ".code-mower/",
 )
+_AUTO_MERGE_GATE_PROTECTED_PATHS: tuple[str, ...] = ("gate/", "src/code_mower/", "tools/")
+_SAFE_BUILDER_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 DEFAULT_GATE_OVERRIDE_LABEL = "gate:override"
 _OWNER_HOLD_LABELS: frozenset[str] = frozenset({"needs-owner", "owner-sitting"})
 _GATE_STATUS_CHECK_RE = re.compile(r"^(?:[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,4}\s*/\s*)?publish code mower gate status$")
@@ -3514,6 +3516,107 @@ class Reconciler:
             if not receipt.accepted and receipt.mode != "deduped":
                 raise TaskDispatchError(f"audit dispatch rejected for {req.lane}")
 
+    def _maybe_auto_merge_pr(self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *, effective_verdict: GateVerdict, publish_result: StatusPublishResult, repo_mode: str, publish_context: str | None, snapshot_policy_gen: int) -> bool:
+        """Strictly fail-closed opt-in squash auto-merge for clean, non-protected PRs."""
+        slug, profile = snapshot.repo, self._client.profile
+        if (effective_verdict.state != "success" or publish_context != GATE_STATUS_CONTEXT
+                or publish_result.state != "success" or publish_result.context != GATE_STATUS_CONTEXT
+                or publish_result.action not in {"published", "skipped_unchanged"}
+                or repo_mode != "active" or profile.name != "active_pr_ops" or not profile.allows_pr_ops
+                or self._client.token_provider.config.profile.name != "active_pr_ops"
+                or self._client.token_provider.config.allow_auto_merge is not True
+                or getattr(self._client, "allow_auto_merge", False) is not True
+                or self._client.token_provider.is_halted_for(repo=slug)):
+            return False
+        policy = snapshot.repo_policy
+        auto_merge = getattr(policy, "auto_merge", None) if policy is not None else None
+        if policy is None or policy.policy_error is not None or auto_merge is None or auto_merge.enabled is not True or auto_merge.method != "squash":
+            return False
+        if snapshot.draft or snapshot.state != "open" or snapshot.owner_changes_requested or bool(confirmed_pr.get("draft", False)) or bool(confirmed_pr.get("merged_at")):
+            return False
+        cfg = policy.pr_ops_config if isinstance(policy.pr_ops_config, Mapping) else {}
+        surface = cfg.get("owner_surface") if isinstance(cfg.get("owner_surface"), Mapping) else {}
+        owner_holds = {"needs-owner", "owner-sitting", "owner-decision", *(str(s).strip().lower() for s in pr_ops_parity._owner_surface_labels(cfg) if str(s).strip()), *(str(surface.get(k) or "").strip().lower() for k in ("needs_owner_label", "owner_decision_label", "owner_sitting_label") if str(surface.get(k) or "").strip())}
+        def _resolve_labels_and_builder(lbls: Sequence[str]) -> str | None:
+            lowered = [str(lbl).strip().lower() for lbl in lbls]
+            if any(lo in owner_holds or lo.endswith(("-audit-blocked", "-review-blocked")) for lo in lowered):
+                return None
+            if auto_merge.require_label is not None and auto_merge.require_label.lower() not in lowered:
+                return None
+            raw_b = [lbl for lbl in lbls if str(lbl).strip().lower().startswith("builder:")]
+            raw_tokens = {str(lbl).split(":", 1)[1].strip().lower() for lbl in raw_b}
+            if not raw_b or len(raw_tokens) != 1:
+                return None
+            tok = next(iter(raw_tokens))
+            return tok if (_SAFE_BUILDER_TOKEN_RE.fullmatch(tok) and _normalize_audit_lane(tok) in RECOGNIZED_BUILDER_LANES) else None
+        builder_token = _resolve_labels_and_builder(snapshot.labels)
+        if builder_token is None or snapshot.changed_files is None or snapshot.changed_files_incomplete:
+            return False
+        norm_files = [e for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None]
+        if len(norm_files) != len(snapshot.changed_files) or snapshot.changed_files_count not in (None, len(norm_files)):
+            return False
+        changed_paths = [p for e in norm_files for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if p]
+        eff_protected = tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *policy_parity.cm_config.DEFAULT_PROTECTED_PATHS, *_AUTO_MERGE_GATE_PROTECTED_PATHS, *policy.protected_paths)))
+        try:
+            if policy_parity.cm_config.matched_protected_paths(changed_paths, eff_protected):
+                return False
+            live_pr = self._client.get_pull_request(slug, snapshot.pr_number)
+        except _FATAL_AUTH_ERRORS:
+            raise
+        except (GitHubAPIError, GitHubAppAuthError, ValueError):
+            return False
+        if not isinstance(live_pr, Mapping) or str(live_pr.get("state") or "").lower() != "open" or bool(live_pr.get("draft", False)) or bool(live_pr.get("merged_at")):
+            return False
+        live_head = live_pr.get("head") if isinstance(live_pr.get("head"), Mapping) else {}
+        live_base = live_pr.get("base") if isinstance(live_pr.get("base"), Mapping) else {}
+        live_head_repo = live_head.get("repo") if isinstance(live_head.get("repo"), Mapping) else None
+        if (str(live_head.get("sha") or "").lower() != snapshot.head_sha
+                or str(live_head.get("ref") or "").strip() != snapshot.head_ref.strip()
+                or str(live_base.get("ref") or "") != snapshot.base_ref
+                or (snapshot.base_sha and str(live_base.get("sha") or "").lower() != snapshot.base_sha)
+                or not isinstance(live_head_repo, Mapping)
+                or str(live_head_repo.get("full_name") or "").strip().lower() != slug
+                or (snapshot.repo_id is not None and type(live_head_repo.get("id")) is int and live_head_repo["id"] != snapshot.repo_id)
+                or live_pr.get("mergeable") is not True
+                or str(live_pr.get("mergeable_state") or "").strip().lower() != "clean"):
+            return False
+        live_labels = tuple(str(it.get("name") or "") for it in (live_pr.get("labels") or ()) if isinstance(it, Mapping) and it.get("name"))
+        if _resolve_labels_and_builder(live_labels) != builder_token:
+            return False
+        _needs_audit = lambda ls: {str(x).strip().lower() for x in ls if str(x).strip().lower().startswith("needs-") and str(x).strip().lower().endswith(("-audit", "-review"))}  # noqa: E731
+        if not _needs_audit(live_labels).issubset(_needs_audit(snapshot.labels)):
+            return False
+        if snapshot.owner_logins:
+            try:
+                if _has_owner_changes_requested(self._client.list_pull_reviews(slug, snapshot.pr_number), owner_logins=snapshot.owner_logins):
+                    return False
+            except _FATAL_AUTH_ERRORS:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError):
+                return False
+        with self._policy_lock:
+            if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
+                return False
+        pr_title = " ".join(str(live_pr.get("title") or confirmed_pr.get("title") or "").splitlines()).strip() or f"PR #{snapshot.pr_number}"
+        try:
+            res = self._client.merge_pull_request(
+                slug, snapshot.pr_number, sha=snapshot.head_sha,
+                commit_title=f"{pr_title} (#{snapshot.pr_number})",
+                commit_message=f"Auto-merged by Code Mower Cloud Gate.\n\nCODE_MOWER_BUILDER:{builder_token}",
+                merge_method="squash",
+            )
+        except _FATAL_AUTH_ERRORS:
+            raise
+        except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError):
+            return False
+        if not isinstance(res, Mapping) or res.get("merged") is not True:
+            return False
+        # Head branch cleanup is intentionally delegated to GitHub's atomic
+        # "Automatically delete head branches" repo setting because DELETE /git/refs
+        # has no compare-and-delete precondition and cannot atomically guard against
+        # concurrent pushes or stacked PRs.
+        return True
+
     def reconcile_pr(
         self,
         repo: str,
@@ -3846,7 +3949,13 @@ class Reconciler:
                             skip_audit_dispatch=size_exceeded,
                             event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,
                             base_ref_changed=False if pass_count > 1 else base_ref_changed, label_name="" if pass_count > 1 else label_name)
-                    if not self._record_pr_freshness_for_policy(slug, pr_number, snapshot.head_sha, snapshot.updated_at, f"{publish_context}:{effective_verdict.state}", snapshot_policy_gen):
+                    auto_merged = self._maybe_auto_merge_pr(
+                        snapshot, confirmed_pr, effective_verdict=effective_verdict, publish_result=pub,
+                        repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen,
+                    )
+                    if auto_merged:
+                        self._forget_open_pr(slug, pr_number)
+                    elif not self._record_pr_freshness_for_policy(slug, pr_number, snapshot.head_sha, snapshot.updated_at, f"{publish_context}:{effective_verdict.state}", snapshot_policy_gen):
                         return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                     return PrReconcileResult(
                         repo=slug,

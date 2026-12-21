@@ -37,6 +37,7 @@ from .auth import (
     GitHubAppRateLimitError,
     HttpTransport,
     InstallationRevokedError,
+    InstallationToken,
     InstallationTokenProvider,
     RawHttpResponse,
     RepositoryAllowlist,
@@ -417,6 +418,7 @@ class GitHubAppClient:
         status_creator_login: str | None = None,
         shadow_status_context: str | None = None,
         repo_status_contexts: Mapping[str, str | None] | None = None,
+        allow_auto_merge: bool = False,
     ) -> None:
         self._token_provider = token_provider
         self._allowlist = allowlist or token_provider.config.repository_allowlist
@@ -453,6 +455,11 @@ class GitHubAppClient:
         if self._allow_policy_auto_read and allow_single_file_config_read is False:
             raise PermissionProfileError("allow_policy_auto_read requires allow_single_file_config_read")
         self._allow_single_file_config_read = (env_cfg or self._allow_policy_auto_read or self._allow_private_policy_read) if allow_single_file_config_read is None else bool(allow_single_file_config_read)
+        if type(allow_auto_merge) is not bool:
+            raise PermissionProfileError("allow_auto_merge must be a boolean")
+        self._allow_auto_merge = allow_auto_merge
+        if self._allow_auto_merge and (self._profile.name != "active_pr_ops" or not self._profile.allows_pr_ops or token_provider.config.profile.name != "active_pr_ops" or token_provider.config.allow_auto_merge is not True):
+            raise PermissionProfileError("allow_auto_merge requires profile 'active_pr_ops' with token_provider.config.allow_auto_merge=True")
         self._default_branch_lock, self._repo_private = threading.Lock(), {}
         self._repo_default_branches: dict[str, str] = {self._allowlist.assert_allowed(r): b for r, b in (repo_default_branches or {}).items() if _is_safe_default_branch_ref(b)}
         self._status_creator_lock = threading.Lock()
@@ -525,6 +532,10 @@ class GitHubAppClient:
     @property
     def allow_private_policy_read(self) -> bool:
         return self._allow_private_policy_read
+
+    @property
+    def allow_auto_merge(self) -> bool:
+        return self._allow_auto_merge
 
     @property
     def backoff_events(self) -> tuple[dict[str, Any], ...]:
@@ -648,6 +659,8 @@ class GitHubAppClient:
         params = parse_qsl(_query, keep_blank_values=True) if (_query and not _ENCODED_TRAVERSAL_RE.search(_query)) else []
         expected_branch, known_private = self._known_repo_meta(slug)
         pr_ops = self._profile.name == self._token_provider.config.profile.name == "active_pr_ops" and self._profile.allows_pr_ops
+        repo_active = self._repo_status_contexts is None or self._repo_status_contexts.get(slug) == GATE_STATUS_CONTEXT
+        auto_merge_ok = self._allow_auto_merge and pr_ops and self._token_provider.config.allow_auto_merge is True and repo_active
         allow_cfg = self._allow_single_file_config_read and upper_method == "GET" and tuple(repo_subpath) in _ALLOWED_POLICY_SUBPATHS and expected_branch is not None and params == [("ref", expected_branch)] and ((self._allow_private_policy_read and pr_ops and self._token_provider.config.allow_contents_read is True) or known_private is False)
         if not allow_cfg and repo_subpath and (
             repo_subpath[0] in _FORBIDDEN_CONTENT_RESOURCES
@@ -667,6 +680,15 @@ class GitHubAppClient:
             if upper_method != "GET" or not pr_ops or not valid_path:
                 raise PermissionProfileError("invalid or disabled PR ops read")
             return
+        if upper_method == "PUT":
+            if (auto_merge_ok and "?" not in path and len(repo_subpath) == 3 and repo_subpath[0] == "pulls"
+                    and re.fullmatch(r"[1-9][0-9]*", repo_subpath[1]) is not None and repo_subpath[2] == "merge"
+                    and isinstance(body, Mapping) and set(body) == {"sha", "commit_title", "commit_message", "merge_method"}
+                    and body.get("merge_method") == "squash" and isinstance(body.get("sha"), str) and _SHA40_RE.fullmatch(body["sha"]) is not None
+                    and isinstance(body.get("commit_title"), str) and bool(body["commit_title"].strip())
+                    and isinstance(body.get("commit_message"), str) and bool(body["commit_message"].strip())):
+                return
+            raise PermissionProfileError(f"PUT {path!r} is forbidden or invalid under auto-merge policy")
         if upper_method in {"POST", "DELETE"} and repo_subpath and repo_subpath[0] in {"issues", "check-runs"}:
             if not pr_ops or "?" in path:
                 raise PermissionProfileError("PR ops writes require active_pr_ops and no query")
@@ -754,6 +776,8 @@ class GitHubAppClient:
         accept: str = "application/vnd.github+json",
         halt_on_not_found: bool = False,
         halt_on_forbidden: bool = True,
+        token_override: InstallationToken | None = None,
+        allow_retry: bool = True,
     ) -> GitHubAPIResponse:
         """Issue one authenticated GitHub REST request with boundary enforcement."""
 
@@ -766,6 +790,12 @@ class GitHubAppClient:
         self._validate_request_policy(upper_method, path, body)
         segs = path.partition("?")[0].split("/")
         slug = f"{unquote(segs[2])}/{unquote(segs[3])}".lower()
+        if upper_method == "PUT" and (
+            token_override is None
+            or token_override.repositories != (slug,)
+            or token_override.permissions.get("contents") != "write"
+        ):
+            raise PermissionProfileError("merge request requires an uncached single-repository auto-merge token")
 
         self._token_provider.assert_not_halted(repo=slug)
         self._check_shared_rate_limit(upper_method, path, repo=slug)
@@ -782,7 +812,7 @@ class GitHubAppClient:
 
         while True:
             try:
-                token = self._token_provider.get_token(repo=slug, force_refresh=force_refresh_next)
+                token = token_override if token_override is not None else self._token_provider.get_token(repo=slug, force_refresh=force_refresh_next)
             except GitHubAppRateLimitError as exc:
                 if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
                     self._record_rate_limit_deadline(exc.retry_after_seconds, repo=slug, installation_id=getattr(exc, "installation_id", None))
@@ -869,7 +899,7 @@ class GitHubAppClient:
                 )
                 if delay > 0:
                     self._record_rate_limit_deadline(delay, repo=slug, installation_id=req_iid)
-                if rate_limit_attempt >= self._max_rate_limit_retries:
+                if not allow_retry or rate_limit_attempt >= self._max_rate_limit_retries:
                     raise RateLimitExceededError(upper_method, path, raw_response.status, delay)
                 self._backoff_events.append(
                     {
@@ -895,7 +925,7 @@ class GitHubAppClient:
                 rate_limit_attempt += 1
                 continue
 
-            if raw_response.status == 401 and not retried_on_401:
+            if raw_response.status == 401 and allow_retry and token_override is None and not retried_on_401:
                 # Try one forced token refresh in case the installation token expired early.
                 retried_on_401 = True
                 force_refresh_next = True
@@ -1112,6 +1142,37 @@ class GitHubAppClient:
         options = {"conclusion": conclusion, "output": dict(output) if isinstance(output, Mapping) else output, "details_url": details_url}
         body.update({key: value for key, value in options.items() if value is not None})
         return self._post_pr_ops(f"{self._repo_prefix(repo)}/check-runs", body, dict)
+
+    def merge_pull_request(self, repo: str, pr_number: int, *, sha: str, commit_title: str, commit_message: str, merge_method: str = "squash") -> dict[str, Any]:
+        """Single-shot atomic squash-merge using an uncached, single-repository token (zero blind retries)."""
+        if not self._allow_auto_merge:
+            raise PermissionProfileError("merge_pull_request requires allow_auto_merge=True on profile 'active_pr_ops'")
+        slug = self._allowlist.assert_allowed(repo)
+        num = _positive_id(pr_number)
+        if merge_method != "squash":
+            raise PermissionProfileError(f"auto-merge only permits merge_method='squash', got {merge_method!r}")
+        cleaned_sha = str(sha or "").strip().lower()
+        if _SHA40_RE.fullmatch(cleaned_sha) is None:
+            raise ValueError(f"sha must be a 40-char hex SHA: {sha!r}")
+        cleaned_title = commit_title.strip() if isinstance(commit_title, str) else ""
+        cleaned_message = commit_message.strip() if isinstance(commit_message, str) else ""
+        if not cleaned_title or not cleaned_message:
+            raise ValueError("commit_title and commit_message must be non-empty strings")
+        path = f"{self._repo_prefix(slug)}/pulls/{num}/merge"
+        body = {"sha": cleaned_sha, "commit_title": cleaned_title, "commit_message": cleaned_message, "merge_method": "squash"}
+        # Validate policy (including active repo mode) BEFORE minting a single-repo contents:write token.
+        self._validate_request_policy("PUT", path, body)
+        self._token_provider.assert_not_halted(repo=slug)
+        merge_token = self._token_provider.mint_auto_merge_token(slug)
+        try:
+            resp = self.request("PUT", path, body=body, halt_on_forbidden=False, token_override=merge_token, allow_retry=False)
+        except GitHubAPIError as exc:
+            if exc.status in {405, 409}:
+                return {"merged": False, "status": exc.status, "sha": None}
+            raise
+        if not isinstance(resp.payload, dict):
+            raise GitHubAPIError("PUT", path, 502, "merge response was not a JSON object")
+        return resp.payload
 
     def list_pull_files_metadata(
         self,

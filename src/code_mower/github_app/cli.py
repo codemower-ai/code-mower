@@ -107,6 +107,7 @@ ENV_ALLOW_CHECKS_WRITE = "CODE_MOWER_GITHUB_APP_ALLOW_CHECKS_WRITE"
 ENV_ALLOW_CONFIG_READ = "CODE_MOWER_GITHUB_APP_ALLOW_CONFIG_READ"
 ENV_ALLOW_POLICY_AUTO_READ = "CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ"
 ENV_ALLOW_WORKER_CLONE_TOKENS = "CODE_MOWER_GITHUB_APP_ALLOW_WORKER_CLONE_TOKENS"
+ENV_ALLOW_AUTO_MERGE = "CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE"
 ENV_REPO_POLICIES_JSON = "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON"
 ENV_AUDIT_VERDICT_SECRET: str = "CODE_MOWER_AUDIT_VERDICT_SECRET"
 ENV_AUDIT_VERDICT_TRUSTED_LANES = "CODE_MOWER_AUDIT_VERDICT_TRUSTED_LANES"
@@ -1006,6 +1007,7 @@ def build_config_from_env(
     allow_actions_read: bool | None = None,
     allow_contents_read: bool | None = None,
     allow_worker_clone_tokens: bool | None = None,
+    allow_auto_merge: bool | None = None,
 ) -> GitHubAppConfig:
     """Build a validated GitHubAppConfig without reading any personal user PAT."""
 
@@ -1051,6 +1053,7 @@ def build_config_from_env(
         if allow_worker_clone_tokens is not None
         else source.get(ENV_ALLOW_WORKER_CLONE_TOKENS, "").strip().lower() in {"1", "true", "yes", "on"}
     )
+    resolved_auto_merge = allow_auto_merge if allow_auto_merge is not None else (source.get(ENV_ALLOW_AUTO_MERGE, "").strip().lower() in {"1", "true", "yes", "on"})
     resolved_app_slug = app_slug if app_slug is not None else source.get(ENV_APP_SLUG)
 
     config = GitHubAppConfig(
@@ -1067,6 +1070,7 @@ def build_config_from_env(
         app_slug=resolved_app_slug,
         allow_contents_read=resolved_contents_read,
         allow_worker_clone_tokens=resolved_worker_clone_tokens,
+        allow_auto_merge=resolved_auto_merge,
     )
     if config.profile.mutations_enabled and not config.app_slug:
         raise GitHubAppAuthError(
@@ -1526,6 +1530,7 @@ def create_webhook_http_server(
                         )
                         is True
                     )
+                    body["auto_merge_enabled"] = getattr(reconciler.client, "allow_auto_merge", False) is True
                 if self.path == "/readyz" and state_store is not None:
                     try:
                         body["worker_pool"] = worker_api.build_readyz_worker_pool(state_store)
@@ -1725,6 +1730,8 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
                         help=f"Opt in to optional checks: write (env: {ENV_ALLOW_CHECKS_WRITE})")
     parser.add_argument("--allow-policy-auto-read", action="store_true", default=None,
                         help=f"Opt in to bounded default-branch .code-mower/policy.yml / code-mower.yml auto-read (env: {ENV_ALLOW_POLICY_AUTO_READ})")
+    parser.add_argument("--allow-auto-merge", action="store_true", default=None,
+                        help=f"Opt in to bounded Cloud Gate squash auto-merge on active_pr_ops (env: {ENV_ALLOW_AUTO_MERGE})")
     parser.add_argument(
         "--allow-worker-clone-tokens",
         action="store_true",
@@ -1917,6 +1924,7 @@ def _build_reconciler_from_args(
         allow_checks_write=True if args.allow_checks_write else None,
         allow_contents_read=True if (allow_policy_auto_read and resolved_prof == "active_pr_ops") else None,
         allow_worker_clone_tokens=True if getattr(args, "allow_worker_clone_tokens", None) else None,
+        allow_auto_merge=True if getattr(args, "allow_auto_merge", None) else None,
     )
     _allowlist, repo_modes, shadow_status_context = _resolve_repo_allowlist_and_modes(
         source=source,
@@ -1948,6 +1956,7 @@ def _build_reconciler_from_args(
         allow_single_file_config_read=allow_config_read,
         allow_policy_auto_read=allow_policy_auto_read,
         allow_private_policy_read=config.allow_contents_read,
+        allow_auto_merge=config.allow_auto_merge,
     )
     checkpoint = (
         ReconciliationCheckpoint.load(Path(args.checkpoint_file))
