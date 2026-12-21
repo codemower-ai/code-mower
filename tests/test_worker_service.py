@@ -1,6 +1,6 @@
 """Offline unit tests for `code-mower worker` lifecycle CLI, LaunchAgent, smoke, and self-update."""
 from __future__ import annotations
-import io, json, os, plistlib, stat, subprocess, sys, tempfile, unittest  # noqa: E401
+import io, json, os, plistlib, shlex, stat, subprocess, sys, tempfile, unittest  # noqa: E401
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -256,4 +256,207 @@ class WorkerServiceTests(unittest.TestCase):
                 rem_cmds: list[list[str]] = []
                 rem = worker_service.run_worker_service_remove(no_launchctl=False, run=lambda a, **_kw: (rem_cmds.append(list(a)), subprocess.CompletedProcess(a, 112 if a == ["launchctl", "print", gui_domain] else (5 if a[-1] == gui_target else 0), "", "Could not find domain" if a == ["launchctl", "print", gui_domain] else ("Input/output error" if a[-1] == gui_target else "")))[1], env={}, home=home)
                 self.assertEqual((rem["ok"], rem["plist_removed"], rem_cmds, pl_path.exists()), (True, True, [["launchctl", "bootout", gui_target], ["launchctl", "print", gui_domain], ["launchctl", "bootout", user_target]], False))
+
+    def test_pair_dry_run_apply_railway_sync_and_no_secret_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home, cfg_dir = Path(tmp), Path(tmp) / ".config/code-mower"
+            cfg_dir.mkdir(parents=True, mode=0o700)
+            (cfg_dir / "fleet.json").write_text(json.dumps({"cloud_gate_url": "https://gate.example.com"}), encoding="utf-8")
+            seen_reqs: list[tuple[str, dict[str, str]]] = []
+            readyz_ok = json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok", "worker_pool": {"online_workers": 0}}).encode()
+            status_ok = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "w1", "stale": False}], "queue": {"queued": 0}, "policy_count": 3}).encode()
+            rw_domains = json.dumps({"serviceDomains": [], "customDomains": [{"domain": "GATE.EXAMPLE.COM"}]})
+            synced = [False]
+            def fake_http(url: str, headers: dict[str, str], _timeout: float) -> tuple[int | None, bytes, str | None]:
+                seen_reqs.append((url, dict(headers)))
+                if url.endswith("/readyz"): return 200, readyz_ok, None  # noqa: E701
+                if url.endswith("/worker/status"): return (200, status_ok, None) if synced[0] else (404, b'{"error":"not_found"}', None)  # noqa: E701
+                raise AssertionError(f"unexpected url: {url}")
+            # --sync-railway requires explicit --railway-service and --railway-env (no ambient Railway deployment writes).
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "--railway-service and --railway-env", worker_service.run_worker_pair, sync_railway=True, env={}, home=home)
+            dry = worker_service.run_worker_pair(railway_service="cloud-gate", railway_env="production", sync_railway=True, apply=False, skip_smoke=True, no_launchctl=True, env={}, home=home, http_get=fake_http)
+            self.assertEqual((dry["ok"], dry["dry_run"], dry["paired"], dry["control_plane_url"], dry["token_action"], dry["railway_sync"]["applied"], dry["railway_hint"], dry["control_plane"]["readyz"]["ok"], dry["control_plane"]["worker_status"]), (True, True, False, "https://gate.example.com", "generated", False, None, True, None))
+            self.assertEqual(dry["railway_sync"]["command"], ["railway", "variable", "set", "CODE_MOWER_WORKER_TOKEN", "--stdin", "--service", "cloud-gate", "--environment", "production"])
+            self.assertTrue(len(seen_reqs) == 1 and "Authorization" not in seen_reqs[0][1] and not (cfg_dir / "worker.env").exists() and not (home / worker_service.DEFAULT_PLIST_REL).exists())
+            self.assertIn("Paired: False", worker_service.render_worker_text(dry))
+            # Dry-run without --railway-service/--railway-env or active token file never emits a placeholder or untargeted Railway command.
+            dry_no_rw = worker_service.run_worker_pair(apply=False, env={}, home=home, http_get=fake_http)
+            self.assertIsNone(dry_no_rw["railway_hint"])
+            # Bootstrap (--sync-railway --rotate-token on 404 with worker_pool present): verifies Railway service domain, writes 0600 env first, pushes token on stdin, verifies GET /worker/status Bearer auth, installs plist, runs smoke.
+            seen_reqs.clear()
+            seen_runs: list[tuple[list[str], object]] = []
+            def fake_run(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+                if argv[:2] == ["launchctl", "print"]: return subprocess.CompletedProcess(argv, 113, "", "not loaded")  # noqa: E701
+                seen_runs.append((list(argv), kw.get("input")))
+                if argv[:3] == ["railway", "domain", "list"]: return subprocess.CompletedProcess(argv, 0, rw_domains, "")  # noqa: E701
+                if argv[:3] == ["railway", "variable", "set"]: synced[0] = True; return subprocess.CompletedProcess(argv, 0, "updated", "")  # noqa: E701, E702
+                if argv[0] == "claude": return subprocess.CompletedProcess(argv, 0, json.dumps({"result": "ok", "is_error": False}), "")  # noqa: E701
+                if argv[0] == "codex": return subprocess.CompletedProcess(argv, 0, "codex 0.25.0\n" if argv[1] == "--version" else "ok\n", "")  # noqa: E701
+                raise AssertionError(f"unexpected argv: {argv}")
+            applied = worker_service.run_worker_pair(railway_service="cloud-gate", railway_env="production", sync_railway=True, rotate_token=True, lanes="codex,claude", concurrency=3, apply=True, skip_smoke=False, no_launchctl=True, run=fake_run, env={"PATH": "/usr/bin:/bin"}, home=home, http_get=fake_http)
+            env_path, pl_path = cfg_dir / "worker.env", home / worker_service.DEFAULT_PLIST_REL
+            saved_tok = worker.load_worker_env(env_path, env={})[worker.WORKER_TOKEN_ENV_KEY]
+            self.assertEqual((applied["ok"], applied["paired"], applied["dry_run"], applied["railway_sync"]["applied"], applied["railway_sync"]["verified_host"], applied["railway_hint"], applied["smoke"]["ok"], stat.S_IMODE(os.lstat(env_path).st_mode), pl_path.exists()), (True, True, False, True, "gate.example.com", None, True, 0o600, True))
+            self.assertTrue(any(u.endswith("/worker/status") and h.get("Authorization") == f"Bearer {saved_tok}" for u, h in seen_reqs))
+            rw_calls = [(a, inp) for a, inp in seen_runs if a[:3] == ["railway", "variable", "set"]]
+            self.assertEqual(rw_calls, [(["railway", "variable", "set", "CODE_MOWER_WORKER_TOKEN", "--stdin", "--service", "cloud-gate", "--environment", "production"], saved_tok)])
+            self.assertTrue(any(a == ["railway", "domain", "list", "--service", "cloud-gate", "--environment", "production", "--json"] for a, _ in seen_runs))
+            self.assertTrue(all(saved_tok not in txt for txt in (json.dumps(applied), worker_service.render_worker_text(applied), " ".join(rw_calls[0][0]))))
+            # Smoke failure renders failed provider reason in human text output.
+            bad_smoke = worker_service.run_worker_pair(lanes="claude", apply=True, skip_smoke=False, no_launchctl=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else subprocess.CompletedProcess(a, 1, "", "auth expired"), env={"PATH": "/usr/bin:/bin"}, home=home, http_get=fake_http)
+            self.assertTrue(not bad_smoke["ok"] and not bad_smoke["paired"] and "Smoke: failed" in worker_service.render_worker_text(bad_smoke) and "- claude:" in worker_service.render_worker_text(bad_smoke))
+            # Re-running --sync-railway when already paired verifies Railway domain and skips redundant railway variable set.
+            rerun_sets: list[list[str]] = []
+            rerun = worker_service.run_worker_pair(railway_service="cloud-gate", railway_env="production", sync_railway=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (subprocess.CompletedProcess(a, 0, rw_domains, "") if a[:3] == ["railway", "domain", "list"] else (rerun_sets.append(list(a)), subprocess.CompletedProcess(a, 0, "", ""))[1]), env={}, home=home, http_get=fake_http)
+            self.assertTrue(rerun["ok"] and rerun["paired"] and rerun["railway_sync"]["skipped"] == "already_paired" and not rerun_sets)
+            # Local write failure never invokes railway variable set; Railway failure keeps saved worker.env (never drops a potentially applied token) and never leaks stderr.
+            rw_set_invoked: list[list[str]] = []
+            with mock.patch.object(worker_service, "_write_worker_env_atomic", side_effect=worker_service.WorkerServiceError("disk full")):
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "disk full", worker_service.run_worker_pair, railway_service="cloud-gate", railway_env="production", sync_railway=True, rotate_token=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (subprocess.CompletedProcess(a, 0, rw_domains, "") if a[:3] == ["railway", "domain", "list"] else (rw_set_invoked.append(list(a)), subprocess.CompletedProcess(a, 0, "", ""))[1]), env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (401, b"", None))
+            self.assertEqual(rw_set_invoked, [])
+            fail_rw = worker_service.run_worker_pair(railway_service="cloud-gate", railway_env="production", sync_railway=True, rotate_token=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (subprocess.CompletedProcess(a, 0, rw_domains, "") if a[:3] == ["railway", "domain", "list"] else subprocess.CompletedProcess(a, 1, "", "secret-leak-stderr")), env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (401, b"", None))
+            self.assertTrue(not fail_rw["ok"] and not fail_rw["paired"] and fail_rw["env_written"] and "secret-leak-stderr" not in json.dumps(fail_rw) and worker.load_worker_env(env_path, env={})[worker.WORKER_TOKEN_ENV_KEY] != saved_tok)
+
+    def test_pair_auth_mismatch_and_control_plane_failures_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home, env_path = Path(tmp), Path(tmp) / ".config/code-mower/worker.env"
+            secret = "cmw-secret-auth-mismatch-9999"
+            readyz_ok = json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok", "worker_pool": {"online_workers": 0}}).encode()
+            readyz_no_store = json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok"}).encode()
+            rw_domains = json.dumps({"serviceDomains": [{"domain": "gate.example.com"}], "customDomains": []})
+            not_loaded = lambda a, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded")  # noqa: E731
+            # Unverified /readyz (non-Cloud-Gate JSON or 404) never sends Authorization: Bearer to /worker/status.
+            for bad_rz in ((404, b'{"error":"not_found"}', None), (200, b'{"status":"ok"}', None)):
+                unverified_reqs: list[tuple[str, dict[str, str]]] = []
+                def unv_http(u: str, h: dict[str, str], _t: float, _r: tuple[int | None, bytes, str | None] = bad_rz, _reqs: list[tuple[str, dict[str, str]]] = unverified_reqs) -> tuple[int | None, bytes, str | None]:
+                    _reqs.append((u, dict(h)))
+                    return _r
+                rep_unv = worker_service.run_worker_pair(control_plane_url="https://unverified.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=unv_http)
+                self.assertEqual((rep_unv["ok"], rep_unv["control_plane"]["worker_status"]["status"], len(unverified_reqs)), (False, "skipped", 1))
+                self.assertNotIn("Authorization", unverified_reqs[0][1])
+            # --sync-railway refuses bootstrapping when /readyz lacks worker_pool (no state store) and when Railway service domain does not match --control-plane-url (never sending Bearer credentials first).
+            no_store_sets: list[list[str]] = []
+            no_store_rep = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", railway_service="cloud-gate", railway_env="production", sync_railway=True, rotate_token=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (subprocess.CompletedProcess(a, 0, rw_domains, "") if a[:3] == ["railway", "domain", "list"] else (no_store_sets.append(list(a)), subprocess.CompletedProcess(a, 0, "", ""))[1]), env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_no_store, None) if u.endswith("/readyz") else (404, b"", None))
+            self.assertTrue(not no_store_rep["ok"] and not no_store_rep["env_written"] and not no_store_sets and "worker_pool" in no_store_rep["error"] and "CODE_MOWER_GATE_STATE_DB" in no_store_rep["remediation"] and not env_path.exists())
+            for dom_proc in (subprocess.CompletedProcess(["railway"], 0, json.dumps({"serviceDomains": [{"domain": "other-svc.up.railway.app"}], "customDomains": []}), ""), subprocess.CompletedProcess(["railway"], 1, "", "not linked"), subprocess.CompletedProcess(["railway"], 0, "not-json", "")):
+                wrong_dom_sets, wrong_dom_http = [], []
+                w_rep = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", railway_service="wrong-svc", railway_env="production", sync_railway=True, rotate_token=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, _dp=dom_proc, _ws=wrong_dom_sets, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (_dp if a[:3] == ["railway", "domain", "list"] else (_ws.append(list(a)), subprocess.CompletedProcess(a, 0, "", ""))[1]), env={}, home=home, http_get=lambda u, _h, _t, _wh=wrong_dom_http: (_wh.append(u), (200, readyz_ok, None))[1])
+                self.assertTrue(not w_rep["ok"] and not w_rep["env_written"] and not wrong_dom_sets and not wrong_dom_http and not env_path.exists() and "refusing --sync-railway" in w_rep["error"])
+            # --sync-railway without --rotate-token refuses on both 401 and ambiguous 404 (prevents unconsented shared token replacement).
+            for blocked_code in (401, 404):
+                busy_sets: list[list[str]] = []
+                busy_rep = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", railway_service="cloud-gate", railway_env="production", sync_railway=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, _br=busy_sets, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (subprocess.CompletedProcess(a, 0, rw_domains, "") if a[:3] == ["railway", "domain", "list"] else (_br.append(list(a)), subprocess.CompletedProcess(a, 0, "", ""))[1]), env={}, home=home, http_get=lambda u, _h, _t, _c=blocked_code: (200, readyz_ok, None) if u.endswith("/readyz") else (_c, b"", None))
+                self.assertTrue(not busy_rep["ok"] and not busy_rep["env_written"] and not busy_sets and not env_path.exists() and busy_rep["railway_hint"] is None and "--rotate-token" in busy_rep["remediation"])
+            for code in (401, 403):
+                def mismatch_http(url: str, _h: dict[str, str], _t: float, _c: int = code) -> tuple[int | None, bytes, str | None]:
+                    return (200, readyz_ok, None) if url.endswith("/readyz") else (_c, b'{"error":"unauthorized"}', None)
+                rep = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=mismatch_http)
+                rendered = worker_service.render_worker_text(rep)
+                self.assertEqual((rep["ok"], rep["paired"], rep["env_written"], rep["railway_hint"], rep["control_plane"]["worker_status"]["status"], rep["control_plane"]["worker_status"]["http_status"]), (False, False, False, None, "auth_mismatch", code))
+                self.assertTrue(not env_path.exists() and not (home / worker_service.DEFAULT_PLIST_REL).exists() and "remediation:" in rendered and "--rotate-token" in rep["remediation"] and "worker.env" not in rep["remediation"] and "printf" not in rep["remediation"])
+                self.assertTrue(secret not in json.dumps(rep) and secret not in rendered)
+            # When --sync-railway --rotate-token pushed a fresh token and Cloud Gate still returns 401 or 404 (redeploy pending), worker.env IS preserved and retry preserves worker options.
+            for pending_code in (401, 404):
+                if env_path.exists(): env_path.unlink()  # noqa: E701
+                redeploy_rep = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", lanes="codex", concurrency=2, railway_service="cloud-gate", railway_env="production", sync_railway=True, rotate_token=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (subprocess.CompletedProcess(a, 0, rw_domains, "") if a[:3] == ["railway", "domain", "list"] else subprocess.CompletedProcess(a, 0, "", "")), env={}, home=home, http_get=lambda u, _h, _t, _c=pending_code: (200, readyz_ok, None) if u.endswith("/readyz") else (_c, b"", None))
+                pushed_tok = worker.load_worker_env(env_path, env={})[worker.WORKER_TOKEN_ENV_KEY]
+                self.assertTrue(not redeploy_rep["ok"] and not redeploy_rep["paired"] and redeploy_rep["env_written"] and redeploy_rep.get("redeploy_pending") is True and "--lanes codex --concurrency 2" in redeploy_rep["remediation"] and not (home / worker_service.DEFAULT_PLIST_REL).exists() and pushed_tok not in json.dumps(redeploy_rep))
+            # Pre-existing unmanaged worker.env (no matching LaunchAgent plist) refuses token overwrite (protects external/custom-labeled LaunchAgents).
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "unmanaged", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            # Unsaved --token-file and --token-stdin sources are preserved in retry remediation on transient failure.
+            (retry_tok := home / "retry.tok").write_text(f"{secret}\n", encoding="utf-8"); os.chmod(retry_tok, 0o600)  # noqa: E702
+            rf_rep = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", env_file=home / "fresh.env", token_file=retry_tok, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, http_get=lambda _u, _h, _t: (503, b"", None))
+            rs_rep = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", env_file=home / "fresh.env", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (503, b"", None))
+            self.assertTrue(f"--token-file {retry_tok}" in rf_rep["remediation"] and "--token-stdin" in rs_rep["remediation"] and "re-supplying the same token on stdin" in rs_rep["remediation"])
+            # Existing worker.env refuses retargeting to a different URL (even with --token-stdin); custom --plist-path sharing default plist's worker.env, unreadable default plist, and active custom LaunchAgent loaded in launchd all fail closed (even with --no-launchctl).
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "different control-plane URL", worker_service.run_worker_pair, control_plane_url="https://other.example.com", apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "different control-plane URL", worker_service.run_worker_pair, control_plane_url="https://other.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            worker_service.run_worker_service_install(env_file=env_path, control_plane_url="https://gate.example.com", no_launchctl=True, env={}, home=home)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "already uses", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", plist_path=home / "custom.plist", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            with mock.patch.object(worker_service.sys, "platform", "darwin"):
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "already loaded", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, "state = running\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "without verifiable arguments", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"state = running\n\tpath = {home / worker_service.DEFAULT_PLIST_REL}\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "different arguments", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=False, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, f"state = running\n\tpath = {home / worker_service.DEFAULT_PLIST_REL}\n\targuments = {{\n\t\t--control-plane-url\n\t\thttps://other.example.com\n\t}}\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            # Direct code-mower doctor, direct workers with distinct explicit --env-file, and unrelated shell LaunchAgents do NOT block pairing; direct default-env workers, relative --env-file, symlinked worker plists, and shell-wrapped code-mower LaunchAgents fail closed.
+            la_dir = (home / worker_service.DEFAULT_PLIST_REL).parent
+            for ok_prog in (["/opt/homebrew/bin/code-mower", "doctor", "--fleet"], ["/usr/bin/env", "-u", "FOO", "code-mower", "doctor"], ["/bin/sh", "-c", "code-mower doctor --fleet >> /tmp/doc.log"], ["/bin/sh", "-c", 'FOO=1 code-mower doctor >> "$HOME/.local/state/code-mower/doctor.log"'], ["/bin/sh", "-c", 'env FOO=1 code-mower doctor --fleet >> "$HOME/doc.log"'], ["/bin/sh", "-c", '/usr/bin/env FOO=1 code-mower doctor --fleet >> "$HOME/doc.log"'], ["/bin/sh", "-c", 'env -u BAR code-mower doctor --fleet >> "$HOME/doc.log"'], ["/bin/sh", "-c", 'if true; then "$HOME/.local/bin/code-mower" doctor --fleet; fi'], ["/opt/code-mower/bin/python", "/opt/code-mower/supervisor-heartbeat.py"], ["/opt/homebrew/bin/code-mower", "worker", "run", "--env-file", str(home / "other-worker.env")], ["/opt/bin/code-mower-worker.sh", "--env-file", str(home / "other-worker.env")], ["/bin/sh", "-c", "# start celery worker\ncelery -A app worker"], ["/bin/sh", "-c", "# lawn mower\n/usr/local/bin/lawn-mower"]):
+                (doc_pl := la_dir / "com.example.doctor.plist").write_bytes(plistlib.dumps({"Label": "com.example.doctor", "ProgramArguments": ok_prog}))
+                doc_ok = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (404, b"", None))
+                self.assertEqual((doc_ok["ok"], doc_ok["control_plane"]["worker_status"]["status"]), (False, "worker_api_disabled"))
+                doc_pl.unlink()
+            for bad_prog in (["/usr/bin/env", "-u", "FOO", "code-mower", "worker", "run"], ["code-mower", "worker", "--env-file", ".config/code-mower/worker.env"], ["/bin/sh", "-c", "code-mower worker run"], ["/bin/sh", "-c", "sh -c '/opt/bin/code-mower worker --foo /tmp/a'"], ["/bin/sh", "-c", "if true; then code-mower worker --env-file ~/other; fi"], ["/bin/sh", "-c", "uvx code-mower@latest worker"], ["/bin/zsh", "-lc", "ENV=1 python3 -m code_mower.cli worker run"], ["/bin/sh", "-c", 'code-m"o"wer "wor"ker run'], ["/bin/sh", "-c", 'code-mower doctor; code-mower "$CMD"'], ["/bin/sh", "-c", 'code-mower work"${X}"'], ["/bin/sh", "-c", 'DIR=/repo/code-mower run "$CMD"'], ["/bin/sh", "-c", 'cd /repo/code-mower doctor && "$CMD"'], ["/bin/sh", "-c", '${BIN:-code-mower} "$SUB"'], ["/bin/sh", "-c", '${BIN-code-mower} "$SUB"']):
+                (sib_pl := la_dir / "com.example.shell.plist").write_bytes(plistlib.dumps({"Label": "com.example.shell", "ProgramArguments": bad_prog}))
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "already uses", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+                sib_pl.unlink()
+            (rel_sh := la_dir / "com.example.rel-sh.plist").write_bytes(plistlib.dumps({"Label": "com.example.rel-sh", "ProgramArguments": ["/bin/sh", "-c", "if true; then code-mower worker --env-file ./custom.env; fi"]}))
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "already uses", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", env_file=home / "custom.env", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            rel_sh.unlink()
+            (prog_pl := la_dir / "com.example.prog.plist").write_bytes(plistlib.dumps({"Label": "com.example.prog", "Program": "/opt/homebrew/bin/code-mower", "ProgramArguments": ["code-mower", "worker", "run"]}))
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "already uses", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            prog_pl.unlink()
+            (ext_pl := home / "external-worker.plist").write_bytes(plistlib.dumps({"Label": "com.example.sym", "ProgramArguments": ["/bin/sh", "-c", f"code-mower worker run --env-file {env_path}"]}))
+            (sym_pl := la_dir / "com.example.sym-worker.plist").symlink_to(ext_pl)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "already uses", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            sym_pl.unlink()
+            # When existing_pl points to an old env_file and --sync-railway --rotate-token writes a new env_file with redeploy pending, retry chains `worker service install && worker pair --apply` and both succeed; sibling plist for worker.env.staging does NOT collide with worker.env.
+            (stg_pl := la_dir / "com.example.staging.plist").write_bytes(plistlib.dumps({"Label": "com.example.staging", "ProgramArguments": ["/opt/homebrew/bin/code-mower", "worker", "run", "--env-file", f"{env_path}.staging"]}))
+            new_env = home / "new-worker.env"
+            redeploy_swap = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", env_file=new_env, plist_path=home / worker_service.DEFAULT_PLIST_REL, railway_service="cloud-gate", railway_env="production", sync_railway=True, rotate_token=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (subprocess.CompletedProcess(a, 0, rw_domains, "") if a[:3] == ["railway", "domain", "list"] else subprocess.CompletedProcess(a, 0, "", "")), env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (401, b"", None))
+            stg_pl.unlink()
+            self.assertTrue(redeploy_swap.get("redeploy_pending") and "code-mower worker service install" in redeploy_swap["remediation"] and " && code-mower worker pair " in redeploy_swap["remediation"])
+            inst_str, pair_str = redeploy_swap["remediation"].split("`")[1].split(" && ", 1)
+            status_200 = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [], "queue": {}}).encode()
+            with redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, {"HOME": str(home)}), mock.patch.object(worker_service, "_default_http_get", side_effect=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (200, status_200, None)), mock.patch.object(worker_service.subprocess, "run", side_effect=not_loaded):
+                self.assertEqual(cli.main(shlex.split(inst_str)[1:]), 0)
+                self.assertEqual(cli.main(shlex.split(pair_str)[1:]), 0)
+            self.assertEqual(worker_service._plist_flag(plistlib.loads((home / worker_service.DEFAULT_PLIST_REL).read_bytes())["ProgramArguments"], "--env-file"), str(new_env))
+            new_env.unlink()
+            worker_service.run_worker_service_install(env_file=env_path, control_plane_url="https://gate.example.com", no_launchctl=True, env={}, home=home)
+            (def_pl_p := home / worker_service.DEFAULT_PLIST_REL).write_text("not-valid-plist", encoding="utf-8")
+            self.assertRaises(worker_service.WorkerServiceError, worker_service.run_worker_pair, control_plane_url="https://gate.example.com", plist_path=home / "custom.plist", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            def_pl_p.unlink()
+            # Pre-existing worker.env with token but no recorded URL refuses overwrite with --token-stdin or --rotate-token when no matching plist exists.
+            (no_url_env := home / "nourl.env").write_text("CODE_MOWER_WORKER_TOKEN=cmw-legacy-tok\n", encoding="utf-8"); os.chmod(no_url_env, 0o600)  # noqa: E702
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "without a recorded control-plane URL", worker_service.run_worker_pair, env_file=no_url_env, control_plane_url="https://gate.example.com", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "without a recorded control-plane URL", worker_service.run_worker_pair, env_file=no_url_env, control_plane_url="https://gate.example.com", rotate_token=True, apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            with mock.patch.object(worker_service.sys, "platform", "darwin"):
+                for no_lc in (False, True):
+                    self.assertRaisesRegex(worker_service.WorkerServiceError, "already loaded", worker_service.run_worker_pair, control_plane_url="https://gate.example.com", env_file=home / "fresh.env", token_stdin=True, apply=True, skip_smoke=True, no_launchctl=no_lc, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, "state = running\n\tpath = /tmp/other-custom.plist\n", ""), env={}, home=home, stdin=io.StringIO(f"{secret}\n"), http_get=lambda _u, _h, _t: (200, readyz_ok, None))
+            # Unhealthy /readyz in dry-run and 404 /worker/status in apply both fail closed.
+            bad_dry = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", apply=False, env={}, home=home, http_get=lambda _u, _h, _t: (503, b"", None))
+            self.assertTrue(not bad_dry["ok"] and bad_dry["control_plane"]["readyz"]["http_status"] == 503)
+            disabled = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", env_file=home / "fresh.env", apply=True, skip_smoke=True, no_launchctl=True, run=not_loaded, env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (404, b"", None))
+            self.assertEqual((disabled["ok"], disabled["control_plane"]["worker_status"]["status"]), (False, "worker_api_disabled"))
+
+    def test_pair_token_sources_validation_and_cli_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            tok_file = home / "worker.token"
+            tok_file.write_text("cmw-file-token-0001\n", encoding="utf-8")
+            os.chmod(tok_file, 0o644)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "unsafe owner/mode", worker_service.run_worker_pair, token_file=tok_file, env={}, home=home)
+            os.chmod(tok_file, 0o600)
+            (tok_link := home / "tok.link").symlink_to(tok_file)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "symlink", worker_service.run_worker_pair, token_file=tok_link, env={}, home=home)
+            for bad_content in ("", "line1\nline2\n", "has space\n", "bad\rtok\n"):
+                (bad_f := home / "bad.tok").write_text(bad_content, encoding="utf-8"); os.chmod(bad_f, 0o600)  # noqa: E702
+                self.assertRaises(worker_service.WorkerServiceError, worker_service.run_worker_pair, token_file=bad_f, env={}, home=home)
+                self.assertRaises(worker_service.WorkerServiceError, worker_service.run_worker_pair, token_stdin=True, stdin=io.StringIO(bad_content), env={}, home=home)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "at most one", worker_service.run_worker_pair, token_file=tok_file, token_stdin=True, env={}, home=home)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "invalid --railway-service", worker_service.run_worker_pair, railway_service="-bad", env={}, home=home)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "invalid --railway-env", worker_service.run_worker_pair, railway_env="prod;id", env={}, home=home)
+            readyz_ok = json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok"}).encode()
+            status_ok = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [], "queue": {}}).encode()
+            env_path, pl_path = home / ".config/code-mower/worker.env", home / worker_service.DEFAULT_PLIST_REL
+            with mock.patch.dict(os.environ, {"HOME": str(home)}), mock.patch.object(worker_service, "_default_http_get", side_effect=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (200, status_ok, None)), mock.patch.object(worker_service.subprocess, "run", side_effect=lambda a, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded")):
+                with redirect_stdout(buf := io.StringIO()):
+                    rc = cli.main(["worker", "pair", "--control-plane-url", "https://gate.example.com", "--token-file", str(tok_file), "--env-file", str(env_path), "--plist-path", str(pl_path), "--no-launchctl", "--json"])
+                parsed_dry = json.loads(buf.getvalue())
+                self.assertEqual((rc, parsed_dry["action"], parsed_dry["ok"], parsed_dry["dry_run"], parsed_dry["token_action"]), (0, "pair", True, True, "from_file"))
+                self.assertNotIn("cmw-file-token-0001", buf.getvalue())
+                with redirect_stdout(buf2 := io.StringIO()):
+                    rc2 = cli.main(["worker", "pair", "--control-plane-url", "https://gate.example.com", "--token-file", str(tok_file), "--env-file", str(env_path), "--plist-path", str(pl_path), "--apply", "--skip-smoke", "--no-launchctl", "--json"])
+                parsed_apply = json.loads(buf2.getvalue())
+                self.assertEqual((rc2, parsed_apply["ok"], parsed_apply["paired"], worker.load_worker_env(env_path, env={})[worker.WORKER_TOKEN_ENV_KEY]), (0, True, True, "cmw-file-token-0001"))
+                self.assertNotIn("cmw-file-token-0001", buf2.getvalue())
 if __name__ == "__main__": unittest.main()  # noqa: E701

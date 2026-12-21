@@ -1,11 +1,12 @@
 """Lifecycle CLI, LaunchAgent management, smoke probes, and self-update for `code-mower worker`."""
 from __future__ import annotations
 
-import argparse, json, os, plistlib, re, secrets, shlex, shutil, stat, subprocess, sys, time  # noqa: E401
+import argparse, http.client, json, os, plistlib, re, secrets, shlex, shutil, stat, subprocess, sys, time  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
+from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
 from . import __version__, runners, self_update, worker
 
@@ -16,7 +17,11 @@ _DEFAULT_LAUNCHD_PATH, _PID_RE, _RUN_STATE_RE, _NOT_LOADED_RE, _PY_NAME_RE = "/o
 _REQUIRED_SESSION_TYPES = ("Aqua", "Background")
 _GUI_DOMAIN_UNAVAILABLE_RE = re.compile(r"(?:could not find domain|domain does not support specified action|bootstrap failed:\s*(?:112|113|125)\b)", re.IGNORECASE)
 _GUI_IO_ERROR_RE = re.compile(r"(?:input/output error|bootstrap failed:\s*5\b|boot-out failed:\s*5\b)", re.IGNORECASE)
+_RAILWAY_NAME_RE, _LAUNCHD_PATH_RE, _LAUNCHD_ARGS_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), re.compile(r"^\s*path\s*=\s*(.+?)\s*$", re.MULTILINE), re.compile(r"\barguments\s*=\s*\{([^}]*)\}", re.DOTALL)
+_SHELL_EXES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+_MAX_TOKEN_BYTES, _CLOUD_GATE_HEALTH_SCHEMA, _WORKER_STATUS_SCHEMA = 4096, "code_mower.githubAppHealth.v1", "code_mower.workerStatus.v1"
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
+HttpGetFn = Callable[[str, Mapping[str, str], float], tuple[int | None, bytes, str | None]]
 class WorkerServiceError(RuntimeError): ...
 def _req(cond: object, msg: str, val: Any = None) -> Any:
     if not cond: raise WorkerServiceError(msg)  # noqa: E701
@@ -389,6 +394,320 @@ def run_worker_init(*, control_plane_url: str | None = None, lanes: str | Sequen
     report["service"] = (svc := run_worker_service_install(env_file=target_env, control_plane_url=resolved_url, lanes=valid_lanes, concurrency=valid_conc, plist_path=target_plist, python_exe=python_exe, no_launchctl=no_launchctl, allow_insecure_localhost=allow_insecure_localhost, run=runner, env=eff_env, home=base_home))
     if not skip_smoke: report["smoke"] = (sm := run_worker_smoke(lanes=valid_lanes, env_file=target_env, run=runner, env=eff_env, home=base_home)); report["ok"] = bool(svc.get("ok") and sm.get("ok"))  # noqa: E701, E702
     return report
+def _validate_railway_name(raw: str | None, *, flag: str) -> str | None:
+    if raw is None: return None  # noqa: E701
+    return _req(isinstance(raw, str) and raw == raw.strip() and bool(_RAILWAY_NAME_RE.fullmatch(raw)), f"invalid {flag} {raw!r}; expected [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}", raw)
+def _parse_single_line_token(raw: str, *, label: str) -> str:
+    _req(isinstance(raw, str) and len(raw.encode("utf-8")) <= _MAX_TOKEN_BYTES, f"{label} exceeds maximum size ({_MAX_TOKEN_BYTES} bytes)")
+    _req("\x00" not in raw and "\r" not in raw and not any(c in worker._UNICODE_LINE_SEPS for c in raw), f"{label} contains forbidden control or line-separator characters")
+    line = raw[:-1] if raw.endswith("\n") else raw
+    _req("\n" not in line, f"{label} must contain a single non-empty line")
+    try: return worker._validate_secret_token(line, label)  # noqa: E701
+    except worker.WorkerError as exc: raise WorkerServiceError(str(exc)) from None  # noqa: E701
+def _read_token_file(path: Path) -> str:
+    try: raw = worker._read_strict_file_bytes(path, label="token file", max_bytes=_MAX_TOKEN_BYTES, require_0600=True)  # noqa: E701
+    except worker.WorkerError as exc: raise WorkerServiceError(str(exc)) from None  # noqa: E701
+    try: text = raw.decode("utf-8")  # noqa: E701
+    except UnicodeDecodeError: raise WorkerServiceError(f"token file is not valid UTF-8: {path}") from None  # noqa: E701
+    return _parse_single_line_token(text, label="token file")
+def _read_token_stdin(stream: TextIO | None) -> str:
+    src = sys.stdin if stream is None else stream
+    _req(src is not None, "stdin is unavailable for --token-stdin")
+    try: raw = src.read(_MAX_TOKEN_BYTES + 1)  # noqa: E701
+    except (OSError, UnicodeError) as exc: raise WorkerServiceError(f"unable to read token from stdin: {type(exc).__name__}") from None  # noqa: E701
+    _req(isinstance(raw, str) and len(raw) <= _MAX_TOKEN_BYTES, f"token stdin exceeds maximum size ({_MAX_TOKEN_BYTES} bytes)")
+    return _parse_single_line_token(raw, label="token stdin")
+def _default_http_get(url: str, headers: Mapping[str, str], timeout: float) -> tuple[int | None, bytes, str | None]:
+    req = urlrequest.Request(url, method="GET", headers=dict(headers))
+    try:
+        with urlrequest.build_opener(worker._NoRedirectHandler()).open(req, timeout=timeout) as resp:
+            status, raw = int(getattr(resp, "status", 200)), resp.read(worker.MAX_RESPONSE_BYTES + 1)
+    except urlerror.HTTPError as exc:
+        code = int(exc.code)
+        with suppress(Exception): exc.close()  # noqa: E701
+        return code, b"", None
+    except worker.WorkerControlPlaneError as exc: return exc.status_code, b"", str(exc)  # noqa: E701
+    except (urlerror.URLError, http.client.HTTPException, OSError, TimeoutError) as exc: return None, b"", type(exc).__name__  # noqa: E701
+    return (status, b"", f"response exceeded {worker.MAX_RESPONSE_BYTES} bytes") if len(raw) > worker.MAX_RESPONSE_BYTES else (status, raw, None)
+def _parse_json_object(raw: bytes) -> dict[str, Any] | None:
+    try: parsed = json.loads(raw.decode("utf-8")) if raw.strip() else None  # noqa: E701
+    except (UnicodeDecodeError, ValueError): return None  # noqa: E701
+    return parsed if isinstance(parsed, dict) else None
+def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = None, check_auth: bool = False, allow_insecure_localhost: bool = False, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, http_get: HttpGetFn | None = None) -> dict[str, Any]:
+    try:
+        base_url, valid_timeout = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=allow_insecure_localhost), worker._pos_float(timeout, "timeout")
+        valid_token = worker._validate_secret_token(str(token or ""), worker.WORKER_TOKEN_ENV_KEY) if check_auth else None
+    except worker.WorkerError as exc: raise WorkerServiceError(str(exc)) from None  # noqa: E701
+    getter, base_headers = (_default_http_get if http_get is None else http_get), {"Accept": "application/json", "User-Agent": f"code-mower-worker/{__version__}"}
+    rz_code, rz_raw, rz_err = getter(f"{base_url}/readyz", base_headers, valid_timeout)
+    rz_body = _parse_json_object(rz_raw) if (rz_err is None and rz_code == 200) else None
+    rz_schema_ok = rz_body is not None and rz_body.get("schema") == _CLOUD_GATE_HEALTH_SCHEMA
+    rz_health = str(rz_body.get("status") or "").strip().lower() if (rz_schema_ok and rz_body is not None) else None
+    rz_owner_action = bool(rz_body.get("owner_action")) if (rz_schema_ok and rz_body is not None) else False
+    rz_ok = rz_err is None and rz_code == 200 and rz_schema_ok and rz_health == "ok" and not rz_owner_action
+    rz_detail = "/readyz healthy (HTTP 200)" if rz_ok else f"/readyz unhealthy ({rz_err or (f'HTTP {rz_code}' if rz_code != 200 else ('invalid Cloud Gate health payload' if not rz_schema_ok else ('owner_action required' if rz_owner_action else f'status={rz_health or "unknown"}')))})"
+    rz_wp = rz_body.get("worker_pool") if (rz_schema_ok and rz_body is not None and isinstance(rz_body.get("worker_pool"), Mapping)) else None
+    readyz: dict[str, Any] = {"ok": rz_ok, "status": "ok" if rz_ok else ("unreachable" if rz_code is None else "unhealthy"), "http_status": rz_code, "health_status": rz_health, "worker_pool_enabled": rz_wp is not None if (rz_schema_ok and rz_body is not None) else None, "detail": rz_detail}
+    worker_status: dict[str, Any] | None = None
+    if check_auth:
+        if not rz_ok:
+            worker_status = {"ok": False, "status": "skipped", "http_status": None, "detail": "skipped /worker/status because /readyz was not healthy"}
+        else:
+            assert valid_token is not None
+            ws_code, ws_raw, ws_err = getter(f"{base_url}/worker/status", {**base_headers, "Authorization": f"Bearer {valid_token}"}, valid_timeout)
+            ws_body = _parse_json_object(ws_raw) if (ws_err is None and ws_code == 200) else None
+            ws_valid = ws_body is not None and ws_body.get("schema") == _WORKER_STATUS_SCHEMA and isinstance(ws_body.get("workers"), list) and isinstance(ws_body.get("queue"), Mapping)
+            if ws_err is None and ws_code == 200 and ws_valid and ws_body is not None:
+                worker_status = {"ok": True, "status": "ok", "http_status": 200, "online_workers": sum(1 for w in ws_body["workers"] if isinstance(w, Mapping) and not w.get("stale")), "policy_count": ws_body.get("policy_count") if type(ws_body.get("policy_count")) is int else None, "detail": "/worker/status authenticated (HTTP 200)"}
+            elif ws_code in {401, 403}:
+                worker_status = {"ok": False, "status": "auth_mismatch", "http_status": ws_code, "detail": f"control-plane /worker/status rejected worker token (HTTP {ws_code})"}
+            elif ws_code == 404:
+                worker_status = {"ok": False, "status": "worker_api_disabled", "http_status": 404, "detail": "control-plane /worker/status returned HTTP 404 (worker API disabled or missing state store)"}
+            else:
+                worker_status = {"ok": False, "status": "unreachable" if ws_code is None else "error", "http_status": ws_code, "detail": f"control-plane /worker/status failed ({ws_err or (f'HTTP {ws_code}' if ws_code != 200 else 'invalid worker status payload')})"}
+    return {"ok": bool(readyz["ok"] and (True if worker_status is None else worker_status["ok"])), "readyz": readyz, "worker_status": worker_status}
+def _verify_railway_service_matches_url(resolved_url: str, *, service: str, environment: str, run: RunFn, env: Mapping[str, str], timeout: float = 15.0) -> tuple[bool, str]:
+    expected_host = (urlparse.urlsplit(resolved_url).hostname or "").strip().lower().rstrip(".")
+    if not expected_host: return False, "unable to extract hostname from control-plane URL"  # noqa: E701
+    cmd = ["railway", "domain", "list", "--service", service, "--environment", environment, "--json"]
+    try: proc = run(cmd, shell=False, capture_output=True, text=True, check=False, timeout=timeout, stdin=subprocess.DEVNULL, env=dict(env))  # noqa: E701
+    except (OSError, subprocess.SubprocessError) as exc: return False, f"railway domain list failed ({type(exc).__name__})"  # noqa: E701
+    if proc.returncode != 0: return False, f"railway domain list failed for service {service!r} in environment {environment!r} (exit {proc.returncode})"  # noqa: E701
+    try: parsed = json.loads(proc.stdout or "")  # noqa: E701
+    except ValueError: return False, f"railway domain list returned invalid JSON for service {service!r}"  # noqa: E701
+    if not isinstance(parsed, Mapping): return False, f"railway domain list returned unexpected JSON for service {service!r}"  # noqa: E701
+    hosts: set[str] = set()
+    for key in ("serviceDomains", "customDomains", "service_domains", "custom_domains"):
+        entries = parsed.get(key)
+        if entries is not None and not isinstance(entries, list): return False, f"railway domain list returned malformed {key} for service {service!r}"  # noqa: E701
+        for item in entries or ():
+            if isinstance(item, Mapping) and isinstance(d := item.get("domain"), str) and d.strip(): hosts.add(d.strip().lower().rstrip("."))  # noqa: E701
+    if expected_host not in hosts: return False, f"Railway service {service!r} ({environment!r}) domains do not match control-plane hostname {expected_host!r}"  # noqa: E701
+    return True, expected_host
+def _sync_railway_worker_token(cmd: Sequence[str], *, token: str, run: RunFn, env: Mapping[str, str], timeout: float = 30.0) -> dict[str, Any]:
+    try: proc = run(list(cmd), shell=False, capture_output=True, text=True, check=False, timeout=timeout, input=token, env=dict(env))  # noqa: E701
+    except (OSError, subprocess.SubprocessError) as exc: return {"enabled": True, "applied": False, "ok": False, "command": list(cmd), "error": f"railway CLI failed ({type(exc).__name__})"}  # noqa: E701
+    if proc.returncode != 0: return {"enabled": True, "applied": False, "ok": False, "command": list(cmd), "exit_code": proc.returncode, "error": f"railway variable set failed (exit {proc.returncode})"}  # noqa: E701
+    return {"enabled": True, "applied": True, "ok": True, "command": list(cmd), "exit_code": 0}
+def _is_worker_name(tok: str) -> bool:
+    name = Path(tok).name
+    return ("code-mower" in name or "code_mower" in name) and "worker" in name
+def _tokens_invoke_worker(tokens: Sequence[str]) -> bool:
+    non_worker_cm = any(Path(tokens[k]).name == "code-mower" and k + 1 < len(tokens) and not tokens[k + 1].startswith("-") and tokens[k + 1] != "worker" for k in range(len(tokens)))
+    for j, tok in enumerate(tokens):
+        if _is_worker_prog(list(tokens[j:])) or (not non_worker_cm and _is_worker_name(tok)): return True  # noqa: E701
+        if (Path(tok).name == "code-mower" or Path(tok).name.startswith("code-mower@")) and j + 1 < len(tokens) and tokens[j + 1] == "worker": return True  # noqa: E701
+        if tok == "-m" and j + 1 < len(tokens) and (tokens[j + 1] == "code_mower.worker" or (tokens[j + 1] in {"code_mower", "code_mower.cli"} and j + 2 < len(tokens) and tokens[j + 2] == "worker")): return True  # noqa: E701
+        if tok == "-c" and j + 1 < len(tokens) and "code_mower.worker" in tokens[j + 1]: return True  # noqa: E701
+    return False
+def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_env_real: str, home: Path) -> bool:
+    if pl.get("Label") == LAUNCHAGENT_LABEL: return True  # noqa: E701
+    prog_list = pl.get("ProgramArguments") if isinstance(pl.get("ProgramArguments"), list) else []
+    prog_strs = [a for a in prog_list if isinstance(a, str)]
+    all_prog = [pl["Program"], *prog_strs[1:]] if isinstance(pl.get("Program"), str) else prog_strs
+    env_vals = [v for v in pl.get("EnvironmentVariables", {}).values() if isinstance(v, str)] if isinstance(pl.get("EnvironmentVariables"), Mapping) else []
+    cands = [str(target_env), target_env_real]
+    for p, h in ((target_env, home), (Path(target_env_real), Path(os.path.realpath(home)))):
+        with suppress(ValueError): cands.append(f"~/{p.relative_to(h)}")  # noqa: E701
+    path_re = re.compile(r"(?:^|[\s='\":,;()|&])(?:" + "|".join(re.escape(p) for p in dict.fromkeys(cands)) + r")(?=$|[\s'\";|&(),])")
+    if any(path_re.search(s) for s in (*all_prog, *env_vals)): return True  # noqa: E701
+    default_env_real = os.path.realpath(_env_path(None, home=home))
+    if not any(Path(a).name in _SHELL_EXES for a in all_prog) and not any(a in {"-c", "-e"} for a in all_prog):
+        c_env = _plist_flag(all_prog, "--env-file")
+        if c_env is not None:
+            if not (os.path.isabs(c_env) or c_env.startswith("~")): return True  # noqa: E701
+            return os.path.realpath(_env_path(c_env, home=home)) == target_env_real
+        if _tokens_invoke_worker(all_prog) or any(_is_worker_name(a) for a in all_prog):
+            return default_env_real == target_env_real
+        return False
+    flat_items = [(s, s.replace('"', "").replace("'", "").replace("\\", "")) for s in (*all_prog, *env_vals)]
+    has_cm = any("code-mower" in f or "code_mower" in f for _, f in flat_items)
+    has_dyn = any(c in s for s, _ in flat_items for c in "$`")
+    has_unclassified_cm = any("code_mower" in f for _, f in flat_items) or any(not (re.search(r"(?:^|[;&|(\n])\s*(?:(?:then|else|do|exec|(?:[A-Za-z0-9_./~${}+-]*/)?(?:nohup|env(?:\s+-[A-Za-z]+(?:\s+\S+)?)*)|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)*(?:[A-Za-z0-9_./~${}+-]*/)?\Z", f[:m.start()]) and re.match(r"\s+(?:doctor|status|stats|preflight|fleet|policy|init|upgrade|version|calibration|--version|--help)(?=$|[\s;|&)])", f[m.end():])) for _, f in flat_items for m in re.finditer(r"(?<![A-Za-z0-9_])code-mower(?![A-Za-z0-9_/-])", f))
+    return has_cm and (any("worker" in f or "eval" in f for _, f in flat_items) or (has_dyn and has_unclassified_cm))
+def _build_railway_hint(railway_cmd: Sequence[str], *, target_env: Path, env_has_active_token: bool, token_file: Path | None) -> str | None:
+    if "--service" not in railway_cmd or "--environment" not in railway_cmd: return None  # noqa: E701
+    if env_has_active_token: return f"grep '^{worker.WORKER_TOKEN_ENV_KEY}=' {shlex.quote(str(target_env))} | cut -d= -f2- | {shlex.join(railway_cmd)}"  # noqa: E701
+    if token_file is not None: return f"{shlex.join(railway_cmd)} < {shlex.quote(str(token_file))}"  # noqa: E701
+    return None
+def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequence[str] | None = None, concurrency: int = worker.DEFAULT_CONCURRENCY, env_file: str | Path | None = None, plist_path: str | Path | None = None, railway_service: str | None = None, railway_env: str | None = None, sync_railway: bool = False, token_stdin: bool = False, token_file: str | Path | None = None, rotate_token: bool = False, apply: bool = False, skip_smoke: bool = False, no_launchctl: bool = False, allow_insecure_localhost: bool = False, python_exe: str | Path | None = None, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, stdin: TextIO | None = None, http_get: HttpGetFn | None = None) -> dict[str, Any]:
+    eff_env, base_home, runner = (os.environ if env is None else env), _home(home, env), (subprocess.run if run is None else run)
+    valid_lanes, valid_conc = _validate_lanes(lanes), _validate_concurrency(concurrency)
+    valid_r_svc, valid_r_env = _validate_railway_name(railway_service, flag="--railway-service"), _validate_railway_name(railway_env, flag="--railway-env")
+    if sync_railway: _req(valid_r_svc is not None and valid_r_env is not None, "--sync-railway requires explicit --railway-service and --railway-env")  # noqa: E701
+    try: valid_timeout = worker._pos_float(timeout, "timeout")  # noqa: E701
+    except worker.WorkerError as exc: raise WorkerServiceError(str(exc)) from None  # noqa: E701
+    _req(sum(bool(x) for x in (token_stdin, token_file is not None, rotate_token)) <= 1, "pass at most one of --token-stdin, --token-file, or --rotate-token")
+    target_env, target_plist, default_plist = _env_path(env_file, home=base_home), _plist_path(plist_path, home=base_home), _plist_path(None, home=base_home)
+    _assert_distinct_paths(target_plist, target_env, _env_path(None, home=base_home))
+    existing_pl = _load_owned_plist(target_plist, "overwrite") if os.path.lexists(target_plist) else None
+    initial_st = os.lstat(target_env) if os.path.lexists(target_env) else None
+    if initial_st is not None: _req(not stat.S_ISLNK(initial_st.st_mode) and stat.S_ISREG(initial_st.st_mode), f"refusing symlinked or non-regular worker.env: {target_env}")  # noqa: E701
+    existing = _load_env(target_env, require_token=False) if initial_st is not None else {}
+    prior_raw_url = str(existing.get(worker.CONTROL_PLANE_URL_ENV_KEY) or existing.get(CLOUD_GATE_URL_ENV_KEY) or "").strip() or None
+    merged = dict(existing)
+    resolved_url = _resolve_control_plane_url(control_plane_url, existing_env=merged, env=eff_env, home=base_home, allow_insecure_localhost=allow_insecure_localhost)
+    if resolved_url: merged[CLOUD_GATE_URL_ENV_KEY] = merged[worker.CONTROL_PLANE_URL_ENV_KEY] = resolved_url  # noqa: E701
+    had_token, tok_path = bool(existing.get(worker.WORKER_TOKEN_ENV_KEY)), None
+    pl_prog = existing_pl.get("ProgramArguments") if (existing_pl is not None and isinstance(existing_pl.get("ProgramArguments"), list)) else []
+    pl_url = (_plist_flag(pl_prog, "--control-plane-url") or "").strip() if existing_pl is not None else ""
+    pl_env_matches = existing_pl is not None and os.path.realpath(_env_path(_plist_flag(pl_prog, "--env-file"), home=base_home)) == os.path.realpath(target_env)
+    target_pl_real, target_env_real, default_pl_real = os.path.realpath(target_plist), os.path.realpath(target_env), os.path.realpath(default_plist)
+    if resolved_url is not None and prior_raw_url is not None and prior_raw_url.rstrip("/") != resolved_url:
+        raise WorkerServiceError(f"existing {target_env} is configured for a different control-plane URL; pass a distinct --env-file or remove that worker.env first")
+    if resolved_url is not None and had_token and prior_raw_url is None and not (pl_env_matches and pl_url and pl_url.rstrip("/") == resolved_url):
+        raise WorkerServiceError(f"existing {target_env} contains a worker token without a recorded control-plane URL; pass a distinct --env-file or remove that worker.env first")
+    if default_pl_real != target_pl_real and os.path.lexists(default_plist):
+        _, def_pl, def_err = runners._load_plist_checked(default_plist)
+        _req(def_err is None and isinstance(def_pl, Mapping), def_err or f"unreadable default LaunchAgent plist: {default_plist}")
+        if _plist_uses_target_env(def_pl, target_env=target_env, target_env_real=target_env_real, home=base_home):
+            raise WorkerServiceError(f"default LaunchAgent plist ({default_plist}) already uses {LAUNCHAGENT_LABEL} / {target_env}; remove it with `code-mower worker service remove --plist-path {shlex.quote(str(default_plist))}` first")
+    if existing_pl is not None and resolved_url is not None and (not pl_url or pl_url.rstrip("/") != resolved_url):
+        raise WorkerServiceError(f"existing LaunchAgent plist ({target_plist}) targets a different or unrecorded control-plane URL; remove it with `code-mower worker service remove --plist-path {shlex.quote(str(target_plist))}` first")
+    for pl_dir in dict.fromkeys(d for d in (default_plist.parent, target_plist.parent) if os.path.lexists(d) and not os.path.islink(d) and os.path.isdir(d)):
+        try: cands = sorted(pl_dir.iterdir())  # noqa: E701
+        except OSError as exc: raise WorkerServiceError(f"unable to read LaunchAgents directory {pl_dir}: {exc}") from exc  # noqa: E701
+        for cand in cands:
+            if cand.suffix != ".plist" or os.path.realpath(cand) in {target_pl_real, default_pl_real}: continue  # noqa: E701
+            if cand.is_symlink():
+                _req(not cand.name.startswith(LAUNCHAGENT_LABEL), f"refusing symlinked worker LaunchAgent plist: {cand}")
+                resolved_cand = Path(os.path.realpath(cand))
+                if not resolved_cand.is_file(): continue  # noqa: E701
+                _, c_pl, c_err = runners._load_plist_checked(resolved_cand)
+            else:
+                _, c_pl, c_err = runners._load_plist_checked(cand)
+            if c_err is not None or not isinstance(c_pl, Mapping):
+                _req(not cand.name.startswith(LAUNCHAGENT_LABEL), c_err or f"unreadable worker LaunchAgent plist: {cand}")
+                continue
+            if _plist_uses_target_env(c_pl, target_env=target_env, target_env_real=target_env_real, home=base_home):
+                raise WorkerServiceError(f"LaunchAgent plist ({cand}) already uses {target_env} or wraps code-mower; remove that LaunchAgent first")
+    if apply and initial_st is not None and not pl_env_matches:
+        raise WorkerServiceError(f"refusing to overwrite existing unmanaged {target_env} without a matching LaunchAgent plist at {target_plist}; pass a distinct --env-file or remove that worker.env first")
+    if apply and sys.platform == "darwin":
+        for domain in _launchd_domains():
+            proc = _run_cmd(["launchctl", "print", f"{domain}/{LAUNCHAGENT_LABEL}"], run=runner)
+            if proc.returncode == 0:
+                out = proc.stdout or ""
+                m = _LAUNCHD_PATH_RE.search(out)
+                loaded_pl = Path(m.group(1).strip()) if m else None
+                if loaded_pl is None or os.path.realpath(loaded_pl) != target_pl_real:
+                    raise WorkerServiceError(f"LaunchAgent {LAUNCHAGENT_LABEL} is already loaded in {domain} from an unverified or different plist{f' ({loaded_pl})' if loaded_pl else ''}; unload and remove that LaunchAgent first")
+                m_args = _LAUNCHD_ARGS_RE.search(out)
+                _req(m_args is not None, f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded in {domain} without verifiable arguments; remove it with `code-mower worker service remove --plist-path {shlex.quote(str(target_plist))}` first")
+                assert m_args is not None
+                l_args = [ln.strip() for ln in m_args.group(1).splitlines() if ln.strip()]
+                l_url, l_env = (_plist_flag(l_args, "--control-plane-url") or "").strip(), _plist_flag(l_args, "--env-file")
+                if not l_url or (resolved_url is not None and l_url.rstrip("/") != resolved_url) or os.path.realpath(_env_path(l_env, home=base_home)) != target_env_real:
+                    raise WorkerServiceError(f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded in {domain} with different arguments; remove it with `code-mower worker service remove --plist-path {shlex.quote(str(target_plist))}` first")
+                continue
+            detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+            clean_absent = proc.returncode in {3, 112, 113, 125} or bool(_NOT_LOADED_RE.search(detail) or _GUI_DOMAIN_UNAVAILABLE_RE.search(detail))
+            if not clean_absent and domain.startswith("gui/"): clean_absent = _is_gui_domain_unavailable(proc, gui_domain=domain, run=runner)  # noqa: E701
+            _req(clean_absent, f"launchctl print failed for {domain}/{LAUNCHAGENT_LABEL} (exit {proc.returncode}): {detail or 'unknown error'}")
+    if token_file is not None:
+        tok_path = _expand(token_file, home=base_home)
+        _req(os.path.realpath(tok_path) not in {os.path.realpath(target_env), os.path.realpath(target_plist)}, "token file path must be distinct from worker.env and plist path")
+        token, token_action = _read_token_file(tok_path), "from_file"
+        merged[worker.WORKER_TOKEN_ENV_KEY] = token
+    elif token_stdin:
+        token, token_action = _read_token_stdin(stdin), "from_stdin"
+        merged[worker.WORKER_TOKEN_ENV_KEY] = token
+    elif had_token and not rotate_token:
+        try: token, token_action = worker._validate_secret_token(existing[worker.WORKER_TOKEN_ENV_KEY], worker.WORKER_TOKEN_ENV_KEY), "preserved"  # noqa: E701
+        except worker.WorkerError as exc: raise WorkerServiceError(str(exc)) from None  # noqa: E701
+    else:
+        token, token_action = secrets.token_urlsafe(32), ("rotated" if had_token else "generated")
+        merged[worker.WORKER_TOKEN_ENV_KEY] = token
+    railway_cmd = ["railway", "variable", "set", worker.WORKER_TOKEN_ENV_KEY, "--stdin", *(["--service", valid_r_svc] if valid_r_svc else []), *(["--environment", valid_r_env] if valid_r_env else [])]
+    railway_hint = _build_railway_hint(railway_cmd, target_env=target_env, env_has_active_token=(token_action == "preserved" and initial_st is not None), token_file=tok_path)
+    report: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "pair", "ok": True, "dry_run": not apply, "paired": False, "host": "local", "env_file": str(target_env), "plist_path": str(target_plist), "control_plane_url": resolved_url, "lanes": valid_lanes, "concurrency": valid_conc, "token_action": token_action, "token_stored_in": str(target_env), "env_keys": sorted(merged), "railway_sync": {"enabled": sync_railway, "applied": False, "command": railway_cmd}, "railway_hint": railway_hint, "control_plane": None}
+    if not apply:
+        if resolved_url is not None:
+            cp = verify_control_plane_pairing(resolved_url, check_auth=False, allow_insecure_localhost=allow_insecure_localhost, timeout=valid_timeout, http_get=http_get)
+            report["control_plane"] = cp
+            if not cp["ok"]: report.update({"ok": False, "error": cp["readyz"]["detail"], "remediation": "Verify --control-plane-url and Cloud Gate health before running with --apply."})  # noqa: E701
+        return report
+    _req(resolved_url is not None, "control-plane URL is required for --apply (pass --control-plane-url or set CODE_MOWER_CLOUD_GATE_URL)")
+    env_written, initial_sig, dom_detail = False, runners._env_stat_sig(initial_st), None
+    if sync_railway:
+        assert valid_r_svc is not None and valid_r_env is not None
+        dom_ok, dom_detail = _verify_railway_service_matches_url(resolved_url, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
+        if not dom_ok:
+            report.update({"ok": False, "paired": False, "env_written": False, "error": f"refusing --sync-railway: {dom_detail}", "remediation": "Verify --railway-service, --railway-env, and the linked Railway project match --control-plane-url before retrying."})
+            return report
+    cp = verify_control_plane_pairing(resolved_url, token=token, check_auth=True, allow_insecure_localhost=allow_insecure_localhost, timeout=valid_timeout, http_get=http_get)
+    report["control_plane"] = cp
+    if sync_railway:
+        ws_pre = cp.get("worker_status") or {}
+        if cp["ok"]:
+            report["railway_sync"] = {"enabled": True, "applied": False, "ok": True, "skipped": "already_paired", "verified_host": dom_detail, "command": railway_cmd}
+        elif not cp["readyz"]["ok"]:
+            report.update({"ok": False, "paired": False, "env_written": False, "error": cp["readyz"]["detail"], "remediation": "Verify Cloud Gate /readyz health before syncing CODE_MOWER_WORKER_TOKEN to Railway."})
+            return report
+        elif cp["readyz"].get("worker_pool_enabled") is not True:
+            report.update({"ok": False, "paired": False, "env_written": False, "error": "refusing --sync-railway: Cloud Gate /readyz does not report a configured worker state store (worker_pool missing)", "remediation": "Configure the Cloud Gate worker state store (CODE_MOWER_GATE_STATE_DB) on Railway and redeploy before syncing CODE_MOWER_WORKER_TOKEN."})
+            return report
+        elif not rotate_token:
+            report.update({"ok": False, "paired": False, "env_written": False, "railway_hint": None, "error": f"refusing --sync-railway without --rotate-token: Cloud Gate /worker/status did not accept the current token ({ws_pre.get('status') or 'unverified'})", "remediation": "Supply the active Cloud Gate token via --token-file / --token-stdin, or pass --rotate-token --sync-railway --railway-service <svc> --railway-env <env> --apply to explicitly write or rotate CODE_MOWER_WORKER_TOKEN on Railway."})
+            return report
+        elif ws_pre.get("status") not in {"worker_api_disabled", "auth_mismatch"}:
+            report.update({"ok": False, "paired": False, "env_written": False, "error": str(ws_pre.get("detail") or "control-plane /worker/status check failed"), "remediation": "Verify Cloud Gate /worker/status health before syncing CODE_MOWER_WORKER_TOKEN to Railway."})
+            return report
+        else:
+            _write_worker_env_atomic(target_env, merged, home=base_home, expected_sig=initial_sig)
+            env_written = True
+            report["railway_hint"] = _build_railway_hint(railway_cmd, target_env=target_env, env_has_active_token=True, token_file=tok_path)
+            rs = _sync_railway_worker_token(railway_cmd, token=token, run=runner, env=eff_env)
+            rs["verified_host"] = dom_detail
+            report["railway_sync"] = rs
+            if not rs["ok"]:
+                report.update({"ok": False, "paired": False, "env_written": True, "error": rs["error"], "remediation": f"Local worker.env was saved so the token is not lost if Railway partially applied it; inspect Railway or retry manually: {report['railway_hint']}"})
+                return report
+            cp = verify_control_plane_pairing(resolved_url, token=token, check_auth=True, allow_insecure_localhost=allow_insecure_localhost, timeout=valid_timeout, http_get=http_get)
+            report["control_plane"] = cp
+    if not cp["ok"]:
+        ws, rz = (cp.get("worker_status") or {}), cp["readyz"]
+        retry_tok = (["--token-file", str(tok_path)] if (not env_written and tok_path is not None) else (["--token-stdin"] if (not env_written and token_stdin) else []))
+        retry_common = ["--control-plane-url", resolved_url, "--lanes", ",".join(valid_lanes), "--concurrency", str(valid_conc), *(["--env-file", str(target_env)] if env_file is not None else []), *(["--plist-path", str(target_plist)] if plist_path is not None else []), *(["--allow-insecure-localhost"] if allow_insecure_localhost else []), *(["--no-launchctl"] if no_launchctl else [])]
+        pair_retry = ["code-mower", "worker", "pair", *retry_common, *retry_tok, *(["--skip-smoke"] if skip_smoke else []), "--apply"]
+        if env_written and not pl_env_matches:
+            inst_retry = ["code-mower", "worker", "service", "install", *retry_common, *(["--python", str(_expand(python_exe, home=base_home))] if python_exe is not None else [])]
+            retry_text = f"`{shlex.join(inst_retry)} && {shlex.join(pair_retry)}`"
+        else:
+            retry_text = f"`{shlex.join(pair_retry)}`" + (" (re-supplying the same token on stdin)" if retry_tok == ["--token-stdin"] else "")
+        if ws.get("status") == "auth_mismatch":
+            err_msg = ws["detail"]
+            if sync_railway:
+                report["redeploy_pending"] = True
+                rem_msg = f"Wait for the Cloud Gate Railway redeploy to finish and re-run {retry_text}, or verify `CODE_MOWER_WORKER_TOKEN` on Railway."
+            else:
+                report["railway_hint"] = None
+                rem_msg = "Pass the existing Cloud Gate CODE_MOWER_WORKER_TOKEN via --token-file or --token-stdin, or re-run with --rotate-token --sync-railway --railway-service <svc> --railway-env <env> --apply to intentionally rotate the shared token across all workers."
+        elif ws.get("status") == "worker_api_disabled":
+            err_msg = ws["detail"]
+            if sync_railway:
+                report["redeploy_pending"] = True
+                rem_msg = f"Wait for the Cloud Gate Railway redeploy to finish enabling /worker/status and re-run {retry_text}, or verify `CODE_MOWER_WORKER_TOKEN` and `CODE_MOWER_GATE_STATE_DB` on Railway."
+            else:
+                rem_msg = "Enable the worker API on Cloud Gate by setting CODE_MOWER_WORKER_TOKEN and CODE_MOWER_GATE_STATE_DB, then redeploy."
+        elif not rz["ok"]:
+            err_msg, rem_msg = rz["detail"], f"Check Cloud Gate deployment health (/readyz) and retry {retry_text}."
+        else:
+            err_msg, rem_msg = str(ws.get("detail") or "control-plane pairing handshake failed"), f"Verify Cloud Gate reachability and /worker/status health, then retry {retry_text}."
+        report.update({"ok": False, "paired": False, "env_written": env_written, "error": err_msg, "remediation": rem_msg})
+        return report
+    if not env_written:
+        _write_worker_env_atomic(target_env, merged, home=base_home, expected_sig=initial_sig)
+        env_written = True
+    report["env_written"], report["railway_hint"] = env_written, None
+    report["service"] = (svc := run_worker_service_install(env_file=target_env, control_plane_url=resolved_url, lanes=valid_lanes, concurrency=valid_conc, plist_path=target_plist, python_exe=python_exe, no_launchctl=no_launchctl, allow_insecure_localhost=allow_insecure_localhost, run=runner, env=eff_env, home=base_home))
+    if not skip_smoke:
+        report["smoke"] = (sm := run_worker_smoke(lanes=valid_lanes, env_file=target_env, run=runner, env=eff_env, home=base_home))
+        ok = bool(cp["ok"] and svc.get("ok") and sm.get("ok"))
+    else:
+        ok = bool(cp["ok"] and svc.get("ok"))
+    report["ok"] = report["paired"] = ok
+    return report
 def run_worker_self_update(*, version: str | None = None, host: str | None = None, plist_path: str | Path | None = None, env_file: str | Path | None = None, apply: bool = False, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, self_update_fn: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     if version is not None:
         try: version = self_update.validate_version(version)  # noqa: E701
@@ -421,8 +740,17 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
     return {**base, "ok": ok, "status": str(upd.get("status") or "updated") if ok else ("verification_failed" if ver_mismatch else "unhealthy"), **({"error": err} if err else {}), "restart": restart, "service": svc}
 def render_worker_text(report: Mapping[str, Any]) -> str:
     action, lines = str(report.get("action") or "worker"), [f"code-mower worker {report.get('action') or 'worker'} ({report.get('host') or 'local'})"]
-    if report.get("error"): return "\n".join([*lines, f"error: {report['error']}"]) + "\n"  # noqa: E701
+    if report.get("error"):
+        lines.append(f"error: {report['error']}")
+        if report.get("remediation"): lines.append(f"remediation: {report['remediation']}")  # noqa: E701
+        return "\n".join(lines) + "\n"
     if action == "init": lines.extend([f"Mode: {'dry-run (pass --apply to write files)' if report.get('dry_run') else 'applied'}", f"Env file: {report.get('env_file')} (0600, token {report.get('token_action')})", f"Plist: {report.get('plist_path')}", f"Lanes: {', '.join(report.get('lanes') or ())}  Concurrency: {report.get('concurrency')}", f"Control plane: {report.get('control_plane_url') or 'unset'}", f"Railway sync: {report.get('railway_hint')}"])  # noqa: E701
+    elif action == "pair":
+        cp = report.get("control_plane") if isinstance(report.get("control_plane"), Mapping) else {}
+        rz = cp.get("readyz") if isinstance(cp.get("readyz"), Mapping) else {}
+        ws = cp.get("worker_status") if isinstance(cp.get("worker_status"), Mapping) else {}
+        sm = report.get("smoke") if isinstance(report.get("smoke"), Mapping) else None
+        lines.extend([f"Mode: {'dry-run (pass --apply to pair)' if report.get('dry_run') else 'applied'}  Paired: {report.get('paired')}", f"Control plane: {report.get('control_plane_url') or 'unset'} (readyz={rz.get('status', 'skipped')}, auth={ws.get('status', 'skipped')})", f"Env file: {report.get('env_file')} (0600, token {report.get('token_action')})", f"Plist: {report.get('plist_path')}  Lanes: {', '.join(report.get('lanes') or ())}  Concurrency: {report.get('concurrency')}", *([f"Railway sync: {report['railway_hint']}"] if report.get("railway_hint") else []), *([f"Smoke: {sm.get('status')}", *(f"- {c.get('provider')}: {c.get('status')} - {c.get('detail')}" for c in (sm.get("checks") or ()) if isinstance(c, Mapping) and not c.get("ok"))] if sm and not sm.get("ok") else [])])
     elif action == "service.status": lines.extend([f"Healthy: {report.get('healthy')}  Version: {report.get('version') or 'unknown'}", f"Plist: {report.get('plist_path')} (exists={report.get('plist_exists')}, ok={report.get('plist_ok')})", f"Env: {report.get('env_file')} (ok={report.get('env_ok')}, token_present={report.get('token_present')})", *(f"warning: {i}" for i in (report.get("issues") or ()))])  # noqa: E701
     elif action == "smoke":
         sm = report.get("summary") if isinstance(report.get("summary"), Mapping) else {}
@@ -439,16 +767,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = (parser := argparse.ArgumentParser(prog="code-mower worker", description="Manage the single-process Code Mower audit worker daemon.")).add_subparsers(dest="command", required=True)
     sub.add_parser("run", add_help=False, help="Run the worker daemon in the foreground.")
     ep, lc = (("--env-file", {"type": Path, "default": None}), ("--plist-path", {"type": Path, "default": None}), ("--no-launchctl", {"action": "store_true"}), ("--json", {"action": "store_true"})), (("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--concurrency", {"type": int, "default": worker.DEFAULT_CONCURRENCY}))
-    for name, hlp, specs in (("init", "Initialize 0600 worker.env, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--import-env", {"type": Path, "default": None}), ("--rotate-token", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("smoke", "Run isolated provider smoke probes for worker lanes.", (("--lanes", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--host", {"default": None}), ("--timeout", {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), ("--json", {"action": "store_true"}))), ("self-update", "Upgrade code-mower and restart the worker LaunchAgent.", (("--version", {"default": None}), ("--host", {"default": None}), *ep, ("--apply", {"action": "store_true"})))):
+    for name, hlp, specs in (("init", "Initialize 0600 worker.env, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--import-env", {"type": Path, "default": None}), ("--rotate-token", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("pair", "Pair a worker host with a Cloud Gate control plane, verify /worker/status, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--railway-service", {"default": None}), ("--railway-env", {"default": None}), ("--sync-railway", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("smoke", "Run isolated provider smoke probes for worker lanes.", (("--lanes", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--host", {"default": None}), ("--timeout", {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), ("--json", {"action": "store_true"}))), ("self-update", "Upgrade code-mower and restart the worker LaunchAgent.", (("--version", {"default": None}), ("--host", {"default": None}), *ep, ("--apply", {"action": "store_true"})))):
         p = sub.add_parser(name, help=hlp)
         for fl, kw in specs: p.add_argument(fl, **kw)  # noqa: E701
+        if name == "pair":
+            tok_grp = p.add_mutually_exclusive_group()
+            tok_grp.add_argument("--token-stdin", action="store_true")
+            tok_grp.add_argument("--token-file", type=Path, default=None)
+            tok_grp.add_argument("--rotate-token", action="store_true")
     svc_sub = sub.add_parser("service", help="Install, inspect, restart, or remove the worker LaunchAgent.").add_subparsers(dest="service_cmd", required=True)
     for name, specs in (("install", (("--control-plane-url", {"default": None}), *lc, *ep, ("--python", {"dest": "python_exe", "type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("status", (("--host", {"default": None}), *ep)), ("restart", (("--plist-path", {"type": Path, "default": None}), ("--host", {"default": None}), ("--no-launchctl", {"action": "store_true"}), ("--json", {"action": "store_true"}))), ("remove", (("--remove-env", {"action": "store_true"}), ("--host", {"default": None}), *ep))):
         p = svc_sub.add_parser(name)
         for fl, kw in specs: p.add_argument(fl, **kw)  # noqa: E701
     args = parser.parse_args(raw)
     action = f"service.{args.service_cmd}" if args.command == "service" else args.command
-    dispatch: dict[str, Callable[..., dict[str, Any]]] = {"init": run_worker_init, "smoke": run_worker_smoke, "self-update": run_worker_self_update, "service.install": run_worker_service_install, "service.status": run_worker_service_status, "service.restart": run_worker_service_restart, "service.remove": run_worker_service_remove}
+    dispatch: dict[str, Callable[..., dict[str, Any]]] = {"init": run_worker_init, "pair": run_worker_pair, "smoke": run_worker_smoke, "self-update": run_worker_self_update, "service.install": run_worker_service_install, "service.status": run_worker_service_status, "service.restart": run_worker_service_restart, "service.remove": run_worker_service_remove}
     try: rep = dispatch[action](**{k: v for k, v in vars(args).items() if k not in {"command", "service_cmd", "json"}})  # noqa: E701
     except WorkerServiceError as exc: return _emit({"schema_version": SCHEMA_VERSION, "action": action, "ok": False, "error": str(exc)}, as_json=bool(getattr(args, "json", False)))  # noqa: E701
     return _emit(rep, as_json=bool(getattr(args, "json", False)))
