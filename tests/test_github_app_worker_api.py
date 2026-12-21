@@ -187,7 +187,11 @@ class WorkerApiIntegrationTests(unittest.TestCase):
                 provider.invalidate_repo_installation(REPO)
             if mode[0] == "ctrl": return RawHttpResponse(201, {}, json.dumps({"token": "ghs_ctrl_tok", "expires_at": "2099-01-01T00:00:00Z", "permissions": {"metadata": "read", "pull_requests": "write", "issues": "write", "statuses": "write", "checks": "write"}}).encode())  # noqa: E701
             return RawHttpResponse(201, {}, json.dumps({"token": f"ghs_clone_{len(calls)}", "expires_at": "2099-01-01T00:00:00Z", "repository_selection": "selected", "repositories": [{"full_name": REPO if "/456/" in url else "other/lib"}], "permissions": {"contents": "read", "pull_requests": "read", "metadata": "read"}}).encode())
-        provider = InstallationTokenProvider(cfg, transport=_auth_transport, signer=lambda _d: b"sig", clock=lambda: now[0])
+        signer_calls = [0]
+        def _counting_signer(_d: bytes) -> bytes:
+            signer_calls[0] += 1
+            return b"sig"
+        provider = InstallationTokenProvider(cfg, transport=_auth_transport, signer=_counting_signer, clock=lambda: now[0])
         t1, t2, t_other = provider.mint_worker_clone_token(REPO), provider.mint_worker_clone_token(REPO), provider.mint_worker_clone_token("other/lib")
         self.assertEqual((t1.token, t2.token, t_other.token, t1.installation_id, t_other.installation_id, provider.token_refresh_count, provider.health_snapshot()["installations"]["456"]["has_cached_token"]), ("ghs_clone_1", "ghs_clone_2", "ghs_clone_3", 456, 789, 0, False))
         self.assertEqual((calls[0][2], calls[0][3]), ({"permissions": {"contents": "read", "pull_requests": "read"}, "repositories": ["widget"]}, DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS))
@@ -200,12 +204,12 @@ class WorkerApiIntegrationTests(unittest.TestCase):
         mode[0] = "invalidate_midflight"
         with self.assertRaises(GitHubAppAuthError): provider.mint_worker_clone_token(REPO)  # noqa: E701
         provider.register_repo_installation(REPO, 456)
-        # Rate limit cooldown is enforced on subsequent worker mints without halting control-plane get_token.
+        # Rate limit cooldown is enforced on subsequent worker mints before JWT signing (0 signer calls) without halting control-plane get_token.
         mode[0] = "429"
         with self.assertRaises(GitHubAppRateLimitError): provider.mint_worker_clone_token(REPO)  # noqa: E701
-        calls_before_cooldown = len(calls)
+        calls_before_cooldown, signers_before_cooldown = len(calls), signer_calls[0]
         with self.assertRaises(GitHubAppRateLimitError): provider.mint_worker_clone_token(REPO)  # noqa: E701
-        self.assertEqual(len(calls), calls_before_cooldown)
+        self.assertEqual((len(calls), signer_calls[0]), (calls_before_cooldown, signers_before_cooldown))
         mode[0] = "ctrl"
         self.assertEqual(provider.get_token(repo=REPO).token, "ghs_ctrl_tok")
         now[0] += 35.0
@@ -229,6 +233,14 @@ class WorkerApiIntegrationTests(unittest.TestCase):
         over_prov = InstallationTokenProvider(disc_cfg, transport=_slow_disc_transport, signer=lambda _d: b"sig", clock=lambda: disc_clock[0])
         with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"): over_prov.mint_worker_clone_token(REPO)  # noqa: E701
         self.assertFalse(over_prov.is_halted)
+        # Expired deadline right after response parsing must fail closed without returning a token.
+        late_ticks = [0]
+        def _late_clock() -> float:
+            late_ticks[0] += 1
+            return 3006.0 if late_ticks[0] >= 15 else 3000.0
+        late_prov = InstallationTokenProvider(cfg, transport=lambda *_a: RawHttpResponse(201, {}, json.dumps({"token": "ghs_too_late", "expires_at": "2099-01-01T00:00:00Z", "repository_selection": "selected", "repositories": [{"full_name": REPO}], "permissions": {"contents": "read", "pull_requests": "read"}}).encode()), signer=lambda _d: b"sig", clock=_late_clock)
+        with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"): late_prov.mint_worker_clone_token(REPO)  # noqa: E701
+        self.assertEqual(late_ticks[0], 15)
         # Lock contention exceeding timeout_seconds must fail fast within the deadline rather than blocking.
         lock_prov = InstallationTokenProvider(cfg, transport=_auth_transport, signer=lambda _d: b"sig")
         acquired, release = threading.Event(), threading.Event()

@@ -338,7 +338,10 @@ def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes, *, timeout_secon
     except subprocess.TimeoutExpired as exc:
         if proc is not None:
             proc.kill()
-            proc.communicate()
+            try:
+                proc.communicate(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
         raise GitHubAppAuthError("openssl RS256 signing timed out") from exc
     finally:
         if write_fd >= 0:
@@ -346,7 +349,7 @@ def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes, *, timeout_secon
         if read_fd >= 0:
             os.close(read_fd)
         if writer_thread is not None:
-            writer_thread.join(timeout=5)
+            writer_thread.join(timeout=min(5.0, max(0.05, float(timeout_seconds))))
 
     if proc is None or proc.returncode != 0 or not stdout:
         raise GitHubAppAuthError("openssl RS256 signing failed for GitHub App private key")
@@ -1168,15 +1171,26 @@ class InstallationTokenProvider:
         finally:
             self._lock.release()
 
+    def _check_clone_slot_ready_locked(self, inst_id: int, slug: str, *, require_mapped: bool) -> None:
+        slot = self._check_active_for_token_locked(inst_id, slug, require_mapped=require_mapped)
+        now_mono = self._monotonic()
+        active_until = max((t for t in (slot.rate_limit_until, slot.clone_rate_limit_until) if t is not None), default=None)
+        if active_until is not None:
+            if (remaining := active_until - now_mono) > 0:
+                raise GitHubAppRateLimitError(f"worker clone token exchange deferred by active rate-limit cooldown ({remaining:.1f}s remaining)", http_status=429, retry_after_seconds=remaining, installation_id=inst_id)
+            if slot.rate_limit_until is not None and slot.rate_limit_until <= now_mono: slot.rate_limit_until = None  # noqa: E701
+            if slot.clone_rate_limit_until is not None and slot.clone_rate_limit_until <= now_mono: slot.clone_rate_limit_until = None  # noqa: E701
+
     def mint_worker_clone_token(self, repo: str, *, timeout_seconds: float | None = None) -> InstallationToken:
         """Mint an uncached, single-repo read-only token for one leased worker job.
 
         Requires explicit ``allow_worker_clone_tokens=True`` on ``active_pr_ops``,
         strictly requests ``contents: read`` and ``pull_requests: read`` scoped to
         the single leased repository, enforces one shared bounded deadline (default
-        5s) across lock waits, JWT signing, discovery, and token exchange so
-        ``POST /worker/claim`` never strands leases, never caches the token, and
-        never halts control-plane ops.
+        5s) before and after every step (``_lock_before``, ``mint_app_jwt`` with
+        ``timeout_seconds``, discovery/exchange transports with ``timeout_seconds``,
+        and pre-return validation) so ``POST /worker/claim`` never strands leases,
+        never caches the token, and never halts control-plane ops.
         """
 
         if not self._config.allow_worker_clone_tokens:
@@ -1191,8 +1205,10 @@ class InstallationTokenProvider:
             if self._global_owner_action is not None: raise MutationsHaltedError(self._global_owner_action)  # noqa: E701
             if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
             inst_id = self._repo_installations.get(slug) or self._default_iid()
-            had_map = inst_id is not None and self._repo_installations.get(slug) == inst_id
-            if inst_id is None:
+            had_map = inst_id is not None and ((self._repo_installations.get(slug) == inst_id) or (inst_id != self._default_iid()))
+            if inst_id is not None:
+                self._check_clone_slot_ready_locked(inst_id, slug, require_mapped=had_map)
+            else:
                 if self._discovery_rate_limit_until is not None and (rem := self._discovery_rate_limit_until - self._monotonic()) > 0:
                     raise GitHubAppRateLimitError(f"installation lookup deferred ({rem:.1f}s remaining)", http_status=429, retry_after_seconds=rem)
                 self._discovery_rate_limit_until = None
@@ -1212,6 +1228,7 @@ class InstallationTokenProvider:
                     try: self._discovery_rate_limit_until = max(self._discovery_rate_limit_until or 0.0, self._monotonic() + ra)  # noqa: E701
                     finally: self._lock.release()  # noqa: E701
                 raise GitHubAppRateLimitError(f"installation lookup rate-limited ({disc_resp.status})", http_status=disc_resp.status, retry_after_seconds=ra)
+            self._remaining_budget(deadline)
             if disc_resp.status != 200: raise GitHubAppAuthError(f"installation lookup for {slug} failed with HTTP {disc_resp.status}")  # noqa: E701
             try: disc_pl = json.loads(disc_resp.body.decode("utf-8"))  # noqa: E701
             except (UnicodeDecodeError, json.JSONDecodeError) as exc: raise GitHubAppAuthError("installation lookup response was not valid JSON") from exc  # noqa: E701
@@ -1228,14 +1245,7 @@ class InstallationTokenProvider:
                 if s.cached_scope is not None and slug.split("/", 1)[1] not in s.cached_scope: s.cached = s.cached_scope = None  # noqa: E701
             assert inst_id is not None
             had_map = had_map or (self._repo_installations.get(slug) == inst_id) or (inst_id != self._default_iid())
-            slot = self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)
-            now_mono = self._monotonic()
-            active_until = max((t for t in (slot.rate_limit_until, slot.clone_rate_limit_until) if t is not None), default=None)
-            if active_until is not None:
-                if (remaining := active_until - now_mono) > 0:
-                    raise GitHubAppRateLimitError(f"worker clone token exchange deferred by active rate-limit cooldown ({remaining:.1f}s remaining)", http_status=429, retry_after_seconds=remaining, installation_id=inst_id)
-                if slot.rate_limit_until is not None and slot.rate_limit_until <= now_mono: slot.rate_limit_until = None  # noqa: E701
-                if slot.clone_rate_limit_until is not None and slot.clone_rate_limit_until <= now_mono: slot.clone_rate_limit_until = None  # noqa: E701
+            self._check_clone_slot_ready_locked(inst_id, slug, require_mapped=had_map)
         request_body = json.dumps({"permissions": dict(_WORKER_CLONE_REQUEST_PERMISSIONS), "repositories": [slug.split("/", 1)[1]]}, sort_keys=True, separators=(",", ":")).encode("utf-8")
         response = self._transport("POST", f"{self._config.api_base_url}/app/installations/{inst_id}/access_tokens", {**base_headers, "Content-Type": "application/json"}, request_body, self._remaining_budget(deadline))
         if _is_auth_rate_limit_response(response.status, response.headers, response.body):
@@ -1247,6 +1257,7 @@ class InstallationTokenProvider:
                     slot.clone_rate_limit_until = max(slot.clone_rate_limit_until or 0.0, self._monotonic() + retry_after)
                 finally: self._lock.release()  # noqa: E701
             raise GitHubAppRateLimitError(f"worker clone token exchange rate-limited with HTTP {response.status}", http_status=response.status, retry_after_seconds=retry_after, installation_id=inst_id)
+        self._remaining_budget(deadline)
         with self._lock_before(deadline):
             self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)
 
