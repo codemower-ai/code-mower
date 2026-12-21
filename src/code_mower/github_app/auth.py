@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -487,11 +488,50 @@ class _RejectRedirectsHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _open_no_redirect(request: urllib.request.Request, *, timeout: float) -> Any:
-    """Open an HTTP request without following redirects or forwarding auth headers."""
+class _DeadlineSock:
+    """Socket wrapper tightening SO_RCVTIMEO/SO_SNDTIMEO to an absolute monotonic deadline."""
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock, self._deadline, self._io_refs, self._closed = sock, deadline, 0, False
+    def _tighten(self) -> None:
+        if (rem := self._deadline - time.monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+        self._sock.settimeout(rem)
+    def recv(self, n: int, *a: Any) -> bytes: self._tighten(); return self._sock.recv(n, *a)  # noqa: E702, E704
+    def recv_into(self, buf: Any, *a: Any) -> int: self._tighten(); return self._sock.recv_into(buf, *a)  # noqa: E702, E704
+    def send(self, data: Any, *a: Any) -> int: self._tighten(); return self._sock.send(data, *a)  # noqa: E702, E704
+    def sendall(self, data: Any, *a: Any) -> None:
+        view = memoryview(data)
+        while view:
+            self._tighten()
+            if (n := self._sock.send(view, *a)) <= 0: raise OSError("socket send returned 0")  # noqa: E701
+            view = view[n:]
+    def makefile(self, *a: Any, **kw: Any) -> Any: return socket.socket.makefile(self, *a, **kw)  # type: ignore[arg-type]  # noqa: E704
+    def _decref_socketios(self) -> None:
+        if self._io_refs > 0: self._io_refs -= 1  # noqa: E701
+        if self._closed and self._io_refs <= 0: self._sock.close()  # noqa: E701
+    def close(self) -> None:
+        self._closed = True
+        if self._io_refs <= 0: self._sock.close()  # noqa: E701
+    def __getattr__(self, name: str) -> Any: return getattr(self._sock, name)  # noqa: E704
 
-    opener = urllib.request.build_opener(_RejectRedirectsHandler())
-    return opener.open(request, timeout=timeout)
+
+def _open_no_redirect(request: urllib.request.Request, *, timeout: float, deadline: float | None = None) -> Any:
+    """Open an HTTP request without following redirects, bounded by an absolute deadline."""
+    eff_deadline = (time.monotonic() + max(0.01, float(timeout))) if deadline is None else deadline
+    def _connect_with_deadline(conn: Any, base_connect: Callable[[], None]) -> None:
+        if (rem := eff_deadline - time.monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+        conn.timeout = rem
+        base_connect()
+        if eff_deadline - time.monotonic() <= 0: conn.close(); raise TimeoutError("deadline exceeded")  # noqa: E701, E702
+        conn.sock = _DeadlineSock(conn.sock, eff_deadline)
+    class _HTTPConn(http.client.HTTPConnection):
+        def connect(self) -> None: _connect_with_deadline(self, super().connect)  # noqa: E704
+    class _HTTPSConn(http.client.HTTPSConnection):
+        def connect(self) -> None: _connect_with_deadline(self, super().connect)  # noqa: E704
+    class _HTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request) -> Any: return self.do_open(_HTTPConn, req)  # noqa: E704
+    class _HTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> Any: return self.do_open(_HTTPSConn, req, context=self._context)  # noqa: E704
+    return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler(), _RejectRedirectsHandler()).open(request, timeout=max(0.01, eff_deadline - time.monotonic()))
 
 
 def _read_bounded_deadline(stream: Any, *, max_bytes: int, deadline: float, monotonic: Callable[[], float] = time.monotonic) -> bytes:
@@ -527,7 +567,7 @@ def default_http_transport(
     eff_timeout = max(0.01, float(timeout))
     deadline = time.monotonic() + eff_timeout
     try:
-        with _open_no_redirect(request, timeout=eff_timeout) as response:
+        with _open_no_redirect(request, timeout=eff_timeout, deadline=deadline) as response:
             raw = _read_bounded_deadline(response, max_bytes=MAX_AUTH_RESPONSE_BYTES + 1, deadline=deadline)
             if len(raw) > MAX_AUTH_RESPONSE_BYTES:
                 raise GitHubAppAuthError("GitHub auth response exceeded byte limit")
@@ -1175,48 +1215,25 @@ class InstallationTokenProvider:
             return token
 
     def _remaining_budget(self, deadline: float) -> float:
-        if (rem := deadline - self._monotonic()) <= 0:
-            raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")
+        if (rem := deadline - self._monotonic()) <= 0: raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")  # noqa: E701
         return rem
-
     @contextmanager
     def _lock_before(self, deadline: float) -> Iterator[None]:
-        if not self._lock.acquire(timeout=self._remaining_budget(deadline)):
-            raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")
-        try:
-            self._remaining_budget(deadline)
-            yield
-        finally:
-            self._lock.release()
-
+        if not self._lock.acquire(timeout=self._remaining_budget(deadline)): raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")  # noqa: E701
+        try: self._remaining_budget(deadline); yield  # noqa: E701, E702
+        finally: self._lock.release()  # noqa: E701
     def _check_clone_slot_ready_locked(self, inst_id: int, slug: str, *, require_mapped: bool) -> None:
-        slot = self._check_active_for_token_locked(inst_id, slug, require_mapped=require_mapped)
-        now_mono = self._monotonic()
+        slot, now_mono = self._check_active_for_token_locked(inst_id, slug, require_mapped=require_mapped), self._monotonic()
         active_until = max((t for t in (slot.rate_limit_until, slot.clone_rate_limit_until) if t is not None), default=None)
         if active_until is not None:
-            if (remaining := active_until - now_mono) > 0:
-                raise GitHubAppRateLimitError(f"worker clone token exchange deferred by active rate-limit cooldown ({remaining:.1f}s remaining)", http_status=429, retry_after_seconds=remaining, installation_id=inst_id)
+            if (rem := active_until - now_mono) > 0: raise GitHubAppRateLimitError(f"worker clone token exchange deferred by active rate-limit cooldown ({rem:.1f}s remaining)", http_status=429, retry_after_seconds=rem, installation_id=inst_id)  # noqa: E701
             if slot.rate_limit_until is not None and slot.rate_limit_until <= now_mono: slot.rate_limit_until = None  # noqa: E701
             if slot.clone_rate_limit_until is not None and slot.clone_rate_limit_until <= now_mono: slot.clone_rate_limit_until = None  # noqa: E701
-
     def mint_worker_clone_token(self, repo: str, *, timeout_seconds: float | None = None) -> InstallationToken:
-        """Mint an uncached, single-repo read-only token for one leased worker job.
-
-        Requires explicit ``allow_worker_clone_tokens=True`` on ``active_pr_ops``,
-        strictly requests ``contents: read`` and ``pull_requests: read`` scoped to
-        the single leased repository, never caches the token, and never halts
-        control-plane ops. Enforces a cooperative shared deadline (default 5s) by
-        passing remaining budget to ``_lock_before``, ``mint_app_jwt`` (openssl
-        subprocess timeout), and HTTP transports, and rejecting over-budget
-        completion after each step (without preempting custom blocking signers or
-        transports).
-        """
-
-        if not self._config.allow_worker_clone_tokens:
-            raise GitHubAppAuthError("worker clone tokens are not enabled")
+        """Mint an uncached, single-repo read-only token (``contents:read``, ``pull_requests:read``) under a shared deadline without halting control-plane ops."""
+        if not self._config.allow_worker_clone_tokens: raise GitHubAppAuthError("worker clone tokens are not enabled")  # noqa: E701
         slug = self._config.repository_allowlist.assert_allowed(repo)
-        if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(float(timeout_seconds))):
-            raise GitHubAppAuthError("worker clone token timeout must be a finite positive number")
+        if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(float(timeout_seconds))): raise GitHubAppAuthError("worker clone token timeout must be a finite positive number")  # noqa: E701
         budget = min(self._timeout_seconds, DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds))
         if budget <= 0: raise GitHubAppAuthError("worker clone token timeout must be positive")  # noqa: E701
         deadline = self._monotonic() + budget
@@ -1225,21 +1242,17 @@ class InstallationTokenProvider:
             if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
             inst_id = self._repo_installations.get(slug) or self._default_iid()
             had_map = inst_id is not None and ((self._repo_installations.get(slug) == inst_id) or (inst_id != self._default_iid()))
-            if inst_id is not None:
-                self._check_clone_slot_ready_locked(inst_id, slug, require_mapped=had_map)
+            if inst_id is not None: self._check_clone_slot_ready_locked(inst_id, slug, require_mapped=had_map)  # noqa: E701
             else:
-                if self._discovery_rate_limit_until is not None and (rem := self._discovery_rate_limit_until - self._monotonic()) > 0:
-                    raise GitHubAppRateLimitError(f"installation lookup deferred ({rem:.1f}s remaining)", http_status=429, retry_after_seconds=rem)
+                if self._discovery_rate_limit_until is not None and (rem := self._discovery_rate_limit_until - self._monotonic()) > 0: raise GitHubAppRateLimitError(f"installation lookup deferred ({rem:.1f}s remaining)", http_status=429, retry_after_seconds=rem)  # noqa: E701
                 self._discovery_rate_limit_until = None
-        now_ts = self._clock()
-        app_jwt = mint_app_jwt(self._config.app_id, self._config.private_key_pem, now=now_ts, ttl_seconds=self._config.jwt_ttl_seconds, signer=self._signer, backend=self._config.signing_backend, timeout_seconds=self._remaining_budget(deadline))
+        app_jwt = mint_app_jwt(self._config.app_id, self._config.private_key_pem, now=self._clock(), ttl_seconds=self._config.jwt_ttl_seconds, signer=self._signer, backend=self._config.signing_backend, timeout_seconds=self._remaining_budget(deadline))
         self._remaining_budget(deadline)
         base_headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {app_jwt}", "User-Agent": "code-mower-github-app/1.7", "X-GitHub-Api-Version": GITHUB_API_VERSION}
         discovered_iid: int | None = None
         if inst_id is None:
             owner, name = slug.split("/", 1)
-            disc_ep = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation"
-            disc_resp = self._transport("GET", f"{self._config.api_base_url}{disc_ep}", base_headers, None, self._remaining_budget(deadline))
+            disc_resp = self._transport("GET", f"{self._config.api_base_url}/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation", base_headers, None, self._remaining_budget(deadline))
             if _is_auth_rate_limit_response(disc_resp.status, disc_resp.headers, disc_resp.body):
                 ra = _parse_auth_retry_after_seconds(disc_resp.headers, now=self._clock()) or DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS
                 if (rem := deadline - self._monotonic()) > 0 and self._lock.acquire(timeout=rem):
@@ -1252,9 +1265,7 @@ class InstallationTokenProvider:
             except (UnicodeDecodeError, json.JSONDecodeError) as exc: raise GitHubAppAuthError("installation lookup response was not valid JSON") from exc  # noqa: E701
             if not isinstance(disc_pl, dict) or type(iid := disc_pl.get("id")) is not int or iid <= 0: raise GitHubAppAuthError("installation lookup response missing positive integer id")  # noqa: E701
             if (pinned := self._pinned_iids()) is not None and iid not in pinned: raise GitHubAppAuthError(f"discovered installation_id {iid} for {slug} is not in configured installations")  # noqa: E701
-            self._remaining_budget(deadline)
-            discovered_iid = iid
-
+            self._remaining_budget(deadline); discovered_iid = iid  # noqa: E702
         with self._lock_before(deadline):
             if discovered_iid is not None:
                 if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
@@ -1276,38 +1287,22 @@ class InstallationTokenProvider:
                 finally: self._lock.release()  # noqa: E701
             raise GitHubAppRateLimitError(f"worker clone token exchange rate-limited with HTTP {response.status}", http_status=response.status, retry_after_seconds=retry_after, installation_id=inst_id)
         self._remaining_budget(deadline)
-        with self._lock_before(deadline):
-            self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)
-
+        with self._lock_before(deadline): self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)  # noqa: E701
         if response.status not in {200, 201}: raise GitHubAppAuthError(f"worker clone token exchange failed with HTTP {response.status}")  # noqa: E701
         try: payload = json.loads(response.body.decode("utf-8"))  # noqa: E701
         except (UnicodeDecodeError, json.JSONDecodeError) as exc: raise GitHubAppAuthError("worker clone token response was not valid JSON") from exc  # noqa: E701
         if not isinstance(payload, dict): raise GitHubAppAuthError("worker clone token response must be a JSON object")  # noqa: E701
-
         raw_token = payload.get("token")
         token_value = raw_token.strip() if isinstance(raw_token, str) else ""
         if not token_value or any(ord(c) <= 32 or ord(c) >= 127 for c in token_value): raise GitHubAppAuthError("worker clone token response missing valid token value")  # noqa: E701
         expires_at = _parse_github_timestamp(str(payload.get("expires_at") or ""))
         if expires_at <= datetime.fromtimestamp(self._clock(), tz=timezone.utc): raise GitHubAppAuthError("received already-expired worker clone token")  # noqa: E701
-
         raw_perms = payload.get("permissions")
-        if not isinstance(raw_perms, Mapping) or not raw_perms: raise GitHubAppAuthError("worker clone token response missing permissions")  # noqa: E701
-        granted: dict[str, str] = {}
-        for k, v in raw_perms.items():
-            if not isinstance(k, str) or not isinstance(v, str): raise GitHubAppAuthError("worker clone token permissions must be strings")  # noqa: E701
-            granted[k.strip().lower()] = v.strip().lower()
-        if not set(granted).issubset(_WORKER_CLONE_ALLOWED_PERMISSIONS) or not _WORKER_CLONE_REQUIRED_PERMISSIONS.issubset(granted) or not all(v == "read" for v in granted.values()):
-            raise GitHubAppAuthError("worker clone token granted unexpected or non-read-only permissions")
-
-        raw_sel = payload.get("repository_selection")
-        if not isinstance(raw_sel, str) or raw_sel.strip().lower() != "selected":
-            raise GitHubAppAuthError("worker clone token must explicitly declare selected repository scope")
-        raw_repos = payload.get("repositories")
-        if not isinstance(raw_repos, list) or len(raw_repos) != 1:
-            raise GitHubAppAuthError("worker clone token response missing verified single-repository scope")
-        repo_item = raw_repos[0]
-        if not isinstance(repo_item, Mapping) or not isinstance(repo_item.get("full_name"), str) or repo_item["full_name"].strip().lower() != slug:
-            raise GitHubAppAuthError("worker clone token repository scope mismatch")
-
+        if not isinstance(raw_perms, Mapping) or not raw_perms or any(not isinstance(k, str) or not isinstance(v, str) for k, v in raw_perms.items()): raise GitHubAppAuthError("worker clone token permissions are missing or invalid")  # noqa: E701
+        granted = {k.strip().lower(): v.strip().lower() for k, v in raw_perms.items()}
+        if not set(granted).issubset(_WORKER_CLONE_ALLOWED_PERMISSIONS) or not _WORKER_CLONE_REQUIRED_PERMISSIONS.issubset(granted) or not all(v == "read" for v in granted.values()): raise GitHubAppAuthError("worker clone token granted unexpected or non-read-only permissions")  # noqa: E701
+        raw_sel, raw_repos = payload.get("repository_selection"), payload.get("repositories")
+        if not isinstance(raw_sel, str) or raw_sel.strip().lower() != "selected" or not isinstance(raw_repos, list) or len(raw_repos) != 1 or not isinstance(raw_repos[0], Mapping) or not isinstance(raw_repos[0].get("full_name"), str) or raw_repos[0]["full_name"].strip().lower() != slug:
+            raise GitHubAppAuthError("worker clone token missing verified single-repository scope")
         self._remaining_budget(deadline)
         return InstallationToken(token=token_value, expires_at=expires_at, permissions=MappingProxyType(granted), repository_selection="selected", repositories=(slug,), installation_id=inst_id)
