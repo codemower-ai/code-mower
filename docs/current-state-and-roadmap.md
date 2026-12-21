@@ -27,19 +27,20 @@ This source defines Code Mower `v2.2.0`, with package spec
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
-The published baseline for this upgrade is
+The current published baseline is
+[v2.2.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.2.0)
+(`4820e59f`, [PR #1418](https://github.com/codemower-ai/code-mower/pull/1418),
+closed [Epic #1386](https://github.com/codemower-ai/code-mower/issues/1386);
+see [release notes](v220-release-notes.md),
+[qualification contract](v220-qualification.md), and
+[publication runbook](v220-release-runbook.md)), building on
 [v2.1.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.1.0)
 (`e7a92096`, [PR #1402](https://github.com/codemower-ai/code-mower/pull/1402),
-closed [Epic #1384](https://github.com/codemower-ai/code-mower/issues/1384)),
-building on
-[v2.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0)
+closed [Epic #1384](https://github.com/codemower-ai/code-mower/issues/1384))
+and [v2.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0)
 (`aaafa183`, [PR #1380](https://github.com/codemower-ai/code-mower/pull/1380),
 [PR #1382](https://github.com/codemower-ai/code-mower/pull/1382), closed
 [Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)).
-[Epic #1386](https://github.com/codemower-ai/code-mower/issues/1386) tracks the
-`v2.2.0` [release notes](v220-release-notes.md),
-[qualification contract](v220-qualification.md) and
-[publication runbook](v220-release-runbook.md).
 
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
@@ -96,12 +97,13 @@ Coworker does not make it a participant. The detailed source of truth is the
 
 Follow [Install And Bootstrap](install.md), then choose a setup path.
 
-**Cloud-first (v2.0.0).** Follow the [zero-workflow guide](v2-zero-workflow-onboarding.md)
+**Cloud-first (v2).** Follow the [zero-workflow guide](v2-zero-workflow-onboarding.md)
 to install the Hosted GitHub App and connect independent reviewers.
 
-1. Preview `code-mower init --v2 --preset team`. After review, rerun with
-   `--apply`, validate `.code-mower/policy.yml` with `code-mower policy validate`,
-   and commit the policy.
+1. Preview `code-mower init --preset team` (v2 zero-workflow is the default on
+   clean repositories; pass `--thin` to also emit a thin caller). After review,
+   rerun with `--apply`, validate `.code-mower/policy.yml` with
+   `code-mower policy validate`, and commit the policy.
 2. Follow the guide's two-stage `code-mower doctor --fix-branch-protection`
    procedure. Require CI first, then run `code-mower smoke` for a local rehearsal.
 3. Verify `code-mower/gate` on a live PR before making it a required check.
@@ -149,8 +151,8 @@ future hosted-service work.
 - `session start` prepares state and instructions; it is not a universal
   multi-provider process launcher.
 - Devin has stronger builder support than reviewer or orchestrator support.
-- Private Coworker delivery is limited to explicitly approved Claude, Codex, and
-  Devin roles.
+- Private Coworker delivery is limited to explicitly approved Claude, Codex,
+  Devin, and Antigravity roles.
 - Graphify's bounded provider foundation shipped in v1.4.0; its complete
   qualified integration, scorecard and query behavior shipped in v1.4.1. It
   remains optional and has no default dependency.
@@ -192,14 +194,15 @@ direction, and phased execution plan, see
 
 ### Active Epics
 
-1. **`v2.2.0` release qualification ([#1386](https://github.com/codemower-ai/code-mower/issues/1386)).**
-   Verify all 12 merges through #1419, qualify the retained artifacts from the
-   reviewed merge SHA, record soak and adoption evidence, and obtain the owner
-   decision before tagging and publishing.
+1. **`v2.3.0` roadmap ([#1420](https://github.com/codemower-ai/code-mower/issues/1420)).**
+   Tracks the next milestone after `v2.2.0`.
 2. **Deferred platform tracks.** Supervised Operator execution and additional
    ACP provider pilots remain deferred pending qualification.
 
-Closed [Epic #1384](https://github.com/codemower-ai/code-mower/issues/1384)
+Closed [Epic #1386](https://github.com/codemower-ai/code-mower/issues/1386)
+records the completed `v2.2.0` release (`4820e59f`,
+[PR #1418](https://github.com/codemower-ai/code-mower/pull/1418)) and its
+publication and rollout evidence. Closed [Epic #1384](https://github.com/codemower-ai/code-mower/issues/1384)
 records the completed `v2.1.0` release (`e7a92096`) and its publication and
 rollout evidence. Closed [Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)
 records the completed `v2.0.0` release (`aaafa183`), canonical PyPI and GitHub

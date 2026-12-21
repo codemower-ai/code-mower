@@ -14,7 +14,8 @@ The default `code-mower next-steps` and `code-mower --help` focus on this path.
 | Command | Purpose | Writes? | Network? |
 | --- | --- | --- | --- |
 | `code-mower --version` | Confirm install. | no | no |
-| `code-mower init --easy` | Preview generated setup. | no | no |
+| `code-mower init --preset team` | Preview v2 zero-workflow `.code-mower/policy.yml` (default on clean checkouts; add `--thin` for a thin workflow caller, or `--apply` to write). | no | no |
+| `code-mower init --legacy-v1 --easy` | Preview legacy v1 multi-workflow setup (deprecated in `v2.2.0`). | no | no |
 | `code-mower init --interactive` | Choose participants with a checkbox menu and preview their setup. | no | no |
 | `code-mower init --with claude,codex,devin` | Preview an explicit participant selection without a terminal menu. | no | no |
 | `code-mower session start --repo OWNER/REPO --host codex` | Save an operating brief for the current agent and saved participants. | local session file | no |
@@ -60,6 +61,10 @@ Select any additional builder or reviewer explicitly.
 | `code-mower doctor --promoted-pilot --repo OWNER/REPO --json` | Check the stricter posture needed before green audits may drive auto-merge. | no | optional GitHub/provider probes |
 | `code-mower migration setup-drift --repo-path .` | Classify existing generated setup files before an upgrade PR without printing source or diffs. | no | no |
 | `code-mower migration package-install-rehearsal ...` | Prove install, toy repo, starter report, and cloud dry-run path. | yes, scratch workspace | no uploads |
+| `code-mower policy sync-cloud --cloud-gate-url https://gate.example.com` | Preview (or `--apply` to push) a signed `.code-mower/policy.yml` projection to the Hosted Cloud Gate `GateStateStore`. | no (dry-run); Cloud Gate DB with `--apply` | Cloud Gate HTTPS on `--apply` |
+| `code-mower worker init --control-plane-url https://gate.example.com` | Preview (or `--apply` to initialize) 0600 `worker.env`, LaunchAgent service, and provider smoke probes (`worker run`, `worker smoke`, `worker self-update`, `worker service install\|status\|restart\|remove`). | local files & LaunchAgent with `--apply` | Cloud Gate HTTPS / provider CLIs |
+| `code-mower stats --repo OWNER/REPO` | Report privacy-safe repository ROI telemetry (merge latency, Round-1 pass rate, confirmed P0/P1 per kLOC, revert/hotfix rate; supports `--since`, `--last`, `--json`, `--markdown`). | no | GitHub API via `gh` |
+| `code-mower calibration bench --list` | Inspect the offline 51-case seeded calibration suite; pass `--live`, `--save-baseline`, `--gate`, or `--check-version-bump` to run and gate reviewer models/harnesses. | optional baseline file with `--save-baseline` | only with `--live` |
 | `code-mower calibration auto-discover --repo OWNER/REPO --last-n 20 --output .code-mower/draft-calibration-corpus.json` | Bootstrap a draft corpus from recent merged PRs and review signals. | yes, local output file | GitHub |
 | `code-mower calibration value-report ...` | Generate a local reviewer value report. | yes, local output file | no |
 | `code-mower cloud export --event work_order=...` | Build an inspectable metadata bundle, including issue/work-order provenance when supplied. | yes, local output dir | no |
