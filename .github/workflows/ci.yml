@@ -114,6 +114,59 @@ jobs:
         if: needs.classify.outputs.docs_only != 'true'
         run: python -m compileall src scripts
 
+      - name: Offline calibration bench verification
+        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          code-mower calibration bench --list --json > "$RUNNER_TEMP/calibration-suite-catalog.json"
+          python - "$RUNNER_TEMP/calibration-suite-catalog.json" "$RUNNER_TEMP/calibration-bench-smoke.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from code_mower import __version__, calibration_suite as cs
+
+          catalog = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert catalog["schema"] == cs.SUITE_CATALOG_SCHEMA, catalog["schema"]
+          assert catalog["read_only"] is True and catalog["egress"] == "none"
+          assert catalog["cases_total"] == 51 and len(catalog["cases"]) == 51
+          assert all(c.get("has_seeded_diff") is True for c in catalog["cases"])
+
+          runs = [
+              {
+                  "vendor_id": "claude",
+                  "case_id": case.case_id,
+                  "verdict": "BLOCKED" if case.defects else "PASS",
+                  "findings": [
+                      {
+                          "file": d.file_path,
+                          "line": d.line_start,
+                          "severity": d.expected_severity,
+                          "title": d.spoiler_free_summary,
+                      }
+                      for d in case.defects
+                  ],
+                  "model": "ci-smoke-model",
+                  "harness_version": f"{__version__}+cli:0.0.0",
+              }
+              for case in cs.default_seeded_suite_cases()
+          ]
+          Path(sys.argv[2]).write_text(json.dumps({"repo": "ci/smoke", "runs": runs}), encoding="utf-8")
+          PY
+          code-mower calibration bench --results-file "$RUNNER_TEMP/calibration-bench-smoke.json" --gate --json > "$RUNNER_TEMP/calibration-bench-scorecard.json"
+          python - "$RUNNER_TEMP/calibration-bench-scorecard.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from code_mower import calibration_suite as cs
+
+          scorecard = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert scorecard["schema"] == cs.SCORECARD_SCHEMA, scorecard["schema"]
+          assert scorecard["cases_total"] == 51
+          assert scorecard["parity"]["all_passed"] is True
+          assert scorecard["gate_passed"] is True
+          assert scorecard["gate_failure_reasons"] == []
+          PY
+
       - name: Guard package workflow templates
         run: python scripts/guard_package_workflows.py
 
@@ -307,9 +360,27 @@ jobs:
       - name: Install package and browser test tool
         if: needs.classify.outputs.docs_only != 'true'
         run: |
+          set -euo pipefail
           python -m pip install -e .
           npm install --prefix "$RUNNER_TEMP/board-browser" --no-audit --no-fund playwright@1.63.0
-          node "$RUNNER_TEMP/board-browser/node_modules/playwright/cli.js" install --with-deps chromium
+          playwright_cli="$RUNNER_TEMP/board-browser/node_modules/playwright/cli.js"
+          installed=0
+          for attempt in 1 2 3; do
+            if node "$playwright_cli" install --with-deps chromium; then
+              installed=1
+              break
+            fi
+            echo "Playwright Chromium install attempt ${attempt}/3 failed" >&2
+            if [ "$attempt" -lt 3 ]; then
+              sleep $((attempt * 5))
+              sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true
+              sudo apt-get update --fix-missing || true
+            fi
+          done
+          if [ "$installed" -ne 1 ]; then
+            echo "::error::Playwright Chromium install failed after 3 attempts" >&2
+            exit 1
+          fi
       - name: Local contract scorecard
         if: needs.classify.outputs.docs_only != 'true'
         run: >-

@@ -340,6 +340,11 @@ print(init._render_workflow_template(source.read_text(), {}), end='')
         shadow_audit_workflows = {
             '.github/workflows/antigravity-shadow-audit.yml',
         }
+        # Scheduled + manual calibration bench workflow;
+        # test_calibration_bench_cli.py owns its contract.
+        calibration_bench_workflows = {
+            '.github/workflows/calibration-bench.yml',
+        }
         self.assertCountEqual(paths, set(baseline) | {
             '.github/workflows/local-audit-publication.yml',
             '.github/workflows/local-audit-request.yml',
@@ -347,12 +352,13 @@ print(init._render_workflow_template(source.read_text(), {}), end='')
             '.github/workflows/code-mower-gate-reusable.yml',
             '.github/workflows/code-mower-pr-ops-reusable.yml',
             '.github/workflows/antigravity-shadow-audit.yml',
+            '.github/workflows/calibration-bench.yml',
         }, 'Actual init/runner/workflow inventory differs from accepted baseline, #1022, #1027 and #1208')
         activated = {'src/code_mower/init.py', 'tools/lanes/run_mac_lane.sh',
             'src/code_mower/templates/lanes/run_mac_lane.sh',
             '.github/workflows/code-mower-gate.yml',
             '.github/workflows/code-mower-gate-reusable.yml',
-            '.github/workflows/code-mower-pr-ops-reusable.yml'} | publication_workflows | release_workflows | clear_stale_workflows | agent_pr_labeler_workflows | actions_pin_workflows | shadow_audit_workflows
+            '.github/workflows/code-mower-pr-ops-reusable.yml'} | publication_workflows | release_workflows | clear_stale_workflows | agent_pr_labeler_workflows | actions_pin_workflows | shadow_audit_workflows | calibration_bench_workflows
         for path in paths:
             if path not in activated:
                 content = (ROOT/path).read_bytes()
