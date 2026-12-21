@@ -126,8 +126,8 @@ class SelfUpdateTests(unittest.TestCase):
             (env_roots[3] / "bin").mkdir(parents=True)  # pip --user layout: no bin/code-mower
             cases = [
                 ("uv", str(env_roots[0] / "bin/python"), None, {}, ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower==1.9.0"], (str(uv_dir), str(uv_bin.resolve()))),
-                ("pipx", str(env_roots[1] / "bin/python"), None, {"PIPX_HOME": str(pipx_home)}, ["pipx", "install", "--force", "--python", f"/usr/bin/python{py_mm}", "code-mower==1.9.0"], None),
-                ("pipx", str(env_roots[2] / "bin/python"), "1.9.0", {"PIPX_HOME": str(pipx_home), "PIPX_GLOBAL_HOME": str(pipx_g)}, ["pipx", "install", "--global", "--force", "--python", f"/usr/bin/python{py_mm}", "code-mower==1.9.0"], None),
+                ("pipx", str(env_roots[1] / "bin/python"), None, {"PIPX_HOME": str(pipx_home)}, ["pipx", "install", "--force", "--python", f"/usr/bin/python{py_mm}", "--pip-args=--no-cache-dir", "code-mower==1.9.0"], None),
+                ("pipx", str(env_roots[2] / "bin/python"), "1.9.0", {"PIPX_HOME": str(pipx_home), "PIPX_GLOBAL_HOME": str(pipx_g)}, ["pipx", "install", "--global", "--force", "--python", f"/usr/bin/python{py_mm}", "--pip-args=--no-cache-dir", "code-mower==1.9.0"], None),
                 ("pip", str(env_roots[3] / "bin/python"), "1.9.0", {"PYTHONPATH": "/tmp/shadow"}, [str(env_roots[3] / "bin/python"), "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"], None),
             ]
             for method, exe, ver, env_map, expected_argv, expected_uv_env in cases:
@@ -137,6 +137,9 @@ class SelfUpdateTests(unittest.TestCase):
                 if method == "pip":
                     self.assertEqual(calls[1][0], [exe, "-P", "-m", "code_mower.cli", "--version"])
                     self.assertNotIn("PYTHONPATH", calls[1][2] or {})
+                    self.assertNotIn("command_env", rep)
+                if method in {"uv", "pipx"}:
+                    self.assertEqual(((calls[0][2] or {}).get("UV_NO_CACHE"), (rep.get("command_env") or {}).get("UV_NO_CACHE")), ("1", "1"))
                 if expected_uv_env:
                     self.assertEqual(((calls[0][2] or {}).get("UV_TOOL_DIR"), (calls[0][2] or {}).get("UV_TOOL_BIN_DIR")), expected_uv_env)
 
@@ -149,7 +152,7 @@ class SelfUpdateTests(unittest.TestCase):
             (pipx_alt / "pyvenv.cfg").write_text(f"home = {base_py.parent}\nexecutable = {base_py}\n", encoding="utf-8")
             (env_roots[0] / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "code-mower", specifier = "==1.8.0", extras = ["coworker"] }]\n', encoding="utf-8")
             (pipx_alt / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower", "package_or_url": "code-mower[coworker]==1.8.0", "suffix": "-alt"}, "injected_packages": {}}), encoding="utf-8")
-            self.assertEqual((self_update.build_update_command(self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), "1.9.0", which=lambda n: f"/usr/bin/{n}"), self_update.build_update_command(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)}), self_update._detect_installed_extras(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"))), (["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower[coworker]==1.9.0"], ["pipx", "install", "--force", "--python", str(base_py), "--suffix=-alt", "code-mower[coworker]==1.9.0"], ("coworker",)))
+            self.assertEqual((self_update.build_update_command(self_update.InstallInfo("uv", str(env_roots[0] / "bin/python"), "uv"), "1.9.0", which=lambda n: f"/usr/bin/{n}"), self_update.build_update_command(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)}), self_update._detect_installed_extras(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"))), (["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower[coworker]==1.9.0"], ["pipx", "install", "--force", "--python", str(base_py), "--suffix=-alt", "--pip-args=--no-cache-dir", "code-mower[coworker]==1.9.0"], ("coworker",)))
             (pipx_alt / "pyvenv.cfg").write_text(f"home = {base_py.parent}\n", encoding="utf-8")
             self.assertEqual(self_update._tool_python(self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), which=lambda n: f"/usr/bin/{n}"), str(base_py))
             self.assertRaises(self_update.SelfUpdateError, self_update.build_update_command, self_update.InstallInfo("pipx", str(pipx_alt / "bin/python"), "pipx"), "1.9.0", which=lambda n: f"/usr/bin/{n}", run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", ""), env={})
@@ -444,8 +447,7 @@ class SelfUpdateTests(unittest.TestCase):
             ):
                 (venv_root / "pipx_metadata.json").write_text(json.dumps(meta), encoding="utf-8")
                 cmd = self_update.build_update_command(info, "1.16.0", which=lambda n: f"/usr/bin/{n}", env=env_map)
-                self.assertEqual((cmd[: len(exp_head)], cmd[-1]), (exp_head, exp_spec))
-                self.assertFalse(any(tok.startswith("--pip-args") for tok in cmd))
+                self.assertEqual((cmd[: len(exp_head)], cmd[-2:], cmd.count("--pip-args=--no-cache-dir")), (exp_head, ["--pip-args=--no-cache-dir", exp_spec], 1))
             for preserved_pip_args in (["--no-cache-dir"], ["--no-cache-dir", "", " --no-cache-dir "], "--no-cache-dir"):
                 (venv_root / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower", "package_or_url": "code-mower==1.15.0", "pip_args": preserved_pip_args}, "injected_packages": {}}), encoding="utf-8")
                 cmd = self_update.build_update_command(info, "1.16.0", which=lambda n: f"/usr/bin/{n}", env=env_map)
@@ -458,3 +460,27 @@ class SelfUpdateTests(unittest.TestCase):
                 {"main_package": {"package": "code-mower", "package_or_url": "code-mower==1.15.0; python_version >= '3.12'"}}, {"main_package": {"package": "code-mower", "package_or_url": 123}},
             ):
                 (venv_root / "pipx_metadata.json").write_text(json.dumps(meta), encoding="utf-8"); self.assertRaises(self_update.SelfUpdateError, self_update.build_update_command, info, "1.16.0", which=lambda n: f"/usr/bin/{n}", env=env_map)  # noqa: E702
+
+    def test_uv_and_pipx_cache_hygiene_overrides_env_and_renders_dry_run(self) -> None:
+        pypi_230 = lambda *_a, **_kw: _fake_resp({"info": {"version": "2.3.0"}, "releases": {"2.3.0": _FILE}})  # noqa: E731
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            uv_dir, uv_bin, pipx_home = root / "uv/tools", root / "uv/bin", root / "pipx"
+            uv_root, pipx_root = uv_dir / "code-mower", pipx_home / "venvs/code-mower"
+            for d in (uv_root / "bin", uv_bin, pipx_root / "bin"):
+                d.mkdir(parents=True)
+            for b in (uv_root / "bin/code-mower", pipx_root / "bin/code-mower"):
+                b.write_text("", encoding="utf-8")
+            (uv_root / "uv-receipt.toml").write_text(f'[tool]\nrequirements = [{{ name = "code-mower" }}]\nentrypoints = [{{ name = "code-mower", install-path = "{uv_bin / "code-mower"}" }}]\n', encoding="utf-8")
+            (pipx_root / "pipx_metadata.json").write_text(json.dumps({"backend": "uv", "main_package": {"package": "code-mower", "package_or_url": "code-mower==2.2.0", "pip_args": []}, "injected_packages": {}}), encoding="utf-8")
+            for method, exe, env_in in (("uv", uv_root / "bin/python", {"UV_NO_CACHE": "0"}), ("pipx", pipx_root / "bin/python", {"PIPX_HOME": str(pipx_home), "UV_NO_CACHE": "0"})):
+                info = self_update.InstallInfo(method, str(exe), f"detected {method}")
+                dr = self_update.run_self_update(current_version="2.2.0", dry_run=True, skip_runner_venv=True, install_info=info, opener=pypi_230, which=lambda n: f"/usr/bin/{n}", env=env_in)
+                self.assertEqual((dr["ok"], dr["status"], dr["command_env"]["UV_NO_CACHE"]), (True, "dry_run", "1"))
+                self.assertIn("planned_command: UV_NO_CACHE=1 ", self_update.render_update_summary(dr))
+                seen_envs: list[dict[str, str]] = []
+                live = self_update.run_self_update(current_version="2.2.0", skip_runner_venv=True, install_info=info, opener=pypi_230, which=lambda n: f"/usr/bin/{n}", env=env_in, run=lambda argv, env=None, _e=seen_envs, **_kw: (_e.append(dict(env or {})), subprocess.CompletedProcess(argv, 0, "code-mower 2.3.0\n" if "--version" in argv else "ok\n", ""))[1])
+                self.assertEqual((live["ok"], live["status"], live["command_env"]["UV_NO_CACHE"], seen_envs[0]["UV_NO_CACHE"]), (True, "updated", "1", "1"))
+                if method == "pipx":
+                    self.assertIn("--backend", live["command"])
+                    self.assertIn("--pip-args=--no-cache-dir", live["command"])

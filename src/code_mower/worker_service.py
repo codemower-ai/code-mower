@@ -13,6 +13,8 @@ SCHEMA_VERSION, LAUNCHAGENT_LABEL, DEFAULT_PLIST_REL, DEFAULT_LOG_DIR_REL = "cod
 DEFAULT_LANES, CLOUD_GATE_URL_ENV_KEY, DEFAULT_AGY_COMMAND = worker.DEFAULT_LANES, "CODE_MOWER_CLOUD_GATE_URL", "agy"
 SAFE_IMPORT_ENV_KEYS: frozenset[str] = frozenset().union(*worker._LANE_PROVIDER_ENV_KEYS.values()) | frozenset({"PATH", "GH_TOKEN"})
 _DEFAULT_LAUNCHD_PATH, _PID_RE, _RUN_STATE_RE, _NOT_LOADED_RE, _PY_NAME_RE = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", re.compile(r"\bpid\s*=\s*(\d+)\b"), re.compile(r"\bstate\s*=\s*running\b"), re.compile(r"(?:could not find|not found|no such process|not loaded)", re.IGNORECASE), re.compile(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", re.IGNORECASE)
+_GUI_DOMAIN_UNAVAILABLE_RE = re.compile(r"(?:could not find domain|domain does not support specified action|bootstrap failed:\s*(?:112|113|125)\b)", re.IGNORECASE)
+_GUI_IO_ERROR_RE = re.compile(r"(?:input/output error|bootstrap failed:\s*5\b|boot-out failed:\s*5\b)", re.IGNORECASE)
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 class WorkerServiceError(RuntimeError): ...
 def _req(cond: object, msg: str, val: Any = None) -> Any:
@@ -108,7 +110,17 @@ def _write_plist_atomic(path: Path, payload: Mapping[str, Any], *, home: Path) -
 def _run_cmd(argv: Sequence[str], *, run: RunFn, timeout: float = 15.0, env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try: return run(list(argv), shell=False, capture_output=True, text=True, check=False, timeout=timeout, stdin=subprocess.DEVNULL, **({"env": dict(env)} if env is not None else {}))  # noqa: E701
     except (OSError, subprocess.SubprocessError) as exc: raise WorkerServiceError(f"command failed ({argv[0]}): {exc}") from exc  # noqa: E701
-def _launchd_domain() -> str: return f"gui/{os.getuid() if hasattr(os, 'getuid') else 0}"  # noqa: E704
+def _launchd_uid() -> int: return os.getuid() if hasattr(os, "getuid") else 0  # noqa: E704
+def _launchd_domain() -> str: return f"gui/{_launchd_uid()}"  # noqa: E704
+def _launchd_domains() -> tuple[str, str]: uid = _launchd_uid(); return (f"gui/{uid}", f"user/{uid}")  # noqa: E702, E704
+def _is_gui_domain_unavailable(proc: subprocess.CompletedProcess[str], *, gui_domain: str | None = None, run: RunFn | None = None) -> bool:
+    detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+    if not (proc.returncode in {5, 112, 113, 125} or _GUI_DOMAIN_UNAVAILABLE_RE.search(detail) or _GUI_IO_ERROR_RE.search(detail)): return False  # noqa: E701
+    if run is None or gui_domain is None: return True  # noqa: E701
+    probe = _run_cmd(["launchctl", "print", gui_domain], run=run)
+    if probe.returncode == 0: return False  # noqa: E701
+    probe_detail = f"{probe.stderr or ''}\n{probe.stdout or ''}".strip()
+    return probe.returncode in {112, 113, 125} or bool(_GUI_DOMAIN_UNAVAILABLE_RE.search(probe_detail))
 _DAEMON_VALUE_FLAGS, _DAEMON_BOOL_FLAGS = frozenset({"--control-plane-url", "--env-file", "--worker-id", "--lanes", "--concurrency", "--wait-seconds", "--heartbeat-interval", "--job-timeout", "--mirrors-dir"}), frozenset({"--allow-insecure-localhost"})
 def _plist_flag(argv: Sequence[Any], flag: str) -> str | None: return next((argv[i + 1] if argv[i] == flag else argv[i][len(flag) + 1:] for i in range(len(argv) - 1, -1, -1) if isinstance(argv[i], str) and ((argv[i] == flag and i + 1 < len(argv) and isinstance(argv[i + 1], str)) or argv[i].startswith(f"{flag}="))), None)  # noqa: E704
 def _assert_distinct_paths(a: Path, *others: Path) -> None: _req(all(a != b and os.path.realpath(a) != os.path.realpath(b) for b in others), "plist path and worker.env path must be distinct")  # noqa: E704
@@ -130,7 +142,23 @@ def _bootout_checked(target: str, *, run: RunFn) -> bool:
     if proc.returncode == 0: return True  # noqa: E701
     detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
     if proc.returncode in {3, 113} or _NOT_LOADED_RE.search(detail): return False  # noqa: E701
+    if target.startswith("gui/") and _is_gui_domain_unavailable(proc, gui_domain=target.rsplit("/", 1)[0], run=run): return False  # noqa: E701
     raise WorkerServiceError(f"launchctl bootout failed (exit {proc.returncode}): {detail or 'unknown error'}")
+def _bootout_all_domains(*, run: RunFn, wait: bool = False) -> None:
+    for domain in _launchd_domains():
+        target = f"{domain}/{LAUNCHAGENT_LABEL}"
+        if _bootout_checked(target, run=run) and wait: _req(_wait_until_unloaded(target, run=run), f"LaunchAgent {LAUNCHAGENT_LABEL} is still loaded after bootout; refusing to bootstrap")  # noqa: E701
+def _bootstrap_with_fallback(plist_path: Path, *, run: RunFn, verb: str = "bootstrap") -> str:
+    gui_domain, user_domain = _launchd_domains()
+    proc = _run_cmd(["launchctl", "bootstrap", gui_domain, str(plist_path)], run=run)
+    if proc.returncode == 0: return gui_domain  # noqa: E701
+    detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+    if _is_gui_domain_unavailable(proc, gui_domain=gui_domain, run=run):
+        fb = _run_cmd(["launchctl", "bootstrap", user_domain, str(plist_path)], run=run)
+        if fb.returncode == 0: return user_domain  # noqa: E701
+        fb_detail = f"{fb.stderr or ''}\n{fb.stdout or ''}".strip()
+        raise WorkerServiceError(f"launchctl {verb} failed in {gui_domain} (exit {proc.returncode}: {detail or 'unknown error'}) and {user_domain} (exit {fb.returncode}: {fb_detail or 'unknown error'})")
+    raise WorkerServiceError(f"launchctl {verb} failed (exit {proc.returncode}): {detail or 'unknown error'}")
 def _wait_until_unloaded(target: str, *, run: RunFn, timeout: float = 5.0, interval: float = 0.2) -> bool:
     deadline, step = time.monotonic() + max(0.0, timeout), max(0.0, interval)
     while True:
@@ -161,17 +189,14 @@ def run_worker_service_install(*, env_file: str | Path | None = None, control_pl
     _ensure_safe_dir(log_dir, mode=0o700, label="worker log directory", anchor=base_home)
     path_env = _resolve_launchd_path(parsed_env, eff_env=eff_env, home=base_home)
     prog_args = [exe, "-P", "-m", "code_mower.worker", "--env-file", str(target_env), "--lanes", ",".join(valid_lanes), "--concurrency", str(valid_conc), "--control-plane-url", resolved_url, *(["--allow-insecure-localhost"] if allow_insecure_localhost and resolved_url.startswith("http://") else [])]
-    # Omit SessionCreate so macOS LaunchAgent retains user Keychain access.
-    _write_plist_atomic(target_plist, {"Label": LAUNCHAGENT_LABEL, "ProgramArguments": prog_args, "RunAtLoad": True, "KeepAlive": True, "StandardOutPath": str(log_dir / "worker.out.log"), "StandardErrorPath": str(log_dir / "worker.err.log"), "EnvironmentVariables": {"PATH": path_env}}, home=base_home)
-    launchctl_applied = False
+    # Omit SessionCreate so GUI LaunchAgents retain Keychain access; include Aqua+Background so launchd allows both gui/<uid> and headless user/<uid> bootstrap (install/restart/remove bootout both domains).
+    _write_plist_atomic(target_plist, {"Label": LAUNCHAGENT_LABEL, "LimitLoadToSessionType": ["Aqua", "Background"], "ProgramArguments": prog_args, "RunAtLoad": True, "KeepAlive": True, "StandardOutPath": str(log_dir / "worker.out.log"), "StandardErrorPath": str(log_dir / "worker.err.log"), "EnvironmentVariables": {"PATH": path_env}}, home=base_home)
+    launchctl_applied, launchd_domain = False, None
     if sys.platform == "darwin" and not no_launchctl:
-        domain = _launchd_domain()
-        target = f"{domain}/{LAUNCHAGENT_LABEL}"
-        if _bootout_checked(target, run=runner): _req(_wait_until_unloaded(target, run=runner), f"LaunchAgent {LAUNCHAGENT_LABEL} is still loaded after bootout; refusing to bootstrap")  # noqa: E701
-        proc = _run_cmd(["launchctl", "bootstrap", domain, str(target_plist)], run=runner)
-        _req(proc.returncode == 0, f"launchctl bootstrap failed (exit {proc.returncode}): {(proc.stderr or proc.stdout or '').strip()}")
+        _bootout_all_domains(run=runner, wait=True)
+        launchd_domain = _bootstrap_with_fallback(target_plist, run=runner, verb="bootstrap")
         launchctl_applied = True
-    return {"schema_version": SCHEMA_VERSION, "action": "service.install", "ok": True, "host": "local", "label": LAUNCHAGENT_LABEL, "plist_path": str(target_plist), "env_file": str(target_env), "lanes": valid_lanes, "concurrency": valid_conc, "control_plane_url": resolved_url, "launchctl_applied": launchctl_applied, "version": __version__}
+    return {"schema_version": SCHEMA_VERSION, "action": "service.install", "ok": True, "host": "local", "label": LAUNCHAGENT_LABEL, "plist_path": str(target_plist), "env_file": str(target_env), "lanes": valid_lanes, "concurrency": valid_conc, "control_plane_url": resolved_url, "launchctl_applied": launchctl_applied, "launchd_domain": launchd_domain, "version": __version__}
 def run_worker_service_status(*, env_file: str | Path | None = None, plist_path: str | Path | None = None, host: str | None = None, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
     if host is not None: return _run_remote(host, ["code-mower", "worker", "service", "status", "--json", *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--env-file": env_file, "--plist-path": plist_path}, expected_action="service.status")  # noqa: E701
@@ -208,30 +233,37 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
         eff_url = plist_url or parsed_env.get(worker.CONTROL_PLANE_URL_ENV_KEY) or parsed_env.get(CLOUD_GATE_URL_ENV_KEY)
         try: safe_url = worker._validate_control_plane_url(str(eff_url or ""), allow_insecure_localhost=("--allow-insecure-localhost" in prog))  # noqa: E701
         except worker.WorkerError as exc: issues.append(f"LaunchAgent control-plane URL invalid: {exc}")  # noqa: E701
-    launchctl_checked, loaded, running, pid = False, None, None, None
+    launchctl_checked, loaded, running, pid, launchd_domain = False, None, None, None, None
     if sys.platform == "darwin" and not no_launchctl:
-        launchctl_checked, proc = True, _run_cmd(["launchctl", "print", f"{_launchd_domain()}/{LAUNCHAGENT_LABEL}"], run=runner)
-        loaded, out = proc.returncode == 0, proc.stdout or ""
-        if loaded:
-            pid = int(m.group(1)) if (m := _PID_RE.search(out)) else None
-            running = bool(_RUN_STATE_RE.search(out) or pid is not None)
-            if not running: issues.append(f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded but not running")  # noqa: E701
-        else: running = False; issues.append(f"LaunchAgent {LAUNCHAGENT_LABEL} is not loaded in launchctl")  # noqa: E701, E702
-    return {"schema_version": SCHEMA_VERSION, "action": "service.status", "ok": True, "healthy": not issues, "host": "local", "label": LAUNCHAGENT_LABEL, "version": daemon_ver, "cli_version": __version__, "daemon_python": daemon_py, "plist_path": str(target_plist), "plist_exists": plist_exists, "plist_ok": plist_ok, "session_create": session_create, "lanes": plist_lanes, "concurrency": plist_conc, "control_plane_url": safe_url, "env_file": str(target_env), "env_exists": env_exists, "env_ok": env_ok, "token_present": token_present, "env_keys": env_keys, "launchctl_checked": launchctl_checked, "loaded": loaded, "running": running, "pid": pid, "issues": issues}
+        launchctl_checked, print_err = True, None
+        for domain in _launchd_domains():
+            proc = _run_cmd(["launchctl", "print", f"{domain}/{LAUNCHAGENT_LABEL}"], run=runner)
+            if proc.returncode == 0:
+                loaded, launchd_domain, out = True, domain, proc.stdout or ""
+                pid = int(m.group(1)) if (m := _PID_RE.search(out)) else None
+                running = bool(_RUN_STATE_RE.search(out) or pid is not None)
+                if not running: issues.append(f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded but not running")  # noqa: E701
+                break
+            detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+            if print_err is None and not (proc.returncode in {3, 112, 113, 125} or _NOT_LOADED_RE.search(detail) or _GUI_DOMAIN_UNAVAILABLE_RE.search(detail) or (domain.startswith("gui/") and (proc.returncode == 5 or _GUI_IO_ERROR_RE.search(detail)))):
+                print_err = f"launchctl print failed for {domain}/{LAUNCHAGENT_LABEL} (exit {proc.returncode}): {detail or 'unknown error'}"
+        else:
+            loaded, running = False, False
+            issues.append(print_err or f"LaunchAgent {LAUNCHAGENT_LABEL} is not loaded in launchctl")
+    return {"schema_version": SCHEMA_VERSION, "action": "service.status", "ok": True, "healthy": not issues, "host": "local", "label": LAUNCHAGENT_LABEL, "version": daemon_ver, "cli_version": __version__, "daemon_python": daemon_py, "plist_path": str(target_plist), "plist_exists": plist_exists, "plist_ok": plist_ok, "session_create": session_create, "lanes": plist_lanes, "concurrency": plist_conc, "control_plane_url": safe_url, "env_file": str(target_env), "env_exists": env_exists, "env_ok": env_ok, "token_present": token_present, "env_keys": env_keys, "launchctl_checked": launchctl_checked, "loaded": loaded, "running": running, "pid": pid, "launchd_domain": launchd_domain, "issues": issues}
 def run_worker_service_restart(*, plist_path: str | Path | None = None, host: str | None = None, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
     if host is not None: return _run_remote(host, ["code-mower", "worker", "service", "restart", "--json", *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--plist-path": plist_path}, expected_action="service.restart")  # noqa: E701
     target_plist = _plist_path(plist_path, home=_home(home, env))
     base = {"schema_version": SCHEMA_VERSION, "action": "service.restart", "ok": True, "host": "local", "label": LAUNCHAGENT_LABEL, "plist_path": str(target_plist)}
-    if no_launchctl or sys.platform != "darwin": return {**base, "restarted": False, "method": "skipped"}  # noqa: E701
-    domain = _launchd_domain()
-    if _run_cmd(["launchctl", "kickstart", "-k", (target := f"{domain}/{LAUNCHAGENT_LABEL}")], run=runner).returncode == 0: return {**base, "restarted": True, "method": "kickstart"}  # noqa: E701
+    if no_launchctl or sys.platform != "darwin": return {**base, "restarted": False, "method": "skipped", "launchd_domain": None}  # noqa: E701
+    for domain in _launchd_domains():
+        if _run_cmd(["launchctl", "kickstart", "-k", f"{domain}/{LAUNCHAGENT_LABEL}"], run=runner).returncode == 0: return {**base, "restarted": True, "method": "kickstart", "launchd_domain": domain}  # noqa: E701
     pl_r = _load_owned_plist(target_plist, "restart")
     _req(pl_r.get("Program") is None and _is_worker_prog(pl_r.get("ProgramArguments")), f"LaunchAgent plist invalid for bootstrap fallback: {target_plist}")
-    if _bootout_checked(target, run=runner): _req(_wait_until_unloaded(target, run=runner), f"LaunchAgent {LAUNCHAGENT_LABEL} is still loaded after bootout; refusing to bootstrap")  # noqa: E701
-    boot = _run_cmd(["launchctl", "bootstrap", domain, str(target_plist)], run=runner)
-    _req(boot.returncode == 0, f"launchctl restart failed (exit {boot.returncode}): {(boot.stderr or boot.stdout or '').strip()}")
-    return {**base, "restarted": True, "method": "bootstrap"}
+    _bootout_all_domains(run=runner, wait=True)
+    launchd_domain = _bootstrap_with_fallback(target_plist, run=runner, verb="restart")
+    return {**base, "restarted": True, "method": "bootstrap", "launchd_domain": launchd_domain}
 def run_worker_service_remove(*, env_file: str | Path | None = None, plist_path: str | Path | None = None, remove_env: bool = False, host: str | None = None, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
     if host is not None: return _run_remote(host, ["code-mower", "worker", "service", "remove", "--json", *(["--remove-env"] if remove_env else []), *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--env-file": env_file, "--plist-path": plist_path}, expected_action="service.remove")  # noqa: E701
@@ -244,7 +276,7 @@ def run_worker_service_remove(*, env_file: str | Path | None = None, plist_path:
     if remove_env and env_file is not None and plist_env_arg is not None: _req(os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)), "explicit --env-file does not match LaunchAgent plist --env-file")  # noqa: E701
     _assert_distinct_paths(target_plist, target_env, _env_path(None, home=base_home))
     if remove_env and os.path.lexists(target_env): _load_env(target_env, require_token=True)  # noqa: E701
-    if sys.platform == "darwin" and not no_launchctl: _bootout_checked(f"{_launchd_domain()}/{LAUNCHAGENT_LABEL}", run=runner)  # noqa: E701
+    if sys.platform == "darwin" and not no_launchctl: _bootout_all_domains(run=runner, wait=False)  # noqa: E701
     removed = {"plist": False, "worker.env": False}
     for path, active, label in ((target_plist, True, "plist"), (target_env, remove_env, "worker.env")):
         if active and os.path.lexists(path):
@@ -354,7 +386,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         d_py = Path(os.path.abspath(pl_prog[0]))
         try: target_ver = version if version is not None else self_update.fetch_pypi_version()  # noqa: E701
         except (self_update.SelfUpdateError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
-        inst_env = {**{k: v for k, v in (os.environ if env is None else env).items() if not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}, "PIP_CONFIG_FILE": os.devnull, "PIP_USER": "0", "PYTHONNOUSERSITE": "1", "UV_NO_CONFIG": "1"}
+        inst_env = {**{k: v for k, v in (os.environ if env is None else env).items() if not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}, "PIP_CONFIG_FILE": os.devnull, "PIP_USER": "0", "PYTHONNOUSERSITE": "1", "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1"}
         before_ver = runners._probe_python_version(d_py, run=runner, env=inst_env)
         already_ok = version is None and before_ver is not None and self_update._parse_version(before_ver) >= self_update._parse_version(target_ver)
         inst_argv = None if already_ok else ([str(d_py), "-P", "-m", "pip", "install", "--upgrade", "--no-cache-dir", f"{self_update.PACKAGE_NAME}=={target_ver}"] if _run_cmd([str(d_py), "-P", "-m", "pip", "--version"], run=runner, timeout=15.0, env=inst_env).returncode == 0 else ([uv_bin, "pip", "install", "--python", str(d_py), "--no-cache", "--upgrade", f"{self_update.PACKAGE_NAME}=={target_ver}"] if (uv_bin := shutil.which("uv", path=inst_env.get("PATH"))) else _req(False, f"pip and uv unavailable for worker interpreter {d_py}")))
