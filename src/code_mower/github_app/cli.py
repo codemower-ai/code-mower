@@ -104,6 +104,8 @@ _HEALTHCHECK_INSTANCE_ENV_KEYS: tuple[str, ...] = (
 ENV_CALLBACK_URL = "CODE_MOWER_GITHUB_APP_CALLBACK_URL"
 ENV_ACTIONS_READ = "CODE_MOWER_GITHUB_APP_ACTIONS_READ"
 ENV_ALLOW_CHECKS_WRITE = "CODE_MOWER_GITHUB_APP_ALLOW_CHECKS_WRITE"
+ENV_ALLOW_CONFIG_READ = "CODE_MOWER_GITHUB_APP_ALLOW_CONFIG_READ"
+ENV_ALLOW_POLICY_AUTO_READ = "CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ"
 ENV_AUDIT_VERDICT_SECRET: str = "CODE_MOWER_AUDIT_VERDICT_SECRET"
 ENV_AUDIT_VERDICT_TRUSTED_LANES = "CODE_MOWER_AUDIT_VERDICT_TRUSTED_LANES"
 ENV_GATE_STATE_DB = "CODE_MOWER_GATE_STATE_DB"
@@ -1590,6 +1592,9 @@ def create_webhook_http_server(
                     },
                 )
                 return
+            except (GateStateStoreError, sqlite3.Error):
+                self._send_json(503, {"error": "state_store_unavailable", "retryable": True})
+                return
             except GitHubAppAuthError:
                 self._send_json(503, {"error": "auth_unavailable", "retryable": True})
                 return
@@ -1689,6 +1694,8 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--allow-checks-write", action="store_true", default=None,
                         help=f"Opt in to optional checks: write (env: {ENV_ALLOW_CHECKS_WRITE})")
+    parser.add_argument("--allow-policy-auto-read", action="store_true", default=None,
+                        help=f"Opt in to bounded default-branch .code-mower/policy.yml / code-mower.yml auto-read (env: {ENV_ALLOW_POLICY_AUTO_READ})")
     parser.add_argument(
         "--actions-read",
         action="store_true",
@@ -1851,6 +1858,7 @@ def _build_reconciler_from_args(
     env: Mapping[str, str] | None = None,
     webhook_secret: str | None = None,
     async_webhooks: bool = False,
+    state_store: GateStateStore | None = None,
 ) -> Reconciler:
     source = env if env is not None else os.environ
     config = build_config_from_env(
@@ -1890,10 +1898,14 @@ def _build_reconciler_from_args(
         if config.profile.mutations_enabled
         else None
     )
+    allow_policy_auto_read = bool(getattr(args, "allow_policy_auto_read", None)) or source.get(ENV_ALLOW_POLICY_AUTO_READ, "").strip().lower() in {"1", "true", "yes", "on"}
+    allow_config_read = allow_policy_auto_read or source.get(ENV_ALLOW_CONFIG_READ, "").strip().lower() in {"1", "true", "yes", "on"}
     client = GitHubAppClient(
         token_provider,
         shadow_status_context=shadow_status_context,
         repo_status_contexts=repo_status_contexts,
+        allow_single_file_config_read=allow_config_read,
+        allow_policy_auto_read=allow_policy_auto_read,
     )
     checkpoint = (
         ReconciliationCheckpoint.load(Path(args.checkpoint_file))
@@ -1925,6 +1937,7 @@ def _build_reconciler_from_args(
         repo_modes=repo_modes,
         shadow_status_context=shadow_status_context,
         gate_override_label=gate_override_label,
+        state_store=state_store,
     )
     if async_webhooks and dispatcher is None:
         def _on_res(task: ReconciliationTask, result: Any) -> None:
@@ -2086,7 +2099,10 @@ def main(
                 env=source,
                 webhook_secret=secret,
                 async_webhooks=True,
+                state_store=state_store,
             )
+            if state_store is not None and active_reconciler.state_store is None:
+                active_reconciler.attach_state_store(state_store)
             trusted_verdict_lanes = _parse_csv_or_repeated(None, source[ENV_AUDIT_VERDICT_TRUSTED_LANES]) if ENV_AUDIT_VERDICT_TRUSTED_LANES in source else None
             effective_on_verdict = worker_api.wire_state_store(active_reconciler, state_store, on_audit_verdict, enable_dispatch=bool(worker_token), trusted_lanes=trusted_verdict_lanes or DEFAULT_AUDIT_VERDICT_TRUSTED_LANES) if state_store is not None else on_audit_verdict
         except (

@@ -41,6 +41,9 @@ INSTALLATION_LIFECYCLE_EVENTS: frozenset[str] = frozenset(
         "installation_repositories",
     }
 )
+POLICY_INVALIDATION_EVENTS: frozenset[str] = frozenset({"push"})
+POLICY_CONFIG_PATHS: frozenset[str] = frozenset({".code-mower/policy.yml", "code-mower.yml"})
+_GITHUB_PUSH_COMMITS_TRUNCATION_LIMIT = 20
 
 
 class WebhookVerificationError(ValueError):
@@ -120,6 +123,9 @@ class WebhookEvent:
     label_name: str = ""
     sender_login: str = ""
     issue_number: int | None = None
+    push_ref: str = ""
+    default_branch: str = ""
+    push_touches_policy: bool = False
 
     @property
     def is_installation_revocation_signal(self) -> bool:
@@ -147,6 +153,9 @@ class WebhookEvent:
             "label_name": self.label_name,
             "sender_login": self.sender_login,
             "issue_number": self.issue_number,
+            "push_ref": self.push_ref,
+            "default_branch": self.default_branch,
+            "push_touches_policy": self.push_touches_policy,
         }
 
 
@@ -161,6 +170,38 @@ def _sha_or_none(value: Any) -> str | None:
     if _SHA40_RE.match(text):
         return text.lower()
     return None
+
+
+def _normalize_repo_relpath(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/").lower() or None
+
+
+def _commit_touches_policy(entry: Mapping[str, Any]) -> bool:
+    for key in ("added", "modified", "removed"):
+        files = entry.get(key)
+        if not isinstance(files, list):
+            return True
+        if any((p := _normalize_repo_relpath(raw)) is None or p in POLICY_CONFIG_PATHS for raw in files):
+            return True
+    return False
+
+
+def _push_may_touch_policy(payload: Mapping[str, Any]) -> bool:
+    """Return True if a push payload touches a policy file or cannot prove otherwise (fail closed)."""
+    if payload.get("forced") is True or payload.get("deleted") is True or payload.get("truncated") is True:
+        return True
+    commits = payload.get("commits")
+    if not isinstance(commits, list) or not commits or len(commits) >= _GITHUB_PUSH_COMMITS_TRUNCATION_LIMIT:
+        return True
+    if any(not isinstance(e, Mapping) or _commit_touches_policy(e) for e in commits):
+        return True
+    hc = payload.get("head_commit")
+    return hc is not None and (not isinstance(hc, Mapping) or _commit_touches_policy(hc))
 
 
 def _single_pr_number_or_none(pull_requests: Any) -> int | None:
@@ -237,6 +278,9 @@ def parse_webhook_event(
     head_sha: str | None = None
     removed_repos: list[str] = []
     added_repos: list[str] = []
+    push_ref = ""
+    default_branch = metadata(200, "repository", "default_branch")
+    push_touches_policy = False
 
     if event_type in {"pull_request", "pull_request_review"}:
         pr_obj = payload.get("pull_request")
@@ -263,6 +307,9 @@ def parse_webhook_event(
                 pr_number = _single_pr_number_or_none(commit_obj.get("pull_requests"))
     elif event_type == "status":
         head_sha = _sha_or_none(payload.get("sha"))
+    elif event_type == "push":
+        push_ref = metadata(256, "ref")
+        push_touches_policy = _push_may_touch_policy(payload)
     elif event_type == "installation_repositories" or (event_type == "installation" and action == "created"):
         for key, target in ((("repositories_removed", removed_repos), ("repositories_added", added_repos)) if event_type == "installation_repositories" else (("repositories", added_repos),)):
             for entry in (payload.get(key) if isinstance(payload.get(key), list) else ()):
@@ -286,4 +333,7 @@ def parse_webhook_event(
         label_name=metadata(128, "label", "name"),
         sender_login=metadata(64, "sender", "login"),
         issue_number=issue_number,
+        push_ref=push_ref,
+        default_branch=default_branch,
+        push_touches_policy=push_touches_policy,
     )
