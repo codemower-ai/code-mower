@@ -229,6 +229,20 @@ class WorkerApiIntegrationTests(unittest.TestCase):
         over_prov = InstallationTokenProvider(disc_cfg, transport=_slow_disc_transport, signer=lambda _d: b"sig", clock=lambda: disc_clock[0])
         with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"): over_prov.mint_worker_clone_token(REPO)  # noqa: E701
         self.assertFalse(over_prov.is_halted)
+        # Lock contention exceeding timeout_seconds must fail fast within the deadline rather than blocking.
+        lock_prov = InstallationTokenProvider(cfg, transport=_auth_transport, signer=lambda _d: b"sig")
+        acquired, release = threading.Event(), threading.Event()
+        def _hold_lock() -> None:
+            with lock_prov._lock:
+                acquired.set(); release.wait(2.0)  # noqa: E702
+        holder = threading.Thread(target=_hold_lock, daemon=True)
+        holder.start(); acquired.wait(2.0)  # noqa: E702
+        t0 = time.monotonic()
+        try:
+            with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"): lock_prov.mint_worker_clone_token(REPO, timeout_seconds=0.05)  # noqa: E701
+            self.assertLess(time.monotonic() - t0, 0.5)
+        finally:
+            release.set(); holder.join(timeout=2.0)  # noqa: E702
         mode[0] = "ok"
         rec = Reconciler(GitHubAppClient(provider, transport=lambda *_a: RawHttpResponse(200, {}, b"{}"), allow_checks_write=True), webhook_secret="webhook-secret", trusted_audit_app_slugs=("code-mower-gate",))
         disabled_rec = Reconciler(GitHubAppClient(disabled_prov, transport=lambda *_a: RawHttpResponse(200, {}, b"{}"), allow_checks_write=True), webhook_secret="webhook-secret", trusted_audit_app_slugs=("code-mower-gate",))

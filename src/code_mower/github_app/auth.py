@@ -23,7 +23,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -278,7 +279,7 @@ def _sign_rs256_cryptography(signing_input: bytes, pem_bytes: bytes) -> bytes:
         raise GitHubAppAuthError("RS256 signing with cryptography backend failed") from exc
 
 
-def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes) -> bytes:
+def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes, *, timeout_seconds: float = 15.0) -> bytes:
     """Zero-disk RS256 signing via POSIX /dev/fd anonymous pipe to openssl.
 
     Starts ``openssl`` before feeding ``pem_bytes`` through a daemon writer
@@ -328,7 +329,7 @@ def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes) -> bytes:
         writer_thread = threading.Thread(target=_feed_key, name="openssl-key-feeder", daemon=True)
         writer_thread.start()
 
-        stdout, _stderr = proc.communicate(input=signing_input, timeout=15)
+        stdout, _stderr = proc.communicate(input=signing_input, timeout=max(0.01, float(timeout_seconds)))
     except FileNotFoundError as exc:
         raise GitHubAppAuthError(
             "neither 'cryptography' nor 'openssl' is available for RS256 JWT signing; "
@@ -357,6 +358,7 @@ def sign_rs256(
     private_key_pem: str,
     *,
     backend: str = "auto",
+    timeout_seconds: float = 15.0,
 ) -> bytes:
     """Sign ``signing_input`` with RS256 using cryptography (preferred) or zero-disk openssl."""
 
@@ -374,7 +376,7 @@ def sign_rs256(
                     "cryptography package is not installed; install code-mower[github-app]"
                 ) from None
 
-    return _sign_rs256_openssl(signing_input, pem_bytes)
+    return _sign_rs256_openssl(signing_input, pem_bytes, timeout_seconds=timeout_seconds)
 
 
 def mint_app_jwt(
@@ -386,6 +388,7 @@ def mint_app_jwt(
     clock_skew_seconds: int = DEFAULT_JWT_CLOCK_SKEW_SECONDS,
     signer: RS256Signer | None = None,
     backend: str = "auto",
+    timeout_seconds: float = 15.0,
 ) -> str:
     """Mint a GitHub App RS256 JWT compliant with GitHub's 10-minute ceiling."""
 
@@ -424,7 +427,7 @@ def mint_app_jwt(
             raise GitHubAppAuthError("custom RS256 signer returned an empty signature")
         sig_bytes = bytes(signature)
     else:
-        sig_bytes = sign_rs256(signing_input, private_key_pem, backend=backend)
+        sig_bytes = sign_rs256(signing_input, private_key_pem, backend=backend, timeout_seconds=timeout_seconds)
 
     return f"{header_b64}.{payload_b64}.{_b64url_encode(sig_bytes)}"
 
@@ -887,28 +890,20 @@ class InstallationTokenProvider:
                 targets = [s] if (s := self._slots.get(installation_id)) is not None else []
             for slot in targets: slot.halted, slot.owner_action, slot.cached, slot.rate_limit_until, slot.clone_rate_limit_until = False, None, None, None, None  # noqa: E701
 
-    def _discover_installation_id_locked(self, slug: str, *, halt_on_error: bool = True, timeout_seconds: float | None = None, deadline: float | None = None) -> int:
+    def _discover_installation_id_locked(self, slug: str) -> int:
         if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
         if self._discovery_rate_limit_until is not None and (rem := self._discovery_rate_limit_until - self._monotonic()) > 0: raise GitHubAppRateLimitError(f"installation lookup deferred ({rem:.1f}s remaining)", http_status=429, retry_after_seconds=rem)  # noqa: E701
         self._discovery_rate_limit_until = None
-        if deadline is not None and deadline - self._monotonic() <= 0: raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")  # noqa: E701
         app_jwt = mint_app_jwt(self._config.app_id, self._config.private_key_pem, now=self._clock(), ttl_seconds=self._config.jwt_ttl_seconds, signer=self._signer, backend=self._config.signing_backend)
-        if deadline is not None:
-            if (eff_timeout := deadline - self._monotonic()) <= 0: raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")  # noqa: E701
-        else:
-            eff_timeout = self._timeout_seconds if timeout_seconds is None else timeout_seconds
         owner, name = slug.split("/", 1)
         endpoint = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation"
-        resp = self._call_unlocked(self._transport, "GET", f"{self._config.api_base_url}{endpoint}", {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {app_jwt}", "User-Agent": "code-mower-github-app/1.7", "X-GitHub-Api-Version": GITHUB_API_VERSION}, None, eff_timeout)
+        resp = self._call_unlocked(self._transport, "GET", f"{self._config.api_base_url}{endpoint}", {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {app_jwt}", "User-Agent": "code-mower-github-app/1.7", "X-GitHub-Api-Version": GITHUB_API_VERSION}, None, self._timeout_seconds)
         if _is_auth_rate_limit_response(resp.status, resp.headers, resp.body):
             ra = _parse_auth_retry_after_seconds(resp.headers, now=self._clock()) or DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS
             self._discovery_rate_limit_until = max(self._discovery_rate_limit_until or 0.0, self._monotonic() + ra)
             raise GitHubAppRateLimitError(f"installation lookup rate-limited ({resp.status})", http_status=resp.status, retry_after_seconds=ra)
-        if resp.status == 401:
-            if not halt_on_error: raise GitHubAppAuthError(f"installation lookup for {slug} failed with HTTP 401")  # noqa: E701
-            raise InstallationRevokedError("App JWT rejected during installation lookup", diagnostic=self._halt_locked(installation_id=None, reason="credentials_unavailable", http_status=401, endpoint=endpoint, owner_action=f"GitHub rejected App {self._config.app_id} JWT at {endpoint} (HTTP 401). Verify private key and App ID.", halt_all=True))
+        if resp.status == 401: raise InstallationRevokedError("App JWT rejected during installation lookup", diagnostic=self._halt_locked(installation_id=None, reason="credentials_unavailable", http_status=401, endpoint=endpoint, owner_action=f"GitHub rejected App {self._config.app_id} JWT at {endpoint} (HTTP 401). Verify private key and App ID.", halt_all=True))  # noqa: E701
         if resp.status in {403, 404}:
-            if not halt_on_error: raise GitHubAppAuthError(f"installation lookup for {slug} failed with HTTP {resp.status}")  # noqa: E701
             self._repo_discovery_errors[slug] = diag = _build_owner_action_diagnostic(reason="credentials_unavailable", app_id=self._config.app_id, installation_id=0, http_status=resp.status, endpoint=endpoint, owner_action=f"GitHub returned HTTP {resp.status} looking up App {self._config.app_id} installation for {slug}.", now_ts=self._clock())
             raise InstallationRevokedError(f"installation lookup for {slug} failed with HTTP {resp.status}", diagnostic=diag)
         if resp.status != 200: raise GitHubAppAuthError(f"installation lookup for {slug} failed with HTTP {resp.status}")  # noqa: E701
@@ -920,11 +915,11 @@ class InstallationTokenProvider:
         cur = self._repo_installations.setdefault(slug, iid); s = self._slot_locked(cur)  # noqa: E702
         if s.cached_scope is not None and slug.split("/", 1)[1] not in s.cached_scope: s.cached = s.cached_scope = None  # noqa: E701
         return cur
-    def resolve_installation_id(self, repo: str, *, halt_on_error: bool = True, timeout_seconds: float | None = None) -> int:
+    def resolve_installation_id(self, repo: str) -> int:
         slug = self._config.repository_allowlist.assert_allowed(repo)
         with self._lock:
             if self._global_owner_action is not None: raise MutationsHaltedError(self._global_owner_action)  # noqa: E701
-            return self._repo_installations.get(slug) or self._default_iid() or self._discover_installation_id_locked(slug, halt_on_error=halt_on_error, timeout_seconds=timeout_seconds)
+            return self._repo_installations.get(slug) or self._default_iid() or self._discover_installation_id_locked(slug)
     def _scoped_repo_names_locked(self, inst_id: int, slug: str | None) -> tuple[str, ...]:
         owners = ({slug.split("/", 1)[0]} if slug is not None else set()) | {r.split("/", 1)[0] for r, iid in self._repo_installations.items() if iid == inst_id}
         if len(owners) == 1 and (repos := tuple(r.split("/", 1)[1] for r in self._config.repository_allowlist.repositories if r.split("/", 1)[0] == next(iter(owners)) and (self._repo_installations.get(r) == inst_id if (slug is None and self._default_iid() != inst_id) else self._repo_installations.get(r, inst_id) == inst_id))): return repos  # noqa: E701
@@ -1158,14 +1153,30 @@ class InstallationTokenProvider:
             self._token_refresh_count += 1
             return token
 
+    def _remaining_budget(self, deadline: float) -> float:
+        if (rem := deadline - self._monotonic()) <= 0:
+            raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")
+        return rem
+
+    @contextmanager
+    def _lock_before(self, deadline: float) -> Iterator[None]:
+        if not self._lock.acquire(timeout=self._remaining_budget(deadline)):
+            raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")
+        try:
+            self._remaining_budget(deadline)
+            yield
+        finally:
+            self._lock.release()
+
     def mint_worker_clone_token(self, repo: str, *, timeout_seconds: float | None = None) -> InstallationToken:
         """Mint an uncached, single-repo read-only token for one leased worker job.
 
         Requires explicit ``allow_worker_clone_tokens=True`` on ``active_pr_ops``,
         strictly requests ``contents: read`` and ``pull_requests: read`` scoped to
         the single leased repository, enforces one shared bounded deadline (default
-        5s) across discovery and token exchange so ``POST /worker/claim`` never
-        strands leases, never caches the token, and never halts control-plane ops.
+        5s) across lock waits, JWT signing, discovery, and token exchange so
+        ``POST /worker/claim`` never strands leases, never caches the token, and
+        never halts control-plane ops.
         """
 
         if not self._config.allow_worker_clone_tokens:
@@ -1176,13 +1187,47 @@ class InstallationTokenProvider:
         budget = min(self._timeout_seconds, DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds))
         if budget <= 0: raise GitHubAppAuthError("worker clone token timeout must be positive")  # noqa: E701
         deadline = self._monotonic() + budget
-        request_body = json.dumps({"permissions": dict(_WORKER_CLONE_REQUEST_PERMISSIONS), "repositories": [slug.split("/", 1)[1]]}, sort_keys=True, separators=(",", ":")).encode("utf-8")
-
-        with self._lock:
+        with self._lock_before(deadline):
             if self._global_owner_action is not None: raise MutationsHaltedError(self._global_owner_action)  # noqa: E701
             if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
-            inst_id = self._repo_installations.get(slug) or self._default_iid() or self._discover_installation_id_locked(slug, halt_on_error=False, deadline=deadline)
-            had_map = (self._repo_installations.get(slug) == inst_id) or (inst_id != self._default_iid())
+            inst_id = self._repo_installations.get(slug) or self._default_iid()
+            had_map = inst_id is not None and self._repo_installations.get(slug) == inst_id
+            if inst_id is None:
+                if self._discovery_rate_limit_until is not None and (rem := self._discovery_rate_limit_until - self._monotonic()) > 0:
+                    raise GitHubAppRateLimitError(f"installation lookup deferred ({rem:.1f}s remaining)", http_status=429, retry_after_seconds=rem)
+                self._discovery_rate_limit_until = None
+        now_ts = self._clock()
+        now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        app_jwt = mint_app_jwt(self._config.app_id, self._config.private_key_pem, now=now_ts, ttl_seconds=self._config.jwt_ttl_seconds, signer=self._signer, backend=self._config.signing_backend, timeout_seconds=self._remaining_budget(deadline))
+        self._remaining_budget(deadline)
+        base_headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {app_jwt}", "User-Agent": "code-mower-github-app/1.7", "X-GitHub-Api-Version": GITHUB_API_VERSION}
+        discovered_iid: int | None = None
+        if inst_id is None:
+            owner, name = slug.split("/", 1)
+            disc_ep = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation"
+            disc_resp = self._transport("GET", f"{self._config.api_base_url}{disc_ep}", base_headers, None, self._remaining_budget(deadline))
+            if _is_auth_rate_limit_response(disc_resp.status, disc_resp.headers, disc_resp.body):
+                ra = _parse_auth_retry_after_seconds(disc_resp.headers, now=self._clock()) or DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS
+                if (rem := deadline - self._monotonic()) > 0 and self._lock.acquire(timeout=rem):
+                    try: self._discovery_rate_limit_until = max(self._discovery_rate_limit_until or 0.0, self._monotonic() + ra)  # noqa: E701
+                    finally: self._lock.release()  # noqa: E701
+                raise GitHubAppRateLimitError(f"installation lookup rate-limited ({disc_resp.status})", http_status=disc_resp.status, retry_after_seconds=ra)
+            if disc_resp.status != 200: raise GitHubAppAuthError(f"installation lookup for {slug} failed with HTTP {disc_resp.status}")  # noqa: E701
+            try: disc_pl = json.loads(disc_resp.body.decode("utf-8"))  # noqa: E701
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc: raise GitHubAppAuthError("installation lookup response was not valid JSON") from exc  # noqa: E701
+            if not isinstance(disc_pl, dict) or type(iid := disc_pl.get("id")) is not int or iid <= 0: raise GitHubAppAuthError("installation lookup response missing positive integer id")  # noqa: E701
+            if (pinned := self._pinned_iids()) is not None and iid not in pinned: raise GitHubAppAuthError(f"discovered installation_id {iid} for {slug} is not in configured installations")  # noqa: E701
+            self._remaining_budget(deadline)
+            discovered_iid = iid
+
+        with self._lock_before(deadline):
+            if discovered_iid is not None:
+                if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
+                inst_id = self._repo_installations.setdefault(slug, discovered_iid)
+                s = self._slot_locked(inst_id)
+                if s.cached_scope is not None and slug.split("/", 1)[1] not in s.cached_scope: s.cached = s.cached_scope = None  # noqa: E701
+            assert inst_id is not None
+            had_map = had_map or (self._repo_installations.get(slug) == inst_id) or (inst_id != self._default_iid())
             slot = self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)
             now_mono = self._monotonic()
             active_until = max((t for t in (slot.rate_limit_until, slot.clone_rate_limit_until) if t is not None), default=None)
@@ -1191,22 +1236,19 @@ class InstallationTokenProvider:
                     raise GitHubAppRateLimitError(f"worker clone token exchange deferred by active rate-limit cooldown ({remaining:.1f}s remaining)", http_status=429, retry_after_seconds=remaining, installation_id=inst_id)
                 if slot.rate_limit_until is not None and slot.rate_limit_until <= now_mono: slot.rate_limit_until = None  # noqa: E701
                 if slot.clone_rate_limit_until is not None and slot.clone_rate_limit_until <= now_mono: slot.clone_rate_limit_until = None  # noqa: E701
-            if deadline - now_mono <= 0: raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")  # noqa: E701
-            now_ts = self._clock()
-            now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
-            app_jwt = mint_app_jwt(self._config.app_id, self._config.private_key_pem, now=now_ts, ttl_seconds=self._config.jwt_ttl_seconds, signer=self._signer, backend=self._config.signing_backend)
-            if (rem_timeout := deadline - self._monotonic()) <= 0: raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")  # noqa: E701
-            endpoint = f"/app/installations/{inst_id}/access_tokens"
-            url = f"{self._config.api_base_url}{endpoint}"
-            response = self._call_unlocked(self._transport, "POST", url, {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {app_jwt}", "Content-Type": "application/json", "User-Agent": "code-mower-github-app/1.7", "X-GitHub-Api-Version": GITHUB_API_VERSION}, request_body, rem_timeout)
-            slot = self._slot_locked(inst_id)
-            if _is_auth_rate_limit_response(response.status, response.headers, response.body):
-                retry_after = _parse_auth_retry_after_seconds(response.headers, now=self._clock()) or DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS
-                if retry_after <= 0: retry_after = DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS  # noqa: E701
-                slot.clone_rate_limit_until = max(slot.clone_rate_limit_until or 0.0, self._monotonic() + retry_after)
-                raise GitHubAppRateLimitError(f"worker clone token exchange rate-limited with HTTP {response.status}", http_status=response.status, retry_after_seconds=retry_after, installation_id=inst_id)
+        request_body = json.dumps({"permissions": dict(_WORKER_CLONE_REQUEST_PERMISSIONS), "repositories": [slug.split("/", 1)[1]]}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        response = self._transport("POST", f"{self._config.api_base_url}/app/installations/{inst_id}/access_tokens", {**base_headers, "Content-Type": "application/json"}, request_body, self._remaining_budget(deadline))
+        if _is_auth_rate_limit_response(response.status, response.headers, response.body):
+            retry_after = _parse_auth_retry_after_seconds(response.headers, now=self._clock()) or DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS
+            if retry_after <= 0: retry_after = DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS  # noqa: E701
+            if (rem := deadline - self._monotonic()) > 0 and self._lock.acquire(timeout=rem):
+                try:
+                    slot = self._slot_locked(inst_id)
+                    slot.clone_rate_limit_until = max(slot.clone_rate_limit_until or 0.0, self._monotonic() + retry_after)
+                finally: self._lock.release()  # noqa: E701
+            raise GitHubAppRateLimitError(f"worker clone token exchange rate-limited with HTTP {response.status}", http_status=response.status, retry_after_seconds=retry_after, installation_id=inst_id)
+        with self._lock_before(deadline):
             self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)
-            if deadline - self._monotonic() <= 0: raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")  # noqa: E701
 
         if response.status not in {200, 201}: raise GitHubAppAuthError(f"worker clone token exchange failed with HTTP {response.status}")  # noqa: E701
         try: payload = json.loads(response.body.decode("utf-8"))  # noqa: E701
@@ -1238,4 +1280,5 @@ class InstallationTokenProvider:
         if not isinstance(repo_item, Mapping) or not isinstance(repo_item.get("full_name"), str) or repo_item["full_name"].strip().lower() != slug:
             raise GitHubAppAuthError("worker clone token repository scope mismatch")
 
+        self._remaining_budget(deadline)
         return InstallationToken(token=token_value, expires_at=expires_at, permissions=MappingProxyType(granted), repository_selection="selected", repositories=(slug,), installation_id=inst_id)
