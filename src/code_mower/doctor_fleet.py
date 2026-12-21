@@ -240,33 +240,29 @@ def _is_cm_uses(raw: Any) -> bool:
     return isinstance(raw, str) and raw.strip().lower().startswith(("codemower-ai/code-mower/", "codemower-ai/code-mower@"))
 
 
-def _strip_shell_comment(line: str) -> str:
-    in_sq = in_dq = esc = False
-    for i, ch in enumerate(line):
-        if esc: esc = False  # noqa: E701
-        elif ch == "\\" and not in_sq: esc = True  # noqa: E701
-        elif ch == "'" and not in_dq: in_sq = not in_sq  # noqa: E701
-        elif ch == '"' and not in_sq: in_dq = not in_dq  # noqa: E701
-        elif ch == "#" and not in_sq and not in_dq and (i == 0 or line[i - 1] in " \t"): return line[:i]  # noqa: E701
-    return line
-
-
-def _split_shell_statements(text: str) -> list[str]:
+def _split_shell_statements(text: str) -> tuple[list[str], bool]:
     out, cur, in_sq, in_dq, esc, i, n = [], [], False, False, False, 0, len(text)
     while i < n:
         ch = text[i]
-        if esc: cur.append(ch); esc = False; i += 1; continue  # noqa: E701, E702
+        if esc:
+            if ch == "\n": cur.pop()  # noqa: E701
+            elif ch == "\r" and i + 1 < n and text[i + 1] == "\n": cur.pop(); i += 1  # noqa: E701, E702
+            else: cur.append(ch)  # noqa: E701
+            esc = False; i += 1; continue  # noqa: E702
         if ch == "\\" and not in_sq: cur.append(ch); esc = True; i += 1; continue  # noqa: E701, E702
         if ch == "'" and not in_dq: in_sq = not in_sq; cur.append(ch); i += 1; continue  # noqa: E701, E702
         if ch == '"' and not in_sq: in_dq = not in_dq; cur.append(ch); i += 1; continue  # noqa: E701, E702
         if not in_sq and not in_dq:
+            if ch == "#" and (not cur or cur[-1] in (" ", "\t")):
+                while i < n and text[i] != "\n": i += 1  # noqa: E701
+                continue
             nxt = text[i + 1] if i + 1 < n else ""
             if ch in ("\n", ";"): out.append("".join(cur)); cur = []; i += 1; continue  # noqa: E701, E702
             if (ch == "&" and nxt == "&") or (ch == "|" and nxt == "|"): out.append("".join(cur)); cur = []; i += 2; continue  # noqa: E701, E702
             if ch == "&" and (not cur or cur[-1] not in (">", "&")): out.append("".join(cur)); cur = []; i += 1; continue  # noqa: E701, E702
         cur.append(ch); i += 1  # noqa: E702
     if cur: out.append("".join(cur))  # noqa: E701
-    return out
+    return out, (in_sq or in_dq)
 
 
 def _has_unquoted_shell_op(stmt: str) -> bool:
@@ -281,9 +277,10 @@ def _has_unquoted_shell_op(stmt: str) -> bool:
 
 
 def _text_has_cm_exec(text: str) -> bool:
-    active = "\n".join(_strip_shell_comment(ln) for ln in text.splitlines())
-    joined = re.sub(r"\\\r?\n", "", active)
-    for seg in _split_shell_statements(joined):
+    stmts, unbalanced = _split_shell_statements(text)
+    if unbalanced and _CM_RUN_TOKEN_RE.search(text):
+        return True
+    for seg in stmts:
         stmt = seg.strip()
         if not stmt or not _CM_RUN_TOKEN_RE.search(stmt):
             continue

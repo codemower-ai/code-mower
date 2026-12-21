@@ -819,13 +819,14 @@ class DoctorFleetTests(unittest.TestCase):
             env.add_repo("owner/hybrid-multiline-run", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: |\n          pip install \\\n            code-mower\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-echo-subshell", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: echo \"$(code-mower --version)\"\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-bg-exec", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: echo hi & code-mower audit\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-multiline-quote", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: |\n          echo \"line 1\n          line 2 # not a comment\"\n          code-mower audit\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-env-pinfile", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    env:\n      PKG: code-mower==2.1.0\n"}, variables=base_vars, secrets=[])
 
             rep_mix = doctor_fleet.run_fleet_doctor(
                 fleet_repos=[
                     "owner/bad-yaml", "owner/bad-schema", "owner/http-err", "owner/sym-policy", "owner/sym-deref-file", "owner/sym-deref-dir", "owner/conflict-legacy-cfg",
                     "owner/actions-no-wf", "owner/hybrid-pin-drift", "owner/hybrid-pin-ok", "owner/hybrid-wf-drift",
-                    "owner/hybrid-legacy-wf", "owner/hybrid-codex-wf", "owner/hybrid-shell-pin", "owner/hybrid-quoted-exec", "owner/hybrid-multiline-run", "owner/hybrid-echo-subshell", "owner/hybrid-bg-exec", "owner/hybrid-env-pinfile",
+                    "owner/hybrid-legacy-wf", "owner/hybrid-codex-wf", "owner/hybrid-shell-pin", "owner/hybrid-quoted-exec", "owner/hybrid-multiline-run", "owner/hybrid-echo-subshell", "owner/hybrid-bg-exec", "owner/hybrid-multiline-quote", "owner/hybrid-env-pinfile",
                 ],
                 gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "2.3.0", rules_check_fn=_OK_RULES, env={}, home=home,
             )
@@ -852,7 +853,7 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertEqual(cm["fleet.repo.owner/hybrid-wf-drift.version_pin"].status, STATUS_FAIL)
         self.assertEqual(cm["fleet.repo.owner/hybrid-legacy-wf.version_pin"].status, STATUS_WARN)
         self.assertEqual(cm["fleet.credentials.owner/hybrid-legacy-wf"].status, STATUS_FAIL)
-        for warn_slug in ("owner/hybrid-codex-wf", "owner/hybrid-shell-pin", "owner/hybrid-quoted-exec", "owner/hybrid-multiline-run", "owner/hybrid-echo-subshell", "owner/hybrid-bg-exec", "owner/hybrid-env-pinfile"):
+        for warn_slug in ("owner/hybrid-codex-wf", "owner/hybrid-shell-pin", "owner/hybrid-quoted-exec", "owner/hybrid-multiline-run", "owner/hybrid-echo-subshell", "owner/hybrid-bg-exec", "owner/hybrid-multiline-quote", "owner/hybrid-env-pinfile"):
             self.assertEqual(cm[f"fleet.repo.{warn_slug}.version_pin"].status, STATUS_WARN, warn_slug)
 
     def test_fleet_upgrade_zero_workflow_cloud_gate_repos(self) -> None:
