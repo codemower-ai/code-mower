@@ -18,7 +18,7 @@ _REQUIRED_SESSION_TYPES = ("Aqua", "Background")
 _GUI_DOMAIN_UNAVAILABLE_RE = re.compile(r"(?:could not find domain|domain does not support specified action|bootstrap failed:\s*(?:112|113|125)\b)", re.IGNORECASE)
 _GUI_IO_ERROR_RE = re.compile(r"(?:input/output error|bootstrap failed:\s*5\b|boot-out failed:\s*5\b)", re.IGNORECASE)
 _RAILWAY_NAME_RE, _LAUNCHD_PATH_RE, _LAUNCHD_ARGS_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), re.compile(r"^\s*path\s*=\s*(.+?)\s*$", re.MULTILINE), re.compile(r"\barguments\s*=\s*\{([^}]*)\}", re.DOTALL)
-_SHELL_WORKER_RE = re.compile(r"(?:^|[\s/'\";|&()])code-mower['\"]?\s+(?:[^\n]*?\s)?worker(?=$|[\s'\";|&()])", re.DOTALL)
+_SHELL_OP_TOKENS, _SHELL_WRAPPERS, _SHELL_C_FLAG_RE = frozenset({";", "&&", "||", "|", "&", "\n"}), frozenset({"env", "exec", "nohup", "command", "builtin"}), re.compile(r"\A-[A-Za-z]*c\Z")
 _MAX_TOKEN_BYTES, _CLOUD_GATE_HEALTH_SCHEMA, _WORKER_STATUS_SCHEMA = 4096, "code_mower.githubAppHealth.v1", "code_mower.workerStatus.v1"
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 HttpGetFn = Callable[[str, Mapping[str, str], float], tuple[int | None, bytes, str | None]]
@@ -489,18 +489,69 @@ def _sync_railway_worker_token(cmd: Sequence[str], *, token: str, run: RunFn, en
     except (OSError, subprocess.SubprocessError) as exc: return {"enabled": True, "applied": False, "ok": False, "command": list(cmd), "error": f"railway CLI failed ({type(exc).__name__})"}  # noqa: E701
     if proc.returncode != 0: return {"enabled": True, "applied": False, "ok": False, "command": list(cmd), "exit_code": proc.returncode, "error": f"railway variable set failed (exit {proc.returncode})"}  # noqa: E701
     return {"enabled": True, "applied": True, "ok": True, "command": list(cmd), "exit_code": 0}
-def _is_worker_cli_prog(prog: Sequence[Any]) -> bool:
-    if _is_worker_prog(prog): return True  # noqa: E701
-    strs = [a for a in prog if isinstance(a, str)]
-    return any("code_mower.worker" in a or bool(_SHELL_WORKER_RE.search(a)) for a in strs) or any(Path(strs[i]).name == "code-mower" and i + 1 < len(strs) and strs[i + 1] == "worker" for i in range(len(strs)))
+def _subcommands_from_shell(cmd: str) -> list[list[str]] | None:
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n")
+        lex.whitespace, lex.whitespace_split = " \t\r", True
+        tokens = list(lex)
+    except ValueError: return None  # noqa: E701
+    out: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_OP_TOKENS or (tok and set(tok) <= {"\n"}):
+            if cur: out.append(cur); cur = []  # noqa: E701, E702
+        else: cur.append(tok)  # noqa: E701
+    if cur: out.append(cur)  # noqa: E701
+    return out
+def _tokens_invoke_worker(tokens: Sequence[str]) -> bool:
+    if not tokens: return False  # noqa: E701
+    if _is_worker_prog(list(tokens)): return True  # noqa: E701
+    i = 0
+    while i < len(tokens):
+        base = Path(tokens[i]).name
+        if base in _SHELL_WRAPPERS:
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-") and tokens[i] != "--": i += 1  # noqa: E701
+            if i < len(tokens) and tokens[i] == "--": i += 1  # noqa: E701
+            continue
+        if "=" in tokens[i] and not tokens[i].startswith("-") and worker._STRICT_ENV_KEY_RE.fullmatch(tokens[i].split("=", 1)[0]): i += 1; continue  # noqa: E701, E702
+        break
+    rem = list(tokens[i:])
+    if not rem: return False  # noqa: E701
+    if _is_worker_prog(rem): return True  # noqa: E701
+    head = Path(rem[0]).name
+    if head == "code-mower": return len(rem) >= 2 and rem[1] == "worker"  # noqa: E701
+    if _PY_NAME_RE.fullmatch(head):
+        for j in range(1, len(rem) - 1):
+            if rem[j] == "-m" and (rem[j + 1] == "code_mower.worker" or (rem[j + 1] in {"code_mower", "code_mower.cli"} and j + 2 < len(rem) and rem[j + 2] == "worker")): return True  # noqa: E701
+            if rem[j] == "-c" and "code_mower.worker" in rem[j + 1]: return True  # noqa: E701
+    if head == "eval" and any(("code-mower" in a or "code_mower" in a) and "worker" in a for a in rem[1:]): return True  # noqa: E701
+    return False
 def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_env_real: str, home: Path) -> bool:
     prog_list = pl.get("ProgramArguments") if isinstance(pl.get("ProgramArguments"), list) else []
     all_prog = [*([pl["Program"]] if isinstance(pl.get("Program"), str) else []), *(a for a in prog_list if isinstance(a, str))]
     env_vals = [v for v in pl.get("EnvironmentVariables", {}).values() if isinstance(v, str)] if isinstance(pl.get("EnvironmentVariables"), Mapping) else []
     path_re = re.compile(r"(?:^|[\s='\":,;()|&])(?:" + "|".join(re.escape(p) for p in dict.fromkeys((str(target_env), target_env_real))) + r")(?=$|[\s'\";|&(),])")
     if any(path_re.search(s) for s in (*all_prog, *env_vals)): return True  # noqa: E701
+    default_env_real = os.path.realpath(_env_path(None, home=home))
     c_env_flag = _plist_flag(prog_list, "--env-file")
-    return (c_env_flag is not None or pl.get("Label") == LAUNCHAGENT_LABEL or _is_worker_cli_prog(all_prog)) and os.path.realpath(_env_path(c_env_flag, home=home)) == target_env_real
+    if (c_env_flag is not None or pl.get("Label") == LAUNCHAGENT_LABEL) and os.path.realpath(_env_path(c_env_flag, home=home)) == target_env_real: return True  # noqa: E701
+    def _sub_uses_env(sub: Sequence[str]) -> bool:
+        if not _tokens_invoke_worker(sub): return False  # noqa: E701
+        sub_env = _plist_flag(sub, "--env-file")
+        if sub_env is None: return default_env_real == target_env_real  # noqa: E701
+        if any(ch in sub_env for ch in "$`*?") or not (os.path.isabs(sub_env) or sub_env.startswith("~")): return True  # noqa: E701
+        return os.path.realpath(_env_path(sub_env, home=home)) == target_env_real
+    if _sub_uses_env(all_prog): return True  # noqa: E701
+    for j in range(len(all_prog) - 1):
+        if _SHELL_C_FLAG_RE.fullmatch(all_prog[j]):
+            script = all_prog[j + 1]
+            subs = _subcommands_from_shell(script)
+            if subs is None:
+                if "code-mower" in script or "code_mower" in script: return True  # noqa: E701
+                continue
+            if any(_sub_uses_env(sub) for sub in subs): return True  # noqa: E701
+    return default_env_real == target_env_real and any(("code-mower" in Path(a).name or "code_mower" in Path(a).name) and "worker" in Path(a).name for a in all_prog)
 def _build_railway_hint(railway_cmd: Sequence[str], *, target_env: Path, env_has_active_token: bool, token_file: Path | None) -> str | None:
     if "--service" not in railway_cmd or "--environment" not in railway_cmd: return None  # noqa: E701
     if env_has_active_token: return f"grep '^{worker.WORKER_TOKEN_ENV_KEY}=' {shlex.quote(str(target_env))} | cut -d= -f2- | {shlex.join(railway_cmd)}"  # noqa: E701
@@ -602,13 +653,19 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
             if not cp["ok"]: report.update({"ok": False, "error": cp["readyz"]["detail"], "remediation": "Verify --control-plane-url and Cloud Gate health before running with --apply."})  # noqa: E701
         return report
     _req(resolved_url is not None, "control-plane URL is required for --apply (pass --control-plane-url or set CODE_MOWER_CLOUD_GATE_URL)")
-    env_written, initial_sig = False, runners._env_stat_sig(initial_st)
+    env_written, initial_sig, dom_detail = False, runners._env_stat_sig(initial_st), None
+    if sync_railway:
+        assert valid_r_svc is not None and valid_r_env is not None
+        dom_ok, dom_detail = _verify_railway_service_matches_url(resolved_url, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
+        if not dom_ok:
+            report.update({"ok": False, "paired": False, "env_written": False, "error": f"refusing --sync-railway: {dom_detail}", "remediation": "Verify --railway-service, --railway-env, and the linked Railway project match --control-plane-url before retrying."})
+            return report
     cp = verify_control_plane_pairing(resolved_url, token=token, check_auth=True, allow_insecure_localhost=allow_insecure_localhost, timeout=valid_timeout, http_get=http_get)
     report["control_plane"] = cp
     if sync_railway:
         ws_pre = cp.get("worker_status") or {}
         if cp["ok"]:
-            report["railway_sync"] = {"enabled": True, "applied": False, "ok": True, "skipped": "already_paired", "command": railway_cmd}
+            report["railway_sync"] = {"enabled": True, "applied": False, "ok": True, "skipped": "already_paired", "verified_host": dom_detail, "command": railway_cmd}
         elif not cp["readyz"]["ok"]:
             report.update({"ok": False, "paired": False, "env_written": False, "error": cp["readyz"]["detail"], "remediation": "Verify Cloud Gate /readyz health before syncing CODE_MOWER_WORKER_TOKEN to Railway."})
             return report
@@ -622,11 +679,6 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
             report.update({"ok": False, "paired": False, "env_written": False, "error": str(ws_pre.get("detail") or "control-plane /worker/status check failed"), "remediation": "Verify Cloud Gate /worker/status health before syncing CODE_MOWER_WORKER_TOKEN to Railway."})
             return report
         else:
-            assert valid_r_svc is not None and valid_r_env is not None
-            dom_ok, dom_detail = _verify_railway_service_matches_url(resolved_url, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
-            if not dom_ok:
-                report.update({"ok": False, "paired": False, "env_written": False, "error": f"refusing --sync-railway: {dom_detail}", "remediation": "Verify --railway-service, --railway-env, and the linked Railway project match --control-plane-url before retrying."})
-                return report
             _write_worker_env_atomic(target_env, merged, home=base_home, expected_sig=initial_sig)
             env_written = True
             report["railway_hint"] = _build_railway_hint(railway_cmd, target_env=target_env, env_has_active_token=True, token_file=tok_path)
