@@ -987,8 +987,7 @@ class InstallationTokenProvider:
                 json.dumps(request_payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
                 self._timeout_seconds,
             )
-            slot = self._slot_locked(inst_id) if response.status == 401 else self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)
-            if response.status != 401 and self._scoped_repo_names_locked(inst_id, slug) != scoped_repo_names: raise GitHubAppAuthError(f"installation {inst_id} repository scope changed during token exchange")  # noqa: E701
+            slot = self._slot_locked(inst_id)
             if _is_auth_rate_limit_response(response.status, response.headers, response.body):
                 retry_after = _parse_auth_retry_after_seconds(
                     response.headers,
@@ -1056,6 +1055,8 @@ class InstallationTokenProvider:
                 raise GitHubAppAuthError(
                     f"installation token exchange failed with unexpected HTTP {response.status}"
                 )
+            slot = self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)
+            if self._scoped_repo_names_locked(inst_id, slug) != scoped_repo_names: raise GitHubAppAuthError(f"installation {inst_id} repository scope changed during token exchange")  # noqa: E701
 
             try:
                 payload = json.loads(response.body.decode("utf-8"))
