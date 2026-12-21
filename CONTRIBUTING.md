@@ -70,8 +70,9 @@ owner has intentionally published the underlying corpus.
 
 Every Markdown file under `docs/` is classified in
 `docs/docs-manifest.yml`. Read `docs/documentation-lifecycle.md` before adding,
-moving, or changing release-sensitive documentation. Run these checks before
-opening a documentation pull request:
+moving, or changing release-sensitive documentation. Using the repo-root `.venv`
+created in [Development Setup](#development-setup) above, run these checks
+before opening a documentation pull request:
 
 ```bash
 .venv/bin/python -m code_mower.docs_lifecycle

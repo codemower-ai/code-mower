@@ -42,16 +42,22 @@ bumps:
 # List the 51 seeded cases offline (zero egress):
 code-mower calibration bench --list
 
-# Run live reviewer CLIs and save a provenance-pinned baseline scorecard:
-code-mower calibration bench --live --lanes claude,codex --save-baseline .code-mower/calibration-baseline.json
+# Run live reviewer CLIs and save a provenance-pinned baseline scorecard
+# (pin Codex with --model codex=<model> or CODE_MOWER_CODEX_MODEL / CODEX_MODEL / OPENAI_MODEL,
+# since the codex provider template has no default_model and --gate/--check-version-bump require model provenance):
+code-mower calibration bench --live --lanes claude,codex --model codex=<codex-model> \
+  --save-baseline .code-mower/calibration-baseline.json
 
 # Gate a run (or offline --results-file) against a saved baseline (exits non-zero on regression/drift):
-code-mower calibration bench --live --lanes claude,codex --baseline .code-mower/calibration-baseline.json --gate --markdown
+code-mower calibration bench --live --lanes claude,codex --model codex=<codex-model> \
+  --baseline .code-mower/calibration-baseline.json --gate --markdown
 
 # Check whether installed model or harness CLI versions drifted from the saved baseline (exits non-zero on bump):
-code-mower calibration bench --baseline .code-mower/calibration-baseline.json --check-version-bump
+code-mower calibration bench --baseline .code-mower/calibration-baseline.json \
+  --model codex=<codex-model> --check-version-bump
 # Combine with --live to automatically re-benchmark and re-gate only when a version bump is detected:
-code-mower calibration bench --baseline .code-mower/calibration-baseline.json --check-version-bump --live --json
+code-mower calibration bench --baseline .code-mower/calibration-baseline.json \
+  --model codex=<codex-model> --check-version-bump --live --json
 ```
 
 Additional supported flags include `--results-file`, `--cases-file`,

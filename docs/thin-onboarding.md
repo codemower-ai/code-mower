@@ -12,12 +12,14 @@ code-mower init --preset team --thin --apply
 code-mower policy validate
 ```
 
-Commit `.code-mower/policy.yml` and `.github/workflows/code-mower.yml`, install
-the Hosted GitHub App when using the default `gate_publisher: cloud_app` (or
-set `gate_publisher: github_actions` for an Actions-hosted gate), and protect
-the default branch with `code-mower doctor --fix-branch-protection` (see
+Commit `.code-mower/policy.yml` and `.github/workflows/code-mower.yml`.
+`init --preset <solo|team|regulated> --thin` is Cloud-Gate-backed
+(`gate_publisher: cloud_app` in both files), so install the Hosted GitHub App
+to publish `code-mower/gate` and protect the default branch following
 [v2 Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md) and
-[GitHub App Setup](github-app-setup.md)).
+[GitHub App Setup](github-app-setup.md). For an Actions-hosted thin gate
+(which requires root `code-mower.yml` on the default branch), use the legacy v1
+`--profile thin` flow below.
 
 ## Legacy v1 3-Step Onboarding Flow (`--profile thin`)
 

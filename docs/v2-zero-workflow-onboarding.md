@@ -130,16 +130,18 @@ projection with explicit limits (`max_pr_lines` and `max_pr_files`).
 `max_pr_files` is a projection field, outside the v2 YAML `budgets` keys.
 To load policy into the App with zero `contents: read`, use either:
 
-- **Signed DB policy sync (recommended when `CODE_MOWER_GATE_STATE_DB` and `CODE_MOWER_POLICY_SYNC_TOKEN` are enabled on the Hosted Cloud Gate):**
+- **Signed DB policy sync (recommended when `CODE_MOWER_GATE_STATE_DB` and `CODE_MOWER_POLICY_SYNC_TOKEN` are enabled on the Hosted Cloud Gate; export the same `CODE_MOWER_POLICY_SYNC_TOKEN` locally or store it in `~/.config/code-mower/worker.env`):**
   ```sh
   code-mower policy sync-cloud --cloud-gate-url https://<your-gate-host>
   code-mower policy sync-cloud --apply --cloud-gate-url https://<your-gate-host>
   ```
 - **Manual DB-free env/file map:** Supply a `{"owner/repo": <projection>}` JSON
   map via `CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` or
-  `CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE`. Populate `owner_logins` and
-  `decision_authorities` in that projection, or set owner logins with
-  `CODE_MOWER_GITHUB_APP_OWNER_LOGINS`.
+  `CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE`.
+
+In either mode, set `CODE_MOWER_GITHUB_APP_OWNER_LOGINS` on the Hosted Cloud
+Gate (or populate `owner_logins` and `decision_authorities` in the policy
+projection) so repository owner approvals can unblock protected-path guardrails.
 
 ### Step 3 (Optional): Preview Existing Governance Translation
 
@@ -330,6 +332,17 @@ code-mower worker service remove
 
 Verify worker liveness, version alignment, and provider smoke health across the
 fleet with `code-mower doctor --fleet`, which reports `fleet.worker_online`,
-`fleet.worker_version`, and `fleet.worker_smoke` checks. For legacy
-GitHub-Actions-dispatched hosts, `code-mower runners smoke|status|add` remains
-available in [Self-Hosted Mac Audit Runner](self-hosted-mac-runner.md).
+`fleet.worker_version`, and `fleet.worker_smoke` checks. Supply
+`--cloud-gate-url` (or persist `cloud_gate_url` in `~/.config/code-mower/fleet.json`
+via `code-mower fleet init-config`, or export `CODE_MOWER_CLOUD_GATE_URL`) so
+`doctor --fleet` queries `/readyz` instead of skipping worker checks, and pass
+`--runners-host <worker-host>` when running from a different machine than the
+worker host so `fleet.worker_smoke` runs remotely (omit `--runners-host` on the
+worker host itself):
+
+```sh
+code-mower doctor --fleet --cloud-gate-url https://<your-gate-host> --runners-host <worker-host>
+```
+
+For legacy GitHub-Actions-dispatched hosts, `code-mower runners smoke|status|add`
+remains available in [Self-Hosted Mac Audit Runner](self-hosted-mac-runner.md).
