@@ -161,3 +161,131 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             self.assertFalse(worker_api._has_matching_check_run(rec.client, REPO, posted | {"output": {**posted["output"], "text": "different"}}, "code-mower-gate"))
             row = store._conn_or_raise().execute("SELECT status, verdict, findings_count FROM audit_jobs WHERE dispatch_id=?", (job["dispatch_id"],)).fetchone()
             self.assertEqual(tuple(row), ("completed", "blocked", 1))
+
+    def test_mint_worker_clone_token_contract_and_claim_wiring(self) -> None:
+        import socket
+        from code_mower.github_app.auth import DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS, GitHubAppAuthError, GitHubAppRateLimitError, _connect_tcp_deadline, _read_bounded_deadline, default_http_transport
+        def _tok_resp(tok: str = "ghs_ok", perms: dict[str, str] | None = None, sel: str = "selected", repos: list[dict[str, str]] | None = None) -> RawHttpResponse:
+            body: dict[str, Any] = {"token": tok, "expires_at": "2099-01-01T00:00:00Z", "repository_selection": sel, "permissions": perms or {"contents": "read", "pull_requests": "read", "metadata": "read"}}
+            if repos is not None: body["repositories"] = repos  # noqa: E701
+            return RawHttpResponse(201, {}, json.dumps(body).encode())
+        for bad_prof in ("shadow", "active"):
+            with self.assertRaises(GitHubAppAuthError): GitHubAppConfig(app_id="123", installation_id=456, private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile(bad_prof), allow_worker_clone_tokens=True)  # noqa: E701
+        disabled_prov = InstallationTokenProvider(GitHubAppConfig(app_id="123", installation_id=456, private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile("active_pr_ops")), transport=lambda *_a: (_ for _ in ()).throw(AssertionError("must not call transport")), signer=lambda _d: b"sig")
+        with self.assertRaisesRegex(GitHubAppAuthError, "not enabled"): disabled_prov.mint_worker_clone_token(REPO)  # noqa: E701
+        now, calls, mode, signer_calls = [1000.0], [], ["ok"], [0]
+        cfg = GitHubAppConfig(app_id="123", private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO, "other/lib")), profile=get_profile("active_pr_ops"), app_slug="code-mower-gate", allow_checks_write=True, allow_worker_clone_tokens=True, repo_installations={REPO: 456, "other/lib": 789})
+        def _auth_transport(method: str, url: str, _h: Any, body: bytes | None, timeout: float) -> RawHttpResponse:
+            calls.append((method, url, json.loads((body or b"{}").decode("utf-8")), timeout))
+            m = mode[0]
+            if m == "422": return RawHttpResponse(422, {}, b'{"message":"contents not granted"}')  # noqa: E701
+            if m == "429": return RawHttpResponse(429, {"Retry-After": "30"}, b'{"message":"rate limit"}')  # noqa: E701
+            if m == "write": return _tok_resp("ghs_w", {"contents": "write", "pull_requests": "read"}, repos=[{"full_name": REPO}])  # noqa: E701
+            if m == "extra": return _tok_resp("ghs_e", {"contents": "read", "pull_requests": "read", "issues": "read"}, repos=[{"full_name": REPO}])  # noqa: E701
+            if m == "all_repos": return _tok_resp("ghs_a", sel="all", repos=[{"full_name": REPO}])  # noqa: E701
+            if m == "missing_repos": return _tok_resp("ghs_m", repos=None)  # noqa: E701
+            if m == "invalidate_midflight": provider.invalidate_repo_installation(REPO)  # noqa: E701
+            if m == "ctrl": return _tok_resp("ghs_ctrl_tok", {"metadata": "read", "pull_requests": "write", "issues": "write", "statuses": "write", "checks": "write"})  # noqa: E701
+            return _tok_resp(f"ghs_clone_{len(calls)}", repos=[{"full_name": REPO if "/456/" in url else "other/lib"}])
+        provider = InstallationTokenProvider(cfg, transport=_auth_transport, signer=lambda _d: (signer_calls.__setitem__(0, signer_calls[0] + 1) or b"sig"), clock=lambda: now[0])
+        t1, t2, t_other = provider.mint_worker_clone_token(REPO), provider.mint_worker_clone_token(REPO), provider.mint_worker_clone_token("other/lib")
+        self.assertEqual((t1.token, t2.token, t_other.token, t1.installation_id, t_other.installation_id, provider.token_refresh_count, provider.health_snapshot()["installations"]["456"]["has_cached_token"], calls[0][2], calls[0][3], calls[2][1].endswith("/app/installations/789/access_tokens"), calls[2][2]["repositories"]), ("ghs_clone_1", "ghs_clone_2", "ghs_clone_3", 456, 789, 0, False, {"permissions": {"contents": "read", "pull_requests": "read"}, "repositories": ["widget"]}, DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS, True, ["lib"]))
+        for bad_mode in ("422", "write", "extra", "all_repos", "missing_repos"):
+            mode[0] = bad_mode
+            with self.assertRaises(GitHubAppAuthError): provider.mint_worker_clone_token(REPO)  # noqa: E701
+            self.assertEqual((provider.is_halted, provider.is_halted_for(repo=REPO)), (False, False))
+        mode[0] = "invalidate_midflight"
+        with self.assertRaises(GitHubAppAuthError): provider.mint_worker_clone_token(REPO)  # noqa: E701
+        provider.register_repo_installation(REPO, 456); mode[0] = "429"  # noqa: E702
+        with self.assertRaises(GitHubAppRateLimitError): provider.mint_worker_clone_token(REPO)  # noqa: E701
+        c_before, s_before = len(calls), signer_calls[0]
+        with self.assertRaises(GitHubAppRateLimitError): provider.mint_worker_clone_token(REPO)  # noqa: E701
+        self.assertEqual((len(calls), signer_calls[0]), (c_before, s_before))
+        mode[0] = "ctrl"; self.assertEqual(provider.get_token(repo=REPO).token, "ghs_ctrl_tok"); now[0] += 35.0  # noqa: E702
+        disc_cfg = GitHubAppConfig(app_id="123", private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile("active_pr_ops"), allow_worker_clone_tokens=True)
+        disc_prov = InstallationTokenProvider(disc_cfg, transport=lambda *_a: RawHttpResponse(404, {}, b"{}"), signer=lambda _d: b"sig")
+        with self.assertRaises(GitHubAppAuthError): disc_prov.mint_worker_clone_token(REPO)  # noqa: E701
+        self.assertEqual((disc_prov.is_halted, disc_prov.is_halted_for(repo=REPO)), (False, False))
+        disc_timeouts, disc_clock, post_delay = [], [2000.0], [1.5]
+        def _slow_disc(method: str, _u: str, _h: Any, _b: bytes | None, timeout: float) -> RawHttpResponse:
+            disc_timeouts.append(timeout); disc_clock[0] += 3.0 if method == "GET" else post_delay[0]  # noqa: E702
+            return RawHttpResponse(200, {}, b'{"id": 456}') if method == "GET" else _tok_resp("ghs_budget_ok", repos=[{"full_name": REPO}])
+        self.assertEqual(InstallationTokenProvider(disc_cfg, transport=_slow_disc, signer=lambda _d: b"sig", clock=lambda: disc_clock[0]).mint_worker_clone_token(REPO).token, "ghs_budget_ok")
+        self.assertEqual(disc_timeouts, [5.0, 2.0])
+        post_delay[0] = 6.0; over_prov = InstallationTokenProvider(disc_cfg, transport=_slow_disc, signer=lambda _d: b"sig", clock=lambda: disc_clock[0])  # noqa: E702
+        with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"): over_prov.mint_worker_clone_token(REPO)  # noqa: E701
+        self.assertFalse(over_prov.is_halted)
+        late_now, parsed_flag, orig_loads = [3000.0], [False], json.loads
+        late_prov = InstallationTokenProvider(cfg, transport=lambda *_a: _tok_resp("ghs_too_late", repos=[{"full_name": REPO}]), signer=lambda _d: b"sig", clock=lambda: late_now[0])
+        with mock.patch("code_mower.github_app.auth.json.loads", side_effect=lambda raw: (parsed_flag.__setitem__(0, True), late_now.__setitem__(0, 3006.0), orig_loads(raw))[2]), self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"):
+            late_prov.mint_worker_clone_token(REPO)
+        self.assertTrue(parsed_flag[0])
+        trickle_t, seen_so = [100.0], []
+        class _TrickleStream:
+            def __init__(self) -> None: self._c, self.fp = [b"abc", b"def"], type("_FP", (), {"raw": type("_R", (), {"_sock": type("_S", (), {"settimeout": staticmethod(seen_so.append)})()})()})()  # noqa: E704
+            def read(self, _n: int) -> bytes: raise AssertionError("must prefer read1")  # noqa: E704
+            def read1(self, _n: int) -> bytes: trickle_t[0] += 0.6; return self._c.pop(0) if self._c else b""  # noqa: E702, E704
+        with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"): _read_bounded_deadline(_TrickleStream(), max_bytes=1024, deadline=101.0, monotonic=lambda: trickle_t[0])  # noqa: E701
+        self.assertEqual([round(x, 2) for x in seen_so], [1.0, 0.4])
+        srv, stop_hdr = socket.socket(socket.AF_INET, socket.SOCK_STREAM), threading.Event()
+        srv.bind(("127.0.0.1", 0)); srv.listen(1); hdr_port = srv.getsockname()[1]  # noqa: E702
+        def _trickle_headers() -> None:
+            try:
+                conn, _ = srv.accept()
+                try:
+                    conn.recv(4096)
+                    for b in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 40 + b"\r\n\r\n":
+                        if stop_hdr.is_set(): break  # noqa: E701
+                        conn.sendall(bytes([b])); time.sleep(0.04)  # noqa: E702
+                finally: conn.close()  # noqa: E701
+            except OSError: pass  # noqa: E701
+        hdr_t = threading.Thread(target=_trickle_headers, daemon=True); hdr_t.start(); t_hdr = time.monotonic()  # noqa: E702
+        try:
+            with self.assertRaises(GitHubAppAuthError): default_http_transport("GET", f"http://127.0.0.1:{hdr_port}/slow", {}, None, 0.18)  # noqa: E701
+            self.assertLess(time.monotonic() - t_hdr, 1.5)
+        finally: stop_hdr.set(); srv.close(); hdr_t.join(timeout=2.0)  # noqa: E701, E702
+        tcp_t, tcp_attempts = [500.0], []
+        class _SlowFailSock:
+            def settimeout(self, t: float) -> None: tcp_attempts.append(round(t, 2))  # noqa: E704
+            def connect(self, _sa: Any) -> None: tcp_t[0] += 0.6; raise OSError("refused")  # noqa: E702, E704
+            def close(self) -> None: return None  # noqa: E704
+        with mock.patch("code_mower.github_app.auth.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 1)), (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 2)), (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 3))]), mock.patch("code_mower.github_app.auth.socket.socket", side_effect=lambda *_a: _SlowFailSock()), self.assertRaises(TimeoutError):
+            _connect_tcp_deadline("example.test", 443, 501.0, monotonic=lambda: tcp_t[0])
+        self.assertEqual(tcp_attempts, [1.0, 0.4])
+        dns_unblock, t_dns = threading.Event(), time.monotonic()
+        try:
+            with mock.patch("code_mower.github_app.auth.socket.getaddrinfo", side_effect=lambda *_a: (dns_unblock.wait(2.0), [])[1]), self.assertRaisesRegex(TimeoutError, "DNS resolution"):
+                _connect_tcp_deadline("hung.example.test", 443, time.monotonic() + 0.05)
+            self.assertLess(time.monotonic() - t_dns, 0.5)
+        finally: dns_unblock.set()  # noqa: E701
+        lock_prov, acq, rel = InstallationTokenProvider(cfg, transport=_auth_transport, signer=lambda _d: b"sig"), threading.Event(), threading.Event()
+        holder = threading.Thread(target=lambda: (lock_prov._lock.acquire(), acq.set(), rel.wait(2.0), lock_prov._lock.release()), daemon=True)
+        holder.start(); acq.wait(2.0); t0 = time.monotonic()  # noqa: E702
+        try:
+            with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"): lock_prov.mint_worker_clone_token(REPO, timeout_seconds=0.05)  # noqa: E701
+            self.assertLess(time.monotonic() - t0, 0.5)
+        finally: rel.set(); holder.join(timeout=2.0)  # noqa: E701, E702
+        mode[0] = "ok"
+        mk_rec = lambda p: Reconciler(GitHubAppClient(p, transport=lambda *_a: RawHttpResponse(200, {}, b"{}"), allow_checks_write=True), webhook_secret="webhook-secret", trusted_audit_app_slugs=("code-mower-gate",))  # noqa: E731
+        rec, disabled_rec, over_rec = mk_rec(provider), mk_rec(disabled_prov), mk_rec(over_prov)
+        with GateStateStore(":memory:") as store:
+            raw_claim = json.dumps({"worker_id": "w-clone", "version": "2.3.0", "lanes": ["codex"]}).encode("utf-8")
+            sig = [compute_webhook_signature(raw_claim, TOKEN_FIXTURE)]
+            store.enqueue_job(AuditDispatchKey(REPO, 40, SHA_A, "codex"))
+            st0, body0 = worker_api.dispatch_worker_post("/worker/claim", sig, raw_claim, state_store=store, worker_token=TOKEN_FIXTURE, reconciler=disabled_rec)
+            store.enqueue_job(AuditDispatchKey(REPO, 44, SHA_A, "codex"))
+            st_over, body_over = worker_api.dispatch_worker_post("/worker/claim", sig, raw_claim, state_store=store, worker_token=TOKEN_FIXTURE, reconciler=over_rec)
+            self.assertEqual((st0, "clone_token" in body0["job"], "clone_token_error" in body0["job"], st_over, "clone_token" in body_over["job"], "clone_token_expires_at" in body_over["job"], body_over["job"]["clone_token_error"]), (200, False, False, 200, False, False, "clone_token_auth_unavailable"))
+            port = self._start_server(rec, store)
+            store.enqueue_job(AuditDispatchKey(REPO, 41, SHA_A, "codex"))
+            st, body = self._req(port, "POST", "/worker/claim", {"worker_id": "w-clone", "version": "2.3.0", "lanes": ["codex"]})
+            claimed = body["job"]
+            self.assertEqual((st, claimed["clone_token"].startswith("ghs_clone_"), claimed["clone_token_expires_at"], "clone_token_error" in claimed), (200, True, "2099-01-01T00:00:00+00:00", False))
+            self.assertNotIn(claimed["clone_token"], "\n".join(store._conn_or_raise().iterdump()))
+            mode[0] = "422"; store.enqueue_job(AuditDispatchKey(REPO, 42, SHA_A, "codex"))  # noqa: E702
+            st2, body2 = self._req(port, "POST", "/worker/claim", {"worker_id": "w-clone", "version": "2.3.0", "lanes": ["codex"]})
+            self.assertEqual((st2, "clone_token" in body2["job"], body2["job"]["clone_token_error"], provider.is_halted), (200, False, "clone_token_scope_rejected", False))
+            store.enqueue_job(AuditDispatchKey(REPO, 43, SHA_A, "codex"))
+            st3, body3 = worker_api.dispatch_worker_post("/worker/claim", sig, raw_claim, state_store=store, worker_token=TOKEN_FIXTURE, reconciler=rec, mint_clone_token=lambda _r: (_ for _ in ()).throw(RuntimeError("secret-leak-token-xyz")))
+            self.assertEqual((st3, "clone_token" in body3["job"], body3["job"]["clone_token_error"]), (200, False, "clone_token_unavailable"))
+            self.assertNotIn("secret-leak-token-xyz", json.dumps(body3))

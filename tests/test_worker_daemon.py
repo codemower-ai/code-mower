@@ -153,21 +153,27 @@ class WorkerDaemonTests(unittest.TestCase):
     def test_private_git_auth_lane_rejection_cancel_retry_and_bounded_results(self) -> None:
         mgr = worker.BareMirrorManager()
         gh_env, local_env = mgr._git_env(github_https=True, github_token=SYNTHETIC_CRED), mgr._git_env(github_https=False, github_token=SYNTHETIC_CRED)
-        self.assertEqual((gh_env["GIT_CONFIG_COUNT"], gh_env["GIT_CONFIG_VALUE_0"], gh_env["GIT_CONFIG_VALUE_1"], gh_env["GH_TOKEN"]), ("2", "", "!gh auth git-credential", SYNTHETIC_CRED))
-        self.assertTrue("GITHUB_TOKEN" not in gh_env and "GIT_CONFIG_COUNT" not in local_env)
-        self.assertEqual((worker.build_auditor_env("codex", home_env={"HOME": "/tmp/h"}, artifact_dir=Path("/tmp/a"), worker_env={"GH_TOKEN": SYNTHETIC_CRED})["GITHUB_TOKEN"], worker.build_auditor_env("codex", home_env={"HOME": "/tmp/h"}, artifact_dir=Path("/tmp/a"), worker_env={}, ambient_env={"GH_TOKEN": SYNTHETIC_CRED})["GITHUB_TOKEN"]), (SYNTHETIC_CRED, SYNTHETIC_CRED))
+        self.assertEqual((gh_env["GIT_CONFIG_COUNT"], gh_env["GIT_CONFIG_KEY_0"], gh_env["GIT_CONFIG_VALUE_0"], gh_env["GIT_CONFIG_KEY_1"], gh_env["GIT_CONFIG_VALUE_1"], gh_env["GIT_CONFIG_KEY_2"], gh_env[worker.GIT_TOKEN_ENV_KEY]), ("3", "credential.helper", "", "credential.https://github.com.helper", "", "credential.https://github.com.helper", SYNTHETIC_CRED))
+        self.assertIn("x-access-token", gh_env["GIT_CONFIG_VALUE_2"])
+        self.assertNotIn(SYNTHETIC_CRED, gh_env["GIT_CONFIG_VALUE_2"])
+        self.assertTrue("GITHUB_TOKEN" not in gh_env and "GH_TOKEN" not in gh_env and "GIT_CONFIG_COUNT" not in local_env and worker.GIT_TOKEN_ENV_KEY not in local_env)
+        for env_case in (worker.build_auditor_env("codex", home_env={"HOME": "/tmp/h"}, artifact_dir=Path("/tmp/a"), worker_env={"GH_TOKEN": SYNTHETIC_CRED, "GITHUB_TOKEN": SYNTHETIC_CRED, worker.GIT_TOKEN_ENV_KEY: SYNTHETIC_CRED}), worker.build_auditor_env("codex", home_env={"HOME": "/tmp/h"}, artifact_dir=Path("/tmp/a"), worker_env={}, ambient_env={"GH_TOKEN": SYNTHETIC_CRED, "GITHUB_TOKEN": SYNTHETIC_CRED, worker.GIT_TOKEN_ENV_KEY: SYNTHETIC_CRED})):
+            self.assertTrue(all(k not in env_case for k in ("GITHUB_TOKEN", "GH_TOKEN", worker.GIT_TOKEN_ENV_KEY, worker.WORKER_TOKEN_ENV_KEY)))
         with tempfile.TemporaryDirectory() as tmp:
             root, seen_fetch, orig_sub = Path(tmp), [], worker.subprocess.run
             (gh_dir := root / ".config" / "gh").mkdir(parents=True)
             self.assertEqual(worker.build_auditor_env("codex", home_env={"HOME": "/tmp/h"}, artifact_dir=root, worker_env={}, ambient_env={}, source_home=root)["GH_CONFIG_DIR"], str(gh_dir))
+            self.assertNotIn("GH_CONFIG_DIR", worker.build_auditor_env("codex", home_env={"HOME": "/tmp/h"}, artifact_dir=root, worker_env={}, ambient_env={}, source_home=root, has_github_token=True))
             fake_pw = type("_PW", (), {"run_git": staticmethod(lambda _rp, a, **_k: subprocess.CompletedProcess(a, 0, "https://github.com/acme/private.git\n" if a[:2] == ["remote", "get-url"] else "ok\n", ""))})()
             try:
                 worker.subprocess.run = lambda cmd, **kw: seen_fetch.append((cmd, kw["env"])) or subprocess.CompletedProcess(cmd, 0, "", "")  # type: ignore[assignment]
                 with worker._authenticated_pr_worktree_git(fake_pw, root, token=SYNTHETIC_CRED, gh_config_dir=str(gh_dir)):
                     fake_pw.run_git(root, ["fetch", "origin", "main"])
                     fake_pw.run_git(root, ["rev-parse", "HEAD"])
+                with worker._authenticated_pr_worktree_git(fake_pw, root, token=None, gh_config_dir=str(gh_dir)):
+                    fake_pw.run_git(root, ["fetch", "origin", "main"])
             finally: worker.subprocess.run = orig_sub  # type: ignore[assignment]  # noqa: E701
-            self.assertEqual((len(seen_fetch), seen_fetch[0][1]["GIT_CONFIG_VALUE_1"], seen_fetch[0][1]["GH_TOKEN"]), (1, "!gh auth git-credential", SYNTHETIC_CRED))
+            self.assertEqual((len(seen_fetch), seen_fetch[0][1]["GIT_CONFIG_KEY_2"], seen_fetch[0][1][worker.GIT_TOKEN_ENV_KEY], "GH_TOKEN" in seen_fetch[0][1], seen_fetch[1][1]["GIT_CONFIG_VALUE_2"], seen_fetch[1][1]["GH_CONFIG_DIR"]), (2, "credential.https://github.com.helper", SYNTHETIC_CRED, False, "!gh auth git-credential", str(gh_dir)))
         cancel_ev, calls = threading.Event(), []
         class _FakeClient:
             def __init__(self, code: int, trigger_cancel: bool = False) -> None: self.code, self.trigger_cancel = code, trigger_cancel  # noqa: E704
@@ -283,4 +289,46 @@ class WorkerDaemonTests(unittest.TestCase):
             _git(clone, "add", "code-mower.yml"); _git(clone, "commit", "-m", "main opt-in"); _git(clone, "push", "origin", "HEAD:refs/heads/main")  # noqa: E702
             _git(clone, "checkout", "feature-base")
             self.assertTrue(worker._read_default_branch_include_structured_findings(pr_meta_opt_out, clone, pr_worktree=pr_worktree, cm_config=cm_config))
+
+    def test_per_lease_clone_token_git_auth_isolation_and_redaction(self) -> None:
+        import io
+        from unittest import mock
+        clone_tok, static_tok = "ghs_lease_clone_secret_987", "ghp_static_fallback_123"
+        cred_env = worker._github_git_env(github_https=True, github_token=clone_tok, base_env={"PATH": "/usr/bin:/bin"})
+        fill_ok = subprocess.run(["git", "credential", "fill"], input="protocol=https\nhost=github.com\n\n", text=True, capture_output=True, env=cred_env, check=True)
+        fill_other = subprocess.run(["git", "credential", "fill"], input="protocol=https\nhost=evil.example.com\n\n", text=True, capture_output=True, env=cred_env, check=False)
+        self.assertTrue("username=x-access-token\n" in fill_ok.stdout and f"password={clone_tok}\n" in fill_ok.stdout and fill_other.returncode != 0 and clone_tok not in (fill_other.stdout + fill_other.stderr))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote, sha = _create_remote_bare_repo(root, pr_number=60)
+            seen_checkout_tokens, seen_popen = [], []
+            mirrors = worker.BareMirrorManager(root / "mirrors", url_builder=lambda _r: remote.as_uri(), github_token=static_tok)
+            orig_checkout = mirrors.checkout
+            mirrors.checkout = lambda repo, **kw: (seen_checkout_tokens.append(kw.get("github_token")), orig_checkout(repo, **kw))[1]  # type: ignore[method-assign]
+            class _FakeProc:
+                pid, returncode = 999999, 0
+                def __init__(self, argv: list[str], env: dict[str, str], stdin_mode: Any) -> None:
+                    self.written = bytearray()
+                    self.stdin = type("_Buf", (), {"write": lambda _s, d: (self.written.extend(d), len(d))[1], "flush": lambda _s: None, "close": lambda _s: None})() if stdin_mode == subprocess.PIPE else None
+                    vpath = Path(env[worker.VERDICT_PATH_ENV_KEY]); vpath.parent.mkdir(parents=True, exist_ok=True)  # noqa: E702
+                    vpath.write_text(json.dumps({"lane_id": "codex", "repo": "acme/demo", "pr_number": 60, "head_sha_start": sha, "head_sha_end": sha, "verdict": "PASS", "findings": []}), encoding="utf-8")
+                    seen_popen.append({"argv": argv, "env": env, "proc": self})
+                def poll(self) -> int: return 0  # noqa: E704
+            with _MockControlPlane(cred=SYNTHETIC_CRED, jobs=[]) as cp, mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("GITHUB_TOKEN", None); os.environ.pop("GH_TOKEN", None)  # noqa: E702
+                client, orig_popen = worker.WorkerControlPlaneClient(cp.url, SYNTHETIC_CRED, allow_insecure_localhost=True), subprocess.Popen
+                with mock.patch.object(worker.subprocess, "Popen", side_effect=lambda argv, **kw: _FakeProc(argv, kw["env"], kw.get("stdin")) if "--exec-lane" in argv else orig_popen(argv, **kw)):
+                    res1 = worker.run_job({"lease_token": "l-clone-1", "repo": "acme/demo", "pr_number": 60, "head_sha": sha, "lane": "codex", "clone_token": clone_tok}, client=client, mirror_manager=mirrors, worker_id="w-tok", worker_env={worker.WORKER_TOKEN_ENV_KEY: SYNTHETIC_CRED, "GITHUB_TOKEN": static_tok}, heartbeat_interval_seconds=5.0, source_home=root / "empty-home")
+                    res2 = worker.run_job({"lease_token": "l-clone-2", "repo": "acme/demo", "pr_number": 60, "head_sha": sha, "lane": "codex", "clone_token": clone_tok}, client=client, mirror_manager=mirrors, worker_id="w-tok", worker_env={worker.WORKER_TOKEN_ENV_KEY: SYNTHETIC_CRED}, heartbeat_interval_seconds=5.0, source_home=root / "empty-home")
+            self.assertEqual([(res1.status, res1.verdict), (res2.status, res2.verdict), seen_checkout_tokens], [("completed", "pass"), ("completed", "pass"), [clone_tok, clone_tok]])
+            for call in seen_popen:
+                self.assertTrue("--github-token-stdin" in call["argv"] and clone_tok not in " ".join(call["argv"]) and bytes(call["proc"].written).decode("utf-8").strip() == clone_tok and all(k not in call["env"] for k in ("GITHUB_TOKEN", "GH_TOKEN", worker.GIT_TOKEN_ENV_KEY, worker.WORKER_TOKEN_ENV_KEY, "GH_CONFIG_DIR")))
+            self.assertNotIn(clone_tok, (root / "mirrors" / "acme__demo.git" / "config").read_text(encoding="utf-8"))
+            with mock.patch.object(sys, "stdin", io.StringIO(f"{clone_tok}\n")), mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", side_effect=RuntimeError(f"boom {clone_tok}")), mock.patch.dict(os.environ, {worker.GIT_TOKEN_ENV_KEY: clone_tok, "GITHUB_TOKEN": static_tok}, clear=False):
+                with self.assertRaises(worker.WorkerError) as err_ctx: worker._exec_lane_job("codex", repo="acme/demo", pr_number=60, head_sha=sha, repo_path=root, verdict_out=root / "v.json", github_token_stdin=True)  # noqa: E701
+                self.assertTrue(clone_tok not in str(err_ctx.exception) and "[REDACTED]" in str(err_ctx.exception) and all(k not in os.environ for k in ("GITHUB_TOKEN", "GH_TOKEN", worker.GIT_TOKEN_ENV_KEY)))
+            fake_pw = type("_PW", (), {"run_git": staticmethod(lambda _rp, a, **_k: subprocess.CompletedProcess(a, 0, "https://github.com/acme/private.git\n", ""))})()
+            with mock.patch.object(worker.subprocess, "run", side_effect=subprocess.CalledProcessError(128, ["git"], stderr=f"fatal: bad auth {clone_tok}")), worker._authenticated_pr_worktree_git(fake_pw, root, token=clone_tok, gh_config_dir=None), self.assertRaises(subprocess.CalledProcessError) as git_err:
+                fake_pw.run_git(root, ["fetch", "origin", "main"])
+            self.assertTrue(clone_tok not in str(git_err.exception.stderr) and "[REDACTED]" in str(git_err.exception.stderr))
 if __name__ == "__main__": unittest.main()  # noqa: E701

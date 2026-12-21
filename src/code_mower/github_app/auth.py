@@ -15,14 +15,17 @@ import email.utils
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -45,6 +48,16 @@ DEFAULT_REFRESH_SKEW_SECONDS = 300
 DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS = 60.0
 MAX_PRIVATE_KEY_BYTES = 32_768
 MAX_AUTH_RESPONSE_BYTES = 1_048_576
+DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS = 5.0
+# Ephemeral single-repo worker clone tokens request strictly read-only contents + pull_requests.
+# Control-plane get_token() requests only profile.token_request_permissions() (no contents), so
+# GitHub downscopes control-plane tokens independently; installations without contents:read fail
+# soft with HTTP 422 here without halting control-plane operations.
+_WORKER_CLONE_REQUEST_PERMISSIONS: Mapping[str, str] = MappingProxyType(
+    {"contents": "read", "pull_requests": "read"}
+)
+_WORKER_CLONE_ALLOWED_PERMISSIONS = frozenset({"contents", "pull_requests", "metadata"})
+_WORKER_CLONE_REQUIRED_PERMISSIONS = frozenset({"contents", "pull_requests"})
 
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _APP_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -267,7 +280,7 @@ def _sign_rs256_cryptography(signing_input: bytes, pem_bytes: bytes) -> bytes:
         raise GitHubAppAuthError("RS256 signing with cryptography backend failed") from exc
 
 
-def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes) -> bytes:
+def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes, *, timeout_seconds: float = 15.0) -> bytes:
     """Zero-disk RS256 signing via POSIX /dev/fd anonymous pipe to openssl.
 
     Starts ``openssl`` before feeding ``pem_bytes`` through a daemon writer
@@ -279,6 +292,7 @@ def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes) -> bytes:
             "openssl pipe signing requires POSIX; install code-mower[github-app] for cryptography"
         )
     read_fd, write_fd = os.pipe()
+    end = time.monotonic() + max(0.01, float(timeout_seconds))
     writer_thread: threading.Thread | None = None
     proc: subprocess.Popen[bytes] | None = None
     try:
@@ -317,7 +331,7 @@ def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes) -> bytes:
         writer_thread = threading.Thread(target=_feed_key, name="openssl-key-feeder", daemon=True)
         writer_thread.start()
 
-        stdout, _stderr = proc.communicate(input=signing_input, timeout=15)
+        stdout, _stderr = proc.communicate(input=signing_input, timeout=max(0.01, end - time.monotonic()))
     except FileNotFoundError as exc:
         raise GitHubAppAuthError(
             "neither 'cryptography' nor 'openssl' is available for RS256 JWT signing; "
@@ -326,7 +340,10 @@ def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes) -> bytes:
     except subprocess.TimeoutExpired as exc:
         if proc is not None:
             proc.kill()
-            proc.communicate()
+            try:
+                proc.communicate(timeout=max(0.01, min(0.05, end - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                pass
         raise GitHubAppAuthError("openssl RS256 signing timed out") from exc
     finally:
         if write_fd >= 0:
@@ -334,7 +351,7 @@ def _sign_rs256_openssl(signing_input: bytes, pem_bytes: bytes) -> bytes:
         if read_fd >= 0:
             os.close(read_fd)
         if writer_thread is not None:
-            writer_thread.join(timeout=5)
+            writer_thread.join(timeout=max(0.01, min(0.1, end - time.monotonic())))
 
     if proc is None or proc.returncode != 0 or not stdout:
         raise GitHubAppAuthError("openssl RS256 signing failed for GitHub App private key")
@@ -346,6 +363,7 @@ def sign_rs256(
     private_key_pem: str,
     *,
     backend: str = "auto",
+    timeout_seconds: float = 15.0,
 ) -> bytes:
     """Sign ``signing_input`` with RS256 using cryptography (preferred) or zero-disk openssl."""
 
@@ -363,7 +381,7 @@ def sign_rs256(
                     "cryptography package is not installed; install code-mower[github-app]"
                 ) from None
 
-    return _sign_rs256_openssl(signing_input, pem_bytes)
+    return _sign_rs256_openssl(signing_input, pem_bytes, timeout_seconds=timeout_seconds)
 
 
 def mint_app_jwt(
@@ -375,6 +393,7 @@ def mint_app_jwt(
     clock_skew_seconds: int = DEFAULT_JWT_CLOCK_SKEW_SECONDS,
     signer: RS256Signer | None = None,
     backend: str = "auto",
+    timeout_seconds: float = 15.0,
 ) -> str:
     """Mint a GitHub App RS256 JWT compliant with GitHub's 10-minute ceiling."""
 
@@ -413,7 +432,7 @@ def mint_app_jwt(
             raise GitHubAppAuthError("custom RS256 signer returned an empty signature")
         sig_bytes = bytes(signature)
     else:
-        sig_bytes = sign_rs256(signing_input, private_key_pem, backend=backend)
+        sig_bytes = sign_rs256(signing_input, private_key_pem, backend=backend, timeout_seconds=timeout_seconds)
 
     return f"{header_b64}.{payload_b64}.{_b64url_encode(sig_bytes)}"
 
@@ -469,11 +488,108 @@ class _RejectRedirectsHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _open_no_redirect(request: urllib.request.Request, *, timeout: float) -> Any:
-    """Open an HTTP request without following redirects or forwarding auth headers."""
+class _DeadlineSock:
+    """Socket wrapper tightening SO_RCVTIMEO/SO_SNDTIMEO to an absolute monotonic deadline."""
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock, self._deadline, self._io_refs, self._closed = sock, deadline, 0, False
+    def _tighten(self) -> None:
+        if (rem := self._deadline - time.monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+        self._sock.settimeout(rem)
+    def recv(self, n: int, *a: Any) -> bytes: self._tighten(); return self._sock.recv(n, *a)  # noqa: E702, E704
+    def recv_into(self, buf: Any, *a: Any) -> int: self._tighten(); return self._sock.recv_into(buf, *a)  # noqa: E702, E704
+    def send(self, data: Any, *a: Any) -> int: self._tighten(); return self._sock.send(data, *a)  # noqa: E702, E704
+    def sendall(self, data: Any, *a: Any) -> None:
+        view = memoryview(data)
+        while view:
+            self._tighten()
+            if (n := self._sock.send(view, *a)) <= 0: raise OSError("socket send returned 0")  # noqa: E701
+            view = view[n:]
+    def makefile(self, *a: Any, **kw: Any) -> Any: return socket.socket.makefile(self, *a, **kw)  # type: ignore[arg-type]  # noqa: E704
+    def _decref_socketios(self) -> None:
+        if self._io_refs > 0: self._io_refs -= 1  # noqa: E701
+        if self._closed and self._io_refs <= 0: self._sock.close()  # noqa: E701
+    def close(self) -> None:
+        self._closed = True
+        if self._io_refs <= 0: self._sock.close()  # noqa: E701
+    def __getattr__(self, name: str) -> Any: return getattr(self._sock, name)  # noqa: E704
 
-    opener = urllib.request.build_opener(_RejectRedirectsHandler())
-    return opener.open(request, timeout=timeout)
+
+_DNS_SLOTS = threading.BoundedSemaphore(4)
+def _resolve_addrs_deadline(host: str, port: int, deadline: float, *, monotonic: Callable[[], float] = time.monotonic) -> list[Any]:
+    if (rem := deadline - monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+    if not _DNS_SLOTS.acquire(timeout=rem): raise TimeoutError("DNS resolution pool saturated")  # noqa: E701
+    done, box = threading.Event(), []
+    def _lookup() -> None:
+        try: box.append((socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM), None))  # noqa: E701
+        except BaseException as exc: box.append((None, exc))  # noqa: E701
+        finally: done.set(); _DNS_SLOTS.release()  # noqa: E701, E702
+    try: threading.Thread(target=_lookup, name="cm-auth-dns", daemon=True).start()  # noqa: E701
+    except BaseException: _DNS_SLOTS.release(); raise  # noqa: E701, E702
+    if (rem := deadline - monotonic()) <= 0 or not done.wait(timeout=rem): raise TimeoutError("DNS resolution exceeded deadline")  # noqa: E701
+    if deadline - monotonic() <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+    addrs, err = box[0]
+    if err is not None: raise err  # noqa: E701
+    return addrs
+def _connect_tcp_deadline(host: str, port: int, deadline: float, source_address: Any = None, *, monotonic: Callable[[], float] = time.monotonic) -> socket.socket:
+    last_err: OSError | None = None
+    for af, socktype, proto, _canon, sa in _resolve_addrs_deadline(host, port, deadline, monotonic=monotonic):
+        if (rem := deadline - monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(rem)
+            if source_address: sock.bind(source_address)  # noqa: E701
+            sock.connect(sa)
+            if deadline - monotonic() <= 0: sock.close(); raise TimeoutError("deadline exceeded")  # noqa: E701, E702
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None: sock.close()  # noqa: E701
+    raise last_err if last_err is not None else OSError("getaddrinfo returns an empty list")
+
+
+def _open_no_redirect(request: urllib.request.Request, *, timeout: float, deadline: float | None = None) -> Any:
+    """Open an HTTP request without following redirects, bounded by an absolute deadline."""
+    eff_deadline = (time.monotonic() + max(0.01, float(timeout))) if deadline is None else deadline
+    class _HTTPConn(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = _DeadlineSock(_connect_tcp_deadline(self.host, self.port, eff_deadline, self.source_address), eff_deadline)
+            if self._tunnel_host: self._tunnel()  # noqa: E701
+    class _HTTPSConn(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            raw: Any = _connect_tcp_deadline(self.host, self.port, eff_deadline, self.source_address)
+            try:
+                if self._tunnel_host:
+                    self.sock = _DeadlineSock(raw, eff_deadline); self._tunnel(); raw = self.sock._sock  # noqa: E702
+                if (rem := eff_deadline - time.monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+                raw.settimeout(rem)
+                raw = self._context.wrap_socket(raw, server_hostname=self._tunnel_host or self.host, do_handshake_on_connect=False)
+                if (rem := eff_deadline - time.monotonic()) <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+                raw.settimeout(rem); raw.do_handshake()  # noqa: E702
+                if eff_deadline - time.monotonic() <= 0: raise TimeoutError("deadline exceeded")  # noqa: E701
+                self.sock = _DeadlineSock(raw, eff_deadline)
+            except BaseException:
+                raw.close(); self.sock = None; raise  # noqa: E702
+    class _HTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request) -> Any: return self.do_open(_HTTPConn, req)  # noqa: E704
+    class _HTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> Any: return self.do_open(_HTTPSConn, req, context=self._context)  # noqa: E704
+    return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler(), _RejectRedirectsHandler()).open(request, timeout=max(0.01, eff_deadline - time.monotonic()))
+
+
+def _read_bounded_deadline(stream: Any, *, max_bytes: int, deadline: float, monotonic: Callable[[], float] = time.monotonic) -> bytes:
+    buf, fp = bytearray(), getattr(stream, "fp", None)
+    raw_sock = getattr(getattr(fp, "raw", None) or getattr(getattr(fp, "fp", None), "raw", None), "_sock", None)
+    read_fn = getattr(stream, "read1", None) or (getattr(fp, "read1", None) if isinstance(stream, urllib.error.HTTPError) else None) or stream.read
+    while len(buf) < max_bytes:
+        if (rem := deadline - monotonic()) <= 0: raise GitHubAppAuthError("GitHub auth transport exceeded timeout budget")  # noqa: E701
+        if raw_sock is not None:
+            with suppress(Exception): raw_sock.settimeout(rem)  # noqa: E701
+        chunk = read_fn(min(8192, max_bytes - len(buf)))
+        if deadline - monotonic() <= 0: raise GitHubAppAuthError("GitHub auth transport exceeded timeout budget")  # noqa: E701
+        if not chunk: break  # noqa: E701
+        buf.extend(chunk)
+    return bytes(buf)
 
 
 def default_http_transport(
@@ -491,16 +607,18 @@ def default_http_transport(
         headers=dict(headers),
         method=method,
     )
+    eff_timeout = max(0.01, float(timeout))
+    deadline = time.monotonic() + eff_timeout
     try:
-        with _open_no_redirect(request, timeout=timeout) as response:
-            raw = response.read(MAX_AUTH_RESPONSE_BYTES + 1)
+        with _open_no_redirect(request, timeout=eff_timeout, deadline=deadline) as response:
+            raw = _read_bounded_deadline(response, max_bytes=MAX_AUTH_RESPONSE_BYTES + 1, deadline=deadline)
             if len(raw) > MAX_AUTH_RESPONSE_BYTES:
                 raise GitHubAppAuthError("GitHub auth response exceeded byte limit")
             resp_headers = {k.lower(): v for k, v in response.headers.items()}
             return RawHttpResponse(status=int(response.status), headers=resp_headers, body=raw)
     except urllib.error.HTTPError as exc:
         try:
-            raw = exc.read(MAX_AUTH_RESPONSE_BYTES)
+            raw = _read_bounded_deadline(exc, max_bytes=MAX_AUTH_RESPONSE_BYTES, deadline=deadline)
             resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
             return RawHttpResponse(status=int(exc.code), headers=resp_headers, body=raw)
         except (TimeoutError, OSError, http.client.HTTPException) as read_exc:
@@ -533,6 +651,7 @@ class GitHubAppConfig:
     app_slug: str | None = None
     installation_ids: tuple[int, ...] = ()
     repo_installations: Mapping[str, int] = field(default_factory=dict)
+    allow_worker_clone_tokens: bool = False
 
     def __post_init__(self) -> None:
         cleaned_app_id = str(self.app_id or "").strip()
@@ -554,6 +673,10 @@ class GitHubAppConfig:
             raise GitHubAppAuthError("jwt_ttl_seconds must be between 60 and 600")
         if type(self.refresh_skew_seconds) is not int or not 0 <= self.refresh_skew_seconds <= 1800:
             raise GitHubAppAuthError("refresh_skew_seconds must be between 0 and 1800")
+        if type(self.allow_worker_clone_tokens) is not bool:
+            raise GitHubAppAuthError("allow_worker_clone_tokens must be a boolean")
+        if self.allow_worker_clone_tokens and self.profile.name != "active_pr_ops":
+            raise GitHubAppAuthError("allow_worker_clone_tokens requires profile 'active_pr_ops'")
         object.__setattr__(self, "api_base_url", _validate_api_base_url(self.api_base_url))
         cleaned_slug: str | None = None
         if self.app_slug is not None:
@@ -658,6 +781,7 @@ class _InstallationSlot:
     halted: bool = False
     owner_action: OwnerActionDiagnostic | None = None
     rate_limit_until: float | None = None
+    clone_rate_limit_until: float | None = None
     exchange_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -868,7 +992,7 @@ class InstallationTokenProvider:
             else:
                 for k in [k for k, d in self._repo_discovery_errors.items() if d.installation_id == installation_id]: self._repo_discovery_errors.pop(k, None)  # noqa: E701
                 targets = [s] if (s := self._slots.get(installation_id)) is not None else []
-            for slot in targets: slot.halted, slot.owner_action, slot.cached, slot.rate_limit_until = False, None, None, None  # noqa: E701
+            for slot in targets: slot.halted, slot.owner_action, slot.cached, slot.rate_limit_until, slot.clone_rate_limit_until = False, None, None, None, None  # noqa: E701
 
     def _discover_installation_id_locked(self, slug: str) -> int:
         if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
@@ -1132,3 +1256,96 @@ class InstallationTokenProvider:
             slot.cached, slot.cached_scope = token, scoped_repo_names
             self._token_refresh_count += 1
             return token
+
+    def _remaining_budget(self, deadline: float) -> float:
+        if (rem := deadline - self._monotonic()) <= 0: raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")  # noqa: E701
+        return rem
+    @contextmanager
+    def _lock_before(self, deadline: float) -> Iterator[None]:
+        if not self._lock.acquire(timeout=self._remaining_budget(deadline)): raise GitHubAppAuthError("worker clone token exchange exceeded claim timeout budget")  # noqa: E701
+        try: self._remaining_budget(deadline); yield  # noqa: E701, E702
+        finally: self._lock.release()  # noqa: E701
+    def _check_clone_slot_ready_locked(self, inst_id: int, slug: str, *, require_mapped: bool) -> None:
+        slot, now_mono = self._check_active_for_token_locked(inst_id, slug, require_mapped=require_mapped), self._monotonic()
+        active_until = max((t for t in (slot.rate_limit_until, slot.clone_rate_limit_until) if t is not None), default=None)
+        if active_until is not None:
+            if (rem := active_until - now_mono) > 0: raise GitHubAppRateLimitError(f"worker clone token exchange deferred by active rate-limit cooldown ({rem:.1f}s remaining)", http_status=429, retry_after_seconds=rem, installation_id=inst_id)  # noqa: E701
+            if slot.rate_limit_until is not None and slot.rate_limit_until <= now_mono: slot.rate_limit_until = None  # noqa: E701
+            if slot.clone_rate_limit_until is not None and slot.clone_rate_limit_until <= now_mono: slot.clone_rate_limit_until = None  # noqa: E701
+    def mint_worker_clone_token(self, repo: str, *, timeout_seconds: float | None = None) -> InstallationToken:
+        """Mint an uncached, single-repo read-only token (``contents:read``, ``pull_requests:read``) under a shared deadline without halting control-plane ops."""
+        if not self._config.allow_worker_clone_tokens: raise GitHubAppAuthError("worker clone tokens are not enabled")  # noqa: E701
+        slug = self._config.repository_allowlist.assert_allowed(repo)
+        if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(float(timeout_seconds))): raise GitHubAppAuthError("worker clone token timeout must be a finite positive number")  # noqa: E701
+        budget = min(self._timeout_seconds, DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds))
+        if budget <= 0: raise GitHubAppAuthError("worker clone token timeout must be positive")  # noqa: E701
+        deadline = self._monotonic() + budget
+        with self._lock_before(deadline):
+            if self._global_owner_action is not None: raise MutationsHaltedError(self._global_owner_action)  # noqa: E701
+            if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
+            inst_id = self._repo_installations.get(slug) or self._default_iid()
+            had_map = inst_id is not None and ((self._repo_installations.get(slug) == inst_id) or (inst_id != self._default_iid()))
+            if inst_id is not None: self._check_clone_slot_ready_locked(inst_id, slug, require_mapped=had_map)  # noqa: E701
+            else:
+                if self._discovery_rate_limit_until is not None and (rem := self._discovery_rate_limit_until - self._monotonic()) > 0: raise GitHubAppRateLimitError(f"installation lookup deferred ({rem:.1f}s remaining)", http_status=429, retry_after_seconds=rem)  # noqa: E701
+                self._discovery_rate_limit_until = None
+        app_jwt = mint_app_jwt(self._config.app_id, self._config.private_key_pem, now=self._clock(), ttl_seconds=self._config.jwt_ttl_seconds, signer=self._signer, backend=self._config.signing_backend, timeout_seconds=self._remaining_budget(deadline))
+        self._remaining_budget(deadline)
+        base_headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {app_jwt}", "User-Agent": "code-mower-github-app/1.7", "X-GitHub-Api-Version": GITHUB_API_VERSION}
+        discovered_iid: int | None = None
+        if inst_id is None:
+            owner, name = slug.split("/", 1)
+            disc_resp = self._transport("GET", f"{self._config.api_base_url}/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation", base_headers, None, self._remaining_budget(deadline))
+            if _is_auth_rate_limit_response(disc_resp.status, disc_resp.headers, disc_resp.body):
+                ra = _parse_auth_retry_after_seconds(disc_resp.headers, now=self._clock()) or DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS
+                if (rem := deadline - self._monotonic()) > 0 and self._lock.acquire(timeout=rem):
+                    try: self._discovery_rate_limit_until = max(self._discovery_rate_limit_until or 0.0, self._monotonic() + ra)  # noqa: E701
+                    finally: self._lock.release()  # noqa: E701
+                raise GitHubAppRateLimitError(f"installation lookup rate-limited ({disc_resp.status})", http_status=disc_resp.status, retry_after_seconds=ra)
+            self._remaining_budget(deadline)
+            if disc_resp.status != 200: raise GitHubAppAuthError(f"installation lookup for {slug} failed with HTTP {disc_resp.status}")  # noqa: E701
+            try: disc_pl = json.loads(disc_resp.body.decode("utf-8"))  # noqa: E701
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc: raise GitHubAppAuthError("installation lookup response was not valid JSON") from exc  # noqa: E701
+            if not isinstance(disc_pl, dict) or type(iid := disc_pl.get("id")) is not int or iid <= 0: raise GitHubAppAuthError("installation lookup response missing positive integer id")  # noqa: E701
+            if (pinned := self._pinned_iids()) is not None and iid not in pinned: raise GitHubAppAuthError(f"discovered installation_id {iid} for {slug} is not in configured installations")  # noqa: E701
+            self._remaining_budget(deadline); discovered_iid = iid  # noqa: E702
+        with self._lock_before(deadline):
+            if discovered_iid is not None:
+                if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
+                inst_id = self._repo_installations.setdefault(slug, discovered_iid)
+                s = self._slot_locked(inst_id)
+                if s.cached_scope is not None and slug.split("/", 1)[1] not in s.cached_scope: s.cached = s.cached_scope = None  # noqa: E701
+            assert inst_id is not None
+            had_map = had_map or (self._repo_installations.get(slug) == inst_id) or (inst_id != self._default_iid())
+            self._check_clone_slot_ready_locked(inst_id, slug, require_mapped=had_map)
+        request_body = json.dumps({"permissions": dict(_WORKER_CLONE_REQUEST_PERMISSIONS), "repositories": [slug.split("/", 1)[1]]}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        response = self._transport("POST", f"{self._config.api_base_url}/app/installations/{inst_id}/access_tokens", {**base_headers, "Content-Type": "application/json"}, request_body, self._remaining_budget(deadline))
+        if _is_auth_rate_limit_response(response.status, response.headers, response.body):
+            retry_after = _parse_auth_retry_after_seconds(response.headers, now=self._clock()) or DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS
+            if retry_after <= 0: retry_after = DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS  # noqa: E701
+            if (rem := deadline - self._monotonic()) > 0 and self._lock.acquire(timeout=rem):
+                try:
+                    slot = self._slot_locked(inst_id)
+                    slot.clone_rate_limit_until = max(slot.clone_rate_limit_until or 0.0, self._monotonic() + retry_after)
+                finally: self._lock.release()  # noqa: E701
+            raise GitHubAppRateLimitError(f"worker clone token exchange rate-limited with HTTP {response.status}", http_status=response.status, retry_after_seconds=retry_after, installation_id=inst_id)
+        self._remaining_budget(deadline)
+        with self._lock_before(deadline): self._check_active_for_token_locked(inst_id, slug, require_mapped=had_map)  # noqa: E701
+        if response.status not in {200, 201}: raise GitHubAppAuthError(f"worker clone token exchange failed with HTTP {response.status}")  # noqa: E701
+        try: payload = json.loads(response.body.decode("utf-8"))  # noqa: E701
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc: raise GitHubAppAuthError("worker clone token response was not valid JSON") from exc  # noqa: E701
+        if not isinstance(payload, dict): raise GitHubAppAuthError("worker clone token response must be a JSON object")  # noqa: E701
+        raw_token = payload.get("token")
+        token_value = raw_token.strip() if isinstance(raw_token, str) else ""
+        if not token_value or any(ord(c) <= 32 or ord(c) >= 127 for c in token_value): raise GitHubAppAuthError("worker clone token response missing valid token value")  # noqa: E701
+        expires_at = _parse_github_timestamp(str(payload.get("expires_at") or ""))
+        if expires_at <= datetime.fromtimestamp(self._clock(), tz=timezone.utc): raise GitHubAppAuthError("received already-expired worker clone token")  # noqa: E701
+        raw_perms = payload.get("permissions")
+        if not isinstance(raw_perms, Mapping) or not raw_perms or any(not isinstance(k, str) or not isinstance(v, str) for k, v in raw_perms.items()): raise GitHubAppAuthError("worker clone token permissions are missing or invalid")  # noqa: E701
+        granted = {k.strip().lower(): v.strip().lower() for k, v in raw_perms.items()}
+        if not set(granted).issubset(_WORKER_CLONE_ALLOWED_PERMISSIONS) or not _WORKER_CLONE_REQUIRED_PERMISSIONS.issubset(granted) or not all(v == "read" for v in granted.values()): raise GitHubAppAuthError("worker clone token granted unexpected or non-read-only permissions")  # noqa: E701
+        raw_sel, raw_repos = payload.get("repository_selection"), payload.get("repositories")
+        if not isinstance(raw_sel, str) or raw_sel.strip().lower() != "selected" or not isinstance(raw_repos, list) or len(raw_repos) != 1 or not isinstance(raw_repos[0], Mapping) or not isinstance(raw_repos[0].get("full_name"), str) or raw_repos[0]["full_name"].strip().lower() != slug:
+            raise GitHubAppAuthError("worker clone token missing verified single-repository scope")
+        self._remaining_budget(deadline)
+        return InstallationToken(token=token_value, expires_at=expires_at, permissions=MappingProxyType(granted), repository_selection="selected", repositories=(slug,), installation_id=inst_id)
