@@ -516,11 +516,11 @@ def _tokens_invoke_worker(tokens: Sequence[str]) -> bool:
             if rem[j] == "-c" and "code_mower.worker" in rem[j + 1]: return True  # noqa: E701
     return False
 def _shell_script_uses_env(script: str, *, default_env_real: str, target_env_real: str, home: Path) -> bool:
-    if "code-mower" not in script and "code_mower" not in script: return False  # noqa: E701
-    if any(x in script for x in ("`", "$(", "${")): return True  # noqa: E701
+    if not any(w in script for w in ("mower", "worker")): return False  # noqa: E701
+    if any(x in script for x in ("`", "$(", "${", "#")): return True  # noqa: E701
     try:
         lex = shlex.shlex(script, posix=True, punctuation_chars="();<>|&\n")
-        lex.whitespace, lex.whitespace_split = " \t\r", True
+        lex.commenters, lex.whitespace, lex.whitespace_split = "", " \t\r", True
         tokens = list(lex)
     except ValueError: return True  # noqa: E701
     if any(tok in _SHELL_UNSAFE_TOKENS or any(c in tok for c in "(){}<") for tok in tokens): return True  # noqa: E701
@@ -545,18 +545,21 @@ def _shell_script_uses_env(script: str, *, default_env_real: str, target_env_rea
     return False
 def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_env_real: str, home: Path) -> bool:
     prog_list = pl.get("ProgramArguments") if isinstance(pl.get("ProgramArguments"), list) else []
-    all_prog = [*([pl["Program"]] if isinstance(pl.get("Program"), str) else []), *(a for a in prog_list if isinstance(a, str))]
+    prog_strs = [a for a in prog_list if isinstance(a, str)]
+    all_prog = [pl["Program"], *prog_strs[1:]] if isinstance(pl.get("Program"), str) else prog_strs
     env_vals = [v for v in pl.get("EnvironmentVariables", {}).values() if isinstance(v, str)] if isinstance(pl.get("EnvironmentVariables"), Mapping) else []
     path_re = re.compile(r"(?:^|[\s='\":,;()|&])(?:" + "|".join(re.escape(p) for p in dict.fromkeys((str(target_env), target_env_real))) + r")(?=$|[\s'\";|&(),])")
     if any(path_re.search(s) for s in (*all_prog, *env_vals)): return True  # noqa: E701
     default_env_real = os.path.realpath(_env_path(None, home=home))
     shell_idxs = {j + 1 for j in range(len(all_prog) - 1) if _SHELL_C_FLAG_RE.fullmatch(all_prog[j])}
     if any(_shell_script_uses_env(all_prog[j], default_env_real=default_env_real, target_env_real=target_env_real, home=home) for j in shell_idxs): return True  # noqa: E701
-    c_env_flag = _plist_flag(prog_list, "--env-file")
-    if c_env_flag is not None: return os.path.realpath(_env_path(c_env_flag, home=home)) == target_env_real  # noqa: E701
-    if default_env_real != target_env_real: return False  # noqa: E701
     direct_args = [all_prog[i] for i in range(len(all_prog)) if i not in shell_idxs]
-    return pl.get("Label") == LAUNCHAGENT_LABEL or _tokens_invoke_worker(direct_args) or any(_is_worker_name(a) for a in direct_args)
+    is_direct_worker = pl.get("Label") == LAUNCHAGENT_LABEL or _tokens_invoke_worker(direct_args) or any(_is_worker_name(a) for a in direct_args)
+    c_env_flag = _plist_flag(prog_list, "--env-file")
+    if c_env_flag is not None:
+        if is_direct_worker and not (os.path.isabs(c_env_flag) or c_env_flag.startswith("~")): return True  # noqa: E701
+        return os.path.realpath(_env_path(c_env_flag, home=home)) == target_env_real
+    return default_env_real == target_env_real and is_direct_worker
 def _build_railway_hint(railway_cmd: Sequence[str], *, target_env: Path, env_has_active_token: bool, token_file: Path | None) -> str | None:
     if "--service" not in railway_cmd or "--environment" not in railway_cmd: return None  # noqa: E701
     if env_has_active_token: return f"grep '^{worker.WORKER_TOKEN_ENV_KEY}=' {shlex.quote(str(target_env))} | cut -d= -f2- | {shlex.join(railway_cmd)}"  # noqa: E701
