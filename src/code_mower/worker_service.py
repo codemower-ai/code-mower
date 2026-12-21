@@ -18,7 +18,7 @@ _REQUIRED_SESSION_TYPES = ("Aqua", "Background")
 _GUI_DOMAIN_UNAVAILABLE_RE = re.compile(r"(?:could not find domain|domain does not support specified action|bootstrap failed:\s*(?:112|113|125)\b)", re.IGNORECASE)
 _GUI_IO_ERROR_RE = re.compile(r"(?:input/output error|bootstrap failed:\s*5\b|boot-out failed:\s*5\b)", re.IGNORECASE)
 _RAILWAY_NAME_RE, _LAUNCHD_PATH_RE, _LAUNCHD_ARGS_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), re.compile(r"^\s*path\s*=\s*(.+?)\s*$", re.MULTILINE), re.compile(r"\barguments\s*=\s*\{([^}]*)\}", re.DOTALL)
-_SHELL_OP_TOKENS, _SHELL_WRAPPERS, _SHELL_C_FLAG_RE = frozenset({";", "&&", "||", "|", "&", "\n"}), frozenset({"env", "exec", "nohup", "command", "builtin"}), re.compile(r"\A-[A-Za-z]*c\Z")
+_SHELL_OP_TOKENS, _SHELL_C_FLAG_RE = frozenset({";", "&&", "||", "|", "&", "\n"}), re.compile(r"\A-[A-Za-z]*c\Z")
 _SHELL_UNSAFE_TOKENS = frozenset({"if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "function", "eval", "source", ".", "!"})
 _MAX_TOKEN_BYTES, _CLOUD_GATE_HEALTH_SCHEMA, _WORKER_STATUS_SCHEMA = 4096, "code_mower.githubAppHealth.v1", "code_mower.workerStatus.v1"
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
@@ -493,30 +493,16 @@ def _sync_railway_worker_token(cmd: Sequence[str], *, token: str, run: RunFn, en
 def _is_worker_name(tok: str) -> bool:
     name = Path(tok).name
     return ("code-mower" in name or "code_mower" in name) and "worker" in name
-def _strip_shell_wrappers(tokens: Sequence[str]) -> list[str]:
-    i = 0
-    while i < len(tokens):
-        if Path(tokens[i]).name in _SHELL_WRAPPERS:
-            i += 1
-            while i < len(tokens) and tokens[i].startswith("-") and tokens[i] != "--": i += 1  # noqa: E701
-            if i < len(tokens) and tokens[i] == "--": i += 1  # noqa: E701
-            continue
-        if "=" in tokens[i] and not tokens[i].startswith("-") and worker._STRICT_ENV_KEY_RE.fullmatch(tokens[i].split("=", 1)[0]): i += 1; continue  # noqa: E701, E702
-        break
-    return list(tokens[i:])
 def _tokens_invoke_worker(tokens: Sequence[str]) -> bool:
-    rem = _strip_shell_wrappers(tokens)
-    if not rem: return False  # noqa: E701
-    if _is_worker_prog(rem): return True  # noqa: E701
-    head = Path(rem[0]).name
-    if head == "code-mower": return len(rem) >= 2 and rem[1] == "worker"  # noqa: E701
-    if _PY_NAME_RE.fullmatch(head):
-        for j in range(1, len(rem) - 1):
-            if rem[j] == "-m" and (rem[j + 1] == "code_mower.worker" or (rem[j + 1] in {"code_mower", "code_mower.cli"} and j + 2 < len(rem) and rem[j + 2] == "worker")): return True  # noqa: E701
-            if rem[j] == "-c" and "code_mower.worker" in rem[j + 1]: return True  # noqa: E701
+    non_worker_cm = any(Path(tokens[k]).name == "code-mower" and k + 1 < len(tokens) and not tokens[k + 1].startswith("-") and tokens[k + 1] != "worker" for k in range(len(tokens)))
+    for j, tok in enumerate(tokens):
+        if _is_worker_prog(list(tokens[j:])) or (not non_worker_cm and _is_worker_name(tok)): return True  # noqa: E701
+        if Path(tok).name == "code-mower" and j + 1 < len(tokens) and tokens[j + 1] == "worker": return True  # noqa: E701
+        if tok == "-m" and j + 1 < len(tokens) and (tokens[j + 1] == "code_mower.worker" or (tokens[j + 1] in {"code_mower", "code_mower.cli"} and j + 2 < len(tokens) and tokens[j + 2] == "worker")): return True  # noqa: E701
+        if tok == "-c" and j + 1 < len(tokens) and "code_mower.worker" in tokens[j + 1]: return True  # noqa: E701
     return False
 def _shell_script_uses_env(script: str, *, default_env_real: str, target_env_real: str, home: Path) -> bool:
-    if not any(w in script for w in ("mower", "worker")): return False  # noqa: E701
+    if "mower" not in script: return False  # noqa: E701
     if any(x in script for x in ("`", "$(", "${", "#")): return True  # noqa: E701
     try:
         lex = shlex.shlex(script, posix=True, punctuation_chars="();<>|&\n")
@@ -532,15 +518,13 @@ def _shell_script_uses_env(script: str, *, default_env_real: str, target_env_rea
         else: cur.append(tok)  # noqa: E701
     if cur: subs.append(cur)  # noqa: E701
     for sub in subs:
-        rem = _strip_shell_wrappers(sub)
-        if not rem: continue  # noqa: E701
-        if _tokens_invoke_worker(rem) or _is_worker_name(rem[0]):
-            sub_env = _plist_flag(rem, "--env-file")
+        if _tokens_invoke_worker(sub):
+            sub_env = _plist_flag(sub, "--env-file")
             if sub_env is None:
                 if default_env_real == target_env_real: return True  # noqa: E701
             elif any(ch in sub_env for ch in "$`*?") or not (os.path.isabs(sub_env) or sub_env.startswith("~")) or os.path.realpath(_env_path(sub_env, home=home)) == target_env_real:
                 return True
-        elif any("code_mower.worker" in t for t in rem) or (any("code-mower" in t or "code_mower" in t for t in rem) and any("worker" in t for t in rem) and not (Path(rem[0]).name == "code-mower" and len(rem) >= 2 and not rem[1].startswith("-") and rem[1] != "worker")):
+        elif any("code_mower.worker" in t for t in sub) or (any("mower" in t for t in sub) and any("worker" in t for t in sub) and not any(Path(sub[k]).name == "code-mower" and k + 1 < len(sub) and not sub[k + 1].startswith("-") and sub[k + 1] != "worker" for k in range(len(sub)))):
             return True
     return False
 def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_env_real: str, home: Path) -> bool:
@@ -554,7 +538,7 @@ def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_en
     shell_idxs = {j + 1 for j in range(len(all_prog) - 1) if _SHELL_C_FLAG_RE.fullmatch(all_prog[j])}
     if any(_shell_script_uses_env(all_prog[j], default_env_real=default_env_real, target_env_real=target_env_real, home=home) for j in shell_idxs): return True  # noqa: E701
     direct_args = [all_prog[i] for i in range(len(all_prog)) if i not in shell_idxs]
-    is_direct_worker = pl.get("Label") == LAUNCHAGENT_LABEL or _tokens_invoke_worker(direct_args) or any(_is_worker_name(a) for a in direct_args)
+    is_direct_worker = pl.get("Label") == LAUNCHAGENT_LABEL or _tokens_invoke_worker(direct_args)
     c_env_flag = _plist_flag(prog_list, "--env-file")
     if c_env_flag is not None:
         if is_direct_worker and not (os.path.isabs(c_env_flag) or c_env_flag.startswith("~")): return True  # noqa: E701
