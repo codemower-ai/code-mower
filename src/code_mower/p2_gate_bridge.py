@@ -1078,12 +1078,6 @@ def evaluate_and_graduate_from_gate(
         return None
     if ci_discovery_incomplete:
         return None
-    if check_ci_passed is None and isinstance(raw_p2_obj, Mapping) and "conditional_ci_workflows" not in raw_p2_obj and "ci_discovery_incomplete" not in raw_p2_obj and (caller_cfg := os.environ.get("CALLER_CONFIG_PATH", "").strip()):
-        from . import init as cm_init
-        caller_branch = os.environ.get("CALLER_DEFAULT_BRANCH", "").strip() or (pr_base_ref or "").strip() or "main"
-        conditional_ci_workflows, caller_cond_ok = cm_init._discover_conditional_pr_ci_workflows(Path(caller_cfg).parent, default_branches=(caller_branch,))
-        if not caller_cond_ok:
-            return None
     resolved_base_sha, resolved_base_ref = pr_base_sha, pr_base_ref
     if (not resolved_base_ref or not resolved_base_sha) and (fetch_pr_refs is not None or check_ci_passed is None):
         if (pr_refs := (fetch_pr_refs or _gh_fetch_pr_refs)(repo_slug, pr_num)) is None:
@@ -1093,6 +1087,13 @@ def evaluate_and_graduate_from_gate(
         resolved_base_sha, resolved_base_ref = resolved_base_sha or pr_refs[1], resolved_base_ref or pr_refs[2]
     if ci_default_branches and ((resolved_base_ref and resolved_base_ref not in ci_default_branches) or (not resolved_base_ref and check_ci_passed is None)):
         return None
+    if check_ci_passed is None and isinstance(raw_p2_obj, Mapping) and "conditional_ci_workflows" not in raw_p2_obj and "ci_discovery_incomplete" not in raw_p2_obj and (caller_cfg := os.environ.get("CALLER_CONFIG_PATH", "").strip()):
+        from . import init as cm_init
+        discovered_cond, caller_cond_ok = cm_init._discover_conditional_pr_ci_workflows(Path(caller_cfg).parent, default_branches=())
+        if not caller_cond_ok:
+            return None
+        known_ci = set(ci_workflows or ())
+        conditional_ci_workflows = tuple(w for w in discovered_cond if w["path"] not in known_ci)
     def _refs_state() -> str:
         if fetch_pr_refs is None and (check_ci_passed is not None or not resolved_base_ref):
             return "ok"

@@ -1022,10 +1022,12 @@ class P2GateWiringTests(unittest.TestCase):
             (rroot / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")
             (rroot / ".github/workflows/ci.yml").write_text("name: Fast CI\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
             (rroot / ".github/workflows/backend.yml").write_text("name: Backend CI\non:\n  pull_request:\n    paths: ['backend/**']\njobs: {}\n", encoding="utf-8")
+            (rroot / ".github/workflows/main-only.yml").write_text("name: Main Only\non:\n  pull_request:\n    branches: [main]\njobs: {}\n", encoding="utf-8")
             reusable_cfg = p2_gate_bridge.p2_cap_json_from_config(base_cfg, owner_decision_label="owner-decision", ci_workflows=(".github/workflows/ci.yml",))
-            with mock.patch.dict(os.environ, {"CALLER_CONFIG_PATH": str(rroot / "code-mower.yml"), "CALLER_DEFAULT_BRANCH": "main"}, clear=False), mock.patch.object(p2_gate_bridge, "_runner_with_token", return_value=_mk_runner([fast_run], [fast_chk], pr_files=[{"filename": "backend/api.py"}])):
+            with mock.patch.dict(os.environ, {"CALLER_CONFIG_PATH": str(rroot / "code-mower.yml"), "CALLER_DEFAULT_BRANCH": "main"}, clear=False), mock.patch.object(p2_gate_bridge, "_runner_with_token", return_value=_mk_runner([fast_run], [fast_chk], pr_files=[{"filename": "frontend/app.tsx"}])):
                 dec_reusable_blk = p2_gate_bridge.evaluate_and_graduate_from_gate(**{**ev_kw, "p2_cap_json": reusable_cfg}, io=_FakeIO(open_issue=None, next_issue=966), pr_changed_files=("backend/api.py",))  # type: ignore[arg-type]
-        self.assertEqual((dec_blk, dec_trunc, dec_inc, dec_hist_blk, dec_reusable_blk, dec_skip.action if dec_skip else None, dec_both.action if dec_both else None), (None, None, None, None, None, "graduated", "graduated"))
+                dec_reusable_br_blk = p2_gate_bridge.evaluate_and_graduate_from_gate(**{**ev_kw, "p2_cap_json": reusable_cfg, "pr_base_ref": None, "pr_base_sha": None}, fetch_pr_refs=lambda _r, _p: (head, _sha(1), "main"), io=_FakeIO(open_issue=None, next_issue=967), pr_changed_files=("frontend/app.tsx",))  # type: ignore[arg-type]
+        self.assertEqual((dec_blk, dec_trunc, dec_inc, dec_hist_blk, dec_reusable_blk, dec_reusable_br_blk, dec_skip.action if dec_skip else None, dec_both.action if dec_both else None), (None, None, None, None, None, None, "graduated", "graduated"))
 
 if __name__ == "__main__":
     unittest.main()
