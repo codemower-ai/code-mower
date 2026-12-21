@@ -539,8 +539,12 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
                 _req(not cand.name.startswith(LAUNCHAGENT_LABEL), c_err or f"unreadable worker LaunchAgent plist: {cand}")
                 continue
             c_prog = c_pl.get("ProgramArguments") if isinstance(c_pl.get("ProgramArguments"), list) else []
-            if (c_pl.get("Label") == LAUNCHAGENT_LABEL or _is_worker_prog(c_prog)) and os.path.realpath(_env_path(_plist_flag(c_prog, "--env-file"), home=base_home)) == target_env_real:
+            c_env_flag = _plist_flag(c_prog, "--env-file")
+            c_is_worker = c_pl.get("Label") == LAUNCHAGENT_LABEL or _is_worker_prog(c_prog) or any(isinstance(a, str) and (a == "code_mower.worker" or Path(a).name == "code-mower") for a in c_prog)
+            if ((c_env_flag is not None and os.path.realpath(_env_path(c_env_flag, home=base_home)) == target_env_real) or (c_is_worker and os.path.realpath(_env_path(c_env_flag, home=base_home)) == target_env_real)):
                 raise WorkerServiceError(f"LaunchAgent plist ({cand}) already uses {target_env}; pass a distinct --env-file or remove that LaunchAgent first")
+    if apply and initial_st is not None and (token_file is not None or token_stdin or rotate_token or not had_token) and not pl_env_matches:
+        raise WorkerServiceError(f"refusing to overwrite existing unmanaged {target_env} without a matching LaunchAgent plist at {target_plist}; pass a distinct --env-file or remove that worker.env first")
     if apply and sys.platform == "darwin":
         for domain in _launchd_domains():
             proc = _run_cmd(["launchctl", "print", f"{domain}/{LAUNCHAGENT_LABEL}"], run=runner)
