@@ -18,8 +18,7 @@ _REQUIRED_SESSION_TYPES = ("Aqua", "Background")
 _GUI_DOMAIN_UNAVAILABLE_RE = re.compile(r"(?:could not find domain|domain does not support specified action|bootstrap failed:\s*(?:112|113|125)\b)", re.IGNORECASE)
 _GUI_IO_ERROR_RE = re.compile(r"(?:input/output error|bootstrap failed:\s*5\b|boot-out failed:\s*5\b)", re.IGNORECASE)
 _RAILWAY_NAME_RE, _LAUNCHD_PATH_RE, _LAUNCHD_ARGS_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), re.compile(r"^\s*path\s*=\s*(.+?)\s*$", re.MULTILINE), re.compile(r"\barguments\s*=\s*\{([^}]*)\}", re.DOTALL)
-_SHELL_OP_TOKENS, _SHELL_C_FLAG_RE = frozenset({";", "&&", "||", "|", "&", "\n"}), re.compile(r"\A-[A-Za-z]*c\Z")
-_SHELL_UNSAFE_TOKENS = frozenset({"if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "function", "eval", "source", ".", "!"})
+_SHELL_EXES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
 _MAX_TOKEN_BYTES, _CLOUD_GATE_HEALTH_SCHEMA, _WORKER_STATUS_SCHEMA = 4096, "code_mower.githubAppHealth.v1", "code_mower.workerStatus.v1"
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 HttpGetFn = Callable[[str, Mapping[str, str], float], tuple[int | None, bytes, str | None]]
@@ -501,74 +500,27 @@ def _tokens_invoke_worker(tokens: Sequence[str]) -> bool:
         if tok == "-m" and j + 1 < len(tokens) and (tokens[j + 1] == "code_mower.worker" or (tokens[j + 1] in {"code_mower", "code_mower.cli"} and j + 2 < len(tokens) and tokens[j + 2] == "worker")): return True  # noqa: E701
         if tok == "-c" and j + 1 < len(tokens) and "code_mower.worker" in tokens[j + 1]: return True  # noqa: E701
     return False
-def _strip_posix_shell_comments(script: str) -> str:
-    out: list[str] = []
-    i, n, in_sq, in_dq, word_start = 0, len(script), False, False, True
-    while i < n:
-        ch = script[i]
-        if in_sq: out.append(ch); in_sq, word_start, i = (ch != "'"), False, i + 1  # noqa: E701, E702
-        elif in_dq:
-            if ch == "\\" and i + 1 < n: out.extend((ch, script[i + 1])); i += 2  # noqa: E701, E702
-            else: out.append(ch); in_dq, i = (ch != '"'), i + 1  # noqa: E701, E702
-            word_start = False
-        elif ch == "\\" and i + 1 < n: out.extend((ch, script[i + 1])); word_start, i = False, i + 2  # noqa: E701, E702
-        elif ch == "#" and word_start:
-            while i < n and script[i] != "\n": i += 1  # noqa: E701
-        else:
-            out.append(ch)
-            if ch == "'": in_sq, word_start = True, False  # noqa: E701
-            elif ch == '"': in_dq, word_start = True, False  # noqa: E701
-            else: word_start = ch in " \t\r\n;|&()"  # noqa: E701
-            i += 1
-    return "".join(out)
-def _shell_script_uses_env(script: str, *, default_env_real: str, target_env_real: str, home: Path) -> bool:
-    cleaned = _strip_posix_shell_comments(script)
-    can_hit = default_env_real == target_env_real or any(ch in cleaned for ch in "$`*?")
-    try:
-        lex = shlex.shlex(cleaned, posix=True, punctuation_chars="();<>|&\n")
-        lex.commenters, lex.whitespace, lex.whitespace_split = "", " \t\r", True
-        tokens = list(lex)
-    except ValueError: return can_hit and any(w in cleaned for w in ("code-mower", "code_mower", "mower"))  # noqa: E701
-    if not any("code-mower" in t or "code_mower" in t for t in tokens):
-        return can_hit and "mower" in cleaned and "worker" in cleaned and any(x in cleaned for x in ("`", "$(", "${", "$"))
-    if not any(t == "worker" or "code_mower.worker" in t or _is_worker_name(t) or (k > 0 and _SHELL_C_FLAG_RE.fullmatch(tokens[k - 1]) and "worker" in t) for k, t in enumerate(tokens)):
-        return can_hit and ("eval" in tokens or any((Path(tokens[k]).name == "code-mower" or Path(tokens[k]).name.startswith("code-mower@")) and k + 1 < len(tokens) and any(ch in tokens[k + 1] for ch in "$`") for k in range(len(tokens))))
-    if any(x in cleaned for x in ("`", "$(", "${")) or any(tok in _SHELL_UNSAFE_TOKENS or _SHELL_C_FLAG_RE.fullmatch(tok) or any(c in tok for c in "(){}<") for tok in tokens):
-        return can_hit
-    subs: list[list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok in _SHELL_OP_TOKENS or (tok and set(tok) <= {";", "&", "|", "\n"}):
-            if cur: subs.append(cur); cur = []  # noqa: E701, E702
-        else: cur.append(tok)  # noqa: E701
-    if cur: subs.append(cur)  # noqa: E701
-    for sub in subs:
-        if _tokens_invoke_worker(sub):
-            sub_env = _plist_flag(sub, "--env-file")
-            if sub_env is None:
-                if default_env_real == target_env_real: return True  # noqa: E701
-            elif any(ch in sub_env for ch in "$`*?") or not (os.path.isabs(sub_env) or sub_env.startswith("~")) or os.path.realpath(_env_path(sub_env, home=home)) == target_env_real:
-                return True
-        elif any("code_mower.worker" in t for t in sub) or (any("mower" in t for t in sub) and any("worker" in t for t in sub) and not any(Path(sub[k]).name == "code-mower" and k + 1 < len(sub) and not sub[k + 1].startswith("-") and sub[k + 1] != "worker" for k in range(len(sub)))):
-            return can_hit
-    return False
 def _plist_uses_target_env(pl: Mapping[str, Any], *, target_env: Path, target_env_real: str, home: Path) -> bool:
+    if pl.get("Label") == LAUNCHAGENT_LABEL: return True  # noqa: E701
     prog_list = pl.get("ProgramArguments") if isinstance(pl.get("ProgramArguments"), list) else []
     prog_strs = [a for a in prog_list if isinstance(a, str)]
     all_prog = [pl["Program"], *prog_strs[1:]] if isinstance(pl.get("Program"), str) else prog_strs
     env_vals = [v for v in pl.get("EnvironmentVariables", {}).values() if isinstance(v, str)] if isinstance(pl.get("EnvironmentVariables"), Mapping) else []
-    path_re = re.compile(r"(?:^|[\s='\":,;()|&])(?:" + "|".join(re.escape(p) for p in dict.fromkeys((str(target_env), target_env_real))) + r")(?=$|[\s'\";|&(),])")
+    cands = [str(target_env), target_env_real]
+    for p, h in ((target_env, home), (Path(target_env_real), Path(os.path.realpath(home)))):
+        with suppress(ValueError): cands.append(f"~/{p.relative_to(h)}")  # noqa: E701
+    path_re = re.compile(r"(?:^|[\s='\":,;()|&])(?:" + "|".join(re.escape(p) for p in dict.fromkeys(cands)) + r")(?=$|[\s'\";|&(),])")
     if any(path_re.search(s) for s in (*all_prog, *env_vals)): return True  # noqa: E701
     default_env_real = os.path.realpath(_env_path(None, home=home))
-    shell_idxs = {j + 1 for j in range(len(all_prog) - 1) if _SHELL_C_FLAG_RE.fullmatch(all_prog[j])}
-    if any(_shell_script_uses_env(all_prog[j], default_env_real=default_env_real, target_env_real=target_env_real, home=home) for j in shell_idxs): return True  # noqa: E701
-    direct_args = [all_prog[i] for i in range(len(all_prog)) if i not in shell_idxs]
-    is_direct_worker = pl.get("Label") == LAUNCHAGENT_LABEL or _tokens_invoke_worker(direct_args)
-    c_env_flag = _plist_flag(prog_list, "--env-file")
-    if c_env_flag is not None:
-        if is_direct_worker and not (os.path.isabs(c_env_flag) or c_env_flag.startswith("~")): return True  # noqa: E701
-        return os.path.realpath(_env_path(c_env_flag, home=home)) == target_env_real
-    return default_env_real == target_env_real and is_direct_worker
+    if not any(Path(a).name in _SHELL_EXES for a in all_prog) and not any(a in {"-c", "-e"} for a in all_prog):
+        c_env = _plist_flag(all_prog, "--env-file")
+        if c_env is not None:
+            if not (os.path.isabs(c_env) or c_env.startswith("~")): return True  # noqa: E701
+            return os.path.realpath(_env_path(c_env, home=home)) == target_env_real
+        if _tokens_invoke_worker(all_prog) or any(_is_worker_name(a) for a in all_prog):
+            return default_env_real == target_env_real
+        return False
+    return (default_env_real == target_env_real or any(ch in s for s in all_prog for ch in "$`*?")) and any("code-mower" in (flat := s.replace('"', "").replace("'", "").replace("\\", "")) or "code_mower" in flat for s in (*all_prog, *env_vals))
 def _build_railway_hint(railway_cmd: Sequence[str], *, target_env: Path, env_has_active_token: bool, token_file: Path | None) -> str | None:
     if "--service" not in railway_cmd or "--environment" not in railway_cmd: return None  # noqa: E701
     if env_has_active_token: return f"grep '^{worker.WORKER_TOKEN_ENV_KEY}=' {shlex.quote(str(target_env))} | cut -d= -f2- | {shlex.join(railway_cmd)}"  # noqa: E701
@@ -605,7 +557,7 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
         _, def_pl, def_err = runners._load_plist_checked(default_plist)
         _req(def_err is None and isinstance(def_pl, Mapping), def_err or f"unreadable default LaunchAgent plist: {default_plist}")
         if _plist_uses_target_env(def_pl, target_env=target_env, target_env_real=target_env_real, home=base_home):
-            raise WorkerServiceError(f"default LaunchAgent plist ({default_plist}) already uses {target_env}; pass a distinct --env-file or remove it with `code-mower worker service remove --plist-path {shlex.quote(str(default_plist))}` first")
+            raise WorkerServiceError(f"default LaunchAgent plist ({default_plist}) already uses {LAUNCHAGENT_LABEL} / {target_env}; remove it with `code-mower worker service remove --plist-path {shlex.quote(str(default_plist))}` first")
     if existing_pl is not None and resolved_url is not None and (not pl_url or pl_url.rstrip("/") != resolved_url):
         raise WorkerServiceError(f"existing LaunchAgent plist ({target_plist}) targets a different or unrecorded control-plane URL; remove it with `code-mower worker service remove --plist-path {shlex.quote(str(target_plist))}` first")
     for pl_dir in dict.fromkeys(d for d in (default_plist.parent, target_plist.parent) if os.path.lexists(d) and not os.path.islink(d) and os.path.isdir(d)):
@@ -624,7 +576,7 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
                 _req(not cand.name.startswith(LAUNCHAGENT_LABEL), c_err or f"unreadable worker LaunchAgent plist: {cand}")
                 continue
             if _plist_uses_target_env(c_pl, target_env=target_env, target_env_real=target_env_real, home=base_home):
-                raise WorkerServiceError(f"LaunchAgent plist ({cand}) already uses {target_env}; pass a distinct --env-file or remove that LaunchAgent first")
+                raise WorkerServiceError(f"LaunchAgent plist ({cand}) already uses {target_env} or wraps code-mower; pass a distinct --env-file or remove that LaunchAgent first")
     if apply and initial_st is not None and not pl_env_matches:
         raise WorkerServiceError(f"refusing to overwrite existing unmanaged {target_env} without a matching LaunchAgent plist at {target_plist}; pass a distinct --env-file or remove that worker.env first")
     if apply and sys.platform == "darwin":
