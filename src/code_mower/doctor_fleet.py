@@ -229,6 +229,9 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
     ver, src = (pypi_ver or gh_ver or __version__), ("pypi" if pypi_ver else ("github_release" if gh_ver else "local_fallback"))
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
 _CM_RUN_TOKEN_RE = re.compile(r"\b(?:code[-_.]mower|codemower-ai/code-mower)\b|CODE_MOWER_", re.IGNORECASE)
+_CM_ENV_PIN_RE = re.compile(r"(?i)(?:\bcode[-_.]mower(?:\[[^\]]+\])?[ \t]*(?:==|>=|<=|~=|!=|@)|codemower-ai/code-mower)")
+_CM_RUN_SPLIT_RE = re.compile(r"(?:\r?\n|&&|\|\||;)")
+_SIMPLE_INFO_CMD_RE = re.compile(r"^[ \t]*(?:echo|printf)(?:[ \t]+|$)", re.IGNORECASE)
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
 _POLICY_SCHEMA_ERR_MAP = (("exceeds maximum allowed size", "exceeds maximum allowed size"), ("top-level document must be a mapping", "top-level document must be a mapping"), ("unknown policy spec key", "unknown policy spec key(s)"), ("unknown blocking key", "unknown blocking key(s)"), ("unknown budgets key", "unknown budgets key(s)"), ("unknown auto_approve key", "unknown auto_approve key(s)"), ("version must be", f"version must be {policy_spec.POLICY_SPEC_VERSION}"), ("blocking.severities", "invalid blocking.severities"), ("blocking.p2_round_limit", "invalid blocking.p2_round_limit"), ("blocking must be", "blocking must be a mapping"), ("lanes", "invalid lanes configuration"), ("gate_publisher", "invalid gate_publisher (expected cloud_app or github_actions)"), ("auto_approve", "invalid auto_approve configuration"), ("protected_paths", "invalid protected_paths"), ("budgets.max_diff_bytes", "invalid budgets.max_diff_bytes"), ("budgets.max_pr_lines", "invalid budgets.max_pr_lines"), ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"), ("preset", "invalid preset (expected solo, team, or regulated)"))
 
@@ -239,7 +242,15 @@ def _is_cm_uses(raw: Any) -> bool:
 
 def _text_has_cm_exec(text: str) -> bool:
     active = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-    return bool(_CM_RUN_TOKEN_RE.search(re.sub(r"\\\r?\n", "", active)))
+    joined = re.sub(r"\\\r?\n", "", active)
+    for seg in _CM_RUN_SPLIT_RE.split(joined):
+        stmt = seg.strip()
+        if not stmt or not _CM_RUN_TOKEN_RE.search(stmt):
+            continue
+        if _SIMPLE_INFO_CMD_RE.match(stmt) and not any(tok in stmt for tok in ("$(", "`", ">", "|")):
+            continue
+        return True
+    return False
 
 
 def _workflow_has_cm_invocation(doc: Any, *, raw_text: str = "") -> bool:
@@ -253,7 +264,7 @@ def _workflow_has_cm_invocation(doc: Any, *, raw_text: str = "") -> bool:
                 if _is_cm_uses(s.get("uses")) or (isinstance(run_s := s.get("run"), str) and _text_has_cm_exec(run_s)):
                     return True
         env_maps = [e for e in (doc.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for s in steps_all)) if isinstance(e, Mapping)]
-        return any(isinstance(k, str) and k.strip().upper().startswith("CODE_MOWER_") for em in env_maps for k in em)
+        return any((isinstance(k, str) and k.strip().upper().startswith("CODE_MOWER_")) or (isinstance(v, str) and bool(_CM_ENV_PIN_RE.search(v))) for em in env_maps for k, v in em.items())
     return bool(raw_text and _text_has_cm_exec(raw_text))
 
 
