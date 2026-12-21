@@ -28,20 +28,31 @@ version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
 The current published baseline is
+[v2.3.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.3.0)
+(`aea8b50ba927c4b745de4bbc84c778c7231fae54`,
+[PR #1438](https://github.com/codemower-ai/code-mower/pull/1438), published on
+canonical PyPI and GitHub Releases; see [release notes](v230-release-notes.md),
+[qualification contract](v230-qualification.md), and
+[publication runbook](v230-release-runbook.md)), building on
 [v2.2.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.2.0)
 (`4820e59f`, [PR #1418](https://github.com/codemower-ai/code-mower/pull/1418),
 closed [Epic #1386](https://github.com/codemower-ai/code-mower/issues/1386)),
-building on
 [v2.1.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.1.0)
 (`e7a92096`, [PR #1402](https://github.com/codemower-ai/code-mower/pull/1402),
-closed [Epic #1384](https://github.com/codemower-ai/code-mower/issues/1384))
+closed [Epic #1384](https://github.com/codemower-ai/code-mower/issues/1384)),
 and [v2.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0)
 (`aaafa183`, [PR #1380](https://github.com/codemower-ai/code-mower/pull/1380),
 [PR #1382](https://github.com/codemower-ai/code-mower/pull/1382), closed
-[Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)). For
-`v2.3.0`, see [release notes](v230-release-notes.md),
-[qualification contract](v230-qualification.md), and
-[publication runbook](v230-release-runbook.md).
+[Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)).
+
+Live `v2.3.0` deployment posture:
+
+- Railway Hosted Cloud Gate runs multi-installation `active_pr_ops` on the
+  3-credential minimum with automatic `.code-mower/policy.yml` reading and
+  short-lived per-lease read-only worker clone tokens;
+- a single supervised `code-mower worker` daemon runs live on the Mac Studio
+  worker host without self-hosted GitHub Actions audit runners; and
+- fleet repositories use zero-workflow `.code-mower/policy.yml` onboarding.
 
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
@@ -201,9 +212,20 @@ direction, and phased execution plan, see
 
 ### Active Epics
 
-1. **`v2.3.0` roadmap ([#1420](https://github.com/codemower-ai/code-mower/issues/1420)).**
-   Tracks the next milestone after `v2.2.0`.
-2. **Deferred platform tracks.** Supervised Operator execution and additional
+1. **`v2.3.0` release & rollout ([#1420](https://github.com/codemower-ai/code-mower/issues/1420)).**
+   `v2.3.0` (`aea8b50ba927c4b745de4bbc84c778c7231fae54`,
+   [PR #1438](https://github.com/codemower-ai/code-mower/pull/1438)) is
+   published on canonical PyPI and GitHub Releases; `#1420` tracks post-release
+   fleet zero-workflow migration and live Railway Cloud Gate + `code-mower worker`
+   dogfood closeout.
+2. **`v2.4.0` priorities.**
+   Next planned milestone work includes a GitHub App Manifest creation wizard
+   (planned `app create` flow) for turnkey Hosted Cloud Gate provisioning, plus
+   decoupling `codemower-ai/code-mower` self-tests from the checked-in
+   `code-mower.yml` and legacy `.github/workflows/code-mower-gate.yml` fixtures
+   so the repository can migrate cleanly to `.code-mower/policy.yml` with
+   `gate_publisher: cloud_app`.
+3. **Deferred platform tracks.** Supervised Operator execution and additional
    ACP provider pilots remain deferred pending qualification.
 
 Closed [Epic #1386](https://github.com/codemower-ai/code-mower/issues/1386)
