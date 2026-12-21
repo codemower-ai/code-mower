@@ -1,7 +1,7 @@
 """Lifecycle CLI, LaunchAgent management, smoke probes, and self-update for `code-mower worker`."""
 from __future__ import annotations
 
-import argparse, http.client, io, json, os, plistlib, re, secrets, shlex, shutil, stat, subprocess, sys, time  # noqa: E401
+import argparse, http.client, json, os, plistlib, re, secrets, shlex, shutil, stat, subprocess, sys, time  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -501,22 +501,38 @@ def _tokens_invoke_worker(tokens: Sequence[str]) -> bool:
         if tok == "-m" and j + 1 < len(tokens) and (tokens[j + 1] == "code_mower.worker" or (tokens[j + 1] in {"code_mower", "code_mower.cli"} and j + 2 < len(tokens) and tokens[j + 2] == "worker")): return True  # noqa: E701
         if tok == "-c" and j + 1 < len(tokens) and "code_mower.worker" in tokens[j + 1]: return True  # noqa: E701
     return False
-class _KeepCommentNewline(io.StringIO):
-    def readline(self, size: int | None = -1) -> str:
-        line = super().readline(size)
-        if line.endswith("\n") and (size is None or size < 0): self.seek(self.tell() - 1)  # noqa: E701
-        return line
+def _strip_posix_shell_comments(script: str) -> str:
+    out: list[str] = []
+    i, n, in_sq, in_dq, word_start = 0, len(script), False, False, True
+    while i < n:
+        ch = script[i]
+        if in_sq: out.append(ch); in_sq, word_start, i = (ch != "'"), False, i + 1  # noqa: E701, E702
+        elif in_dq:
+            if ch == "\\" and i + 1 < n: out.extend((ch, script[i + 1])); i += 2  # noqa: E701, E702
+            else: out.append(ch); in_dq, i = (ch != '"'), i + 1  # noqa: E701, E702
+            word_start = False
+        elif ch == "\\" and i + 1 < n: out.extend((ch, script[i + 1])); word_start, i = False, i + 2  # noqa: E701, E702
+        elif ch == "#" and word_start:
+            while i < n and script[i] != "\n": i += 1  # noqa: E701
+        else:
+            out.append(ch)
+            if ch == "'": in_sq, word_start = True, False  # noqa: E701
+            elif ch == '"': in_dq, word_start = True, False  # noqa: E701
+            else: word_start = ch in " \t\r\n;|&()"  # noqa: E701
+            i += 1
+    return "".join(out)
 def _shell_script_uses_env(script: str, *, default_env_real: str, target_env_real: str, home: Path) -> bool:
+    cleaned = _strip_posix_shell_comments(script)
     try:
-        lex = shlex.shlex(_KeepCommentNewline(script), posix=True, punctuation_chars="();<>|&\n")
-        lex.whitespace, lex.whitespace_split = " \t\r", True
+        lex = shlex.shlex(cleaned, posix=True, punctuation_chars="();<>|&\n")
+        lex.commenters, lex.whitespace, lex.whitespace_split = "", " \t\r", True
         tokens = list(lex)
-    except ValueError: return any(w in script for w in ("code-mower", "code_mower", "mower"))  # noqa: E701
-    if not any("code-mower" in t or "code_mower" in t for t in tokens):
-        return "mower" in script and "worker" in script and any(x in script for x in ("`", "$(", "${", "$"))
-    if not (any("worker" in t for t in tokens) or "worker" in script):
+    except ValueError: return any(w in cleaned for w in ("code-mower", "code_mower", "mower"))  # noqa: E701
+    if not any(Path(t).name == "code-mower" or "code_mower" in t or _is_worker_name(t) for t in tokens):
+        return "mower" in cleaned and "worker" in cleaned and any(x in cleaned for x in ("`", "$(", "${", "$"))
+    if not any("worker" in t for t in tokens):
         return "eval" in tokens or any(Path(tokens[k]).name == "code-mower" and k + 1 < len(tokens) and any(ch in tokens[k + 1] for ch in "$`") for k in range(len(tokens)))
-    if any(x in script for x in ("`", "$(", "${")) or any(tok in _SHELL_UNSAFE_TOKENS or any(c in tok for c in "(){}<") for tok in tokens): return True  # noqa: E701
+    if any(x in cleaned for x in ("`", "$(", "${")) or any(tok in _SHELL_UNSAFE_TOKENS or any(c in tok for c in "(){}<") for tok in tokens): return True  # noqa: E701
     subs: list[list[str]] = []
     cur: list[str] = []
     for tok in tokens:
