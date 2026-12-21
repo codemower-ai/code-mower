@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from .audit_dispatch import IdempotentAuditDispatchLedger
 
 RECONCILE_TASK_SCHEMA = "code_mower.githubAppReconcileTask.v1"
-_OPTIONAL_TASK_FIELDS = ("lane", "action", "previous_head_sha", "base_ref_changed", "label_name")
+_OPTIONAL_TASK_FIELDS = ("installation_id", "lane", "action", "previous_head_sha", "base_ref_changed", "label_name")
 _ALLOWED_TASK_FIELDS = frozenset(
     {
         "schema",
@@ -68,6 +68,7 @@ class ReconciliationTask:
     source: str
     enqueued_at: str
     repo_id: int | None = None
+    installation_id: int | None = None
     delivery_id: str | None = None
     schema: str = RECONCILE_TASK_SCHEMA
     lane: str = ""
@@ -86,6 +87,8 @@ class ReconciliationTask:
             raise TaskDispatchError("pr_number must be a positive integer or None")
         if self.repo_id is not None and (type(self.repo_id) is not int or self.repo_id <= 0):
             raise TaskDispatchError("repo_id must be a positive integer or None")
+        if self.installation_id is not None and (type(self.installation_id) is not int or self.installation_id <= 0):
+            raise TaskDispatchError("installation_id must be a positive integer or None")
         if self.source not in {"webhook", "poll"}:
             raise TaskDispatchError(f"invalid task source: {self.source!r}")
         for name in ("lane", "action", "previous_head_sha", "label_name"):
@@ -105,6 +108,7 @@ class ReconciliationTask:
         head_sha: str | None,
         source: str,
         repo_id: int | None = None,
+        installation_id: int | None = None,
         delivery_id: str | None = None,
         now: float | None = None,
         lane: str = "",
@@ -123,6 +127,7 @@ class ReconciliationTask:
             task_id=task_id,
             repo=slug,
             repo_id=repo_id,
+            installation_id=installation_id,
             pr_number=pr_number,
             head_sha=head_sha.lower() if isinstance(head_sha, str) and head_sha else None,
             source=source,

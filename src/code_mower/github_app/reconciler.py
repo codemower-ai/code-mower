@@ -2689,13 +2689,14 @@ class Reconciler:
 
         # 2. Installation revocation / suspension / repo-removal signal.
         if event.event_type in INSTALLATION_LIFECYCLE_EVENTS:
-            if (
-                event.installation_id is None
-                or event.installation_id == self._client.token_provider.config.installation_id
-            ):
-                diagnostic = self._client.token_provider.record_installation_event(
+            tp = self._client.token_provider
+            relevant = any(self._client.allowlist.contains(r) for r in (*event.removed_repositories, *event.added_repositories))
+            if event.installation_id is None or event.installation_id in tp.installation_ids() or relevant or (tp.config.installation_id is None and not tp.config.installation_ids and event.event_type == "installation" and str(event.action or "").strip().lower() in {"deleted", "suspend"}):
+                diagnostic = tp.record_installation_event(
                     event.action,
                     removed_repositories=event.removed_repositories,
+                    added_repositories=event.added_repositories,
+                    installation_id=event.installation_id,
                 )
                 if diagnostic is not None:
                     return WebhookHandleResult(
@@ -2729,15 +2730,22 @@ class Reconciler:
             )
 
         # 4. If already halted on revocation/auth failure, stop without dispatching.
-        if self._client.token_provider.is_halted:
+        if self._client.token_provider.is_halted_for(repo=event.repo_full_name):
             return WebhookHandleResult(
                 status="halted",
                 delivery_id=event.delivery_id,
                 event_type=event.event_type,
                 repo=event.repo_full_name,
                 pr_number=event.pr_number,
-                owner_action=self._client.token_provider.owner_action,
+                owner_action=self._client.token_provider.owner_action_for(repo=event.repo_full_name),
             )
+        if event.installation_id is not None:
+            mapped_iid = self._client.token_provider.mapped_installation_id(event.repo_full_name)
+            try:
+                if mapped_iid is None: self._client.token_provider.register_repo_installation(event.repo_full_name, event.installation_id)  # noqa: E701
+                elif mapped_iid != event.installation_id: raise GitHubAppAuthError("mismatched installation_id")  # noqa: E701
+            except GitHubAppAuthError: return WebhookHandleResult(status="ignored_event", delivery_id=event.delivery_id, event_type=event.event_type, repo=event.repo_full_name, pr_number=event.pr_number)  # noqa: E701
+            if self._client.token_provider.is_halted_for(repo=event.repo_full_name, installation_id=event.installation_id): return WebhookHandleResult(status="halted", delivery_id=event.delivery_id, event_type=event.event_type, repo=event.repo_full_name, pr_number=event.pr_number, owner_action=self._client.token_provider.owner_action_for(repo=event.repo_full_name, installation_id=event.installation_id))  # noqa: E701
 
         if event.pr_number is None and event.head_sha is None:
             return WebhookHandleResult(
@@ -2750,6 +2758,7 @@ class Reconciler:
         task = ReconciliationTask.create(
             repo=event.repo_full_name,
             repo_id=event.repo_id,
+            installation_id=(event.installation_id if event.installation_id != self._client.token_provider.config.installation_id else None),
             pr_number=event.pr_number,
             head_sha=event.head_sha,
             source="webhook",
@@ -2788,9 +2797,7 @@ class Reconciler:
                     repo=event.repo_full_name,
                     pr_number=event.pr_number,
                     dispatch_receipt=receipt,
-                    owner_action=(
-                        halted_item.owner_action or self._client.token_provider.owner_action
-                    ),
+                    owner_action=halted_item.owner_action or self._client.token_provider.owner_action_for(repo=event.repo_full_name, installation_id=event.installation_id),
                 )
             incomplete_item = next(
                 (item for item in inline_results if item.status in {"error", "head_moving"}),
@@ -2811,13 +2818,15 @@ class Reconciler:
             repo=event.repo_full_name,
             pr_number=event.pr_number,
             dispatch_receipt=receipt,
-            owner_action=self._client.token_provider.owner_action,
+            owner_action=self._client.token_provider.owner_action_for(repo=event.repo_full_name, installation_id=event.installation_id),
         )
 
     def execute_task(self, task: ReconciliationTask) -> list[PrReconcileResult]:
         """Execute a reconciliation task (invoked inline or by a worker callback)."""
 
         slug = self._client.allowlist.assert_allowed(task.repo)
+        if task.installation_id is not None and self._client.token_provider.mapped_installation_id(slug) is None and not self._client.token_provider.is_halted_for(repo=slug):
+            self._client.token_provider.register_repo_installation(slug, task.installation_id)
         if task.pr_number is not None:
             result = self.reconcile_pr(
                 slug,
@@ -3347,7 +3356,7 @@ class Reconciler:
         requests = audit_dispatch.plan_lane_audit_dispatches(slug, number, sha, required, existing_verdicts=existing,
             ledger=self._audit_dispatcher.ledger, excluded_vendors=excluded - {"", "human"}, claim=False, now=self._clock())
         for req in requests:
-            client.token_provider.assert_not_halted()
+            client.token_provider.assert_not_halted(repo=slug)
             task = ReconciliationTask.create(repo=req.repo, repo_id=snapshot.repo_id, pr_number=req.pr_number,
                 head_sha=req.head_sha, source=source, delivery_id=delivery_id, now=self._clock(), lane=req.lane)
             try:
@@ -3379,7 +3388,7 @@ class Reconciler:
         last_policy: list[policy_parity.RepoPolicy | None] = [cached_policy]
 
         try:
-            self._client.token_provider.assert_not_halted()
+            self._client.token_provider.assert_not_halted(repo=slug)
             initial_pr = self._client.get_pull_request(slug, pr_number)
         except (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError) as exc:
             return PrReconcileResult(
@@ -3519,7 +3528,7 @@ class Reconciler:
                         pub_err: StatusPublishResult | None = None
                         if (
                             publish_context is not None
-                            and not self._client.token_provider.is_halted
+                            and not self._client.token_provider.is_halted_for(repo=slug)
                             and expected_lock_head
                         ):
                             try:
@@ -3616,7 +3625,7 @@ class Reconciler:
                         pub_err: StatusPublishResult | None = None
                         if (
                             publish_context is not None
-                            and not self._client.token_provider.is_halted
+                            and not self._client.token_provider.is_halted_for(repo=slug)
                         ):
                             try:
                                 pub_err = self._client.publish_commit_status_idempotent(
@@ -3680,7 +3689,7 @@ class Reconciler:
                     profile = self._client.profile
                     if (profile.name == "active_pr_ops" and profile.allows_pr_ops and repo_mode == "active"
                             and self._client.token_provider.config.profile.name == profile.name
-                            and publish_context == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted):
+                            and publish_context == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted_for(repo=slug)):
                         size_exceeded = "pr_size_exceeded" in verdict.reasons or (
                             (sv := _pr_size_guardrail(snapshot, frozenset(), slug.split("/", 1)[0] if "/" in slug else "")) is not None
                             and "pr_size_exceeded" in sv.reasons
@@ -3777,7 +3786,7 @@ class Reconciler:
         pub_drift: StatusPublishResult | None = None
         if (
             publish_context is not None
-            and not self._client.token_provider.is_halted
+            and not self._client.token_provider.is_halted_for(repo=slug)
             and locked_head
         ):
             try:
@@ -3846,7 +3855,8 @@ class Reconciler:
         repo_count = max(1, len(self._client.allowlist.repositories))
         sweep_cost = max(1, repo_count + open_pr_count * ESTIMATED_REQUESTS_PER_PR)
 
-        rate_limit = self._client.last_rate_limit
+        rls = [rl for r in self._client.allowlist.repositories if not self._client.token_provider.is_halted_for(repo=r) and (rl := self._client.last_rate_limit_for(r)) is not None]
+        rate_limit = max(rls, key=lambda rl: rl.remaining if rl.remaining is not None else -1) if rls else self._client.last_rate_limit
         hourly_limit = (
             rate_limit.limit
             if rate_limit is not None and rate_limit.limit is not None and rate_limit.limit > 0
@@ -3875,10 +3885,10 @@ class Reconciler:
         adaptive = max(steady_interval, headroom_interval)
         return max(base, min(MAX_ADAPTIVE_POLL_INTERVAL_SECONDS, adaptive))
 
-    def _compute_sweep_pr_budget(self) -> int | None:
+    def _compute_sweep_pr_budget(self, repo: str | None = None) -> int | None:
         """Return max PRs allowed to reconcile in this sweep based on live rate-limit headroom."""
 
-        rate_limit = self._client.last_rate_limit
+        rate_limit = self._client.last_rate_limit_for(repo)
         if rate_limit is None or rate_limit.remaining is None:
             return None
         hourly_limit = (
@@ -3964,11 +3974,11 @@ class Reconciler:
 
         repo_results: list[RepoPollResult] = []
         observed_at = _utc_iso(self._clock())
-        sweep_pr_budget: int | None = None
-        reconciled_in_sweep = 0
+        sweep_pr_budget_by_scope: dict[int | str, int | None] = {}
+        reconciled_by_scope: dict[int | str, int] = {}
 
         for slug in target_repos:
-            if self._client.token_provider.is_halted:
+            if self._client.token_provider.is_halted_for(repo=slug):
                 repo_results.append(
                     RepoPollResult(
                         repo=slug,
@@ -3976,10 +3986,11 @@ class Reconciler:
                         not_modified=False,
                         etag=None,
                         open_pr_count=0,
-                        owner_action=self._client.token_provider.owner_action,
+                        owner_action=self._client.token_provider.owner_action_for(repo=slug),
                     )
                 )
-                break
+                if self._client.token_provider.is_halted: break  # noqa: E701
+                continue
 
             try:
                 pulls, not_modified, etag = self._fetch_authoritative_open_pulls(
@@ -4001,7 +4012,8 @@ class Reconciler:
                         owner_action=exc.diagnostic,
                     )
                 )
-                break
+                if self._client.token_provider.is_halted: break  # noqa: E701
+                continue
             except RepositoryNotAllowedError:
                 raise
             except (GitHubAPIError, GitHubAppAuthError) as exc:
@@ -4057,8 +4069,8 @@ class Reconciler:
 
                 target_prs.sort(key=_poll_priority)
 
-            if not force and sweep_pr_budget is None:
-                sweep_pr_budget = self._compute_sweep_pr_budget()
+            scope = self._client.token_provider.mapped_installation_id(slug) or slug
+            if not force and scope not in sweep_pr_budget_by_scope: sweep_pr_budget_by_scope[scope] = self._compute_sweep_pr_budget(slug)  # noqa: E701
             pr_results: list[PrReconcileResult] = []
             halted_diag: OwnerActionDiagnostic | None = None
 
@@ -4090,9 +4102,9 @@ class Reconciler:
                             )
                             continue
 
-                    live_budget = self._compute_sweep_pr_budget()
+                    live_budget = self._compute_sweep_pr_budget(slug)
                     budget_exhausted = (
-                        sweep_pr_budget is not None and reconciled_in_sweep >= sweep_pr_budget
+                        (sb := sweep_pr_budget_by_scope.get(scope)) is not None and reconciled_by_scope.get(scope, 0) >= sb
                     ) or (live_budget is not None and live_budget <= 0)
                     if budget_exhausted:
                         pr_results.append(
@@ -4107,10 +4119,11 @@ class Reconciler:
                         )
                         continue
 
-                reconciled_in_sweep += 1
+                reconciled_by_scope[scope] = reconciled_by_scope.get(scope, 0) + 1
                 task = ReconciliationTask.create(
                     repo=slug,
                     repo_id=pr_repo_id,
+                    installation_id=(m if (m := self._client.token_provider.mapped_installation_id(slug)) != self._client.token_provider.config.installation_id else None),
                     pr_number=pr_num,
                     head_sha=pr_head or None,
                     source="poll",
@@ -4241,7 +4254,7 @@ class Reconciler:
                     owner_action=halted_diag,
                 )
             )
-            if halted_diag is not None:
+            if halted_diag is not None and self._client.token_provider.is_halted:
                 break
 
         with self._checkpoint_lock:
