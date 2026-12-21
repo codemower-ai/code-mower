@@ -2691,7 +2691,7 @@ class Reconciler:
         if event.event_type in INSTALLATION_LIFECYCLE_EVENTS:
             tp = self._client.token_provider
             relevant = any(self._client.allowlist.contains(r) for r in (*event.removed_repositories, *event.added_repositories))
-            if event.installation_id is None or event.installation_id in tp.installation_ids() or relevant:
+            if event.installation_id is None or event.installation_id in tp.installation_ids() or relevant or (tp.config.installation_id is None and not tp.config.installation_ids and event.event_type == "installation" and str(event.action or "").strip().lower() in {"deleted", "suspend"}):
                 diagnostic = tp.record_installation_event(
                     event.action,
                     removed_repositories=event.removed_repositories,

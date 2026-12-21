@@ -897,8 +897,8 @@ class InstallationTokenProvider:
             return self._repo_installations.get(slug) or self._default_iid() or self._discover_installation_id_locked(slug)
     def _scoped_repo_names_locked(self, inst_id: int, slug: str | None) -> tuple[str, ...] | None:
         owners = ({slug.split("/", 1)[0]} if slug is not None else set()) | {r.split("/", 1)[0] for r, iid in self._repo_installations.items() if iid == inst_id}
-        if len(owners) == 1: return tuple(r.split("/", 1)[1] for r in self._config.repository_allowlist.repositories if r.split("/", 1)[0] == next(iter(owners)) and self._repo_installations.get(r, inst_id) == inst_id) or None  # noqa: E701
-        if not owners and (single := self._config.repository_allowlist.single_owner_repo_names()) is not None: return single  # noqa: E701
+        if len(owners) == 1 and (repos := tuple(r.split("/", 1)[1] for r in self._config.repository_allowlist.repositories if r.split("/", 1)[0] == next(iter(owners)) and (self._repo_installations.get(r) == inst_id if (slug is None and self._default_iid() != inst_id) else self._repo_installations.get(r, inst_id) == inst_id))): return repos  # noqa: E701
+        if not owners and self._default_iid() == inst_id and (single := self._config.repository_allowlist.single_owner_repo_names()) is not None: return single  # noqa: E701
         raise GitHubAppAuthError(f"cannot scope installation {inst_id} token to allowlisted repositories; provide repo or repo_installations mapping")
     def _check_active_for_token_locked(self, inst_id: int, slug: str | None, *, require_mapped: bool = False) -> _InstallationSlot:
         if self._global_owner_action is not None: raise MutationsHaltedError(self._global_owner_action)  # noqa: E701
