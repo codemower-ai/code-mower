@@ -28,7 +28,9 @@ else:
 
 POLICY_SPEC_PATH, POLICY_SPEC_VERSION, REGULATED_BASELINE_PROTECTED_PATHS = ".code-mower/policy.yml", 2, ("migrations/", "auth/", "security/")
 POLICY_SPEC_SCHEMA, TRANSLATE_PREVIEW_SCHEMA = "code_mower.policySpec.v2", "code_mower.policyTranslatePreview.v1"
-ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "preset", "blocking", "lanes", "gate_publisher", "protected_paths", "budgets", "auto_approve"})
+ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "preset", "blocking", "lanes", "gate_publisher", "protected_paths", "budgets", "auto_approve", "auto_merge"})
+ALLOWED_AUTO_MERGE_KEYS = frozenset({"enabled", "method", "require_label", "delete_branch"})
+ALLOWED_AUTO_MERGE_METHODS, DEFAULT_AUTO_MERGE_METHOD, MAX_AUTO_MERGE_LABEL_LEN = frozenset({"squash"}), "squash", 50
 ALLOWED_BLOCKING_KEYS, ALLOWED_BUDGET_KEYS = frozenset({"severities", "p2_round_limit"}), frozenset({"max_diff_bytes", "max_pr_lines", "max_budget_usd"})
 ALLOWED_POLICY_GATE_PUBLISHERS, DEFAULT_POLICY_GATE_PUBLISHER = frozenset({"cloud_app", "github_actions"}), "cloud_app"
 DEFAULT_POLICY_LANES, DEFAULT_MAX_PR_LINES = ("codex", "claude"), 600
@@ -64,16 +66,71 @@ class PolicySpecError(ConfigError):
 
 
 @dataclass(frozen=True)
+class AutoMergePolicy:
+    """Opt-in Cloud Gate auto-merge policy schema (disabled by default; no protected-path override)."""
+
+    enabled: bool = False
+    method: str = DEFAULT_AUTO_MERGE_METHOD
+    require_label: str | None = None
+    delete_branch: bool = True
+
+    def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise PolicySpecError("auto_merge.enabled must be a boolean")
+        if not isinstance(self.method, str) or self.method not in ALLOWED_AUTO_MERGE_METHODS:
+            raise PolicySpecError(f"auto_merge.method must be one of {', '.join(sorted(ALLOWED_AUTO_MERGE_METHODS))}")
+        if self.require_label is not None:
+            if (
+                not isinstance(self.require_label, str)
+                or not self.require_label
+                or self.require_label != self.require_label.strip()
+                or len(self.require_label) > MAX_AUTO_MERGE_LABEL_LEN
+                or any(not ch.isprintable() for ch in self.require_label)
+            ):
+                raise PolicySpecError(
+                    f"auto_merge.require_label must be null or a trimmed single-line label <= {MAX_AUTO_MERGE_LABEL_LEN} chars"
+                )
+        if type(self.delete_branch) is not bool:
+            raise PolicySpecError("auto_merge.delete_branch must be a boolean")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "method": self.method,
+            "require_label": self.require_label,
+            "delete_branch": self.delete_branch,
+        }
+
+
+def parse_auto_merge_policy(raw: Mapping[str, Any] | None) -> AutoMergePolicy:
+    """Strictly parse an opt-in `auto_merge` mapping, failing closed on any unknown key or invalid type."""
+    if raw is None:
+        return AutoMergePolicy()
+    if not isinstance(raw, Mapping):
+        raise PolicySpecError("auto_merge must be a mapping")
+    _reject_unknown(raw, ALLOWED_AUTO_MERGE_KEYS, "auto_merge")
+    return AutoMergePolicy(
+        enabled=raw.get("enabled", False),
+        method=raw.get("method", DEFAULT_AUTO_MERGE_METHOD),
+        require_label=raw.get("require_label", None),
+        delete_branch=raw.get("delete_branch", True),
+    )
+
+
+@dataclass(frozen=True)
 class PolicySpec:
     version: int; preset: str; blocking_severities: tuple[str, ...]; p2_round_limit: int | None  # noqa: E702
     lanes: tuple[str, ...]; gate_publisher: str; protected_paths: tuple[str, ...]  # noqa: E702
     max_diff_bytes: int; max_pr_lines: int; max_budget_usd: str = ""  # noqa: E702
     auto_approve: cm_auto_approve.AutoApprovePolicy = field(default_factory=cm_auto_approve.AutoApprovePolicy)
     max_pr_lines_explicit: bool = field(default=True, compare=False, repr=False)
+    auto_merge: AutoMergePolicy = field(default_factory=AutoMergePolicy)
 
     def __post_init__(self) -> None:
         if not isinstance(self.auto_approve, cm_auto_approve.AutoApprovePolicy):
             raise PolicySpecError("auto_approve must be an AutoApprovePolicy")
+        if not isinstance(self.auto_merge, AutoMergePolicy):
+            raise PolicySpecError("auto_merge must be an AutoMergePolicy")
         try:
             normalized = cm_auto_approve.parse_auto_approve_policy(
                 self.auto_approve.to_dict(), protected_paths=self.protected_paths
@@ -94,6 +151,7 @@ class PolicySpec:
                 **({"max_budget_usd": self.max_budget_usd} if self.max_budget_usd else {}),
             },
             "auto_approve": self.auto_approve.to_dict(),
+            "auto_merge": self.auto_merge.to_dict(),
         }
 
 
@@ -226,6 +284,10 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         auto_approve = cm_auto_approve.parse_auto_approve_policy(
             raw_auto_approve, protected_paths=effective_protected_paths
         )
+        raw_auto_merge = raw.get("auto_merge")
+        if "auto_merge" in raw and not isinstance(raw_auto_merge, Mapping):
+            raise PolicySpecError("auto_merge must be a mapping")
+        auto_merge = parse_auto_merge_policy(raw_auto_merge)
         if "budgets" in raw and raw["budgets"] is None: raise PolicySpecError("budgets must be a mapping")  # noqa: E701
         max_diff, max_lines, max_budget = _parse_budgets(raw.get("budgets"))
         max_pr_lines_explicit = isinstance(raw_budgets := raw.get("budgets"), Mapping) and "max_pr_lines" in raw_budgets
@@ -234,7 +296,7 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
     return PolicySpec(
         POLICY_SPEC_VERSION, profile.name, severities, p2_limit, lanes, gate_pub,
         effective_protected_paths, max_diff, max_lines, max_budget, auto_approve=auto_approve,
-        max_pr_lines_explicit=max_pr_lines_explicit,
+        auto_merge=auto_merge, max_pr_lines_explicit=max_pr_lines_explicit,
     )
 
 
@@ -261,6 +323,7 @@ def compile_policy_spec_to_config(spec_or_mapping: PolicySpec | Mapping[str, Any
             "max_pr_lines": spec.max_pr_lines, **({"budget_usd": spec.max_budget_usd} if spec.max_budget_usd else {}),
         },
         "auto_approve": spec.auto_approve.to_dict(),
+        "auto_merge": spec.auto_merge.to_dict(),
         "gate": {"publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"},
         "merge_authority_excludes_author": True,
         "builder_identity": _canonical_builder_identity(),
@@ -285,6 +348,7 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
         "owner_logins": [],
         "gate_publisher": compiled["gate"]["publisher"],
         "auto_approve": spec.auto_approve.to_dict(),
+        "auto_merge": spec.auto_merge.to_dict(),
         "pr_ops_config": {
             "lanes": compiled["lanes"],
             "builder_identity": compiled["builder_identity"],
@@ -309,6 +373,7 @@ def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, s
         f"protected_paths: [{custom}]", "budgets:",
         f"  max_diff_bytes: {spec.max_diff_bytes}", f"  max_pr_lines: {spec.max_pr_lines}",
         *([f'  max_budget_usd: "{spec.max_budget_usd}"'] if spec.max_budget_usd else []),
+        "auto_merge:", "  enabled: false",
         "auto_approve:", "  enabled: false",
     ]) + "\n"
 

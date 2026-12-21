@@ -223,6 +223,7 @@ def normalize_container_posture(raw: str | None) -> str:
 MAX_HYDRATED_SECRET_BYTES = 65_536
 GITHUB_APP_ID_ENV = "CODE_MOWER_GITHUB_APP_ID"
 GITHUB_APP_INSTALLATION_ID_ENV = "CODE_MOWER_GITHUB_APP_INSTALLATION_ID"
+GITHUB_APP_INSTALLATION_IDS_ENV = "CODE_MOWER_GITHUB_APP_INSTALLATION_IDS"
 GITHUB_APP_PRIVATE_KEY_ENV = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY"
 GITHUB_APP_PRIVATE_KEY_FILE_ENV = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE"
 CONTAINER_HYDRATED_SECRET_FILE_VARS: tuple[tuple[str, str], ...] = (
@@ -891,16 +892,46 @@ def check_container_network(
 _MISMATCHED_GITHUB_APP_ENVS = (
     "GITHUB_APP_ID",
     "GITHUB_APP_INSTALLATION_ID",
+    "GITHUB_APP_INSTALLATION_IDS",
     "GITHUB_APP_PRIVATE_KEY",
     "GITHUB_APP_PRIVATE_KEY_FILE",
     "GITHUB_APP_PRIVATE_KEY_PATH",
     "CODE_MOWER_GITHUB_APP_PRIVATE_KEY_PATH",
 )
 _GITHUB_APP_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_GITHUB_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
 
 def _is_positive_int_string(value: str) -> bool:
     return bool(value) and value.isascii() and value.isdigit() and int(value) > 0
+
+
+def _parse_installation_ids(raw: str) -> tuple[int, ...] | None:
+    parsed: list[int] = []
+    seen_repos: dict[str, int] = {}
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            return None
+        raw_repo, sep, raw_id = token.partition("=")
+        if sep:
+            repo_slug = raw_repo.strip().lower()
+            if not _GITHUB_REPO_SLUG_RE.fullmatch(repo_slug):
+                return None
+            id_token = raw_id.strip()
+        else:
+            repo_slug = ""
+            id_token = token
+        if not _is_positive_int_string(id_token):
+            return None
+        value = int(id_token)
+        if repo_slug:
+            if repo_slug in seen_repos and seen_repos[repo_slug] != value:
+                return None
+            seen_repos[repo_slug] = value
+        if value not in parsed:
+            parsed.append(value)
+    return tuple(parsed) if parsed else None
 
 
 def check_container_github_identity(
@@ -936,6 +967,7 @@ def check_container_github_identity(
 
     app_id = str(environ.get(GITHUB_APP_ID_ENV, "")).strip()
     app_installation_id = str(environ.get(GITHUB_APP_INSTALLATION_ID_ENV, "")).strip()
+    app_installation_ids = str(environ.get(GITHUB_APP_INSTALLATION_IDS_ENV, "")).strip()
     app_key = str(environ.get(GITHUB_APP_PRIVATE_KEY_ENV, "")).strip()
     app_key_file = str(environ.get(GITHUB_APP_PRIVATE_KEY_FILE_ENV, "")).strip()
 
@@ -944,6 +976,8 @@ def check_container_github_identity(
         app_sources.append(GITHUB_APP_ID_ENV)
     if app_installation_id:
         app_sources.append(GITHUB_APP_INSTALLATION_ID_ENV)
+    if app_installation_ids:
+        app_sources.append(GITHUB_APP_INSTALLATION_IDS_ENV)
     if app_key:
         app_sources.append(GITHUB_APP_PRIVATE_KEY_ENV)
     if app_key_file:
@@ -985,26 +1019,35 @@ def check_container_github_identity(
                 "mismatched_vars": mismatched_app_vars,
             },
             remediation=(
-                "Use CODE_MOWER_GITHUB_APP_ID, CODE_MOWER_GITHUB_APP_INSTALLATION_ID, and "
-                "CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE (or CODE_MOWER_GITHUB_APP_PRIVATE_KEY) "
-                "at runtime and remove unprefixed GITHUB_APP_* / *_PRIVATE_KEY_PATH variables."
+                f"Use {GITHUB_APP_ID_ENV}, {GITHUB_APP_INSTALLATION_ID_ENV} (or "
+                f"{GITHUB_APP_INSTALLATION_IDS_ENV}), and {GITHUB_APP_PRIVATE_KEY_FILE_ENV} "
+                f"(or {GITHUB_APP_PRIVATE_KEY_ENV}) at runtime and remove unprefixed "
+                "GITHUB_APP_* / *_PRIVATE_KEY_PATH variables."
             ),
         )
 
     has_app_key = bool(app_key or (GITHUB_APP_PRIVATE_KEY_FILE_ENV in app_sources))
-    if app_id or app_installation_id or has_app_key:
+    if app_id or app_installation_id or app_installation_ids or has_app_key:
         app_issues: list[str] = []
         if not app_id:
             app_issues.append(f"missing {GITHUB_APP_ID_ENV}")
         elif not _GITHUB_APP_ID_RE.match(app_id):
             app_issues.append(f"invalid {GITHUB_APP_ID_ENV}")
 
-        if not app_installation_id:
-            app_issues.append(f"missing {GITHUB_APP_INSTALLATION_ID_ENV}")
-        elif not _is_positive_int_string(app_installation_id):
+        if not app_installation_id and not app_installation_ids:
             app_issues.append(
-                f"invalid {GITHUB_APP_INSTALLATION_ID_ENV} (expected a positive integer)"
+                f"missing {GITHUB_APP_INSTALLATION_ID_ENV} or {GITHUB_APP_INSTALLATION_IDS_ENV}"
             )
+        else:
+            if app_installation_id and not _is_positive_int_string(app_installation_id):
+                app_issues.append(
+                    f"invalid {GITHUB_APP_INSTALLATION_ID_ENV} (expected a positive integer)"
+                )
+            if app_installation_ids and _parse_installation_ids(app_installation_ids) is None:
+                app_issues.append(
+                    f"invalid {GITHUB_APP_INSTALLATION_IDS_ENV} "
+                    "(expected comma-separated positive integers or owner/repo=id mappings)"
+                )
 
         if not has_app_key:
             app_issues.append(
@@ -1025,7 +1068,8 @@ def check_container_github_identity(
                     "secret_values_printed": False,
                 },
                 remediation=(
-                    f"Set {GITHUB_APP_ID_ENV}, a positive integer {GITHUB_APP_INSTALLATION_ID_ENV}, "
+                    f"Set {GITHUB_APP_ID_ENV}, a positive integer {GITHUB_APP_INSTALLATION_ID_ENV} "
+                    f"(or comma-separated positive integers in {GITHUB_APP_INSTALLATION_IDS_ENV}), "
                     f"and {GITHUB_APP_PRIVATE_KEY_FILE_ENV} (or {GITHUB_APP_PRIVATE_KEY_ENV}) at runtime."
                 ),
             )
@@ -1080,7 +1124,8 @@ def check_container_github_identity(
         detail={"auth_mode": "none", "posture": posture},
         remediation=(
             f"Inject runtime GitHub App credentials ({GITHUB_APP_ID_ENV} + "
-            f"{GITHUB_APP_INSTALLATION_ID_ENV} + {GITHUB_APP_PRIVATE_KEY_FILE_ENV}) "
+            f"{GITHUB_APP_INSTALLATION_ID_ENV} or {GITHUB_APP_INSTALLATION_IDS_ENV} + "
+            f"{GITHUB_APP_PRIVATE_KEY_FILE_ENV}) "
             "or a scoped GITHUB_TOKEN_FILE; never bake credentials into the image."
         ),
     )

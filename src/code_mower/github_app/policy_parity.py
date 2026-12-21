@@ -12,9 +12,11 @@ from .auth import GitHubAppAuthError, InstallationPermissionError, InstallationR
 from .client import GitHubAPIError
 _FULL_SHA_RE, _PROTECTED_PATH_TARGETS, _FORBIDDEN_GRAD_AUTHORS, _FAIL_CLOSED_FINDINGS, _FATAL_ERRORS = re.compile(r"^[0-9a-f]{40}$"), frozenset({"protected_path", "protected-path", "protected_paths", "protected-paths"}), frozenset({"github-actions", "github-actions[bot]"}), (1, 0, 0, (), (), ()), (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError, RepositoryNotAllowedError)
 P2RoundEntry = NamedTuple("P2RoundEntry", [("head_sha", str), ("lane", str), ("verdict", str), ("p0", int), ("p1", int), ("p2", int), ("finding_ids", tuple[str, ...]), ("finding_files", tuple[tuple[str, str], ...]), ("finding_titles", tuple[tuple[str, str], ...]), ("timestamp", str), ("comment_id", int), ("order_index", int)])
+AutoMergePolicy = policy_spec.AutoMergePolicy
 RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None),
     ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None),
-    ("max_pr_lines", int | None, None), ("max_pr_files", int | None, None)], frozen=True)
+    ("max_pr_lines", int | None, None), ("max_pr_files", int | None, None),
+    ("auto_merge", AutoMergePolicy, AutoMergePolicy())], frozen=True)
 _PR_SIZE_KEYS = ("max_pr_lines", "max_pr_files")
 _PR_SIZE_TARGETS = frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
 def _safe_api(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -55,12 +57,13 @@ def _validate_yaml_policy_identities(parsed: Mapping[str, Any]) -> None:
 
 _PR_OPS_KEYS = {"lanes", "profiles", "builder_identity", "owner_surface", "merge_authority_excludes_author"}
 
-def _optional_fields(data: Mapping[str, Any], protected_paths: tuple[str, ...], *, projection: bool) -> tuple[Mapping[str, Any] | None, cm_auto_approve.AutoApprovePolicy | None]:
+def _optional_fields(data: Mapping[str, Any], protected_paths: tuple[str, ...], *, projection: bool) -> tuple[Mapping[str, Any] | None, cm_auto_approve.AutoApprovePolicy | None, AutoMergePolicy]:
     cfg = data.get("pr_ops_config", {}) if projection else {k: v for k, v in data.items() if k in _PR_OPS_KEYS and (k != "owner_surface" or v is not None)}
-    if not isinstance(cfg, Mapping) or not isinstance(cfg.get("owner_surface", {}), Mapping) or (projection and data.get("auto_approve", {}) is None):
-        raise ValueError("pr_ops_config, owner_surface and auto_approve must be mappings")
+    if not isinstance(cfg, Mapping) or not isinstance(cfg.get("owner_surface", {}), Mapping) or (projection and data.get("auto_approve", {}) is None) or ("auto_merge" in data and data["auto_merge"] is None):
+        raise ValueError("pr_ops_config, owner_surface, auto_approve and auto_merge must be mappings")
     _validate_yaml_policy_identities(cfg if projection else data)
     auto = cm_auto_approve.parse_auto_approve_policy(raw, protected_paths=protected_paths) if (raw := data.get("auto_approve")) is not None else None
+    auto_merge = policy_spec.parse_auto_merge_policy(raw_am) if (raw_am := data.get("auto_merge")) is not None else AutoMergePolicy()
     try:
         if set(cfg) - _PR_OPS_KEYS or cfg.get("merge_authority_excludes_author", True) is not True:
             raise ValueError("invalid pr_ops_config")
@@ -73,8 +76,8 @@ def _optional_fields(data: Mapping[str, Any], protected_paths: tuple[str, ...], 
     except (ValueError, TypeError):  # Includes builder_lineage.ContractError.
         if projection:
             raise
-        return None, auto
-    return cfg or None, auto
+        return None, auto, auto_merge
+    return cfg or None, auto, auto_merge
 
 def parse_repo_policy_text(text: str | None) -> RepoPolicy:
     if text is None or not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > cm_config.MAX_TRUSTED_CONFIG_BYTES:
@@ -95,7 +98,7 @@ def parse_repo_policy_text(text: str | None) -> RepoPolicy:
 
 def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     p2_cfg, bsevs = cm_config.p2_cap_config_from_config(parsed), cm_config.effective_blocker_severities_from_config(parsed)
-    fields = _optional_fields(parsed, p2_cfg.protected_paths, projection=False)
+    pr_ops_cfg, auto_approve, auto_merge = _optional_fields(parsed, p2_cfg.protected_paths, projection=False)
     audit = parsed.get("audit")
     limits = {
         key: cm_config._parse_strict_positive_int(audit[key], field_name=f"audit.{key}", expected="an integer >= 1")
@@ -105,7 +108,7 @@ def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     pub, auth = cm_config.gate_publisher_from_config(parsed), cm_decisions.decision_authorities_from_config(parsed)
     owners = cm_decisions._configured_owner_login(surface.get("owner_login")) if isinstance(surface := parsed.get("owner_surface"), Mapping) else ()
     # code-mower.yml forbids P3 in audit.blocker_severities (cm_config.VALID_BLOCKER_SEVERITIES); delta_envelope P3 blockers are enforced in decisions.py and extract_p2_round_findings.
-    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, *fields, **limits)
+    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, **limits)
 def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not raw:
         try:
@@ -123,7 +126,7 @@ _POLICY_PROJECTION_KEYS = frozenset({
     "decision_authorities",
     "owner_logins",
     "gate_publisher",
-    "pr_ops_config", "auto_approve",
+    "pr_ops_config", "auto_approve", "auto_merge",
 })
 
 
@@ -181,7 +184,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
             else ()
         )
         gate_publisher_explicit = "gate_publisher" in data
-        fields = _optional_fields(data, protected_paths, projection=True)
+        pr_ops_cfg, auto_approve, auto_merge = _optional_fields(data, protected_paths, projection=True)
         gate_publisher = (
             cm_config.parse_gate_publisher(data["gate_publisher"], field_name="gate_publisher")
             if gate_publisher_explicit
@@ -199,7 +202,9 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
         gate_publisher_explicit,
         True,
         None,
-        *fields,
+        pr_ops_cfg,
+        auto_approve,
+        auto_merge=auto_merge,
         **limits,
     )
 
@@ -227,6 +232,8 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
         projection["pr_ops_config"] = policy.pr_ops_config
     if policy.auto_approve is not None:
         projection["auto_approve"] = policy.auto_approve.to_dict()
+    if policy.auto_merge != AutoMergePolicy():
+        projection["auto_merge"] = policy.auto_merge.to_dict()
     if parse_repo_policy_projection(projection).policy_error is not None:
         raise ValueError("repo_policy_invalid")
     return projection

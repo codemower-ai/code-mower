@@ -57,6 +57,10 @@ class PolicySyncCloudTests(unittest.TestCase):
             rc_repo, _, err_repo = _run_sync(["--repo", "acme/dogfood", "--policy", str(Path(__file__).resolve().parents[1] / "code-mower.yml"), "--json"])
             p_m2, p_s2, p_v1 = json.loads(out_m2), json.loads(out_s2), json.loads(out_v1)
             self.assertEqual((rc_m2, err_m2, "max_pr_lines" in p_m2["projection"], rc_s2, err_s2, p_s2["projection"]["p2_round_limit"], rc_v1, err_v1, p_v1["projection"]["p2_round_limit"], p_v1["projection"]["owner_logins"], rc_repo, err_repo), (0, "", False, 0, "", 6, 0, "", 4, ["repo-owner"], 0, ""))
+            am_v1 = root / "am-v1.yml"
+            am_v1.write_text(flow_v1.read_text(encoding="utf-8") + 'auto_merge: {enabled: true, method: squash, require_label: "code-mower:auto-merge"}\n', encoding="utf-8")
+            rc_am, out_am, err_am = _run_sync(["--repo", "acme/v1", "--policy", str(am_v1), "--json"])
+            self.assertEqual((rc_am, err_am, json.loads(out_am)["projection"]["auto_merge"]), (0, "", {"enabled": True, "method": "squash", "require_label": "code-mower:auto-merge", "delete_branch": True}))
 
     def test_apply_safe_merge_atomic_output_and_railway_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

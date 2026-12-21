@@ -284,7 +284,7 @@ auto_approve:
         proj = policy_spec.export_cloud_gate_projection(spec)
         self.assertEqual(
             set(proj),
-            {"p2_round_limit", "p2_limit_require_owner", "protected_paths", "decision_authorities", "owner_logins", "gate_publisher", "auto_approve", "max_pr_lines", "pr_ops_config"},
+            {"p2_round_limit", "p2_limit_require_owner", "protected_paths", "decision_authorities", "owner_logins", "gate_publisher", "auto_approve", "auto_merge", "max_pr_lines", "pr_ops_config"},
         )
         parsed = policy_parity.parse_repo_policy_projection(proj)
         self.assertEqual(parsed, policy_parity.parse_repo_policy_text(yml))
@@ -314,6 +314,67 @@ auto_approve:
             commit_messages=(), cfg=parsed.pr_ops_config,
         )
         self.assertEqual((label_plan.status, label_plan.current_writer, label_plan.labels_to_add), ("ok", "codex", ("needs-claude-audit", "needs-antigravity-audit")))
+
+    def test_auto_merge_defaults_round_trip_and_fail_closed_validation(self) -> None:
+        omitted = policy_spec.load_policy_spec_text("version: 2\npreset: team\n")
+        self.assertEqual(omitted.auto_merge, policy_spec.AutoMergePolicy(enabled=False, method="squash", require_label=None, delete_branch=True))
+        yml = """version: 2
+preset: team
+auto_merge:
+  enabled: true
+  method: squash
+  require_label: "code-mower:auto-merge"
+  delete_branch: false
+"""
+        spec = policy_spec.load_policy_spec_text(yml)
+        want = policy_spec.AutoMergePolicy(enabled=True, method="squash", require_label="code-mower:auto-merge", delete_branch=False)
+        self.assertEqual(spec.auto_merge, want)
+        self.assertEqual(policy_spec.parse_policy_spec(spec.to_dict()), spec)
+        self.assertEqual(cm_config.validate_config(policy_spec.compile_policy_spec_to_config(spec)), [])
+        for proj in (policy_spec.export_cloud_gate_projection(spec), policy_parity.export_repo_policy_projection(yml)):
+            parsed = policy_parity.parse_repo_policy_projection(proj)
+            self.assertEqual((parsed.policy_error, parsed.auto_merge), (None, want))
+        self.assertEqual(policy_parity.parse_repo_policy_text(yml).auto_merge, want)
+
+        for value in ("null", "true", "[]"):
+            with self.subTest(value=value), self.assertRaisesRegex(policy_spec.PolicySpecError, "auto_merge must be a mapping"):
+                policy_spec.load_policy_spec_text(f"version: 2\nauto_merge: {value}\n")
+        for setting in (
+            "unknown: true",
+            "allow_protected_paths: true",
+            'enabled: "true"',
+            "enabled: null",
+            "method: merge",
+            "method: rebase",
+            "method: SQUASH",
+            'delete_branch: "false"',
+            "delete_branch: null",
+            'require_label: ""',
+            'require_label: "   "',
+            'require_label: " lead"',
+            'require_label: "bad\\nlabel"',
+            'require_label: "bad\\tlabel"',
+            f'require_label: "{"a" * 51}"',
+        ):
+            with self.subTest(setting=setting), self.assertRaises(policy_spec.PolicySpecError):
+                policy_spec.load_policy_spec_text(f"version: 2\nauto_merge:\n  {setting}\n")
+        for raw_bad in (
+            {"enabled": 1},
+            {"delete_branch": 0},
+            {"require_label": 123},
+            {"require_label": True},
+            {"require_label": "bad\x00label"},
+        ):
+            with self.subTest(raw_bad=raw_bad), self.assertRaises(policy_spec.PolicySpecError):
+                policy_spec.parse_auto_merge_policy(raw_bad)
+        fields = dict(
+            version=2, preset="team", blocking_severities=("P0", "P1", "P2"), p2_round_limit=6,
+            lanes=("codex", "claude"), gate_publisher="cloud_app", protected_paths=cm_config.DEFAULT_PROTECTED_PATHS,
+            max_diff_bytes=180000, max_pr_lines=600,
+        )
+        for invalid in (None, {"enabled": True}):
+            with self.subTest(invalid=invalid), self.assertRaises(policy_spec.PolicySpecError):
+                policy_spec.PolicySpec(**fields, auto_merge=invalid)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

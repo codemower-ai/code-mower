@@ -571,6 +571,64 @@ class ContainerDoctorUnitTests(unittest.TestCase):
             self.assertEqual(app_ok.detail["auth_mode"], "github_app")
             self.assertNotIn("PRIVATE KEY", json.dumps(app_ok.as_dict()))
 
+            # Multi-installation Cloud Gate env (CODE_MOWER_GITHUB_APP_INSTALLATION_IDS) must pass
+            # without a single INSTALLATION_ID, while malformed tokens fail closed.
+            for good_multi in (
+                {
+                    github_app_cli.ENV_APP_ID: "12345",
+                    github_app_cli.ENV_INSTALLATION_IDS: "192491933,191490635",
+                    github_app_cli.ENV_PRIVATE_KEY_FILE: str(key_file),
+                },
+                {
+                    github_app_cli.ENV_APP_ID: "12345",
+                    github_app_cli.ENV_INSTALLATION_IDS: " 192491933 , 191490635 , 192491933 ",
+                    github_app_cli.ENV_PRIVATE_KEY_FILE: str(key_file),
+                },
+                {
+                    github_app_cli.ENV_APP_ID: "12345",
+                    github_app_cli.ENV_INSTALLATION_IDS: "acme/widget=192491933,org/other=191490635",
+                    github_app_cli.ENV_PRIVATE_KEY_FILE: str(key_file),
+                },
+                {
+                    github_app_cli.ENV_APP_ID: "12345",
+                    github_app_cli.ENV_INSTALLATION_ID: "67890",
+                    github_app_cli.ENV_INSTALLATION_IDS: "192491933,acme/widget=191490635",
+                    github_app_cli.ENV_PRIVATE_KEY_FILE: str(key_file),
+                },
+            ):
+                multi_ok = check_container_github_identity(
+                    environ=good_multi,
+                    posture="active-supervised",
+                )
+                self.assertEqual(multi_ok.status, STATUS_PASS)
+                self.assertEqual(multi_ok.detail["auth_mode"], "github_app")
+                self.assertIn(github_app_cli.ENV_INSTALLATION_IDS, multi_ok.detail["configured_sources"])
+
+            for bad_multi in ("abc", "0", "-42", ",123", "123,", "123,,456", "123,0", ",", "badslug=123", "=123", "acme/widget=0", "acme/widget=1,acme/widget=2"):
+                for extra in ({}, {github_app_cli.ENV_INSTALLATION_ID: "67890"}):
+                    bad_multi_check = check_container_github_identity(
+                        environ={
+                            github_app_cli.ENV_APP_ID: "12345",
+                            github_app_cli.ENV_INSTALLATION_IDS: bad_multi,
+                            github_app_cli.ENV_PRIVATE_KEY_FILE: str(key_file),
+                            **extra,
+                        },
+                        posture="active-supervised",
+                    )
+                    self.assertEqual(bad_multi_check.status, STATUS_FAIL, msg=f"bad_multi={bad_multi!r}")
+                    self.assertEqual(bad_multi_check.detail["auth_mode"], "github_app_incomplete")
+
+            unprefixed_multi = check_container_github_identity(
+                environ={
+                    github_app_cli.ENV_APP_ID: "12345",
+                    "GITHUB_APP_INSTALLATION_IDS": "192491933,191490635",
+                    github_app_cli.ENV_PRIVATE_KEY_FILE: str(key_file),
+                },
+                posture="active-supervised",
+            )
+            self.assertEqual(unprefixed_multi.status, STATUS_FAIL)
+            self.assertEqual(unprefixed_multi.detail["auth_mode"], "github_app_env_mismatch")
+
             key_file.chmod(0o440)
             group_ro = check_container_github_identity(
                 environ=canonical_app_env,
