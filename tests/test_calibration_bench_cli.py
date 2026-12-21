@@ -249,8 +249,10 @@ class CalibrationBenchCiAndRehearsalTests(unittest.TestCase):
         self.assertIn("--check-version-bump --baseline", live_run)
         self.assertIn("args+=(--gate)", live_run)
         self.assertIn("BENCH_LANES", live_run)
+        self.assertIn("^(claude|codex|antigravity)(,(claude|codex|antigravity))*$", live_run)
         self.assertIn("BENCH_CODEX_MODEL", live_run)
         self.assertIn('[[ ",${BENCH_LANES}," == *",codex,"* ]]', live_run)
+        self.assertIn('[ "$codex_selected" -eq 1 ] && [ -n "${BENCH_CODEX_MODEL}" ]', live_run)
         upload = next(s for s in live["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
         self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/calibration-bench/scorecard.md")
 
@@ -262,6 +264,13 @@ class CalibrationBenchCiAndRehearsalTests(unittest.TestCase):
         cand_spec = importlib.util.spec_from_file_location("release_candidate_test", ROOT / "scripts/release_candidate.py")
         cand_mod = importlib.util.module_from_spec(cand_spec)
         cand_spec.loader.exec_module(cand_mod)
+        self.assertIn("offline_calibration_bench_suite_catalog", cand_mod.REHEARSAL_CHECKS)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            manifest = {"source_sha": "a" * 40, "artifacts": {"code_mower-2.3.0-py3-none-any.whl": "b" * 64}}
+            (t / "rehearsal.json").write_text(json.dumps({"schema": cand_mod.REHEARSAL_SCHEMA, "status": "pass", "source_sha": "a" * 40, "artifact_sha256": "b" * 64, "checks": [c for c in cand_mod.REHEARSAL_CHECKS if c != "offline_calibration_bench_suite_catalog"]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing required rehearsal checks"):
+                cand_mod.verify_rehearsal(t, manifest)
         reh_spec = importlib.util.spec_from_file_location("rehearse_release_test", ROOT / "scripts/rehearse_release.py")
         reh_mod = importlib.util.module_from_spec(reh_spec)
         with mock.patch.dict(sys.modules, {"release_candidate": cand_mod}):

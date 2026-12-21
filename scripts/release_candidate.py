@@ -40,6 +40,7 @@ GRAPHIFY_CHECKS = (
 )
 REHEARSAL_CHECKS = (
     "fresh_default_slack_free_no_network_or_service",
+    "offline_calibration_bench_suite_catalog",
     "explicit_slack_setup_exclusive_private_manifest",
     "all_green_offline_snapshot_cannot_claim_live_readiness",
     "offline_disabled_snapshot_and_local_manifest_removal",
