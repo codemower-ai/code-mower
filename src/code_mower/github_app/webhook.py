@@ -114,6 +114,7 @@ class WebhookEvent:
     installation_id: int | None
     received_at: str
     removed_repositories: tuple[str, ...] = ()
+    added_repositories: tuple[str, ...] = ()
     previous_head_sha: str = ""
     previous_base_ref: str = ""
     label_name: str = ""
@@ -140,6 +141,7 @@ class WebhookEvent:
             "installation_id": self.installation_id,
             "received_at": self.received_at,
             "removed_repositories": list(self.removed_repositories),
+            "added_repositories": list(self.added_repositories),
             "previous_head_sha": self.previous_head_sha,
             "previous_base_ref": self.previous_base_ref,
             "label_name": self.label_name,
@@ -234,6 +236,7 @@ def parse_webhook_event(
     issue_number: int | None = None
     head_sha: str | None = None
     removed_repos: list[str] = []
+    added_repos: list[str] = []
 
     if event_type in {"pull_request", "pull_request_review"}:
         pr_obj = payload.get("pull_request")
@@ -261,13 +264,22 @@ def parse_webhook_event(
     elif event_type == "status":
         head_sha = _sha_or_none(payload.get("sha"))
     elif event_type == "installation_repositories":
-        raw_removed = payload.get("repositories_removed")
-        if isinstance(raw_removed, list):
-            for entry in raw_removed:
+        for key, target in (("repositories_removed", removed_repos), ("repositories_added", added_repos)):
+            raw_list = payload.get(key)
+            if isinstance(raw_list, list):
+                for entry in raw_list:
+                    if isinstance(entry, Mapping):
+                        slug = str(entry.get("full_name") or "").strip().lower()
+                        if slug:
+                            target.append(slug)
+    elif event_type == "installation" and action == "created":
+        raw_repos = payload.get("repositories")
+        if isinstance(raw_repos, list):
+            for entry in raw_repos:
                 if isinstance(entry, Mapping):
                     slug = str(entry.get("full_name") or "").strip().lower()
                     if slug:
-                        removed_repos.append(slug)
+                        added_repos.append(slug)
 
     received_ts = time.time() if now is None else float(now)
     return WebhookEvent(
@@ -281,6 +293,7 @@ def parse_webhook_event(
         installation_id=installation_id,
         received_at=_utc_iso(received_ts),
         removed_repositories=tuple(sorted(set(removed_repos))),
+        added_repositories=tuple(sorted(set(added_repos))),
         previous_head_sha=(_sha_or_none(metadata(40, "before")) or "") if event_type == "pull_request" and action == "synchronize" else "",
         previous_base_ref=metadata(256, "changes", "base", "ref", "from") if event_type == "pull_request" and action == "edited" else "",
         label_name=metadata(128, "label", "name"),

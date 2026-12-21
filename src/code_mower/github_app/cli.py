@@ -71,6 +71,7 @@ from .webhook import MAX_WEBHOOK_BYTES, WebhookPayloadError, WebhookVerification
 ENV_APP_ID = "CODE_MOWER_GITHUB_APP_ID"
 ENV_APP_SLUG = "CODE_MOWER_GITHUB_APP_SLUG"
 ENV_INSTALLATION_ID = "CODE_MOWER_GITHUB_APP_INSTALLATION_ID"
+ENV_INSTALLATION_IDS = "CODE_MOWER_GITHUB_APP_INSTALLATION_IDS"
 ENV_PRIVATE_KEY = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY"
 ENV_PRIVATE_KEY_FILE = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE"
 ENV_WEBHOOK_SIGNING_KEY = "CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET"
@@ -92,6 +93,7 @@ DEFAULT_HEALTHCHECK_STATE_PREFIX = "code-mower-gate-healthcheck"
 _HEALTHCHECK_INSTANCE_ENV_KEYS: tuple[str, ...] = (
     ENV_APP_ID,
     ENV_INSTALLATION_ID,
+    ENV_INSTALLATION_IDS,
     ENV_PROFILE,
     ENV_REPO_ALLOWLIST,
     ENV_API_BASE_URL,
@@ -967,12 +969,29 @@ def _resolve_repo_allowlist_and_modes(
     return RepositoryAllowlist(repos), repo_modes, validated_shadow
 
 
+def _parse_installation_ids_spec(raw: str | Sequence[int] | None, allowlist: RepositoryAllowlist) -> tuple[tuple[int, ...], dict[str, int]]:
+    if raw is None: return (), {}  # noqa: E701
+    if not isinstance(raw, str):
+        if any(type(i) is not int or i <= 0 for i in raw): raise GitHubAppAuthError(f"invalid {ENV_INSTALLATION_IDS}; expected positive integers")  # noqa: E701
+        return tuple(dict.fromkeys(raw)), {}
+    ids, repo_map = [], {}
+    for token in (item.strip() for item in raw.split(",") if item.strip()):
+        raw_repo, sep, raw_id = token.partition("=")
+        try: iid = int(raw_id.strip() if sep else token)  # noqa: E701
+        except ValueError as exc: raise GitHubAppAuthError(f"invalid {ENV_INSTALLATION_IDS} entry {token!r}") from exc  # noqa: E701
+        if iid <= 0: raise GitHubAppAuthError(f"invalid {ENV_INSTALLATION_IDS} entry {token!r}; expected positive integer")  # noqa: E701
+        if sep: repo_map[allowlist.assert_allowed(raw_repo.strip())] = iid  # noqa: E701
+        if iid not in ids: ids.append(iid)  # noqa: E701
+    return tuple(ids), repo_map
+
+
 def build_config_from_env(
     *,
     env: Mapping[str, str] | None = None,
     app_id: str | None = None,
     app_slug: str | None = None,
     installation_id: int | None = None,
+    installation_ids: str | Sequence[int] | None = None,
     private_key_file: str | None = None,
     profile_name: str | None = None,
     repo_allowlist_csv: str | None = None,
@@ -989,16 +1008,12 @@ def build_config_from_env(
     if not resolved_app_id:
         raise GitHubAppAuthError(f"missing GitHub App ID; set {ENV_APP_ID} or pass --app-id")
 
-    if installation_id is not None:
-        resolved_install_id = installation_id
-    else:
-        raw_install = source.get(ENV_INSTALLATION_ID, "").strip()
+    resolved_install_id = installation_id
+    if resolved_install_id is None and (raw_install := source.get(ENV_INSTALLATION_ID, "").strip()):
         try:
             resolved_install_id = int(raw_install)
         except ValueError as exc:
-            raise GitHubAppAuthError(
-                f"invalid or missing {ENV_INSTALLATION_ID}; expected a positive integer"
-            ) from exc
+            raise GitHubAppAuthError(f"invalid {ENV_INSTALLATION_ID}; expected a positive integer") from exc
 
     resolved_profile_name = (profile_name or source.get(ENV_PROFILE, "shadow")).strip()
     profile = get_profile(resolved_profile_name)
@@ -1009,6 +1024,10 @@ def build_config_from_env(
         repo_allowlist_csv=repo_allowlist_csv,
         active_repos_csv=active_repos_csv,
         shadow_context=shadow_context,
+    )
+    resolved_install_ids, resolved_repo_installs = _parse_installation_ids_spec(
+        installation_ids if installation_ids is not None else (source.get(ENV_INSTALLATION_IDS, "").strip() or None),
+        allowlist,
     )
 
     private_key_pem = _load_private_key_pem(env=source, private_key_file=private_key_file)
@@ -1028,6 +1047,8 @@ def build_config_from_env(
     config = GitHubAppConfig(
         app_id=resolved_app_id,
         installation_id=resolved_install_id,
+        installation_ids=resolved_install_ids,
+        repo_installations=resolved_repo_installs,
         private_key_pem=private_key_pem,
         repository_allowlist=allowlist,
         profile=profile,
@@ -1103,7 +1124,7 @@ class BackgroundPollStatus:
     def has_degraded_repos(self) -> bool:
         with self._lock:
             return any(
-                entry.get("status") in {"degraded", "deferred"}
+                entry.get("status") in {"degraded", "deferred", "halted"}
                 for entry in self._repo_statuses.values()
             )
 
@@ -1162,7 +1183,7 @@ class BackgroundPollStatus:
     def record_sweep_report(self, report: PollSweepReport) -> tuple[str, int]:
         now = _utc_iso(self._clock())
         with self._lock:
-            ok_count = failed_count = deferred_count = partial_deferred_count = 0
+            ok_count = failed_count = halted_count = deferred_count = partial_deferred_count = 0
             live_reconciled_pr_count = deferred_pr_count = 0
             any_rate_limited = False
             for r in report.repositories:
@@ -1179,6 +1200,8 @@ class BackgroundPollStatus:
                 any_rate_limited = any_rate_limited or any_deferred or err in {"deferred_rate_limit", "HTTP 429", "HTTP 403"}
                 if r.status == "halted":
                     st, err_cat = "halted", "halted"
+                    if not report.halted:
+                        halted_count += 1
                 elif err is not None:
                     st, err_cat = "degraded", _sanitize_repo_error_category(err)
                     failed_count += 1
@@ -1203,10 +1226,10 @@ class BackgroundPollStatus:
             if report.halted:
                 self._last_sweep_status = "halted"
                 return "halted", self._consecutive_failures
-            if failed_count == 0 and deferred_count == 0 and partial_deferred_count == 0:
+            if failed_count == 0 and halted_count == 0 and deferred_count == 0 and partial_deferred_count == 0:
                 self._last_sweep_status, self._last_success_at, self._last_error_type, self._consecutive_failures, self._last_error_is_rate_limit = "ok", now, None, 0, False
                 return "ok", 0
-            if failed_count == 0:
+            if failed_count == 0 and halted_count == 0:
                 self._last_error_is_rate_limit = True
                 self._last_error_type = None
                 self._consecutive_failures = 0
@@ -1217,9 +1240,9 @@ class BackgroundPollStatus:
                 else:
                     self._last_sweep_status = "deferred"
                 return self._last_sweep_status, 0
-            self._last_error_at, self._last_error_type, self._last_error_is_rate_limit = now, "PartialSweepError", any_rate_limited
+            self._last_error_at, self._last_error_type, self._last_error_is_rate_limit = now, ("InstallationHaltedError" if failed_count == 0 else "PartialSweepError"), any_rate_limited
             self._consecutive_failures += 1
-            has_progress = live_reconciled_pr_count > 0
+            has_progress = live_reconciled_pr_count > 0 or (failed_count == 0 and halted_count > 0 and ok_count > 0)
             self._last_sweep_status = "partial" if has_progress else "error"
             self._last_success_at = now if has_progress else self._last_success_at
             return self._last_sweep_status, self._consecutive_failures
@@ -1245,8 +1268,8 @@ _ONE_SHOT_INCOMPLETE_PR_STATUSES = _INCOMPLETE_PR_STATUSES | frozenset({"deferre
 
 def _repo_incomplete_error(repo: RepoPollResult, *, include_deferred: bool = False) -> str | None:
     incomplete_statuses = _ONE_SHOT_INCOMPLETE_PR_STATUSES if include_deferred else _INCOMPLETE_PR_STATUSES
-    if repo.status == "error":
-        return repo.error or "repo_error"
+    if repo.status in {"error", "halted"}:
+        return repo.error or ("halted" if repo.status == "halted" else "repo_error")
     return next((pr.error or pr.status for pr in repo.pr_results if pr.status in incomplete_statuses), None)
 
 
@@ -1478,6 +1501,8 @@ def create_webhook_http_server(
                     if self.path == "/readyz":
                         body["repositories"] = poll_dict["repositories"]
                         body["shadow_status_context"] = reconciler.shadow_status_context
+                if self.path == "/readyz":
+                    body["installations"] = reconciler.client.token_provider.health_snapshot()
                 if self.path == "/readyz" and state_store is not None:
                     try:
                         body["worker_pool"] = worker_api.build_readyz_worker_pool(state_store)
@@ -1632,6 +1657,7 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=f"GitHub App installation ID (env: {ENV_INSTALLATION_ID})",
     )
+    parser.add_argument("--installation-ids", default=None, help=f"Comma-separated installation IDs or owner/repo=id mappings (env: {ENV_INSTALLATION_IDS})")
     parser.add_argument(
         "--private-key-file",
         default=None,
@@ -1837,6 +1863,7 @@ def _build_reconciler_from_args(
         app_id=args.app_id,
         app_slug=args.app_slug,
         installation_id=args.installation_id,
+        installation_ids=args.installation_ids,
         private_key_file=args.private_key_file,
         profile_name=args.profile,
         repo_allowlist_csv=args.repo_allowlist,

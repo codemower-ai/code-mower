@@ -456,8 +456,9 @@ class GitHubAppClient:
         self._etag_lock = threading.Lock()
         self._etags: OrderedDict[str, str] = OrderedDict()
         self._rate_limit_lock = threading.Lock()
-        self._rate_limit_until: float | None = None
+        self._rate_limit_until: dict[int | str, float] = {}
         self._last_rate_limit: RateLimitInfo | None = None
+        self._last_rate_limit_by_scope: dict[int | str, RateLimitInfo] = {}
         self._backoff_events: deque[dict[str, Any]] = deque(maxlen=DEFAULT_MAX_BACKOFF_EVENTS)
 
     @staticmethod
@@ -511,6 +512,10 @@ class GitHubAppClient:
         with self._rate_limit_lock:
             return self._last_rate_limit
 
+    def last_rate_limit_for(self, repo: str | None = None) -> RateLimitInfo | None:
+        with self._rate_limit_lock:
+            return self._last_rate_limit_by_scope.get(self._rate_limit_scope(repo)) if repo is not None else self._last_rate_limit
+
     def get_cached_etag(self, path: str) -> str | None:
         with self._etag_lock:
             return self._etags.get(path)
@@ -538,29 +543,28 @@ class GitHubAppClient:
             if isinstance(path, str) and isinstance(etag, str):
                 self.set_cached_etag(path, etag)
 
-    def _record_rate_limit_deadline(self, wait_seconds: float) -> float:
+    def _rate_limit_scope(self, repo: str | None) -> int | str:
+        return (self._token_provider.mapped_installation_id(repo) if repo is not None else None) or repo or self._token_provider.config.installation_id or "__default__"
+
+    def _record_rate_limit_deadline(self, wait_seconds: float, *, repo: str | None = None) -> float:
         """Record a thread-safe shared rate-limit deadline across all client requests."""
 
         if wait_seconds <= 0:
             return 0.0
-        now_mono = self._monotonic()
-        candidate = now_mono + wait_seconds
+        scope, now_mono = self._rate_limit_scope(repo), self._monotonic()
         with self._rate_limit_lock:
-            if self._rate_limit_until is None or candidate > self._rate_limit_until:
-                self._rate_limit_until = candidate
-            return max(0.0, self._rate_limit_until - now_mono)
+            self._rate_limit_until[scope] = max(self._rate_limit_until.get(scope, 0.0), now_mono + wait_seconds)
+            return max(0.0, self._rate_limit_until[scope] - now_mono)
 
-    def _check_shared_rate_limit(self, method: str, path: str) -> None:
+    def _check_shared_rate_limit(self, method: str, path: str, *, repo: str | None = None) -> None:
         """Fail fast without sending transport requests while a shared deadline is active."""
 
-        now_mono = self._monotonic()
+        scope, now_mono = self._rate_limit_scope(repo), self._monotonic()
         with self._rate_limit_lock:
-            until = self._rate_limit_until
-            if until is None:
+            if (until := self._rate_limit_until.get(scope)) is None:
                 return
-            remaining = until - now_mono
-            if remaining <= 0:
-                self._rate_limit_until = None
+            if (remaining := until - now_mono) <= 0:
+                self._rate_limit_until.pop(scope, None)
                 return
         raise GitHubAppRateLimitError(
             f"GitHub API {method} {path} deferred by active shared rate-limit deadline "
@@ -735,9 +739,11 @@ class GitHubAppClient:
                 f"disallowed Accept media type {accept!r}; metadata-only JSON required"
             )
         self._validate_request_policy(upper_method, path, body)
+        segs = path.partition("?")[0].split("/")
+        slug = f"{unquote(segs[2])}/{unquote(segs[3])}".lower()
 
-        self._token_provider.assert_not_halted()
-        self._check_shared_rate_limit(upper_method, path)
+        self._token_provider.assert_not_halted(repo=slug)
+        self._check_shared_rate_limit(upper_method, path, repo=slug)
 
         encoded_body = (
             json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -751,11 +757,12 @@ class GitHubAppClient:
 
         while True:
             try:
-                token = self._token_provider.get_token(force_refresh=force_refresh_next)
+                token = self._token_provider.get_token(repo=slug, force_refresh=force_refresh_next)
             except GitHubAppRateLimitError as exc:
                 if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
-                    self._record_rate_limit_deadline(exc.retry_after_seconds)
+                    self._record_rate_limit_deadline(exc.retry_after_seconds, repo=slug)
                 raise
+            self._check_shared_rate_limit(upper_method, path, repo=slug)
             force_refresh_next = False
             headers: dict[str, str] = {
                 "Accept": accept,
@@ -786,6 +793,7 @@ class GitHubAppClient:
             ):
                 with self._rate_limit_lock:
                     self._last_rate_limit = rate_limit
+                    self._last_rate_limit_by_scope[self._rate_limit_scope(slug)] = rate_limit
             response_etag = raw_response.headers.get("etag")
 
             if raw_response.status == 304:
@@ -816,7 +824,7 @@ class GitHubAppClient:
                     attempt=rate_limit_attempt,
                 )
                 if required_wait is not None and required_wait > self._max_backoff_seconds:
-                    effective_wait = self._record_rate_limit_deadline(required_wait)
+                    effective_wait = self._record_rate_limit_deadline(required_wait, repo=slug)
                     # Honor server-provided rate-limit reset deadlines instead of sleeping a
                     # shorter capped duration and retrying prematurely.
                     raise GitHubAppRateLimitError(
@@ -834,7 +842,7 @@ class GitHubAppClient:
                     secondary=secondary_rl,
                 )
                 if delay > 0:
-                    self._record_rate_limit_deadline(delay)
+                    self._record_rate_limit_deadline(delay, repo=slug)
                 if rate_limit_attempt >= self._max_rate_limit_retries:
                     raise RateLimitExceededError(upper_method, path, raw_response.status, delay)
                 self._backoff_events.append(
@@ -849,13 +857,15 @@ class GitHubAppClient:
                 local_wait_until = self._monotonic() + delay
                 self._sleep(delay)
                 # If another thread recorded a longer deadline while we slept, honor it.
+                scope = self._rate_limit_scope(slug)
                 with self._rate_limit_lock:
+                    scope_until = self._rate_limit_until.get(scope)
                     extended = (
-                        self._rate_limit_until is not None
-                        and self._rate_limit_until > local_wait_until + 0.05
+                        scope_until is not None
+                        and scope_until > local_wait_until + 0.05
                     )
                 if extended:
-                    self._check_shared_rate_limit(upper_method, path)
+                    self._check_shared_rate_limit(upper_method, path, repo=slug)
                 rate_limit_attempt += 1
                 continue
 
@@ -871,6 +881,7 @@ class GitHubAppClient:
                 diagnostic = self._token_provider.record_auth_failure(
                     raw_response.status,
                     endpoint=path,
+                    repo=slug,
                 )
                 raise InstallationRevokedError(
                     f"GitHub API {upper_method} {path} rejected with HTTP {raw_response.status}",
@@ -898,7 +909,7 @@ class GitHubAppClient:
             if rate_limit.remaining == 0 and rate_limit.reset_at is not None:
                 required_wait = required_rate_limit_wait_seconds(rate_limit, now=now_ts)
                 if required_wait is not None and required_wait > 0:
-                    self._record_rate_limit_deadline(required_wait)
+                    self._record_rate_limit_deadline(required_wait, repo=slug)
                     if required_wait <= self._max_backoff_seconds:
                         self._backoff_events.append(
                             {
@@ -1515,7 +1526,7 @@ class GitHubAppClient:
         """
 
         self._profile.assert_mutation_allowed("post_bounded_status")
-        self._token_provider.assert_not_halted()
+        self._token_provider.assert_not_halted(repo=repo if self._allowlist.contains(repo) else None)
         slug = self._allowlist.assert_allowed(repo)
 
         if not _SHA40_RE.match(str(head_sha or "")):

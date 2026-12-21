@@ -25,8 +25,9 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from .profiles import (
     PROFILE_SHADOW,
@@ -516,9 +517,9 @@ class GitHubAppConfig:
     """Configuration for a GitHub App installation service identity."""
 
     app_id: str
-    installation_id: int
-    private_key_pem: str = field(repr=False)
-    repository_allowlist: RepositoryAllowlist
+    installation_id: int | None = None
+    private_key_pem: str = field(default="", repr=False)
+    repository_allowlist: RepositoryAllowlist = field(default=None)  # type: ignore[assignment]
     profile: PermissionProfile = PROFILE_SHADOW
     api_base_url: str = DEFAULT_API_BASE_URL
     jwt_ttl_seconds: int = DEFAULT_JWT_TTL_SECONDS
@@ -527,14 +528,22 @@ class GitHubAppConfig:
     allow_actions_read: bool = False
     signing_backend: str = "auto"
     app_slug: str | None = None
+    installation_ids: tuple[int, ...] = ()
+    repo_installations: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         cleaned_app_id = str(self.app_id or "").strip()
         if not _APP_ID_RE.match(cleaned_app_id):
             raise GitHubAppAuthError(f"invalid GitHub App ID: {self.app_id!r}")
         object.__setattr__(self, "app_id", cleaned_app_id)
-        if type(self.installation_id) is not int or self.installation_id <= 0:
+        if not isinstance(self.repository_allowlist, RepositoryAllowlist):
+            raise RepositoryNotAllowedError("repository_allowlist must be a RepositoryAllowlist")
+        if self.installation_id is not None and (type(self.installation_id) is not int or self.installation_id <= 0):
             raise GitHubAppAuthError("installation_id must be a positive integer")
+        if any(type(i) is not int or i <= 0 for i in (*self.installation_ids, *self.repo_installations.values())):
+            raise GitHubAppAuthError("installation_ids and repo_installations must contain only positive integers")
+        object.__setattr__(self, "installation_ids", tuple(dict.fromkeys(self.installation_ids)))
+        object.__setattr__(self, "repo_installations", MappingProxyType({self.repository_allowlist.assert_allowed(r): v for r, v in self.repo_installations.items()}))
         if (
             type(self.jwt_ttl_seconds) is not int
             or not MIN_JWT_TTL_SECONDS <= self.jwt_ttl_seconds <= MAX_JWT_TTL_SECONDS
@@ -624,7 +633,7 @@ def _build_owner_action_diagnostic(
     owner_action: str,
     now_ts: float,
 ) -> OwnerActionDiagnostic:
-    dedupe_material = f"{app_id}:{installation_id}:{reason}:{http_status or ''}"
+    dedupe_material = f"{app_id}:{installation_id}:{reason}:{http_status or ''}" + (f":{endpoint}" if installation_id == 0 else "")
     dedupe_key = "ghapp-" + hashlib.sha256(dedupe_material.encode("utf-8")).hexdigest()[:16]
     return OwnerActionDiagnostic(
         reason=reason,
@@ -636,6 +645,15 @@ def _build_owner_action_diagnostic(
         observed_at=_utc_iso(now_ts),
         dedupe_key=dedupe_key,
     )
+
+
+@dataclass
+class _InstallationSlot:
+    installation_id: int
+    cached: InstallationToken | None = None
+    halted: bool = False
+    owner_action: OwnerActionDiagnostic | None = None
+    rate_limit_until: float | None = None
 
 
 class InstallationTokenProvider:
@@ -657,11 +675,11 @@ class InstallationTokenProvider:
         self._monotonic = clock if clock is not None else time.monotonic
         self._timeout_seconds = timeout_seconds
         self._lock = threading.Lock()
-        self._cached: InstallationToken | None = None
-        self._halted: bool = False
-        self._owner_action: OwnerActionDiagnostic | None = None
+        self._slots: dict[int, _InstallationSlot] = {i: _InstallationSlot(i) for i in (config.installation_id, *config.installation_ids, *config.repo_installations.values()) if i is not None}
+        self._repo_installations, self._repo_discovery_errors = dict(config.repo_installations), {}
+        self._global_owner_action: OwnerActionDiagnostic | None = None
+        self._discovery_rate_limit_until: float | None = None
         self._token_refresh_count: int = 0
-        self._rate_limit_until: float | None = None
 
     @property
     def config(self) -> GitHubAppConfig:
@@ -669,43 +687,76 @@ class InstallationTokenProvider:
 
     @property
     def is_halted(self) -> bool:
-        return self._halted
+        with self._lock: return self._is_all_halted_locked()  # noqa: E701
 
     @property
     def owner_action(self) -> OwnerActionDiagnostic | None:
-        return self._owner_action
+        with self._lock: return self._diag_locked()  # noqa: E701
 
     @property
     def token_refresh_count(self) -> int:
         with self._lock:
             return self._token_refresh_count
 
-    def assert_not_halted(self) -> None:
+    def _default_iid(self) -> int | None: return self._config.installation_id if (self._config.installation_id is not None and not (set(self._config.installation_ids) - {self._config.installation_id})) else None  # noqa: E701
+    def _slot_locked(self, iid: int) -> _InstallationSlot: return self._slots.setdefault(iid, _InstallationSlot(iid))  # noqa: E701
+    def _call_unlocked(self, fn: Callable[..., Any], *args: Any) -> Any:
+        self._lock.release()
+        try: return fn(*args)  # noqa: E701
+        finally: self._lock.acquire()  # noqa: E701
+    def _diag_locked(self, *, repo: str | None = None, installation_id: int | None = None) -> OwnerActionDiagnostic | None:
+        if self._global_owner_action is not None: return self._global_owner_action  # noqa: E701
+        if installation_id is not None: return s.owner_action if (s := self._slots.get(installation_id)) is not None and s.halted else None  # noqa: E701
+        if repo is not None:
+            slug = normalize_repo_slug(repo)
+            if slug in self._repo_discovery_errors: return self._repo_discovery_errors[slug]  # noqa: E701
+            iid = self._repo_installations.get(slug, self._default_iid())
+            return s.owner_action if iid is not None and (s := self._slots.get(iid)) is not None and s.halted else None
+        return next((self._slots[i].owner_action for i in sorted(self._slots) if self._slots[i].halted and self._slots[i].owner_action), None) or next((self._repo_discovery_errors[s] for s in sorted(self._repo_discovery_errors)), None)
+    def _is_all_halted_locked(self) -> bool:
+        d = self._default_iid()
+        return self._global_owner_action is not None or all(r in self._repo_discovery_errors or ((i := self._repo_installations.get(r, d)) is not None and (s := self._slots.get(i)) is not None and s.halted) for r in self._config.repository_allowlist.repositories)
+    def installation_ids(self) -> tuple[int, ...]:
+        with self._lock: return tuple(sorted(self._slots))  # noqa: E701
+    def mapped_installation_id(self, repo: str) -> int | None:
+        with self._lock: return self._repo_installations.get(normalize_repo_slug(repo), self._default_iid()) if self._config.repository_allowlist.contains(repo) else None  # noqa: E701
+    def owner_action_for(self, *, repo: str | None = None, installation_id: int | None = None) -> OwnerActionDiagnostic | None:
+        with self._lock: return self._diag_locked(repo=repo, installation_id=installation_id)  # noqa: E701
+    def is_halted_for(self, *, repo: str | None = None, installation_id: int | None = None) -> bool:
+        with self._lock: return self._is_all_halted_locked() if (repo is None and installation_id is None) else (self._diag_locked(repo=repo, installation_id=installation_id) is not None)  # noqa: E701
+    def register_repo_installation(self, repo: str, installation_id: int) -> None:
+        slug = self._config.repository_allowlist.assert_allowed(repo)
+        if type(installation_id) is not int or installation_id <= 0: raise GitHubAppAuthError("installation_id must be a positive integer")  # noqa: E701
         with self._lock:
-            if self._halted and self._owner_action is not None:
-                raise MutationsHaltedError(self._owner_action)
-
-    def _halt_locked(
-        self,
-        *,
-        reason: str,
-        http_status: int | None,
-        endpoint: str,
-        owner_action: str,
-    ) -> OwnerActionDiagnostic:
-        self._cached = None
-        if self._owner_action is None:
-            self._owner_action = _build_owner_action_diagnostic(
-                reason=reason,
-                app_id=self._config.app_id,
-                installation_id=self._config.installation_id,
-                http_status=http_status,
-                endpoint=endpoint,
-                owner_action=owner_action,
-                now_ts=self._clock(),
-            )
-        self._halted = True
-        return self._owner_action
+            prev = self._repo_installations.get(slug)
+            self._repo_installations[slug] = installation_id
+            self._slot_locked(installation_id)
+            self._repo_discovery_errors.pop(slug, None)
+            if prev is not None and prev != installation_id and prev in self._slots: self._slots[prev].cached = None  # noqa: E701
+    def invalidate_repo_installation(self, repo: str) -> None:
+        slug = normalize_repo_slug(repo)
+        with self._lock:
+            self._repo_discovery_errors.pop(slug, None)
+            if (prev := self._repo_installations.pop(slug, None)) is not None and prev in self._slots: self._slots[prev].cached = None  # noqa: E701
+    def health_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            is_multi = self._config.installation_id is None or len(self._slots) > 1 or bool(self._config.installation_ids or self._config.repo_installations)
+            return {"mode": "multi" if is_multi else "single", "halted": self._is_all_halted_locked(), "installation_count": len(self._slots), "halted_count": sum(1 for s in self._slots.values() if s.halted), "mapped_repo_count": len(self._repo_installations), "installations": {str(i): {"installation_id": i, "halted": s.halted, "has_cached_token": s.cached is not None, "mapped_repo_count": sum(1 for v in self._repo_installations.values() if v == i), "owner_action": s.owner_action.to_dict() if s.owner_action else None} for i, s in sorted(self._slots.items())}}
+    def assert_not_halted(self, *, repo: str | None = None, installation_id: int | None = None) -> None:
+        with self._lock:
+            if (diag := self._diag_locked(repo=repo, installation_id=installation_id) if (repo is not None or installation_id is not None) else (self._diag_locked() if self._is_all_halted_locked() else None)) is not None: raise MutationsHaltedError(diag)  # noqa: E701
+    def _halt_locked(self, *, reason: str, http_status: int | None, endpoint: str, owner_action: str, installation_id: int | None = None, halt_all: bool = False) -> OwnerActionDiagnostic:
+        diag = _build_owner_action_diagnostic(reason=reason, app_id=self._config.app_id, installation_id=installation_id or 0, http_status=http_status, endpoint=endpoint, owner_action=owner_action, now_ts=self._clock())
+        if installation_id is None or halt_all:
+            for slot in self._slots.values(): slot.cached = None  # noqa: E701
+            self._global_owner_action = self._global_owner_action or diag
+            if installation_id is not None:
+                s = self._slot_locked(installation_id)
+                s.halted, s.owner_action = True, s.owner_action or self._global_owner_action
+            return self._global_owner_action
+        slot = self._slot_locked(installation_id)
+        slot.cached, slot.halted, slot.owner_action = None, True, slot.owner_action or diag
+        return slot.owner_action
 
     def record_auth_failure(
         self,
@@ -713,31 +764,37 @@ class InstallationTokenProvider:
         *,
         endpoint: str,
         detail: str = "",
+        repo: str | None = None,
+        installation_id: int | None = None,
     ) -> OwnerActionDiagnostic:
         """Immediately halt mutations on 401/403/404 auth or revocation failures."""
 
         del detail  # Never persist untrusted provider response bodies into diagnostics.
+        with self._lock:
+            iid = installation_id or (self._repo_installations.get(normalize_repo_slug(repo)) if repo is not None else None) or self._default_iid()
+        iid_label = iid or 0
         if status_code == 401:
             owner_action = (
                 f"GitHub rejected credentials for App {self._config.app_id} installation "
-                f"{self._config.installation_id} (HTTP 401). Verify the active private key "
+                f"{iid_label} (HTTP 401). Verify the active private key "
                 "and App ID, rotate the key per docs/github-app-setup.md, and restart."
             )
         elif status_code == 404:
             owner_action = (
-                f"GitHub returned HTTP 404 for installation {self._config.installation_id} "
+                f"GitHub returned HTTP 404 for installation {iid_label} "
                 f"at {endpoint} (installation uninstalled/revoked or allowlisted repository "
                 "access removed). Re-verify installation repository access and "
                 "CODE_MOWER_GITHUB_APP_INSTALLATION_ID before resuming."
             )
         else:
             owner_action = (
-                f"GitHub denied installation {self._config.installation_id} access "
+                f"GitHub denied installation {iid_label} access "
                 f"(HTTP {status_code} — suspended, revoked, or insufficient permissions). "
                 "Check installation suspension status and profile permissions before resuming."
             )
         with self._lock:
             return self._halt_locked(
+                installation_id=iid,
                 reason="credentials_unavailable",
                 http_status=status_code,
                 endpoint=endpoint,
@@ -749,73 +806,137 @@ class InstallationTokenProvider:
         action: str,
         *,
         removed_repositories: Sequence[str] = (),
+        added_repositories: Sequence[str] = (),
+        installation_id: int | None = None,
     ) -> OwnerActionDiagnostic | None:
         """Halt immediately if a webhook signals installation deletion, suspension, or repo removal."""
 
         normalized = str(action or "").strip().lower()
+        iid = installation_id if installation_id is not None else self._default_iid()
+        iid_label = iid or 0
         if normalized in {"deleted", "suspend"}:
             with self._lock:
                 return self._halt_locked(
+                    installation_id=iid,
                     reason="credentials_unavailable",
                     http_status=None,
                     endpoint="webhook:installation",
                     owner_action=(
-                        f"GitHub App installation {self._config.installation_id} received "
+                        f"GitHub App installation {iid_label} received "
                         f"installation.{normalized}. Mutations are halted; verify App installation "
                         "state and restart once restored."
                     ),
                 )
         if normalized == "removed":
             affected = [
-                slug
+                normalize_repo_slug(slug)
                 for slug in removed_repositories
                 if self._config.repository_allowlist.contains(slug)
             ]
             if affected:
                 with self._lock:
-                    return self._halt_locked(
+                    diag = self._halt_locked(
+                        installation_id=iid,
                         reason="credentials_unavailable",
                         http_status=None,
                         endpoint="webhook:installation_repositories",
                         owner_action=(
                             f"Allowlisted repository access was removed from installation "
-                            f"{self._config.installation_id} ({', '.join(sorted(affected))}). "
+                            f"{iid_label} ({', '.join(sorted(affected))}). "
                             "Restore repository access or update the allowlist before resuming."
                         ),
                     )
+                    for slug in affected:
+                        if iid is None or self._repo_installations.get(slug) == iid: self._repo_installations.pop(slug, None)  # noqa: E701
+                        self._repo_discovery_errors[slug] = diag
+                    return diag
+        if normalized in {"added", "created"} and iid is not None and added_repositories:
+            with self._lock:
+                if [self._repo_installations.__setitem__(s, iid) or self._repo_discovery_errors.pop(s, None) for r in added_repositories if self._config.repository_allowlist.contains(r) and (s := normalize_repo_slug(r))]:
+                    self._slot_locked(iid).cached = None
         return None
 
-    def reset_after_owner_recovery(self) -> None:
+    def reset_after_owner_recovery(self, *, installation_id: int | None = None) -> None:
         """Explicitly clear the fail-closed halt after owner remediation."""
 
         with self._lock:
-            self._halted = False
-            self._owner_action = None
-            self._cached = None
-            self._rate_limit_until = None
+            if installation_id is None:
+                self._global_owner_action, self._discovery_rate_limit_until = None, None
+                self._repo_discovery_errors.clear()
+                targets = list(self._slots.values())
+            else:
+                for k in [k for k, d in self._repo_discovery_errors.items() if d.installation_id == installation_id]: self._repo_discovery_errors.pop(k, None)  # noqa: E701
+                targets = [s] if (s := self._slots.get(installation_id)) is not None else []
+            for slot in targets: slot.halted, slot.owner_action, slot.cached, slot.rate_limit_until = False, None, None, None  # noqa: E701
 
-    def get_token(self, *, force_refresh: bool = False) -> InstallationToken:
+    def _discover_installation_id_locked(self, slug: str) -> int:
+        if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
+        if self._discovery_rate_limit_until is not None and (rem := self._discovery_rate_limit_until - self._monotonic()) > 0: raise GitHubAppRateLimitError(f"installation lookup deferred ({rem:.1f}s remaining)", http_status=429, retry_after_seconds=rem)  # noqa: E701
+        self._discovery_rate_limit_until = None
+        app_jwt = mint_app_jwt(self._config.app_id, self._config.private_key_pem, now=self._clock(), ttl_seconds=self._config.jwt_ttl_seconds, signer=self._signer, backend=self._config.signing_backend)
+        owner, name = slug.split("/", 1)
+        endpoint = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation"
+        resp = self._call_unlocked(self._transport, "GET", f"{self._config.api_base_url}{endpoint}", {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {app_jwt}", "User-Agent": "code-mower-github-app/1.7", "X-GitHub-Api-Version": GITHUB_API_VERSION}, None, self._timeout_seconds)
+        if _is_auth_rate_limit_response(resp.status, resp.headers, resp.body):
+            ra = _parse_auth_retry_after_seconds(resp.headers, now=self._clock()) or DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS
+            self._discovery_rate_limit_until = max(self._discovery_rate_limit_until or 0.0, self._monotonic() + ra)
+            raise GitHubAppRateLimitError(f"installation lookup rate-limited ({resp.status})", http_status=resp.status, retry_after_seconds=ra)
+        if resp.status == 401: raise InstallationRevokedError("App JWT rejected during installation lookup", diagnostic=self._halt_locked(installation_id=None, reason="credentials_unavailable", http_status=401, endpoint=endpoint, owner_action=f"GitHub rejected App {self._config.app_id} JWT at {endpoint} (HTTP 401). Verify private key and App ID.", halt_all=True))  # noqa: E701
+        if resp.status in {403, 404}:
+            self._repo_discovery_errors[slug] = diag = _build_owner_action_diagnostic(reason="credentials_unavailable", app_id=self._config.app_id, installation_id=0, http_status=resp.status, endpoint=endpoint, owner_action=f"GitHub returned HTTP {resp.status} looking up App {self._config.app_id} installation for {slug}.", now_ts=self._clock())
+            raise InstallationRevokedError(f"installation lookup for {slug} failed with HTTP {resp.status}", diagnostic=diag)
+        if resp.status != 200: raise GitHubAppAuthError(f"installation lookup for {slug} failed with HTTP {resp.status}")  # noqa: E701
+        try: payload = json.loads(resp.body.decode("utf-8"))  # noqa: E701
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc: raise GitHubAppAuthError("installation lookup response was not valid JSON") from exc  # noqa: E701
+        if not isinstance(payload, dict) or type(iid := payload.get("id")) is not int or iid <= 0: raise GitHubAppAuthError("installation lookup response missing positive integer id")  # noqa: E701
+        self._repo_installations[slug] = iid
+        self._slot_locked(iid)
+        return iid
+    def resolve_installation_id(self, repo: str) -> int:
+        slug = self._config.repository_allowlist.assert_allowed(repo)
+        with self._lock:
+            if self._global_owner_action is not None: raise MutationsHaltedError(self._global_owner_action)  # noqa: E701
+            return self._repo_installations.get(slug) or self._default_iid() or self._discover_installation_id_locked(slug)
+    def _scoped_repo_names_locked(self, inst_id: int, slug: str | None) -> tuple[str, ...] | None:
+        owners = ({slug.split("/", 1)[0]} if slug is not None else set()) | {r.split("/", 1)[0] for r, iid in self._repo_installations.items() if iid == inst_id}
+        if len(owners) == 1:
+            owner = next(iter(owners))
+            return tuple(r.split("/", 1)[1] for r in self._config.repository_allowlist.repositories if r.split("/", 1)[0] == owner and self._repo_installations.get(r, inst_id) == inst_id) or None
+        if not owners and (single := self._config.repository_allowlist.single_owner_repo_names()) is not None: return single  # noqa: E701
+        raise GitHubAppAuthError(f"cannot scope installation {inst_id} token to allowlisted repositories; provide repo or repo_installations mapping")
+
+    def get_token(self, repo: str | None = None, installation_id: int | None = None, *, force_refresh: bool = False) -> InstallationToken:
         """Return a valid cached installation token or mint and exchange a fresh one."""
 
+        slug = self._config.repository_allowlist.assert_allowed(repo) if repo is not None else None
+        if installation_id is not None and (type(installation_id) is not int or installation_id <= 0):
+            raise GitHubAppAuthError("installation_id must be a positive integer")
         with self._lock:
-            if self._halted and self._owner_action is not None:
-                raise MutationsHaltedError(self._owner_action)
+            if self._global_owner_action is not None: raise MutationsHaltedError(self._global_owner_action)  # noqa: E701
+            if slug is not None and slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
+            inst_id = installation_id if installation_id is not None else ((self._repo_installations.get(slug) or self._default_iid() or self._discover_installation_id_locked(slug)) if slug is not None else self._default_iid())
+            if inst_id is None: raise GitHubAppAuthError("repo or installation_id is required in multi-installation mode")  # noqa: E701
+            if slug is not None and (mapped_iid := self._repo_installations.get(slug)) is not None and mapped_iid != inst_id:
+                raise GitHubAppAuthError(f"installation_id {inst_id} does not match mapped installation {mapped_iid} for {slug}")
+            scoped_repo_names = self._scoped_repo_names_locked(inst_id, slug)
+            slot = self._slot_locked(inst_id)
+            if slot.halted and slot.owner_action is not None: raise MutationsHaltedError(slot.owner_action)  # noqa: E701
 
             now_ts = self._clock()
             now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
             if (
                 not force_refresh
-                and self._cached is not None
-                and not self._cached.is_expiring(
+                and slot.cached is not None
+                and not slot.cached.is_expiring(
                     now=now_dt,
                     refresh_skew_seconds=self._config.refresh_skew_seconds,
                 )
             ):
-                return self._cached
+                return slot.cached
 
             now_mono = self._monotonic()
-            if self._rate_limit_until is not None:
-                remaining = self._rate_limit_until - now_mono
+            if slot.rate_limit_until is not None:
+                remaining = slot.rate_limit_until - now_mono
                 if remaining > 0:
                     raise GitHubAppRateLimitError(
                         f"installation token exchange deferred by active rate-limit cooldown "
@@ -823,7 +944,7 @@ class InstallationTokenProvider:
                         http_status=429,
                         retry_after_seconds=remaining,
                     )
-                self._rate_limit_until = None
+                slot.rate_limit_until = None
 
             app_jwt = mint_app_jwt(
                 self._config.app_id,
@@ -833,7 +954,7 @@ class InstallationTokenProvider:
                 signer=self._signer,
                 backend=self._config.signing_backend,
             )
-            endpoint = f"/app/installations/{self._config.installation_id}/access_tokens"
+            endpoint = f"/app/installations/{inst_id}/access_tokens"
             url = f"{self._config.api_base_url}{endpoint}"
             request_payload: dict[str, Any] = {
                 "permissions": self._config.profile.token_request_permissions(
@@ -841,11 +962,11 @@ class InstallationTokenProvider:
                     allow_actions_read=self._config.allow_actions_read,
                 )
             }
-            scoped_repo_names = self._config.repository_allowlist.single_owner_repo_names()
             if scoped_repo_names:
                 request_payload["repositories"] = list(scoped_repo_names)
 
-            response = self._transport(
+            response = self._call_unlocked(
+                self._transport,
                 "POST",
                 url,
                 {
@@ -858,7 +979,7 @@ class InstallationTokenProvider:
                 json.dumps(request_payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
                 self._timeout_seconds,
             )
-
+            slot = self._slot_locked(inst_id)
             if _is_auth_rate_limit_response(response.status, response.headers, response.body):
                 retry_after = _parse_auth_retry_after_seconds(
                     response.headers,
@@ -867,8 +988,8 @@ class InstallationTokenProvider:
                 if retry_after is None or retry_after <= 0:
                     retry_after = DEFAULT_AUTH_SECONDARY_RATE_LIMIT_SECONDS
                 candidate_until = self._monotonic() + retry_after
-                if self._rate_limit_until is None or candidate_until > self._rate_limit_until:
-                    self._rate_limit_until = candidate_until
+                if slot.rate_limit_until is None or candidate_until > slot.rate_limit_until:
+                    slot.rate_limit_until = candidate_until
                 raise GitHubAppRateLimitError(
                     f"installation token exchange rate-limited with HTTP {response.status}",
                     http_status=response.status,
@@ -877,12 +998,14 @@ class InstallationTokenProvider:
 
             if response.status in {401, 403, 404}:
                 diagnostic = self._halt_locked(
+                    installation_id=inst_id,
+                    halt_all=(response.status == 401),
                     reason="credentials_unavailable",
                     http_status=response.status,
                     endpoint=endpoint,
                     owner_action=(
                         f"GitHub rejected installation token exchange for App "
-                        f"{self._config.app_id} installation {self._config.installation_id} "
+                        f"{self._config.app_id} installation {inst_id} "
                         f"(HTTP {response.status}). Confirm the installation is active, "
                         "not suspended or revoked, and matches the configured private key "
                         "and permissions before resuming."
@@ -904,12 +1027,13 @@ class InstallationTokenProvider:
                     else "Requested installation permissions or token parameters were rejected."
                 )
                 diagnostic = self._halt_locked(
+                    installation_id=inst_id,
                     reason="credentials_unavailable",
                     http_status=422,
                     endpoint=endpoint,
                     owner_action=(
                         f"GitHub rejected installation token scope for App "
-                        f"{self._config.app_id} installation {self._config.installation_id} "
+                        f"{self._config.app_id} installation {inst_id} "
                         f"(HTTP 422). {scope_detail} Reconcile the repository allowlist and "
                         "GitHub App installation settings before resuming."
                     ),
@@ -939,6 +1063,7 @@ class InstallationTokenProvider:
             expires_at = _parse_github_timestamp(str(payload.get("expires_at") or ""))
             if expires_at <= now_dt:
                 diagnostic = self._halt_locked(
+                    installation_id=inst_id,
                     reason="credentials_unavailable",
                     http_status=response.status,
                     endpoint=endpoint,
@@ -960,11 +1085,12 @@ class InstallationTokenProvider:
             )
             if not validation.valid:
                 diagnostic = self._halt_locked(
+                    installation_id=inst_id,
                     reason="policy_denied",
                     http_status=response.status,
                     endpoint=endpoint,
                     owner_action=(
-                        f"Installation {self._config.installation_id} permissions violate the "
+                        f"Installation {inst_id} permissions violate the "
                         f"{self._config.profile.name!r} least-privilege profile: "
                         f"{'; '.join(validation.errors)}. Update GitHub App permissions and restart."
                     ),
@@ -979,7 +1105,10 @@ class InstallationTokenProvider:
             if isinstance(raw_repos, list):
                 for item in raw_repos:
                     if isinstance(item, Mapping) and item.get("full_name"):
-                        repo_entries.append(str(item["full_name"]).lower())
+                        full_name = str(item["full_name"]).lower()
+                        repo_entries.append(full_name)
+                        if self._config.repository_allowlist.contains(full_name):
+                            self._repo_installations.setdefault(full_name, inst_id)
 
             token = InstallationToken(
                 token=token_value,
@@ -988,6 +1117,6 @@ class InstallationTokenProvider:
                 repository_selection=str(payload.get("repository_selection") or "selected"),
                 repositories=tuple(sorted(set(repo_entries))),
             )
-            self._cached = token
+            slot.cached = token
             self._token_refresh_count += 1
             return token
