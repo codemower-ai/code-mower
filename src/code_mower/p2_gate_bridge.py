@@ -197,15 +197,148 @@ def _normalize_ci_workflows(raw: Any) -> tuple[str, ...]:
 
 
 _UNSUPPORTED_BRANCH_GLOB_CHARS = frozenset("?[]+\\")
+_CONDITIONAL_CI_KEYS = frozenset({"path", "branches", "branches_ignore", "paths", "paths_ignore"})
+
+
+def _gha_glob_to_regex(pat: str) -> str:
+    collapsed = re.sub(r"\*{2,}", "**", pat)
+    while "**/**" in collapsed:
+        collapsed = collapsed.replace("**/**", "**")
+    parts: list[str] = []
+    i, n = 0, len(collapsed)
+    while i < n:
+        if collapsed.startswith("**/", i):
+            parts.append("(?:.*/)?")
+            i += 3
+        elif collapsed.startswith("**", i):
+            parts.append(".*")
+            i += 2
+        elif collapsed[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        else:
+            parts.append(re.escape(collapsed[i]))
+            i += 1
+    return "".join(parts)
 
 
 def _gha_branches_match(patterns: Sequence[str], target_branch: str) -> bool:
     matched = False
     for raw in patterns:
         neg, pat = raw.startswith("!"), raw[1:] if raw.startswith("!") else raw
-        if pat and re.fullmatch(".*".join(re.escape(s).replace(r"\*", "[^/]*") for s in pat.split("**")), target_branch):
+        if pat and re.fullmatch(_gha_glob_to_regex(pat), target_branch):
             matched = not neg
     return matched
+
+
+def _normalize_gha_filter_patterns(raw: Any, *, field: str, is_path: bool = False) -> tuple[str, ...]:
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence) or not raw or len(raw) > 100:
+        raise ValueError(f"{field} must be a non-empty list of patterns")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or item != item.strip() or len(item) > 200 or item == "!" or any(ord(c) < 32 or ord(c) == 127 or c in _UNSUPPORTED_BRANCH_GLOB_CHARS for c in item):
+            raise ValueError(f"invalid {field} pattern: {item!r}")
+        core = item[1:] if item.startswith("!") else item
+        if not core or core.startswith("!") or (is_path and (core.startswith(("/", "./")) or ".." in core.split("/"))):
+            raise ValueError(f"invalid {field} pattern: {item!r}")
+        out.append(item)
+    if all(p.startswith("!") for p in out):
+        raise ValueError(f"{field} must include at least one positive pattern")
+    return tuple(out)
+
+
+def _normalize_conditional_ci_workflows(raw: Any) -> tuple[dict[str, Any], ...]:
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence) or len(raw) > 100:
+        raise ValueError("conditional_ci_workflows must be a list of workflow descriptors")
+    out: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for item in raw:
+        if not isinstance(item, Mapping) or (set(item) - _CONDITIONAL_CI_KEYS):
+            raise ValueError("invalid conditional_ci_workflows descriptor")
+        wf_path = item.get("path")
+        if not isinstance(wf_path, str) or not wf_path.startswith(".github/workflows/") or wf_path != wf_path.strip() or len(wf_path) > 200 or ".." in Path(wf_path).parts or "\\" in wf_path or any(ord(c) < 32 or ord(c) == 127 for c in wf_path) or wf_path in seen_paths:
+            raise ValueError(f"invalid conditional_ci_workflows path: {wf_path!r}")
+        has_b, has_bi = "branches" in item, "branches_ignore" in item
+        has_p, has_pi = "paths" in item, "paths_ignore" in item
+        if (has_b and has_bi) or (has_p and has_pi) or not (has_b or has_bi or has_p or has_pi):
+            raise ValueError(f"invalid conditional_ci_workflows filters for {wf_path!r}")
+        entry: dict[str, Any] = {"path": wf_path}
+        if has_b:
+            entry["branches"] = list(_normalize_gha_filter_patterns(item["branches"], field="branches"))
+        elif has_bi:
+            entry["branches_ignore"] = list(_normalize_gha_filter_patterns(item["branches_ignore"], field="branches_ignore"))
+        if has_p:
+            entry["paths"] = list(_normalize_gha_filter_patterns(item["paths"], field="paths", is_path=True))
+        elif has_pi:
+            entry["paths_ignore"] = list(_normalize_gha_filter_patterns(item["paths_ignore"], field="paths_ignore", is_path=True))
+        seen_paths.add(wf_path)
+        out.append(entry)
+    return tuple(out)
+
+
+def _conditional_workflows_need_files(conditional_wfs: Sequence[Mapping[str, Any]], *, base_ref: str | None) -> bool:
+    norm_base = base_ref.strip() if isinstance(base_ref, str) else ""
+    for wf in conditional_wfs:
+        if "paths" not in wf and "paths_ignore" not in wf:
+            continue
+        if "branches" in wf and (not norm_base or not _gha_branches_match(wf["branches"], norm_base)):
+            continue
+        if "branches_ignore" in wf and (not norm_base or _gha_branches_match(wf["branches_ignore"], norm_base)):
+            continue
+        return True
+    return False
+
+
+def _matching_conditional_ci_workflows(
+    conditional_wfs: Sequence[Mapping[str, Any]],
+    *,
+    base_ref: str | None,
+    changed_files: Sequence[str] | None,
+) -> tuple[str, ...] | None:
+    """Resolve conditional PR CI workflow paths matching base_ref and changed_files; fail closed to None if unresolvable."""
+    try:
+        entries = _normalize_conditional_ci_workflows(conditional_wfs)
+    except ValueError:
+        return None
+    if not entries:
+        return ()
+    norm_base = base_ref.strip() if isinstance(base_ref, str) else ""
+    norm_files: tuple[str, ...] | None = None
+    if changed_files is not None:
+        if isinstance(changed_files, (str, bytes, bytearray)):
+            return None
+        cleaned: list[str] = []
+        for raw_f in changed_files:
+            if not isinstance(raw_f, str) or not raw_f.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_f):
+                return None
+            if not (fn := raw_f.removeprefix("./")):
+                return None
+            cleaned.append(fn)
+        norm_files = tuple(cleaned)
+    matched: list[str] = []
+    for wf in entries:
+        if "branches" in wf:
+            if not norm_base:
+                return None
+            if not _gha_branches_match(wf["branches"], norm_base):
+                continue
+        elif "branches_ignore" in wf:
+            if not norm_base:
+                return None
+            if _gha_branches_match(wf["branches_ignore"], norm_base):
+                continue
+        if "paths" in wf:
+            if norm_files is None:
+                return None
+            if not any(_gha_branches_match(wf["paths"], fn) for fn in norm_files):
+                continue
+        elif "paths_ignore" in wf:
+            if norm_files is None:
+                return None
+            if not any(not _gha_branches_match(wf["paths_ignore"], fn) for fn in norm_files):
+                continue
+        matched.append(wf["path"])
+    return tuple(matched)
 
 
 def _normalize_ci_default_branches(raw: Any) -> tuple[str, ...]:
@@ -214,8 +347,10 @@ def _normalize_ci_default_branches(raw: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(raw))
 
 
-def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] | None = None, ci_default_branches: Sequence[str] | None = None) -> str:
+def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: str = "", ci_workflows: Sequence[str] | None = None, ci_default_branches: Sequence[str] | None = None, conditional_ci_workflows: Sequence[Mapping[str, Any]] | None = None, ci_discovery_incomplete: bool = False) -> str:
     """Serialize validated P2-cap gate configuration for workflow env injection."""
+    if not isinstance(ci_discovery_incomplete, bool):
+        raise ValueError("ci_discovery_incomplete must be a boolean")
     cfg = p2_cap_config_from_config(config)
     effective_limit = None if "P2" not in effective_blocker_severities_from_config(config) else cfg.p2_round_limit
     lbl = _check_owner_label(owner_decision_label.strip()) if owner_decision_label and owner_decision_label.strip() else ""
@@ -224,6 +359,11 @@ def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: 
         payload["ci_workflows"] = list(_normalize_ci_workflows(ci_workflows))
     if effective_limit is not None and ci_default_branches:
         payload["ci_default_branches"] = list(_normalize_ci_default_branches(ci_default_branches))
+    if effective_limit is not None and conditional_ci_workflows is not None:
+        if norm_cond := _normalize_conditional_ci_workflows(conditional_ci_workflows):
+            payload["conditional_ci_workflows"] = list(norm_cond)
+    if effective_limit is not None and ci_discovery_incomplete:
+        payload["ci_discovery_incomplete"] = True
     if effective_limit is not None and cfg.protected_paths != DEFAULT_PROTECTED_PATHS:
         payload["protected_paths"] = list(cfg.protected_paths)
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
@@ -244,6 +384,10 @@ def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig,
         ci_wfs = _normalize_ci_workflows(data["ci_workflows"]) if "ci_workflows" in data else None
         if "ci_default_branches" in data:
             _normalize_ci_default_branches(data["ci_default_branches"])
+        if "conditional_ci_workflows" in data:
+            _normalize_conditional_ci_workflows(data["conditional_ci_workflows"])
+        if "ci_discovery_incomplete" in data and not isinstance(data["ci_discovery_incomplete"], bool):
+            return None
         return P2CapConfig(limit, req_owner, followup, prot_paths), (_check_owner_label(raw_lbl) if raw_lbl else ""), ci_wfs
     except (ValueError, TypeError, json.JSONDecodeError):
         return None
@@ -559,18 +703,21 @@ def _watched_workflows_from_active_gate(repo_slug: str = "", *, gh_bin: str = "g
         return ()
 
 
-def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", shadow_gate_context: str | None = _GATE_SHADOW_CONTEXT, ci_workflows: Sequence[str] | None = None, watched_ci_workflows: Sequence[str] | None = None, expected_base_ref: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> str:
+def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", shadow_gate_context: str | None = _GATE_SHADOW_CONTEXT, ci_workflows: Sequence[str] | None = None, watched_ci_workflows: Sequence[str] | None = None, expected_base_ref: str | None = None, conditional_ci_workflows: Sequence[Mapping[str, Any]] | None = None, pr_changed_files: Sequence[str] | None = None, base_sha: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> str:
     """Return 'passed', 'pending', or 'failed' for CI checks/runs/statuses on a PR commit."""
     slug, target_sha = _check_repo(repo), _check_sha(sha)
     if pr_number is None:
         return "failed"
     expected_wfs: tuple[str, ...] | None = None
     watched_wfs: tuple[str, ...] | None = None
+    norm_cond: tuple[dict[str, Any], ...] = ()
     try:
         if ci_workflows is not None:
             expected_wfs = _normalize_ci_workflows(ci_workflows)
         if watched_ci_workflows is not None:
             watched_wfs = _normalize_ci_workflows(watched_ci_workflows)
+        if conditional_ci_workflows is not None:
+            norm_cond = _normalize_conditional_ci_workflows(conditional_ci_workflows)
     except ValueError:
         return "failed"
     target_pr = _check_int(pr_number, "pr_number", min_value=1)
@@ -578,6 +725,15 @@ def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gat
     checks_token = os.environ.get("CODE_MOWER_CHECKS_READ_TOKEN") or gh_token
     run_cmd = runner if runner is not None else _runner_with_token(gh_token)
     checks_cmd = runner if runner is not None else _runner_with_token(checks_token)
+    if norm_cond:
+        resolved_files = pr_changed_files
+        if resolved_files is None and _conditional_workflows_need_files(norm_cond, base_ref=expected_base_ref):
+            resolved_files = _gh_list_pr_files(slug, target_pr, head_sha=target_sha, base_sha=base_sha, gh_bin=gh_bin, runner=run_cmd, timeout=timeout)
+        matched_cond = _matching_conditional_ci_workflows(norm_cond, base_ref=expected_base_ref, changed_files=resolved_files)
+        if matched_cond is None:
+            return "failed"
+        if matched_cond:
+            expected_wfs = tuple(dict.fromkeys((*(expected_wfs or ()), *matched_cond)))
     runs_p = run_cmd([gh_bin, "api", f"repos/{slug}/actions/runs?head_sha={target_sha}&per_page=100"], None, timeout)
     checks_p = checks_cmd([gh_bin, "api", f"repos/{slug}/commits/{target_sha}/check-runs?per_page=100"], None, timeout)
     statuses = _gh_fetch_all_commit_statuses(slug, target_sha, gh_bin=gh_bin, run_cmd=run_cmd, timeout=timeout)
@@ -684,8 +840,8 @@ def _gh_check_ci_state(repo: str, sha: str, *, pr_number: int | None = None, gat
     return "pending" if (not other_pending and all_pending_watched and all(_workflow_matches_any(wf, (*pr_ok_runs, *pr_pending_runs)) for wf in expected_wfs)) else "failed"
 
 
-def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", shadow_gate_context: str | None = _GATE_SHADOW_CONTEXT, ci_workflows: Sequence[str] | None = None, watched_ci_workflows: Sequence[str] | None = None, expected_base_ref: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
-    return _gh_check_ci_state(repo, sha, pr_number=pr_number, gate_context=gate_context, shadow_gate_context=shadow_gate_context, ci_workflows=ci_workflows, watched_ci_workflows=watched_ci_workflows, expected_base_ref=expected_base_ref, gh_bin=gh_bin, runner=runner, timeout=timeout) == "passed"
+def _gh_check_ci_passed(repo: str, sha: str, *, pr_number: int | None = None, gate_context: str = "code-mower/gate", shadow_gate_context: str | None = _GATE_SHADOW_CONTEXT, ci_workflows: Sequence[str] | None = None, watched_ci_workflows: Sequence[str] | None = None, expected_base_ref: str | None = None, conditional_ci_workflows: Sequence[Mapping[str, Any]] | None = None, pr_changed_files: Sequence[str] | None = None, base_sha: str | None = None, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> bool:
+    return _gh_check_ci_state(repo, sha, pr_number=pr_number, gate_context=gate_context, shadow_gate_context=shadow_gate_context, ci_workflows=ci_workflows, watched_ci_workflows=watched_ci_workflows, expected_base_ref=expected_base_ref, conditional_ci_workflows=conditional_ci_workflows, pr_changed_files=pr_changed_files, base_sha=base_sha, gh_bin=gh_bin, runner=runner, timeout=timeout) == "passed"
 
 
 def _resolve_posting_actor_login(*, app_token_active: bool = False, app_slug: str | None = None, gh_bin: str = "gh", runner: CommandRunner = _default_runner, timeout: float = 30.0) -> str | None:
@@ -722,7 +878,9 @@ def _json_or_none(raw: str | None) -> Any:
         return None
 
 def _extract_file_paths(items: Sequence[Any]) -> tuple[str, ...] | None:
-    return None if any(not isinstance(it, Mapping) or not isinstance(it.get("filename"), str) or not it["filename"].strip() for it in items) else tuple(sorted({fn.strip() for it in items for k in ("filename", "previous_filename") if isinstance(fn := it.get(k), str) and fn.strip()}))
+    if any(not isinstance(it, Mapping) or not isinstance(it.get("filename"), str) or not it["filename"].strip() or any(ord(c) < 32 or ord(c) == 127 for c in it["filename"]) for it in items):
+        return None
+    return tuple(sorted({fn for it in items for k in ("filename", "previous_filename") if isinstance(fn := it.get(k), str) and fn.strip() and not any(ord(c) < 32 or ord(c) == 127 for c in fn)}))
 
 def _gh_fetch_pr_refs(repo: str, pr_number: int, *, gh_bin: str = "gh", runner: CommandRunner | None = None, timeout: float = 30.0) -> tuple[str, str, str] | None:
     slug, num, run_cmd = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), (runner if runner is not None else _runner_with_token(os.environ.get("GITHUB_TOKEN") or None))
@@ -936,9 +1094,19 @@ def evaluate_and_graduate_from_gate(
     try:
         raw_p2_obj = json.loads(p2_cap_json) if isinstance(p2_cap_json, str) else p2_cap_json
         ci_default_branches = _normalize_ci_default_branches(raw_p2_obj["ci_default_branches"]) if isinstance(raw_p2_obj, Mapping) and "ci_default_branches" in raw_p2_obj else ()
+        conditional_ci_workflows = _normalize_conditional_ci_workflows(raw_p2_obj["conditional_ci_workflows"]) if isinstance(raw_p2_obj, Mapping) and "conditional_ci_workflows" in raw_p2_obj else ()
+        ci_discovery_incomplete = bool(raw_p2_obj.get("ci_discovery_incomplete", False)) if isinstance(raw_p2_obj, Mapping) else False
         repo_slug, pr_num, target_sha = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), _check_sha(head_sha)
     except (ValueError, TypeError, json.JSONDecodeError):
         return None
+    if ci_discovery_incomplete:
+        return None
+    if check_ci_passed is None and isinstance(raw_p2_obj, Mapping) and "conditional_ci_workflows" not in raw_p2_obj and "ci_discovery_incomplete" not in raw_p2_obj and (caller_cfg := os.environ.get("CALLER_CONFIG_PATH", "").strip()):
+        from . import init as cm_init
+        caller_branch = os.environ.get("CALLER_DEFAULT_BRANCH", "").strip() or (pr_base_ref or "").strip() or "main"
+        conditional_ci_workflows, caller_cond_ok = cm_init._discover_conditional_pr_ci_workflows(Path(caller_cfg).parent, default_branches=(caller_branch,))
+        if not caller_cond_ok:
+            return None
     resolved_base_sha, resolved_base_ref = pr_base_sha, pr_base_ref
     if (not resolved_base_ref or not resolved_base_sha) and (fetch_pr_refs is not None or check_ci_passed is None):
         if (pr_refs := (fetch_pr_refs or _gh_fetch_pr_refs)(repo_slug, pr_num)) is None:
@@ -995,7 +1163,24 @@ def evaluate_and_graduate_from_gate(
     if target_sha not in ordered_shas or len(ordered_shas := ordered_shas[: ordered_shas.index(target_sha) + 1]) < cfg.p2_round_limit:
         return None
     compare_fn = compare_heads or _gh_compare_heads
-    ci_state_fn = (lambda r, s: _normalize_ci_result(check_ci_passed(r, s))) if check_ci_passed is not None else (lambda r, s: _gh_check_ci_state(r, s, pr_number=pr_num, gate_context=gate_context, shadow_gate_context=shadow_gate_context, ci_workflows=ci_workflows, watched_ci_workflows=watched_ci_workflows, expected_base_ref=resolved_base_ref))
+    head_pr_files: Sequence[str] | None = pr_changed_files
+    head_pr_files_loaded = pr_changed_files is not None
+    evaluated_merge_base = ""
+    head_cond_failed = False
+    if check_ci_passed is None and conditional_ci_workflows and not head_pr_files_loaded and _conditional_workflows_need_files(conditional_ci_workflows, base_ref=resolved_base_ref):
+        head_pr_files_loaded = True
+        if fetch_pr_files is not None:
+            head_pr_files = fetch_pr_files(repo_slug, pr_num)
+        else:
+            mb_res0 = _gh_list_pr_files_with_merge_base(repo_slug, pr_num, head_sha=target_sha, base_sha=resolved_base_sha)
+            head_pr_files, evaluated_merge_base = mb_res0 if mb_res0 is not None else (None, "")
+        if head_pr_files is None:
+            head_cond_failed = True
+    def _live_ci_state(r: str, s: str) -> str:
+        if s == target_sha and head_cond_failed:
+            return "failed"
+        return _gh_check_ci_state(r, s, pr_number=pr_num, gate_context=gate_context, shadow_gate_context=shadow_gate_context, ci_workflows=ci_workflows, watched_ci_workflows=watched_ci_workflows, expected_base_ref=resolved_base_ref, conditional_ci_workflows=conditional_ci_workflows or None, pr_changed_files=head_pr_files if s == target_sha else None, base_sha=resolved_base_sha)
+    ci_state_fn = (lambda r, s: _normalize_ci_result(check_ci_passed(r, s))) if check_ci_passed is not None else _live_ci_state
     diff_by_sha: dict[str, tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = {ordered_shas[0]: ((), ())}
     reset_idx = 0
     for idx in range(1, len(ordered_shas)):
@@ -1034,8 +1219,8 @@ def evaluate_and_graduate_from_gate(
                 pend_stale = P2GateDecision("skip", "PR head or base changed", "stale_refs", None, hyp.counted_rounds, hyp.limit)
                 if (rs_pend := _refs_state()) != "ok":
                     return pend_stale if rs_pend == "stale" else None
-                fetched_pend = bool(cfg.protected_paths and pr_changed_files is None and (fetch_pr_files is not None or check_ci_passed is None))
-                pend_files = pr_changed_files if pr_changed_files is not None else ((fetch_pr_files(repo_slug, pr_num) if fetch_pr_files is not None else (_gh_list_pr_files(repo_slug, pr_num, head_sha=target_sha, base_sha=resolved_base_sha) if check_ci_passed is None else None)) if cfg.protected_paths else ())
+                fetched_pend = bool(cfg.protected_paths and not head_pr_files_loaded and (fetch_pr_files is not None or check_ci_passed is None))
+                pend_files = head_pr_files if head_pr_files_loaded else ((fetch_pr_files(repo_slug, pr_num) if fetch_pr_files is not None else (_gh_list_pr_files(repo_slug, pr_num, head_sha=target_sha, base_sha=resolved_base_sha) if check_ci_passed is None else None)) if cfg.protected_paths else ())
                 if fetched_pend and (rs_pend2 := _refs_state()) != "ok":
                     return pend_stale if rs_pend2 == "stale" else None
                 pend_protected: tuple[str, ...] = ()
@@ -1061,11 +1246,12 @@ def evaluate_and_graduate_from_gate(
     label_fn = add_pr_label or _gh_add_pr_label
     stale_dec = P2GateDecision("skip", "PR head or base changed", "stale_refs", None, evaluation.counted_rounds, evaluation.limit)
 
-    evaluated_merge_base = ""
     if not cfg.protected_paths:
         pr_files: Sequence[str] | None = ()
-    elif pr_changed_files is not None or fetch_pr_files is not None:
-        pr_files = pr_changed_files if pr_changed_files is not None else fetch_pr_files(repo_slug, pr_num)  # type: ignore[misc]
+    elif head_pr_files_loaded:
+        pr_files = head_pr_files
+    elif fetch_pr_files is not None:
+        pr_files = fetch_pr_files(repo_slug, pr_num)
     else:
         pr_files, evaluated_merge_base = mb_res if (mb_res := _gh_list_pr_files_with_merge_base(repo_slug, pr_num, head_sha=target_sha, base_sha=resolved_base_sha)) is not None else (None, "")
     if cfg.protected_paths and pr_files is None:

@@ -888,5 +888,146 @@ class P2GateWiringTests(unittest.TestCase):
             p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=42, head_sha=_sha(6), lanes=LANES, required_lanes=LANES, comments=[*comments6, *prior_ci], labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cfg_zero, io=fp_io, compare_heads=lambda _r, p, c: diffs6.get((p, c)), check_ci_passed=lambda _r, _s: True, needs_owner_label="needs-owner", pr_base_ref="main", pr_base_sha=_sha(1), pr_changed_files=(".github/workflows/ci.yml",), add_pr_label=lambda _r, _p, lbl: fp_lbls.append(lbl))
         self.assertEqual((p2_gate_bridge._gh_list_issue_events(REPO, 42, runner=lambda c, _s, _t: (seen_urls.append(c[-1]), subprocess.CompletedProcess(c, 0, json.dumps([[{"event": "base_ref_force_pushed", "created_at": "2026-04-01T16:10:00Z"}]]), ""))[1]), seen_urls, p2_gate_bridge.is_bot_p2_checkin_hold(prior_ci, fp_evs, head_sha=_sha(6), needs_owner_label="needs-owner", owner_decision_label="owner-decision", labels={"needs-owner", "owner-decision"}, trusted_authors=("github-actions[bot]",)), len(fp_io.comments.get(42, ())), "bc=1 " in fp_io.comments[42][0].body, fp_lbls), ([{"event": "base_ref_force_pushed", "created_at": "2026-04-01T16:10:00Z"}], [f"repos/{REPO}/issues/42/timeline?per_page=100"], (True, False), 1, True, ["owner-decision", "needs-owner"]))
 
+    def test_v230_conditional_ci_discovery_and_evaluation_1284(self) -> None:
+        base_cfg = config.load_config(STARTER_CFG)
+        with tempfile.TemporaryDirectory() as tmp:
+            root, wf = Path(tmp), Path(tmp) / ".github/workflows"
+            wf.mkdir(parents=True)
+            (root / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")
+            for fn, txt in (
+                ("ci.yml", "name: Fast CI\non:\n  pull_request:\njobs: {}\n"),
+                ("backend.yml", "name: Backend CI\non:\n  pull_request:\n    branches: [main]\n    paths: ['backend/**']\njobs: {}\n"),
+                ("docs-ign.yml", "name: App CI\non:\n  pull_request:\n    paths-ignore: ['docs/**']\njobs: {}\n"),
+                ("rel.yml", "name: Release CI\non:\n  pull_request:\n    branches: ['release/*']\njobs: {}\n"),
+                ("lbl.yml", "name: Label Only\non:\n  pull_request:\n    types: [labeled]\njobs: {}\n"),
+                ("greet.yml", "name: PR Greet\non:\n  pull_request:\n    types: [opened]\njobs: {}\n"),
+            ):
+                (wf / fn).write_text(txt, encoding="utf-8")
+            entry = next(e for e in init.render_init_plan(base_cfg, "recommended", repo_root=root).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            p2_data = json.loads(entry["p2_cap_json"])
+            self.assertEqual(p2_data["ci_workflows"], [".github/workflows/ci.yml"])
+            self.assertEqual(
+                p2_data["conditional_ci_workflows"],
+                [
+                    {"branches": ["main"], "path": ".github/workflows/backend.yml", "paths": ["backend/**"]},
+                    {"path": ".github/workflows/docs-ign.yml", "paths_ignore": ["docs/**"]},
+                    {"branches": ["release/*"], "path": ".github/workflows/rel.yml"},
+                ],
+            )
+            # Pre-v2.3.0 standalone gate without conditional_ci_workflows converts to thin cleanly (both enabled and disabled P2).
+            legacy_p2 = json.dumps({k: v for k, v in p2_data.items() if k != "conditional_ci_workflows"}, separators=(",", ":"), sort_keys=True)
+            (wf / "code-mower-gate.yml").write_text(init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), {**entry, "p2_cap_json": legacy_p2}), encoding="utf-8")
+            thin_plan = init.render_init_plan(config.load_config(root / "code-mower.yml"), "recommended", repo_root=root, reusable_gate_ref="v1.15.0")
+            self.assertTrue(any(e["path"] == ".github/workflows/code-mower-gate.yml" for e in thin_plan.data["generated_files"]))
+            # Incomplete discovery alongside unconditional CI emits ci_discovery_incomplete: true (blocks fast-CI graduation) and migrates cleanly.
+            (wf / "bad-glob.yml").write_text("name: Bad\non:\n  pull_request:\n    paths: ['src/[a-z]*.py']\njobs: {}\n", encoding="utf-8")
+            inc_entry = next(e for e in init.render_init_plan(base_cfg, "recommended", repo_root=root).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
+            inc_p2 = json.loads(inc_entry["p2_cap_json"])
+            self.assertTrue(inc_p2.get("ci_discovery_incomplete") is True and inc_p2["ci_workflows"] == [".github/workflows/ci.yml"])
+            (wf / "code-mower-gate.yml").write_text(init._render_workflow_template(GATE_TMPL.read_text(encoding="utf-8"), inc_entry), encoding="utf-8")
+            self.assertTrue(any(e["path"] == ".github/workflows/code-mower-gate.yml" for e in init.render_init_plan({**base_cfg, "audit": {**base_cfg["audit"], "p2_round_limit": None}}, "recommended", repo_root=root, reusable_gate_ref="v1.15.0").data["generated_files"]))
+            # Unsupported/malformed sole workflow, padded pattern, broken YAML, or push-only fails closed (omits ci_workflows; never emits []).
+            for bad_name, bad_txt in (
+                ("bad-glob.yml", "name: Bad Glob\non:\n  pull_request:\n    paths: ['src/[a-z]*.py']\njobs: {}\n"),
+                ("bad-pad.yml", "name: Bad Pad\non:\n  pull_request:\n    paths: [' docs/**']\njobs: {}\n"),
+                ("bad-key.yml", "name: Bad Key\non:\n  pull_request:\n    unknown_key: true\njobs: {}\n"),
+                ("bad-types.yml", "name: Bad Types\non:\n  pull_request:\n    types: [synchronize]\n    paths: ['src/**']\njobs: {}\n"),
+                ("broken.yml", "name: [unclosed\n"),
+                ("push-only.yml", "name: Push CI\non:\n  push:\n    branches: [main]\njobs: {}\n"),
+            ):
+                with tempfile.TemporaryDirectory() as btmp:
+                    broot = Path(btmp)
+                    (broot / ".github/workflows").mkdir(parents=True)
+                    (broot / ".github/workflows" / bad_name).write_text(bad_txt, encoding="utf-8")
+                    bp2 = json.loads(next(e for e in init.render_init_plan(base_cfg, "recommended", repo_root=broot).data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")["p2_cap_json"])
+                    self.assertTrue("ci_workflows" not in bp2 and "conditional_ci_workflows" not in bp2 and (bp2.get("ci_discovery_incomplete") is True if bad_name != "push-only.yml" else "ci_discovery_incomplete" not in bp2), (bad_name, bp2))
+
+        head = _sha(6)
+        cond_be = [{"path": ".github/workflows/backend.yml", "branches": ["main"], "paths": ["backend/**"]}]
+        cond_pair = [{"path": ".github/workflows/docs.yml", "paths": ["docs/**"]}, {"path": ".github/workflows/app.yml", "paths": ["src/**"]}]
+        cond_rel = [{"path": ".github/workflows/rel.yml", "branches": ["release/*"]}]
+        def _mk_runner(runs: list[dict], checks: list[dict], *, pr_files: list[dict] | None = None, files_rc: int = 0, base_ref: str = "main"):
+            def _run(cmd: Sequence[str], _s: str | None, _t: float) -> subprocess.CompletedProcess[str]:
+                ep = cmd[-1]
+                if "/actions/runs" in ep:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"total_count": len(runs), "workflow_runs": runs}), "")
+                if "/check-runs" in ep:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"total_count": len(checks), "check_runs": checks}), "")
+                if "/status" in ep:
+                    return subprocess.CompletedProcess(cmd, 0, '{"total_count":0,"statuses":[]}', "")
+                if "/pulls/42/files" in ep:
+                    return subprocess.CompletedProcess(cmd, files_rc, json.dumps([pr_files]) if files_rc == 0 and pr_files is not None else "", "err" if files_rc else "")
+                if "/pulls/42" in ep:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"head": {"sha": head}, "base": {"sha": _sha(1), "ref": base_ref}}), "")
+                if "/compare/" in ep:
+                    return subprocess.CompletedProcess(cmd, files_rc, json.dumps({"merge_base_commit": {"sha": _sha(1)}, "files": pr_files}) if files_rc == 0 and pr_files is not None else "", "")
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            return _run
+
+        fast_run = {"id": 1, "workflow_id": 1, "check_suite_id": 100, "name": "Fast CI", "event": "pull_request", "path": ".github/workflows/ci.yml", "pull_requests": [{"number": 42, "base": {"ref": "main"}}], "status": "completed", "conclusion": "success"}
+        fast_chk = {"id": 1, "name": "fast", "status": "completed", "conclusion": "success", "app": {"id": 15368, "slug": "github-actions"}, "check_suite": {"id": 100}}
+        be_ok_run = {"id": 2, "workflow_id": 2, "check_suite_id": 200, "name": "Backend CI", "event": "pull_request", "path": ".github/workflows/backend.yml", "pull_requests": [{"number": 42, "base": {"ref": "main"}}], "status": "completed", "conclusion": "success"}
+        be_ok_chk = {"id": 2, "name": "be", "status": "completed", "conclusion": "success", "app": {"id": 15368, "slug": "github-actions"}, "check_suite": {"id": 200}}
+        be_pend_run = {**be_ok_run, "status": "in_progress", "conclusion": None}
+        be_pend_chk = {**be_ok_chk, "status": "in_progress", "conclusion": None}
+        docs_ok_run = {**fast_run, "id": 3, "workflow_id": 3, "check_suite_id": 300, "name": "Docs CI", "path": ".github/workflows/docs.yml"}
+        docs_ok_chk = {**fast_chk, "id": 3, "name": "docs", "check_suite": {"id": 300}}
+        app_ok_run = {**fast_run, "id": 4, "workflow_id": 4, "check_suite_id": 400, "name": "App CI", "path": ".github/workflows/app.yml"}
+        app_ok_chk = {**fast_chk, "id": 4, "name": "app", "check_suite": {"id": 400}}
+        rel_fast_run = {**fast_run, "pull_requests": [{"number": 42, "base": {"ref": "release/v1"}}]}
+        rel_ok_run = {**fast_run, "id": 5, "workflow_id": 5, "check_suite_id": 500, "name": "Release CI", "path": ".github/workflows/rel.yml", "pull_requests": [{"number": 42, "base": {"ref": "release/v1"}}]}
+        rel_ok_chk = {**fast_chk, "id": 5, "name": "rel", "check_suite": {"id": 500}}
+        ci_st = p2_gate_bridge._gh_check_ci_state
+        with mock.patch.dict(os.environ, {"GITHUB_WORKFLOW_REF": "", "GITHUB_WORKFLOW_SHA": ""}, clear=False):
+            # Applicable slow conditional workflow blocks premature pass when only fast check succeeded; pending while running; passes when both succeed; non-applicable does not block.
+            self.assertEqual((
+                ci_st(REPO, head, pr_number=42, ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_be, expected_base_ref="main", pr_changed_files=("backend/api.py",), runner=_mk_runner([fast_run], [fast_chk])),
+                ci_st(REPO, head, pr_number=42, ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_be, expected_base_ref="main", pr_changed_files=("backend/api.py",), runner=_mk_runner([fast_run, be_pend_run], [fast_chk, be_pend_chk])),
+                ci_st(REPO, head, pr_number=42, ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_be, expected_base_ref="main", pr_changed_files=("backend/api.py",), runner=_mk_runner([fast_run, be_ok_run], [fast_chk, be_ok_chk])),
+                ci_st(REPO, head, pr_number=42, ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_be, expected_base_ref="main", pr_changed_files=("frontend/app.tsx",), runner=_mk_runner([fast_run], [fast_chk])),
+                # Conditional-only repo (ci_workflows=None): fast docs.yml cannot pass while applicable app.yml hasn't succeeded.
+                ci_st(REPO, head, pr_number=42, ci_workflows=None, conditional_ci_workflows=cond_pair, expected_base_ref="main", pr_changed_files=("docs/a.md", "src/a.py"), runner=_mk_runner([docs_ok_run], [docs_ok_chk])),
+                ci_st(REPO, head, pr_number=42, ci_workflows=None, conditional_ci_workflows=cond_pair, expected_base_ref="main", pr_changed_files=("docs/a.md", "src/a.py"), runner=_mk_runner([docs_ok_run, app_ok_run], [docs_ok_chk, app_ok_chk])),
+                # Truncated (>=3000) or unavailable PR file list fails closed.
+                ci_st(REPO, head, pr_number=42, ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_be, expected_base_ref="main", runner=_mk_runner([fast_run], [fast_chk], pr_files=[{"filename": f"f{i}.py"} for i in range(3000)])),
+                ci_st(REPO, head, pr_number=42, ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_be, expected_base_ref="main", runner=_mk_runner([fast_run], [fast_chk], files_rc=1)),
+                # Branch-filtered conditional workflow requires matching base_ref and fails closed when base_ref is missing.
+                ci_st(REPO, head, pr_number=42, ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_rel, expected_base_ref="release/v1", runner=_mk_runner([rel_fast_run], [fast_chk], base_ref="release/v1")),
+                ci_st(REPO, head, pr_number=42, ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_rel, expected_base_ref="release/v1", runner=_mk_runner([rel_fast_run, rel_ok_run], [fast_chk, rel_ok_chk], base_ref="release/v1")),
+                ci_st(REPO, head, pr_number=42, ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_rel, expected_base_ref="main", runner=_mk_runner([fast_run], [fast_chk])),
+                ci_st(REPO, head, pr_number=42, ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_rel, expected_base_ref=None, runner=_mk_runner([fast_run], [fast_chk])),
+            ), ("failed", "pending", "passed", "passed", "failed", "passed", "failed", "failed", "failed", "passed", "passed", "failed"))
+
+        # End-to-end evaluate_and_graduate_from_gate: blocks on missing conditional workflow (current OR historical SHA), ci_discovery_incomplete, reusable CALLER_CONFIG_PATH discovery, or unavailable file list; graduates when non-applicable or all succeed.
+        comments6, diffs6 = _rounds_fixture(6)
+        trust = lambda _ln, a, _b, _cid, _s: a in {"codex-audit-bot", "claude-audit-bot"}  # noqa: E731
+        cond_cfg = p2_gate_bridge.p2_cap_json_from_config(base_cfg, owner_decision_label="owner-decision", ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_be)
+        inc_cfg = p2_gate_bridge.p2_cap_json_from_config(base_cfg, owner_decision_label="owner-decision", ci_workflows=(".github/workflows/ci.yml",), ci_discovery_incomplete=True)
+        ev_kw: dict[str, object] = dict(repo=REPO, pr_number=42, head_sha=head, lanes=LANES, required_lanes=LANES, comments=comments6, labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cond_cfg, compare_heads=lambda _r, p, c: diffs6.get((p, c)), post_pr_comment=lambda *_a: 1, pr_base_ref="main", pr_base_sha=_sha(1))
+        with mock.patch.object(p2_gate_bridge, "_runner_with_token", return_value=_mk_runner([fast_run], [fast_chk], pr_files=[{"filename": "frontend/app.tsx"}])):
+            dec_blk = p2_gate_bridge.evaluate_and_graduate_from_gate(**ev_kw, io=_FakeIO(open_issue=None, next_issue=960), pr_changed_files=("backend/api.py",))  # type: ignore[arg-type]
+            dec_trunc = p2_gate_bridge.evaluate_and_graduate_from_gate(**ev_kw, io=_FakeIO(open_issue=None, next_issue=961), fetch_pr_files=lambda _r, _p: None)  # type: ignore[arg-type]
+            dec_skip = p2_gate_bridge.evaluate_and_graduate_from_gate(**ev_kw, io=_FakeIO(open_issue=None, next_issue=962), pr_changed_files=("frontend/app.tsx",))  # type: ignore[arg-type]
+            dec_inc = p2_gate_bridge.evaluate_and_graduate_from_gate(**{**ev_kw, "p2_cap_json": inc_cfg}, io=_FakeIO(open_issue=None, next_issue=964), pr_changed_files=("frontend/app.tsx",))  # type: ignore[arg-type]
+        def _hist_missing_runner(cmd: Sequence[str], s: str | None, t: float) -> subprocess.CompletedProcess[str]:
+            ep = cmd[-1]
+            if "/actions/runs" in ep and f"head_sha={_sha(3)}" in ep:
+                return _mk_runner([fast_run], [fast_chk])(cmd, s, t)
+            return _mk_runner([fast_run, be_ok_run], [fast_chk, be_ok_chk], pr_files=[{"filename": "backend/api.py"}])(cmd, s, t)
+        with mock.patch.object(p2_gate_bridge, "_runner_with_token", return_value=_hist_missing_runner):
+            dec_hist_blk = p2_gate_bridge.evaluate_and_graduate_from_gate(**ev_kw, io=_FakeIO(open_issue=None, next_issue=965))  # type: ignore[arg-type]
+        with mock.patch.object(p2_gate_bridge, "_runner_with_token", return_value=_mk_runner([fast_run, be_ok_run], [fast_chk, be_ok_chk], pr_files=[{"filename": "backend/api.py"}])):
+            dec_both = p2_gate_bridge.evaluate_and_graduate_from_gate(**ev_kw, io=_FakeIO(open_issue=None, next_issue=963), pr_changed_files=("backend/api.py",))  # type: ignore[arg-type]
+        with tempfile.TemporaryDirectory() as rtmp:
+            rroot = Path(rtmp)
+            (rroot / ".github/workflows").mkdir(parents=True)
+            (rroot / "code-mower.yml").write_text(STARTER_CFG.read_text(encoding="utf-8"), encoding="utf-8")
+            (rroot / ".github/workflows/ci.yml").write_text("name: Fast CI\non:\n  pull_request:\njobs: {}\n", encoding="utf-8")
+            (rroot / ".github/workflows/backend.yml").write_text("name: Backend CI\non:\n  pull_request:\n    paths: ['backend/**']\njobs: {}\n", encoding="utf-8")
+            reusable_cfg = p2_gate_bridge.p2_cap_json_from_config(base_cfg, owner_decision_label="owner-decision", ci_workflows=(".github/workflows/ci.yml",))
+            with mock.patch.dict(os.environ, {"CALLER_CONFIG_PATH": str(rroot / "code-mower.yml"), "CALLER_DEFAULT_BRANCH": "main"}, clear=False), mock.patch.object(p2_gate_bridge, "_runner_with_token", return_value=_mk_runner([fast_run], [fast_chk], pr_files=[{"filename": "backend/api.py"}])):
+                dec_reusable_blk = p2_gate_bridge.evaluate_and_graduate_from_gate(**{**ev_kw, "p2_cap_json": reusable_cfg}, io=_FakeIO(open_issue=None, next_issue=966), pr_changed_files=("backend/api.py",))  # type: ignore[arg-type]
+        self.assertEqual((dec_blk, dec_trunc, dec_inc, dec_hist_blk, dec_reusable_blk, dec_skip.action if dec_skip else None, dec_both.action if dec_both else None), (None, None, None, None, None, "graduated", "graduated"))
+
 if __name__ == "__main__":
     unittest.main()
