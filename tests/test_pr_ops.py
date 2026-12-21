@@ -114,5 +114,36 @@ class PrOpsTests(unittest.TestCase):
             if actionlint_bin := shutil.which("actionlint"):
                 for wf in (reusable, rendered):
                     proc = subprocess.run([actionlint_bin, str(wf)], capture_output=True, text=True, check=False); self.assertEqual(proc.returncode, 0, f"{wf}: {proc.stdout}\n{proc.stderr}")  # noqa: E702
+
+    def test_main_comment_fetch_retries_transient_drift_once_and_fails_closed_on_persistent_drift(self) -> None:
+        pr = _make_pr(labels=("builder:antigravity",))
+        c1 = [{"id": 1, "body": "initial", "user": {"login": "octocat"}}]
+        c2 = c1 + [{"id": 2, "body": "concurrent", "user": {"login": "octocat"}}]
+        argv = ["--repo", REPO, "--pr", "42", "--event-action", "opened", "--config", str(ROOT / "code-mower.yml"), "--dry-run"]
+        env = {"GITHUB_TOKEN": "tok"}
+        for name, snaps, expected_rc in (
+            ("transient_recovers", [c1, c2, c2, c2], 0),
+            ("persistent_fails_closed", [c1, c2, c1, c2], 1),
+        ):
+            with self.subTest(case=name):
+                idx = [0]
+
+                def _gh_req(method, path, _snaps=snaps, _idx=idx, **_kw):
+                    self.assertEqual(method, "GET")
+                    if "/comments?" in path:
+                        cur = _snaps[min(_idx[0], len(_snaps) - 1)]
+                        _idx[0] += 1
+                        return lib.GitHubCommentPage(cur, len(str(cur).encode("utf-8")))
+                    return []
+
+                with mock.patch.dict("os.environ", env, clear=False), \
+                     mock.patch.object(lib, "fetch_pull_request", return_value=pr), \
+                     mock.patch.object(lib, "fetch_issue_labels", return_value=["builder:antigravity"]), \
+                     mock.patch.object(lib, "fetch_pr_commit_messages", return_value=("feat: x\n\nCODE_MOWER_BUILDER:antigravity",)), \
+                     mock.patch.object(lib, "github_request_with_fallback", side_effect=_gh_req), \
+                     mock.patch("time.sleep") as mock_sleep:
+                    rc = pr_ops.main(argv)
+                self.assertEqual(rc, expected_rc)
+                mock_sleep.assert_called_once_with(0.5)
 if __name__ == "__main__":
     unittest.main()

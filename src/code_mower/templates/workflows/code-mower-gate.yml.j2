@@ -226,43 +226,22 @@ __GATE_AUTHOR_ENV_ASSIGNMENTS__
           audit_runs_file="$(mktemp)"
           gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" > "${labels_file}"
           python3 - "${comments_file}" <<'PY'
-          import json
-          import os
-          import subprocess
-          import sys
-
+          import inspect, json, os, subprocess, sys
           try:
-              from tools.audit_labeler_lib import (
-                  GITHUB_COMMENT_RESPONSE_BYTES,
-                  GitHubCommentPage,
-                  decode_github_response,
-                  lineage_history,
-              )
+              from tools.audit_labeler_lib import GITHUB_COMMENT_RESPONSE_BYTES, GitHubCommentPage, decode_github_response, lineage_history
           except ImportError:  # pragma: no cover - package fallback
-              from code_mower.audit_labeler_lib import (
-                  GITHUB_COMMENT_RESPONSE_BYTES,
-                  GitHubCommentPage,
-                  decode_github_response,
-                  lineage_history,
-              )
+              from code_mower.audit_labeler_lib import GITHUB_COMMENT_RESPONSE_BYTES, GitHubCommentPage, decode_github_response, lineage_history
 
           def fetch(page, size):
-              completed = subprocess.run(
-                  ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/issues/"
-                   f"{os.environ['PR_NUMBER']}/comments?per_page={size}&page={page}"],
-                  check=False,
-                  stdout=subprocess.PIPE,
-                  stderr=subprocess.DEVNULL,
-              )
-              if completed.returncode != 0:
+              p = subprocess.run(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/issues/{os.environ['PR_NUMBER']}/comments?per_page={size}&page={page}"],
+                                 check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+              if p.returncode != 0:
                   raise RuntimeError("authenticated GitHub comment request failed")
-              payload = decode_github_response(
-                  completed.stdout, maximum_bytes=GITHUB_COMMENT_RESPONSE_BYTES)
-              return GitHubCommentPage(payload, len(completed.stdout))
+              return GitHubCommentPage(decode_github_response(p.stdout, maximum_bytes=GITHUB_COMMENT_RESPONSE_BYTES), len(p.stdout))
 
           try:
-              comments = lineage_history(fetch, return_raw=True)
-              result = [comments]
+              kw = {"drift_retries": 1, "drift_retry_delay_seconds": 0.5} if {"drift_retries", "drift_retry_delay_seconds"} <= set(inspect.signature(lineage_history).parameters) else {}
+              result = [lineage_history(fetch, return_raw=True, **kw)]
           except Exception as exc:
               result = {"code": "bounded_comment_history", "message": str(exc)}
           with open(sys.argv[1], "w", encoding="utf-8") as handle:

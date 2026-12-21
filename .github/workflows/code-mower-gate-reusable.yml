@@ -190,7 +190,7 @@ jobs:
           CALLER_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           python3 - <<'PY'
-          import base64, hashlib, json, os, re, subprocess, sys, time
+          import base64, hashlib, inspect, json, os, re, subprocess, sys, time
           from datetime import datetime, timezone
           from pathlib import Path
           from code_mower import audit_labeler_lib as lib, config as cm_config, context_review, decisions, init as cm_init, policy_profiles, provider_capabilities
@@ -357,7 +357,8 @@ jobs:
               def fetch_comments(page, size):
                   raw = gh_raw(f"repos/{repo}/issues/{pr_num}/comments?per_page={size}&page={page}")
                   return lib.GitHubCommentPage(lib.decode_github_response(raw, maximum_bytes=lib.GITHUB_COMMENT_RESPONSE_BYTES), len(raw))
-              comments = lib.lineage_history(fetch_comments, return_raw=True)
+              lh_kw = {"drift_retries": 1, "drift_retry_delay_seconds": 0.5} if {"drift_retries", "drift_retry_delay_seconds"} <= set(inspect.signature(lib.lineage_history).parameters) else {}
+              comments = lib.lineage_history(fetch_comments, return_raw=True, **lh_kw)
               commit_msgs = list(lib.lineage_commit_messages(lambda p, s: gh_json(f"repos/{repo}/pulls/{pr_num}/commits?per_page={s}&page={p}"), expected_count=pr_payload.get("commits"), expected_head_sha=head_sha)) if exclusion.enabled else []
               target, obs_author, obs_labels = lib.lineage_snapshot(repo, pr_num, pr_payload)
               if set(obs_labels) != labels: raise lib.lineage_core.ContractError("Fetched label snapshots differ")

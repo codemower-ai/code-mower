@@ -880,6 +880,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 issue_number,
                 tokens=tokens,
                 page_cap=args.page_cap,
+                drift_retries=1,
+                drift_retry_delay_seconds=0.5,
             )
         except (IssueCommentPaginationLimitExceeded, CommentHistoryError) as exc:
             # Conservative for merge-authority lanes: if we cannot inspect enough
