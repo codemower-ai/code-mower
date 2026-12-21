@@ -11,6 +11,7 @@ from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, astuple, dataclass
 from pathlib import Path
+from types import MappingProxyType
 from urllib.parse import unquote, urlsplit
 from .. import audit_publication as publication, vendor_families as vendors
 from .auth import GitHubAppAuthError, normalize_repo_slug
@@ -170,7 +171,7 @@ def plan_lane_audit_dispatches(repo, pr_number, head_sha, required_lanes, existi
             requests.append(AuditDispatchRequest(key.dispatch_id(), *identity, lane, stamp, force_retry))
     return tuple(requests)
 
-def _normalize_verdict_findings(raw_findings) -> tuple[dict, ...] | None:
+def _normalize_verdict_findings(raw_findings) -> tuple[Mapping[str, object], ...] | None:
     if raw_findings is None:
         return None
     _require(isinstance(raw_findings, (list, tuple)) and len(raw_findings) <= publication.MAX_FINDINGS, "findings")
@@ -192,7 +193,7 @@ def _normalize_verdict_findings(raw_findings) -> tuple[dict, ...] | None:
                 "fix_hint",
             )
             entry["fix_hint"] = hint
-        normalized.append(entry)
+        normalized.append(MappingProxyType(entry))
     with _guard("findings", publication.Refused, ValueError):
         publication.validate_findings(core_items)
     return tuple(normalized)

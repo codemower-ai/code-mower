@@ -81,7 +81,13 @@ class AuditDispatchTests(unittest.TestCase):
         f_redacted = {"finding_id": "F4", "severity": "P1", "file": "[redacted-path]", "line": 9, "title": "Unsafe host path omitted from annotations"}
         f_line0 = {"finding_id": "F5", "severity": "P1", "file": "src/app.py", "line": 0, "title": "File-level issue without line number"}
         blocked = validate(RAW | dict(verdict="blocked", findings_count=12, findings=[f_p0, f_p2, f_p3, f_redacted, f_line0], findings_truncated=True))
-        self.assertEqual(len({blocked, validate(RAW | dict(verdict="blocked", findings_count=12, findings=[f_p0, f_p2, f_p3, f_redacted, f_line0], findings_truncated=True))}), 1)
+        before_hash = hash(blocked)
+        f_p0_copy = dict(f_p0)
+        blocked_from_mutated = validate(RAW | dict(verdict="blocked", findings_count=12, findings=[f_p0_copy, f_p2, f_p3, f_redacted, f_line0], findings_truncated=True))
+        f_p0_copy["title"] = "mutated caller dict"
+        self.assertEqual((len({blocked, blocked_from_mutated}), hash(blocked_from_mutated), blocked.findings[0]["title"]), (1, before_hash, f_p0["title"]))
+        with self.assertRaises(TypeError):
+            blocked.findings[0]["title"] = "mutated"  # type: ignore[index]
         check = blocked.to_check_run_payload()
         out = check["output"]
         self.assertEqual(check["conclusion"], "failure")

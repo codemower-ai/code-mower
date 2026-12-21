@@ -257,4 +257,30 @@ class WorkerDaemonTests(unittest.TestCase):
                 self.assertEqual((res_old.status, res_old.verdict), ("completed", "blocked"))
                 verdict_posts = [b for p, b in old_cp.requests if p == "/audit-verdicts"]
                 self.assertEqual((len(verdict_posts), "findings" in verdict_posts[0], "findings" in verdict_posts[1], verdict_posts[1]["findings_count"]), (2, True, False, 1))
+
+    def test_default_branch_structured_findings_opt_in_ignores_non_default_pr_base(self) -> None:
+        from code_mower import config as cm_config
+        from code_mower.provider_runners import pr_worktree
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote, _ = _create_remote_bare_repo(root, pr_number=50)
+            clone = root / "clone"
+            _git(root, "clone", "-b", "main", remote.as_uri(), str(clone))
+            # Default branch `main` has include_structured_findings: false; non-default PR base `feature-base` sets it true.
+            (clone / "code-mower.yml").write_text("version: 1\npublication:\n  include_structured_findings: false\n", encoding="utf-8")
+            _git(clone, "add", "code-mower.yml"); _git(clone, "commit", "-m", "main opt-out"); _git(clone, "push", "origin", "HEAD:refs/heads/main")  # noqa: E702
+            _git(clone, "checkout", "-b", "feature-base")
+            (clone / "code-mower.yml").write_text("version: 1\npublication:\n  include_structured_findings: true\n", encoding="utf-8")
+            _git(clone, "add", "code-mower.yml"); _git(clone, "commit", "-m", "feature opt-in"); _git(clone, "push", "origin", "HEAD:refs/heads/feature-base")  # noqa: E702
+            pr_meta_opt_out = {"base": {"ref": "feature-base", "repo": {"default_branch": "main"}}}
+            self.assertFalse(worker._read_default_branch_include_structured_findings(pr_meta_opt_out, clone, pr_worktree=pr_worktree, cm_config=cm_config))
+            # Missing, unsafe, or non-existent default branch fails closed to False.
+            for bad_meta in ({}, {"base": {"repo": {"default_branch": "../bad"}}}, {"base": {"repo": {"default_branch": "nonexistent"}}}):
+                self.assertFalse(worker._read_default_branch_include_structured_findings(bad_meta, clone, pr_worktree=pr_worktree, cm_config=cm_config))
+            # Opt-in on default branch `main` returns True even when PR base is a non-default branch.
+            _git(clone, "checkout", "main")
+            (clone / "code-mower.yml").write_text("version: 1\npublication:\n  include_structured_findings: true\n", encoding="utf-8")
+            _git(clone, "add", "code-mower.yml"); _git(clone, "commit", "-m", "main opt-in"); _git(clone, "push", "origin", "HEAD:refs/heads/main")  # noqa: E702
+            _git(clone, "checkout", "feature-base")
+            self.assertTrue(worker._read_default_branch_include_structured_findings(pr_meta_opt_out, clone, pr_worktree=pr_worktree, cm_config=cm_config))
 if __name__ == "__main__": unittest.main()  # noqa: E701

@@ -408,6 +408,24 @@ def _authenticated_pr_worktree_git(pr_worktree: Any, repo_path: Path, *, token: 
     pr_worktree.run_git = _wrapped
     try: yield  # noqa: E701
     finally: pr_worktree.run_git = orig  # noqa: E701
+_DEFAULT_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}\Z")
+def _read_default_branch_include_structured_findings(pr_meta: Mapping[str, Any], repo_path: Path, *, pr_worktree: Any, cm_config: Any) -> bool:
+    pr_base = pr_meta.get("base") if isinstance(pr_meta, Mapping) else None
+    base_repo = pr_base.get("repo") if isinstance(pr_base, Mapping) else None
+    raw_branch = base_repo.get("default_branch") if isinstance(base_repo, Mapping) else None
+    if not isinstance(raw_branch, str) or raw_branch != raw_branch.strip() or not raw_branch or _SHA40_RE.fullmatch(raw_branch.lower()) or not _DEFAULT_BRANCH_RE.fullmatch(raw_branch) or ".." in raw_branch or "//" in raw_branch or raw_branch.startswith(("-", "/")) or raw_branch.endswith(("/", ".lock")) or raw_branch.lower().startswith(("refs/pull/", "pull/")):
+        return False
+    run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
+    try:
+        if pr_worktree.run_git(repo_path, ["fetch", "--no-tags", "origin", f"refs/heads/{raw_branch}"], check=False).returncode != 0:
+            return False
+        default_sha = pr_worktree.run_git_text(repo_path, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]).strip().lower()
+        if not _SHA40_RE.fullmatch(default_sha):
+            return False
+        default_cfg, _ = cm_config.read_trusted_repo_config(repo_path, default_sha, run_git)
+    except Exception:
+        return False
+    return isinstance(default_cfg, Mapping) and isinstance(pub_cfg := default_cfg.get("publication"), Mapping) and pub_cfg.get("include_structured_findings") is True
 def _exec_lane_job(lane: str, *, repo: str, pr_number: int, head_sha: str, repo_path: Path, verdict_out: Path) -> int:
     from . import config as cm_config, policy_profiles as cm_policy_profiles
     from .provider_runners import github_pr, pr_worktree
@@ -429,7 +447,7 @@ def _exec_lane_job(lane: str, *, repo: str, pr_number: int, head_sha: str, repo_
         run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
         t_blockers, t_profile = cm_config.load_trusted_audit_policy(repo_path, verified_base, run_git)
         raw_cfg, _ = cm_config.read_trusted_repo_config(repo_path, verified_base, run_git)
-        include_findings = isinstance(raw_cfg, Mapping) and isinstance(pub_cfg := raw_cfg.get("publication"), Mapping) and pub_cfg.get("include_structured_findings") is True
+        include_findings = _read_default_branch_include_structured_findings(pr_meta, repo_path, pr_worktree=pr_worktree, cm_config=cm_config)
         wt_roots = collect_path_roots(repo_path)
         raw_rules = (raw_cfg.get("audit") or {}).get("path_profile_rules") if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("audit"), Mapping) else None
         path_rules = cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else {}
