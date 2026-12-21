@@ -243,6 +243,19 @@ class WorkerApiIntegrationTests(unittest.TestCase):
         with mock.patch("code_mower.github_app.auth.json.loads", side_effect=_advance_on_parse), self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"):
             late_prov.mint_worker_clone_token(REPO)
         self.assertTrue(parsed_flag[0])
+        # Chunked trickle reads in default_http_transport must fail closed once total deadline expires.
+        from code_mower.github_app.auth import _read_bounded_deadline
+        trickle_t, seen_so_timeouts = [100.0], []
+        class _TrickleStream:
+            def __init__(self) -> None:
+                self._chunks = [b"abc", b"def"]
+                self.fp = type("_FP", (), {"raw": type("_Raw", (), {"_sock": type("_S", (), {"settimeout": staticmethod(seen_so_timeouts.append)})()})()})()
+            def read(self, _n: int) -> bytes:
+                trickle_t[0] += 0.6
+                return self._chunks.pop(0) if self._chunks else b""
+        with self.assertRaisesRegex(GitHubAppAuthError, "timeout budget"):
+            _read_bounded_deadline(_TrickleStream(), max_bytes=1024, deadline=101.0, monotonic=lambda: trickle_t[0])
+        self.assertEqual([round(x, 2) for x in seen_so_timeouts], [1.0, 0.4])
         # Lock contention exceeding timeout_seconds must fail fast within the deadline rather than blocking.
         lock_prov = InstallationTokenProvider(cfg, transport=_auth_transport, signer=lambda _d: b"sig")
         acquired, release = threading.Event(), threading.Event()

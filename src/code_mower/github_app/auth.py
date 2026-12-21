@@ -24,7 +24,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -494,6 +494,20 @@ def _open_no_redirect(request: urllib.request.Request, *, timeout: float) -> Any
     return opener.open(request, timeout=timeout)
 
 
+def _read_bounded_deadline(stream: Any, *, max_bytes: int, deadline: float, monotonic: Callable[[], float] = time.monotonic) -> bytes:
+    buf, fp = bytearray(), getattr(stream, "fp", None)
+    raw_sock = getattr(getattr(fp, "raw", None) or getattr(getattr(fp, "fp", None), "raw", None), "_sock", None)
+    while len(buf) < max_bytes:
+        if (rem := deadline - monotonic()) <= 0: raise GitHubAppAuthError("GitHub auth transport exceeded timeout budget")  # noqa: E701
+        if raw_sock is not None:
+            with suppress(Exception): raw_sock.settimeout(rem)  # noqa: E701
+        chunk = stream.read(min(8192, max_bytes - len(buf)))
+        if deadline - monotonic() <= 0: raise GitHubAppAuthError("GitHub auth transport exceeded timeout budget")  # noqa: E701
+        if not chunk: break  # noqa: E701
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 def default_http_transport(
     method: str,
     url: str,
@@ -509,16 +523,18 @@ def default_http_transport(
         headers=dict(headers),
         method=method,
     )
+    eff_timeout = max(0.01, float(timeout))
+    deadline = time.monotonic() + eff_timeout
     try:
-        with _open_no_redirect(request, timeout=timeout) as response:
-            raw = response.read(MAX_AUTH_RESPONSE_BYTES + 1)
+        with _open_no_redirect(request, timeout=eff_timeout) as response:
+            raw = _read_bounded_deadline(response, max_bytes=MAX_AUTH_RESPONSE_BYTES + 1, deadline=deadline)
             if len(raw) > MAX_AUTH_RESPONSE_BYTES:
                 raise GitHubAppAuthError("GitHub auth response exceeded byte limit")
             resp_headers = {k.lower(): v for k, v in response.headers.items()}
             return RawHttpResponse(status=int(response.status), headers=resp_headers, body=raw)
     except urllib.error.HTTPError as exc:
         try:
-            raw = exc.read(MAX_AUTH_RESPONSE_BYTES)
+            raw = _read_bounded_deadline(exc, max_bytes=MAX_AUTH_RESPONSE_BYTES, deadline=deadline)
             resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
             return RawHttpResponse(status=int(exc.code), headers=resp_headers, body=raw)
         except (TimeoutError, OSError, http.client.HTTPException) as read_exc:
