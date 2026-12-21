@@ -161,3 +161,73 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             self.assertFalse(worker_api._has_matching_check_run(rec.client, REPO, posted | {"output": {**posted["output"], "text": "different"}}, "code-mower-gate"))
             row = store._conn_or_raise().execute("SELECT status, verdict, findings_count FROM audit_jobs WHERE dispatch_id=?", (job["dispatch_id"],)).fetchone()
             self.assertEqual(tuple(row), ("completed", "blocked", 1))
+
+    def test_mint_worker_clone_token_contract_and_claim_wiring(self) -> None:
+        from code_mower.github_app.auth import DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS, GitHubAppAuthError, GitHubAppRateLimitError
+        now = [1000.0]
+        cfg = GitHubAppConfig(app_id="123", private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO, "other/lib")), profile=get_profile("active_pr_ops"), app_slug="code-mower-gate", allow_checks_write=True, repo_installations={REPO: 456, "other/lib": 789})
+        calls: list[tuple[str, str, dict[str, Any], float]] = []
+        mode = ["ok"]
+        def _auth_transport(method: str, url: str, _h: Any, body: bytes | None, timeout: float) -> RawHttpResponse:
+            req = json.loads((body or b"{}").decode("utf-8"))
+            calls.append((method, url, req, timeout))
+            if mode[0] == "422": return RawHttpResponse(422, {}, b'{"message":"contents not granted"}')  # noqa: E701
+            if mode[0] == "429": return RawHttpResponse(429, {"Retry-After": "30"}, b'{"message":"rate limit"}')  # noqa: E701
+            if mode[0] == "write": return RawHttpResponse(201, {}, json.dumps({"token": "ghs_bad_write", "expires_at": "2099-01-01T00:00:00Z", "repository_selection": "selected", "repositories": [{"full_name": REPO}], "permissions": {"contents": "write", "pull_requests": "read"}}).encode())  # noqa: E701
+            if mode[0] == "extra": return RawHttpResponse(201, {}, json.dumps({"token": "ghs_bad_extra", "expires_at": "2099-01-01T00:00:00Z", "repository_selection": "selected", "repositories": [{"full_name": REPO}], "permissions": {"contents": "read", "pull_requests": "read", "issues": "read"}}).encode())  # noqa: E701
+            if mode[0] == "all_repos": return RawHttpResponse(201, {}, json.dumps({"token": "ghs_bad_scope", "expires_at": "2099-01-01T00:00:00Z", "repository_selection": "all", "repositories": [{"full_name": REPO}], "permissions": {"contents": "read", "pull_requests": "read"}}).encode())  # noqa: E701
+            if mode[0] == "missing_repos": return RawHttpResponse(201, {}, json.dumps({"token": "ghs_no_repos", "expires_at": "2099-01-01T00:00:00Z", "repository_selection": "selected", "permissions": {"contents": "read", "pull_requests": "read"}}).encode())  # noqa: E701
+            if mode[0] == "invalidate_midflight":
+                provider.invalidate_repo_installation(REPO)
+            if mode[0] == "ctrl": return RawHttpResponse(201, {}, json.dumps({"token": "ghs_ctrl_tok", "expires_at": "2099-01-01T00:00:00Z", "permissions": {"metadata": "read", "pull_requests": "write", "issues": "write", "statuses": "write", "checks": "write"}}).encode())  # noqa: E701
+            return RawHttpResponse(201, {}, json.dumps({"token": f"ghs_clone_{len(calls)}", "expires_at": "2099-01-01T00:00:00Z", "repository_selection": "selected", "repositories": [{"full_name": REPO if "/456/" in url else "other/lib"}], "permissions": {"contents": "read", "pull_requests": "read", "metadata": "read"}}).encode())
+        provider = InstallationTokenProvider(cfg, transport=_auth_transport, signer=lambda _d: b"sig", clock=lambda: now[0])
+        t1, t2, t_other = provider.mint_worker_clone_token(REPO), provider.mint_worker_clone_token(REPO), provider.mint_worker_clone_token("other/lib")
+        self.assertEqual((t1.token, t2.token, t_other.token, t1.installation_id, t_other.installation_id, provider.token_refresh_count, provider.health_snapshot()["installations"]["456"]["has_cached_token"]), ("ghs_clone_1", "ghs_clone_2", "ghs_clone_3", 456, 789, 0, False))
+        self.assertEqual((calls[0][2], calls[0][3]), ({"permissions": {"contents": "read", "pull_requests": "read"}, "repositories": ["widget"]}, DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS))
+        self.assertEqual((calls[2][1].endswith("/app/installations/789/access_tokens"), calls[2][2]["repositories"]), (True, ["lib"]))
+        for bad_mode in ("422", "write", "extra", "all_repos", "missing_repos"):
+            mode[0] = bad_mode
+            with self.assertRaises(GitHubAppAuthError): provider.mint_worker_clone_token(REPO)  # noqa: E701
+            self.assertEqual((provider.is_halted, provider.is_halted_for(repo=REPO)), (False, False))
+        # Mid-flight repo installation invalidation must block token delivery.
+        mode[0] = "invalidate_midflight"
+        with self.assertRaises(GitHubAppAuthError): provider.mint_worker_clone_token(REPO)  # noqa: E701
+        provider.register_repo_installation(REPO, 456)
+        # Rate limit cooldown is enforced on subsequent worker mints without halting control-plane get_token.
+        mode[0] = "429"
+        with self.assertRaises(GitHubAppRateLimitError): provider.mint_worker_clone_token(REPO)  # noqa: E701
+        calls_before_cooldown = len(calls)
+        with self.assertRaises(GitHubAppRateLimitError): provider.mint_worker_clone_token(REPO)  # noqa: E701
+        self.assertEqual(len(calls), calls_before_cooldown)
+        mode[0] = "ctrl"
+        self.assertEqual(provider.get_token(repo=REPO).token, "ghs_ctrl_tok")
+        now[0] += 35.0
+        # Non-halting discovery failure for unmapped multi-install repo must not halt control-plane operations.
+        disc_cfg = GitHubAppConfig(app_id="123", private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile("active_pr_ops"))
+        disc_prov = InstallationTokenProvider(disc_cfg, transport=lambda *_a: RawHttpResponse(404, {}, b"{}"), signer=lambda _d: b"sig")
+        with self.assertRaises(GitHubAppAuthError): disc_prov.mint_worker_clone_token(REPO)  # noqa: E701
+        self.assertEqual((disc_prov.is_halted, disc_prov.is_halted_for(repo=REPO)), (False, False))
+        mode[0] = "ok"
+        rec = Reconciler(GitHubAppClient(provider, transport=lambda *_a: RawHttpResponse(200, {}, b"{}"), allow_checks_write=True), webhook_secret="webhook-secret", trusted_audit_app_slugs=("code-mower-gate",))
+        with GateStateStore(":memory:") as store:
+            port = self._start_server(rec, store)
+            store.enqueue_job(AuditDispatchKey(REPO, 41, SHA_A, "codex"))
+            st, body = self._req(port, "POST", "/worker/claim", {"worker_id": "w-clone", "version": "2.3.0", "lanes": ["codex"]})
+            claimed = body["job"]
+            self.assertEqual((st, claimed["clone_token"].startswith("ghs_clone_"), claimed["clone_token_expires_at"], "clone_token_error" in claimed), (200, True, "2099-01-01T00:00:00+00:00", False))
+            # Verify minted clone token is never persisted anywhere in SQLite.
+            db_dump = "\n".join(store._conn_or_raise().iterdump())
+            self.assertNotIn(claimed["clone_token"], db_dump)
+            # Graceful degradation on 422: job still leased without clone_token and without halting slot.
+            mode[0] = "422"
+            store.enqueue_job(AuditDispatchKey(REPO, 42, SHA_A, "codex"))
+            st2, body2 = self._req(port, "POST", "/worker/claim", {"worker_id": "w-clone", "version": "2.3.0", "lanes": ["codex"]})
+            self.assertEqual((st2, "clone_token" in body2["job"], body2["job"]["clone_token_error"], provider.is_halted), (200, False, "clone_token_scope_rejected", False))
+            # Explicit mint_clone_token override in dispatch_worker_post works and redacts raw exception details.
+            store.enqueue_job(AuditDispatchKey(REPO, 43, SHA_A, "codex"))
+            raw_claim = json.dumps({"worker_id": "w-clone", "version": "2.3.0", "lanes": ["codex"]}).encode("utf-8")
+            sig = [compute_webhook_signature(raw_claim, TOKEN_FIXTURE)]
+            st3, body3 = worker_api.dispatch_worker_post("/worker/claim", sig, raw_claim, state_store=store, worker_token=TOKEN_FIXTURE, reconciler=rec, mint_clone_token=lambda _r: (_ for _ in ()).throw(RuntimeError("secret-leak-token-xyz")))
+            self.assertEqual((st3, "clone_token" in body3["job"], body3["job"]["clone_token_error"]), (200, False, "clone_token_unavailable"))
+            self.assertNotIn("secret-leak-token-xyz", json.dumps(body3))

@@ -8,7 +8,7 @@ from typing import Any
 from ..context_store import strict_json
 from . import audit_dispatch, policy_parity
 from .audit_dispatch import AuditDispatchError, AuditDispatchKey, AuditVerdictPayload, IdempotentAuditDispatchLedger
-from .auth import RepositoryNotAllowedError
+from .auth import GitHubAppAuthError, GitHubAppRateLimitError, MutationsHaltedError, RepositoryNotAllowedError
 from .dispatcher import DispatchReceipt, IdempotentAuditDispatcher, ReconciliationTask, TaskDispatchError
 from .reconciler import Reconciler
 from .state_store import GateStateStore, GateStateStoreError, GateStateStoreValidationError
@@ -82,7 +82,29 @@ def handle_worker_status(auth_headers: Sequence[str], *, state_store: GateStateS
     if not verify_bearer_token(auth_headers, worker_token): return 401, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"}  # noqa: E701
     try: return 200, {"schema": WORKER_STATUS_SCHEMA, "workers": state_store.list_workers(), "queue": state_store.queue_summary(), "policy_count": len(state_store.list_repo_policies())}, None  # noqa: E701
     except _STORE_ERRORS: return *_STORE_503, None  # noqa: E701
-def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes, *, state_store: GateStateStore, worker_token: str, reconciler: Reconciler, policy_sync_token: str = "") -> tuple[int, dict[str, Any]]:
+def _resolve_clone_token_minter(reconciler: Reconciler, mint_clone_token: Callable[[str], Mapping[str, Any] | Any] | None) -> Callable[[str], Mapping[str, Any] | Any] | None:
+    if mint_clone_token is not None: return mint_clone_token  # noqa: E701
+    minter = getattr(getattr(getattr(reconciler, "client", None), "token_provider", None), "mint_worker_clone_token", None)
+    return minter if callable(minter) else None
+def _extract_clone_token_fields(result: Any) -> tuple[str, str]:
+    tok = (result.get("token") if "token" in result else result.get("clone_token")) if isinstance(result, Mapping) else getattr(result, "token", None)
+    exp = (result.get("expires_at") if "expires_at" in result else result.get("clone_token_expires_at")) if isinstance(result, Mapping) else getattr(result, "expires_at", None)
+    tok_str = tok.strip() if isinstance(tok, str) else ""
+    if not tok_str or any(ord(c) <= 32 or ord(c) >= 127 for c in tok_str): raise ValueError("invalid clone token")  # noqa: E701
+    exp_str = exp.isoformat() if hasattr(exp, "isoformat") else (exp.strip() if isinstance(exp, str) else "")
+    if not exp_str: raise ValueError("missing clone token expiry")  # noqa: E701
+    return tok_str, exp_str
+def _sanitize_clone_token_error(exc: Exception) -> str:
+    if isinstance(exc, RepositoryNotAllowedError): return "repo_not_allowed"  # noqa: E701
+    if isinstance(exc, MutationsHaltedError): return "installation_halted"  # noqa: E701
+    if isinstance(exc, GitHubAppRateLimitError): return "rate_limited"  # noqa: E701
+    if isinstance(exc, GitHubAppAuthError):
+        msg = str(exc).lower()
+        if "permission" in msg: return "clone_token_permission_denied"  # noqa: E701
+        if "http 422" in msg or "repository scope" in msg: return "clone_token_scope_rejected"  # noqa: E701
+        return "clone_token_auth_unavailable"
+    return "clone_token_unavailable"
+def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes, *, state_store: GateStateStore, worker_token: str, reconciler: Reconciler, policy_sync_token: str = "", mint_clone_token: Callable[[str], Mapping[str, Any] | Any] | None = None) -> tuple[int, dict[str, Any]]:
     if not verify_hmac_headers(sig_headers, raw_body, policy_sync_token if path == "/policy-sync" else worker_token): return 403, {"error": "invalid_signature"}  # noqa: E701
     try:
         if path == "/worker/claim":
@@ -90,7 +112,17 @@ def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes,
             raw_wait = pl.get("wait_seconds", 0.0)
             if not {"worker_id", "version", "lanes"}.issubset(pl) or isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)) or not math.isfinite(float(raw_wait)): raise ValueError("invalid claim")  # noqa: E701
             state_store.record_worker_heartbeat(pl["worker_id"], version=pl["version"], lanes=pl["lanes"], host=pl.get("host", ""), active_jobs=pl.get("active_jobs", 0))
-            return 200, {"ok": True, "job": state_store.wait_for_job(pl["worker_id"], pl["lanes"], timeout_seconds=min(MAX_CLAIM_WAIT_SECONDS, max(0.0, float(raw_wait))), allowed_repos=reconciler.client.allowlist.repositories)}
+            claimed = state_store.wait_for_job(pl["worker_id"], pl["lanes"], timeout_seconds=min(MAX_CLAIM_WAIT_SECONDS, max(0.0, float(raw_wait))), allowed_repos=reconciler.client.allowlist.repositories)
+            if isinstance(claimed, Mapping):
+                job_resp = dict(claimed)
+                minter = _resolve_clone_token_minter(reconciler, mint_clone_token)
+                if minter is not None and isinstance(job_resp.get("repo"), str):
+                    try:
+                        job_resp["clone_token"], job_resp["clone_token_expires_at"] = _extract_clone_token_fields(minter(job_resp["repo"]))
+                    except Exception as exc:
+                        job_resp["clone_token_error"] = _sanitize_clone_token_error(exc)
+                claimed = job_resp
+            return 200, {"ok": True, "job": claimed}
         if path == "/worker/heartbeat":
             pl = _parse_json(raw_body, _HEARTBEAT_KEYS)
             ver, lanes, host, active = pl.get("version"), pl.get("lanes"), pl.get("host"), pl.get("active_jobs")
