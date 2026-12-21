@@ -164,8 +164,14 @@ class WorkerApiIntegrationTests(unittest.TestCase):
 
     def test_mint_worker_clone_token_contract_and_claim_wiring(self) -> None:
         from code_mower.github_app.auth import DEFAULT_CLONE_TOKEN_TIMEOUT_SECONDS, GitHubAppAuthError, GitHubAppRateLimitError
+        # Explicit opt-in required: forbidden on shadow/active profiles and disabled by default on active_pr_ops.
+        for bad_prof in ("shadow", "active"):
+            with self.assertRaises(GitHubAppAuthError):
+                GitHubAppConfig(app_id="123", installation_id=456, private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile(bad_prof), allow_worker_clone_tokens=True)
+        disabled_prov = InstallationTokenProvider(GitHubAppConfig(app_id="123", installation_id=456, private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile("active_pr_ops")), transport=lambda *_a: (_ for _ in ()).throw(AssertionError("must not call transport")), signer=lambda _d: b"sig")
+        with self.assertRaisesRegex(GitHubAppAuthError, "not enabled"): disabled_prov.mint_worker_clone_token(REPO)  # noqa: E701
         now = [1000.0]
-        cfg = GitHubAppConfig(app_id="123", private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO, "other/lib")), profile=get_profile("active_pr_ops"), app_slug="code-mower-gate", allow_checks_write=True, repo_installations={REPO: 456, "other/lib": 789})
+        cfg = GitHubAppConfig(app_id="123", private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO, "other/lib")), profile=get_profile("active_pr_ops"), app_slug="code-mower-gate", allow_checks_write=True, allow_worker_clone_tokens=True, repo_installations={REPO: 456, "other/lib": 789})
         calls: list[tuple[str, str, dict[str, Any], float]] = []
         mode = ["ok"]
         def _auth_transport(method: str, url: str, _h: Any, body: bytes | None, timeout: float) -> RawHttpResponse:
@@ -203,14 +209,31 @@ class WorkerApiIntegrationTests(unittest.TestCase):
         mode[0] = "ctrl"
         self.assertEqual(provider.get_token(repo=REPO).token, "ghs_ctrl_tok")
         now[0] += 35.0
-        # Non-halting discovery failure for unmapped multi-install repo must not halt control-plane operations.
-        disc_cfg = GitHubAppConfig(app_id="123", private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile("active_pr_ops"))
+        # Non-halting discovery failure and shared discovery+exchange deadline budget.
+        disc_cfg = GitHubAppConfig(app_id="123", private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile("active_pr_ops"), allow_worker_clone_tokens=True)
         disc_prov = InstallationTokenProvider(disc_cfg, transport=lambda *_a: RawHttpResponse(404, {}, b"{}"), signer=lambda _d: b"sig")
         with self.assertRaises(GitHubAppAuthError): disc_prov.mint_worker_clone_token(REPO)  # noqa: E701
         self.assertEqual((disc_prov.is_halted, disc_prov.is_halted_for(repo=REPO)), (False, False))
+        disc_timeouts: list[float] = []
+        disc_clock = [2000.0]
+        def _slow_disc_transport(method: str, _url: str, _h: Any, _b: bytes | None, timeout: float) -> RawHttpResponse:
+            disc_timeouts.append(timeout)
+            disc_clock[0] += 3.0
+            if method == "GET": return RawHttpResponse(200, {}, b'{"id": 456}')  # noqa: E701
+            return RawHttpResponse(201, {}, json.dumps({"token": "ghs_budget_ok", "expires_at": "2099-01-01T00:00:00Z", "repository_selection": "selected", "repositories": [{"full_name": REPO}], "permissions": {"contents": "read", "pull_requests": "read"}}).encode())
+        budget_prov = InstallationTokenProvider(disc_cfg, transport=_slow_disc_transport, signer=lambda _d: b"sig", clock=lambda: disc_clock[0])
+        self.assertEqual(budget_prov.mint_worker_clone_token(REPO).token, "ghs_budget_ok")
+        self.assertEqual(disc_timeouts, [5.0, 2.0])
         mode[0] = "ok"
         rec = Reconciler(GitHubAppClient(provider, transport=lambda *_a: RawHttpResponse(200, {}, b"{}"), allow_checks_write=True), webhook_secret="webhook-secret", trusted_audit_app_slugs=("code-mower-gate",))
+        disabled_rec = Reconciler(GitHubAppClient(disabled_prov, transport=lambda *_a: RawHttpResponse(200, {}, b"{}"), allow_checks_write=True), webhook_secret="webhook-secret", trusted_audit_app_slugs=("code-mower-gate",))
         with GateStateStore(":memory:") as store:
+            # Disabled by default: /worker/claim leases job cleanly without minting or setting clone_token_error.
+            store.enqueue_job(AuditDispatchKey(REPO, 40, SHA_A, "codex"))
+            raw_claim = json.dumps({"worker_id": "w-clone", "version": "2.3.0", "lanes": ["codex"]}).encode("utf-8")
+            sig = [compute_webhook_signature(raw_claim, TOKEN_FIXTURE)]
+            st0, body0 = worker_api.dispatch_worker_post("/worker/claim", sig, raw_claim, state_store=store, worker_token=TOKEN_FIXTURE, reconciler=disabled_rec)
+            self.assertEqual((st0, "clone_token" in body0["job"], "clone_token_error" in body0["job"]), (200, False, False))
             port = self._start_server(rec, store)
             store.enqueue_job(AuditDispatchKey(REPO, 41, SHA_A, "codex"))
             st, body = self._req(port, "POST", "/worker/claim", {"worker_id": "w-clone", "version": "2.3.0", "lanes": ["codex"]})
@@ -226,8 +249,6 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             self.assertEqual((st2, "clone_token" in body2["job"], body2["job"]["clone_token_error"], provider.is_halted), (200, False, "clone_token_scope_rejected", False))
             # Explicit mint_clone_token override in dispatch_worker_post works and redacts raw exception details.
             store.enqueue_job(AuditDispatchKey(REPO, 43, SHA_A, "codex"))
-            raw_claim = json.dumps({"worker_id": "w-clone", "version": "2.3.0", "lanes": ["codex"]}).encode("utf-8")
-            sig = [compute_webhook_signature(raw_claim, TOKEN_FIXTURE)]
             st3, body3 = worker_api.dispatch_worker_post("/worker/claim", sig, raw_claim, state_store=store, worker_token=TOKEN_FIXTURE, reconciler=rec, mint_clone_token=lambda _r: (_ for _ in ()).throw(RuntimeError("secret-leak-token-xyz")))
             self.assertEqual((st3, "clone_token" in body3["job"], body3["job"]["clone_token_error"]), (200, False, "clone_token_unavailable"))
             self.assertNotIn("secret-leak-token-xyz", json.dumps(body3))

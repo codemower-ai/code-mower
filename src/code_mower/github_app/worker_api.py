@@ -84,7 +84,9 @@ def handle_worker_status(auth_headers: Sequence[str], *, state_store: GateStateS
     except _STORE_ERRORS: return *_STORE_503, None  # noqa: E701
 def _resolve_clone_token_minter(reconciler: Reconciler, mint_clone_token: Callable[[str], Mapping[str, Any] | Any] | None) -> Callable[[str], Mapping[str, Any] | Any] | None:
     if mint_clone_token is not None: return mint_clone_token  # noqa: E701
-    minter = getattr(getattr(getattr(reconciler, "client", None), "token_provider", None), "mint_worker_clone_token", None)
+    provider = getattr(getattr(reconciler, "client", None), "token_provider", None)
+    if getattr(getattr(provider, "config", None), "allow_worker_clone_tokens", False) is not True: return None  # noqa: E701
+    minter = getattr(provider, "mint_worker_clone_token", None)
     return minter if callable(minter) else None
 def _extract_clone_token_fields(result: Any) -> tuple[str, str]:
     tok = (result.get("token") if "token" in result else result.get("clone_token")) if isinstance(result, Mapping) else getattr(result, "token", None)
