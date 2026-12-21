@@ -234,6 +234,13 @@ assert all(importlib.util.find_spec(n) is None for n in ('slack_sdk', 'slack_bol
     assert "slack" not in preview.lower()
     assert list((work / "home").iterdir()) == []
     checks.append("fresh_default_slack_free_no_network_or_service")
+    catalog = json.loads(cli(py, "calibration", "bench", "--list", "--json"))
+    assert catalog["schema"] == "code_mower.calibrationSuite.v1"
+    assert catalog["read_only"] is True and catalog["egress"] == "none"
+    assert catalog["cases_total"] == 51 and len(catalog["cases"]) == 51
+    assert all(case.get("has_seeded_diff") is True for case in catalog["cases"])
+    assert list((work / "home").iterdir()) == []
+    checks.append("offline_calibration_bench_suite_catalog")
     output = work / "slack-app.json"
     cli(py, "slack", "setup", "--manifest", output, "--yes")
     assert output.stat().st_mode & 0o777 == 0o600

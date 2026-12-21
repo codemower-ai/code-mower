@@ -1,0 +1,176 @@
+name: Calibration bench
+
+on:
+  schedule:
+    - cron: "0 13 * * 1"
+  workflow_dispatch:
+    inputs:
+      lanes:
+        description: "Comma-separated reviewer lanes for live calibration (e.g. claude,codex)"
+        required: false
+        default: "claude,codex"
+        type: string
+      live:
+        description: "Run live calibration benchmark on the self-hosted macOS lane runner"
+        required: false
+        default: false
+        type: boolean
+      codex_model:
+        description: "Optional Codex model override for live calibration (e.g. gpt-5.4)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  offline_catalog:
+    name: Offline calibration suite catalog
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      is_exact_default_branch: ${{ steps.branch_guard.outputs.is_exact_default_branch }}
+    steps:
+      - name: Verify exact default branch ref
+        id: branch_guard
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "${GITHUB_REF}" = "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "is_exact_default_branch=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_exact_default_branch=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: python -m pip install --no-cache-dir -e .
+
+      - name: Export and validate seeded suite catalog
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/calibration-bench"
+          mkdir -p "$out_dir"
+          code-mower calibration bench --list --json > "$out_dir/suite-catalog.json"
+          code-mower calibration bench --list --markdown > "$out_dir/suite-catalog.md"
+          python - "$out_dir/suite-catalog.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from code_mower import calibration_suite as cs
+
+          catalog = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert catalog["schema"] == cs.SUITE_CATALOG_SCHEMA, catalog["schema"]
+          assert catalog["read_only"] is True and catalog["egress"] == "none"
+          assert catalog["cases_total"] == 51 and len(catalog["cases"]) == 51
+          assert all(c.get("has_seeded_diff") is True for c in catalog["cases"])
+          PY
+          cat "$out_dir/suite-catalog.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload sanitized suite catalog
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: calibration-bench-catalog-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/calibration-bench/suite-catalog.json
+            ${{ runner.temp }}/calibration-bench/suite-catalog.md
+          if-no-files-found: error
+
+  live_bench:
+    name: Live calibration bench (macOS)
+    needs: [offline_catalog]
+    if: >-
+      needs.offline_catalog.outputs.is_exact_default_branch == 'true' &&
+      ((github.event_name == 'schedule' && vars.CALIBRATION_BENCH_ENABLED == 'true') ||
+       (github.event_name == 'workflow_dispatch' && inputs.live == true))
+    runs-on: ["self-hosted", "macOS", "code-mower-lane"]
+    timeout-minutes: 180
+    concurrency:
+      group: calibration-bench-live
+      cancel-in-progress: false
+    env:
+      BENCH_LANES: ${{ inputs.lanes || 'claude,codex' }}
+      BENCH_CODEX_MODEL: ${{ inputs.codex_model || vars.CALIBRATION_BENCH_CODEX_MODEL || '' }}
+    steps:
+      - name: Verify exact default branch ref
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "::error::live_bench requires exact default branch ref refs/heads/${DEFAULT_BRANCH}, got ${GITHUB_REF}" >&2
+            exit 1
+          fi
+
+      - name: Check out default branch commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Run live calibration benchmark
+        run: |
+          set -euo pipefail
+          for name in USER LOGNAME SHELL LANG; do
+            [ -n "${!name:-}" ] || { echo "runner env is missing ${name}" >&2; exit 1; }
+          done
+          unset GH_TOKEN GITHUB_TOKEN || true
+          if [[ ! "${BENCH_LANES}" =~ ^[a-z0-9_-]+(,[a-z0-9_-]+)*$ ]]; then
+            echo "::error::lanes input must be a comma-separated list of lane names" >&2
+            exit 1
+          fi
+          if [ -n "${BENCH_CODEX_MODEL}" ] && [[ ! "${BENCH_CODEX_MODEL}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$ ]]; then
+            echo "::error::codex_model input contains unsupported characters" >&2
+            exit 1
+          fi
+          if [[ ",${BENCH_LANES}," == *",codex,"* ]] && [ -z "${BENCH_CODEX_MODEL}${CODE_MOWER_CODEX_MODEL:-}${CODEX_MODEL:-}${OPENAI_MODEL:-}" ]; then
+            echo "::error::codex lane requires codex_model input, vars.CALIBRATION_BENCH_CODEX_MODEL, or runner CODEX model env" >&2
+            exit 1
+          fi
+          venv_dir="$RUNNER_TEMP/calibration-bench-venv"
+          rm -rf "$venv_dir"
+          ./scripts/dev-python -m venv "$venv_dir"
+          "$venv_dir/bin/python" -m pip install --no-cache-dir .
+          out_dir="$RUNNER_TEMP/calibration-bench"
+          mkdir -p "$out_dir"
+          scorecard_md="$out_dir/scorecard.md"
+          args=(calibration bench --live --lanes "${BENCH_LANES}")
+          if [ -n "${BENCH_CODEX_MODEL}" ]; then
+            args+=(--model "codex=${BENCH_CODEX_MODEL}")
+          fi
+          baseline_file=".code-mower/calibration-baseline.json"
+          if [ -L "$baseline_file" ]; then
+            echo "::error::baseline file must not be a symlink: $baseline_file" >&2
+            exit 1
+          fi
+          if [ -f "$baseline_file" ]; then
+            args+=(--check-version-bump --baseline "$baseline_file")
+          else
+            args+=(--gate)
+          fi
+          set +e
+          "$venv_dir/bin/code-mower" "${args[@]}" --markdown > "$scorecard_md"
+          bench_rc=$?
+          set -e
+          if [ -s "$scorecard_md" ]; then
+            cat "$scorecard_md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$bench_rc"
+
+      - name: Upload sanitized live scorecard
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: calibration-bench-scorecard-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/calibration-bench/scorecard.md
+          if-no-files-found: warn
