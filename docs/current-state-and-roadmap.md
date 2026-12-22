@@ -80,7 +80,7 @@ and feedback retain explicit authorization, expiry, and refresh checks.
 
 | Capability | Current behavior |
 | --- | --- |
-| Policy | `.code-mower/policy.yml` exposes 6 control knobs (`preset`, `blocking`, `lanes`, `gate_publisher`, `protected_paths`, `budgets`) |
+| Policy | `.code-mower/policy.yml` exposes 6 core control knobs (`preset`, `blocking`, `lanes`, `gate_publisher`, `protected_paths`, `budgets`) plus optional `publication`, `auto_approve`, and `auto_merge` |
 | Zero-workflow Hosted Cloud App | Publishes `code-mower/gate` without copied workflows. Optional `active_pr_ops` adds audit dispatch, owner notifications, and fix coordination. |
 | Seeded-defect verification | `code-mower smoke` verifies `red -> fixed -> green` offline by default |
 | Calibration-earned `auto_approve` | Off by default and advisory only. Protected paths always require human approval. |
