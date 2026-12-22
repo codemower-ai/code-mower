@@ -160,6 +160,7 @@ def _run_worker_json(argv: Sequence[str], *, action: str, expected_version: str 
         try: rep_url = _validate_control_plane_url(payload.get("control_plane_url")) if isinstance(payload.get("control_plane_url"), str) else None  # noqa: E701
         except FleetUpgradeError: rep_url = None  # noqa: E701
         if rep_url is None or (expected_url is not None and rep_url != expected_url): return _fail(f"control_plane_url {'mismatch' if expected_url is not None else 'invalid'} (got {payload.get('control_plane_url')!r}" + (f", expected {expected_url!r})" if expected_url is not None else ")"))  # noqa: E701
+        if payload.get("control_plane_url_conflict") is True: return _fail("conflicting LaunchAgent and worker.env control_plane_url")  # noqa: E701
         if payload.get("plist_ok") is not True or payload.get("env_ok") is not True or payload.get("token_present") is not True or not _extract_lanes(payload) or _extract_daemon_py(payload) is None: return _fail(f"unusable worker configuration ({_redact('; '.join(str(x) for x in (payload.get('issues') or ())) or 'missing plist/env/token/lanes/daemon_python')})")  # noqa: E701
         if payload.get("launchctl_checked") is not True: return _fail(f"does not support supervised launchctl restart (launchctl_checked={payload.get('launchctl_checked')!r})")  # noqa: E701
         if verify_running:
@@ -235,7 +236,7 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
         err_msg = None if ok_cli else (_redact(str(upd["error"])) if (isinstance(upd, Mapping) and upd.get("error")) else ("local CLI self-update did not report new_version" if (err is None and (proc is None or proc.returncode == 0) and isinstance(upd, Mapping) and upd.get("ok") is True) else _proc_err(proc, err, "local CLI self-update")))
         _record({"step": "local_cli", "ok": ok_cli, "status": str((upd or {}).get("status") if isinstance(upd, Mapping) else "") or ("ok" if ok_cli else "failed"), "command": upd.get("command") if (isinstance(upd, Mapping) and isinstance(upd.get("command"), list)) else plan_argv, **({"new_version": upd.get("new_version")} if isinstance(upd, Mapping) and upd.get("new_version") else {}), **({"error": err_msg} if err_msg else {})})
     cli_before_cp, verify_url, plan_cp_url = (local_cli and valid_ver is None), (v_u := valid_url or exp_host_url), (v_u or ("<inferred-control-plane-url>" if (not apply and valid_hosts) else None))
-    if failed_step is None and apply and local_cli and not cli_before_cp and not shared_local_cli and (valid_svc is not None or verify_url is not None): _run_local_cli(dry_run_preflight=True)  # noqa: E701
+    if failed_step is None and apply and local_cli and not cli_before_cp and (shared_local_cli or valid_svc is not None or verify_url is not None): _run_local_cli(dry_run_preflight=True)  # noqa: E701
     if failed_step is None and cli_before_cp: _run_local_cli()  # noqa: E701
     if failed_step is None and (valid_svc is not None or plan_cp_url is not None):
         r_flags = ["--service", valid_svc, *(["--environment", valid_env] if valid_env else [])] if valid_svc else []

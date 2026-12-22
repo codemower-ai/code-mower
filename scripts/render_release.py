@@ -30,7 +30,7 @@ _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cli-version", re.compile(rf"(?<![A-Za-z0-9_.-])code-mower\s+v?({_PEP440_VER}){_VER_END}")),
     ("reusable-ref", re.compile(rf"(?i)(?<![A-Za-z0-9-])--reusable-ref(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("release-var", re.compile(rf"(?:(?:RELEASE_(?:VERSION|TAG)|CODE_MOWER_(?:STANDALONE_REF|VERSION|TAG))(?:=|:?-))[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
-    ("blob-tag", re.compile(rf"github\.com/codemower-ai/code-mower/blob/v({_PEP440_VER})/")),
+    ("github-tag-url", re.compile(rf"github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
     ("current-release", re.compile(rf"(?i)\bcurrent\s+release[:\s]+[`*_]*v?({_PEP440_VER})[`*_]*{_VER_END}")),
 )
 _LINE_EXEMPT_RE = re.compile(r"(?i)(?:\bsince|\bsuperseded|\bdeprecated\s+in|\bintroduced\s+in|\bfor\s+example\b|\be\.g\.)[,:]?\s*[`'\"]?\s*\Z")

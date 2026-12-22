@@ -34,6 +34,7 @@ The current published baseline is
 canonical PyPI and GitHub Releases; see [release notes](v230-release-notes.md),
 [qualification contract](v230-qualification.md), and
 [publication runbook](v230-release-runbook.md)), building on
+<!-- code-mower:historical:start -->
 [v2.2.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.2.0)
 (`4820e59f`, [PR #1418](https://github.com/codemower-ai/code-mower/pull/1418),
 closed [Epic #1386](https://github.com/codemower-ai/code-mower/issues/1386)),
@@ -44,6 +45,7 @@ and [v2.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0)
 (`aaafa183`, [PR #1380](https://github.com/codemower-ai/code-mower/pull/1380),
 [PR #1382](https://github.com/codemower-ai/code-mower/pull/1382), closed
 [Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)).
+<!-- code-mower:historical:end -->
 
 Live `v2.3.0` deployment posture:
 
