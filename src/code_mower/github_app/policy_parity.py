@@ -117,7 +117,8 @@ def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     pub, auth = cm_config.gate_publisher_from_config(parsed), cm_decisions.decision_authorities_from_config(parsed)
     owners = cm_decisions._configured_owner_login(surface.get("owner_login")) if isinstance(surface := parsed.get("owner_surface"), Mapping) else ()
     # code-mower.yml forbids P3 in audit.blocker_severities (cm_config.VALID_BLOCKER_SEVERITIES); delta_envelope P3 blockers are enforced in decisions.py and extract_p2_round_findings.
-    base_bsevs = cm_config.effective_blocker_severities_from_config(parsed, include_path_escalations=False)
+    has_path_rules = isinstance(audit, Mapping) and bool(audit.get("path_profile_rules"))
+    base_bsevs = cm_config.VALID_BLOCKER_SEVERITIES if has_path_rules else cm_config.effective_blocker_severities_from_config(parsed, include_path_escalations=False)
     norm_bsevs = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in base_bsevs)
     return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, **limits)
 def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
@@ -566,6 +567,16 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
             blocked_lanes.add(lane)
             if (counts := _p2_counts_from_rows(rows))[:2] == (0, 0) and counts[2] > 0:
                 has_p2_head = True
+    can_read_pub = bool(comments and publication_runs is not None and parse_binding is not None and repo_id is not None and getattr(client, "actions_read_enabled", False))
+    _ok = (lambda body, rid, cid, rsha: isinstance(run := publication_runs.get(rid), Mapping) and run.get("id") == rid and isinstance(rr := run.get("repository"), Mapping) and str(rr.get("full_name") or slug).lower() == slug.lower() and bool(audit_publication.attested(body=body, comment_id=cid, repo=str(rr.get("full_name") or slug), issue_number=pr_number, head_sha=rsha, run=dict(run), repository={"id": repo_id, "full_name": str(rr.get("full_name") or slug), "default_branch": default_branch, **({"private": True} if (repo_private is True or rr.get("private") is True) else ({"private": False} if (repo_private is False or rr.get("private") is False) else {}))}, base_ref=base_branch or None))) if can_read_pub and publication_runs is not None else None  # noqa: E731
+    if can_read_pub and _ok is not None and parse_binding is not None:
+        for c in comments:
+            if str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and _after_base_change(c, latest_base_change_at) and (p := parse_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=target)) is not None:
+                m, rid, cid, _ = p
+                if (ln := norm_product(str(m.get("lane") or ""))) and str(m.get("verdict") or "").upper() == "BLOCKED" and _after_base_change({"created_at": (ts := utc_iso_from_epoch(m.get("created_at"), str(c.get("created_at") or "")))}, latest_base_change_at) and p2_cap._parse_timestamp(ts)[0] == 1 and _ok(body := str(c.get("body") or ""), rid, cid, target):
+                    blocked_lanes.add(ln)
+                    if (f := extract_p2_round_findings(m, body=body))[:2] == (0, 0) and f[2] > 0:
+                        has_p2_head = True
     if not has_p2_head or (req_info := required_p2_lanes(labels, blocked_head_lanes=blocked_lanes, norm_builder=norm_builder, norm_product=norm_product, recognized_builders=recognized_builders)) is None:
         return {}, {}, ()
     cap = max(24, repo_policy.p2_round_limit * 4)
@@ -579,8 +590,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
             if _check_run_header_matches(run, expected_lane=lane, expected_pr_number=pr_number, expected_verdict="pass", norm_lane=norm_product)[0] or (str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure"):
                 order_items.append((rsha, (pts, rid, idx)))
                 hist_runs.append(run if str(run.get("head_sha") or "").strip().lower() == rsha else {**run, "head_sha": rsha})
-    if comments and publication_runs is not None and parse_binding is not None and repo_id is not None and getattr(client, "actions_read_enabled", False):
-        _ok = lambda body, rid, cid, rsha: isinstance(run := publication_runs.get(rid), Mapping) and run.get("id") == rid and isinstance(rr := run.get("repository"), Mapping) and str(rr.get("full_name") or slug).lower() == slug.lower() and bool(audit_publication.attested(body=body, comment_id=cid, repo=str(rr.get("full_name") or slug), issue_number=pr_number, head_sha=rsha, run=dict(run), repository={"id": repo_id, "full_name": str(rr.get("full_name") or slug), "default_branch": default_branch, **({"private": True} if (repo_private is True or rr.get("private") is True) else ({"private": False} if (repo_private is False or rr.get("private") is False) else {}))}, base_ref=base_branch or None))  # noqa: E731
+    if can_read_pub and _ok is not None and publication_runs is not None and parse_binding is not None:
         c_cands, tried = [(str(m.get("head_sha_start") or "").lower(), rid, cid, idx, pts, str(c.get("body") or "")) for idx, c in enumerate(comments) if str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and _after_base_change(c, latest_base_change_at) and (p := parse_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=None)) is not None for m, rid, cid, _ in (p,) if norm_product(str(m.get("lane") or "")) in req_info[0] and _after_base_change({"created_at": (ts := utc_iso_from_epoch(m.get("created_at"), str(c.get("created_at") or "")))}, latest_base_change_at) and (pts := p2_cap._parse_timestamp(ts))[0] == 1], set()
         for rsha, rid, cid, idx, pts, body in sorted(c_cands, key=lambda x: (x[4], x[2], x[3]), reverse=True):
             if rid not in publication_runs and rid not in tried and len(tried) < cap:
@@ -603,7 +613,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
 
 def effective_snapshot_blocker_severities(snapshot: Any, changed_paths: Sequence[str] | None = None) -> tuple[str, ...]:
     base = snapshot.repo_policy.blocker_severities if snapshot.repo_policy is not None else cm_config.VALID_BLOCKER_SEVERITIES
-    if "P2" in base or snapshot.changed_files_incomplete or changed_paths is None:
+    if "P2" in base or snapshot.changed_files_incomplete or changed_paths is None or not snapshot.default_branch or snapshot.base_ref != snapshot.default_branch:
         return cm_config.VALID_BLOCKER_SEVERITIES
     _, eff, _ = cm_config.resolve_live_blocker_policy(None, None, frozenset(base), changed_paths)
     return tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in eff)

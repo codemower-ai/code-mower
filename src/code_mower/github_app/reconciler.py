@@ -3348,6 +3348,7 @@ class Reconciler:
             is_trusted_cr is not None and repo_policy is not None and repo_policy.p2_round_limit is not None
             and any(policy_parity.parse_check_run_findings(r, expected_lane=ln, expected_pr_number=pr_number, norm_lane=_normalize_audit_product_lane) is not None for (_s, ln), (_k, r) in policy_parity._latest_trusted_check_runs(check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane).items())
         )
+        has_blocked_pub_c = bool(repo_policy is not None and repo_policy.p2_round_limit is not None and any(str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and "CODE_MOWER_AUDIT_PUBLICATION:" in str(c.get("body") or "") and '"verdict":"BLOCKED"' in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)))
         timeline: Sequence[Mapping[str, Any]] = ()
         if self._gate_override_label and any(lbl.strip().lower() == self._gate_override_label for lbl in labels):
             if not eff_owners:
@@ -3359,12 +3360,12 @@ class Reconciler:
                         owner_approved = True
                 else:
                     invalid_gate_override_reason = "gate_override_invalid_or_stale"
-        elif has_blocked_cr or (eff_auth and any(policy_parity.cm_decisions.decision_comment_is_trusted(c, authorities=eff_auth) and policy_parity.cm_decisions.DECISION_MARKER_RE.search(str(c.get("body") or "")) for c in comments if isinstance(c, Mapping))) or any(str(((c.get("user") or {}).get("login")) or "").strip().lower() in {a for raw in (*self._trusted_audit_creators, getattr(self._client, "status_creator_login", None) or "", *eff_owners) if (a := str(raw).strip().lower()) and a not in policy_parity._FORBIDDEN_GRAD_AUTHORS} and policy_parity.p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)) or (repo_policy is not None and repo_policy.p2_round_limit is not None and any(str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and "CODE_MOWER_AUDIT_PUBLICATION:" in str(c.get("body") or "") and '"verdict":"BLOCKED"' in str(c.get("body") or "") for c in comments if isinstance(c, Mapping))):
+        elif has_blocked_cr or has_blocked_pub_c or (eff_auth and any(policy_parity.cm_decisions.decision_comment_is_trusted(c, authorities=eff_auth) and policy_parity.cm_decisions.DECISION_MARKER_RE.search(str(c.get("body") or "")) for c in comments if isinstance(c, Mapping))) or any(str(((c.get("user") or {}).get("login")) or "").strip().lower() in {a for raw in (*self._trusted_audit_creators, getattr(self._client, "status_creator_login", None) or "", *eff_owners) if (a := str(raw).strip().lower()) and a not in policy_parity._FORBIDDEN_GRAD_AUTHORS} and policy_parity.p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)):
             timeline = self._client.list_issue_timeline(slug, pr_number)
         latest_base_change_at = policy_parity.latest_base_change_timestamp(timeline)
         p2_round_diffs, p2_round_ci_passed = policy_parity.collect_p2_history_evidence(self._client, slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, default_branch=default_branch, base_branch=base_branch, repo_private=repo_private, labels=labels, comments=comments, publication_runs=publication_runs, repo_policy=repo_policy, parse_binding=_parse_publication_comment_binding, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at)
         p2_historical_check_runs: tuple[Mapping[str, Any], ...] = ()
-        if has_blocked_cr and is_trusted_cr is not None:
+        if is_trusted_cr is not None and (has_blocked_cr or (has_blocked_pub_c and not p2_round_diffs)):
             cr_diffs, cr_ci, p2_historical_check_runs = policy_parity.collect_check_run_p2_history_evidence(
                 self._client, slug, pr_number=pr_number, head_sha=head_sha, base_branch=base_branch,
                 repo_private=repo_private, labels=labels, check_runs=check_runs, timeline=timeline,

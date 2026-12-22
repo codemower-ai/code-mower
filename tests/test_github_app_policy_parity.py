@@ -537,9 +537,10 @@ class PolicyParityTests(unittest.TestCase):
         solo_pol = policy_parity.parse_repo_policy_text("version: 2\npreset: solo\n")
         solo_cr = _mk_cr(findings=[{"finding_id": FID_A, "severity": "P1", "file": "src/a.py", "line": 4, "title": "Real P1 blocker"}, {"finding_id": "F2", "severity": "P2", "file": "src/a.py", "line": 9, "title": "Advisory P2 on solo"}])
         solo_snap = PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author="builder-bot", labels=("builder:antigravity", "codex-audit-blocked"), head_ref="antigravity/fix", base_ref="main", updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=("src/a.py",), check_runs=(CI_OK, solo_cr), comments=(js_ok,), decision_authorities=("triage-bot",), owner_logins=("repo-owner",), repo_policy=solo_pol)
+        solo_nondef = PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author="builder-bot", labels=("builder:antigravity", "codex-audit-blocked"), head_ref="antigravity/fix", base_ref="release/1.0", updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=("src/a.py",), check_runs=(CI_OK, solo_cr), comments=(js_ok,), decision_authorities=("triage-bot",), owner_logins=("repo-owner",), repo_policy=solo_pol)
         self.assertEqual((
             ev(_snap((cr5,), (kv_ok,))).state, ev(_snap((cr6,), (js_ok,))).state, ev(_snap((cr6_hint,), (kv_ok,))).state,
-            ev(solo_snap).state,
+            ev(solo_snap).state, ev(solo_nondef).reasons,
             ev(_snap((cr6,), (_dec(905, "random-user", {"id": "D-U", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": head}),))).reasons,
             ev(_snap((cr6,), (_dec(906, "triage-bot", {"id": "D-S", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": SHAS[1]}),))).reasons,
             ev(_snap((cr6,), (_dec(907, "triage-bot", {"id": "D-T", "scope": "topic", "resolves": "Handle retry timeout", "by": "owner", "head_sha": head}),))).reasons,
@@ -547,7 +548,7 @@ class PolicyParityTests(unittest.TestCase):
             ev(_snap(({**cr6, "conclusion": "timed_out"},), (js_ok,))).reasons,
             ev(_snap((two_blk,), (js_ok,))).reasons,
             ev(_snap((cr6,), (kv_ok,), bc="2026-12-14T00:06:00Z")).reasons,
-        ), ("success", "success", "success", "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",)))
+        ), ("success", "success", "success", "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",)))
 
     def test_check_run_p2_round_limit_auto_graduation_without_legacy_comments(self) -> None:
         from code_mower.github_app import audit_dispatch

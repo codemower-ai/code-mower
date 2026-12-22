@@ -244,13 +244,14 @@ class WorkerDaemonTests(unittest.TestCase):
             self.assertEqual({k: v for k, v in parsed.findings[0].items() if k != "finding_id"}, {"severity": "P0", "file": "src/auth.py", "line": 21, "title": "Critical auth flaw", "fix_hint": "Verify HMAC before parsing JSON"})
             self.assertRegex(parsed.findings[1]["finding_id"], r"^codex:[0-9a-f]{12,24}$")
             self.assertEqual({k: v for k, v in parsed.findings[1].items() if k != "finding_id"}, {"severity": "P2", "file": "[redacted-path]", "line": 5, "title": "Low priority issue"})
-            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "antigravity", "include_structured_findings": True, "verdict": "BLOCKED", "findings": [
+            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "antigravity", "include_structured_findings": True, "diff_truncated": True, "verdict": "BLOCKED", "findings": [
                 {"severity": "P1", "title": "Missing check", "file": "src/a.py", "line": 3, "detail": "Verify `head_sha` in `src/a.py` matches the current PR head before waiving so stale check runs from earlier revisions cannot bypass the merge bar and keep the explanation cleanly bounded within two hundred ASCII characters."},
                 {"severity": "P2", "title": "Duplicate title", "file": "src/b.py", "line": 4, "detail": "Duplicate title"},
-                {"severity": "P2", "title": "Secret detail dropped", "file": "src/c.py", "line": 5, "detail": "Leaked Bearer " + "x" * 20},
+                {"severity": "P2", "title": "Secret detail dropped", "file": "src/c.py", "line": 5, "detail": "Safe prefix " * 18 + "a1b2c3d4e5f6a7b8c9d0e1f2"},
             ]}), encoding="utf-8")
             agy_parsed = worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=9, head_sha=sha, lane="antigravity")
             assert agy_parsed.findings is not None
+            self.assertTrue(agy_parsed.findings_truncated)
             self.assertRegex(agy_parsed.findings[0]["finding_id"], r"^antigravity-cli:[0-9a-f]{12,24}$")
             self.assertIn("Verify head_sha in src/a.py matches the current PR head", str(agy_parsed.findings[0].get("fix_hint") or ""))
             self.assertTrue(120 < len(str(agy_parsed.findings[0]["fix_hint"])) <= 200 and str(agy_parsed.findings[0]["fix_hint"]).endswith("..."))

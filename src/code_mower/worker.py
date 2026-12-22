@@ -262,12 +262,14 @@ def _sanitize_fix_hint(raw: Any) -> str | None:
         text = pattern.sub(publication.REDACTED_VALUE, text)
     text = " ".join(publication.REDACTED_VALUE if publication._is_high_entropy_token(part) else part for part in text.split())
     text = re.sub(r"\s+", " ", text).strip()
+    if not text or text == publication.REDACTED_TITLE or publication.REDACTED_VALUE in text or publication.REDACTED_PATH in text:
+        return None
     if len(text) > MAX_FIX_HINT_CHARS:
         cut = text[: MAX_FIX_HINT_CHARS - 3].rstrip()
         if " " in cut and len(cut.rsplit(" ", 1)[0]) >= MAX_FIX_HINT_CHARS // 2:
             cut = cut.rsplit(" ", 1)[0].rstrip(".,;:")
         text = cut + "..."
-    if not text or len(text) > MAX_FIX_HINT_CHARS or not all(32 <= ord(ch) <= 126 for ch in text) or text == publication.REDACTED_TITLE or publication.REDACTED_VALUE in text or publication.REDACTED_PATH in text or _SUMMARY_PROSE_RE.search(text) or publication.contains_unsafe_finding_text(text):
+    if not text or len(text) > MAX_FIX_HINT_CHARS or not all(32 <= ord(ch) <= 126 for ch in text) or _SUMMARY_PROSE_RE.search(text) or publication.contains_unsafe_finding_text(text):
         return None
     return text
 _FINDING_ID_LANES: Mapping[str, str] = {"antigravity": "antigravity-cli"}
@@ -308,10 +310,12 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
     _req(isinstance(a_repo, str) and a_repo.strip().lower() == repo.lower() and type(a_pr) is int and a_pr == pr_number and isinstance(a_sha, str) and a_sha.strip().lower() == head_sha and (a_end is None or (isinstance(a_end, str) and a_end.strip().lower() == head_sha)) and (a_lane is None or vendors.canonicalize_lane_alias(a_lane) == lane), "invalid_verdict_artifact")
     nested = data["verdict"] if isinstance(data.get("verdict"), Mapping) else data
     raw_verdict = _req((rv := str(nested.get("verdict") or "").strip().lower()) in {"pass", "blocked"}, "inconclusive_verdict", rv)
-    _req(data.get("stale") is not True and not (raw_verdict == "pass" and (data.get("diff_truncated") is True or nested.get("diff_truncated") is True)), "inconclusive_verdict")
+    diff_truncated = data.get("diff_truncated") is True or nested.get("diff_truncated") is True
+    _req(data.get("stale") is not True and not (raw_verdict == "pass" and diff_truncated), "inconclusive_verdict")
     include_findings = data.get("include_structured_findings") is True
     if include_findings:
         sanitized_findings, findings_count, findings_truncated = _extract_verdict_findings(data, nested, raw_verdict=raw_verdict, lane=lane)
+        findings_truncated = findings_truncated or diff_truncated
         payload_findings: tuple[dict[str, Any], ...] | None = tuple(sanitized_findings)
     else:
         raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else [])
