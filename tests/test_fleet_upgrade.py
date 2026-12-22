@@ -29,8 +29,8 @@ class FleetUpgradeTests(unittest.TestCase):
                 dep_polls[0] += 1
                 rows = [[{"id": "dep-old", "status": "SUCCESS"}], [{"id": "dep-other", "status": "SUCCESS"}, {"id": "dep-new", "status": "BUILDING"}], [{"id": "dep-other", "status": "SUCCESS"}, {"id": "dep-new", "status": "SUCCESS"}]]
                 return _proc(argv, 0, stdout=json.dumps(rows[min(dep_polls[0] - 1, 2)]))
-            if any("status" in a for a in argv): return _proc(argv, 0, stdout=json.dumps({"schema_version": worker_service.SCHEMA_VERSION, "action": "service.status", "ok": True, "control_plane_url": "https://gate.example.invalid"}))  # noqa: E701
-            if any("self-update" in a for a in argv): return _proc(argv, 0, stdout=json.dumps({"schema_version": worker_service.SCHEMA_VERSION, "action": "self-update", "ok": True, "after_version": "3.0.0"}))  # noqa: E701
+            if any("status" in a for a in argv): return _proc(argv, 0, stdout=json.dumps({"schema_version": worker_service.SCHEMA_VERSION, "action": "service.status", "ok": True, "healthy": True, "running": True, "version": "3.0.0", "control_plane_url": "https://gate.example.invalid"}))  # noqa: E701
+            if any("self-update" in a for a in argv): return _proc(argv, 0, stdout=json.dumps({"schema_version": worker_service.SCHEMA_VERSION, "action": "self-update", "ok": True, "after_version": "3.0.0", "update": {"daemon_python": "/opt/worker-venv/bin/python"}}))  # noqa: E701
             if any("smoke" in a for a in argv): return _proc(argv, 0, stdout=json.dumps({"schema_version": worker_service.SCHEMA_VERSION, "action": "smoke", "ok": True, "lanes": ["codex"], "checks": [{"provider": "codex", "ok": True, "status": "ok"}], "summary": {"total": 1, "passed": 1, "failed": 0}}))  # noqa: E701
             if "doctor" in argv: return _proc(argv, 0, stdout=json.dumps({"status": "pass", "summary": {"failures": 0}}))  # noqa: E701
             return _proc(argv, 0, stdout="ok\n")
@@ -41,7 +41,7 @@ class FleetUpgradeTests(unittest.TestCase):
             return 200, json.dumps({"schema": fleet_upgrade.CLOUD_GATE_HEALTH_SCHEMA, "status": "ok", "version": ver, "profile": "team", "allowlist_count": 3, "owner_action": None, "worker_pool": wp}), None
         report = fleet_upgrade.run_fleet_upgrade(version="v3.0.0", railway_service="cloud-gate", railway_env="production", control_plane_url="https://gate.example.invalid", worker_hosts=("local", "ops@worker-1.local"), apply=True, timeout=25.0, poll_interval=1.0, run=fake_run, http_probe=fake_probe, which=lambda _: "/usr/local/bin/code-mower", env={"PATH": "/usr/bin"}, monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
         self.assertTrue(report["ok"])
-        self.assertEqual((calls[0][1], dep_polls[0], report["steps"][1]["deployment_id"], report["steps"][1]["version_verified"], report["steps"][2]["commands"][0][0], report["steps"][4]["step"], report["steps"][-1]["command"][0], len(probes)), (25.0, 3, "dep-new", True, "/opt/cm/bin/code-mower", "worker_pool", "/opt/cm/bin/code-mower", 4))
+        self.assertEqual((calls[0][1], dep_polls[0], report["steps"][1]["deployment_id"], report["steps"][1]["version_verified"], report["steps"][2]["commands"][0][0], report["steps"][2]["commands"][2][0], report["steps"][4]["step"], report["steps"][-1]["command"][0], len(probes)), (25.0, 3, "dep-new", True, "/opt/cm/bin/code-mower", "/opt/worker-venv/bin/python", "worker_pool", "/opt/cm/bin/code-mower", 4))
         rep_noup = fleet_upgrade.run_fleet_upgrade(version="3.0.0", local_cli=False, skip_doctor=False, worker_hosts=("ops@worker-1.local",), apply=True, run=fake_run, which=lambda _: "/opt/existing/code-mower", monotonic=lambda: 0.0)
         self.assertEqual((rep_noup["ok"], calls[-2][1], rep_noup["steps"][-1]["command"][0].startswith("/")), (True, runners.REMOTE_UPGRADE_SSH_TIMEOUT, True))
 

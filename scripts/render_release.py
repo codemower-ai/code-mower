@@ -22,7 +22,7 @@ END = "<!-- code-mower:release-facts:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z)")
 _HISTORICAL_H2_RE = re.compile(r"(?i)^##\s+(?!.*\b(?:migrat\w*|upgrad\w*)\b).*(?:\b(?:history|historical|changelog|archived|legacy)\b|\bv[0-9]+\.[0-9]+\.[0-9]+\s+post-merge\s+release\s+runbook\b)")
 _HIST_HEADING_SKIP_RE = re.compile(r"(?i)\b(?:history|historical|changelog|prior|previous|archived|legacy|migration\s+from|upgrading\s+from|post-merge\s+release\s+runbook|onward|compatibility|shipped\s+in|foundation\s+in|complete\s+for|phase\s+[0-9])\b")
-_HEADING_VER_RE = re.compile(r"^#{1,6}\s+[^\n]*?`?v([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)[-_.]?[0-9]*)?)`?(?![0-9A-Za-z_-]|\.[0-9A-Za-z])")
+_HEADING_VER_RE = re.compile(r"(?<!\w)[`*_]*v([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)[-_.]?[0-9]*)?)[`*_]*(?![0-9A-Za-z_-]|\.[0-9A-Za-z])")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:;|(?<!\be\.g)(?<!\bi\.e)\.(?=\s|$)|\band\b|\bbut\b)", re.IGNORECASE)
 _HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:(?:\bsince|\bdeprecated\s+in|\bintroduced\s+in|\bsuperseded|\bupgraded?\s+from)\s+[`'\"]?\s*\Z|\bfor\s+example\b|\be\.g\.|\bmcp\s+sdk\b)")
 _EXAMPLE_PREFIX_RE = re.compile(r"(?i)(?:\bfor\s+example\b|\be\.g\.)")
@@ -155,9 +155,9 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
                 if sec_lines <= 5 and ("placeholder" in stripped.lower() or "placeholder" in prev_line.lower()):
                     placeholders.update(t for t in _PLACEHOLDER_TAG_RE.findall(f"{prev_line} {stripped}") if t.startswith(f"{current_version}-"))
             if not in_hist_sec:
-                if not in_fence and stripped.startswith("#") and not _HIST_HEADING_SKIP_RE.search(stripped):
+                if not in_fence and re.match(r"^#{1,6}\s+", stripped) and not _HIST_HEADING_SKIP_RE.search(stripped):
                     for m in _HEADING_VER_RE.finditer(stripped):
-                        if (found := m.group(1)) != current_version:
+                        if (found := m.group(1)) != current_version and not _HISTORICAL_PREFIX_RE.search(_CLAUSE_SPLIT_RE.split(stripped[:m.start()])[-1][-48:]):
                             findings.append(f"{rel}:{lineno}: stale heading-version {found!r} (expected {current_version!r})")
                 for kind, strict_current, rx in _CURRENT_SURFACE_PATTERNS:
                     for m in rx.finditer(line):
