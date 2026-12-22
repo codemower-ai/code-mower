@@ -247,11 +247,8 @@ def _parse_strict_positive_int(raw: Any, *, field_name: str, expected: str) -> i
     raise ValueError(f"{field_name} must be {expected}")
 
 
-MAX_P2_ROUND_LIMIT = 12
 def parse_p2_round_limit(raw: Any, *, field_name: str = "audit.p2_round_limit") -> int | None:
-    if raw is None: return None  # noqa: E701
-    if (val := _parse_strict_positive_int(raw, field_name=field_name, expected=f"an integer between 1 and {MAX_P2_ROUND_LIMIT} or null")) > MAX_P2_ROUND_LIMIT: raise ValueError(f"{field_name} must be <= {MAX_P2_ROUND_LIMIT}")  # noqa: E701
-    return val
+    return None if raw is None else _parse_strict_positive_int(raw, field_name=field_name, expected="an integer >= 1 or null")
 
 
 def parse_p2_limit_require_owner(raw: Any, *, field_name: str = "audit.p2_limit_require_owner") -> bool:
