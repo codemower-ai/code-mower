@@ -282,52 +282,25 @@ class RunUnittestParallelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ("test_acp_client.py", "test_jira_cloud.py", "test_core.py"):
-                (root / name).write_text(
-                    "import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n",
-                    encoding="utf-8",
-                )
-            rc_default, out_default, err_default = _run_main(["-s", str(root), "-j", "2"])
-            self.assertEqual(rc_default, 0, msg=err_default)
-            self.assertIn("Ran 3 tests across 3 modules", out_default)
-            self.assertNotIn("Excluded ", out_default)
-
-            rc_empty, out_empty, err_empty = _run_main(["-s", str(root), "-j", "2", "--exclude-prefix", ""])
-            self.assertEqual(rc_empty, 0, msg=err_empty)
-            self.assertIn("Ran 3 tests across 3 modules", out_empty)
-            self.assertNotIn("Excluded ", out_empty)
-
-            rc_bare, out_bare, err_bare = _run_main(["-s", str(root), "--exclude-prefix", "-j", "2"])
-            self.assertEqual(rc_bare, 0, msg=err_bare)
-            self.assertIn("Ran 3 tests across 3 modules", out_bare)
-            self.assertNotIn("Excluded ", out_bare)
-
-            rc_multi, out_multi, err_multi = _run_main(
-                ["-s", str(root), "-j", "2", "--exclude-prefix", "test_acp", "test_jira"]
-            )
-            self.assertEqual(rc_multi, 0, msg=err_multi)
-            self.assertIn("Excluded 2 test module(s) matching prefixes: test_acp, test_jira", out_multi)
-            self.assertIn("Ran 1 tests across 1 modules", out_multi)
-
-            rc_quoted, out_quoted, err_quoted = _run_main(
-                ["-s", str(root), "-j", "2", "--exclude-prefix", "test_acp test_jira"]
-            )
-            self.assertEqual(rc_quoted, 0, msg=err_quoted)
-            self.assertIn("Excluded 2 test module(s) matching prefixes: test_acp, test_jira", out_quoted)
-            self.assertIn("Ran 1 tests across 1 modules", out_quoted)
-
-            rc_bad, _, err_bad = _run_main(["-s", str(root), "-j", "1", "--exclude-prefix", "../evil"])
-            self.assertEqual(rc_bad, 1)
-            self.assertIn("invalid --exclude-prefix token", err_bad)
-
-            rc_conflict, _, err_conflict = _run_main(
-                ["-s", str(root), "-j", "1", "--modules", "test_core.py", "--exclude-prefix", "test_acp"]
-            )
-            self.assertEqual(rc_conflict, 1)
-            self.assertIn("cannot be combined with --modules", err_conflict)
-
-            rc_all, _, err_all = _run_main(["-s", str(root), "-j", "1", "--exclude-prefix", "test_"])
-            self.assertEqual(rc_all, 1)
-            self.assertIn("were excluded by --exclude-prefix", err_all)
+                (root / name).write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+            for argv in (["-s", str(root), "-j", "2"], ["-s", str(root), "-j", "2", "--exclude-prefix", ""], ["-s", str(root), "--exclude-prefix", "-j", "2"]):
+                rc, out, err = _run_main(argv)
+                self.assertEqual(rc, 0, msg=err)
+                self.assertIn("Ran 3 tests across 3 modules", out)
+                self.assertNotIn("Excluded ", out)
+            for argv in (["-s", str(root), "-j", "2", "--exclude-prefix", "test_acp", "test_jira"], ["-s", str(root), "-j", "2", "--exclude-prefix", "test_acp test_jira"]):
+                rc, out, err = _run_main(argv)
+                self.assertEqual(rc, 0, msg=err)
+                self.assertIn("Excluded 2 test module(s) matching prefixes: test_acp, test_jira", out)
+                self.assertIn("Ran 1 tests across 1 modules", out)
+            for argv, expected_err in (
+                (["-s", str(root), "-j", "1", "--exclude-prefix", "../evil"], "invalid --exclude-prefix token"),
+                (["-s", str(root), "-j", "1", "--modules", "test_core.py", "--exclude-prefix", "test_acp"], "cannot be combined with --modules"),
+                (["-s", str(root), "-j", "1", "--exclude-prefix", "test_"], "were excluded by --exclude-prefix"),
+            ):
+                rc, _, err = _run_main(argv)
+                self.assertEqual(rc, 1)
+                self.assertIn(expected_err, err)
 
 
 if __name__ == "__main__":
