@@ -256,7 +256,9 @@ auto_approve:
             flow_v1.write_text('version: 1\nproject: {name: demo, state_dir: /tmp/s}\nrepositories: [{slug: org/repo, default_branch: main}]\naudit: {protected_paths: ["billing/"]}\nlanes: {codex: {type: audit, driver: local_cli, provider: codex, merge_authority: true, labels: {needs: n, done: d, blocked: b}}}\n', encoding="utf-8")
             rc_bp, _, err_bp = _run_policy(["show", "--config", str(bad_v1), "--cloud-projection"])
             rc_fp, out_fp, err_fp = _run_policy(["show", "--config", str(flow_v1), "--cloud-projection"])
-            self.assertEqual((rc_bad, json.loads(out_bad)["ok"], rc_bad_txt, "error:" in err_bad_txt, rc_v1, err_v1, json.loads(out_v1)["ok"], json.loads(out_v1)["format"], rc_bp, "error:" in err_bp, rc_fp, err_fp, json.loads(out_fp)["protected_paths"]), (1, False, 1, True, 0, "", True, "config_v1", 1, True, 0, "", ["billing/"]))
+            p2.write_text(policy_spec.render_policy_yml("solo"), encoding="utf-8")
+            rc_sp, out_sp, _ = _run_policy(["show", "--repo-root", str(root), "--cloud-projection"])
+            self.assertEqual((rc_bad, json.loads(out_bad)["ok"], rc_bad_txt, "error:" in err_bad_txt, rc_v1, err_v1, json.loads(out_v1)["ok"], json.loads(out_v1)["format"], rc_bp, "error:" in err_bp, rc_fp, err_fp, json.loads(out_fp)["protected_paths"], rc_sp, json.loads(out_sp)["blocker_severities"], json.loads(out_sp)["policy_profile"]), (1, False, 1, True, 0, "", True, "config_v1", 1, True, 0, "", ["billing/"], 0, ["P0", "P1"], "solo"))
 
     def test_v2_builder_identity_full_projection_and_active_pr_ops_parity(self) -> None:
         yml = """version: 2
@@ -377,9 +379,10 @@ auto_merge:
                 policy_spec.PolicySpec(**fields, auto_merge=invalid)  # type: ignore[arg-type]
 
     def test_publication_defaults_compile_round_trip_and_fail_closed_validation(self) -> None:
-        omitted = policy_spec.load_policy_spec_text("version: 2\npreset: team\n")
-        self.assertEqual(omitted.publication, policy_spec.PublicationPolicy(include_structured_findings=False))
-        self.assertIs(policy_spec.compile_policy_spec_to_config(omitted)["publication"]["include_structured_findings"], False)
+        for preset, want in (("solo", True), ("team", True), ("regulated", False)):
+            omitted, ovr = policy_spec.load_policy_spec_text(f"version: 2\npreset: {preset}\n"), policy_spec.load_policy_spec_text(f"version: 2\npreset: {preset}\npublication:\n  include_structured_findings: {'false' if want else 'true'}\n")
+            self.assertEqual((omitted.publication.include_structured_findings, policy_spec.compile_policy_spec_to_config(omitted)["publication"]["include_structured_findings"], ovr.publication.include_structured_findings, policy_spec.compile_policy_spec_to_config(ovr)["publication"]["include_structured_findings"]), (want, want, not want, not want))
+        self.assertEqual(policy_spec.parse_publication_policy(None), policy_spec.PublicationPolicy(include_structured_findings=False))
         yml = "version: 2\npreset: team\npublication:\n  include_structured_findings: true\n"
         spec = policy_spec.load_policy_spec_text(yml)
         compiled = policy_spec.compile_policy_spec_to_config(spec)
@@ -404,6 +407,7 @@ auto_merge:
             lanes=("codex", "claude"), gate_publisher="cloud_app", protected_paths=cm_config.DEFAULT_PROTECTED_PATHS,
             max_diff_bytes=180000, max_pr_lines=600,
         )
+        self.assertEqual((policy_spec.PolicySpec(**fields).publication.include_structured_findings, policy_spec.PolicySpec(**{**fields, "preset": "regulated"}).publication.include_structured_findings, policy_spec.PolicySpec(**{**fields, "gate_publisher": "github_actions"}).publication.include_structured_findings, policy_spec.load_policy_spec_text("version: 2\npreset: team\ngate_publisher: github_actions\n").publication.include_structured_findings, policy_spec.PolicySpec(**fields, publication=policy_spec.PublicationPolicy(include_structured_findings=False)).publication.include_structured_findings), (True, False, False, False, False))
         for invalid in (None, {"include_structured_findings": True}):
             with self.subTest(invalid=invalid), self.assertRaises(policy_spec.PolicySpecError):
                 policy_spec.PolicySpec(**fields, publication=invalid)  # type: ignore[arg-type]

@@ -244,9 +244,14 @@ class WorkerDaemonTests(unittest.TestCase):
             self.assertEqual({k: v for k, v in parsed.findings[0].items() if k != "finding_id"}, {"severity": "P0", "file": "src/auth.py", "line": 21, "title": "Critical auth flaw", "fix_hint": "Verify HMAC before parsing JSON"})
             self.assertRegex(parsed.findings[1]["finding_id"], r"^codex:[0-9a-f]{12,24}$")
             self.assertEqual({k: v for k, v in parsed.findings[1].items() if k != "finding_id"}, {"severity": "P2", "file": "[redacted-path]", "line": 5, "title": "Low priority issue"})
-            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "antigravity", "include_structured_findings": True, "verdict": "BLOCKED", "findings": [{"severity": "P1", "title": "Missing check", "file": "src/a.py", "line": 3}]}), encoding="utf-8")
+            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "antigravity", "include_structured_findings": True, "diff_truncated": True, "verdict": "BLOCKED", "findings": [{"severity": "P1", "title": 'Drop "line1\nsecret-ml" check', "file": "src/a.py", "line": 3, "fix_hint": "Don't waive stale check runs", "detail": "Do not leak free-form detail prose"}, {"severity": "P2", "title": "Drop 'foo\u2019sec' token", "file": "src/b.py", "line": 4, "fix_hint": "Don\u2019t leak unicode apostrophe", "detail": "Free-form detail prose must stay local"}, {"severity": "P2", "title": "Drop 'sec-q'! and avoid ``sec-bt`tok``", "file": "src/d.py", "line": 6, "fix_hint": "Remove hardcoded credential `short-secret` before merge"}, {"severity": "P2", "title": 'Drop \u275dorn-sec\u275e and \u300ccjk-sec\u300d', "file": "src/e.py", "line": 7, "fix_hint": "Remove \u201csecret-val\u201d from handler"}, {"severity": "P2", "title": 'avoid ``sec-dbl`` and "a\\"sec-esc\\"b"', "file": "src/f.py", "line": 8}]}), encoding="utf-8")
             agy_parsed = worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=9, head_sha=sha, lane="antigravity")
-            self.assertRegex((agy_parsed.findings or ())[0]["finding_id"], r"^antigravity-cli:[0-9a-f]{12,24}$")
+            assert agy_parsed.findings is not None
+            self.assertRegex(agy_parsed.findings[0]["finding_id"], r"^antigravity-cli:[0-9a-f]{12,24}$")
+            self.assertTrue(agy_parsed.findings_truncated and "secret-ml" not in agy_parsed.findings[0]["title"] and agy_parsed.findings[0].get("fix_hint") == "Don't waive stale check runs" and all("sec" not in agy_parsed.findings[i]["title"] for i in (1, 2, 4)) and all(s not in agy_parsed.findings[3]["title"] for s in ("orn-sec", "cjk-sec")) and all("fix_hint" not in agy_parsed.findings[i] for i in (1, 2, 3)))
+            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "codex", "include_structured_findings": True, "verdict": "BLOCKED", "comment_body": "- [P1] Drop \u201csecret-fb\u201d token \u2014 src/a.py:9\n"}), encoding="utf-8")
+            fb_parsed = worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=9, head_sha=sha, lane="codex")
+            self.assertTrue(fb_parsed.findings and fb_parsed.findings_truncated and "secret-fb" not in fb_parsed.findings[0]["title"])
             remote, real_sha = _create_remote_bare_repo(root, pr_number=45)
             job = {"lease_token": "lease-blocked-1", "repo": "acme/demo", "pr_number": 45, "head_sha": real_sha, "lane": "claude"}
             script = f"import json, os, pathlib; pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'claude', 'repo': 'acme/demo', 'pr_number': 45, 'head_sha_start': {real_sha!r}, 'head_sha_end': {real_sha!r}, 'verdict': 'BLOCKED', 'summary': 'One blocking defect', 'include_structured_findings': True, 'findings': [{{'severity': 'P1', 'title': 'Unhandled error', 'file': 'hello.txt', 'line': 1, 'fix_hint': 'Handle empty input cleanly'}}], 'findings_total': 1}}))"
@@ -302,9 +307,11 @@ class WorkerDaemonTests(unittest.TestCase):
             pol.parent.mkdir(parents=True, exist_ok=True)
             pr_meta = {"base": {"ref": "main", "repo": {"default_branch": "main"}}}
             for label, body, expected in (
-                ("omitted", "version: 2\npreset: team\n", False),
-                ("false", "version: 2\npreset: team\npublication:\n  include_structured_findings: false\n", False),
-                ("true", "version: 2\npreset: team\npublication:\n  include_structured_findings: true\n", True),
+                ("solo_omitted", "version: 2\npreset: solo\n", True),
+                ("team_omitted", "version: 2\npreset: team\n", True),
+                ("regulated_omitted", "version: 2\npreset: regulated\n", False),
+                ("team_false", "version: 2\npreset: team\npublication:\n  include_structured_findings: false\n", False),
+                ("regulated_true", "version: 2\npreset: regulated\npublication:\n  include_structured_findings: true\n", True),
             ):
                 with self.subTest(case=label):
                     pol.write_text(body, encoding="utf-8")

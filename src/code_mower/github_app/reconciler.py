@@ -664,6 +664,7 @@ class PullRequestSnapshot:
     app_bot_login: str = ""
     p2_round_diffs: Mapping[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = field(default_factory=dict)
     p2_round_ci_passed: Mapping[str, bool] = field(default_factory=dict)
+    p2_historical_check_runs: tuple[Mapping[str, Any], ...] = ()
     reviews: tuple[Mapping[str, Any], ...] | None = None
     pr_changed_lines: int | None = None
     pr_changed_files: int | None = None
@@ -1281,6 +1282,20 @@ def has_exact_head_owner_gate_override(
     )
 
 
+def _snapshot_changed_paths(snapshot: PullRequestSnapshot) -> tuple[str, ...] | None:
+    if snapshot.changed_files is None or snapshot.changed_files_incomplete or snapshot.changed_files_count not in (None, len(snapshot.changed_files)): return None  # noqa: E701
+    paths: list[str] = []
+    for raw in snapshot.changed_files:
+        if isinstance(raw, str): fn, st, prev = raw, "modified", None  # noqa: E701
+        elif isinstance(raw, ChangedFileMetadata): fn, st, prev = raw.filename, raw.status, raw.previous_filename  # noqa: E701
+        elif isinstance(raw, Mapping): fn, st, prev = raw.get("filename"), raw.get("status") or "modified", raw.get("previous_filename")  # noqa: E701
+        elif isinstance(raw, tuple) and raw: fn, st, prev = raw[0], (raw[1] if len(raw) > 1 and raw[1] is not None else "modified"), (raw[4] if len(raw) > 4 else None)  # noqa: E701
+        else: return None  # noqa: E701
+        if type(fn) is not str or not fn or fn != fn.strip() or (prev is not None and (type(prev) is not str or not prev or prev != prev.strip())) or (str(st).strip().lower() in {"renamed", "copied"} and prev is None): return None  # noqa: E701
+        paths.extend((fn, prev) if prev is not None else (fn,))
+    return tuple(paths)
+
+
 def extract_exact_head_audit_verdicts(
     snapshot: PullRequestSnapshot,
     *,
@@ -1342,10 +1357,16 @@ def extract_exact_head_audit_verdicts(
         elif state == "pending":
             verdicts[lane] = _merge_lane_state(verdicts.get(lane), "pending")
 
+    eff_owners = policy_parity.merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
+    eff_auth = policy_parity.effective_decision_authorities(snapshot, owners=eff_owners)
+    repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
+    decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner)
+    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
+
     # 2. Authenticated exact-HEAD check runs (latest per lane by execution recency:
     #    started_at/id, NOT completed_at first so an in-progress/queued rerun overrides
     #    a stale completed run).
-    latest_check_by_lane: dict[str, tuple[tuple[str, int, int], str]] = {}
+    latest_check_by_lane: dict[str, tuple[tuple[str, int, int], str, Mapping[str, Any]]] = {}
     for index, run in enumerate(snapshot.check_runs):
         name = str(run.get("name") or "").strip()
         if not name.startswith(AUDIT_STATUS_PREFIX):
@@ -1359,6 +1380,8 @@ def extract_exact_head_audit_verdicts(
             trusted_creators_lower=trusted_creators_lower,
             trusted_app_slugs_lower=trusted_app_slugs_lower,
         ):
+            continue
+        if isinstance(out := run.get("output"), Mapping) and (tm := policy_parity._CHECK_RUN_TITLE_RE.fullmatch(str(out.get("title") or ""))) is not None and int(tm.group("pr")) != snapshot.pr_number:
             continue
         lane = _normalize_audit_product_lane(name[len(AUDIT_STATUS_PREFIX) :])
         if not lane:
@@ -1388,14 +1411,13 @@ def extract_exact_head_audit_verdicts(
             else:
                 is_newer = cand_key >= prev[0]
         if is_newer:
-            latest_check_by_lane[lane] = (cand_key, mapped)
-    for lane, (_key, mapped) in latest_check_by_lane.items():
+            latest_check_by_lane[lane] = (cand_key, mapped, run)
+    for lane, (_key, mapped, run) in latest_check_by_lane.items():
+        if mapped == "blocked" and str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure" and policy_parity.is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs):
+            mapped = "pass"
         verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
 
     # 3. Attested canonical CODE_MOWER_AUDIT_PUBLICATION comments bound to exact HEAD.
-    eff_owners = policy_parity.merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
-    eff_auth = policy_parity.effective_decision_authorities(snapshot, owners=eff_owners)
-    decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
     trusted_lower = {author.lower() for author in trusted_audit_authors}
     latest_comment_by_lane: dict[str, tuple[tuple[int, int, int], str]] = {}
     for index, comment in enumerate(snapshot.comments):
@@ -1428,7 +1450,7 @@ def extract_exact_head_audit_verdicts(
             continue
         created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
         sort_key = (created_at, comment_id, index)
-        waived = verdict_val == "BLOCKED" and policy_parity.is_blocked_publication_waived(comment, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at)
+        waived = verdict_val == "BLOCKED" and policy_parity.is_blocked_publication_waived(comment, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs)
         mapped = "pass" if (verdict_val == "PASS" or waived) else "blocked"
         prev = latest_comment_by_lane.get(lane)
         if prev is None or sort_key >= prev[0]:
@@ -1681,8 +1703,12 @@ def _evaluate_metadata_gate_core(
         trusted_audit_app_slugs=trusted_audit_app_slugs,
         trusted_audit_creators=trusted_audit_creators,
     )
+    trusted_app_slugs_lower, trusted_creators_lower = validate_trusted_audit_identities(trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators)
+    pr_author_lower = str(snapshot.author or "").strip().lower()
+    is_trusted_cr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pr_author_lower, trusted_creators_lower=trusted_creators_lower, trusted_app_slugs_lower=trusted_app_slugs_lower)) if trusted_app_slugs_lower else None
+    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
     p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
-    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner)
+    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, is_trusted_check_run=is_trusted_cr, blocker_severities=blk_sevs)
     blocked_labels = sorted(
         label for label in label_set if label.endswith(("-audit-blocked", "-review-blocked"))
         and _normalize_audit_product_lane(label.removesuffix("-audit-blocked").removesuffix("-review-blocked")) not in decision_waived_lanes
@@ -1691,7 +1717,9 @@ def _evaluate_metadata_gate_core(
         lane for lane, state in exact_head_verdicts.items() if state == "blocked"
     )
     if blocked_labels or blocked_head_lanes:
-        non_pub_states = extract_exact_head_audit_verdicts(replace(snapshot, comments=()), trusted_audit_authors=trusted_audit_authors, trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators)
+        structured_cr_lanes = policy_parity.structured_blocked_check_run_lanes(snapshot, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, blocker_severities=blk_sevs) if is_trusted_cr is not None else frozenset()
+        non_pub_runs = tuple(r for r in snapshot.check_runs if not (structured_cr_lanes and str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX) and (not (rsha := str(r.get("head_sha") or "").strip().lower()) or rsha == target_sha) and _normalize_audit_product_lane(str(r.get("name") or "").strip()[len(AUDIT_STATUS_PREFIX):]) in structured_cr_lanes))
+        non_pub_states = extract_exact_head_audit_verdicts(replace(snapshot, comments=(), check_runs=non_pub_runs), trusted_audit_authors=trusted_audit_authors, trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators)
         if p2_enabled and snapshot.repo_policy is not None and passing_checks and not any(st in {"blocked", "pending"} for st in non_pub_states.values()) and set(blocked_head_lanes).issubset(pub_blocked_lanes) and (p2_v := _evaluate_p2_cap_override(snapshot, label_set=label_set, blocked_head_lanes=blocked_head_lanes, pub_blocked_lanes=pub_blocked_lanes, exact_head_verdicts=exact_head_verdicts, p2_entries=p2_entries, require_changed_files=require_changed_files, protected_paths=effective_protected_paths, has_test_integrity_approval=snapshot.owner_approved or bool(owner_approval_labels and (label_set & owner_approval_labels)), trusted_audit_creators=trusted_audit_creators)) is not None:
             return p2_v
         details = sorted(set(blocked_labels + [f"{lane}:blocked" for lane in blocked_head_lanes]))
@@ -1953,7 +1981,15 @@ def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[s
     test_hits = sorted({(e.previous_filename if e.previous_filename and _is_test_file_path(e.previous_filename) and not _is_test_file_path(e.filename) else e.filename) for e in nfiles if _triggers_test_integrity_guard(e)})
     if test_hits and not has_test_integrity_approval:
         return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "failure", f"Owner action required: test integrity guard triggered ({', '.join(test_hits[:2])})."[:140], reasons=("test_integrity_guard_triggered",))
-    out = policy_parity.resolve_p2_cap_verdict(p2_eval, comments=snapshot.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=prot_hits, independent_passed=sorted(ln for ln, st in exact_head_verdicts.items() if st == "pass" and not excl(ln)), trusted_authors=(*trusted_audit_creators, snapshot.app_bot_login, *snapshot.owner_logins, *(snapshot.repo_policy.owner_logins if snapshot.repo_policy else ())), base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
+    latest_head_p2: dict[str, tuple[tuple[tuple[int, float], int, int], str]] = {}
+    for e in p2_entries:
+        if e.head_sha == snapshot.head_sha.lower():
+            pts = policy_parity.p2_cap._parse_timestamp(e.timestamp)
+            key = (pts, e.comment_id, e.order_index)
+            if pts[0] != 1: latest_head_p2[e.lane] = (((2, float("inf")), 0, 0), "blocked")  # noqa: E701
+            elif e.lane not in latest_head_p2 or key >= latest_head_p2[e.lane][0]: latest_head_p2[e.lane] = (key, e.verdict)  # noqa: E701
+    pr_bound_passes = {ln for ln, (_k, v) in latest_head_p2.items() if v == "pass"}
+    out = policy_parity.resolve_p2_cap_verdict(p2_eval, comments=snapshot.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=prot_hits, independent_passed=sorted(ln for ln, st in exact_head_verdicts.items() if st == "pass" and ln in pr_bound_passes and not excl(ln)), trusted_authors=(*trusted_audit_creators, snapshot.app_bot_login, *snapshot.owner_logins, *(snapshot.repo_policy.owner_logins if snapshot.repo_policy else ())), base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
     return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, out[0], out[1], reasons=out[2]) if out else None
 
 
@@ -3009,7 +3045,10 @@ class Reconciler:
             for item in (pr_payload.get("labels") or [])
             if isinstance(item, Mapping) and item.get("name")
         )
-        check_runs = tuple(self._client.list_check_runs(slug, head_sha))
+        pr_author = str((pr_payload.get("user") or {}).get("login") or "")
+        trusted_app_slugs_l, trusted_creators_l = validate_trusted_audit_identities(trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
+        is_trusted_cr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pr_author.strip().lower(), trusted_creators_lower=trusted_creators_l, trusted_app_slugs_lower=trusted_app_slugs_l)) if trusted_app_slugs_l else None
+        check_runs, _ = policy_parity._expand_cross_pr_audit_check_runs(self._client, slug, head_sha, self._client.list_check_runs(slug, head_sha), pr_number=pr_number, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, raise_on_error=True)
         commit_statuses = tuple(self._client.list_commit_statuses(slug, head_sha))
 
         changed_files: tuple[ChangedFileMetadata, ...] | None = None
@@ -3025,9 +3064,7 @@ class Reconciler:
                 deletions = item.get("deletions")
                 has_counts = _as_non_negative_int(additions) is not None and _as_non_negative_int(deletions) is not None
                 raw_prev = item.get("previous_filename")
-                previous_filename = (
-                    raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
-                )
+                previous_filename = raw_prev if isinstance(raw_prev, str) else ("" if raw_prev is not None else None)
                 parsed_files.append(
                     ChangedFileMetadata(
                         filename=str(item["filename"]),
@@ -3287,7 +3324,6 @@ class Reconciler:
             hk_bc = ("__unknown__" if (not hk_timeline_cache or hk_timeline_cache[0] is None) else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])) if is_empty_prt else ""
             return policy_parity.classify_housekeeping_workflow(wf, slug=slug, repo_id=repo_id, pr_number=pr_number, target_sha=target_sha, default_branch=default_branch, base_branch=base_branch, run_suite_id=sid if type(sid) is int and sid > 0 else None, touched_paths=touched, hk_wf_re=_INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref=pr_head_ref if pr_head_repo_ok else "", commit_pulls=cp, latest_base_change_at=hk_bc, pr_created_at=pr_created_at)
 
-        pr_author = str((pr_payload.get("user") or {}).get("login") or "")
         owner_approved = False
         owner_changes_requested = False
         invalid_gate_override_reason: str | None = None
@@ -3299,6 +3335,27 @@ class Reconciler:
                 owner_logins=eff_owners,
             )
             owner_changes_requested = _has_owner_changes_requested(reviews, owner_logins=eff_owners)
+        ci_cr = [r for r in check_runs if not ((rs := str(r.get("head_sha") or "").strip().lower()) and rs != head_sha) and not _is_internal_code_mower_check(str(r.get("name") or "").strip(), app_slug=(str(r["app"].get("slug") or "") if isinstance(r.get("app"), Mapping) else None), is_check_run=True, verified_workflow_path=(verified_check_workflows.get((rid, sid)) if (rid := _extract_actions_run_id(r, slug)) is not None and isinstance(cs := r.get("check_suite"), Mapping) and type(sid := cs.get("id")) is int else None))]
+        ci_st: dict[str, str] = {}
+        for st in commit_statuses:
+            if (sctx := str(st.get("context") or "").strip()) and sctx not in ci_st and not _is_internal_code_mower_check(sctx, is_check_run=False): ci_st[sctx] = str(st.get("state") or "").lower()  # noqa: E701
+        head_ci_ok = all(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() in PASSING_CHECK_CONCLUSIONS for r in ci_cr) and all(s == "success" for s in ci_st.values()) and (any(str(r.get("conclusion") or "").lower() == "success" for r in ci_cr) or any(s == "success" for s in ci_st.values()))
+        can_collect_p2 = bool(head_ci_ok and repo_policy is not None and repo_policy.p2_round_limit is not None and repo_policy.p2_round_limit <= 48 and (repo_private is False or self._p2_diff_provider is not None))
+        has_dec_c = bool(eff_auth and any(policy_parity.cm_decisions.decision_comment_is_trusted(c, authorities=eff_auth) and policy_parity.cm_decisions.DECISION_MARKER_RE.search(str(c.get("body") or "")) for c in comments if isinstance(c, Mapping)))
+        head_cr_map = policy_parity._latest_trusted_check_runs(check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, expected_pr_number=pr_number) if (can_collect_p2 and is_trusted_cr is not None) else {}
+        _is_p2_cr = lambda ln, r: (rows := policy_parity.parse_check_run_findings(r, expected_lane=ln, expected_pr_number=pr_number, norm_lane=_normalize_audit_product_lane)) is not None and (c := policy_parity._p2_counts_from_rows(rows))[:2] == (0, 0) and c[2] > 0  # noqa: E731
+        _is_hard_cr = lambda ln, r: not (str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() == "success") and not _is_p2_cr(ln, r)  # noqa: E731
+        latest_pub_v, st_by_ctx = {}, {}
+        for st in (commit_statuses if can_collect_p2 else ()):
+            if (sctx := str(st.get("context") or "").strip()).startswith(AUDIT_STATUS_PREFIX) and sctx not in st_by_ctx and _is_trusted_audit_status(st, pr_author=pr_author.strip().lower(), trusted_creators_lower=trusted_creators_l, trusted_app_slugs_lower=trusted_app_slugs_l): st_by_ctx[sctx] = str(st.get("state") or "").lower()  # noqa: E701
+        if can_collect_p2 and self._client.actions_read_enabled and repo_id is not None:
+            pub_snap = PullRequestSnapshot(repo=slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, state="open", draft=False, author=pr_author, labels=(), head_ref="", base_ref=base_branch, updated_at="", default_branch=default_branch, publication_runs=publication_runs, actions_read_enabled=True, repo_private=repo_private)
+            for c_idx, c in enumerate(comments):
+                if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and (pb := _parse_publication_comment_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha)) is not None and (pln := _normalize_audit_product_lane(str(pb[0].get("lane") or ""))) and (pv := str(pb[0].get("verdict") or "").strip().upper()) in {"PASS", "BLOCKED"} and _is_publication_comment_attested(pub_snap, body=(pbody := str(c.get("body") or "")), run_id=pb[1], comment_id=pb[2]):
+                    psk, pf = (pb[0].get("created_at") if type(pb[0].get("created_at")) is int else 0, pb[2], c_idx), policy_parity.extract_p2_round_findings(pb[0], body=pbody)
+                    if pln not in latest_pub_v or psk >= latest_pub_v[pln][0]: latest_pub_v[pln] = (psk, pv, pf[:2] == (0, 0) and pf[2] > 0)  # noqa: E701
+        hard_blk = any(s != "success" for s in st_by_ctx.values()) or (not has_dec_c and (any(_is_hard_cr(ln, r) for (_s, ln), (_k, r) in head_cr_map.items()) or any(v == "BLOCKED" and not p2_only for _k, v, p2_only in latest_pub_v.values())))
+        has_blocked_cr, has_blocked_pub_c = bool(head_cr_map and not hard_blk and any(_is_p2_cr(ln, r) for (_s, ln), (_k, r) in head_cr_map.items())), bool(not hard_blk and any(v == "BLOCKED" and p2_only for _k, v, p2_only in latest_pub_v.values()))
         timeline: Sequence[Mapping[str, Any]] = ()
         if self._gate_override_label and any(lbl.strip().lower() == self._gate_override_label for lbl in labels):
             if not eff_owners:
@@ -3310,10 +3367,18 @@ class Reconciler:
                         owner_approved = True
                 else:
                     invalid_gate_override_reason = "gate_override_invalid_or_stale"
-        elif (eff_auth and any(policy_parity.cm_decisions.decision_comment_is_trusted(c, authorities=eff_auth) and policy_parity.cm_decisions.DECISION_MARKER_RE.search(str(c.get("body") or "")) for c in comments if isinstance(c, Mapping))) or any(str(((c.get("user") or {}).get("login")) or "").strip().lower() in {a for raw in (*self._trusted_audit_creators, getattr(self._client, "status_creator_login", None) or "", *eff_owners) if (a := str(raw).strip().lower()) and a not in policy_parity._FORBIDDEN_GRAD_AUTHORS} and policy_parity.p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)) or (repo_policy is not None and repo_policy.p2_round_limit is not None and any(str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and "CODE_MOWER_AUDIT_PUBLICATION:" in str(c.get("body") or "") and '"verdict":"BLOCKED"' in str(c.get("body") or "") for c in comments if isinstance(c, Mapping))):
+        elif has_blocked_cr or has_blocked_pub_c or has_dec_c or any(str(((c.get("user") or {}).get("login")) or "").strip().lower() in {a for raw in (*self._trusted_audit_creators, getattr(self._client, "status_creator_login", None) or "", *eff_owners) if (a := str(raw).strip().lower()) and a not in policy_parity._FORBIDDEN_GRAD_AUTHORS} and policy_parity.p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)):
             timeline = self._client.list_issue_timeline(slug, pr_number)
         latest_base_change_at = policy_parity.latest_base_change_timestamp(timeline)
-        p2_round_diffs, p2_round_ci_passed = policy_parity.collect_p2_history_evidence(self._client, slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, default_branch=default_branch, base_branch=base_branch, repo_private=repo_private, labels=labels, comments=comments, publication_runs=publication_runs, repo_policy=repo_policy, parse_binding=_parse_publication_comment_binding, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at)
+        if (has_blocked_cr or has_blocked_pub_c) and has_dec_c:
+            head_decs = policy_parity.collect_trusted_decisions(comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=head_sha, pr_author=pr_author, base_ref=base_branch, base_sha=base_sha, latest_base_change_at=latest_base_change_at, allow_solo_owner_self=_has_recognized_agent_builder_provenance(labels), repo_owner=slug.split("/", 1)[0].lower() if "/" in slug else "")[0]
+            if any(_is_hard_cr(ln, r) and not policy_parity.is_blocked_check_run_waived(r, lane=ln, pr_number=pr_number, head_sha=head_sha, decision_records=head_decs, norm_lane=_normalize_audit_product_lane, latest_base_change_at=latest_base_change_at) for (_s, ln), (_k, r) in head_cr_map.items()): has_blocked_cr = has_blocked_pub_c = False  # noqa: E701
+            elif has_blocked_cr: has_blocked_cr = any(_is_p2_cr(ln, r) and not policy_parity.is_blocked_check_run_waived(r, lane=ln, pr_number=pr_number, head_sha=head_sha, decision_records=head_decs, norm_lane=_normalize_audit_product_lane, latest_base_change_at=latest_base_change_at) for (_s, ln), (_k, r) in head_cr_map.items())  # noqa: E701
+        p2_historical_check_runs: tuple[Mapping[str, Any], ...] = ()
+        if is_trusted_cr is not None and (has_blocked_cr or has_blocked_pub_c):
+            p2_round_diffs, p2_round_ci_passed, p2_historical_check_runs = policy_parity.collect_check_run_p2_history_evidence(self._client, slug, pr_number=pr_number, head_sha=head_sha, base_branch=base_branch, repo_private=repo_private, labels=labels, check_runs=check_runs, timeline=timeline, repo_policy=repo_policy, is_trusted_check_run=is_trusted_cr, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk if self._client.actions_read_enabled else None, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at, comments=comments, publication_runs=publication_runs, repo_id=repo_id, default_branch=default_branch, parse_binding=_parse_publication_comment_binding, is_trusted_audit_status=lambda st: _is_trusted_audit_status(st, pr_author=pr_author.strip().lower(), trusted_creators_lower=trusted_creators_l, trusted_app_slugs_lower=trusted_app_slugs_l), current_ci_passed=head_ci_ok)
+        else:
+            p2_round_diffs, p2_round_ci_passed = policy_parity.collect_p2_history_evidence(self._client, slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, default_branch=default_branch, base_branch=base_branch, repo_private=repo_private, labels=labels, comments=comments, publication_runs=publication_runs, repo_policy=repo_policy, parse_binding=_parse_publication_comment_binding, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at)
 
         additions = _as_non_negative_int(pr_payload.get("additions"))
         deletions = _as_non_negative_int(pr_payload.get("deletions"))
@@ -3348,7 +3413,7 @@ class Reconciler:
             pr_changed_lines=additions + deletions if additions is not None and deletions is not None else None,
             pr_changed_files=declared_changed_files,
             repo_policy=repo_policy, decision_authorities=eff_auth, decision_authorities_override=self._decision_authorities_override, owner_logins=eff_owners, owner_changes_requested=owner_changes_requested,
-            base_sha=base_sha, latest_base_change_at=latest_base_change_at, app_bot_login=getattr(self._client, "status_creator_login", None) or "", p2_round_diffs=p2_round_diffs, p2_round_ci_passed=p2_round_ci_passed,
+            base_sha=base_sha, latest_base_change_at=latest_base_change_at, app_bot_login=getattr(self._client, "status_creator_login", None) or "", p2_round_diffs=p2_round_diffs, p2_round_ci_passed=p2_round_ci_passed, p2_historical_check_runs=p2_historical_check_runs,
         )
 
     def _fetch_cached_workflow_run(self, slug: str, rid: int, pub_runs: Mapping[int, Mapping[str, Any]]) -> Mapping[str, Any] | None:

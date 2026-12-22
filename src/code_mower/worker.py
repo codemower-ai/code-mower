@@ -233,31 +233,40 @@ def _sanitize_summary(raw: Any, *, lane: str, verdict: str, findings_count: int)
     fallback = f"{lane} audit {verdict} ({findings_count} {'finding' if findings_count == 1 else 'findings'})"
     cleaned = re.sub(r"\s+", " ", re.sub(r"[^\x20-\x7e]+", " ", raw)).strip()[:240].strip() if isinstance(raw, str) else ""
     return fallback if (not cleaned or _SUMMARY_PROSE_RE.search(cleaned) or any(p.search(cleaned) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.contains_unsafe_finding_text(cleaned)) else cleaned
+_UNSAFE_APOSTROPHE_RE = re.compile(r"(?<![A-Za-z])'|'(?!(?:s|t|re|ve|ll|d|m)(?![A-Za-z0-9_']))", re.IGNORECASE)
+def _has_unsafe_delim(text: str) -> bool:
+    return not text.isascii() or '"' in text or "`" in text or bool(_UNSAFE_APOSTROPHE_RE.search(text))
 def _sanitize_fix_hint(raw: Any) -> str | None:
-    if not isinstance(raw, str) or not raw.strip() or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS):
-        return None
+    if not isinstance(raw, str) or not raw.strip() or _has_unsafe_delim(raw) or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS): return None  # noqa: E701
     cleaned = publication.sanitize_finding_title(raw)
-    if cleaned == publication.REDACTED_TITLE or publication.REDACTED_VALUE in cleaned or publication.REDACTED_PATH in cleaned or _SUMMARY_PROSE_RE.search(cleaned):
-        return None
-    return cleaned
+    return None if (cleaned == publication.REDACTED_TITLE or publication.REDACTED_VALUE in cleaned or publication.REDACTED_PATH in cleaned or _has_unsafe_delim(cleaned) or _SUMMARY_PROSE_RE.search(cleaned)) else cleaned
 _FINDING_ID_LANES: Mapping[str, str] = {"antigravity": "antigravity-cli"}
 def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any], *, raw_verdict: str, lane: str) -> tuple[list[dict[str, Any]], int, bool]:
     raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else None)
     id_lane = _FINDING_ID_LANES.get(lane, lane)
     norm_raw = [normalize_structured_finding(it, lane=id_lane) if isinstance(it, dict) else it for it in raw_findings] if raw_findings is not None else None
+    raw_body, legacy_total = data.get("comment_body") or nested.get("comment_body"), 0
+    norm_titles = lambda items: [{**it, "title": publication.REDACTED_TITLE if _has_unsafe_delim(it["title"]) else it["title"]} if isinstance(it, dict) and isinstance(it.get("title"), str) else it for it in items]  # noqa: E731
     extract_input: dict[str, Any] = {
         "verdict": raw_verdict.upper(),
-        "comment_body": data.get("comment_body") or nested.get("comment_body"),
+        "comment_body": raw_body,
         "findings_total": data.get("findings_total", nested.get("findings_total")),
         "findings_truncated": data.get("findings_truncated") is True or nested.get("findings_truncated") is True,
     }
-    if norm_raw is not None:
-        extract_input["findings"] = norm_raw
+    if norm_raw is not None and (any(isinstance(it, dict) for it in norm_raw) or raw_verdict.upper() != "BLOCKED"):
+        extract_input["findings"] = norm_titles(norm_raw)
+    elif isinstance(raw_body, str):
+        m_items, _ = publication._extract_marker_findings(raw_body)
+        if fb_items := (m_items or publication._extract_bullet_findings(raw_body)):
+            legacy_total, _ = publication._extract_legacy_comment_totals(raw_body, len(fb_items))
+            extract_input["findings"], extract_input["comment_body"], extract_input["findings_truncated"] = norm_titles(fb_items), None, True
     sanitized, total_valid, truncated = publication.extract_sanitized_findings_with_metadata(extract_input, strip_worktree_prefix=True)
+    for entry in sanitized:
+        if _has_unsafe_delim(entry["title"]): entry["title"] = publication.REDACTED_TITLE  # noqa: E701
     with _guard("invalid_verdict_artifact", publication.Refused, ValueError):
         publication.validate_findings(sanitized)
     raw_count = len(raw_findings) if raw_findings is not None else 0
-    total_count = max(total_valid, raw_count)
+    total_count = max(total_valid, raw_count, legacy_total)
     truncated = truncated or (len(sanitized) < total_count)
     if norm_raw is not None:
         valid_raw = [it for it in norm_raw if isinstance(it, dict) and str(it.get("severity") or "").strip().upper() in publication.FINDING_SEVERITIES]
@@ -278,10 +287,12 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
     _req(isinstance(a_repo, str) and a_repo.strip().lower() == repo.lower() and type(a_pr) is int and a_pr == pr_number and isinstance(a_sha, str) and a_sha.strip().lower() == head_sha and (a_end is None or (isinstance(a_end, str) and a_end.strip().lower() == head_sha)) and (a_lane is None or vendors.canonicalize_lane_alias(a_lane) == lane), "invalid_verdict_artifact")
     nested = data["verdict"] if isinstance(data.get("verdict"), Mapping) else data
     raw_verdict = _req((rv := str(nested.get("verdict") or "").strip().lower()) in {"pass", "blocked"}, "inconclusive_verdict", rv)
-    _req(data.get("stale") is not True and not (raw_verdict == "pass" and (data.get("diff_truncated") is True or nested.get("diff_truncated") is True)), "inconclusive_verdict")
+    diff_truncated = data.get("diff_truncated") is True or nested.get("diff_truncated") is True
+    _req(data.get("stale") is not True and not (raw_verdict == "pass" and diff_truncated), "inconclusive_verdict")
     include_findings = data.get("include_structured_findings") is True
     if include_findings:
         sanitized_findings, findings_count, findings_truncated = _extract_verdict_findings(data, nested, raw_verdict=raw_verdict, lane=lane)
+        findings_truncated = findings_truncated or diff_truncated
         payload_findings: tuple[dict[str, Any], ...] | None = tuple(sanitized_findings)
     else:
         raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else [])

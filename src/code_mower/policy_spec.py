@@ -120,7 +120,7 @@ def parse_auto_merge_policy(raw: Mapping[str, Any] | None) -> AutoMergePolicy:
 
 @dataclass(frozen=True)
 class PublicationPolicy:
-    """Opt-in audit publication schema (metadata-only by default)."""
+    """Audit publication schema (`solo`/`team` default to sanitized structured findings; `regulated` metadata-only)."""
 
     include_structured_findings: bool = False
 
@@ -132,17 +132,19 @@ class PublicationPolicy:
         return {"include_structured_findings": self.include_structured_findings}
 
 
-def parse_publication_policy(raw: Mapping[str, Any] | None) -> PublicationPolicy:
-    """Strictly parse an opt-in `publication` mapping, failing closed on any unknown key or invalid type."""
+def default_include_structured_findings_for_preset(preset: str, *, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER) -> bool: return gate_publisher == "cloud_app" and preset in {"solo", "team"}  # noqa: E701
+def parse_publication_policy(raw: Mapping[str, Any] | None, *, default_include_structured_findings: bool = False) -> PublicationPolicy:
+    """Strictly parse a `publication` mapping, failing closed on any unknown key or invalid type."""
     if raw is None:
-        return PublicationPolicy()
+        return PublicationPolicy(include_structured_findings=default_include_structured_findings)
     if not isinstance(raw, Mapping):
         raise PolicySpecError("publication must be a mapping")
     _reject_unknown(raw, ALLOWED_PUBLICATION_KEYS, "publication")
     return PublicationPolicy(
-        include_structured_findings=raw.get("include_structured_findings", False),
+        include_structured_findings=raw.get("include_structured_findings", default_include_structured_findings),
     )
 
+_UNSET_PUBLICATION: Any = object()
 
 @dataclass(frozen=True)
 class PolicySpec:
@@ -152,9 +154,11 @@ class PolicySpec:
     auto_approve: cm_auto_approve.AutoApprovePolicy = field(default_factory=cm_auto_approve.AutoApprovePolicy)
     max_pr_lines_explicit: bool = field(default=True, compare=False, repr=False)
     auto_merge: AutoMergePolicy = field(default_factory=AutoMergePolicy)
-    publication: PublicationPolicy = field(default_factory=PublicationPolicy)
+    publication: PublicationPolicy = field(default=_UNSET_PUBLICATION)
 
     def __post_init__(self) -> None:
+        if self.publication is _UNSET_PUBLICATION:
+            object.__setattr__(self, "publication", PublicationPolicy(include_structured_findings=default_include_structured_findings_for_preset(self.preset, gate_publisher=self.gate_publisher)))
         if not isinstance(self.auto_approve, cm_auto_approve.AutoApprovePolicy):
             raise PolicySpecError("auto_approve must be an AutoApprovePolicy")
         if not isinstance(self.auto_merge, AutoMergePolicy):
@@ -322,7 +326,7 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         raw_publication = raw.get("publication")
         if "publication" in raw and not isinstance(raw_publication, Mapping):
             raise PolicySpecError("publication must be a mapping")
-        publication = parse_publication_policy(raw_publication)
+        publication = parse_publication_policy(raw_publication, default_include_structured_findings=default_include_structured_findings_for_preset(profile.name, gate_publisher=gate_pub))
         if "budgets" in raw and raw["budgets"] is None: raise PolicySpecError("budgets must be a mapping")  # noqa: E701
         max_diff, max_lines, max_budget = _parse_budgets(raw.get("budgets"))
         max_pr_lines_explicit = isinstance(raw_budgets := raw.get("budgets"), Mapping) and "max_pr_lines" in raw_budgets
@@ -393,6 +397,9 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
     }
     if spec.max_pr_lines_explicit:
         projection["max_pr_lines"] = spec.max_pr_lines
+    if spec.blocking_severities != cm_config.VALID_BLOCKER_SEVERITIES:
+        projection["blocker_severities"] = list(spec.blocking_severities)
+        projection["policy_profile"] = spec.preset
     return projection
 
 
