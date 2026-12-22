@@ -19,6 +19,8 @@ class FleetUpgradeTests(unittest.TestCase):
         self.assertEqual(report["steps"][3]["commands"][0][:6], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--"])
         self.assertEqual(report["steps"][4]["command"], ["code-mower", "doctor", "--fleet", "--json", "--target-version", "3.0.0", "--cloud-gate-url", "https://gate.example.invalid"])
         self.assertIn("Next: rerun with --apply", fleet_upgrade.render_fleet_upgrade_text(report))
+        dry_unpin = fleet_upgrade.run_fleet_upgrade(worker_hosts=("local",))
+        self.assertIn("<resolved-local-cli-version>", dry_unpin["steps"][1]["commands"][0])
 
     def test_apply_verifies_railway_domain_deploy_id_version_upgraded_cli_and_timeouts(self) -> None:
         calls, probes, dep_polls, now = [], [], [0], [0.0]
@@ -63,8 +65,8 @@ class FleetUpgradeTests(unittest.TestCase):
         def noid_run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if argv[:2] == ["railway", "redeploy"]: return _proc(argv, 0, stdout="{}")  # noqa: E701
             noid_polls[0] += 1
-            return _proc(argv, 0, stdout=json.dumps([{"id": "dep-old", "status": "SUCCESS"}] if noid_polls[0] == 1 else [{"id": "dep-stale", "status": "SUCCESS", "createdAt": "2020-01-01T00:00:00Z"}, {"id": "dep-a", "status": "SUCCESS"}, {"id": "dep-b", "status": "BUILDING"}]))
-        rep_ambig = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, railway_service="cloud-gate", apply=True, run=noid_run, monotonic=lambda: 0.0)
+            return _proc(argv, 0, stdout=json.dumps([[{"id": "dep-old", "status": "SUCCESS"}], [{"id": "dep-stale", "status": "SUCCESS", "createdAt": "2020-01-01T00:00:00Z"}, {"id": "dep-a", "status": "BUILDING"}], [{"id": "dep-a", "status": "SUCCESS"}, {"id": "dep-b", "status": "BUILDING"}]][min(noid_polls[0] - 1, 2)]))
+        rep_ambig = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, railway_service="cloud-gate", apply=True, poll_interval=0.0, run=noid_run, monotonic=lambda: 0.0, sleep=lambda _: None)
         self.assertIn("ambiguous Railway rollout: 2 concurrent", rep_ambig["steps"][0]["error"])
         rep_smk = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 0, stdout=json.dumps({"action": "self-update", "ok": True})) if "self-update" in argv else _proc(argv, 1, stdout=json.dumps({"action": "smoke", "ok": False, "checks": [{"provider": "claude", "ok": False, "status": "auth_error", "detail": "token expired"}]})))
         rep_smk_inc = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 0, stdout=json.dumps({"action": "self-update", "ok": True})) if "self-update" in argv else _proc(argv, 0, stdout=json.dumps({"schema_version": worker_service.SCHEMA_VERSION, "action": "smoke", "ok": True, "lanes": ["claude", "codex"], "checks": [{"provider": "codex", "ok": True, "status": "ok"}], "summary": {"total": 1, "passed": 1, "failed": 0}})))

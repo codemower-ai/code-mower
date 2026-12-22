@@ -97,25 +97,27 @@ def _list_railway_deploys(list_argv: Sequence[str], *, run: RunFn, timeout: floa
         out.append((did.strip(), st.strip().upper(), _parse_iso_ts(item.get("createdAt") or item.get("created_at"))))
     return out, None
 def _wait_railway_deploy(list_argv: Sequence[str], *, prior_ids: frozenset[str], expected_id: str | None, started_at: float, deadline: float, poll_interval: float, run: RunFn, env: Mapping[str, str], monotonic: Callable[[], float], sleep: Callable[[float], None]) -> tuple[bool, str | None, int, str]:
-    attempts, reason = 0, "no deployment observed"
+    attempts, reason, explicit_id, tracked_id = 0, "no deployment observed", expected_id, expected_id
     while True:
-        if (rem := deadline - monotonic()) <= 0: return False, expected_id, attempts, f"Railway deployment did not reach SUCCESS after {attempts} poll(s): {reason}"  # noqa: E701
+        if (rem := deadline - monotonic()) <= 0: return False, tracked_id, attempts, f"Railway deployment did not reach SUCCESS after {attempts} poll(s): {reason}"  # noqa: E701
         attempts += 1
         deploys, err = _list_railway_deploys(list_argv, run=run, timeout=min(30.0, rem), env=env)
         target: tuple[str, str] | None = None
         if err is None:
-            if expected_id is not None: target = next(((d, s) for d, s, _ in deploys if d == expected_id), None)  # noqa: E701
+            if explicit_id is not None: target = next(((d, s) for d, s, _ in deploys if d == explicit_id), None)  # noqa: E701
             else:
                 unseen = [(d, s) for d, s, ts in deploys if d not in prior_ids and (ts is None or ts >= started_at)]
-                if len(unseen) > 1: return False, None, attempts, f"ambiguous Railway rollout: {len(unseen)} concurrent deployments observed"  # noqa: E701
-                if unseen: target, expected_id = unseen[0], unseen[0][0]  # noqa: E701
+                if len(unseen) > 1 or (tracked_id is not None and any(d != tracked_id for d, _ in unseen)):
+                    return False, None, attempts, f"ambiguous Railway rollout: {max(len(unseen), 2)} concurrent deployments observed"
+                if tracked_id is not None: target = next(((d, s) for d, s, _ in deploys if d == tracked_id), None)  # noqa: E701
+                elif unseen: target, tracked_id = unseen[0], unseen[0][0]  # noqa: E701
         if target is not None:
             dep_id, status = target
             if status == "SUCCESS": return True, dep_id, attempts, f"deployment {dep_id} reached SUCCESS"  # noqa: E701
             if status in _RAILWAY_FAIL_STATES: return False, dep_id, attempts, f"deployment {dep_id} ended in {status}"  # noqa: E701
             reason = f"deployment {dep_id} status={status}"
-        else: reason = err or (f"waiting for deployment {expected_id}" if expected_id else "waiting for new deployment")  # noqa: E701
-        if (rem := deadline - monotonic()) <= 0: return False, (target[0] if target else expected_id), attempts, f"Railway deployment did not reach SUCCESS after {attempts} poll(s): {reason}"  # noqa: E701
+        else: reason = err or (f"waiting for deployment {tracked_id}" if tracked_id else "waiting for new deployment")  # noqa: E701
+        if (rem := deadline - monotonic()) <= 0: return False, (target[0] if target else tracked_id), attempts, f"Railway deployment did not reach SUCCESS after {attempts} poll(s): {reason}"  # noqa: E701
         sleep(min(poll_interval, rem))
 def _poll_readyz(readyz_url: str, *, expected_version: str | None, require_version: bool, deadline: float, poll_interval: float, http_probe: HttpProbeFn, monotonic: Callable[[], float], sleep: Callable[[float], None]) -> tuple[bool, int, str, bool]:
     attempts, reason = 0, "no response"
@@ -254,10 +256,10 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
                 healthy, attempts, detail, ver_ok = _poll_readyz(readyz_url, expected_version=eff_ver, require_version=(not skip_version_check), deadline=rail_deadline, poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper)
                 _record({"step": step_name, "ok": healthy, "status": "ok" if healthy else "failed", **meta, **({"deployment_id": dep_id, "deployment_polls": dep_polls} if dep_id else {}), "readyz_attempts": attempts, "version_verified": ver_ok, "detail": detail, **({} if healthy else {"error": detail})})
             elif deploy_ok: _record({"step": step_name, "ok": True, "status": "ok", **meta, "deployment_id": dep_id, "deployment_polls": dep_polls})  # noqa: E701
-    connect_timeout = max(1, min(int(readyz_timeout), 10))
+    connect_timeout, plan_ver = max(1, min(int(readyz_timeout), 10)), (eff_ver or ("<resolved-local-cli-version>" if (not apply and local_cli) else None))
     for host in valid_hosts:
         if failed_step is not None: break  # noqa: E701
-        upd_argv = _worker_cmd(host, ["worker", "self-update", "--apply", *(["--version", eff_ver] if eff_ver else []), "--json"], local_prefix=local_prefix, connect_timeout=connect_timeout)
+        upd_argv = _worker_cmd(host, ["worker", "self-update", "--apply", *(["--version", plan_ver] if plan_ver else []), "--json"], local_prefix=local_prefix, connect_timeout=connect_timeout)
         smk_argv = _worker_cmd(host, ["worker", "smoke", "--json"], local_prefix=local_prefix, connect_timeout=connect_timeout)
         step_name, cmds, w_env = f"worker:{host}", [upd_argv, smk_argv], (local_env if host == "local" else base_env)
         w_timeout = explicit_timeout if explicit_timeout is not None else (runners.REMOTE_UPGRADE_SSH_TIMEOUT if host != "local" else DEFAULT_STEP_TIMEOUT)
@@ -275,7 +277,7 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
                 break
         else: _record({"step": step_name, "host": host, "ok": True, "status": "ok", "commands": cmds, "self_update_ok": True, "smoke_ok": True})  # noqa: E701
     if failed_step is None and not skip_doctor:
-        doc_argv = [*local_prefix, "doctor", "--fleet", "--json", *(["--target-version", eff_ver] if eff_ver else []), *(["--cloud-gate-url", valid_url] if valid_url else [])]
+        doc_argv = [*local_prefix, "doctor", "--fleet", "--json", *(["--target-version", plan_ver] if plan_ver else []), *(["--cloud-gate-url", valid_url] if valid_url else [])]
         if not apply: _record({"step": "doctor", "ok": True, "status": "dry_run", "command": doc_argv})  # noqa: E701
         else:
             proc, err = _exec_cmd(doc_argv, run=runner, timeout=step_timeout, env=local_env)

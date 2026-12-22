@@ -35,14 +35,14 @@ _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
     ("reusable-ref", False, re.compile(rf"--reusable-ref\s+v({_PEP440_VER}){_VER_END}")),
     ("release-var", False, re.compile(rf"RELEASE_VERSION:?-({_PEP440_VER}){_VER_END}")),
     ("git-pin", False, re.compile(rf"codemower-ai/code-mower\.git@v({_PEP440_VER}){_VER_END}")),
-    ("current-version", True, re.compile(rf"(?i)\bcurrent\s+v({_PEP440_VER}){_VER_END}")),
+    ("current-version", True, re.compile(rf"(?i)\bcurrent\s+[`*_]*v({_PEP440_VER})[`*_]*{_VER_END}")),
     ("runtime-image", False, re.compile(rf"code-mower-runtime:v({_PEP440_VER}){_VER_END}")),
     ("start-here", True, re.compile(rf"(?i)\bStart\s+here\s*\(v({_PEP440_VER})\)")),
     ("blob-tag", False, re.compile(rf"github\.com/codemower-ai/code-mower/blob/v({_PEP440_VER})/")),
     ("blob-label", False, re.compile(rf"\[[^\]\n]*?`?v({_PEP440_VER})`?[^\]\n]*\]\(https://github\.com/codemower-ai/code-mower/blob/v{_PEP440_VER}/")),
     ("release-link", False, re.compile(rf"github\.com/codemower-ai/code-mower/releases/tag/v({_PEP440_VER})")),
     ("release-label", False, re.compile(rf"\[[^\]\n]*?`?v({_PEP440_VER})`?[^\]\n]*\]\(https://github\.com/codemower-ai/code-mower/releases/tag/v{_PEP440_VER}\)")),
-    ("current-claim", True, re.compile(rf"(?i)\b(?:remain\s+outside|on\s+clean\s+repositories\s+in)\s+`?v({_PEP440_VER})`?{_VER_END}")),
+    ("current-claim", True, re.compile(rf"(?i)\b(?:remain\s+outside|on\s+clean\s+repositories\s+in)\s+[`*_]*v({_PEP440_VER})[`*_]*{_VER_END}")),
 )
 
 
