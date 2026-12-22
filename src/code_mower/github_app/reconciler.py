@@ -1286,9 +1286,13 @@ def _snapshot_changed_paths(snapshot: PullRequestSnapshot) -> tuple[str, ...] | 
     if snapshot.changed_files is None or snapshot.changed_files_incomplete or snapshot.changed_files_count not in (None, len(snapshot.changed_files)): return None  # noqa: E701
     paths: list[str] = []
     for raw in snapshot.changed_files:
-        fn, st, prev, has_prev = (raw, "modified", None, False) if isinstance(raw, str) else ((raw.filename, raw.status, raw.previous_filename, raw.previous_filename is not None) if isinstance(raw, ChangedFileMetadata) else ((raw.get("filename"), raw.get("status") or "modified", raw.get("previous_filename"), raw.get("previous_filename") is not None) if isinstance(raw, Mapping) else ((raw[0], raw[1] if len(raw) > 1 and raw[1] is not None else "modified", raw[4] if len(raw) > 4 else None, len(raw) > 4 and raw[4] is not None) if isinstance(raw, tuple) and raw else (None, "", None, False))))
-        if type(fn) is not str or not fn or fn != fn.strip() or (has_prev and (type(prev) is not str or not prev or prev != prev.strip())) or (str(st).strip().lower() in {"renamed", "copied"} and not has_prev): return None  # noqa: E701
-        paths.extend((fn, prev) if has_prev and type(prev) is str else (fn,))
+        if isinstance(raw, str): fn, st, prev = raw, "modified", None  # noqa: E701
+        elif isinstance(raw, ChangedFileMetadata): fn, st, prev = raw.filename, raw.status, raw.previous_filename  # noqa: E701
+        elif isinstance(raw, Mapping): fn, st, prev = raw.get("filename"), raw.get("status") or "modified", raw.get("previous_filename")  # noqa: E701
+        elif isinstance(raw, tuple) and raw: fn, st, prev = raw[0], (raw[1] if len(raw) > 1 and raw[1] is not None else "modified"), (raw[4] if len(raw) > 4 else None)  # noqa: E701
+        else: return None  # noqa: E701
+        if type(fn) is not str or not fn or fn != fn.strip() or (prev is not None and (type(prev) is not str or not prev or prev != prev.strip())) or (str(st).strip().lower() in {"renamed", "copied"} and prev is None): return None  # noqa: E701
+        paths.extend((fn, prev) if prev is not None else (fn,))
     return tuple(paths)
 
 
@@ -3060,9 +3064,7 @@ class Reconciler:
                 deletions = item.get("deletions")
                 has_counts = _as_non_negative_int(additions) is not None and _as_non_negative_int(deletions) is not None
                 raw_prev = item.get("previous_filename")
-                previous_filename = (
-                    raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
-                )
+                previous_filename = raw_prev if isinstance(raw_prev, str) else ("" if raw_prev is not None else None)
                 parsed_files.append(
                     ChangedFileMetadata(
                         filename=str(item["filename"]),
@@ -3333,7 +3335,12 @@ class Reconciler:
                 owner_logins=eff_owners,
             )
             owner_changes_requested = _has_owner_changes_requested(reviews, owner_logins=eff_owners)
-        can_collect_p2 = bool(repo_policy is not None and repo_policy.p2_round_limit is not None and repo_policy.p2_round_limit <= 48 and (repo_private is False or self._p2_diff_provider is not None))
+        ci_cr = [r for r in check_runs if not ((rs := str(r.get("head_sha") or "").strip().lower()) and rs != head_sha) and not _is_internal_code_mower_check(str(r.get("name") or "").strip(), app_slug=(str(r["app"].get("slug") or "") if isinstance(r.get("app"), Mapping) else None), is_check_run=True, verified_workflow_path=(verified_check_workflows.get((rid, sid)) if (rid := _extract_actions_run_id(r, slug)) is not None and isinstance(cs := r.get("check_suite"), Mapping) and type(sid := cs.get("id")) is int else None))]
+        ci_st: dict[str, str] = {}
+        for st in commit_statuses:
+            if (sctx := str(st.get("context") or "").strip()) and sctx not in ci_st and not _is_internal_code_mower_check(sctx, is_check_run=False): ci_st[sctx] = str(st.get("state") or "").lower()  # noqa: E701
+        head_ci_ok = all(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() in PASSING_CHECK_CONCLUSIONS for r in ci_cr) and all(s == "success" for s in ci_st.values()) and (any(str(r.get("conclusion") or "").lower() == "success" for r in ci_cr) or any(s == "success" for s in ci_st.values()))
+        can_collect_p2 = bool(head_ci_ok and repo_policy is not None and repo_policy.p2_round_limit is not None and repo_policy.p2_round_limit <= 48 and (repo_private is False or self._p2_diff_provider is not None))
         has_dec_c = bool(eff_auth and any(policy_parity.cm_decisions.decision_comment_is_trusted(c, authorities=eff_auth) and policy_parity.cm_decisions.DECISION_MARKER_RE.search(str(c.get("body") or "")) for c in comments if isinstance(c, Mapping)))
         head_cr_map = policy_parity._latest_trusted_check_runs(check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, expected_pr_number=pr_number) if (can_collect_p2 and is_trusted_cr is not None) else {}
         _is_p2_cr = lambda ln, r: (rows := policy_parity.parse_check_run_findings(r, expected_lane=ln, expected_pr_number=pr_number, norm_lane=_normalize_audit_product_lane)) is not None and (c := policy_parity._p2_counts_from_rows(rows))[:2] == (0, 0) and c[2] > 0  # noqa: E731
@@ -3369,7 +3376,7 @@ class Reconciler:
             elif has_blocked_cr: has_blocked_cr = any(_is_p2_cr(ln, r) and not policy_parity.is_blocked_check_run_waived(r, lane=ln, pr_number=pr_number, head_sha=head_sha, decision_records=head_decs, norm_lane=_normalize_audit_product_lane, latest_base_change_at=latest_base_change_at) for (_s, ln), (_k, r) in head_cr_map.items())  # noqa: E701
         p2_historical_check_runs: tuple[Mapping[str, Any], ...] = ()
         if is_trusted_cr is not None and (has_blocked_cr or has_blocked_pub_c):
-            p2_round_diffs, p2_round_ci_passed, p2_historical_check_runs = policy_parity.collect_check_run_p2_history_evidence(self._client, slug, pr_number=pr_number, head_sha=head_sha, base_branch=base_branch, repo_private=repo_private, labels=labels, check_runs=check_runs, timeline=timeline, repo_policy=repo_policy, is_trusted_check_run=is_trusted_cr, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk if self._client.actions_read_enabled else None, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at, comments=comments, publication_runs=publication_runs, repo_id=repo_id, default_branch=default_branch, parse_binding=_parse_publication_comment_binding, is_trusted_audit_status=lambda st: _is_trusted_audit_status(st, pr_author=pr_author.strip().lower(), trusted_creators_lower=trusted_creators_l, trusted_app_slugs_lower=trusted_app_slugs_l))
+            p2_round_diffs, p2_round_ci_passed, p2_historical_check_runs = policy_parity.collect_check_run_p2_history_evidence(self._client, slug, pr_number=pr_number, head_sha=head_sha, base_branch=base_branch, repo_private=repo_private, labels=labels, check_runs=check_runs, timeline=timeline, repo_policy=repo_policy, is_trusted_check_run=is_trusted_cr, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk if self._client.actions_read_enabled else None, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at, comments=comments, publication_runs=publication_runs, repo_id=repo_id, default_branch=default_branch, parse_binding=_parse_publication_comment_binding, is_trusted_audit_status=lambda st: _is_trusted_audit_status(st, pr_author=pr_author.strip().lower(), trusted_creators_lower=trusted_creators_l, trusted_app_slugs_lower=trusted_app_slugs_l), current_ci_passed=head_ci_ok)
         else:
             p2_round_diffs, p2_round_ci_passed = policy_parity.collect_p2_history_evidence(self._client, slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, default_branch=default_branch, base_branch=base_branch, repo_private=repo_private, labels=labels, comments=comments, publication_runs=publication_runs, repo_policy=repo_policy, parse_binding=_parse_publication_comment_binding, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at)
 

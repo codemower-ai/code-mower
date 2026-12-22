@@ -550,8 +550,11 @@ def _timeline_head_shas(timeline: Sequence[Mapping[str, Any]], *, head_sha: str,
             shas.append(cand)
     return [] if (head_sha in shas and shas[-1] != head_sha) else (shas if head_sha in shas else [*shas, head_sha])
 
-def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: int, head_sha: str, base_branch: str, repo_private: bool | None, labels: Sequence[str], check_runs: Sequence[Mapping[str, Any]], timeline: Sequence[Mapping[str, Any]], repo_policy: RepoPolicy | None, is_trusted_check_run: Callable[[Mapping[str, Any]], bool], is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], norm_builder: Callable[[str], str], norm_product: Callable[[str], str], recognized_builders: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None = None, base_touched_paths: frozenset[str] | None = None, diff_provider: Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None = None, latest_base_change_at: str = "", comments: Sequence[Mapping[str, Any]] = (), publication_runs: dict[int, Mapping[str, Any]] | None = None, repo_id: int | None = None, default_branch: str = "", parse_binding: Callable[..., Any] | None = None, is_trusted_audit_status: Callable[[Mapping[str, Any]], bool] | None = None) -> tuple[dict[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]], dict[str, bool], tuple[Mapping[str, Any], ...]]:
-    if repo_policy is None or repo_policy.p2_round_limit is None or repo_policy.p2_round_limit > 48 or (repo_private is not False and diff_provider is None): return {}, {}, ()  # noqa: E701
+def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: int, head_sha: str, base_branch: str, repo_private: bool | None, labels: Sequence[str], check_runs: Sequence[Mapping[str, Any]], timeline: Sequence[Mapping[str, Any]], repo_policy: RepoPolicy | None, is_trusted_check_run: Callable[[Mapping[str, Any]], bool], is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], norm_builder: Callable[[str], str], norm_product: Callable[[str], str], recognized_builders: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None = None, base_touched_paths: frozenset[str] | None = None, diff_provider: Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None = None, latest_base_change_at: str = "", comments: Sequence[Mapping[str, Any]] = (), publication_runs: dict[int, Mapping[str, Any]] | None = None, repo_id: int | None = None, default_branch: str = "", parse_binding: Callable[..., Any] | None = None, is_trusted_audit_status: Callable[[Mapping[str, Any]], bool] | None = None, current_ci_passed: bool | None = None) -> tuple[dict[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]], dict[str, bool], tuple[Mapping[str, Any], ...]]:
+    if repo_policy is None or repo_policy.p2_round_limit is None or repo_policy.p2_round_limit > 48 or (repo_private is not False and diff_provider is None) or current_ci_passed is False: return {}, {}, ()  # noqa: E701
+    if current_ci_passed is None:
+        head_ci = [r for r in check_runs if isinstance(r, Mapping) and not ((rs := str(r.get("head_sha") or "").strip().lower()) and rs != head_sha.lower()) and not is_internal_check(str(r.get("name") or "").strip(), app_slug=(str(r["app"].get("slug") or "") if isinstance(r.get("app"), Mapping) else None), is_check_run=True)]
+        if not (any(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() == "success" for r in head_ci) and all(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() in passing_conclusions for r in head_ci)): return {}, {}, ()  # noqa: E701
     target, blocked_lanes, has_p2_head, head_order_items, order_items, hist_runs = head_sha.lower(), set(), False, [], [], []
     for (_s, lane), ((_st, rid, idx), run) in _latest_trusted_check_runs(check_runs, target_sha=target, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_product, expected_pr_number=pr_number).items():
         if not _check_run_after_base_change(run, latest_base_change_at): continue  # noqa: E701
@@ -688,12 +691,9 @@ def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozens
         def _append_cr_p2(rsha: str, lane: str, verdict: str, counts: tuple[Any, ...], ts: str, rid: int, idx: int) -> None:
             entry = P2RoundEntry(rsha, lane, verdict, *counts, ts, rid, idx)
             if (rsha, lane) in comment_slots:
-                ci = comment_slots[(rsha, lane)][1]
-                prev = p2_entries[ci]
-                conflict = (verdict == "pass" and prev.verdict == "blocked") or (verdict == "blocked" and (entry.p0 > 0 or entry.p1 > 0 or prev.p0 > 0 or prev.p1 > 0 or prev.verdict != "blocked" or set(prev.finding_ids) != set(entry.finding_ids)))
-                if conflict:
-                    p2_entries[ci] = P2RoundEntry(prev.head_sha, prev.lane, "blocked", *_FAIL_CLOSED_FINDINGS, prev.timestamp, prev.comment_id, prev.order_index)
-                    entry = P2RoundEntry(rsha, lane, "blocked", *_FAIL_CLOSED_FINDINGS, ts, rid, idx)
+                ci, prev = comment_slots[(rsha, lane)][1], p2_entries[comment_slots[(rsha, lane)][1]]
+                if (verdict == "pass" and prev.verdict == "blocked") or (verdict == "blocked" and (entry.p0 > 0 or entry.p1 > 0 or prev.p0 > 0 or prev.p1 > 0 or prev.verdict != "blocked" or set(prev.finding_ids) != set(entry.finding_ids))):
+                    p2_entries[ci], entry = P2RoundEntry(prev.head_sha, prev.lane, "blocked", *_FAIL_CLOSED_FINDINGS, prev.timestamp, prev.comment_id, prev.order_index), P2RoundEntry(rsha, lane, "blocked", *_FAIL_CLOSED_FINDINGS, ts, rid, idx)
             p2_entries.append(entry)
         for (rsha, lane), ((_st, rid, idx), run) in (*cr_hist.items(), *cr_head.items()):
             is_fail, ts = (str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure"), _valid_check_run_ts(run)
@@ -701,20 +701,14 @@ def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozens
                 if is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=norm_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs):
                     if exact_head_verdicts.get(lane) == "pass":
                         waived_lanes.add(lane)
-                        if collect_p2_history and ts:
-                            _append_cr_p2(rsha, lane, "pass", (0, 0, 0, (), (), ()), ts, rid, idx)
+                        if collect_p2_history and ts: _append_cr_p2(rsha, lane, "pass", (0, 0, 0, (), (), ()), ts, rid, idx)  # noqa: E701
                     continue
                 if ts and _check_run_after_base_change(run, snapshot.latest_base_change_at) and (rows := parse_check_run_findings(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, norm_lane=norm_lane, blocker_severities=blk_sevs)) is not None:
                     pub_blocked_lanes.add(lane)
-                    if collect_p2_history:
-                        _append_cr_p2(rsha, lane, "blocked", _p2_counts_from_rows(rows), ts, rid, idx)
-                elif collect_p2_history:
-                    _append_cr_p2(rsha, lane, "blocked", _FAIL_CLOSED_FINDINGS, ts or "1970-01-01T00:00:01Z", rid, idx)
+                    if collect_p2_history: _append_cr_p2(rsha, lane, "blocked", _p2_counts_from_rows(rows), ts, rid, idx)  # noqa: E701
+                elif collect_p2_history: _append_cr_p2(rsha, lane, "blocked", _FAIL_CLOSED_FINDINGS, ts or "1970-01-01T00:00:01Z", rid, idx)  # noqa: E701
             elif collect_p2_history and _check_run_after_base_change(run, snapshot.latest_base_change_at):
-                if ts and _check_run_header_matches(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, expected_verdict="pass", norm_lane=norm_lane)[0]:
-                    _append_cr_p2(rsha, lane, "pass", (0, 0, 0, (), (), ()), ts, rid, idx)
-                elif ts and is_fail and (rows := parse_check_run_findings(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, norm_lane=norm_lane, blocker_severities=blk_sevs)) is not None:
-                    _append_cr_p2(rsha, lane, "blocked", _p2_counts_from_rows(rows), ts, rid, idx)
-                else:
-                    _append_cr_p2(rsha, lane, "blocked", _FAIL_CLOSED_FINDINGS, ts or "1970-01-01T00:00:01Z", rid, idx)
+                if ts and _check_run_header_matches(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, expected_verdict="pass", norm_lane=norm_lane)[0]: _append_cr_p2(rsha, lane, "pass", (0, 0, 0, (), (), ()), ts, rid, idx)  # noqa: E701
+                elif ts and is_fail and (rows := parse_check_run_findings(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, norm_lane=norm_lane, blocker_severities=blk_sevs)) is not None: _append_cr_p2(rsha, lane, "blocked", _p2_counts_from_rows(rows), ts, rid, idx)  # noqa: E701
+                else: _append_cr_p2(rsha, lane, "blocked", _FAIL_CLOSED_FINDINGS, ts or "1970-01-01T00:00:01Z", rid, idx)  # noqa: E701
     return frozenset(waived_lanes), protected_waived, tuple(p2_entries), frozenset(pub_blocked_lanes)
