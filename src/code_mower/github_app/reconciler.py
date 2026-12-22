@@ -2036,16 +2036,11 @@ def _format_p2_followup_issue_body(*, repo_slug: str, pr_number: int, head_sha: 
     entry_marker = p2_graduation.format_p2_followup_entry_marker(pr_number=pr_number, head_sha=head_sha, remaining_finding_ids=safe_ids)
     def _render(items: Sequence[p2_cap.P2FollowupFinding]) -> str:
         md = p2_cap.format_p2_followup_markdown(repo_slug=repo_slug, pr_number=pr_number, head_sha=head_sha, evaluation=evaluation, findings=items)
-        if missing := [fid for fid in safe_ids if f"`{fid}`" not in md]:
-            md = f"{md.rstrip()}\n\n**Additional remaining P2 finding IDs:**\n" + "\n".join(f"- `{fid}`" for fid in missing) + "\n"
+        if missing := [fid for fid in safe_ids if f"`{fid}`" not in md]: md = f"{md.rstrip()}\n\n**Additional remaining P2 finding IDs:**\n" + "\n".join(f"- `{fid}`" for fid in missing) + "\n"  # noqa: E701
         return f"{md.replace('<!--', '').replace('-->', '').rstrip()}\n\n{entry_marker}\n"
     body = _render(findings)
-    if len(body) > 16_384:
-        body = _render(())
-    if len(body) > 16_384:
-        visible = body.split(p2_graduation.P2_FOLLOWUP_ENTRY_MARKER_PREFIX, 1)[0].rstrip()[: max(1, 16_384 - len(entry_marker) - 8)].rstrip()
-        body = f"{visible}\n\n{entry_marker}\n"
-    return body
+    if len(body) > 16_384: body = _render(())  # noqa: E701
+    return f"{body.split(p2_graduation.P2_FOLLOWUP_ENTRY_MARKER_PREFIX, 1)[0].rstrip()[: max(1, 16_384 - len(entry_marker) - 8)].rstrip()}\n\n{entry_marker}\n" if len(body) > 16_384 else body
 
 
 @dataclass(frozen=True)
@@ -2209,6 +2204,22 @@ class _RefCountedLock:
     waiters: int = 0
 
 
+_P2_FOLLOWUP_PR_LOCKS_GUARD, _P2_FOLLOWUP_PR_LOCKS = threading.Lock(), {}
+@contextmanager
+def _p2_followup_pr_lock(slug: str, pr_number: int) -> Iterator[None]:
+    key = (slug, pr_number)
+    with _P2_FOLLOWUP_PR_LOCKS_GUARD:
+        entry = _P2_FOLLOWUP_PR_LOCKS.setdefault(key, _RefCountedLock())
+        entry.waiters += 1
+    entry.lock.acquire()
+    try: yield  # noqa: E701
+    finally:
+        entry.lock.release()
+        with _P2_FOLLOWUP_PR_LOCKS_GUARD:
+            entry.waiters -= 1
+            if entry.waiters == 0 and _P2_FOLLOWUP_PR_LOCKS.get(key) is entry: del _P2_FOLLOWUP_PR_LOCKS[key]  # noqa: E701
+
+
 class Reconciler:
     """DB-free polling-first GitHub App reconciler with optional webhook acceleration."""
 
@@ -2248,9 +2259,9 @@ class Reconciler:
             raise TypeError("state_store must be a GateStateStore")
         if isinstance(policy_auto_read_ttl_seconds, bool) or not isinstance(policy_auto_read_ttl_seconds, (int, float)) or not math.isfinite(float(policy_auto_read_ttl_seconds)) or float(policy_auto_read_ttl_seconds) <= 0.0:
             raise ValueError("policy_auto_read_ttl_seconds must be a finite positive number")
-        self._audit_dispatcher = audit_dispatcher
-        self._state_store: GateStateStore | None = state_store
         self._dry_run = bool(dry_run)
+        self._audit_dispatcher = None if self._dry_run else audit_dispatcher
+        self._state_store: GateStateStore | None = state_store
         self._policy_auto_read_ttl_seconds = float(policy_auto_read_ttl_seconds)
         self._policy_generations: dict[str, int] = {}
         self._policy_branches: dict[str, str] = {}
@@ -2273,7 +2284,7 @@ class Reconciler:
         if repo_policies is None:
             policy_parity.assert_no_removed_repo_policy_env()
         self._repo_policies, self._p2_diff_provider = {normalize_repo_slug(k): v for k, v in ({} if repo_policies is None else repo_policies).items()}, (policy_parity.load_p2_diff_provider_from_env() if p2_diff_provider is None else p2_diff_provider)
-        self._pinned_policy_repos, self._p2_followup_identity_mismatch_repos, self._p2_followup_pr_locks = set(self._repo_policies), set(), {}
+        self._pinned_policy_repos, self._p2_followup_identity_mismatch_repos = set(self._repo_policies), set()
         self._gate_override_label = (
             DEFAULT_GATE_OVERRIDE_LABEL if gate_override_label is None else str(gate_override_label).strip().lower()
         )
@@ -2324,7 +2335,7 @@ class Reconciler:
         self._fetch_files_metadata = fetch_files_metadata
         self._fetch_comments_metadata = fetch_comments_metadata
         self._dispatcher: TaskDispatcher = (
-            dispatcher if dispatcher is not None else InlineTaskDispatcher(self.execute_task)
+            InlineTaskDispatcher(self.execute_task) if (self._dry_run or dispatcher is None) else dispatcher
         )
         self._head_locks_guard = threading.Lock()
         self._head_locks: dict[tuple[str, str], _RefCountedLock] = {}
@@ -2718,7 +2729,7 @@ class Reconciler:
     def set_audit_dispatcher(self, audit_dispatcher: IdempotentAuditDispatcher | None) -> None:
         if audit_dispatcher is not None and not isinstance(audit_dispatcher, IdempotentAuditDispatcher):
             raise TypeError("audit_dispatcher must be an IdempotentAuditDispatcher")
-        self._audit_dispatcher = audit_dispatcher
+        if not self._dry_run: self._audit_dispatcher = audit_dispatcher  # noqa: E701
     @property
     def state_store(self) -> GateStateStore | None: return self._state_store  # noqa: E701
     def attach_state_store(self, state_store: GateStateStore | None) -> None:
@@ -3550,6 +3561,7 @@ class Reconciler:
         event_action: str, previous_head_sha: str, base_ref_changed: bool, label_name: str,
         skip_audit_dispatch: bool = False, skip_fix_round_dispatch: bool = False,
     ) -> None:
+        if self._dry_run: return  # noqa: E701
         client, policy = self._client, snapshot.repo_policy
         slug, number, sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha
         head_repo = pr.get("head", {}).get("repo") if isinstance(pr.get("head"), Mapping) else None
@@ -3751,11 +3763,9 @@ class Reconciler:
             return snapshot, verdict
         if is_followup_pending and (dry_run or repo_mode != "active" or publish_context != GATE_STATUS_CONTEXT or policy.p2_followup_issue != "auto" or not {"create_p2_followup_issue", "post_p2_graduation_comment"}.issubset(profile.allowed_mutations) or not isinstance(conf_head_repo, Mapping) or str(conf_head_repo.get("full_name") or "").strip().lower() != slug or (snapshot.repo_id is not None and type(conf_head_repo.get("id")) is int and conf_head_repo["id"] != snapshot.repo_id)):
             return snapshot, verdict
-        pr_lock: threading.Lock | None = None
         if is_followup_pending:
             with self._policy_lock:
                 if self._policy_generations.get(slug, 0) != snapshot_policy_gen or slug in self._p2_followup_identity_mismatch_repos: return snapshot, verdict  # noqa: E701
-                pr_lock = self._p2_followup_pr_locks.setdefault((slug, snapshot.pr_number), threading.Lock())
 
         def _resolve_p2_ctx(snap: PullRequestSnapshot, pr_obj: Mapping[str, Any], *, require_config_bi: bool = False) -> tuple[p2_cap.P2CapEvaluation, tuple[str, ...], tuple[str, ...], tuple[str, ...], Callable[[Mapping[str, Any]], bool] | None, tuple[str, ...]] | None:
             if snap.repo_policy is None: return None  # noqa: E701
@@ -3818,9 +3828,8 @@ class Reconciler:
             LOGGER.warning("Cloud Gate auto P2 follow-up skipped for %s#%d: app bot login unknown or mismatched", slug, snapshot.pr_number)
             return snapshot, verdict
 
-        assert pr_lock is not None
         try:
-            with pr_lock:
+            with _p2_followup_pr_lock(slug, snapshot.pr_number):
                 with self._policy_lock:
                     if slug in self._p2_followup_identity_mismatch_repos: return snapshot, verdict  # noqa: E701
                 if isinstance(pre_issue := _refresh_confirmed(), _HeadMoved): return pre_issue  # noqa: E701
@@ -4200,7 +4209,7 @@ class Reconciler:
                         )
                         graduated = "p2_round_limit_graduated" in verdict.reasons
                         self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=source, delivery_id=delivery_id,
-                            skip_audit_dispatch=size_exceeded or graduated, skip_fix_round_dispatch=graduated or "p2_cap_followup_logging_required" in verdict.reasons,
+                            skip_audit_dispatch=size_exceeded or graduated, skip_fix_round_dispatch=graduated,
                             event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,
                             base_ref_changed=False if pass_count > 1 else base_ref_changed, label_name="" if pass_count > 1 else label_name)
                     auto_merged = self._maybe_auto_merge_pr(
