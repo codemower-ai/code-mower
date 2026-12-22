@@ -115,6 +115,134 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
         self.assertTrue(malformed["incomplete_provenance"])
         self.assertTrue(malformed["exclude_auto"])
 
+    def test_provenance_loads_policy_v2_and_falls_back_to_canonical_defaults(self) -> None:
+        from code_mower import config as cm_config, policy_spec
+
+        self.assertEqual(helper._default_builder_identity(), policy_spec._canonical_builder_identity())
+        self.assertEqual(helper._V2_TOP_LEVEL_KEYS, policy_spec.ALLOWED_TOP_LEVEL_KEYS)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            missing_v1, policy_path = repo / "code-mower.yml", repo / ".code-mower" / "policy.yml"
+            policy_path.parent.mkdir(parents=True)
+            policy_path.write_text(policy_spec.render_policy_yml("team"), encoding="utf-8")
+            ag_pr = {"user": {"login": "octocat"}, "head": {"ref": "antigravity/v3"}, "labels": [{"name": "builder:antigravity"}]}
+            codex_pr = {"user": {"login": "octocat"}, "head": {"ref": "codex/v3"}, "labels": [{"name": "builder:codex"}]}
+            ok_ag = {"self_authored": True, "incomplete_provenance": False, "exclude_auto": True}
+            ok_cx = {"self_authored": False, "incomplete_provenance": False, "exclude_auto": False}
+
+            for cfg_arg in (missing_v1, policy_path):
+                with self.subTest(cfg_arg=cfg_arg.name), patch.object(cm_config, "load_repo_config", wraps=cm_config.load_repo_config) as load_repo:
+                    self.assertEqual(helper.classify_google_provenance(ag_pr, config_path=cfg_arg, commit_messages=["feat: x\n\nCODE_MOWER_BUILDER:antigravity"]), ok_ag)
+                    self.assertEqual(load_repo.call_count, 1)
+                    self.assertEqual(helper.classify_google_provenance(codex_pr, config_path=cfg_arg, commit_messages=["feat: y\n\nCODE_MOWER_BUILDER:codex"]), ok_cx)
+
+            v1_named_policy = repo / "policy.yml"
+            v1_named_policy.write_text("version: 1\nmetadata:\n  version: 2\nbuilder_identity:\n  labels:\n    custom-google-label: antigravity\n", encoding="utf-8")
+            self.assertEqual(helper.classify_google_provenance({"user": {"login": "octocat"}, "head": {"ref": "feat/x"}, "labels": [{"name": "custom-google-label"}]}, config_path=v1_named_policy), ok_ag)
+
+            custom_v2 = repo / "custom-v2.yml"
+            custom_v2.write_text("version: 2\npreset: team\nauto_approve: {enabled: false}\n", encoding="utf-8")
+            with patch.object(policy_spec, "parse_policy_spec", wraps=policy_spec.parse_policy_spec) as parse_v2:
+                self.assertEqual(helper.classify_google_provenance(ag_pr, config_path=custom_v2), ok_ag)
+                self.assertEqual(parse_v2.call_count, 1)
+
+            for missing_explicit in (repo / "missing-custom.yml", repo / ".code-mower" / "missing.yml", repo / "nonexistent-repo" / "code-mower.yml"):
+                with self.subTest(missing_explicit=str(missing_explicit)), self.assertRaises(FileNotFoundError):
+                    helper.classify_google_provenance(ag_pr, config_path=missing_explicit)
+
+            with patch.object(sys, "path", ["/fake/site-packages"]):
+                self.assertIs(helper._import_cm_config(), cm_config)
+                self.assertEqual(sys.path[0], str(ROOT / "src"))
+
+            old_site = Path(tmp) / "old-site"
+            (old_site / "code_mower").mkdir(parents=True)
+            (old_site / "code_mower" / "__init__.py").write_text("", encoding="utf-8")
+            (old_site / "code_mower" / "config.py").write_text("", encoding="utf-8")
+            saved_cm = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "code_mower" or k.startswith("code_mower.")}
+            try:
+                helper.importlib.invalidate_caches()
+                with patch.object(helper, "TOOLS_DIR", repo / "standalone-tools"), patch.object(sys, "path", [str(old_site)]):
+                    self.assertIsNone(helper._import_cm_config())
+            finally:
+                for k in [k for k in list(sys.modules) if k == "code_mower" or k.startswith("code_mower.")]:
+                    sys.modules.pop(k, None)
+                sys.modules.update(saved_cm)
+
+            with patch.object(helper.importlib, "import_module", side_effect=ImportError("broken checkout import")), self.assertRaisesRegex(ImportError, "broken checkout import"):
+                helper._import_cm_config()
+
+            non_mapping = repo / "non-mapping.yml"
+            non_mapping.write_text("- not-a-mapping\n", encoding="utf-8")
+            with self.assertRaisesRegex(cm_config.ConfigError, "must be a mapping"):
+                helper.classify_google_provenance(ag_pr, config_path=non_mapping)
+            for bad_ver in ("version: 3\n", "version: true\n", "version: null\n", "version: ~\n", "version:\n"):
+                bad_cfg = repo / "bad-version.yml"
+                bad_cfg.write_text(bad_ver, encoding="utf-8")
+                with self.subTest(bad_ver=bad_ver), self.assertRaisesRegex(cm_config.ConfigError, "unsupported config version"):
+                    helper.classify_google_provenance(ag_pr, config_path=bad_cfg)
+
+            # Pure-stdlib runtime loads generated render_policy_yml v2 policies and fails closed on invalid/duplicate inputs.
+            with patch.object(helper, "_import_cm_config", return_value=None):
+                for cfg_arg in (missing_v1, policy_path):
+                    ident, trailers = helper._load_builder_identity(cfg_arg)
+                    self.assertEqual((dict(ident.labels).get("builder:antigravity"), trailers.get("antigravity")), ("antigravity", "antigravity"))
+                norm_v2 = repo / "norm-v2.yml"
+                norm_v2.write_text('version: 2\npreset: " Solo "\nblocking:\n  severities: [" p0 ", "p1"]\nbudgets:\n  max_budget_usd: "4.50"\nprotected_paths: ["billing/"]\n', encoding="utf-8")
+                self.assertEqual(helper.classify_google_provenance(ag_pr, config_path=norm_v2), ok_ag)
+                for bad_stdlib, pat in (
+                    ("{version: 2, preset: team}\n", "flow-style YAML requires"),
+                    ("version: 2\nauto_approve: {enabled: false}\n", "flow-style YAML requires"),
+                    ("version: 2\npreset: regulated\npreset: solo\n", "duplicate YAML key"),
+                    ("version: 1\nbuilder_identity:\n  labels:\n    builder:a: a\n    builder:a: b\n", "duplicate YAML key"),
+                    ("version: 1\nbuilder_identity:\n  labels:\n    -foo: a\n    -foo: b\n", "duplicate YAML key"),
+                    ("version: 2\nunknown_knob: true\n", "unknown policy spec key"),
+                    ("version: 2\npreset: bogus\n", "invalid policy preset"),
+                    ("version: 2\npreset: true\n", "invalid policy preset"),
+                    ("version: 2\ngate_publisher: actions\n", "invalid gate_publisher"),
+                    ("version: 2\npreset: team\nlanes: [codex]\n", "invalid policy lanes"),
+                    ("version: 2\nprotected_paths: [/abs/path]\n", "invalid protected_paths"),
+                    ("version: 2\nprotected_paths: [./dot]\n", "invalid protected_paths"),
+                    ("version: 2\nblocking:\n  severities: [P0]\n", "invalid blocking.severities"),
+                    ("version: 2\nblocking:\n  severities: [P0, P1, P2, P3]\n", "invalid blocking.severities"),
+                    ("version: 2\nbudgets:\n  max_pr_lines: 0\n", "invalid budgets value"),
+                    ('version: 2\nbudgets:\n  max_budget_usd: "-2.00"\n', "invalid budgets value"),
+                    ('version: 2\nbudgets:\n  max_budget_usd: "1.005"\n', "invalid budgets value"),
+                    ("version: 2\nauto_approve:\n  enabled: true\n", "PyYAML / code_mower.policy_spec required"),
+                    ("version: 2\npublication:\n  include_structured_findings: yes\n", "invalid publication"),
+                    ("version: 2\n" + ("# " + "x" * 1000 + "\n") * 150, "exceeds 131072B limit"),
+                    ('"version": 2\npreset: team\n', "quoted version key requires"),
+                    ("version: 1\nbuilder_identity: {labels: {a: antigravity}}\n", "flow-style YAML requires"),
+                    ("version: 1\nbuilder_identity: null\n", "builder_identity must be a mapping"),
+                    ("version: 1\nbuilder_identity:\n  labels: null\n", "builder_identity.labels must be a mapping"),
+                ):
+                    bad_p = repo / "bad-stdlib.yml"
+                    bad_p.write_text(bad_stdlib, encoding="utf-8")
+                    with self.subTest(bad_stdlib=bad_stdlib), self.assertRaisesRegex(helper.yaml_subset.ConfigError, pat):
+                        helper.classify_google_provenance(ag_pr, config_path=bad_p)
+
+            policy_path.write_text("version: 2\nunknown_knob: true\n", encoding="utf-8")
+            with self.assertRaises(policy_spec.PolicySpecError):
+                helper.classify_google_provenance(ag_pr, config_path=missing_v1)
+
+            policy_path.unlink()
+            ident, trailers = helper._load_builder_identity(missing_v1)
+            self.assertEqual((dict(ident.labels).get("builder:antigravity"), trailers.get("antigravity")), ("antigravity", "antigravity"))
+            self.assertEqual(helper.classify_google_provenance(ag_pr, config_path=missing_v1, commit_messages=["feat: z\n\nCODE_MOWER_BUILDER:antigravity"]), ok_ag)
+            self.assertEqual(helper.classify_google_provenance(codex_pr, config_path=missing_v1, commit_messages=["feat: z\n\nCODE_MOWER_BUILDER:codex"]), ok_cx)
+
+            outside = Path(tmp) / "outside-policy"
+            outside.mkdir()
+            (outside / "policy.yml").write_text("version: 2\npreset: team\n", encoding="utf-8")
+            policy_path.symlink_to(outside / "policy.yml")
+            with self.assertRaises(cm_config.ConfigError):
+                helper.classify_google_provenance(ag_pr, config_path=missing_v1)
+            policy_path.unlink()
+            policy_path.parent.rmdir()
+            policy_path.parent.symlink_to(outside)
+            with self.assertRaises(cm_config.ConfigError):
+                helper.classify_google_provenance(ag_pr, config_path=missing_v1)
+
     def test_telemetry_sanitizes_usage_and_clears_stale_verdict_on_head_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             raw_p = Path(tmp) / "raw.json"
