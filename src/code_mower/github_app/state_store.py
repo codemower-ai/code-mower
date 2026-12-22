@@ -469,20 +469,23 @@ class GateStateStore:
         sql = "DELETE FROM repo_policies WHERE repo=?" + (" AND (updated_by='github_api_auto_read' OR substr(updated_by, 1, 21)='github_api_auto_read:')" if auto_read_only else "")
         with self._lock, self._write_tx() as conn:
             return conn.execute(sql, (_normalize_repo(repo),)).rowcount > 0
-    def claim_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, *, ttl_seconds: float = 120.0, now: float | None = None) -> tuple[str | None, int | None]:
+    def claim_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, *, ttl_seconds: float = 120.0, now: float | None = None, clear_comment_id: int | None = None) -> tuple[str | None, int | None, int | None]:
         slug, sha, ts, ttl = _normalize_repo(repo), _req_str("head_sha", head_sha.lower(), max_len=64), self._now_ts(now), _req_float("ttl_seconds", ttl_seconds, positive=True)
-        _req_int("pr_number", pr_number, minimum=1); _req_str("findings_digest", findings_digest, max_len=128)  # noqa: E702
+        _req_int("pr_number", pr_number, minimum=1); _req_str("findings_digest", findings_digest, max_len=128); clr = None if clear_comment_id is None else _req_int("clear_comment_id", clear_comment_id, minimum=1)  # noqa: E702
         with self._lock, self._write_tx() as conn:
             row = conn.execute("SELECT issue_number, comment_id, expires_at FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=?", (slug, pr_number, sha, findings_digest)).fetchone()
-            if row is not None and (row["comment_id"] is not None or float(row["expires_at"]) > ts): return None, None  # noqa: E701
+            if row is not None and float(row["expires_at"]) > ts: return None, None, None  # noqa: E701
+            if row is not None and row["comment_id"] is not None and (clr is None or int(row["comment_id"]) != clr): return None, None, int(row["comment_id"])  # noqa: E701
             tok, prev_issue = secrets.token_hex(16), (int(row["issue_number"]) if row is not None and row["issue_number"] is not None else None)
             conn.execute("INSERT OR REPLACE INTO p2_followup_claims (repo, pr_number, head_sha, findings_digest, claim_token, issue_number, comment_id, expires_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)", (slug, pr_number, sha, findings_digest, tok, prev_issue, ts + ttl))
-            return tok, prev_issue
+            return tok, prev_issue, None
     def verify_p2_followup_claim(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, *, now: float | None = None) -> bool:
         with self._lock:
             return self._conn_or_raise().execute("SELECT 1 FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND comment_id IS NULL AND expires_at > ?", (_normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token, self._now_ts(now))).fetchone() is not None
-    def complete_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, issue_number: int, *, comment_id: int | None = None) -> None:
-        with self._lock, self._write_tx() as conn: conn.execute("UPDATE p2_followup_claims SET issue_number=?, comment_id=COALESCE(?, comment_id) WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=?", (_req_int("issue_number", issue_number, minimum=1), (None if comment_id is None else _req_int("comment_id", comment_id, minimum=1)), _normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token))  # noqa: E701
+    def complete_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, issue_number: int, *, comment_id: int | None = None, ttl_seconds: float = 120.0, now: float | None = None) -> None:
+        cid = None if comment_id is None else _req_int("comment_id", comment_id, minimum=1)
+        exp = self._now_ts(now) + _req_float("ttl_seconds", ttl_seconds, positive=True) if cid is not None else None
+        with self._lock, self._write_tx() as conn: conn.execute("UPDATE p2_followup_claims SET issue_number=?, comment_id=COALESCE(?, comment_id), expires_at=COALESCE(?, expires_at) WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=?", (_req_int("issue_number", issue_number, minimum=1), cid, exp, _normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token))  # noqa: E701
     def release_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, *, clear_issue_number: int | None = None) -> None:
         k = (_normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token)
         with self._lock, self._write_tx() as conn:

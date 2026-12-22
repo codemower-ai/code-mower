@@ -3843,9 +3843,14 @@ class Reconciler:
                 grad_key, issue_key = ("g", slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig), ("i", slug, snapshot.pr_number, snapshot.head_sha.lower(), norm_fids)
                 def _mem_put(k: Any, v: Any) -> None:
                     with self._policy_lock: self._p2_graduated_claims[k] = v; (self._p2_graduated_claims.popitem(last=False) if len(self._p2_graduated_claims) > 1024 else None)  # noqa: E701,E702
+                def _grad_comment_live(cid: int) -> bool:
+                    if (c := self._client.get_issue_comment(slug, cid)) is None or (isinstance(iu := c.get("issue_url"), str) and iu.strip() and not iu.rstrip("/").endswith(f"/issues/{snapshot.pr_number}")): return False  # noqa: E701
+                    return (rv := policy_parity.resolve_p2_cap_verdict(p2_eval, comments=(c,), pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=(), independent_passed=("ok",), trusted_authors=trusted_live, base_ref=live_snap.base_ref, base_sha=live_snap.base_sha, latest_base_change_at=live_snap.latest_base_change_at)) is not None and rv[0] == "success"
                 if store is None:
-                    with self._policy_lock: mem_grad, mem_issue = grad_key in self._p2_graduated_claims, self._p2_graduated_claims.get(issue_key)  # noqa: E701
-                    if mem_grad: (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
+                    with self._policy_lock: mem_grad, mem_issue = self._p2_graduated_claims.get(grad_key), self._p2_graduated_claims.get(issue_key)  # noqa: E701
+                    if mem_grad is not None and (self._clock() < mem_grad[1] or _grad_comment_live(mem_grad[0])): (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
+                    if mem_grad is not None:
+                        with self._policy_lock: (self._p2_graduated_claims.pop(grad_key, None) if self._p2_graduated_claims.get(grad_key) == mem_grad else None)  # noqa: E701
                     if mem_issue is not None and self._client.verify_p2_followup_issue(slug, mem_issue, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live): issue_number = mem_issue  # noqa: E701
                     elif mem_issue is not None:
                         with self._policy_lock: (self._p2_graduated_claims.pop(issue_key, None) if self._p2_graduated_claims.get(issue_key) == mem_issue else None)  # noqa: E701
@@ -3854,7 +3859,8 @@ class Reconciler:
                 def _policy_ok() -> bool:
                     with self._policy_lock: return self._policy_generations.get(slug, 0) == snapshot_policy_gen and slug not in self._p2_followup_identity_mismatch_repos and self._effective_publish_context(slug, self.publish_context_for_repo(slug), policy) == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted_for(repo=slug)  # noqa: E701
                 if store is not None:
-                    claim_tok, claimed_issue = store.claim_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, now=self._clock())
+                    claim_tok, claimed_issue, done_cid = store.claim_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, now=self._clock())
+                    if claim_tok is None and done_cid is not None and not _grad_comment_live(done_cid): claim_tok, claimed_issue, _ = store.claim_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, now=self._clock(), clear_comment_id=done_cid)  # noqa: E701
                     if claim_tok is None: (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
                     if claimed_issue is not None:
                         if self._client.verify_p2_followup_issue(slug, claimed_issue, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live): issue_number = claimed_issue  # noqa: E701
@@ -3894,8 +3900,9 @@ class Reconciler:
                 if (posted_login := str(((posted.get("user") or {}).get("login")) or "").strip().lower()) and posted_login != bot_login:
                     with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
                     _rel(); LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: comment author %r != expected bot login %r", slug, snapshot.pr_number, posted_login, bot_login); return pre_post[0], pre_post[1]  # noqa: E702
-                if store is not None and claim_tok is not None: store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, issue_number, comment_id=cid if type(cid := posted.get("id")) is int and cid >= 1 else 1)  # noqa: E701
-                elif store is None: _mem_put(grad_key, True)  # noqa: E701
+                cid = raw_cid if type(raw_cid := posted.get("id")) is int and raw_cid >= 1 else 1
+                if store is not None and claim_tok is not None: store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, issue_number, comment_id=cid, now=self._clock())  # noqa: E701
+                elif store is None: _mem_put(grad_key, (cid, self._clock() + 120.0))  # noqa: E701
                 if posted_graduation is not None: posted_graduation.append(True)  # noqa: E701
                 post = _refresh_confirmed()
                 return post if isinstance(post, _HeadMoved) else _guard_graduated(post[0], post[2], post[1])
@@ -4237,7 +4244,7 @@ class Reconciler:
                             (sv := _pr_size_guardrail(snapshot, frozenset(), slug.split("/", 1)[0] if "/" in slug else "")) is not None
                             and "pr_size_exceeded" in sv.reasons
                         )
-                        graduated = "p2_round_limit_graduated" in verdict.reasons or bool(grad_written)
+                        graduated = "p2_round_limit_graduated" in verdict.reasons or (bool(grad_written) and verdict.state == "pending" and verdict.reasons == ("p2_cap_followup_logging_required",))
                         self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=source, delivery_id=delivery_id,
                             skip_audit_dispatch=size_exceeded or graduated, skip_fix_round_dispatch=graduated,
                             event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,

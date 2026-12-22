@@ -345,13 +345,7 @@ def _positive_id(value: int) -> int:
 
 _FORBIDDEN_DIRECTIVE_LINE_RE = re.compile(r"(?i)\s*CODE_MOWER_(?:DECISION|AUDIT_VERDICT|BUILDER)\b")
 def _strict_json_object(raw: str) -> dict[str, Any] | None:
-    def _no_dupes(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out: raise ValueError("duplicate key")  # noqa: E701
-            out[k] = v
-        return out
-    try: parsed = json.loads(raw, object_pairs_hook=_no_dupes)  # noqa: E701
+    try: parsed = json.loads(raw, object_pairs_hook=lambda pairs: (_ for _ in ()).throw(ValueError()) if len({k for k, _ in pairs}) != len(pairs) else dict(pairs))  # noqa: E701
     except (ValueError, TypeError): return None  # noqa: E701
     return parsed if isinstance(parsed, dict) else None
 def _is_valid_finding_id_list(value: Any) -> bool:
@@ -1160,14 +1154,8 @@ class GitHubAppClient:
         return self._list_pr_ops(path, per_page, max_pages)
 
     def _learn_creator_login(self, payload: Any, *, field: str = "user") -> None:
-        if isinstance(payload, Mapping):
-            actor = payload.get(field)
-            if isinstance(actor, Mapping):
-                learned = str(actor.get("login") or "").strip().lower()
-                if learned:
-                    with self._status_creator_lock:
-                        if self._status_creator_login is None:
-                            self._status_creator_login = learned
+        if isinstance(payload, Mapping) and isinstance(actor := payload.get(field), Mapping) and (learned := str(actor.get("login") or "").strip().lower()):
+            with self._status_creator_lock: self._status_creator_login = self._status_creator_login or learned  # noqa: E701
 
     def _post_pr_ops[T](self, path: str, body: Mapping[str, Any], expected: type[T], *, halt_on_forbidden: bool = True, allow_retry: bool = True) -> T:
         payload = self.request("POST", path, body=body, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry).payload
@@ -1206,6 +1194,12 @@ class GitHubAppClient:
             if exc.status in {404, 410}: return False  # noqa: E701
             raise
         return self._issue_matches_p2_followup(resp.payload, marker=marker, safe_ids=safe_ids, trusted=trusted, expected_number=num)
+    def get_issue_comment(self, repo: str, comment_id: int) -> dict[str, Any] | None:
+        try: resp = self.request("GET", f"{self._repo_prefix(repo)}/issues/comments/{_positive_id(comment_id)}", halt_on_forbidden=False, halt_on_not_found=False)  # noqa: E701
+        except GitHubAPIError as exc:
+            if exc.status in {404, 410}: return None  # noqa: E701
+            raise
+        return resp.payload if isinstance(resp.payload, dict) else None
     def create_issue(self, repo: str, *, title: str, body: str, labels: Sequence[str] = (), halt_on_forbidden: bool = False) -> dict[str, Any]:
         """Create a bounded P2 follow-up issue under ``active_pr_ops`` (``issues: write``)."""
         path, payload = f"{self._repo_prefix(repo)}/issues", {"title": title, "body": body, **({"labels": list(labels)} if labels else {})}
