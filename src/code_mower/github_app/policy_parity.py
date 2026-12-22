@@ -599,6 +599,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     extra_c = [] if len(full_tl) > cap else sorted((s for s in c_ts if s != target and s not in cand_shas), key=lambda s: c_ts[s])
     all_hist_shas = [*extra_c, *tl_hist] if len(extra_c) + len(tl_hist) <= cap else tl_hist
     hist_scope = set(all_hist_shas) | {target}
+    if len(hist_scope) < repo_policy.p2_round_limit: return {}, {}, ()  # noqa: E701
     for s, pts in c_ts.items():
         if s not in hist_scope: bad_shas.add(s); bad_ts[s] = max(bad_ts[s], pts) if s in bad_ts else pts  # noqa: E701, E702
     order_items, hist_audit_shas = [it for it in order_items if it[0] in hist_scope], {s for s in c_ts if s in hist_scope and s != target}

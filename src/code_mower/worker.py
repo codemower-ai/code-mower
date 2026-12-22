@@ -237,12 +237,12 @@ def _sanitize_summary(raw: Any, *, lane: str, verdict: str, findings_count: int)
 _EXTRA_UNICODE_DELIMS = frozenset("\u201e\u201a\uff02\uff07\uff40\u3008\u3009\u300a\u300b\u300c\u300d\u300e\u300f\u3010\u3011\u301d\u301e\u301f\u2032\u2033\u2035\u2036\u00b4\u02b9\u02ba\u02bb\u02bc\u02bd\u02ca\u02cb")
 _UNSAFE_APOSTROPHE_RE = re.compile(r"(?<![A-Za-z])'|'(?!(?:s|t|re|ve|ll|d|m)(?![A-Za-z0-9_']))", re.IGNORECASE)
 def _has_unsafe_delim(text: str) -> bool:
-    return bool(_UNSAFE_APOSTROPHE_RE.search(text)) or text.count('"') % 2 != 0 or text.count("`") % 2 != 0 or any(ord(c) >= 128 and (unicodedata.category(c) in {"Pi", "Pf"} or c in _EXTRA_UNICODE_DELIMS) for c in text)
+    return '"' in text or "`" in text or bool(_UNSAFE_APOSTROPHE_RE.search(text)) or any(ord(c) >= 128 and (unicodedata.category(c) in {"Pi", "Pf"} or c in _EXTRA_UNICODE_DELIMS) for c in text)
 def _sanitize_fix_hint(raw: Any) -> str | None:
-    if not isinstance(raw, str) or not raw.strip() or '"' in raw or "`" in raw or _has_unsafe_delim(raw) or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS):
+    if not isinstance(raw, str) or not raw.strip() or _has_unsafe_delim(raw) or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS):
         return None
     cleaned = publication.sanitize_finding_title(raw)
-    if cleaned == publication.REDACTED_TITLE or publication.REDACTED_VALUE in cleaned or publication.REDACTED_PATH in cleaned or _SUMMARY_PROSE_RE.search(cleaned):
+    if cleaned == publication.REDACTED_TITLE or publication.REDACTED_VALUE in cleaned or publication.REDACTED_PATH in cleaned or _has_unsafe_delim(cleaned) or _SUMMARY_PROSE_RE.search(cleaned):
         return None
     return cleaned
 _FINDING_ID_LANES: Mapping[str, str] = {"antigravity": "antigravity-cli"}
@@ -266,6 +266,9 @@ def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any]
             legacy_total, _ = publication._extract_legacy_comment_totals(raw_body, len(fb_items))
             extract_input["findings"], extract_input["comment_body"], extract_input["findings_truncated"] = norm_titles(fb_items), None, True
     sanitized, total_valid, truncated = publication.extract_sanitized_findings_with_metadata(extract_input, strip_worktree_prefix=True)
+    for entry in sanitized:
+        if _has_unsafe_delim(entry["title"]):
+            entry["title"] = publication.REDACTED_TITLE
     with _guard("invalid_verdict_artifact", publication.Refused, ValueError):
         publication.validate_findings(sanitized)
     raw_count = len(raw_findings) if raw_findings is not None else 0
