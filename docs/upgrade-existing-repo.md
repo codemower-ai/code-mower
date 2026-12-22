@@ -140,9 +140,9 @@ code-mower init --dry-run
 code-mower init --apply --output-dir .code-mower.generated
 ```
 
-After copying `.code-mower/policy.yml` in step 5 (and setting
-`gate.publisher: cloud_app` in legacy `code-mower.yml` if kept, or removing
-`code-mower.yml`), preview and apply legacy workflow cleanup with
+After copying `.code-mower/policy.yml` in step 5, remove legacy `code-mower.yml`
+(keeping both `.code-mower/policy.yml` and root `code-mower.yml` fails closed as
+ambiguous configuration), then preview and apply legacy workflow cleanup with
 `code-mower upgrade --to-zero-workflow` and
 `code-mower upgrade --to-zero-workflow --apply` (add `--keep-local-cli-audits`
 if retaining self-hosted `local_cli` audit workflows). To update only
@@ -199,10 +199,11 @@ use [Mirror-Removal Runbook](mirror-removal-runbook.md).
 Run:
 
 ```bash
-# Copied-workflow repositories (when .code-mower.generated was created in step 4):
-bash .code-mower.generated/smoke-tests.sh
+# Validate policy and run built-in offline smoke check:
+code-mower policy validate
+code-mower smoke
 
-# Zero-workflow migration check (.code-mower/policy.yml):
+# Zero-workflow migration check (add --keep-local-cli-audits if retained in step 4):
 code-mower upgrade --to-zero-workflow --check
 
 code-mower doctor --adoption --repo OWNER/REPO --concise

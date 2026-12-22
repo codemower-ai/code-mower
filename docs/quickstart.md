@@ -257,10 +257,12 @@ code-mower context connect coworker --connection example-context
 code-mower context doctor --connection example-context --online --json
 ```
 
-Add the repository `context` policy block to `code-mower.yml`
-(`schema: code_mower.contextPolicy.v1`, `connection: example-context`,
-`policy_version: v1`, `required: false`) so `code-mower session start`
-selects `example-context` (never store account or workspace identity in git).
+In a legacy `code-mower.yml` repo, add `context:` (`schema: code_mower.contextPolicy.v1`,
+`connection: example-context`, `policy_version: v1`, `required: false`) inside
+that validated config. In a `.code-mower/policy.yml` repo, do not also create a
+root `code-mower.yml` (dual-config fails closed); pass a separate valid config
+via `--config PATH` to `session start` and `session context *` (see
+[context-setup.md](context-setup.md) and [context-delivery.md](context-delivery.md)).
 
 Then let the session carry repository, ticket, participants, connection,
 packet and review revision through the existing work-order and review flow:
