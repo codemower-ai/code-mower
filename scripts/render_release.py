@@ -32,6 +32,7 @@ _VER_END = r"(?![0-9A-Za-z_-]|\.[0-9A-Za-z])"
 _PLACEHOLDER_TAG_RE = re.compile(rf"`v({_PEP440_VER})`")
 _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
     ("package-spec", False, re.compile(rf"code-mower(?:\[[A-Za-z0-9._,-]+\])?==({_PEP440_VER}){_VER_END}")),
+    ("upgrade-version", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:target-)?version(?:\s+|=)[`'\"]?v?({_SEMVER_VER})[`'\"]?{_VER_END}")),
     ("cli-version", False, re.compile(rf"`code-mower\s+({_PEP440_VER})`")),
     ("reusable-ref", False, re.compile(rf"--(?:reusable-)?ref(?:\s+|=)v({_PEP440_VER}){_VER_END}")),
     ("release-var", False, re.compile(rf"RELEASE_VERSION:?-({_PEP440_VER}){_VER_END}")),
