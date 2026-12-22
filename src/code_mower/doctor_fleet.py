@@ -231,7 +231,7 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
 _LEGACY_WORKFLOW_ENV_KEYS = frozenset({"CODE_MOWER_AUTHOR_EXCLUSION_JSON", "CODE_MOWER_AGENT_PR_RULES_JSON"})
 _LEGACY_CLI_SUBCOMMANDS = frozenset({
-    "audit", "gate", "gate-health", "pr-ops", "local-cli-audit", "local-llm",
+    "audit", "gate", "gate-health", "pr-ops", "local-cli-audit",
     "codex-audit", "claude-audit", "devin-cli-audit", "antigravity-cli", "antigravity-audit",
     "gemini-cli", "grok-build", "hermes-cli", "muse-cli", "coderabbit-cli",
     "trailer-comment-labeler", "saas-reviewer-labeler", "clear-stale",
@@ -251,8 +251,9 @@ _LEGACY_RUN_PIN_RE = re.compile(
     r"|codemower-ai/code-mower(?:/\.github/workflows/|\.git@|@)"
     r"|(?<![A-Za-z0-9_])run_(?:codex|claude|devin_cli|antigravity(?:_cli)?|gemini_cli|grok_build|hermes_cli|muse_cli|coderabbit_cli)_audit_pr\.sh\b"
     rf"|(?<![A-Za-z0-9_])code_mower\.(?:{_LEGACY_MOD_NAMES})(?![A-Za-z0-9_])"
+    rf"|\bfrom[ \t]+code_mower[ \t]+import[ \t]+(?:{_LEGACY_MOD_NAMES})\b"
     rf"|(?:^|/)tools/(?:{_LEGACY_MOD_NAMES})\.py(?![A-Za-z0-9_])"
-    rf"|\bcode[-_]mower(?:\.cli)?[ \t]+(?:{_LEGACY_CLI_SUBCMD_ALT})\b",
+    rf"|\bcode[-_]mower(?:\.cli)?[ \t]+(?:{_LEGACY_CLI_SUBCMD_ALT}|local-llm[ \t]+audit)\b",
     re.IGNORECASE,
 )
 _LINE_CONT_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
@@ -299,23 +300,38 @@ def _is_simple_info_stmt(tokens: Sequence[str]) -> bool:
     return True
 
 
+def _is_legacy_subcmd_at(tokens: Sequence[str], idx: int) -> bool:
+    if idx >= len(tokens):
+        return False
+    sub = tokens[idx].lower()
+    return sub in _LEGACY_CLI_SUBCOMMANDS or (sub == "local-llm" and idx + 1 < len(tokens) and tokens[idx + 1].lower() == "audit")
+
+
 def _stmt_has_legacy_cm_cmd(tokens: Sequence[str]) -> bool:
-    if any(_LEGACY_RUN_PIN_RE.search(tok) for tok in tokens):
-        return True
+    n = len(tokens)
     for idx, tok in enumerate(tokens):
-        exe = Path(tok.replace("\\", "/")).name.lower().removesuffix(".exe")
-        rest = tokens[idx + 1 :]
-        if exe in {"code-mower", "code_mower"} and rest and rest[0].lower() in _LEGACY_CLI_SUBCOMMANDS:
+        if _LEGACY_RUN_PIN_RE.search(tok):
             return True
-        if exe.startswith("python") and len(rest) >= 3 and rest[0] == "-m" and rest[1].lower() in {"code_mower", "code_mower.cli"} and rest[2].lower() in _LEGACY_CLI_SUBCOMMANDS:
+        if idx + 1 >= n:
+            continue
+        exe = Path(tok.replace("\\", "/")).name.lower().removesuffix(".exe")
+        if exe in {"code-mower", "code_mower"} and _is_legacy_subcmd_at(tokens, idx + 1):
+            return True
+        if tok == "-m" and tokens[idx + 1].lower() in {"code_mower", "code_mower.cli"} and _is_legacy_subcmd_at(tokens, idx + 2):
+            return True
+        if tok.lower() in {"-mcode_mower", "-mcode_mower.cli"} and _is_legacy_subcmd_at(tokens, idx + 1):
             return True
     return False
 
 
 class _CommentNewlineStream(io.StringIO):
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self._text = text
+
     def readline(self, size: int = -1) -> str:
         pos = self.tell()
-        if pos >= 2 and self.getvalue()[pos - 2] not in " \t\r\n;&|()`":
+        if pos >= 2 and self._text[pos - 2] not in " \t\r\n;&|()`":
             return ""
         line = super().readline(size)
         if line.endswith("\n"):
