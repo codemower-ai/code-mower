@@ -136,12 +136,16 @@ copied Actions workflows (`code-mower init` no longer accepts legacy `--easy`
 or `--profile` flags):
 
 ```bash
+code-mower policy preview-translate
 code-mower init --dry-run
 code-mower init --apply --output-dir .code-mower.generated
 ```
 
-After copying `.code-mower/policy.yml` in step 5, keep legacy `code-mower.yml`
-temporarily (with `gate.publisher: cloud_app`) while running
+Carry over repository-specific policy settings (`preset`, `blocking`, `lanes`,
+`protected_paths`, `budgets`, `publication`, `auto_merge`) from legacy
+`code-mower.yml` into `.code-mower/policy.yml` using `policy preview-translate`
+output. After copying `.code-mower/policy.yml` in step 5, keep legacy
+`code-mower.yml` temporarily (with `gate.publisher: cloud_app`) while running
 `code-mower upgrade --to-zero-workflow` and
 `code-mower upgrade --to-zero-workflow --apply` (add `--keep-local-cli-audits`
 if retaining self-hosted `local_cli` audit workflows) so legacy lane config is
@@ -162,8 +166,9 @@ cp -R .code-mower.generated/. .
 git status --short
 ```
 
-Review the diff before committing. Preserve repository-specific edits in
-`code-mower.yml`, local wrapper files, workflow permissions, and owner-surface
+Review the diff before committing. Carry repository-specific policy settings
+into `.code-mower/policy.yml` (migrated from legacy `code-mower.yml`), and
+preserve custom local wrapper files, workflow permissions, and owner-surface
 labels unless this upgrade intentionally changes them.
 
 ## 6. Check Builder And Reviewer Identity
