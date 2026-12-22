@@ -178,12 +178,12 @@ def _verified_local_base_sha(
     *,
     expected_base_sha: str | None,
     revalidate_base_sha: Callable[[], str | None] | None = None,
-) -> str | None:
-    """Return local 40-hex commit SHA when compatible with ``expected_base_sha`` and live target, raising on drift."""
+) -> str:
+    """Return local 40-hex commit SHA when compatible with ``expected_base_sha`` and live target, failing closed otherwise."""
 
     pinned = _local_commit_sha(repo_path, base_ref)
     if pinned is None:
-        return None
+        raise ValueError(f"verified base revision {base_ref!r} is not a valid local commit")
     authoritative = pinned
     if revalidate_base_sha is not None:
         fresh_sha = revalidate_base_sha()
@@ -230,14 +230,12 @@ def fetch_base_ref(
     """
 
     if allow_verified_local_sha:
-        pinned = _verified_local_base_sha(
+        return _verified_local_base_sha(
             repo_path,
             base_ref,
             expected_base_sha=expected_base_sha,
             revalidate_base_sha=revalidate_base_sha,
         )
-        if pinned is not None:
-            return pinned
     remote_tracking_prefix = f"refs/remotes/{remote}/"
     is_explicit_remote_tracking = base_ref.startswith(
         (f"{remote}/", remote_tracking_prefix)
@@ -294,14 +292,12 @@ def fetch_base_ref_sha(
     """
 
     if allow_verified_local_sha:
-        pinned = _verified_local_base_sha(
+        return _verified_local_base_sha(
             repo_path,
             base_ref,
             expected_base_sha=expected_base_sha,
             revalidate_base_sha=revalidate_base_sha,
         )
-        if pinned is not None:
-            return pinned
     remote_branch, local_ref, fetch_refspec, temporary_ref = _base_ref_target(
         base_ref, remote=remote
     )

@@ -407,6 +407,13 @@ class ProviderRunnersPrWorktreeTests(unittest.TestCase):
             fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main")
         self.assertEqual(fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha, allow_verified_local_sha=True), new_base_sha)
         self.assertEqual(fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha, allow_verified_local_sha=True), new_base_sha)
+        # Missing or non-commit pinned SHA with allow_verified_local_sha=True fails closed with ValueError without falling back to git fetch!
+        for missing_pin in ("a" * 40, tree_sha, tag_sha, "origin/main"):
+            with self.subTest(missing_pin=missing_pin):
+                with self.assertRaisesRegex(ValueError, "not a valid local commit"):
+                    fetch_base_ref(checkout, missing_pin, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha, allow_verified_local_sha=True)
+                with self.assertRaisesRegex(ValueError, "not a valid local commit"):
+                    fetch_base_ref_sha(checkout, missing_pin, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha, allow_verified_local_sha=True)
         # Revalidation reporting a moved target branch or unavailable SHA fails closed even with allow_verified_local_sha=True!
         for bad_live in (base_sha, pr_sha, None, ""):
             with self.subTest(bad_live=bad_live):
