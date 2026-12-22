@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -15,6 +16,25 @@ from .git import local_head_sha, run_git
 
 _SHA40_RE = re.compile(r"[0-9a-fA-F]{40}")
 _SAFE_BRANCH_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9/_.-]*")
+_UNSAFE_BRANCH_CHAR_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
+
+
+def is_safe_branch_ref(ref_name: object) -> bool:
+    """Return True when ``ref_name`` is a valid, non-HEAD Git branch name."""
+
+    if not isinstance(ref_name, str) or not ref_name or len(ref_name) > 200 or ref_name != ref_name.strip():
+        return False
+    if (
+        ref_name == "HEAD"
+        or ref_name.startswith(("-", "/"))
+        or ref_name.endswith(("/", "."))
+        or _UNSAFE_BRANCH_CHAR_RE.search(ref_name) is not None
+        or any(bad in ref_name for bad in ("..", "//", "@{"))
+        or _SHA40_RE.fullmatch(ref_name) is not None
+        or ref_name.lower().startswith(("refs/", "pull/"))
+    ):
+        return False
+    return all(part and not part.startswith(".") and not part.endswith(".lock") for part in ref_name.split("/"))
 
 
 def ensure_pr_base_commit(
@@ -138,6 +158,55 @@ def _local_base_ref_matching_sha(
     return resolved
 
 
+def _local_commit_sha(repo_path: Path, ref_or_sha: str) -> str | None:
+    """Return normalized 40-hex SHA when ``ref_or_sha`` is already a local commit object."""
+
+    if not isinstance(ref_or_sha, str):
+        return None
+    norm = ref_or_sha.strip().lower()
+    if not _SHA40_RE.fullmatch(norm):
+        return None
+    completed = run_git(repo_path, ["cat-file", "-t", norm], check=False)
+    if completed.returncode == 0 and completed.stdout.strip() == "commit":
+        return norm
+    return None
+
+
+def _verified_local_base_sha(
+    repo_path: Path,
+    base_ref: str,
+    *,
+    expected_base_sha: str | None,
+    revalidate_base_sha: Callable[[], str | None] | None = None,
+) -> str:
+    """Return local 40-hex commit SHA when compatible with ``expected_base_sha`` and live target, failing closed otherwise."""
+
+    pinned = _local_commit_sha(repo_path, base_ref)
+    if pinned is None:
+        raise ValueError(f"verified base revision {base_ref!r} is not a valid local commit")
+    authoritative = pinned
+    if revalidate_base_sha is not None:
+        fresh_sha = revalidate_base_sha()
+        if not isinstance(fresh_sha, str) or not _SHA40_RE.fullmatch(fresh_sha.strip()):
+            raise ValueError("GitHub base branch head SHA unavailable")
+        authoritative = fresh_sha.strip().lower()
+    if expected_base_sha is not None:
+        if not verify_base_sha_is_ancestor(
+            repo_path,
+            expected_base_sha,
+            pinned,
+            authoritative_base_sha=authoritative,
+        ):
+            raise ValueError(
+                f"verified base revision {pinned} does not match live target or PR base SHA {expected_base_sha}"
+            )
+    elif authoritative != pinned:
+        raise ValueError(
+            f"verified base revision {pinned} does not match live base branch head {authoritative}"
+        )
+    return pinned
+
+
 def fetch_base_ref(
     repo_path: Path,
     base_ref: str,
@@ -146,16 +215,27 @@ def fetch_base_ref(
     expected_base_sha: str | None = None,
     expected_base_ref: str | None = None,
     revalidate_base_sha: Callable[[], str | None] | None = None,
+    allow_verified_local_sha: bool = False,
 ) -> str | None:
     """Refresh ``base_ref`` from ``remote`` unless local tracking ref already matches.
 
     Only explicit remote-tracking refs (``<remote>/<branch>`` or
     ``refs/remotes/<remote>/<branch>``) are eligible for the skip-fetch fast path
     so bare local branches and ``refs/heads/*`` preserve their existing resolution
-    semantics. Returns the validated immutable commit SHA when the remote fetch
-    is skipped so callers can pin it directly without re-reading a mutable ref.
+    semantics. Immutable 40-hex local commit SHAs are returned directly only when
+    ``allow_verified_local_sha=True`` (for callers that already verified the base
+    revision against GitHub). Returns the validated immutable commit SHA when the
+    remote fetch is skipped so callers can pin it directly without re-reading a
+    mutable ref.
     """
 
+    if allow_verified_local_sha:
+        return _verified_local_base_sha(
+            repo_path,
+            base_ref,
+            expected_base_sha=expected_base_sha,
+            revalidate_base_sha=revalidate_base_sha,
+        )
     remote_tracking_prefix = f"refs/remotes/{remote}/"
     is_explicit_remote_tracking = base_ref.startswith(
         (f"{remote}/", remote_tracking_prefix)
@@ -201,14 +281,23 @@ def fetch_base_ref_sha(
     expected_base_sha: str | None = None,
     expected_base_ref: str | None = None,
     revalidate_base_sha: Callable[[], str | None] | None = None,
+    allow_verified_local_sha: bool = False,
 ) -> str:
     """Fetch ``base_ref`` and return the resolved commit SHA.
 
     Skips remote ``git fetch`` when ``expected_base_sha`` matches the local
     remote-tracking ref commit (and ``expected_base_ref`` / live
-    ``revalidate_base_sha`` if provided).
+    ``revalidate_base_sha`` if provided), or when ``allow_verified_local_sha=True``
+    and ``base_ref`` is already a local 40-hex commit SHA.
     """
 
+    if allow_verified_local_sha:
+        return _verified_local_base_sha(
+            repo_path,
+            base_ref,
+            expected_base_sha=expected_base_sha,
+            revalidate_base_sha=revalidate_base_sha,
+        )
     remote_branch, local_ref, fetch_refspec, temporary_ref = _base_ref_target(
         base_ref, remote=remote
     )
@@ -229,6 +318,60 @@ def fetch_base_ref_sha(
     finally:
         if temporary_ref:
             run_git(repo_path, ["update-ref", "-d", local_ref], check=False)
+
+
+def verify_base_sha_is_ancestor(
+    repo_path: Path,
+    expected_base_sha: str,
+    fetched_base_sha: str,
+    *,
+    authoritative_base_sha: str | None,
+) -> bool:
+    """Return True when ``fetched_base_sha`` matches ``authoritative_base_sha`` and equals or descends from ``expected_base_sha``.
+
+    ``authoritative_base_sha`` is always required and must be a valid 40-hex SHA
+    matching ``fetched_base_sha``, and ``fetched_base_sha`` must be a valid local
+    commit object before either an exact match or an ancestor match can succeed.
+    When the base branch has advanced past the PR's recorded ``base.sha``,
+    ``expected_base_sha`` must also be a valid local commit and an ancestor of
+    ``fetched_base_sha``. Unavailable live branch SHAs, stale local mirrors,
+    unconfirmed descendants, force-pushed/diverged bases, non-commit objects, or
+    unknown SHAs fail closed.
+    """
+
+    if (
+        not isinstance(expected_base_sha, str)
+        or not isinstance(fetched_base_sha, str)
+        or not isinstance(authoritative_base_sha, str)
+    ):
+        return False
+    norm_expected = expected_base_sha.strip().lower()
+    norm_fetched = fetched_base_sha.strip().lower()
+    norm_auth = authoritative_base_sha.strip().lower()
+    if (
+        not _SHA40_RE.fullmatch(norm_expected)
+        or not _SHA40_RE.fullmatch(norm_fetched)
+        or not _SHA40_RE.fullmatch(norm_auth)
+        or norm_fetched != norm_auth
+    ):
+        return False
+    try:
+        fetched_type = run_git(repo_path, ["cat-file", "-t", norm_fetched], check=False)
+        if fetched_type.returncode != 0 or fetched_type.stdout.strip() != "commit":
+            return False
+        if norm_fetched == norm_expected:
+            return True
+        expected_type = run_git(repo_path, ["cat-file", "-t", norm_expected], check=False)
+        if expected_type.returncode != 0 or expected_type.stdout.strip() != "commit":
+            return False
+        ancestor = run_git(
+            repo_path,
+            ["merge-base", "--is-ancestor", norm_expected, norm_fetched],
+            check=False,
+        )
+        return ancestor.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def fetch_pr_head(repo_path: Path, pr_number: int, *, remote: str = "origin") -> None:

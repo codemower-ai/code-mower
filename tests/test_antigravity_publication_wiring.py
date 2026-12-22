@@ -51,7 +51,7 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
                 payload = {"mode": ag_pr.DEFAULT_ANTIGRAVITY_MODE, "repo": "owner/repo", "pr_number": 42, "head_sha": HEAD_SHA, "head_sha_end": HEAD_SHA, "returncode": 0, "duration_seconds": 4.2, "diagnostics": {"diff_truncated": False}, "verdict": {"verdict": verdict_val, "summary": "Reviewed diff.", "findings": findings, "parse_failed": False}}
                 senv = {"GITHUB_EVENT_NAME": "repository_dispatch", "GITHUB_WORKFLOW_REF": f"owner/repo/{pub.SOURCE_WORKFLOW}@refs/heads/main", "GITHUB_RUN_ID": "8001", "GITHUB_RUN_ATTEMPT": "1", "RUNNER_NAME": "mac-audit-1", "CODE_MOWER_LOCAL_AUDIT_LANE": "antigravity_cli", "PR_HEAD_SHA": HEAD_SHA, "CODE_MOWER_AUDIT_STAGE_PATH": str(stage_path), "CODE_MOWER_VERDICT_ARTIFACT_DIR": str(tp / "verdicts")}
                 orig_stage = pub.stage
-                with mock.patch.dict(os.environ, senv, clear=False), mock.patch.object(ag_pr.gemini_cli_audit_pr, "fetch_pull_request", return_value={"base": {"ref": "trunk", "sha": BASE_SHA}}), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=BASE_SHA) as mock_base, mock.patch("code_mower.provider_runners.pr_worktree.run_git_text", return_value="auth/login.py\0tmp/moved.py\0") as mock_git, mock.patch("code_mower.config.load_trusted_audit_policy", return_value=(frozenset({"P0", "P1"}), "solo")), mock.patch("code_mower.config.read_trusted_repo_config", return_value=(None, None)), mock.patch.object(ag_pr, "run_antigravity_cli_audit", return_value=payload) as mock_run, mock.patch.object(ag_pr._pr, "validate_repo_path_for_wrapper"), mock.patch.object(pub, "stage", side_effect=lambda p, *, token, lane, _o=orig_stage, _e=senv, _i=io_stub, **_: _o(p, token=token, lane=lane, env=_e, io=_i, include_structured_findings=True)), mock.patch.object(ag_pr._pr, "resolve_github_token_from_stdin_or_env", return_value="tok-123"), redirect_stdout(io.StringIO()):
+                with mock.patch.dict(os.environ, senv, clear=False), mock.patch.object(ag_pr.gemini_cli_audit_pr, "fetch_pull_request", return_value={"base": {"ref": "trunk", "sha": BASE_SHA}}), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=BASE_SHA), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=BASE_SHA) as mock_base, mock.patch("code_mower.provider_runners.pr_worktree.run_git", return_value=subprocess.CompletedProcess(["git"], 0, stdout="commit\n", stderr="")), mock.patch("code_mower.provider_runners.pr_worktree.run_git_text", return_value="auth/login.py\0tmp/moved.py\0") as mock_git, mock.patch("code_mower.config.load_trusted_audit_policy", return_value=(frozenset({"P0", "P1"}), "solo")), mock.patch("code_mower.config.read_trusted_repo_config", return_value=(None, None)), mock.patch.object(ag_pr, "run_antigravity_cli_audit", return_value=payload) as mock_run, mock.patch.object(ag_pr._pr, "validate_repo_path_for_wrapper"), mock.patch.object(pub, "stage", side_effect=lambda p, *, token, lane, _o=orig_stage, _e=senv, _i=io_stub, **_: _o(p, token=token, lane=lane, env=_e, io=_i, include_structured_findings=True)), mock.patch.object(ag_pr._pr, "resolve_github_token_from_stdin_or_env", return_value="tok-123"), redirect_stdout(io.StringIO()):
                     self.assertEqual(ag_pr.main(["--read-token-from-stdin", "--repo", "owner/repo", "--pr", "42", "--repo-paths", f"owner/repo:{repo_dir}"]), 0)
                 mock_git.assert_called_with(repo_dir, ["diff", "--no-renames", "--name-only", "-z", f"{BASE_SHA}...HEAD"])
                 self.assertEqual((mock_base.call_args.kwargs["expected_base_sha"], mock_run.call_args.kwargs["base_ref"]), (BASE_SHA, BASE_SHA))
@@ -236,6 +236,38 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
             reusable_plan = cm_init.render_init_plan(opt_cfg, repo_root=mig_root, package_mode=True, package_command="code-mower", reusable_gate_ref="v2.1.0")
             reusable_gate = next(e for e in reusable_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertEqual(reusable_gate["source"], "thin-reusable-gate-caller")
+
+    def test_publication_rejects_mismatched_base_ref_and_missing_pr_base_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            senv = {"CODE_MOWER_AUDIT_STAGE_PATH": str(Path(tmp) / "stage.json")}
+            for label, pr_base, extra_args, err_pat in (
+                ("descendant_custom_base_ref", {"ref": "main", "sha": BASE_SHA}, ["--base-ref", "origin/untrusted-descendant"], "does not match PR base branch"),
+                ("missing_pr_base_ref", {"ref": "", "sha": BASE_SHA}, [], "valid base.ref and base.sha"),
+                ("padded_pr_base_ref", {"ref": " main ", "sha": BASE_SHA}, [], "valid base.ref and base.sha"),
+                ("prefixed_pr_base_ref", {"ref": "refs/heads/main", "sha": BASE_SHA}, [], "valid base.ref and base.sha"),
+            ):
+                with self.subTest(case=label):
+                    stderr_buf = io.StringIO()
+                    with mock.patch.dict(os.environ, senv, clear=False), mock.patch.object(ag_pr.gemini_cli_audit_pr, "fetch_pull_request", return_value={"base": pr_base}), mock.patch.object(ag_pr, "run_antigravity_cli_audit") as mock_run, mock.patch.object(ag_pr._pr, "validate_repo_path_for_wrapper"), mock.patch.object(ag_pr._pr, "resolve_github_token_from_stdin_or_env", return_value="tok-123"), mock.patch("sys.stderr", stderr_buf):
+                        rc = ag_pr.main(["--read-token-from-stdin", "--repo", "owner/repo", "--pr", "42", "--repo-paths", f"owner/repo:{repo_dir}", *extra_args])
+                    self.assertEqual(rc, 1)
+                    self.assertIn(err_pat, stderr_buf.getvalue())
+                    mock_run.assert_not_called()
+            # Unverified fetched descendant, stale fallback behind live branch, or unavailable live branch SHA fails closed.
+            desc_sha = "d" * 40
+            for case_label, fetched_sha, live_sha, err_pat in (
+                ("unverified_descendant", desc_sha, BASE_SHA, "does not match PR base SHA"),
+                ("stale_fallback_behind_live", BASE_SHA, desc_sha, "does not match PR base SHA"),
+                ("unavailable_live_branch_sha", BASE_SHA, None, "GitHub base branch head SHA unavailable"),
+            ):
+                with self.subTest(case=case_label):
+                    stderr_desc = io.StringIO()
+                    with mock.patch.dict(os.environ, senv, clear=False), mock.patch.object(ag_pr.gemini_cli_audit_pr, "fetch_pull_request", return_value={"base": {"ref": "main", "sha": BASE_SHA}}), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=fetched_sha), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=live_sha), mock.patch.object(ag_pr, "run_antigravity_cli_audit") as mock_run_desc, mock.patch.object(ag_pr._pr, "validate_repo_path_for_wrapper"), mock.patch.object(ag_pr._pr, "resolve_github_token_from_stdin_or_env", return_value="tok-123"), mock.patch("sys.stderr", stderr_desc):
+                        self.assertEqual(ag_pr.main(["--read-token-from-stdin", "--repo", "owner/repo", "--pr", "42", "--repo-paths", f"owner/repo:{repo_dir}"]), 1)
+                    self.assertIn(err_pat, stderr_desc.getvalue())
+                    mock_run_desc.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -43,9 +43,11 @@ from .pr_worktree import (
     fetch_pr_head_sha_or_raise,
     fetch_pr_head_sha_unless_local_matches,
     fetch_pr_head_unless_local_matches,
+    is_safe_branch_ref,
     local_checkout_matches_head,
     remove_worktree,
     run_git_text,
+    verify_base_sha_is_ancestor,
 )
 from .repo_paths import (
     LOCAL_AUDIT_RUNNER_DOC,
@@ -94,6 +96,7 @@ __all__ = [
     "is_fixture_verdict_artifact",
     "is_fixture_verdict_comment",
     "is_fixture_structured_verdict",
+    "is_safe_branch_ref",
     "local_checkout_matches_head",
     "load_audit_verdict_artifact",
     "local_head_sha",
@@ -122,6 +125,7 @@ __all__ = [
     "validate_repo_path_for_wrapper",
     "create_temp_worktree",
     "remove_worktree",
+    "verify_base_sha_is_ancestor",
     "verify_checkout_at_head",
     "working_tree_status",
     "build_allowlisted_child_env",
