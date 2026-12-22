@@ -651,6 +651,7 @@ class PullRequestSnapshot:
     verified_housekeeping_passing_workflows: Mapping[int, int | None] = field(default_factory=dict)
     verified_non_housekeeping_workflows: Mapping[int, int | None] = field(default_factory=dict)
     repo_private: bool | None = None
+    repo_owner_type: str = ""
     additions: int | None = None
     deletions: int | None = None
     changed_files_count: int | None = None
@@ -1225,6 +1226,16 @@ def _has_recognized_agent_builder_provenance(labels: Sequence[str]) -> bool:
     return bool(raw) and all(n in RECOGNIZED_BUILDER_LANES and n != "human" for n in parsed)
 
 
+def _allow_solo_org(repo_policy: policy_parity.RepoPolicy | None, *, repo_owner_type: str = "") -> bool:
+    return (
+        repo_policy is not None
+        and repo_policy.policy_error is None
+        and repo_policy.from_default_branch_config is True
+        and repo_policy.policy_profile == "solo"
+        and str(repo_owner_type or "").strip().lower() == "organization"
+    )
+
+
 def has_exact_head_owner_gate_override(
     timeline_events: Sequence[Mapping[str, Any]],
     *,
@@ -1234,14 +1245,20 @@ def has_exact_head_owner_gate_override(
     override_label: str = DEFAULT_GATE_OVERRIDE_LABEL,
     pr_author: str | None = None,
     repo: str | None = None,
+    allow_solo_org: bool = False,
 ) -> bool:
     """Return True iff a configured owner applied ``override_label`` strictly for exact ``head_sha``."""
     target_sha = str(head_sha or "").strip().lower()
     target_label = str(override_label or "").strip().lower()
     author_lower = str(pr_author or "").strip().lower()
-    raw_owners = frozenset(str(u).strip().lower() for u in owner_logins if str(u).strip())
+    raw_owners = frozenset(u for raw in owner_logins if (u := str(raw).strip().lower()) and u != "todo_owner_login")
     repo_owner = str(repo or "").strip().split("/", 1)[0].lower() if "/" in str(repo or "") else ""
-    allow_solo_self = len(raw_owners) == 1 and bool(repo_owner) and next(iter(raw_owners)) == repo_owner and _has_recognized_agent_builder_provenance(labels)
+    allow_solo_self = (
+        len(raw_owners) == 1
+        and bool(repo_owner)
+        and _has_recognized_agent_builder_provenance(labels)
+        and (allow_solo_org is True or next(iter(raw_owners)) == repo_owner)
+    )
     owners_lower = raw_owners if allow_solo_self else frozenset(u for u in raw_owners if not author_lower or u != author_lower)
     if not target_sha or not target_label or not owners_lower:
         return False
@@ -1361,7 +1378,7 @@ def extract_exact_head_audit_verdicts(
     eff_owners = policy_parity.merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
     eff_auth = policy_parity.effective_decision_authorities(snapshot, owners=eff_owners)
     repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
-    decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner)
+    decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, allow_solo_org=_allow_solo_org(snapshot.repo_policy, repo_owner_type=snapshot.repo_owner_type))
     blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
 
     # 2. Authenticated exact-HEAD check runs (latest per lane by execution recency:
@@ -1553,6 +1570,7 @@ def _pr_size_guardrail(snapshot: PullRequestSnapshot, owner_approval_labels: fro
             owner_authorities=owners, head_sha=snapshot.head_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref,
             base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at,
             allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner,
+            allow_solo_org=_allow_solo_org(policy, repo_owner_type=snapshot.repo_owner_type),
         ):
             return None
     for count, limit, unit, key in limits:
@@ -1709,7 +1727,7 @@ def _evaluate_metadata_gate_core(
     is_trusted_cr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pr_author_lower, trusted_creators_lower=trusted_creators_lower, trusted_app_slugs_lower=trusted_app_slugs_lower)) if trusted_app_slugs_lower else None
     blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
     p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
-    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, is_trusted_check_run=is_trusted_cr, blocker_severities=blk_sevs)
+    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, allow_solo_org=_allow_solo_org(snapshot.repo_policy, repo_owner_type=snapshot.repo_owner_type), is_trusted_check_run=is_trusted_cr, blocker_severities=blk_sevs)
     blocked_labels = sorted(
         label for label in label_set if label.endswith(("-audit-blocked", "-review-blocked"))
         and _normalize_audit_product_lane(label.removesuffix("-audit-blocked").removesuffix("-review-blocked")) not in decision_waived_lanes
@@ -2656,6 +2674,7 @@ class Reconciler:
                             override_label=self._gate_override_label,
                             pr_author=peer_snapshot.author,
                             repo=peer_snapshot.repo,
+                            allow_solo_org=_allow_solo_org(peer_snapshot.repo_policy, repo_owner_type=peer_snapshot.repo_owner_type),
                         )
                 except _FATAL_AUTH_ERRORS:
                     raise
@@ -3112,6 +3131,14 @@ class Reconciler:
         default_branch = str(repo_obj.get("default_branch") or "")
         raw_repo_private = repo_obj.get("private")
         repo_private = raw_repo_private if type(raw_repo_private) is bool else None
+        owner_obj = repo_obj.get("owner") if isinstance(repo_obj, Mapping) else None
+        owner_login = str(owner_obj.get("login") or "").strip().lower() if isinstance(owner_obj, Mapping) else ""
+        slug_owner = slug.split("/", 1)[0].lower() if "/" in slug else ""
+        repo_owner_type = (
+            str(owner_obj.get("type") or "").strip().lower()
+            if isinstance(owner_obj, Mapping) and bool(slug_owner) and owner_login == slug_owner
+            else ""
+        )
         head_sha = str(head_obj.get("sha") or "").lower()
         labels = tuple(
             str(item.get("name") or "")
@@ -3435,7 +3462,7 @@ class Reconciler:
                 invalid_gate_override_reason = "gate_override_owner_unconfigured"
             else:
                 timeline = self._client.list_issue_timeline(slug, pr_number)
-                if has_exact_head_owner_gate_override(timeline, labels=labels, head_sha=head_sha, owner_logins=eff_owners, override_label=self._gate_override_label, pr_author=pr_author, repo=slug):
+                if has_exact_head_owner_gate_override(timeline, labels=labels, head_sha=head_sha, owner_logins=eff_owners, override_label=self._gate_override_label, pr_author=pr_author, repo=slug, allow_solo_org=_allow_solo_org(repo_policy, repo_owner_type=repo_owner_type)):
                     if not owner_changes_requested:
                         owner_approved = True
                 else:
@@ -3444,7 +3471,7 @@ class Reconciler:
             timeline = self._client.list_issue_timeline(slug, pr_number)
         latest_base_change_at = policy_parity.latest_base_change_timestamp(timeline)
         if (has_blocked_cr or has_blocked_pub_c) and has_dec_c:
-            head_decs = policy_parity.collect_trusted_decisions(comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=head_sha, pr_author=pr_author, base_ref=base_branch, base_sha=base_sha, latest_base_change_at=latest_base_change_at, allow_solo_owner_self=_has_recognized_agent_builder_provenance(labels), repo_owner=slug.split("/", 1)[0].lower() if "/" in slug else "")[0]
+            head_decs = policy_parity.collect_trusted_decisions(comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=head_sha, pr_author=pr_author, base_ref=base_branch, base_sha=base_sha, latest_base_change_at=latest_base_change_at, allow_solo_owner_self=_has_recognized_agent_builder_provenance(labels), repo_owner=slug.split("/", 1)[0].lower() if "/" in slug else "", allow_solo_org=_allow_solo_org(repo_policy, repo_owner_type=repo_owner_type))[0]
             if any(_is_hard_cr(ln, r) and not policy_parity.is_blocked_check_run_waived(r, lane=ln, pr_number=pr_number, head_sha=head_sha, decision_records=head_decs, norm_lane=_normalize_audit_product_lane, latest_base_change_at=latest_base_change_at) for (_s, ln), (_k, r) in head_cr_map.items()): has_blocked_cr = has_blocked_pub_c = False  # noqa: E701
             elif has_blocked_cr: has_blocked_cr = any(_is_p2_cr(ln, r) and not policy_parity.is_blocked_check_run_waived(r, lane=ln, pr_number=pr_number, head_sha=head_sha, decision_records=head_decs, norm_lane=_normalize_audit_product_lane, latest_base_change_at=latest_base_change_at) for (_s, ln), (_k, r) in head_cr_map.items())  # noqa: E701
         p2_historical_check_runs: tuple[Mapping[str, Any], ...] = ()
@@ -3482,6 +3509,7 @@ class Reconciler:
             verified_housekeeping_passing_workflows=verified_housekeeping_passing_workflows,
             verified_non_housekeeping_workflows=verified_non_housekeeping_workflows,
             repo_private=repo_private,
+            repo_owner_type=repo_owner_type,
             additions=additions, deletions=deletions, changed_files_count=declared_changed_files,
             pr_changed_lines=additions + deletions if additions is not None and deletions is not None else None,
             pr_changed_files=declared_changed_files,
@@ -4076,6 +4104,7 @@ class Reconciler:
                                 override_label=self._gate_override_label,
                                 pr_author=snapshot.author,
                                 repo=snapshot.repo,
+                                allow_solo_org=_allow_solo_org(snapshot.repo_policy, repo_owner_type=snapshot.repo_owner_type),
                             )
                     except _FATAL_AUTH_ERRORS:
                         raise

@@ -577,3 +577,75 @@ class PolicyParityTests(unittest.TestCase):
         no_p1_hist, server.check_runs[("acme/widget", head)], paths_cif = (bool(rec.reconcile_pr("acme/widget", 77)) and not any("/timeline" in p or (p.endswith("/check-runs") and head not in p) for p in server.paths[paths_p1:])), [{**ci_pr, "conclusion": "failure"}, orig_head_runs[1], orig_head_runs[2]], len(server.paths)
         no_ci_fail_hist = bool(rec.reconcile_pr("acme/widget", 77)) and not any("/timeline" in p or (p.endswith("/check-runs") and head not in p) for p in server.paths[paths_cif:])
         self.assertEqual((v_need_log.reasons, v_grad.state, v_grad.reasons, v_prot.state, v_prot.reasons, v_status_blk.reasons, v_opaque.reasons, v_waived_peer.state, v_waived_peer.reasons, v_p1_masked.reasons, v_mixed.state, v_mixed.reasons, v_gap_blocked.reasons, no_obs_tl, v_unfetched.reasons, v_other_pr.reasons, v_late_r3.reasons, v_oo_nonadj, v_late_peer.reasons, no_short_hist_cr, v_hist_trunc.reasons, v_hist_st_blk.reasons, no_priv_tl, no_waived_hist, v_long_tl.state, v_long_tl.reasons, no_p1_hist, no_ci_fail_hist), (("p2_cap_followup_logging_required",), "success", ("p2_round_limit_graduated",), "pending", ("p2_round_limit_protected_path_owner_checkin",), ("audit_blocked",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), ("audit_blocked",), True, ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), {}, ("audit_blocked",), True, ("audit_blocked",), ("audit_blocked",), True, True, "success", ("p2_round_limit_graduated",), True, True))
+
+    def test_solo_org_preset_override_and_protected_path_decisions(self) -> None:
+        from code_mower import policy_spec
+        head, org_repo = SHAS[0], "codemower-ai/code-mower"
+        solo_p2_yml = "version: 2\npreset: solo\nblocking:\n  severities: [P0, P1, P2]\n"
+        solo_p2 = policy_parity.parse_repo_policy_text(solo_p2_yml)
+        solo_proj = policy_spec.export_cloud_gate_projection(policy_spec.load_policy_spec_text(solo_p2_yml))
+        self.assertEqual((solo_p2.policy_profile, solo_p2.blocker_severities, solo_proj.get("policy_profile")), ("solo", ("P0", "P1", "P2"), "solo"))
+        self.assertEqual(policy_parity.parse_repo_policy_projection(solo_proj), solo_p2)
+        self.assertEqual(policy_parity.parse_repo_policy_projection(policy_parity.export_repo_policy_projection(solo_p2_yml)), solo_p2)
+        for bad_prof in ("", "bogus", 1):
+            self.assertEqual(policy_parity.parse_repo_policy_projection({"policy_profile": bad_prof}).policy_error, "repo_policy_invalid")
+        tl_owner = [{"event": "committed", "sha": head}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "solo-owner"}}]
+        tl_intruder = [{"event": "committed", "sha": head}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "intruder"}}]
+        self.assertTrue(has_exact_head_owner_gate_override(tl_owner, labels=("builder:antigravity", "gate:override"), head_sha=head, owner_logins=("solo-owner",), pr_author="solo-owner", repo=org_repo, allow_solo_org=True))
+        for tl, lbls, owners, allow in (
+            (tl_owner, ("builder:antigravity", "gate:override"), ("solo-owner",), False),
+            (tl_owner, ("builder:antigravity", "gate:override"), ("solo-owner",), "yes"),
+            (tl_owner, ("builder:antigravity", "gate:override"), ("solo-owner", "co-owner"), True),
+            (tl_owner, ("builder:human", "gate:override"), ("solo-owner",), True),
+            (tl_owner, ("gate:override",), ("solo-owner",), True),
+            (tl_intruder, ("builder:antigravity", "gate:override"), ("solo-owner",), True),
+            ([{"event": "committed", "sha": head}, {"event": "labeled", "label": {"name": "gate:override"}, "actor": {"login": "todo_owner_login"}}], ("builder:antigravity", "gate:override"), ("todo_owner_login",), True),
+        ):
+            self.assertFalse(has_exact_head_owner_gate_override(tl, labels=lbls, head_sha=head, owner_logins=owners, pr_author="solo-owner", repo=org_repo, allow_solo_org=allow))  # type: ignore[arg-type]
+
+        def _eval_org(*, repo_policy: policy_parity.RepoPolicy | None, owners: tuple[str, ...] = ("solo-owner",), labels: tuple[str, ...] = ("builder:antigravity", "gate:override"), timeline: list[dict[str, Any]] | None = None, comments: tuple[dict[str, Any], ...] = (), owner_meta: tuple[str, str] | None = ("codemower-ai", "Organization")):
+            srv = _PolicyFakeServer(profile_name="active", allow_actions_read=True)
+            srv.set_pr(org_repo, 888, head_sha=head, labels=labels)
+            srv.prs[(org_repo, 888)]["user"] = {"login": "solo-owner"}
+            if owner_meta is not None:
+                srv.prs[(org_repo, 888)]["base"]["repo"]["owner"] = {"login": owner_meta[0], "type": owner_meta[1]}
+            srv.files[(org_repo, 888)] = [{"filename": ".github/workflows/code-mower-gate.yml", "status": "modified", "additions": 2, "deletions": 1}]
+            srv.set_checks(org_repo, head, [CI_OK])
+            srv.add_attested_audit(org_repo, head, lane="claude")
+            srv.timelines[(org_repo, 888)] = list(tl_owner if timeline is None else timeline)
+            if comments:
+                srv.comments[(org_repo, 888)].extend(comments)
+            cli = GitHubAppClient(InstallationTokenProvider(_make_config(profile_name="active", repos=(org_repo,), allow_actions_read=True, app_slug="code-mower-app"), transport=srv.auth_transport, signer=_dummy_signer, clock=srv.clock), transport=srv.api_transport, clock=srv.clock, sleep=srv.clock.sleep)
+            rec = Reconciler(cli, clock=srv.clock, owner_logins=owners, repo_policies=({org_repo: repo_policy} if repo_policy is not None else {}))
+            return rec.reconcile_pr(org_repo, 888).verdict
+
+        dec_owner = _dec(991, "solo-owner", {"id": "D-PROT", "scope": "protected_path", "by": "owner", "head_sha": head})
+        dec_intruder = _dec(992, "intruder", {"id": "D-PROT", "scope": "protected_path", "by": "owner", "head_sha": head})
+        self.assertEqual(_eval_org(repo_policy=solo_p2).state, "success")
+        self.assertEqual(_eval_org(repo_policy=solo_p2, labels=("builder:antigravity",), comments=(dec_owner,)).state, "success")
+        for non_solo in (
+            policy_parity.parse_repo_policy_projection({"policy_profile": "team"}),
+            policy_parity.parse_repo_policy_projection({"policy_profile": "regulated"}),
+            policy_parity.RepoPolicy(from_default_branch_config=True, policy_profile=""),
+            policy_parity.RepoPolicy(from_default_branch_config=False, policy_profile="solo"),
+            None,
+        ):
+            self.assertEqual(_eval_org(repo_policy=non_solo).reasons, ("gate_override_invalid_or_stale",))
+            self.assertEqual(_eval_org(repo_policy=non_solo, labels=("builder:antigravity",), comments=(dec_owner,)).reasons, ("protected_path_owner_approval_required",))
+        for bad_owner_meta in (("codemower-ai", "User"), ("other-org", "Organization"), ("", "Organization"), None):
+            self.assertEqual(_eval_org(repo_policy=solo_p2, owner_meta=bad_owner_meta).reasons, ("gate_override_invalid_or_stale",))
+            self.assertEqual(_eval_org(repo_policy=solo_p2, labels=("builder:antigravity",), comments=(dec_owner,), owner_meta=bad_owner_meta).reasons, ("protected_path_owner_approval_required",))
+        for bad_kw in (
+            dict(owners=("solo-owner", "co-owner")),
+            dict(labels=("builder:human", "gate:override")),
+            dict(labels=("gate:override",)),
+            dict(timeline=tl_intruder),
+        ):
+            self.assertEqual(_eval_org(repo_policy=solo_p2, **bad_kw).reasons, ("gate_override_invalid_or_stale",))
+        for bad_kw, want_reason in (
+            (dict(owners=("solo-owner", "co-owner"), labels=("builder:antigravity",), comments=(dec_owner,)), ("protected_path_owner_approval_required",)),
+            (dict(labels=("builder:human",), comments=(dec_owner,)), ("protected_path_owner_approval_required",)),
+            (dict(labels=(), comments=(dec_owner,)), ("builder_provenance_missing",)),
+            (dict(labels=("builder:antigravity",), comments=(dec_intruder,)), ("protected_path_owner_approval_required",)),
+        ):
+            self.assertEqual(_eval_org(repo_policy=solo_p2, **bad_kw).reasons, want_reason)
