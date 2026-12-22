@@ -34,7 +34,7 @@ class FleetUpgradeTests(unittest.TestCase):
                 rows = [[{"id": "dep-old", "status": "SUCCESS"}], [{"id": "dep-other", "status": "SUCCESS"}, {"id": "dep-new", "status": "BUILDING"}], [{"id": "dep-other", "status": "SUCCESS"}, {"id": "dep-new", "status": "SUCCESS"}]]
                 return _proc(argv, 0, stdout=json.dumps(rows[min(dep_polls[0] - 1, 2)]))
             if any("self-update" in a for a in argv): return _proc(argv, 0, stdout=json.dumps({"schema_version": worker_service.SCHEMA_VERSION, "action": "self-update", "ok": True, "after_version": "3.0.0"}))  # noqa: E701
-            if any("smoke" in a for a in argv): return _proc(argv, 0, stdout=json.dumps({"schema_version": worker_service.SCHEMA_VERSION, "action": "smoke", "ok": True, "checks": [{"provider": "codex", "ok": True}]}))  # noqa: E701
+            if any("smoke" in a for a in argv): return _proc(argv, 0, stdout=json.dumps({"schema_version": worker_service.SCHEMA_VERSION, "action": "smoke", "ok": True, "lanes": ["codex"], "checks": [{"provider": "codex", "ok": True, "status": "ok"}], "summary": {"total": 1, "passed": 1, "failed": 0}}))  # noqa: E701
             if "doctor" in argv: return _proc(argv, 0, stdout=json.dumps({"status": "pass", "summary": {"failures": 0}}))  # noqa: E701
             return _proc(argv, 0, stdout="ok\n")
         def fake_probe(url: str, _t: float) -> tuple[int | None, str, str | None]:
@@ -45,7 +45,9 @@ class FleetUpgradeTests(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertEqual((calls[0][1], dep_polls[0], report["steps"][1]["deployment_id"], report["steps"][1]["version_verified"], report["steps"][2]["commands"][0][0], report["steps"][-1]["command"][0], len(probes)), (25.0, 3, "dep-new", True, "/opt/cm/bin/code-mower", "/opt/cm/bin/code-mower", 2))
         rep_noup = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=False, worker_hosts=("ops@worker-1.local",), apply=True, run=fake_run, which=lambda _: "/opt/existing/code-mower", monotonic=lambda: 0.0)
-        self.assertEqual((rep_noup["ok"], calls[-2][1], rep_noup["steps"][-1]["command"][0].startswith("/")), (True, runners.REMOTE_UPGRADE_SSH_TIMEOUT, True))
+        ssh_t = calls[-2][1]
+        rep_unpin = fleet_upgrade.run_fleet_upgrade(control_plane_url="https://gate.example.invalid", worker_hosts=("local",), skip_doctor=True, apply=True, run=fake_run, http_probe=lambda _u, _t: (200, json.dumps({"schema": fleet_upgrade.CLOUD_GATE_HEALTH_SCHEMA, "status": "ok", "version": "3.0.0"}), None), which=lambda _: "/opt/cm/bin/code-mower", monotonic=lambda: 0.0)
+        self.assertEqual((rep_noup["ok"], ssh_t, rep_noup["steps"][-1]["command"][0].startswith("/"), rep_unpin["ok"], rep_unpin["version"], "--version" in rep_unpin["steps"][2]["commands"][0]), (True, runners.REMOTE_UPGRADE_SSH_TIMEOUT, True, True, "3.0.0", True))
 
     def test_railway_version_domain_baseline_and_failure_guards(self) -> None:
         dom_calls: list[list[str]] = []
@@ -65,7 +67,9 @@ class FleetUpgradeTests(unittest.TestCase):
         rep_ambig = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, railway_service="cloud-gate", apply=True, run=noid_run, monotonic=lambda: 0.0)
         self.assertIn("ambiguous Railway rollout: 2 concurrent", rep_ambig["steps"][0]["error"])
         rep_smk = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 0, stdout=json.dumps({"action": "self-update", "ok": True})) if "self-update" in argv else _proc(argv, 1, stdout=json.dumps({"action": "smoke", "ok": False, "checks": [{"provider": "claude", "ok": False, "status": "auth_error", "detail": "token expired"}]})))
+        rep_smk_inc = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 0, stdout=json.dumps({"action": "self-update", "ok": True})) if "self-update" in argv else _proc(argv, 0, stdout=json.dumps({"schema_version": worker_service.SCHEMA_VERSION, "action": "smoke", "ok": True, "lanes": ["claude", "codex"], "checks": [{"provider": "codex", "ok": True, "status": "ok"}], "summary": {"total": 1, "passed": 1, "failed": 0}})))
         self.assertIn("claude:auth_error", rep_smk["steps"][0]["error"])
+        self.assertIn("missing required lane", rep_smk_inc["steps"][0]["error"])
         rep_ed = fleet_upgrade.run_fleet_upgrade(local_cli=True, skip_doctor=True, apply=True, self_update_fn=lambda **kw: (self.assertTrue(kw.keys() <= inspect.signature(self_update.run_self_update).parameters.keys()), (_ for _ in ()).throw(self_update.SelfUpdateError("editable")))[1])
         rep_wrk = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, version="3.0.0", worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 0, stdout=json.dumps({"action": "self-update", "ok": True, "dry_run": True, "after_version": "3.0.0"})))
         rep_doc = fleet_upgrade.run_fleet_upgrade(local_cli=False, apply=True, run=lambda argv, **_: _proc(argv, 1, stdout=json.dumps({"status": "fail", "summary": {"failures": 2}})))

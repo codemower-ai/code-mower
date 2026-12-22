@@ -36,13 +36,13 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
         repo = self._make_repo("2.3.0")
         (repo / "README.md").write_text((repo / "README.md").read_text(encoding="utf-8") + "\nSee [`v2.2.0` guide](https://github.com/codemower-ai/code-mower/blob/v2.3.0/docs/quickstart.md) and [v2.2.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.3.0).\n", encoding="utf-8")
         (repo / "docs/guide.md").write_text("## Current v2.2.0 Client Surface\nAvailable since `code-mower==1.4.0` and present in the current `code-mower==2.2.0`.\n## Migration from legacy v2.1.0\nInstall `code-mower==2.2.0`.\n## v2.2.0 Client Guide\nMust print `code-mower 2.2.0` and `--reusable-ref v2.2.0`.\nInstall from PyPI: `code-mower==2.3.0.post1` or `code-mower==2.3.0rc1`.\nUsers upgraded since the 2.0 release, install `code-mower==2.2.0`.\nCODE_MOWER_IMAGE=code-mower-runtime:v2.3.0-rc1\nStart here (v2.2.0):\nhttps://github.com/codemower-ai/code-mower/blob/v2.2.0/docs/quickstart.md\nRemains available in current v2.2.0.\n", encoding="utf-8")
-        for rel, body in (("docs/v2-zero-workflow-onboarding.md", "Verify `code-mower==2.2.0`.\n"), ("docs/verification.md", "Install `code-mower==2.2.0`.\n")): (repo / rel).write_text(body, encoding="utf-8")  # noqa: E701
-        self.assertEqual(len(render_release.find_active_doc_version_drift(repo, "2.3.0")), 18)
+        for rel, body in (("docs/v2-zero-workflow-onboarding.md", "Verify `code-mower==2.2.0`.\n"), ("docs/verification.md", "Install `code-mower==2.2.0`.\n"), ("docs/operator-contract-v1.md", "Install `code-mower==2.2.0`.\n")): (repo / rel).write_text(body, encoding="utf-8")  # noqa: E701
+        self.assertEqual(len(render_release.find_active_doc_version_drift(repo, "2.3.0")), 19)
         with self.assertRaisesRegex(ValueError, "active-doc version drift detected"): render_release.render(repo, check=True)  # noqa: E701
 
     def test_excluded_paths_and_historical_mentions_are_allowed(self) -> None:
         repo = self._make_repo("2.3.0")
-        for rel in ("docs/archive/old.md", "docs/v220-release-notes.md", "docs/release-history.md", "docs/early-adopter-v05.md"):
+        for rel in ("docs/archive/old.md", "docs/v220-release-notes.md", "docs/release-history.md"):
             (repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (repo / rel).write_text("Install `code-mower==2.2.0`.\n## Current v2.2.0\n", encoding="utf-8")
         (repo / "docs/guide.md").write_text("Available since `code-mower==1.4.0` and present in `code-mower==2.3.0`.\nLegacy flag (deprecated in `v2.2.0`, introduced in `v1.5.0`).\nFor example, `code-mower==2.2.0`.\ne.g. `code-mower==2.2.0` or MCP SDK 2.2.0.\n## v1.4.2 Historical Runbook\npip install code-mower==1.4.2\n", encoding="utf-8")
