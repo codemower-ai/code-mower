@@ -11,6 +11,7 @@ from unittest import mock
 
 from code_mower import audit_labeler_lib, auto_approve as cm_auto_approve, cli as code_mower_cli, config as cm_config, policy_profiles, policy_spec, preflight
 from code_mower.github_app import policy_parity, pr_ops_parity
+from tests.legacy_config_fixtures import write_dogfood_config
 
 
 def _run_policy(argv: list[str]) -> tuple[int, str, str]:
@@ -250,7 +251,8 @@ auto_approve:
             p2.write_text("version: 2\nunknown_knob: true\n", encoding="utf-8")
             rc_bad, out_bad, _ = _run_policy(["validate", "--repo-root", str(root), "--json"])
             rc_bad_txt, _, err_bad_txt = _run_policy(["validate", "--config", str(p2)])
-            rc_v1, out_v1, err_v1 = _run_policy(["validate", "--config", str(Path(__file__).resolve().parents[1] / "code-mower.yml"), "--json"])
+            dogfood_v1 = write_dogfood_config(root, filename="dogfood-v1.yml")
+            rc_v1, out_v1, err_v1 = _run_policy(["validate", "--config", str(dogfood_v1), "--json"])
             bad_v1, flow_v1 = root / "bad-v1.yml", root / "flow-v1.yml"
             bad_v1.write_text("version: 1\naudit:\n  bogus: true\n", encoding="utf-8")
             flow_v1.write_text('version: 1\nproject: {name: demo, state_dir: /tmp/s}\nrepositories: [{slug: org/repo, default_branch: main}]\naudit: {protected_paths: ["billing/"]}\nlanes: {codex: {type: audit, driver: local_cli, provider: codex, merge_authority: true, labels: {needs: n, done: d, blocked: b}}}\n', encoding="utf-8")

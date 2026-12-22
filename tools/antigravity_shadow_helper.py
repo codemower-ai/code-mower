@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
+import importlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -18,26 +21,220 @@ import builder_lineage  # noqa: E402
 import yaml_subset  # noqa: E402
 
 GOOGLE_LANES = frozenset({"antigravity", "gemini"})
+_CANONICAL_BUILDER_TOKENS: tuple[tuple[str, str], ...] = (
+    ("codex", "codex"), ("claude", "claude"), ("cursor", "cursor"), ("devin", "devin"),
+    ("antigravity", "antigravity"), ("gitar", "gitar"), ("grok-bot", "cursor"), ("grok-build", "cursor"), ("muse", "muse"),
+)
+_CANONICAL_BUILDER_AUTHORS: dict[str, str] = {
+    "chatgpt-codex-connector[bot]": "codex", "claude[bot]": "claude", "cursor[bot]": "cursor",
+    "devin-ai-integration": "devin", "devin-ai-integration[bot]": "devin",
+    "grok-bot[bot]": "cursor", "grok-build[bot]": "cursor",
+}
+
+
+_MAX_CONFIG_BYTES = 131072
+_SAFE_POLICY_PATH_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
+_V2_TOP_LEVEL_KEYS = frozenset({
+    "version", "preset", "blocking", "lanes", "gate_publisher",
+    "protected_paths", "budgets", "auto_approve", "auto_merge", "publication",
+})
+
+
+def _is_pos_int(val: Any) -> bool:
+    return (type(val) is int and val > 0) or (isinstance(val, str) and val.isascii() and val.isdigit() and not val.startswith("0"))
+
+
+def _is_valid_usd(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)) or not (txt := str(val).strip()):
+        return False
+    try:
+        dec = Decimal(txt)
+        return dec.is_finite() and dec > 0 and dec == dec.quantize(Decimal("0.01"))
+    except InvalidOperation:
+        return False
+
+
+def _is_valid_protected_path(p: Any) -> bool:
+    if not isinstance(p, str) or not p or p.startswith("/") or "//" in p or not _SAFE_POLICY_PATH_RE.fullmatch(p):
+        return False
+    body = p[:-1] if p.endswith("/") else p
+    return bool(body) and all(seg not in {"", ".", ".."} for seg in body.split("/"))
+
+
+def _validate_stdlib_v2(cfg: dict[str, Any], target: Path) -> None:
+    if unknown := sorted(set(cfg) - _V2_TOP_LEVEL_KEYS):
+        raise yaml_subset.ConfigError(f"unknown policy spec key(s): {', '.join(unknown)}")
+    preset = cfg.get("preset", "team")
+    if not isinstance(preset, str) or (preset := preset.strip().lower()) not in {"solo", "team", "regulated"}:
+        raise yaml_subset.ConfigError(f"invalid policy preset {cfg.get('preset')!r}: {target}")
+    if "gate_publisher" in cfg and (not isinstance(cfg["gate_publisher"], str) or cfg["gate_publisher"] not in {"cloud_app", "github_actions"}):
+        raise yaml_subset.ConfigError(f"invalid gate_publisher {cfg['gate_publisher']!r}: {target}")
+    if "lanes" in cfg:
+        lanes = cfg["lanes"]
+        norm = [x.strip().lower() for x in lanes] if isinstance(lanes, list) and all(isinstance(x, str) for x in lanes) else []
+        if not norm or any(x not in {"codex", "claude", "antigravity"} for x in norm) or len(set(norm)) != len(norm) or (preset != "solo" and len(norm) < 2):
+            raise yaml_subset.ConfigError(f"invalid policy lanes: {target}")
+    if "protected_paths" in cfg:
+        paths = cfg["protected_paths"]
+        if not isinstance(paths, list) or any(not _is_valid_protected_path(p) for p in paths):
+            raise yaml_subset.ConfigError(f"invalid protected_paths: {target}")
+    if "blocking" in cfg:
+        blk = cfg["blocking"]
+        if not isinstance(blk, dict) or not (set(blk) <= {"severities", "p2_round_limit"}):
+            raise yaml_subset.ConfigError(f"invalid blocking section: {target}")
+        if "severities" in blk:
+            sevs, req = blk["severities"], ({"P0", "P1"} if preset == "solo" else {"P0", "P1", "P2"})
+            norm_sevs = [s.strip().upper() for s in sevs] if isinstance(sevs, list) and all(isinstance(s, str) for s in sevs) else []
+            if not norm_sevs or any(s not in {"P0", "P1", "P2"} for s in norm_sevs) or not req.issubset(norm_sevs):
+                raise yaml_subset.ConfigError(f"invalid blocking.severities: {target}")
+        if "p2_round_limit" in blk and blk["p2_round_limit"] is not None and not _is_pos_int(blk["p2_round_limit"]):
+            raise yaml_subset.ConfigError(f"invalid blocking.p2_round_limit: {target}")
+    if "budgets" in cfg:
+        bdg = cfg["budgets"]
+        if not isinstance(bdg, dict) or not (set(bdg) <= {"max_diff_bytes", "max_pr_lines", "max_budget_usd"}):
+            raise yaml_subset.ConfigError(f"invalid budgets section: {target}")
+        if any(k in bdg and not _is_pos_int(bdg[k]) for k in ("max_diff_bytes", "max_pr_lines")) or ("max_budget_usd" in bdg and not _is_valid_usd(bdg["max_budget_usd"])):
+            raise yaml_subset.ConfigError(f"invalid budgets value: {target}")
+    for sec in ("auto_merge", "auto_approve"):
+        if sec in cfg and (not isinstance(cfg[sec], dict) or set(cfg[sec]) != {"enabled"} or cfg[sec]["enabled"] is not False):
+            raise yaml_subset.ConfigError(f"PyYAML / code_mower.policy_spec required for {sec}: {target}")
+    if "publication" in cfg:
+        pub = cfg["publication"]
+        if not isinstance(pub, dict) or not (set(pub) <= {"include_structured_findings"}) or ("include_structured_findings" in pub and type(pub["include_structured_findings"]) is not bool):
+            raise yaml_subset.ConfigError(f"invalid publication section: {target}")
+
+
+def _default_builder_identity() -> dict[str, dict[str, str]]:
+    return {
+        "labels": {f"builder:{tok}": lane for tok, lane in _CANONICAL_BUILDER_TOKENS},
+        "authors": dict(_CANONICAL_BUILDER_AUTHORS),
+        "branch_prefixes": {f"{tok}/": lane for tok, lane in _CANONICAL_BUILDER_TOKENS},
+        "trailers": {f"CODE_MOWER_BUILDER:{tok}": lane for tok, lane in _CANONICAL_BUILDER_TOKENS},
+    }
+
+
+def _import_cm_config() -> Any | None:
+    """Import checkout-preferred `code_mower.config` when PyYAML and Policy Spec v2 are available."""
+    src_dir = TOOLS_DIR.parent / "src"
+    checkout_pkg = src_dir / "code_mower"
+    if (
+        not src_dir.is_symlink()
+        and checkout_pkg.is_dir()
+        and not checkout_pkg.is_symlink()
+        and (checkout_pkg / "config.py").is_file()
+        and (checkout_pkg / "policy_spec.py").is_file()
+    ):
+        src_str = str(src_dir)
+        if sys.path[:1] != [src_str]:
+            if src_str in sys.path:
+                sys.path.remove(src_str)
+            sys.path.insert(0, src_str)
+    try:
+        cm_config = importlib.import_module("code_mower.config")
+        importlib.import_module("code_mower.policy_spec")
+    except ModuleNotFoundError as exc:
+        if exc.name in {"yaml", "code_mower", "code_mower.config", "code_mower.policy_spec"}:
+            return None
+        raise
+    return cm_config if hasattr(cm_config, "load_repo_config") else None
+
+
+def _load_config_mapping(config_path: Path) -> dict[str, Any]:
+    missing = not config_path.exists() and not config_path.is_symlink()
+    is_default_v1 = config_path.name == "code-mower.yml" and config_path.parent.name != ".code-mower"
+    if missing:
+        if not is_default_v1:
+            raise FileNotFoundError(f"config file not found: {config_path}")
+        repo_root = config_path.parent
+        if not repo_root.is_dir():
+            raise FileNotFoundError(f"repository root not found: {repo_root}")
+        policy_dir = repo_root / ".code-mower"
+        policy_path = policy_dir / "policy.yml"
+        if not policy_dir.is_symlink() and not policy_path.exists() and not policy_path.is_symlink():
+            return {"builder_identity": _default_builder_identity()}
+    elif config_path.parts[-2:] == (".code-mower", "policy.yml") and config_path.parent.is_symlink():
+        raise yaml_subset.ConfigError(f"policy directory must not be a symlink: {config_path.parent}")
+
+    cm_config = _import_cm_config()
+    if cm_config is not None:
+        if missing:
+            return dict(cm_config.load_repo_config(config_path.parent))
+        return dict(cm_config.load_repo_config(config_path.parent, config_path=config_path))
+
+    target = (config_path.parent / ".code-mower" / "policy.yml") if missing else config_path
+    is_policy_v2_path = target.parts[-2:] == (".code-mower", "policy.yml")
+    if target.is_symlink() or (is_policy_v2_path and target.parent.is_symlink()) or not target.is_file():
+        raise yaml_subset.ConfigError(f"config must be a regular non-symlink file: {target}")
+    if is_policy_v2_path:
+        try:
+            target.resolve(strict=True).relative_to(target.parents[1].resolve(strict=True))
+        except (OSError, ValueError) as exc:
+            raise yaml_subset.ConfigError(f"{target} escapes repository root") from exc
+    with target.open("rb") as fh:
+        raw_bytes = fh.read(_MAX_CONFIG_BYTES + 1)
+    if len(raw_bytes) > _MAX_CONFIG_BYTES:
+        raise yaml_subset.ConfigError(f"config exceeds {_MAX_CONFIG_BYTES}B limit: {target}")
+    text = raw_bytes.decode("utf-8")
+    key_stack: list[tuple[int, set[str]]] = []
+    for indent, stripped, _line_no in yaml_subset._strip_comments_and_blank_lines(text):
+        is_list_item = stripped == "-" or stripped.startswith("- ")
+        sep = yaml_subset._mapping_separator_index(stripped)
+        rhs = stripped[1:].strip() if is_list_item else (stripped[sep + 1 :].strip() if sep is not None else "")
+        if stripped.startswith(("{", "[")) or (rhs.startswith("{") and rhs != "{}"):
+            raise yaml_subset.ConfigError(f"flow-style YAML requires code_mower.policy_spec / PyYAML: {target}")
+        while key_stack and key_stack[-1][0] > indent:
+            key_stack.pop()
+        if is_list_item:
+            if key_stack and key_stack[-1][0] == indent:
+                key_stack.pop()
+            continue
+        if sep is not None:
+            key_tok = str(yaml_subset._parse_scalar(stripped[:sep].strip()))
+            if not key_stack or key_stack[-1][0] < indent:
+                key_stack.append((indent, set()))
+            if key_tok in key_stack[-1][1]:
+                raise yaml_subset.ConfigError(f"duplicate YAML key {key_tok!r}: {target}")
+            key_stack[-1][1].add(key_tok)
+    cfg = yaml_subset._YamlSubsetParser(text).parse()
+    if not isinstance(cfg, dict):
+        raise yaml_subset.ConfigError(f"config top-level document must be a mapping: {target}")
+    for key in cfg:
+        if key != "version" and str(key).strip().strip("\"'") == "version":
+            raise yaml_subset.ConfigError(f"quoted version key requires code_mower.policy_spec / PyYAML: {target}")
+    ver = cfg.get("version")
+    is_v2 = "version" in cfg and type(ver) in {int, str} and ver in {2, "2"}
+    if is_policy_v2_path or is_v2:
+        if not is_v2:
+            raise yaml_subset.ConfigError(f"policy file must declare version 2: {target}")
+        _validate_stdlib_v2(cfg, target)
+        return {"builder_identity": _default_builder_identity()}
+    if "version" in cfg and (type(ver) not in {int, str} or ver not in {1, "1"}):
+        raise yaml_subset.ConfigError(f"unsupported config version {ver!r}: {target}")
+    return cfg
 
 
 def _load_builder_identity(config_path: Path) -> tuple[builder_lineage.Identity, dict[str, Any]]:
-    cfg = yaml_subset._YamlSubsetParser(config_path.read_text(encoding="utf-8")).parse()
-    bi = cfg.get("builder_identity") if isinstance(cfg, dict) else {}
-    raw_tr = bi.get("trailers", {}) if isinstance(bi, dict) else {}
+    cfg = _load_config_mapping(config_path)
+    if "builder_identity" in cfg and not isinstance(cfg["builder_identity"], dict):
+        raise yaml_subset.ConfigError("builder_identity must be a mapping")
+    bi = cfg.get("builder_identity") or {}
+    for section in ("labels", "authors", "branch_prefixes", "trailers"):
+        if section in bi and not isinstance(bi[section], dict):
+            raise yaml_subset.ConfigError(f"builder_identity.{section} must be a mapping")
+    raw_tr = bi.get("trailers") or {}
     trailers: dict[str, Any] = {}
-    if isinstance(raw_tr, dict):
-        for key, val in raw_tr.items():
-            tok = str(key).strip()
-            if tok.upper().startswith("CODE_MOWER_BUILDER:"):
-                tok = tok.split(":", 1)[1].strip()
-            if tok:
-                trailers[tok] = val
+    for key, val in raw_tr.items():
+        tok = str(key).strip()
+        if tok.upper().startswith("CODE_MOWER_BUILDER:"):
+            tok = tok.split(":", 1)[1].strip()
+        if tok:
+            trailers[tok] = val
     identity = builder_lineage.Identity(
         {
             "enabled": True,
-            "labels": bi.get("labels", {}) if isinstance(bi, dict) else {},
-            "authors": bi.get("authors", {}) if isinstance(bi, dict) else {},
-            "branch_prefixes": bi.get("branch_prefixes", {}) if isinstance(bi, dict) else {},
+            "labels": bi.get("labels") or {},
+            "authors": bi.get("authors") or {},
+            "branch_prefixes": bi.get("branch_prefixes") or {},
             "trailers": trailers,
             "require_verified_lineage": False,
         }
