@@ -235,6 +235,10 @@ class CliAndDispatchTests(unittest.TestCase):
                 self.assertIn(bad_key, rej_err.getvalue())
                 self.assertNotIn("p2_round_limit", rej_err.getvalue())
 
+            from code_mower import policy_sync
+            self.assertRaisesRegex(policy_sync.PolicySyncError, "REPO_POLICIES_JSON", policy_sync.apply_railway_variable, "cloud-gate", {REPO: {}})
+            self.assertRaisesRegex(policy_sync.PolicySyncError, "POST /policy-sync", policy_sync.apply_cloud_gate_policy, "https://gate.example.com", REPO, {}, worker_token="tok")
+
             # Retired /policy-sync rows in gate.db are purged ONLY for allowlisted migrating repos when private auto-read is enabled.
             from code_mower.github_app.state_store import GateStateStore
 

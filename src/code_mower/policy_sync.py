@@ -5,17 +5,16 @@ import argparse, difflib, json, os, re, stat, subprocess, sys, tempfile  # noqa:
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib import error as url_error, request as url_request
 from urllib.parse import urlparse, urlsplit
 
 from . import config as cm_config, policy_spec
 from .github_app import policy_parity
-from .github_app.webhook import compute_webhook_signature
 
 SYNC_CLOUD_SCHEMA = "code_mower.policySyncCloud.v1"
 POLICY_SYNC_RETIRED_GUIDANCE = (
-    "POST /policy-sync is retired; commit .code-mower/policy.yml on your default branch "
-    "and enable CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ=1 on Cloud Gate"
+    "POST /policy-sync and CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON are removed; "
+    "commit .code-mower/policy.yml on your default branch and enable "
+    "CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ=1 on Cloud Gate"
 )
 RAILWAY_ENV_VAR = "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON"
 CLOUD_GATE_URL_ENV, DEFAULT_POLICY_SYNC_TOKEN_ENV = "CODE_MOWER_CLOUD_GATE_URL", "CODE_MOWER_POLICY_SYNC_TOKEN"
@@ -75,34 +74,9 @@ def resolve_worker_token(token_env: str = DEFAULT_POLICY_SYNC_TOKEN_ENV, *, env:
                 val = kv[1].strip()
                 if stripped := (val[1:-1] if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'} else val).strip(): return stripped  # noqa: E701
     raise PolicySyncError(f"missing worker token; set {token_env} or store it in 0600 {worker_env}")
-class _NoRedirectHandler(url_request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any: raise url_error.HTTPError(req.full_url, code, "redirects are disallowed", headers, fp)  # noqa: E701
-def _parse_json_mapping(raw: bytes) -> Mapping[str, Any] | None:
-    if not raw or len(raw) > MAX_RESPONSE_BYTES: return None  # noqa: E701
-    try: parsed = json.loads(raw.decode("utf-8"))  # noqa: E701
-    except (UnicodeDecodeError, ValueError): return None  # noqa: E701
-    return parsed if isinstance(parsed, Mapping) else None
 def apply_cloud_gate_policy(cloud_gate_url: str, repo_slug: str, projection: Mapping[str, Any], *, worker_token: str, updated_by: str = "policy-sync", timeout: float = 15.0) -> dict[str, Any]:
-    body = json.dumps({"repo": repo_slug, "projection": dict(projection), "updated_by": updated_by}, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
-    req = url_request.Request(f"{validate_cloud_gate_url(cloud_gate_url)}/policy-sync", data=body, method="POST", headers={"Content-Type": "application/json", "Accept": "application/json", "X-Code-Mower-Signature-256": compute_webhook_signature(body, worker_token)})
-    try:
-        with url_request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout) as resp: status, raw = int(resp.status), resp.read(MAX_RESPONSE_BYTES + 1)  # noqa: E701
-    except url_error.HTTPError as exc:
-        err_raw = b""
-        try: err_raw = exc.read(MAX_RESPONSE_BYTES + 1) if hasattr(exc, "read") else b""  # noqa: E701
-        except OSError: pass  # noqa: E701
-        finally: exc.close()  # noqa: E701
-        err_parsed = _parse_json_mapping(err_raw)
-        if exc.code == 410 or (err_parsed and err_parsed.get("error") == "policy_sync_retired"):
-            raw_detail = err_parsed.get("detail") if err_parsed else None
-            cleaned = raw_detail.strip() if isinstance(raw_detail, str) else ""
-            detail = cleaned if (cleaned and len(cleaned) <= 240 and all(32 <= ord(c) < 127 for c in cleaned)) else POLICY_SYNC_RETIRED_GUIDANCE
-            raise PolicySyncError(f"cloud gate /policy-sync retired (HTTP {exc.code}): {detail}") from None
-        raise PolicySyncError(f"cloud gate /policy-sync rejected update (HTTP {exc.code})") from None
-    except (url_error.URLError, OSError) as exc: raise PolicySyncError(f"cloud gate /policy-sync request failed ({type(exc).__name__})") from None  # noqa: E701
-    parsed = _parse_json_mapping(raw) if status == 200 else None
-    if not isinstance(parsed, Mapping) or parsed.get("ok") is not True: raise PolicySyncError(f"cloud gate /policy-sync failed validation (HTTP {status})")  # noqa: E701
-    return dict(parsed)
+    del cloud_gate_url, repo_slug, projection, worker_token, updated_by, timeout
+    raise PolicySyncError(POLICY_SYNC_RETIRED_GUIDANCE)
 
 
 def _slug_from_github_remote(raw_url: str) -> str | None:
@@ -311,17 +285,9 @@ def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def apply_railway_variable(service: str, merged: Mapping[str, Any], *, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None) -> None:
-    """Update ``CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON`` on a Railway service without reading other secrets."""
-    svc = validate_railway_service(service)
-    cmd = ["railway", "variables", "--service", svc, "--set", f"{RAILWAY_ENV_VAR}={_serialize_policies_json(merged, compact=True)}"]
-    try:
-        proc = (subprocess.run if runner is None else runner)(cmd, check=False, shell=False, text=True, capture_output=True, timeout=30)
-    except subprocess.TimeoutExpired:
-        raise PolicySyncError(f"railway CLI timed out after 30s for service {svc!r}") from None
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise PolicySyncError(f"failed to invoke railway CLI for service {svc!r}: {type(exc).__name__}") from None
-    if proc.returncode != 0:
-        raise PolicySyncError(f"railway variables update failed for service {svc!r} (exit {proc.returncode})")
+    """Refuse setting removed ``CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON`` on Railway."""
+    del service, merged, runner
+    raise PolicySyncError(POLICY_SYNC_RETIRED_GUIDANCE)
 
 
 def sync_cloud_policy(
@@ -362,19 +328,10 @@ def sync_cloud_policy(
     change, changed_keys, unified = _compute_diff(repo_slug, existing.get(repo_slug, _MISSING), projection)
     remote_result: dict[str, Any] | None = None
     if apply:
-        if resolved_url is not None:
-            try:
-                token = resolve_worker_token(worker_token_env, env=env)
-            except PolicySyncError as exc:
-                if "missing worker token" in str(exc):
-                    raise PolicySyncError(f"{POLICY_SYNC_RETIRED_GUIDANCE} ({worker_token_env} is unset)") from None
-                raise
-            remote_result = apply_cloud_gate_policy(resolved_url, repo_slug, projection, worker_token=token)
-        elif validated_service is not None:
-            apply_railway_variable(validated_service, merged, runner=railway_runner)
-        else:
-            assert output_path is not None
-            atomic_write_json(output_path, merged)
+        if resolved_url is not None or validated_service is not None:
+            raise PolicySyncError(POLICY_SYNC_RETIRED_GUIDANCE)
+        assert output_path is not None
+        atomic_write_json(output_path, merged)
     return {
         "schema": SYNC_CLOUD_SCHEMA, "repo": repo_slug, "policy_path": str(resolved_policy),
         "mode": "apply" if apply else "dry_run", "applied": bool(apply), "change": change,
