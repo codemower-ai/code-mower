@@ -7,6 +7,33 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 3.0.0 — Pure Cloud Gate, 1-Click App Setup, Check Run Parity, Auto-Filed P2 Issues, and Legacy v1 Retirement
+
+Code Mower 3.0.0 completes Pure Cloud Gate (`.code-mower/policy.yml` + Hosted
+Cloud Gate + `code-mower worker`), retiring legacy v1 Actions workflows and
+modules. See [release notes](docs/v300-release-notes.md) and
+[qualification contract](docs/v300-qualification.md) for all 20 merges since
+v2.3.0 (Ref #1441).
+
+- **Breaking — Pure Cloud Gate & legacy v1 retirement:** Deleted legacy v1
+  Actions audit modules, templates, wrappers, and dead tests (-43,166 LOC;
+  #1459); retired `POST /policy-sync`, `REPO_POLICIES_JSON`, `sync-cloud`,
+  `policy_sync`, and `migration_mirror` (#1448, #1452, #1453); migrated this
+  repo to `.code-mower/policy.yml` (`preset: solo`) with 14 legacy workflows
+  deleted and path-scoped fast CI wired (#1462).
+- **1-click App setup, Check Run parity, and Cloud Gate autonomy:** Added
+  `code-mower app create` and first-time `worker pair` bootstrap (#1442); Check
+  Run waiver/P2 parity, sanitized fix hints, and `solo`/`team` structured
+  findings defaults (#1444); native `.code-mower/policy.yml` in `preflight` and
+  `doctor --fleet` hybrid detection (#1445); behind-main ancestor base-SHA and
+  base-tip policy reads in `worker` (#1456); solo-founder org `preset: solo`
+  overrides (#1457); and auto-filed P2 follow-up issues (#1454).
+- **Release hygiene, fast CI, and test decoupling:** Added active-doc version
+  drift guard and worker control-plane status check (#1460), CI scope
+  `--all-outputs`/`--exclude-prefix` (#1455), `release_metadata` release test
+  parameterization (#1463), legacy-file test decoupling (#1447, #1449, #1451),
+  parallel test speedups (#1450), and v2.3.0 doc alignment (#1439, #1440).
+
 ## 2.3.0 — Multi-Installation Cloud Gate, Auto-Read `.code-mower/policy.yml`, Per-Lease Worker Clone Tokens, Opt-In Squash Auto-Merge, `worker pair`, Blocked Check Run Findings, and Conditional P2 CI Discovery
 
 Code Mower 2.3.0 completes zero-friction Hosted Cloud Gate and worker
