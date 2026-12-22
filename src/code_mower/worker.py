@@ -237,12 +237,9 @@ _UNSAFE_APOSTROPHE_RE = re.compile(r"(?<![A-Za-z])'|'(?!(?:s|t|re|ve|ll|d|m)(?![
 def _has_unsafe_delim(text: str) -> bool:
     return not text.isascii() or '"' in text or "`" in text or bool(_UNSAFE_APOSTROPHE_RE.search(text))
 def _sanitize_fix_hint(raw: Any) -> str | None:
-    if not isinstance(raw, str) or not raw.strip() or _has_unsafe_delim(raw) or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS):
-        return None
+    if not isinstance(raw, str) or not raw.strip() or _has_unsafe_delim(raw) or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS): return None  # noqa: E701
     cleaned = publication.sanitize_finding_title(raw)
-    if cleaned == publication.REDACTED_TITLE or publication.REDACTED_VALUE in cleaned or publication.REDACTED_PATH in cleaned or _has_unsafe_delim(cleaned) or _SUMMARY_PROSE_RE.search(cleaned):
-        return None
-    return cleaned
+    return None if (cleaned == publication.REDACTED_TITLE or publication.REDACTED_VALUE in cleaned or publication.REDACTED_PATH in cleaned or _has_unsafe_delim(cleaned) or _SUMMARY_PROSE_RE.search(cleaned)) else cleaned
 _FINDING_ID_LANES: Mapping[str, str] = {"antigravity": "antigravity-cli"}
 def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any], *, raw_verdict: str, lane: str) -> tuple[list[dict[str, Any]], int, bool]:
     raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else None)
@@ -265,8 +262,7 @@ def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any]
             extract_input["findings"], extract_input["comment_body"], extract_input["findings_truncated"] = norm_titles(fb_items), None, True
     sanitized, total_valid, truncated = publication.extract_sanitized_findings_with_metadata(extract_input, strip_worktree_prefix=True)
     for entry in sanitized:
-        if _has_unsafe_delim(entry["title"]):
-            entry["title"] = publication.REDACTED_TITLE
+        if _has_unsafe_delim(entry["title"]): entry["title"] = publication.REDACTED_TITLE  # noqa: E701
     with _guard("invalid_verdict_artifact", publication.Refused, ValueError):
         publication.validate_findings(sanitized)
     raw_count = len(raw_findings) if raw_findings is not None else 0
