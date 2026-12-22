@@ -130,24 +130,28 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str, *, prev
         lines = path.read_text(encoding="utf-8").splitlines()
         if re.search(r"\b(?:this document records the historical |historical:\s+this (?:transcript|document) is pinned to .*not current installation guidance)\b", " ".join(s.lower() for s in (x.strip() for x in lines) if s)[:400]): continue  # noqa: E701
         in_fence = in_hist_para = in_cm_cmd = False
-        hist_depth, pending_hist, cur_depth, sec_lines, prev_line, placeholders = None, None, 0, 0, "", set[str]()
+        scopes: list[tuple[int, bool]] = []
+        pending_hist, cur_depth, sec_lines, prev_line, placeholders = None, 0, 0, "", set[str]()
         for lineno, line in enumerate(lines, 1):
             stripped = line.strip()
             if stripped.startswith(("```", "~~~")): in_fence, prev_line, in_cm_cmd = not in_fence, "", False; continue  # noqa: E701, E702
             hm = None if in_fence else re.match(r"^(#{1,6})\s+", stripped)
             if hm is not None:
                 cur_depth = len(hm.group(1))
-                hist_depth = cur_depth if ((hist_depth is None or cur_depth <= hist_depth) and _HISTORICAL_H2_RE.match(stripped)) else (None if (hist_depth is not None and (cur_depth <= hist_depth or re.search(r"(?i)\bcurrent\b", stripped))) else hist_depth)
+                while scopes and scopes[-1][0] >= cur_depth: scopes.pop()  # noqa: E701
+                if _HISTORICAL_H2_RE.match(stripped): scopes.append((cur_depth, True))  # noqa: E701
+                elif scopes and scopes[-1][1] and re.search(r"(?i)\bcurrent\b", stripped): scopes.append((cur_depth, False))  # noqa: E701
                 pending_hist, in_hist_para, sec_lines, prev_line, placeholders = None, False, 0, "", (set() if cur_depth <= 2 else placeholders)
             if not stripped:
-                if pending_hist is not None and hist_depth is None: hist_depth, pending_hist = pending_hist, None  # noqa: E701
+                if pending_hist is not None and not (scopes and scopes[-1][1]): scopes.append((pending_hist, True)); pending_hist = None  # noqa: E701, E702
                 in_hist_para, prev_line, in_cm_cmd = False, "", False; continue  # noqa: E702
             is_cm_cmd = in_cm_cmd or bool(_CM_CMD_RE.search(line))
+            in_hist = bool(scopes and scopes[-1][1])
             if not in_fence and hm is None:
                 sec_lines += 1
-                if hist_depth is None and pending_hist is None and sec_lines <= 3 and re.search(r"(?i)\bthe\s+following\b(?:(?!\.\s|[!?;]).)*\b(?:is|are)\s+historical\s+evidence\b", stripped): pending_hist = cur_depth or 1  # noqa: E701
+                if not in_hist and pending_hist is None and sec_lines <= 3 and re.search(r"(?i)\bthe\s+following\b(?:(?!\.\s|[!?;]).)*\b(?:is|are)\s+historical\s+evidence\b", stripped): pending_hist = cur_depth or 1  # noqa: E701
                 if sec_lines <= 5 and ("placeholder" in stripped.lower() or "placeholder" in prev_line.lower()): placeholders.update(t for t in _PLACEHOLDER_TAG_RE.findall(f"{prev_line} {stripped}") if t.startswith(f"{current_version}-"))  # noqa: E701
-            if hist_depth is None:
+            if not in_hist:
                 if hm is not None and not _HIST_HEADING_SKIP_RE.search(stripped):
                     for m in _HEADING_VER_RE.finditer(stripped):
                         if (found := m.group(1)) != current_version and not _HISTORICAL_PREFIX_RE.search(_CLAUSE_SPLIT_RE.split(stripped[:m.start()])[-1][-48:]): findings.append(f"{rel}:{lineno}: stale heading-version {found!r} (expected {current_version!r})")  # noqa: E701
