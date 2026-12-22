@@ -17,9 +17,23 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from tests.legacy_config_fixtures import materialize_workflows
+
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "src/code_mower/templates/workflows/code-mower-gate.yml.j2"
-CHECKED_IN = ROOT / ".github/workflows/code-mower-gate.yml"
+
+
+class _RenderedGateMixin:
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._mat_tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._mat_tmp.cleanup)
+        cls.rendered_gate = materialize_workflows(Path(cls._mat_tmp.name)) / ".github/workflows/code-mower-gate.yml"
+
+    def _gate_paths(self) -> tuple[Path, ...]:
+        checked_in = ROOT / ".github/workflows/code-mower-gate.yml"
+        return (TEMPLATE, self.rendered_gate, checked_in) if checked_in.is_file() else (TEMPLATE, self.rendered_gate)
 
 BEGIN = "# CODE_MOWER_GATE_AUTOMERGE_BEGIN"
 END = "# CODE_MOWER_GATE_AUTOMERGE_END"
@@ -227,20 +241,24 @@ def _run_block(
         return completed.returncode, completed.stdout, calls
 
 
-class GateAutomergeTemplateTests(unittest.TestCase):
-    def test_authored_template_and_checked_in_blocks_match(self) -> None:
-        self.assertEqual(_automerge_block(TEMPLATE), _automerge_block(CHECKED_IN))
-        for path in (TEMPLATE, CHECKED_IN):
+class GateAutomergeTemplateTests(_RenderedGateMixin, unittest.TestCase):
+    def test_authored_template_and_rendered_gate_blocks_match(self) -> None:
+        import yaml
+
+        rendered_text = self.rendered_gate.read_text(encoding="utf-8")
+        self.assertNotIn("{% raw %}", rendered_text)
+        self.assertIsInstance(yaml.safe_load(rendered_text), dict)
+        template_automerge = _automerge_block(TEMPLATE)
+        template_revoke = TEMPLATE.read_text(encoding="utf-8").split(REVOKE_BEGIN, 1)[1].split(REVOKE_END, 1)[0]
+        for path in self._gate_paths():
             text = path.read_text(encoding="utf-8")
+            self.assertEqual(_automerge_block(path), template_automerge, str(path))
             revoke_start = text.index(REVOKE_BEGIN)
             revoke_end = text.index(REVOKE_END)
             status_post = text.index('gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}"')
             self.assertLess(revoke_start, revoke_end, str(path))
             self.assertLess(revoke_end, status_post, str(path))
-        self.assertEqual(
-            TEMPLATE.read_text(encoding="utf-8").split(REVOKE_BEGIN, 1)[1].split(REVOKE_END, 1)[0],
-            CHECKED_IN.read_text(encoding="utf-8").split(REVOKE_BEGIN, 1)[1].split(REVOKE_END, 1)[0],
-        )
+            self.assertEqual(text.split(REVOKE_BEGIN, 1)[1].split(REVOKE_END, 1)[0], template_revoke, str(path))
 
     def test_single_head_pinned_merge_command(self) -> None:
         block = _automerge_block(TEMPLATE)
@@ -254,7 +272,7 @@ class GateAutomergeTemplateTests(unittest.TestCase):
         self.assertNotIn("pr_node_id", block)
 
     def test_no_graphql_automerge_left_in_gate_files(self) -> None:
-        for path in (TEMPLATE, CHECKED_IN):
+        for path in self._gate_paths():
             with self.subTest(path=path.name):
                 text = path.read_text(encoding="utf-8")
                 self.assertNotIn("enablePullRequestAutoMerge", text)
@@ -273,7 +291,7 @@ class GateAutomergeTemplateTests(unittest.TestCase):
         self.assertIn("labels?per_page=100", block)
 
 
-class GateAutomergeBehaviorTests(unittest.TestCase):
+class GateAutomergeBehaviorTests(_RenderedGateMixin, unittest.TestCase):
     def test_green_gate_without_opt_in_label_does_not_request_merge(self) -> None:
         code, output, calls = _run_block("success-now", opt_in=False)
         self.assertEqual(code, 0, output)
@@ -590,7 +608,7 @@ class GateAutomergeBehaviorTests(unittest.TestCase):
         import yaml
         from tools.audit_labeler_lib import flatten_paginated_items
 
-        for path in (TEMPLATE, CHECKED_IN):
+        for path in self._gate_paths():
             text = path.read_text(encoding="utf-8")
             self.assertNotIn(
                 'gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels"',
@@ -616,7 +634,7 @@ class GateAutomergeBehaviorTests(unittest.TestCase):
             )
 
         # Execute the real extracted override-clear step against a stub gh that rejects --slurp + --jq.
-        workflow = yaml.safe_load(CHECKED_IN.read_text(encoding="utf-8"))
+        workflow = yaml.safe_load(self.rendered_gate.read_text(encoding="utf-8"))
         override_step = next(
             step
             for step in workflow["jobs"]["gate"]["steps"]

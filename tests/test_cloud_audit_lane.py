@@ -16,11 +16,12 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from code_mower import audit_labeler_lib, audit_publication, builder_lineage, cloud_audit_lane, config as cm_config, init as cm_init, package as cm_package  # noqa: E402
+from code_mower import audit_labeler_lib, audit_publication, builder_lineage, cloud_audit_lane, init as cm_init, package as cm_package  # noqa: E402
 from code_mower.package_manifest import PACKAGE_FILES, TEMPLATE_FILES  # noqa: E402
+from tests.legacy_config_fixtures import dogfood_config  # noqa: E402
 class CloudAuditLaneTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.repo_config = cm_config.load_config(ROOT / "code-mower.yml")
+        self.repo_config = dogfood_config()
     def test_render_validate_and_reject_unsafe_inputs(self) -> None:
         with mock.patch.object(cloud_audit_lane, "__version__", "1.14.0"):
             yml = cloud_audit_lane.render_cloud_audit_workflow(self.repo_config)

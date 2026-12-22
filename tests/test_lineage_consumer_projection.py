@@ -58,7 +58,7 @@ class ProjectionConsumers(unittest.TestCase):
             if '=' in line and (parts := line.split('=', 1)) and parts[1]}
 
     def test_materialized_and_maintained_gate_empty_conflict_stale_and_all_contributors(self):
-        sources = [self.materialized/'.github/workflows/code-mower-gate.yml', ROOT/'.github/workflows/code-mower-gate.yml',
+        sources = [self.materialized/'.github/workflows/code-mower-gate.yml',
             ROOT/'src/code_mower/templates/workflows/code-mower-gate.yml.j2']
         for source in sources:
             for name, pr, history, state, detail in (
@@ -157,7 +157,7 @@ class ProjectionConsumers(unittest.TestCase):
                 self.assertIn('contract unreadable', result['gate_description'])
 
     def test_custom_prefix_and_no_contract_pass_real_gates_and_status_controller_board(self):
-        sources = [self.materialized/'.github/workflows/code-mower-gate.yml', ROOT/'.github/workflows/code-mower-gate.yml',
+        sources = [self.materialized/'.github/workflows/code-mower-gate.yml',
             ROOT/'src/code_mower/templates/workflows/code-mower-gate.yml.j2']
         for branch, prefixes, writer, reviewer in (
             ('feature/cx-topic', None, 'codex', 'claude'),

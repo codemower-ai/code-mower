@@ -12,8 +12,10 @@ from pathlib import Path
 
 import yaml
 
+from tests.legacy_config_fixtures import materialize_workflows
+
 ROOT = Path(__file__).resolve().parents[1]
-TEMPLATE, CHECKED_IN, HEAD_SHA = ROOT / "src/code_mower/templates/workflows/code-mower-gate.yml.j2", ROOT / ".github/workflows/code-mower-gate.yml", "a" * 40
+TEMPLATE, HEAD_SHA = ROOT / "src/code_mower/templates/workflows/code-mower-gate.yml.j2", "a" * 40
 
 
 def _extract_timeline_fetch_snippet(workflow_path: Path) -> str:
@@ -52,7 +54,9 @@ class GateTimelineGraphQLTests(unittest.TestCase):
             return ([ev for page in pages for ev in page] if pages and isinstance(pages[0], list) else pages), (int(count_file.read_text()) if count_file.exists() else 0)
 
     def test_template_parity_pagination_short_circuit_and_rest_fallback(self) -> None:
-        self.assertEqual(_extract_timeline_fetch_snippet(TEMPLATE), _extract_timeline_fetch_snippet(CHECKED_IN))
+        with tempfile.TemporaryDirectory() as tmp:
+            rendered = materialize_workflows(Path(tmp)) / ".github/workflows/code-mower-gate.yml"
+            self.assertEqual(_extract_timeline_fetch_snippet(TEMPLATE), _extract_timeline_fetch_snippet(rendered))
         events, calls = self._run_fetch(gql_mode="paged", rest_json='[[{"event":"labeled","actor":{"login":"stale"}}]]')
         self.assertEqual((calls, [e["event"] for e in events], "created_at" in events[0]), (2, ["committed", "head_ref_restored", "labeled", "unlabeled", "labeled"], False))
         self.assertEqual((events[2]["actor"]["login"], events[3]["actor"]["login"], events[4]["actor"]["login"]), ("github-actions[bot]", "github-actions[bot]", "owner"))

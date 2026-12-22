@@ -150,7 +150,7 @@ class DoctorRegistryTests(unittest.TestCase):
     def test_adoption_warns_when_inferred_repo_disagrees_with_config(self) -> None:
         checks = check_adoption_setup(
             config={"repositories": [{"slug": "owner/configured"}]},
-            config_path=ROOT / "code-mower.yml",
+            config_path=Path("/repo/code-mower.yml"),
             adoption=True,
             repo_slug="owner/from-remote",
             repo_source="git_remote",
@@ -169,7 +169,7 @@ class DoctorRegistryTests(unittest.TestCase):
     ) -> None:
         checks = check_adoption_setup(
             config={"repositories": [{"slug": "owner/repo"}]},
-            config_path=ROOT / "code-mower.yml",
+            config_path=Path("/repo/code-mower.yml"),
             adoption=True,
             repo_slug="owner/repo",
             repo_source="explicit",
@@ -197,7 +197,7 @@ class DoctorRegistryTests(unittest.TestCase):
     ) -> None:
         checks = check_adoption_setup(
             config={"repositories": [{"slug": "owner/repo"}]},
-            config_path=ROOT / "code-mower.yml",
+            config_path=Path("/repo/code-mower.yml"),
             adoption=True,
             repo_slug="owner/repo",
             repo_source="explicit",
@@ -222,7 +222,7 @@ class DoctorRegistryTests(unittest.TestCase):
     ) -> None:
         checks = check_adoption_setup(
             config={"repositories": [{"slug": "owner/repo"}]},
-            config_path=ROOT / "code-mower.yml",
+            config_path=Path("/repo/code-mower.yml"),
             adoption=True,
             repo_slug="owner/repo",
             repo_source="explicit",
@@ -484,7 +484,7 @@ class DoctorRegistryTests(unittest.TestCase):
                     mock.patch.object(
                         code_mower_doctor,
                         "resolve_doctor_config_path",
-                        return_value=ROOT / "code-mower.yml",
+                        return_value=Path("/repo/code-mower.yml"),
                     ),
                     mock.patch.object(
                         code_mower_doctor,
@@ -525,7 +525,7 @@ class DoctorRegistryTests(unittest.TestCase):
                     mock.patch.object(
                         code_mower_doctor,
                         "resolve_doctor_config_path",
-                        return_value=ROOT / "code-mower.yml",
+                        return_value=Path("/repo/code-mower.yml"),
                     ),
                     mock.patch.object(
                         code_mower_doctor,
@@ -567,7 +567,7 @@ class DoctorRegistryTests(unittest.TestCase):
                     mock.patch.object(
                         code_mower_doctor,
                         "resolve_doctor_config_path",
-                        return_value=ROOT / "code-mower.yml",
+                        return_value=Path("/repo/code-mower.yml"),
                     ),
                     mock.patch.object(
                         code_mower_doctor,
@@ -682,7 +682,7 @@ class DoctorRegistryTests(unittest.TestCase):
                 "repositories": [{"slug": "owner/example"}],
                 "owner_surface": {"owner_login": ""},
             },
-            config_path=ROOT / "code-mower.yml",
+            config_path=Path("/repo/code-mower.yml"),
             adoption=True,
             repo_slug="owner/example",
             repo_source="explicit",

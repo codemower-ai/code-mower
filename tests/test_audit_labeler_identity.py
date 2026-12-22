@@ -1,10 +1,10 @@
-"""The committed labeler identity value, executed through the strict contract.
+"""The rendered labeler identity value, executed through the strict contract.
 
-Issue #1004: the trusted Claude/Codex labeler workflows on the default branch
-carried a legacy ``trailers`` field that ``builder_lineage.Identity`` refuses,
-so every exact-head verdict failed closed before it could move a label. These
-rows read the committed workflow values themselves rather than a synthesized
-policy, so a stale regenerated artifact is caught in CI instead of on a PR.
+Issue #1004: the trusted Claude/Codex labeler workflows carried a legacy
+``trailers`` field that ``builder_lineage.Identity`` refuses, so every
+exact-head verdict failed closed before it could move a label. These tests
+materialize the workflows from templates and read the rendered workflow values
+themselves so template or generation drift is caught in CI instead of on a PR.
 """
 from __future__ import annotations
 
@@ -19,9 +19,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from code_mower import builder_lineage as lineage_core
-from code_mower import config as code_mower_config
 from code_mower import init as code_mower_init
 from code_mower import trailer_comment_labeler as trailer
+from tests.legacy_config_fixtures import dogfood_config, materialize_workflows
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "owner/repo"
@@ -47,9 +47,9 @@ LABELER_TEMPLATES = (
 )
 
 
-def committed_identity_text(relative_path: str) -> str:
-    """The exact JSON text the workflow exports, unescaped from its YAML scalar."""
-    text = (ROOT / relative_path).read_text(encoding="utf-8")
+def rendered_identity_text(base_dir: Path, relative_path: str) -> str:
+    """The exact JSON text the materialized workflow exports, unescaped from its YAML scalar."""
+    text = (base_dir / relative_path).read_text(encoding="utf-8")
     matches = ENV_LINE_RE.findall(text)
     if len(matches) != 1:
         raise AssertionError(
@@ -59,11 +59,21 @@ def committed_identity_text(relative_path: str) -> str:
     return json.loads(matches[0])
 
 
-class CommittedLabelerIdentity(unittest.TestCase):
-    def test_committed_identity_parses_under_the_strict_contract(self) -> None:
+class _MaterializedWorkflowsMixin:
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._mat_tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._mat_tmp.cleanup)
+        cls.fixture_config = dogfood_config()
+        cls.materialized = materialize_workflows(Path(cls._mat_tmp.name), cfg=cls.fixture_config)
+
+
+class RenderedLabelerIdentity(_MaterializedWorkflowsMixin, unittest.TestCase):
+    def test_rendered_identity_parses_under_the_strict_contract(self) -> None:
         for relative_path in TRUSTED_WORKFLOWS:
             with self.subTest(workflow=relative_path):
-                raw = committed_identity_text(relative_path)
+                raw = rendered_identity_text(self.materialized, relative_path)
                 self.assertLessEqual(set(json.loads(raw)), IDENTITY_FIELDS)
                 identity = lineage_core.Identity.from_text(raw)
                 self.assertTrue(identity.enabled)
@@ -73,13 +83,12 @@ class CommittedLabelerIdentity(unittest.TestCase):
                 self.assertIn(("builder:codex", "codex"), identity.labels)
                 self.assertIn(("claude[bot]", "claude"), identity.authors)
 
-    def test_committed_identity_matches_canonical_generation(self) -> None:
-        config = code_mower_config.load_config(ROOT / "code-mower.yml")
-        expected = code_mower_init._author_exclusion_json(config, {})
+    def test_rendered_identity_matches_canonical_generation(self) -> None:
+        expected = code_mower_init._author_exclusion_json(self.fixture_config, {})
 
         for relative_path in TRUSTED_WORKFLOWS:
             with self.subTest(workflow=relative_path):
-                self.assertEqual(committed_identity_text(relative_path), expected)
+                self.assertEqual(rendered_identity_text(self.materialized, relative_path), expected)
 
     def test_labeler_templates_keep_the_generated_placeholder(self) -> None:
         for relative_path in LABELER_TEMPLATES:
@@ -92,7 +101,7 @@ class CommittedLabelerIdentity(unittest.TestCase):
                 self.assertNotIn("CODE_MOWER_BUILDER:", text)
 
 
-class ExactHeadLabelTransition(unittest.TestCase):
+class ExactHeadLabelTransition(_MaterializedWorkflowsMixin, unittest.TestCase):
     """Row: an eligible current-head PASS moves needs-* to *-audit-done."""
 
     def _run_claude_labeler(self, identity_text: str, *, history_error: Exception | None = None):
@@ -153,9 +162,9 @@ class ExactHeadLabelTransition(unittest.TestCase):
                 self.assertEqual(trailer.main(["--lane", "claude"]), 0)
             return apply, stdout.getvalue()
 
-    def test_committed_identity_admits_the_current_head_pass(self) -> None:
+    def test_rendered_identity_admits_the_current_head_pass(self) -> None:
         apply, output = self._run_claude_labeler(
-            committed_identity_text(".github/workflows/claude-audit-labeler.yml")
+            rendered_identity_text(self.materialized, ".github/workflows/claude-audit-labeler.yml")
         )
 
         apply.assert_called_once()
@@ -169,7 +178,7 @@ class ExactHeadLabelTransition(unittest.TestCase):
 
     def test_legacy_trailers_identity_leaves_labels_unchanged(self) -> None:
         legacy = json.loads(
-            committed_identity_text(".github/workflows/claude-audit-labeler.yml")
+            rendered_identity_text(self.materialized, ".github/workflows/claude-audit-labeler.yml")
         )
         legacy["trailers"] = {"CODE_MOWER_BUILDER:claude": "claude"}
 
@@ -180,7 +189,7 @@ class ExactHeadLabelTransition(unittest.TestCase):
 
     def test_incomplete_history_leaves_labels_unchanged(self) -> None:
         apply, output = self._run_claude_labeler(
-            committed_identity_text(".github/workflows/claude-audit-labeler.yml"),
+            rendered_identity_text(self.materialized, ".github/workflows/claude-audit-labeler.yml"),
             history_error=RuntimeError("comment history pagination cap exceeded"),
         )
 

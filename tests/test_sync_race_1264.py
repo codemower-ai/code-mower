@@ -18,6 +18,7 @@ from unittest import mock
 import yaml
 
 from code_mower import audit_publication, clear_stale, config as cm_config, init as cm_init, upgrade
+from tests.legacy_config_fixtures import materialize_workflows
 
 ROOT = Path(__file__).resolve().parents[1]
 OLD_SHA = "a" * 40
@@ -740,15 +741,18 @@ class SyncRace1264Tests(unittest.TestCase):
             "head": {"sha": CURRENT_SHA, "ref": "agy/unified-executive", "repo": {"full_name": "owner/repo"}},
             "base": {"ref": "main", "repo": {"default_branch": "main"}},
         }
+        mat_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(mat_tmp.cleanup)
+        mat_root = materialize_workflows(Path(mat_tmp.name))
         # Opened, synchronize, and reopened triggers are configured on review-clear-stale workflows.
-        for rel_path in (
-            "src/code_mower/templates/workflows/review-clear-stale.yml.j2",
-            ".github/workflows/claude-clear-stale.yml",
-            ".github/workflows/codex-clear-stale.yml",
+        for wf_path in (
+            ROOT / "src/code_mower/templates/workflows/review-clear-stale.yml.j2",
+            mat_root / ".github/workflows/claude-clear-stale.yml",
+            mat_root / ".github/workflows/codex-clear-stale.yml",
         ):
-            parsed = yaml.safe_load((ROOT / rel_path).read_text("utf-8").replace("{% raw %}", "").replace("{% endraw %}", ""))
+            parsed = yaml.safe_load(wf_path.read_text("utf-8").replace("{% raw %}", "").replace("{% endraw %}", ""))
             on_cfg = parsed.get("on") or parsed[True]
-            self.assertEqual(on_cfg["pull_request_target"]["types"], ["opened", "synchronize", "reopened"], rel_path)
+            self.assertEqual(on_cfg["pull_request_target"]["types"], ["opened", "synchronize", "reopened"], str(wf_path))
 
         # On reopened: fresh same-SHA terminal label is preserved (no dispatch); stale different-SHA
         # terminal label is cleared, requeued, and dispatched once; rerun with only needs-* does NOT double-dispatch.
@@ -789,14 +793,14 @@ class SyncRace1264Tests(unittest.TestCase):
         # (pr, head_sha) concurrency; clear-stale skips duplicate repository_dispatch on fresh
         # pull_request_target attempt 1 when needs-* was already pending, while still dispatching
         # on requeue_added=True, Actions reruns (attempt > 1), and manual workflow_dispatch.
-        for rel_path in (
-            "src/code_mower/templates/workflows/local-audit-request.yml.j2",
-            ".github/workflows/local-audit-request.yml",
+        for wf_path in (
+            ROOT / "src/code_mower/templates/workflows/local-audit-request.yml.j2",
+            mat_root / ".github/workflows/local-audit-request.yml",
         ):
-            parsed = yaml.safe_load((ROOT / rel_path).read_text("utf-8").replace("{% raw %}", "").replace("{% endraw %}", ""))
+            parsed = yaml.safe_load(wf_path.read_text("utf-8").replace("{% raw %}", "").replace("{% endraw %}", ""))
             on_cfg = parsed.get("on") or parsed[True]
-            self.assertEqual(on_cfg["pull_request_target"]["types"], ["opened", "reopened", "synchronize", "labeled"], rel_path)
-            self.assertNotIn("concurrency", parsed, rel_path)
+            self.assertEqual(on_cfg["pull_request_target"]["types"], ["opened", "reopened", "synchronize", "labeled"], str(wf_path))
+            self.assertNotIn("concurrency", parsed, str(wf_path))
             self.assertEqual(
                 parsed["jobs"]["request"]["concurrency"],
                 {
@@ -836,16 +840,16 @@ class SyncRace1264Tests(unittest.TestCase):
                  "client_payload": {"pr_number": 117, "head_sha": CURRENT_SHA, "lane": "bogus"}},
                 pr_env, _StubIO(),
             )
-        for rel_path in (
-            "src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2",
-            ".github/workflows/local-cli-audit.yml",
+        for wf_path in (
+            ROOT / "src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2",
+            mat_root / ".github/workflows/local-cli-audit.yml",
         ):
-            raw = (ROOT / rel_path).read_text("utf-8")
-            self.assertIn("requested_lane:", raw, rel_path)
-            self.assertIn("lanes_json:", raw, rel_path)
-            self.assertIn("fromJSON(needs.prepare.outputs.lanes_json)", raw, rel_path)
-            self.assertIn("needs.prepare.outputs.lanes_json != '[]'", raw, rel_path)
-        live_local = yaml.safe_load((ROOT / ".github/workflows/local-cli-audit.yml").read_text("utf-8"))
+            raw = wf_path.read_text("utf-8")
+            self.assertIn("requested_lane:", raw, str(wf_path))
+            self.assertIn("lanes_json:", raw, str(wf_path))
+            self.assertIn("fromJSON(needs.prepare.outputs.lanes_json)", raw, str(wf_path))
+            self.assertIn("needs.prepare.outputs.lanes_json != '[]'", raw, str(wf_path))
+        live_local = yaml.safe_load((mat_root / ".github/workflows/local-cli-audit.yml").read_text("utf-8"))
         select_step = next(s for s in live_local["jobs"]["prepare"]["steps"] if s.get("id") == "select_lanes")
         with tempfile.TemporaryDirectory() as sel_tmp:
             for req_lane, want_lanes, want_ready in (("claude", ["claude"], "true"), ("", ["codex", "claude"], "true"), ("unknown", [], "false")):
