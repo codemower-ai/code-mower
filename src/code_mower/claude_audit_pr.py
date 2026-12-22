@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -338,6 +339,7 @@ class ClaudeAuditConfig:
     context_state_dir: Optional[Path] = None
     worktree_roots: Tuple[str, ...] = ()
     effort: Optional[str] = DEFAULT_CLAUDE_EFFORT
+    verified_base_sha: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.effort = validate_claude_effort(self.effort) if self.effort is not None else None
@@ -950,6 +952,7 @@ def _fetch_base_sha_for_diff(
     expected_base_sha: str | None = None,
     expected_base_ref: str | None = None,
     revalidate_base_sha: Callable[[], str | None] | None = None,
+    allow_verified_local_sha: bool = False,
 ) -> str:
     return _shared_fetch_base_ref_sha(
         local_repo,
@@ -957,6 +960,7 @@ def _fetch_base_sha_for_diff(
         expected_base_sha=expected_base_sha,
         expected_base_ref=expected_base_ref,
         revalidate_base_sha=revalidate_base_sha,
+        allow_verified_local_sha=allow_verified_local_sha,
     )
 
 
@@ -1099,6 +1103,7 @@ def _build_diff_context(
     expected_base_sha: str | None = None,
     expected_base_ref: str | None = None,
     revalidate_base_sha: Callable[[], str | None] | None = None,
+    allow_verified_local_sha: bool = False,
 ) -> DiffContext:
     if max_diff_bytes <= 0:
         raise ValueError("max_diff_bytes must be greater than zero")
@@ -1114,12 +1119,17 @@ def _build_diff_context(
             "max_diff_hard_limit_bytes must be greater than or equal to max_diff_bytes"
         )
 
+    fetch_sha_kwargs: dict[str, Any] = {
+        "expected_base_sha": expected_base_sha,
+        "expected_base_ref": expected_base_ref,
+        "revalidate_base_sha": revalidate_base_sha,
+    }
+    if allow_verified_local_sha:
+        fetch_sha_kwargs["allow_verified_local_sha"] = True
     fetched_base_ref = _fetch_base_sha_for_diff(
         local_repo,
         base_ref,
-        expected_base_sha=expected_base_sha,
-        expected_base_ref=expected_base_ref,
-        revalidate_base_sha=revalidate_base_sha,
+        **fetch_sha_kwargs,
     )
     fetched_head_ref = _fetch_pr_head_sha_for_diff(
         local_repo,
@@ -1737,22 +1747,34 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
 
     pr_base = pr_meta.get("base") if isinstance(pr_meta.get("base"), dict) else {}
     pr_base_ref = pr_base.get("ref") or ""
+    verified_pin: Optional[str] = None
+    if config.verified_base_sha is not None:
+        if not isinstance(config.verified_base_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", config.verified_base_sha.strip()):
+            raise ValueError(f"invalid verified_base_sha: {config.verified_base_sha!r}")
+        verified_pin = config.verified_base_sha.strip().lower()
+    diff_kwargs: dict[str, Any] = {
+        "expected_base_sha": pr_base.get("sha"),
+        "expected_base_ref": pr_base_ref,
+        "revalidate_base_sha": (
+            (lambda: fetch_branch_head_sha(repo, pr_base_ref, token=config.github_token))
+            if isinstance(pr_base_ref, str) and pr_base_ref.strip()
+            else None
+        ),
+    }
+    if verified_pin is not None:
+        diff_kwargs["allow_verified_local_sha"] = True
     try:
         diff_context = _build_diff_context(
             local_repo,
             pr_number,
-            config.base_ref,
+            verified_pin or config.base_ref,
             config.max_diff_bytes,
             head_sha_start,
             config.max_diff_hard_limit_bytes,
-            expected_base_sha=pr_base.get("sha"),
-            expected_base_ref=pr_base_ref,
-            revalidate_base_sha=(
-                (lambda: fetch_branch_head_sha(repo, pr_base_ref, token=config.github_token))
-                if isinstance(pr_base_ref, str) and pr_base_ref.strip()
-                else None
-            ),
+            **diff_kwargs,
         )
+        if verified_pin is not None and diff_context.fetched_base_ref.strip().lower() != verified_pin:
+            raise ValueError(f"verified_base_sha {verified_pin} is not a valid local commit")
     except FetchedHeadMismatch as exc:
         # The base was fetched before the head mismatch was detected, so the
         # stale notice still renders the posture of the refreshed base.

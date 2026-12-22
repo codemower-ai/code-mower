@@ -351,6 +351,7 @@ class AuditConfig:
     context_state_dir: Optional[Path] = None
     private_evidence: str = field(default="", repr=False)
     worktree_roots: Tuple[str, ...] = ()
+    verified_base_sha: Optional[str] = None
 
 
 @dataclass
@@ -979,6 +980,7 @@ def _fetch_base_ref(
     expected_base_sha: str | None = None,
     expected_base_ref: str | None = None,
     revalidate_base_sha: Callable[[], str | None] | None = None,
+    allow_verified_local_sha: bool = False,
 ) -> str | None:
     """Refresh the base ref (typically `origin/main`) so the codex review
     diff is against current upstream, not a stale local snapshot. Codex
@@ -999,6 +1001,7 @@ def _fetch_base_ref(
         expected_base_sha=expected_base_sha,
         expected_base_ref=expected_base_ref,
         revalidate_base_sha=revalidate_base_sha,
+        allow_verified_local_sha=allow_verified_local_sha,
     )
 
 
@@ -2348,17 +2351,29 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
     _fetch_pr_head(local_repo, pr_number, head_sha_start)
     pr_base = pr_meta.get("base") if isinstance(pr_meta.get("base"), dict) else {}
     pr_base_ref = pr_base.get("ref") or ""
-    validated_base_sha = _fetch_base_ref(
-        local_repo,
-        config.base_ref,
-        expected_base_sha=pr_base.get("sha"),
-        expected_base_ref=pr_base_ref,
-        revalidate_base_sha=(
+    verified_pin: Optional[str] = None
+    if config.verified_base_sha is not None:
+        if not isinstance(config.verified_base_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", config.verified_base_sha.strip()):
+            raise ValueError(f"invalid verified_base_sha: {config.verified_base_sha!r}")
+        verified_pin = config.verified_base_sha.strip().lower()
+    fetch_base_kwargs: dict[str, Any] = {
+        "expected_base_sha": pr_base.get("sha"),
+        "expected_base_ref": pr_base_ref,
+        "revalidate_base_sha": (
             (lambda: fetch_branch_head_sha(repo, pr_base_ref, token=config.github_token))
             if isinstance(pr_base_ref, str) and pr_base_ref.strip()
             else None
         ),
+    }
+    if verified_pin is not None:
+        fetch_base_kwargs["allow_verified_local_sha"] = True
+    validated_base_sha = _fetch_base_ref(
+        local_repo,
+        verified_pin or config.base_ref,
+        **fetch_base_kwargs,
     )
+    if verified_pin is not None and (not isinstance(validated_base_sha, str) or validated_base_sha.strip().lower() != verified_pin):
+        raise ValueError(f"verified_base_sha {verified_pin} is not a valid local commit")
     # Pin the fetched snapshot onto the config itself. `base_ref` was a mutable
     # name until here, and everything below reads it -- the rendered posture, the
     # trusted-ref lookups, the review context diagnostics and the review's own

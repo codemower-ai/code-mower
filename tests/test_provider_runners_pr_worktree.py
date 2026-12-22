@@ -387,6 +387,10 @@ class ProviderRunnersPrWorktreeTests(unittest.TestCase):
         # Exact match (case-insensitive) and confirmed strict ancestor both pass when authoritative_base_sha matches.
         self.assertTrue(verify_base_sha_is_ancestor(checkout, base_sha.upper(), base_sha, authoritative_base_sha=base_sha))
         self.assertTrue(verify_base_sha_is_ancestor(checkout, base_sha, new_base_sha, authoritative_base_sha=new_base_sha))
+        # Exact SHA matches STILL fail closed if the object is missing or not a commit (tree/tag).
+        for non_commit in ("f" * 40, tree_sha, tag_sha):
+            with self.subTest(exact_non_commit=non_commit):
+                self.assertFalse(verify_base_sha_is_ancestor(checkout, non_commit, non_commit, authoritative_base_sha=non_commit))
         # Exact match and descendant both fail closed when authoritative GitHub confirmation is unavailable/mismatched.
         for bad_auth in (None, "", "not-a-sha", new_base_sha):
             with self.subTest(exact_bad_auth=bad_auth):
@@ -394,10 +398,15 @@ class ProviderRunnersPrWorktreeTests(unittest.TestCase):
         for bad_auth in (None, "", base_sha):
             with self.subTest(descendant_bad_auth=bad_auth):
                 self.assertFalse(verify_base_sha_is_ancestor(checkout, base_sha, new_base_sha, authoritative_base_sha=bad_auth))
-        # Immutable local 40-hex commit SHAs stay pinned without re-fetching a mutable remote tracking ref.
+        # Local 40-hex commit SHAs must NOT skip remote fetch by default (unverified callers fail closed on unreachable remote),
+        # and stay pinned only when allow_verified_local_sha=True is explicitly opted in.
         subprocess.run(["git", "remote", "set-url", "origin", str(checkout.parent / "missing.git")], cwd=checkout, check=True)
-        self.assertEqual(fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main"), new_base_sha)
-        self.assertEqual(fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main"), new_base_sha)
+        with self.assertRaises(subprocess.CalledProcessError):
+            fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main")
+        with self.assertRaises(subprocess.CalledProcessError):
+            fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main")
+        self.assertEqual(fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", allow_verified_local_sha=True), new_base_sha)
+        self.assertEqual(fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", allow_verified_local_sha=True), new_base_sha)
         # Valid Git branch names (including +, @, =, leading _) are accepted; unsafe refs fail closed.
         for valid_ref in ("main", "release/v1.0+hotfix", "_internal", "feat@v2", "release/2026=q4"):
             self.assertTrue(is_safe_branch_ref(valid_ref), valid_ref)

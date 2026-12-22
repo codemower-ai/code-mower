@@ -180,21 +180,24 @@ def fetch_base_ref(
     expected_base_sha: str | None = None,
     expected_base_ref: str | None = None,
     revalidate_base_sha: Callable[[], str | None] | None = None,
+    allow_verified_local_sha: bool = False,
 ) -> str | None:
     """Refresh ``base_ref`` from ``remote`` unless local tracking ref already matches.
 
     Only explicit remote-tracking refs (``<remote>/<branch>`` or
     ``refs/remotes/<remote>/<branch>``) are eligible for the skip-fetch fast path
     so bare local branches and ``refs/heads/*`` preserve their existing resolution
-    semantics. Immutable 40-hex local commit SHAs are returned directly so callers
-    pinned to a verified base revision do not drift onto a mutable tracking ref.
-    Returns the validated immutable commit SHA when the remote fetch is skipped so
-    callers can pin it directly without re-reading a mutable ref.
+    semantics. Immutable 40-hex local commit SHAs are returned directly only when
+    ``allow_verified_local_sha=True`` (for callers that already verified the base
+    revision against GitHub). Returns the validated immutable commit SHA when the
+    remote fetch is skipped so callers can pin it directly without re-reading a
+    mutable ref.
     """
 
-    pinned = _local_commit_sha(repo_path, base_ref)
-    if pinned is not None:
-        return pinned
+    if allow_verified_local_sha:
+        pinned = _local_commit_sha(repo_path, base_ref)
+        if pinned is not None:
+            return pinned
     remote_tracking_prefix = f"refs/remotes/{remote}/"
     is_explicit_remote_tracking = base_ref.startswith(
         (f"{remote}/", remote_tracking_prefix)
@@ -240,17 +243,20 @@ def fetch_base_ref_sha(
     expected_base_sha: str | None = None,
     expected_base_ref: str | None = None,
     revalidate_base_sha: Callable[[], str | None] | None = None,
+    allow_verified_local_sha: bool = False,
 ) -> str:
     """Fetch ``base_ref`` and return the resolved commit SHA.
 
     Skips remote ``git fetch`` when ``expected_base_sha`` matches the local
     remote-tracking ref commit (and ``expected_base_ref`` / live
-    ``revalidate_base_sha`` if provided).
+    ``revalidate_base_sha`` if provided), or when ``allow_verified_local_sha=True``
+    and ``base_ref`` is already a local 40-hex commit SHA.
     """
 
-    pinned = _local_commit_sha(repo_path, base_ref)
-    if pinned is not None:
-        return pinned
+    if allow_verified_local_sha:
+        pinned = _local_commit_sha(repo_path, base_ref)
+        if pinned is not None:
+            return pinned
     remote_branch, local_ref, fetch_refspec, temporary_ref = _base_ref_target(
         base_ref, remote=remote
     )
@@ -283,12 +289,13 @@ def verify_base_sha_is_ancestor(
     """Return True when ``fetched_base_sha`` matches ``authoritative_base_sha`` and equals or descends from ``expected_base_sha``.
 
     ``authoritative_base_sha`` is always required and must be a valid 40-hex SHA
-    matching ``fetched_base_sha`` before either an exact match or an ancestor
-    match can succeed. When the base branch has advanced past the PR's recorded
-    ``base.sha``, both objects must also be valid local commits and
-    ``expected_base_sha`` must be an ancestor of ``fetched_base_sha``. Unavailable
-    live branch SHAs, stale local mirrors, unconfirmed descendants,
-    force-pushed/diverged bases, non-commit objects, or unknown SHAs fail closed.
+    matching ``fetched_base_sha``, and ``fetched_base_sha`` must be a valid local
+    commit object before either an exact match or an ancestor match can succeed.
+    When the base branch has advanced past the PR's recorded ``base.sha``,
+    ``expected_base_sha`` must also be a valid local commit and an ancestor of
+    ``fetched_base_sha``. Unavailable live branch SHAs, stale local mirrors,
+    unconfirmed descendants, force-pushed/diverged bases, non-commit objects, or
+    unknown SHAs fail closed.
     """
 
     if (
@@ -307,14 +314,14 @@ def verify_base_sha_is_ancestor(
         or norm_fetched != norm_auth
     ):
         return False
-    if norm_fetched == norm_expected:
-        return True
     try:
-        expected_type = run_git(repo_path, ["cat-file", "-t", norm_expected], check=False)
-        if expected_type.returncode != 0 or expected_type.stdout.strip() != "commit":
-            return False
         fetched_type = run_git(repo_path, ["cat-file", "-t", norm_fetched], check=False)
         if fetched_type.returncode != 0 or fetched_type.stdout.strip() != "commit":
+            return False
+        if norm_fetched == norm_expected:
+            return True
+        expected_type = run_git(repo_path, ["cat-file", "-t", norm_expected], check=False)
+        if expected_type.returncode != 0 or expected_type.stdout.strip() != "commit":
             return False
         ancestor = run_git(
             repo_path,
