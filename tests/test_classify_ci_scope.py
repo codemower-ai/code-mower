@@ -38,7 +38,7 @@ def _build_synthetic_repo(root: Path) -> None:
         "src/code_mower/versioning.py": "VER = 1\n", "src/code_mower/cli.py": "from . import versioning\n",
         "src/code_mower/board_helper.py": "B = 1\n", "src/code_mower/sandbox_helper.py": "S = 1\n",
         "src/code_mower/jira_dep.py": "DEP = 1\n", "src/code_mower/plugins/__init__.py": "",
-        "src/code_mower/jira_cloud.py": "import importlib\nfrom . import jira_dep\ndef load(n): return importlib.import_module(f'code_mower.plugins.{n}')\n",
+        "src/code_mower/jira_cloud.py": "import importlib\nfrom . import jira_dep\nPKG = 'code_mower.plugins'\ndef load(): return importlib.import_module(f'{PKG}.p1')\n",
         "src/code_mower/plugins/p1.py": "P = 1\n", "src/code_mower/acp/__init__.py": "from .client import run\n",
         "src/code_mower/acp/client.py": "def run(): return 1\n", "src/code_mower/slack_ingress.py": "X = 1\n",
         "src/code_mower/context_graph.py": "from . import sandbox_helper\n", "src/code_mower/release_campaigns.py": "R = 1\n",
@@ -98,13 +98,14 @@ class ClassifyCiScopeTests(unittest.TestCase):
             ):
                 sc = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", path)), repo)
                 self.assertEqual((sc.docs_only, sc.run_board, sc.run_graph_containment, sc.run_release_rehearsal, sc.exclude_test_prefixes), (False, *jobs, excluded), msg=path)
-            # Unrecognized dynamic call in cli.py, AnnAssign alias, shadowed constant, and prefix parent packages
+            # Unrecognized dynamic call in cli.py, AnnAssign alias, shadowed constant, formatted dynamic, fromlist/relative dynamic, and prefix parents
             self.assertEqual(classifier._resolve_imports(set(), {"code_mower.plugins.sub"}, {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"}), {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"})
             (repo / "src" / "code_mower" / "cli.py").write_text("import importlib\ndef f(x): return importlib.import_module(x)\n", encoding="utf-8")
-            (repo / "src" / "code_mower" / "slack_ingress.py").write_text("import importlib\nimp: object = importlib.import_module\ndef f(x): return imp(x)\n", encoding="utf-8")
+            (repo / "src" / "code_mower" / "slack_ingress.py").write_text("import importlib\nimp: object = importlib.import_module\ndef f(x): return imp(f'code_mower.{x}')\n", encoding="utf-8")
             (repo / "src" / "code_mower" / "release_campaigns.py").write_text("import importlib\nMOD = 'code_mower.cli'\ndef f(MOD): return importlib.import_module(MOD)\n", encoding="utf-8")
+            (repo / "src" / "code_mower" / "acp" / "client.py").write_text("def run(): return __import__('code_mower', fromlist=['isolated'])\n", encoding="utf-8")
             sc_dyn = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo)
-            self.assertEqual((sc_dyn.run_release_rehearsal, sc_dyn.exclude_test_prefixes), (True, _without("test_slack", "test_release_campaigns")))
+            self.assertEqual((sc_dyn.run_release_rehearsal, sc_dyn.exclude_test_prefixes), (True, _without("test_acp", "test_slack", "test_release_campaigns")))
             with mock.patch.object(classifier, "_classify_code_scope", side_effect=AssertionError("legacy mode should skip AST")):
                 self.assertFalse(classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo, include_all=False).docs_only)
             self._assert_full_run(classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py"))))

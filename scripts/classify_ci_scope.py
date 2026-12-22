@@ -14,6 +14,7 @@ from typing import NamedTuple
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _RELEASE_TAG_RE = re.compile(r"^v[0-9]", re.IGNORECASE)
+_DOTTED_MOD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _RELEASE_MOD_ITEM_RE = re.compile(r"^\s+-\s+([A-Za-z0-9_./-]+)\s*(?:#.*)?$")
 _ROOT_EXACT_DOCS = frozenset({"LICENSE", "NOTICE"})
 _REGULAR_FILE_MODES = frozenset({"100644", "100755"})
@@ -101,25 +102,23 @@ def _collect_unshadowed_str_consts(tree: ast.Module) -> dict[str, str]:
     return {k: v for k, v in top_consts.items() if k not in blocked}
 
 
-def _resolve_dynamic_arg(expr: ast.expr | None, consts: dict[str, str]) -> tuple[str | None, str | None]:
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, str) and not expr.value.startswith("."):
-        return expr.value, None
-    if isinstance(expr, ast.Name) and expr.id in consts and not consts[expr.id].startswith("."):
-        return consts[expr.id], None
-    if isinstance(expr, ast.JoinedStr) and expr.values:
+def _resolve_dynamic_arg(expr: ast.expr, consts: dict[str, str]) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        cand = expr.value
+    elif isinstance(expr, ast.Name) and expr.id in consts:
+        cand = consts[expr.id]
+    elif isinstance(expr, ast.JoinedStr) and expr.values:
         chunks = [
             v.value if isinstance(v, ast.Constant) and isinstance(v.value, str)
-            else (consts[v.value.id] if isinstance(v, ast.FormattedValue) and isinstance(v.value, ast.Name) and v.value.id in consts else None)
+            else (consts[v.value.id] if isinstance(v, ast.FormattedValue) and v.conversion == -1 and v.format_spec is None and isinstance(v.value, ast.Name) and v.value.id in consts else None)
             for v in expr.values
         ]
-        if all(c is not None for c in chunks) and not (joined := "".join(chunks)).startswith("."):  # type: ignore[arg-type]
-            return joined, None
-        first = expr.values[0]
-    elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-        first = expr.left
+        if not all(c is not None for c in chunks):
+            return None
+        cand = "".join(chunks)  # type: ignore[arg-type]
     else:
-        return None, None
-    return (None, first.value[:-1]) if isinstance(first, ast.Constant) and isinstance(first.value, str) and first.value.startswith("code_mower.") and first.value.endswith(".") else (None, None)
+        return None
+    return cand if _DOTTED_MOD_RE.match(cand) else None
 
 
 def _parse_module_imports(
@@ -152,11 +151,8 @@ def _parse_module_imports(
         if isinstance(node, ast.Call):
             fn = node.func
             if (canon := dyn_aliases.get(fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else ""), "")) in _DYNAMIC_IMPORT_NAMES:
-                exact, pfx = (None, None) if canon == "spec_from_file_location" else _resolve_dynamic_arg(node.args[0] if node.args else None, consts)
-                if exact:
+                if canon != "spec_from_file_location" and len(node.args) == 1 and not node.keywords and not isinstance(node.args[0], ast.Starred) and (exact := _resolve_dynamic_arg(node.args[0], consts)):
                     imports.add(exact)
-                elif pfx:
-                    prefixes.add(pfx)
                 elif not node.keywords and (call_key := (mod, canon, tuple(ast.unparse(a) for a in node.args))) in dynamic_dispatch:
                     imports.update(dynamic_dispatch[call_key][0])
                     prefixes.update(dynamic_dispatch[call_key][1])
