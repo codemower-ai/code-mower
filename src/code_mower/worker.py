@@ -28,7 +28,7 @@ from typing import Any
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
 from . import __version__, audit_publication as publication, file_locks, vendor_families as vendors
-from .github_app.audit_dispatch import AUDIT_VERDICT_SCHEMA, MAX_FIX_HINT_CHARS, AuditDispatchError, AuditVerdictPayload
+from .github_app.audit_dispatch import AUDIT_VERDICT_SCHEMA, AuditDispatchError, AuditVerdictPayload
 from .github_app.webhook import compute_webhook_signature
 from .provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
 from .provider_runners.verdict_artifacts import collect_path_roots, normalize_structured_finding
@@ -233,18 +233,17 @@ def _sanitize_summary(raw: Any, *, lane: str, verdict: str, findings_count: int)
     fallback = f"{lane} audit {verdict} ({findings_count} {'finding' if findings_count == 1 else 'findings'})"
     cleaned = re.sub(r"\s+", " ", re.sub(r"[^\x20-\x7e]+", " ", raw)).strip()[:240].strip() if isinstance(raw, str) else ""
     return fallback if (not cleaned or _SUMMARY_PROSE_RE.search(cleaned) or any(p.search(cleaned) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.contains_unsafe_finding_text(cleaned)) else cleaned
+_UNICODE_HINT_TRANS = str.maketrans({"\u2014": "-", "\u2013": "-", "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"', "\uff02": '"', "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'", "\uff07": "'", "\uff40": "`"})
 def _sanitize_fix_hint(raw: Any) -> str | None:
-    if not isinstance(raw, str) or not raw.strip() or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.LOCAL_PATH_RE.search(raw) or publication.CODE_EXCERPT_CHARS_RE.search(raw) or re.search(r"\bdiff --git\b|@@\s*-\d+", raw): return None  # noqa: E701
-    text = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", publication.ANSI_ESCAPE_RE.sub(" ", raw).replace("\u2014", "-").replace("\u2013", "-")).encode("ascii", "ignore").decode("ascii")
-    if _SUMMARY_PROSE_RE.search(text): return None  # noqa: E701
-    for pat, repl in ((re.compile(r"```[\s\S]*?```"), publication.REDACTED_VALUE), (publication.MARKDOWN_IMAGE_RE, publication.REDACTED_VALUE), (publication.MARKDOWN_LINK_RE, r"\1"), (publication.ANGLE_AUTOLINK_RE, publication.REDACTED_VALUE), (publication.HTML_TAG_RE, " "), (publication.GITHUB_MENTION_RE, r"\1"), (publication.LOCAL_PATH_RE, publication.REDACTED_PATH), *((p, publication.REDACTED_VALUE) for p in publication.SECRET_OR_DENYLIST_PATTERNS), (publication.BACKTICK_SNIPPET_RE, publication.REDACTED_VALUE), (publication.QUOTED_LITERAL_RE, publication.REDACTED_VALUE), *((p, publication.REDACTED_VALUE) for p in publication.UNSAFE_EXCERPT_PATTERNS)):
-        text = pat.sub(repl, text)
-    text = re.sub(r"\s+", " ", " ".join(publication.REDACTED_VALUE if publication._is_high_entropy_token(part) else part for part in text.replace("```", publication.REDACTED_VALUE).split())).strip()
-    if not text or text == publication.REDACTED_TITLE or publication.REDACTED_VALUE in text or publication.REDACTED_PATH in text: return None  # noqa: E701
-    if len(text) > MAX_FIX_HINT_CHARS:
-        cut = text[: MAX_FIX_HINT_CHARS - 3].rstrip()
-        text = (cut.rsplit(" ", 1)[0].rstrip(".,;:") if (" " in cut and len(cut.rsplit(" ", 1)[0]) >= MAX_FIX_HINT_CHARS // 2) else cut) + "..."
-    return None if (not text or len(text) > MAX_FIX_HINT_CHARS or not all(32 <= ord(ch) <= 126 for ch in text) or _SUMMARY_PROSE_RE.search(text) or publication.contains_unsafe_finding_text(text)) else text
+    if not isinstance(raw, str) or not raw.strip() or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS):
+        return None
+    translated = raw.translate(_UNICODE_HINT_TRANS)
+    if '"' in translated or "`" in translated or re.search(r"(?<![A-Za-z])'|'(?![A-Za-z])", translated):
+        return None
+    cleaned = publication.sanitize_finding_title(translated)
+    if cleaned == publication.REDACTED_TITLE or publication.REDACTED_VALUE in cleaned or publication.REDACTED_PATH in cleaned or _SUMMARY_PROSE_RE.search(cleaned):
+        return None
+    return cleaned
 _FINDING_ID_LANES: Mapping[str, str] = {"antigravity": "antigravity-cli"}
 def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any], *, raw_verdict: str, lane: str) -> tuple[list[dict[str, Any]], int, bool]:
     raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else None)
@@ -269,8 +268,8 @@ def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any]
         valid_raw.sort(key=lambda it: publication.FINDING_SEVERITY_RANK.get(str(it.get("severity") or "").strip().upper(), 4))
         if len(valid_raw[: publication.MAX_FINDINGS]) == len(sanitized):
             for entry, raw_item in zip(sanitized, valid_raw[: publication.MAX_FINDINGS], strict=True):
-                hint_src, raw_hint = next(((k, v) for k in ("fix_hint", "recommendation", "detail") if isinstance((v := raw_item.get(k)), str) and v.strip()), ("", None))
-                if (hint := _sanitize_fix_hint(raw_hint)) is not None and not (hint_src == "detail" and hint.casefold() == str(entry["title"]).casefold()):
+                raw_hint = raw_item.get("fix_hint") if isinstance(raw_item.get("fix_hint"), str) and raw_item["fix_hint"].strip() else raw_item.get("recommendation")
+                if (hint := _sanitize_fix_hint(raw_hint)) is not None:
                     entry["fix_hint"] = hint
     return sanitized, total_count, truncated
 def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, head_sha: str, lane: str) -> AuditVerdictPayload:

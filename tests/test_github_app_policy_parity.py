@@ -537,7 +537,7 @@ class PolicyParityTests(unittest.TestCase):
         solo_pol = policy_parity.parse_repo_policy_text("version: 1\naudit:\n  policy_profile: solo\n  path_profile_rules:\n    billing/: team\n")
         no_prof_pol = policy_parity.parse_repo_policy_text("version: 1\naudit:\n  blocker_severities: [P0, P1]\n  path_profile_rules:\n    billing/: team\n")
         solo_cr = _mk_cr(findings=[{"finding_id": FID_A, "severity": "P1", "file": "src/a.py", "line": 4, "title": "Real P1 blocker"}, {"finding_id": "F2", "severity": "P2", "file": "src/a.py", "line": 9, "title": "Advisory P2 on solo"}])
-        solo_pub_c, solo_pub_r, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=head, lane="codex", verdict="BLOCKED", run_id=509, comment_id=959, created_at=1_797_206_640, findings=[{"finding_id": FID_A, "severity": "P1", "file": "src/a.py", "line": 4, "title": "Real P1 blocker"}, {"finding_id": FID_B, "severity": "P2", "file": "src/a.py", "line": 9, "title": "Advisory P2 on solo"}])
+        solo_pub_c, solo_pub_r, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=head, lane="codex", verdict="BLOCKED", run_id=509, comment_id=959, created_at=1_797_206_640, findings=[{"finding_id": FID_A, "severity": "P1", "file": "src/a.py", "line": 4, "title": "Real P1 blocker"}, {"finding_id": "F2", "severity": "P2", "file": "src/a.py", "line": 9, "title": "Advisory P2 on solo"}])
         _mk_solo = lambda files=("src/a.py",), bref="main", runs=(solo_cr,), comms=(js_ok,), pruns=None, pol=solo_pol: PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author="builder-bot", labels=("builder:antigravity", "codex-audit-blocked"), head_ref="antigravity/fix", base_ref=bref, updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=files, check_runs=(CI_OK, *runs), comments=comms, publication_runs=pruns or {}, actions_read_enabled=bool(pruns), decision_authorities=("triage-bot",), owner_logins=("repo-owner",), repo_policy=pol)  # noqa: E731
         self.assertEqual((
             ev(_snap((cr5,), (kv_ok,))).state, ev(_snap((cr6,), (js_ok,))).state, ev(_snap((cr6_hint,), (kv_ok,))).state,
@@ -550,7 +550,8 @@ class PolicyParityTests(unittest.TestCase):
             ev(_snap(({**cr6, "conclusion": "timed_out"},), (js_ok,))).reasons,
             ev(_snap((two_blk,), (js_ok,))).reasons,
             ev(_snap((cr6,), (kv_ok,), bc="2026-12-14T00:06:00Z")).reasons,
-        ), ("success", "success", "success", "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",)))
+            ev(_snap(({**cr6, "started_at": "", "completed_at": ""},), (js_ok,))).reasons,
+        ), ("success", "success", "success", "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",)))
 
     def test_check_run_p2_round_limit_auto_graduation_without_legacy_comments(self) -> None:
         from code_mower.github_app import audit_dispatch
@@ -618,8 +619,12 @@ class PolicyParityTests(unittest.TestCase):
         server.prs[("acme/widget", 77)]["labels"] = [{"name": lbl} for lbl in ("builder:antigravity", "needs-codex-audit", "codex-audit-blocked")]
         server.comments[("acme/widget", 77)] = [*mixed_comments, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}]
         v_mixed = rec_act.reconcile_pr("acme/widget", 77).verdict
-        # Truncated historical Check Run on round 3 fails closed even with mixed history.
+        # Truncated historical Check Run on round 3 fails closed; independent pass from another PR cannot satisfy P2 graduation.
+        other_pr_cl = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=99, head_sha=head, lane="claude", verdict="pass", digest="f" * 64, summary="Other PR pass", findings_count=0).to_check_run_payload()
+        server.check_runs[("acme/widget", head)] = [orig_head_runs[0], orig_head_runs[1], {**other_pr_cl, "id": 398, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:11:00Z", "completed_at": "2026-12-14T00:11:00Z"}]
+        v_other_pr = rec_act.reconcile_pr("acme/widget", 77).verdict
+        server.check_runs[("acme/widget", head)] = orig_head_runs
         trunc_r3 = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=77, head_sha=SHAS[3], lane="codex", verdict="blocked", digest="e" * 64, summary="Truncated", findings_count=1, findings=({"finding_id": f"codex:{4:020x}", "severity": "P2", "file": "src/mod_3.py", "line": 13, "title": titles[3]},), findings_truncated=True).to_check_run_payload()
         server.check_runs[("acme/widget", SHAS[3])] = [ci_pr, {**trunc_r3, "id": 399, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:07:00Z", "completed_at": "2026-12-14T00:07:00Z"}, server.check_runs[("acme/widget", SHAS[3])][2]]
         v_hist_trunc = rec_act.reconcile_pr("acme/widget", 77).verdict
-        self.assertEqual((v_need_log.reasons, v_grad.state, v_grad.reasons, v_prot.state, v_prot.reasons, v_status_blk.reasons, v_opaque.reasons, v_waived_peer.state, v_waived_peer.reasons, v_p1_masked.reasons, v_mixed.state, v_mixed.reasons, v_hist_trunc.reasons), (("p2_cap_followup_logging_required",), "success", ("p2_round_limit_graduated",), "pending", ("p2_round_limit_protected_path_owner_checkin",), ("audit_blocked",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), ("audit_blocked",)))
+        self.assertEqual((v_need_log.reasons, v_grad.state, v_grad.reasons, v_prot.state, v_prot.reasons, v_status_blk.reasons, v_opaque.reasons, v_waived_peer.state, v_waived_peer.reasons, v_p1_masked.reasons, v_mixed.state, v_mixed.reasons, v_other_pr.reasons, v_hist_trunc.reasons), (("p2_cap_followup_logging_required",), "success", ("p2_round_limit_graduated",), "pending", ("p2_round_limit_protected_path_owner_checkin",), ("audit_blocked",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), ("audit_blocked",), ("audit_blocked",)))

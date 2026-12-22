@@ -245,20 +245,17 @@ class WorkerDaemonTests(unittest.TestCase):
             self.assertRegex(parsed.findings[1]["finding_id"], r"^codex:[0-9a-f]{12,24}$")
             self.assertEqual({k: v for k, v in parsed.findings[1].items() if k != "finding_id"}, {"severity": "P2", "file": "[redacted-path]", "line": 5, "title": "Low priority issue"})
             (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "antigravity", "include_structured_findings": True, "diff_truncated": True, "verdict": "BLOCKED", "findings": [
-                {"severity": "P1", "title": "Missing check", "file": "src/a.py", "line": 3, "detail": "Verify head_sha in src/a.py matches the current PR head before waiving so stale check runs from earlier revisions cannot bypass the merge bar and keep the explanation cleanly bounded within two hundred ASCII characters."},
-                {"severity": "P2", "title": "Duplicate title", "file": "src/b.py", "line": 4, "detail": "Duplicate title"},
-                {"severity": "P2", "title": "Secret detail dropped", "file": "src/c.py", "line": 5, "detail": "Safe prefix " * 18 + "a1b2c3d4e5f6a7b8c9d0e1f2"},
-                {"severity": "P2", "title": "Backtick literal dropped", "file": "src/d.py", "line": 6, "detail": "Remove hardcoded credential `short-secret` before merge"},
+                {"severity": "P1", "title": "Missing check", "file": "src/a.py", "line": 3, "fix_hint": "Verify head_sha matches current PR head before waiving", "detail": "Do not leak free-form detail prose"},
+                {"severity": "P2", "title": "Detail not published", "file": "src/b.py", "line": 4, "detail": "Free-form detail prose must stay local"},
+                {"severity": "P2", "title": "Backtick hint dropped", "file": "src/d.py", "line": 6, "fix_hint": "Remove hardcoded credential `short-secret` before merge"},
+                {"severity": "P2", "title": "Curly quote hint dropped", "file": "src/e.py", "line": 7, "fix_hint": "Remove \u201csecret-val\u201d from handler"},
             ]}), encoding="utf-8")
             agy_parsed = worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=9, head_sha=sha, lane="antigravity")
             assert agy_parsed.findings is not None
             self.assertTrue(agy_parsed.findings_truncated)
             self.assertRegex(agy_parsed.findings[0]["finding_id"], r"^antigravity-cli:[0-9a-f]{12,24}$")
-            self.assertIn("Verify head_sha in src/a.py matches the current PR head", str(agy_parsed.findings[0].get("fix_hint") or ""))
-            self.assertTrue(120 < len(str(agy_parsed.findings[0]["fix_hint"])) <= 200 and str(agy_parsed.findings[0]["fix_hint"]).endswith("..."))
-            self.assertNotIn("fix_hint", agy_parsed.findings[1])
-            self.assertNotIn("fix_hint", agy_parsed.findings[2])
-            self.assertNotIn("fix_hint", agy_parsed.findings[3])
+            self.assertEqual(agy_parsed.findings[0].get("fix_hint"), "Verify head_sha matches current PR head before waiving")
+            self.assertTrue(all("fix_hint" not in agy_parsed.findings[i] for i in (1, 2, 3)))
             remote, real_sha = _create_remote_bare_repo(root, pr_number=45)
             job = {"lease_token": "lease-blocked-1", "repo": "acme/demo", "pr_number": 45, "head_sha": real_sha, "lane": "claude"}
             script = f"import json, os, pathlib; pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'claude', 'repo': 'acme/demo', 'pr_number': 45, 'head_sha_start': {real_sha!r}, 'head_sha_end': {real_sha!r}, 'verdict': 'BLOCKED', 'summary': 'One blocking defect', 'include_structured_findings': True, 'findings': [{{'severity': 'P1', 'title': 'Unhandled error', 'file': 'hello.txt', 'line': 1, 'fix_hint': 'Handle empty input cleanly'}}], 'findings_total': 1}}))"

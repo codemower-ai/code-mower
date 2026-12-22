@@ -1703,7 +1703,7 @@ def _evaluate_metadata_gate_core(
         lane for lane, state in exact_head_verdicts.items() if state == "blocked"
     )
     if blocked_labels or blocked_head_lanes:
-        structured_cr_lanes = policy_parity.structured_blocked_check_run_lanes(snapshot, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane) if is_trusted_cr is not None else frozenset()
+        structured_cr_lanes = policy_parity.structured_blocked_check_run_lanes(snapshot, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, blocker_severities=blk_sevs) if is_trusted_cr is not None else frozenset()
         non_pub_runs = tuple(r for r in snapshot.check_runs if not (structured_cr_lanes and str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX) and (not (rsha := str(r.get("head_sha") or "").strip().lower()) or rsha == target_sha) and _normalize_audit_product_lane(str(r.get("name") or "").strip()[len(AUDIT_STATUS_PREFIX):]) in structured_cr_lanes))
         non_pub_states = extract_exact_head_audit_verdicts(replace(snapshot, comments=(), check_runs=non_pub_runs), trusted_audit_authors=trusted_audit_authors, trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators)
         if p2_enabled and snapshot.repo_policy is not None and passing_checks and not any(st in {"blocked", "pending"} for st in non_pub_states.values()) and set(blocked_head_lanes).issubset(pub_blocked_lanes) and (p2_v := _evaluate_p2_cap_override(snapshot, label_set=label_set, blocked_head_lanes=blocked_head_lanes, pub_blocked_lanes=pub_blocked_lanes, exact_head_verdicts=exact_head_verdicts, p2_entries=p2_entries, require_changed_files=require_changed_files, protected_paths=effective_protected_paths, has_test_integrity_approval=snapshot.owner_approved or bool(owner_approval_labels and (label_set & owner_approval_labels)), trusted_audit_creators=trusted_audit_creators)) is not None:
@@ -1967,7 +1967,9 @@ def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[s
     test_hits = sorted({(e.previous_filename if e.previous_filename and _is_test_file_path(e.previous_filename) and not _is_test_file_path(e.filename) else e.filename) for e in nfiles if _triggers_test_integrity_guard(e)})
     if test_hits and not has_test_integrity_approval:
         return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "failure", f"Owner action required: test integrity guard triggered ({', '.join(test_hits[:2])})."[:140], reasons=("test_integrity_guard_triggered",))
-    out = policy_parity.resolve_p2_cap_verdict(p2_eval, comments=snapshot.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=prot_hits, independent_passed=sorted(ln for ln, st in exact_head_verdicts.items() if st == "pass" and not excl(ln)), trusted_authors=(*trusted_audit_creators, snapshot.app_bot_login, *snapshot.owner_logins, *(snapshot.repo_policy.owner_logins if snapshot.repo_policy else ())), base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
+    head_p2 = [e for e in p2_entries if e.head_sha == snapshot.head_sha.lower()]
+    pr_bound_passes = {e.lane for e in head_p2 if e.verdict == "pass"} - {e.lane for e in head_p2 if e.verdict != "pass"}
+    out = policy_parity.resolve_p2_cap_verdict(p2_eval, comments=snapshot.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=prot_hits, independent_passed=sorted(ln for ln, st in exact_head_verdicts.items() if st == "pass" and ln in pr_bound_passes and not excl(ln)), trusted_authors=(*trusted_audit_creators, snapshot.app_bot_login, *snapshot.owner_logins, *(snapshot.repo_policy.owner_logins if snapshot.repo_policy else ())), base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
     return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, out[0], out[1], reasons=out[2]) if out else None
 
 
@@ -3317,7 +3319,7 @@ class Reconciler:
         is_trusted_cr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pr_author.strip().lower(), trusted_creators_lower=trusted_creators_l, trusted_app_slugs_lower=trusted_app_slugs_l)) if trusted_app_slugs_l else None
         has_blocked_cr = bool(
             is_trusted_cr is not None and repo_policy is not None and repo_policy.p2_round_limit is not None
-            and any(policy_parity.parse_check_run_findings(r, expected_lane=ln, expected_pr_number=pr_number, norm_lane=_normalize_audit_product_lane) is not None for (_s, ln), (_k, r) in policy_parity._latest_trusted_check_runs(check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane).items())
+            and any(policy_parity.parse_check_run_findings(r, expected_lane=ln, expected_pr_number=pr_number, norm_lane=_normalize_audit_product_lane) is not None for (_s, ln), (_k, r) in policy_parity._latest_trusted_check_runs(check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, expected_pr_number=pr_number).items())
         )
         has_blocked_pub_c = bool(repo_policy is not None and repo_policy.p2_round_limit is not None and any(str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and "CODE_MOWER_AUDIT_PUBLICATION:" in str(c.get("body") or "") and '"verdict":"BLOCKED"' in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)))
         timeline: Sequence[Mapping[str, Any]] = ()
