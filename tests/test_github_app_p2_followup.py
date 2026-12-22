@@ -48,11 +48,9 @@ def _setup_p2_eligible_server(*, profile_name: str = "active_pr_ops", policy_tex
     server = _P2FollowupFakeServer(profile_name=profile_name, allow_actions_read=False)
     server.config_by_ref[(REPO, "main")], ci_pr, timeline = (200, policy_text), {**CI_OK, "pull_requests": [{"number": PR_NUM, "base": {"ref": "main"}}]}, []
     for idx in range(6):
-        sha, ts = SHAS[idx], f"2026-12-14T00:{idx * 2 + 1:02d}:00Z"
-        timeline.append({"event": "committed", "sha": sha})
+        sha, ts = SHAS[idx], f"2026-12-14T00:{idx * 2 + 1:02d}:00Z"; timeline.append({"event": "committed", "sha": sha})  # noqa: E702
         fnds = [{"finding_id": f"codex:{(idx + 1):020x}", "severity": "P2", "file": f"src/mod_{idx}.py", "line": 10 + idx, "title": TITLES[idx]}] + ([{"finding_id": FID_B, "severity": "P2", "file": "src/init.py", "line": 3, "title": "Init check"}] if idx == 0 else [])
-        codex_pl = audit_dispatch.AuditVerdictPayload(repo=REPO, pr_number=PR_NUM, head_sha=sha, lane="codex", verdict="blocked", digest="a" * 64, summary="P2 findings", findings_count=len(fnds), findings=tuple(fnds)).to_check_run_payload()
-        claude_pl = audit_dispatch.AuditVerdictPayload(repo=REPO, pr_number=PR_NUM, head_sha=sha, lane="claude", verdict="pass", digest="b" * 64, summary="Clean", findings_count=0).to_check_run_payload()
+        codex_pl, claude_pl = audit_dispatch.AuditVerdictPayload(repo=REPO, pr_number=PR_NUM, head_sha=sha, lane="codex", verdict="blocked", digest="a" * 64, summary="P2 findings", findings_count=len(fnds), findings=tuple(fnds)).to_check_run_payload(), audit_dispatch.AuditVerdictPayload(repo=REPO, pr_number=PR_NUM, head_sha=sha, lane="claude", verdict="pass", digest="b" * 64, summary="Clean", findings_count=0).to_check_run_payload()
         server.set_checks(REPO, sha, [ci_pr, {**codex_pl, "id": 200 + idx * 2, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}, {**claude_pl, "id": 201 + idx * 2, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}])
         if idx > 0: server.compares[(REPO, SHAS[idx - 1], sha)] = {"status": "ahead", "files": [{"filename": "src/init.py" if idx == 1 else f"src/mod_{idx - 1}.py", "status": "modified"}]}  # noqa: E701
     server.set_pr(REPO, PR_NUM, head_sha=HEAD, labels=("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), repo_private=False)
@@ -75,14 +73,14 @@ class CloudGateAutoP2FollowupTests(unittest.TestCase):
         threads = [threading.Thread(target=lambda r=r, p=p, s=s, v=v: (bar.wait(), out_c.append(r._maybe_log_p2_cap_followup(s, p, verdict=v, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)[1].reasons))) for r in recs for p in (r._client.get_pull_request(REPO, PR_NUM),) for s in (r._build_snapshot(REPO, p),) for v in (r._evaluator(s),)]
         [t.start() for t in threads]; [t.join() for t in threads]  # noqa: E702
         with tempfile.TemporaryDirectory() as td, GateStateStore(Path(td) / "gate.db", clock=srv_c.clock) as st1, GateStateStore(Path(td) / "gate.db", clock=srv_c.clock) as st2:
-            srv_db, f_dig, busy_skip = _setup_p2_eligible_server(), hashlib.sha256(f"codex:{6:020x}".encode()).hexdigest(), []
+            srv_db, f_dig, busy_skip = _setup_p2_eligible_server(), hashlib.sha256("\0".join((f"codex:{6:020x}", "main", BASE_SHA, "")).encode()).hexdigest(), []
             tok1, iss1 = st1.claim_p2_followup(REPO, PR_NUM, HEAD, f_dig, now=srv_db.clock())
             rec_b = _make_reconciler(srv_db, state_store=st2)[1]; orig_b = rec_b._reconcile_active_pr_ops; rec_b._reconcile_active_pr_ops = lambda *a, **k: (busy_skip.append(k.get("skip_fix_round_dispatch")), orig_b(*a, **k))[1]  # noqa: E702
             v_ok, r_busy = st1.verify_p2_followup_claim(REPO, PR_NUM, HEAD, f_dig, tok1 or "", now=srv_db.clock()), rec_b.reconcile_pr(REPO, PR_NUM)
             st1.complete_p2_followup(REPO, PR_NUM, HEAD, f_dig, tok1 or "", 500); st1.release_p2_followup(REPO, PR_NUM, HEAD, f_dig, tok1 or "", clear_issue_number=999); v_still = st1.verify_p2_followup_claim(REPO, PR_NUM, HEAD, f_dig, tok1 or "", now=srv_db.clock())  # noqa: E702
             st1.release_p2_followup(REPO, PR_NUM, HEAD, f_dig, tok1 or "", clear_issue_number=500); v_rel, r_done = st1.verify_p2_followup_claim(REPO, PR_NUM, HEAD, f_dig, tok1 or "", now=srv_db.clock()), _make_reconciler(srv_db, state_store=st2)[1].reconcile_pr(REPO, PR_NUM)  # noqa: E702
-            tok_lag, iss_lag = st1.claim_p2_followup(REPO, PR_NUM, HEAD, f_dig, now=srv_db.clock() + 9999.0)
-            self.assertEqual((out_c, len(srv_c.created_issues), bool(tok1), iss1, v_ok, v_still, v_rel, busy_skip, r_busy.verdict.reasons, r_done.verdict.reasons, len(srv_db.created_issues), tok_lag, iss_lag), ([("p2_round_limit_graduated",)] * 2, 1, True, None, True, True, False, [True], ("p2_cap_followup_logging_required",), ("p2_round_limit_graduated",), 1, None, None))
+            tok_lag, iss_lag = st1.claim_p2_followup(REPO, PR_NUM, HEAD, f_dig, now=srv_db.clock() + 9999.0); srv_db.prs[(REPO, PR_NUM)]["base"]["sha"] = "d" * 40; r_rebase = _make_reconciler(srv_db, state_store=st2)[1].reconcile_pr(REPO, PR_NUM)  # noqa: E702
+            self.assertEqual((out_c, len(srv_c.created_issues), bool(tok1), iss1, v_ok, v_still, v_rel, busy_skip, r_busy.verdict.reasons, r_done.verdict.reasons, len(srv_db.created_issues), tok_lag, iss_lag, r_rebase.verdict.reasons, len(srv_db.posted_comments)), ([("p2_round_limit_graduated",)] * 2, 1, True, None, True, True, False, [True], ("p2_cap_followup_logging_required",), ("p2_round_limit_graduated",), 1, None, None, ("p2_round_limit_graduated",), 2))
     def test_idempotency_existing_live_graduation_comment_skips_issue_creation(self) -> None:
         server, calls, grad_body = _setup_p2_eligible_server(), {"count": 0}, p2_cap.format_p2_cap_graduation_marker(head_sha=HEAD, followup_issue="#777", counted_rounds=6, limit=6, remaining_finding_ids=(f"codex:{6:020x}",), pr_number=PR_NUM, base_ref="main")
         server.on_comments_get_hook = lambda sl, pr: (calls.__setitem__("count", calls["count"] + 1), server.comments.setdefault((sl, pr), []).append({"id": 8888, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:24:00Z", "body": grad_body}) if calls["count"] == 2 else None)
@@ -110,17 +108,14 @@ class CloudGateAutoP2FollowupTests(unittest.TestCase):
         self.assertRaises(PermissionProfileError, cli_sh.create_issue, REPO, title="Code Mower P2 follow-up: PR #77", body=f'### PR #77\n\n<!-- CODE_MOWER_P2_FOLLOWUP: {{"head_sha":"{HEAD}","pr_number":77,"remaining_finding_ids":["codex:{6:020x}"]}} -->\n')
     def test_api_errors_reuse_existing_issue_and_live_evidence_recheck_blocks_stale_success(self) -> None:
         for err_kind, status in (("create_issue", 403), ("create_issue", 422), ("post_comment", 403), ("post_comment", 422)):
-            server, seen_skip = _setup_p2_eligible_server(), []
-            setattr(server, "create_issue_status" if err_kind == "create_issue" else "post_comment_status", status)
-            cli, rec = _make_reconciler(server); orig_ops = rec._reconcile_active_pr_ops  # noqa: E702
-            rec._reconcile_active_pr_ops = lambda *a, _s=seen_skip, _o=orig_ops, **k: (_s.append(k.get("skip_fix_round_dispatch")), _o(*a, **k))[1]
+            server, seen_skip = _setup_p2_eligible_server(), []; setattr(server, "create_issue_status" if err_kind == "create_issue" else "post_comment_status", status)  # noqa: E702
+            cli, rec = _make_reconciler(server); orig_ops = rec._reconcile_active_pr_ops; rec._reconcile_active_pr_ops = lambda *a, _s=seen_skip, _o=orig_ops, **k: (_s.append(k.get("skip_fix_round_dispatch")), _o(*a, **k))[1]  # noqa: E702
             with self.assertLogs("code_mower.github_app.reconciler", level="WARNING"): res = rec.reconcile_pr(REPO, PR_NUM)  # noqa: E701
             self.assertEqual((err_kind, status, res.status, res.verdict.state, res.verdict.reasons, cli.token_provider.is_halted, len(server.posted_comments), len(server.created_issues), seen_skip), (err_kind, status, "published", "pending", ("p2_cap_followup_logging_required",), False, 0, 0 if err_kind == "create_issue" else 1, [False]))
             if err_kind == "post_comment" and status == 422:
                 server.post_comment_status, server.created_issues[0]["labels"] = None, []
                 self.assertEqual(((rr := rec.reconcile_pr(REPO, PR_NUM)).verdict.state, rr.verdict.reasons, len(server.created_issues), len(server.posted_comments)), ("success", ("p2_round_limit_graduated",), 1, 1))
-        srv_nb, srv_mm = _setup_p2_eligible_server(), _setup_p2_eligible_server()
-        srv_mm.issue_author_login, rec_mm = "actual-other-app[bot]", _make_reconciler(srv_mm)[1]
+        srv_nb, srv_mm = _setup_p2_eligible_server(), _setup_p2_eligible_server(); srv_mm.issue_author_login, rec_mm = "actual-other-app[bot]", _make_reconciler(srv_mm)[1]  # noqa: E702
         with self.assertLogs("code_mower.github_app.reconciler", level="WARNING"): res_nb, res_mm1 = _make_reconciler(srv_nb, app_slug=None)[1].reconcile_pr(REPO, PR_NUM), rec_mm.reconcile_pr(REPO, PR_NUM)  # noqa: E701
         self.assertEqual((res_nb.verdict.reasons, len(srv_nb.created_issues), res_mm1.verdict.reasons, rec_mm.reconcile_pr(REPO, PR_NUM).verdict.reasons, len(srv_mm.created_issues), len(srv_mm.posted_comments)), (("p2_cap_followup_logging_required",), 0, ("p2_cap_followup_logging_required",), ("p2_cap_followup_logging_required",), 1, 0))
         proj = policy_parity.export_repo_policy_projection("version: 1\naudit:\n  p2_round_limit: 6\n  p2_followup_issue: 42\ngate:\n  publisher: cloud_app\n")
@@ -149,4 +144,4 @@ class CloudGateAutoP2FollowupTests(unittest.TestCase):
             self.assertEqual((fail_at, (r := _make_reconciler(srv_ev)[1].reconcile_pr(REPO, PR_NUM)).verdict.state, r.verdict.reasons, len(srv_ev.created_issues), len(srv_ev.posted_comments)), (fail_at, "failure", ("ci_failed",), want_issues, 0))
         srv_lag, lag_skip = _setup_p2_eligible_server(), []; srv_lag.on_comments_get_hook = lambda sl, pr, s=srv_lag: s.comments[(sl, pr)].clear() if s.posted_comments else None  # noqa: E702
         rec_lag = _make_reconciler(srv_lag)[1]; orig_lag = rec_lag._reconcile_active_pr_ops; rec_lag._reconcile_active_pr_ops = lambda *a, **k: (lag_skip.append(k.get("skip_fix_round_dispatch")), orig_lag(*a, **k))[1]  # noqa: E702
-        self.assertEqual((rec_lag.reconcile_pr(REPO, PR_NUM).verdict.reasons, len(srv_lag.posted_comments), lag_skip), (("p2_cap_followup_logging_required",), 1, [True]))
+        self.assertEqual((rec_lag.reconcile_pr(REPO, PR_NUM).verdict.reasons, rec_lag.reconcile_pr(REPO, PR_NUM).verdict.reasons, len(srv_lag.posted_comments), lag_skip), (("p2_cap_followup_logging_required",), ("p2_cap_followup_logging_required",), 1, [True, True]))

@@ -2284,7 +2284,7 @@ class Reconciler:
         if repo_policies is None:
             policy_parity.assert_no_removed_repo_policy_env()
         self._repo_policies, self._p2_diff_provider = {normalize_repo_slug(k): v for k, v in ({} if repo_policies is None else repo_policies).items()}, (policy_parity.load_p2_diff_provider_from_env() if p2_diff_provider is None else p2_diff_provider)
-        self._pinned_policy_repos, self._p2_followup_identity_mismatch_repos = set(self._repo_policies), set()
+        self._pinned_policy_repos, self._p2_followup_identity_mismatch_repos, self._p2_graduated_claims = set(self._repo_policies), set(), OrderedDict()
         self._gate_override_label = (
             DEFAULT_GATE_OVERRIDE_LABEL if gate_override_label is None else str(gate_override_label).strip().lower()
         )
@@ -3837,13 +3837,18 @@ class Reconciler:
                 if live_verdict.state != "pending" or live_verdict.reasons != ("p2_cap_followup_logging_required",): return _guard_graduated(live_snap, live_pr, live_verdict)  # noqa: E701
                 if (live_ctx := _resolve_p2_ctx(live_snap, live_pr, require_config_bi=True)) is None: return live_snap, live_verdict  # noqa: E701
                 p2_eval, trusted_live = live_ctx[0], tuple(dict.fromkeys((*live_ctx[3], bot_login)))
-                store, f_dig, claim_tok, issue_number = self._state_store, hashlib.sha256("\0".join(p2_cap._normalize_finding_ids(p2_eval.remaining_finding_ids)).encode()).hexdigest(), None, None
+                if not live_snap.base_ref.strip() or not live_snap.base_sha.strip(): return live_snap, live_verdict  # noqa: E701
+                store, f_dig, claim_tok, issue_number = self._state_store, hashlib.sha256("\0".join((*p2_cap._normalize_finding_ids(p2_eval.remaining_finding_ids), live_snap.base_ref.strip(), live_snap.base_sha.strip().lower(), str(live_snap.latest_base_change_at or "").strip())).encode()).hexdigest(), None, None
+                grad_key = (slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig)
+                with self._policy_lock:
+                    if store is None and grad_key in self._p2_graduated_claims: (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
                 _rel = lambda clear_num=None: store.release_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, clear_issue_number=clear_num) if (store is not None and claim_tok is not None) else None  # noqa: E731
                 _claim_ok = lambda: store is None or (claim_tok is not None and store.verify_p2_followup_claim(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, now=self._clock()))  # noqa: E731
+                def _policy_ok() -> bool:
+                    with self._policy_lock: return self._policy_generations.get(slug, 0) == snapshot_policy_gen and slug not in self._p2_followup_identity_mismatch_repos and self._effective_publish_context(slug, self.publish_context_for_repo(slug), policy) == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted_for(repo=slug)  # noqa: E701
                 if store is not None:
                     claim_tok, claimed_issue = store.claim_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, now=self._clock())
-                    if claim_tok is None:
-                        (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E702
+                    if claim_tok is None: (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
                     if claimed_issue is not None:
                         if self._client.verify_p2_followup_issue(slug, claimed_issue, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live): issue_number = claimed_issue  # noqa: E701
                         else: _rel(claimed_issue); return _drift_event(live_pr)  # noqa: E701,E702
@@ -3855,7 +3860,7 @@ class Reconciler:
                 if issue_number is None:
                     if isinstance(pre_cr := _refresh_confirmed(), _HeadMoved): _rel(); return pre_cr  # noqa: E701,E702
                     if pre_cr[1].state != "pending" or pre_cr[1].reasons != ("p2_cap_followup_logging_required",): _rel(); return _guard_graduated(pre_cr[0], pre_cr[2], pre_cr[1])  # noqa: E701,E702
-                    if (cr_ctx := _resolve_p2_ctx(pre_cr[0], pre_cr[2], require_config_bi=True)) is None or cr_ctx[0] != p2_eval: _rel(); return _drift_event(pre_cr[2])  # noqa: E701,E702
+                    if (cr_ctx := _resolve_p2_ctx(pre_cr[0], pre_cr[2], require_config_bi=True)) is None or cr_ctx[0] != p2_eval or not _policy_ok(): _rel(); return _drift_event(pre_cr[2])  # noqa: E701,E702
                     if not _claim_ok(): return live_snap, live_verdict  # noqa: E701
                     findings = _extract_p2_followup_findings(pre_cr[0], remaining_ids=cr_ctx[0].remaining_finding_ids, blocked_lanes=cr_ctx[1], is_trusted_check_run=cr_ctx[4], blocker_severities=cr_ctx[5])
                     try: created = self._client.create_issue(slug, title=f"Code Mower P2 follow-up: PR #{snapshot.pr_number} ({snapshot.head_sha[:12]})", body=_format_p2_followup_issue_body(repo_slug=slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=cr_ctx[0], findings=findings), labels=(p2_cap.P2_FOLLOWUP_LABEL,), halt_on_forbidden=False)  # noqa: E701
@@ -3871,7 +3876,7 @@ class Reconciler:
                 if isinstance(pre_post := _refresh_confirmed(), _HeadMoved): _rel(); return pre_post  # noqa: E701,E702
                 if pre_post[1].state != "pending" or pre_post[1].reasons != ("p2_cap_followup_logging_required",): _rel(); return _guard_graduated(pre_post[0], pre_post[2], pre_post[1])  # noqa: E701,E702
                 pre_ctx = _resolve_p2_ctx(pre_post[0], pre_post[2], require_config_bi=True)
-                if pre_ctx is None or pre_ctx[0] != p2_eval or not self._client.verify_p2_followup_issue(slug, issue_number, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=pre_ctx[0].remaining_finding_ids, trusted_authors=trusted_live):
+                if pre_ctx is None or pre_ctx[0] != p2_eval or not self._client.verify_p2_followup_issue(slug, issue_number, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=pre_ctx[0].remaining_finding_ids, trusted_authors=trusted_live) or not _policy_ok():
                     _rel(); return _drift_event(pre_post[2])  # noqa: E702
                 if not pre_post[0].base_ref.strip() or not pre_post[0].base_sha.strip() or not _claim_ok(): _rel(); return pre_post[0], pre_post[1]  # noqa: E701,E702
                 grad_comment_body = p2_graduation.format_p2_graduation_comment(pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=pre_ctx[0], followup_issue_ref=f"#{issue_number}", base_ref=pre_post[0].base_ref.strip(), base_sha=pre_post[0].base_sha.strip())
@@ -3883,6 +3888,8 @@ class Reconciler:
                     with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
                     _rel(); LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: comment author %r != expected bot login %r", slug, snapshot.pr_number, posted_login, bot_login); return pre_post[0], pre_post[1]  # noqa: E702
                 if store is not None and claim_tok is not None: store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, issue_number, comment_id=cid if type(cid := posted.get("id")) is int and cid >= 1 else 1)  # noqa: E701
+                elif store is None:
+                    with self._policy_lock: self._p2_graduated_claims[grad_key] = None; (self._p2_graduated_claims.popitem(last=False) if len(self._p2_graduated_claims) > 1024 else None)  # noqa: E701,E702
                 if posted_graduation is not None: posted_graduation.append(True)  # noqa: E701
                 post = _refresh_confirmed()
                 return post if isinstance(post, _HeadMoved) else _guard_graduated(post[0], post[2], post[1])
