@@ -85,7 +85,7 @@ def _validate_stdlib_v2(cfg: dict[str, Any], target: Path) -> None:
         if "severities" in blk:
             sevs, req = blk["severities"], ({"P0", "P1"} if preset == "solo" else {"P0", "P1", "P2"})
             norm_sevs = [s.strip().upper() for s in sevs] if isinstance(sevs, list) and all(isinstance(s, str) for s in sevs) else []
-            if not norm_sevs or any(s not in {"P0", "P1", "P2", "P3"} for s in norm_sevs) or not req.issubset(norm_sevs):
+            if not norm_sevs or any(s not in {"P0", "P1", "P2"} for s in norm_sevs) or not req.issubset(norm_sevs):
                 raise yaml_subset.ConfigError(f"invalid blocking.severities: {target}")
         if "p2_round_limit" in blk and blk["p2_round_limit"] is not None and not _is_pos_int(blk["p2_round_limit"]):
             raise yaml_subset.ConfigError(f"invalid blocking.p2_round_limit: {target}")
@@ -177,13 +177,14 @@ def _load_config_mapping(config_path: Path) -> dict[str, Any]:
     text = raw_bytes.decode("utf-8")
     key_stack: list[tuple[int, set[str]]] = []
     for indent, stripped, _line_no in yaml_subset._strip_comments_and_blank_lines(text):
+        is_list_item = stripped == "-" or stripped.startswith("- ")
         sep = yaml_subset._mapping_separator_index(stripped)
-        rhs = stripped[1:].strip() if stripped.startswith("-") else (stripped[sep + 1 :].strip() if sep is not None else "")
+        rhs = stripped[1:].strip() if is_list_item else (stripped[sep + 1 :].strip() if sep is not None else "")
         if stripped.startswith(("{", "[")) or (rhs.startswith("{") and rhs != "{}"):
             raise yaml_subset.ConfigError(f"flow-style YAML requires code_mower.policy_spec / PyYAML: {target}")
         while key_stack and key_stack[-1][0] > indent:
             key_stack.pop()
-        if stripped.startswith("-"):
+        if is_list_item:
             if key_stack and key_stack[-1][0] == indent:
                 key_stack.pop()
             continue
