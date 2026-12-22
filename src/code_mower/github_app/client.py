@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote
 
+from .. import p2_cap, p2_graduation
+from ..audit_publication import FINDING_ID_RE
 from .auth import (
     GITHUB_API_VERSION,
     GitHubAppAuthError,
@@ -341,10 +343,64 @@ def _positive_id(value: int) -> int:
         raise PermissionProfileError("expected a positive integer ID")
     return value
 
-def _comment_mutation(text: object) -> str:
+_FORBIDDEN_DIRECTIVE_LINE_RE = re.compile(r"(?i)\s*CODE_MOWER_(?:DECISION|AUDIT_VERDICT|BUILDER)\b")
+
+
+def _strict_json_object(raw: str) -> dict[str, Any] | None:
+    def _no_dupes(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError("duplicate key")
+            out[k] = v
+        return out
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_no_dupes)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _is_valid_finding_id_list(value: Any) -> bool:
+    return isinstance(value, list) and len(value) <= 1000 and all(isinstance(x, str) and FINDING_ID_RE.fullmatch(x) is not None for x in value)
+
+
+def _is_valid_p2_graduation_payload(pl: dict[str, Any] | None, *, expected_pr_number: int | None) -> bool:
+    req = {"counted_rounds", "followup_issue", "head_sha", "limit", "pr_number", "remaining_finding_ids"}
+    if pl is None or not req.issubset(pl) or not (set(pl) <= (req | {"base_ref", "base_sha"})):
+        return False
+    ref = pl["followup_issue"]
+    return (
+        isinstance(pl["head_sha"], str) and _SHA40_RE.fullmatch(pl["head_sha"]) is not None
+        and type(pl["counted_rounds"]) is int and pl["counted_rounds"] >= 1
+        and type(pl["limit"]) is int and pl["limit"] >= 1
+        and type(pl["pr_number"]) is int and pl["pr_number"] >= 1
+        and (expected_pr_number is None or pl["pr_number"] == expected_pr_number)
+        and ((type(ref) is int and ref >= 1) or (isinstance(ref, str) and p2_cap._SAFE_ISSUE_REF_RE.fullmatch(ref.strip()) is not None))
+        and _is_valid_finding_id_list(pl["remaining_finding_ids"])
+        and ("base_ref" not in pl or (isinstance(pl["base_ref"], str) and 0 < len(pl["base_ref"]) <= 200 and pl["base_ref"] == pl["base_ref"].strip() and not any(ord(ch) < 32 or ord(ch) == 127 for ch in pl["base_ref"])))
+        and ("base_sha" not in pl or (isinstance(pl["base_sha"], str) and _SHA40_RE.fullmatch(pl["base_sha"]) is not None))
+    )
+
+
+def _is_valid_p2_followup_issue(title: str, text: str, extra: Mapping[str, Any]) -> bool:
+    if not (set(extra) <= {"labels"}) or ("labels" in extra and not (isinstance(extra["labels"], (list, tuple)) and len(extra["labels"]) <= 1 and all(lbl == p2_cap.P2_FOLLOWUP_LABEL for lbl in extra["labels"]))):
+        return False
+    if not (0 < len(title) <= 256 and title == title.strip() and not any(ord(ch) < 32 or ord(ch) == 127 for ch in title) and title.startswith("Code Mower P2 follow-up")):
+        return False
+    if not (0 < len(text) <= 16_384) or any(_FORBIDDEN_DIRECTIVE_LINE_RE.match(line) for line in text.splitlines()) or text.count("<!--") != 1 or text.count("-->") != 1:
+        return False
+    comments, prefix = re.findall(r"<!--.*?-->", text, re.S), f"{p2_graduation.P2_FOLLOWUP_ENTRY_MARKER_PREFIX} "
+    if len(comments) != 1 or not (comments[0].startswith(prefix) and comments[0].endswith(" -->")):
+        return False
+    pl = _strict_json_object(comments[0][len(prefix) : -4])
+    return pl is not None and set(pl) == {"head_sha", "pr_number", "remaining_finding_ids"} and isinstance(pl["head_sha"], str) and _SHA40_RE.fullmatch(pl["head_sha"]) is not None and type(pl["pr_number"]) is int and pl["pr_number"] >= 1 and _is_valid_finding_id_list(pl["remaining_finding_ids"])
+
+
+def _comment_mutation(text: object, *, issue_number: int | None = None) -> str:
     if not isinstance(text, str) or not 0 < len(text) <= 16_384:
         raise PermissionProfileError("invalid managed comment length or type")
-    if any(re.match(r"(?i)\s*CODE_MOWER_(?:DECISION|AUDIT_VERDICT|BUILDER)\b", line) for line in text.splitlines()):
+    if any(_FORBIDDEN_DIRECTIVE_LINE_RE.match(line) for line in text.splitlines()):
         raise PermissionProfileError("forbidden directive in managed comment")
     count = text.count("<!--")
     comments = re.findall(r"<!--.*?-->", text, re.S) if count in (1, 2) else []
@@ -359,12 +415,20 @@ def _comment_mutation(text: object) -> str:
         return "post_owner_notify_comment"
     if count == 1 and re.fullmatch(rf"<!-- CODE_MOWER_FIX_ROUND:{sha}:{token}:{token} -->", comments[0]):
         return "post_fix_round_comment"
+    grad_prefix = f"{p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX} "
+    if count == 1 and comments[0].startswith(grad_prefix) and comments[0].endswith(" -->"):
+        pl = _strict_json_object(comments[0][len(grad_prefix) : -4])
+        if _is_valid_p2_graduation_payload(pl, expected_pr_number=issue_number):
+            return "post_p2_graduation_comment"
     raise PermissionProfileError("expected one managed comment family")
 
 def _pr_ops_mutation(method: str, parts: list[str], body: Mapping[str, Any] | None, checks_write: bool) -> str:
     if len(parts) > 1 and not re.fullmatch(r"[1-9][0-9]*", parts[1]):
         raise PermissionProfileError("invalid issue number")
     match method, parts, body:
+        case "POST", ["issues"], {"title": str(title), "body": str(text), **extra}:
+            if _is_valid_p2_followup_issue(title, text, extra):
+                return "create_p2_followup_issue"
         case "DELETE", ["issues", _, "labels", label], None:
             assert_managed_pr_ops_label(unquote(label))
             return "remove_managed_label"
@@ -377,8 +441,8 @@ def _pr_ops_mutation(method: str, parts: list[str], body: Mapping[str, Any] | No
             if (not extra and isinstance(users, (list, tuple)) and len(users) == 1 and isinstance(users[0], str)
                     and re.fullmatch(r"(?!-)(?!.*--)[A-Za-z0-9-]{1,39}(?<!-)", users[0])):
                 return "assign_owner"
-        case "POST", ["issues", _, "comments"], {"body": text, **extra} if not extra:
-            return _comment_mutation(text)
+        case "POST", ["issues", num, "comments"], {"body": text, **extra} if not extra:
+            return _comment_mutation(text, issue_number=int(num))
         case "POST", ["check-runs"], {"name": str(name), "head_sha": str(sha), **options} if checks_write is True:
             status, conclusion = options.get("status", "queued"), options.get("conclusion")
             output, url = options.get("output", {}), options.get("details_url")
@@ -692,7 +756,10 @@ class GitHubAppClient:
         if upper_method in {"POST", "DELETE"} and repo_subpath and repo_subpath[0] in {"issues", "check-runs"}:
             if not pr_ops or "?" in path:
                 raise PermissionProfileError("PR ops writes require active_pr_ops and no query")
-            self._profile.assert_mutation_allowed(_pr_ops_mutation(upper_method, repo_subpath, body, self._allow_checks_write))
+            op = _pr_ops_mutation(upper_method, repo_subpath, body, self._allow_checks_write)
+            if op in {"create_p2_followup_issue", "post_p2_graduation_comment"} and not repo_active:
+                raise PermissionProfileError(f"{op} requires active publish mode for {slug!r}")
+            self._profile.assert_mutation_allowed(op)
             return
         if upper_method in {"GET", "HEAD"}:
             if not repo_subpath or repo_subpath[0] not in _ALLOWED_GET_RESOURCE_ROOTS:
@@ -1119,11 +1186,57 @@ class GitHubAppClient:
         path = f"{self._repo_prefix(repo)}/pulls/{_positive_id(pr_number)}/reviews/{_positive_id(review_id)}/comments"
         return self._list_pr_ops(path, per_page, max_pages)
 
-    def _post_pr_ops[T](self, path: str, body: Mapping[str, Any], expected: type[T]) -> T:
-        payload = self.request("POST", path, body=body).payload
+    def _learn_creator_login(self, payload: Any, *, field: str = "user") -> None:
+        if isinstance(payload, Mapping):
+            actor = payload.get(field)
+            if isinstance(actor, Mapping):
+                learned = str(actor.get("login") or "").strip().lower()
+                if learned:
+                    with self._status_creator_lock:
+                        if self._status_creator_login is None:
+                            self._status_creator_login = learned
+
+    def _post_pr_ops[T](self, path: str, body: Mapping[str, Any], expected: type[T], *, halt_on_forbidden: bool = True, allow_retry: bool = True) -> T:
+        payload = self.request("POST", path, body=body, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry).payload
         if not isinstance(payload, expected) or (isinstance(payload, list) and not all(isinstance(row, dict) for row in payload)):
             raise GitHubAPIError("POST", path, 502, "invalid PR ops response")
         return payload
+
+    def find_p2_followup_issue(self, repo: str, *, pr_number: int, head_sha: str, remaining_finding_ids: Sequence[str], trusted_authors: Sequence[str], max_pages: int = 5) -> int | None:
+        """Find an existing open P2 follow-up issue for exact ``(pr_number, head_sha, remaining_finding_ids)``."""
+        prefix = self._repo_prefix(repo)
+        safe_ids = p2_cap._normalize_finding_ids(remaining_finding_ids)
+        marker = p2_graduation.format_p2_followup_entry_marker(pr_number=pr_number, head_sha=head_sha, remaining_finding_ids=safe_ids)
+        trusted = {a for raw in trusted_authors if isinstance(raw, str) and (a := raw.strip().lower()) and a not in {"github-actions", "github-actions[bot]"}}
+        if not trusted:
+            return None
+        matches: list[int] = []
+        label_q = quote(p2_cap.P2_FOLLOWUP_LABEL, safe="")
+        for page in range(1, max_pages + 1):
+            path = f"{prefix}/issues?state=open&labels={label_q}&per_page=100&page={page}"
+            resp = self.request("GET", path, halt_on_forbidden=False)
+            if not isinstance(resp.payload, list):
+                raise GitHubAPIError("GET", path, 502, "issues listing response was not a JSON array")
+            for it in resp.payload:
+                body_str = str(it.get("body") or "") if isinstance(it, Mapping) else ""
+                visible = body_str.split(p2_graduation.P2_FOLLOWUP_ENTRY_MARKER_PREFIX, 1)[0]
+                if isinstance(it, Mapping) and "pull_request" not in it and str(it.get("state") or "").lower() == "open" and type(it.get("number")) is int and it["number"] >= 1 and str(((it.get("user") or {}).get("login")) or "").strip().lower() in trusted and marker in body_str and all(f"`{fid}`" in visible for fid in safe_ids):
+                    matches.append(it["number"])
+            if not resp.has_next_page and (resp.has_link_header or len(resp.payload) < 100):
+                return min(matches) if matches else None
+        raise GitHubAPIError("GET", f"{prefix}/issues", 502, f"P2 follow-up issues listing exceeded max_pages={max_pages}")
+
+    def create_issue(self, repo: str, *, title: str, body: str, labels: Sequence[str] = (), halt_on_forbidden: bool = False) -> dict[str, Any]:
+        """Create a bounded P2 follow-up issue under ``active_pr_ops`` (``issues: write``)."""
+        path = f"{self._repo_prefix(repo)}/issues"
+        payload: dict[str, Any] = {"title": title, "body": body}
+        if labels:
+            payload["labels"] = list(labels)
+        created = self._post_pr_ops(path, payload, dict, halt_on_forbidden=halt_on_forbidden, allow_retry=False)
+        if type(created.get("number")) is not int or created["number"] < 1:
+            raise GitHubAPIError("POST", path, 502, "issue creation response missing positive issue number")
+        self._learn_creator_login(created, field="user")
+        return created
 
     def add_issue_labels(self, repo: str, issue_number: int, labels: Sequence[str]) -> list[dict[str, Any]]:
         return self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/labels", {"labels": labels}, list)
@@ -1135,8 +1248,10 @@ class GitHubAppClient:
     def assign_issue(self, repo: str, issue_number: int, owner_login: str) -> dict[str, Any]:
         return self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/assignees", {"assignees": [owner_login]}, dict)
 
-    def post_managed_issue_comment(self, repo: str, issue_number: int, body: str) -> dict[str, Any]:
-        return self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/comments", {"body": body}, dict)
+    def post_managed_issue_comment(self, repo: str, issue_number: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True) -> dict[str, Any]:
+        posted = self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/comments", {"body": body}, dict, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry)
+        self._learn_creator_login(posted, field="user")
+        return posted
 
     def create_audit_check_run(self, repo: str, *, name: str, head_sha: str, status: str = "completed", conclusion: str | None = None,
                                output: Mapping[str, Any] | None = None, details_url: str | None = None) -> dict[str, Any]:

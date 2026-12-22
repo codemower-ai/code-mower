@@ -951,6 +951,7 @@ def evaluate_p2_cap(
 def format_p2_cap_graduation_marker(
     *, head_sha: str, counted_rounds: int, limit: int, followup_issue: int | str,
     remaining_finding_ids: Iterable[str] = (), pr_number: int | None = None,
+    base_ref: str | None = None, base_sha: str | None = None,
 ) -> str:
     """Format an HTML-comment-safe attested graduation marker for PR comments."""
     sha = _check_sha(head_sha)
@@ -968,6 +969,13 @@ def format_p2_cap_graduation_marker(
     }
     if pr_number is not None:
         payload["pr_number"] = _check_int(pr_number, "pr_number", min_value=1)
+    if base_ref is not None:
+        cleaned_ref = base_ref.strip() if isinstance(base_ref, str) else ""
+        if not cleaned_ref or len(cleaned_ref) > 200 or _CONTROL_CHARS_RE.search(cleaned_ref):
+            raise ValueError("base_ref must be a clean non-empty branch ref")
+        payload["base_ref"] = cleaned_ref
+    if base_sha is not None:
+        payload["base_sha"] = _check_sha(base_sha, name="base_sha")
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e")
     return f"{P2_CAP_GRADUATION_MARKER_PREFIX} {encoded} -->"
 
