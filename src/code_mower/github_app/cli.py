@@ -108,12 +108,10 @@ ENV_ALLOW_CONFIG_READ = "CODE_MOWER_GITHUB_APP_ALLOW_CONFIG_READ"
 ENV_ALLOW_POLICY_AUTO_READ = "CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ"
 ENV_ALLOW_WORKER_CLONE_TOKENS = "CODE_MOWER_GITHUB_APP_ALLOW_WORKER_CLONE_TOKENS"
 ENV_ALLOW_AUTO_MERGE = "CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE"
-ENV_REPO_POLICIES_JSON = "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON"
 ENV_AUDIT_VERDICT_SECRET: str = "CODE_MOWER_AUDIT_VERDICT_SECRET"
 ENV_AUDIT_VERDICT_TRUSTED_LANES = "CODE_MOWER_AUDIT_VERDICT_TRUSTED_LANES"
 ENV_GATE_STATE_DB = "CODE_MOWER_GATE_STATE_DB"
 ENV_WORKER_TOKEN: str = "CODE_MOWER_WORKER_TOKEN"
-ENV_POLICY_SYNC_TOKEN: str = "CODE_MOWER_POLICY_SYNC_TOKEN"
 PROFILE_CHOICES = ("shadow", "active", "active_pr_ops")
 DEFAULT_AUDIT_VERDICT_TRUSTED_LANES = ("codex", "claude", "antigravity")
 MAX_AUDIT_VERDICT_BYTES = 65_536
@@ -1404,16 +1402,14 @@ def create_webhook_http_server(
     on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None = None,
     state_store: GateStateStore | None = None,
     worker_token: str | None = None,
-    policy_sync_token: str | None = None,
 ) -> ThreadingHTTPServer:
-    """Serve health checks, GitHub webhooks, signed audit verdicts, and worker/policy APIs."""
+    """Serve health checks, GitHub webhooks, signed audit verdicts, and worker APIs."""
 
-    if (audit_verdict_secret is not None and not isinstance(audit_verdict_secret, str)) or (worker_token is not None and not isinstance(worker_token, str)) or (policy_sync_token is not None and not isinstance(policy_sync_token, str)):
-        raise ValueError("audit/worker/policy_sync secret must be a string")
+    if (audit_verdict_secret is not None and not isinstance(audit_verdict_secret, str)) or (worker_token is not None and not isinstance(worker_token, str)):
+        raise ValueError("audit/worker secret must be a string")
     if state_store is not None and not isinstance(state_store, GateStateStore):
         raise ValueError("invalid state_store")
     resolved_secret, resolved_worker_token = (audit_verdict_secret or "").strip(), (worker_token or "").strip()
-    del policy_sync_token
     worker_api_enabled = state_store is not None and bool(resolved_worker_token)
     verdict_enabled = bool(resolved_secret) or worker_api_enabled
     lanes = DEFAULT_AUDIT_VERDICT_TRUSTED_LANES if audit_verdict_trusted_lanes is None else audit_verdict_trusted_lanes
@@ -1541,10 +1537,6 @@ def create_webhook_http_server(
             self._send_json(404, {"error": "not_found"})
 
         def do_POST(self) -> None:  # noqa: N802
-            if self.path == "/policy-sync":
-                self.close_connection = True
-                self._send_json(*worker_api.policy_sync_retired_response())
-                return
             is_verdict = self.path == "/audit-verdicts" and verdict_enabled
             worker_limit = worker_api.WORKER_POST_LIMITS.get(self.path) if worker_api_enabled else None
             is_worker_route = worker_limit is not None
@@ -1906,6 +1898,7 @@ def _build_reconciler_from_args(
     state_store: GateStateStore | None = None,
 ) -> Reconciler:
     source = env if env is not None else os.environ
+    policy_parity.assert_no_removed_repo_policy_env(source)
     allow_policy_auto_read = bool(getattr(args, "allow_policy_auto_read", None)) or source.get(ENV_ALLOW_POLICY_AUTO_READ, "").strip().lower() in {"1", "true", "yes", "on"}
     resolved_prof = (args.profile or source.get(ENV_PROFILE, "shadow")).strip().lower()
     config = build_config_from_env(
@@ -2009,27 +2002,6 @@ def _build_reconciler_from_args(
             is_result_incomplete=_is_queued_result_incomplete,
         )
     return reconciler
-
-
-def _warn_legacy_policy_env(
-    source: Mapping[str, str],
-    *,
-    allow_policy_auto_read: bool,
-    err_stream: TextIO | None = None,
-) -> None:
-    target_err = err_stream if err_stream is not None else sys.stderr
-    if source.get(ENV_POLICY_SYNC_TOKEN, "").strip():
-        print(
-            f"warning: {ENV_POLICY_SYNC_TOKEN} is retired (POST /policy-sync returns 410 Gone); "
-            f"remove it and enable {ENV_ALLOW_POLICY_AUTO_READ}=1 with .code-mower/policy.yml",
-            file=target_err,
-        )
-    if allow_policy_auto_read and source.get(ENV_REPO_POLICIES_JSON, "").strip():
-        print(
-            f"warning: {ENV_REPO_POLICIES_JSON} is legacy while {ENV_ALLOW_POLICY_AUTO_READ}=1 is enabled; "
-            "remove it once .code-mower/policy.yml auto-read is active",
-            file=target_err,
-        )
 
 
 def main(
@@ -2159,6 +2131,7 @@ def main(
             return 2
         state_store: GateStateStore | None = None
         try:
+            policy_parity.assert_no_removed_repo_policy_env(source)
             state_db_path, worker_token = source.get(ENV_GATE_STATE_DB, "").strip() or None, source.get(ENV_WORKER_TOKEN, "").strip() or None
             audit_verdict_secret = source.get(ENV_AUDIT_VERDICT_SECRET, "").strip() or None
             if audit_verdict_secret and (on_audit_verdict is None or audit_dispatch_ledger is None):
@@ -2173,17 +2146,12 @@ def main(
                 async_webhooks=True,
                 state_store=state_store,
             )
-            auto_read_enabled = (
-                getattr(active_reconciler.client, "allow_policy_auto_read", False) is True
-                or getattr(active_reconciler.client, "allow_private_policy_read", False) is True
-            )
             private_auto_read_enabled = getattr(active_reconciler.client, "allow_private_policy_read", False) is True
             if state_store is not None:
                 try: state_store.purge_corrupt_auto_read_policies()  # noqa: E701
                 except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
                 if private_auto_read_enabled:
                     pinned_repos = set(getattr(active_reconciler, "_pinned_policy_repos", ()))
-                    pinned_repos.update(policy_parity.load_repo_policies_from_env(source))
                     migrated_repos = [
                         r for r in active_reconciler.client.allowlist.repositories if r not in pinned_repos
                     ]
@@ -2211,7 +2179,6 @@ def main(
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
-        _warn_legacy_policy_env(source, allow_policy_auto_read=auto_read_enabled)
         stop_event, poll_status = threading.Event(), BackgroundPollStatus()
         server_kwargs = {k: v for k, v in (("state_store", state_store), ("worker_token", worker_token)) if v is not None}
         try:

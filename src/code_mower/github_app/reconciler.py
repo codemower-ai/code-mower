@@ -2213,7 +2213,9 @@ class Reconciler:
         self._decision_authorities_override = decision_authorities is None and bool(os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip())
         self._decision_authorities = policy_parity.merge_decision_authorities(() if self._decision_authorities_override else self._owner_logins, include_env=True) if decision_authorities is None else policy_parity.merge_decision_authorities(self._owner_logins, decision_authorities)
         self._policy_lock = threading.RLock()
-        self._repo_policies, self._p2_diff_provider = {normalize_repo_slug(k): v for k, v in (policy_parity.load_repo_policies_from_env() if repo_policies is None else repo_policies).items()}, (policy_parity.load_p2_diff_provider_from_env() if p2_diff_provider is None else p2_diff_provider)
+        if repo_policies is None:
+            policy_parity.assert_no_removed_repo_policy_env()
+        self._repo_policies, self._p2_diff_provider = {normalize_repo_slug(k): v for k, v in ({} if repo_policies is None else repo_policies).items()}, (policy_parity.load_p2_diff_provider_from_env() if p2_diff_provider is None else p2_diff_provider)
         self._pinned_policy_repos: set[str] = set(self._repo_policies)
         self._gate_override_label = (
             DEFAULT_GATE_OVERRIDE_LABEL if gate_override_label is None else str(gate_override_label).strip().lower()

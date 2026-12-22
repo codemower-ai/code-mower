@@ -31,23 +31,24 @@ class _PolicyFakeServer(FakeGitHubServer):
             return _json_response(200, pl) if (pl := self.compares.get((slug, *(s.lower() for s in tail[1].split("...", 1))))) is not None else _json_response(404, {"message": "not found"})
         return super().api_transport(method, url, headers, body, timeout)
 class PolicyParityTests(unittest.TestCase):
-    def _client_and_rec(self, server: _PolicyFakeServer, *, allow_cfg: bool | None = True, repo_modes: dict[str, str] | None = None, shadow_ctx: str | None = None, default_branches: dict[str, str] | None = None, trusted_creators: tuple[str, ...] = (), p2_diff_provider: Any = None) -> tuple[GitHubAppClient, Reconciler]:
+    def _client_and_rec(self, server: _PolicyFakeServer, *, allow_cfg: bool | None = True, repo_modes: dict[str, str] | None = None, shadow_ctx: str | None = None, default_branches: dict[str, str] | None = None, trusted_creators: tuple[str, ...] = (), p2_diff_provider: Any = None, repo_policies: dict[str, policy_parity.RepoPolicy] | None = None) -> tuple[GitHubAppClient, Reconciler]:
         prov = InstallationTokenProvider(_make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=True, app_slug="code-mower-app"), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
         cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep, allow_single_file_config_read=allow_cfg, repo_default_branches=default_branches, shadow_status_context=shadow_ctx)
-        return cli, Reconciler(cli, clock=server.clock, decision_authorities=(), repo_modes=repo_modes, shadow_status_context=shadow_ctx, trusted_audit_creators=trusted_creators, p2_diff_provider=p2_diff_provider)
+        return cli, Reconciler(cli, clock=server.clock, decision_authorities=(), repo_modes=repo_modes, shadow_status_context=shadow_ctx, trusted_audit_creators=trusted_creators, p2_diff_provider=p2_diff_provider, repo_policies=repo_policies)
     def test_single_file_config_read_boundaries_and_fail_closed_defaults(self) -> None:
         server, cfg_yml = _PolicyFakeServer(profile_name="active", allow_actions_read=True), "version: 1\nowner_surface:\n  owner_login: repo-owner\naudit:\n  p2_round_limit: 4\n  protected_paths:\n    - .github/workflows/\n    - security/\ndecisions:\n  authorities:\n    - triage-bot\ngate:\n  publisher: cloud_app\n"
         server.config_by_ref[("acme/widget", "main")] = (200, cfg_yml)
         for cfg_flag, branches in ((False, {"acme/widget": "main"}), (True, None)):
             self.assertRaises(PermissionProfileError, self._client_and_rec(server, allow_cfg=cfg_flag, default_branches=branches)[0].get_default_branch_config_text, "acme/widget", "main")
-        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_ALLOW_CONFIG_READ": "true", "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": cfg_yml})}):
+        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_ALLOW_CONFIG_READ": "true"}):
             cli_env, rec_env = self._client_and_rec(server, allow_cfg=None, default_branches={"acme/widget": "main"})
-            self.assertTrue(cli_env.allow_single_file_config_read and rec_env._repo_policies["acme/widget"].p2_round_limit == 4)
-        with tempfile.TemporaryDirectory() as td:
-            (emp := Path(td) / "empty.json").write_text("  ", encoding="utf-8"), (pol_f := Path(td) / "pol.json").write_text(json.dumps({"acme/widget": cfg_yml}), encoding="utf-8")
-            [self.assertRaises(ValueError, policy_parity.load_repo_policies_from_env, e) for e in ({"CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE": str(emp)}, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE": str(Path(td) / "missing.json")}, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"Acme/Widget": cfg_yml, "acme/widget": cfg_yml})})]
-            with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE": str(pol_f)}):
-                self.assertEqual(self._client_and_rec(server, allow_cfg=True)[1]._repo_policies["acme/widget"].p2_round_limit, 4)
+            self.assertTrue(cli_env.allow_single_file_config_read and rec_env._repo_policies == {})
+        for removed_env in (
+            {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": cfg_yml})},
+            {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE": "/tmp/removed.json"},
+        ):
+            with mock.patch.dict(os.environ, removed_env):
+                self.assertRaisesRegex(ValueError, "CODE_MOWER_GITHUB_APP_REPO_POLICIES_", self._client_and_rec, server, allow_cfg=True)
         cli, _ = self._client_and_rec(server, allow_cfg=True, default_branches={"acme/widget": "main"})
         [self.assertRaises(PermissionProfileError, cli.request, "GET", p) for p in ("/repos/acme/widget/contents/code-mower.yml?ref=main", f"/repos/acme/widget/compare/{SHAS[0]}...{SHAS[1]}")]
         server.set_pr("acme/widget", 9, head_sha=SHAS[0], labels=("builder:codex",), repo_private=False), cli.get_pull_request("acme/widget", 9)
@@ -63,8 +64,7 @@ class PolicyParityTests(unittest.TestCase):
         server.prs[("acme/widget", 9)]["base"]["repo"]["private"], cli_p, rec_p = True, *self._client_and_rec(server, allow_cfg=True)
         v_priv, cmp_priv = rec_p.reconcile_pr("acme/widget", 9).verdict, cli_p.compare_commits_metadata("acme/widget", SHAS[0], SHAS[1])
         [self.assertRaises(PermissionProfileError, cli_p.request, "GET", p) for p in ("/repos/acme/widget/contents/code-mower.yml?ref=main", f"/repos/acme/widget/compare/{SHAS[0]}...{SHAS[1]}")]
-        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": cfg_yml})}):
-            v_priv_ok = self._client_and_rec(server, allow_cfg=True)[1].reconcile_pr("acme/widget", 9).verdict
+        v_priv_ok = self._client_and_rec(server, allow_cfg=True, repo_policies={"acme/widget": policy_parity.parse_repo_policy_text(cfg_yml)})[1].reconcile_pr("acme/widget", 9).verdict
         server.prs[("acme/widget", 9)]["base"]["repo"].pop("private", None), cli.get_pull_request("acme/widget", 9), self.assertRaises(PermissionProfileError, cli.request, "GET", "/repos/acme/widget/contents/code-mower.yml?ref=main")
         server.prs[("acme/widget", 9)]["base"]["repo"]["private"], no_tl = False, not any("/timeline" in p for p in server.paths)
         server.comments[("acme/widget", 9)].append({"id": 951, "user": {"login": "triage-bot"}, "created_at": "2026-12-14T00:05:00Z", "body": f"<!-- code_mower_decision: {json.dumps({'id': 'D-L', 'scope': 'finding', 'finding_id': FID_A, 'by': 'owner'})} -->"}), server.config_by_ref.__setitem__(("acme/widget", "main"), (200, "version: 1\ndecisions:\n  authorities:\n    - triage-bot\n"))
@@ -103,9 +103,9 @@ class PolicyParityTests(unittest.TestCase):
         v_ret, server.timelines[("acme/widget", 42)] = rec_active.reconcile_pr("acme/widget", 42).verdict, []
         res_ok, res_sh = rec_active.reconcile_pr("acme/widget", 42).verdict, self._client_and_rec(server, allow_cfg=True, repo_modes={"acme/widget": "shadow"}, shadow_ctx=GATE_SHADOW_STATUS_CONTEXT)[1].reconcile_pr("acme/widget", 42).verdict
         server.prs[("acme/widget", 42)]["base"]["repo"]["private"] = True
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": "version: 1\naudit:\n  p2_round_limit: 6\ngate:\n  publisher: cloud_app\n"}), "CODE_MOWER_GITHUB_APP_P2_DIFFS_FILE": str(df := Path(td) / "diffs.json")}):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_P2_DIFFS_FILE": str(df := Path(td) / "diffs.json")}):
             df.write_text(json.dumps({"acme/widget": {f"{a}...{b}": {"status": "ahead", "truncated": False, "changed": [f["filename"] for f in v["files"]]} for (_r, a, b), v in server.compares.items()}}), encoding="utf-8")
-            res_priv_p2 = self._client_and_rec(server, allow_cfg=True)[1].reconcile_pr("acme/widget", 42).verdict
+            res_priv_p2 = self._client_and_rec(server, allow_cfg=True, repo_policies={"acme/widget": policy_parity.parse_repo_policy_text("version: 1\naudit:\n  p2_round_limit: 6\ngate:\n  publisher: cloud_app\n")})[1].reconcile_pr("acme/widget", 42).verdict
         server.prs[("acme/widget", 42)]["base"]["repo"]["private"], server.check_runs[("acme/widget", SHAS[1])], server.statuses[("acme/widget", SHAS[1])] = False, [CI_OK], [{"context": "ci/ext", "state": "success"}]
         v_unbound_ci, server.check_runs[("acme/widget", SHAS[1])], server.statuses[("acme/widget", SHAS[1])] = rec_active.reconcile_pr("acme/widget", 42).verdict, [ci_pr42], []
         self.assertEqual((v_pend.reasons, v_ret.reasons, res_ok.state, res_ok.reasons, res_ok.context, res_sh.state, res_sh.context, res_priv_p2.state, res_priv_p2.reasons, v_unbound_ci.reasons), (("p2_cap_followup_logging_required",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), GATE_STATUS_CONTEXT, "success", GATE_SHADOW_STATUS_CONTEXT, "success", ("p2_round_limit_graduated",), ("audit_blocked",)))
@@ -335,14 +335,7 @@ class PolicyParityTests(unittest.TestCase):
             "gate_publisher": "cloud_app",
         }
         yaml_cfg = "version: 1\nowner_surface:\n  owner_login: repo-owner\naudit:\n  p2_round_limit: 4\n  p2_limit_require_owner: true\n  protected_paths:\n    - .github/workflows/\n    - security/\ndecisions:\n  authorities:\n    - triage-bot\ngate:\n  publisher: cloud_app\n"
-        loaded = policy_parity.load_repo_policies_from_env({
-            "CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({
-                "Acme/Struct": full_proj,
-                "Acme/Minimal": {},
-                "Acme/Yaml": yaml_cfg,
-            })
-        })
-        p_full, p_min, p_yaml = loaded["acme/struct"], loaded["acme/minimal"], loaded["acme/yaml"]
+        p_full, p_min, p_yaml = policy_parity.parse_repo_policy_projection(full_proj), policy_parity.parse_repo_policy_projection({}), policy_parity.parse_repo_policy_text(yaml_cfg)
         self.assertEqual(
             (p_full.p2_round_limit, p_full.p2_limit_require_owner, p_full.protected_paths, p_full.decision_authorities, p_full.owner_logins, p_full.gate_publisher, p_full.gate_publisher_explicit, p_full.policy_error),
             (4, True, (".github/workflows/", "security/"), ("triage-bot", "repo-owner", "code-mower-app[bot]"), ("repo-owner",), "cloud_app", True, None),
@@ -393,7 +386,7 @@ class PolicyParityTests(unittest.TestCase):
         self.assertEqual(policy_parity.parse_repo_policy_projection(["not-a-dict"]).policy_error, "repo_policy_invalid")  # type: ignore[arg-type]
         for non_entry in (123, None, ["bad"]):
             self.assertEqual(
-                policy_parity.load_repo_policies_from_env({"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/bad": non_entry})})["acme/bad"].policy_error,
+                policy_parity.parse_repo_policy_projection(non_entry).policy_error,  # type: ignore[arg-type]
                 "repo_policy_invalid",
             )
         # Round-trip export_repo_policy_projection -> parse_repo_policy_projection matches parse_repo_policy_text.
@@ -446,8 +439,8 @@ class PolicyParityTests(unittest.TestCase):
             "owner_logins": ["repo-owner"],
             "gate_publisher": "cloud_app",
         }
-        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": proj}), "CODE_MOWER_GITHUB_APP_P2_DIFFS_JSON": json.dumps({"acme/widget": diff_map})}):
-            _, rec = self._client_and_rec(server, allow_cfg=False)
+        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_P2_DIFFS_JSON": json.dumps({"acme/widget": diff_map})}):
+            _, rec = self._client_and_rec(server, allow_cfg=False, repo_policies={"acme/widget": policy_parity.parse_repo_policy_projection(proj)})
             server.files[("acme/widget", 55)] = [{"filename": "src/mod_2.py", "status": "modified", "additions": 4, "deletions": 2}]
             v_grad = rec.reconcile_pr("acme/widget", 55).verdict
             server.files[("acme/widget", 55)] = [{"filename": "billing/charge.py", "status": "modified", "additions": 4, "deletions": 2}]
@@ -459,12 +452,9 @@ class PolicyParityTests(unittest.TestCase):
         server.files[("acme/widget", 56)] = [{"filename": "billing/charge.py", "status": "modified", "additions": 2, "deletions": 0}]
         server.set_checks("acme/widget", SHAS[5], [CI_OK])
         server.add_attested_audit("acme/widget", SHAS[5], lane="claude")
-        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": proj})}):
-            v_prot_std = self._client_and_rec(server, allow_cfg=False)[1].reconcile_pr("acme/widget", 56).verdict
-        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": {**proj, "gate_publisher": "actions"}})}):
-            res_act = self._client_and_rec(server, allow_cfg=False)[1].reconcile_pr("acme/widget", 56)
-        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": {**proj, "typo_key": 1}})}):
-            v_bad = self._client_and_rec(server, allow_cfg=False)[1].reconcile_pr("acme/widget", 56).verdict
+        v_prot_std = self._client_and_rec(server, allow_cfg=False, repo_policies={"acme/widget": policy_parity.parse_repo_policy_projection(proj)})[1].reconcile_pr("acme/widget", 56).verdict
+        res_act = self._client_and_rec(server, allow_cfg=False, repo_policies={"acme/widget": policy_parity.parse_repo_policy_projection({**proj, "gate_publisher": "actions"})})[1].reconcile_pr("acme/widget", 56)
+        v_bad = self._client_and_rec(server, allow_cfg=False, repo_policies={"acme/widget": policy_parity.parse_repo_policy_projection({**proj, "typo_key": 1})})[1].reconcile_pr("acme/widget", 56).verdict
         self.assertEqual((v_prot_std.state, v_prot_std.reasons), ("pending", ("protected_path_owner_approval_required",)))
         self.assertEqual(res_act.status, "shadow_observed")
         self.assertEqual((v_bad.state, v_bad.reasons), ("pending", ("repo_policy_invalid",)))
@@ -521,11 +511,11 @@ class PolicyParityTests(unittest.TestCase):
         self.assertEqual((len(p5 or ()), p6[0]["fix_hint"], p6h[0]["fix_hint"], pagy[0]["finding_id"], all(policy_parity.parse_check_run_findings(bad, expected_lane="codex", expected_pr_number=10, norm_lane=norm) is None for bad in bad_crs)), (2, "Cap retry backoff to 3 attempts", "Cap retry backoff to 3 attempts", "antigravity-cli:" + "4" * 20, True))
         _snap, ev = (lambda runs, comments, bc="": PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author="builder-bot", labels=("builder:antigravity", "codex-audit-blocked"), head_ref="antigravity/fix", base_ref="main", updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=("src/a.py",), check_runs=(CI_OK, *runs), comments=comments, decision_authorities=("triage-bot",), owner_logins=("repo-owner",), latest_base_change_at=bc)), (lambda s: default_metadata_gate_evaluator(s, trusted_audit_app_slugs=("code-mower-app",)))
         kv_ok, js_ok, two_blk = _dec(903, "triage-bot", f'id=D-1 scope=finding finding_id="{FID_A}" by=owner ref="#99"'), _dec(904, "triage-bot", {"id": "D-2", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": head}), _mk_cr(findings=[f6[0], {"finding_id": FID_B, "severity": "P1", "file": "src/b.py", "line": 8, "title": "Second blocker"}])
-        from code_mower import policy_sync
-        solo_pol, no_prof_pol, solo_f = policy_parity.parse_repo_policy_text("version: 1\naudit:\n  policy_profile: solo\n"), policy_parity.parse_repo_policy_text("version: 1\naudit:\n  blocker_severities: [P0, P1]\n"), [{"finding_id": FID_A, "severity": "P1", "file": "src/a.py", "line": 4, "title": "Real P1 blocker"}, {"finding_id": "F2", "severity": "P2", "file": "src/a.py", "line": 9, "title": "Advisory P2 on solo"}]
+        solo_yml = "version: 1\naudit:\n  policy_profile: solo\n"
+        solo_pol, no_prof_pol, solo_f = policy_parity.parse_repo_policy_text(solo_yml), policy_parity.parse_repo_policy_text("version: 1\naudit:\n  blocker_severities: [P0, P1]\n"), [{"finding_id": FID_A, "severity": "P1", "file": "src/a.py", "line": 4, "title": "Real P1 blocker"}, {"finding_id": "F2", "severity": "P2", "file": "src/a.py", "line": 9, "title": "Advisory P2 on solo"}]
         solo_cr, (solo_pub_c, solo_pub_r, _) = _mk_cr(findings=solo_f), _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=head, lane="codex", verdict="BLOCKED", run_id=509, comment_id=959, created_at=1_797_206_640, findings=solo_f)
         pre_bc_p2, _mk_solo = policy_parity.collect_publication_signals(PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author="builder-bot", labels=("builder:antigravity", "codex-audit-blocked"), head_ref="antigravity/fix", base_ref="main", updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=("src/a.py",), check_runs=(CI_OK, _mk_cr(findings=f6, ts="2026-12-14T00:10:00Z")), comments=(solo_pub_c,), publication_runs={509: solo_pub_r}, actions_read_enabled=True, latest_base_change_at="2026-12-14T00:05:00Z"), trusted_audit_authors=frozenset({"github-actions[bot]"}), exact_head_verdicts={}, collect_p2_history=True, parse_binding=cm_rec._parse_publication_comment_binding, is_attested=cm_rec._is_publication_comment_attested, norm_lane=norm, is_trusted_check_run=lambda r: (r.get("app") or {}).get("slug") == "code-mower-app")[2], (lambda files=("src/a.py",), bref="main", runs=(solo_cr,), comms=(js_ok,), pruns=None, pol=solo_pol: PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author="builder-bot", labels=("builder:antigravity", "codex-audit-blocked"), head_ref="antigravity/fix", base_ref=bref, updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=files, check_runs=(CI_OK, *runs), comments=comms, publication_runs=pruns or {}, actions_read_enabled=bool(pruns), decision_authorities=("triage-bot",), owner_logins=("repo-owner",), repo_policy=pol))
-        self.assertEqual((policy_parity.parse_repo_policy_projection(policy_sync._projection_from_repo_policy(solo_pol)), policy_parity.parse_repo_policy_projection({"p2_round_limit": 20}).p2_round_limit, bool(pre_bc_p2) and all(e.p0 > 0 or e.p1 > 0 for e in pre_bc_p2 if e.head_sha == head and e.lane == "codex")), (solo_pol, 20, True))
+        self.assertEqual((policy_parity.parse_repo_policy_projection(policy_parity.export_repo_policy_projection(solo_yml)), policy_parity.parse_repo_policy_projection({"p2_round_limit": 20}).p2_round_limit, bool(pre_bc_p2) and all(e.p0 > 0 or e.p1 > 0 for e in pre_bc_p2 if e.head_sha == head and e.lane == "codex")), (solo_pol, 20, True))
         self.assertEqual((ev(_snap((cr5,), (kv_ok,))).state, ev(_snap((cr6,), (js_ok,))).state, ev(_snap((cr6_hint,), (kv_ok,))).state, ev(_mk_solo()).state, ev(_mk_solo(files=("auth/login.py",))).reasons, ev(_mk_solo(files=({"filename": "docs/notes.md", "status": "renamed", "previous_filename": "auth/login.py"},))).reasons, ev(_mk_solo(files=("src/a.py", ""))).reasons, ev(_mk_solo(files=({"filename": "src/a.py", "status": "renamed"},))).reasons, ev(_mk_solo(files=({"filename": "src/a.py", "status": "renamed", "previous_filename": " auth/login.py "},))).reasons, ev(_mk_solo(files=(("docs/notes.md", "modified", 0, 0, ""),))).reasons, ev(_mk_solo(bref="release/1.0")).reasons, ev(_mk_solo(pol=no_prof_pol)).state, ev(_mk_solo(files=("auth/login.py",), pol=no_prof_pol)).reasons, ev(_mk_solo(runs=(), comms=(solo_pub_c, js_ok), pruns={509: solo_pub_r})).state, ev(_snap((cr6,), (_dec(905, "random-user", {"id": "D-U", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": head}),))).reasons, ev(_snap((cr6,), (_dec(906, "triage-bot", {"id": "D-S", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": SHAS[1]}),))).reasons, ev(_snap((cr6,), (_dec(907, "triage-bot", {"id": "D-T", "scope": "topic", "resolves": "Handle retry timeout", "by": "owner", "head_sha": head}),))).reasons, ev(_snap((_mk_cr(findings=f6, trunc=True),), (js_ok,))).reasons, ev(_snap(({**cr6, "conclusion": "timed_out"},), (js_ok,))).reasons, ev(_snap((two_blk,), (js_ok,))).reasons, ev(_snap((cr6,), (kv_ok,), bc="2026-12-14T00:06:00Z")).reasons, ev(_snap(({**cr6, "started_at": "", "completed_at": ""},), (js_ok,))).reasons, ev(_snap((_mk_cr(pr=99, lane="claude", verdict="pass", findings=None),), ())).reasons), ("success", "success", "success", "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), "success", ("audit_blocked",), "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",)))
 
     def test_check_run_p2_round_limit_auto_graduation_without_legacy_comments(self) -> None:
@@ -578,8 +568,8 @@ class PolicyParityTests(unittest.TestCase):
         no_short_hist_cr, server.timelines[("acme/widget", 77)], server.check_runs[("acme/widget", SHAS[3])] = (rec.reconcile_pr("acme/widget", 77) and not any(p.endswith("/check-runs") and head not in p for p in server.paths[paths_short:])), timeline, [ci_pr, {**trunc_r3, "id": 399, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:07:00Z", "completed_at": "2026-12-14T00:07:00Z"}, orig_r3[2]]
         v_hist_trunc, server.check_runs[("acme/widget", SHAS[3])], server.statuses[("acme/widget", SHAS[3])] = rec_act.reconcile_pr("acme/widget", 77).verdict, orig_r3, [{"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "untrusted-user"}}, {"context": "code-mower/audit/claude", "state": "failure", "creator": {"login": "trusted-auditor[bot]"}}]
         v_hist_st_blk, server.statuses[("acme/widget", SHAS[3])], server.comments[("acme/widget", 77)], server.prs[("acme/widget", 77)]["base"]["repo"]["private"], paths_priv = Reconciler(cli_act, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",), trusted_audit_creators=("trusted-auditor[bot]",)).reconcile_pr("acme/widget", 77).verdict, [], [], True, len(server.paths)
-        with mock.patch.dict(os.environ, {"CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON": json.dumps({"acme/widget": "version: 2\npreset: team\nblocking:\n  p2_round_limit: 6\n"})}):
-            no_priv_tl, server.prs[("acme/widget", 77)]["base"]["repo"]["private"], server.check_runs[("acme/widget", head)], server.comments[("acme/widget", 77)], paths_w = (rec.reconcile_pr("acme/widget", 77) and not any("/timeline" in p for p in server.paths[paths_priv:])), False, orig_head_runs, [_dec(3099, "repo-owner", {"id": "D-ALL", "scope": "finding", "finding_id": f"codex:{6:020x}", "by": "owner", "head_sha": head}, "2026-12-14T00:12:00Z")], len(server.paths)
+        rec_priv = Reconciler(cli, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",), trusted_audit_creators=("trusted-auditor[bot]",), repo_policies={"acme/widget": policy_parity.parse_repo_policy_text("version: 2\npreset: team\nblocking:\n  p2_round_limit: 6\n")})
+        no_priv_tl, server.prs[("acme/widget", 77)]["base"]["repo"]["private"], server.check_runs[("acme/widget", head)], server.comments[("acme/widget", 77)], paths_w = (rec_priv.reconcile_pr("acme/widget", 77) and not any("/timeline" in p for p in server.paths[paths_priv:])), False, orig_head_runs, [_dec(3099, "repo-owner", {"id": "D-ALL", "scope": "finding", "finding_id": f"codex:{6:020x}", "by": "owner", "head_sha": head}, "2026-12-14T00:12:00Z")], len(server.paths)
         no_waived_hist, (old_ec, old_er, old_ej) = (bool(Reconciler(cli, clock=server.clock, owner_logins=("repo-owner",), trusted_audit_app_slugs=("code-mower-app",)).reconcile_pr("acme/widget", 77)) and not any(p.endswith("/check-runs") and head not in p for p in server.paths[paths_w:])), _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=77, head_sha=f"{90:040x}", lane="codex", verdict="BLOCKED", run_id=955, comment_id=3090, created_at=1_797_206_400, findings=[{"finding_id": f"codex:{9:020x}", "severity": "P2", "file": "src/old.py", "line": 1, "title": "Old P2"}])
         server.workflow_runs[("acme/widget", 955)], server.workflow_run_jobs[("acme/widget", 955)], server.timelines[("acme/widget", 77)], server.comments[("acme/widget", 77)] = old_er, old_ej, [*({"event": "committed", "sha": f"{(150 + i):040x}"} for i in range(19)), *timeline[3:]], [old_ec, *mixed_comments, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}]
         v_long_tl, server.timelines[("acme/widget", 77)], cl_p1_pl = rec_act.reconcile_pr("acme/widget", 77).verdict, timeline, audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=77, head_sha=head, lane="claude", verdict="blocked", digest="9" * 64, summary="Peer P1", findings_count=1, findings=({"finding_id": "claude:" + "9" * 20, "severity": "P1", "file": "src/mod_5.py", "line": 2, "title": "Peer P1 blocker"},)).to_check_run_payload()
