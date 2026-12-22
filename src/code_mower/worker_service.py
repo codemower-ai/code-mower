@@ -1,7 +1,7 @@
 """Lifecycle CLI, LaunchAgent management, smoke probes, and self-update for `code-mower worker`."""
 from __future__ import annotations
 
-import argparse, http.client, json, os, plistlib, re, secrets, shlex, shutil, stat, subprocess, sys, time  # noqa: E401
+import argparse, http.client, json, os, plistlib, re, secrets, shlex, shutil, socket, stat, subprocess, sys, time  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -210,9 +210,9 @@ def run_worker_service_install(*, env_file: str | Path | None = None, control_pl
         launchd_domain = _bootstrap_with_fallback(target_plist, run=runner, verb="bootstrap")
         launchctl_applied = True
     return {"schema_version": SCHEMA_VERSION, "action": "service.install", "ok": True, "host": "local", "label": LAUNCHAGENT_LABEL, "plist_path": str(target_plist), "env_file": str(target_env), "lanes": valid_lanes, "concurrency": valid_conc, "control_plane_url": resolved_url, "launchctl_applied": launchctl_applied, "launchd_domain": launchd_domain, "version": __version__}
-def run_worker_service_status(*, env_file: str | Path | None = None, plist_path: str | Path | None = None, host: str | None = None, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
+def run_worker_service_status(*, env_file: str | Path | None = None, plist_path: str | Path | None = None, host: str | None = None, no_launchctl: bool = False, check_control_plane: bool = False, control_plane_url: str | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, http_get: HttpGetFn | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
-    if host is not None: return _run_remote(host, ["code-mower", "worker", "service", "status", "--json", *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--env-file": env_file, "--plist-path": plist_path}, expected_action="service.status")  # noqa: E701
+    if host is not None: return _run_remote(host, ["code-mower", "worker", "service", "status", "--json", *(["--no-launchctl"] if no_launchctl else []), *(["--check-control-plane"] if check_control_plane else [])], run=runner, extras={"--env-file": env_file, "--plist-path": plist_path, "--control-plane-url": control_plane_url}, timeout=(runners.SSH_TIMEOUT + 2 * worker.DEFAULT_HTTP_TIMEOUT_SECONDS + 10.0) if check_control_plane else runners.SSH_TIMEOUT, expected_action="service.status")  # noqa: E701
     base_home = _home(home, env)
     target_plist, issues = _plist_path(plist_path, home=base_home), []
     plist_exists, plist_ok, session_create, plist_lanes, plist_conc, plist_url, safe_url, plist_env_arg, daemon_py, daemon_ver, prog = os.path.lexists(target_plist), False, False, None, None, None, None, None, None, None, []
@@ -242,10 +242,14 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
         try: parsed_env = worker.load_worker_env(target_env, env={}, require_token=True); env_ok, token_present, env_keys = True, True, sorted(parsed_env)  # noqa: E701, E702
         except worker.WorkerError as exc: issues.append(str(exc))  # noqa: E701
     else: issues.append(f"worker.env not found: {target_env}")  # noqa: E701
+    allow_loc, cp_url_conflict, env_urls = ("--allow-insecure-localhost" in prog), False, list[str]()
     if plist_exists and prog:
         eff_url = plist_url or parsed_env.get(worker.CONTROL_PLANE_URL_ENV_KEY) or parsed_env.get(CLOUD_GATE_URL_ENV_KEY)
-        try: safe_url = worker._validate_control_plane_url(str(eff_url or ""), allow_insecure_localhost=("--allow-insecure-localhost" in prog))  # noqa: E701
-        except worker.WorkerError as exc: issues.append(f"LaunchAgent control-plane URL invalid: {exc}")  # noqa: E701
+        try:
+            safe_url = worker._validate_control_plane_url(str(eff_url or ""), allow_insecure_localhost=allow_loc)
+            try: env_urls = [worker._validate_control_plane_url(u.strip(), allow_insecure_localhost=allow_loc) for k in (worker.CONTROL_PLANE_URL_ENV_KEY, CLOUD_GATE_URL_ENV_KEY) if isinstance(u := parsed_env.get(k), str) and u.strip()]; cp_url_conflict = any(u != safe_url for u in env_urls)  # noqa: E701, E702
+            except (worker.WorkerError, ValueError): cp_url_conflict = True  # noqa: E701
+        except (worker.WorkerError, ValueError) as exc: issues.append(f"LaunchAgent control-plane URL invalid: {exc}")  # noqa: E701
     launchctl_checked, loaded, running, pid, launchd_domain = False, None, None, None, None
     if sys.platform == "darwin" and not no_launchctl:
         launchctl_checked, loaded_domains, probe_errors = True, [], []
@@ -269,7 +273,13 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
         else:
             loaded, running = False, False
             issues.extend(probe_errors or [f"LaunchAgent {LAUNCHAGENT_LABEL} is not loaded in launchctl"])
-    return {"schema_version": SCHEMA_VERSION, "action": "service.status", "ok": True, "healthy": not issues, "host": "local", "label": LAUNCHAGENT_LABEL, "version": daemon_ver, "cli_version": __version__, "daemon_python": daemon_py, "plist_path": str(target_plist), "plist_exists": plist_exists, "plist_ok": plist_ok, "session_create": session_create, "lanes": plist_lanes, "concurrency": plist_conc, "control_plane_url": safe_url, "env_file": str(target_env), "env_exists": env_exists, "env_ok": env_ok, "token_present": token_present, "env_keys": env_keys, "launchctl_checked": launchctl_checked, "loaded": loaded, "running": running, "pid": pid, "launchd_domain": launchd_domain, "issues": issues}
+    worker_id, cp_rep, cp_auth_ready = (_plist_flag(prog, "--worker-id") if prog else None) or (f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', socket.gethostname()).strip('.-') or 'worker')[:96]}-{pid}" if pid is not None else None), None, bool(plist_ok and env_ok and token_present and safe_url and not cp_url_conflict and env_urls and os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)))
+    if check_control_plane:
+        try: exp_cp_url = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=allow_loc) if control_plane_url is not None else None  # noqa: E701
+        except (worker.WorkerError, ValueError) as exc: cp_rep = {"ok": False, "error": f"invalid control-plane URL: {exc}"}  # noqa: E701
+        else: cp_rep = verify_control_plane_pairing(safe_url, token=parsed_env[worker.WORKER_TOKEN_ENV_KEY], check_auth=True, allow_insecure_localhost=allow_loc, http_get=http_get, worker_id=worker_id) if (cp_auth_ready and (exp_cp_url is None or safe_url == exp_cp_url)) else {"ok": False, "error": "refusing control-plane auth check: invalid worker config or control_plane_url mismatch"}  # noqa: E701
+    cp_err = (str((cp_rep.get("worker_status") or {}).get("detail") or (cp_rep.get("readyz") or {}).get("detail") or cp_rep.get("error") or "control-plane auth check failed") if (cp_rep is not None and not cp_rep.get("ok")) else None)
+    return {"schema_version": SCHEMA_VERSION, "action": "service.status", "ok": cp_rep is None or bool(cp_rep.get("ok")), "healthy": not issues, "host": "local", "label": LAUNCHAGENT_LABEL, "worker_id": worker_id, "version": daemon_ver, "cli_version": __version__, "daemon_python": daemon_py, "plist_path": str(target_plist), "plist_exists": plist_exists, "plist_ok": plist_ok, "session_create": session_create, "lanes": plist_lanes, "concurrency": plist_conc, "control_plane_url": safe_url, "control_plane_auth_ready": cp_auth_ready, **({"control_plane_url_conflict": True} if cp_url_conflict else {}), "env_file": str(target_env), "env_exists": env_exists, "env_ok": env_ok, "token_present": token_present, "env_keys": env_keys, "launchctl_checked": launchctl_checked, "loaded": loaded, "running": running, "pid": pid, "launchd_domain": launchd_domain, **({"control_plane_checked": True, "control_plane_ok": bool(cp_rep.get("ok")), "control_plane": cp_rep, **({"control_plane_error": cp_err} if cp_err else {})} if cp_rep is not None else {}), "issues": issues}
 def run_worker_service_restart(*, plist_path: str | Path | None = None, host: str | None = None, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
     if host is not None: return _run_remote(host, ["code-mower", "worker", "service", "restart", "--json", *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--plist-path": plist_path}, expected_action="service.restart")  # noqa: E701
@@ -433,7 +443,7 @@ def _parse_json_object(raw: bytes) -> dict[str, Any] | None:
     try: parsed = json.loads(raw.decode("utf-8")) if raw.strip() else None  # noqa: E701
     except (UnicodeDecodeError, ValueError): return None  # noqa: E701
     return parsed if isinstance(parsed, dict) else None
-def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = None, check_auth: bool = False, allow_insecure_localhost: bool = False, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, http_get: HttpGetFn | None = None) -> dict[str, Any]:
+def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = None, check_auth: bool = False, allow_insecure_localhost: bool = False, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, http_get: HttpGetFn | None = None, worker_id: str | None = None) -> dict[str, Any]:
     try:
         base_url, valid_timeout = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=allow_insecure_localhost), worker._pos_float(timeout, "timeout")
         valid_token = worker._validate_secret_token(str(token or ""), worker.WORKER_TOKEN_ENV_KEY) if check_auth else None
@@ -447,7 +457,7 @@ def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = 
     rz_ok = rz_err is None and rz_code == 200 and rz_schema_ok and rz_health == "ok" and not rz_owner_action
     rz_detail = "/readyz healthy (HTTP 200)" if rz_ok else f"/readyz unhealthy ({rz_err or (f'HTTP {rz_code}' if rz_code != 200 else ('invalid Cloud Gate health payload' if not rz_schema_ok else ('owner_action required' if rz_owner_action else f'status={rz_health or "unknown"}')))})"
     rz_wp = rz_body.get("worker_pool") if (rz_schema_ok and rz_body is not None and isinstance(rz_body.get("worker_pool"), Mapping)) else None
-    readyz: dict[str, Any] = {"ok": rz_ok, "status": "ok" if rz_ok else ("unreachable" if rz_code is None else "unhealthy"), "http_status": rz_code, "health_status": rz_health, "worker_pool_enabled": rz_wp is not None if (rz_schema_ok and rz_body is not None) else None, "detail": rz_detail}
+    readyz: dict[str, Any] = {"ok": rz_ok, "status": "ok" if rz_ok else ("unreachable" if rz_code is None else "unhealthy"), "http_status": rz_code, "health_status": rz_health, "version": (v.strip() if (rz_schema_ok and rz_body is not None and isinstance(v := rz_body.get("version"), str) and v.strip()) else None), "worker_pool_enabled": rz_wp is not None if (rz_schema_ok and rz_body is not None) else None, "detail": rz_detail}
     worker_status: dict[str, Any] | None = None
     if check_auth:
         if not rz_ok:
@@ -458,7 +468,8 @@ def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = 
             ws_body = _parse_json_object(ws_raw) if (ws_err is None and ws_code == 200) else None
             ws_valid = ws_body is not None and ws_body.get("schema") == _WORKER_STATUS_SCHEMA and isinstance(ws_body.get("workers"), list) and isinstance(ws_body.get("queue"), Mapping)
             if ws_err is None and ws_code == 200 and ws_valid and ws_body is not None:
-                worker_status = {"ok": True, "status": "ok", "http_status": 200, "online_workers": sum(1 for w in ws_body["workers"] if isinstance(w, Mapping) and not w.get("stale")), "policy_count": ws_body.get("policy_count") if type(ws_body.get("policy_count")) is int else None, "detail": "/worker/status authenticated (HTTP 200)"}
+                matched = next((w for w in ws_body["workers"] if isinstance(w, Mapping) and w.get("worker_id") == worker_id and w.get("stale") is False), None) if worker_id else None
+                worker_status = {"ok": True, "status": "ok", "http_status": 200, "online_workers": sum(1 for w in ws_body["workers"] if isinstance(w, Mapping) and w.get("stale") is False), "policy_count": ws_body.get("policy_count") if type(ws_body.get("policy_count")) is int else None, **({"worker_online": matched is not None, "worker_version": matched.get("version") if matched else None, "worker_seen": matched.get("last_seen_at") if matched else None, "worker_lanes": matched.get("lanes") if matched else None, "worker_active_jobs": (matched.get("active_jobs") if type(matched.get("active_jobs")) is int else None) if matched else None} if worker_id else {}), "detail": "/worker/status authenticated (HTTP 200)"}
             elif ws_code in {401, 403}:
                 worker_status = {"ok": False, "status": "auth_mismatch", "http_status": ws_code, "detail": f"control-plane /worker/status rejected worker token (HTTP {ws_code})"}
             elif ws_code == 404:
@@ -751,7 +762,7 @@ def render_worker_text(report: Mapping[str, Any]) -> str:
         ws = cp.get("worker_status") if isinstance(cp.get("worker_status"), Mapping) else {}
         sm = report.get("smoke") if isinstance(report.get("smoke"), Mapping) else None
         lines.extend([f"Mode: {'dry-run (pass --apply to pair)' if report.get('dry_run') else 'applied'}  Paired: {report.get('paired')}", f"Control plane: {report.get('control_plane_url') or 'unset'} (readyz={rz.get('status', 'skipped')}, auth={ws.get('status', 'skipped')})", f"Env file: {report.get('env_file')} (0600, token {report.get('token_action')})", f"Plist: {report.get('plist_path')}  Lanes: {', '.join(report.get('lanes') or ())}  Concurrency: {report.get('concurrency')}", *([f"Railway sync: {report['railway_hint']}"] if report.get("railway_hint") else []), *([f"Smoke: {sm.get('status')}", *(f"- {c.get('provider')}: {c.get('status')} - {c.get('detail')}" for c in (sm.get("checks") or ()) if isinstance(c, Mapping) and not c.get("ok"))] if sm and not sm.get("ok") else [])])
-    elif action == "service.status": lines.extend([f"Healthy: {report.get('healthy')}  Version: {report.get('version') or 'unknown'}", f"Plist: {report.get('plist_path')} (exists={report.get('plist_exists')}, ok={report.get('plist_ok')})", f"Env: {report.get('env_file')} (ok={report.get('env_ok')}, token_present={report.get('token_present')})", *(f"warning: {i}" for i in (report.get("issues") or ()))])  # noqa: E701
+    elif action == "service.status": lines.extend([f"Healthy: {report.get('healthy')}  Version: {report.get('version') or 'unknown'}", f"Plist: {report.get('plist_path')} (exists={report.get('plist_exists')}, ok={report.get('plist_ok')})", f"Env: {report.get('env_file')} (ok={report.get('env_ok')}, token_present={report.get('token_present')})", *(["Control plane: " + ("ok" if report.get("control_plane_ok") else f"failed ({report.get('control_plane_error') or 'unknown'})")] if report.get("control_plane_checked") else []), *(f"warning: {i}" for i in (report.get("issues") or ()))])  # noqa: E701
     elif action == "smoke":
         sm = report.get("summary") if isinstance(report.get("summary"), Mapping) else {}
         lines.extend([f"Status: {report.get('status')} ({sm.get('passed', 0)}/{sm.get('total', 0)} passed)", *(f"- {c.get('provider')}: {c.get('status')} - {c.get('detail')}" for c in (report.get("checks") or ()) if isinstance(c, Mapping))])
@@ -776,7 +787,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tok_grp.add_argument("--token-file", type=Path, default=None)
             tok_grp.add_argument("--rotate-token", action="store_true")
     svc_sub = sub.add_parser("service", help="Install, inspect, restart, or remove the worker LaunchAgent.").add_subparsers(dest="service_cmd", required=True)
-    for name, specs in (("install", (("--control-plane-url", {"default": None}), *lc, *ep, ("--python", {"dest": "python_exe", "type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("status", (("--host", {"default": None}), *ep)), ("restart", (("--plist-path", {"type": Path, "default": None}), ("--host", {"default": None}), ("--no-launchctl", {"action": "store_true"}), ("--json", {"action": "store_true"}))), ("remove", (("--remove-env", {"action": "store_true"}), ("--host", {"default": None}), *ep))):
+    for name, specs in (("install", (("--control-plane-url", {"default": None}), *lc, *ep, ("--python", {"dest": "python_exe", "type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("status", (("--host", {"default": None}), ("--check-control-plane", {"action": "store_true"}), ("--control-plane-url", {"default": None}), *ep)), ("restart", (("--plist-path", {"type": Path, "default": None}), ("--host", {"default": None}), ("--no-launchctl", {"action": "store_true"}), ("--json", {"action": "store_true"}))), ("remove", (("--remove-env", {"action": "store_true"}), ("--host", {"default": None}), *ep))):
         p = svc_sub.add_parser(name)
         for fl, kw in specs: p.add_argument(fl, **kw)  # noqa: E701
     args = parser.parse_args(raw)

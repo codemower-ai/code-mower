@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TextIO
 
-from .. import pr_budget
+from .. import __version__, pr_budget
 from . import audit_dispatch, policy_parity, worker_api
 from .audit_dispatch import AuditVerdictPayload, IdempotentAuditDispatchLedger
 from .auth import (
@@ -1513,6 +1513,7 @@ def create_webhook_http_server(
                         body["repositories"] = poll_dict["repositories"]
                         body["shadow_status_context"] = reconciler.shadow_status_context
                 if self.path == "/readyz":
+                    body["version"] = __version__
                     body["installations"] = reconciler.client.token_provider.health_snapshot()
                     body["policy_auto_read_enabled"] = (
                         getattr(reconciler.client, "allow_policy_auto_read", False) is True
@@ -1527,6 +1528,7 @@ def create_webhook_http_server(
                         is True
                     )
                     body["auto_merge_enabled"] = getattr(reconciler.client, "allow_auto_merge", False) is True
+                    body["worker_api_enabled"] = worker_api_enabled
                 if self.path == "/readyz" and state_store is not None:
                     try:
                         body["worker_pool"] = worker_api.build_readyz_worker_pool(state_store)

@@ -459,4 +459,37 @@ class WorkerServiceTests(unittest.TestCase):
                 parsed_apply = json.loads(buf2.getvalue())
                 self.assertEqual((rc2, parsed_apply["ok"], parsed_apply["paired"], worker.load_worker_env(env_path, env={})[worker.WORKER_TOKEN_ENV_KEY]), (0, True, True, "cmw-file-token-0001"))
                 self.assertNotIn("cmw-file-token-0001", buf2.getvalue())
+
+    def test_service_status_check_control_plane_and_auth_ready_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h, url, hp = Path(tmp), "https://gate.example.invalid", []
+            worker_service.run_worker_init(control_plane_url=url, apply=True, skip_smoke=True, no_launchctl=True, home=h)
+            pl_path, env_path = h / worker_service.DEFAULT_PLIST_REL, h / ".config/code-mower/worker.env"
+            pl = plistlib.loads(pl_path.read_bytes())
+            pl["ProgramArguments"].extend(["--worker-id", "w-mac-1"])
+            pl_path.write_bytes(plistlib.dumps(pl, fmt=plistlib.FMT_XML, sort_keys=True))
+            rz_ok = json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok", "version": "3.0.0"}).encode()
+            ws_ok = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "w-mac-1", "version": "3.0.0", "lanes": ["codex", "claude"], "last_seen_at": 123.5, "active_jobs": 0, "stale": False}], "queue": {}, "policy_count": 2}).encode()
+            def ok_http(u: str, hdrs: dict[str, str], _t: float) -> tuple[int, bytes, str | None]:
+                hp.append((u, "Authorization" in hdrs))
+                return (200, rz_ok, None) if u.endswith("/readyz") else (200, ws_ok, None)
+            cp_ok = worker_service.run_worker_service_status(check_control_plane=True, control_plane_url=url, no_launchctl=True, home=h, http_get=ok_http)
+            self.assertEqual((cp_ok["ok"], cp_ok["control_plane_auth_ready"], cp_ok["control_plane_checked"], cp_ok["control_plane_ok"], cp_ok["worker_id"], cp_ok["control_plane"]["readyz"]["version"], cp_ok["control_plane"]["worker_status"]["worker_online"], cp_ok["control_plane"]["worker_status"]["worker_lanes"], cp_ok["control_plane"]["worker_status"]["worker_active_jobs"], "Control plane: ok" in worker_service.render_worker_text(cp_ok)), (True, True, True, True, "w-mac-1", "3.0.0", True, ["codex", "claude"], 0, True))
+            with mock.patch.object(worker_service, "_default_http_get", side_effect=ok_http), redirect_stdout(out := io.StringIO()):
+                rc = cli.main(["worker", "service", "status", "--check-control-plane", "--control-plane-url", url, "--env-file", str(env_path), "--plist-path", str(pl_path), "--no-launchctl", "--json"])
+            self.assertEqual((rc, json.loads(out.getvalue())["control_plane_ok"]), (0, True))
+            hp.clear()
+            cp_bad = worker_service.run_worker_service_status(check_control_plane=True, control_plane_url="https://[bad", no_launchctl=True, home=h, http_get=ok_http)
+            cp_wrong = worker_service.run_worker_service_status(check_control_plane=True, control_plane_url="https://other.example.invalid", no_launchctl=True, home=h, http_get=ok_http)
+            worker_service.run_worker_service_install(control_plane_url="https://other.example.invalid", no_launchctl=True, home=h)
+            cp_plain = worker_service.run_worker_service_status(no_launchctl=True, home=h)
+            cp_conf = worker_service.run_worker_service_status(check_control_plane=True, no_launchctl=True, home=h, http_get=ok_http)
+            env_path.write_text(f"CODE_MOWER_WORKER_TOKEN={'x' * 20}\n", encoding="utf-8"); os.chmod(env_path, 0o600)  # noqa: E702
+            cp_nourl = worker_service.run_worker_service_status(check_control_plane=True, no_launchctl=True, home=h, http_get=ok_http)
+            cp_rem_to: list[float] = []
+            cp_rem = worker_service.run_worker_service_status(host="ops@mac.local", check_control_plane=True, control_plane_url=url, run=lambda a, **kw: (cp_rem_to.append(float(kw["timeout"])), subprocess.CompletedProcess(a, 1, json.dumps({"action": "service.status", "ok": False, "control_plane_checked": True, "control_plane_ok": False, "control_plane_error": "auth mismatch"}), ""))[1])
+            ws_nostale = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "w-mac-1", "version": "3.0.0"}], "queue": {}}).encode()
+            cp_nostale = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="w-mac-1", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_nostale, None))
+            with redirect_stdout(io.StringIO()): rc_emit = worker_service._emit(cp_bad, as_json=True)  # noqa: E701
+            self.assertEqual((hp, cp_bad["ok"], cp_bad["control_plane_checked"], cp_bad["control_plane_ok"], "invalid control-plane URL" in cp_bad["control_plane_error"], "Control plane: failed" in worker_service.render_worker_text(cp_bad), rc_emit, cp_wrong["ok"], cp_plain["control_plane_url"], cp_plain["healthy"], cp_plain["control_plane_auth_ready"], cp_plain["control_plane_url_conflict"], cp_conf["ok"], cp_nourl["ok"], cp_nourl["control_plane_auth_ready"], cp_rem["ok"], cp_rem["control_plane_ok"], cp_rem["control_plane_error"], cp_rem_to[0] >= worker_service.runners.SSH_TIMEOUT + 2 * worker.DEFAULT_HTTP_TIMEOUT_SECONDS + 10.0, cp_nostale["worker_status"]["worker_online"], cp_nostale["worker_status"]["online_workers"]), ([], False, True, False, True, True, 1, False, "https://other.example.invalid", True, False, True, False, False, False, False, False, "auth mismatch", True, False, 0))
 if __name__ == "__main__": unittest.main()  # noqa: E701
