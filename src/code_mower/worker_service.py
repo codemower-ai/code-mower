@@ -455,7 +455,7 @@ def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = 
     rz_ok = rz_err is None and rz_code == 200 and rz_schema_ok and rz_health == "ok" and not rz_owner_action
     rz_detail = "/readyz healthy (HTTP 200)" if rz_ok else f"/readyz unhealthy ({rz_err or (f'HTTP {rz_code}' if rz_code != 200 else ('invalid Cloud Gate health payload' if not rz_schema_ok else ('owner_action required' if rz_owner_action else f'status={rz_health or "unknown"}')))})"
     rz_wp = rz_body.get("worker_pool") if (rz_schema_ok and rz_body is not None and isinstance(rz_body.get("worker_pool"), Mapping)) else None
-    readyz: dict[str, Any] = {"ok": rz_ok, "status": "ok" if rz_ok else ("unreachable" if rz_code is None else "unhealthy"), "http_status": rz_code, "health_status": rz_health, "worker_pool_enabled": rz_wp is not None if (rz_schema_ok and rz_body is not None) else None, "detail": rz_detail}
+    readyz: dict[str, Any] = {"ok": rz_ok, "status": "ok" if rz_ok else ("unreachable" if rz_code is None else "unhealthy"), "http_status": rz_code, "health_status": rz_health, "version": (v.strip() if (rz_schema_ok and rz_body is not None and isinstance(v := rz_body.get("version"), str) and v.strip()) else None), "worker_pool_enabled": rz_wp is not None if (rz_schema_ok and rz_body is not None) else None, "detail": rz_detail}
     worker_status: dict[str, Any] | None = None
     if check_auth:
         if not rz_ok:

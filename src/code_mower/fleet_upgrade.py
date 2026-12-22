@@ -1,6 +1,6 @@
 """Day-2 fleet upgrade orchestrator for `code-mower upgrade --fleet`."""
 from __future__ import annotations
-import ipaddress, json, math, os, re, shlex, shutil, signal, subprocess, sys, time  # noqa: E401
+import ipaddress, json, math, os, re, shlex, shutil, signal, socket, subprocess, sys, time  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
@@ -29,8 +29,11 @@ def _validate_control_plane_url(raw: str | None) -> str | None:
     except (worker.WorkerError, ValueError) as exc: raise FleetUpgradeError(f"invalid --control-plane-url: {exc}") from exc  # noqa: E701
 def _is_loopback_host(url: str) -> bool:
     if (host := (urlsplit(url).hostname or "").strip().lower().rstrip(".")) == "localhost" or host.endswith(".localhost"): return True  # noqa: E701
-    try: ip = ipaddress.ip_address(host.split("%", 1)[0]); return ip.is_loopback or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback)  # noqa: E701, E702
-    except ValueError: return False  # noqa: E701
+    try: ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(host.split("%", 1)[0])  # noqa: E701
+    except ValueError:
+        try: ip = ipaddress.IPv4Address(socket.inet_aton(host))  # noqa: E701
+        except OSError: return False  # noqa: E701
+    return ip.is_loopback or ip.is_unspecified or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and (ip.ipv4_mapped.is_loopback or ip.ipv4_mapped.is_unspecified))
 def _validate_worker_hosts(raw_hosts: Sequence[str] | None) -> tuple[str, ...]:
     if raw_hosts is None: return ()  # noqa: E701
     if isinstance(raw_hosts, str): raise FleetUpgradeError("--worker-host entries must be a sequence of host strings")  # noqa: E701
@@ -291,9 +294,10 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
                 ts = float(raw_ts) if (ws is not None and isinstance(raw_ts := ws.get("worker_seen"), (int, float)) and not isinstance(raw_ts, bool)) else None
                 if not isinstance(cp, Mapping) or cp.get("ok") is not True or ws is None or ws.get("ok") is not True: v_err = str((ws or {}).get("detail") or (cp.get("error") if isinstance(cp, Mapping) else None) or f"worker ({host}) failed authenticated /worker/status check")  # noqa: E701
                 else:
+                    cp_ver_ok = (readyz_ver is None) or (isinstance(cp_ver := (rz.get("version") if isinstance(rz := cp.get("readyz"), Mapping) else None), str) and bool(cp_ver.strip()) and _vers_match(cp_ver, readyz_ver)) or (skip_version_check and cp_ver is None)
                     base_seen, exp_l, hb_l = ((wid, ts if ts is not None else -1.0) if (base_seen is None or base_seen[0] != wid) else base_seen), set(_extract_lanes(v_pay) or host_lanes), ({x.strip() for x in raw_hl if isinstance(x, str) and x.strip()} if isinstance(raw_hl := ws.get("worker_lanes"), list) else set())
-                    if ws.get("worker_online") is True and (valid_ver is None or _vers_match(ws.get("worker_version"), valid_ver)) and (not exp_l or hb_l == exp_l) and ts is not None and ts > base_seen[1]: seen_wids.add(wid); v_err = None; break  # noqa: E701, E702
-                    v_err = f"worker ({host}) missing fresh authenticated post-restart check-in at {valid_ver!r}"
+                    if cp_ver_ok and ws.get("worker_online") is True and (valid_ver is None or _vers_match(ws.get("worker_version"), valid_ver)) and (not exp_l or hb_l == exp_l) and ts is not None and ts > base_seen[1]: seen_wids.add(wid); v_err = None; break  # noqa: E701, E702
+                    v_err = f"control plane version {cp_ver!r} != {readyz_ver!r} during worker ({host}) verification" if not cp_ver_ok else f"worker ({host}) missing fresh authenticated post-restart check-in at {valid_ver!r}"
                 if (v_rem := v_deadline - clock()) <= 0 or (valid_poll > 0 and v_rem <= valid_poll): break  # noqa: E701
                 sleeper(min(valid_poll, v_rem))
             _record({"step": step_name, "host": host, "ok": v_err is None, "status": "ok" if v_err is None else "failed", "commands": cmds, **({"exit_code": v_rc} if v_err is not None and v_rc is not None else {}), **({"error": v_err} if v_err is not None else {"self_update_ok": True, "smoke_ok": True, **({"checkin_ok": True} if verify_url is not None else {})})})
