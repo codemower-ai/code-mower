@@ -25,7 +25,7 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
     "pr_lane_heads": frozenset({"repo", "pr_number", "lane", "head_sha", "observed_at"}),
 }
 _PUB_TABLE_SQL = "CREATE TABLE IF NOT EXISTS audit_job_publications (lease_token TEXT PRIMARY KEY, worker_id TEXT NOT NULL, reserved_at REAL NOT NULL, expires_at REAL NOT NULL)"
-_P2_FOLLOWUP_TABLE_SQL = "CREATE TABLE IF NOT EXISTS p2_followup_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, findings_digest TEXT NOT NULL, claim_token TEXT NOT NULL, issue_number INTEGER, expires_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, findings_digest))"
+_P2_FOLLOWUP_TABLE_SQL = "CREATE TABLE IF NOT EXISTS p2_followup_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, findings_digest TEXT NOT NULL, claim_token TEXT NOT NULL, issue_number INTEGER, comment_id INTEGER, expires_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, findings_digest))"
 _SCHEMA_STMTS = (
     "CREATE TABLE audit_jobs (dispatch_id TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('queued','leased','completed','superseded','failed')), lease_token TEXT, worker_id TEXT, leased_at REAL, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), infra_retries INTEGER NOT NULL DEFAULT 0 CHECK (infra_retries >= 0), verdict TEXT, digest TEXT, summary TEXT, findings_count INTEGER, error_code TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, lane))",
     "CREATE INDEX idx_audit_jobs_queue ON audit_jobs (status, lane, created_at)",
@@ -198,6 +198,7 @@ class GateStateStore:
                 raise GateStateStoreError(f"unsupported schema_version: {version}")
             tx.execute(_PUB_TABLE_SQL)
             tx.execute(_P2_FOLLOWUP_TABLE_SQL)
+            if "comment_id" not in {r[1] for r in tx.execute("PRAGMA table_info(p2_followup_claims)").fetchall()}: tx.execute("ALTER TABLE p2_followup_claims ADD COLUMN comment_id INTEGER")  # noqa: E701
     @staticmethod
     def _job_dict(row: sqlite3.Row, *, include_lease_token: bool = False) -> dict[str, Any]:
         return dict(row) if include_lease_token else {k: row[k] for k in row.keys() if k != "lease_token"}
@@ -472,20 +473,20 @@ class GateStateStore:
         slug, sha, ts, ttl = _normalize_repo(repo), _req_str("head_sha", head_sha.lower(), max_len=64), self._now_ts(now), _req_float("ttl_seconds", ttl_seconds, positive=True)
         _req_int("pr_number", pr_number, minimum=1); _req_str("findings_digest", findings_digest, max_len=128)  # noqa: E702
         with self._lock, self._write_tx() as conn:
-            row = conn.execute("SELECT issue_number, expires_at FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=?", (slug, pr_number, sha, findings_digest)).fetchone()
-            if row is not None and float(row["expires_at"]) > ts: return None, None  # noqa: E701
+            row = conn.execute("SELECT issue_number, comment_id, expires_at FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=?", (slug, pr_number, sha, findings_digest)).fetchone()
+            if row is not None and (row["comment_id"] is not None or float(row["expires_at"]) > ts): return None, None  # noqa: E701
             tok, prev_issue = secrets.token_hex(16), (int(row["issue_number"]) if row is not None and row["issue_number"] is not None else None)
-            conn.execute("INSERT OR REPLACE INTO p2_followup_claims (repo, pr_number, head_sha, findings_digest, claim_token, issue_number, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (slug, pr_number, sha, findings_digest, tok, prev_issue, ts + ttl))
+            conn.execute("INSERT OR REPLACE INTO p2_followup_claims (repo, pr_number, head_sha, findings_digest, claim_token, issue_number, comment_id, expires_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)", (slug, pr_number, sha, findings_digest, tok, prev_issue, ts + ttl))
             return tok, prev_issue
     def verify_p2_followup_claim(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, *, now: float | None = None) -> bool:
         with self._lock:
-            return self._conn_or_raise().execute("SELECT 1 FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND expires_at > ?", (_normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token, self._now_ts(now))).fetchone() is not None
-    def complete_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, issue_number: int) -> None:
-        with self._lock, self._write_tx() as conn: conn.execute("UPDATE p2_followup_claims SET issue_number=? WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=?", (_req_int("issue_number", issue_number, minimum=1), _normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token))  # noqa: E701
+            return self._conn_or_raise().execute("SELECT 1 FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND comment_id IS NULL AND expires_at > ?", (_normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token, self._now_ts(now))).fetchone() is not None
+    def complete_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, issue_number: int, *, comment_id: int | None = None) -> None:
+        with self._lock, self._write_tx() as conn: conn.execute("UPDATE p2_followup_claims SET issue_number=?, comment_id=COALESCE(?, comment_id) WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=?", (_req_int("issue_number", issue_number, minimum=1), (None if comment_id is None else _req_int("comment_id", comment_id, minimum=1)), _normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token))  # noqa: E701
     def release_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, *, clear_issue_number: int | None = None) -> None:
         k = (_normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token)
         with self._lock, self._write_tx() as conn:
-            if clear_issue_number is not None: conn.execute("DELETE FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number=?", (*k, _req_int("clear_issue_number", clear_issue_number, minimum=1)))  # noqa: E701
+            if clear_issue_number is not None: conn.execute("DELETE FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND comment_id IS NULL AND issue_number=?", (*k, _req_int("clear_issue_number", clear_issue_number, minimum=1)))  # noqa: E701
             else:
-                conn.execute("DELETE FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number IS NULL", k)
-                conn.execute("UPDATE p2_followup_claims SET expires_at=0 WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number IS NOT NULL", k)
+                conn.execute("DELETE FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number IS NULL AND comment_id IS NULL", k)
+                conn.execute("UPDATE p2_followup_claims SET expires_at=0 WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number IS NOT NULL AND comment_id IS NULL", k)

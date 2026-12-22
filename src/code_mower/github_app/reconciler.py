@@ -3842,7 +3842,8 @@ class Reconciler:
                 _claim_ok = lambda: store is None or (claim_tok is not None and store.verify_p2_followup_claim(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, now=self._clock()))  # noqa: E731
                 if store is not None:
                     claim_tok, claimed_issue = store.claim_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, now=self._clock())
-                    if claim_tok is None: return live_snap, live_verdict  # noqa: E701
+                    if claim_tok is None:
+                        (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E702
                     if claimed_issue is not None:
                         if self._client.verify_p2_followup_issue(slug, claimed_issue, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live): issue_number = claimed_issue  # noqa: E701
                         else: _rel(claimed_issue); return _drift_event(live_pr)  # noqa: E701,E702
@@ -3881,6 +3882,7 @@ class Reconciler:
                 if (posted_login := str(((posted.get("user") or {}).get("login")) or "").strip().lower()) and posted_login != bot_login:
                     with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
                     _rel(); LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: comment author %r != expected bot login %r", slug, snapshot.pr_number, posted_login, bot_login); return pre_post[0], pre_post[1]  # noqa: E702
+                if store is not None and claim_tok is not None: store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, issue_number, comment_id=cid if type(cid := posted.get("id")) is int and cid >= 1 else 1)  # noqa: E701
                 if posted_graduation is not None: posted_graduation.append(True)  # noqa: E701
                 post = _refresh_confirmed()
                 return post if isinstance(post, _HeadMoved) else _guard_graduated(post[0], post[2], post[1])
