@@ -512,18 +512,18 @@ def is_blocked_check_run_waived(run: Mapping[str, Any], *, lane: str, pr_number:
     target = str(head_sha or "").strip().lower()
     blockers = [cm_decisions.AuditFinding(severity=r["severity"], title=r["title"], location=f"{r['file']}:{r['line']}" if r["line"] >= 1 else r["file"], detail="", lane=lane, finding_id=r["finding_id"], title_is_sanitized=True, blocking=True, head_sha=target if _FULL_SHA_RE.fullmatch(target) else "") for r in rows if r["severity"] in blk_sevs]
     return bool(blockers) and all(cm_decisions.decision_for_finding(f, decision_records) is not None for f in blockers)
-def _expand_cross_pr_audit_check_runs(client: Any, slug: str, sha: str, runs: Sequence[Mapping[str, Any]], *, pr_number: int) -> tuple[Mapping[str, Any], ...]:
-    colliding = {name for r in runs if isinstance(r, Mapping) and (name := str(r.get("name") or "").strip()).startswith(_AUDIT_CHECK_PREFIX) and isinstance(out := r.get("output"), Mapping) and (tm := _CHECK_RUN_TITLE_RE.fullmatch(str(out.get("title") or ""))) is not None and int(tm.group("pr")) != pr_number}
-    if not colliding: return tuple(runs)  # noqa: E701
-    merged, seen = list(runs), {r["id"] for r in runs if isinstance(r, Mapping) and type(r.get("id")) is int}
+def _expand_cross_pr_audit_check_runs(client: Any, slug: str, sha: str, runs: Sequence[Mapping[str, Any]], *, pr_number: int, is_trusted_check_run: Callable[[Mapping[str, Any]], bool] | None, norm_lane: Callable[[str], str], raise_on_error: bool = False) -> tuple[tuple[Mapping[str, Any], ...], bool]:
+    if is_trusted_check_run is None or not (colliding := {name for r in runs if isinstance(r, Mapping) and (name := str(r.get("name") or "").strip()).startswith(_AUDIT_CHECK_PREFIX) and is_trusted_check_run(r) and norm_lane(name[len(_AUDIT_CHECK_PREFIX):]) and isinstance(out := r.get("output"), Mapping) and (tm := _CHECK_RUN_TITLE_RE.fullmatch(str(out.get("title") or ""))) is not None and int(tm.group("pr")) != pr_number}): return tuple(runs), True  # noqa: E701
+    merged, seen, ok = list(runs), {r["id"] for r in runs if isinstance(r, Mapping) and type(r.get("id")) is int}, True
     for cname in sorted(colliding):
-        try: extra = _safe_api(client.list_check_runs, slug, sha, check_name=cname, filter_mode="all")  # noqa: E701
-        except TypeError: extra = None  # noqa: E701
-        for er in extra or ():
+        try: extra = client.list_check_runs(slug, sha, check_name=cname, filter_mode="all") if raise_on_error else _safe_api(client.list_check_runs, slug, sha, check_name=cname, filter_mode="all")  # noqa: E701
+        except TypeError: extra = ()  # noqa: E701
+        if extra is None: ok = False; continue  # noqa: E701, E702
+        for er in extra:
             if isinstance(er, Mapping) and (type(er.get("id")) is not int or er["id"] not in seen):
                 if type(er.get("id")) is int: seen.add(er["id"])  # noqa: E701
                 merged.append(er)
-    return tuple(merged)
+    return tuple(merged), ok
 def _latest_trusted_check_runs(check_runs: Sequence[Mapping[str, Any]], *, target_sha: str | None, is_trusted_check_run: Callable[[Mapping[str, Any]], bool], norm_lane: Callable[[str], str], expected_pr_number: int | None = None) -> dict[tuple[str, str], tuple[tuple[str, int, int], Mapping[str, Any]]]:
     latest: dict[tuple[str, str], tuple[tuple[str, int, int], Mapping[str, Any]]] = {}
     for idx, run in enumerate(check_runs):
@@ -609,13 +609,13 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     order_items = [it for it in order_items if it[0] in hist_scope]
     hist_audit_shas: set[str] = {s for s in c_ts if s in hist_scope and s != target}
     for rsha in all_hist_shas:
-        if rsha == target:
-            continue
-        if (runs := _safe_api(client.list_check_runs, slug, rsha)) is None:
+        if rsha == target: continue  # noqa: E701
+        exp_runs, exp_ok = (None, False) if (runs := _safe_api(client.list_check_runs, slug, rsha)) is None else _expand_cross_pr_audit_check_runs(client, slug, rsha, runs, pr_number=pr_number, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_product)
+        if not exp_ok or exp_runs is None:
             bad_shas.add(rsha)
             if rsha in c_ts: bad_ts[rsha] = c_ts[rsha]  # noqa: E701
             continue
-        runs_by_sha[rsha] = _expand_cross_pr_audit_check_runs(client, slug, rsha, runs, pr_number=pr_number)
+        runs_by_sha[rsha] = exp_runs
         for (_s, lane), ((_st, rid, idx), run) in _latest_trusted_check_runs(runs_by_sha[rsha], target_sha=rsha, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_product, expected_pr_number=pr_number).items():
             if lane not in req_info[0]:
                 continue

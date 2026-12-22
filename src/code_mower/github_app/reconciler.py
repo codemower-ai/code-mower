@@ -3033,7 +3033,10 @@ class Reconciler:
             for item in (pr_payload.get("labels") or [])
             if isinstance(item, Mapping) and item.get("name")
         )
-        check_runs = policy_parity._expand_cross_pr_audit_check_runs(self._client, slug, head_sha, self._client.list_check_runs(slug, head_sha), pr_number=pr_number)
+        pr_author = str((pr_payload.get("user") or {}).get("login") or "")
+        trusted_app_slugs_l, trusted_creators_l = validate_trusted_audit_identities(trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
+        is_trusted_cr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pr_author.strip().lower(), trusted_creators_lower=trusted_creators_l, trusted_app_slugs_lower=trusted_app_slugs_l)) if trusted_app_slugs_l else None
+        check_runs, _ = policy_parity._expand_cross_pr_audit_check_runs(self._client, slug, head_sha, self._client.list_check_runs(slug, head_sha), pr_number=pr_number, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, raise_on_error=True)
         commit_statuses = tuple(self._client.list_commit_statuses(slug, head_sha))
 
         changed_files: tuple[ChangedFileMetadata, ...] | None = None
@@ -3311,7 +3314,6 @@ class Reconciler:
             hk_bc = ("__unknown__" if (not hk_timeline_cache or hk_timeline_cache[0] is None) else policy_parity.latest_base_change_timestamp(hk_timeline_cache[0])) if is_empty_prt else ""
             return policy_parity.classify_housekeeping_workflow(wf, slug=slug, repo_id=repo_id, pr_number=pr_number, target_sha=target_sha, default_branch=default_branch, base_branch=base_branch, run_suite_id=sid if type(sid) is int and sid > 0 else None, touched_paths=touched, hk_wf_re=_INTERNAL_HOUSEKEEPING_WORKFLOW_RE, pr_hk_wf_re=_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE, head_ref=pr_head_ref if pr_head_repo_ok else "", commit_pulls=cp, latest_base_change_at=hk_bc, pr_created_at=pr_created_at)
 
-        pr_author = str((pr_payload.get("user") or {}).get("login") or "")
         owner_approved = False
         owner_changes_requested = False
         invalid_gate_override_reason: str | None = None
@@ -3323,18 +3325,17 @@ class Reconciler:
                 owner_logins=eff_owners,
             )
             owner_changes_requested = _has_owner_changes_requested(reviews, owner_logins=eff_owners)
-        trusted_app_slugs_l, trusted_creators_l = validate_trusted_audit_identities(trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
-        is_trusted_cr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pr_author.strip().lower(), trusted_creators_lower=trusted_creators_l, trusted_app_slugs_lower=trusted_app_slugs_l)) if trusted_app_slugs_l else None
         has_blocked_cr = bool(
             is_trusted_cr is not None and repo_policy is not None and repo_policy.p2_round_limit is not None
             and any(policy_parity.parse_check_run_findings(r, expected_lane=ln, expected_pr_number=pr_number, norm_lane=_normalize_audit_product_lane) is not None for (_s, ln), (_k, r) in policy_parity._latest_trusted_check_runs(check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, expected_pr_number=pr_number).items())
         )
         latest_pub_v: dict[str, tuple[tuple[int, int, int], str]] = {}
         if repo_policy is not None and repo_policy.p2_round_limit is not None and self._client.actions_read_enabled and repo_id is not None:
+            pub_snap = PullRequestSnapshot(repo=slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, state="open", draft=False, author=pr_author, labels=(), head_ref="", base_ref=base_branch, updated_at="", default_branch=default_branch, publication_runs=publication_runs, actions_read_enabled=True, repo_private=repo_private)
             for c_idx, c in enumerate(comments):
                 if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and (pb := _parse_publication_comment_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha)) is not None:
                     pm, prid, pcid, _ = pb
-                    if prid in publication_runs and (pln := _normalize_audit_product_lane(str(pm.get("lane") or ""))) and (pv := str(pm.get("verdict") or "").strip().upper()) in {"PASS", "BLOCKED"}:
+                    if (pln := _normalize_audit_product_lane(str(pm.get("lane") or ""))) and (pv := str(pm.get("verdict") or "").strip().upper()) in {"PASS", "BLOCKED"} and _is_publication_comment_attested(pub_snap, body=str(c.get("body") or ""), run_id=prid, comment_id=pcid):
                         psk = (pm.get("created_at") if type(pm.get("created_at")) is int else 0, pcid, c_idx)
                         if pln not in latest_pub_v or psk >= latest_pub_v[pln][0]: latest_pub_v[pln] = (psk, pv)  # noqa: E701
         has_blocked_pub_c = any(v == "BLOCKED" for _k, v in latest_pub_v.values())

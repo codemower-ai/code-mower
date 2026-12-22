@@ -601,6 +601,7 @@ class PolicyParityTests(unittest.TestCase):
         paths_cp = len(server.paths)
         v_other_pr, server.check_runs[("acme/widget", head)] = rec_act.reconcile_pr("acme/widget", 77).verdict, orig_head_runs
         self.assertEqual(sum(p.endswith(f"/{head}/check-runs") for p in server.paths[paths_cp:]), 2)
+        self.assertEqual((policy_parity._expand_cross_pr_audit_check_runs(cli_act, "acme/widget", head, [{**other_pr_cl, "id": 397, "app": {"slug": "evil-app"}}], pr_number=77, is_trusted_check_run=lambda r: (r.get("app") or {}).get("slug") == "code-mower-app", norm_lane=lambda s: s)[1], policy_parity._expand_cross_pr_audit_check_runs(type("_C", (), {"list_check_runs": staticmethod(lambda *_a, **_k: (_ for _ in ()).throw(GitHubAPIError("GET", "/x", 502, "boom")))})(), "acme/widget", head, [{**other_pr_cl, "id": 398, "app": {"slug": "code-mower-app"}}], pr_number=77, is_trusted_check_run=lambda _r: True, norm_lane=lambda s: s)[1]), (True, False))
         # Out-of-order late Check Run finish on an intervening round fails closed instead of bridging over it.
         orig_r3 = list(server.check_runs[("acme/widget", SHAS[3])])
         server.check_runs[("acme/widget", SHAS[3])] = [orig_r3[0], {**orig_r3[1], "started_at": "2026-12-14T00:30:00Z", "completed_at": "2026-12-14T00:30:00Z"}, orig_r3[2]]
