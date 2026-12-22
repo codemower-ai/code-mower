@@ -183,7 +183,10 @@ If a workflow still calls a deleted local file:
 2. If it depends on legacy Codex/Claude shell-wrapper behavior, restore the
    thin product wrapper in a small rollback PR, then make that wrapper delegate
    to the package command before retrying mirror deletion.
-3. Run `code-mower --help-all` to confirm package ownership, and verify workflows no longer reference local mirrors or `CODE_MOWER_USE_LOCAL=1` fallbacks before retrying deletion.
+3. Run `code-mower --help-all` to confirm
+   whether the package owns that command or the product repo still does.
+4. Verify workflows have zero `CODE_MOWER_USE_LOCAL=1` fallback or
+   mirrored-file references before retrying deletion.
 
 Keep mirror removal separate from feature work. A failed migration should never
 block normal product development.

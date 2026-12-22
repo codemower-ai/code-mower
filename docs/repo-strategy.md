@@ -61,6 +61,10 @@ evidence generation when a local calibration corpus is available. A pass means
 the repo is ready for standalone shadow mode. It does not mean the repo-local
 tools can be deleted yet.
 
+Deleting mirrors requires a later clean standalone-default cycle; migration is
+deliberately conservative: inventory is not deletion approval, and product
+feature work should not depend on mirror removal.
+
 The expected migration order is:
 
 1. standalone command matches repo-local read-only commands
@@ -80,8 +84,7 @@ As of `v0.1.0-alpha.22`, the private reference/product repos have proved the
 standalone checkout path, the standalone-default wrapper path, and the
 mirror-removal path. Their product wrappers prefer the pinned standalone
 command, workflows call `tools/code_mower` entrypoints, and mirrored
-implementation files can be absent while `migration mirror-removal-plan` reports
-`mirrors_removed`.
+implementation files can be absent.
 
 The package should now be treated as the source of truth for product-support
 wrapper behavior. Product repos may keep a small reviewed copy of generated

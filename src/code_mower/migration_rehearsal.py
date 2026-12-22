@@ -397,8 +397,6 @@ def run_package_install_rehearsal(
     python: Path | None = None,
     work_dir: Path | None = None,
     timeout: int = 180,
-    shadow_cycles: int = 1,
-    standalone_default_cycles: int = 1,
     pip_index_url: str = "",
     pip_extra_index_urls: Sequence[str] | None = None,
     candidate_index_url: str = "",

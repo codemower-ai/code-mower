@@ -3504,14 +3504,12 @@ jobs:
     def test_migration_cli_active_subcommands_without_migration_mirror(self) -> None:
         from code_mower import migration
 
-        self.assertIsNone(importlib.util.find_spec("code_mower.migration_mirror"))
-        for argv, code in ((["mirror-removal-plan"], 2), (["runner-aliases"], 2), (["wrapper-rehearsal", "--help"], 0), (["setup-drift", "--help"], 0), (["release-readiness", "--help"], 0), (["package-install-rehearsal", "--help"], 0)):
-            with redirect_stdout(StringIO()), mock.patch("sys.stderr", StringIO()), self.assertRaises(SystemExit) as raised:
+        for argv, code in ((["mirror-removal-plan"], 2), (["runner-aliases"], 2), (["package-install-rehearsal", "--shadow-cycles", "1"], 2), (["package-install-rehearsal", "--standalone-default-cycles", "1"], 2), (["wrapper-rehearsal", "--help"], 0), (["setup-drift", "--help"], 0), (["release-readiness", "--help"], 0), (["package-install-rehearsal", "--help"], 0)):
+            with redirect_stdout(StringIO()), mock.patch("sys.stderr", StringIO()), self.assertRaisesRegex(SystemExit, f"^{code}$"):
                 migration.main(argv)
-            self.assertEqual(raised.exception.code, code)
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            self.assertIsNone(migration._default_local_command(repo))
+            self.assertEqual((importlib.util.find_spec("code_mower.migration_mirror"), migration._default_local_command(repo)), (None, None))
             for path, exp in ((repo / "tools" / "code_mower_cli.py", lambda p: (sys.executable, str(p))), (repo / "tools" / "code_mower", lambda p: (str(p),))):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("", encoding="utf-8")

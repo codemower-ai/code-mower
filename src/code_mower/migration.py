@@ -577,8 +577,7 @@ def _resolve_command(command_text: str) -> tuple[str, ...]:
 
 
 def _default_local_command(repo_path: Path) -> tuple[str, ...] | None:
-    cmd, cli = repo_path / "tools" / "code_mower", repo_path / "tools" / "code_mower_cli.py"
-    return (str(cmd),) if cmd.is_file() else ((sys.executable, str(cli)) if cli.is_file() else None)
+    return (str(p),) if (p := repo_path / "tools" / "code_mower").is_file() else ((sys.executable, str(p)) if (p := repo_path / "tools" / "code_mower_cli.py").is_file() else None)
 
 
 def _default_package_command() -> tuple[str, ...]:
@@ -1337,8 +1336,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="seconds to wait between pip install attempts",
     )
     package_install.add_argument("--timeout", type=int, default=180)
-    package_install.add_argument("--shadow-cycles", type=int, default=1)
-    package_install.add_argument("--standalone-default-cycles", type=int, default=1)
     package_install.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
@@ -1415,8 +1412,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 python=args.python,
                 work_dir=args.work_dir,
                 timeout=args.timeout,
-                shadow_cycles=args.shadow_cycles,
-                standalone_default_cycles=args.standalone_default_cycles,
                 pip_index_url=args.pip_index_url,
                 pip_extra_index_urls=args.pip_extra_index_url,
                 allow_package_index=args.allow_package_index,
