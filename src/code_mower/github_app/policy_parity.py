@@ -16,22 +16,13 @@ AutoMergePolicy = policy_spec.AutoMergePolicy
 RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None),
     ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None),
     ("max_pr_lines", int | None, None), ("max_pr_files", int | None, None),
-    ("auto_merge", AutoMergePolicy, AutoMergePolicy()),
-    ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES),
-    ("path_profile_rules", tuple[tuple[str, str], ...], ()),
-    ("policy_profile", str | None, None)], frozen=True)
-_PR_SIZE_KEYS = ("max_pr_lines", "max_pr_files")
-_PR_SIZE_TARGETS = frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
-_AUDIT_CHECK_PREFIX = "code-mower/audit/"
+    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("path_profile_rules", tuple[tuple[str, str], ...], ()), ("policy_profile", str | None, None)], frozen=True)
+_PR_SIZE_KEYS, _PR_SIZE_TARGETS = ("max_pr_lines", "max_pr_files"), frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
+_AUDIT_CHECK_PREFIX, _MAX_CHECK_RUN_HINT_CHARS = "code-mower/audit/", 200
 _CHECK_RUN_TITLE_RE = re.compile(r"^PR #(?P<pr>[1-9][0-9]{0,9}) (?P<lane>[a-z0-9][a-z0-9_-]{0,31}) audit - (?P<verdict>pass|blocked)$")
 _CHECK_RUN_SUMMARY_HEAD_RE = re.compile(r"^(?P<title>PR #[1-9][0-9]{0,9} [a-z0-9][a-z0-9_-]{0,31} audit - (?:pass|blocked))\.(?: Findings: (?P<count>[0-9]{1,7})\.)? Digest: [0-9a-f]{64}$")
-_CHECK_RUN_HEADERS: Mapping[str, tuple[int, str]] = {
-    "| ID | Severity | File | Line | Title |": (5, "| --- | --- | --- | --- | --- |"),
-    "| ID | Severity | File | Line | Title | Fix Hint |": (6, "| --- | --- | --- | --- | --- | --- |"),
-    "| ID | Severity | File | Line | Title | Hint |": (6, "| --- | --- | --- | --- | --- | --- |"),
-}
+_CHECK_RUN_HEADERS: Mapping[str, tuple[int, str]] = {"| ID | Severity | File | Line | Title |": (5, "| --- | --- | --- | --- | --- |"), "| ID | Severity | File | Line | Title | Fix Hint |": (6, "| --- | --- | --- | --- | --- | --- |"), "| ID | Severity | File | Line | Title | Hint |": (6, "| --- | --- | --- | --- | --- | --- |")}
 _LINE_NUM_RE = re.compile(r"^(?:0|[1-9][0-9]{0,7})$")
-_MAX_CHECK_RUN_HINT_CHARS = 200
 def _safe_api(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     try:
         return fn(*args, **kwargs)
@@ -119,12 +110,9 @@ def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     pub, auth = cm_config.gate_publisher_from_config(parsed), cm_decisions.decision_authorities_from_config(parsed)
     owners = cm_decisions._configured_owner_login(surface.get("owner_login")) if isinstance(surface := parsed.get("owner_surface"), Mapping) else ()
     # code-mower.yml forbids P3 in audit.blocker_severities (cm_config.VALID_BLOCKER_SEVERITIES); delta_envelope P3 blockers are enforced in decisions.py and extract_p2_round_findings.
-    raw_rules = audit.get("path_profile_rules") if isinstance(audit, Mapping) else None
-    path_rules = tuple(sorted(policy_profiles.parse_path_profile_rules(raw_rules).items())) if raw_rules else ()
-    raw_prof = audit.get("policy_profile") if isinstance(audit, Mapping) and "policy_profile" in audit else None
-    base_bsevs = cm_config.effective_blocker_severities_from_config(parsed, include_path_escalations=False)
-    norm_bsevs = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in base_bsevs)
-    pol_prof = policy_profiles.resolve_policy_profile(raw_prof).name if (raw_prof is not None and norm_bsevs != cm_config.VALID_BLOCKER_SEVERITIES) else None
+    path_rules = tuple(sorted(policy_profiles.parse_path_profile_rules(raw_rules).items())) if (isinstance(audit, Mapping) and (raw_rules := audit.get("path_profile_rules"))) else ()
+    norm_bsevs = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in cm_config.effective_blocker_severities_from_config(parsed, include_path_escalations=False))
+    pol_prof = policy_profiles.resolve_policy_profile(audit["policy_profile"]).name if (isinstance(audit, Mapping) and "policy_profile" in audit and audit["policy_profile"] is not None and norm_bsevs != cm_config.VALID_BLOCKER_SEVERITIES) else None
     return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, path_profile_rules=path_rules, policy_profile=pol_prof, **limits)
 def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not raw:
@@ -208,12 +196,9 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
             else cm_config.DEFAULT_GATE_PUBLISHER
         )
         if "blocker_severities" in data:
-            if isinstance(raw_bs := data["blocker_severities"], (str, bytes, bytearray)) or not isinstance(raw_bs, (list, tuple)):
-                raise ValueError("blocker_severities must be a list")
-            parsed_bs = cm_config.parse_blocker_severities(raw_bs, field_name="blocker_severities")
-            blocker_severities = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in parsed_bs)
-        else:
-            blocker_severities = cm_config.VALID_BLOCKER_SEVERITIES
+            if isinstance(raw_bs := data["blocker_severities"], (str, bytes, bytearray)) or not isinstance(raw_bs, (list, tuple)): raise ValueError("blocker_severities must be a list")  # noqa: E701
+            blocker_severities = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in cm_config.parse_blocker_severities(raw_bs, field_name="blocker_severities"))
+        else: blocker_severities = cm_config.VALID_BLOCKER_SEVERITIES  # noqa: E701
         path_profile_rules = tuple(sorted(policy_profiles.parse_path_profile_rules(data["path_profile_rules"]).items())) if "path_profile_rules" in data else ()
         policy_profile = policy_profiles.resolve_policy_profile(data["policy_profile"]).name if data.get("policy_profile") is not None else None
     except (cm_config.ConfigError, ValueError, TypeError):
@@ -263,12 +248,9 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
         projection["auto_approve"] = policy.auto_approve.to_dict()
     if policy.auto_merge != AutoMergePolicy():
         projection["auto_merge"] = policy.auto_merge.to_dict()
-    if policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES:
-        projection["blocker_severities"] = list(policy.blocker_severities)
-    if policy.path_profile_rules:
-        projection["path_profile_rules"] = dict(policy.path_profile_rules)
-    if policy.policy_profile is not None and policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES:
-        projection["policy_profile"] = policy.policy_profile
+    if policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: projection["blocker_severities"] = list(policy.blocker_severities)  # noqa: E701
+    if policy.path_profile_rules: projection["path_profile_rules"] = dict(policy.path_profile_rules)  # noqa: E701
+    if policy.policy_profile is not None and policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: projection["policy_profile"] = policy.policy_profile  # noqa: E701
     if parse_repo_policy_projection(projection).policy_error is not None:
         raise ValueError("repo_policy_invalid")
     return projection
@@ -530,6 +512,18 @@ def is_blocked_check_run_waived(run: Mapping[str, Any], *, lane: str, pr_number:
     target = str(head_sha or "").strip().lower()
     blockers = [cm_decisions.AuditFinding(severity=r["severity"], title=r["title"], location=f"{r['file']}:{r['line']}" if r["line"] >= 1 else r["file"], detail="", lane=lane, finding_id=r["finding_id"], title_is_sanitized=True, blocking=True, head_sha=target if _FULL_SHA_RE.fullmatch(target) else "") for r in rows if r["severity"] in blk_sevs]
     return bool(blockers) and all(cm_decisions.decision_for_finding(f, decision_records) is not None for f in blockers)
+def _expand_cross_pr_audit_check_runs(client: Any, slug: str, sha: str, runs: Sequence[Mapping[str, Any]], *, pr_number: int) -> tuple[Mapping[str, Any], ...]:
+    colliding = {name for r in runs if isinstance(r, Mapping) and (name := str(r.get("name") or "").strip()).startswith(_AUDIT_CHECK_PREFIX) and isinstance(out := r.get("output"), Mapping) and (tm := _CHECK_RUN_TITLE_RE.fullmatch(str(out.get("title") or ""))) is not None and int(tm.group("pr")) != pr_number}
+    if not colliding: return tuple(runs)  # noqa: E701
+    merged, seen = list(runs), {r["id"] for r in runs if isinstance(r, Mapping) and type(r.get("id")) is int}
+    for cname in sorted(colliding):
+        try: extra = _safe_api(client.list_check_runs, slug, sha, check_name=cname, filter_mode="all")  # noqa: E701
+        except TypeError: extra = None  # noqa: E701
+        for er in extra or ():
+            if isinstance(er, Mapping) and (type(er.get("id")) is not int or er["id"] not in seen):
+                if type(er.get("id")) is int: seen.add(er["id"])  # noqa: E701
+                merged.append(er)
+    return tuple(merged)
 def _latest_trusted_check_runs(check_runs: Sequence[Mapping[str, Any]], *, target_sha: str | None, is_trusted_check_run: Callable[[Mapping[str, Any]], bool], norm_lane: Callable[[str], str], expected_pr_number: int | None = None) -> dict[tuple[str, str], tuple[tuple[str, int, int], Mapping[str, Any]]]:
     latest: dict[tuple[str, str], tuple[tuple[str, int, int], Mapping[str, Any]]] = {}
     for idx, run in enumerate(check_runs):
@@ -613,6 +607,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
             bad_shas.add(s)
             bad_ts[s] = max(bad_ts[s], pts) if s in bad_ts else pts
     order_items = [it for it in order_items if it[0] in hist_scope]
+    hist_audit_shas: set[str] = {s for s in c_ts if s in hist_scope and s != target}
     for rsha in all_hist_shas:
         if rsha == target:
             continue
@@ -620,7 +615,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
             bad_shas.add(rsha)
             if rsha in c_ts: bad_ts[rsha] = c_ts[rsha]  # noqa: E701
             continue
-        runs_by_sha[rsha] = tuple(runs)
+        runs_by_sha[rsha] = _expand_cross_pr_audit_check_runs(client, slug, rsha, runs, pr_number=pr_number)
         for (_s, lane), ((_st, rid, idx), run) in _latest_trusted_check_runs(runs_by_sha[rsha], target_sha=rsha, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_product, expected_pr_number=pr_number).items():
             if lane not in req_info[0]:
                 continue
@@ -628,6 +623,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
             if not after_bc:
                 if rsha in c_ts: bad_shas.add(rsha); bad_ts[rsha] = c_ts[rsha]  # noqa: E701, E702
                 continue
+            hist_audit_shas.add(rsha)
             is_pass = _check_run_header_matches(run, expected_lane=lane, expected_pr_number=pr_number, expected_verdict="pass", norm_lane=norm_product)[0]
             is_parsed_blk = not is_pass and parse_check_run_findings(run, expected_lane=lane, expected_pr_number=pr_number, norm_lane=norm_product) is not None
             if pts[0] == 1 and (is_pass or is_parsed_blk):
@@ -640,19 +636,21 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
                 hist_runs.append(run if str(run.get("head_sha") or "").strip().lower() == rsha else {**run, "head_sha": rsha})
     if len(ordered := _order_shas_to_head(order_items, target)) < repo_policy.p2_round_limit:
         return {}, {}, tuple(hist_runs)
-    sha_ts: dict[str, tuple[int, float]] = {}
+    ordered_set, tl_pos, sha_ts = set(ordered), {sha: i for i, sha in enumerate(cand_shas)}, {}
+    bad_shas.update(s for s in hist_audit_shas if s not in ordered_set)
     for s, (pts, *_r) in order_items:
         sha_ts[s] = min(sha_ts[s], pts) if s in sha_ts else pts
-    tl_pos = {sha: i for i, sha in enumerate(cand_shas)}
     if any(b not in bad_ts and b not in tl_pos for b in bad_shas):
         return {}, {}, tuple(hist_runs)
-    max_bad_ts = max(bad_ts.values(), default=None)
-    max_bad_tl = max((tl_pos[b] for b in bad_shas if b not in bad_ts and b in tl_pos), default=-1)
+    max_bad_tl = max((tl_pos[b] for b in bad_shas if b in tl_pos), default=-1)
+    max_bad_ts = max((bad_ts[b] for b in bad_shas if b not in tl_pos and b in bad_ts), default=None)
     diffs, reset_idx = {}, 0
     for idx in range(1, len(ordered)):
         prev_s, cur_s = ordered[idx - 1], ordered[idx]
-        if prev_s in bad_shas or cur_s in bad_shas or (max_bad_ts is not None and sha_ts.get(prev_s, (1, 0.0)) <= max_bad_ts) or (max_bad_tl >= 0 and tl_pos.get(prev_s, -1) <= max_bad_tl):
-            reset_idx = idx + (1 if cur_s in bad_shas else 0); continue  # noqa: E702
+        bad_prev = prev_s in bad_shas or (max_bad_ts is not None and sha_ts.get(prev_s, (1, 0.0)) <= max_bad_ts) or (max_bad_tl >= 0 and tl_pos.get(prev_s, -1) <= max_bad_tl)
+        bad_cur = cur_s in bad_shas or (max_bad_ts is not None and sha_ts.get(cur_s, (1, 0.0)) <= max_bad_ts) or (max_bad_tl >= 0 and tl_pos.get(cur_s, -1) <= max_bad_tl)
+        if bad_prev or bad_cur or (prev_s in tl_pos and cur_s in tl_pos and tl_pos[prev_s] > tl_pos[cur_s]):
+            reset_idx = idx + (1 if bad_cur else 0); continue  # noqa: E702
         cmp_res = (_norm_diff_pair(_safe_api(diff_provider, slug, ordered[idx - 1], ordered[idx])) if diff_provider is not None else None) or (_safe_api(client.compare_commits_metadata, slug, ordered[idx - 1], ordered[idx], repo_private=repo_private) if repo_private is False else None)
         reset_idx = idx if cmp_res is None else (diffs.__setitem__((ordered[idx - 1], ordered[idx]), cmp_res) or reset_idx)
     if len(verified := ordered[reset_idx:]) < repo_policy.p2_round_limit:

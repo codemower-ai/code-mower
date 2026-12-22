@@ -133,13 +133,9 @@ class PublicationPolicy:
 
 
 def default_include_structured_findings_for_preset(preset: str) -> bool:
-    """Return preset default for sanitized structured findings (`solo`/`team` True, `regulated` False)."""
     return preset in {"solo", "team"}
 
-
-def parse_publication_policy(
-    raw: Mapping[str, Any] | None, *, default_include_structured_findings: bool = False
-) -> PublicationPolicy:
+def parse_publication_policy(raw: Mapping[str, Any] | None, *, default_include_structured_findings: bool = False) -> PublicationPolicy:
     """Strictly parse a `publication` mapping, failing closed on any unknown key or invalid type."""
     if raw is None:
         return PublicationPolicy(include_structured_findings=default_include_structured_findings)
@@ -150,9 +146,7 @@ def parse_publication_policy(
         include_structured_findings=raw.get("include_structured_findings", default_include_structured_findings),
     )
 
-
 _UNSET_PUBLICATION: Any = object()
-
 
 @dataclass(frozen=True)
 class PolicySpec:

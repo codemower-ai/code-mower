@@ -3033,7 +3033,7 @@ class Reconciler:
             for item in (pr_payload.get("labels") or [])
             if isinstance(item, Mapping) and item.get("name")
         )
-        check_runs = tuple(self._client.list_check_runs(slug, head_sha))
+        check_runs = policy_parity._expand_cross_pr_audit_check_runs(self._client, slug, head_sha, self._client.list_check_runs(slug, head_sha), pr_number=pr_number)
         commit_statuses = tuple(self._client.list_commit_statuses(slug, head_sha))
 
         changed_files: tuple[ChangedFileMetadata, ...] | None = None

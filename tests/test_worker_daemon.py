@@ -244,22 +244,14 @@ class WorkerDaemonTests(unittest.TestCase):
             self.assertEqual({k: v for k, v in parsed.findings[0].items() if k != "finding_id"}, {"severity": "P0", "file": "src/auth.py", "line": 21, "title": "Critical auth flaw", "fix_hint": "Verify HMAC before parsing JSON"})
             self.assertRegex(parsed.findings[1]["finding_id"], r"^codex:[0-9a-f]{12,24}$")
             self.assertEqual({k: v for k, v in parsed.findings[1].items() if k != "finding_id"}, {"severity": "P2", "file": "[redacted-path]", "line": 5, "title": "Low priority issue"})
-            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "antigravity", "include_structured_findings": True, "diff_truncated": True, "verdict": "BLOCKED", "findings": [
-                {"severity": "P1", "title": "Missing check", "file": "src/a.py", "line": 3, "fix_hint": "Verify head_sha matches current PR head before waiving", "detail": "Do not leak free-form detail prose"},
-                {"severity": "P2", "title": "Detail not published", "file": "src/b.py", "line": 4, "detail": "Free-form detail prose must stay local"},
-                {"severity": "P2", "title": "Backtick hint dropped", "file": "src/d.py", "line": 6, "fix_hint": "Remove hardcoded credential `short-secret` before merge"},
-                {"severity": "P2", "title": "Curly quote \u201csecret-val\u201d in title", "file": "src/e.py", "line": 7, "fix_hint": "Remove \u201csecret-val\u201d from handler"},
-            ]}), encoding="utf-8")
+            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "antigravity", "include_structured_findings": True, "diff_truncated": True, "verdict": "BLOCKED", "findings": [{"severity": "P1", "title": "Missing check", "file": "src/a.py", "line": 3, "fix_hint": "Verify head_sha matches current PR head before waiving", "detail": "Do not leak free-form detail prose"}, {"severity": "P2", "title": "Detail not published", "file": "src/b.py", "line": 4, "detail": "Free-form detail prose must stay local"}, {"severity": "P2", "title": "Backtick hint dropped", "file": "src/d.py", "line": 6, "fix_hint": "Remove hardcoded credential `short-secret` before merge"}, {"severity": "P2", "title": "Curly quote \u201csecret-val\u201d in title", "file": "src/e.py", "line": 7, "fix_hint": "Remove \u201csecret-val\u201d from handler"}]}), encoding="utf-8")
             agy_parsed = worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=9, head_sha=sha, lane="antigravity")
             assert agy_parsed.findings is not None
-            self.assertTrue(agy_parsed.findings_truncated)
             self.assertRegex(agy_parsed.findings[0]["finding_id"], r"^antigravity-cli:[0-9a-f]{12,24}$")
-            self.assertEqual(agy_parsed.findings[0].get("fix_hint"), "Verify head_sha matches current PR head before waiving")
-            self.assertNotIn("secret-val", agy_parsed.findings[3]["title"])
-            self.assertTrue(all("fix_hint" not in agy_parsed.findings[i] for i in (1, 2, 3)))
+            self.assertTrue(agy_parsed.findings_truncated and agy_parsed.findings[0].get("fix_hint") == "Verify head_sha matches current PR head before waiving" and "secret-val" not in agy_parsed.findings[3]["title"] and all("fix_hint" not in agy_parsed.findings[i] for i in (1, 2, 3)))
             (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "codex", "include_structured_findings": True, "verdict": "BLOCKED", "comment_body": "- [P1] Drop \u201csecret-fb\u201d token \u2014 src/a.py:9\n"}), encoding="utf-8")
             fb_parsed = worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=9, head_sha=sha, lane="codex")
-            self.assertTrue(fb_parsed.findings and "secret-fb" not in fb_parsed.findings[0]["title"])
+            self.assertTrue(fb_parsed.findings and fb_parsed.findings_truncated and "secret-fb" not in fb_parsed.findings[0]["title"])
             remote, real_sha = _create_remote_bare_repo(root, pr_number=45)
             job = {"lease_token": "lease-blocked-1", "repo": "acme/demo", "pr_number": 45, "head_sha": real_sha, "lane": "claude"}
             script = f"import json, os, pathlib; pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'claude', 'repo': 'acme/demo', 'pr_number': 45, 'head_sha_start': {real_sha!r}, 'head_sha_end': {real_sha!r}, 'verdict': 'BLOCKED', 'summary': 'One blocking defect', 'include_structured_findings': True, 'findings': [{{'severity': 'P1', 'title': 'Unhandled error', 'file': 'hello.txt', 'line': 1, 'fix_hint': 'Handle empty input cleanly'}}], 'findings_total': 1}}))"

@@ -260,11 +260,10 @@ def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any]
     if norm_raw is not None and (any(isinstance(it, dict) for it in norm_raw) or raw_verdict.upper() != "BLOCKED"):
         extract_input["findings"] = norm_titles(norm_raw)
     elif isinstance(raw_body, str):
-        m_items, m_inc = publication._extract_marker_findings(raw_body)
+        m_items, _ = publication._extract_marker_findings(raw_body)
         if fb_items := (m_items or publication._extract_bullet_findings(raw_body)):
-            legacy_total, b_trunc = publication._extract_legacy_comment_totals(raw_body, len(fb_items))
-            extract_input["findings"], extract_input["comment_body"] = norm_titles(fb_items), None
-            extract_input["findings_truncated"] = extract_input["findings_truncated"] or m_inc or b_trunc
+            legacy_total, _ = publication._extract_legacy_comment_totals(raw_body, len(fb_items))
+            extract_input["findings"], extract_input["comment_body"], extract_input["findings_truncated"] = norm_titles(fb_items), None, True
     sanitized, total_valid, truncated = publication.extract_sanitized_findings_with_metadata(extract_input, strip_worktree_prefix=True)
     with _guard("invalid_verdict_artifact", publication.Refused, ValueError):
         publication.validate_findings(sanitized)

@@ -1221,17 +1221,21 @@ class GitHubAppClient:
         *,
         per_page: int = 100,
         max_pages: int = 10,
+        check_name: str | None = None,
+        filter_mode: str | None = None,
     ) -> list[dict[str, Any]]:
         prefix = self._repo_prefix(repo)
         if not _SHA40_RE.match(str(head_sha or "")):
             raise ValueError(f"head_sha must be a 40-char hex SHA: {head_sha!r}")
+        if filter_mode is not None and filter_mode not in {"latest", "all"}: raise ValueError(f"invalid check_runs filter_mode: {filter_mode!r}")  # noqa: E701
+        extra_q = "".join(f"&{k}={quote(v, safe='')}" for k, v in (("check_name", check_name), ("filter", filter_mode)) if v)
         runs: list[dict[str, Any]] = []
         expected_total: int | None = None
         reached_terminal_page = False
         for page in range(1, max_pages + 1):
             path = (
                 f"{prefix}/commits/{head_sha}/check-runs"
-                f"?per_page={per_page}&page={page}"
+                f"?per_page={per_page}&page={page}{extra_q}"
             )
             resp = self.request("GET", path)
             if not isinstance(resp.payload, dict) or not isinstance(
