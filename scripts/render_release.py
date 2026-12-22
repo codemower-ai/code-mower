@@ -20,7 +20,7 @@ from code_mower.release_metadata import ReleaseMetadataError, load_release_metad
 START = "<!-- code-mower:release-facts:start -->"
 END = "<!-- code-mower:release-facts:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z|^docs/(?:.+/)?[^/]+-v[0-9])")
-_HISTORICAL_H2_RE = re.compile(r"^##\s+v([0-9]+\.[0-9]+\.[0-9]+)\b")
+_HISTORICAL_H2_RE = re.compile(r"(?i)^##\s+.*(?:\b(?:history|historical|changelog|prior|previous|archived|legacy|migration\s+from|upgrading\s+from)\b|\bv[0-9]+\.[0-9]+\.[0-9]+\s+post-merge\s+release\s+runbook\b)")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:;|(?<!\be\.g)(?<!\bi\.e)\.(?=\s|$)|\band\b|\bbut\b)", re.IGNORECASE)
 _HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:(?:\bsince|\bdeprecated\s+in|\bintroduced\s+in|\bsuperseded|\bupgraded?\s+from)\s+[`'\"]?\s*\Z|\bfor\s+example\b|\be\.g\.|\bmcp\s+sdk\b)")
 _EXAMPLE_PREFIX_RE = re.compile(r"(?i)(?:\bfor\s+example\b|\be\.g\.)")
@@ -30,6 +30,7 @@ _PLACEHOLDER_TAG_RE = re.compile(rf"`v({_PEP440_VER})`")
 _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
     ("package-spec", False, re.compile(rf"code-mower(?:\[[A-Za-z0-9._,-]+\])?==({_PEP440_VER}){_VER_END}")),
     ("cli-version", False, re.compile(rf"`code-mower\s+({_PEP440_VER})`")),
+    ("reusable-ref", False, re.compile(rf"--reusable-ref\s+v({_PEP440_VER}){_VER_END}")),
     ("current-version", True, re.compile(rf"(?i)\bcurrent\s+v({_PEP440_VER}){_VER_END}")),
     ("runtime-image", False, re.compile(rf"code-mower-runtime:v({_PEP440_VER}){_VER_END}")),
     ("start-here", True, re.compile(rf"(?i)\bStart\s+here\s*\(v({_PEP440_VER})\)")),
@@ -140,8 +141,7 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
                 in_fence, prev_line = not in_fence, ""
                 continue
             if not in_fence and stripped.startswith(("# ", "## ")):
-                m_h2 = _HISTORICAL_H2_RE.match(stripped)
-                in_hist_sec, in_hist_para, sec_lines, prev_line, placeholders = bool(m_h2 and m_h2.group(1) != current_version), False, 0, "", set()
+                in_hist_sec, in_hist_para, sec_lines, prev_line, placeholders = bool(_HISTORICAL_H2_RE.match(stripped)), False, 0, "", set()
             if not stripped:
                 in_hist_para, prev_line = False, ""
                 continue
