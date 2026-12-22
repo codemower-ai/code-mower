@@ -833,6 +833,10 @@ class DoctorFleetTests(unittest.TestCase):
             env.add_repo("owner/hybrid-step-uses", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - uses: codemower-ai/code-mower@v2.2.0\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-env-standalone", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    env:\n      CODE_MOWER_STANDALONE_VENV: /opt/cm-venv\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-env-embedded", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "env:\n  CODE_MOWER_EMBEDDED_GATE: '1'\njobs:\n  t:\n    steps:\n      - run: echo ok\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-gate-name", files={".code-mower/policy.yml": valid_policy, ".github/workflows/custom-gate.yml": "name: Code Mower gate\njobs:\n  g:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-gate-job", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-checks.yml": "jobs:\n  g:\n    name: code-mower/gate\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-runner", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-audit.yml": "jobs:\n  a:\n    runs-on: [self-hosted, code-mower-audit]\n    steps:\n      - run: echo audit\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-runner-map", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-lane.yml": "jobs:\n  a:\n    runs-on:\n      labels: [self-hosted, code-mower-lane]\n    steps:\n      - run: echo lane\n"}, variables=base_vars, secrets=[])
 
             rep_mix = doctor_fleet.run_fleet_doctor(
                 fleet_repos=[
@@ -840,6 +844,7 @@ class DoctorFleetTests(unittest.TestCase):
                     "owner/actions-no-wf", "owner/hybrid-pin-drift", "owner/hybrid-pin-ok", "owner/hybrid-wf-drift",
                     "owner/hybrid-legacy-wf", "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf", "owner/hybrid-cloud-audit-wf",
                     "owner/hybrid-step-uses", "owner/hybrid-env-standalone", "owner/hybrid-env-embedded",
+                    "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-custom-runner-map",
                 ],
                 gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "2.3.0", rules_check_fn=_OK_RULES, env={}, home=home,
             )
@@ -866,7 +871,11 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertEqual(cm["fleet.repo.owner/hybrid-wf-drift.version_pin"].status, STATUS_FAIL)
         self.assertEqual(cm["fleet.repo.owner/hybrid-legacy-wf.version_pin"].status, STATUS_WARN)
         self.assertEqual(cm["fleet.credentials.owner/hybrid-legacy-wf"].status, STATUS_FAIL)
-        for warn_slug in ("owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf", "owner/hybrid-cloud-audit-wf", "owner/hybrid-step-uses", "owner/hybrid-env-standalone", "owner/hybrid-env-embedded"):
+        for warn_slug in (
+            "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf", "owner/hybrid-cloud-audit-wf",
+            "owner/hybrid-step-uses", "owner/hybrid-env-standalone", "owner/hybrid-env-embedded",
+            "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-custom-runner-map",
+        ):
             self.assertEqual(cm[f"fleet.repo.{warn_slug}.version_pin"].status, STATUS_WARN, warn_slug)
 
     def test_fleet_upgrade_zero_workflow_cloud_gate_repos(self) -> None:

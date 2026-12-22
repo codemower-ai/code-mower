@@ -243,6 +243,27 @@ _LEGACY_WORKFLOW_ENV_KEYS = frozenset({
     "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED",
     "CODE_MOWER_EMBEDDED_GATE",
 })
+_LEGACY_WORKFLOW_TITLES = frozenset({
+    "code mower gate",
+    "code mower local cli audits",
+    "code mower local audit publication",
+    "code mower local audit request",
+    "code mower agent pr labeler",
+    "code mower fix-round dispatch",
+    "code mower claude clear stale audits",
+    "code mower codex clear stale audits",
+    "code mower clear stale audits",
+    "claude audit labeler",
+    "codex audit labeler",
+    "code mower cloud audits (ubuntu)",
+    "code mower audit label cleanup",
+    "code mower gate health",
+    "code mower pr ops",
+    "code mower weekly status",
+    "code mower owner notify",
+    "antigravity shadow audit",
+})
+_LEGACY_RUNNER_LABELS = frozenset({"code-mower-audit", "code-mower-lane"})
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
 _POLICY_SCHEMA_ERR_MAP = (("exceeds maximum allowed size", "exceeds maximum allowed size"), ("top-level document must be a mapping", "top-level document must be a mapping"), ("unknown policy spec key", "unknown policy spec key(s)"), ("unknown blocking key", "unknown blocking key(s)"), ("unknown budgets key", "unknown budgets key(s)"), ("unknown auto_approve key", "unknown auto_approve key(s)"), ("version must be", f"version must be {policy_spec.POLICY_SPEC_VERSION}"), ("blocking.severities", "invalid blocking.severities"), ("blocking.p2_round_limit", "invalid blocking.p2_round_limit"), ("blocking must be", "blocking must be a mapping"), ("lanes", "invalid lanes configuration"), ("gate_publisher", "invalid gate_publisher (expected cloud_app or github_actions)"), ("auto_approve", "invalid auto_approve configuration"), ("protected_paths", "invalid protected_paths"), ("budgets.max_diff_bytes", "invalid budgets.max_diff_bytes"), ("budgets.max_pr_lines", "invalid budgets.max_pr_lines"), ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"), ("preset", "invalid preset (expected solo, team, or regulated)"))
 
@@ -258,17 +279,32 @@ def _env_has_legacy_cm_key(env_map: Any) -> bool:
     )
 
 
+def _runs_on_has_cm_label(raw: Any) -> bool:
+    if isinstance(raw, str):
+        return raw.strip().lower() in _LEGACY_RUNNER_LABELS
+    if isinstance(raw, list):
+        return any(isinstance(v, str) and v.strip().lower() in _LEGACY_RUNNER_LABELS for v in raw)
+    if isinstance(raw, Mapping):
+        return _runs_on_has_cm_label(raw.get("labels")) or _runs_on_has_cm_label(raw.get("group"))
+    return False
+
+
 def _workflow_has_cm_invocation(doc: Any) -> bool:
-    # Pure YAML structural check: inspects only job/step `uses:` and `env:` keys (never parses shell `run:` scripts).
+    # Pure YAML structural check: inspects workflow/job `name:`, `runs-on:`, `uses:`, and `env:` keys (never parses shell `run:` scripts).
     if not isinstance(doc, Mapping):
         return False
-    if _env_has_legacy_cm_key(doc.get("env")):
+    if (isinstance(wf_name := doc.get("name"), str) and " ".join(wf_name.split()).lower() in _LEGACY_WORKFLOW_TITLES) or _env_has_legacy_cm_key(doc.get("env")):
         return True
     jobs = doc.get("jobs")
     if not isinstance(jobs, Mapping):
         return False
     for j in (jv for jv in jobs.values() if isinstance(jv, Mapping)):
-        if _is_cm_uses(j.get("uses")) or _env_has_legacy_cm_key(j.get("env")):
+        if (
+            (isinstance(j_name := j.get("name"), str) and j_name.strip().lower() == "code-mower/gate")
+            or _runs_on_has_cm_label(j.get("runs-on"))
+            or _is_cm_uses(j.get("uses"))
+            or _env_has_legacy_cm_key(j.get("env"))
+        ):
             return True
         for s in (sv for sv in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(sv, Mapping)):
             if _is_cm_uses(s.get("uses")) or _env_has_legacy_cm_key(s.get("env")):
