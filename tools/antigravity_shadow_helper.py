@@ -51,12 +51,27 @@ def _default_builder_identity() -> dict[str, dict[str, str]]:
 
 def _import_policy_spec() -> Any | None:
     src_dir = TOOLS_DIR.parent / "src"
-    if src_dir.is_dir() and str(src_dir) not in sys.path:
-        sys.path.append(str(src_dir))
+    checkout_pkg = src_dir / "code_mower"
+    has_checkout_spec = (
+        not src_dir.is_symlink()
+        and checkout_pkg.is_dir()
+        and not checkout_pkg.is_symlink()
+        and (checkout_pkg / "policy_spec.py").is_file()
+    )
+    if has_checkout_spec:
+        src_str = str(src_dir)
+        if sys.path[:1] != [src_str]:
+            if src_str in sys.path:
+                sys.path.remove(src_str)
+            sys.path.insert(0, src_str)
     try:
         from code_mower import policy_spec
-    except ImportError:
-        return None
+    except ModuleNotFoundError as exc:
+        if exc.name == "yaml" or (
+            not has_checkout_spec and exc.name in {"code_mower", "code_mower.policy_spec"}
+        ):
+            return None
+        raise
     return policy_spec
 
 
@@ -90,6 +105,8 @@ def _load_config_mapping(config_path: Path) -> dict[str, Any]:
         if config_path.name != "code-mower.yml" or config_path.parent.name == ".code-mower":
             raise FileNotFoundError(f"config file not found: {config_path}")
         repo_root = config_path.parent
+        if not repo_root.is_dir():
+            raise FileNotFoundError(f"repository root not found: {repo_root}")
         policy_path = repo_root / ".code-mower" / "policy.yml"
         _validate_policy_path(policy_path, repo_root=repo_root)
         if policy_path.exists():

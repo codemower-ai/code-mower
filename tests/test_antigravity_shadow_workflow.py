@@ -177,10 +177,34 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
                 )
                 load_v2.assert_called_once_with(custom_v2)
 
-            # Missing explicit non-default config path fails closed instead of falling back.
-            for missing_explicit in (repo / "missing-custom.yml", repo / ".code-mower" / "missing.yml"):
-                with self.subTest(missing_explicit=missing_explicit.name), self.assertRaises(FileNotFoundError):
+            # Missing explicit non-default config path or nonexistent repo root fails closed.
+            for missing_explicit in (
+                repo / "missing-custom.yml",
+                repo / ".code-mower" / "missing.yml",
+                repo / "nonexistent-repo" / "code-mower.yml",
+            ):
+                with self.subTest(missing_explicit=str(missing_explicit)), self.assertRaises(FileNotFoundError):
                     helper.classify_google_provenance(ag_pr, config_path=missing_explicit)
+
+            # Checkout src/ is preferred ahead of site-packages when importing policy_spec.
+            expected_src = str(ROOT / "src")
+            with patch.object(sys, "path", ["/fake/site-packages"]):
+                imported = helper._import_policy_spec()
+                self.assertIs(imported, policy_spec)
+                self.assertEqual(sys.path[0], expected_src)
+
+            # Non-missing ImportError from checkout policy_spec is not masked as stdlib fallback.
+            orig_import = __import__
+
+            def _broken_import(name: str, *args: object, **kwargs: object) -> object:
+                if name == "code_mower":
+                    raise ImportError("broken checkout import")
+                return orig_import(name, *args, **kwargs)
+
+            with patch("builtins.__import__", side_effect=_broken_import), self.assertRaisesRegex(
+                ImportError, "broken checkout import"
+            ):
+                helper._import_policy_spec()
 
             # Malformed non-mapping config document fails closed instead of using empty identity.
             non_mapping = repo / "non-mapping.yml"
