@@ -116,6 +116,30 @@ class PrSizeGuardrailTests(unittest.TestCase):
                        dict(decision_authorities_override=True, decision_authorities=("delegate",))):
             self.assertEqual(default_metadata_gate_evaluator(replace(snap, **change)).reasons, BLOCKED)
 
+    def test_solo_org_preset_pr_size_waiver(self):
+        solo_limit = policy.parse_repo_policy_projection({"max_pr_lines": 600, "policy_profile": "solo"})
+        server, rec = active(solo_limit)
+        marker = f"<!-- CODE_MOWER_DECISION: id=D by=owner scope=topic resolves=pr_size_exceeded head_sha={SHA_A} -->"
+        snap = replace(
+            rec._build_snapshot(REPO, server.pr), repo="codemower-ai/code-mower", repo_owner_type="organization",
+            author="owner", labels=("builder:antigravity", "needs-claude-audit"),
+            comments=({"user": {"login": "owner"}, "body": marker},),
+        )
+        self.assertEqual(default_metadata_gate_evaluator(snap).reasons, ("audit_pending",))
+        for change in (
+            dict(repo_policy=policy.parse_repo_policy_projection({"max_pr_lines": 600, "policy_profile": "team"})),
+            dict(repo_policy=policy.parse_repo_policy_projection({"max_pr_lines": 600, "policy_profile": "regulated"})),
+            dict(repo_policy=policy.RepoPolicy(from_default_branch_config=True, max_pr_lines=600, policy_profile="")),
+            dict(repo_policy=policy.RepoPolicy(from_default_branch_config=False, max_pr_lines=600, policy_profile="solo")),
+            dict(repo_owner_type="user"),
+            dict(repo_owner_type=""),
+            dict(owner_logins=("owner", "co-owner")),
+            dict(labels=("builder:human", "needs-claude-audit")),
+            dict(labels=("needs-claude-audit",)),
+            dict(comments=({"user": {"login": "intruder"}, "body": marker},)),
+        ):
+            self.assertEqual(default_metadata_gate_evaluator(replace(snap, **change)).reasons, BLOCKED)
+
     def test_owner_decisions(self):
         decision = dict(id="D", scope="pr_size", head_sha=SHA_A, by="owner")
         for login, fields in (("delegate", {}), ("owner", {"head_sha": SHA_B}), ("owner", {"scope": "protected_path"}),
