@@ -26,17 +26,17 @@ _SEMVER_VER = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|previe
 _HEADING_VER_RE = re.compile(rf"(?<!\w)[`*_]*v({_SEMVER_VER})[`*_]*(?![0-9A-Za-z_-]|\.[0-9A-Za-z])")
 _CM_CMD_RE = re.compile(r"(?:\bcode-mower(?=\s)|release_identity\.py)")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:;|(?<!\be\.g)(?<!\bi\.e)\.(?=\s|$)|\band\b|\bbut\b)", re.IGNORECASE)
-_HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:(?:\bsince|\bdeprecated\s+in|\bintroduced\s+in|\bsuperseded|\b(?:upgrad(?:e|ed|ing)|migrat(?:e|ed|ing|ion))\s+from(?:\s+(?:legacy|prior|previous))?|\bmcp\s+sdk)\s+[`'\"]?\s*\Z|(?:\bfor\s+example\b|\be\.g\.)[,:]?\s+(?:published\s+)?[`'\"]?\s*\Z)")
+_HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:(?:\bsince|\bdeprecated\s+in|\bintroduced\s+in|\bsuperseded|\b(?:upgrad(?:e|ed|ing)|migrat(?:e|ed|ing|ion))\s+from(?:\s+(?:legacy|prior|previous|older|release|code\s+mower))*|\bmcp\s+sdk)\s+[`'\"]?\s*\Z|(?:\bfor\s+example\b|\be\.g\.)[,:]?\s+(?:published\s+)?[`'\"]?\s*\Z)")
 _EXAMPLE_PREFIX_RE = re.compile(r"(?i)(?:\bfor\s+example\b|\be\.g\.)[,:]?\s+(?:published\s+)?[`'\"]?\s*\Z")
 _PEP440_VER = r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?"
 _VER_END = r"(?![0-9A-Za-z_-]|\.[0-9A-Za-z])"
 _PLACEHOLDER_TAG_RE = re.compile(rf"`v({_PEP440_VER})`")
 _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
     ("package-spec", False, re.compile(rf"(?i)(?<![A-Za-z0-9_.-])code[-_]mower(?:\[[A-Za-z0-9._,\s-]+\])?\s*={{2,3}}\s*v?({_PEP440_VER}){_VER_END}")),
-    ("upgrade-version", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:target-)?version(?:\s+|=)[`'\"]?v?({_SEMVER_VER})[`'\"]?{_VER_END}")),
+    ("upgrade-version", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:target-|to-)?version(?:\s+|=)[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("cli-version", False, re.compile(rf"(?<![A-Za-z0-9_.-])code-mower\s+v?({_PEP440_VER}){_VER_END}")),
-    ("reusable-ref", False, re.compile(rf"(?<![A-Za-z0-9-])--(?:reusable|target)-ref(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
-    ("cmd-ref", False, re.compile(rf"(?<![A-Za-z0-9-])--(?:ref|pin|tag)(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
+    ("reusable-ref", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:reusable|target)-ref(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
+    ("cmd-ref", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:ref|pin|tag)(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("release-var", False, re.compile(rf"(?:(?:RELEASE_(?:VERSION|TAG)|CODE_MOWER_(?:STANDALONE_REF|VERSION|TAG))(?:=|:?-))[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("git-pin", False, re.compile(rf"codemower-ai/code-mower\.git@v({_PEP440_VER}){_VER_END}")),
     ("current-version", True, re.compile(rf"(?i)\bcurrent\s+[`*_]*v({_PEP440_VER})[`*_]*{_VER_END}")),

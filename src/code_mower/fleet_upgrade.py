@@ -124,8 +124,8 @@ def _wait_railway_deploy(list_argv: Sequence[str], *, prior_ids: frozenset[str],
         if (rem := deadline - monotonic()) <= 0 or (poll_interval > 0 and rem <= poll_interval): break  # noqa: E701
         sleep(min(poll_interval, rem))
     return False, tracked_id, attempts, f"Railway deployment did not reach SUCCESS after {attempts} poll(s): {reason}"
-def _poll_readyz(readyz_url: str, *, expected_version: str | None, require_version: bool, require_workers: bool, expected_worker_version: str | None = None, expected_worker_keys: Sequence[str] = (), min_worker_seen: Mapping[str, float] | None = None, deadline: float, poll_interval: float, http_probe: HttpProbeFn, monotonic: Callable[[], float], sleep: Callable[[float], None]) -> tuple[bool, int, str, bool, dict[str, float]]:
-    attempts, reason, seen_out = 0, "deadline expired", {}
+def _poll_readyz(readyz_url: str, *, expected_version: str | None, require_version: bool, require_workers: bool, expected_worker_version: str | None = None, expected_worker_keys: Sequence[str] = (), deadline: float, poll_interval: float, http_probe: HttpProbeFn, monotonic: Callable[[], float], sleep: Callable[[float], None]) -> tuple[bool, int, str, bool]:
+    attempts, reason, base_seen = 0, "deadline expired", None
     while (rem := deadline - monotonic()) > 0:
         attempts += 1
         code, body, err = http_probe(readyz_url, min(10.0, rem))
@@ -138,14 +138,14 @@ def _poll_readyz(readyz_url: str, *, expected_version: str | None, require_versi
         workers_bad = require_workers and (wp is None or ok_p is None or ok_p.get("worker_api_enabled") is not True)
         wvers = wp.get("worker_versions") if (wp is not None and isinstance(wp.get("worker_versions"), Mapping)) else None
         wseen = wp.get("worker_seen") if (wp is not None and isinstance(wp.get("worker_seen"), Mapping)) else None
-        missing_wk = [k for k in expected_worker_keys if wvers is None or not isinstance(wvers.get(k), str) or (expected_worker_version is not None and not _vers_match(wvers.get(k), expected_worker_version)) or (min_worker_seen and k in min_worker_seen and (wseen is None or not isinstance(ts := wseen.get(k), (int, float)) or isinstance(ts, bool) or float(ts) <= float(min_worker_seen[k])))]
-        if err is None and code == 200 and ok_p is not None and health == "ok" and not owner_act and not any(ver_bad) and not workers_bad and not missing_wk:
-            if wseen is not None: seen_out = {str(k): float(v) for k, v in wseen.items() if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)}  # noqa: E701
-            return True, attempts, "/readyz healthy (HTTP 200)", bool(expected_version and rep_ver is not None), seen_out
-        reason = err or (f"HTTP {code}" if code != 200 else ("invalid Cloud Gate health payload" if ok_p is None else ("owner_action required" if owner_act else ("malformed /readyz version field" if ver_bad[0] else (f"/readyz omitted version (expected {expected_version!r}; pass --skip-version-check for legacy Cloud Gate)" if ver_bad[1] else (f"version={rep_ver!r} != {expected_version!r}" if ver_bad[2] else (("/readyz omitted worker_pool (worker state store not configured)" if wp is None else "/readyz does not report worker_api_enabled=true") if workers_bad else (("/readyz omitted worker_versions map" if wvers is None else f"/readyz missing fresh upgraded worker check-in(s) ({len(missing_wk)}/{len(expected_worker_keys)} at {expected_worker_version!r})") if missing_wk else f"status={health or 'unknown'}"))))))))
+        if expected_worker_keys and err is None and code == 200 and ok_p is not None and health == "ok" and not owner_act and not any(ver_bad) and not workers_bad and base_seen is None and wseen is not None and all(isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) for k, v in wseen.items()):
+            base_seen = {str(k): float(v) for k, v in wseen.items()}
+        missing_wk = [k for k in expected_worker_keys if wvers is None or wseen is None or base_seen is None or not isinstance(wvers.get(k), str) or (expected_worker_version is not None and not _vers_match(wvers.get(k), expected_worker_version)) or not isinstance(ts := wseen.get(k), (int, float)) or isinstance(ts, bool) or (k in base_seen and float(ts) <= base_seen[k])]
+        if err is None and code == 200 and ok_p is not None and health == "ok" and not owner_act and not any(ver_bad) and not workers_bad and not missing_wk: return True, attempts, "/readyz healthy (HTTP 200)", bool(expected_version and rep_ver is not None)  # noqa: E701
+        reason = err or (f"HTTP {code}" if code != 200 else ("invalid Cloud Gate health payload" if ok_p is None else ("owner_action required" if owner_act else ("malformed /readyz version field" if ver_bad[0] else (f"/readyz omitted version (expected {expected_version!r}; pass --skip-version-check for legacy Cloud Gate)" if ver_bad[1] else (f"version={rep_ver!r} != {expected_version!r}" if ver_bad[2] else (("/readyz omitted worker_pool (worker state store not configured)" if wp is None else "/readyz does not report worker_api_enabled=true") if workers_bad else (("/readyz omitted worker_versions or worker_seen map" if (wvers is None or wseen is None) else f"/readyz missing fresh post-restart worker check-in(s) ({len(missing_wk)}/{len(expected_worker_keys)} at {expected_worker_version!r})") if missing_wk else f"status={health or 'unknown'}"))))))))
         if (rem := deadline - monotonic()) <= 0 or (poll_interval > 0 and rem <= poll_interval): break  # noqa: E701
         sleep(min(poll_interval, rem))
-    return False, attempts, f"/readyz unhealthy after {attempts} attempt(s): {reason}", False, seen_out
+    return False, attempts, f"/readyz unhealthy after {attempts} attempt(s): {reason}", False
 def _local_cli_prefix(*, upd: Mapping[str, Any] | None, which_fn: WhichFn, env: Mapping[str, str], allow_path_fallback: bool = True) -> list[str]:
     if isinstance(upd, Mapping) and isinstance(exe := upd.get("executable"), str) and exe.strip(): return [exe.strip()]  # noqa: E701
     if (argv := self_update._installed_cli_argv(self_update.detect_installation(env=env))) is not None: return argv  # noqa: E701
@@ -207,7 +207,7 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
         steps.append(step)
         if not step.get("ok"): failed_step = str(step.get("step") or "unknown")  # noqa: E701
         return bool(step.get("ok"))
-    connect_timeout, pre_status_cmds, pre_lanes, readyz_ver, pre_wseen = max(1, min(int(readyz_timeout), 10)), {}, {}, valid_ver, {}
+    connect_timeout, pre_status_cmds, pre_lanes, readyz_ver = max(1, min(int(readyz_timeout), 10)), {}, {}, valid_ver
     if apply and valid_svc is not None and valid_url is not None and valid_env is not None and valid_commit is not None:
         cli_ok, cli_detail = _verify_railway_redeploy_cli(run=runner, env=base_env, timeout=min(15.0, step_timeout))
         dom_ok, dom_detail = worker_service._verify_railway_service_matches_url(valid_url, service=valid_svc, environment=valid_env, run=runner, env=base_env, timeout=min(15.0, step_timeout)) if cli_ok else (False, cli_detail)
@@ -263,7 +263,7 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
                             deploy_ok, dep_id, dep_polls, dep_detail = _wait_railway_deploy(list_argv, prior_ids=prior_ids, expected_id=exp_id, expected_commit=valid_commit, started_at=started_at, deadline=rail_deadline, poll_interval=valid_poll, run=runner, env=base_env, monotonic=clock, sleep=sleeper)
                             if not deploy_ok: _record({"step": step_name, "ok": False, "status": "failed", **meta, "deployment_id": dep_id, "deployment_polls": dep_polls, "error": dep_detail})  # noqa: E701
             if deploy_ok and readyz_url is not None:
-                healthy, attempts, detail, ver_ok, pre_wseen = _poll_readyz(readyz_url, expected_version=readyz_ver, require_version=(not skip_version_check), require_workers=bool(valid_hosts), deadline=rail_deadline, poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper)
+                healthy, attempts, detail, ver_ok = _poll_readyz(readyz_url, expected_version=readyz_ver, require_version=(not skip_version_check), require_workers=bool(valid_hosts), deadline=rail_deadline, poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper)
                 if healthy and list_argv is not None and dep_id is not None and valid_commit is not None:
                     post_d, post_e = ([], "Railway timeout expired before post-readyz verification") if (rem_p := rail_deadline - clock()) <= 0 else _list_railway_deploys(list_argv, run=runner, timeout=min(15.0, rem_p), env=base_env)
                     if post_e or not post_d or post_d[0][0] != dep_id or post_d[0][1] != "SUCCESS" or post_d[0][3] != valid_commit: healthy, detail = False, post_e or f"post-readyz Railway deployment drift (latest={post_d[0][0] if post_d else None!r}, expected={dep_id!r})"  # noqa: E701
@@ -293,13 +293,10 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
             elif verify_run and valid_url is not None and isinstance(wid := (w_pay or {}).get("worker_id"), str) and wid.strip():
                 if (wk := worker_health_key(wid.strip())) in upgraded_wkeys: _record({"step": step_name, "host": host, "ok": False, "status": "failed", "commands": cmds, "error": f"duplicate worker_id {wid.strip()!r} across upgraded hosts"}); break  # noqa: E701, E702
                 upgraded_wkeys.append(wk)
-        else: _record({"step": step_name, "host": host, "ok": True, "status": "ok", "commands": cmds, "self_update_ok": True, "smoke_ok": True})  # noqa: E701
-    if failed_step is None and valid_url is not None and valid_hosts:
-        wc_url = f"{valid_url}/readyz"
-        if not apply: _record({"step": "worker_checkin", "ok": True, "status": "dry_run", "readyz_url": wc_url})  # noqa: E701
-        else:
-            wc_ok, wc_att, wc_det, _, _ = _poll_readyz(wc_url, expected_version=readyz_ver, require_version=(not skip_version_check), require_workers=True, expected_worker_version=valid_ver, expected_worker_keys=upgraded_wkeys, min_worker_seen=pre_wseen, deadline=clock() + readyz_timeout, poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper)
-            _record({"step": "worker_checkin", "ok": wc_ok, "status": "ok" if wc_ok else "failed", "readyz_url": wc_url, "readyz_attempts": wc_att, "detail": wc_det, **({} if wc_ok else {"error": wc_det})})
+                wc_url = f"{valid_url}/readyz"
+                wc_ok, wc_att, wc_det, _ = _poll_readyz(wc_url, expected_version=readyz_ver, require_version=(not skip_version_check), require_workers=True, expected_worker_version=valid_ver, expected_worker_keys=(wk,), deadline=min(w_deadline, clock() + readyz_timeout), poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper)
+                if not wc_ok: _record({"step": step_name, "host": host, "ok": False, "status": "failed", "commands": cmds, "readyz_url": wc_url, "readyz_attempts": wc_att, "error": wc_det}); break  # noqa: E701, E702
+        else: _record({"step": step_name, "host": host, "ok": True, "status": "ok", "commands": cmds, "self_update_ok": True, "smoke_ok": True, **({"checkin_ok": True} if valid_url is not None else {})})  # noqa: E701
     ok, next_step = failed_step is None and all(bool(s.get("ok")) for s in steps), shlex.join(["code-mower", "doctor", "--fleet", *(["--target-version", valid_ver] if valid_ver else []), *(["--cloud-gate-url", valid_url] if valid_url else [])])
     return {"schema_version": SCHEMA_VERSION, "mode": "apply" if apply else "dry_run", "ok": ok, "status": ("ok" if apply else "dry_run") if ok else "failed", "version": valid_ver, "failed_step": failed_step, "next_step": next_step, "steps": steps}
 def render_fleet_upgrade_text(report: Mapping[str, Any]) -> str:
