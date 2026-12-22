@@ -1,12 +1,12 @@
 # First-User Install Rehearsal
 
-v2.3.0 uses the exact install pin `code-mower==2.3.0`. Verify that version is
+v3.0.0 uses the exact install pin `code-mower==3.0.0`. Verify that version is
 published on the selected index, then verify the command path and version after
-installing. The [v2.3.0 qualification contract](v230-qualification.md) defines
+installing. The [v3.0.0 qualification contract](v300-qualification.md) defines
 the required evidence. After publication, the GitHub Release and linked release
 issue carry the observed source SHA, artifact digests, canary outcomes,
 publication run and reinstall evidence. Use the
-[candidate runbook](v230-release-runbook.md) for
+[candidate runbook](v300-release-runbook.md) for
 prepublication local-wheel rehearsals. Offline preparation does not establish
 live Slack readiness.
 
@@ -59,7 +59,7 @@ Use the current public tag or release candidate:
 
 ```bash
 code-mower migration package-install-rehearsal \
-  --package-spec code-mower==2.3.0 \
+  --package-spec code-mower==3.0.0 \
   --allow-package-index \
   --python "$(command -v python3.12)" \
   --json
@@ -83,7 +83,7 @@ For a fixed output directory:
 
 ```bash
 code-mower migration package-install-rehearsal \
-  --package-spec code-mower==2.3.0 \
+  --package-spec code-mower==3.0.0 \
   --allow-package-index \
   --python "$(command -v python3.12)" \
   --work-dir /tmp/code-mower-first-user-rehearsal \
@@ -115,7 +115,7 @@ For a GitHub tag fallback, pass the tag URL explicitly:
 
 ```bash
 code-mower migration package-install-rehearsal \
-  --package-spec "git+https://github.com/codemower-ai/code-mower.git@v2.3.0" \
+  --package-spec "git+https://github.com/codemower-ai/code-mower.git@v3.0.0" \
   --python "$(command -v python3.12)" \
   --json
 ```
@@ -127,7 +127,7 @@ deciding the package index or the release is broken. For pipx:
 
 ```bash
 export CODE_MOWER_PYTHON="$(command -v python3.12)"
-PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==2.3.0
+PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==3.0.0
 code-mower --version
 ```
 
@@ -137,7 +137,7 @@ For uv:
 env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL -u UV_EXTRA_INDEX_URL \
   -u UV_FIND_LINKS -u UV_NO_INDEX -u UV_OFFLINE \
   uv --no-config --no-cache tool install --python 3.12 --reinstall \
-  --default-index https://pypi.org/simple/ code-mower==2.3.0
+  --default-index https://pypi.org/simple/ code-mower==3.0.0
 code-mower --version
 ```
 
@@ -168,7 +168,7 @@ repository after the package install succeeds:
 
 ```bash
 code-mower migration package-install-rehearsal \
-  --package-spec code-mower==2.3.0 \
+  --package-spec code-mower==3.0.0 \
   --allow-package-index \
   --repo-path /path/to/external-repo \
   --python "$(command -v python3.12)" \
@@ -260,7 +260,7 @@ When a product repository already has Code Mower wrapper files, the same
 
 ```bash
 code-mower migration package-install-rehearsal \
-  --package-spec code-mower==2.3.0 \
+  --package-spec code-mower==3.0.0 \
   --allow-package-index \
   --repo-path /path/to/product-repo \
   --python "$(command -v python3.12)" \
@@ -321,10 +321,10 @@ If this fails, fix the first-user path before cutting or promoting a release.
 ## Stable Package-Index Release Procedure
 
 The following v1.4.2 publication commands are historical evidence, not the
-v2.3.0 sequence. For v2.3.0 build the merge-SHA candidate first, apply the
-[v2.3.0 qualification contract](v230-qualification.md), then tag and publish the
-unchanged source SHA and artifact pair. Record the public evidence on #1420 and
-follow [the current runbook](v230-release-runbook.md).
+v3.0.0 sequence. For v3.0.0 build the merge-SHA candidate first, apply the
+[v3.0.0 qualification contract](v300-qualification.md), then tag and publish the
+unchanged source SHA and artifact pair. Record the public evidence on #1441 and
+follow [the current runbook](v300-release-runbook.md).
 
 <!-- code-mower:historical:start -->
 Publish and rehearse the package-index artifacts in this order. After the

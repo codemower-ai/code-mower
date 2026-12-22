@@ -21,15 +21,15 @@ universal prompt in [Orchestrator Prompt Pack](orchestrator-prompt-pack.md) so
 it reports the same active command, exact version, posture-specific doctor,
 lanes status, and owner click-list as the primary orchestrator.
 
-## 2. Upgrade The Tool To v2.3.0
+## 2. Upgrade The Tool To v3.0.0
 
 Upgrade the installer that owns the active command before generating or
 comparing setup. Running `setup-drift` under an older release only compares the
 repository with that older release's packaged files.
 
-Confirm `v2.3.0` is published on canonical PyPI and the
-[v2.3.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v2.3.0),
-and that `code-mower==2.3.0` resolves on your selected package index before
+Confirm `v3.0.0` is published on canonical PyPI and the
+[v3.0.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v3.0.0),
+and that `code-mower==3.0.0` resolves on your selected package index before
 running either upgrade block.
 
 For an existing pipx install:
@@ -37,7 +37,7 @@ For an existing pipx install:
 ```bash
 python3.12 --version
 export CODE_MOWER_PYTHON="$(command -v python3.12)"
-PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==2.3.0
+PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==3.0.0
 hash -r
 command -v code-mower
 code-mower --version
@@ -47,14 +47,14 @@ For an existing uv tool install:
 
 ```bash
 uv python install 3.12
-uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==2.3.0
+uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==3.0.0
 hash -r
 command -v code-mower
 code-mower --version
 ```
 
 Run only the block for the installer that should keep owning the command. The
-final line must print `code-mower 2.3.0`, and `command -v` must still identify
+final line must print `code-mower 3.0.0`, and `command -v` must still identify
 that installer. If it does not, resolve the competing pipx/uv/checkout path
 before changing repository files. This is the tool upgrade; the reviewed
 repository setup upgrade follows below.
@@ -130,50 +130,62 @@ before copying generated setup if those builder lanes are still enabled.
 
 ## 4. Generate Fresh Setup Output
 
-> **Thin reusable callers (`code-mower-pr-ops.yml`):** If the repository is
-> already migrated to `.github/workflows/code-mower-pr-ops.yml` (or is
-> migrating to the thin reusable callers), do **not** run the `init` / `cp -R`
-> flow below — copying `.code-mower.generated/.` would restore superseded
-> dispatchers (`code-mower-agent-pr-labeler.yml` and `local-audit-request.yml`)
-> alongside `code-mower-pr-ops.yml`. Instead, run
-> `code-mower upgrade --to-thin-reusable --reusable-ref v2.3.0` (dry-run by
-> default; pass `--apply` after reviewing the plan).
-
-From a clean repository checkout (copied-workflow repositories):
+In v3.0.0, legacy copied-workflow and thin-reusable repositories migrate to
+zero-workflow Cloud Gate (`.code-mower/policy.yml`) rather than regenerating
+copied Actions workflows (`code-mower init` no longer accepts legacy `--easy`
+or `--profile` flags):
 
 ```bash
-code-mower init --easy
-code-mower init code-mower.yml --profile PROFILE --dry-run
-code-mower init code-mower.yml --profile PROFILE --apply \
-  --output-dir .code-mower.generated
+code-mower policy show
+code-mower init --dry-run
+code-mower init --apply --output-dir .code-mower.generated
 ```
 
-Easy mode now detects a root `code-mower.yml` and previews from it. Replace
-`PROFILE` with the profile the repository already uses when you run the explicit
-commands. Both forms preserve participant, lane, and policy choices while
-rendering the installed package's support files. If the repository truly has no
-`code-mower.yml`, use `code-mower init --easy --apply --output-dir
-.code-mower.generated` and review the packaged starter as a new adoption. If a
-root config exists and you intentionally want starter defaults, make that choice
-explicit with `--packaged-starter`.
+Use `code-mower policy show` to review your existing `code-mower.yml` settings
+(and `code-mower policy preview-translate` if translating `CODEOWNERS` or
+`.claude/approvals.yml`), then choose one clean end state (keeping both
+`.code-mower/policy.yml` and root `code-mower.yml` fails closed as ambiguous):
 
-Treat `.code-mower.generated` as review input. Do not copy it wholesale until
-you have compared it with the existing repository files.
+- **Pure zero-workflow Cloud Gate + `code-mower worker` (recommended):** copy or
+  merge `.code-mower/policy.yml` in step 5, carrying over supported settings
+  (`preset`, `blocking`, `lanes` — `codex`, `claude`, `antigravity` only —
+  `protected_paths`, `budgets`, `publication`, `auto_merge`). Before running
+  `code-mower upgrade --to-zero-workflow` / `--apply`, update legacy
+  `code-mower.yml` to set `gate.publisher: cloud_app` (if explicitly set to
+  `github_actions`/`direct`) and retire active `driver: local_cli` lanes — or
+  remove `code-mower.yml` once `.code-mower/policy.yml` (`gate_publisher: cloud_app`)
+  is in place and no custom lane workflows remain — then remove any remaining
+  legacy `code-mower.yml` before committing or running `code-mower doctor`.
+- **Retaining legacy `local-cli-audit.yml` (`--keep-local-cli-audits`):** keep
+  `code-mower.yml` (with `gate.publisher: cloud_app`), run
+  `code-mower upgrade --to-zero-workflow --keep-local-cli-audits --apply`, and
+  do **not** commit `.code-mower/policy.yml` until `local-cli-audit.yml` is
+  retired (retained `local_cli` workflows still read `code-mower.yml`).
+
+To update only `tools/code_mower_standalone_pin.env`, run
+`code-mower upgrade --pin-only --pin v3.0.0 --apply` separately (add `--force`
+to create or overwrite `.code-mower/AGENT_RULES.md`; otherwise any customized
+`.code-mower/AGENT_RULES.md` is preserved unchanged).
 
 ## 5. Copy Only Intended Files
 
-Open a branch for the upgrade PR, then copy the generated files you intend to
-adopt:
+Open a branch for the upgrade PR, inspect `.code-mower.generated/`, and copy or
+merge only the intended files (do not blindly overwrite an existing
+`.code-mower/policy.yml`, and skip copying it when keeping `code-mower.yml`
+with `--keep-local-cli-audits`):
 
 ```bash
 git switch -c chore/code-mower-upgrade
-cp -R .code-mower.generated/. .
+ls -la .code-mower.generated/.code-mower/
+# Review and copy/merge .code-mower.generated/.code-mower/policy.yml when adopting pure zero-workflow.
 git status --short
 ```
 
-Review the diff before committing. Preserve repository-specific edits in
-`code-mower.yml`, local wrapper files, workflow permissions, and owner-surface
-labels unless this upgrade intentionally changes them.
+Review the diff before committing. Carry repository-specific policy settings
+into `.code-mower/policy.yml` (or keep `code-mower.yml` alone when using
+`--keep-local-cli-audits`), and preserve custom local wrapper files, workflow
+permissions, and owner-surface labels unless this upgrade intentionally changes
+them.
 
 ## 6. Check Builder And Reviewer Identity
 
@@ -210,11 +222,12 @@ use [Mirror-Removal Runbook](mirror-removal-runbook.md).
 Run:
 
 ```bash
-# Copied-workflow repositories (when .code-mower.generated was created in step 4):
-bash .code-mower.generated/smoke-tests.sh
+# Validate policy and run built-in offline smoke check:
+code-mower policy validate
+code-mower smoke
 
-# Thin reusable caller repositories (code-mower-pr-ops.yml):
-code-mower upgrade --to-thin-reusable --reusable-ref v2.3.0 --check
+# Zero-workflow migration check (add --keep-local-cli-audits if retained in step 4):
+code-mower upgrade --to-zero-workflow --check
 
 code-mower doctor --adoption --repo OWNER/REPO --concise
 code-mower doctor --adoption --repo OWNER/REPO --json
