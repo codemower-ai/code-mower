@@ -257,6 +257,9 @@ class WorkerDaemonTests(unittest.TestCase):
             self.assertEqual(agy_parsed.findings[0].get("fix_hint"), "Verify head_sha matches current PR head before waiving")
             self.assertNotIn("secret-val", agy_parsed.findings[3]["title"])
             self.assertTrue(all("fix_hint" not in agy_parsed.findings[i] for i in (1, 2, 3)))
+            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "codex", "include_structured_findings": True, "verdict": "BLOCKED", "comment_body": "- [P1] Drop \u201csecret-fb\u201d token \u2014 src/a.py:9\n"}), encoding="utf-8")
+            fb_parsed = worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=9, head_sha=sha, lane="codex")
+            self.assertTrue(fb_parsed.findings and "secret-fb" not in fb_parsed.findings[0]["title"])
             remote, real_sha = _create_remote_bare_repo(root, pr_number=45)
             job = {"lease_token": "lease-blocked-1", "repo": "acme/demo", "pr_number": 45, "head_sha": real_sha, "lane": "claude"}
             script = f"import json, os, pathlib; pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'claude', 'repo': 'acme/demo', 'pr_number': 45, 'head_sha_start': {real_sha!r}, 'head_sha_end': {real_sha!r}, 'verdict': 'BLOCKED', 'summary': 'One blocking defect', 'include_structured_findings': True, 'findings': [{{'severity': 'P1', 'title': 'Unhandled error', 'file': 'hello.txt', 'line': 1, 'fix_hint': 'Handle empty input cleanly'}}], 'findings_total': 1}}))"

@@ -249,19 +249,27 @@ def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any]
     raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else None)
     id_lane = _FINDING_ID_LANES.get(lane, lane)
     norm_raw = [normalize_structured_finding(it, lane=id_lane) if isinstance(it, dict) else it for it in raw_findings] if raw_findings is not None else None
+    raw_body, legacy_total = data.get("comment_body") or nested.get("comment_body"), 0
+    norm_titles = lambda items: [{**it, "title": it["title"].translate(_UNICODE_HINT_TRANS)} if isinstance(it, dict) and isinstance(it.get("title"), str) else it for it in items]  # noqa: E731
     extract_input: dict[str, Any] = {
         "verdict": raw_verdict.upper(),
-        "comment_body": data.get("comment_body") or nested.get("comment_body"),
+        "comment_body": raw_body,
         "findings_total": data.get("findings_total", nested.get("findings_total")),
         "findings_truncated": data.get("findings_truncated") is True or nested.get("findings_truncated") is True,
     }
-    if norm_raw is not None:
-        extract_input["findings"] = [{**it, "title": it["title"].translate(_UNICODE_HINT_TRANS)} if isinstance(it, dict) and isinstance(it.get("title"), str) else it for it in norm_raw]
+    if norm_raw is not None and (any(isinstance(it, dict) for it in norm_raw) or raw_verdict.upper() != "BLOCKED"):
+        extract_input["findings"] = norm_titles(norm_raw)
+    elif isinstance(raw_body, str):
+        m_items, m_inc = publication._extract_marker_findings(raw_body)
+        if fb_items := (m_items or publication._extract_bullet_findings(raw_body)):
+            legacy_total, b_trunc = publication._extract_legacy_comment_totals(raw_body, len(fb_items))
+            extract_input["findings"], extract_input["comment_body"] = norm_titles(fb_items), None
+            extract_input["findings_truncated"] = extract_input["findings_truncated"] or m_inc or b_trunc
     sanitized, total_valid, truncated = publication.extract_sanitized_findings_with_metadata(extract_input, strip_worktree_prefix=True)
     with _guard("invalid_verdict_artifact", publication.Refused, ValueError):
         publication.validate_findings(sanitized)
     raw_count = len(raw_findings) if raw_findings is not None else 0
-    total_count = max(total_valid, raw_count)
+    total_count = max(total_valid, raw_count, legacy_total)
     truncated = truncated or (len(sanitized) < total_count)
     if norm_raw is not None:
         valid_raw = [it for it in norm_raw if isinstance(it, dict) and str(it.get("severity") or "").strip().upper() in publication.FINDING_SEVERITIES]

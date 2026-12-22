@@ -181,6 +181,9 @@ def _projection_from_repo_policy(policy: policy_parity.RepoPolicy) -> dict[str, 
         **({"pr_ops_config": policy.pr_ops_config} if policy.pr_ops_config is not None else {}),
         **({"auto_approve": policy.auto_approve.to_dict()} if policy.auto_approve is not None else {}),
         **({"auto_merge": policy.auto_merge.to_dict()} if policy.auto_merge != policy_parity.AutoMergePolicy() else {}),
+        **({"blocker_severities": list(policy.blocker_severities)} if policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES else {}),
+        **({"path_profile_rules": dict(policy.path_profile_rules)} if policy.path_profile_rules else {}),
+        **({"policy_profile": policy.policy_profile} if policy.policy_profile is not None and policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES else {}),
     }
 
 

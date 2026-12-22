@@ -526,8 +526,10 @@ class PolicyParityTests(unittest.TestCase):
         js_ok = _dec(904, "triage-bot", {"id": "D-2", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": head})
         two_blk = _mk_cr(findings=[f6[0], {"finding_id": FID_B, "severity": "P1", "file": "src/b.py", "line": 8, "title": "Second blocker"}])
         ev = lambda s: default_metadata_gate_evaluator(s, trusted_audit_app_slugs=("code-mower-app",))  # noqa: E731
-        solo_pol = policy_parity.parse_repo_policy_text("version: 1\naudit:\n  policy_profile: solo\n  path_profile_rules:\n    billing/: team\n")
-        no_prof_pol = policy_parity.parse_repo_policy_text("version: 1\naudit:\n  blocker_severities: [P0, P1]\n  path_profile_rules:\n    billing/: team\n")
+        from code_mower import policy_sync
+        solo_yml = "version: 1\naudit:\n  policy_profile: solo\n  path_profile_rules:\n    billing/: team\n"
+        solo_pol, no_prof_pol = policy_parity.parse_repo_policy_text(solo_yml), policy_parity.parse_repo_policy_text("version: 1\naudit:\n  blocker_severities: [P0, P1]\n  path_profile_rules:\n    billing/: team\n")
+        self.assertEqual(policy_parity.parse_repo_policy_projection(policy_sync._projection_from_repo_policy(solo_pol)), solo_pol)
         solo_cr = _mk_cr(findings=[{"finding_id": FID_A, "severity": "P1", "file": "src/a.py", "line": 4, "title": "Real P1 blocker"}, {"finding_id": "F2", "severity": "P2", "file": "src/a.py", "line": 9, "title": "Advisory P2 on solo"}])
         solo_pub_c, solo_pub_r, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=head, lane="codex", verdict="BLOCKED", run_id=509, comment_id=959, created_at=1_797_206_640, findings=[{"finding_id": FID_A, "severity": "P1", "file": "src/a.py", "line": 4, "title": "Real P1 blocker"}, {"finding_id": "F2", "severity": "P2", "file": "src/a.py", "line": 9, "title": "Advisory P2 on solo"}])
         _mk_solo = lambda files=("src/a.py",), bref="main", runs=(solo_cr,), comms=(js_ok,), pruns=None, pol=solo_pol: PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author="builder-bot", labels=("builder:antigravity", "codex-audit-blocked"), head_ref="antigravity/fix", base_ref=bref, updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=files, check_runs=(CI_OK, *runs), comments=comms, publication_runs=pruns or {}, actions_read_enabled=bool(pruns), decision_authorities=("triage-bot",), owner_logins=("repo-owner",), repo_policy=pol)  # noqa: E731
@@ -550,81 +552,53 @@ class PolicyParityTests(unittest.TestCase):
             if idx > 0:
                 server.compares[("acme/widget", SHAS[idx - 1], sha)] = {"status": "ahead", "files": [{"filename": "src/init.py" if idx == 1 else f"src/mod_{idx - 1}.py", "status": "modified"}]}
         server.set_pr("acme/widget", 77, head_sha=head, labels=("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), repo_private=False)
-        server.files[("acme/widget", 77)] = [{"filename": "src/mod_5.py", "status": "modified", "additions": 4, "deletions": 2}]
-        server.timelines[("acme/widget", 77)] = timeline
+        server.files[("acme/widget", 77)], server.timelines[("acme/widget", 77)] = [{"filename": "src/mod_5.py", "status": "modified", "additions": 4, "deletions": 2}], timeline
         prov = InstallationTokenProvider(_make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=False, app_slug="code-mower-app"), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
         cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep, allow_single_file_config_read=True)
         rec = Reconciler(cli, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",), trusted_audit_creators=("trusted-auditor[bot]",))
         v_need_log = rec.reconcile_pr("acme/widget", 77).verdict
         grad_body = p2_cap.format_p2_cap_graduation_marker(head_sha=head, followup_issue="#888", counted_rounds=6, limit=6, remaining_finding_ids=(f"codex:{6:020x}",), pr_number=77)
-        server.comments[("acme/widget", 77)] = [{"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:20:00Z", "body": grad_body}]
-        paths_before = len(server.paths)
+        server.comments[("acme/widget", 77)], paths_before = [{"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:20:00Z", "body": grad_body}], len(server.paths)
         v_grad = rec.reconcile_pr("acme/widget", 77).verdict
         hist_cr_fetches = [p for p in server.paths[paths_before:] if p.endswith("/check-runs") and head not in p]
         self.assertEqual(len(hist_cr_fetches), len(set(hist_cr_fetches)))
         server.files[("acme/widget", 77)] = [{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 2, "deletions": 0}]
         v_prot = rec.reconcile_pr("acme/widget", 77).verdict
-        server.files[("acme/widget", 77)] = [{"filename": "src/mod_5.py", "status": "modified", "additions": 4, "deletions": 2}]
-        server.statuses[("acme/widget", head)] = [{"context": "code-mower/audit/codex", "state": "failure", "creator": {"login": "trusted-auditor[bot]"}}]
-        v_status_blk = rec.reconcile_pr("acme/widget", 77).verdict
-        server.statuses[("acme/widget", head)] = []
-        orig_head_runs = list(server.check_runs[("acme/widget", head)])
+        server.files[("acme/widget", 77)], server.statuses[("acme/widget", head)] = [{"filename": "src/mod_5.py", "status": "modified", "additions": 4, "deletions": 2}], [{"context": "code-mower/audit/codex", "state": "failure", "creator": {"login": "trusted-auditor[bot]"}}]
+        v_status_blk, server.statuses[("acme/widget", head)], orig_head_runs = rec.reconcile_pr("acme/widget", 77).verdict, [], list(server.check_runs[("acme/widget", head)])
         server.check_runs[("acme/widget", head)] = [*orig_head_runs, {**orig_head_runs[1], "id": 999, "started_at": "2026-12-14T00:15:00Z", "completed_at": "2026-12-14T00:15:00Z", "output": {"title": orig_head_runs[1]["output"]["title"], "summary": orig_head_runs[1]["output"]["summary"]}}]
-        v_opaque = rec.reconcile_pr("acme/widget", 77).verdict
-        # Waived required peer lane (claude) stays in head history; newer P2 comment cannot mask older Check Run P1; mixed comment+Check Run history graduates.
-        waived_cl_fid = "claude:" + "5" * 20
+        v_opaque, waived_cl_fid = rec.reconcile_pr("acme/widget", 77).verdict, "claude:" + "5" * 20
         waived_cl_pl = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=77, head_sha=head, lane="claude", verdict="blocked", digest="c" * 64, summary="Waived claude P2", findings_count=1, findings=({"finding_id": waived_cl_fid, "severity": "P2", "file": "src/mod_5.py", "line": 4, "title": "Peer nit"},)).to_check_run_payload()
-        server.prs[("acme/widget", 77)]["labels"] = [{"name": lbl} for lbl in ("builder:antigravity", "needs-codex-audit", "needs-claude-audit", "codex-audit-blocked")]
-        server.check_runs[("acme/widget", head)] = [orig_head_runs[0], orig_head_runs[1], {**waived_cl_pl, "id": 299, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:11:00Z", "completed_at": "2026-12-14T00:11:00Z"}]
-        server.comments[("acme/widget", 77)] = [{"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:20:00Z", "body": grad_body}, _dec(3001, "repo-owner", {"id": "D-W", "scope": "finding", "finding_id": waived_cl_fid, "by": "owner", "head_sha": head}, "2026-12-14T00:12:00Z")]
-        rec_own = Reconciler(cli, clock=server.clock, owner_logins=("repo-owner",), trusted_audit_app_slugs=("code-mower-app",), trusted_audit_creators=("trusted-auditor[bot]",))
-        v_waived_peer = rec_own.reconcile_pr("acme/widget", 77).verdict
+        server.prs[("acme/widget", 77)]["labels"], server.check_runs[("acme/widget", head)], server.comments[("acme/widget", 77)] = [{"name": lbl} for lbl in ("builder:antigravity", "needs-codex-audit", "needs-claude-audit", "codex-audit-blocked")], [orig_head_runs[0], orig_head_runs[1], {**waived_cl_pl, "id": 299, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:11:00Z", "completed_at": "2026-12-14T00:11:00Z"}], [{"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:20:00Z", "body": grad_body}, _dec(3001, "repo-owner", {"id": "D-W", "scope": "finding", "finding_id": waived_cl_fid, "by": "owner", "head_sha": head}, "2026-12-14T00:12:00Z")]
+        v_waived_peer = Reconciler(cli, clock=server.clock, owner_logins=("repo-owner",), trusted_audit_app_slugs=("code-mower-app",), trusted_audit_creators=("trusted-auditor[bot]",)).reconcile_pr("acme/widget", 77).verdict
         p1_cr_pl = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=77, head_sha=head, lane="codex", verdict="blocked", digest="d" * 64, summary="P1 blocker", findings_count=1, findings=({"finding_id": f"codex:{6:020x}", "severity": "P1", "file": "src/mod_5.py", "line": 15, "title": "Real P1"},)).to_check_run_payload()
         newer_p2_c, newer_r, newer_j = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=77, head_sha=head, lane="codex", verdict="BLOCKED", run_id=950, comment_id=3050, created_at=1_797_207_600, findings=[{"finding_id": f"codex:{6:020x}", "severity": "P2", "file": "src/mod_5.py", "line": 15, "title": "Close idle socket handle"}])
-        server.workflow_runs[("acme/widget", 950)], server.workflow_run_jobs[("acme/widget", 950)] = newer_r, newer_j
-        server.check_runs[("acme/widget", head)] = [orig_head_runs[0], {**p1_cr_pl, "id": 298, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:11:00Z", "completed_at": "2026-12-14T00:11:00Z"}, orig_head_runs[2]]
-        server.comments[("acme/widget", 77)] = [{"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}, newer_p2_c]
-        prov_act = InstallationTokenProvider(_make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=True, app_slug="code-mower-app"), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
-        cli_act = GitHubAppClient(prov_act, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep, allow_single_file_config_read=True)
+        server.workflow_runs[("acme/widget", 950)], server.workflow_run_jobs[("acme/widget", 950)], server.check_runs[("acme/widget", head)], server.comments[("acme/widget", 77)] = newer_r, newer_j, [orig_head_runs[0], {**p1_cr_pl, "id": 298, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:11:00Z", "completed_at": "2026-12-14T00:11:00Z"}, orig_head_runs[2]], [{"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}, newer_p2_c]
+        cli_act = GitHubAppClient(InstallationTokenProvider(_make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=True, app_slug="code-mower-app"), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock), transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep, allow_single_file_config_read=True)
         rec_act = Reconciler(cli_act, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",))
-        v_p1_masked = rec_act.reconcile_pr("acme/widget", 77).verdict
-        mixed_comments: list[dict[str, Any]] = []
+        v_p1_masked, mixed_comments = rec_act.reconcile_pr("acme/widget", 77).verdict, []
         for idx in range(3):
             sha, fnds = SHAS[idx], [{"finding_id": f"codex:{(idx + 1):020x}", "severity": "P2", "file": f"src/mod_{idx}.py", "line": 10 + idx, "title": titles[idx]}] + ([{"finding_id": FID_B, "severity": "P2", "file": "src/init.py", "line": 3, "title": "Init check"}] if idx == 0 else [])
             for lane, verd, fl, off in (("codex", "BLOCKED", fnds, 0), ("claude", "PASS", [], 1)):
                 mc, mr, mj = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=77, head_sha=sha, lane=lane, verdict=verd, run_id=960 + idx * 2 + off, comment_id=3100 + idx * 2 + off, created_at=1_797_206_460 + idx * 120 + off * 10, findings=fl)
                 mixed_comments.append(mc); server.workflow_runs[("acme/widget", mr["id"])] = mr; server.workflow_run_jobs[("acme/widget", mr["id"])] = mj  # noqa: E702
             server.check_runs[("acme/widget", sha)] = [ci_pr]
-        server.check_runs[("acme/widget", head)] = orig_head_runs
-        server.prs[("acme/widget", 77)]["labels"] = [{"name": lbl} for lbl in ("builder:antigravity", "needs-codex-audit", "codex-audit-blocked")]
-        server.comments[("acme/widget", 77)] = [*mixed_comments, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}]
-        # Latest head publication wins for independent passes; unverified timeline truncation gap fails closed; superseded blocked comment skips timeline fetch.
         older_cl_blk, older_r, older_j = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=77, head_sha=head, lane="claude", verdict="BLOCKED", run_id=970, comment_id=3200, created_at=1_797_206_400, findings=[{"finding_id": "claude:" + "6" * 20, "severity": "P2", "file": "src/mod_5.py", "line": 4, "title": "Old claude P2"}])
         newer_cl_pass, newer_pr, newer_pj = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=77, head_sha=head, lane="claude", verdict="PASS", run_id=971, comment_id=3201, created_at=1_797_207_060, findings=[])
-        server.workflow_runs[("acme/widget", 970)], server.workflow_run_jobs[("acme/widget", 970)] = older_r, older_j
-        server.workflow_runs[("acme/widget", 971)], server.workflow_run_jobs[("acme/widget", 971)] = newer_pr, newer_pj
-        server.comments[("acme/widget", 77)] = [*mixed_comments, older_cl_blk, newer_cl_pass, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}]
+        server.workflow_runs[("acme/widget", 970)], server.workflow_run_jobs[("acme/widget", 970)], server.workflow_runs[("acme/widget", 971)], server.workflow_run_jobs[("acme/widget", 971)] = older_r, older_j, newer_pr, newer_pj
+        server.check_runs[("acme/widget", head)], server.prs[("acme/widget", 77)]["labels"], server.comments[("acme/widget", 77)] = orig_head_runs, [{"name": lbl} for lbl in ("builder:antigravity", "needs-codex-audit", "codex-audit-blocked")], [*mixed_comments, older_cl_blk, newer_cl_pass, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}]
         v_mixed = rec_act.reconcile_pr("acme/widget", 77).verdict
         server.timelines[("acme/widget", 77)] = [*({"event": "committed", "sha": f"{(100 + i):040x}"} for i in range(25)), *timeline[3:]]
-        v_gap_blocked = rec_act.reconcile_pr("acme/widget", 77).verdict
-        server.timelines[("acme/widget", 77)] = timeline
-        # Superseded blocked publication on current head (no blocked check runs) does not fetch timeline.
-        server.check_runs[("acme/widget", head)] = [orig_head_runs[0]]
-        server.comments[("acme/widget", 77)] = [older_cl_blk, newer_cl_pass]
-        tl_before = sum("/timeline" in p for p in server.paths)
+        v_gap_blocked, server.timelines[("acme/widget", 77)] = rec_act.reconcile_pr("acme/widget", 77).verdict, timeline
+        server.check_runs[("acme/widget", head)], server.comments[("acme/widget", 77)], tl_before = [orig_head_runs[0]], [older_cl_blk, newer_cl_pass], sum("/timeline" in p for p in server.paths)
         rec_act.reconcile_pr("acme/widget", 77)
         no_obs_tl = sum("/timeline" in p for p in server.paths) == tl_before
-        server.check_runs[("acme/widget", head)], server.comments[("acme/widget", 77)] = orig_head_runs, [*mixed_comments, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}]
-        # Missing historical publication workflow run fails closed instead of erasing a blocking round.
         unfetched_c, _, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=77, head_sha=SHAS[2], lane="codex", verdict="BLOCKED", run_id=9999, comment_id=3299, created_at=1_797_206_800, findings=[{"finding_id": FID_A, "severity": "P1", "file": "src/mod_2.py", "line": 1, "title": "Unfetched P1"}])
-        server.comments[("acme/widget", 77)] = [*mixed_comments, unfetched_c, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}]
+        server.check_runs[("acme/widget", head)], server.comments[("acme/widget", 77)] = orig_head_runs, [*mixed_comments, unfetched_c, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}]
         v_unfetched = rec_act.reconcile_pr("acme/widget", 77).verdict
-        server.comments[("acme/widget", 77)] = [*mixed_comments, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}]
-        # Truncated historical Check Run on round 3 fails closed; independent pass from another PR cannot satisfy P2 graduation.
         other_pr_cl = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=99, head_sha=head, lane="claude", verdict="pass", digest="f" * 64, summary="Other PR pass", findings_count=0).to_check_run_payload()
-        server.check_runs[("acme/widget", head)] = [orig_head_runs[0], orig_head_runs[1], {**other_pr_cl, "id": 398, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:11:00Z", "completed_at": "2026-12-14T00:11:00Z"}]
-        v_other_pr = rec_act.reconcile_pr("acme/widget", 77).verdict
-        server.check_runs[("acme/widget", head)] = orig_head_runs
+        server.comments[("acme/widget", 77)], server.check_runs[("acme/widget", head)] = [*mixed_comments, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}], [orig_head_runs[0], orig_head_runs[1], {**other_pr_cl, "id": 398, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:11:00Z", "completed_at": "2026-12-14T00:11:00Z"}]
+        v_other_pr, server.check_runs[("acme/widget", head)] = rec_act.reconcile_pr("acme/widget", 77).verdict, orig_head_runs
         trunc_r3 = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=77, head_sha=SHAS[3], lane="codex", verdict="blocked", digest="e" * 64, summary="Truncated", findings_count=1, findings=({"finding_id": f"codex:{4:020x}", "severity": "P2", "file": "src/mod_3.py", "line": 13, "title": titles[3]},), findings_truncated=True).to_check_run_payload()
         server.check_runs[("acme/widget", SHAS[3])] = [ci_pr, {**trunc_r3, "id": 399, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:07:00Z", "completed_at": "2026-12-14T00:07:00Z"}, server.check_runs[("acme/widget", SHAS[3])][2]]
         v_hist_trunc = rec_act.reconcile_pr("acme/widget", 77).verdict
