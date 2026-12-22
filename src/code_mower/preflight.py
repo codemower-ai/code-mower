@@ -37,6 +37,7 @@ from . import audit_publication
 from . import config as code_mower_config
 from . import gemini_cli_audit_pr
 from . import policy_profiles
+from . import policy_spec
 from . import pr_budget
 from . import prompts as review_prompts
 from . import vendor_families
@@ -442,25 +443,41 @@ def resolve_builder_identities(
     )
 
 
-def select_preflight_lanes(lane: str, builder_families: Sequence[str]) -> tuple[str, ...]:
+def select_preflight_lanes(
+    lane: str,
+    builder_families: Sequence[str],
+    *,
+    policy_lanes: Sequence[str] | None = None,
+) -> tuple[str, ...]:
     """Select eligible cross-vendor reviewer lane(s), refusing same-vendor self-review."""
     if not isinstance(lane, str) or not lane.strip():
         raise PreflightError("INVALID_LANE", "lane must be codex, claude, antigravity, or auto")
-    normalized = LANE_ALIASES.get(_canonical_token(lane))
-    if normalized is None:
+    raw_parts = [part.strip() for part in lane.split(",")]
+    if not raw_parts or any(not part for part in raw_parts):
         raise PreflightError("INVALID_LANE", "unsupported preflight lane; choose codex, claude, antigravity, or auto")
+    normalized_parts: list[str] = []
+    for part in raw_parts:
+        normalized = LANE_ALIASES.get(_canonical_token(part))
+        if normalized is None:
+            raise PreflightError("INVALID_LANE", "unsupported preflight lane; choose codex, claude, antigravity, or auto")
+        if normalized not in normalized_parts:
+            normalized_parts.append(normalized)
     excluded = frozenset(builder_families)
-    if normalized == "auto":
-        selected = tuple(name for name in DEFAULT_AUTO_LANES if LANE_VENDOR_FAMILY[name] not in excluded)
+    if "auto" in normalized_parts:
+        if len(normalized_parts) > 1:
+            raise PreflightError("INVALID_LANE", "cannot combine 'auto' with explicit reviewer lanes")
+        candidates = tuple(policy_lanes) if policy_lanes else DEFAULT_AUTO_LANES
+        selected = tuple(name for name in candidates if name in LANE_VENDOR_FAMILY and LANE_VENDOR_FAMILY[name] not in excluded)
         if not selected:
             raise PreflightError("AUTHOR_EXCLUSION_VIOLATION", "no eligible cross-vendor preflight lane remains after author-exclusion")
         return selected
-    if LANE_VENDOR_FAMILY[normalized] in excluded:
-        raise PreflightError(
-            "AUTHOR_EXCLUSION_VIOLATION",
-            f"author-exclusion refused: reviewer lane {normalized!r} shares vendor family with active builder",
-        )
-    return (normalized,)
+    for normalized in normalized_parts:
+        if LANE_VENDOR_FAMILY[normalized] in excluded:
+            raise PreflightError(
+                "AUTHOR_EXCLUSION_VIOLATION",
+                f"author-exclusion refused: reviewer lane {normalized!r} shares vendor family with active builder",
+            )
+    return tuple(normalized_parts)
 
 
 def _resolve_git_toplevel(repo_root: Path) -> Path:
@@ -1455,28 +1472,89 @@ def _collect_changed_paths_for_policy(repo_root: Path, base_sha: str, head_sha: 
     return paths if ok else None
 
 
-def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
-    def _git_checked(repo: Path, args: Sequence[str]) -> str:
-        proc = _run_git(repo, tuple(args), max_stdout_bytes=audit_publication.MAX_CONFIG_BYTES if args[0] == "show" else None)
-        if proc.returncode != 0: raise PreflightError("INVALID_CONFIG", f"unable to inspect base config via git {args[0]}")  # noqa: E701
-        return proc.stdout
-    try: cfg, _ = code_mower_config.read_trusted_repo_config(repo_root, trusted_ref, _git_checked, max_bytes=audit_publication.MAX_CONFIG_BYTES)  # noqa: E701
-    except (code_mower_config.ConfigError, ValueError) as exc: raise PreflightError("INVALID_CONFIG", "unable to parse repository config") from exc  # noqa: E701
-    if cfg is None: return None, None  # noqa: E701
-    raw_audit, repo_profile = cfg.get("audit"), None
+@dataclass(frozen=True)
+class _RepoAuditPolicy:
+    source: str | None = None
+    profile: policy_profiles.PolicyProfile | None = None
+    blockers: frozenset[str] | None = None
+    lanes: tuple[str, ...] | None = None
+    protected_paths: tuple[str, ...] | None = None
+    max_pr_lines: int | None = None
+    max_diff_bytes: int | None = None
+
+
+def _policy_from_spec(spec: policy_spec.PolicySpec, *, source: str) -> _RepoAuditPolicy:
+    return _RepoAuditPolicy(
+        source=source,
+        profile=policy_profiles.resolve_policy_profile(spec.preset),
+        blockers=frozenset(spec.blocking_severities),
+        lanes=spec.lanes,
+        protected_paths=spec.protected_paths,
+        max_pr_lines=spec.max_pr_lines,
+        max_diff_bytes=spec.max_diff_bytes,
+    )
+
+
+def _load_repo_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool = True) -> _RepoAuditPolicy:
+    ls_proc = _run_git(repo_root, ("ls-tree", "-l", "--full-tree", trusted_ref, "--", code_mower_config.LEGACY_CONFIG_REL_PATH, policy_spec.POLICY_SPEC_PATH))
+    if ls_proc.returncode != 0:
+        raise PreflightError("INVALID_CONFIG", "unable to inspect base config via git ls-tree")
+    lines = [ln for ln in ls_proc.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return _RepoAuditPolicy()
+    if len(lines) > 1:
+        raise PreflightError("INVALID_CONFIG", f"ambiguous repository config: both {policy_spec.POLICY_SPEC_PATH} and {code_mower_config.LEGACY_CONFIG_REL_PATH} exist")
+    rel = policy_spec.POLICY_SPEC_PATH if lines[0].endswith(f"\t{policy_spec.POLICY_SPEC_PATH}") else code_mower_config.LEGACY_CONFIG_REL_PATH
+    try:
+        size = code_mower_config.parse_trusted_config_blob_size(lines[0], expected_path=rel, max_bytes=audit_publication.MAX_CONFIG_BYTES)
+    except ValueError as exc:
+        raise PreflightError("INVALID_CONFIG", "unable to parse repository config") from exc
+    if size is None:
+        return _RepoAuditPolicy()
+    try:
+        show_proc = _run_git(repo_root, ("show", f"{trusted_ref}:{rel}"), max_stdout_bytes=audit_publication.MAX_CONFIG_BYTES)
+    except PreflightError as exc:
+        if exc.code == "DIFF_TOO_LARGE":
+            raise PreflightError("INVALID_CONFIG", "repository config exceeds maximum allowed size") from exc
+        raise
+    if show_proc.returncode != 0:
+        raise PreflightError("INVALID_CONFIG", "unable to inspect base config via git show")
+    raw_text = show_proc.stdout
+    if len(raw_text.encode("utf-8")) > audit_publication.MAX_CONFIG_BYTES:
+        raise PreflightError("INVALID_CONFIG", "repository config exceeds maximum allowed size")
+    if rel == policy_spec.POLICY_SPEC_PATH:
+        try:
+            return _policy_from_spec(policy_spec.load_policy_spec_text(raw_text), source=rel)
+        except (policy_spec.PolicySpecError, code_mower_config.ConfigError, ValueError) as exc:
+            raise PreflightError("INVALID_CONFIG", f"unable to parse repository {policy_spec.POLICY_SPEC_PATH}") from exc
+    try:
+        raw = policy_spec._parse_strict_yaml(raw_text, label=rel)
+        if not isinstance(raw, Mapping):
+            raise code_mower_config.ConfigError("top-level config must be a mapping")
+        if policy_spec._is_v2_version(raw.get("version")):
+            return _policy_from_spec(policy_spec.parse_policy_spec(raw), source=rel)
+        code_mower_config._assert_v1_or_omitted_version(raw)
+    except (policy_spec.PolicySpecError, code_mower_config.ConfigError, ValueError) as exc:
+        raise PreflightError("INVALID_CONFIG", "unable to parse repository config") from exc
+    raw_audit, repo_profile = raw.get("audit"), None
     if isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit:
         try:
-            repo_profile = policy_profiles.policy_profile_from_config(cfg)
+            repo_profile = policy_profiles.policy_profile_from_config(raw)
         except ValueError as exc:
             if load_profile:
-                raise PreflightError("INVALID_POLICY_PROFILE", f"invalid audit.policy_profile in code-mower.yml; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}") from exc
+                raise PreflightError("INVALID_POLICY_PROFILE", f"invalid audit.policy_profile in {rel}; expected one of: {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}") from exc
     try:
-        blockers = code_mower_config.configured_blocker_severities(cfg)
+        blockers = code_mower_config.configured_blocker_severities(raw)
     except ValueError as exc:
-        raise PreflightError("INVALID_CONFIG", f"invalid audit.blocker_severities in code-mower.yml; expected a list including P0 and P1 from {', '.join(code_mower_config.VALID_BLOCKER_SEVERITIES)}") from exc
+        raise PreflightError("INVALID_CONFIG", f"invalid audit.blocker_severities in {rel}; expected a list including P0 and P1 from {', '.join(code_mower_config.VALID_BLOCKER_SEVERITIES)}") from exc
     if repo_profile is not None:
         blockers = (blockers or frozenset()) | frozenset(repo_profile.blocking_severities)
-    return repo_profile, blockers
+    return _RepoAuditPolicy(source=rel, profile=repo_profile, blockers=blockers)
+
+
+def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
+    loaded = _load_repo_policy(repo_root, trusted_ref=trusted_ref, load_profile=load_profile)
+    return loaded.profile, loaded.blockers
 
 
 def _build_policy_compliance(
@@ -1506,6 +1584,9 @@ def run_preflight(
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS, env: Mapping[str, str] | None = None,
     runner: RunnerCallable | None = None,
     budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
+    max_loc: int | None = None,
+    max_files: int | None = None,
+    max_diff_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Run local cross-vendor preflight audit and return a sanitized structured report."""
     explicit_profile: policy_profiles.PolicyProfile | None = None
@@ -1527,23 +1608,31 @@ def run_preflight(
         raise PreflightError("INVALID_TIMEOUT", f"timeout must be an integer between 1 and {MAX_TIMEOUT_SECONDS}")
     if budget_thresholds is not None and not isinstance(budget_thresholds, pr_budget.PrBudgetThresholds):
         raise PreflightError("INVALID_BUDGET", "budget thresholds must be a PrBudgetThresholds instance")
+    for field_name, field_val in (("max_loc", max_loc), ("max_files", max_files), ("max_diff_bytes", max_diff_bytes)):
+        if field_val is not None and (type(field_val) is not int or field_val < 1):
+            raise PreflightError("INVALID_BUDGET", f"{field_name} must be a positive integer")
 
     root = _resolve_git_toplevel(Path(repo_root).expanduser().resolve())
     diff = collect_local_diff(root, base_ref)
-    repo_profile, repo_blockers = _load_repo_audit_policy(root, trusted_ref=diff.base_sha, load_profile=explicit_profile is None)
+    repo_policy = _load_repo_policy(root, trusted_ref=diff.base_sha, load_profile=explicit_profile is None)
+    repo_profile, repo_blockers = repo_policy.profile, repo_policy.blockers
     resolved_profile = (max((explicit_profile, repo_profile), key=lambda p: policy_profiles.POLICY_PROFILE_STRICTNESS[p.name]) if (explicit_profile is not None and repo_profile is not None) else (explicit_profile or repo_profile or policy_profiles.resolve_policy_profile(None)))
     active_prof, default_fail_on = (resolved_profile.name if (explicit_profile is not None or repo_profile is not None) else None), resolved_profile.default_fail_on
-    if repo_blockers is not None or active_prof is not None:
+    path_rules = {p: "regulated" for p in repo_policy.protected_paths} if repo_policy.protected_paths else None
+    if repo_blockers is not None or active_prof is not None or path_rules is not None:
         changed = _collect_changed_paths_for_policy(root, diff.base_sha, diff.head_sha)
-        policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, None, repo_blockers, changed)
-        if policy_res is not None:
-            resolved_profile = policy_res.profile
+        if changed == () and diff.files == 0:
+            eff_blockers = (repo_blockers or frozenset()) | frozenset(resolved_profile.blocking_severities)
+        else:
+            policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, path_rules, repo_blockers, None if not changed else changed)
+            if policy_res is not None:
+                resolved_profile = policy_res.profile
         default_fail_on = "P2" if "P2" in eff_blockers else "P1"
     fail_on_upper = fail_on_explicit if fail_on_explicit is not None else default_fail_on
     builder_providers, builder_families, builder_source = resolve_builder_identities(
         repo_root=root, builder=builder, env=env, head_sha=diff.head_sha
     )
-    selected_lanes = select_preflight_lanes(lane, builder_families)
+    selected_lanes = select_preflight_lanes(lane, builder_families, policy_lanes=repo_policy.lanes)
     if not diff.diff_text.strip() and not allow_empty:
         raise PreflightError("EMPTY_DIFF", "local diff against base ref is empty; commit changes or pass --allow-empty")
     if diff.diff_bytes > MAX_PROMPT_DIFF_BYTES:
@@ -1552,9 +1641,19 @@ def run_preflight(
             f"local diff ({diff.diff_bytes} bytes) exceeds preflight budget ({MAX_PROMPT_DIFF_BYTES} bytes); split into smaller slices before running preflight",
         )
 
+    effective_thresholds = budget_thresholds
+    if effective_thresholds is None:
+        try:
+            effective_thresholds = pr_budget.PrBudgetThresholds(
+                max_loc=(max_loc if max_loc is not None else (repo_policy.max_pr_lines if repo_policy.max_pr_lines is not None else pr_budget.DEFAULT_MAX_LOC)),
+                max_files=(max_files if max_files is not None else pr_budget.DEFAULT_MAX_FILES),
+                max_diff_bytes=(max_diff_bytes if max_diff_bytes is not None else (repo_policy.max_diff_bytes if repo_policy.max_diff_bytes is not None else pr_budget.DEFAULT_MAX_DIFF_BYTES)),
+            )
+        except ValueError as exc:
+            raise PreflightError("INVALID_BUDGET", str(exc)) from exc
     budget_report = pr_budget.evaluate_pr_budget(
         added_lines=diff.insertions, deleted_lines=diff.deletions, changed_files=diff.files,
-        diff_bytes=diff.diff_bytes, thresholds=budget_thresholds,
+        diff_bytes=diff.diff_bytes, thresholds=effective_thresholds,
     )
     common_report = {
         "schema": PREFLIGHT_SCHEMA, "findings_schema": AUDIT_FINDINGS_SCHEMA, "artifact_schema": VERDICT_ARTIFACT_SCHEMA,
@@ -1563,6 +1662,7 @@ def run_preflight(
         "builder": ",".join(builder_providers),
         "builders": list(builder_providers), "builder_families": list(builder_families), "builder_source": builder_source,
         "policy_profile": resolved_profile.name, "fail_on": fail_on_upper,
+        **({"policy_source": repo_policy.source} if repo_policy.source is not None else {}),
         "diff_summary": diff.summary_dict(), "pr_budget": budget_report.to_dict(),
     }
     loc, files, limits = budget_report.changed_loc, budget_report.changed_files, budget_report.thresholds
@@ -1688,7 +1788,11 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
     if isinstance(warning := report.get("pr_budget_warning"), str) and warning:
         lines.append(f"Warning: {warning}")
     if isinstance(report.get("policy_profile"), str):
-        lines.append(f"Policy profile: {report['policy_profile']}")
+        policy_src = report.get("policy_source")
+        lines.append(
+            f"Policy profile: {report['policy_profile']}"
+            + (f" (source: {policy_src})" if isinstance(policy_src, str) and policy_src else "")
+        )
     raw_compliance = report.get("policy_compliance")
     if isinstance(raw_compliance, Mapping):
         unevaluated = raw_compliance.get("unevaluated_locally")
@@ -1699,10 +1803,15 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
             peers_local = raw_compliance.get("peers_evaluated_locally", 0)
             profile_label = raw_compliance.get("profile") or report.get("policy_profile", "team")
             lane_word = "lane" if peers_local == 1 else "lanes"
+            policy_label = (
+                report["policy_source"]
+                if isinstance(report.get("policy_source"), str) and report.get("policy_source")
+                else policy_spec.POLICY_SPEC_PATH
+            )
             lines.append(
                 f"Note ({profile_label}): local preflight applies {report['fail_on']} severity gating on {peers_local} {lane_word}; "
                 f"profile targets (independent_peers={peers_target}, audit_evidence={evidence_target}) are not yet automatically "
-                "enforced by the CI merge gate — configure required merge-authority lanes explicitly in code-mower.yml."
+                f"enforced by the CI merge gate — configure required merge-authority lanes explicitly in {policy_label}."
             )
     lines.extend([f"Fail-on threshold: {report['fail_on']}", ""])
     for lane_item in report["lanes"]:
@@ -1755,6 +1864,17 @@ class _PreflightArgumentParser(argparse.ArgumentParser):
         raise PreflightError("INVALID_ARGS", "invalid preflight CLI arguments; run 'code-mower preflight --help' for usage")
 
 
+def _parse_cli_lane_arg(raw: str) -> str:
+    parts = [part.strip() for part in raw.split(",")]
+    if not parts or any(not part for part in parts):
+        raise argparse.ArgumentTypeError("invalid lane")
+    valid = {"auto", *SUPPORTED_LANES}
+    cleaned = [part.lower() for part in parts]
+    if any(item not in valid for item in cleaned) or ("auto" in cleaned and len(cleaned) > 1):
+        raise argparse.ArgumentTypeError("invalid lane")
+    return ",".join(dict.fromkeys(cleaned))
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = _PreflightArgumentParser(
         prog="code-mower preflight",
@@ -1762,7 +1882,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--base", default=DEFAULT_BASE_REF, help="Base git ref (default: origin/main).")
     parser.add_argument("--builder", default=None, help="Active builder vendor for author-exclusion.")
-    parser.add_argument("--lane", default="auto", choices=("auto", "codex", "claude", "antigravity"), help="Reviewer lane (default: auto).")
+    parser.add_argument(
+        "--lane", "--lanes", dest="lane", default="auto", type=_parse_cli_lane_arg,
+        help="Reviewer lane(s): auto or comma-separated codex, claude, antigravity (default: auto).",
+    )
     parser.add_argument(
         "--policy-profile",
         default=None,
@@ -1779,9 +1902,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-empty", action="store_true", help="Allow running on an empty diff.")
     parser.add_argument("--allow-oversized-pr", action="store_true", help="Review despite exceeding the LOC or file limit.")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Per-lane timeout in seconds.")
-    parser.add_argument("--max-loc", type=int, default=pr_budget.DEFAULT_MAX_LOC, help=f"Max changed LOC (default: {pr_budget.DEFAULT_MAX_LOC}).")
-    parser.add_argument("--max-files", type=int, default=pr_budget.DEFAULT_MAX_FILES, help=f"Max changed files (default: {pr_budget.DEFAULT_MAX_FILES}).")
-    parser.add_argument("--max-diff-bytes", type=int, default=pr_budget.DEFAULT_MAX_DIFF_BYTES, help=f"Advisory PR budget max diff bytes (default: {pr_budget.DEFAULT_MAX_DIFF_BYTES}).")
+    parser.add_argument("--max-loc", type=int, default=None, help=f"Max changed LOC (default: policy budgets.max_pr_lines or {pr_budget.DEFAULT_MAX_LOC}).")
+    parser.add_argument("--max-files", type=int, default=None, help=f"Max changed files (default: {pr_budget.DEFAULT_MAX_FILES}).")
+    parser.add_argument("--max-diff-bytes", type=int, default=None, help=f"Advisory PR budget max diff bytes (default: policy budgets.max_diff_bytes or {pr_budget.DEFAULT_MAX_DIFF_BYTES}).")
     parser.add_argument("--repo-root", default=".", help="Path to local git repository (default: current directory).")
     parser.add_argument("--json", action="store_true", help="Emit sanitized structured JSON output.")
     return parser
@@ -1799,17 +1922,12 @@ def main(
     try:
         args = _build_parser().parse_args(raw_argv)
         want_json = bool(args.json)
-        try:
-            budget_thresholds = pr_budget.PrBudgetThresholds(
-                max_loc=args.max_loc, max_files=args.max_files, max_diff_bytes=args.max_diff_bytes
-            )
-        except ValueError as exc:
-            raise PreflightError("INVALID_BUDGET", str(exc)) from exc
         report = run_preflight(
             repo_root=args.repo_root, base_ref=args.base, builder=args.builder, lane=args.lane,
             fail_on=args.fail_on, policy_profile=args.policy_profile, allow_empty=args.allow_empty,
             allow_oversized_pr=args.allow_oversized_pr or allow_oversized_pr,
-            timeout_seconds=args.timeout, env=env, runner=runner, budget_thresholds=budget_thresholds,
+            timeout_seconds=args.timeout, env=env, runner=runner,
+            max_loc=args.max_loc, max_files=args.max_files, max_diff_bytes=args.max_diff_bytes,
         )
     except PreflightError as exc:
         if want_json:
