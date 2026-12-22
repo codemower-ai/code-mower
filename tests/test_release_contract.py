@@ -25,7 +25,6 @@ ROOT = Path(__file__).resolve().parents[1]
 CURRENT_RELEASE = release_metadata.load_release_metadata(ROOT)
 CURRENT_VERSION = CURRENT_RELEASE.version
 CURRENT_TAG = CURRENT_RELEASE.tag
-CURRENT_SPEC = CURRENT_RELEASE.package_spec
 CURRENT_NOTES = CURRENT_RELEASE.documents["notes"]
 CURRENT_QUALIFICATION = CURRENT_RELEASE.documents["qualification"]
 CURRENT_RUNBOOK = CURRENT_RELEASE.documents["runbook"]
@@ -1210,6 +1209,47 @@ class VersionNeutralReleaseMetadataTests(unittest.TestCase):
                 release_metadata.load_release_metadata(self.root)
 
 
+_INVENTORY_HEADER = "| PR | Commit | Change |\n| --- | --- | --- |\n"
+_INVENTORY_ROW_RE = re.compile(r"^\| #(\d+) \| `([0-9a-f]{40})` \| ([^|\n]*[^|\s][^|\n]*) \|$")
+
+
+def _parse_qualification_inventory(qualification: str) -> list[tuple[int, str]]:
+    """Fail-closed parser for the strict Source inventory table in qualification docs."""
+    start_parts = qualification.split("\n## Source inventory\n")
+    if len(start_parts) != 2:
+        raise ValueError("qualification doc must contain exactly one '## Source inventory' section")
+    end_parts = start_parts[1].split("\n## Required observations\n")
+    if len(end_parts) != 2:
+        raise ValueError("qualification doc must contain exactly one '## Required observations' section after inventory")
+    header_parts = end_parts[0].split(_INVENTORY_HEADER)
+    if len(header_parts) != 2:
+        raise ValueError("Source inventory must contain exactly one '| PR | Commit | Change |' table header")
+    intro, body = header_parts
+    counts = re.findall(r"\bthese\s+(\d+)\s+commits?\b", intro)
+    if len(counts) != 1 or int(counts[0]) <= 0:
+        raise ValueError("Source inventory intro must declare a single positive commit count")
+    expected_count = int(counts[0])
+    raw_rows = body.rstrip("\n").splitlines()
+    if not raw_rows:
+        raise ValueError("Source inventory table has no rows")
+    rows: list[tuple[int, str]] = []
+    seen_prs: set[int] = set()
+    seen_shas: set[str] = set()
+    for line in raw_rows:
+        match = _INVENTORY_ROW_RE.fullmatch(line)
+        if not match:
+            raise ValueError(f"malformed Source inventory row: {line!r}")
+        pr_num, sha = int(match.group(1)), match.group(2)
+        if pr_num in seen_prs or sha in seen_shas:
+            raise ValueError(f"duplicate Source inventory entry: #{pr_num} {sha}")
+        seen_prs.add(pr_num)
+        seen_shas.add(sha)
+        rows.append((pr_num, sha))
+    if len(rows) != expected_count:
+        raise ValueError(f"Source inventory declared {expected_count} commits but listed {len(rows)}")
+    return rows
+
+
 class ReleaseContractTests(unittest.TestCase):
     def test_identity_and_readiness(self):
         self.assertEqual(__version__, CURRENT_VERSION)
@@ -1324,13 +1364,10 @@ class ReleaseContractTests(unittest.TestCase):
                 self.assertIn(marker, runbook)
         self.assertNotIn("CODE_MOWER_CANDIDATE_RUN_ID", runbook)
         self.assertIn(f"v{CURRENT_RELEASE.previous_version}", qualification)
-        self.assertIn(f"## {CURRENT_VERSION}", changelog)
-        entry = changelog.split(f"## {CURRENT_VERSION}", 1)[1].split("\n## ", 1)[0]
-        inventory = re.findall(r"^\| #(\d+) \| `([0-9a-f]{40})` \|", qualification, re.M)
-        self.assertGreater(len(inventory), 0)
-        inventory_prs = {int(pr) for pr, _ in inventory}
-        self.assertEqual(len(inventory_prs), len(inventory))
-        self.assertEqual(len({sha for _, sha in inventory}), len(inventory))
+        self.assertRegex(changelog, rf"(?m)^## {re.escape(CURRENT_VERSION)}\b")
+        entry = re.split(rf"(?m)^## {re.escape(CURRENT_VERSION)}\b", changelog, maxsplit=1)[1].split("\n## ", 1)[0]
+        inventory = _parse_qualification_inventory(qualification)
+        inventory_prs = {pr for pr, _ in inventory}
         wheel_digest_re = rf"(?i)\bwheel\b[^`\n]*`{re.escape(CURRENT_RELEASE.previous_wheel_sha256)}`"
         for document in (qualification, notes, runbook):
             self.assertRegex(document, wheel_digest_re)
@@ -1338,6 +1375,31 @@ class ReleaseContractTests(unittest.TestCase):
             with self.subTest(document=label):
                 refs = {int(n) for n in re.findall(r"#(\d+)", document)}
                 self.assertTrue(inventory_prs.issubset(refs))
+
+    def test_qualification_inventory_parser_fails_closed(self):
+        valid = (
+            "# vx.y.z qualification\n\n"
+            "## Source inventory\n\n"
+            "Require v0.1.0 (#1, `" + "0" * 40 + "`) and these 2\ncommits in the release ancestry.\n\n"
+            "| PR | Commit | Change |\n"
+            "| --- | --- | --- |\n"
+            f"| #10 | `{'a' * 40}` | First change |\n"
+            f"| #11 | `{'b' * 40}` | Second change |\n\n"
+            "## Required observations\n"
+        )
+        self.assertEqual(_parse_qualification_inventory(valid), [(10, "a" * 40), (11, "b" * 40)])
+        for label, bad, pattern in (
+            ("missing_section", valid.replace("## Source inventory", "## Other"), "Source inventory"),
+            ("empty_table", valid.replace(f"| #10 | `{'a' * 40}` | First change |\n| #11 | `{'b' * 40}` | Second change |\n", ""), "no rows"),
+            ("malformed_sha", valid.replace("a" * 40, "a" * 7), "malformed"),
+            ("empty_change", valid.replace("First change", "   "), "malformed"),
+            ("extra_column", valid.replace("First change", "First | extra"), "malformed"),
+            ("count_mismatch", valid.replace("these 2", "these 3"), "declared 3"),
+            ("duplicate_pr", valid.replace("| #11 |", "| #10 |"), "duplicate"),
+            ("duplicate_sha", valid.replace("b" * 40, "a" * 40), "duplicate"),
+        ):
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, pattern):
+                _parse_qualification_inventory(bad)
 
     def test_v230_historical_release_record_stays_intact(self):
         """Immutable published v2.3.0 release docs remain reconciled across future releases."""
