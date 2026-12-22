@@ -128,7 +128,7 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str, *, prev
         rel = path.relative_to(repo_root).as_posix()
         if rel in frozen or _EXCLUDED_DOC_RE.search(rel): continue  # noqa: E701
         lines = path.read_text(encoding="utf-8").splitlines()
-        if any(ln.lower().startswith(("historical:", "this document records the historical ")) for ln in [s for s in (x.strip() for x in lines) if s][:8]): continue  # noqa: E701
+        if re.search(r"\b(?:this document records the historical |historical:\s+this (?:transcript|document) is pinned to .*not current installation guidance)\b", " ".join(s.lower() for s in (x.strip() for x in lines) if s)[:400]): continue  # noqa: E701
         in_fence = in_hist_para = in_cm_cmd = False
         hist_depth, pending_hist, cur_depth, sec_lines, prev_line, placeholders = None, None, 0, 0, "", set[str]()
         for lineno, line in enumerate(lines, 1):
@@ -159,7 +159,7 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str, *, prev
                         if kind in {"blob-tag", "release-link"} and (lb := pfx.rfind("[")) != -1 and "](" in pfx[lb:]: pfx = pfx[:lb]  # noqa: E701
                         carry_prev = bool(prev_line) and not in_fence and not re.match(r"^(?:[-*+]\s|\d+\.\s|#|\|)", stripped)
                         clause = _CLAUSE_SPLIT_RE.split(f"{prev_line} {pfx}" if carry_prev else pfx)[-1][-48:]
-                        if kind in {"release-link", "release-label"} and previous_version and found == previous_version and re.search(r"(?i)\bpublished\s+baseline(?:\s+is)?\s*\Z", clause): continue  # noqa: E701
+                        if kind in {"release-link", "release-label"} and previous_version and found == previous_version and (kind == "release-link" or m.group(0).endswith(f"/tag/v{found})")) and re.search(r"(?i)\bpublished\s+baseline(?:\s+is)?\s*\Z", clause): continue  # noqa: E701
                         if not (_EXAMPLE_PREFIX_RE if strict_current else _HISTORICAL_PREFIX_RE).search(clause): findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
             if not in_fence and re.search(r"(?i),\s*building\s+on\s*\Z", stripped): in_hist_para = True  # noqa: E701
             in_cm_cmd, prev_line = is_cm_cmd and stripped.endswith("\\"), ("" if in_fence else stripped)

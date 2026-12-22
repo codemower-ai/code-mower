@@ -118,7 +118,7 @@ class WorkerApiIntegrationTests(unittest.TestCase):
                 self.assertEqual((self._req(port, "GET", "/worker/status")[0], self._req(port, "GET", "/worker/status", headers={"Authorization": "Bearer wrong"})[0]), (401, 401))
                 st_ws, ws = self._req(port, "GET", "/worker/status", headers={"Authorization": f"Bearer {TOKEN_FIXTURE}"})
                 st_rz, rz = self._req(port, "GET", "/readyz")
-                self.assertEqual((st_ws, ws["schema"], len(ws["workers"]), ws["queue"]["counts"]["queued"], st_rz, rz["worker_pool"]["online_workers"], rz["worker_pool"]["versions"], rz["policy_auto_read_enabled"], rz["worker_clone_tokens_enabled"]), (200, "code_mower.workerStatus.v1", 1, 1, 200, 1, ["2.2.0"], False, False))
+                self.assertEqual((st_ws, ws["schema"], len(ws["workers"]), ws["queue"]["counts"]["queued"], st_rz, rz["worker_pool"]["online_workers"], rz["worker_pool"]["versions"], rz["worker_pool"]["worker_versions"], rz["policy_auto_read_enabled"], rz["worker_clone_tokens_enabled"]), (200, "code_mower.workerStatus.v1", 1, 1, 200, 1, ["2.2.0"], {worker_api.worker_health_key("w1"): "2.2.0"}, False, False))
                 self.assertTrue(all(leak not in json.dumps(rz) for leak in (REPO, "secret-host", "w1", TOKEN_FIXTURE)))
                 st_gone1, body_gone1 = self._req(port, "POST", "/policy-sync", {"repo": REPO, "projection": {}})
                 st_gone2, body_gone2 = self._req(port, "POST", "/policy-sync", {"repo": REPO, "projection": {}}, sign=None)

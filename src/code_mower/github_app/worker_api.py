@@ -1,7 +1,7 @@
 """Worker pool HTTP endpoints and state-store wiring."""
 from __future__ import annotations
 
-import hmac, math, sqlite3  # noqa: E401
+import hashlib, hmac, math, sqlite3  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -41,9 +41,10 @@ def _can_publish_verdict(reconciler: Reconciler, repo: str | None = None) -> boo
     app_slug = (getattr(c.token_provider.config, "app_slug", None) or "").strip().lower()
     if c.profile.name == "shadow" or not (getattr(c, "_allow_checks_write", False) and "publish_audit_check_run" in c.profile.allowed_mutations) or app_slug not in reconciler.trusted_audit_app_slugs: return False  # noqa: E701
     return True if repo is None else (reconciler.repo_publish_mode(repo) == "active" and reconciler._effective_publish_context(repo, reconciler.publish_context_for_repo(repo), reconciler.get_repo_policy(repo)) == "code-mower/gate")
+def worker_health_key(worker_id: str) -> str: return f"worker_{hashlib.sha256(worker_id.encode('utf-8')).hexdigest()[:16]}"  # noqa: E704
 def build_readyz_worker_pool(state_store: GateStateStore) -> dict[str, Any]:
     online = [w for w in state_store.list_workers() if not w.get("stale")]
-    return {"online_workers": len(online), "versions": sorted({str(w["version"]) for w in online if w.get("version")}), "queue": state_store.queue_summary()}
+    return {"online_workers": len(online), "versions": sorted({str(w["version"]) for w in online if w.get("version")}), "worker_versions": {worker_health_key(str(w["worker_id"])): str(w["version"]) for w in online if w.get("worker_id") and w.get("version")}, "worker_seen": {worker_health_key(str(w["worker_id"])): w["last_seen_at"] for w in online if w.get("worker_id") and isinstance(w.get("last_seen_at"), (int, float))}, "queue": state_store.queue_summary()}
 class _StateStoreAuditDispatcher(IdempotentAuditDispatcher):
     def __init__(self, state_store: GateStateStore, reconciler: Reconciler | None = None, trusted_lanes: Sequence[str] | None = None) -> None:
         self._store, self._reconciler, self._trusted_lanes = state_store, reconciler, (frozenset(audit_dispatch._lanes(trusted_lanes)) if trusted_lanes is not None else None)
