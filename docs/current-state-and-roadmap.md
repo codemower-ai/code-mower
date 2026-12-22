@@ -22,19 +22,19 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v2.3.0`, with package spec
-`code-mower==2.3.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v3.0.0`, with package spec
+`code-mower==3.0.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
-The current published baseline is
+<!-- code-mower:historical:start -->
+The previous published baseline is
 [v2.3.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.3.0)
 (`aea8b50ba927c4b745de4bbc84c778c7231fae54`,
 [PR #1438](https://github.com/codemower-ai/code-mower/pull/1438), published on
 canonical PyPI and GitHub Releases; see [release notes](v230-release-notes.md),
 [qualification contract](v230-qualification.md), and
 [publication runbook](v230-release-runbook.md)), building on
-<!-- code-mower:historical:start -->
 [v2.2.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.2.0)
 (`4820e59f`, [PR #1418](https://github.com/codemower-ai/code-mower/pull/1418),
 closed [Epic #1386](https://github.com/codemower-ai/code-mower/issues/1386)),

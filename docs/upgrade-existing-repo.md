@@ -21,15 +21,15 @@ universal prompt in [Orchestrator Prompt Pack](orchestrator-prompt-pack.md) so
 it reports the same active command, exact version, posture-specific doctor,
 lanes status, and owner click-list as the primary orchestrator.
 
-## 2. Upgrade The Tool To v2.3.0
+## 2. Upgrade The Tool To v3.0.0
 
 Upgrade the installer that owns the active command before generating or
 comparing setup. Running `setup-drift` under an older release only compares the
 repository with that older release's packaged files.
 
-Confirm `v2.3.0` is published on canonical PyPI and the
-[v2.3.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v2.3.0),
-and that `code-mower==2.3.0` resolves on your selected package index before
+Confirm `v3.0.0` is published on canonical PyPI and the
+[v3.0.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v3.0.0),
+and that `code-mower==3.0.0` resolves on your selected package index before
 running either upgrade block.
 
 For an existing pipx install:
@@ -37,7 +37,7 @@ For an existing pipx install:
 ```bash
 python3.12 --version
 export CODE_MOWER_PYTHON="$(command -v python3.12)"
-PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==2.3.0
+PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==3.0.0
 hash -r
 command -v code-mower
 code-mower --version
@@ -47,14 +47,14 @@ For an existing uv tool install:
 
 ```bash
 uv python install 3.12
-uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==2.3.0
+uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==3.0.0
 hash -r
 command -v code-mower
 code-mower --version
 ```
 
 Run only the block for the installer that should keep owning the command. The
-final line must print `code-mower 2.3.0`, and `command -v` must still identify
+final line must print `code-mower 3.0.0`, and `command -v` must still identify
 that installer. If it does not, resolve the competing pipx/uv/checkout path
 before changing repository files. This is the tool upgrade; the reviewed
 repository setup upgrade follows below.
@@ -132,12 +132,11 @@ before copying generated setup if those builder lanes are still enabled.
 
 > **Thin reusable callers (`code-mower-pr-ops.yml`):** If the repository is
 > already migrated to `.github/workflows/code-mower-pr-ops.yml` (or is
-> migrating to the thin reusable callers), do **not** run the `init` / `cp -R`
-> flow below — copying `.code-mower.generated/.` would restore superseded
-> dispatchers (`code-mower-agent-pr-labeler.yml` and `local-audit-request.yml`)
-> alongside `code-mower-pr-ops.yml`. Instead, run
-> `code-mower upgrade --to-thin-reusable --reusable-ref v2.3.0` (dry-run by
-> default; pass `--apply` after reviewing the plan).
+> migrating to zero-workflow Cloud Gate), do **not** run legacy copied-workflow
+> setup below — instead, run `code-mower init --apply` (to write
+> `.code-mower/policy.yml`) followed by `code-mower upgrade --to-zero-workflow`
+> (dry-run by default; pass `--apply` after reviewing the plan) to retire
+> legacy Actions control-plane workflows.
 
 From a clean repository checkout (copied-workflow repositories):
 
@@ -213,8 +212,8 @@ Run:
 # Copied-workflow repositories (when .code-mower.generated was created in step 4):
 bash .code-mower.generated/smoke-tests.sh
 
-# Thin reusable caller repositories (code-mower-pr-ops.yml):
-code-mower upgrade --to-thin-reusable --reusable-ref v2.3.0 --check
+# Zero-workflow migration check (.code-mower/policy.yml):
+code-mower upgrade --to-zero-workflow --check
 
 code-mower doctor --adoption --repo OWNER/REPO --concise
 code-mower doctor --adoption --repo OWNER/REPO --json
