@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import copy
 import json
 from lineage_consumer_fixtures import (RUNNER_GH_BOUNDARY, RUNNER_GIT_BOUNDARY, runner_lineage_env, complete_pr)
 from lineage_consumer_fixtures import fixture_shell_env
@@ -15,6 +16,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_branch_policy import _ParallelClassSuite, _map_parallel
+
 from code_mower import builder_runs as code_mower_builder_runs
 from code_mower import config as code_mower_config
 from code_mower import init as code_mower_init
@@ -23,10 +26,11 @@ from code_mower import lane_status
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "src/code_mower/templates/code-mower.example.yml"
+_BASE_CONFIG = code_mower_config.load_config(CONFIG_PATH)
 
 
 def _devin_builders_plan(config: dict | None = None):
-    cfg = config or code_mower_config.load_config(CONFIG_PATH)
+    cfg = config or copy.deepcopy(_BASE_CONFIG)
     return code_mower_init.render_init_plan(
         cfg,
         package_mode=True,
@@ -40,7 +44,18 @@ def _generate(output_dir: Path, config: dict | None = None) -> None:
     code_mower_init.apply_init_plan(plan, output_dir)
 
 
-_FAKE_GIT = """#!/usr/bin/env bash
+_RUNNER_GIT_BOUNDARY_GUARD = (
+    'git_sub="${1:-}"\n'
+    'if [ "$git_sub" = "-C" ]; then git_sub="${3:-}"; fi\n'
+    'case "$git_sub" in\n'
+    '  ls-tree|show|branch|rev-parse)\n'
+    + RUNNER_GIT_BOUNDARY
+    + '    ;;\n'
+    'esac\n'
+)
+
+_FAKE_GIT = (
+    """#!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = "clone" ]; then
   mkdir -p "${@: -1}/.git/hooks"
@@ -54,10 +69,10 @@ if [ "${1:-}" = "rev-parse" ] && [ "${2:-}" = "--git-path" ]; then
   printf '%s\\n' ".git/${3}"
   exit 0
 fi
-exit 0
 """
-
-_FAKE_GIT = _FAKE_GIT.replace("set -euo pipefail\n", "set -euo pipefail\n" + RUNNER_GIT_BOUNDARY, 1)
+    + _RUNNER_GIT_BOUNDARY_GUARD
+    + "exit 0\n"
+)
 
 # The generated runner resolves `lane-delivery` from an explicit pin before it
 # looks at PATH, so a fixture states which implementation it means instead of
@@ -85,15 +100,16 @@ def _write_lane_delivery_wrapper(directory: Path) -> Path:
 _LANE_DELIVERY_DIR = Path(tempfile.mkdtemp(prefix="code mower lane delivery "))
 atexit.register(shutil.rmtree, _LANE_DELIVERY_DIR, ignore_errors=True)
 _LANE_DELIVERY_CMD = str(_write_lane_delivery_wrapper(_LANE_DELIVERY_DIR))
+_LANE_DELIVERY_ENV = {
+    **fixture_shell_env(_LANE_DELIVERY_DIR),
+    "CODE_MOWER_LANE_DELIVERY_CMD": _LANE_DELIVERY_CMD,
+    "PYTHONPATH": str(ROOT / "src"),
+    "LANE_PYTHON": sys.executable,
+}
 
 
 def _lane_delivery_env() -> dict[str, str]:
-    return {
-        **fixture_shell_env(_LANE_DELIVERY_DIR),
-        "CODE_MOWER_LANE_DELIVERY_CMD": _LANE_DELIVERY_CMD,
-        "PYTHONPATH": str(ROOT / "src"),
-        "LANE_PYTHON": sys.executable,
-    }
+    return dict(_LANE_DELIVERY_ENV)
 
 
 # Delivery is a validated issue/PR transition, so every functional fixture has
@@ -253,8 +269,33 @@ class DevinLaneDocTests(unittest.TestCase):
 
 
 class DevinMacLaneRunnerFunctionalTests(unittest.TestCase):
-    def _generated_runner(self, output_dir: Path) -> Path:
-        _generate(output_dir)
+    _gen_tmp: tempfile.TemporaryDirectory[str] | None = None
+    _default_output_dir: Path | None = None
+    _policy_output_dir: Path | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._gen_tmp = tempfile.TemporaryDirectory()
+        base = Path(cls._gen_tmp.name)
+        cls._default_output_dir = base / "generated-default"
+        _generate(cls._default_output_dir)
+        cls._policy_output_dir = base / "generated-policy"
+        _generate(cls._policy_output_dir, cls._policy_config())
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._default_output_dir = None
+        cls._policy_output_dir = None
+        if cls._gen_tmp is not None:
+            cls._gen_tmp.cleanup()
+            cls._gen_tmp = None
+
+    def _generated_runner(self, output_dir: Path, *, policy: bool = False) -> Path:
+        cached = self._policy_output_dir if policy else self._default_output_dir
+        if cached is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            return cached / "tools/lanes/run_mac_lane.sh"
+        _generate(output_dir, self._policy_config() if policy else None)
         return output_dir / "tools/lanes/run_mac_lane.sh"
 
     def test_devin_lane_selects_build_issue_filters_untrusted_content_and_guards_push(
@@ -516,7 +557,7 @@ exit 0
                 env={
                     **os.environ, **_lane_delivery_env(),
                     "HOME": str(root),
-                    **runner_lineage_env(root, code_mower_config.load_config(CONFIG_PATH), complete_pr(number=77, branch="devin/issue-12", head="b"*40, author="devin-ai-integration[bot]", labels=["builder:devin"])),
+                    **runner_lineage_env(root, copy.deepcopy(_BASE_CONFIG), complete_pr(number=77, branch="devin/issue-12", head="b"*40, author="devin-ai-integration[bot]", labels=["builder:devin"])),
                     "LANE_WORK_ROOT": str(work_root),
                     "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                     "RECORD_LOG": str(record_log),
@@ -720,7 +761,7 @@ fi
                 env={
                     **os.environ, **_lane_delivery_env(),
                     "HOME": str(root),
-                    **runner_lineage_env(root, code_mower_config.load_config(CONFIG_PATH), complete_pr(number=21, branch='codex/fix', head="a"*40, author='chatgpt-codex-connector[bot]', labels=["builder:codex"])),
+                    **runner_lineage_env(root, copy.deepcopy(_BASE_CONFIG), complete_pr(number=21, branch='codex/fix', head="a"*40, author='chatgpt-codex-connector[bot]', labels=["builder:codex"])),
                     "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                 },
                 text=True,
@@ -782,7 +823,7 @@ fi
                 env={
                     **os.environ, **_lane_delivery_env(),
                     "HOME": str(root),
-                    **runner_lineage_env(root, code_mower_config.load_config(CONFIG_PATH), complete_pr(number=21, branch='devin-hosted/fix-1', head="a"*40, author='devin-ai-integration[bot]', labels=["builder:devin"])),
+                    **runner_lineage_env(root, copy.deepcopy(_BASE_CONFIG), complete_pr(number=21, branch='devin-hosted/fix-1', head="a"*40, author='devin-ai-integration[bot]', labels=["builder:devin"])),
                     "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                 },
                 text=True,
@@ -854,7 +895,7 @@ fi
 
     @staticmethod
     def _policy_config() -> dict:
-        cfg = code_mower_config.load_config(CONFIG_PATH)
+        cfg = copy.deepcopy(_BASE_CONFIG)
         cfg["repositories"][0]["slug"] = "owner/repo"
         cfg["repositories"][0]["delivery_policy"] = {"branch_template": "fix/{issue_key}-{slug}"}
         return cfg
@@ -862,8 +903,7 @@ fi
     def _explicit_target(self, root: Path, pr_json: str, *, handoff: bool = False,
                          ) -> subprocess.CompletedProcess:
         output_dir = root / "generated"
-        _generate(output_dir, self._policy_config())
-        runner = output_dir / "tools/lanes/run_mac_lane.sh"
+        runner = self._generated_runner(output_dir, policy=True)
         bin_dir = root / "bin"
         bin_dir.mkdir()
         fake_gh = bin_dir / "gh"
@@ -882,6 +922,14 @@ fi
             encoding="utf-8",
         )
         fake_gh.write_text(fake_gh.read_text().replace("set -euo pipefail\n", "set -euo pipefail\n" + RUNNER_GH_BOUNDARY, 1))
+        fake_git = bin_dir / "git"
+        fake_git.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            + _RUNNER_GIT_BOUNDARY_GUARD
+            + 'printf \'unexpected git invocation in offline fixture: %s\\n\' "$*" >&2\nexit 1\n',
+            encoding="utf-8",
+        )
+        fake_git.chmod(0o755)
         declared = json.loads(pr_json)
         fixture_env = runner_lineage_env(root, self._policy_config(), complete_pr(number=21,
             branch=declared['headRefName'], head=declared['headRefOid'],
@@ -897,6 +945,7 @@ fi
             argv,
             cwd=output_dir,
             env={**os.environ, **_lane_delivery_env(), **fixture_env, "HOME": str(root),
+                 "GIT_TERMINAL_PROMPT": "0",
                  "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                  **_lane_delivery_env()},
             text=True,
@@ -931,19 +980,25 @@ fi
                 '"author":{"login":"devin-ai-integration[bot]"}}'
             ),
         }
-        for name, pr_json in cases.items():
-            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
-                completed = self._explicit_target(Path(tmp), pr_json)
+        fork = ('{' + head + ',"headRepository":{"nameWithOwner":"fork/repo"},'
+                '"labels":[{"name":"builder:devin"}],"author":{"login":"devin-ai-integration[bot]"}}')
+
+        def _run_case(pr_json: str) -> subprocess.CompletedProcess:
+            with tempfile.TemporaryDirectory() as tmp:
+                return self._explicit_target(Path(tmp), pr_json)
+
+        results = dict(_map_parallel(
+            lambda item: (item[0], _run_case(item[1])), [*cases.items(), ("__fork__", fork)]
+        ))
+        fork_completed = results.pop("__fork__")
+        for name, completed in results.items():
+            with self.subTest(case=name):
                 self.assertNotEqual(completed.returncode, 0)
                 self.assertTrue("is not owned by this lane" in completed.stderr or
                                 "lineage ownership unreadable or unresolved" in completed.stderr, completed.stderr)
                 self.assertNotIn("fake devin completed", completed.stdout)
-        with tempfile.TemporaryDirectory() as tmp:
-            fork = ('{' + head + ',"headRepository":{"nameWithOwner":"fork/repo"},'
-                    '"labels":[{"name":"builder:devin"}],"author":{"login":"devin-ai-integration[bot]"}}')
-            completed = self._explicit_target(Path(tmp), fork)
-            self.assertNotEqual(completed.returncode, 0)
-            self.assertIn("head repository fork/repo does not match owner/repo", completed.stderr)
+        self.assertNotEqual(fork_completed.returncode, 0)
+        self.assertIn("head repository fork/repo does not match owner/repo", fork_completed.stderr)
 
     def test_devin_lane_accepts_an_explicit_policy_branch_target_it_provably_owns(self) -> None:
         # Ownership established, the run proceeds past the ownership gate (and
@@ -993,12 +1048,11 @@ fi
                 '"headRefName":"hotfix/12","author":{"login":"devin-ai-integration[bot]"}}]'
             ),
         }
-        for name, listing in cases.items():
-            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+        def _run_skip_case(listing: str) -> subprocess.CompletedProcess:
+            with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 output_dir = root / "generated"
-                _generate(output_dir, self._policy_config())
-                runner = output_dir / "tools/lanes/run_mac_lane.sh"
+                runner = self._generated_runner(output_dir, policy=True)
                 bin_dir = root / "bin"
                 bin_dir.mkdir()
                 fake_gh = bin_dir / "gh"
@@ -1021,7 +1075,7 @@ fi
                     encoding="utf-8",
                 )
                 fake_gh.chmod(0o755)
-                completed = subprocess.run(
+                return subprocess.run(
                     [str(runner), "--lane", "devin", "--repo", "owner/repo", "--max-minutes", "1"],
                     cwd=output_dir,
                     env={**os.environ, **_lane_delivery_env(), "HOME": str(root),
@@ -1030,6 +1084,11 @@ fi
                     capture_output=True,
                     check=True,
                 )
+
+        for name, completed in _map_parallel(
+            lambda item: (item[0], _run_skip_case(item[1])), cases.items(), max_workers=3
+        ):
+            with self.subTest(case=name):
                 self.assertIn("devin: nothing to do", completed.stdout)
                 self.assertNotIn("selected fix pr #21", completed.stdout)
 
@@ -1097,7 +1156,7 @@ fi
                 env={
                     **os.environ, **_lane_delivery_env(),
                     "HOME": str(root),
-                    **runner_lineage_env(root, code_mower_config.load_config(CONFIG_PATH), complete_pr(number=21, branch="devin/fix-1", head="a"*40, author="devin-ai-integration[bot]", labels=["builder:devin"])),
+                    **runner_lineage_env(root, copy.deepcopy(_BASE_CONFIG), complete_pr(number=21, branch="devin/fix-1", head="a"*40, author="devin-ai-integration[bot]", labels=["builder:devin"])),
                     "LANE_WORK_ROOT": str(work_root),
                     "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                     **_lane_delivery_env(),
@@ -1146,7 +1205,7 @@ set -euo pipefail
 forwarded=()
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--timeout-seconds" ]; then
-    forwarded+=(--timeout-seconds 2)
+    forwarded+=(--timeout-seconds 0.5)
     shift 2
     continue
   fi
@@ -1263,7 +1322,7 @@ set -euo pipefail
 forwarded=()
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--timeout-seconds" ]; then
-    forwarded+=(--timeout-seconds 2)
+    forwarded+=(--timeout-seconds 0.5)
     shift 2
     continue
   fi
@@ -1441,7 +1500,7 @@ fi
         self.assertEqual(leftover, [])
 
     def test_devin_lane_rejects_transport_and_posture_override_extra_flags(self) -> None:
-        for rejected_flag in (
+        rejected_flags = (
             "--export",
             "--continue",
             "-c",
@@ -1459,8 +1518,10 @@ fi
             "--respect-workspace-trust=true",
             "--config",
             "--config=/tmp/evil.toml",
-        ):
-            with self.subTest(flag=rejected_flag), tempfile.TemporaryDirectory() as tmp:
+        )
+
+        def _run_rejected_flag(rejected_flag: str) -> tuple[subprocess.CompletedProcess, list[Path]]:
+            with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 output_dir = root / "generated"
                 runner = self._generated_runner(output_dir)
@@ -1474,7 +1535,7 @@ fi
                 fake_gh = bin_dir / "gh"
                 fake_gh.write_text(
                     _FAKE_GH_DELIVERY_HEADER
-                + """if [ "$cmd" = "pr list" ] && [[ "$args" == *"--label builder:devin"* ]]; then
+                    + """if [ "$cmd" = "pr list" ] && [[ "$args" == *"--label builder:devin"* ]]; then
   printf '%s\\n' '[]'
 elif [ "$cmd" = "issue list" ]; then
   printf '%s\\n' '[{"number":12,"title":"Issue 12","labels":[{"name":"tier:R"},{"name":"builder:devin"},{"name":"dispatched:devin"}],"assignees":[],"author":{"login":"owner"}}]'
@@ -1541,7 +1602,12 @@ exit 1
                 )
 
                 leftover = list(scratch_tmp.iterdir())
+            return completed, leftover
 
+        for rejected_flag, (completed, leftover) in _map_parallel(
+            lambda flag: (flag, _run_rejected_flag(flag)), rejected_flags
+        ):
+            with self.subTest(flag=rejected_flag):
                 self.assertNotEqual(completed.returncode, 0)
                 self.assertIn(
                     "LANE_DEVIN_EXTRA_FLAGS must not include --export, --continue/-c, "
@@ -1725,6 +1791,18 @@ class DevinLaneStatusProcessDiscoveryTests(unittest.TestCase):
         self.assertEqual(process["process"], "devin")
         self.assertNotIn("prompt", str(process).lower())
         self.assertNotIn(".md", str(process))
+
+
+def load_tests(loader, standard_tests, pattern):
+    del loader, pattern
+    rewritten = unittest.TestSuite()
+    for suite in standard_tests:
+        cases = list(suite)
+        if cases and all(isinstance(t, DevinMacLaneRunnerFunctionalTests) for t in cases):
+            rewritten.addTest(_ParallelClassSuite(DevinMacLaneRunnerFunctionalTests, cases))
+        else:
+            rewritten.addTest(suite)
+    return rewritten
 
 
 if __name__ == "__main__":  # pragma: no cover
