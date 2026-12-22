@@ -743,8 +743,9 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         before_ver = runners._probe_python_version(d_py, run=runner, env=inst_env)
         already_ok = version is None and before_ver is not None and self_update._parse_version(before_ver) >= self_update._parse_version(target_ver)
         inst_argv = None if already_ok else ([str(d_py), "-P", "-m", "pip", "install", "--upgrade", "--no-cache-dir", f"{self_update.PACKAGE_NAME}=={target_ver}"] if _run_cmd([str(d_py), "-P", "-m", "pip", "--version"], run=runner, timeout=15.0, env=inst_env).returncode == 0 else ([uv_bin, "pip", "install", "--python", str(d_py), "--no-cache", "--upgrade", f"{self_update.PACKAGE_NAME}=={target_ver}"] if (uv_bin := shutil.which("uv", path=inst_env.get("PATH"))) else _req(False, f"pip and uv unavailable for worker interpreter {d_py}")))
-        if apply and not already_ok and inst_argv is not None and sys.platform == "darwin" and not no_launchctl: _bootout_all_domains(run=runner, wait=True); drained = True  # noqa: E701, E702
-        try: proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)  # noqa: E701
+        try:
+            if apply and not already_ok and inst_argv is not None and sys.platform == "darwin" and not no_launchctl: drained = True; _bootout_all_domains(run=runner, wait=True)  # noqa: E701, E702
+            proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)
         except BaseException:
             if drained: _try_restart()  # noqa: E701
             raise
