@@ -2209,8 +2209,7 @@ _P2_FOLLOWUP_PR_LOCKS_GUARD, _P2_FOLLOWUP_PR_LOCKS = threading.Lock(), {}
 def _p2_followup_pr_lock(slug: str, pr_number: int) -> Iterator[None]:
     key = (slug, pr_number)
     with _P2_FOLLOWUP_PR_LOCKS_GUARD:
-        entry = _P2_FOLLOWUP_PR_LOCKS.setdefault(key, _RefCountedLock())
-        entry.waiters += 1
+        entry = _P2_FOLLOWUP_PR_LOCKS.setdefault(key, _RefCountedLock()); entry.waiters += 1  # noqa: E702
     entry.lock.acquire()
     try: yield  # noqa: E701
     finally:
@@ -3753,7 +3752,7 @@ class Reconciler:
         # concurrent pushes or stacked PRs.
         return True
 
-    def _maybe_log_p2_cap_followup(self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *, verdict: GateVerdict, repo_mode: str, publish_context: str | None, snapshot_policy_gen: int, dry_run: bool = False) -> tuple[PullRequestSnapshot, GateVerdict] | _HeadMoved:
+    def _maybe_log_p2_cap_followup(self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *, verdict: GateVerdict, repo_mode: str, publish_context: str | None, snapshot_policy_gen: int, dry_run: bool = False, posted_graduation: list[bool] | None = None) -> tuple[PullRequestSnapshot, GateVerdict] | _HeadMoved:
         """Auto-file sanitized P2 follow-up issue + PR graduation comment in ``active_pr_ops``."""
         slug, profile, policy = snapshot.repo, self._client.profile, snapshot.repo_policy
         conf_head_repo = confirmed_pr.get("head", {}).get("repo") if isinstance(confirmed_pr.get("head"), Mapping) else None
@@ -3826,8 +3825,7 @@ class Reconciler:
 
         client_bot, snap_bot = str(getattr(self._client, "status_creator_login", None) or "").strip().lower(), str(snapshot.app_bot_login or "").strip().lower()
         if (client_bot and snap_bot and client_bot != snap_bot) or not (bot_login := client_bot or snap_bot):
-            LOGGER.warning("Cloud Gate auto P2 follow-up skipped for %s#%d: app bot login unknown or mismatched", slug, snapshot.pr_number)
-            return snapshot, verdict
+            LOGGER.warning("Cloud Gate auto P2 follow-up skipped for %s#%d: app bot login unknown or mismatched", slug, snapshot.pr_number); return snapshot, verdict  # noqa: E702
 
         try:
             with _p2_followup_pr_lock(slug, snapshot.pr_number):
@@ -3838,54 +3836,56 @@ class Reconciler:
                 if live_verdict.state != "pending" or live_verdict.reasons != ("p2_cap_followup_logging_required",): return _guard_graduated(live_snap, live_pr, live_verdict)  # noqa: E701
                 if (live_ctx := _resolve_p2_ctx(live_snap, live_pr, require_config_bi=True)) is None: return live_snap, live_verdict  # noqa: E701
                 p2_eval, trusted_live = live_ctx[0], tuple(dict.fromkeys((*live_ctx[3], bot_login)))
-                issue_number, lookup_truncated = self._client.find_p2_followup_issue(slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live)
+                store, f_dig, claim_tok, issue_number = self._state_store, hashlib.sha256("\0".join(p2_cap._normalize_finding_ids(p2_eval.remaining_finding_ids)).encode()).hexdigest(), None, None
+                _rel = lambda clear_num=None: store.release_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, clear_issue_number=clear_num) if (store is not None and claim_tok is not None) else None  # noqa: E731
+                _claim_ok = lambda: store is None or (claim_tok is not None and store.verify_p2_followup_claim(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, now=self._clock()))  # noqa: E731
+                if store is not None:
+                    claim_tok, claimed_issue = store.claim_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, now=self._clock())
+                    if claim_tok is None: return live_snap, live_verdict  # noqa: E701
+                    if claimed_issue is not None:
+                        if self._client.verify_p2_followup_issue(slug, claimed_issue, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live): issue_number = claimed_issue  # noqa: E701
+                        else: _rel(claimed_issue); return _drift_event(live_pr)  # noqa: E701,E702
                 if issue_number is None:
-                    if lookup_truncated:
-                        LOGGER.warning("Cloud Gate auto P2 follow-up deferred for %s#%d: open follow-up issue search truncated", slug, snapshot.pr_number)
-                        return live_snap, live_verdict
-                    store, f_dig, claim_tok = self._state_store, hashlib.sha256("\0".join(p2_cap._normalize_finding_ids(p2_eval.remaining_finding_ids)).encode()).hexdigest(), None
-                    if store is not None:
-                        claim_tok, claimed_issue = store.claim_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, now=self._clock())
-                        if claimed_issue is not None:
-                            if self._client.verify_p2_followup_issue(slug, claimed_issue, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live): issue_number = claimed_issue  # noqa: E701
-                            else: store.release_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, "", clear_issue=True); return _drift_event(live_pr)  # noqa: E701,E702
-                        elif claim_tok is None: return live_snap, live_verdict  # noqa: E701
-                    if issue_number is None:
-                        _rel = lambda: store.release_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok) if (store is not None and claim_tok is not None) else None  # noqa: E731
-                        if isinstance(pre_cr := _refresh_confirmed(), _HeadMoved): _rel(); return pre_cr  # noqa: E701,E702
-                        if pre_cr[1].state != "pending" or pre_cr[1].reasons != ("p2_cap_followup_logging_required",): _rel(); return _guard_graduated(pre_cr[0], pre_cr[2], pre_cr[1])  # noqa: E701,E702
-                        if (cr_ctx := _resolve_p2_ctx(pre_cr[0], pre_cr[2], require_config_bi=True)) is None or cr_ctx[0] != p2_eval: _rel(); return _drift_event(pre_cr[2])  # noqa: E701,E702
-                        findings = _extract_p2_followup_findings(pre_cr[0], remaining_ids=cr_ctx[0].remaining_finding_ids, blocked_lanes=cr_ctx[1], is_trusted_check_run=cr_ctx[4], blocker_severities=cr_ctx[5])
-                        try: created = self._client.create_issue(slug, title=f"Code Mower P2 follow-up: PR #{snapshot.pr_number} ({snapshot.head_sha[:12]})", body=_format_p2_followup_issue_body(repo_slug=slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=cr_ctx[0], findings=findings), labels=(p2_cap.P2_FOLLOWUP_LABEL,), halt_on_forbidden=False)  # noqa: E701
-                        except GitHubAPIError as exc:
-                            if exc.status in {400, 403, 404, 422}: _rel()  # noqa: E701
-                            raise
-                        if store is not None and claim_tok is not None: store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, created["number"])  # noqa: E701
-                        created_login = str(((created.get("user") or {}).get("login")) or "").strip().lower()
-                        if created_login != bot_login or created_login not in {a.strip().lower() for a in trusted_live}:
-                            with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
-                            LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: created issue author %r != expected bot login %r", slug, snapshot.pr_number, created_login, bot_login)
-                            return live_snap, live_verdict
-                        issue_number = created["number"]
-                if isinstance(pre_post := _refresh_confirmed(), _HeadMoved): return pre_post  # noqa: E701
-                if pre_post[1].state != "pending" or pre_post[1].reasons != ("p2_cap_followup_logging_required",): return _guard_graduated(pre_post[0], pre_post[2], pre_post[1])  # noqa: E701
+                    issue_number, lookup_truncated = self._client.find_p2_followup_issue(slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live)
+                    if issue_number is None and lookup_truncated:
+                        _rel(); LOGGER.warning("Cloud Gate auto P2 follow-up deferred for %s#%d: open follow-up issue search truncated", slug, snapshot.pr_number); return live_snap, live_verdict  # noqa: E702
+                    if issue_number is not None and store is not None and claim_tok is not None: store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, issue_number)  # noqa: E701
+                if issue_number is None:
+                    if isinstance(pre_cr := _refresh_confirmed(), _HeadMoved): _rel(); return pre_cr  # noqa: E701,E702
+                    if pre_cr[1].state != "pending" or pre_cr[1].reasons != ("p2_cap_followup_logging_required",): _rel(); return _guard_graduated(pre_cr[0], pre_cr[2], pre_cr[1])  # noqa: E701,E702
+                    if (cr_ctx := _resolve_p2_ctx(pre_cr[0], pre_cr[2], require_config_bi=True)) is None or cr_ctx[0] != p2_eval: _rel(); return _drift_event(pre_cr[2])  # noqa: E701,E702
+                    if not _claim_ok(): return live_snap, live_verdict  # noqa: E701
+                    findings = _extract_p2_followup_findings(pre_cr[0], remaining_ids=cr_ctx[0].remaining_finding_ids, blocked_lanes=cr_ctx[1], is_trusted_check_run=cr_ctx[4], blocker_severities=cr_ctx[5])
+                    try: created = self._client.create_issue(slug, title=f"Code Mower P2 follow-up: PR #{snapshot.pr_number} ({snapshot.head_sha[:12]})", body=_format_p2_followup_issue_body(repo_slug=slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=cr_ctx[0], findings=findings), labels=(p2_cap.P2_FOLLOWUP_LABEL,), halt_on_forbidden=False)  # noqa: E701
+                    except GitHubAPIError as exc:
+                        if exc.status in {400, 403, 404, 422}: _rel()  # noqa: E701
+                        raise
+                    if store is not None and claim_tok is not None: store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, created["number"])  # noqa: E701
+                    created_login = str(((created.get("user") or {}).get("login")) or "").strip().lower()
+                    if created_login != bot_login or created_login not in {a.strip().lower() for a in trusted_live}:
+                        with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
+                        _rel(); LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: created issue author %r != expected bot login %r", slug, snapshot.pr_number, created_login, bot_login); return live_snap, live_verdict  # noqa: E702
+                    issue_number = created["number"]
+                if isinstance(pre_post := _refresh_confirmed(), _HeadMoved): _rel(); return pre_post  # noqa: E701,E702
+                if pre_post[1].state != "pending" or pre_post[1].reasons != ("p2_cap_followup_logging_required",): _rel(); return _guard_graduated(pre_post[0], pre_post[2], pre_post[1])  # noqa: E701,E702
                 pre_ctx = _resolve_p2_ctx(pre_post[0], pre_post[2], require_config_bi=True)
                 if pre_ctx is None or pre_ctx[0] != p2_eval or not self._client.verify_p2_followup_issue(slug, issue_number, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=pre_ctx[0].remaining_finding_ids, trusted_authors=trusted_live):
-                    return _drift_event(pre_post[2])
-                if not pre_post[0].base_ref.strip() or not pre_post[0].base_sha.strip(): return pre_post[0], pre_post[1]  # noqa: E701
+                    _rel(); return _drift_event(pre_post[2])  # noqa: E702
+                if not pre_post[0].base_ref.strip() or not pre_post[0].base_sha.strip() or not _claim_ok(): _rel(); return pre_post[0], pre_post[1]  # noqa: E701,E702
                 grad_comment_body = p2_graduation.format_p2_graduation_comment(pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=pre_ctx[0], followup_issue_ref=f"#{issue_number}", base_ref=pre_post[0].base_ref.strip(), base_sha=pre_post[0].base_sha.strip())
-                posted = self._client.post_managed_issue_comment(slug, snapshot.pr_number, grad_comment_body, halt_on_forbidden=False, allow_retry=False)
+                try: posted = self._client.post_managed_issue_comment(slug, snapshot.pr_number, grad_comment_body, halt_on_forbidden=False, allow_retry=False)  # noqa: E701
+                except GitHubAPIError as exc:
+                    if exc.status in {400, 403, 404, 422}: _rel()  # noqa: E701
+                    raise
                 if (posted_login := str(((posted.get("user") or {}).get("login")) or "").strip().lower()) and posted_login != bot_login:
                     with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
-                    LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: comment author %r != expected bot login %r", slug, snapshot.pr_number, posted_login, bot_login)
-                    return pre_post[0], pre_post[1]
-                post = _refresh_confirmed()
+                    _rel(); LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: comment author %r != expected bot login %r", slug, snapshot.pr_number, posted_login, bot_login); return pre_post[0], pre_post[1]  # noqa: E702
+                if posted_graduation is not None: posted_graduation.append(True)  # noqa: E701
+                _rel(); post = _refresh_confirmed()  # noqa: E702
                 return post if isinstance(post, _HeadMoved) else _guard_graduated(post[0], post[2], post[1])
-        except _FATAL_AUTH_ERRORS:
-            raise
+        except _FATAL_AUTH_ERRORS: raise  # noqa: E701
         except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, GateStateStoreError, sqlite3.Error) as exc:
-            LOGGER.warning("Cloud Gate auto P2 follow-up logging failed for %s#%d (%s): %s", slug, snapshot.pr_number, snapshot.head_sha[:12], exc)
-            return snapshot, verdict
+            LOGGER.warning("Cloud Gate auto P2 follow-up logging failed for %s#%d (%s): %s", slug, snapshot.pr_number, snapshot.head_sha[:12], exc); return snapshot, verdict  # noqa: E702
 
     def reconcile_pr(
         self,
@@ -4115,8 +4115,8 @@ class Reconciler:
                             reason="pr_metadata_drifted",
                         )
 
-                    verdict = self._evaluator(snapshot)
-                    followup_res = self._maybe_log_p2_cap_followup(snapshot, confirmed_pr, verdict=verdict, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen, dry_run=effective_dry_run)
+                    verdict, grad_written = self._evaluator(snapshot), []
+                    followup_res = self._maybe_log_p2_cap_followup(snapshot, confirmed_pr, verdict=verdict, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen, dry_run=effective_dry_run, posted_graduation=grad_written)
                     if isinstance(followup_res, _HeadMoved):
                         return followup_res
                     snapshot, verdict = followup_res
@@ -4221,7 +4221,7 @@ class Reconciler:
                             (sv := _pr_size_guardrail(snapshot, frozenset(), slug.split("/", 1)[0] if "/" in slug else "")) is not None
                             and "pr_size_exceeded" in sv.reasons
                         )
-                        graduated = "p2_round_limit_graduated" in verdict.reasons
+                        graduated = "p2_round_limit_graduated" in verdict.reasons or bool(grad_written)
                         self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=source, delivery_id=delivery_id,
                             skip_audit_dispatch=size_exceeded or graduated, skip_fix_round_dispatch=graduated,
                             event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,

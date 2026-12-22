@@ -473,13 +473,19 @@ class GateStateStore:
         _req_int("pr_number", pr_number, minimum=1); _req_str("findings_digest", findings_digest, max_len=128)  # noqa: E702
         with self._lock, self._write_tx() as conn:
             row = conn.execute("SELECT issue_number, expires_at FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=?", (slug, pr_number, sha, findings_digest)).fetchone()
-            if row is not None and row["issue_number"] is not None: return None, int(row["issue_number"])  # noqa: E701
             if row is not None and float(row["expires_at"]) > ts: return None, None  # noqa: E701
-            tok = secrets.token_hex(16)
-            conn.execute("INSERT OR REPLACE INTO p2_followup_claims (repo, pr_number, head_sha, findings_digest, claim_token, issue_number, expires_at) VALUES (?, ?, ?, ?, ?, NULL, ?)", (slug, pr_number, sha, findings_digest, tok, ts + ttl))
-            return tok, None
+            tok, prev_issue = secrets.token_hex(16), (int(row["issue_number"]) if row is not None and row["issue_number"] is not None else None)
+            conn.execute("INSERT OR REPLACE INTO p2_followup_claims (repo, pr_number, head_sha, findings_digest, claim_token, issue_number, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (slug, pr_number, sha, findings_digest, tok, prev_issue, ts + ttl))
+            return tok, prev_issue
+    def verify_p2_followup_claim(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, *, now: float | None = None) -> bool:
+        with self._lock:
+            return self._conn_or_raise().execute("SELECT 1 FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND expires_at > ?", (_normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token, self._now_ts(now))).fetchone() is not None
     def complete_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, issue_number: int) -> None:
         with self._lock, self._write_tx() as conn: conn.execute("UPDATE p2_followup_claims SET issue_number=? WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=?", (_req_int("issue_number", issue_number, minimum=1), _normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token))  # noqa: E701
-    def release_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, *, clear_issue: bool = False) -> None:
-        sql, params = ("DELETE FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=?", (_normalize_repo(repo), pr_number, head_sha.lower(), findings_digest)) if clear_issue else ("DELETE FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number IS NULL", (_normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token))
-        with self._lock, self._write_tx() as conn: conn.execute(sql, params)  # noqa: E701
+    def release_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, *, clear_issue_number: int | None = None) -> None:
+        k = (_normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token)
+        with self._lock, self._write_tx() as conn:
+            if clear_issue_number is not None: conn.execute("DELETE FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number=?", (*k, _req_int("clear_issue_number", clear_issue_number, minimum=1)))  # noqa: E701
+            else:
+                conn.execute("DELETE FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number IS NULL", k)
+                conn.execute("UPDATE p2_followup_claims SET expires_at=0 WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number IS NOT NULL", k)
