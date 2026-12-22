@@ -39,7 +39,7 @@ ALLOWED_LANE_TYPES = {"audit", "review"}
 ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_model"}
 ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
 ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
-ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines", "policy_profile", "path_profile_rules", "blocker_severities", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths"}
+ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines", "policy_profile", "blocker_severities", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths"}
 DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = 6, False, "auto"
 DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".github/workflows/", "code-mower.yml", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".code-mower/")
 _POSITIVE_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
@@ -1189,12 +1189,11 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
             ("p2_limit_require_owner", parse_p2_limit_require_owner),
             ("p2_followup_issue", parse_p2_followup_issue),
             ("protected_paths", parse_protected_paths),
-            ("path_profile_rules", policy_profiles.parse_path_profile_rules),
         ):
             if key in audit_map:
                 try:
                     parser(audit_map.get(key))
-                except (ValueError, TypeError) as exc:
+                except ValueError as exc:
                     issues.append(ConfigIssue(f"audit.{key}", str(exc)))
         if "policy_profile" in audit_map:
             raw_profile = audit_map.get("policy_profile")
