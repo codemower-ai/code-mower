@@ -193,24 +193,40 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
                 self.assertIs(imported, policy_spec)
                 self.assertEqual(sys.path[0], expected_src)
 
+            # Older installed code_mower package without policy_spec degrades cleanly to None.
+            old_site = Path(tmp) / "old-site"
+            (old_site / "code_mower").mkdir(parents=True)
+            (old_site / "code_mower" / "__init__.py").write_text("", encoding="utf-8")
+            saved_cm = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "code_mower" or k.startswith("code_mower.")}
+            try:
+                helper.importlib.invalidate_caches()
+                with patch.object(helper, "TOOLS_DIR", repo / "standalone-tools"), patch.object(
+                    sys, "path", [str(old_site)]
+                ):
+                    self.assertIsNone(helper._import_policy_spec())
+            finally:
+                for k in [k for k in list(sys.modules) if k == "code_mower" or k.startswith("code_mower.")]:
+                    sys.modules.pop(k, None)
+                sys.modules.update(saved_cm)
+
             # Non-missing ImportError from checkout policy_spec is not masked as stdlib fallback.
-            orig_import = __import__
-
-            def _broken_import(name: str, *args: object, **kwargs: object) -> object:
-                if name == "code_mower":
-                    raise ImportError("broken checkout import")
-                return orig_import(name, *args, **kwargs)
-
-            with patch("builtins.__import__", side_effect=_broken_import), self.assertRaisesRegex(
-                ImportError, "broken checkout import"
-            ):
+            with patch.object(
+                helper.importlib, "import_module", side_effect=ImportError("broken checkout import")
+            ), self.assertRaisesRegex(ImportError, "broken checkout import"):
                 helper._import_policy_spec()
 
-            # Malformed non-mapping config document fails closed instead of using empty identity.
+            # Malformed non-mapping or unsupported-version config documents fail closed.
             non_mapping = repo / "non-mapping.yml"
             non_mapping.write_text("- not-a-mapping\n", encoding="utf-8")
             with self.assertRaisesRegex(helper.yaml_subset.ConfigError, "must be a mapping"):
                 helper.classify_google_provenance(ag_pr, config_path=non_mapping)
+            for bad_ver in ("version: 3\n", "version: true\n"):
+                bad_cfg = repo / "bad-version.yml"
+                bad_cfg.write_text(bad_ver, encoding="utf-8")
+                with self.subTest(bad_ver=bad_ver), self.assertRaisesRegex(
+                    helper.yaml_subset.ConfigError, "unsupported config version"
+                ):
+                    helper.classify_google_provenance(ag_pr, config_path=bad_cfg)
 
             # Pure-stdlib runtime without code_mower.policy_spec falls back to canonical identity.
             with patch.object(helper, "_import_policy_spec", return_value=None):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import math
 import os
@@ -65,14 +66,11 @@ def _import_policy_spec() -> Any | None:
                 sys.path.remove(src_str)
             sys.path.insert(0, src_str)
     try:
-        from code_mower import policy_spec
+        return importlib.import_module("code_mower.policy_spec")
     except ModuleNotFoundError as exc:
-        if exc.name == "yaml" or (
-            not has_checkout_spec and exc.name in {"code_mower", "code_mower.policy_spec"}
-        ):
+        if exc.name in {"yaml", "code_mower", "code_mower.policy_spec"}:
             return None
         raise
-    return policy_spec
 
 
 def _validate_policy_path(policy_path: Path, *, repo_root: Path) -> None:
@@ -126,16 +124,22 @@ def _load_config_mapping(config_path: Path) -> dict[str, Any]:
         raw = policy_spec._parse_strict_yaml(text, label=str(config_path))
         if not isinstance(raw, dict):
             raise yaml_subset.ConfigError(f"config top-level document must be a mapping: {config_path}")
-        if policy_spec._is_v2_version(raw.get("version")):
+        version = raw.get("version")
+        if policy_spec._is_v2_version(version):
             compiled = _load_policy_v2_config(config_path)
             return compiled if compiled is not None else {"builder_identity": _default_builder_identity()}
+        if version is not None and (type(version) not in {int, str} or version not in {1, "1"}):
+            raise yaml_subset.ConfigError(f"unsupported config version {version!r}: {config_path}")
         return raw
 
     cfg = yaml_subset._YamlSubsetParser(text).parse()
     if not isinstance(cfg, dict):
         raise yaml_subset.ConfigError(f"config top-level document must be a mapping: {config_path}")
-    if str(cfg.get("version") or "").strip() == "2":
+    version = cfg.get("version")
+    if type(version) in {int, str} and version in {2, "2"}:
         return {"builder_identity": _default_builder_identity()}
+    if version is not None and (type(version) not in {int, str} or version not in {1, "1"}):
+        raise yaml_subset.ConfigError(f"unsupported config version {version!r}: {config_path}")
     return cfg
 
 
