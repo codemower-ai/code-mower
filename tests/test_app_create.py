@@ -4,35 +4,24 @@ from __future__ import annotations
 import html, io, json, os, re, stat, subprocess, tempfile, threading, unittest  # noqa: E401
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any
 from unittest import mock
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
 from code_mower import app_create, cli
 from code_mower.github_app import cli as github_app_cli
 
-_FAKE_PEM = "\n".join([
-    "-----" + "BEGIN RSA PRIVATE KEY-----",
-    "MIIBOgIBAAJBALeFakeKeyMaterialLineOne1234567890",
-    "MIIBOgIBAAJBALeFakeKeyMaterialLineTwo1234567890",
-    "-----" + "END RSA PRIVATE KEY-----",
-]) + "\n"
-_FAKE_SECRET = "whsec-unit-test-" + "a1b2c3d4"
-_FAKE_CLIENT_SECRET = "ghcs-unit-test-" + "z9y8x7w6"
+_FAKE_PEM = "\n".join(["-----" + "BEGIN RSA PRIVATE KEY-----", "MIIBOgIBAAJBALeFakeKeyMaterialLineOne1234567890", "MIIBOgIBAAJBALeFakeKeyMaterialLineTwo1234567890", "-----" + "END RSA PRIVATE KEY-----"]) + "\n"
+_FAKE_SECRET, _FAKE_CLIENT_SECRET = "whsec-unit-test-" + "a1b2c3d4", "ghcs-unit-test-" + "z9y8x7w6"
 _RW_DOMAINS = json.dumps({"serviceDomains": [{"domain": "gate.example.com"}], "customDomains": []})
 
 
 def _conversion_payload(app_id: int = 987654) -> bytes:
-    return json.dumps({
-        "id": app_id, "slug": "code-mower-cloud-gate", "name": "Code Mower Cloud Gate",
-        "html_url": "https://github.com/apps/code-mower-cloud-gate",
-        "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET, "client_secret": _FAKE_CLIENT_SECRET,
-    }).encode("utf-8")
+    return json.dumps({"id": app_id, "slug": "code-mower-cloud-gate", "name": "Code Mower Cloud Gate", "html_url": "https://github.com/apps/code-mower-cloud-gate", "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET, "client_secret": _FAKE_CLIENT_SECRET}).encode("utf-8")
 
 
 class AppCreateTests(unittest.TestCase):
     def test_dry_run_manifest_schema_least_privilege_and_cloud_gate_env_parity(self) -> None:
-        self.assertEqual(app_create.CREDENTIAL_ENV_KEYS, (github_app_cli.ENV_APP_ID, github_app_cli.ENV_PRIVATE_KEY, github_app_cli.ENV_WEBHOOK_SIGNING_KEY))
+        self.assertEqual(app_create.CREDENTIAL_ENV_KEYS, (github_app_cli.ENV_APP_ID, github_app_cli.ENV_APP_SLUG, github_app_cli.ENV_PRIVATE_KEY, github_app_cli.ENV_WEBHOOK_SIGNING_KEY))
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", name="My Gate App", org="example-org", sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=False, env={}, home=home)
@@ -42,7 +31,7 @@ class AppCreateTests(unittest.TestCase):
             self.assertEqual((m["name"], m["public"], m["hook_attributes"]), ("My Gate App", False, {"url": "https://gate.example.com/webhook", "active": True}))
             self.assertEqual(m["default_permissions"], {"checks": "read", "issues": "read", "metadata": "read", "pull_requests": "read", "statuses": "read"})
             self.assertEqual(m["default_events"], ["check_run", "check_suite", "issue_comment", "pull_request", "pull_request_review", "status"])
-            self.assertEqual(["--skip-deploys" in c for c in rep["railway_sync"]["commands"]], [True, True, False])
+            self.assertEqual(["--skip-deploys" in c for c in rep["railway_sync"]["commands"]], [True, True, True, False])
             self.assertFalse((home / app_create.DEFAULT_OUTPUT_REL).exists())
             self.assertIn("example-org", app_create.render_app_create_text(rep))
             act = app_create.run_app_create(profile="active", allow_checks_write=True, apply=False, env={}, home=home)
@@ -63,121 +52,97 @@ class AppCreateTests(unittest.TestCase):
             self.assertEqual(app_create.run_app_create(webhook_url="http://127.0.0.1:8080/webhook", allow_insecure_localhost=True, env={}, home=home)["manifest"]["hook_attributes"]["url"], "http://127.0.0.1:8080/webhook")
             self.assertRaisesRegex(app_create.AppCreateError, "--webhook-url is required", app_create.run_app_create, apply=True, env={}, home=home)
             self.assertRaisesRegex(app_create.AppCreateError, "--railway-service and --railway-env", app_create.run_app_create, sync_railway=True, env={}, home=home)
+            self.assertRaisesRegex(app_create.AppCreateError, "--sync-railway", app_create.run_app_create, retry_railway=True, env={}, home=home)
             self.assertRaisesRegex(app_create.AppCreateError, "invalid --org", app_create.run_app_create, org="bad/org", env={}, home=home)
             self.assertRaisesRegex(app_create.AppCreateError, "invalid --port", app_create.run_app_create, port=70000, env={}, home=home)
             self.assertRaisesRegex(app_create.AppCreateError, "1..34", app_create.run_app_create, name="x" * 35, env={}, home=home)
             (real_file := home / "real.env").write_text("OLD=1\n", encoding="utf-8")
             (link_file := home / "link.env").symlink_to(real_file)
             self.assertRaisesRegex(app_create.AppCreateError, "symlink", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=link_file, apply=False, env={}, home=home)
-            # Refuses overwriting existing regular output file without --force, symlinked parent dir, wrong Railway domain, and existing Railway vars BEFORE opening browser.
             self.assertRaisesRegex(app_create.AppCreateError, "--force", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=real_file, apply=True, env={}, home=home)
             (real_dir := home / "realdir").mkdir(mode=0o700)
             (sym_dir := home / "symdir").symlink_to(real_dir)
             self.assertRaisesRegex(app_create.AppCreateError, "symlink", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=sym_dir / "cloud-gate.env", apply=True, env={}, home=home)
             self.assertRaisesRegex(app_create.AppCreateError, "refusing --sync-railway", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "a.env", sync_railway=True, railway_service="wrong", railway_env="production", apply=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, json.dumps({"serviceDomains": [{"domain": "other.up.railway.app"}]}), ""), env={}, home=home)
             self.assertRaisesRegex(app_create.AppCreateError, "--force", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "a.env", sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS if a[:3] == ["railway", "domain", "list"] else json.dumps({"CODE_MOWER_GITHUB_APP_ID": ""}), ""), env={}, home=home)
-            for conflict_key, conflict_val in (("CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE", "/run/secrets/k.pem"), ("CODE_MOWER_GITHUB_APP_INSTALLATION_ID", "42"), ("CODE_MOWER_GITHUB_APP_INSTALLATION_IDS", "42,43")):
-                self.assertRaisesRegex(app_create.AppCreateError, conflict_key, app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "a.env", force=True, sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, run=lambda a, _k=conflict_key, _v=conflict_val, **_kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS if a[:3] == ["railway", "domain", "list"] else json.dumps({_k: _v}), ""), env={}, home=home)
+            for k, v in (("CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE", "/run/secrets/k.pem"), ("CODE_MOWER_GITHUB_APP_INSTALLATION_ID", "42"), ("CODE_MOWER_GITHUB_APP_INSTALLATION_IDS", "42,43")):
+                self.assertRaisesRegex(app_create.AppCreateError, k, app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "a.env", force=True, sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, run=lambda a, _k=k, _v=v, **_kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS if a[:3] == ["railway", "domain", "list"] else json.dumps({_k: _v}), ""), env={}, home=home)
 
-    def test_csrf_validation_and_conversion_errors(self) -> None:
+    def test_csrf_validation_non_ascii_and_conversion_errors(self) -> None:
         self.assertEqual(app_create.validate_callback_query("code=abc_123&state=tok99", expected_state="tok99"), "abc_123")
-        self.assertRaisesRegex(app_create.AppCreateError, "CSRF", app_create.validate_callback_query, "code=abc&state=wrong", expected_state="tok99")
-        self.assertRaisesRegex(app_create.AppCreateError, "CSRF", app_create.validate_callback_query, "code=abc", expected_state="tok99")
-        self.assertRaisesRegex(app_create.AppCreateError, "conversion code", app_create.validate_callback_query, "code=../bad&state=tok99", expected_state="tok99")
+        for bad_q in ("code=abc&state=wrong", "code=abc", "code=abc&state=t%C3%B6k", "code=../bad&state=tok99"):
+            self.assertRaises(app_create.AppCreateError, app_create.validate_callback_query, bad_q, expected_state="tok99")
         self.assertRaisesRegex(app_create.AppCreateError, "HTTP 404", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (404, b'{"message":"nope"}', None))
-        self.assertRaisesRegex(app_create.AppCreateError, "PEM", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": 7, "pem": "bad", "webhook_secret": _FAKE_SECRET}).encode(), None))
-        self.assertRaisesRegex(app_create.AppCreateError, "positive integer id", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": True, "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET}).encode(), None))
+        self.assertRaisesRegex(app_create.AppCreateError, "PEM", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": 7, "slug": "s", "pem": "bad", "webhook_secret": _FAKE_SECRET}).encode(), None))
+        self.assertRaisesRegex(app_create.AppCreateError, "slug", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": 7, "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET}).encode(), None))
+        self.assertRaisesRegex(app_create.AppCreateError, "positive integer id", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": True, "slug": "s", "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET}).encode(), None))
 
     def test_apply_loopback_flow_one_time_token_csrf_0600_write_railway_and_redaction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            home, out_path = Path(tmp), Path(tmp) / ".config/code-mower/cloud-gate.env"
-            ev: dict[str, Any] = {}
-            posted: list[tuple[str, dict[str, str]]] = []
-            rw_calls: list[tuple[list[str], object]] = []
-            ready_urls: list[str] = []
-
+            home, out_path, ev, posted, rw_calls, ready_urls = Path(tmp), Path(tmp) / ".config/code-mower/cloud-gate.env", {}, [], [], []
             def _status_of(req: str | urlrequest.Request) -> int:
                 try:
-                    with urlrequest.urlopen(req, timeout=5.0) as r:
-                        return int(r.status)
-                except urlerror.HTTPError as exc:
-                    exc.close()
-                    return int(exc.code)
-
+                    with urlrequest.urlopen(req, timeout=5.0) as r: return int(r.status)  # noqa: E701
+                except urlerror.HTTPError as exc: exc.close(); return int(exc.code)  # noqa: E701, E702
             def on_ready_drive(start_url: str) -> None:
                 ready_urls.append(start_url)
                 def _drive() -> None:
                     base = start_url.split("/start?", 1)[0]
-                    ev["root_status"] = _status_of(f"{base}/")
-                    ev["no_tok_status"] = _status_of(f"{base}/start")
-                    ev["bad_host_status"] = _status_of(urlrequest.Request(start_url, headers={"Host": "evil.example.com"}))
-                    with urlrequest.urlopen(start_url, timeout=5.0) as resp:
-                        body, ev["csp"] = resp.read().decode("utf-8"), resp.headers.get("Content-Security-Policy")
-                    ev["replay_tok_status"] = _status_of(start_url)
+                    ev.update({"root": _status_of(f"{base}/"), "no_tok": _status_of(f"{base}/start"), "non_ascii_tok": _status_of(f"{base}/start?token=%C3%A9"), "bad_host": _status_of(urlrequest.Request(start_url, headers={"Host": "evil.example.com"}))})
+                    with urlrequest.urlopen(start_url, timeout=5.0) as resp: body, ev["csp"] = resp.read().decode("utf-8"), resp.headers.get("Content-Security-Policy")  # noqa: E701
+                    ev["replay"] = _status_of(start_url)
                     action_m, manifest_m = re.search(r'action="([^"]+)"', body), re.search(r'name="manifest" value="([^"]+)"', body)
                     assert action_m and manifest_m
                     action_url, manifest_obj = html.unescape(action_m.group(1)), json.loads(html.unescape(manifest_m.group(1)))
                     state, cb_base = urlparse.parse_qs(urlparse.urlsplit(action_url).query)["state"][0], manifest_obj["redirect_url"]
-                    ev["action_url"], ev["bad_state_status"] = action_url, _status_of(f"{cb_base}?code=evil&state=wrong-state")
-                    with urlrequest.urlopen(f"{cb_base}?code=valid-code-42&state={state}", timeout=5.0) as ok_resp:
-                        ev["ok_status"], ev["ok_body"] = ok_resp.status, ok_resp.read().decode("utf-8")
+                    ev.update({"action_url": action_url, "bad_state": _status_of(f"{cb_base}?code=evil&state=wrong"), "non_ascii_state": _status_of(f"{cb_base}?code=evil&state=%C3%A9")})
+                    with urlrequest.urlopen(f"{cb_base}?code=valid-code-42&state={state}", timeout=5.0) as ok_resp: ev["ok_status"], ev["ok_body"] = ok_resp.status, ok_resp.read().decode("utf-8")  # noqa: E701
                 threading.Thread(target=_drive, daemon=True).start()
-
             def fake_run(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
                 if argv[:3] == ["railway", "domain", "list"]: return subprocess.CompletedProcess(argv, 0, _RW_DOMAINS, "")  # noqa: E701
                 if argv[:3] == ["railway", "variable", "list"]: return subprocess.CompletedProcess(argv, 0, "{}", "")  # noqa: E701
                 rw_calls.append((list(argv), kw.get("input")))
                 return subprocess.CompletedProcess(argv, 0, "ok", "")
-
-            # Browser launch failure falls back to on_ready(start_url) so the user still gets the one-time setup URL.
-            rep = app_create.run_app_create(
-                webhook_url="https://gate.example.com/webhook", org="acme-org", output=out_path,
-                sync_railway=True, railway_service="cloud-gate", railway_env="production", timeout=10.0, apply=True,
-                http_post=lambda u, h, _t: (posted.append((u, dict(h))), (201, _conversion_payload(123456), None))[1],
-                run=fake_run, open_browser=lambda _u: False, on_ready=on_ready_drive, env={}, home=home,
-            )
-            self.assertEqual((rep["ok"], rep["dry_run"], rep["env_written"], len(ready_urls), ev["root_status"], ev["no_tok_status"], ev["bad_host_status"], ev["replay_tok_status"], ev["bad_state_status"], ev["ok_status"]), (True, False, True, 1, 404, 403, 403, 403, 400, 200))
-            self.assertIn("form-action https://github.com", ev["csp"])
-            self.assertTrue(ev["action_url"].startswith("https://github.com/organizations/acme-org/settings/apps/new?state="))
+            rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", org="acme-org", output=out_path, sync_railway=True, railway_service="cloud-gate", railway_env="production", timeout=10.0, apply=True, http_post=lambda u, h, _t: (posted.append((u, dict(h))), (201, _conversion_payload(123456), None))[1], run=fake_run, open_browser=lambda _u: False, on_ready=on_ready_drive, env={}, home=home)
+            self.assertEqual((rep["ok"], rep["dry_run"], rep["env_written"], len(ready_urls), ev["root"], ev["no_tok"], ev["non_ascii_tok"], ev["bad_host"], ev["replay"], ev["bad_state"], ev["non_ascii_state"], ev["ok_status"]), (True, False, True, 1, 404, 403, 403, 403, 403, 400, 400, 200))
+            self.assertTrue("form-action https://github.com" in ev["csp"] and ev["action_url"].startswith("https://github.com/organizations/acme-org/settings/apps/new?state="))
             self.assertEqual((posted[0][0], stat.S_IMODE(os.lstat(out_path).st_mode), rep["railway_sync"]["verified_host"]), ("https://api.github.com/app-manifests/valid-code-42/conversions", 0o600, "gate.example.com"))
             env_text = out_path.read_text(encoding="utf-8")
-            self.assertTrue("CODE_MOWER_GITHUB_APP_ID=123456\n" in env_text and 'CODE_MOWER_GITHUB_APP_PRIVATE_KEY="' in env_text and f"CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET={_FAKE_SECRET}\n" in env_text and _FAKE_CLIENT_SECRET not in env_text)
-            self.assertEqual(([c[3] for c, _ in rw_calls], ["--skip-deploys" in c for c, _ in rw_calls], [inp for _, inp in rw_calls]), (list(app_create.CREDENTIAL_ENV_KEYS), [True, True, False], ["123456", _FAKE_PEM, _FAKE_SECRET]))
+            self.assertTrue("CODE_MOWER_GITHUB_APP_ID=123456\n" in env_text and "CODE_MOWER_GITHUB_APP_SLUG=code-mower-cloud-gate\n" in env_text and 'CODE_MOWER_GITHUB_APP_PRIVATE_KEY="' in env_text and f"CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET={_FAKE_SECRET}\n" in env_text and _FAKE_CLIENT_SECRET not in env_text)
+            self.assertEqual(([c[3] for c, _ in rw_calls], ["--skip-deploys" in c for c, _ in rw_calls], [inp for _, inp in rw_calls]), (list(app_create.CREDENTIAL_ENV_KEYS), [True, True, True, False], ["123456", "code-mower-cloud-gate", _FAKE_PEM, _FAKE_SECRET]))
             for text in (json.dumps(rep), app_create.render_app_create_text(rep), ev["ok_body"], *(" ".join(c) for c, _ in rw_calls)):
                 self.assertTrue(_FAKE_SECRET not in text and "FakeKeyMaterial" not in text and _FAKE_CLIENT_SECRET not in text)
 
-    def test_railway_sync_failure_preserves_env_redacts_stderr_and_cli_dispatch(self) -> None:
+    def test_railway_sync_failure_retry_from_saved_env_drift_and_cli_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home, out_path = Path(tmp), Path(tmp) / "cloud-gate.env"
             manifest = app_create.build_manifest(name="Test", webhook_url="https://gate.example.com/webhook", redirect_url="http://127.0.0.1:9999/callback")
             with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", manifest, 9999)):
-                rep = app_create.run_app_create(
-                    webhook_url="https://gate.example.com/webhook", output=out_path, sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True,
-                    http_post=lambda _u, _h, _t: (201, _conversion_payload(55), None),
-                    run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS, "") if a[:3] == ["railway", "domain", "list"] else (subprocess.CompletedProcess(a, 0, "{}", "") if a[:3] == ["railway", "variable", "list"] else subprocess.CompletedProcess(a, 1, "", "leaked-railway-stderr-secret")), env={}, home=home,
-                )
-            self.assertTrue(not rep["ok"] and rep["env_written"] and out_path.exists() and "leaked-railway-stderr-secret" not in json.dumps(rep) and _FAKE_SECRET not in json.dumps(rep))
-            # Post-callback Railway drift (domain changed during browser flow) preserves 0600 env file and refuses variable push.
+                rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=out_path, sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(55), None), run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS, "") if a[:3] == ["railway", "domain", "list"] else (subprocess.CompletedProcess(a, 0, "{}", "") if a[:3] == ["railway", "variable", "list"] else subprocess.CompletedProcess(a, 1, "", "leaked-railway-stderr-secret")), env={}, home=home)
+            self.assertTrue(not rep["ok"] and rep["env_written"] and out_path.exists() and "--retry-railway --force" in rep["remediation"] and "leaked-railway-stderr-secret" not in json.dumps(rep) and _FAKE_SECRET not in json.dumps(rep))
+            # Retry using saved 0600 env file reuses credentials without invoking callback server or GitHub API.
+            retry_calls: list[tuple[list[str], object]] = []
+            with mock.patch.object(app_create, "_await_manifest_callback", side_effect=AssertionError("must not create a second App")):
+                retried = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=out_path, force=True, sync_railway=True, retry_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, run=lambda a, **kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS, "") if a[:3] == ["railway", "domain", "list"] else (subprocess.CompletedProcess(a, 0, "{}", "") if a[:3] == ["railway", "variable", "list"] else (retry_calls.append((list(a), kw.get("input"))), subprocess.CompletedProcess(a, 0, "ok", ""))[1]), env={}, home=home)
+            self.assertEqual((retried["ok"], retried["reused_env"], retried["env_written"], [c[3] for c, _ in retry_calls], [i for _, i in retry_calls]), (True, True, False, list(app_create.CREDENTIAL_ENV_KEYS), ["55", "code-mower-cloud-gate", _FAKE_PEM, _FAKE_SECRET]))
+            self.assertNotIn(_FAKE_SECRET, json.dumps(retried))
+            # Post-callback Railway drift preserves 0600 env file and refuses variable push.
             dom_calls, drift_sets = [0], []
             def drift_run(a: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
                 if a[:3] == ["railway", "domain", "list"]:
                     dom_calls[0] += 1
                     return subprocess.CompletedProcess(a, 0, _RW_DOMAINS if dom_calls[0] == 1 else json.dumps({"serviceDomains": [{"domain": "moved.up.railway.app"}]}), "")
                 if a[:3] == ["railway", "variable", "list"]: return subprocess.CompletedProcess(a, 0, "{}", "")  # noqa: E701
-                drift_sets.append(list(a))
-                return subprocess.CompletedProcess(a, 0, "", "")
+                drift_sets.append(list(a)); return subprocess.CompletedProcess(a, 0, "", "")  # noqa: E702
             with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", manifest, 9999)):
                 drift_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=home / "drift.env", sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(56), None), run=drift_run, env={}, home=home)
             self.assertTrue(not drift_rep["ok"] and drift_rep["env_written"] and not drift_sets and (home / "drift.env").exists())
             with mock.patch.dict(os.environ, {"HOME": tmp}):
-                with redirect_stdout(out := io.StringIO()):
-                    rc = cli.main(["app", "create", "--webhook-url", "https://gate.example.com/webhook", "--json"])
+                with redirect_stdout(out := io.StringIO()): rc = cli.main(["app", "create", "--webhook-url", "https://gate.example.com/webhook", "--json"])  # noqa: E701
                 parsed = json.loads(out.getvalue())
                 self.assertEqual((rc, parsed["action"], parsed["ok"], parsed["dry_run"]), (0, "app.create", True, True))
-                with redirect_stderr(err := io.StringIO()):
-                    rc_bad = cli.main(["app", "create", "--webhook-url", "https://[::1/bad"])
-                self.assertEqual(rc_bad, 1)
-                self.assertIn("malformed", err.getvalue())
+                with redirect_stderr(err := io.StringIO()): rc_bad = cli.main(["app", "create", "--webhook-url", "https://[::1/bad"])  # noqa: E701
+                self.assertEqual(rc_bad, 1); self.assertIn("malformed", err.getvalue())  # noqa: E702
 
 
 if __name__ == "__main__":
