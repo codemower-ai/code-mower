@@ -285,11 +285,11 @@ class HostedWorkOrderTests(unittest.TestCase):
         self.assertIn("branch_policy_mismatch", str(raised.exception))
 
 
-def _map_parallel(fn, items, *, max_workers: int = 4):
+def _map_parallel(fn, items, *, max_workers: int = 2):
     items = list(items)
     if not items:
         return []
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(items), os.cpu_count() or 1)) as pool:
+    with ThreadPoolExecutor(max_workers=min(max_workers, 2, len(items), os.cpu_count() or 1)) as pool:
         return list(pool.map(fn, items))
 
 
@@ -1412,7 +1412,7 @@ exit 0
             ("human", self._pr(21, branch)),
             ("foreign_builder", self._pr(21, branch, labels=("builder:claude",), author="claude[bot]")),
         )
-        results = dict(_map_parallel(lambda item: (item[0], self._run_codex_fix_round(item[1])), targets, max_workers=3))
+        results = dict(_map_parallel(lambda item: (item[0], self._run_codex_fix_round(item[1])), targets))
         completed, guard = results.pop("own")
         self.assertNotIn("refusing", completed.stderr)
         self.assertIn("fake codex completed", completed.stdout)
@@ -1658,11 +1658,18 @@ class _ParallelClassSuite(unittest.TestSuite):
     def __init__(self, test_cls: type[unittest.TestCase], parallel: list[unittest.TestCase],
                  serial: list[unittest.TestCase] = ()) -> None:
         self._test_cls, self._parallel, self._serial = test_cls, list(parallel), list(serial)
-        self._max_workers = min(6, os.cpu_count() or 1)
+        self._max_workers = min(2, os.cpu_count() or 1)
         super().__init__([*self._parallel, *self._serial])
 
     def run(self, result: unittest.TestResult, debug: bool = False) -> unittest.TestResult:
-        if debug or len(self._parallel) <= 1 or self._max_workers <= 1 or getattr(self._test_cls, "__unittest_skip__", False):
+        if (
+            debug
+            or getattr(result, "failfast", False)
+            or getattr(result, "shouldStop", False)
+            or len(self._parallel) <= 1
+            or self._max_workers <= 1
+            or getattr(self._test_cls, "__unittest_skip__", False)
+        ):
             return super().run(result, debug=debug)
         try:
             self._test_cls.setUpClass()
@@ -1708,6 +1715,27 @@ class _ParallelClassSuite(unittest.TestSuite):
 _SERIAL_RUNNER_TESTS = frozenset({
     "test_handoff_runner_without_ambient_tmpdir_keeps_guard_exit_and_replay_contracts",
 })
+
+
+class ParallelSuiteTests(unittest.TestCase):
+    def test_failfast_runs_serially_and_does_not_execute_tests_after_first_failure(self) -> None:
+        executed: list[str] = []
+
+        class _Sample(unittest.TestCase):
+            def test_first(self) -> None:
+                executed.append("first")
+                self.fail("boom")
+
+            def test_second(self) -> None:
+                executed.append("second")
+
+        suite = _ParallelClassSuite(_Sample, [_Sample("test_first"), _Sample("test_second")])
+        result = unittest.TestResult()
+        result.failfast = True
+        suite.run(result)
+        self.assertEqual(executed, ["first"])
+        self.assertEqual(result.testsRun, 1)
+        self.assertEqual(len(result.failures), 1)
 
 
 def load_tests(loader, standard_tests, pattern):

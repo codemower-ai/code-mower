@@ -1086,7 +1086,7 @@ fi
                 )
 
         for name, completed in _map_parallel(
-            lambda item: (item[0], _run_skip_case(item[1])), cases.items(), max_workers=3
+            lambda item: (item[0], _run_skip_case(item[1])), cases.items()
         ):
             with self.subTest(case=name):
                 self.assertIn("devin: nothing to do", completed.stdout)
