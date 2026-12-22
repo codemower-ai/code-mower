@@ -10,7 +10,15 @@ from urllib import error as urlerror, parse as urlparse, request as urlrequest
 from code_mower import app_create, cli
 from code_mower.github_app import cli as github_app_cli
 
-_FAKE_PEM = "\n".join(["-----" + "BEGIN RSA PRIVATE KEY-----", "MIIBOgIBAAJBALeFakeKeyMaterialLineOne1234567890", "MIIBOgIBAAJBALeFakeKeyMaterialLineTwo1234567890", "-----" + "END RSA PRIVATE KEY-----"]) + "\n"
+def _gen_test_rsa_pem() -> str:
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        return rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode("utf-8")
+    except Exception:
+        return subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"], check=True, capture_output=True).stdout.decode("utf-8")
+_FAKE_PEM = _gen_test_rsa_pem()
+_PEM_BODY_SNIPPET = _FAKE_PEM.splitlines()[1][:16]
 _FAKE_SECRET, _FAKE_CLIENT_SECRET = "whsec-unit-test-" + "a1b2c3d4", "ghcs-unit-test-" + "z9y8x7w6"
 _RW_DOMAINS = json.dumps({"serviceDomains": [{"domain": "gate.example.com"}], "customDomains": []})
 
@@ -73,7 +81,9 @@ class AppCreateTests(unittest.TestCase):
         for bad_q in ("code=abc&state=wrong", "code=abc", "code=abc&state=t%C3%B6k", "code=../bad&state=tok99"):
             self.assertRaises(app_create.AppCreateError, app_create.validate_callback_query, bad_q, expected_state="tok99")
         self.assertRaisesRegex(app_create.AppCreateError, "HTTP 404", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (404, b'{"message":"nope"}', None))
-        self.assertRaisesRegex(app_create.AppCreateError, "PEM", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": 7, "slug": "s", "pem": "bad", "webhook_secret": _FAKE_SECRET}).encode(), None))
+        bad_pem = "\n".join(["-----" + "BEGIN RSA PRIVATE KEY-----", "not-real-rsa-key-data", "-----" + "END RSA PRIVATE KEY-----"]) + "\n"
+        for bad_p in ("bad", bad_pem):
+            self.assertRaisesRegex(app_create.AppCreateError, "PEM", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t, _p=bad_p: (201, json.dumps({"id": 7, "slug": "s", "pem": _p, "webhook_secret": _FAKE_SECRET}).encode(), None))
         self.assertRaisesRegex(app_create.AppCreateError, "slug", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": 7, "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET}).encode(), None))
         self.assertRaisesRegex(app_create.AppCreateError, "positive integer id", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": True, "slug": "s", "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET}).encode(), None))
 
@@ -111,7 +121,7 @@ class AppCreateTests(unittest.TestCase):
             self.assertTrue("CODE_MOWER_GITHUB_APP_ID=123456\n" in env_text and "CODE_MOWER_GITHUB_APP_SLUG=code-mower-cloud-gate\n" in env_text and 'CODE_MOWER_GITHUB_APP_PRIVATE_KEY="' in env_text and f"CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET={_FAKE_SECRET}\n" in env_text and _FAKE_CLIENT_SECRET not in env_text)
             self.assertEqual(([c[3] for c, _ in rw_calls], ["--skip-deploys" in c for c, _ in rw_calls], [inp for _, inp in rw_calls]), (list(app_create.CREDENTIAL_ENV_KEYS), [True, True, True, False], ["123456", "code-mower-cloud-gate", _FAKE_PEM, _FAKE_SECRET]))
             for text in (json.dumps(rep), app_create.render_app_create_text(rep), ev["ok_body"], *(" ".join(c) for c, _ in rw_calls)):
-                self.assertTrue(_FAKE_SECRET not in text and "FakeKeyMaterial" not in text and _FAKE_CLIENT_SECRET not in text)
+                self.assertTrue(_FAKE_SECRET not in text and _PEM_BODY_SNIPPET not in text and _FAKE_CLIENT_SECRET not in text)
 
     def test_railway_sync_failure_retry_from_saved_env_drift_and_cli_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -124,8 +134,11 @@ class AppCreateTests(unittest.TestCase):
             retry_calls: list[tuple[list[str], object]] = []
             with mock.patch.object(app_create, "_await_manifest_callback", side_effect=AssertionError("must not create a second App")):
                 retried = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=out_path, force=True, sync_railway=True, retry_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, run=lambda a, **kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS, "") if a[:3] == ["railway", "domain", "list"] else (subprocess.CompletedProcess(a, 0, "{}", "") if a[:3] == ["railway", "variable", "list"] else (retry_calls.append((list(a), kw.get("input"))), subprocess.CompletedProcess(a, 0, "ok", ""))[1]), env={}, home=home)
-            self.assertEqual((retried["ok"], retried["reused_env"], retried["env_written"], [c[3] for c, _ in retry_calls], [i for _, i in retry_calls]), (True, True, False, list(app_create.CREDENTIAL_ENV_KEYS), ["55", "code-mower-cloud-gate", _FAKE_PEM, _FAKE_SECRET]))
+            self.assertEqual((retried["ok"], retried["reused_env"], retried["env_written"], retried["manifest"], retried["profile"], [c[3] for c, _ in retry_calls], [i for _, i in retry_calls]), (True, True, False, None, None, list(app_create.CREDENTIAL_ENV_KEYS), ["55", "code-mower-cloud-gate", _FAKE_PEM, _FAKE_SECRET]))
             self.assertNotIn(_FAKE_SECRET, json.dumps(retried))
+            (bad_env := home / "bad.env").write_text("SECRET_LEAK_LINE_VAL=1\n", encoding="utf-8"); os.chmod(bad_env, 0o600)  # noqa: E702
+            with self.assertRaises(app_create.AppCreateError) as bad_ctx: app_create.load_cloud_gate_env(bad_env)  # noqa: E701
+            self.assertNotIn("SECRET_LEAK_LINE_VAL", str(bad_ctx.exception))
             # Post-callback Railway drift preserves 0600 env file and refuses variable push.
             dom_calls, drift_sets = [0], []
             def drift_run(a: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:

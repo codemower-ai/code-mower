@@ -492,7 +492,7 @@ def _railway_check_var_present(keys: Sequence[str], *, service: str, environment
     if proc.returncode != 0: return False, [], f"railway variable list failed for service {service!r} in environment {environment!r} (exit {proc.returncode})"  # noqa: E701
     try: parsed = json.loads(proc.stdout or "")  # noqa: E701
     except ValueError: return False, [], f"railway variable list returned invalid JSON for service {service!r}"  # noqa: E701
-    if not isinstance(parsed, Mapping): return False, [], f"railway variable list returned unexpected JSON for service {service!r}"  # noqa: E701
+    if not isinstance(parsed, Mapping) or not all(isinstance(k, str) and (v is None or isinstance(v, str)) for k, v in parsed.items()): return False, [], f"railway variable list returned unexpected JSON schema for service {service!r}"  # noqa: E701
     return True, [k for k in keys if k in parsed], None
 def _sync_railway_worker_token(cmd: Sequence[str], *, token: str, run: RunFn, env: Mapping[str, str], timeout: float = 30.0) -> dict[str, Any]:
     try: proc = run(list(cmd), shell=False, capture_output=True, text=True, check=False, timeout=timeout, input=token, env=dict(env))  # noqa: E701

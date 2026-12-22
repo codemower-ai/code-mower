@@ -10,7 +10,7 @@ from typing import Any
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
 from . import __version__, runners, worker, worker_service
-from .github_app import profiles as github_app_profiles
+from .github_app import auth as github_app_auth, profiles as github_app_profiles
 
 SCHEMA_VERSION, DEFAULT_APP_NAME, DEFAULT_HOMEPAGE_URL = "code_mower.app_create.v1", "Code Mower Cloud Gate", "https://github.com/codemower-ai/code-mower"
 DEFAULT_PROFILE, PROFILE_CHOICES = "shadow", ("shadow", "active", "active_pr_ops")
@@ -27,7 +27,7 @@ MANIFEST_BASE_EVENTS: tuple[str, ...] = ("check_run", "check_suite", "issue_comm
 
 _MAX_APP_NAME_LEN, _MAX_PEM_BYTES, _MAX_SECRET_BYTES = 34, 32_768, 4096
 _ORG_RE, _CODE_RE, _SLUG_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z"), re.compile(r"\A[A-Za-z0-9._-]{1,256}\Z"), re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?\Z")
-_PEM_HEADER_RE, _PEM_FOOTER_RE = re.compile(r"\A-----" + r"BEGIN (?:RSA )?PRIVATE KEY" + r"-----\Z"), re.compile(r"\A-----" + r"END (?:RSA )?PRIVATE KEY" + r"-----\Z")
+_PEM_HEADER_RE, _PEM_FOOTER_RE = re.compile(r"\A-----" + r"BEGIN ((?:RSA )?PRIVATE KEY)" + r"-----\Z"), re.compile(r"\A-----" + r"END ((?:RSA )?PRIVATE KEY)" + r"-----\Z")
 _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 HttpPostFn = Callable[[str, Mapping[str, str], float], tuple[int | None, bytes, str | None]]
@@ -100,8 +100,12 @@ def _normalize_pem(raw: Any) -> str:
     _req(text and len(text.encode("utf-8")) <= _MAX_PEM_BYTES, "GitHub App conversion response PEM private key is empty or oversized")
     _req(not any((ord(c) < 32 and c != "\n") or ord(c) >= 127 or c in {'"', "\\"} for c in text), "GitHub App conversion response PEM private key contains unsupported characters")
     lines = text.splitlines()
-    _req(len(lines) >= 3 and bool(_PEM_HEADER_RE.fullmatch(lines[0])) and bool(_PEM_FOOTER_RE.fullmatch(lines[-1])), "GitHub App conversion response PEM private key has invalid PEM framing")
-    return "\n".join(lines) + "\n"
+    hm, fm = (_PEM_HEADER_RE.fullmatch(lines[0]) if lines else None), (_PEM_FOOTER_RE.fullmatch(lines[-1]) if lines else None)
+    _req(len(lines) >= 3 and hm is not None and fm is not None and hm.group(1) == fm.group(1), "GitHub App conversion response PEM private key has invalid PEM framing")
+    normalized = "\n".join(lines) + "\n"
+    try: github_app_auth.sign_rs256(b"code-mower-key-check", normalized)  # noqa: E701
+    except github_app_auth.GitHubAppAuthError as exc: raise AppCreateError("GitHub App PEM private key is not a valid RSA private key") from exc  # noqa: E701
+    return normalized
 def exchange_manifest_code(code: str, *, http_post: HttpPostFn | None = None, timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS) -> tuple[dict[str, str], dict[str, Any]]:
     valid_code = validate_conversion_code(code)
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": f"code-mower/{__version__}"}
@@ -135,7 +139,7 @@ def load_cloud_gate_env(path: Path) -> dict[str, str]:
         _req(not any(c in worker._UNICODE_LINE_SEPS for c in line), f"cloud-gate env:{lineno}: forbidden line separator")
         if not (s := line.strip()) or s.startswith("#"): continue  # noqa: E701
         key, raw_val = _req("=" in line, f"cloud-gate env:{lineno}: missing '='", line).split("=", 1)
-        _req(key in CREDENTIAL_ENV_KEYS and key not in parsed and not any(ord(c) < 32 or ord(c) == 127 for c in raw_val), f"cloud-gate env:{lineno}: unsupported or duplicate key {key!r}")
+        _req(key in CREDENTIAL_ENV_KEYS and key not in parsed and not any(ord(c) < 32 or ord(c) == 127 for c in raw_val), f"cloud-gate env:{lineno}: unsupported, duplicate, or invalid entry")
         if key == ENV_PRIVATE_KEY:
             _req(len(raw_val) >= 2 and raw_val[0] == '"' and raw_val[-1] == '"' and '"' not in raw_val[1:-1], f"cloud-gate env:{lineno}: malformed {ENV_PRIVATE_KEY}")
             inner = raw_val[1:-1]
@@ -257,10 +261,10 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
     target_output = _resolve_output_path(output, home=base_home)
     initial_st = os.lstat(target_output) if os.path.lexists(target_output) else None
     _req(initial_st is None or (not stat.S_ISLNK(initial_st.st_mode) and stat.S_ISREG(initial_st.st_mode)), f"refusing symlinked or non-regular output file: {target_output}")
-    manifest = build_manifest(name=valid_name, webhook_url=valid_webhook, redirect_url=f"http://127.0.0.1:{valid_port}/callback", profile=profile, allow_checks_write=allow_checks_write, allow_contents_read=allow_contents_read, allow_auto_merge=allow_auto_merge)
-    action_url_preview, last_idx = build_manifest_action_url(org=valid_org), len(CREDENTIAL_ENV_KEYS) - 1
+    manifest = None if retry_railway else build_manifest(name=valid_name, webhook_url=valid_webhook, redirect_url=f"http://127.0.0.1:{valid_port}/callback", profile=profile, allow_checks_write=allow_checks_write, allow_contents_read=allow_contents_read, allow_auto_merge=allow_auto_merge)
+    action_url_preview, last_idx = (None if retry_railway else build_manifest_action_url(org=valid_org)), len(CREDENTIAL_ENV_KEYS) - 1
     rw_commands = [_railway_set_command(k, service=valid_r_svc, environment=valid_r_env, skip_deploys=(i < last_idx)) for i, k in enumerate(CREDENTIAL_ENV_KEYS)] if (sync_railway and valid_r_svc and valid_r_env) else []
-    report: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "app.create", "ok": True, "dry_run": not apply, "profile": profile, "org": valid_org, "github_action_url": action_url_preview, "manifest": manifest, "output_path": str(target_output), "credential_keys": list(CREDENTIAL_ENV_KEYS), "railway_sync": {"enabled": sync_railway, "applied": False, "service": valid_r_svc, "environment": valid_r_env, "commands": rw_commands}, "env_written": False, "reused_env": False}
+    report: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "app.create", "ok": True, "dry_run": not apply, "profile": None if retry_railway else profile, "org": None if retry_railway else valid_org, "github_action_url": action_url_preview, "manifest": manifest, "output_path": str(target_output), "credential_keys": list(CREDENTIAL_ENV_KEYS), "railway_sync": {"enabled": sync_railway, "applied": False, "service": valid_r_svc, "environment": valid_r_env, "commands": rw_commands}, "env_written": False, "reused_env": False}
     if not apply:
         if retry_railway:
             load_cloud_gate_env(target_output)
@@ -303,7 +307,7 @@ def render_app_create_text(report: Mapping[str, Any]) -> str:
         lines.extend([f"error: {report['error']}", *([f"remediation: {report['remediation']}"] if report.get("remediation") else [])])
         return "\n".join(lines) + "\n"
     lines.extend([f"Mode: {'dry-run (pass --apply to create GitHub App)' if report.get('dry_run') else 'applied'}", f"Target: {report.get('github_action_url')}", f"Output: {report.get('output_path')} (0600; keys: {', '.join(report.get('credential_keys') or ())})"])
-    if report.get("dry_run"): lines.extend(["Manifest:", json.dumps(report.get("manifest") or {}, indent=2, sort_keys=True), *(f"- {a}" for a in (report.get("planned_actions") or ()))])  # noqa: E701
+    if report.get("dry_run"): lines.extend([*(["Manifest:", json.dumps(report["manifest"], indent=2, sort_keys=True)] if report.get("manifest") is not None else []), *(f"- {a}" for a in (report.get("planned_actions") or ()))])  # noqa: E701
     else:
         app, rw = (report.get("app") if isinstance(report.get("app"), Mapping) else {}), (report.get("railway_sync") if isinstance(report.get("railway_sync"), Mapping) else {})
         lines.extend([f"App ID: {app.get('app_id')}  Slug: {app.get('slug') or 'unknown'}", *([f"App URL: {app['html_url']}"] if app.get("html_url") else []), *([f"Railway sync: {'applied' if rw.get('applied') else 'failed'} ({rw.get('service')}/{rw.get('environment')})"] if rw.get("enabled") else [])])
