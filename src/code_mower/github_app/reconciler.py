@@ -1368,6 +1368,8 @@ def extract_exact_head_audit_verdicts(
             trusted_app_slugs_lower=trusted_app_slugs_lower,
         ):
             continue
+        if isinstance(out := run.get("output"), Mapping) and (tm := policy_parity._CHECK_RUN_TITLE_RE.fullmatch(str(out.get("title") or ""))) is not None and int(tm.group("pr")) != snapshot.pr_number:
+            continue
         lane = _normalize_audit_product_lane(name[len(AUDIT_STATUS_PREFIX) :])
         if not lane:
             continue
@@ -1967,8 +1969,14 @@ def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[s
     test_hits = sorted({(e.previous_filename if e.previous_filename and _is_test_file_path(e.previous_filename) and not _is_test_file_path(e.filename) else e.filename) for e in nfiles if _triggers_test_integrity_guard(e)})
     if test_hits and not has_test_integrity_approval:
         return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "failure", f"Owner action required: test integrity guard triggered ({', '.join(test_hits[:2])})."[:140], reasons=("test_integrity_guard_triggered",))
-    head_p2 = [e for e in p2_entries if e.head_sha == snapshot.head_sha.lower()]
-    pr_bound_passes = {e.lane for e in head_p2 if e.verdict == "pass"} - {e.lane for e in head_p2 if e.verdict != "pass"}
+    latest_head_p2: dict[str, tuple[tuple[tuple[int, float], int, int], str]] = {}
+    for e in p2_entries:
+        if e.head_sha == snapshot.head_sha.lower():
+            pts = policy_parity.p2_cap._parse_timestamp(e.timestamp)
+            key = (pts, e.comment_id, e.order_index)
+            if pts[0] != 1: latest_head_p2[e.lane] = (((2, float("inf")), 0, 0), "blocked")  # noqa: E701
+            elif e.lane not in latest_head_p2 or key >= latest_head_p2[e.lane][0]: latest_head_p2[e.lane] = (key, e.verdict)  # noqa: E701
+    pr_bound_passes = {ln for ln, (_k, v) in latest_head_p2.items() if v == "pass"}
     out = policy_parity.resolve_p2_cap_verdict(p2_eval, comments=snapshot.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=prot_hits, independent_passed=sorted(ln for ln, st in exact_head_verdicts.items() if st == "pass" and ln in pr_bound_passes and not excl(ln)), trusted_authors=(*trusted_audit_creators, snapshot.app_bot_login, *snapshot.owner_logins, *(snapshot.repo_policy.owner_logins if snapshot.repo_policy else ())), base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
     return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, out[0], out[1], reasons=out[2]) if out else None
 
@@ -3321,7 +3329,15 @@ class Reconciler:
             is_trusted_cr is not None and repo_policy is not None and repo_policy.p2_round_limit is not None
             and any(policy_parity.parse_check_run_findings(r, expected_lane=ln, expected_pr_number=pr_number, norm_lane=_normalize_audit_product_lane) is not None for (_s, ln), (_k, r) in policy_parity._latest_trusted_check_runs(check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, expected_pr_number=pr_number).items())
         )
-        has_blocked_pub_c = bool(repo_policy is not None and repo_policy.p2_round_limit is not None and any(str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and "CODE_MOWER_AUDIT_PUBLICATION:" in str(c.get("body") or "") and '"verdict":"BLOCKED"' in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)))
+        latest_pub_v: dict[str, tuple[tuple[int, int, int], str]] = {}
+        if repo_policy is not None and repo_policy.p2_round_limit is not None and self._client.actions_read_enabled and repo_id is not None:
+            for c_idx, c in enumerate(comments):
+                if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and (pb := _parse_publication_comment_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha)) is not None:
+                    pm, prid, pcid, _ = pb
+                    if prid in publication_runs and (pln := _normalize_audit_product_lane(str(pm.get("lane") or ""))) and (pv := str(pm.get("verdict") or "").strip().upper()) in {"PASS", "BLOCKED"}:
+                        psk = (pm.get("created_at") if type(pm.get("created_at")) is int else 0, pcid, c_idx)
+                        if pln not in latest_pub_v or psk >= latest_pub_v[pln][0]: latest_pub_v[pln] = (psk, pv)  # noqa: E701
+        has_blocked_pub_c = any(v == "BLOCKED" for _k, v in latest_pub_v.values())
         timeline: Sequence[Mapping[str, Any]] = ()
         if self._gate_override_label and any(lbl.strip().lower() == self._gate_override_label for lbl in labels):
             if not eff_owners:

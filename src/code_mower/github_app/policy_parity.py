@@ -574,17 +574,21 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     can_read_pub = bool(comments and publication_runs is not None and parse_binding is not None and repo_id is not None and getattr(client, "actions_read_enabled", False))
     _ok = (lambda body, rid, cid, rsha: isinstance(run := publication_runs.get(rid), Mapping) and run.get("id") == rid and isinstance(rr := run.get("repository"), Mapping) and str(rr.get("full_name") or slug).lower() == slug.lower() and bool(audit_publication.attested(body=body, comment_id=cid, repo=str(rr.get("full_name") or slug), issue_number=pr_number, head_sha=rsha, run=dict(run), repository={"id": repo_id, "full_name": str(rr.get("full_name") or slug), "default_branch": default_branch, **({"private": True} if (repo_private is True or rr.get("private") is True) else ({"private": False} if (repo_private is False or rr.get("private") is False) else {}))}, base_ref=base_branch or None))) if can_read_pub and publication_runs is not None else None  # noqa: E731
     if can_read_pub and _ok is not None and parse_binding is not None:
-        for c in comments:
+        latest_c_head: dict[str, tuple[tuple[int, int, int], str, Mapping[str, Any], str]] = {}
+        for idx, c in enumerate(comments):
             if str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and _after_base_change(c, latest_base_change_at) and (p := parse_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=target)) is not None:
                 m, rid, cid, _ = p
-                if (ln := norm_product(str(m.get("lane") or ""))) and str(m.get("verdict") or "").upper() == "BLOCKED" and _after_base_change({"created_at": (ts := utc_iso_from_epoch(m.get("created_at"), str(c.get("created_at") or "")))}, latest_base_change_at) and p2_cap._parse_timestamp(ts)[0] == 1 and _ok(body := str(c.get("body") or ""), rid, cid, target):
-                    blocked_lanes.add(ln)
-                    if (f := extract_p2_round_findings(m, body=body))[:2] == (0, 0) and f[2] > 0:
-                        has_p2_head = True
+                if (ln := norm_product(str(m.get("lane") or ""))) and (v := str(m.get("verdict") or "").upper()) in {"PASS", "BLOCKED"} and _after_base_change({"created_at": (ts := utc_iso_from_epoch(m.get("created_at"), str(c.get("created_at") or "")))}, latest_base_change_at) and p2_cap._parse_timestamp(ts)[0] == 1 and _ok(body := str(c.get("body") or ""), rid, cid, target):
+                    sk = (m.get("created_at") if type(m.get("created_at")) is int else 0, cid, idx)
+                    if ln not in latest_c_head or sk >= latest_c_head[ln][0]: latest_c_head[ln] = (sk, v, m, body)  # noqa: E701
+        for ln, (_sk, v, m, body) in latest_c_head.items():
+            if v == "BLOCKED":
+                blocked_lanes.add(ln)
+                if (f := extract_p2_round_findings(m, body=body))[:2] == (0, 0) and f[2] > 0: has_p2_head = True  # noqa: E701
     if not has_p2_head or (req_info := required_p2_lanes(labels, blocked_head_lanes=blocked_lanes, norm_builder=norm_builder, norm_product=norm_product, recognized_builders=recognized_builders)) is None:
         return {}, {}, ()
     cap = max(24, repo_policy.p2_round_limit * 4)
-    cand_shas, c_ts = _timeline_head_shas(timeline, head_sha=target, latest_base_change_at=latest_base_change_at)[-cap:], {}
+    cand_shas, c_ts, bad_shas, bad_ts, runs_by_sha = _timeline_head_shas(timeline, head_sha=target, latest_base_change_at=latest_base_change_at)[-cap:], {}, set(), {}, {}
     if can_read_pub and _ok is not None and publication_runs is not None and parse_binding is not None:
         c_cands, tried = [(str(m.get("head_sha_start") or "").lower(), rid, cid, idx, pts, str(c.get("body") or "")) for idx, c in enumerate(comments) if str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and _after_base_change(c, latest_base_change_at) and (p := parse_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=None)) is not None for m, rid, cid, _ in (p,) if norm_product(str(m.get("lane") or "")) in req_info[0] and _after_base_change({"created_at": (ts := utc_iso_from_epoch(m.get("created_at"), str(c.get("created_at") or "")))}, latest_base_change_at) and (pts := p2_cap._parse_timestamp(ts))[0] == 1], set()
         for rsha, rid, cid, idx, pts, body in sorted(c_cands, key=lambda x: (x[4], x[2], x[3]), reverse=True):
@@ -592,11 +596,16 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
                 tried.add(rid)
                 if (run_obj := _safe_api(client.get_publication_workflow_run, slug, rid)) is not None:
                     publication_runs[rid] = run_obj
-            if _ok(body, rid, cid, rsha):
+            if rid not in publication_runs:
+                bad_shas.add(rsha)
+                bad_ts[rsha] = max(bad_ts[rsha], pts) if rsha in bad_ts else pts
+            elif _ok(body, rid, cid, rsha):
                 order_items.append((rsha, (pts, cid, idx)))
                 c_ts[rsha] = min(c_ts[rsha], pts) if rsha in c_ts else pts
-    extra_c = sorted((s for s in c_ts if s not in cand_shas), key=lambda s: c_ts[s])
-    all_hist_shas, bad_shas, bad_ts, runs_by_sha = list(dict.fromkeys([*extra_c, *cand_shas]))[-cap:], set(), {}, {}
+    att_all, tl_all = sorted((s for s in c_ts if s != target), key=lambda s: c_ts[s]), [s for s in cand_shas if s != target]
+    tl_keep = tl_all[-max(cap // 2, cap - len(att_all)):]
+    att_keep = [s for s in att_all if s not in set(tl_keep)][-(cap - len(tl_keep)):] if len(tl_keep) < cap else []
+    all_hist_shas = [*att_keep, *tl_keep]
     hist_scope = set(all_hist_shas) | {target}
     order_items = [it for it in order_items if it[0] in hist_scope]
     for rsha in all_hist_shas:
