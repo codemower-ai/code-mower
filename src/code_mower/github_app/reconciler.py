@@ -3329,17 +3329,18 @@ class Reconciler:
                 owner_logins=eff_owners,
             )
             owner_changes_requested = _has_owner_changes_requested(reviews, owner_logins=eff_owners)
-        has_blocked_cr = bool(is_trusted_cr is not None and repo_policy is not None and repo_policy.p2_round_limit is not None and any((rows := policy_parity.parse_check_run_findings(r, expected_lane=ln, expected_pr_number=pr_number, norm_lane=_normalize_audit_product_lane)) is not None and (c := policy_parity._p2_counts_from_rows(rows))[:2] == (0, 0) and c[2] > 0 for (_s, ln), (_k, r) in policy_parity._latest_trusted_check_runs(check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, expected_pr_number=pr_number).items()))
-        latest_pub_v: dict[str, tuple[tuple[int, int, int], str]] = {}
-        if repo_policy is not None and repo_policy.p2_round_limit is not None and self._client.actions_read_enabled and repo_id is not None:
+        can_collect_p2 = bool(repo_policy is not None and repo_policy.p2_round_limit is not None and repo_policy.p2_round_limit <= 48 and (repo_private is False or self._p2_diff_provider is not None))
+        has_blocked_cr = bool(can_collect_p2 and is_trusted_cr is not None and any((rows := policy_parity.parse_check_run_findings(r, expected_lane=ln, expected_pr_number=pr_number, norm_lane=_normalize_audit_product_lane)) is not None and (c := policy_parity._p2_counts_from_rows(rows))[:2] == (0, 0) and c[2] > 0 for (_s, ln), (_k, r) in policy_parity._latest_trusted_check_runs(check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, expected_pr_number=pr_number).items()))
+        latest_pub_v: dict[str, tuple[tuple[int, int, int], str, bool]] = {}
+        if can_collect_p2 and self._client.actions_read_enabled and repo_id is not None:
             pub_snap = PullRequestSnapshot(repo=slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, state="open", draft=False, author=pr_author, labels=(), head_ref="", base_ref=base_branch, updated_at="", default_branch=default_branch, publication_runs=publication_runs, actions_read_enabled=True, repo_private=repo_private)
             for c_idx, c in enumerate(comments):
                 if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and (pb := _parse_publication_comment_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha)) is not None:
                     pm, prid, pcid, _ = pb
-                    if (pln := _normalize_audit_product_lane(str(pm.get("lane") or ""))) and (pv := str(pm.get("verdict") or "").strip().upper()) in {"PASS", "BLOCKED"} and _is_publication_comment_attested(pub_snap, body=str(c.get("body") or ""), run_id=prid, comment_id=pcid):
-                        psk = (pm.get("created_at") if type(pm.get("created_at")) is int else 0, pcid, c_idx)
-                        if pln not in latest_pub_v or psk >= latest_pub_v[pln][0]: latest_pub_v[pln] = (psk, pv)  # noqa: E701
-        has_blocked_pub_c = any(v == "BLOCKED" for _k, v in latest_pub_v.values())
+                    if (pln := _normalize_audit_product_lane(str(pm.get("lane") or ""))) and (pv := str(pm.get("verdict") or "").strip().upper()) in {"PASS", "BLOCKED"} and _is_publication_comment_attested(pub_snap, body=(pbody := str(c.get("body") or "")), run_id=prid, comment_id=pcid):
+                        psk, pf = (pm.get("created_at") if type(pm.get("created_at")) is int else 0, pcid, c_idx), policy_parity.extract_p2_round_findings(pm, body=pbody)
+                        if pln not in latest_pub_v or psk >= latest_pub_v[pln][0]: latest_pub_v[pln] = (psk, pv, pf[:2] == (0, 0) and pf[2] > 0)  # noqa: E701
+        has_blocked_pub_c = any(v == "BLOCKED" and p2_only for _k, v, p2_only in latest_pub_v.values())
         timeline: Sequence[Mapping[str, Any]] = ()
         if self._gate_override_label and any(lbl.strip().lower() == self._gate_override_label for lbl in labels):
             if not eff_owners:
