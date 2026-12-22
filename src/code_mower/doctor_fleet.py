@@ -228,80 +228,131 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
         return chosen, chosen_sha, DoctorCheck("fleet.release_target", STATUS_PASS if ok_all else STATUS_WARN, msg, detail={"pypi_version": pypi_ver, "github_version": gh_ver, "target_sha": chosen_sha})
     ver, src = (pypi_ver or gh_ver or __version__), ("pypi" if pypi_ver else ("github_release" if gh_ver else "local_fallback"))
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
-_CM_RUN_TOKEN_RE = re.compile(r"\b(?:code[-_.]mower|codemower-ai/code-mower)\b|CODE_MOWER_", re.IGNORECASE)
-_SIMPLE_INFO_CMD_RE = re.compile(r"^[ \t]*(?:echo|printf)(?:[ \t]+|$)", re.IGNORECASE)
-_STEP_SUMMARY_REDIR_RE = re.compile(r'>>?[ \t]*(?:"(?:\$GITHUB_STEP_SUMMARY|\$\{GITHUB_STEP_SUMMARY\})"|\$(?:GITHUB_STEP_SUMMARY|\{GITHUB_STEP_SUMMARY\}))[ \t]*\Z')
+_LEGACY_MANAGED_WORKFLOW_NAMES = frozenset({
+    *onboarding_v2.ZERO_WORKFLOW_OBSOLETE_WORKFLOWS,
+    *onboarding_v2.ZERO_WORKFLOW_LOCAL_CLI_AUDIT_WORKFLOWS,
+    "code-mower.yml",
+    "cloud-audit-ubuntu.yml",
+    "dispatch-lanes.yml",
+    "lane-mac-runner.yml",
+    "antigravity-shadow-audit.yml",
+    "antigravity-cli-clear-stale.yml",
+    "devin-clear-stale.yml",
+    "devin-audit-bridge.yml",
+    "cursor-cloud-agent-audit-bridge.yml",
+    "local-llm-audit.yml",
+    "builder-lineage-producer.yml",
+})
+_LEGACY_WORKFLOW_ENV_PREFIXES = (
+    "CODE_MOWER_STANDALONE_",
+    "CODE_MOWER_LOCAL_AUDIT_",
+    "CODE_MOWER_GATE_",
+    "CODE_MOWER_AGENT_PR_",
+    "CODE_MOWER_FIX_ROUND_",
+)
+_LEGACY_WORKFLOW_ENV_KEYS = frozenset({
+    "CODE_MOWER_EMBEDDED_GATE",
+    "CODE_MOWER_PUBLICATION_CONFIG",
+    "CODE_MOWER_AUDIT_STAGE_PATH",
+    "CODE_MOWER_AUTHOR_EXCLUSION_JSON",
+    "CODE_MOWER_BUILDER_LANES_JSON",
+    "CODE_MOWER_MAX_WIP",
+    "CODE_MOWER_READY_LABEL",
+    "CODE_MOWER_OWNER_LABELS_JSON",
+    "CODE_MOWER_TRUSTED_AUTHORS_JSON",
+    "CODE_MOWER_TRUSTED_AUTHORS_JSON_OVERRIDE",
+})
+_LEGACY_WORKFLOW_TITLES = frozenset({
+    "code mower gate",
+    "code mower local cli audits",
+    "code mower local audit publication",
+    "code mower local audit request",
+    "code mower agent pr labeler",
+    "code mower fix-round dispatch",
+    "code mower claude clear stale audits",
+    "code mower codex clear stale audits",
+    "code mower clear stale audits",
+    "claude audit labeler",
+    "codex audit labeler",
+    "code mower cloud audits (ubuntu)",
+    "code mower audit label cleanup",
+    "code mower gate health",
+    "code mower pr ops",
+    "code mower weekly status",
+    "code mower owner notify",
+    "antigravity shadow audit",
+    "dispatch lanes",
+    "mac lane runner",
+    "staged lineage attribution",
+    "devin audit bridge",
+    "cursor cloud agent audit bridge",
+})
+_HOSTED_BRIDGE_ENV_KEYS = frozenset({"PR_NUMBER", "EXPECTED_HEAD_SHA", "NEEDS_LABEL"})
+_LEGACY_RUNNER_LABELS = frozenset({"code-mower-audit", "code-mower-lane"})
+_INLINE_STANDALONE_ASSIGN_RE = re.compile(r"(?m)^[ \t]*(?:(?:export|env)[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]+[ \t]+)*CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
 _POLICY_SCHEMA_ERR_MAP = (("exceeds maximum allowed size", "exceeds maximum allowed size"), ("top-level document must be a mapping", "top-level document must be a mapping"), ("unknown policy spec key", "unknown policy spec key(s)"), ("unknown blocking key", "unknown blocking key(s)"), ("unknown budgets key", "unknown budgets key(s)"), ("unknown auto_approve key", "unknown auto_approve key(s)"), ("version must be", f"version must be {policy_spec.POLICY_SPEC_VERSION}"), ("blocking.severities", "invalid blocking.severities"), ("blocking.p2_round_limit", "invalid blocking.p2_round_limit"), ("blocking must be", "blocking must be a mapping"), ("lanes", "invalid lanes configuration"), ("gate_publisher", "invalid gate_publisher (expected cloud_app or github_actions)"), ("auto_approve", "invalid auto_approve configuration"), ("protected_paths", "invalid protected_paths"), ("budgets.max_diff_bytes", "invalid budgets.max_diff_bytes"), ("budgets.max_pr_lines", "invalid budgets.max_pr_lines"), ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"), ("preset", "invalid preset (expected solo, team, or regulated)"))
 
 
 def _is_cm_uses(raw: Any) -> bool:
-    return isinstance(raw, str) and raw.strip().lower().startswith(("codemower-ai/code-mower/", "codemower-ai/code-mower@"))
+    return isinstance(raw, str) and raw.strip().lower().startswith(("codemower-ai/code-mower/.github/workflows/", "codemower-ai/code-mower@"))
 
 
-def _split_shell_statements(text: str) -> tuple[list[str], bool]:
-    out, cur, in_sq, in_dq, esc, i, n = [], [], False, False, False, 0, len(text)
-    while i < n:
-        ch = text[i]
-        if esc:
-            if ch == "\n": cur.pop()  # noqa: E701
-            elif ch == "\r" and i + 1 < n and text[i + 1] == "\n": cur.pop(); i += 1  # noqa: E701, E702
-            else: cur.append(ch)  # noqa: E701
-            esc = False; i += 1; continue  # noqa: E702
-        if ch == "\\" and not in_sq: cur.append(ch); esc = True; i += 1; continue  # noqa: E701, E702
-        if ch == "'" and not in_dq: in_sq = not in_sq; cur.append(ch); i += 1; continue  # noqa: E701, E702
-        if ch == '"' and not in_sq: in_dq = not in_dq; cur.append(ch); i += 1; continue  # noqa: E701, E702
-        if not in_sq and not in_dq:
-            if ch == "#" and (not cur or cur[-1] in (" ", "\t")):
-                while i < n and text[i] != "\n": i += 1  # noqa: E701
-                continue
-            nxt = text[i + 1] if i + 1 < n else ""
-            if ch in ("\n", ";"): out.append("".join(cur)); cur = []; i += 1; continue  # noqa: E701, E702
-            if (ch == "&" and nxt == "&") or (ch == "|" and nxt == "|"): out.append("".join(cur)); cur = []; i += 2; continue  # noqa: E701, E702
-            if ch == "&" and (not cur or cur[-1] not in (">", "&")): out.append("".join(cur)); cur = []; i += 1; continue  # noqa: E701, E702
-        cur.append(ch); i += 1  # noqa: E702
-    if cur: out.append("".join(cur))  # noqa: E701
-    return out, (in_sq or in_dq)
+def _env_has_legacy_cm_key(env_map: Any) -> bool:
+    return isinstance(env_map, Mapping) and any(
+        isinstance(k, str) and ((norm := k.strip().upper()).startswith(_LEGACY_WORKFLOW_ENV_PREFIXES) or norm in _LEGACY_WORKFLOW_ENV_KEYS)
+        for k in env_map
+    )
 
 
-def _has_unquoted_shell_op(stmt: str) -> bool:
-    in_sq = in_dq = esc = False
-    for ch in stmt:
-        if esc: esc = False  # noqa: E701
-        elif ch == "\\" and not in_sq: esc = True  # noqa: E701
-        elif ch == "'" and not in_dq: in_sq = not in_sq  # noqa: E701
-        elif ch == '"' and not in_sq: in_dq = not in_dq  # noqa: E701
-        elif not in_sq and not in_dq and ch in ("|", ">"): return True  # noqa: E701
+def _label_seq_has_cm_runner(raw: Any) -> bool:
+    if isinstance(raw, str):
+        return raw.strip().lower() in _LEGACY_RUNNER_LABELS
+    if isinstance(raw, list):
+        return any(isinstance(v, str) and v.strip().lower() in _LEGACY_RUNNER_LABELS for v in raw)
     return False
 
 
-def _text_has_cm_exec(text: str) -> bool:
-    stmts, unbalanced = _split_shell_statements(text)
-    if unbalanced and _CM_RUN_TOKEN_RE.search(text):
-        return True
-    for seg in stmts:
-        stmt = seg.strip()
-        if not stmt or not _CM_RUN_TOKEN_RE.search(stmt):
-            continue
-        if _SIMPLE_INFO_CMD_RE.match(stmt) and "$(" not in stmt and "`" not in stmt and not _has_unquoted_shell_op(_STEP_SUMMARY_REDIR_RE.sub("", stmt, count=1)):
-            continue
-        return True
-    return False
+def _runs_on_has_cm_label(raw: Any) -> bool:
+    if isinstance(raw, Mapping):
+        return _label_seq_has_cm_runner(raw.get("labels")) or _label_seq_has_cm_runner(raw.get("group"))
+    return _label_seq_has_cm_runner(raw)
 
 
-def _workflow_has_cm_invocation(doc: Any, *, raw_text: str = "") -> bool:
-    if isinstance(doc, Mapping) and isinstance(jobs := doc.get("jobs"), Mapping):
-        steps_all: list[Mapping[str, Any]] = []
-        for j in (jv for jv in jobs.values() if isinstance(jv, Mapping)):
-            if _is_cm_uses(j.get("uses")):
+def _step_is_hosted_bridge(step: Mapping[str, Any]) -> bool:
+    if not (isinstance(sn := step.get("name"), str) and (low := " ".join(sn.split()).lower()).startswith("requeue ") and low.endswith(" hosted review")):
+        return False
+    env_map = step.get("env")
+    return isinstance(env_map, Mapping) and _HOSTED_BRIDGE_ENV_KEYS.issubset({k.strip().upper() for k in env_map if isinstance(k, str)})
+
+
+def _workflow_has_cm_invocation(doc: Any) -> bool:
+    # Structural YAML check (workflow/job/step `name:`, `runs-on:`, `uses:`, `env:` keys) plus line-start inline `CODE_MOWER_STANDALONE_*=` assignments.
+    if not isinstance(doc, Mapping):
+        return False
+    wf_norm = " ".join(doc["name"].split()).lower() if isinstance(doc.get("name"), str) else ""
+    if wf_norm in _LEGACY_WORKFLOW_TITLES or _env_has_legacy_cm_key(doc.get("env")):
+        return True
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, Mapping):
+        return False
+    for j in (jv for jv in jobs.values() if isinstance(jv, Mapping)):
+        if (
+            (isinstance(j_name := j.get("name"), str) and j_name.strip().lower() == "code-mower/gate")
+            or _runs_on_has_cm_label(j.get("runs-on"))
+            or _is_cm_uses(j.get("uses"))
+            or _env_has_legacy_cm_key(j.get("env"))
+        ):
+            return True
+        for s in (sv for sv in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(sv, Mapping)):
+            if (
+                _is_cm_uses(s.get("uses"))
+                or _env_has_legacy_cm_key(s.get("env"))
+                or _step_is_hosted_bridge(s)
+                or (isinstance(run_s := s.get("run"), str) and bool(_INLINE_STANDALONE_ASSIGN_RE.search(run_s)))
+            ):
                 return True
-            for s in (sv for sv in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(sv, Mapping)):
-                steps_all.append(s)
-                if _is_cm_uses(s.get("uses")) or (isinstance(run_s := s.get("run"), str) and _text_has_cm_exec(run_s)):
-                    return True
-        env_maps = [e for e in (doc.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for s in steps_all)) if isinstance(e, Mapping)]
-        return any((isinstance(k, str) and k.strip().upper().startswith("CODE_MOWER_")) or (isinstance(v, str) and bool(_CM_RUN_TOKEN_RE.search(v))) for em in env_maps for k, v in em.items())
-    return bool(raw_text and _text_has_cm_exec(raw_text))
+    return False
 
 
 def _sanitize_policy_error(exc: BaseException) -> str:
@@ -316,9 +367,8 @@ def _is_legacy_cm_workflow_name(path: str) -> bool:
     name = Path(path).name.lower()
     if not name.endswith((".yml", ".yaml")):
         return False
-    stem = name[:-5] if name.endswith(".yaml") else name[:-4]
-    canonical = f"{stem}.yml"
-    return canonical in onboarding_v2.ZERO_WORKFLOW_OBSOLETE_WORKFLOWS or canonical in onboarding_v2.ZERO_WORKFLOW_LOCAL_CLI_AUDIT_WORKFLOWS or name in CREDENTIAL_WORKFLOW_NAMES or stem.startswith(("code-mower", "local-audit-")) or stem == "local-cli-audit" or (stem.startswith(("codex-", "claude-")) and any(tok in stem for tok in ("audit", "labeler", "clear-stale")))
+    canonical = f"{name[:-5] if name.endswith('.yaml') else name[:-4]}.yml"
+    return canonical in _LEGACY_MANAGED_WORKFLOW_NAMES
 
 
 def _fetch_policy_spec(gh_api: GhApiFn, repo: str, *, timeout: float, default_branch: str | None = None, ref: str | None = None, base_tree: str | None = None, tree_cache: dict[str, Mapping[str, Mapping[str, Any]]] | None = None) -> tuple[policy_spec.PolicySpec | None, str | None, bool, str | None]:
@@ -382,7 +432,7 @@ def _has_legacy_cm_workflows_at_ref(gh_api: GhApiFn, repo: str, base_sha: str, *
             doc = yaml.load(wf_t, Loader=yaml.BaseLoader)
         except (yaml.YAMLError, ValueError, TypeError, RecursionError):
             return False, f"invalid YAML in {wf_p}"
-        if _workflow_has_cm_invocation(doc, raw_text=wf_t):
+        if _workflow_has_cm_invocation(doc):
             return True, None
     return False, None
 
@@ -606,7 +656,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     continue
                 if is_lbl_wf and not _workflow_has_app_secrets(parsed_wf):
                     legacy_pat_labeler = True
-                if _workflow_has_cm_invocation(parsed_wf, raw_text=text):
+                if _workflow_has_cm_invocation(parsed_wf):
                     has_step_cm_uses = True
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
                     wf_pins = []

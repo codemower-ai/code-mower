@@ -774,13 +774,27 @@ class DoctorFleetTests(unittest.TestCase):
         env = FakeFleetEnv(latest_ver="2.3.0")
         valid_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"
         actions_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: github_actions\n"
-        ci_wf = "# Managed by Code Mower Cloud Gate\nname: CI (verified by Code Mower)\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: some-org/notify@v1\n        with:\n          message: \"Checked by codemower-ai/code-mower\"\n      - run: |\n          # Code Mower checks this PR (code-mower comment)\n          echo \"Step 1; managed by code-mower\"\n          echo \"a && code-mower\" >> \"$GITHUB_STEP_SUMMARY\"\n          pytest # managed by code-mower\n"
+        ci_wf = "# Managed by Code Mower Cloud Gate\nname: CI (verified by Code Mower)\nenv:\n  APP_NAME: code-mower\n  REPO_REF: codemower-ai/code-mower\n  PKG: code-mower>2.0\n  CODE_MOWER_CLOUD_TOKEN: ${{ secrets.CODE_MOWER_CLOUD_TOKEN }}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      DESC: code-mower\n    steps:\n      - uses: actions/checkout@v4\n      - uses: some-org/notify@v1\n        with:\n          message: \"Checked by codemower-ai/code-mower\"\n      - run: |\n          # Removed tools/code_mower_standalone_pin.env in v2.3.0\n          python -m pip install \"code-mower==2.3.0\"\n          echo \"removed code_mower_standalone_pin.env\" >> \"$GITHUB_STEP_SUMMARY\"\n          printf \"note: tools/code_mower\\n\" | cat\n          echo \"Step 1; my_run_codex_audit_pr.sh.bak\" >> \"$GITHUB_STEP_SUMMARY\"\n          npm test # removed tools/code_mower and code_mower_standalone_pin.env\n"
+        dogfood_wf = "name: Code Mower Cloud Dogfood\nenv:\n  CODE_MOWER_PACKAGE: code-mower==2.3.0\njobs:\n  upload:\n    runs-on: ubuntu-latest\n    steps:\n      - run: code-mower cloud dogfood --json\n"
+        deploy_wf = "name: Deploy Cloud Gate\nenv:\n  CODE_MOWER_REF: v2.3.0\n  APP_ID: ${{ vars.CODE_MOWER_CLOUD_GATE_APP_ID }}\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          repository: codemower-ai/code-mower\n          path: code-mower-src\n      - run: docker build -f code-mower-src/docker/gate.Dockerfile code-mower-src\n"
         base_vars = {"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"}
 
         # 1. Pure zero-workflow Cloud Gate repo (no workflows, no pin, no pyproject.toml, no Actions secrets) passes with 0 failures/warnings.
         env.add_repo("owner/zero-clean", files={".code-mower/policy.yml": valid_policy}, variables=base_vars, secrets=[])
-        # 2. Pure zero-workflow Cloud Gate repo with unrelated CI workflow (even mentioning Code Mower in comments/names/unrelated with inputs) also passes cleanly without fetching pyproject.toml.
-        env.add_repo("owner/zero-with-ci", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": ci_wf}, variables=base_vars, secrets=[])
+        # 2. Pure zero-workflow Cloud Gate repo with unrelated CI / informational env values / non-audit workflows (e.g. codemower.com) also passes cleanly (#1431).
+        env.add_repo(
+            "owner/zero-with-ci",
+            files={
+                ".code-mower/policy.yml": valid_policy,
+                ".github/workflows/ci.yml": ci_wf,
+                ".github/workflows/code-mower-cloud-dogfood.yml": dogfood_wf,
+                ".github/workflows/code-mower-cloud-gateway.yml": dogfood_wf,
+                ".github/workflows/deploy-cloud-gate.yml": deploy_wf,
+                ".github/workflows/security-audit-bridge.yml": ci_wf,
+            },
+            variables=base_vars,
+            secrets=[],
+        )
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             rep_ok = doctor_fleet.run_fleet_doctor(
@@ -808,26 +822,37 @@ class DoctorFleetTests(unittest.TestCase):
             env.add_repo("owner/conflict-legacy-cfg", files={".code-mower/policy.yml": valid_policy, "code-mower.yml": "version: 1\n"}, variables=base_vars, secrets=[])
             # 4. gate_publisher: github_actions with zero workflows is NOT a Cloud Gate zero-workflow repo (warns on missing pin).
             env.add_repo("owner/actions-no-wf", files={".code-mower/policy.yml": actions_policy}, variables=base_vars, secrets=[])
-            # 5. Hybrid repos (policy.yml + legacy pin, legacy workflows, or shell/env standalone pin) still enforce pin checks strictly.
+            # 5. Hybrid repos (policy.yml + standalone pin, managed legacy workflow names, reusable uses:, or legacy env keys) enforce pin checks strictly.
             env.add_repo("owner/hybrid-pin-drift", files={".code-mower/policy.yml": valid_policy, "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v2.2.0\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-pin-ok", files={".code-mower/policy.yml": valid_policy, "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v2.3.0\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-wf-drift", files={".code-mower/policy.yml": valid_policy, ".github/workflows/code-mower.yml": 'jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v2.2.0\n    with:\n      runtime_ref: "v2.2.0"\n'}, variables=base_vars, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
             env.add_repo("owner/hybrid-legacy-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/local-cli-audit.yml": ci_wf}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-codex-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/codex-audit-labeler.yml": ci_wf}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-shell-pin", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: pip install git+https://github.com/codemower-ai/code-mower.git@deadbeef\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-quoted-exec", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: '\"/opt/my tools/code-mower\" audit'\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-multiline-run", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: |\n          pip install \\\n            code-mower\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-echo-subshell", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: echo \"$(code-mower --version)\"\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-bg-exec", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: echo hi & code-mower audit\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-multiline-quote", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: |\n          echo \"line 1\n          line 2 # not a comment\"\n          code-mower audit\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-env-pinfile", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    env:\n      PKG: code-mower>2.0\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-env-bare", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    env:\n      PKG: code-mower\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-shadow-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/antigravity-shadow-audit.yml": ci_wf}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-dispatch-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/dispatch-lanes.yml": ci_wf}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-cloud-audit-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/cloud-audit-ubuntu.yml": ci_wf}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-step-uses", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - uses: codemower-ai/code-mower@v2.2.0\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-env-standalone", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    env:\n      CODE_MOWER_STANDALONE_VENV: /opt/cm-venv\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-env-embedded", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "env:\n  CODE_MOWER_EMBEDDED_GATE: '1'\njobs:\n  t:\n    steps:\n      - run: echo ok\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-gate-name", files={".code-mower/policy.yml": valid_policy, ".github/workflows/custom-gate.yml": "name: Code Mower gate\njobs:\n  g:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-gate-job", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-checks.yml": "jobs:\n  g:\n    name: code-mower/gate\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-runner", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-audit.yml": "jobs:\n  a:\n    runs-on: [self-hosted, code-mower-audit]\n    steps:\n      - run: echo audit\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-runner-map", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-lane.yml": "jobs:\n  a:\n    runs-on:\n      labels: [self-hosted, code-mower-lane]\n    steps:\n      - run: echo lane\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-renamed-dispatch-title", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-dispatch.yml": "name: Dispatch lanes\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo dispatch\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-renamed-dispatch-env", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-scheduler.yml": "name: Custom Scheduler\njobs:\n  d:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_BUILDER_LANES_JSON: '[]'\n    steps:\n      - run: echo dispatch\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-hosted-bridge-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/devin-audit-bridge.yml": ci_wf}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-hosted-bridge-renamed", files={".code-mower/policy.yml": valid_policy, ".github/workflows/requeue-review.yml": "name: Custom Requeue\njobs:\n  requeue:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Requeue Devin hosted review\n        env:\n          PR_NUMBER: '1'\n          EXPECTED_HEAD_SHA: ''\n          NEEDS_LABEL: needs-devin-audit\n        run: echo ok\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-inline-standalone-pin", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\n"}, variables=base_vars, secrets=[])
 
             rep_mix = doctor_fleet.run_fleet_doctor(
                 fleet_repos=[
                     "owner/bad-yaml", "owner/bad-schema", "owner/http-err", "owner/sym-policy", "owner/sym-deref-file", "owner/sym-deref-dir", "owner/conflict-legacy-cfg",
                     "owner/actions-no-wf", "owner/hybrid-pin-drift", "owner/hybrid-pin-ok", "owner/hybrid-wf-drift",
-                    "owner/hybrid-legacy-wf", "owner/hybrid-codex-wf", "owner/hybrid-shell-pin", "owner/hybrid-quoted-exec", "owner/hybrid-multiline-run", "owner/hybrid-echo-subshell", "owner/hybrid-bg-exec", "owner/hybrid-multiline-quote", "owner/hybrid-env-pinfile", "owner/hybrid-env-bare",
+                    "owner/hybrid-legacy-wf", "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf", "owner/hybrid-cloud-audit-wf",
+                    "owner/hybrid-step-uses", "owner/hybrid-env-standalone", "owner/hybrid-env-embedded",
+                    "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-custom-runner-map",
+                    "owner/hybrid-renamed-dispatch-title", "owner/hybrid-renamed-dispatch-env",
+                    "owner/hybrid-hosted-bridge-wf", "owner/hybrid-hosted-bridge-renamed", "owner/hybrid-inline-standalone-pin",
                 ],
                 gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "2.3.0", rules_check_fn=_OK_RULES, env={}, home=home,
             )
@@ -854,8 +879,18 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertEqual(cm["fleet.repo.owner/hybrid-wf-drift.version_pin"].status, STATUS_FAIL)
         self.assertEqual(cm["fleet.repo.owner/hybrid-legacy-wf.version_pin"].status, STATUS_WARN)
         self.assertEqual(cm["fleet.credentials.owner/hybrid-legacy-wf"].status, STATUS_FAIL)
-        for warn_slug in ("owner/hybrid-codex-wf", "owner/hybrid-shell-pin", "owner/hybrid-quoted-exec", "owner/hybrid-multiline-run", "owner/hybrid-echo-subshell", "owner/hybrid-bg-exec", "owner/hybrid-multiline-quote", "owner/hybrid-env-pinfile", "owner/hybrid-env-bare"):
+        for warn_slug in (
+            "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf", "owner/hybrid-cloud-audit-wf",
+            "owner/hybrid-step-uses", "owner/hybrid-env-standalone", "owner/hybrid-env-embedded",
+            "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-custom-runner-map",
+            "owner/hybrid-renamed-dispatch-title", "owner/hybrid-renamed-dispatch-env",
+            "owner/hybrid-hosted-bridge-wf", "owner/hybrid-hosted-bridge-renamed", "owner/hybrid-inline-standalone-pin",
+        ):
             self.assertEqual(cm[f"fleet.repo.{warn_slug}.version_pin"].status, STATUS_WARN, warn_slug)
+        deep_runs_on: dict[str, object] = {"labels": "code-mower-audit"}
+        for _ in range(1500):
+            deep_runs_on = {"labels": deep_runs_on}
+        self.assertFalse(doctor_fleet._runs_on_has_cm_label(deep_runs_on))
 
     def test_fleet_upgrade_zero_workflow_cloud_gate_repos(self) -> None:
         env = FakeFleetEnv(latest_ver="2.3.0")

@@ -901,6 +901,91 @@ class PreflightTests(unittest.TestCase):
             rep_base, rep_fail_on = run(), run(fail_on="p1"); self.assertEqual((rep_base["fail_on"], rep_base["verdict"], rep_fail_on["fail_on"], rep_fail_on["verdict"]), ("P2", "blocked", "P1", "pass"))  # noqa: E702
             for base_prof in ("team", "regulated"): _commit("code-mower.yml", f"audit:\n  policy_profile: {base_prof}\n", f"base {base_prof}", branch="main"); r_s, r_f = run(policy_profile="solo"), run(policy_profile="solo", fail_on="p1"); self.assertEqual((r_s["fail_on"], r_s["verdict"], r_s["policy_profile"], r_s["policy_compliance"]["profile"], r_f["fail_on"], r_f["verdict"], r_f["policy_compliance"]["profile"]), ("P2", "blocked", base_prof, base_prof, "P1", "pass", base_prof))  # noqa: E701,E702
 
+    def test_preflight_native_policy_yml_loading_and_cli_overrides(self) -> None:
+        seen_lanes: list[str] = []
+
+        def p2_runner(req: preflight.PreflightLaneRequest) -> dict:
+            seen_lanes.append(req.lane)
+            if not req.diff_text:
+                return {"verdict": "pass", "findings": []}
+            return {"verdict": "blocked", "findings": [{"severity": "P2", "title": "Advisory P2 under solo", "file": "app.py", "line": 1, "detail": "d"}]}
+
+        policy_solo = (
+            "version: 2\npreset: solo\nblocking:\n  severities: [P0, P1]\n  p2_round_limit: 3\n"
+            'lanes: [codex, antigravity]\ngate_publisher: cloud_app\nprotected_paths: ["billing/"]\n'
+            "budgets:\n  max_diff_bytes: 50000\n  max_pr_lines: 12\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp), add_feature_commit=False)
+
+            def _commit(rel: str, text: str, msg: str, *, branch: str | None = None) -> None:
+                cur = _git(repo, "rev-parse", "--abbrev-ref", "HEAD") if branch else None
+                if branch: _git(repo, "checkout", branch)  # noqa: E701
+                p = repo / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text, encoding="utf-8")  # noqa: E702
+                _git(repo, "add", rel); _git(repo, "commit", "-m", msg)  # noqa: E702
+                if cur: _git(repo, "checkout", cur)  # noqa: E701
+
+            def run_cli(*args: str) -> tuple[int, dict]:
+                rc, out, _ = _run_main(["--repo-root", str(repo), "--base", "main", *args, "--json"], runner=p2_runner)
+                return rc, json.loads(out)
+
+            _commit(".code-mower/policy.yml", policy_solo, "add solo policy")
+            # Empty diff with --allow-empty keeps solo/P1 (no false regulated fallback) and honors policy lanes & budgets.
+            seen_lanes.clear()
+            rc_empty, empty_data = run_cli("--builder", "claude", "--allow-empty")
+            self.assertEqual((rc_empty, empty_data["policy_profile"], empty_data["fail_on"], empty_data["verdict"], empty_data["policy_source"]), (0, "solo", "P1", "pass", ".code-mower/policy.yml"))
+            self.assertEqual(seen_lanes, ["codex", "antigravity"])
+            self.assertEqual((empty_data["pr_budget"]["thresholds"]["max_loc"], empty_data["pr_budget"]["thresholds"]["max_diff_bytes"]), (12, 50000))
+
+            # Normal edit honors solo/P1, author-excluded policy lanes, and explicit CLI overrides (--lanes, --policy-profile, --max-loc, --max-diff-bytes).
+            _git(repo, "checkout", "-b", "feat/policy-test")
+            _commit("app.py", "def greet():\n    return 'hello'\n", "normal edit")
+            seen_lanes.clear()
+            rc_norm, norm_data = run_cli("--builder", "antigravity")
+            self.assertEqual((rc_norm, norm_data["policy_profile"], norm_data["fail_on"], norm_data["verdict"], seen_lanes), (0, "solo", "P1", "pass", ["codex"]))
+            seen_lanes.clear()
+            rc_ov, ov_data = run_cli("--builder", "antigravity", "--lanes", "codex,claude", "--policy-profile", "team", "--max-loc", "40", "--max-diff-bytes", "90000")
+            self.assertEqual((rc_ov, ov_data["policy_profile"], ov_data["fail_on"], ov_data["verdict"], seen_lanes), (1, "team", "P2", "blocked", ["codex", "claude"]))
+            self.assertEqual((ov_data["pr_budget"]["thresholds"]["max_loc"], ov_data["pr_budget"]["thresholds"]["max_diff_bytes"]), (40, 90000))
+            self.assertEqual((run_cli("--builder", "antigravity", "--lanes", "auto,codex")[0], run_cli("--builder", "antigravity", "--max-loc", "0")[1]["error_code"]), (2, "INVALID_BUDGET"))
+
+            # Policy budgets.max_pr_lines blocks oversized diffs unless --max-loc overrides it.
+            _commit("big.py", "".join(f"x{i} = {i}\n" for i in range(15)), "exceed policy max_pr_lines")
+            seen_lanes.clear()
+            rc_big, big_data = run_cli("--builder", "antigravity")
+            self.assertEqual((rc_big, big_data["status"], seen_lanes), (1, "PR_BUDGET_EXCEEDED", []))
+            rc_big_ov, big_ov = run_cli("--builder", "antigravity", "--max-loc", "50")
+            self.assertEqual((rc_big_ov, big_ov["verdict"], big_ov["pr_budget"]["thresholds"]["max_diff_bytes"]), (0, "pass", 50000))
+
+            # Custom protected_paths ("billing/") uses repo-root-anchored gate semantics: docs/billing/ stays solo, billing/ escalates to regulated.
+            _git(repo, "checkout", "main"); _git(repo, "checkout", "-b", "feat/docs-billing")  # noqa: E702
+            _commit("docs/billing/readme.md", "notes\n", "non-root billing path stays solo")
+            rc_nonroot, nonroot_data = run_cli("--builder", "antigravity")
+            self.assertEqual((rc_nonroot, nonroot_data["policy_profile"], nonroot_data["fail_on"], nonroot_data["verdict"]), (0, "solo", "P1", "pass"))
+            _git(repo, "checkout", "main"); _git(repo, "checkout", "-b", "feat/billing")  # noqa: E702
+            _commit("billing/pay.py", "AMOUNT = 1\n", "touch protected billing path")
+            rc_prot, prot_data = run_cli("--builder", "antigravity")
+            self.assertEqual((rc_prot, prot_data["policy_profile"], prot_data["fail_on"], prot_data["verdict"]), (1, "regulated", "P2", "blocked"))
+            rc_txt, prot_txt, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "antigravity"], runner=p2_runner)
+            self.assertTrue(rc_txt == 1 and "Policy profile: regulated (source: .code-mower/policy.yml)" in prot_txt and "in .code-mower/policy.yml." in prot_txt)
+
+            # Stricter blocking.severities ([P0, P1, P2]) under preset=solo blocks P2 on non-protected files; untrusted working-tree edits cannot weaken base.
+            _git(repo, "checkout", "main")
+            _commit(".code-mower/policy.yml", "version: 2\npreset: solo\nblocking:\n  severities: [P0, P1, P2]\nlanes: [codex, claude]\n", "strict solo with P2", branch="main")
+            _git(repo, "checkout", "-b", "feat/strict-solo")
+            _commit("app.py", "def greet():\n    return 'strict'\n", "non-protected edit under strict solo")
+            (repo / ".code-mower/policy.yml").write_text(policy_solo, encoding="utf-8")
+            rc_st, st_data = run_cli("--builder", "antigravity")
+            self.assertEqual((rc_st, st_data["policy_profile"], st_data["fail_on"], st_data["verdict"]), (1, "solo", "P2", "blocked"))
+            _git(repo, "checkout", "--", ".code-mower/policy.yml")
+            _commit(".code-mower/policy.yml", "version: 2\npreset: SECRET_INVALID\n", "bad policy on base", branch="main")
+            rc_inv, inv_data = run_cli("--builder", "antigravity")
+            self.assertTrue(rc_inv == 2 and inv_data["error_code"] == "INVALID_CONFIG" and "SECRET_INVALID" not in json.dumps(inv_data))
+            _commit(".code-mower/policy.yml", policy_solo, "restore valid policy", branch="main")
+            _commit("code-mower.yml", "version: 1\n", "add conflicting legacy config", branch="main")
+            rc_amb, amb_data = run_cli("--builder", "antigravity")
+            self.assertTrue(rc_amb == 2 and amb_data["error_code"] == "INVALID_CONFIG" and "ambiguous" in amb_data["message"])
+
     def test_antigravity_lane_author_exclusion_and_default_runner(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_repo(Path(tmp))
