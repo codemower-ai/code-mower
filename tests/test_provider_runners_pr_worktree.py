@@ -16,8 +16,10 @@ from code_mower.provider_runners.pr_worktree import (
     fetch_pr_head_sha_or_raise,
     fetch_pr_head_sha_unless_local_matches,
     fetch_pr_head_unless_local_matches,
+    is_safe_branch_ref,
     remove_worktree,
     run_git_text,
+    verify_base_sha_is_ancestor,
 )
 
 
@@ -370,6 +372,87 @@ class ProviderRunnersPrWorktreeTests(unittest.TestCase):
 
         self.assertFalse(worktree_path.exists())
         self.assertFalse(parent.exists())
+
+    def test_verify_base_sha_is_ancestor_accepts_exact_and_ancestor_and_fails_closed(self) -> None:
+        _remote, checkout, base_sha, pr_sha = self._make_remote_and_checkout()
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=checkout, check=True)
+        (checkout / "README.md").write_text("base\nmain-advanced\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=checkout, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "advance main"], cwd=checkout, check=True)
+        new_base_sha = run_git_text(checkout, ["rev-parse", "HEAD"]).strip()
+        tree_sha = run_git_text(checkout, ["rev-parse", f"{base_sha}^{{tree}}"]).strip()
+        subprocess.run(["git", "tag", "-a", "v-ann", "-m", "annotated tag", base_sha], cwd=checkout, check=True)
+        tag_sha = run_git_text(checkout, ["rev-parse", "refs/tags/v-ann"]).strip()
+
+        # Exact match (case-insensitive) and confirmed strict ancestor both pass when authoritative_base_sha matches.
+        self.assertTrue(verify_base_sha_is_ancestor(checkout, base_sha.upper(), base_sha, authoritative_base_sha=base_sha))
+        self.assertTrue(verify_base_sha_is_ancestor(checkout, base_sha, new_base_sha, authoritative_base_sha=new_base_sha))
+        # Exact SHA matches STILL fail closed if the object is missing or not a commit (tree/tag).
+        for non_commit in ("f" * 40, tree_sha, tag_sha):
+            with self.subTest(exact_non_commit=non_commit):
+                self.assertFalse(verify_base_sha_is_ancestor(checkout, non_commit, non_commit, authoritative_base_sha=non_commit))
+        # Exact match and descendant both fail closed when authoritative GitHub confirmation is unavailable/mismatched.
+        for bad_auth in (None, "", "not-a-sha", new_base_sha):
+            with self.subTest(exact_bad_auth=bad_auth):
+                self.assertFalse(verify_base_sha_is_ancestor(checkout, base_sha, base_sha, authoritative_base_sha=bad_auth))
+        for bad_auth in (None, "", base_sha):
+            with self.subTest(descendant_bad_auth=bad_auth):
+                self.assertFalse(verify_base_sha_is_ancestor(checkout, base_sha, new_base_sha, authoritative_base_sha=bad_auth))
+        # Local 40-hex commit SHAs must NOT skip remote fetch by default (unverified callers fail closed on unreachable remote),
+        # and stay pinned only when allow_verified_local_sha=True is explicitly opted in.
+        subprocess.run(["git", "remote", "set-url", "origin", str(checkout.parent / "missing.git")], cwd=checkout, check=True)
+        with self.assertRaises(subprocess.CalledProcessError):
+            fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main")
+        with self.assertRaises(subprocess.CalledProcessError):
+            fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main")
+        self.assertEqual(fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha, allow_verified_local_sha=True), new_base_sha)
+        self.assertEqual(fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha, allow_verified_local_sha=True), new_base_sha)
+        # Missing or non-commit pinned SHA with allow_verified_local_sha=True fails closed with ValueError without falling back to git fetch!
+        for missing_pin in ("a" * 40, tree_sha, tag_sha, "origin/main"):
+            with self.subTest(missing_pin=missing_pin):
+                with self.assertRaisesRegex(ValueError, "not a valid local commit"):
+                    fetch_base_ref(checkout, missing_pin, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha, allow_verified_local_sha=True)
+                with self.assertRaisesRegex(ValueError, "not a valid local commit"):
+                    fetch_base_ref_sha(checkout, missing_pin, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha, allow_verified_local_sha=True)
+        # Revalidation reporting a moved target branch or unavailable SHA fails closed even with allow_verified_local_sha=True!
+        for bad_live in (base_sha, pr_sha, None, ""):
+            with self.subTest(bad_live=bad_live):
+                with self.assertRaises(ValueError):
+                    fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda v=bad_live: v, allow_verified_local_sha=True)
+                with self.assertRaises(ValueError):
+                    fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda v=bad_live: v, allow_verified_local_sha=True)
+        # Even with allow_verified_local_sha=True, a diverged or advanced expected_base_sha fails closed!
+        for incompatible_base in (pr_sha, "f" * 40, tree_sha, "not-a-sha"):
+            with self.subTest(incompatible_base=incompatible_base):
+                with self.assertRaises(ValueError):
+                    fetch_base_ref(checkout, new_base_sha, expected_base_sha=incompatible_base, expected_base_ref="main", allow_verified_local_sha=True)
+                with self.assertRaises(ValueError):
+                    fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=incompatible_base, expected_base_ref="main", allow_verified_local_sha=True)
+        with self.assertRaises(ValueError):
+            fetch_base_ref(checkout, base_sha, expected_base_sha=new_base_sha, expected_base_ref="main", allow_verified_local_sha=True)
+        with self.assertRaises(ValueError):
+            fetch_base_ref_sha(checkout, base_sha, expected_base_sha=new_base_sha, expected_base_ref="main", allow_verified_local_sha=True)
+        # Valid Git branch names (including +, @, =, leading _) are accepted; unsafe refs fail closed.
+        for valid_ref in ("main", "release/v1.0+hotfix", "_internal", "feat@v2", "release/2026=q4"):
+            self.assertTrue(is_safe_branch_ref(valid_ref), valid_ref)
+        for bad_ref in ("", "HEAD", "-bad", "../main", "a/.hidden", "a/b.lock", "feat~1", "refs/pull/1/head", base_sha):
+            self.assertFalse(is_safe_branch_ref(bad_ref), bad_ref)
+        # Stale local base behind PR base SHA, diverged branch, unknown SHA, non-commit objects, and malformed inputs fail closed even when authoritative_base_sha matches fetched.
+        for expected, fetched in (
+            (new_base_sha, base_sha),
+            (pr_sha, new_base_sha),
+            ("f" * 40, new_base_sha),
+            (base_sha, "e" * 40),
+            (tree_sha, new_base_sha),
+            (tag_sha, new_base_sha),
+            ("--all", new_base_sha),
+            (base_sha[:12], new_base_sha),
+            ("", new_base_sha),
+        ):
+            with self.subTest(expected=expected, fetched=fetched):
+                self.assertFalse(
+                    verify_base_sha_is_ancestor(checkout, expected, fetched, authoritative_base_sha=fetched)
+                )
 
 
 if __name__ == "__main__":
