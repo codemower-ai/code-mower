@@ -13,7 +13,14 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github/workflows/antigravity-shadow-audit.yml"
 WRAPPER_PATH = ROOT / "tools/run_antigravity_audit_pr.sh"
-CONFIG_PATH = ROOT / "code-mower.yml"
+_INLINE_BUILDER_IDENTITY_CONFIG = (
+    "version: 1\nbuilder_identity:\n  labels:\n    builder:codex: codex\n"
+    "    builder:claude: claude\n    builder:antigravity: antigravity\n"
+    "  authors:\n    chatgpt-codex-connector[bot]: codex\n    claude[bot]: claude\n"
+    "  branch_prefixes:\n    codex/: codex\n    claude/: claude\n    antigravity/: antigravity\n"
+    "  trailers:\n    CODE_MOWER_BUILDER:codex: codex\n"
+    "    CODE_MOWER_BUILDER:claude: claude\n    CODE_MOWER_BUILDER:antigravity: antigravity\n"
+)
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
@@ -72,16 +79,20 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
         self.assertIn("\"${SUPPORT_PATH}/scripts/dev-python\" \"${SUPPORT_PATH}/tools/antigravity_shadow_helper.py\"", raw)
 
     def test_provenance_handles_ordinary_branches_and_google_signals(self) -> None:
+        cfg_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(cfg_tmp.cleanup)
+        cfg_path = Path(cfg_tmp.name) / "code-mower.yml"
+        cfg_path.write_text(_INLINE_BUILDER_IDENTITY_CONFIG, encoding="utf-8")
         ordinary = helper.classify_google_provenance(
             {"user": {"login": "octocat"}, "head": {"ref": "feat/normal-change"}, "labels": [{"name": "builder:codex"}]},
-            config_path=CONFIG_PATH,
+            config_path=cfg_path,
             commit_messages=["feat: normal\n\nCODE_MOWER_BUILDER:codex"],
         )
         self.assertEqual(ordinary, {"self_authored": False, "incomplete_provenance": False, "exclude_auto": False})
 
         ag_trailer = helper.classify_google_provenance(
             {"user": {"login": "octocat"}, "head": {"ref": "fix/foo"}, "labels": []},
-            config_path=CONFIG_PATH,
+            config_path=cfg_path,
             commit_messages=["fix: thing\n\nCODE_MOWER_BUILDER:google-gemini"],
         )
         self.assertTrue(ag_trailer["self_authored"])
@@ -89,7 +100,7 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
 
         truncated = helper.classify_google_provenance(
             {"user": {"login": "octocat"}, "head": {"ref": "feat/huge"}, "labels": []},
-            config_path=CONFIG_PATH,
+            config_path=cfg_path,
             range_truncated=True,
         )
         self.assertFalse(truncated["self_authored"])
@@ -98,7 +109,7 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
 
         malformed = helper.classify_google_provenance(
             {"user": {"login": "octocat"}, "head": {"ref": "feat/bad-trailer"}, "labels": []},
-            config_path=CONFIG_PATH,
+            config_path=cfg_path,
             commit_messages=["fix: bad\n\nCODE_MOWER_BUILDER:bad value!"],
         )
         self.assertTrue(malformed["incomplete_provenance"])

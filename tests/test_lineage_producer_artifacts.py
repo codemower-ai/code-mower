@@ -286,7 +286,7 @@ print(init._render_workflow_template(source.read_text(), {}), end='')
 
     def test_default_init_emits_activation_with_standalone_pure_helper(self):
         config = load_config(ROOT / "src/code_mower/templates/code-mower.example.yml")
-        plan = init.render_init_plan(config, package_mode=True, repo_root=ROOT)
+        plan = init.render_init_plan(config, package_mode=True, repo_root=None)
         output = self.root / "default-init"
         init.apply_init_plan(plan, output, source_root=ROOT)
         all_paths = [p.relative_to(output).as_posix() for p in output.rglob('*') if p.is_file()]
@@ -294,9 +294,19 @@ print(init._render_workflow_template(source.read_text(), {}), end='')
         self.assertIn('tools/lanes/lineage-producer.sh', all_paths)
         # Existing live inputs match the accepted baseline, including explicitly
         # approved workflow updates documented alongside the fixture.
+        retired_legacy_workflows = {
+            '.github/workflows/claude-audit-labeler.yml', '.github/workflows/claude-clear-stale.yml',
+            '.github/workflows/code-mower-agent-pr-labeler.yml', '.github/workflows/code-mower-fix-round-dispatch.yml',
+            '.github/workflows/code-mower-gate-reusable.yml', '.github/workflows/code-mower-gate.yml',
+            '.github/workflows/code-mower-pr-ops-reusable.yml', '.github/workflows/codex-audit-labeler.yml',
+            '.github/workflows/codex-clear-stale.yml', '.github/workflows/dispatch-lanes.yml',
+            '.github/workflows/lane-mac-runner.yml', '.github/workflows/local-audit-publication.yml',
+            '.github/workflows/local-audit-request.yml', '.github/workflows/local-cli-audit.yml',
+        }
         paths = ['src/code_mower/init.py', 'tools/lanes/run_mac_lane.sh',
                  'src/code_mower/templates/lanes/run_mac_lane.sh']
-        paths.extend(p.relative_to(ROOT).as_posix() for p in (ROOT/'.github/workflows').glob('*'))
+        paths.extend(rel for p in (ROOT/'.github/workflows').glob('*')
+                     if (rel := p.relative_to(ROOT).as_posix()) not in retired_legacy_workflows)
         baseline = self.accepted_baseline()['unchanged_files']
         # #1022 explicitly adds verified local-audit publication and updates its
         # labeler/runner consumers. Preserve the accepted lineage baseline itself;
@@ -345,7 +355,7 @@ print(init._render_workflow_template(source.read_text(), {}), end='')
         calibration_bench_workflows = {
             '.github/workflows/calibration-bench.yml',
         }
-        self.assertCountEqual(paths, set(baseline) | {
+        self.assertCountEqual(paths, (set(baseline) | {
             '.github/workflows/local-audit-publication.yml',
             '.github/workflows/local-audit-request.yml',
             '.github/workflows/release-candidate.yml',
@@ -353,7 +363,7 @@ print(init._render_workflow_template(source.read_text(), {}), end='')
             '.github/workflows/code-mower-pr-ops-reusable.yml',
             '.github/workflows/antigravity-shadow-audit.yml',
             '.github/workflows/calibration-bench.yml',
-        }, 'Actual init/runner/workflow inventory differs from accepted baseline, #1022, #1027 and #1208')
+        }) - retired_legacy_workflows, 'Actual init/runner/workflow inventory differs from accepted baseline, #1022, #1027 and #1208')
         activated = {'src/code_mower/init.py', 'tools/lanes/run_mac_lane.sh',
             'src/code_mower/templates/lanes/run_mac_lane.sh',
             '.github/workflows/code-mower-gate.yml',

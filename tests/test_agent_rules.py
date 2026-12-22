@@ -6,7 +6,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,8 +23,8 @@ from code_mower import (
 from code_mower.config import ConfigError, load_config
 
 ROOT = Path(__file__).resolve().parents[1]
-REUSABLE_WORKFLOW_PATH = ROOT / ".github/workflows/code-mower-gate-reusable.yml"
 STARTER_CONFIG = ROOT / "src/code_mower/templates/code-mower.example.yml"
+GATE_TEMPLATE = ROOT / "src/code_mower/templates/workflows/code-mower-gate.yml.j2"
 VALID_SHA = "0123456789abcdef0123456789abcdef01234567"
 
 
@@ -120,7 +119,6 @@ class AgentRulesTests(unittest.TestCase):
 
     def test_init_wiring_emits_agent_rules_and_optional_thin_caller(self) -> None:
         cfg = load_config(STARTER_CONFIG)
-        repo_cfg = load_config(ROOT / "code-mower.yml")
         plan = code_mower_init.render_init_plan(
             cfg, profile_id="deep_review", package_mode=True, repo_root=None, reusable_gate_ref="v1.8.0", use_github_app_token=True
         )
@@ -141,16 +139,20 @@ class AgentRulesTests(unittest.TestCase):
                     author_env_vars=("CODEX_BOT_AUTHORS", "CLAUDE_AUDIT_BOT_AUTHORS"),
                 ),
             )
-            # Real standalone-gate migration of ROOT preserves App token and validates JSON env parity
+            # Real standalone-gate migration preserves App token and validates JSON env parity
+            standalone_repo = Path(tmp) / "standalone-repo"
+            standalone_plan = code_mower_init.render_init_plan(cfg, profile_id="recommended", package_mode=True, repo_root=None)
+            code_mower_init.apply_init_plan(standalone_plan, standalone_repo, source_root=ROOT)
+            (standalone_repo / "code-mower.yml").write_text(STARTER_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
             plan_root_migrated = code_mower_init.render_init_plan(
-                repo_cfg, profile_id="recommended", package_mode=True, repo_root=ROOT, reusable_gate_ref="v1.8.0"
+                cfg, profile_id="recommended", package_mode=True, repo_root=standalone_repo, reusable_gate_ref="v1.8.0"
             )
             self.assertIn("CODE_MOWER_APP_ID", plan_root_migrated.data["required_secrets"])
             gate_root_migrated = next(e for e in plan_root_migrated.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertIn("use_github_app_token: true", gate_root_migrated["rendered_text"])
             self.assertIn("CODE_MOWER_APP_ID: ${{ secrets.CODE_MOWER_APP_ID }}", gate_root_migrated["rendered_text"])
             plan_root_optout = code_mower_init.render_init_plan(
-                repo_cfg, profile_id="recommended", package_mode=True, repo_root=ROOT, reusable_gate_ref="v1.8.0", use_github_app_token=False
+                cfg, profile_id="recommended", package_mode=True, repo_root=standalone_repo, reusable_gate_ref="v1.8.0", use_github_app_token=False
             )
             self.assertNotIn("CODE_MOWER_APP_ID", plan_root_optout.data["required_secrets"])
             # Dynamic 3-lane author vars on fresh install
@@ -176,15 +178,15 @@ class AgentRulesTests(unittest.TestCase):
             gate_entries = [e for e in cli_plan["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml"]
             self.assertEqual(gate_entries[0]["source"], "thin-reusable-gate-caller")
             self.assertEqual(gate_entries[0]["reusable_ref"], "v1.8.0")
-        no_rules = code_mower_init.render_init_plan(cfg, package_mode=True, repo_root=ROOT, include_agent_rules=False)
+        no_rules = code_mower_init.render_init_plan(cfg, package_mode=True, repo_root=None, include_agent_rules=False)
         self.assertNotIn(agent_rules.AGENT_RULES_PATH, {e["path"] for e in no_rules.data["generated_files"]})
         with self.assertRaises(ConfigError):
-            code_mower_init.render_init_plan(cfg, package_mode=True, repo_root=ROOT, reusable_gate_ref="main")
+            code_mower_init.render_init_plan(cfg, package_mode=True, repo_root=None, reusable_gate_ref="main")
         with self.assertRaises(ConfigError):
-            code_mower_init.render_init_plan(cfg, package_mode=True, repo_root=ROOT, use_github_app_token=True)
+            code_mower_init.render_init_plan(cfg, package_mode=True, repo_root=None, use_github_app_token=True)
         for info_ref in ("main", "v1.8.0"):
             with self.subTest(info_ref=info_ref), self.assertRaises(ConfigError):
-                code_mower_init.render_init_plan(cfg, profile_id="privacy", package_mode=True, repo_root=ROOT, reusable_gate_ref=info_ref)
+                code_mower_init.render_init_plan(cfg, profile_id="privacy", package_mode=True, repo_root=None, reusable_gate_ref=info_ref)
 
         # setup-drift & init --apply must preserve thin reusable gate selection; explicit --profile recommended wins
         with tempfile.TemporaryDirectory() as tmp:
@@ -277,7 +279,7 @@ class AgentRulesTests(unittest.TestCase):
             # Invalid UTF-8 in legacy gate workflow must not crash thin-caller detection or setup-drift
             bad_utf8_repo = Path(tmp) / "bad-utf8"
             (bad_utf8_repo / ".github/workflows").mkdir(parents=True)
-            (bad_utf8_repo / "code-mower.yml").write_text((ROOT / "code-mower.yml").read_text(encoding="utf-8"), encoding="utf-8")
+            (bad_utf8_repo / "code-mower.yml").write_text(STARTER_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
             (bad_utf8_repo / ".github/workflows/code-mower-gate.yml").write_bytes(b"\xff\xfeinvalid-utf8")
             self.assertIsNone(code_mower_init._detect_existing_reusable_gate(bad_utf8_repo))
             subprocess.run(["git", "init", "-q"], cwd=bad_utf8_repo, check=True)
@@ -285,267 +287,22 @@ class AgentRulesTests(unittest.TestCase):
             bad_drift = code_mower_migration.render_setup_drift_report(repo_path=bad_utf8_repo)
             self.assertEqual(bad_drift["profile"], "recommended")
 
-    def test_reusable_gate_workflow_schema_actionlint_and_runtime_behaviors(self) -> None:
-        text = REUSABLE_WORKFLOW_PATH.read_text(encoding="utf-8")
-        self.assertNotIn("github.workflow_sha", text)
-        parsed = yaml.safe_load(text)
-        wf_call = (parsed.get("on") or parsed.get(True))["workflow_call"]
-        self.assertTrue(wf_call["inputs"]["runtime_ref"]["required"])
-        self.assertEqual(wf_call["inputs"]["head_sha"]["type"], "string")
-        self.assertEqual(wf_call["inputs"]["lane_profile"]["default"], "recommended")
-        self.assertEqual(wf_call["inputs"]["use_github_app_token"]["type"], "boolean")
-        self.assertEqual(wf_call["inputs"]["enable_auto_merge"]["type"], "boolean")
-        self.assertTrue(wf_call["inputs"]["enable_auto_merge"]["default"])
-        for key in ("claude_audit_bot_authors", "codex_audit_bot_authors", "audit_bot_authors_json"):
-            self.assertEqual(wf_call["inputs"][key]["type"], "string")
-        for sec in ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "CODE_MOWER_GATE_AUTOMERGE_TOKEN", "DISPATCH_TOKEN"):
-            self.assertIn(sec, wf_call["secrets"])
-        # Concurrency separates synchronize events from labeled/unlabeled events on the same PR head
-        conc_group = parsed["jobs"]["gate"]["concurrency"]["group"]
-        self.assertIn("github.event.action == 'synchronize'", conc_group)
-        self.assertIn("sync-{0}-{1}", conc_group)
-        # Runtime Python & package dependencies are explicitly provisioned before evaluation
-        gate_steps = parsed["jobs"]["gate"]["steps"]
-        self.assertTrue(any(str(s.get("uses") or "").startswith("actions/setup-python@") for s in gate_steps))
-        self.assertTrue(any("pip install" in str(s.get("run") or "") and "runtime" in str(s.get("run") or "") for s in gate_steps))
-        self.assertEqual(gate_steps[-1]["env"]["CODE_MOWER_GATE_ENABLE_AUTO_MERGE"], "${{ inputs.enable_auto_merge && 'true' || 'false' }}")
-        # Optional GitHub App token step checks secrets non-fatally and falls back to github.token
-        app_check = next(s for s in gate_steps if s.get("id") == "app-token-check")
-        app_mint = next(s for s in gate_steps if s.get("id") == "app-token")
-        self.assertEqual(app_check["if"], "inputs.use_github_app_token")
-        self.assertEqual(app_mint["if"], "steps.app-token-check.outputs.enabled == 'true'")
-        self.assertTrue(app_mint.get("continue-on-error"))
-        self.assertEqual(gate_steps[-1]["env"]["GH_TOKEN"], "${{ steps.app-token.outputs.token || github.token }}")
-        with tempfile.TemporaryDirectory() as app_tmp:
-            out_file = Path(app_tmp) / "github_output.txt"
-            for has_id, has_key, expect_enabled in (("true", "true", "true"), ("false", "false", "false"), ("true", "false", "false")):
-                out_file.write_text("", encoding="utf-8")
-                chk = subprocess.run(
-                    ["bash", "-c", app_check["run"]],
-                    env={**os.environ, "HAS_APP_ID": has_id, "HAS_APP_PRIVATE_KEY": has_key, "GITHUB_OUTPUT": str(out_file)},
-                    capture_output=True, text=True, check=False,
-                )
-                self.assertEqual(chk.returncode, 0, msg=(has_id, has_key))
-                self.assertEqual(out_file.read_text(encoding="utf-8").strip(), f"enabled={expect_enabled}")
-
-        validate_step = parsed["jobs"]["gate"]["steps"][0]["run"]
-        for ref, expect_rc in (("v1.8.0", 0), (VALID_SHA, 0), ("main", 1), ("v1.8.0\nevil", 1)):
-            proc = subprocess.run(["bash", "-c", validate_step], env={**os.environ, "RUNTIME_REF": ref}, capture_output=True, text=True, check=False)
-            self.assertEqual(proc.returncode, expect_rc, msg=ref)
-        gate_run = parsed["jobs"]["gate"]["steps"][-1]["run"]
-        py_src = gate_run.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        compile(py_src, str(REUSABLE_WORKFLOW_PATH), "exec")
-
+    def test_thin_gate_caller_migration_and_actionlint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
-            bin_dir, posted, merges = td / "bin", td / "posted.json", td / "merges.json"
-            comment_post, merge_count = td / "comment_post.json", td / "merge_count.txt"
-            bin_dir.mkdir()
-            sha, prev_sha = VALID_SHA, "a" * 40
-            gh_bin = bin_dir / "gh"
-            gh_bin.write_text(
-                f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\nargs = sys.argv[1:]\n"
-                f"if args[:2] == ['pr', 'merge']:\n"
-                f"  cnt_p = Path({str(merge_count)!r})\n"
-                f"  n = (int(cnt_p.read_text()) if cnt_p.exists() else 0) + 1; cnt_p.write_text(str(n))\n"
-                f"  Path({str(merges)!r}).write_text(json.dumps(args))\n"
-                f"  fail_mode = os.environ.get('MOCK_MERGE_FAIL_ONCE', '')\n"
-                f"  if fail_mode == 'transient' and n == 1: print('Pull request is unstable', file=sys.stderr); sys.exit(1)\n"
-                f"  if fail_mode == 'permanent': print('branch protection refused', file=sys.stderr); sys.exit(1)\n"
-                f"  sys.exit(0)\n"
-                f"if '-X' in args and 'POST' in args:\n"
-                f"  ep_post = next((a for a in args if a.startswith('repos/')), '')\n"
-                f"  if '/comments' in ep_post: Path({str(comment_post)!r}).write_text(sys.stdin.read()); sys.exit(0)\n"
-                f"  Path({str(posted)!r}).write_text(json.dumps(args)); sys.exit(0)\n"
-                f"if args[:2] == ['api', 'graphql']:\n"
-                f"  gql = os.environ.get('MOCK_GQL_OVERRIDE', '')\n"
-                f"  if gql == 'owner': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'PullRequestCommit','commit':{{'oid':{sha!r}}}}},{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:02:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}}]}}}}}}}}}})); sys.exit(0)\n"
-                f"  if gql == 'stale_commit': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:02:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}},{{'__typename':'PullRequestCommit','commit':{{'oid':{sha!r}}}}}]}}}}}}}}}})); sys.exit(0)\n"
-                f"  if gql == 'stale_restored': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:01:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}},{{'__typename':'HeadRefRestoredEvent','createdAt':'2026-01-01T00:02:00Z'}}]}}}}}}}}}})); sys.exit(0)\n"
-                f"  if gql == 'no_head': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'HeadRefRestoredEvent','createdAt':'2026-01-01T00:01:00Z'}},{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:02:00Z','actor':{{'__typename':'User','login':'owner'}},'label':{{'name':'gate:override'}}}}]}}}}}}}}}})); sys.exit(0)\n"
-                f"  if gql == 'no_head_rando': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'LabeledEvent','createdAt':'2026-01-01T00:02:00Z','actor':{{'__typename':'User','login':'rando'}},'label':{{'name':'gate:override'}}}}]}}}}}}}}}})); sys.exit(0)\n"
-                f"  if gql == 'head_no_ov': print(json.dumps({{'data':{{'repository':{{'pullRequest':{{'timelineItems':{{'pageInfo':{{'hasPreviousPage':False,'startCursor':''}},'nodes':[{{'__typename':'PullRequestCommit','commit':{{'oid':{sha!r}}}}}]}}}}}}}}}})); sys.exit(0)\n"
-                f"  if gql == 'errors': print(json.dumps({{'errors':[{{'message':'boom'}}]}})); sys.exit(0)\n"
-                f"  sys.exit(1)\n"
-                f"ep = next((a for a in args if a.startswith('repos/')), '')\n"
-                f"lbls = [n for n in os.environ.get('MOCK_LABELS', 'claude-audit-done').split(',') if n]\n"
-                f"if '/compare/' in ep: print(os.environ.get('MOCK_HISTORY_REWRITE', 'ahead'))\n"
-                f"elif ep.endswith('/pulls/42'): print(json.dumps({{'number':42,'state':'open','commits':1,'auto_merge':{{'merge_method':'squash'}} if os.environ.get('MOCK_AUTOMERGE') == '1' else None,'base':{{'repo':{{'full_name':'owner/repo'}}}},'head':{{'sha':{sha!r},'ref':'feat/x','repo':{{'full_name':'owner/repo'}}}},'user':{{'login':'dev'}},'labels':[{{'name':n}} for n in lbls]}}))\n"
-                f"elif ep.endswith('/pulls') and 'head=owner:feat/x' in args: print(json.dumps([{{'number':42}}]))\n"
-                f"elif '/labels' in ep: print(json.dumps([[{{'name':n}} for n in lbls]]))\n"
-                f"elif '/timeline' in ep:\n"
-                f"  if os.environ.get('MOCK_TIMELINE_FAIL') == '1': sys.exit(1)\n"
-                f"  if os.environ.get('MOCK_TIMELINE_FAIL') == 'malformed': print('{{not-json'); sys.exit(0)\n"
-                f"  mode = os.environ.get('MOCK_OVERRIDE', '')\n"
-                f"  if os.environ.get('MOCK_HISTORY_REWRITE'): print(json.dumps([[{{'event':'head_ref_force_pushed','commit_id':{sha!r},'created_at':'2026-01-01T00:02:00Z'}}]]))\n"
-                f"  elif mode == 'owner': print(json.dumps([[{{'event':'committed','sha':{sha!r},'created_at':'2026-01-01T00:00:00Z'}},{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'owner'}},'label':{{'name':'gate:override'}}}}]]))\n"
-                f"  elif mode == 'stale': print(json.dumps([[{{'event':'labeled','created_at':'2026-01-01T00:00:00Z','actor':{{'login':'owner'}},'label':{{'name':'gate:override'}}}},{{'event':'committed','sha':{sha!r},'created_at':'2026-01-01T00:01:00Z'}}]]))\n"
-                f"  elif mode == 'nonowner': print(json.dumps([[{{'event':'labeled','created_at':'2026-01-01T00:01:00Z','actor':{{'login':'rando'}},'label':{{'name':'gate:override'}}}}]]))\n"
-                f"  elif mode == 'commit_no_ts': print(json.dumps([[{{'event':'committed','sha':{sha!r},'committer':{{'date':'2026-01-01T00:00:00Z'}}}}]]))\n"
-                f"  else: print('[]')\n"
-                f"elif '/comments' in ep:\n"
-                f"  if os.environ.get('MOCK_COMMENTS_FAIL') == '1': sys.exit(1)\n"
-                f"  cs = [{{'id':101,'created_at':'2026-01-01T00:00:00Z','user':{{'login':'custom-claude-bot'}},'body':'Head SHA: `{sha}`\\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->'}}]\n"
-                f"  if os.environ.get('MOCK_HISTORY_REWRITE'): cs.insert(0, {{'id':100,'created_at':'2026-01-01T00:00:00Z','user':{{'login':'custom-claude-bot'}},'body':'Head SHA: `{prev_sha}`\\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->'}})\n"
-                f"  if os.environ.get('MOCK_SAAS_COMMENT') == '1': cs.append({{'id':102,'created_at':'2026-01-01T00:00:01Z','user':{{'login':'greptile-audit-bot[bot]'}},'body':'Head SHA: `{sha}`\\n<!-- GREPTILE_AUDIT_STATE: greptile-audit-done -->'}})\n"
-                f"  print(json.dumps(cs))\n"
-                f"elif '/commits?' in ep: print(json.dumps([{{'sha':{sha!r},'commit':{{'message':'feat: x' if os.environ.get('MOCK_NO_TRAILER') == '1' else 'feat: x\\n\\nCODE_MOWER_BUILDER:codex'}}}}]))\n"
-                f"elif '/actions/runs?' in ep:\n"
-                f"  if os.environ.get('MOCK_RUNS_FAIL') == '1': sys.exit(1)\n"
-                f"  if 'status=in_progress' in ep and os.environ.get('MOCK_INFLIGHT') == '1': print(json.dumps({{'total_count':1,'workflow_runs':[{{'id':77,'status':'in_progress','path':'.github/workflows/local-cli-audit.yml','head_sha':{sha!r},'created_at':'2026-01-01T00:05:00Z','pull_requests':[{{'number':42,'head':{{'sha':{sha!r}}}}}]}}]}}))\n"
-                f"  else: print(json.dumps({{'total_count':0,'workflow_runs':[]}}))\n"
-                f"elif '/actions/runs/77/jobs' in ep: print(json.dumps({{'jobs':[{{'name':'Claude audit','status':'in_progress','created_at':'2026-01-01T00:05:00Z'}}]}}))\n"
-                f"else: print('[]')\n",
-                encoding="utf-8",
-            )
-            gh_bin.chmod(0o755)
-            base_env = {
-                **os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "PYTHONPATH": str(ROOT / "src"),
-                "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "99", "GH_TOKEN": "tok",
-                "INPUT_PR_NUMBER": "42", "INPUT_HEAD_SHA": sha, "INPUT_LANE_PROFILE": "recommended", "INPUT_POLICY_PROFILE": "team",
-                "INPUT_CLAUDE_AUDIT_BOT_AUTHORS": "custom-claude-bot", "CALLER_CONFIG_PATH": str(ROOT / "code-mower.yml"),
-            }
-            # 1) Custom bot author + auto-merge label queues head-pinned merge
-            ok = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "claude-audit-done,code-mower:auto-merge"}, text=True, capture_output=True, check=False)
-            self.assertEqual(ok.returncode, 0, ok.stderr)
-            self.assertIn("state=success", posted.read_text(encoding="utf-8"))
-            self.assertIn("--match-head-commit", merges.read_text(encoding="utf-8"))
-            # 2) Queued auto-merge without label revokes auto-merge
-            merges.unlink()
-            rev = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_AUTOMERGE": "1"}, text=True, capture_output=True, check=False)
-            self.assertEqual(rev.returncode, 0, rev.stderr)
-            self.assertIn("--disable-auto", merges.read_text(encoding="utf-8"))
-            # 3) Branch-based workflow_run fallback resolves PR #42 when pr_number is empty
-            br_env = {**base_env, "INPUT_PR_NUMBER": "", "INPUT_HEAD_SHA": "", "WORKFLOW_RUN_HEAD_SHA": "b" * 40, "WORKFLOW_RUN_HEAD_BRANCH": "feat/x", "WORKFLOW_RUN_HEAD_REPOSITORY": "owner/repo"}
-            br = subprocess.run([sys.executable, "-c", py_src], env=br_env, text=True, capture_output=True, check=False)
-            self.assertEqual(br.returncode, 0, br.stderr)
-            self.assertIn("state=success", posted.read_text(encoding="utf-8"))
-            # 4) Stale dispatched head_sha fails closed on expected SHA
-            stale_sha = "f" * 40
-            sh = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "INPUT_HEAD_SHA": stale_sha}, text=True, capture_output=True, check=False)
-            self.assertEqual(sh.returncode, 0, sh.stderr)
-            self.assertIn(f"statuses/{stale_sha}", posted.read_text(encoding="utf-8"))
-            self.assertIn("state=failure", posted.read_text(encoding="utf-8"))
-            # 5) Owner-authorized revision-bound gate:override (owner passes; stale & non-owner fail closed)
-            for mode, expect in (("owner", "state=success"), ("stale", "state=failure"), ("nonowner", "state=failure")):
-                ov = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "gate:override", "MOCK_OVERRIDE": mode}, text=True, capture_output=True, check=False)
-                self.assertEqual(ov.returncode, 0, ov.stderr)
-                self.assertIn(expect, posted.read_text(encoding="utf-8"), msg=mode)
-            # 5b) GraphQL timelineItems preferred over truncated REST timeline (and GraphQL errors fall back to REST)
-            for gql_mode, rest_mode, expect in (("owner", "", "state=success"), ("stale_commit", "owner", "state=failure"), ("stale_restored", "owner", "state=failure"), ("head_no_ov", "owner", "state=failure"), ("no_head", "owner", "state=success"), ("no_head", "commit_no_ts", "state=failure"), ("no_head_rando", "owner", "state=failure"), ("no_head", "", "state=failure"), ("errors", "owner", "state=success")):
-                ov = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "gate:override", "MOCK_GQL_OVERRIDE": gql_mode, "MOCK_OVERRIDE": rest_mode}, text=True, capture_output=True, check=False)
-                self.assertEqual(ov.returncode, 0, ov.stderr)
-                self.assertIn(expect, posted.read_text(encoding="utf-8"), msg=f"{gql_mode}/{rest_mode}")
-            # 5b) _owner_surface_config parity: gate_override_label: null / auto_merge_label: "" restore defaults; gate_override_label: "" disables override
-            base_cfg_txt = (ROOT / "code-mower.yml").read_text(encoding="utf-8")
-            null_cfg = td / "null-cfg.yml"
-            null_cfg.write_text(base_cfg_txt.replace('gate_override_label: "gate:override"', 'gate_override_label: null\n  auto_merge_label: ""', 1), encoding="utf-8")
-            merges.unlink(missing_ok=True)
-            ov_null = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "CALLER_CONFIG_PATH": str(null_cfg), "MOCK_LABELS": "gate:override,code-mower:auto-merge", "MOCK_OVERRIDE": "owner"}, text=True, capture_output=True, check=False)
-            self.assertEqual(ov_null.returncode, 0, ov_null.stderr)
-            self.assertIn("state=success", posted.read_text(encoding="utf-8"))
-            self.assertIn("--match-head-commit", merges.read_text(encoding="utf-8"))
-            empty_cfg = td / "empty-cfg.yml"
-            empty_cfg.write_text(base_cfg_txt.replace('gate_override_label: "gate:override"', 'gate_override_label: ""', 1), encoding="utf-8")
-            ov_disabled = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "CALLER_CONFIG_PATH": str(empty_cfg), "MOCK_LABELS": "gate:override", "MOCK_OVERRIDE": "owner"}, text=True, capture_output=True, check=False)
-            self.assertEqual(ov_disabled.returncode, 0, ov_disabled.stderr)
-            self.assertIn("state=pending", posted.read_text(encoding="utf-8"))
-            # 6) In-flight replacement audit run keeps gate pending; unknown lane_profile fails closed
-            inflight = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_INFLIGHT": "1"}, text=True, capture_output=True, check=False)
-            self.assertEqual(inflight.returncode, 0, inflight.stderr)
-            self.assertIn("state=pending", posted.read_text(encoding="utf-8"))
-            self.assertIn("audit in flight: Claude", inflight.stdout)
-            bad_prof = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "INPUT_LANE_PROFILE": "nonexistent"}, text=True, capture_output=True, check=False)
-            self.assertEqual(bad_prof.returncode, 0, bad_prof.stderr)
-            self.assertIn("state=failure", posted.read_text(encoding="utf-8"))
-            # 7) Bounded auto-merge retry: transient failure retries & succeeds; permanent refusal stops after 1 attempt
-            merge_count.unlink(missing_ok=True)
-            tr = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "claude-audit-done,code-mower:auto-merge", "MOCK_MERGE_FAIL_ONCE": "transient", "CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY": "0"}, text=True, capture_output=True, check=False)
-            self.assertEqual(tr.returncode, 0, tr.stderr)
-            self.assertEqual(merge_count.read_text(encoding="utf-8"), "2")
-            self.assertIn("merge request accepted", tr.stdout)
-            merge_count.unlink(missing_ok=True)
-            perm = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_LABELS": "claude-audit-done,code-mower:auto-merge", "MOCK_MERGE_FAIL_ONCE": "permanent", "CODE_MOWER_GATE_AUTOMERGE_RETRY_DELAY": "0"}, text=True, capture_output=True, check=False)
-            self.assertEqual(perm.returncode, 0, perm.stderr)
-            self.assertEqual(merge_count.read_text(encoding="utf-8"), "1")
-            self.assertIn("auto-merge was refused", perm.stdout)
-            # 8) History-rewrite notice posted only when previously audited head diverged (not when ahead)
-            comment_post.unlink(missing_ok=True)
-            hw_ahead = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_HISTORY_REWRITE": "ahead"}, text=True, capture_output=True, check=False)
-            self.assertEqual(hw_ahead.returncode, 0, hw_ahead.stderr)
-            self.assertFalse(comment_post.exists())
-            hw_div = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_HISTORY_REWRITE": "diverged"}, text=True, capture_output=True, check=False)
-            self.assertEqual(hw_div.returncode, 0, hw_div.stderr)
-            self.assertIn(f"CODE_MOWER_HISTORY_REWRITE_WARNING previous={prev_sha} current={sha}", comment_post.read_text(encoding="utf-8"))
-            # 9) saas_event merge-authority lane preserves _gate_lane_entry default bot authors & parity with standalone gate
-            saas_cfg_txt = STARTER_CONFIG.read_text(encoding="utf-8").replace(
-                "  greptile:\n    type: audit\n    driver: saas_event\n    provider: greptile\n    adapter: greptile\n    informational: true\n",
-                "  greptile:\n    type: audit\n    driver: saas_event\n    provider: greptile\n    adapter: greptile\n    merge_authority: true\n    informational: false\n",
-                1,
-            )
-            saas_cfg_path = td / "saas-merge-cfg.yml"
-            saas_cfg_path.write_text(saas_cfg_txt, encoding="utf-8")
-            saas_run = subprocess.run(
-                [sys.executable, "-c", py_src],
-                env={
-                    **base_env,
-                    "CALLER_CONFIG_PATH": str(saas_cfg_path),
-                    "INPUT_LANE_PROFILE": "deep_review",
-                    "MOCK_LABELS": "claude-audit-done,greptile-audit-done",
-                    "MOCK_SAAS_COMMENT": "1",
-                },
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(saas_run.returncode, 0, saas_run.stderr)
-            self.assertIn("state=success", posted.read_text(encoding="utf-8"), saas_run.stdout)
-            # 9) Builder identity projection parity: audit-lane builder labels match _author_exclusion_payload
-            proj_cfg_path = td / "proj-cfg.yml"
-            proj_cfg_path.write_text(base_cfg_txt.replace("    builder:codex: codex\n", "", 1), encoding="utf-8")
-            proj_run = subprocess.run(
-                [sys.executable, "-c", py_src],
-                env={**base_env, "CALLER_CONFIG_PATH": str(proj_cfg_path), "MOCK_NO_TRAILER": "1", "MOCK_LABELS": "builder:codex,claude-audit-done"},
-                text=True, capture_output=True, check=False,
-            )
-            self.assertEqual(proj_run.returncode, 0, proj_run.stderr)
-            self.assertIn("state=success", posted.read_text(encoding="utf-8"))
-            # 10) Active audit-run check failure fails closed to pending instead of letting prior verdict pass
-            runs_fail = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_RUNS_FAIL": "1"}, text=True, capture_output=True, check=False)
-            self.assertEqual(runs_fail.returncode, 0, runs_fail.stderr)
-            self.assertIn("state=pending", posted.read_text(encoding="utf-8"))
-            self.assertIn("unable to verify in-flight audit runs", runs_fail.stdout)
-            # 11) Evaluation failure still revokes unauthorized queued auto-merge before publishing failure
-            merges.unlink(missing_ok=True)
-            eval_fail = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "MOCK_COMMENTS_FAIL": "1", "MOCK_AUTOMERGE": "1"}, text=True, capture_output=True, check=False)
-            self.assertEqual(eval_fail.returncode, 0, eval_fail.stderr)
-            self.assertIn("state=failure", posted.read_text(encoding="utf-8"))
-            self.assertIn("--disable-auto", merges.read_text(encoding="utf-8"))
-            # 11b) Timeline API failure or malformed JSON fails closed (publishes failure, revokes auto-merge, exits non-zero)
-            for tl_mode in ("1", "malformed"):
-                merges.unlink(missing_ok=True)
-                posted.unlink(missing_ok=True)
-                tl_fail = subprocess.run(
-                    [sys.executable, "-c", py_src],
-                    env={**base_env, "MOCK_TIMELINE_FAIL": tl_mode, "MOCK_AUTOMERGE": "1"},
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                )
-                self.assertEqual(tl_fail.returncode, 1, msg=tl_mode)
-                self.assertIn("state=failure", posted.read_text(encoding="utf-8"), msg=tl_mode)
-                self.assertIn("--disable-auto", merges.read_text(encoding="utf-8"), msg=tl_mode)
-            # 12) enable_auto_merge=false publishes gate status without invoking gh pr merge (--auto or --disable-auto)
-            merges.unlink(missing_ok=True)
-            no_am = subprocess.run([sys.executable, "-c", py_src], env={**base_env, "CODE_MOWER_GATE_ENABLE_AUTO_MERGE": "false", "MOCK_LABELS": "claude-audit-done,code-mower:auto-merge", "MOCK_AUTOMERGE": "1"}, text=True, capture_output=True, check=False)
-            self.assertEqual(no_am.returncode, 0, no_am.stderr)
-            self.assertIn("state=success", posted.read_text(encoding="utf-8"))
-            self.assertFalse(merges.exists())
-            # 13) Migrating standalone or thin gate with auto-merge disabled preserves enable_auto_merge: false
+            # Migrating standalone or thin gate with auto-merge disabled preserves enable_auto_merge: false
             cfg_obj = load_config(STARTER_CONFIG)
+            std_gate_entry = next(
+                e
+                for e in code_mower_init.render_init_plan(cfg_obj, profile_id="recommended", package_mode=True, repo_root=None).data["generated_files"]
+                if e["path"] == ".github/workflows/code-mower-gate.yml"
+            )
+            rendered_std_gate = code_mower_init._render_workflow_template(
+                GATE_TEMPLATE.read_text(encoding="utf-8"), std_gate_entry
+            )
             std_gate_run = next(
                 s["run"]
-                for s in yaml.safe_load((ROOT / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))["jobs"]["gate"]["steps"]
+                for s in yaml.safe_load(rendered_std_gate)["jobs"]["gate"]["steps"]
                 if s.get("name") == "Publish Code Mower gate status"
             )
             std_gate_run_json = json.dumps(std_gate_run)
@@ -1159,7 +916,7 @@ class AgentRulesTests(unittest.TestCase):
             # Existing thin caller referencing an unavailable lane_profile fails closed in init and setup-drift unless --profile is explicit
             retired_dir = td / "retired-profile-thin"
             (retired_dir / ".github/workflows").mkdir(parents=True)
-            (retired_dir / "code-mower.yml").write_text((ROOT / "code-mower.yml").read_text(encoding="utf-8"), encoding="utf-8")
+            (retired_dir / "code-mower.yml").write_text(STARTER_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
             (retired_dir / ".github/workflows/code-mower-gate.yml").write_text(
                 agent_rules.render_thin_gate_caller_workflow(reusable_ref="v1.8.0", lane_profile="custom_retired"),
                 encoding="utf-8",
@@ -1400,7 +1157,7 @@ class AgentRulesTests(unittest.TestCase):
                 c11.write_text(wf_run_bump_gate["rendered_text"], encoding="utf-8")
                 c12 = td / "caller-nested-authors.yml"
                 c12.write_text(nested_lane_bump_gate["rendered_text"], encoding="utf-8")
-                res = subprocess.run([actionlint_bin, str(REUSABLE_WORKFLOW_PATH), str(c1), str(c2), str(c3), str(c4), str(c5), str(c6), str(c7), str(c8), str(c9), str(c10), str(c11), str(c12)], text=True, capture_output=True, check=False)
+                res = subprocess.run([actionlint_bin, str(c1), str(c2), str(c3), str(c4), str(c5), str(c6), str(c7), str(c8), str(c9), str(c10), str(c11), str(c12)], text=True, capture_output=True, check=False)
                 self.assertEqual(res.returncode, 0, msg=f"{res.stdout}\n{res.stderr}")
 
 
