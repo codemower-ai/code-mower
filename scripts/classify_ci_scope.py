@@ -14,6 +14,7 @@ from typing import NamedTuple
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _RELEASE_TAG_RE = re.compile(r"^v[0-9]", re.IGNORECASE)
+_RELEASE_MOD_ITEM_RE = re.compile(r"^\s+-\s+([^\s#]+)\s*(?:#.*)?$")
 _ROOT_EXACT_DOCS = frozenset({"LICENSE", "NOTICE"})
 _REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 _DYNAMIC_IMPORT_NAMES = frozenset({"import_module", "__import__", "spec_from_file_location"})
@@ -51,16 +52,12 @@ def _bool_str(value: bool) -> str:
 
 
 def _is_safe_repo_path(path: str) -> bool:
-    return bool(path) and path == path.strip() and "\\" not in path and not any(
-        ord(c) < 32 or ord(c) == 127 for c in path
-    ) and not any(p in {"", ".", ".."} for p in path.split("/"))
+    return bool(path) and path == path.strip() and "\\" not in path and not any(ord(c) < 32 or ord(c) == 127 for c in path) and not any(p in {"", ".", ".."} for p in path.split("/"))
 
 
 def is_docs_only_path(path: str) -> bool:
-    if not _is_safe_repo_path(path):
-        return False
     parts = path.split("/")
-    if any(p.startswith(".") for p in parts):
+    if not _is_safe_repo_path(path) or any(p.startswith(".") for p in parts):
         return False
     if len(parts) == 1:
         return path in _ROOT_EXACT_DOCS or (path.endswith(".md") and len(path) > 3)
@@ -78,6 +75,30 @@ def _path_to_module(path: Path, base: Path) -> str:
 
 def _is_visible_rel(path: Path, base: Path) -> bool:
     return not any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(base).parts)
+
+
+def _collect_unshadowed_str_consts(tree: ast.Module) -> dict[str, str]:
+    top_consts, blocked, top_assigns = {}, set(), set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            name = stmt.targets[0].id
+            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str) and name not in top_consts and name not in blocked:
+                top_consts[name] = stmt.value.value
+                top_assigns.add(id(stmt.targets[0]))
+            else:
+                blocked.add(name)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and id(node) not in top_assigns:
+            blocked.add(node.id)
+        elif isinstance(node, ast.arg):
+            blocked.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            blocked.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            blocked.update((a.asname or a.name.split(".", 1)[0]) for a in node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            blocked.add(node.name)
+    return {k: v for k, v in top_consts.items() if k not in blocked}
 
 
 def _resolve_dynamic_arg(expr: ast.expr | None, consts: dict[str, str]) -> tuple[str | None, str | None]:
@@ -105,12 +126,8 @@ def _parse_module_imports(
     path: Path, mod: str, pkg: str, dynamic_dispatch: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]
 ) -> tuple[set[str], set[str], bool]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    consts = {
-        n.targets[0].id: n.value.value
-        for n in tree.body
-        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
-        and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)
-    }
+    consts = _collect_unshadowed_str_consts(tree)
+    dyn_aliases: dict[str, str] = {n: n for n in _DYNAMIC_IMPORT_NAMES}
     imports, prefixes, opaque = set(), set(), False
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -118,19 +135,23 @@ def _parse_module_imports(
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
             if node.level > 0:
-                pkg_parts = pkg.split(".") if pkg else []
-                keep = len(pkg_parts) - node.level + 1
-                if keep < 0:
+                if (keep := len(pkg_parts := (pkg.split(".") if pkg else [])) - node.level + 1) < 0:
                     raise ValueError(f"invalid relative import in {path}")
                 base = ".".join([*pkg_parts[:keep], *(base.split(".") if base else [])])
             if base:
                 imports.add(base)
                 imports.update(f"{base}.{a.name}" for a in node.names if a.name != "*")
-        elif isinstance(node, ast.Call):
+            if node.level == 0 and node.module in {"importlib", "importlib.util", "builtins"}:
+                dyn_aliases.update({a.asname or a.name: a.name for a in node.names if a.name in _DYNAMIC_IMPORT_NAMES})
+        elif isinstance(node, ast.Assign):
+            rhs = node.value
+            if (canon := dyn_aliases.get(rhs.id if isinstance(rhs, ast.Name) else (rhs.attr if isinstance(rhs, ast.Attribute) else ""))):
+                dyn_aliases.update({tgt.id: canon for tgt in node.targets if isinstance(tgt, ast.Name)})
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
             fn = node.func
-            name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-            if name in _DYNAMIC_IMPORT_NAMES:
-                exact, pfx = (None, None) if name == "spec_from_file_location" else _resolve_dynamic_arg(node.args[0] if node.args else None, consts)
+            if (canon := dyn_aliases.get(fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else ""), "")) in _DYNAMIC_IMPORT_NAMES:
+                exact, pfx = (None, None) if canon == "spec_from_file_location" else _resolve_dynamic_arg(node.args[0] if node.args else None, consts)
                 if exact:
                     imports.add(exact)
                 elif pfx:
@@ -153,19 +174,37 @@ def _resolve_imports(raw_imports: set[str], raw_prefixes: set[str], known_mods: 
     return resolved
 
 
+def _load_release_required_paths(repo_root: Path) -> frozenset[str] | None:
+    rel_yml = repo_root / "release.yml"
+    if not rel_yml.is_file():
+        return frozenset()
+    try:
+        lines = rel_yml.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    in_section, required = False, set()
+    for line in lines:
+        if not (stripped := line.strip()) or stripped.startswith("#"):
+            continue
+        if not in_section:
+            in_section = line == "required_modules:"
+            continue
+        if not line[0].isspace():
+            break
+        if not (match := _RELEASE_MOD_ITEM_RE.match(line)) or not _is_safe_repo_path(item := match.group(1)):
+            return None
+        required.add(f"src/code_mower/{item}")
+    return frozenset(required) if required else None
+
+
 def _build_dynamic_dispatch(src_root: Path) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]] | None:
     dispatch = dict(_STATIC_DYNAMIC_DISPATCH)
-    plugins_py = src_root / "code_mower" / "integration_plugins.py"
-    if plugins_py.is_file():
+    if (plugins_py := src_root / "code_mower" / "integration_plugins.py").is_file():
         try:
             tree = ast.parse(plugins_py.read_text(encoding="utf-8"), filename=str(plugins_py))
         except (OSError, UnicodeDecodeError, SyntaxError):
             return None
-        targets = tuple(sorted({
-            n.value for n in ast.walk(tree)
-            if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith("code_mower.")
-        }))
-        dispatch["code_mower.integration_plugins"] = (targets, ())
+        dispatch["code_mower.integration_plugins"] = (tuple(sorted({n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith("code_mower.")})), ())
     return dispatch
 
 
@@ -192,18 +231,14 @@ def _classify_code_scope(paths: list[str], repo_root: Path | None) -> tuple[bool
         else:
             only_scoped_py, has_non_py_code = False, True
 
-    mod_files: dict[str, Path] = {
-        _path_to_module(p, src_root): p for p in (src_root / "code_mower").rglob("*.py") if _is_visible_rel(p, src_root)
-    }
+    mod_files = {_path_to_module(p, src_root): p for p in (src_root / "code_mower").rglob("*.py") if _is_visible_rel(p, src_root)}
     for p in tests_dir.rglob("*.py"):
         if _is_visible_rel(p, tests_dir) and (mod := _path_to_module(p, tests_dir)):
             mod_files.setdefault(mod, p)
-    if scripts_dir.is_dir():
-        for p in scripts_dir.glob("*.py"):
-            mod_files[f"scripts.{p.stem}"] = p
-            mod_files.setdefault(p.stem, p)
-    known_mods = set(mod_files) | changed_mods
-    cache: dict[str, tuple[set[str], bool] | None] = {}
+    for p in (scripts_dir.glob("*.py") if scripts_dir.is_dir() else ()):
+        mod_files[f"scripts.{p.stem}"] = p
+        mod_files.setdefault(p.stem, p)
+    known_mods, cache = set(mod_files) | changed_mods, {}
 
     def load_deps(mod: str, py_file: Path) -> tuple[set[str], bool] | None:
         key = str(py_file)
@@ -218,30 +253,23 @@ def _classify_code_scope(paths: list[str], repo_root: Path | None) -> tuple[bool
         return cache[key]
 
     def seeds_affected(seed_files: list[Path]) -> bool:
-        if any(sf.relative_to(repo_root).as_posix() in changed_paths for sf in seed_files):
-            return True
-        existing = [p for p in seed_files if p.is_file()]
-        if not existing:
+        if any(sf.relative_to(repo_root).as_posix() in changed_paths for sf in seed_files) or not (existing := [p for p in seed_files if p.is_file()]):
             return True
         visited, stack = set(), []
         for sf in existing:
-            mod = _path_to_module(sf, src_root) if sf.is_relative_to(src_root) else (
-                _path_to_module(sf, tests_dir) if sf.is_relative_to(tests_dir) else f"scripts.{sf.stem}"
-            )
+            mod = _path_to_module(sf, src_root) if sf.is_relative_to(src_root) else (_path_to_module(sf, tests_dir) if sf.is_relative_to(tests_dir) else f"scripts.{sf.stem}")
             if mod in changed_mods or (loaded := load_deps(mod, sf)) is None or loaded[1]:
                 return True
             stack.extend(loaded[0])
         while stack:
-            cur = stack.pop()
-            if cur in changed_mods:
+            if (cur := stack.pop()) in changed_mods:
                 return True
-            if cur in visited:
-                continue
-            visited.add(cur)
-            if (target := mod_files.get(cur)) is not None:
-                if (loaded := load_deps(cur, target)) is None or loaded[1]:
-                    return True
-                stack.extend(loaded[0] - visited)
+            if cur not in visited:
+                visited.add(cur)
+                if (target := mod_files.get(cur)) is not None:
+                    if (loaded := load_deps(cur, target)) is None or loaded[1]:
+                        return True
+                    stack.extend(loaded[0] - visited)
         return False
 
     board_seeds = [
@@ -254,9 +282,10 @@ def _classify_code_scope(paths: list[str], repo_root: Path | None) -> tuple[bool
         scripts_dir / "smoke_easy_mode.py", scripts_dir / "release_candidate.py", scripts_dir / "render_release.py",
         src_root / "code_mower" / "__init__.py", src_root / "code_mower" / "cli.py", src_root / "code_mower" / "versioning.py",
     ]
+    release_required = _load_release_required_paths(repo_root)
     run_board = has_non_py_code or seeds_affected(board_seeds)
     run_graph = has_non_py_code or seeds_affected([tests_dir / "test_context_graph_lifecycle.py"])
-    run_rehearsal = has_non_py_code or seeds_affected(rehearsal_seeds)
+    run_rehearsal = has_non_py_code or release_required is None or bool(changed_paths & release_required) or seeds_affected(rehearsal_seeds)
     excluded = tuple(
         prefix for prefix in ALLOWED_EXCLUDE_TEST_PREFIXES
         if only_scoped_py and not any(stem.startswith(prefix) for stem in changed_test_stems)
@@ -271,12 +300,10 @@ def classify_raw_diff_scope(raw: bytes, repo_root: Path | None = None) -> CIScop
     tokens = raw[:-1].split(b"\x00")
     if len(tokens) % 2 != 0:
         return _full_run_scope("odd raw diff token count")
-    paths: list[str] = []
-    all_docs_only = True
+    paths, all_docs_only = [], True
     for idx in range(0, len(tokens), 2):
         try:
-            fields = tokens[idx].decode("utf-8").split(" ")
-            path = tokens[idx + 1].decode("utf-8")
+            fields, path = tokens[idx].decode("utf-8").split(" "), tokens[idx + 1].decode("utf-8")
         except UnicodeDecodeError:
             return _full_run_scope("non-utf8 diff entry")
         if len(fields) != 5 or not fields[0].startswith(":"):
@@ -357,8 +384,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     all_lines = format_github_outputs(scope)
     print(f"ci scope: {' '.join(all_lines)} ({scope.reason})", file=sys.stderr)
-    for line in (all_lines if args.all_outputs else all_lines[:1]):
-        print(line)
+    print("\n".join(all_lines if args.all_outputs else all_lines[:1]))
     return 0
 
 

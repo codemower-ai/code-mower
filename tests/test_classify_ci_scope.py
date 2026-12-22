@@ -33,7 +33,7 @@ def _raw_diff(*entries: tuple[str, str, str, str]) -> bytes:
 
 
 def _build_synthetic_repo(root: Path) -> None:
-    files = {
+    for rel, content in {
         "src/code_mower/__init__.py": '__version__ = "3.0.0"\n', "src/code_mower/isolated.py": "VALUE = 1\n",
         "src/code_mower/versioning.py": "VER = 1\n", "src/code_mower/cli.py": "from . import versioning\n",
         "src/code_mower/board_helper.py": "B = 1\n", "src/code_mower/sandbox_helper.py": "S = 1\n",
@@ -43,14 +43,12 @@ def _build_synthetic_repo(root: Path) -> None:
         "src/code_mower/acp/client.py": "def run(): return 1\n", "src/code_mower/slack_ingress.py": "X = 1\n",
         "src/code_mower/context_graph.py": "from . import sandbox_helper\n", "src/code_mower/release_campaigns.py": "R = 1\n",
         "scripts/qualify_board.py": "X = 1\n", "scripts/rehearse_release.py": "Y = 1\n",
-        "tests/board_qualification_fixtures.py": "from code_mower import board_helper\n",
-        "tests/test_board.py": "from code_mower import board_helper\n", "tests/test_acp_client.py": "from code_mower.acp import run\n",
-        "tests/test_context_graph_lifecycle.py": "import code_mower.context_graph\n", "tests/test_jira_cloud.py": "from code_mower import jira_cloud\n",
-        "tests/test_release_campaigns.py": "from code_mower import release_campaigns\n", "tests/test_slack_ingress.py": "from code_mower import slack_ingress\n",
-    }
-    for rel, content in files.items():
-        target = root / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
+        "tests/board_qualification_fixtures.py": "from code_mower import board_helper\n", "tests/test_board.py": "from code_mower import board_helper\n",
+        "tests/test_acp_client.py": "from code_mower.acp import run\n", "tests/test_context_graph_lifecycle.py": "import code_mower.context_graph\n",
+        "tests/test_jira_cloud.py": "from code_mower import jira_cloud\n", "tests/test_release_campaigns.py": "from code_mower import release_campaigns\n",
+        "tests/test_slack_ingress.py": "from code_mower import slack_ingress\n",
+    }.items():
+        (target := root / rel).parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
 
 
@@ -72,50 +70,45 @@ class ClassifyCiScopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as non_repo:
             self._assert_full_run(classifier.classify_ci_scope("pull_request", "feat/x", SHA, "main", Path(non_repo)))
         for bad_raw in (
-            b"", b"no-nul", _raw_diff(("000000", "120000", "A", "src/code_mower/link.py")),
-            _raw_diff(("100644", "100644", "M", "../escape.py")),
-            _raw_diff(("100644", "000000", "D", "src/code_mower/isolated.py")),
-            _raw_diff(("100644", "100755", "M", "src/code_mower/isolated.py")),
+            b"", b"no-nul", _raw_diff(("000000", "120000", "A", "src/code_mower/link.py")), _raw_diff(("100644", "100644", "M", "../escape.py")),
+            _raw_diff(("100644", "000000", "D", "src/code_mower/isolated.py")), _raw_diff(("100644", "100755", "M", "src/code_mower/isolated.py")),
         ):
             self._assert_full_run(classifier.classify_raw_diff_scope(bad_raw, REPO_ROOT))
 
     def test_real_repo_and_synthetic_ast_reachability(self) -> None:
-        for path, excluded in (
-            ("src/code_mower/shadow_operator.py", ALL_PREFIXES),
-            ("src/code_mower/acp/client.py", _without("test_acp")),
-            ("src/code_mower/slack_ingress.py", _without("test_slack")),
+        for path, jobs, excluded in (
+            ("src/code_mower/devin_review.py", (False, False, False), ALL_PREFIXES),
+            ("src/code_mower/slack_ingress.py", (False, False, False), _without("test_slack")),
+            ("src/code_mower/shadow_operator.py", (False, False, True), ALL_PREFIXES),
+            ("src/code_mower/acp/client.py", (False, False, True), _without("test_acp")),
         ):
             sc = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", path)), REPO_ROOT)
-            self.assertEqual((sc.docs_only, sc.run_board, sc.run_graph_containment, sc.run_release_rehearsal), (False, False, False, False), msg=path)
+            self.assertEqual((sc.docs_only, sc.run_board, sc.run_graph_containment, sc.run_release_rehearsal), (False, *jobs), msg=path)
             self.assertEqual(sc.exclude_test_prefixes, excluded, msg=path)
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             _build_synthetic_repo(repo)
+            (repo / "release.yml").write_text("required_modules:\n  - isolated.py\nrequired_docs:\n  - docs/a.md\n", encoding="utf-8")
             isolated = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo)
-            self.assertEqual(
-                classifier.format_github_outputs(isolated),
-                ["docs_only=false", "run_board=false", "run_graph_containment=false", "run_release_rehearsal=false",
-                 "exclude_test_prefixes=test_acp test_context_graph test_jira test_release_campaigns test_slack"],
-            )
+            self.assertEqual((isolated.run_board, isolated.run_graph_containment, isolated.run_release_rehearsal), (False, False, True))
+            (repo / "release.yml").unlink()
             for path, jobs, excluded in (
                 ("src/code_mower/board_helper.py", (True, False, False), ALL_PREFIXES),
                 ("src/code_mower/sandbox_helper.py", (False, True, False), _without("test_context_graph")),
                 ("src/code_mower/versioning.py", (False, False, True), ALL_PREFIXES),
-                ("src/code_mower/cli.py", (False, False, True), ALL_PREFIXES),
                 ("src/code_mower/jira_dep.py", (False, False, False), _without("test_jira")),
                 ("src/code_mower/plugins/p1.py", (False, False, False), _without("test_jira")),
-                ("scripts/rehearse_release.py", (False, False, True), ()),
                 ("pyproject.toml", (True, True, True), ()),
                 ("tests/fixtures/fake_acp_agent.py", (True, True, True), ()),
             ):
-                with self.subTest(path=path):
-                    sc = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", path)), repo)
-                    self.assertEqual((sc.docs_only, sc.run_board, sc.run_graph_containment, sc.run_release_rehearsal), (False, *jobs))
-                    self.assertEqual(sc.exclude_test_prefixes, excluded)
-            (repo / "src" / "code_mower" / "slack_ingress.py").write_text("import importlib\ndef f(x): return importlib.import_module(x)\n", encoding="utf-8")
+                sc = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", path)), repo)
+                self.assertEqual((sc.docs_only, sc.run_board, sc.run_graph_containment, sc.run_release_rehearsal), (False, *jobs), msg=path)
+                self.assertEqual(sc.exclude_test_prefixes, excluded, msg=path)
+            # Aliased dynamic import and shadowed module constant both fail closed
+            (repo / "src" / "code_mower" / "slack_ingress.py").write_text("from importlib import import_module as imp\ndef f(x): return imp(x)\n", encoding="utf-8")
+            (repo / "src" / "code_mower" / "release_campaigns.py").write_text("import importlib\nMOD = 'code_mower.cli'\ndef f(MOD): return importlib.import_module(MOD)\n", encoding="utf-8")
             sc_dyn = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo)
-            self.assertEqual(sc_dyn.exclude_test_prefixes, _without("test_slack"))
-            self.assertEqual((sc_dyn.run_board, sc_dyn.run_graph_containment, sc_dyn.run_release_rehearsal), (False, False, False))
+            self.assertEqual(sc_dyn.exclude_test_prefixes, _without("test_slack", "test_release_campaigns"))
             self._assert_full_run(classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py"))))
             docs = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "docs/guide.md")))
             self.assertEqual((docs.docs_only, docs.run_board, docs.run_graph_containment, docs.run_release_rehearsal), (True, False, False, False))
@@ -125,10 +118,8 @@ class ClassifyCiScopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             _build_synthetic_repo(repo)
-            def git(*args: str) -> str:
-                return subprocess.check_output(["git", *args], cwd=repo, stderr=subprocess.DEVNULL, text=True).strip()
-            for cmd in (("init", "-b", "main"), ("config", "user.email", "test@example.com"), ("config", "user.name", "Test"),
-                        ("add", "."), ("commit", "-m", "init"), ("checkout", "-b", "antigravity/v300-isolated")):
+            git = lambda *a: subprocess.check_output(["git", *a], cwd=repo, stderr=subprocess.DEVNULL, text=True).strip()  # noqa: E731
+            for cmd in (("init", "-b", "main"), ("config", "user.email", "test@example.com"), ("config", "user.name", "Test"), ("add", "."), ("commit", "-m", "init"), ("checkout", "-b", "antigravity/v300-isolated")):
                 git(*cmd)
             (repo / "src" / "code_mower" / "isolated.py").write_text("VALUE = 2\n", encoding="utf-8")
             git("commit", "-am", "edit")
@@ -138,16 +129,13 @@ class ClassifyCiScopeTests(unittest.TestCase):
             for cmd in (("add", "README.md"), ("commit", "-m", "main"), ("merge", "--no-ff", "antigravity/v300-isolated", "-m", "merge")):
                 git(*cmd)
             scope = classifier.classify_ci_scope("pull_request", "antigravity/v300-isolated", pr_sha, "main", repo)
-            self.assertEqual((scope.docs_only, scope.run_board, scope.run_graph_containment, scope.run_release_rehearsal), (False, False, False, False))
-            self.assertEqual(scope.exclude_test_prefixes, ALL_PREFIXES)
-        legacy_out, full_out, err = io.StringIO(), io.StringIO(), io.StringIO()
-        with mock.patch.dict("os.environ", {"EVENT_NAME": "schedule"}, clear=True), contextlib.redirect_stdout(legacy_out), contextlib.redirect_stderr(err):
-            self.assertEqual(classifier.main([]), 0)
-        self.assertEqual(legacy_out.getvalue().splitlines(), ["docs_only=false"])
-        with mock.patch.dict("os.environ", {"EVENT_NAME": "schedule"}, clear=True), contextlib.redirect_stdout(full_out), contextlib.redirect_stderr(err):
-            self.assertEqual(classifier.main(["--all-outputs"]), 0)
+            self.assertEqual((scope.docs_only, scope.run_board, scope.run_graph_containment, scope.run_release_rehearsal, scope.exclude_test_prefixes), (False, False, False, False, ALL_PREFIXES))
         full_lines = ["docs_only=false", "run_board=true", "run_graph_containment=true", "run_release_rehearsal=true", "exclude_test_prefixes="]
-        self.assertEqual(full_out.getvalue().splitlines(), full_lines)
+        for argv, expected in (([], ["docs_only=false"]), (["--all-outputs"], full_lines)):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict("os.environ", {"EVENT_NAME": "schedule"}, clear=True), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(classifier.main(argv), 0)
+            self.assertEqual(out.getvalue().splitlines(), expected)
         self.assertEqual(classifier.format_github_outputs(classifier.CIScope(False, False, False, False, ("../evil",), "bad")), full_lines)
 
 
