@@ -264,14 +264,6 @@ def assert_no_removed_repo_policy_env(env: Mapping[str, str] | None = None) -> N
         )
 
 
-def _parse_repo_policy_entry(value: Any) -> RepoPolicy:
-    if isinstance(value, str):
-        return parse_repo_policy_text(value)
-    if isinstance(value, Mapping):
-        return parse_repo_policy_projection(value)
-    return RepoPolicy(policy_error="repo_policy_invalid")
-
-
 def load_p2_diff_provider_from_env(env: Mapping[str, str] | None = None) -> Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None:
     raw, fp = str((src := os.environ if env is None else env).get("CODE_MOWER_GITHUB_APP_P2_DIFFS_JSON") or "").strip(), str(src.get("CODE_MOWER_GITHUB_APP_P2_DIFFS_FILE") or "").strip()
     return None if (not raw and not fp) else (lambda cached: lambda repo, base_sha, head_sha: _norm_diff_pair((rec.get("changed"), rec.get("renamed", ()))) if (isinstance(data := cached if raw else _safe_api(_read_strict_json_map, "", fp), Mapping) and isinstance(ent := data.get(repo.strip().lower()), Mapping) and isinstance(rec := ent.get(f"{base_sha.lower()}...{head_sha.lower()}"), Mapping) and str(rec.get("status") or "") in {"ahead", "identical"} and rec.get("truncated") is False) else None)(_read_strict_json_map(raw, fp))

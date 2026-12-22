@@ -1219,7 +1219,6 @@ class ReleaseContractTests(unittest.TestCase):
                 "companion.py",
                 "policy_profiles.py",
                 "policy_spec.py",
-                "policy_sync.py",
                 "audit_retry.py",
                 "antigravity_cli_audit_pr.py",
                 "role_eligibility.py",
