@@ -21,6 +21,8 @@ START = "<!-- code-mower:release-facts:start -->"
 END = "<!-- code-mower:release-facts:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z|^docs/(?:.+/)?[^/]+-v[0-9])")
 _HISTORICAL_H2_RE = re.compile(r"(?i)^##\s+.*(?:\b(?:history|historical|changelog|prior|previous|archived|legacy|migration\s+from|upgrading\s+from)\b|\bv[0-9]+\.[0-9]+\.[0-9]+\s+post-merge\s+release\s+runbook\b)")
+_HIST_HEADING_SKIP_RE = re.compile(r"(?i)\b(?:history|historical|changelog|prior|previous|archived|legacy|migration\s+from|upgrading\s+from|post-merge\s+release\s+runbook|onward|compatibility|shipped\s+in|foundation\s+in|complete\s+for|phase\s+[0-9])\b")
+_HEADING_VER_RE = re.compile(r"^#{1,6}\s+[^\n]*?`?v([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)[-_.]?[0-9]*)?)`?(?![0-9A-Za-z_-]|\.[0-9A-Za-z])")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:;|(?<!\be\.g)(?<!\bi\.e)\.(?=\s|$)|\band\b|\bbut\b)", re.IGNORECASE)
 _HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:(?:\bsince|\bdeprecated\s+in|\bintroduced\s+in|\bsuperseded|\bupgraded?\s+from)\s+[`'\"]?\s*\Z|\bfor\s+example\b|\be\.g\.|\bmcp\s+sdk\b)")
 _EXAMPLE_PREFIX_RE = re.compile(r"(?i)(?:\bfor\s+example\b|\be\.g\.)")
@@ -31,6 +33,8 @@ _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
     ("package-spec", False, re.compile(rf"code-mower(?:\[[A-Za-z0-9._,-]+\])?==({_PEP440_VER}){_VER_END}")),
     ("cli-version", False, re.compile(rf"`code-mower\s+({_PEP440_VER})`")),
     ("reusable-ref", False, re.compile(rf"--reusable-ref\s+v({_PEP440_VER}){_VER_END}")),
+    ("release-var", False, re.compile(rf"RELEASE_VERSION:?-({_PEP440_VER}){_VER_END}")),
+    ("git-pin", False, re.compile(rf"codemower-ai/code-mower\.git@v({_PEP440_VER}){_VER_END}")),
     ("current-version", True, re.compile(rf"(?i)\bcurrent\s+v({_PEP440_VER}){_VER_END}")),
     ("runtime-image", False, re.compile(rf"code-mower-runtime:v({_PEP440_VER}){_VER_END}")),
     ("start-here", True, re.compile(rf"(?i)\bStart\s+here\s*\(v({_PEP440_VER})\)")),
@@ -151,6 +155,10 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
                 if sec_lines <= 5 and ("placeholder" in stripped.lower() or "placeholder" in prev_line.lower()):
                     placeholders.update(t for t in _PLACEHOLDER_TAG_RE.findall(f"{prev_line} {stripped}") if t.startswith(f"{current_version}-"))
             if not in_hist_sec:
+                if not in_fence and stripped.startswith("#") and not _HIST_HEADING_SKIP_RE.search(stripped):
+                    for m in _HEADING_VER_RE.finditer(stripped):
+                        if (found := m.group(1)) != current_version:
+                            findings.append(f"{rel}:{lineno}: stale heading-version {found!r} (expected {current_version!r})")
                 for kind, strict_current, rx in _CURRENT_SURFACE_PATTERNS:
                     for m in rx.finditer(line):
                         if (found := m.group(1)) == current_version or (kind == "runtime-image" and found in placeholders) or (in_hist_para and kind in {"release-link", "release-label"}):

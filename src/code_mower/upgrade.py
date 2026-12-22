@@ -7903,7 +7903,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(report, indent=2, sort_keys=True) if args.json else cm_fleet_upgrade.render_fleet_upgrade_text(report), end="\n" if args.json else "")
         return EXIT_OK if report["ok"] else EXIT_DRIFT
     if fleet_flags_used:
-        msg = "fleet upgrade options (--version, --local-cli/--no-local-cli, --railway-service, --railway-env, --control-plane-url, --worker-host, --skip-doctor, --timeout) require --fleet"
+        msg = "fleet upgrade options (--version, --local-cli/--no-local-cli, --railway-service, --railway-env, --control-plane-url, --worker-host, --skip-doctor, --skip-version-check, --timeout) require --fleet"
         print(json.dumps({"schema": UPGRADE_REPORT_SCHEMA, "mode": "error", "status": "error", "error": msg}, indent=2, sort_keys=True) if args.json else f"error: {msg}", file=sys.stdout if args.json else sys.stderr)
         return EXIT_ERROR
     mode = "check" if args.check else ("apply" if args.apply else ("dry-run" if (args.dry_run or args.to_thin_reusable or args.to_zero_workflow) else "apply"))

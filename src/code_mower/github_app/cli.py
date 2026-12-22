@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TextIO
 
-from .. import pr_budget
+from .. import __version__, pr_budget
 from . import audit_dispatch, policy_parity, worker_api
 from .audit_dispatch import AuditVerdictPayload, IdempotentAuditDispatchLedger
 from .auth import (
@@ -1501,6 +1501,7 @@ def create_webhook_http_server(
                     http_status = 200
                 body: dict[str, Any] = {
                     "schema": "code_mower.githubAppHealth.v1",
+                    "version": __version__,
                     "status": health_status,
                     "profile": reconciler.client.profile.name,
                     "allowlist_count": len(reconciler.client.allowlist.repositories),
