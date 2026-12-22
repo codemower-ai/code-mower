@@ -69,13 +69,14 @@ def _validate_app_slug(raw: Any) -> str:
     _req(bool(github_app_auth._APP_SLUG_RE.fullmatch(lowered)) and not lowered.endswith("[bot]"), "GitHub App slug does not match Cloud Gate format (1..39 chars [a-z0-9-])")
     return lowered
 def _format_perms(perms: Mapping[str, str]) -> str: return ",".join(f"{k}:{v}" for k, v in sorted(perms.items()))  # noqa: E704
+def _validate_perms_map(raw: Any, *, label: str = "GitHub App permissions") -> dict[str, str]:
+    _req(isinstance(raw, Mapping) and bool(raw) and all(isinstance(k, str) and isinstance(v, str) and k in _ALLOWED_PERM_KEYS and v in _ALLOWED_PERM_LEVELS for k, v in raw.items()), f"invalid {label}")
+    return {str(k): str(v) for k, v in raw.items()}
 def _parse_perms(raw: Any) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for item in (_req(isinstance(raw, str) and bool(raw), "invalid saved GitHub App permissions", raw)).split(","):
-        k, v = _req(":" in item, "invalid saved GitHub App permissions", item).split(":", 1)
-        _req(k in _ALLOWED_PERM_KEYS and v in _ALLOWED_PERM_LEVELS and k not in out, "invalid saved GitHub App permissions")
-        out[k] = v
-    return out
+    items = _req(isinstance(raw, str) and bool(raw), "invalid saved GitHub App permissions", raw).split(",")
+    parts = [it.split(":", 1) for it in items if ":" in it]
+    _req(len(parts) == len(items) and len({k for k, _ in parts}) == len(parts), "invalid saved GitHub App permissions")
+    return _validate_perms_map(dict(parts), label="saved GitHub App permissions")
 def build_manifest(*, name: str, webhook_url: str, redirect_url: str, profile: str = DEFAULT_PROFILE, allow_checks_write: bool = False, allow_actions_read: bool = False, allow_contents_read: bool = False, allow_auto_merge: bool = False) -> dict[str, Any]:
     try: prof = github_app_profiles.get_profile(profile)  # noqa: E701
     except github_app_profiles.PermissionProfileError as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
@@ -84,7 +85,7 @@ def build_manifest(*, name: str, webhook_url: str, redirect_url: str, profile: s
     try: perms = prof.token_request_permissions(allow_checks_write=allow_checks_write, allow_actions_read=allow_actions_read, allow_contents_read=allow_contents_read)  # noqa: E701
     except github_app_profiles.PermissionProfileError as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
     if allow_auto_merge: perms["contents"] = "write"  # noqa: E701
-    events = [*MANIFEST_BASE_EVENTS, *(["push"] if (allow_contents_read or allow_auto_merge) else [])]
+    events = [*MANIFEST_BASE_EVENTS, *(["push"] if (allow_contents_read or allow_auto_merge) else []), *(["workflow_run"] if allow_actions_read else [])]
     return {"name": validate_app_name(name), "url": DEFAULT_HOMEPAGE_URL, "hook_attributes": {"url": webhook_url, "active": True}, "redirect_url": redirect_url, "public": False, "default_permissions": perms, "default_events": events}
 def build_manifest_action_url(*, org: str | None = None, state: str | None = None) -> str:
     valid_org = validate_org(org)
@@ -144,12 +145,12 @@ def exchange_manifest_code(code: str, *, http_post: HttpPostFn | None = None, ti
     if not isinstance(payload, dict): raise AppCreateError("GitHub App manifest conversion returned non-object JSON")  # noqa: E701
     raw_id = payload.get("id")
     _req(type(raw_id) is int and raw_id > 0, "GitHub App manifest conversion response missing positive integer id")
-    app_slug = _validate_app_slug(payload.get("slug"))
+    app_slug, granted_perms = _validate_app_slug(payload.get("slug")), _validate_perms_map(payload.get("permissions"), label="GitHub App conversion response permissions")
     pem, raw_secret = _normalize_pem(payload.get("pem")), payload.get("webhook_secret")
     _req(isinstance(raw_secret, str) and len(raw_secret.encode("utf-8")) <= _MAX_SECRET_BYTES, "GitHub App manifest conversion response missing valid webhook_secret")
     try: webhook_secret = worker._validate_secret_token(raw_secret, ENV_WEBHOOK_SECRET)  # noqa: E701
     except worker.WorkerError as exc: raise AppCreateError(str(exc)) from None  # noqa: E701
-    return {ENV_APP_ID: str(raw_id), ENV_APP_SLUG: app_slug, ENV_PRIVATE_KEY: pem, ENV_WEBHOOK_SECRET: webhook_secret}, {"app_id": raw_id, "slug": app_slug, **{k: (payload.get(k) if isinstance(payload.get(k), str) else None) for k in ("name", "html_url")}}
+    return {ENV_APP_ID: str(raw_id), ENV_APP_SLUG: app_slug, ENV_PRIVATE_KEY: pem, ENV_WEBHOOK_SECRET: webhook_secret}, {"app_id": raw_id, "slug": app_slug, "permissions": granted_perms, **{k: (payload.get(k) if isinstance(payload.get(k), str) else None) for k in ("name", "html_url")}}
 def format_cloud_gate_env(creds: Mapping[str, str], *, allow_insecure_localhost: bool = True) -> bytes:
     app_id, app_slug, perms_str = _validate_app_id(creds.get(ENV_APP_ID)), _validate_app_slug(creds.get(ENV_APP_SLUG)), _format_perms(_parse_perms(creds.get(ENV_MANIFEST_PERMISSIONS)))
     webhook_url, pem_escaped = validate_webhook_url(creds.get(ENV_WEBHOOK_URL, ""), allow_insecure_localhost=allow_insecure_localhost), _normalize_pem(creds[ENV_PRIVATE_KEY]).rstrip("\n").replace("\n", "\\n")
@@ -372,7 +373,7 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
             apps_url = f"{GITHUB_WEB_BASE}/organizations/{valid_org}/settings/apps" if valid_org else f"{GITHUB_WEB_BASE}/settings/apps"
             report.update({"manifest": live_manifest, "callback_port": bound_port, "ok": False, "env_written": False, "error": str(exc), "remediation": f"Inspect {apps_url} in case the GitHub App was created before conversion failed, remove any partial App, and re-run."})
             return report
-        manifest_perms = live_manifest["default_permissions"]
+        manifest_perms = meta["permissions"]
         report.update({"manifest": live_manifest, "callback_port": bound_port, "app_created": True, "app": meta})
         try: write_cloud_gate_env_atomic(target_output, {**creds, ENV_WEBHOOK_URL: valid_webhook, ENV_MANIFEST_PERMISSIONS: _format_perms(manifest_perms)}, home=base_home, expected_sig=runners._env_stat_sig(initial_st))  # noqa: E701
         except (OSError, AppCreateError) as exc:

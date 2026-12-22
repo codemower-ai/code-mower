@@ -22,8 +22,9 @@ def _test_rsa_pem() -> str:
         raise unittest.SkipTest("neither cryptography nor openssl is available for RS256 test key generation") from None
 _FAKE_SECRET, _FAKE_CLIENT_SECRET = "whsec-unit-test-" + "a1b2c3d4", "ghcs-unit-test-" + "z9y8x7w6"
 _RW_DOMAINS = json.dumps({"serviceDomains": [{"domain": "gate.example.com"}], "customDomains": []})
-def _conversion_payload(app_id: int = 987654) -> bytes:
-    return json.dumps({"id": app_id, "slug": "code-mower-cloud-gate", "name": "Code Mower Cloud Gate", "html_url": "https://github.com/apps/code-mower-cloud-gate", "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET, "client_secret": _FAKE_CLIENT_SECRET}).encode("utf-8")
+_SHADOW_PERMS = {"checks": "read", "issues": "read", "metadata": "read", "pull_requests": "read", "statuses": "read"}
+def _conversion_payload(app_id: int = 987654, permissions: dict[str, str] | None = None) -> bytes:
+    return json.dumps({"id": app_id, "slug": "code-mower-cloud-gate", "name": "Code Mower Cloud Gate", "html_url": "https://github.com/apps/code-mower-cloud-gate", "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET, "client_secret": _FAKE_CLIENT_SECRET, "permissions": _SHADOW_PERMS if permissions is None else permissions}).encode("utf-8")
 class AppCreateTests(unittest.TestCase):
     def test_dry_run_manifest_schema_least_privilege_and_cloud_gate_env_parity(self) -> None:
         self.assertEqual(app_create.CREDENTIAL_ENV_KEYS, (github_app_cli.ENV_APP_ID, github_app_cli.ENV_APP_SLUG, github_app_cli.ENV_PRIVATE_KEY, github_app_cli.ENV_WEBHOOK_SIGNING_KEY))
@@ -37,7 +38,7 @@ class AppCreateTests(unittest.TestCase):
             self.assertTrue(act["manifest"]["name"].startswith("code-mower-gate-") and act["manifest"]["name"] != act2["manifest"]["name"] and len(act["manifest"]["name"]) <= 34)
             self.assertEqual((act["github_action_url"], act["manifest"]["default_permissions"]), ("https://github.com/settings/apps/new", {"checks": "write", "issues": "read", "metadata": "read", "pull_requests": "read", "statuses": "write"}))
             opt = app_create.run_app_create(profile="active_pr_ops", allow_checks_write=True, allow_actions_read=True, allow_contents_read=True, apply=False, env={}, home=home)
-            self.assertEqual((opt["manifest"]["default_permissions"], "push" in opt["manifest"]["default_events"]), ({"actions": "read", "checks": "write", "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "write", "statuses": "write"}, True))
+            self.assertEqual((opt["manifest"]["default_permissions"], "push" in opt["manifest"]["default_events"], "workflow_run" in opt["manifest"]["default_events"]), ({"actions": "read", "checks": "write", "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "write", "statuses": "write"}, True, True))
             am = app_create.run_app_create(profile="active_pr_ops", allow_auto_merge=True, apply=False, env={}, home=home)
             self.assertEqual((am["manifest"]["default_permissions"]["contents"], "push" in am["manifest"]["default_events"]), ("write", True))
             for pat, kw in (("allow-checks-write", {"profile": "shadow", "allow_checks_write": True}), ("active_pr_ops", {"profile": "active", "allow_contents_read": True}), ("active_pr_ops", {"profile": "active", "allow_auto_merge": True})): self.assertRaisesRegex(app_create.AppCreateError, pat, app_create.run_app_create, env={}, home=home, **kw)  # noqa: E701
@@ -72,17 +73,13 @@ class AppCreateTests(unittest.TestCase):
 
     def test_csrf_validation_non_ascii_and_conversion_errors(self) -> None:
         self.assertEqual(app_create.validate_callback_query("code=abc_123&state=tok99", expected_state="tok99"), "abc_123")
-        for bad_q in ("code=abc&state=wrong", "code=abc", "code=abc&state=t%C3%B6k", "code=../bad&state=tok99"):
-            self.assertRaises(app_create.AppCreateError, app_create.validate_callback_query, bad_q, expected_state="tok99")
+        for bad_q in ("code=abc&state=wrong", "code=abc", "code=abc&state=t%C3%B6k", "code=../bad&state=tok99"): self.assertRaises(app_create.AppCreateError, app_create.validate_callback_query, bad_q, expected_state="tok99")  # noqa: E701
         self.assertRaisesRegex(app_create.AppCreateError, "HTTP 404", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (404, b'{"message":"nope"}', None))
-        bad_pem = "\n".join(["-----" + "BEGIN RSA PRIVATE KEY-----", "not-real-rsa-key-data", "-----" + "END RSA PRIVATE KEY-----"]) + "\n"
-        ec_pem = "\n".join(["-----" + "BEGIN PRIVATE KEY-----", "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAA", "-----" + "END PRIVATE KEY-----"]) + "\n"
-        for bad_p in ("bad", bad_pem, ec_pem):
-            self.assertRaisesRegex(app_create.AppCreateError, "PEM", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t, _p=bad_p: (201, json.dumps({"id": 7, "slug": "s", "pem": _p, "webhook_secret": _FAKE_SECRET}).encode(), None))
-        for bad_slug in (None, "a" * 40, "bad slug", "my-app[bot]"):
-            self.assertRaisesRegex(app_create.AppCreateError, "slug", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t, _s=bad_slug: (201, json.dumps({"id": 7, "slug": _s, "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET}).encode(), None))
-        self.assertRaisesRegex(app_create.AppCreateError, "positive integer id", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": True, "slug": "s", "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET}).encode(), None))
-
+        bad_pem, ec_pem = "\n".join(["-----" + "BEGIN RSA PRIVATE KEY-----", "not-real-rsa-key-data", "-----" + "END RSA PRIVATE KEY-----"]) + "\n", "\n".join(["-----" + "BEGIN PRIVATE KEY-----", "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAA", "-----" + "END PRIVATE KEY-----"]) + "\n"
+        for bad_p in ("bad", bad_pem, ec_pem): self.assertRaisesRegex(app_create.AppCreateError, "PEM", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t, _p=bad_p: (201, json.dumps({"id": 7, "slug": "s", "pem": _p, "webhook_secret": _FAKE_SECRET, "permissions": _SHADOW_PERMS}).encode(), None))  # noqa: E701
+        for bad_slug in (None, "a" * 40, "bad slug", "my-app[bot]"): self.assertRaisesRegex(app_create.AppCreateError, "slug", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t, _s=bad_slug: (201, json.dumps({"id": 7, "slug": _s, "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET, "permissions": _SHADOW_PERMS}).encode(), None))  # noqa: E701
+        for bad_perms in (None, {}, {"administration": "write"}): self.assertRaisesRegex(app_create.AppCreateError, "permissions", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t, _p=bad_perms: (201, json.dumps({"id": 7, "slug": "s", "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET, "permissions": _p}).encode(), None))  # noqa: E701
+        self.assertRaisesRegex(app_create.AppCreateError, "positive integer id", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": True, "slug": "s", "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET, "permissions": _SHADOW_PERMS}).encode(), None))
     def test_apply_loopback_flow_one_time_token_csrf_0600_write_railway_and_redaction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home, out_path, ev, posted, rw_calls, ready_urls = Path(tmp), Path(tmp) / ".config/code-mower/cloud-gate.env", {}, [], [], []
@@ -118,9 +115,7 @@ class AppCreateTests(unittest.TestCase):
             self.assertTrue("CODE_MOWER_GITHUB_APP_ID=123456\n" in env_text and "CODE_MOWER_GITHUB_APP_SLUG=code-mower-cloud-gate\n" in env_text and 'CODE_MOWER_GITHUB_APP_PRIVATE_KEY="' in env_text and f"CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET={_FAKE_SECRET}\n" in env_text and _FAKE_CLIENT_SECRET not in env_text)
             self.assertEqual(([c[3] for c, _ in rw_calls], ["--skip-deploys" in c for c, _ in rw_calls], [inp for _, inp in rw_calls]), (list(app_create.CREDENTIAL_ENV_KEYS), [True, True, True, False], ["123456", "code-mower-cloud-gate", _test_rsa_pem(), _FAKE_SECRET]))
             pem_snippet = _test_rsa_pem().splitlines()[1][:16]
-            for text in (json.dumps(rep), app_create.render_app_create_text(rep), ev["ok_body"], *(" ".join(c) for c, _ in rw_calls)):
-                self.assertTrue(_FAKE_SECRET not in text and pem_snippet not in text and _FAKE_CLIENT_SECRET not in text)
-
+            for text in (json.dumps(rep), app_create.render_app_create_text(rep), ev["ok_body"], *(" ".join(c) for c, _ in rw_calls)): self.assertTrue(_FAKE_SECRET not in text and pem_snippet not in text and _FAKE_CLIENT_SECRET not in text)  # noqa: E701
     def test_railway_sync_failure_retry_from_saved_env_drift_and_cli_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home, out_path, path_env = Path(tmp), Path(tmp) / "cloud-gate.env", {"PATH": os.environ.get("PATH", "")}
@@ -159,10 +154,13 @@ class AppCreateTests(unittest.TestCase):
             with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", manifest, 9999)):
                 drift_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=home / "drift.env", sync_railway=True, confirm_railway_overwrite=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(56), None), run=drift_run, env=path_env, home=home)
             self.assertTrue(not drift_rep["ok"] and drift_rep["env_written"] and not drift_sets and "--force" not in drift_rep["remediation"] and "adding --confirm-railway-overwrite to:" in drift_rep["remediation"] and (home / "drift.env").exists())
+            act_manifest = app_create.build_manifest(name="Test", webhook_url="https://gate.example.com/webhook", redirect_url="http://127.0.0.1:9999/callback", profile="active")
+            with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", act_manifest, 9999)):
+                dg_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", profile="active", output=home / "downgraded.env", sync_railway=True, confirm_railway_overwrite=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(57, permissions=_SHADOW_PERMS), None), run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS if a[:3] == ["railway", "domain", "list"] else json.dumps({"CODE_MOWER_GITHUB_APP_PROFILE": "active"}), ""), env=path_env, home=home)
+            self.assertTrue(not dg_rep["ok"] and dg_rep["env_written"] and "statuses:write" in dg_rep["error"] and "statuses:read" in (home / "downgraded.env").read_text(encoding="utf-8"))
             with mock.patch.dict(os.environ, {"HOME": tmp}):
                 with redirect_stdout(out := io.StringIO()): rc = cli.main(["app", "create", "--webhook-url", "https://gate.example.com/webhook", "--json"])  # noqa: E701
-                parsed = json.loads(out.getvalue())
-                self.assertEqual((rc, parsed["action"], parsed["ok"], parsed["dry_run"]), (0, "app.create", True, True))
+                self.assertEqual((rc, (p := json.loads(out.getvalue()))["action"], p["ok"], p["dry_run"]), (0, "app.create", True, True))
                 with redirect_stderr(err := io.StringIO()): rc_bad = cli.main(["app", "create", "--webhook-url", "https://[::1/bad"])  # noqa: E701
-                self.assertEqual(rc_bad, 1); self.assertIn("malformed", err.getvalue())  # noqa: E702
+                self.assertEqual((rc_bad, "malformed" in err.getvalue()), (1, True))
 if __name__ == "__main__": unittest.main()  # noqa: E701
