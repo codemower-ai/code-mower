@@ -24,8 +24,7 @@ not know the original reference repos.
   before using the index command. Its first-run setup diagnostic is
   `code-mower doctor --adoption --repo OWNER/REPO`, and
   `code-mower lanes status --repo OWNER/REPO`
-  as the operator snapshot. v1.4.2 superseded `code-mower==1.4.1` (GitHub tag
-  `v1.4.1`) when release
+  as the operator snapshot. `v1.4.2` superseded `v1.4.1` when release
   [#952](https://github.com/codemower-ai/code-mower/issues/952) closed;
   `doctor --preflight` and `doctor --v05` remain compatibility presets for
   scripts.

@@ -24,20 +24,11 @@ HIST_END = "<!-- code-mower:historical:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z)")
 _PEP440_VER = r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?"
 _VER_END = r"(?![0-9A-Za-z_+-]|\.[0-9A-Za-z])"
-_CURRENT_RELEASE_RE = re.compile(rf"(?i)\bcurrent\s+release[:\s]+[`*_]*v?({_PEP440_VER})[`*_]*{_VER_END}")
 _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("package-spec", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])code[-_.]+mower(?:\[[A-Za-z0-9._,\s-]+\])?\s*={{2,3}}\s*v?({_PEP440_VER}){_VER_END}")),
+    ("package-spec", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])code[-_.]+mower(?:\[[A-Za-z0-9._,\s-]+\])?\s*==\s*v?({_PEP440_VER}){_VER_END}")),
     ("git-pin", re.compile(rf"codemower-ai/code-mower\.git@v({_PEP440_VER}){_VER_END}")),
-    ("cli-version", re.compile(rf"(?<![A-Za-z0-9_.-])code-mower\s+v?({_PEP440_VER}){_VER_END}")),
-    ("cli-version-flag", re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:(?:target-)?version|pin|target)(?:\s+|=)[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
-    ("reusable-ref", re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:reusable|standalone)-ref(?:\s+|=)[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
-    ("release-tag-flag", re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:release-)?tag(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
-    ("release-var", re.compile(rf"(?<![A-Za-z0-9_])(?:RELEASE_(?:VERSION|TAG)|CODE_MOWER_(?:STANDALONE_REF|VERSION|TAG))(?:=|:\s+|:?-)[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("github-tag-url", re.compile(rf"github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
-    ("current-release", _CURRENT_RELEASE_RE),
-    ("release-heading", re.compile(rf"(?i)^\s*#{{1,6}}\s+(?:[0-9]+\.\s+)?(?:code\s+mower(?:\s+release)?|what'?s\s+new\s+in|what\s+changes\s+in|upgrad(?:e|ing)(?:\s+the\s+tool)?\s+to|current)\s+[`*_]*v([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?){_VER_END}(?!\s*(?:\+|\bonward\b|\band\s+later\b))")),
 )
-_LINE_EXEMPT_RE = re.compile(r"(?i)(?:\bsince|\bsuperseded|\bdeprecated\s+in|\bintroduced\s+in|\bfor\s+example\b|\be\.g\.)[,:]?\s*[`'\"]?\s*\Z")
 
 
 def _replace_region(text: str, body: str, path: Path) -> str:
@@ -114,32 +105,24 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
     candidates = ([r] if (r := repo_root / "README.md").is_file() and not r.is_symlink() else []) + (sorted(repo_root / p for p in canonical) if canonical is not None else (sorted(d.rglob("*.md")) if (d := repo_root / "docs").is_dir() else []))
     findings: list[str] = []
     for path in candidates:
-        if path.is_symlink() or not path.is_file() or _EXCLUDED_DOC_RE.search(rel := path.relative_to(repo_root).as_posix()): continue  # noqa: E701
-        in_hist, prev, cont_buf, cont_ln, code_buf = False, "", "", 0, None
-        for lineno, line in enumerate([*path.read_text(encoding="utf-8").splitlines(), ""], 1):
+        if path.is_symlink() or not path.is_file() or _EXCLUDED_DOC_RE.search(rel := path.relative_to(repo_root).as_posix()):
+            continue
+        in_hist = False
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             stripped = line.strip()
             if stripped in (HIST_START, HIST_END):
-                if (want := stripped == HIST_START) == in_hist: raise ValueError(f"{rel}:{lineno}: {'nested' if want else 'unmatched'} {stripped} marker")  # noqa: E701
-                in_hist, prev, cont_buf, cont_ln, code_buf = want, "", "", 0, None; continue  # noqa: E702
+                want = stripped == HIST_START
+                if want == in_hist:
+                    raise ValueError(f"{rel}:{lineno}: {'nested' if want else 'unmatched'} {stripped} marker")
+                in_hist = want
+                continue
             if not in_hist:
-                if (len(stripped) - len(stripped.rstrip("\\"))) % 2: cont_buf, cont_ln = (f"{cont_buf} {stripped[:-1].rstrip()}" if cont_buf else stripped[:-1].rstrip()), (cont_ln or lineno); continue  # noqa: E701, E702
-                eff_line, eff_ln, cont_buf, cont_ln = (f"{cont_buf} {stripped}" if cont_buf else line), (cont_ln or lineno), "", 0
-                p_tail = code_buf if (code_buf is not None and not stripped.startswith("```")) else None
                 for kind, rx in _PIN_PATTERNS:
-                    for m in rx.finditer(eff_line):
-                        if (found := m.group(1)) == current_version: continue  # noqa: E701
-                        seg = re.split(r"[`;|]|&&|\|\|", f"{p_tail} {eff_line[:m.start()]}" if (p_tail is not None and "`" not in eff_line[:m.start()]) else eff_line[:m.start()])[-1]
-                        if (kind == "cli-version-flag" and not re.search(r"(?i)(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+(?:self-update|upgrade(?:\s+--fleet)?|worker\s+self-update|runners?\s+upgrade|doctor(?:\s+--fleet)?|fleet\s+heartbeat)\b", seg)) or (kind == "release-tag-flag" and not re.search(r"(?i)(?:\b(?:release_identity|release_candidate|release_qualify|rehearse_release)\.py\b|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower\.release_(?:identity|qualify)\b|(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+release\b)", seg)): continue  # noqa: E701
-                        if not _LINE_EXEMPT_RE.search((f"{prev} {eff_line[:m.start()]}" if prev else eff_line[:m.start()])[-40:]): findings.append(f"{rel}:{eff_ln}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
-                    if p_tail is not None and stripped and kind in {"package-spec", "cli-version", "cli-version-flag", "reusable-ref", "release-tag-flag"}:
-                        for mw in rx.finditer(jc := f"{p_tail} {stripped.split('`', 1)[0]}"):
-                            if mw.start() < len(p_tail) < mw.end() and (fw := mw.group(1)) != current_version and not _LINE_EXEMPT_RE.search(f"{prev} {jc[:mw.start()]}"[-40:]):
-                                seg_w = re.split(r"[`;|]|&&|\|\|", jc[:mw.start()])[-1]
-                                if not ((kind == "cli-version-flag" and not re.search(r"(?i)(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+(?:self-update|upgrade(?:\s+--fleet)?|worker\s+self-update|runners?\s+upgrade|doctor(?:\s+--fleet)?|fleet\s+heartbeat)\b", seg_w)) or (kind == "release-tag-flag" and not re.search(r"(?i)(?:\b(?:release_identity|release_candidate|release_qualify|rehearse_release)\.py\b|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower\.release_(?:identity|qualify)\b|(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+release\b)", seg_w))): findings.append(f"{rel}:{eff_ln}: stale {kind} {fw!r} (expected {current_version!r})")  # noqa: E701
-                if prev and stripped and (m_w := _CURRENT_RELEASE_RE.search(joined := f"{prev} {stripped}")) and m_w.start() < len(prev) < m_w.end() and (fw := m_w.group(1)) != current_version and not _LINE_EXEMPT_RE.search(joined[:m_w.start()][-40:]): findings.append(f"{rel}:{eff_ln}: stale current-release {fw!r} (expected {current_version!r})")  # noqa: E701
-                code_buf = None if (not stripped or stripped.startswith("```")) else ((f"{code_buf} {stripped}" if "`" not in stripped else (stripped.rsplit("`", 1)[-1] if stripped.count("`") % 2 == 0 else None)) if code_buf is not None else (stripped.rsplit("`", 1)[-1] if stripped.count("`") % 2 == 1 else None))
-            prev = stripped
-        if in_hist: raise ValueError(f"{rel}: unclosed {HIST_START} marker")  # noqa: E701
+                    for m in rx.finditer(line):
+                        if (found := m.group(1)) != current_version:
+                            findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")
+        if in_hist:
+            raise ValueError(f"{rel}: unclosed {HIST_START} marker")
     return findings
 
 

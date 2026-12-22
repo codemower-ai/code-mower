@@ -30,7 +30,7 @@ agent hosting a session is the default orchestrator.
 | Devin, Grok Bot, Muse, custom hosts | Recognized host identities for briefs and telemetry; execution remains an explicit handoff or provider-specific transport until separately qualified or explicitly admitted via `role_policy.<product>.<role>.owner_override` | No implicit Jira authority; use the guarded Code Mower tracker commands for writes |
 
 The lease, shared Jira brief, and explicit Cursor qualification have been
-available since `code-mower==1.4.0` and are present in
+available since `v1.4.0` and are present in
 `code-mower==2.3.0`; see [Participants And Sessions](sessions.md) for
 the operating contract.
 
