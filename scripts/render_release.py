@@ -24,6 +24,7 @@ HIST_END = "<!-- code-mower:historical:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z)")
 _PEP440_VER = r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?"
 _VER_END = r"(?![0-9A-Za-z_+-]|\.[0-9A-Za-z])"
+_CURRENT_RELEASE_RE = re.compile(rf"(?i)\bcurrent\s+release[:\s]+[`*_]*v?({_PEP440_VER})[`*_]*{_VER_END}")
 _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("package-spec", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])code[-_.]+mower(?:\[[A-Za-z0-9._,\s-]+\])?\s*={{2,3}}\s*v?({_PEP440_VER}){_VER_END}")),
     ("git-pin", re.compile(rf"codemower-ai/code-mower\.git@v({_PEP440_VER}){_VER_END}")),
@@ -33,8 +34,8 @@ _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("release-tag-flag", re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:release-)?tag(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("release-var", re.compile(rf"(?<![A-Za-z0-9_])(?:RELEASE_(?:VERSION|TAG)|CODE_MOWER_(?:STANDALONE_REF|VERSION|TAG))(?:=|:\s+|:?-)[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("github-tag-url", re.compile(rf"github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
-    ("current-release", re.compile(rf"(?i)\bcurrent\s+release[:\s]+[`*_]*v?({_PEP440_VER})[`*_]*{_VER_END}")),
-    ("release-heading", re.compile(rf"(?i)^\s*#{{1,6}}\s+[^\n]*\b(?:code\s+mower|what'?s\s+new|release)\b[^\n]*\bv([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?){_VER_END}(?!\s*(?:\+|\bonward\b|\band\s+later\b))")),
+    ("current-release", _CURRENT_RELEASE_RE),
+    ("release-heading", re.compile(rf"(?i)^\s*#{{1,6}}\s+[^\n]*\b(?:code\s+mower|what'?s\s+new|what\s+changes|release)\b[^\n]*\bv([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?){_VER_END}(?!\s*(?:\+|\bonward\b|\band\s+later\b))")),
 )
 _LINE_EXEMPT_RE = re.compile(r"(?i)(?:\bsince|\bsuperseded|\bdeprecated\s+in|\bintroduced\s+in|\bfor\s+example\b|\be\.g\.)[,:]?\s*[`'\"]?\s*\Z")
 
@@ -129,6 +130,7 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
                         seg = re.split(r"[`;|]|&&|\|\|", eff_line[:m.start()])[-1]
                         if (kind == "cli-version-flag" and not re.search(r"(?i)(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+(?:self-update|upgrade(?:\s+--fleet)?|worker\s+self-update|runners?\s+upgrade|doctor(?:\s+--fleet)?|fleet\s+heartbeat)\b", seg)) or (kind == "release-tag-flag" and not re.search(r"(?i)(?:\b(?:release_identity|release_candidate|release_qualify|rehearse_release)\.py\b|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower\.release_(?:identity|qualify)\b|(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+release\b)", seg)): continue  # noqa: E701
                         if not _LINE_EXEMPT_RE.search((f"{prev} {eff_line[:m.start()]}" if prev else eff_line[:m.start()])[-40:]): findings.append(f"{rel}:{eff_ln}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
+                if prev and stripped and (m_w := _CURRENT_RELEASE_RE.search(joined := f"{prev} {stripped}")) and m_w.start() < len(prev) < m_w.end() and (fw := m_w.group(1)) != current_version and not _LINE_EXEMPT_RE.search(joined[:m_w.start()][-40:]): findings.append(f"{rel}:{eff_ln}: stale current-release {fw!r} (expected {current_version!r})")  # noqa: E701
             prev = stripped
         if in_hist: raise ValueError(f"{rel}: unclosed {HIST_START} marker")  # noqa: E701
     return findings
