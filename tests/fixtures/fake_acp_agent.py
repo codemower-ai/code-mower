@@ -596,7 +596,8 @@ class FakeAcpAgent:
             return
 
         if self.mode == "cancel_ignore_and_trap_sigterm":
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            # SIGTERM is trapped on the main thread in main() because Python's
+            # signal.signal() cannot be registered from a prompt worker thread.
             self.send_update(
                 session_id,
                 {
@@ -740,6 +741,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--update-count", type=int, default=40)
     parser.add_argument("--stderr-bytes", type=int, default=0)
     args = parser.parse_args(argv)
+    if args.mode == "cancel_ignore_and_trap_sigterm" and hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     agent = FakeAcpAgent(
         mode=args.mode,
         protocol_version=args.protocol_version,

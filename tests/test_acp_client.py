@@ -2155,18 +2155,27 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
                     limits=AcpClientLimits(cancel_timeout_s=2.0),
                 )
                 cancel_event = asyncio.Event()
+                seen_updates: list[str] = []
 
-                async def _trigger_cancel(evt: asyncio.Event = cancel_event) -> None:
-                    await asyncio.sleep(0.1)
+                # Trigger cancellation deterministically once the fake agent has
+                # entered session/prompt and emitted its first update, avoiding
+                # startup races under heavy CI worker load.
+                async def _trigger_cancel_on_update(
+                    event: object,
+                    evt: asyncio.Event = cancel_event,
+                    updates: list[str] = seen_updates,
+                ) -> None:
+                    updates.append(str(getattr(event, "kind", "")))
                     evt.set()
 
-                trigger = asyncio.create_task(_trigger_cancel())
-                try:
-                    with self.assertRaises(AcpCancelledError) as ctx:
-                        await client.run_once("work", cancel_event=cancel_event)
-                finally:
-                    await trigger
+                with self.assertRaises(AcpCancelledError) as ctx:
+                    await client.run_once(
+                        "work",
+                        on_update=_trigger_cancel_on_update,
+                        cancel_event=cancel_event,
+                    )
 
+                self.assertTrue(seen_updates)
                 self.assertTrue(ctx.exception.quiesced)
                 self.assertFalse(ctx.exception.forced_kill)
                 self.assertEqual(ctx.exception.uncertain_mutation, expected_uncertain)
@@ -2182,18 +2191,22 @@ class AcpClientContractTests(unittest.IsolatedAsyncioTestCase):
             limits=limits,
         )
         cancel_event = asyncio.Event()
+        seen_updates: list[str] = []
 
-        async def _trigger_cancel() -> None:
-            await asyncio.sleep(0.1)
+        # Wait for the fake agent's first session/update, which is emitted only
+        # after entering session/prompt and installing signal.SIGTERM -> SIG_IGN.
+        async def _trigger_cancel_on_update(event: object) -> None:
+            seen_updates.append(str(getattr(event, "kind", "")))
             cancel_event.set()
 
-        trigger = asyncio.create_task(_trigger_cancel())
-        try:
-            with self.assertRaises(AcpCancelledError) as ctx:
-                await client.run_once("review", cancel_event=cancel_event)
-        finally:
-            await trigger
+        with self.assertRaises(AcpCancelledError) as ctx:
+            await client.run_once(
+                "review",
+                on_update=_trigger_cancel_on_update,
+                cancel_event=cancel_event,
+            )
 
+        self.assertTrue(seen_updates)
         self.assertFalse(ctx.exception.quiesced)
         self.assertTrue(ctx.exception.forced_kill)
         self.assertTrue(ctx.exception.uncertain_mutation)
