@@ -28,9 +28,9 @@ _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("package-spec", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])code[-_]mower(?:\[[A-Za-z0-9._,\s-]+\])?\s*={{2,3}}\s*v?({_PEP440_VER}){_VER_END}")),
     ("git-pin", re.compile(rf"codemower-ai/code-mower\.git@v({_PEP440_VER}){_VER_END}")),
     ("cli-version", re.compile(rf"(?<![A-Za-z0-9_.-])code-mower\s+v?({_PEP440_VER}){_VER_END}")),
-    ("cli-version-flag", re.compile(rf"(?i)\bcode-mower\s+(?:self-update|upgrade(?:\s+--fleet)?|worker\s+self-update)[^\n]*--version(?:\s+|=)[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
+    ("cli-version-flag", re.compile(rf"(?i)(?<![A-Za-z0-9-])--version(?:\s+|=)[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("reusable-ref", re.compile(rf"(?i)(?<![A-Za-z0-9-])--reusable-ref(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
-    ("release-tag-flag", re.compile(rf"(?i)release_identity\.py[^\n]*--tag(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
+    ("release-tag-flag", re.compile(rf"(?i)(?<![A-Za-z0-9-])--tag(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("release-var", re.compile(rf"(?:(?:RELEASE_(?:VERSION|TAG)|CODE_MOWER_(?:STANDALONE_REF|VERSION|TAG))(?:=|:?-))[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("github-tag-url", re.compile(rf"github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
     ("current-release", re.compile(rf"(?i)\bcurrent\s+release[:\s]+[`*_]*v?({_PEP440_VER})[`*_]*{_VER_END}")),
@@ -121,6 +121,8 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
                 for kind, rx in _PIN_PATTERNS:
                     for m in rx.finditer(line):
                         if (found := m.group(1)) == current_version: continue  # noqa: E701
+                        seg = re.split(r"[`;|]|&&|\|\|", line[:m.start()])[-1]
+                        if (kind == "cli-version-flag" and not re.search(r"(?i)\bcode-mower\s+(?:self-update|upgrade(?:\s+--fleet)?|worker\s+self-update)\b", seg)) or (kind == "release-tag-flag" and not re.search(r"(?i)\brelease_identity\.py\b", seg)): continue  # noqa: E701
                         ctx = (f"{prev} {line[:m.start()]}" if prev else line[:m.start()])[-40:]
                         if not _LINE_EXEMPT_RE.search(ctx): findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
             prev = stripped
