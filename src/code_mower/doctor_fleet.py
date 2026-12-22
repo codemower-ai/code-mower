@@ -244,9 +244,11 @@ _LEGACY_WORKFLOW_ENV_KEYS = frozenset({
     "CODE_MOWER_EMBEDDED_GATE",
 })
 _LEGACY_STANDALONE_FILE_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?:code_mower_standalone_pin\.env|code_mower_standalone_shadow\.sh"
+    r"(?<![A-Za-z0-9_.-])(?:tools/code_mower|code_mower_standalone_pin\.env|code_mower_standalone_shadow\.sh"
     r"|run_claude_audit_pr\.sh|run_codex_audit_pr\.sh|run_devin_cli_audit_pr\.sh|run_antigravity_audit_pr\.sh)(?![A-Za-z0-9_.-])"
 )
+_INFO_ECHO_RE = re.compile(r"^(?:echo|printf)[ \t]+", re.IGNORECASE)
+_SHELL_EXEC_META_RE = re.compile(r"[>;|&`]|\$\(")
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
 _POLICY_SCHEMA_ERR_MAP = (("exceeds maximum allowed size", "exceeds maximum allowed size"), ("top-level document must be a mapping", "top-level document must be a mapping"), ("unknown policy spec key", "unknown policy spec key(s)"), ("unknown blocking key", "unknown blocking key(s)"), ("unknown budgets key", "unknown budgets key(s)"), ("unknown auto_approve key", "unknown auto_approve key(s)"), ("version must be", f"version must be {policy_spec.POLICY_SPEC_VERSION}"), ("blocking.severities", "invalid blocking.severities"), ("blocking.p2_round_limit", "invalid blocking.p2_round_limit"), ("blocking must be", "blocking must be a mapping"), ("lanes", "invalid lanes configuration"), ("gate_publisher", "invalid gate_publisher (expected cloud_app or github_actions)"), ("auto_approve", "invalid auto_approve configuration"), ("protected_paths", "invalid protected_paths"), ("budgets.max_diff_bytes", "invalid budgets.max_diff_bytes"), ("budgets.max_pr_lines", "invalid budgets.max_pr_lines"), ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"), ("preset", "invalid preset (expected solo, team, or regulated)"))
 
@@ -260,6 +262,18 @@ def _env_has_legacy_cm_key(env_map: Any) -> bool:
         isinstance(k, str) and ((norm := k.strip().upper()).startswith("CODE_MOWER_STANDALONE_") or norm in _LEGACY_WORKFLOW_ENV_KEYS)
         for k in env_map
     )
+
+
+def _run_has_legacy_standalone_file(run_s: str) -> bool:
+    for raw_line in run_s.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if _INFO_ECHO_RE.match(line) and not _SHELL_EXEC_META_RE.search(line):
+            continue
+        if _LEGACY_STANDALONE_FILE_RE.search(line):
+            return True
+    return False
 
 
 def _workflow_has_cm_invocation(doc: Any) -> bool:
@@ -278,7 +292,7 @@ def _workflow_has_cm_invocation(doc: Any) -> bool:
             if (
                 _is_cm_uses(s.get("uses"))
                 or _env_has_legacy_cm_key(s.get("env"))
-                or (isinstance(run_s := s.get("run"), str) and bool(_LEGACY_STANDALONE_FILE_RE.search(run_s)))
+                or (isinstance(run_s := s.get("run"), str) and _run_has_legacy_standalone_file(run_s))
             ):
                 return True
     return False
