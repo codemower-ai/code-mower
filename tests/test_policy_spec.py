@@ -379,14 +379,9 @@ auto_merge:
                 policy_spec.PolicySpec(**fields, auto_merge=invalid)  # type: ignore[arg-type]
 
     def test_publication_defaults_compile_round_trip_and_fail_closed_validation(self) -> None:
-        for preset, want_default in (("solo", True), ("team", True), ("regulated", False)):
-            omitted = policy_spec.load_policy_spec_text(f"version: 2\npreset: {preset}\n")
-            self.assertEqual(omitted.publication, policy_spec.PublicationPolicy(include_structured_findings=want_default))
-            self.assertIs(policy_spec.compile_policy_spec_to_config(omitted)["publication"]["include_structured_findings"], want_default)
-            override = not want_default
-            ovr_spec = policy_spec.load_policy_spec_text(f"version: 2\npreset: {preset}\npublication:\n  include_structured_findings: {'true' if override else 'false'}\n")
-            self.assertEqual(ovr_spec.publication, policy_spec.PublicationPolicy(include_structured_findings=override))
-            self.assertIs(policy_spec.compile_policy_spec_to_config(ovr_spec)["publication"]["include_structured_findings"], override)
+        for preset, want in (("solo", True), ("team", True), ("regulated", False)):
+            omitted, ovr = policy_spec.load_policy_spec_text(f"version: 2\npreset: {preset}\n"), policy_spec.load_policy_spec_text(f"version: 2\npreset: {preset}\npublication:\n  include_structured_findings: {'false' if want else 'true'}\n")
+            self.assertEqual((omitted.publication.include_structured_findings, policy_spec.compile_policy_spec_to_config(omitted)["publication"]["include_structured_findings"], ovr.publication.include_structured_findings, policy_spec.compile_policy_spec_to_config(ovr)["publication"]["include_structured_findings"]), (want, want, not want, not want))
         self.assertEqual(policy_spec.parse_publication_policy(None), policy_spec.PublicationPolicy(include_structured_findings=False))
         yml = "version: 2\npreset: team\npublication:\n  include_structured_findings: true\n"
         spec = policy_spec.load_policy_spec_text(yml)

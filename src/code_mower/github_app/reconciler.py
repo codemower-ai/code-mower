@@ -1282,6 +1282,12 @@ def has_exact_head_owner_gate_override(
     )
 
 
+def _snapshot_changed_paths(snapshot: PullRequestSnapshot) -> tuple[str, ...] | None:
+    if snapshot.changed_files is None or snapshot.changed_files_incomplete: return None  # noqa: E701
+    norm = [e for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None and not (isinstance(raw, Mapping) and raw.get("previous_filename") is not None and not e.previous_filename)]
+    return None if (len(norm) != len(snapshot.changed_files) or snapshot.changed_files_count not in (None, len(norm))) else tuple(p for e in norm for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)))
+
+
 def extract_exact_head_audit_verdicts(
     snapshot: PullRequestSnapshot,
     *,
@@ -1347,8 +1353,7 @@ def extract_exact_head_audit_verdicts(
     eff_auth = policy_parity.effective_decision_authorities(snapshot, owners=eff_owners)
     repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
     decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner)
-    changed_paths = None if snapshot.changed_files is None else tuple(p for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)))
-    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, changed_paths)
+    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
 
     # 2. Authenticated exact-HEAD check runs (latest per lane by execution recency:
     #    started_at/id, NOT completed_at first so an in-progress/queued rerun overrides
@@ -1693,8 +1698,7 @@ def _evaluate_metadata_gate_core(
     trusted_app_slugs_lower, trusted_creators_lower = validate_trusted_audit_identities(trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators)
     pr_author_lower = str(snapshot.author or "").strip().lower()
     is_trusted_cr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pr_author_lower, trusted_creators_lower=trusted_creators_lower, trusted_app_slugs_lower=trusted_app_slugs_lower)) if trusted_app_slugs_lower else None
-    changed_paths = None if snapshot.changed_files is None else tuple(p for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)))
-    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, changed_paths)
+    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
     p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
     decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, is_trusted_check_run=is_trusted_cr, blocker_severities=blk_sevs)
     blocked_labels = sorted(
@@ -3325,10 +3329,7 @@ class Reconciler:
                 owner_logins=eff_owners,
             )
             owner_changes_requested = _has_owner_changes_requested(reviews, owner_logins=eff_owners)
-        has_blocked_cr = bool(
-            is_trusted_cr is not None and repo_policy is not None and repo_policy.p2_round_limit is not None
-            and any(policy_parity.parse_check_run_findings(r, expected_lane=ln, expected_pr_number=pr_number, norm_lane=_normalize_audit_product_lane) is not None for (_s, ln), (_k, r) in policy_parity._latest_trusted_check_runs(check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, expected_pr_number=pr_number).items())
-        )
+        has_blocked_cr = bool(is_trusted_cr is not None and repo_policy is not None and repo_policy.p2_round_limit is not None and any((rows := policy_parity.parse_check_run_findings(r, expected_lane=ln, expected_pr_number=pr_number, norm_lane=_normalize_audit_product_lane)) is not None and (c := policy_parity._p2_counts_from_rows(rows))[:2] == (0, 0) and c[2] > 0 for (_s, ln), (_k, r) in policy_parity._latest_trusted_check_runs(check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, expected_pr_number=pr_number).items()))
         latest_pub_v: dict[str, tuple[tuple[int, int, int], str]] = {}
         if repo_policy is not None and repo_policy.p2_round_limit is not None and self._client.actions_read_enabled and repo_id is not None:
             pub_snap = PullRequestSnapshot(repo=slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, state="open", draft=False, author=pr_author, labels=(), head_ref="", base_ref=base_branch, updated_at="", default_branch=default_branch, publication_runs=publication_runs, actions_read_enabled=True, repo_private=repo_private)
