@@ -3851,10 +3851,13 @@ class Reconciler:
                     return (rv := policy_parity.resolve_p2_cap_verdict(p2_eval, comments=(c,), pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=(), independent_passed=("ok",), trusted_authors=trusted_live, base_ref=live_snap.base_ref, base_sha=live_snap.base_sha, latest_base_change_at=live_snap.latest_base_change_at)) is not None and rv[0] == "success"
                 if store is None:
                     with self._policy_lock: mem_grad, mem_issue = self._p2_graduated_claims.get(grad_key), self._p2_graduated_claims.get(issue_key)  # noqa: E701
-                    if mem_grad is not None and (self._clock() < mem_grad[1] or _grad_comment_live(mem_grad[0])): (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
+                    if mem_grad is not None and (self._clock() < mem_grad[1] or (mem_grad[0] > 0 and _grad_comment_live(mem_grad[0]))): (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
                     if mem_grad is not None:
                         with self._policy_lock: (self._p2_graduated_claims.pop(grad_key, None) if self._p2_graduated_claims.get(grad_key) == mem_grad else None)  # noqa: E701
-                    if mem_issue is not None and self._client.verify_p2_followup_issue(slug, mem_issue, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live): issue_number = mem_issue  # noqa: E701
+                    if isinstance(mem_issue, tuple):
+                        if self._clock() < mem_issue[1]: (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
+                        with self._policy_lock: (self._p2_graduated_claims.pop(issue_key, None) if self._p2_graduated_claims.get(issue_key) == mem_issue else None)  # noqa: E701
+                    elif mem_issue is not None and self._client.verify_p2_followup_issue(slug, mem_issue, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live): issue_number = mem_issue  # noqa: E701
                     elif mem_issue is not None:
                         with self._policy_lock: (self._p2_graduated_claims.pop(issue_key, None) if self._p2_graduated_claims.get(issue_key) == mem_issue else None)  # noqa: E701
                 def _rel_iss(clear_num: int | None = None) -> None:
@@ -3895,6 +3898,7 @@ class Reconciler:
                     try: created = self._client.create_issue(slug, title=f"Code Mower P2 follow-up: PR #{snapshot.pr_number} ({snapshot.head_sha[:12]})", body=_format_p2_followup_issue_body(repo_slug=slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=cr_ctx[0], findings=findings), labels=(p2_cap.P2_FOLLOWUP_LABEL,), halt_on_forbidden=False)  # noqa: E701
                     except GitHubAPIError as exc:
                         if exc.status in {400, 403, 404, 422}: _rel()  # noqa: E701
+                        elif store is None: _mem_put(issue_key, (0, self._clock() + 120.0))  # noqa: E701
                         raise
                     if store is not None: (store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), iss_dig, iss_tok, created["number"]) if iss_tok is not None else None); (store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, created["number"]) if claim_tok is not None else None)  # noqa: E701,E702
                     created_login = str(((created.get("user") or {}).get("login")) or "").strip().lower()
@@ -3912,6 +3916,7 @@ class Reconciler:
                 try: posted = self._client.post_managed_issue_comment(slug, snapshot.pr_number, grad_comment_body, halt_on_forbidden=False, allow_retry=False)  # noqa: E701
                 except GitHubAPIError as exc:
                     if exc.status in {400, 403, 404, 422}: _rel()  # noqa: E701
+                    elif store is None: _mem_put(grad_key, (0, self._clock() + 120.0))  # noqa: E701
                     raise
                 if (posted_login := str(((posted.get("user") or {}).get("login")) or "").strip().lower()) and posted_login != bot_login:
                     with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
@@ -3919,9 +3924,10 @@ class Reconciler:
                 cid = raw_cid if type(raw_cid := posted.get("id")) is int and raw_cid >= 1 else 1
                 if store is not None and claim_tok is not None: store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, issue_number, comment_id=cid, now=self._clock())  # noqa: E701
                 elif store is None: _mem_put(grad_key, (cid, self._clock() + 120.0))  # noqa: E701
+                if isinstance(post := _refresh_confirmed(), _HeadMoved): return post  # noqa: E701
+                if post[1].state == "success" and post[1].reasons == ("p2_round_limit_graduated",) and not self._client.verify_p2_followup_issue(slug, issue_number, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=pre_ctx[0].remaining_finding_ids, trusted_authors=trusted_live): return post[0], GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "pending", f"P2 cap {pre_ctx[0].counted_rounds}/{pre_ctx[0].limit} follow-up issue #{issue_number} unavailable on {snapshot.head_sha[:7]}.", reasons=("p2_cap_followup_logging_required",))  # noqa: E701
                 if posted_graduation is not None: posted_graduation.append(True)  # noqa: E701
-                post = _refresh_confirmed()
-                return post if isinstance(post, _HeadMoved) else _guard_graduated(post[0], post[2], post[1])
+                return _guard_graduated(post[0], post[2], post[1])
         except _FATAL_AUTH_ERRORS: raise  # noqa: E701
         except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, GateStateStoreError, sqlite3.Error) as exc:
             LOGGER.warning("Cloud Gate auto P2 follow-up logging failed for %s#%d (%s): %s", slug, snapshot.pr_number, snapshot.head_sha[:12], exc); return snapshot, verdict  # noqa: E702
