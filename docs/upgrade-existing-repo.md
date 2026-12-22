@@ -137,14 +137,17 @@ or `--profile` flags):
 
 ```bash
 code-mower init --dry-run
-code-mower init --apply
-code-mower upgrade --to-zero-workflow
-code-mower upgrade --to-zero-workflow --apply
+code-mower init --apply --output-dir .code-mower.generated
 ```
 
-Pass `--keep-local-cli-audits` to `upgrade --to-zero-workflow` if retaining
-existing self-hosted `local_cli` audit workflows, or `--pin-only` to update
-only `tools/code_mower_standalone_pin.env` and `.code-mower/AGENT_RULES.md`.
+After copying `.code-mower/policy.yml` in step 5 (and setting
+`gate.publisher: cloud_app` in legacy `code-mower.yml` if kept, or removing
+`code-mower.yml`), preview and apply legacy workflow cleanup with
+`code-mower upgrade --to-zero-workflow` and
+`code-mower upgrade --to-zero-workflow --apply` (add `--keep-local-cli-audits`
+if retaining self-hosted `local_cli` audit workflows). To update only
+`tools/code_mower_standalone_pin.env` and `.code-mower/AGENT_RULES.md`, run
+`code-mower upgrade --pin-only --pin v3.0.0 --apply` separately.
 
 ## 5. Copy Only Intended Files
 

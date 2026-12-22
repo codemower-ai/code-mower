@@ -259,7 +259,7 @@ code-mower context doctor --connection example-context --online --json
 
 Add the repository `context` policy block to `code-mower.yml`
 (`schema: code_mower.contextPolicy.v1`, `connection: example-context`,
-`policy_version: "1"`, `required: false`) so `code-mower session start`
+`policy_version: v1`, `required: false`) so `code-mower session start`
 selects `example-context` (never store account or workspace identity in git).
 
 Then let the session carry repository, ticket, participants, connection,
