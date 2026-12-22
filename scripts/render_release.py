@@ -20,7 +20,7 @@ from code_mower.release_metadata import ReleaseMetadataError, load_release_metad
 START = "<!-- code-mower:release-facts:start -->"
 END = "<!-- code-mower:release-facts:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z)")
-_HISTORICAL_H2_RE = re.compile(r"(?i)^##\s+(?!.*\b(?:migrat\w*|upgrad\w*)\b).*(?:\b(?:history|historical|changelog|archived|legacy)\b|\bv[0-9]+\.[0-9]+\.[0-9]+\s+post-merge\s+release\s+runbook\b)")
+_HISTORICAL_H2_RE = re.compile(r"(?i)^#{1,6}\s+(?!.*\b(?:migrat\w*|upgrad\w*)\b).*(?:\b(?:history|historical|changelog|archived|legacy)\b|\bv[0-9]+\.[0-9]+\.[0-9]+\s+post-merge\s+release\s+runbook\b)")
 _HIST_HEADING_SKIP_RE = re.compile(r"(?i)(?:^(?!.*\b(?:migrat\w*|upgrad\w*)\b).*\b(?:history|historical|changelog|prior|previous|archived|legacy)\b|\b(?:post-merge\s+release\s+runbook|onward|compatibility|shipped\s+in|foundation\s+in|complete\s+for|phase\s+[0-9])\b)")
 _SEMVER_VER = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)[-_.]?[0-9]*)?"
 _HEADING_VER_RE = re.compile(rf"(?<!\w)[`*_]*v({_SEMVER_VER})[`*_]*(?![0-9A-Za-z_-]|\.[0-9A-Za-z])")
@@ -35,7 +35,7 @@ _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
     ("package-spec", False, re.compile(rf"code-mower(?:\[[A-Za-z0-9._,-]+\])?==({_PEP440_VER}){_VER_END}")),
     ("upgrade-version", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:target-)?version(?:\s+|=)[`'\"]?v?({_SEMVER_VER})[`'\"]?{_VER_END}")),
     ("cli-version", False, re.compile(rf"`code-mower\s+({_PEP440_VER})`")),
-    ("reusable-ref", False, re.compile(rf"(?<![A-Za-z0-9-])--reusable-ref(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
+    ("reusable-ref", False, re.compile(rf"(?<![A-Za-z0-9-])--(?:reusable|target)-ref(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("cmd-ref", False, re.compile(rf"(?<![A-Za-z0-9-])--(?:ref|pin|tag)(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("release-var", False, re.compile(rf"(?:RELEASE_VERSION:?-|CODE_MOWER_(?:STANDALONE_REF|VERSION)=[`'\"]?v?)({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("git-pin", False, re.compile(rf"codemower-ai/code-mower\.git@v({_PEP440_VER}){_VER_END}")),
@@ -129,20 +129,24 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str, *, prev
         if rel in frozen or _EXCLUDED_DOC_RE.search(rel): continue  # noqa: E701
         lines = path.read_text(encoding="utf-8").splitlines()
         if any(ln.lower().startswith(("historical:", "this document records the historical ")) for ln in [s for s in (x.strip() for x in lines) if s][:8]): continue  # noqa: E701
-        in_fence = in_hist_sec = in_hist_para = in_cm_cmd = False
-        sec_lines, prev_line, placeholders = 0, "", set[str]()
+        in_fence = in_hist_para = in_cm_cmd = False
+        hist_depth, cur_depth, sec_lines, prev_line, placeholders = None, 0, 0, "", set[str]()
         for lineno, line in enumerate(lines, 1):
             stripped = line.strip()
             if stripped.startswith(("```", "~~~")): in_fence, prev_line, in_cm_cmd = not in_fence, "", False; continue  # noqa: E701, E702
-            if not in_fence and stripped.startswith(("# ", "## ")): in_hist_sec, in_hist_para, sec_lines, prev_line, placeholders = bool(_HISTORICAL_H2_RE.match(stripped)), False, 0, "", set()  # noqa: E701
+            hm = None if in_fence else re.match(r"^(#{1,6})\s+", stripped)
+            if hm is not None:
+                cur_depth = len(hm.group(1))
+                hist_depth = cur_depth if ((hist_depth is None or cur_depth <= hist_depth) and _HISTORICAL_H2_RE.match(stripped)) else (None if (hist_depth is not None and cur_depth <= hist_depth) else hist_depth)
+                in_hist_para, sec_lines, prev_line, placeholders = False, 0, "", (set() if cur_depth <= 2 else placeholders)
             if not stripped: in_hist_para, prev_line, in_cm_cmd = False, "", False; continue  # noqa: E701, E702
             is_cm_cmd = in_cm_cmd or bool(_CM_CMD_RE.search(line))
-            if not in_fence and not stripped.startswith(("# ", "## ")):
+            if not in_fence and hm is None:
                 sec_lines += 1
-                in_hist_sec = in_hist_sec or (sec_lines <= 3 and "historical evidence" in stripped.lower())
+                if hist_depth is None and sec_lines <= 3 and "historical evidence" in stripped.lower(): hist_depth = cur_depth or 1  # noqa: E701
                 if sec_lines <= 5 and ("placeholder" in stripped.lower() or "placeholder" in prev_line.lower()): placeholders.update(t for t in _PLACEHOLDER_TAG_RE.findall(f"{prev_line} {stripped}") if t.startswith(f"{current_version}-"))  # noqa: E701
-            if not in_hist_sec:
-                if not in_fence and re.match(r"^#{1,6}\s+", stripped) and not _HIST_HEADING_SKIP_RE.search(stripped):
+            if hist_depth is None:
+                if hm is not None and not _HIST_HEADING_SKIP_RE.search(stripped):
                     for m in _HEADING_VER_RE.finditer(stripped):
                         if (found := m.group(1)) != current_version and not _HISTORICAL_PREFIX_RE.search(_CLAUSE_SPLIT_RE.split(stripped[:m.start()])[-1][-48:]): findings.append(f"{rel}:{lineno}: stale heading-version {found!r} (expected {current_version!r})")  # noqa: E701
                 for kind, strict_current, rx in _CURRENT_SURFACE_PATTERNS:
