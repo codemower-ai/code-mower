@@ -28,7 +28,7 @@ def _rw_mock(vars_json: str = "{}", *, domains_json: str = _RW_DOMAINS, status_j
         return subprocess.CompletedProcess(a, set_rc, "ok" if set_rc == 0 else "", set_stderr)
     return _run
 _SHADOW_PERMS = {"checks": "read", "issues": "read", "metadata": "read", "pull_requests": "read", "statuses": "read"}
-def _hook_get(url: str = "https://gate.example.com/webhook", insecure_ssl: object = "0"): return lambda u, h, _t: (200, json.dumps({"url": url, **({"insecure_ssl": insecure_ssl} if insecure_ssl is not ... else {})}).encode(), None) if (u.endswith("/app/hook/config") and h.get("Authorization", "").startswith("Bearer ")) else (404, b"", None)  # noqa: E704
+def _hook_get(url: str = "https://gate.example.com/webhook", insecure_ssl: object = "0", content_type: object = "json"): return lambda u, h, _t: (200, json.dumps({"url": url, **({"content_type": content_type} if content_type is not ... else {}), **({"insecure_ssl": insecure_ssl} if insecure_ssl is not ... else {})}).encode(), None) if (u.endswith("/app/hook/config") and h.get("Authorization", "").startswith("Bearer ")) else (404, b"", None)  # noqa: E704
 def _conversion_payload(app_id: int = 987654, *, owner: str = "octocat", owner_type: str = "User", permissions: dict[str, str] | None = None, events: list[str] | None = None, hook_attributes: dict[str, object] | None = ..., ) -> bytes:
     body: dict[str, object] = {"id": app_id, "slug": "code-mower-cloud-gate", "name": "Code Mower Cloud Gate", "html_url": "https://github.com/apps/code-mower-cloud-gate", "owner": {"login": owner, "type": owner_type}, "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET, "client_secret": _FAKE_CLIENT_SECRET, "permissions": _SHADOW_PERMS if permissions is None else permissions, "events": list(app_create.MANIFEST_BASE_EVENTS) if events is None else events}
     if hook_attributes is ...: body["hook_attributes"] = {"url": "https://gate.example.com/webhook", "active": True}  # noqa: E701
@@ -151,15 +151,16 @@ class AppCreateTests(unittest.TestCase):
                 ({"org": "acme-org"}, manifest, _conversion_payload(58, owner="other-org", owner_type="Organization"), _hook_get(), "does not match requested --org", "github.com/organizations/other-org/settings/apps/code-mower-cloud-gate"),
                 ({}, manifest, _conversion_payload(59, owner="acme-org", owner_type="Organization"), _hook_get(), "not a personal user account", "github.com/organizations/acme-org/settings/apps/code-mower-cloud-gate"),
                 ({}, manifest, _conversion_payload(60, events=["pull_request"]), _hook_get(), "missing required webhook event", "github.com/settings/apps/code-mower-cloud-gate"),
-                ({}, manifest, _conversion_payload(61, hook_attributes={"url": "https://evil.example.com/webhook", "active": True}), _hook_get(), "webhook configuration", "github.com/settings/apps/code-mower-cloud-gate"),
-                ({}, manifest, _conversion_payload(62, hook_attributes=None), _hook_get("https://other.example.com/webhook"), "webhook configuration", "github.com/settings/apps/code-mower-cloud-gate"),
+                ({}, manifest, _conversion_payload(61, hook_attributes={"url": "https://evil.example.com/webhook?tok=SECRET_HOOK_1", "active": True}), _hook_get(), "webhook configuration", "github.com/settings/apps/code-mower-cloud-gate"),
+                ({}, manifest, _conversion_payload(62, hook_attributes=None), _hook_get("https://other.example.com/webhook?tok=SECRET_HOOK_2"), "webhook configuration", "github.com/settings/apps/code-mower-cloud-gate"),
                 ({"webhook_url": "HTTPS://gate.example.com/webhook"}, manifest, _conversion_payload(63, hook_attributes={"url": "HTTPS://gate.example.com/webhook", "active": True}), _hook_get("HTTPS://gate.example.com/webhook", insecure_ssl="1"), "tls_verify=False", "github.com/settings/apps/code-mower-cloud-gate"),
                 ({}, manifest, _conversion_payload(64), _hook_get(insecure_ssl=...), "tls_verify=False", "github.com/settings/apps/code-mower-cloud-gate"),
+                ({}, manifest, _conversion_payload(65), _hook_get(content_type="form"), "content_type must be 'json'", "github.com/settings/apps/code-mower-cloud-gate"),
             ):
                 rw_pushed: list[tuple[list[str], object]] = []
                 with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", m_obj, 9999)):
                     m_rep = app_create.run_app_create(output=existing_env, force=True, sync_railway=True, confirm_railway_overwrite=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t, _b=conv_bytes: (201, _b, None), http_get=hget, run=_rw_mock(sink=rw_pushed), env=path_env, home=home, **{"webhook_url": "https://gate.example.com/webhook", **extra_kw})
-                self.assertTrue(not m_rep["ok"] and m_rep["app_created"] and not m_rep["env_written"] and not rw_pushed and err_pat in m_rep["error"] and url_pat in m_rep["remediation"] and existing_env.read_text(encoding="utf-8") == "KEEP_EXISTING_CREDS=1\n")
+                self.assertTrue(not m_rep["ok"] and m_rep["app_created"] and not m_rep["env_written"] and not rw_pushed and err_pat in m_rep["error"] and url_pat in m_rep["remediation"] and "SECRET_HOOK_" not in json.dumps(m_rep) and existing_env.read_text(encoding="utf-8") == "KEEP_EXISTING_CREDS=1\n")
             with mock.patch.dict(os.environ, {"HOME": tmp}):
                 with redirect_stdout(out := io.StringIO()): rc = cli.main(["app", "create", "--webhook-url", "https://gate.example.com/webhook", "--json"])  # noqa: E701
                 self.assertEqual((rc, (p := json.loads(out.getvalue()))["action"], p["ok"], p["dry_run"]), (0, "app.create", True, True))

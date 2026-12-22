@@ -142,11 +142,12 @@ def exchange_manifest_code(code: str, *, http_post: HttpPostFn | None = None, ti
     _req(isinstance(raw_secret, str) and len(raw_secret.encode("utf-8")) <= _MAX_SECRET_BYTES, "GitHub App manifest conversion response missing valid webhook_secret")
     try: webhook_secret = worker._validate_secret_token(raw_secret, ENV_WEBHOOK_SECRET)  # noqa: E701
     except worker.WorkerError as exc: raise AppCreateError(str(exc)) from None  # noqa: E701
-    return {ENV_APP_ID: str(raw_id), ENV_APP_SLUG: app_slug, ENV_PRIVATE_KEY: pem, ENV_WEBHOOK_SECRET: webhook_secret}, {"app_id": raw_id, "slug": app_slug, "owner": owner_login, "owner_type": owner_type, "permissions": granted_perms, "events": granted_events, "hook_url_inline": hook_url, "webhook_url": hook_url, "webhook_active": hook_active, **{k: (payload.get(k) if isinstance(payload.get(k), str) else None) for k in ("name", "html_url")}}
+    return {ENV_APP_ID: str(raw_id), ENV_APP_SLUG: app_slug, ENV_PRIVATE_KEY: pem, ENV_WEBHOOK_SECRET: webhook_secret}, {"app_id": raw_id, "slug": app_slug, "owner": owner_login, "owner_type": owner_type, "permissions": granted_perms, "events": granted_events, "_hook_url_inline": hook_url, "webhook_active": hook_active, **{k: (payload.get(k) if isinstance(payload.get(k), str) else None) for k in ("name", "html_url")}}
 def _fetch_app_hook_url(creds: Mapping[str, str], *, http_get: HttpPostFn | None = None, timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS) -> tuple[str | None, bool, str | None]:
     try: cfg = _gh_api_json("GET", f"{GITHUB_API_BASE}/app/hook/config", extra_headers={"Authorization": f"Bearer {github_app_auth.mint_app_jwt(creds[ENV_APP_ID], creds[ENV_PRIVATE_KEY])}"}, http_fn=http_get, timeout=timeout, label="GitHub App webhook config")  # noqa: E701
     except (github_app_auth.GitHubAppAuthError, AppCreateError) as exc: return None, False, str(exc)  # noqa: E701
     if not (url := cfg.get("url").strip() if isinstance(cfg.get("url"), str) else ""): return None, False, "GitHub App webhook config missing url"  # noqa: E701
+    if not (isinstance(ct := cfg.get("content_type"), str) and ct.strip().lower() == "json"): return None, False, "GitHub App webhook config content_type must be 'json'"  # noqa: E701
     raw_ins = cfg.get("insecure_ssl")
     return url, (raw_ins == "0" or (type(raw_ins) is int and raw_ins == 0) or raw_ins is False), None
 def format_cloud_gate_env(creds: Mapping[str, str]) -> bytes:
@@ -363,16 +364,17 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
         apps_url = f"{GITHUB_WEB_BASE}/organizations/{valid_org}/settings/apps" if valid_org else f"{GITHUB_WEB_BASE}/settings/apps"
         report.update({"manifest": live_manifest, "callback_port": bound_port, "ok": False, "env_written": False, "error": str(exc), "remediation": f"Inspect {apps_url} in case the GitHub App was created before conversion failed, remove any partial App, and re-run."})
         return report
-    granted_perms = meta["permissions"]
+    granted_perms, inline_hook_url = meta["permissions"], meta.pop("_hook_url_inline", None)
     app_settings_url = f"{GITHUB_WEB_BASE}/organizations/{meta['owner']}/settings/apps/{meta['slug']}" if meta["owner_type"] == "Organization" else f"{GITHUB_WEB_BASE}/settings/apps/{meta['slug']}"
     actual_hook_url, hook_ssl_ok, hook_err = _fetch_app_hook_url(creds, http_get=http_get)
-    meta["webhook_url"] = actual_hook_url
+    hook_url_matches = actual_hook_url == valid_webhook and inline_hook_url in (None, valid_webhook)
+    meta["webhook_url"] = valid_webhook if hook_url_matches else None
     report.update({"manifest": live_manifest, "callback_port": bound_port, "app_created": True, "app": meta})
     mismatch_err: str | None = None
     if valid_org is not None and (meta["owner"].lower() != valid_org.lower() or meta["owner_type"] != "Organization"): mismatch_err = f"GitHub App owner {meta['owner']!r} does not match requested --org {valid_org!r}"  # noqa: E701
     elif valid_org is None and meta["owner_type"] != "User": mismatch_err = f"GitHub App owner {meta['owner']!r} is not a personal user account (pass --org if targeting an organization)"  # noqa: E701
     elif hook_err is not None: mismatch_err = f"failed to verify created GitHub App webhook URL: {hook_err}"  # noqa: E701
-    elif not meta["webhook_active"] or actual_hook_url != valid_webhook or (meta.get("hook_url_inline") not in (None, valid_webhook)) or (urlparse.urlsplit(valid_webhook).scheme == "https" and not hook_ssl_ok): mismatch_err = f"GitHub App webhook configuration ({actual_hook_url!r}, active={meta['webhook_active']}, tls_verify={hook_ssl_ok}) does not match requested --webhook-url {valid_webhook!r}"  # noqa: E701
+    elif not meta["webhook_active"] or not hook_url_matches or (urlparse.urlsplit(valid_webhook).scheme == "https" and not hook_ssl_ok): mismatch_err = f"GitHub App webhook configuration (url_matches={hook_url_matches}, active={meta['webhook_active']}, tls_verify={hook_ssl_ok}) does not match requested --webhook-url {valid_webhook!r}"  # noqa: E701
     elif granted_perms != live_manifest["default_permissions"]: mismatch_err = f"GitHub App granted permissions ({_format_perms(granted_perms)}) differ from requested manifest ({_format_perms(live_manifest['default_permissions'])})"  # noqa: E701
     elif missing_events := sorted(set(live_manifest["default_events"]) - set(meta["events"])): mismatch_err = f"GitHub App is missing required webhook event subscription(s): {', '.join(missing_events)}"  # noqa: E701
     if mismatch_err is not None:
