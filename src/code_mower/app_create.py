@@ -116,7 +116,6 @@ def _verify_rs256_prereq(env: Mapping[str, str]) -> None:
     try:
         from cryptography.hazmat.primitives import hashes, serialization  # noqa: F401
         from cryptography.hazmat.primitives.asymmetric import padding, rsa  # noqa: F401
-        return
     except ModuleNotFoundError:
         _req(os.name == "posix" and bool(shutil.which("openssl", path=env.get("PATH"))), "RS256 key validation requires cryptography (install code-mower[github-app]) or openssl on PATH")
 def _normalize_pem(raw: Any) -> str:
@@ -313,6 +312,7 @@ def _railway_required_permissions(rw_vars: Mapping[str, str | None]) -> tuple[di
     flags = [f"--profile {prof.name}", *(["--allow-checks-write"] if (cw and "checks" in prof.optional_permissions) else []), *(["--allow-actions-read"] if ar else []), *(["--allow-contents-read"] if req.get("contents") == "read" else []), *(["--allow-auto-merge"] if req.get("contents") == "write" else [])]
     return req, " ".join(flags)
 def _verify_railway_target(webhook_url: str, *, manifest_perms: Mapping[str, str], service: str, environment: str, run: RunFn, env: Mapping[str, str]) -> tuple[bool, str | None, str | None]:
+    if (pw := urlparse.urlsplit(webhook_url)).scheme != "https" or pw.port not in (None, 443): return False, None, "refusing --sync-railway: Railway public domains require https:// on default port 443"  # noqa: E701
     dom_ok, dom_detail = worker_service._verify_railway_service_matches_url(webhook_url, service=service, environment=environment, run=run, env=env)
     if not dom_ok: return False, None, f"refusing --sync-railway: {dom_detail}"  # noqa: E701
     vars_ok, rw_vars, vars_err = _railway_list_vars(service=service, environment=environment, run=run, env=env)
@@ -334,6 +334,7 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
     _req(not confirm_railway_overwrite or sync_railway, "--confirm-railway-overwrite requires --sync-railway")
     _req(not sync_railway or (valid_r_svc is not None and valid_r_env is not None), "--sync-railway requires explicit --railway-service and --railway-env")
     valid_webhook = validate_webhook_url(webhook_url, allow_insecure_localhost=allow_insecure_localhost) if webhook_url is not None else _req(not apply or retry_railway, "--webhook-url is required with --apply", "https://example.invalid/webhook")
+    if sync_railway and webhook_url is not None: _req((pw := urlparse.urlsplit(valid_webhook)).scheme == "https" and pw.port in (None, 443), "refusing --sync-railway: Railway public domains require https:// on default port 443")  # noqa: E701
     target_output = _resolve_output_path(output, home=base_home)
     initial_st = os.lstat(target_output) if os.path.lexists(target_output) else None
     _req(initial_st is None or (not stat.S_ISLNK(initial_st.st_mode) and stat.S_ISREG(initial_st.st_mode)), f"refusing symlinked or non-regular output file: {target_output}")
@@ -381,6 +382,10 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
             report.update({"ok": False, "env_written": False, "error": f"GitHub App was created (id={meta['app_id']}, slug={meta['slug']}), but saving {target_output} failed: {exc}", "remediation": f"Manage the created GitHub App at {app_url} (generate a new private key and rotate webhook secret, or delete the App) after fixing {target_output}."})
             return report
         report["env_written"] = True
+        if manifest_perms != live_manifest["default_permissions"]:
+            app_url = meta.get("html_url") or f"{GITHUB_WEB_BASE}/settings/apps/{meta['slug']}"
+            report.update({"ok": False, "error": f"GitHub App granted permissions ({_format_perms(manifest_perms)}) differ from requested manifest ({_format_perms(live_manifest['default_permissions'])})", "remediation": f"Saved 0600 credentials in {target_output}; reconcile App permissions at {app_url} before syncing to Railway."})
+            return report
     if sync_railway:
         assert valid_r_svc is not None and valid_r_env is not None
         retry_cmd = _retry_railway_cmd(webhook_url=valid_webhook, output=target_output, service=valid_r_svc, environment=valid_r_env, allow_insecure_localhost=allow_insecure_localhost)
@@ -394,12 +399,9 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
             report.update({"ok": False, "error": rs["error"], "remediation": f"Saved 0600 credentials in {target_output}; verify Railway variables and retry without creating a new App by adding --confirm-railway-overwrite to: `{retry_cmd}`.{partial}"})
     return report
 def render_app_create_text(report: Mapping[str, Any]) -> str:
-    lines = ["code-mower app create"]
-    if report.get("error"):
-        lines.extend([f"error: {report['error']}", *([f"remediation: {report['remediation']}"] if report.get("remediation") else [])])
-        return "\n".join(lines) + "\n"
+    if report.get("error"): return "\n".join(["code-mower app create", f"error: {report['error']}", *([f"remediation: {report['remediation']}"] if report.get("remediation") else [])]) + "\n"  # noqa: E701
     dry_msg = "dry-run (pass --apply to retry Railway sync)" if report.get("manifest") is None else "dry-run (pass --apply to create GitHub App)"
-    lines.extend([f"Mode: {dry_msg if report.get('dry_run') else 'applied'}", *([f"Target: {report['github_action_url']}"] if report.get("github_action_url") else []), f"Output: {report.get('output_path')} (0600; keys: {', '.join(report.get('credential_keys') or ())})"])
+    lines = ["code-mower app create", f"Mode: {dry_msg if report.get('dry_run') else 'applied'}", *([f"Target: {report['github_action_url']}"] if report.get("github_action_url") else []), f"Output: {report.get('output_path')} (0600; keys: {', '.join(report.get('credential_keys') or ())})"]
     if report.get("dry_run"): lines.extend([*(["Manifest:", json.dumps(report["manifest"], indent=2, sort_keys=True)] if report.get("manifest") is not None else []), *(f"- {a}" for a in (report.get("planned_actions") or ()))])  # noqa: E701
     else:
         app, rw = (report.get("app") if isinstance(report.get("app"), Mapping) else {}), (report.get("railway_sync") if isinstance(report.get("railway_sync"), Mapping) else {})
@@ -415,6 +417,5 @@ def main(argv: Sequence[str] | None = None) -> int:
     except AppCreateError as exc:
         print(json.dumps({"schema_version": SCHEMA_VERSION, "action": "app.create", "ok": False, "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
         return 1
-    ok = bool(report.get("ok"))
-    print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_app_create_text(report), end="\n" if args.json else "", file=sys.stdout if (args.json or ok) else sys.stderr)
-    return 0 if ok else 1
+    print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_app_create_text(report), end="\n" if args.json else "", file=sys.stdout if (args.json or report.get("ok")) else sys.stderr)
+    return 0 if report.get("ok") else 1
