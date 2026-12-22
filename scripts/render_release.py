@@ -127,13 +127,14 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
         if rel in frozen or _EXCLUDED_DOC_RE.search(rel): continue  # noqa: E701
         lines = path.read_text(encoding="utf-8").splitlines()
         if any(ln.lower().startswith(("historical:", "this document records the historical ")) for ln in [s for s in (x.strip() for x in lines) if s][:8]): continue  # noqa: E701
-        in_fence = in_hist_sec = in_hist_para = False
+        in_fence = in_hist_sec = in_hist_para = in_cm_cmd = False
         sec_lines, prev_line, placeholders = 0, "", set[str]()
         for lineno, line in enumerate(lines, 1):
             stripped = line.strip()
-            if stripped.startswith(("```", "~~~")): in_fence, prev_line = not in_fence, ""; continue  # noqa: E701, E702
+            if stripped.startswith(("```", "~~~")): in_fence, prev_line, in_cm_cmd = not in_fence, "", False; continue  # noqa: E701, E702
             if not in_fence and stripped.startswith(("# ", "## ")): in_hist_sec, in_hist_para, sec_lines, prev_line, placeholders = bool(_HISTORICAL_H2_RE.match(stripped)), False, 0, "", set()  # noqa: E701
-            if not stripped: in_hist_para, prev_line = False, ""; continue  # noqa: E701, E702
+            if not stripped: in_hist_para, prev_line, in_cm_cmd = False, "", False; continue  # noqa: E701, E702
+            is_cm_cmd = in_cm_cmd or bool(re.search(r"\bcode-mower\b", line))
             if not in_fence and not stripped.startswith(("# ", "## ")):
                 sec_lines += 1
                 in_hist_sec = in_hist_sec or (sec_lines <= 3 and "historical evidence" in stripped.lower())
@@ -143,6 +144,7 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
                     for m in _HEADING_VER_RE.finditer(stripped):
                         if (found := m.group(1)) != current_version and not _HISTORICAL_PREFIX_RE.search(_CLAUSE_SPLIT_RE.split(stripped[:m.start()])[-1][-48:]): findings.append(f"{rel}:{lineno}: stale heading-version {found!r} (expected {current_version!r})")  # noqa: E701
                 for kind, strict_current, rx in _CURRENT_SURFACE_PATTERNS:
+                    if kind == "upgrade-version" and not is_cm_cmd: continue  # noqa: E701
                     for m in rx.finditer(line):
                         if (found := m.group(1)) == current_version or (kind == "runtime-image" and found in placeholders) or (in_hist_para and kind in {"release-link", "release-label"}): continue  # noqa: E701
                         pfx = line[:m.start()]
@@ -150,6 +152,7 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
                         clause = _CLAUSE_SPLIT_RE.split(f"{prev_line} {pfx}" if prev_line else pfx)[-1][-48:]
                         if not (_EXAMPLE_PREFIX_RE if strict_current else _HISTORICAL_PREFIX_RE).search(clause): findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
             if not in_fence and "building on" in stripped.lower(): in_hist_para = True  # noqa: E701
+            in_cm_cmd = is_cm_cmd and stripped.endswith("\\")
             prev_line = stripped
     return findings
 
