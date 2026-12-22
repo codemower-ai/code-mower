@@ -1202,29 +1202,47 @@ class GitHubAppClient:
             raise GitHubAPIError("POST", path, 502, "invalid PR ops response")
         return payload
 
-    def find_p2_followup_issue(self, repo: str, *, pr_number: int, head_sha: str, remaining_finding_ids: Sequence[str], trusted_authors: Sequence[str], max_pages: int = 5) -> int | None:
-        """Find an existing open P2 follow-up issue for exact ``(pr_number, head_sha, remaining_finding_ids)``."""
-        prefix = self._repo_prefix(repo)
+    @staticmethod
+    def _issue_matches_p2_followup(it: Any, *, marker: str, safe_ids: Sequence[str], trusted: frozenset[str], expected_number: int | None = None) -> bool:
+        return (
+            isinstance(it, Mapping) and "pull_request" not in it and str(it.get("state") or "").lower() == "open"
+            and type(it.get("number")) is int and it["number"] >= 1
+            and (expected_number is None or it["number"] == expected_number)
+            and str(((it.get("user") or {}).get("login")) or "").strip().lower() in trusted
+            and marker in (body_str := str(it.get("body") or ""))
+            and all(f"`{fid}`" in body_str.split(p2_graduation.P2_FOLLOWUP_ENTRY_MARKER_PREFIX, 1)[0] for fid in safe_ids)
+        )
+
+    @staticmethod
+    def _p2_followup_lookup_spec(*, pr_number: int, head_sha: str, remaining_finding_ids: Sequence[str], trusted_authors: Sequence[str]) -> tuple[tuple[str, ...], str, frozenset[str]]:
         safe_ids = p2_cap._normalize_finding_ids(remaining_finding_ids)
         marker = p2_graduation.format_p2_followup_entry_marker(pr_number=pr_number, head_sha=head_sha, remaining_finding_ids=safe_ids)
-        trusted = {a for raw in trusted_authors if isinstance(raw, str) and (a := raw.strip().lower()) and a not in {"github-actions", "github-actions[bot]"}}
-        if not trusted:
-            return None
-        matches: list[int] = []
-        label_q = quote(p2_cap.P2_FOLLOWUP_LABEL, safe="")
+        trusted = frozenset(a for raw in trusted_authors if isinstance(raw, str) and (a := raw.strip().lower()) and a not in {"github-actions", "github-actions[bot]"})
+        return safe_ids, marker, trusted
+
+    def find_p2_followup_issue(self, repo: str, *, pr_number: int, head_sha: str, remaining_finding_ids: Sequence[str], trusted_authors: Sequence[str], max_pages: int = 5) -> tuple[int | None, bool]:
+        """Find an existing open P2 follow-up issue; returns ``(issue_number, truncated)``."""
+        prefix, (safe_ids, marker, trusted) = self._repo_prefix(repo), self._p2_followup_lookup_spec(pr_number=pr_number, head_sha=head_sha, remaining_finding_ids=remaining_finding_ids, trusted_authors=trusted_authors)
+        if not trusted: return None, False  # noqa: E701
+        matches, label_q = [], quote(p2_cap.P2_FOLLOWUP_LABEL, safe="")
         for page in range(1, max_pages + 1):
             path = f"{prefix}/issues?state=open&labels={label_q}&sort=created&direction=desc&per_page=100&page={page}"
             resp = self.request("GET", path, halt_on_forbidden=False)
-            if not isinstance(resp.payload, list):
-                raise GitHubAPIError("GET", path, 502, "issues listing response was not a JSON array")
-            for it in resp.payload:
-                body_str = str(it.get("body") or "") if isinstance(it, Mapping) else ""
-                visible = body_str.split(p2_graduation.P2_FOLLOWUP_ENTRY_MARKER_PREFIX, 1)[0]
-                if isinstance(it, Mapping) and "pull_request" not in it and str(it.get("state") or "").lower() == "open" and type(it.get("number")) is int and it["number"] >= 1 and str(((it.get("user") or {}).get("login")) or "").strip().lower() in trusted and marker in body_str and all(f"`{fid}`" in visible for fid in safe_ids):
-                    matches.append(it["number"])
-            if not resp.has_next_page and (resp.has_link_header or len(resp.payload) < 100):
-                break
-        return min(matches) if matches else None
+            if not isinstance(resp.payload, list): raise GitHubAPIError("GET", path, 502, "issues listing response was not a JSON array")  # noqa: E701
+            matches.extend(it["number"] for it in resp.payload if self._issue_matches_p2_followup(it, marker=marker, safe_ids=safe_ids, trusted=trusted))
+            if not resp.has_next_page and (resp.has_link_header or len(resp.payload) < 100): return (min(matches) if matches else None), False  # noqa: E701
+        return (min(matches) if matches else None), True
+
+    def verify_p2_followup_issue(self, repo: str, issue_number: int, *, pr_number: int, head_sha: str, remaining_finding_ids: Sequence[str], trusted_authors: Sequence[str]) -> bool:
+        """Confirm ``issue_number`` is still an open, trusted, matching P2 follow-up issue."""
+        num, (safe_ids, marker, trusted) = _positive_id(issue_number), self._p2_followup_lookup_spec(pr_number=pr_number, head_sha=head_sha, remaining_finding_ids=remaining_finding_ids, trusted_authors=trusted_authors)
+        if not trusted: return False  # noqa: E701
+        try:
+            resp = self.request("GET", f"{self._repo_prefix(repo)}/issues/{num}", halt_on_forbidden=False, halt_on_not_found=False)
+        except GitHubAPIError as exc:
+            if exc.status in {404, 410}: return False  # noqa: E701
+            raise
+        return self._issue_matches_p2_followup(resp.payload, marker=marker, safe_ids=safe_ids, trusted=trusted, expected_number=num)
 
     def create_issue(self, repo: str, *, title: str, body: str, labels: Sequence[str] = (), halt_on_forbidden: bool = False) -> dict[str, Any]:
         """Create a bounded P2 follow-up issue under ``active_pr_ops`` (``issues: write``)."""
