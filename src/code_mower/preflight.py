@@ -37,7 +37,6 @@ from . import audit_publication
 from . import config as code_mower_config
 from . import gemini_cli_audit_pr
 from . import policy_profiles
-from . import policy_spec
 from . import pr_budget
 from . import prompts as review_prompts
 from . import vendor_families
@@ -1483,7 +1482,7 @@ class _RepoAuditPolicy:
     max_diff_bytes: int | None = None
 
 
-def _policy_from_spec(spec: policy_spec.PolicySpec, *, source: str) -> _RepoAuditPolicy:
+def _policy_from_spec(spec: Any, *, source: str) -> _RepoAuditPolicy:
     return _RepoAuditPolicy(
         source=source,
         profile=policy_profiles.resolve_policy_profile(spec.preset),
@@ -1496,15 +1495,15 @@ def _policy_from_spec(spec: policy_spec.PolicySpec, *, source: str) -> _RepoAudi
 
 
 def _load_repo_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool = True) -> _RepoAuditPolicy:
-    ls_proc = _run_git(repo_root, ("ls-tree", "-l", "--full-tree", trusted_ref, "--", code_mower_config.LEGACY_CONFIG_REL_PATH, policy_spec.POLICY_SPEC_PATH))
+    ls_proc = _run_git(repo_root, ("ls-tree", "-l", "--full-tree", trusted_ref, "--", code_mower_config.LEGACY_CONFIG_REL_PATH, code_mower_config.POLICY_SPEC_REL_PATH))
     if ls_proc.returncode != 0:
         raise PreflightError("INVALID_CONFIG", "unable to inspect base config via git ls-tree")
     lines = [ln for ln in ls_proc.stdout.splitlines() if ln.strip()]
     if not lines:
         return _RepoAuditPolicy()
     if len(lines) > 1:
-        raise PreflightError("INVALID_CONFIG", f"ambiguous repository config: both {policy_spec.POLICY_SPEC_PATH} and {code_mower_config.LEGACY_CONFIG_REL_PATH} exist")
-    rel = policy_spec.POLICY_SPEC_PATH if lines[0].endswith(f"\t{policy_spec.POLICY_SPEC_PATH}") else code_mower_config.LEGACY_CONFIG_REL_PATH
+        raise PreflightError("INVALID_CONFIG", f"ambiguous repository config: both {code_mower_config.POLICY_SPEC_REL_PATH} and {code_mower_config.LEGACY_CONFIG_REL_PATH} exist")
+    rel = code_mower_config.POLICY_SPEC_REL_PATH if lines[0].endswith(f"\t{code_mower_config.POLICY_SPEC_REL_PATH}") else code_mower_config.LEGACY_CONFIG_REL_PATH
     try:
         size = code_mower_config.parse_trusted_config_blob_size(lines[0], expected_path=rel, max_bytes=audit_publication.MAX_CONFIG_BYTES)
     except ValueError as exc:
@@ -1522,11 +1521,13 @@ def _load_repo_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool =
     raw_text = show_proc.stdout
     if len(raw_text.encode("utf-8")) > audit_publication.MAX_CONFIG_BYTES:
         raise PreflightError("INVALID_CONFIG", "repository config exceeds maximum allowed size")
-    if rel == policy_spec.POLICY_SPEC_PATH:
+    from . import policy_spec
+
+    if rel == code_mower_config.POLICY_SPEC_REL_PATH:
         try:
             return _policy_from_spec(policy_spec.load_policy_spec_text(raw_text), source=rel)
         except (policy_spec.PolicySpecError, code_mower_config.ConfigError, ValueError) as exc:
-            raise PreflightError("INVALID_CONFIG", f"unable to parse repository {policy_spec.POLICY_SPEC_PATH}") from exc
+            raise PreflightError("INVALID_CONFIG", f"unable to parse repository {code_mower_config.POLICY_SPEC_REL_PATH}") from exc
     try:
         raw = policy_spec._parse_strict_yaml(raw_text, label=rel)
         if not isinstance(raw, Mapping):
@@ -1817,7 +1818,7 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
             policy_label = (
                 report["policy_source"]
                 if isinstance(report.get("policy_source"), str) and report.get("policy_source")
-                else policy_spec.POLICY_SPEC_PATH
+                else code_mower_config.POLICY_SPEC_REL_PATH
             )
             lines.append(
                 f"Note ({profile_label}): local preflight applies {report['fail_on']} severity gating on {peers_local} {lane_word}; "

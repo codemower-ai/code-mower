@@ -13,6 +13,7 @@ from urllib import error as url_error, parse as url_parse, request as url_reques
 import argparse
 import base64
 import http.client
+import io
 import json
 import math
 import os
@@ -229,16 +230,25 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
     ver, src = (pypi_ver or gh_ver or __version__), ("pypi" if pypi_ver else ("github_release" if gh_ver else "local_fallback"))
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
 _LEGACY_WORKFLOW_ENV_KEYS = frozenset({"CODE_MOWER_AUTHOR_EXCLUSION_JSON", "CODE_MOWER_AGENT_PR_RULES_JSON"})
+_LEGACY_CLI_SUBCOMMANDS = frozenset({
+    "audit", "gate", "gate-health", "pr-ops", "local-cli-audit", "local-llm",
+    "codex-audit", "claude-audit", "devin-cli-audit", "antigravity-cli",
+    "gemini-cli", "grok-build", "hermes-cli", "muse-cli", "coderabbit-cli",
+    "trailer-comment-labeler", "saas-reviewer-labeler", "clear-stale",
+})
+_LEGACY_CLI_SUBCMD_ALT = "|".join(re.escape(s) for s in sorted(_LEGACY_CLI_SUBCOMMANDS))
 _LEGACY_RUN_PIN_RE = re.compile(
     r"CODE_MOWER_STANDALONE_|CODE_MOWER_AUTHOR_EXCLUSION_JSON|CODE_MOWER_AGENT_PR_RULES_JSON"
-    r"|tools/code_mower_standalone|code_mower_standalone_pin\.env"
+    r"|tools/code_mower_standalone|code_mower_standalone_(?:pin\.env|shadow\.sh)"
     r"|codemower-ai/code-mower(?:/\.github/workflows/|\.git@|@)"
-    r"|\bcode-mower[ \t]+(?:audit|gate|pr-ops|local-cli-audit|codex-audit|claude-audit)\b",
+    r"|(?<![A-Za-z0-9_])run_(?:codex|claude|devin_cli|antigravity_cli|gemini_cli|grok_build|hermes_cli|muse_cli|coderabbit_cli)_audit_pr\.sh\b"
+    r"|(?<![A-Za-z0-9_])(?:code_mower\.)?(?:codex_audit_pr|claude_audit_pr|devin_cli_audit_pr|antigravity_cli_audit_pr|gemini_cli_audit_pr|grok_build_audit_pr|hermes_cli_audit_pr|muse_cli_audit_pr|coderabbit_cli_audit_pr|local_llm_audit_pr|trailer_comment_labeler|saas_reviewer_labeler|clear_stale|gate_health|p2_gate_bridge|audit_labeler_lib)(?:\.py)?(?![A-Za-z0-9_])"
+    rf"|\bcode[-_]mower[ \t]+(?:{_LEGACY_CLI_SUBCMD_ALT})\b",
     re.IGNORECASE,
 )
-_SIMPLE_INFO_LINE_RE = re.compile(r"^(?:echo|printf)(?:[ \t]+|$)", re.IGNORECASE)
-_SHELL_META_RE = re.compile(r"[;&|`<>]|\$\(")
-_STEP_SUMMARY_REDIR_RE = re.compile(r'>>?[ \t]*(?:"(?:\$GITHUB_STEP_SUMMARY|\$\{GITHUB_STEP_SUMMARY\})"|\$(?:GITHUB_STEP_SUMMARY|\{GITHUB_STEP_SUMMARY\}))[ \t]*\Z')
+_LINE_CONT_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
+_STMT_SEPARATORS = frozenset({"\n", ";", "&&", "||", "&", "|"})
+_STEP_SUMMARY_TARGETS = frozenset({"$GITHUB_STEP_SUMMARY", "${GITHUB_STEP_SUMMARY}"})
 _LEGACY_CM_WORKFLOW_EXTRA_NAMES = frozenset({"builder-lineage-producer.yml"})
 _LEGACY_CM_PREFIX_TOKEN_RE = re.compile(r"(?:^|[-_])(?:gate|audit|pr-ops|labeler|fix-round|review|lane)(?:$|[-_])")
 _LEGACY_PEER_TOKEN_RE = re.compile(r"(?:^|[-_])(?:audit|labeler|clear-stale)(?:$|[-_])")
@@ -261,16 +271,69 @@ def _env_has_legacy_cm_ref(env_map: Any) -> bool:
     return False
 
 
-def _text_has_legacy_cm_pin(text: str) -> bool:
-    for raw_line in text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
+def _is_simple_info_stmt(tokens: Sequence[str]) -> bool:
+    if not tokens or tokens[0].lower() not in {"echo", "printf"}:
+        return False
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if "$(" in tok or "`" in tok:
+            return False
+        if tok in {">", ">>"}:
+            if i + 1 >= len(tokens) or tokens[i + 1] not in _STEP_SUMMARY_TARGETS:
+                return False
+            i += 2
             continue
-        if _SIMPLE_INFO_LINE_RE.match(stripped) and not _SHELL_META_RE.search(_STEP_SUMMARY_REDIR_RE.sub("", stripped, count=1)):
-            continue
-        if _LEGACY_RUN_PIN_RE.search(stripped):
+        if tok in {"<", "<<", "<<<", "<>", ">|", "&>", "&>>"}:
+            return False
+        i += 1
+    return True
+
+
+def _stmt_has_legacy_cm_cmd(tokens: Sequence[str]) -> bool:
+    if any(_LEGACY_RUN_PIN_RE.search(tok) for tok in tokens):
+        return True
+    for idx, tok in enumerate(tokens):
+        exe = Path(tok.replace("\\", "/")).name.lower().removesuffix(".exe")
+        rest = tokens[idx + 1 :]
+        if exe in {"code-mower", "code_mower"} and rest and rest[0].lower() in _LEGACY_CLI_SUBCOMMANDS:
+            return True
+        if exe.startswith("python") and len(rest) >= 3 and rest[0] == "-m" and rest[1].lower() in {"code_mower", "code_mower.cli"} and rest[2].lower() in _LEGACY_CLI_SUBCOMMANDS:
             return True
     return False
+
+
+class _CommentNewlineStream(io.StringIO):
+    def readline(self, size: int = -1) -> str:
+        line = super().readline(size)
+        if line.endswith("\n"):
+            self.seek(self.tell() - 1)
+            return line[:-1]
+        return line
+
+
+def _text_has_legacy_cm_pin(text: str) -> bool:
+    joined = _LINE_CONT_RE.sub(r"\1", text)
+    try:
+        lex = shlex.shlex(_CommentNewlineStream(joined), posix=True, punctuation_chars=";\n&|<>")
+        lex.whitespace_split = True
+        lex.whitespace = " \t\r"
+        all_tokens = list(lex)
+    except ValueError:
+        non_comment = "\n".join(ln for ln in joined.splitlines() if not ln.lstrip().startswith("#"))
+        return bool(_LEGACY_RUN_PIN_RE.search(non_comment))
+    stmts: list[list[str]] = []
+    cur: list[str] = []
+    for tok in all_tokens:
+        if tok and (tok in _STMT_SEPARATORS or set(tok) <= {"\n", ";", "&", "|"}):
+            if cur:
+                stmts.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        stmts.append(cur)
+    return any(not _is_simple_info_stmt(stmt) and _stmt_has_legacy_cm_cmd(stmt) for stmt in stmts)
 
 
 def _workflow_has_cm_invocation(doc: Any, *, raw_text: str = "") -> bool:
