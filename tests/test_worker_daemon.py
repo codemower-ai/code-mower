@@ -435,7 +435,7 @@ class WorkerDaemonTests(unittest.TestCase):
                     codex_audit_pr._fetch_base_ref(wt, new_base_sha, expected_base_sha=diverged_sha, expected_base_ref="main", allow_verified_local_sha=True)
                 # Retargeting PR base branch (main -> release/1.0 with an ancestor base.sha) fails closed in both codex_audit_pr and claude_audit_pr.
                 retargeted_meta = {"number": 71, "title": "t", "state": "open", "base": {"ref": "release/1.0", "sha": old_base_sha, "repo": {"default_branch": "main"}}, "head": {"sha": pr_head_sha}}
-                with mock.patch.object(codex_audit_pr, "fetch_pull_request", return_value=retargeted_meta), mock.patch.object(codex_audit_pr, "_fetch_pr_head"):
+                with mock.patch.object(codex_audit_pr, "preflight_codex_cli", return_value="0.0.0"), mock.patch.object(codex_audit_pr, "fetch_pull_request", return_value=retargeted_meta), mock.patch.object(codex_audit_pr, "_fetch_pr_head"):
                     with self.assertRaisesRegex(ValueError, "does not match verified base ref"):
                         codex_audit_pr.audit_pr(codex_audit_pr.AuditConfig(github_token="tok-123", repo_paths={"acme/demo": wt}, base_ref="origin/main", verified_base_sha=new_base_sha, disable_venv=True, dry_run=True), "acme/demo", 71)
                 with mock.patch.object(claude_audit_pr, "fetch_pull_request", return_value=retargeted_meta):
