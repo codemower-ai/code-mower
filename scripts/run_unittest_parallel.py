@@ -19,6 +19,7 @@ RAN_TESTS_RE = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
 STATUS_LINE_RE = re.compile(r"^(OK|NO TESTS RAN|FAILED)(?: \(([^)]+)\))?$", re.MULTILINE)
 DETAIL_KEYS = ("skipped", "expected failures", "unexpected successes")
 DETAIL_ITEM_RE = re.compile(r"\b(skipped|expected failures|unexpected successes)=(\d+)\b")
+EXCLUDE_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MODULE_RUNNER = """\
 import importlib, pathlib, sys, unittest
 sys.path.insert(0, sys.argv[1])
@@ -172,6 +173,19 @@ def _positive_int(raw: str) -> int:
     return value
 
 
+def _normalize_exclude_prefixes(raw_values: list[str] | None) -> tuple[str, ...]:
+    prefixes: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_values or ():
+        for token in raw.split():
+            if not EXCLUDE_PREFIX_RE.match(token):
+                raise ValueError(f"invalid --exclude-prefix token: {token!r}")
+            if token not in seen:
+                seen.add(token)
+                prefixes.append(token)
+    return tuple(prefixes)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-s", "--start-dir", default="tests")
@@ -181,15 +195,32 @@ def main(argv: list[str] | None = None) -> int:
         nargs="+",
         help="Optional explicit test module paths relative to --start-dir.",
     )
+    parser.add_argument(
+        "--exclude-prefix",
+        action="extend",
+        nargs="*",
+        default=[],
+        help="Optional test module stem prefix(es) to skip (space-separated or repeatable).",
+    )
     parser.add_argument("-j", "--workers", type=_positive_int, default=min(os.cpu_count() or 4, 8))
     parser.add_argument("--top", type=int, default=10)
     args = parser.parse_args(argv)
+
+    try:
+        exclude_prefixes = _normalize_exclude_prefixes(args.exclude_prefix)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     start_dir = Path(args.start_dir).resolve()
     unsupported_inits = find_unsupported_package_inits(start_dir)
     if unsupported_inits:
         joined = ", ".join(unsupported_inits)
         print(f"ERROR: unsupported non-empty package __init__.py (may define TestCase/load_tests): {joined}", file=sys.stderr)
+        return 1
+
+    if args.modules and exclude_prefixes:
+        print("ERROR: --exclude-prefix cannot be combined with --modules", file=sys.stderr)
         return 1
 
     if args.modules:
@@ -208,6 +239,20 @@ def main(argv: list[str] | None = None) -> int:
         files = sorted(set(files))
     else:
         files = discover_test_files(start_dir, args.pattern)
+    if exclude_prefixes:
+        discovered_count = len(files)
+        kept_files = [p for p in files if not p.stem.startswith(exclude_prefixes)]
+        skipped_count = discovered_count - len(kept_files)
+        print(
+            f"Excluded {skipped_count} test module(s) matching prefixes: {', '.join(exclude_prefixes)}"
+        )
+        files = kept_files
+        if discovered_count and not files:
+            print(
+                f"ERROR: all {discovered_count} discovered test module(s) were excluded by --exclude-prefix",
+                file=sys.stderr,
+            )
+            return 1
     if not files:
         print(f"ERROR: no test modules matched {args.pattern!r} under {start_dir}", file=sys.stderr)
         return 1

@@ -278,6 +278,30 @@ class RunUnittestParallelTests(unittest.TestCase):
             self.assertEqual(rc_bad, 1)
             self.assertIn("test module not found", err_bad)
 
+    def test_exclude_prefix_filters_modules_and_preserves_default_when_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("test_acp_client.py", "test_jira_cloud.py", "test_core.py"):
+                (root / name).write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+            for argv in (["-s", str(root), "-j", "2"], ["-s", str(root), "-j", "2", "--exclude-prefix", ""], ["-s", str(root), "--exclude-prefix", "-j", "2"]):
+                rc, out, err = _run_main(argv)
+                self.assertEqual(rc, 0, msg=err)
+                self.assertIn("Ran 3 tests across 3 modules", out)
+                self.assertNotIn("Excluded ", out)
+            for argv in (["-s", str(root), "-j", "2", "--exclude-prefix", "test_acp", "test_jira"], ["-s", str(root), "-j", "2", "--exclude-prefix", "test_acp test_jira"]):
+                rc, out, err = _run_main(argv)
+                self.assertEqual(rc, 0, msg=err)
+                self.assertIn("Excluded 2 test module(s) matching prefixes: test_acp, test_jira", out)
+                self.assertIn("Ran 1 tests across 1 modules", out)
+            for argv, expected_err in (
+                (["-s", str(root), "-j", "1", "--exclude-prefix", "../evil"], "invalid --exclude-prefix token"),
+                (["-s", str(root), "-j", "1", "--modules", "test_core.py", "--exclude-prefix", "test_acp"], "cannot be combined with --modules"),
+                (["-s", str(root), "-j", "1", "--exclude-prefix", "test_"], "were excluded by --exclude-prefix"),
+            ):
+                rc, _, err = _run_main(argv)
+                self.assertEqual(rc, 1)
+                self.assertIn(expected_err, err)
+
 
 if __name__ == "__main__":
     unittest.main()
