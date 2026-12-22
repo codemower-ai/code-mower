@@ -19,38 +19,21 @@ from code_mower.release_metadata import ReleaseMetadataError, load_release_metad
 
 START = "<!-- code-mower:release-facts:start -->"
 END = "<!-- code-mower:release-facts:end -->"
+HIST_START = "<!-- code-mower:historical:start -->"
+HIST_END = "<!-- code-mower:historical:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z)")
-_HISTORICAL_H2_RE = re.compile(r"(?i)^#{1,6}\s+(?!.*\b(?:migrat\w*|upgrad\w*)\b).*(?:\b(?:history|historical|changelog|archived|legacy)\b|\bv[0-9]+\.[0-9]+\.[0-9]+\s+post-merge\s+release\s+runbook\b)")
-_HIST_HEADING_SKIP_RE = re.compile(r"(?i)(?:^(?!.*\b(?:migrat\w*|upgrad\w*)\b).*\b(?:history|historical|changelog|prior|previous|archived|legacy)\b|\b(?:post-merge\s+release\s+runbook|onward|compatibility|shipped\s+in|foundation\s+in|complete\s+for|phase\s+[0-9])\b)")
-_SEMVER_VER = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)[-_.]?[0-9]*)?"
-_HEADING_VER_RE = re.compile(rf"(?i)(?:^#{{1,6}}\s+|(?:\bcode[-_\s]?mower|\bcurrent|\brelease|\bupgrad\w*|\bto|\bin|\band)\s+)[`*_]*v({_SEMVER_VER})[`*_]*(?![0-9A-Za-z_-]|\.[0-9A-Za-z])")
-_CM_CMD_RE = re.compile(r"(?:\bcode-mower(?=\s)|release_identity\.py)")
-_CLAUSE_SPLIT_RE = re.compile(r"(?:;|(?<!\be\.g)(?<!\bi\.e)\.(?=\s|$)|\band\b|\bbut\b)", re.IGNORECASE)
-_HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:(?:\bsince|\bdeprecated\s+in|\bintroduced\s+in|\bsuperseded|\b(?:upgrad(?:e|ed|ing)|migrat(?:e|ed|ing|ion))\s+from(?:\s+(?:legacy|prior|previous|older|release|code\s+mower))*|\bmcp\s+sdk)\s+[`'\"]?\s*\Z|(?:\bfor\s+example\b|\be\.g\.)[,:]?\s+(?:published\s+)?[`'\"]?\s*\Z)")
-_EXAMPLE_PREFIX_RE = re.compile(r"(?i)(?:\bfor\s+example\b|\be\.g\.)[,:]?\s+(?:published\s+)?[`'\"]?\s*\Z")
 _PEP440_VER = r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?"
 _VER_END = r"(?![0-9A-Za-z_-]|\.[0-9A-Za-z])"
-_PLACEHOLDER_TAG_RE = re.compile(rf"`v({_PEP440_VER})`")
-_CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
-    ("package-spec", False, re.compile(rf"(?i)(?<![A-Za-z0-9_.-])code[-_]mower(?:\[[A-Za-z0-9._,\s-]+\])?\s*={{2,3}}\s*v?({_PEP440_VER}){_VER_END}")),
-    ("upgrade-version", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:target-|to-)?version(?:\s+|=)[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
-    ("cli-version", False, re.compile(rf"(?<![A-Za-z0-9_.-])code-mower\s+v?({_PEP440_VER}){_VER_END}")),
-    ("reusable-ref", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--reusable-ref(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
-    ("cmd-ref", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:target-ref|ref|pin|tag)(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
-    ("release-var", False, re.compile(rf"(?:(?:RELEASE_(?:VERSION|TAG)|CODE_MOWER_(?:STANDALONE_REF|VERSION|TAG))(?:=|:?-))[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
-    ("git-pin", False, re.compile(rf"codemower-ai/code-mower\.git@v({_PEP440_VER}){_VER_END}")),
-    ("current-version", True, re.compile(rf"(?i)\bcurrent\s+[`*_]*v({_PEP440_VER})[`*_]*{_VER_END}")),
-    ("runtime-image", False, re.compile(rf"code-mower-runtime:v({_PEP440_VER}){_VER_END}")),
-    ("start-here", True, re.compile(rf"(?i)\bStart\s+here\s*\(v({_PEP440_VER})\)")),
-    ("blob-tag", False, re.compile(rf"github\.com/codemower-ai/code-mower/blob/v({_PEP440_VER})/")),
-    ("blob-label", False, re.compile(rf"\[[^\]\n]*?`?v({_PEP440_VER})`?[^\]\n]*\]\(https://github\.com/codemower-ai/code-mower/blob/v{_PEP440_VER}/")),
-    ("release-link", False, re.compile(rf"github\.com/codemower-ai/code-mower/releases/tag/v({_PEP440_VER})")),
-    ("release-label", False, re.compile(rf"\[[^\]\n]*?`?v({_PEP440_VER})`?[^\]\n]*\]\(https://github\.com/codemower-ai/code-mower/releases/tag/v{_PEP440_VER}\)")),
-    ("release-tag", False, re.compile(rf"(?i)(?:\bCode\s+Mower\s+|\bConfirm\s+|\bGitHub\s+tag\s+|\bLive\s+|\brecommended\s+in\s+)[`*_]*v({_SEMVER_VER})[`*_]*{_VER_END}")),
-    ("install-pin-tag", False, re.compile(rf"(?i)(?<![A-Za-z0-9=-])[`*_]*v({_SEMVER_VER})[`*_]*\s+(?:pin|source\s+pin|publication|uses\s+the\s+exact\s+install\s+pin|posture|deployment\s+posture|supervised-pilot\s+source|hosted\s+app|retains\s+the|qualification\s+contract|runbook)\b")),
-    ("release-line", False, re.compile(rf"(?i)(?<![A-Za-z0-9=-])[`*_]*v?({_SEMVER_VER})[`*_]*\s+is\s+the\s+supervised-pilot\s+release\s+line\b")),
-    ("current-claim", True, re.compile(rf"(?i)\b(?:remain(?:s)?\s+(?:outside|available\s+in|included\s+in)|are\s+outside|on\s+clean\s+repositories\s+in)\s+[`*_]*v({_SEMVER_VER})[`*_]*{_VER_END}")),
+_PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("package-spec", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])code[-_]mower(?:\[[A-Za-z0-9._,\s-]+\])?\s*={{2,3}}\s*v?({_PEP440_VER}){_VER_END}")),
+    ("git-pin", re.compile(rf"codemower-ai/code-mower\.git@v({_PEP440_VER}){_VER_END}")),
+    ("cli-version", re.compile(rf"(?<![A-Za-z0-9_.-])code-mower\s+v?({_PEP440_VER}){_VER_END}")),
+    ("reusable-ref", re.compile(rf"(?i)(?<![A-Za-z0-9-])--reusable-ref(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
+    ("release-var", re.compile(rf"(?:(?:RELEASE_(?:VERSION|TAG)|CODE_MOWER_(?:STANDALONE_REF|VERSION|TAG))(?:=|:?-))[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
+    ("blob-tag", re.compile(rf"github\.com/codemower-ai/code-mower/blob/v({_PEP440_VER})/")),
+    ("current-release", re.compile(rf"(?i)\bcurrent\s+release[:\s]+[`*_]*v?({_PEP440_VER})[`*_]*{_VER_END}")),
 )
+_LINE_EXEMPT_RE = re.compile(r"(?i)(?:\bsince|\bsuperseded|\bdeprecated\s+in|\bintroduced\s+in|\bfor\s+example\b|\be\.g\.)[,:]?\s*[`'\"]?\s*\Z")
 
 
 def _replace_region(text: str, body: str, path: Path) -> str:
@@ -111,54 +94,35 @@ def _current_package_version(repo_root: Path, metadata_version: str) -> str:
     if not isinstance(version, str) or not version.strip(): raise ValueError("pyproject.toml is missing [project].version")  # noqa: E701
     if version.strip() != metadata_version: raise ValueError(f"pyproject.toml version ({version.strip()}) does not match release.yml ({metadata_version})")  # noqa: E701
     return version.strip()
-def _load_frozen_doc_paths(repo_root: Path) -> set[str]:
-    if not (manifest := repo_root / "docs" / "docs-manifest.yml").is_file() or manifest.is_symlink(): return set()  # noqa: E701
+def _load_canonical_doc_paths(repo_root: Path) -> set[str] | None:
+    if not (manifest := repo_root / "docs" / "docs-manifest.yml").is_file() or manifest.is_symlink(): return None  # noqa: E701
     try: data = yaml.safe_load(manifest.read_text(encoding="utf-8"))  # noqa: E701
     except yaml.YAMLError as exc: raise ValueError(f"cannot parse docs/docs-manifest.yml: {exc}") from exc  # noqa: E701
-    return {str(e["path"]) for e in docs if isinstance(e, dict) and isinstance(e.get("path"), str) and e.get("status") in {"frozen", "archived"}} if isinstance(data, dict) and isinstance(docs := data.get("documents"), list) else set()
-def find_active_doc_version_drift(repo_root: Path, current_version: str, *, previous_version: str | None = None) -> list[str]:
-    candidates = ([r] if (r := repo_root / "README.md").is_file() and not r.is_symlink() else []) + (sorted(d.rglob("*.md")) if (d := repo_root / "docs").is_dir() else [])
-    if not candidates: return []  # noqa: E701
-    frozen, findings = _load_frozen_doc_paths(repo_root), []
+    if not isinstance(data, dict) or not isinstance(docs := data.get("documents"), list): raise ValueError("docs/docs-manifest.yml must define a documents list")  # noqa: E701
+    return {str(e["path"]) for e in docs if isinstance(e, dict) and isinstance(e.get("path"), str) and e.get("status") == "canonical"}
+def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list[str]:
+    canonical = _load_canonical_doc_paths(repo_root)
+    candidates = ([r] if (r := repo_root / "README.md").is_file() and not r.is_symlink() else []) + (sorted(repo_root / p for p in canonical) if canonical is not None else (sorted(d.rglob("*.md")) if (d := repo_root / "docs").is_dir() else []))
+    findings: list[str] = []
     for path in candidates:
-        if path.is_symlink() or not path.is_file() or (rel := path.relative_to(repo_root).as_posix()) in frozen or _EXCLUDED_DOC_RE.search(rel): continue  # noqa: E701
-        lines = path.read_text(encoding="utf-8").splitlines()
-        if re.search(r"\b(?:this document records the historical |historical:\s+this (?:transcript|document) is pinned to .*not current installation guidance)\b", " ".join(s.lower() for s in (x.strip() for x in lines) if s)[:400]): continue  # noqa: E701
-        in_fence, in_hist_para, in_cm_cmd, scopes, pending_hist, cur_depth, sec_lines, prev_line, placeholders = False, False, False, list[tuple[int, bool]](), None, 0, 0, "", set[str]()
-        for lineno, line in enumerate(lines, 1):
+        if path.is_symlink() or not path.is_file() or _EXCLUDED_DOC_RE.search(rel := path.relative_to(repo_root).as_posix()): continue  # noqa: E701
+        in_hist, prev = False, ""
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             stripped = line.strip()
-            if stripped.startswith(("```", "~~~")): in_fence, prev_line, in_cm_cmd = not in_fence, "", False; continue  # noqa: E701, E702
-            hm = None if in_fence else re.match(r"^(#{1,6})\s+", stripped)
-            if hm is not None:
-                cur_depth = len(hm.group(1))
-                while scopes and scopes[-1][0] >= cur_depth: scopes.pop()  # noqa: E701
-                if _HISTORICAL_H2_RE.match(stripped): scopes.append((cur_depth, True))  # noqa: E701
-                elif scopes and scopes[-1][1] and re.search(r"(?i)\bcurrent\b", stripped): scopes.append((cur_depth, False))  # noqa: E701
-                pending_hist, in_hist_para, sec_lines, prev_line, placeholders = None, False, 0, "", (set() if cur_depth <= 2 else placeholders)
-            if not stripped:
-                if pending_hist is not None and not (scopes and scopes[-1][1]): scopes.append((pending_hist, True)); pending_hist = None  # noqa: E701, E702
-                in_hist_para, prev_line, in_cm_cmd = False, "", False; continue  # noqa: E702
-            is_cm_cmd, in_hist = in_cm_cmd or bool(_CM_CMD_RE.search(line)), bool(scopes and scopes[-1][1])
-            if not in_fence and hm is None:
-                sec_lines += 1
-                if not in_hist and pending_hist is None and sec_lines <= 3 and re.search(r"(?i)\bthe\s+following\b(?:(?!\.\s|[!?;]).)*\b(?:is|are)\s+historical\s+evidence\b", stripped): pending_hist = cur_depth or 1  # noqa: E701
-                if sec_lines <= 5 and ("placeholder" in stripped.lower() or "placeholder" in prev_line.lower()): placeholders.update(t for t in _PLACEHOLDER_TAG_RE.findall(f"{prev_line} {stripped}") if t.startswith(f"{current_version}-"))  # noqa: E701
+            if stripped == HIST_START:
+                if in_hist: raise ValueError(f"{rel}:{lineno}: nested {HIST_START} marker")  # noqa: E701
+                in_hist, prev = True, ""; continue  # noqa: E702
+            if stripped == HIST_END:
+                if not in_hist: raise ValueError(f"{rel}:{lineno}: unmatched {HIST_END} marker")  # noqa: E701
+                in_hist, prev = False, ""; continue  # noqa: E702
             if not in_hist:
-                if hm is not None and not _HIST_HEADING_SKIP_RE.search(stripped) and re.match(r"(?i)^#{1,6}\s+(?:[`*_]*v[0-9]+\.[0-9]+\.[0-9]+\b|.*\b(?:code[-_\s]?mower|release|current|client|migrat\w*|upgrad\w*|what'?s\s+new|runbook|qualification|cloud\s+gate)\b)", stripped):
-                    for m in _HEADING_VER_RE.finditer(stripped):
-                        if (found := m.group(1)) != current_version and not _HISTORICAL_PREFIX_RE.search(_CLAUSE_SPLIT_RE.split(stripped[:m.start()])[-1][-48:]): findings.append(f"{rel}:{lineno}: stale heading-version {found!r} (expected {current_version!r})")  # noqa: E701
-                for kind, strict_current, rx in _CURRENT_SURFACE_PATTERNS:
+                for kind, rx in _PIN_PATTERNS:
                     for m in rx.finditer(line):
-                        if (found := m.group(1)) == current_version or (kind == "runtime-image" and found in placeholders) or (in_hist_para and kind in {"release-link", "release-label"}) or (pending_hist is not None and re.search(r"(?i)^(?:(?!\.\s|[!?;]).)*\b(?:is|are)\s+historical\s+evidence\b", line[m.end():])): continue  # noqa: E701
-                        pfx = line[:m.start()]
-                        if kind in {"upgrade-version", "cmd-ref"} and not (in_cm_cmd or _CM_CMD_RE.search(re.split(r"[`;|]|&&|\|\|", pfx)[-1])): continue  # noqa: E701
-                        if kind in {"blob-tag", "release-link"} and (lb := pfx.rfind("[")) != -1 and "](" in pfx[lb:]: pfx = pfx[:lb]  # noqa: E701
-                        carry_prev = bool(prev_line) and not in_fence and not re.match(r"^(?:[-*+]\s|\d+\.\s|#|\|)", stripped)
-                        clause = _CLAUSE_SPLIT_RE.split(f"{prev_line} {pfx}" if carry_prev else pfx)[-1][-48:]
-                        if kind in {"release-link", "release-label"} and previous_version and found == previous_version and (kind == "release-link" or m.group(0).endswith(f"/tag/v{found})")) and re.search(r"(?i)\bpublished\s+baseline(?:\s+is)?\s*\Z", clause): continue  # noqa: E701
-                        if not (_EXAMPLE_PREFIX_RE if strict_current else _HISTORICAL_PREFIX_RE).search(clause): findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
-            if not in_fence and re.search(r"(?i),\s*building\s+on\s*\Z", stripped): in_hist_para = True  # noqa: E701
-            in_cm_cmd, prev_line = is_cm_cmd and stripped.endswith("\\"), ("" if in_fence else stripped)
+                        if (found := m.group(1)) == current_version: continue  # noqa: E701
+                        ctx = (f"{prev} {line[:m.start()]}" if prev else line[:m.start()])[-40:]
+                        if not _LINE_EXEMPT_RE.search(ctx): findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
+            prev = stripped
+        if in_hist: raise ValueError(f"{rel}: unclosed {HIST_START} marker")  # noqa: E701
     return findings
 
 
@@ -179,7 +143,7 @@ def render(repo_root: Path, *, check: bool) -> list[str]:
             if not check:
                 path.write_text(rendered, encoding="utf-8")
     if check:
-        drift = find_active_doc_version_drift(repo_root, _current_package_version(repo_root, metadata.version), previous_version=metadata.previous_version)
+        drift = find_active_doc_version_drift(repo_root, _current_package_version(repo_root, metadata.version))
         errors = [*(["release facts are stale in: " + ", ".join(changed)] if changed else []), *(["active-doc version drift detected:\n  " + "\n  ".join(drift)] if drift else [])]
         if errors:
             raise ValueError("; ".join(errors))

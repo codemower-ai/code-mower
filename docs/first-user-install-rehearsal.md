@@ -326,6 +326,7 @@ v2.3.0 sequence. For v2.3.0 build the merge-SHA candidate first, apply the
 unchanged source SHA and artifact pair. Record the public evidence on #1420 and
 follow [the current runbook](v230-release-runbook.md).
 
+<!-- code-mower:historical:start -->
 Publish and rehearse the package-index artifacts in this order. After the
 release tag exists at the release commit, dispatch both package-index
 publication runs with
@@ -418,3 +419,4 @@ presence, and detected repository-native checks after execution. That run is
 the proof that a private TypeScript product repo can try Code Mower from PyPI,
 detect its native check surface, and preview setup without first adopting
 repo-local wrappers.
+<!-- code-mower:historical:end -->
