@@ -16,11 +16,25 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from packaging.version import Version
 import yaml
 
 from code_mower import __version__, release_metadata, release_readiness
 
 ROOT = Path(__file__).resolve().parents[1]
+CURRENT_RELEASE = release_metadata.load_release_metadata(ROOT)
+CURRENT_VERSION = CURRENT_RELEASE.version
+CURRENT_TAG = CURRENT_RELEASE.tag
+CURRENT_SPEC = CURRENT_RELEASE.package_spec
+CURRENT_NOTES = CURRENT_RELEASE.documents["notes"]
+CURRENT_QUALIFICATION = CURRENT_RELEASE.documents["qualification"]
+CURRENT_RUNBOOK = CURRENT_RELEASE.documents["runbook"]
+CURRENT_QUALIFICATION_DOC_NAME = Path(CURRENT_QUALIFICATION).relative_to("docs").as_posix()
+_PARSED_CURRENT = Version(CURRENT_VERSION)
+NEXT_SYNTHETIC_VERSION = f"{_PARSED_CURRENT.major}.{_PARSED_CURRENT.minor + 1}.0"
+NEXT_SYNTHETIC_TAG = f"v{NEXT_SYNTHETIC_VERSION}"
+NEXT_SYNTHETIC_SPEC = f"code-mower=={NEXT_SYNTHETIC_VERSION}"
+NEXT_SYNTHETIC_MISMATCH_VERSION = f"{_PARSED_CURRENT.major}.{_PARSED_CURRENT.minor + 1}.1"
 spec = importlib.util.spec_from_file_location("release_candidate", ROOT / "scripts/release_candidate.py")
 candidate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(candidate)
@@ -40,19 +54,19 @@ class ArtifactTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.dist = Path(self.temp.name)
         with zipfile.ZipFile(self.dist / candidate.NAMES[0], "w") as archive:
-            archive.writestr("code_mower-2.3.0.dist-info/METADATA",
-                             "Name: code-mower\nVersion: 2.3.0\nRequires-Dist: PyYAML>=6.0\nRequires-Dist: packaging>=23.2\n")
+            archive.writestr(f"code_mower-{CURRENT_VERSION}.dist-info/METADATA",
+                             f"Name: code-mower\nVersion: {CURRENT_VERSION}\nRequires-Dist: PyYAML>=6.0\nRequires-Dist: packaging>=23.2\n")
             for module in candidate.MODULES:
                 archive.writestr("code_mower/" + module, b"synthetic")
             for doc in candidate.DOCS:
-                archive.writestr("code_mower-2.3.0.data/data/share/code-mower/docs/" + doc, b"synthetic")
+                archive.writestr(f"code_mower-{CURRENT_VERSION}.data/data/share/code-mower/docs/" + doc, b"synthetic")
         with tarfile.open(self.dist / candidate.NAMES[1], "w:gz") as archive:
             for path in (["src/code_mower/" + m for m in candidate.MODULES] +
                          ["docs/" + d for d in candidate.DOCS]):
-                info = tarfile.TarInfo("code_mower-2.3.0/" + path)
+                info = tarfile.TarInfo(f"code_mower-{CURRENT_VERSION}/" + path)
                 info.size = 9
                 archive.addfile(info, io.BytesIO(b"synthetic"))
-        self.manifest = {"schema": candidate.SCHEMA, "version": "2.3.0", "source_sha": SHA,
+        self.manifest = {"schema": candidate.SCHEMA, "version": CURRENT_VERSION, "source_sha": SHA,
                          "kind": "candidate", "release_pr": 42,
                          "artifacts": {name: candidate.digest(self.dist / name) for name in candidate.NAMES},
                          "inventory": candidate.inspect(self.dist)}
@@ -98,7 +112,7 @@ class ArtifactTests(unittest.TestCase):
         wheel = self.dist / candidate.NAMES[0]
         with zipfile.ZipFile(wheel) as archive:
             files = {name: archive.read(name) for name in archive.namelist()}
-        files["code_mower-2.3.0.dist-info/METADATA"] += (
+        files[f"code_mower-{CURRENT_VERSION}.dist-info/METADATA"] += (
             b'Requires-Dist: slack-sdk; python_version >= "3.12" or extra == "coworker"\n'
         )
         with zipfile.ZipFile(wheel, "w") as archive:
@@ -121,8 +135,8 @@ class RehearsalEvidenceTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.dist = Path(self.temp.name)
-        # A future version uses the manifest's wheel identity, not a v2.3.0 key.
-        self.wheel = "code_mower-2.4.0-py3-none-any.whl"
+        # A future version uses the manifest's wheel identity, not the current release key.
+        self.wheel = f"code_mower-{NEXT_SYNTHETIC_VERSION}-py3-none-any.whl"
         self.manifest = {"source_sha": SHA, "artifacts": {self.wheel: "b" * 64}}
         self.evidence = {"schema": candidate.REHEARSAL_SCHEMA, "status": "pass",
                          "source_sha": SHA, "artifact_sha256": "b" * 64,
@@ -175,23 +189,23 @@ class CanaryCandidateEquivalenceTests(unittest.TestCase):
             self.final, self.final_sha, 101,
             changes={
                 "code_mower/audit_publication.py": b"final audit publication",
-                "code_mower-2.3.0.data/data/share/code-mower/docs/v230-qualification.md":
+                f"code_mower-{CURRENT_VERSION}.data/data/share/code-mower/docs/{CURRENT_QUALIFICATION_DOC_NAME}":
                     b"final qualification",
-                "code_mower-2.3.0.dist-info/METADATA": self._metadata(b"final description"),
-                "code_mower-2.3.0.dist-info/RECORD": b"final record",
+                f"code_mower-{CURRENT_VERSION}.dist-info/METADATA": self._metadata(b"final description"),
+                f"code_mower-{CURRENT_VERSION}.dist-info/RECORD": b"final record",
             },
         )
 
     @staticmethod
     def _metadata(description=b"prior description"):
-        return (b"Name: code-mower\nVersion: 2.3.0\nSummary: stable\n"
-                b"Requires-Dist: PyYAML>=6.0\nRequires-Dist: packaging>=23.2\n\n" + description)
+        return (f"Name: code-mower\nVersion: {CURRENT_VERSION}\nSummary: stable\n"
+                "Requires-Dist: PyYAML>=6.0\nRequires-Dist: packaging>=23.2\n\n").encode("utf-8") + description
 
     def _wheel_files(self):
         files = {
-            "code_mower-2.3.0.dist-info/METADATA": self._metadata(),
-            "code_mower-2.3.0.dist-info/RECORD": b"prior record",
-            "code_mower-2.3.0.dist-info/entry_points.txt":
+            f"code_mower-{CURRENT_VERSION}.dist-info/METADATA": self._metadata(),
+            f"code_mower-{CURRENT_VERSION}.dist-info/RECORD": b"prior record",
+            f"code_mower-{CURRENT_VERSION}.dist-info/entry_points.txt":
                 b"[console_scripts]\ncode-mower=code_mower.cli:main\n",
             "code_mower/audit_publication.py": b"prior audit publication",
             "code_mower/release_readiness.py": b"prior release readiness",
@@ -201,7 +215,7 @@ class CanaryCandidateEquivalenceTests(unittest.TestCase):
         }
         files.update({"code_mower/" + module: b"stable required module"
                       for module in candidate.MODULES})
-        files.update({"code_mower-2.3.0.data/data/share/code-mower/docs/" + doc:
+        files.update({f"code_mower-{CURRENT_VERSION}.data/data/share/code-mower/docs/" + doc:
                       b"stable documentation" for doc in candidate.DOCS})
         return files
 
@@ -215,7 +229,7 @@ class CanaryCandidateEquivalenceTests(unittest.TestCase):
         with tarfile.open(path / candidate.NAMES[1], "w:gz") as archive:
             for member in (["src/code_mower/" + name for name in candidate.MODULES] +
                            ["docs/" + name for name in candidate.DOCS]):
-                info = tarfile.TarInfo("code_mower-2.3.0/" + member)
+                info = tarfile.TarInfo(f"code_mower-{CURRENT_VERSION}/" + member)
                 info.size = len(b"synthetic")
                 archive.addfile(info, io.BytesIO(b"synthetic"))
         manifest = {
@@ -247,9 +261,9 @@ class CanaryCandidateEquivalenceTests(unittest.TestCase):
         self.assertTrue(result["required_canary_members_unchanged"])
         self.assertEqual(result["changed_wheel_members"], sorted({
             "code_mower/audit_publication.py",
-            "code_mower-2.3.0.data/data/share/code-mower/docs/v230-qualification.md",
-            "code_mower-2.3.0.dist-info/METADATA",
-            "code_mower-2.3.0.dist-info/RECORD",
+            f"code_mower-{CURRENT_VERSION}.data/data/share/code-mower/docs/{CURRENT_QUALIFICATION_DOC_NAME}",
+            f"code_mower-{CURRENT_VERSION}.dist-info/METADATA",
+            f"code_mower-{CURRENT_VERSION}.dist-info/RECORD",
         }))
         self.assertEqual(set(result["changed_wheel_member_sha256"]),
                          set(result["changed_wheel_members"]))
@@ -275,8 +289,8 @@ class CanaryCandidateEquivalenceTests(unittest.TestCase):
         final = self.root / "bad-metadata"
         metadata = self._metadata(b"final description").replace(b"Summary: stable", b"Summary: changed")
         self._write_candidate(final, self.final_sha, 101, changes={
-            "code_mower-2.3.0.dist-info/METADATA": metadata,
-            "code_mower-2.3.0.dist-info/RECORD": b"final record",
+            f"code_mower-{CURRENT_VERSION}.dist-info/METADATA": metadata,
+            f"code_mower-{CURRENT_VERSION}.dist-info/RECORD": b"final record",
         })
         with patch.object(candidate, "run", return_value=""), \
                 self.assertRaisesRegex(ValueError, "metadata headers"):
@@ -344,7 +358,7 @@ class WorkflowBindingTests(unittest.TestCase):
         self.assertIn("python -m pip install", dependency_step["run"])
         self.assertIn("PyYAML>=6.0", dependency_step["run"])
         self.assertIn("packaging>=23.2", dependency_step["run"])
-        self.assertNotIn("code_mower-2.3.0-py3-none-any.whl", self.publish)
+        self.assertNotIn(CURRENT_RELEASE.distribution_names[0], self.publish)
         self.assertNotIn("python -m build", self.publish)
         verification = self.publish.index("python scripts/release_candidate.py verify")
         self.assertIn("--require-candidate", self.publish[verification:])
@@ -391,13 +405,13 @@ class WorkflowBindingTests(unittest.TestCase):
             release_readiness._incomplete_documented_dispatches(
                 raw,
                 {
-                    "docs/v230-release-runbook.md": (
-                        'gh workflow run release.yml --repo "$REPO" --ref v2.3.0 '
+                    CURRENT_RUNBOOK: (
+                        f'gh workflow run release.yml --repo "$REPO" --ref {CURRENT_TAG} '
                         '-f expected_sha="$RELEASE_SHA" -f publish_pypi=false'
                     )
                 },
             ),
-            ["docs/v230-release-runbook.md dispatch 1 omits -f candidate_run_id="],
+            [f"{CURRENT_RUNBOOK} dispatch 1 omits -f candidate_run_id="],
         )
 
     @staticmethod
@@ -1121,9 +1135,9 @@ class VersionNeutralReleaseMetadataTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         documents = {
-            "notes": "docs/v230-release-notes.md",
-            "qualification": "docs/v230-qualification.md",
-            "runbook": "docs/v230-release-runbook.md",
+            "notes": CURRENT_NOTES,
+            "qualification": CURRENT_QUALIFICATION,
+            "runbook": CURRENT_RUNBOOK,
             "installation": "docs/install.md",
             "publication": "docs/pypi-release.md",
         }
@@ -1140,11 +1154,11 @@ class VersionNeutralReleaseMetadataTests(unittest.TestCase):
         (self.root / "docs/pypi-release.md").write_text(marker_region)
         self.manifest = {
             "schema": release_metadata.SCHEMA,
-            "version": "2.4.0",
-            "previous_version": "2.3.0",
+            "version": NEXT_SYNTHETIC_VERSION,
+            "previous_version": CURRENT_VERSION,
             "previous_wheel_sha256": "a" * 64,
-            "tag": "v2.4.0",
-            "package_spec": "code-mower==2.4.0",
+            "tag": NEXT_SYNTHETIC_TAG,
+            "package_spec": NEXT_SYNTHETIC_SPEC,
             "stage": "candidate",
             "python": {"minimum": "3.13", "tested": ["3.13", "3.14"]},
             "documents": documents,
@@ -1158,11 +1172,14 @@ class VersionNeutralReleaseMetadataTests(unittest.TestCase):
 
     def test_future_release_identity_and_artifact_names_come_from_manifest(self):
         metadata = release_metadata.load_release_metadata(self.root)
-        self.assertEqual(metadata.tag, "v2.4.0")
-        self.assertEqual(metadata.package_spec, "code-mower==2.4.0")
+        self.assertEqual(metadata.tag, NEXT_SYNTHETIC_TAG)
+        self.assertEqual(metadata.package_spec, NEXT_SYNTHETIC_SPEC)
         self.assertEqual(
             metadata.distribution_names,
-            ("code_mower-2.4.0-py3-none-any.whl", "code_mower-2.4.0.tar.gz"),
+            (
+                f"code_mower-{NEXT_SYNTHETIC_VERSION}-py3-none-any.whl",
+                f"code_mower-{NEXT_SYNTHETIC_VERSION}.tar.gz",
+            ),
         )
 
     def test_renderer_updates_regions_and_check_detects_drift(self):
@@ -1170,14 +1187,19 @@ class VersionNeutralReleaseMetadataTests(unittest.TestCase):
         self.assertEqual(changed, ["README.md", "docs/install.md", "docs/pypi-release.md"])
         self.assertEqual(release_renderer.render(self.root, check=True), [])
         readme = (self.root / "README.md").read_text()
-        self.assertIn("Code Mower `v2.4.0`", readme)
+        self.assertIn(f"Code Mower `{NEXT_SYNTHETIC_TAG}`", readme)
         self.assertIn("Python 3.13 or newer", readme)
-        (self.root / "README.md").write_text(readme.replace("v2.4.0", "v2.4.1"))
+        (self.root / "README.md").write_text(
+            readme.replace(NEXT_SYNTHETIC_TAG, f"v{NEXT_SYNTHETIC_MISMATCH_VERSION}")
+        )
         with self.assertRaisesRegex(ValueError, "README.md"):
             release_renderer.render(self.root, check=True)
 
     def test_mismatched_tag_or_package_spec_is_rejected(self):
-        for field, value in (("tag", "v2.4.1"), ("package_spec", "code-mower==2.4.1")):
+        for field, value in (
+            ("tag", f"v{NEXT_SYNTHETIC_MISMATCH_VERSION}"),
+            ("package_spec", f"code-mower=={NEXT_SYNTHETIC_MISMATCH_VERSION}"),
+        ):
             broken = dict(self.manifest, **{field: value})
             (self.root / release_metadata.MANIFEST_PATH).write_text(
                 yaml.safe_dump(broken, sort_keys=False)
@@ -1190,18 +1212,19 @@ class VersionNeutralReleaseMetadataTests(unittest.TestCase):
 
 class ReleaseContractTests(unittest.TestCase):
     def test_identity_and_readiness(self):
-        self.assertEqual(__version__, "2.3.0")
+        self.assertEqual(__version__, CURRENT_VERSION)
         metadata = release_metadata.load_release_metadata(ROOT)
         self.assertEqual(metadata.version, __version__)
         self.assertEqual(metadata.stage, "stable")
-        self.assertEqual(metadata.previous_version, "2.2.0")
-        self.assertEqual(
-            metadata.previous_wheel_sha256,
-            "25f67a89acfbf5bdd2a950eb5575c27b771dfd1061d5f3991304481b2b9c967c",
+        self.assertLess(Version(metadata.previous_version), Version(metadata.version))
+        self.assertRegex(metadata.previous_wheel_sha256, r"^[0-9a-f]{64}$")
+        self.assertIn(
+            f"## {metadata.previous_version}",
+            (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"),
         )
         self.assertTrue({
-            "docs/v230-release-notes.md", "docs/v230-qualification.md",
-            "docs/v230-release-runbook.md", "docs/v2-zero-workflow-onboarding.md",
+            CURRENT_NOTES, CURRENT_QUALIFICATION,
+            CURRENT_RUNBOOK, "docs/v2-zero-workflow-onboarding.md",
         }.issubset(metadata.required_docs))
         self.assertTrue(
             {
@@ -1265,10 +1288,10 @@ class ReleaseContractTests(unittest.TestCase):
         self.assertEqual(release_readiness.render_release_readiness(ROOT)["status"], "pass")
 
     def test_removing_exact_candidate_qualification_or_moving_tag_first_blocks(self):
-        text = (ROOT / "docs/v230-release-runbook.md").read_text()
+        text = (ROOT / CURRENT_RUNBOOK).read_text()
         for bad in (
             text.replace("## 3. Qualify the exact candidate", "## Removed qualification"),
-            text.replace('git tag -a v2.3.0 "$RELEASE_SHA"', "tag removed"),
+            text.replace(f'git tag -a {CURRENT_TAG} "$RELEASE_SHA"', "tag removed"),
             text.replace("aggregate campaign ACU", "unspecified budget"),
             text.replace(
                 "capability-gated lifecycle-summary",
@@ -1280,11 +1303,13 @@ class ReleaseContractTests(unittest.TestCase):
                 self.assertTrue(order or assertions)
 
     def test_minor_release_contract_keeps_scope_and_observations_explicit(self):
-        runbook = (ROOT / "docs/v230-release-runbook.md").read_text()
-        qualification = (ROOT / "docs/v230-qualification.md").read_text()
+        runbook = (ROOT / CURRENT_RUNBOOK).read_text(encoding="utf-8")
+        qualification = (ROOT / CURRENT_QUALIFICATION).read_text(encoding="utf-8")
+        notes = (ROOT / CURRENT_NOTES).read_text(encoding="utf-8")
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         for marker in (
             "fresh install without uv or pipx",
-            "upgrade from v2.2.0",
+            f"upgrade from v{CURRENT_RELEASE.previous_version}",
             "remote observer",
             "safe init",
             "basic Slack lifecycle",
@@ -1298,9 +1323,30 @@ class ReleaseContractTests(unittest.TestCase):
             with self.subTest(marker=marker):
                 self.assertIn(marker, runbook)
         self.assertNotIn("CODE_MOWER_CANDIDATE_RUN_ID", runbook)
+        self.assertIn(f"v{CURRENT_RELEASE.previous_version}", qualification)
+        self.assertIn(f"## {CURRENT_VERSION}", changelog)
+        entry = changelog.split(f"## {CURRENT_VERSION}", 1)[1].split("\n## ", 1)[0]
+        inventory = re.findall(r"^\| #(\d+) \| `([0-9a-f]{40})` \|", qualification, re.M)
+        self.assertGreater(len(inventory), 0)
+        inventory_prs = {int(pr) for pr, _ in inventory}
+        self.assertEqual(len(inventory_prs), len(inventory))
+        self.assertEqual(len({sha for _, sha in inventory}), len(inventory))
+        wheel_digest_re = rf"(?i)\bwheel\b[^`\n]*`{re.escape(CURRENT_RELEASE.previous_wheel_sha256)}`"
+        for document in (qualification, notes, runbook):
+            self.assertRegex(document, wheel_digest_re)
+        for label, document in (("changelog", entry), ("notes", notes), ("runbook", runbook)):
+            with self.subTest(document=label):
+                refs = {int(n) for n in re.findall(r"#(\d+)", document)}
+                self.assertTrue(inventory_prs.issubset(refs))
+
+    def test_v230_historical_release_record_stays_intact(self):
+        """Immutable published v2.3.0 release docs remain reconciled across future releases."""
+        runbook = (ROOT / "docs/v230-release-runbook.md").read_text(encoding="utf-8")
+        qualification = (ROOT / "docs/v230-qualification.md").read_text(encoding="utf-8")
+        notes = (ROOT / "docs/v230-release-notes.md").read_text(encoding="utf-8")
+        entry = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split("## 2.3.0", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("upgrade from v2.2.0", runbook)
         self.assertIn("v2.2.0 (#1418", qualification)
-        notes = (ROOT / "docs/v230-release-notes.md").read_text()
-        entry = (ROOT / "CHANGELOG.md").read_text().split("## 2.3.0", 1)[1].split("\n## ", 1)[0]
         expected = {
             1408, 1421, 1422, 1423, 1424, 1425, 1426, 1427,
             1428, 1429, 1430, 1432, 1433, 1434, 1435, 1436, 1437,
@@ -1342,7 +1388,7 @@ class ReleaseContractTests(unittest.TestCase):
                 self.assertIn(tok, qualification)
 
     def test_later_versions_do_not_revert_to_building_at_publication(self):
-        with patch.object(release_readiness, "_python_package_version", return_value="2.3.0"):
+        with patch.object(release_readiness, "_python_package_version", return_value=CURRENT_VERSION):
             payload = release_readiness.render_release_readiness(ROOT)
         checks = {c["id"]: c for c in payload["checks"]}
         for name in ("distribution-build-and-verify", "post-merge-release-runbook-ordered",
@@ -1351,9 +1397,9 @@ class ReleaseContractTests(unittest.TestCase):
                 self.assertEqual(checks[name]["status"], "pass")
         ordered = checks["post-merge-release-runbook-ordered"]["detail"]
         asserted = checks["post-merge-release-runbook-asserted"]["detail"]
-        self.assertEqual(ordered["release_tag"], "v2.3.0")
-        self.assertIn("docs/v230-release-runbook.md", ordered["required_commands"][0])
-        self.assertNotIn("gh release create v2.3.0", ordered["required_commands"])
+        self.assertEqual(ordered["release_tag"], CURRENT_TAG)
+        self.assertIn(CURRENT_RUNBOOK, ordered["required_commands"][0])
+        self.assertNotIn(f"gh release create {CURRENT_TAG}", ordered["required_commands"])
         self.assertEqual(asserted["required_assertions"],
                          ["merge SHA and retained artifact binding; explicit owner gates"])
         self.assertEqual(payload["next_actions"][0]["id"], "immutable-candidate-first")
@@ -1361,12 +1407,12 @@ class ReleaseContractTests(unittest.TestCase):
         dispatches = [a for a in payload["next_actions"] if "gh workflow run release.yml" in a["command"]]
         self.assertEqual(len(dispatches), 3)
         for action in dispatches:
-            self.assertIn("--ref v2.3.0", action["command"])
+            self.assertIn(f"--ref {CURRENT_TAG}", action["command"])
             self.assertIn('-f candidate_run_id="$CANDIDATE_RUN_ID"', action["command"])
 
     def test_later_versions_still_reject_missing_candidate_runbook_gates(self):
         original = release_readiness._read_text_if_exists
-        runbook_path = ROOT / "docs/v230-release-runbook.md"
+        runbook_path = ROOT / CURRENT_RUNBOOK
         for marker, check_id, detail in (
             ("## 3. Qualify the exact candidate", "post-merge-release-runbook-ordered", "missing_or_out_of_order"),
             ("aggregate campaign ACU", "post-merge-release-runbook-asserted", "missing_assertions"),
@@ -1375,7 +1421,7 @@ class ReleaseContractTests(unittest.TestCase):
                 text = original(path)
                 return text.replace(marker, "") if path == runbook_path else text
             with self.subTest(marker=marker), \
-                    patch.object(release_readiness, "_python_package_version", return_value="2.3.0"), \
+                    patch.object(release_readiness, "_python_package_version", return_value=CURRENT_VERSION), \
                     patch.object(release_readiness, "_read_text_if_exists", side_effect=read):
                 checks = release_readiness.render_release_readiness(ROOT)["checks"]
             check = next(c for c in checks if c["id"] == check_id)
