@@ -419,8 +419,9 @@ def classify_housekeeping_workflow(wf: Mapping[str, Any] | None, *, slug: str, r
     eff_prs = commit_pulls if empty_prt_ok else prs
     src_ok = isinstance(eff_prs, list) and bool(eff_prs) and all(isinstance(e, Mapping) and isinstance(b := e.get("base"), Mapping) and isinstance(br := b.get("repo"), Mapping) and str(b.get("ref") or "").strip() == default_branch and br.get("id") == repo_id for e in eff_prs) and any(e.get("number") == pr_number and (empty_prt_ok or (isinstance(e.get("head"), Mapping) and str(e["head"].get("sha") or "").strip().lower() == target_sha)) for e in eff_prs)
     return (wfp if (wfs is not None and run_suite_id == wfs and wf_sha == target_sha and default_branch and base_branch == default_branch and ev_ok and src_ok) else None), suite_match, False
-def _check_historical_ci_passed(client: Any, slug: str, sha: str, *, pr_number: int, base_branch: str, is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None, touched_paths: frozenset[str] | None) -> bool:
-    if (runs := _safe_api(client.list_check_runs, slug, sha)) is None or (statuses := _safe_api(client.list_commit_statuses, slug, sha)) is None:
+def _check_historical_ci_passed(client: Any, slug: str, sha: str, *, pr_number: int, base_branch: str, is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None, touched_paths: frozenset[str] | None, check_runs: Sequence[Mapping[str, Any]] | None = None) -> bool:
+    runs = check_runs if check_runs is not None else _safe_api(client.list_check_runs, slug, sha)
+    if runs is None or (statuses := _safe_api(client.list_commit_statuses, slug, sha)) is None:
         return False
     passing, seen_ctx = False, set()
     for run in runs:
@@ -568,13 +569,16 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
             if _ok(body, rid, cid, rsha):
                 order_items.append((rsha, (pts, cid, idx)))
                 c_shas.append(rsha)
-    all_hist_shas, bad_shas = list(dict.fromkeys([*cand_shas, *c_shas]))[-cap:], set()
+    all_hist_shas, bad_shas, runs_by_sha = list(dict.fromkeys([*reversed(c_shas), *cand_shas]))[-cap:], set(), {}
+    hist_scope = set(all_hist_shas) | {target}
+    order_items = [it for it in order_items if it[0] in hist_scope]
     for rsha in all_hist_shas:
         if rsha == target:
             continue
         if (runs := _safe_api(client.list_check_runs, slug, rsha)) is None:
             bad_shas.add(rsha); continue  # noqa: E702
-        for (_s, lane), ((_st, rid, idx), run) in _latest_trusted_check_runs(runs, target_sha=rsha, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_product).items():
+        runs_by_sha[rsha] = tuple(runs)
+        for (_s, lane), ((_st, rid, idx), run) in _latest_trusted_check_runs(runs_by_sha[rsha], target_sha=rsha, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_product).items():
             if lane not in req_info[0]:
                 continue
             after_bc, pts = _check_run_after_base_change(run, latest_base_change_at), p2_cap._parse_timestamp(_check_run_timestamp(run))
@@ -603,7 +607,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     if len(verified := ordered[reset_idx:]) < repo_policy.p2_round_limit:
         return diffs, {}, tuple(hist_runs)
     verified_set, touched = set(verified), None if base_touched_paths is None else (base_touched_paths | frozenset(p.lower() for cf, rf in diffs.values() for p in (*cf, *(x for pair in rf for x in pair))))
-    ci_map = {sha: _check_historical_ci_passed(client, slug, sha, pr_number=pr_number, base_branch=base_branch, is_internal_check=is_internal_check, housekeeping_re=housekeeping_re, passing_conclusions=passing_conclusions, verify_hk=verify_hk, touched_paths=touched) for sha in verified if sha != target}
+    ci_map = {sha: (sha in runs_by_sha and _check_historical_ci_passed(client, slug, sha, pr_number=pr_number, base_branch=base_branch, is_internal_check=is_internal_check, housekeeping_re=housekeeping_re, passing_conclusions=passing_conclusions, verify_hk=verify_hk, touched_paths=touched, check_runs=runs_by_sha[sha])) for sha in verified if sha != target}
     return diffs, ci_map, tuple(r for r in hist_runs if (s := str(r.get("head_sha") or "").strip().lower()) in verified_set or s in bad_shas)
 
 def effective_snapshot_blocker_severities(snapshot: Any, changed_paths: Sequence[str] | None = None) -> tuple[str, ...]:

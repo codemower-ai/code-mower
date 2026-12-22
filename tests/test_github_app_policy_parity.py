@@ -577,7 +577,10 @@ class PolicyParityTests(unittest.TestCase):
         v_need_log = rec.reconcile_pr("acme/widget", 77).verdict
         grad_body = p2_cap.format_p2_cap_graduation_marker(head_sha=head, followup_issue="#888", counted_rounds=6, limit=6, remaining_finding_ids=(f"codex:{6:020x}",), pr_number=77)
         server.comments[("acme/widget", 77)] = [{"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:20:00Z", "body": grad_body}]
+        paths_before = len(server.paths)
         v_grad = rec.reconcile_pr("acme/widget", 77).verdict
+        hist_cr_fetches = [p for p in server.paths[paths_before:] if p.endswith("/check-runs") and head not in p]
+        self.assertEqual(len(hist_cr_fetches), len(set(hist_cr_fetches)))
         server.files[("acme/widget", 77)] = [{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 2, "deletions": 0}]
         v_prot = rec.reconcile_pr("acme/widget", 77).verdict
         server.files[("acme/widget", 77)] = [{"filename": "src/mod_5.py", "status": "modified", "additions": 4, "deletions": 2}]
