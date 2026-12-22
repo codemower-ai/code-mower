@@ -842,6 +842,7 @@ class DoctorFleetTests(unittest.TestCase):
             env.add_repo("owner/hybrid-renamed-dispatch-env", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-scheduler.yml": "name: Custom Scheduler\njobs:\n  d:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_BUILDER_LANES_JSON: '[]'\n    steps:\n      - run: echo dispatch\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-hosted-bridge-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/devin-audit-bridge.yml": ci_wf}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-hosted-bridge-renamed", files={".code-mower/policy.yml": valid_policy, ".github/workflows/requeue-review.yml": "name: Custom Requeue\njobs:\n  requeue:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Requeue Devin hosted review\n        env:\n          PR_NUMBER: '1'\n          EXPECTED_HEAD_SHA: ''\n          NEEDS_LABEL: needs-devin-audit\n        run: echo ok\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-inline-standalone-pin", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\n"}, variables=base_vars, secrets=[])
 
             rep_mix = doctor_fleet.run_fleet_doctor(
                 fleet_repos=[
@@ -851,7 +852,7 @@ class DoctorFleetTests(unittest.TestCase):
                     "owner/hybrid-step-uses", "owner/hybrid-env-standalone", "owner/hybrid-env-embedded",
                     "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-custom-runner-map",
                     "owner/hybrid-renamed-dispatch-title", "owner/hybrid-renamed-dispatch-env",
-                    "owner/hybrid-hosted-bridge-wf", "owner/hybrid-hosted-bridge-renamed",
+                    "owner/hybrid-hosted-bridge-wf", "owner/hybrid-hosted-bridge-renamed", "owner/hybrid-inline-standalone-pin",
                 ],
                 gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "2.3.0", rules_check_fn=_OK_RULES, env={}, home=home,
             )
@@ -883,7 +884,7 @@ class DoctorFleetTests(unittest.TestCase):
             "owner/hybrid-step-uses", "owner/hybrid-env-standalone", "owner/hybrid-env-embedded",
             "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-custom-runner-map",
             "owner/hybrid-renamed-dispatch-title", "owner/hybrid-renamed-dispatch-env",
-            "owner/hybrid-hosted-bridge-wf", "owner/hybrid-hosted-bridge-renamed",
+            "owner/hybrid-hosted-bridge-wf", "owner/hybrid-hosted-bridge-renamed", "owner/hybrid-inline-standalone-pin",
         ):
             self.assertEqual(cm[f"fleet.repo.{warn_slug}.version_pin"].status, STATUS_WARN, warn_slug)
         deep_runs_on: dict[str, object] = {"labels": "code-mower-audit"}
@@ -904,7 +905,7 @@ class DoctorFleetTests(unittest.TestCase):
         env.add_repo("owner/zero-conflict-cfg", files={".code-mower/policy.yml": valid_policy, "code-mower.yml": "version: 1\n"})
         env.add_repo("owner/zero-actions-pub", files={".code-mower/policy.yml": actions_policy})
         env.add_repo("owner/zero-plus-legacy", files={".code-mower/policy.yml": valid_policy, ".github/workflows/local-cli-audit.yml": ci_wf})
-        env.add_repo("owner/zero-plus-shell-pin", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    env:\n      CODE_MOWER_STANDALONE_REF: v2.2.0\n    steps:\n      - run: ./tools/code_mower_standalone_shadow.sh\n"})
+        env.add_repo("owner/zero-plus-shell-pin", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\n"})
         env.add_repo("owner/hybrid-pin", files={".code-mower/policy.yml": valid_policy, "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v2.2.0\n"})
 
         with tempfile.TemporaryDirectory() as tmp:

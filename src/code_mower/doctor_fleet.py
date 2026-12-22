@@ -289,6 +289,7 @@ _LEGACY_WORKFLOW_TITLES = frozenset({
 })
 _HOSTED_BRIDGE_ENV_KEYS = frozenset({"PR_NUMBER", "EXPECTED_HEAD_SHA", "NEEDS_LABEL"})
 _LEGACY_RUNNER_LABELS = frozenset({"code-mower-audit", "code-mower-lane"})
+_INLINE_STANDALONE_ASSIGN_RE = re.compile(r"(?m)^[ \t]*(?:(?:export|env)[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]+[ \t]+)*CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
 _POLICY_SCHEMA_ERR_MAP = (("exceeds maximum allowed size", "exceeds maximum allowed size"), ("top-level document must be a mapping", "top-level document must be a mapping"), ("unknown policy spec key", "unknown policy spec key(s)"), ("unknown blocking key", "unknown blocking key(s)"), ("unknown budgets key", "unknown budgets key(s)"), ("unknown auto_approve key", "unknown auto_approve key(s)"), ("version must be", f"version must be {policy_spec.POLICY_SPEC_VERSION}"), ("blocking.severities", "invalid blocking.severities"), ("blocking.p2_round_limit", "invalid blocking.p2_round_limit"), ("blocking must be", "blocking must be a mapping"), ("lanes", "invalid lanes configuration"), ("gate_publisher", "invalid gate_publisher (expected cloud_app or github_actions)"), ("auto_approve", "invalid auto_approve configuration"), ("protected_paths", "invalid protected_paths"), ("budgets.max_diff_bytes", "invalid budgets.max_diff_bytes"), ("budgets.max_pr_lines", "invalid budgets.max_pr_lines"), ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"), ("preset", "invalid preset (expected solo, team, or regulated)"))
 
@@ -326,7 +327,7 @@ def _step_is_hosted_bridge(step: Mapping[str, Any]) -> bool:
 
 
 def _workflow_has_cm_invocation(doc: Any) -> bool:
-    # Pure YAML structural check: inspects workflow/job/step `name:`, `runs-on:`, `uses:`, and `env:` keys (never parses shell `run:` scripts).
+    # Structural YAML check (workflow/job/step `name:`, `runs-on:`, `uses:`, `env:` keys) plus line-start inline `CODE_MOWER_STANDALONE_*=` assignments.
     if not isinstance(doc, Mapping):
         return False
     wf_norm = " ".join(doc["name"].split()).lower() if isinstance(doc.get("name"), str) else ""
@@ -344,7 +345,12 @@ def _workflow_has_cm_invocation(doc: Any) -> bool:
         ):
             return True
         for s in (sv for sv in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(sv, Mapping)):
-            if _is_cm_uses(s.get("uses")) or _env_has_legacy_cm_key(s.get("env")) or _step_is_hosted_bridge(s):
+            if (
+                _is_cm_uses(s.get("uses"))
+                or _env_has_legacy_cm_key(s.get("env"))
+                or _step_is_hosted_bridge(s)
+                or (isinstance(run_s := s.get("run"), str) and bool(_INLINE_STANDALONE_ASSIGN_RE.search(run_s)))
+            ):
                 return True
     return False
 
