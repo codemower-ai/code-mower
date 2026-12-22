@@ -3757,7 +3757,7 @@ class Reconciler:
                 if self._policy_generations.get(slug, 0) != snapshot_policy_gen or slug in self._p2_followup_identity_mismatch_repos: return snapshot, verdict  # noqa: E701
                 pr_lock = self._p2_followup_pr_locks.setdefault((slug, snapshot.pr_number), threading.Lock())
 
-        def _resolve_p2_ctx(snap: PullRequestSnapshot, pr_obj: Mapping[str, Any]) -> tuple[p2_cap.P2CapEvaluation, tuple[str, ...], tuple[str, ...], tuple[str, ...], Callable[[Mapping[str, Any]], bool] | None, tuple[str, ...]] | None:
+        def _resolve_p2_ctx(snap: PullRequestSnapshot, pr_obj: Mapping[str, Any], *, require_config_bi: bool = False) -> tuple[p2_cap.P2CapEvaluation, tuple[str, ...], tuple[str, ...], tuple[str, ...], Callable[[Mapping[str, Any]], bool] | None, tuple[str, ...]] | None:
             if snap.repo_policy is None: return None  # noqa: E701
             ehv = extract_exact_head_audit_verdicts(snap, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
             sl, cl = validate_trusted_audit_identities(trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
@@ -3768,11 +3768,13 @@ class Reconciler:
             blk_lanes = sorted(ln for ln, st in ehv.items() if st == "blocked")
             c = _compute_p2_cap_context(snap, label_set=set(snap.labels), blocked_head_lanes=blk_lanes, pub_blocked_lanes=pbl, exact_head_verdicts=ehv, p2_entries=p2e, require_changed_files=True, protected_paths=tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *snap.repo_policy.protected_paths))), has_test_integrity_approval=snap.owner_approved, trusted_audit_creators=self._trusted_audit_creators)
             cfg = (snap.repo_policy.pr_ops_config if isinstance(snap.repo_policy.pr_ops_config, Mapping) else None) or {}
-            if not isinstance(c, tuple) or c[1] or not c[0].eligible or c[0].require_owner or not c[2] or "builder_identity" not in cfg: return None  # noqa: E701
+            if not isinstance(c, tuple) or c[1] or not c[0].eligible or c[0].require_owner or not c[2] or (require_config_bi and "builder_identity" not in cfg): return None  # noqa: E701
             commits = self._client.list_pull_commits(slug, snap.pr_number)
-            if type(exp_c := pr_obj.get("commits")) is not int or exp_c < 1 or len(commits) != exp_c or str(commits[-1].get("sha") or "").lower() != snap.head_sha.lower() or any(not isinstance(r.get("commit"), Mapping) or not isinstance(r["commit"].get("message"), str) for r in commits): return None  # noqa: E701
+            shas = [s for r in commits if (s := str(r.get("sha") or "").strip().lower())]
+            if type(exp_c := pr_obj.get("commits")) is not int or exp_c < 1 or len(commits) != exp_c or len(set(shas)) != exp_c or shas[-1] != snap.head_sha.lower() or any(not isinstance(r.get("commit"), Mapping) or not isinstance(r["commit"].get("message"), str) for r in commits): return None  # noqa: E701
             owners = policy_parity.merge_decision_authorities(snap.repo_policy.owner_logins, snap.owner_logins)
-            _, lin = pr_ops_parity.lib.lineage_decision(pr_ops_parity.lineage_core.Target(slug, snap.pr_number, snap.head_ref, snap.head_sha.lower()), pr_ops_parity.lib.lineage_identity(cfg), pr_ops_parity.lineage_core.Authorities(policy_parity.effective_decision_authorities(snap, owners=owners)), pr_ops_parity.lineage_core.History(list(snap.comments)), author=snap.author, labels=snap.labels, commit_messages=tuple(r["commit"]["message"] for r in commits))
+            lin_cfg = cfg if "builder_identity" in cfg else {"builder_identity": policy_parity.policy_spec._canonical_builder_identity()}
+            _, lin = pr_ops_parity.lib.lineage_decision(pr_ops_parity.lineage_core.Target(slug, snap.pr_number, snap.head_ref, snap.head_sha.lower()), pr_ops_parity.lib.lineage_identity(lin_cfg), pr_ops_parity.lineage_core.Authorities(policy_parity.effective_decision_authorities(snap, owners=owners)), pr_ops_parity.lineage_core.History(list(snap.comments)), author=snap.author, labels=snap.labels, commit_messages=tuple(r["commit"]["message"] for r in commits))
             if lin.status != "ready": return None  # noqa: E701
             contribs = {n for raw in (*_builder_vendors(snap.labels), *lin.contributors, lin.current_writer or "") if (n := _normalize_audit_lane(raw)) and n != "human"}
             _excl = lambda ln: ln in contribs or any(vendor_families.same_vendor_family(ln, b) for b in contribs)  # noqa: E731
@@ -3805,7 +3807,8 @@ class Reconciler:
             cur_pr = self._client.get_pull_request(slug, snapshot.pr_number)
             if not _live_pr_unchanged(cur_pr, confirmed_pr): return _drift_event(cur_pr)  # noqa: E701
             fresh_snap, cur_pr2 = self._build_snapshot(slug, cur_pr), self._client.get_pull_request(slug, snapshot.pr_number)
-            if not _live_pr_unchanged(cur_pr2, cur_pr) or fresh_snap.repo_policy != policy or self._effective_publish_context(slug, self.publish_context_for_repo(slug), fresh_snap.repo_policy) != GATE_STATUS_CONTEXT: return _drift_event(cur_pr2)  # noqa: E701
+            ov_bad = fresh_snap.invalid_gate_override_reason is None and bool(self._gate_override_label) and bool(fresh_snap.owner_logins) and any(lbl.strip().lower() == self._gate_override_label for lbl in fresh_snap.labels) and not has_exact_head_owner_gate_override(self._client.list_issue_timeline(slug, snapshot.pr_number), labels=fresh_snap.labels, head_sha=fresh_snap.head_sha, owner_logins=fresh_snap.owner_logins, override_label=self._gate_override_label, pr_author=fresh_snap.author, repo=fresh_snap.repo)
+            if ov_bad or not _live_pr_unchanged(cur_pr2, cur_pr) or fresh_snap.repo_policy != policy or self._effective_publish_context(slug, self.publish_context_for_repo(slug), fresh_snap.repo_policy) != GATE_STATUS_CONTEXT: return _drift_event(cur_pr2)  # noqa: E701
             with self._policy_lock:
                 if self._policy_generations.get(slug, 0) != snapshot_policy_gen: return _drift_event(cur_pr2)  # noqa: E701
             return fresh_snap, self._evaluator(fresh_snap), cur_pr2
@@ -3820,30 +3823,30 @@ class Reconciler:
             with pr_lock:
                 with self._policy_lock:
                     if slug in self._p2_followup_identity_mismatch_repos: return snapshot, verdict  # noqa: E701
-                pre_issue = _refresh_confirmed()
-                if isinstance(pre_issue, _HeadMoved): return pre_issue  # noqa: E701
+                if isinstance(pre_issue := _refresh_confirmed(), _HeadMoved): return pre_issue  # noqa: E701
                 live_snap, live_verdict, live_pr = pre_issue
                 if live_verdict.state != "pending" or live_verdict.reasons != ("p2_cap_followup_logging_required",): return _guard_graduated(live_snap, live_pr, live_verdict)  # noqa: E701
-                if (live_ctx := _resolve_p2_ctx(live_snap, live_pr)) is None: return live_snap, live_verdict  # noqa: E701
-                p2_eval, blk_lanes, _, trusted_authors, is_trusted_cr, blk_sevs = live_ctx
-                trusted_live = tuple(dict.fromkeys((*trusted_authors, bot_login)))
+                if (live_ctx := _resolve_p2_ctx(live_snap, live_pr, require_config_bi=True)) is None: return live_snap, live_verdict  # noqa: E701
+                p2_eval, trusted_live = live_ctx[0], tuple(dict.fromkeys((*live_ctx[3], bot_login)))
                 issue_number, lookup_truncated = self._client.find_p2_followup_issue(slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live)
                 if issue_number is None:
                     if lookup_truncated:
                         LOGGER.warning("Cloud Gate auto P2 follow-up deferred for %s#%d: open follow-up issue search truncated", slug, snapshot.pr_number)
                         return live_snap, live_verdict
-                    findings = _extract_p2_followup_findings(live_snap, remaining_ids=p2_eval.remaining_finding_ids, blocked_lanes=blk_lanes, is_trusted_check_run=is_trusted_cr, blocker_severities=blk_sevs)
-                    created = self._client.create_issue(slug, title=f"Code Mower P2 follow-up: PR #{snapshot.pr_number} ({snapshot.head_sha[:12]})", body=_format_p2_followup_issue_body(repo_slug=slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=p2_eval, findings=findings), labels=(p2_cap.P2_FOLLOWUP_LABEL,), halt_on_forbidden=False)
+                    if isinstance(pre_cr := _refresh_confirmed(), _HeadMoved): return pre_cr  # noqa: E701
+                    if pre_cr[1].state != "pending" or pre_cr[1].reasons != ("p2_cap_followup_logging_required",): return _guard_graduated(pre_cr[0], pre_cr[2], pre_cr[1])  # noqa: E701
+                    if (cr_ctx := _resolve_p2_ctx(pre_cr[0], pre_cr[2], require_config_bi=True)) is None or cr_ctx[0] != p2_eval: return _drift_event(pre_cr[2])  # noqa: E701
+                    findings = _extract_p2_followup_findings(pre_cr[0], remaining_ids=cr_ctx[0].remaining_finding_ids, blocked_lanes=cr_ctx[1], is_trusted_check_run=cr_ctx[4], blocker_severities=cr_ctx[5])
+                    created = self._client.create_issue(slug, title=f"Code Mower P2 follow-up: PR #{snapshot.pr_number} ({snapshot.head_sha[:12]})", body=_format_p2_followup_issue_body(repo_slug=slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=cr_ctx[0], findings=findings), labels=(p2_cap.P2_FOLLOWUP_LABEL,), halt_on_forbidden=False)
                     created_login = str(((created.get("user") or {}).get("login")) or "").strip().lower()
                     if created_login != bot_login or created_login not in {a.strip().lower() for a in trusted_live}:
                         with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
                         LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: created issue author %r != expected bot login %r", slug, snapshot.pr_number, created_login, bot_login)
                         return live_snap, live_verdict
                     issue_number = created["number"]
-                pre_post = _refresh_confirmed()
-                if isinstance(pre_post, _HeadMoved): return pre_post  # noqa: E701
+                if isinstance(pre_post := _refresh_confirmed(), _HeadMoved): return pre_post  # noqa: E701
                 if pre_post[1].state != "pending" or pre_post[1].reasons != ("p2_cap_followup_logging_required",): return _guard_graduated(pre_post[0], pre_post[2], pre_post[1])  # noqa: E701
-                pre_ctx = _resolve_p2_ctx(pre_post[0], pre_post[2])
+                pre_ctx = _resolve_p2_ctx(pre_post[0], pre_post[2], require_config_bi=True)
                 if pre_ctx is None or pre_ctx[0] != p2_eval or not self._client.verify_p2_followup_issue(slug, issue_number, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=pre_ctx[0].remaining_finding_ids, trusted_authors=trusted_live):
                     return _drift_event(pre_post[2])
                 if not pre_post[0].base_ref.strip() or not pre_post[0].base_sha.strip(): return pre_post[0], pre_post[1]  # noqa: E701
