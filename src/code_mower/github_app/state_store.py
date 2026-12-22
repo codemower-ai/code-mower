@@ -25,6 +25,7 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
     "pr_lane_heads": frozenset({"repo", "pr_number", "lane", "head_sha", "observed_at"}),
 }
 _PUB_TABLE_SQL = "CREATE TABLE IF NOT EXISTS audit_job_publications (lease_token TEXT PRIMARY KEY, worker_id TEXT NOT NULL, reserved_at REAL NOT NULL, expires_at REAL NOT NULL)"
+_P2_FOLLOWUP_TABLE_SQL = "CREATE TABLE IF NOT EXISTS p2_followup_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, findings_digest TEXT NOT NULL, claim_token TEXT NOT NULL, issue_number INTEGER, expires_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, findings_digest))"
 _SCHEMA_STMTS = (
     "CREATE TABLE audit_jobs (dispatch_id TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('queued','leased','completed','superseded','failed')), lease_token TEXT, worker_id TEXT, leased_at REAL, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), infra_retries INTEGER NOT NULL DEFAULT 0 CHECK (infra_retries >= 0), verdict TEXT, digest TEXT, summary TEXT, findings_count INTEGER, error_code TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, lane))",
     "CREATE INDEX idx_audit_jobs_queue ON audit_jobs (status, lane, created_at)",
@@ -196,6 +197,7 @@ class GateStateStore:
             else:
                 raise GateStateStoreError(f"unsupported schema_version: {version}")
             tx.execute(_PUB_TABLE_SQL)
+            tx.execute(_P2_FOLLOWUP_TABLE_SQL)
     @staticmethod
     def _job_dict(row: sqlite3.Row, *, include_lease_token: bool = False) -> dict[str, Any]:
         return dict(row) if include_lease_token else {k: row[k] for k in row.keys() if k != "lease_token"}
@@ -466,3 +468,18 @@ class GateStateStore:
         sql = "DELETE FROM repo_policies WHERE repo=?" + (" AND (updated_by='github_api_auto_read' OR substr(updated_by, 1, 21)='github_api_auto_read:')" if auto_read_only else "")
         with self._lock, self._write_tx() as conn:
             return conn.execute(sql, (_normalize_repo(repo),)).rowcount > 0
+    def claim_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, *, ttl_seconds: float = 120.0, now: float | None = None) -> tuple[str | None, int | None]:
+        slug, sha, ts, ttl = _normalize_repo(repo), _req_str("head_sha", head_sha.lower(), max_len=64), self._now_ts(now), _req_float("ttl_seconds", ttl_seconds, positive=True)
+        _req_int("pr_number", pr_number, minimum=1); _req_str("findings_digest", findings_digest, max_len=128)  # noqa: E702
+        with self._lock, self._write_tx() as conn:
+            row = conn.execute("SELECT issue_number, expires_at FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=?", (slug, pr_number, sha, findings_digest)).fetchone()
+            if row is not None and row["issue_number"] is not None: return None, int(row["issue_number"])  # noqa: E701
+            if row is not None and float(row["expires_at"]) > ts: return None, None  # noqa: E701
+            tok = secrets.token_hex(16)
+            conn.execute("INSERT OR REPLACE INTO p2_followup_claims (repo, pr_number, head_sha, findings_digest, claim_token, issue_number, expires_at) VALUES (?, ?, ?, ?, ?, NULL, ?)", (slug, pr_number, sha, findings_digest, tok, ts + ttl))
+            return tok, None
+    def complete_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, issue_number: int) -> None:
+        with self._lock, self._write_tx() as conn: conn.execute("UPDATE p2_followup_claims SET issue_number=? WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=?", (_req_int("issue_number", issue_number, minimum=1), _normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token))  # noqa: E701
+    def release_p2_followup(self, repo: str, pr_number: int, head_sha: str, findings_digest: str, claim_token: str, *, clear_issue: bool = False) -> None:
+        sql, params = ("DELETE FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=?", (_normalize_repo(repo), pr_number, head_sha.lower(), findings_digest)) if clear_issue else ("DELETE FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number IS NULL", (_normalize_repo(repo), pr_number, head_sha.lower(), findings_digest, claim_token))
+        with self._lock, self._write_tx() as conn: conn.execute(sql, params)  # noqa: E701

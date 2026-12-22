@@ -344,55 +344,28 @@ def _positive_id(value: int) -> int:
     return value
 
 _FORBIDDEN_DIRECTIVE_LINE_RE = re.compile(r"(?i)\s*CODE_MOWER_(?:DECISION|AUDIT_VERDICT|BUILDER)\b")
-
-
 def _strict_json_object(raw: str) -> dict[str, Any] | None:
     def _no_dupes(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for k, v in pairs:
-            if k in out:
-                raise ValueError("duplicate key")
+            if k in out: raise ValueError("duplicate key")  # noqa: E701
             out[k] = v
         return out
-    try:
-        parsed = json.loads(raw, object_pairs_hook=_no_dupes)
-    except (ValueError, TypeError):
-        return None
+    try: parsed = json.loads(raw, object_pairs_hook=_no_dupes)  # noqa: E701
+    except (ValueError, TypeError): return None  # noqa: E701
     return parsed if isinstance(parsed, dict) else None
-
-
 def _is_valid_finding_id_list(value: Any) -> bool:
     return isinstance(value, list) and len(value) <= 1000 and all(isinstance(x, str) and FINDING_ID_RE.fullmatch(x) is not None for x in value)
-
-
 def _is_valid_p2_graduation_payload(pl: dict[str, Any] | None, *, expected_pr_number: int | None) -> bool:
     req = {"counted_rounds", "followup_issue", "head_sha", "limit", "pr_number", "remaining_finding_ids"}
-    if pl is None or not req.issubset(pl) or not (set(pl) <= (req | {"base_ref", "base_sha"})):
-        return False
+    if pl is None or not req.issubset(pl) or not (set(pl) <= (req | {"base_ref", "base_sha"})): return False  # noqa: E701
     ref = pl["followup_issue"]
-    return (
-        isinstance(pl["head_sha"], str) and _SHA40_RE.fullmatch(pl["head_sha"]) is not None
-        and type(pl["counted_rounds"]) is int and pl["counted_rounds"] >= 1
-        and type(pl["limit"]) is int and pl["limit"] >= 1
-        and type(pl["pr_number"]) is int and pl["pr_number"] >= 1
-        and (expected_pr_number is None or pl["pr_number"] == expected_pr_number)
-        and ((type(ref) is int and ref >= 1) or (isinstance(ref, str) and p2_cap._SAFE_ISSUE_REF_RE.fullmatch(ref.strip()) is not None))
-        and _is_valid_finding_id_list(pl["remaining_finding_ids"])
-        and ("base_ref" not in pl or (isinstance(pl["base_ref"], str) and 0 < len(pl["base_ref"]) <= 200 and pl["base_ref"] == pl["base_ref"].strip() and not any(ord(ch) < 32 or ord(ch) == 127 for ch in pl["base_ref"])))
-        and ("base_sha" not in pl or (isinstance(pl["base_sha"], str) and _SHA40_RE.fullmatch(pl["base_sha"]) is not None))
-    )
-
-
+    return isinstance(pl["head_sha"], str) and _SHA40_RE.fullmatch(pl["head_sha"]) is not None and type(pl["counted_rounds"]) is int and pl["counted_rounds"] >= 1 and type(pl["limit"]) is int and pl["limit"] >= 1 and type(pl["pr_number"]) is int and pl["pr_number"] >= 1 and (expected_pr_number is None or pl["pr_number"] == expected_pr_number) and ((type(ref) is int and ref >= 1) or (isinstance(ref, str) and p2_cap._SAFE_ISSUE_REF_RE.fullmatch(ref.strip()) is not None)) and _is_valid_finding_id_list(pl["remaining_finding_ids"]) and ("base_ref" not in pl or (isinstance(pl["base_ref"], str) and 0 < len(pl["base_ref"]) <= 200 and pl["base_ref"] == pl["base_ref"].strip() and not any(ord(ch) < 32 or ord(ch) == 127 for ch in pl["base_ref"]))) and ("base_sha" not in pl or (isinstance(pl["base_sha"], str) and _SHA40_RE.fullmatch(pl["base_sha"]) is not None))
 def _is_valid_p2_followup_issue(title: str, text: str, extra: Mapping[str, Any]) -> bool:
-    if not (set(extra) <= {"labels"}) or ("labels" in extra and not (isinstance(extra["labels"], (list, tuple)) and len(extra["labels"]) <= 1 and all(lbl == p2_cap.P2_FOLLOWUP_LABEL for lbl in extra["labels"]))):
-        return False
-    if not (0 < len(title) <= 256 and title == title.strip() and not any(ord(ch) < 32 or ord(ch) == 127 for ch in title) and title.startswith("Code Mower P2 follow-up")):
-        return False
-    if not (0 < len(text) <= 16_384) or any(_FORBIDDEN_DIRECTIVE_LINE_RE.match(line) for line in text.splitlines()) or text.count("<!--") != 1 or text.count("-->") != 1:
+    if not (set(extra) <= {"labels"}) or ("labels" in extra and not (isinstance(extra["labels"], (list, tuple)) and len(extra["labels"]) <= 1 and all(lbl == p2_cap.P2_FOLLOWUP_LABEL for lbl in extra["labels"]))) or not (0 < len(title) <= 256 and title == title.strip() and not any(ord(ch) < 32 or ord(ch) == 127 for ch in title) and title.startswith("Code Mower P2 follow-up")) or not (0 < len(text) <= 16_384) or any(_FORBIDDEN_DIRECTIVE_LINE_RE.match(line) for line in text.splitlines()) or text.count("<!--") != 1 or text.count("-->") != 1:
         return False
     comments, prefix = re.findall(r"<!--.*?-->", text, re.S), f"{p2_graduation.P2_FOLLOWUP_ENTRY_MARKER_PREFIX} "
-    if len(comments) != 1 or not (comments[0].startswith(prefix) and comments[0].endswith(" -->")):
-        return False
+    if len(comments) != 1 or not (comments[0].startswith(prefix) and comments[0].endswith(" -->")): return False  # noqa: E701
     pl = _strict_json_object(comments[0][len(prefix) : -4])
     return pl is not None and set(pl) == {"head_sha", "pr_number", "remaining_finding_ids"} and isinstance(pl["head_sha"], str) and _SHA40_RE.fullmatch(pl["head_sha"]) is not None and type(pl["pr_number"]) is int and pl["pr_number"] >= 1 and _is_valid_finding_id_list(pl["remaining_finding_ids"])
 
