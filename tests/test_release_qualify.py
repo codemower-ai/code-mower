@@ -208,6 +208,35 @@ class ReleaseQualifyTests(unittest.TestCase):
                 self.assertEqual(kwargs["config_path"], expected_config)
                 self.assertFalse(expected_config.exists())
 
+    def test_doctor_uses_policy_v2_when_present(self) -> None:
+        """Doctor check routes Policy Spec v2 repos to run_policy_v2_doctor."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_path = Path(tmpdir) / "v2-repo"
+            policy_path = repo_path / ".code-mower" / "policy.yml"
+            policy_path.parent.mkdir(parents=True)
+            policy_path.write_text("version: 2\npreset: solo\n", encoding="utf-8")
+            output_path = Path(tmpdir) / "result.json"
+
+            with mock.patch("code_mower.release_qualify.doctor_checks.run_policy_v2_doctor") as mock_v2:
+                mock_report = mock.Mock()
+                mock_report.status = "pass"
+                mock_report.warnings = 0
+                mock_report.owner_actions = 0
+                mock_v2.return_value = mock_report
+
+                result = release_qualify.run_release_qualification(
+                    release_tag="v1.0.0",
+                    package_spec="code-mower==1.0.0",
+                    output_path=output_path,
+                    repo_path=repo_path,
+                    dry_run=True,
+                )
+
+                kwargs = mock_v2.call_args.kwargs
+                self.assertEqual(kwargs["policy_path"], policy_path)
+                self.assertEqual(kwargs["repo_root"], repo_path)
+                self.assertEqual(result["outcome"], "incomplete")
+
     def test_lanes_check_uses_realistic_payload(self) -> None:
         """Lanes check interprets realistic collect_status payload."""
         with mock.patch("code_mower.release_qualify.lane_status.collect_status") as mock_lanes:

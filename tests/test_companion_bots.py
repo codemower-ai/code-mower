@@ -14,7 +14,7 @@ from unittest import mock
 
 import yaml
 
-from code_mower import agent_rules, agent_setup, audit_findings, audit_labeler_lib, audit_publication, builder_lineage, preflight
+from code_mower import agent_rules, agent_setup, audit_findings, audit_labeler_lib, audit_publication, builder_lineage, config as cm_config, preflight
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "scripts") not in sys.path:
@@ -224,8 +224,10 @@ class CompanionBotsContractTests(unittest.TestCase):
 
     def test_builder_vendors_preserve_external_claude_and_codex_auditors(self) -> None:
         identities = [
-            audit_labeler_lib.lineage_identity(yaml.safe_load((REPO_ROOT / cfg_path).read_text(encoding="utf-8")))
-            for cfg_path in ("code-mower.yml", "src/code_mower/templates/code-mower.example.yml")
+            audit_labeler_lib.lineage_identity(cm_config.load_repo_config(REPO_ROOT)),
+            audit_labeler_lib.lineage_identity(
+                yaml.safe_load((REPO_ROOT / "src/code_mower/templates/code-mower.example.yml").read_text(encoding="utf-8"))
+            ),
         ]
         for vendor, builder_label, _rel_dir, _guide_name, _guide_key in BOTS:
             self.assertTrue(agent_setup.canonicalize_builder(vendor))

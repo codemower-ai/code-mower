@@ -355,12 +355,9 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
             paths,
             [
                 ".github/workflows/antigravity-shadow-audit.yml",
-                ".github/workflows/claude-clear-stale.yml",
-                ".github/workflows/code-mower-gate.yml",
-                ".github/workflows/codex-clear-stale.yml",
-                ".github/workflows/local-audit-request.yml",
             ],
         )
+        self.assertNotIn(".github/workflows/ci.yml", paths)
 
     def test_missing_policy_fails_with_actionable_remediation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

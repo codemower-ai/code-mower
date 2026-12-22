@@ -1047,55 +1047,69 @@ class DoctorCampaignReadinessTests(unittest.TestCase):
 
     def test_run_doctor_observer_postures_skip_campaign_when_not_requested(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        for posture in ("hosted-builders", "orchestrator-only"):
-            with self.subTest(posture=posture):
-                report = run_doctor(
-                    config_path=root / "code-mower.yml",
-                    provider_templates_path=root / "src/code_mower/templates/providers.yml",
-                    profile="recommended",
-                    adoption=True,
-                    adoption_posture=posture,
-                )
+        starter = (root / "src/code_mower/templates/code-mower.example.yml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "code-mower.yml"
+            cfg.write_text(
+                starter.replace("slug: owner/example", "slug: codemower-ai/code-mower", 1),
+                encoding="utf-8",
+            )
+            for posture in ("hosted-builders", "orchestrator-only"):
+                with self.subTest(posture=posture):
+                    report = run_doctor(
+                        config_path=cfg,
+                        provider_templates_path=root / "src/code_mower/templates/providers.yml",
+                        profile="recommended",
+                        adoption=True,
+                        adoption_posture=posture,
+                    )
 
-                campaign_warnings = [
-                    check
-                    for check in report.checks
-                    if check.name.startswith("doctor.campaign.")
-                    and check.status == STATUS_WARN
-                ]
-                self.assertEqual(campaign_warnings, [])
-                readiness = next(
-                    check
-                    for check in report.checks
-                    if check.name == "doctor.campaign.readiness"
-                )
-                self.assertEqual(readiness.status, STATUS_SKIP)
-                self.assertIn("out of scope", readiness.message)
-                adapter_checks = [
-                    check
-                    for check in report.checks
-                    if check.name == "doctor.campaign.adapter"
-                ]
-                self.assertEqual(
-                    {check.lane for check in adapter_checks},
-                    {"claude", "codex"},
-                )
-                self.assertTrue(
-                    all(check.status == STATUS_SKIP for check in adapter_checks)
-                )
+                    campaign_warnings = [
+                        check
+                        for check in report.checks
+                        if check.name.startswith("doctor.campaign.")
+                        and check.status == STATUS_WARN
+                    ]
+                    self.assertEqual(campaign_warnings, [])
+                    readiness = next(
+                        check
+                        for check in report.checks
+                        if check.name == "doctor.campaign.readiness"
+                    )
+                    self.assertEqual(readiness.status, STATUS_SKIP)
+                    self.assertIn("out of scope", readiness.message)
+                    adapter_checks = [
+                        check
+                        for check in report.checks
+                        if check.name == "doctor.campaign.adapter"
+                    ]
+                    self.assertEqual(
+                        {check.lane for check in adapter_checks},
+                        {"claude", "codex"},
+                    )
+                    self.assertTrue(
+                        all(check.status == STATUS_SKIP for check in adapter_checks)
+                    )
 
     def test_run_doctor_passes_configured_repo_to_campaign_readiness(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        with mock.patch(
-            "code_mower.doctor_checks.runner.check_adoption_campaign_readiness",
-            return_value=(),
-        ) as readiness:
-            run_doctor(
-                config_path=root / "code-mower.yml",
-                provider_templates_path=root / "src/code_mower/templates/providers.yml",
-                profile="recommended",
-                adoption=True,
+        starter = (root / "src/code_mower/templates/code-mower.example.yml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "code-mower.yml"
+            cfg.write_text(
+                starter.replace("slug: owner/example", "slug: codemower-ai/code-mower", 1),
+                encoding="utf-8",
             )
+            with mock.patch(
+                "code_mower.doctor_checks.runner.check_adoption_campaign_readiness",
+                return_value=(),
+            ) as readiness:
+                run_doctor(
+                    config_path=cfg,
+                    provider_templates_path=root / "src/code_mower/templates/providers.yml",
+                    profile="recommended",
+                    adoption=True,
+                )
 
         self.assertEqual(
             readiness.call_args.kwargs["repo_slug"],

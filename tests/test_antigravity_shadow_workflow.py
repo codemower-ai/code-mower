@@ -75,6 +75,8 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
         self.assertIn("github.run_attempt", str(uploads[0]["with"].get("name", "")))
         self.assertIn("::stop-commands::", raw)
         self.assertIn("antigravity_shadow_helper.py", raw)
+        self.assertIn(".code-mower/policy.yml", raw)
+        self.assertNotIn("code-mower.yml", raw)
         self.assertNotIn("python3 \"${SUPPORT_PATH}/tools/antigravity_shadow_helper.py\"", raw)
         self.assertIn("\"${SUPPORT_PATH}/scripts/dev-python\" \"${SUPPORT_PATH}/tools/antigravity_shadow_helper.py\"", raw)
 

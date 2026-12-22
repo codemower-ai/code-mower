@@ -361,7 +361,9 @@ class WorkflowBindingTests(unittest.TestCase):
         self.assertIn('python scripts/rehearse_release.py --dist "$RUNNER_TEMP/rehearsal-dist"', commands)
         self.assertNotIn("--release-pr", commands)
         self.assertIn("release_rehearsal", jobs["package"]["needs"])
-        self.assertIn('test "${{ needs.release_rehearsal.result }}" = "success"', jobs["package"]["steps"][0]["run"])
+        package_step = jobs["package"]["steps"][0]
+        self.assertEqual(package_step["env"]["REHEARSAL_RESULT"], "${{ needs.release_rehearsal.result }}")
+        self.assertIn('test "$REHEARSAL_RESULT" = "success"', package_step["run"])
 
     def test_release_workflow_never_reads_mutable_candidate_variable_and_keeps_publish_disabled_by_default(self):
         raw = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
