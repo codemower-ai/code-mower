@@ -86,15 +86,12 @@ fine.
 Run:
 
 ```bash
-code-mower migration mirror-removal-plan \
+code-mower migration setup-drift \
   --repo-path /path/to/product-repo \
-  --shadow-cycles 1 \
-  --standalone-default-cycles 1 \
   --json
 ```
 
-Expected result after deletion: `status: mirrors_removed`, empty blockers, and
-`mirrors_absent: true`.
+Verify workflows no longer reference local mirrors or `CODE_MOWER_USE_LOCAL=1` fallbacks, and confirm no unexpected setup drift.
 
 ## Current Reference Status
 
@@ -132,7 +129,7 @@ tools/code_mower bootstrap --print-python
 Inspect supported aliases with:
 
 ```bash
-code-mower migration runner-aliases
+code-mower --help-all
 ```
 
 The package provides standalone local reviewer commands for Codex, Claude,
@@ -150,7 +147,7 @@ head SHA. It can also directly `workflow_dispatch` a hosted bridge when a new
 `needs-*` label is added, which avoids depending on labels added by
 `GITHUB_TOKEN` to trigger a follow-on workflow.
 
-`mirror-removal-plan --json` reports two support groups:
+Separate repository files into two support groups:
 
 - `support_files`: core wrapper/pin/shadow files required for standalone
   package delegation;
@@ -186,10 +183,7 @@ If a workflow still calls a deleted local file:
 2. If it depends on legacy Codex/Claude shell-wrapper behavior, restore the
    thin product wrapper in a small rollback PR, then make that wrapper delegate
    to the package command before retrying mirror deletion.
-3. Run `code-mower migration runner-aliases --legacy <script>` to confirm
-   whether the package owns that command or the product repo still does.
-4. Re-run `code-mower migration mirror-removal-plan` and require zero workflow
-   mirrored-file references before retrying deletion.
+3. Run `code-mower --help-all` to confirm package ownership, and verify workflows no longer reference local mirrors or `CODE_MOWER_USE_LOCAL=1` fallbacks before retrying deletion.
 
 Keep mirror removal separate from feature work. A failed migration should never
 block normal product development.

@@ -857,25 +857,6 @@ def run_package_install_rehearsal(
                     "product wrapper rehearsal did not pass",
                     steps,
                 )
-            mirror_completed = _run_rehearsal_step(
-                [
-                    str(code_mower_bin),
-                    "migration",
-                    "mirror-removal-plan",
-                    "--repo-path",
-                    str(repo_path),
-                    "--shadow-cycles",
-                    str(shadow_cycles),
-                    "--standalone-default-cycles",
-                    str(standalone_default_cycles),
-                    "--json",
-                ],
-                cwd=repo_path,
-                env=env,
-                steps=steps,
-                timeout=timeout,
-            )
-            product_mirror_payload = _json_payload(mirror_completed.stdout)
         else:
             external_repo_payload = _run_external_repo_readiness(
                 code_mower_bin=code_mower_bin,

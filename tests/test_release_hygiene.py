@@ -3501,38 +3501,21 @@ jobs:
         self.assertEqual(result["gate_state"], "failure")
         self.assertEqual(result["gate_description"], "gate:override was not owner-applied")
 
-    def test_mirror_removal_plan_reports_product_support_files(self) -> None:
+    def test_migration_cli_active_subcommands_without_migration_mirror(self) -> None:
         from code_mower import migration
 
+        self.assertIsNone(importlib.util.find_spec("code_mower.migration_mirror"))
+        for argv, code in ((["mirror-removal-plan"], 2), (["runner-aliases"], 2), (["wrapper-rehearsal", "--help"], 0), (["setup-drift", "--help"], 0), (["release-readiness", "--help"], 0), (["package-install-rehearsal", "--help"], 0)):
+            with redirect_stdout(StringIO()), mock.patch("sys.stderr", StringIO()), self.assertRaises(SystemExit) as raised:
+                migration.main(argv)
+            self.assertEqual(raised.exception.code, code)
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            support_paths = [
-                repo / "tools" / "code_mower",
-                repo / "tools" / "code_mower_standalone_pin.env",
-                repo / "tools" / "code_mower_standalone_shadow.sh",
-                repo / "tools" / "run_codex_audit_pr.sh",
-                repo / "tools" / "audit_labeler_lib.py",
-                repo / "tools" / "decisions.py",
-                repo / "tools" / "safe_gh_comment.py",
-            ]
-            for path in support_paths:
+            self.assertIsNone(migration._default_local_command(repo))
+            for path, exp in ((repo / "tools" / "code_mower_cli.py", lambda p: (sys.executable, str(p))), (repo / "tools" / "code_mower", lambda p: (str(p),))):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("", encoding="utf-8")
-
-            payload = migration.render_mirror_removal_plan(
-                repo_path=repo,
-                shadow_cycles=0,
-                required_shadow_cycles=1,
-                standalone_default_cycles=1,
-                required_standalone_default_cycles=1,
-            )
-
-        self.assertEqual(payload["status"], "mirrors_removed")
-        self.assertEqual(payload["mirrored_file_count"], 0)
-        self.assertIn("tools/audit_labeler_lib.py", payload["product_support_files"])
-        self.assertNotIn("tools/decisions.py", payload["product_support_files"])
-        self.assertIn("tools/run_codex_audit_pr.sh", payload["product_support_files"])
-        self.assertIn("tools/safe_gh_comment.py", payload["product_support_files"])
+                self.assertEqual(migration._default_local_command(repo), exp(path))
 
     def test_setup_drift_reports_standalone_pin_states(self) -> None:
         from code_mower import migration

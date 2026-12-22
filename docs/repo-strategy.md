@@ -61,23 +61,6 @@ evidence generation when a local calibration corpus is available. A pass means
 the repo is ready for standalone shadow mode. It does not mean the repo-local
 tools can be deleted yet.
 
-After at least one pinned standalone release is available in a product repo,
-render the mirror-removal plan:
-
-```bash
-code-mower migration mirror-removal-plan \
-  --repo-path /path/to/product-repo \
-  --shadow-cycles 1 \
-  --standalone-default-cycles 0 \
-  --json
-```
-
-The plan inventories mirrored files and reports whether the repo has completed
-enough clean shadow cycles to flip product wrappers to standalone by default.
-Deleting mirrors requires a later clean standalone-default cycle. The plan is
-deliberately conservative: inventory is not deletion approval, and product
-feature work should not depend on mirror removal.
-
 The expected migration order is:
 
 1. standalone command matches repo-local read-only commands
@@ -154,9 +137,7 @@ contract remains one repo at a time:
 2. run `migration wrapper-rehearsal`
 3. run `migration package-install-rehearsal` with the pinned package spec
 4. run at least one clean standalone-default cycle
-5. render `migration mirror-removal-plan --shadow-cycles 1
-   --standalone-default-cycles 1`
-6. remove mirrored implementation files only when the plan reports no blockers
+5. remove mirrored implementation files once workflows no longer reference local mirrors or `CODE_MOWER_USE_LOCAL=1` fallbacks
 
 Now that `code-mower` is public, GitHub Actions can fetch public source over
 HTTPS without a deploy key. Deploy keys and fine-grained tokens are still useful

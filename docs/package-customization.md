@@ -314,7 +314,7 @@ published PyPI version. Use a local path, wheel, or git URL only when validating
 a release candidate or debugging packaging. The
 rehearsal installs Code Mower non-editably in a clean venv, proves the
 easy-mode starter path in a fresh toy repo, then compares product-wrapper
-behavior against the installed package. `migration mirror-removal-plan` treats
+behavior against the installed package. Treat
 local fallback workflow calls as mirror-removal blockers until the standalone
 package is public/package-installable or the workflows have authenticated
 standalone access.
