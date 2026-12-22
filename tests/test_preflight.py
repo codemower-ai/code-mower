@@ -957,7 +957,11 @@ class PreflightTests(unittest.TestCase):
             rc_big_ov, big_ov = run_cli("--builder", "antigravity", "--max-loc", "50")
             self.assertEqual((rc_big_ov, big_ov["verdict"], big_ov["pr_budget"]["thresholds"]["max_diff_bytes"]), (0, "pass", 50000))
 
-            # Custom protected_paths ("billing/") escalates solo -> regulated (P2 blocks) and text output names .code-mower/policy.yml.
+            # Custom protected_paths ("billing/") uses repo-root-anchored gate semantics: docs/billing/ stays solo, billing/ escalates to regulated.
+            _git(repo, "checkout", "main"); _git(repo, "checkout", "-b", "feat/docs-billing")  # noqa: E702
+            _commit("docs/billing/readme.md", "notes\n", "non-root billing path stays solo")
+            rc_nonroot, nonroot_data = run_cli("--builder", "antigravity")
+            self.assertEqual((rc_nonroot, nonroot_data["policy_profile"], nonroot_data["fail_on"], nonroot_data["verdict"]), (0, "solo", "P1", "pass"))
             _git(repo, "checkout", "main"); _git(repo, "checkout", "-b", "feat/billing")  # noqa: E702
             _commit("billing/pay.py", "AMOUNT = 1\n", "touch protected billing path")
             rc_prot, prot_data = run_cli("--builder", "antigravity")
@@ -965,10 +969,13 @@ class PreflightTests(unittest.TestCase):
             rc_txt, prot_txt, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "antigravity"], runner=p2_runner)
             self.assertTrue(rc_txt == 1 and "Policy profile: regulated (source: .code-mower/policy.yml)" in prot_txt and "in .code-mower/policy.yml." in prot_txt)
 
-            # Fail closed on PR-only weakening, stricter blocking.severities, invalid policy (no raw leak), and ambiguous config.
+            # Stricter blocking.severities ([P0, P1, P2]) under preset=solo blocks P2 on non-protected files; PR-only policy edits cannot weaken base.
             _git(repo, "checkout", "main")
             _commit(".code-mower/policy.yml", "version: 2\npreset: solo\nblocking:\n  severities: [P0, P1, P2]\nlanes: [codex, claude]\n", "strict solo with P2", branch="main")
             _git(repo, "checkout", "-b", "feat/strict-solo")
+            _commit("app.py", "def greet():\n    return 'strict'\n", "non-protected edit under strict solo")
+            rc_st, st_data = run_cli("--builder", "antigravity")
+            self.assertEqual((rc_st, st_data["policy_profile"], st_data["fail_on"], st_data["verdict"]), (1, "solo", "P2", "blocked"))
             _commit(".code-mower/policy.yml", policy_solo, "attempt PR-only weaken")
             rc_wk, wk_data = run_cli("--builder", "antigravity")
             self.assertEqual((rc_wk, wk_data["fail_on"], wk_data["verdict"]), (1, "P2", "blocked"))

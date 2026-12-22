@@ -235,8 +235,12 @@ _LEGACY_RUN_PIN_RE = re.compile(
     r"|codemower-ai/code-mower(?:/\.github/workflows/|\.git@|@)",
     re.IGNORECASE,
 )
+_SIMPLE_INFO_LINE_RE = re.compile(r"^(?:echo|printf)(?:[ \t]+|$)", re.IGNORECASE)
+_SHELL_META_RE = re.compile(r"[;&|`<>]|\$\(")
+_STEP_SUMMARY_REDIR_RE = re.compile(r'>>?[ \t]*(?:"(?:\$GITHUB_STEP_SUMMARY|\$\{GITHUB_STEP_SUMMARY\})"|\$(?:GITHUB_STEP_SUMMARY|\{GITHUB_STEP_SUMMARY\}))[ \t]*\Z')
 _LEGACY_CM_WORKFLOW_EXTRA_NAMES = frozenset({"builder-lineage-producer.yml"})
-_LEGACY_CM_PREFIX_TOKENS = ("gate", "audit", "pr-ops", "labeler", "fix-round", "review", "lane")
+_LEGACY_CM_PREFIX_TOKEN_RE = re.compile(r"(?:^|[-_])(?:gate|audit|pr-ops|labeler|fix-round|review|lane)(?:$|[-_])")
+_LEGACY_PEER_TOKEN_RE = re.compile(r"(?:^|[-_])(?:audit|labeler|clear-stale)(?:$|[-_])")
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
 _POLICY_SCHEMA_ERR_MAP = (("exceeds maximum allowed size", "exceeds maximum allowed size"), ("top-level document must be a mapping", "top-level document must be a mapping"), ("unknown policy spec key", "unknown policy spec key(s)"), ("unknown blocking key", "unknown blocking key(s)"), ("unknown budgets key", "unknown budgets key(s)"), ("unknown auto_approve key", "unknown auto_approve key(s)"), ("version must be", f"version must be {policy_spec.POLICY_SPEC_VERSION}"), ("blocking.severities", "invalid blocking.severities"), ("blocking.p2_round_limit", "invalid blocking.p2_round_limit"), ("blocking must be", "blocking must be a mapping"), ("lanes", "invalid lanes configuration"), ("gate_publisher", "invalid gate_publisher (expected cloud_app or github_actions)"), ("auto_approve", "invalid auto_approve configuration"), ("protected_paths", "invalid protected_paths"), ("budgets.max_diff_bytes", "invalid budgets.max_diff_bytes"), ("budgets.max_pr_lines", "invalid budgets.max_pr_lines"), ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"), ("preset", "invalid preset (expected solo, team, or regulated)"))
 
@@ -245,31 +249,40 @@ def _is_cm_uses(raw: Any) -> bool:
     return isinstance(raw, str) and raw.strip().lower().startswith(("codemower-ai/code-mower/", "codemower-ai/code-mower@"))
 
 
-def _env_has_legacy_cm_key(env_map: Any) -> bool:
+def _env_has_legacy_cm_ref(env_map: Any) -> bool:
     if not isinstance(env_map, Mapping):
         return False
-    return any(
-        isinstance(k, str) and ((norm := k.strip().upper()).startswith("CODE_MOWER_STANDALONE_") or norm in _LEGACY_WORKFLOW_ENV_KEYS)
-        for k in env_map
-    )
+    for k, v in env_map.items():
+        if isinstance(k, str) and ((norm := k.strip().upper()).startswith("CODE_MOWER_STANDALONE_") or norm in _LEGACY_WORKFLOW_ENV_KEYS):
+            return True
+        if isinstance(v, str) and _LEGACY_RUN_PIN_RE.search(v):
+            return True
+    return False
 
 
 def _text_has_legacy_cm_pin(text: str) -> bool:
-    non_comment = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-    return bool(_LEGACY_RUN_PIN_RE.search(non_comment))
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if _SIMPLE_INFO_LINE_RE.match(stripped) and not _SHELL_META_RE.search(_STEP_SUMMARY_REDIR_RE.sub("", stripped, count=1)):
+            continue
+        if _LEGACY_RUN_PIN_RE.search(stripped):
+            return True
+    return False
 
 
 def _workflow_has_cm_invocation(doc: Any, *, raw_text: str = "") -> bool:
-    if isinstance(doc, Mapping) and _env_has_legacy_cm_key(doc.get("env")):
+    if isinstance(doc, Mapping) and _env_has_legacy_cm_ref(doc.get("env")):
         return True
     if isinstance(doc, Mapping) and isinstance(jobs := doc.get("jobs"), Mapping):
         for j in (jv for jv in jobs.values() if isinstance(jv, Mapping)):
-            if _is_cm_uses(j.get("uses")) or _env_has_legacy_cm_key(j.get("env")):
+            if _is_cm_uses(j.get("uses")) or _env_has_legacy_cm_ref(j.get("env")):
                 return True
             for s in (sv for sv in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(sv, Mapping)):
                 if (
                     _is_cm_uses(s.get("uses"))
-                    or _env_has_legacy_cm_key(s.get("env"))
+                    or _env_has_legacy_cm_ref(s.get("env"))
                     or (isinstance(run_s := s.get("run"), str) and _text_has_legacy_cm_pin(run_s))
                 ):
                     return True
@@ -297,10 +310,10 @@ def _is_legacy_cm_workflow_name(path: str) -> bool:
         or canonical in _LEGACY_CM_WORKFLOW_EXTRA_NAMES
         or name in CREDENTIAL_WORKFLOW_NAMES
         or stem == "code-mower"
-        or (stem.startswith("code-mower-") and any(tok in stem for tok in _LEGACY_CM_PREFIX_TOKENS))
+        or (stem.startswith("code-mower-") and bool(_LEGACY_CM_PREFIX_TOKEN_RE.search(stem[len("code-mower-"):])))
         or stem.startswith("local-audit-")
         or stem == "local-cli-audit"
-        or (stem.startswith(("codex-", "claude-")) and any(tok in stem for tok in ("audit", "labeler", "clear-stale")))
+        or (stem.startswith(("codex-", "claude-")) and bool(_LEGACY_PEER_TOKEN_RE.search(stem)))
     )
 
 

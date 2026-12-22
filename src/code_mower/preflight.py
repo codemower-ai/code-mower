@@ -1618,15 +1618,26 @@ def run_preflight(
     repo_profile, repo_blockers = repo_policy.profile, repo_policy.blockers
     resolved_profile = (max((explicit_profile, repo_profile), key=lambda p: policy_profiles.POLICY_PROFILE_STRICTNESS[p.name]) if (explicit_profile is not None and repo_profile is not None) else (explicit_profile or repo_profile or policy_profiles.resolve_policy_profile(None)))
     active_prof, default_fail_on = (resolved_profile.name if (explicit_profile is not None or repo_profile is not None) else None), resolved_profile.default_fail_on
-    path_rules = {p: "regulated" for p in repo_policy.protected_paths} if repo_policy.protected_paths else None
-    if repo_blockers is not None or active_prof is not None or path_rules is not None:
+    protected_paths = repo_policy.protected_paths
+    if repo_blockers is not None or active_prof is not None or protected_paths is not None:
         changed = _collect_changed_paths_for_policy(root, diff.base_sha, diff.head_sha)
         if changed == () and diff.files == 0:
             eff_blockers = (repo_blockers or frozenset()) | frozenset(resolved_profile.blocking_severities)
         else:
-            policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, path_rules, repo_blockers, None if not changed else changed)
+            changed_for_policy = None if not changed else changed
+            policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, None, repo_blockers, changed_for_policy)
             if policy_res is not None:
                 resolved_profile = policy_res.profile
+            if protected_paths:
+                escalate_protected = changed_for_policy is None
+                if not escalate_protected:
+                    try:
+                        escalate_protected = bool(code_mower_config.matched_protected_paths(changed_for_policy, protected_paths))
+                    except ValueError:
+                        escalate_protected = True
+                if escalate_protected:
+                    resolved_profile = policy_profiles.resolve_policy_profile("regulated")
+                    eff_blockers = eff_blockers | frozenset(resolved_profile.blocking_severities)
         default_fail_on = "P2" if "P2" in eff_blockers else "P1"
     fail_on_upper = fail_on_explicit if fail_on_explicit is not None else default_fail_on
     builder_providers, builder_families, builder_source = resolve_builder_identities(
