@@ -39,7 +39,7 @@ def _is_valid_webhook_host(host: str) -> bool:
     return 1 <= len(host) <= 253 and not host.startswith(".") and not host.endswith(".") and all(bool(_HOST_LABEL_RE.fullmatch(lbl)) for lbl in host.split("."))
 def validate_webhook_url(raw: str, *, allow_insecure_localhost: bool = False) -> str:
     cleaned = raw.strip() if isinstance(raw, str) else ""
-    _req(cleaned and "\\" not in cleaned and not any(ord(c) <= 32 or ord(c) >= 127 for c in cleaned), "webhook URL must be a valid non-empty printable ASCII URL")
+    _req(cleaned and "\\" not in cleaned and "?" not in cleaned and "#" not in cleaned and not any(ord(c) <= 32 or ord(c) >= 127 for c in cleaned), "webhook URL must be a valid non-empty printable ASCII URL without query or fragment")
     try: parsed = urlparse.urlsplit(cleaned); port = parsed.port  # noqa: E701, E702
     except ValueError as exc: raise AppCreateError("webhook URL is malformed or has an invalid port") from exc  # noqa: E701
     _req(parsed.username is None and parsed.password is None and not parsed.query and not parsed.fragment and parsed.hostname and _is_valid_webhook_host(parsed.hostname) and port != 0 and not parsed.netloc.endswith(":") and parsed.path == "/webhook", "webhook URL must target exact /webhook path with a valid hostname and without credentials, query, fragment, or invalid port")
@@ -304,14 +304,14 @@ def _railway_required_permissions(rw_vars: Mapping[str, str | None]) -> tuple[di
     if raw_prof not in PROFILE_CHOICES: raise github_app_profiles.PermissionProfileError(f"invalid CODE_MOWER_GITHUB_APP_PROFILE; expected one of: {', '.join(PROFILE_CHOICES)}")  # noqa: E701
     prof = github_app_profiles.get_profile(raw_prof)
     cw, ar, par = _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ALLOW_CHECKS_WRITE"), _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ACTIONS_READ"), _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ")
-    cr = (prof.allows_pr_ops and par) or _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ALLOW_WORKER_CLONE_TOKENS")
+    if par and not prof.allows_pr_ops: raise github_app_profiles.PermissionProfileError(f"CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ requires push webhooks (contents:read), which is incompatible with least-privilege profile {prof.name!r}; disable it on Railway or switch Railway to active_pr_ops")  # noqa: E701
+    cr = par or _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ALLOW_WORKER_CLONE_TOKENS")
     req = prof.token_request_permissions(allow_checks_write=cw, allow_actions_read=ar, allow_contents_read=cr)
     if _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE"):
         if not prof.allows_pr_ops: raise github_app_profiles.PermissionProfileError("CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE requires active_pr_ops")  # noqa: E701
         req["contents"] = "write"
-    req_events = {*MANIFEST_BASE_EVENTS, *({"workflow_run"} if ar else ()), *({"push"} if (par or "contents" in req) else ())}
-    eff_prof = "active_pr_ops" if ("push" in req_events and not prof.allows_pr_ops) else prof.name
-    flags = [f"--profile {eff_prof}", *(["--allow-checks-write"] if (cw and "checks" in prof.optional_permissions) else []), *(["--allow-actions-read"] if ar else []), *(["--allow-contents-read"] if (req.get("contents") == "read" or ("push" in req_events and req.get("contents") != "write")) else []), *(["--allow-auto-merge"] if req.get("contents") == "write" else [])]
+    req_events = {*MANIFEST_BASE_EVENTS, *({"workflow_run"} if ar else ()), *({"push"} if "contents" in req else ())}
+    flags = [f"--profile {prof.name}", *(["--allow-checks-write"] if (cw and "checks" in prof.optional_permissions) else []), *(["--allow-actions-read"] if ar else []), *(["--allow-contents-read"] if req.get("contents") == "read" else []), *(["--allow-auto-merge"] if req.get("contents") == "write" else [])]
     return req, req_events, " ".join(flags)
 def _verify_railway_target(webhook_url: str, *, manifest_perms: Mapping[str, str], manifest_events: Sequence[str], project: str, service: str, environment: str, run: RunFn, env: Mapping[str, str]) -> tuple[bool, str | None, str | None]:
     if (pw := urlparse.urlsplit(webhook_url)).scheme != "https" or pw.port not in (None, 443): return False, None, "refusing --sync-railway: Railway public domains require https:// on default port 443"  # noqa: E701
@@ -378,7 +378,7 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
     elif granted_perms != live_manifest["default_permissions"]: mismatch_err = f"GitHub App granted permissions ({_format_perms(granted_perms)}) differ from requested manifest ({_format_perms(live_manifest['default_permissions'])})"  # noqa: E701
     elif missing_events := sorted(set(live_manifest["default_events"]) - set(meta["events"])): mismatch_err = f"GitHub App is missing required webhook event subscription(s): {', '.join(missing_events)}"  # noqa: E701
     if mismatch_err is not None:
-        report.update({"ok": False, "env_written": False, "error": mismatch_err, "remediation": f"Did not modify {target_output} or sync Railway; inspect, update, or delete the created App at {app_settings_url} (generate a new private key if keeping it) before updating credentials."})
+        report.update({"ok": False, "env_written": False, "error": mismatch_err, "remediation": f"Did not modify {target_output} or sync Railway; inspect, update, or delete the created App at {app_settings_url} (generate a new private key and rotate the webhook secret if keeping it) before updating credentials."})
         return report
     try: write_cloud_gate_env_atomic(target_output, creds, home=base_home, expected_sig=runners._env_stat_sig(initial_st))  # noqa: E701
     except (OSError, AppCreateError) as exc:
