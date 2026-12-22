@@ -160,7 +160,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
             raw_limit = data["p2_round_limit"]
             if raw_limit is None:
                 p2_round_limit = None
-            elif type(raw_limit) is int and raw_limit >= 1:
+            elif type(raw_limit) is int and 1 <= raw_limit <= cm_config.MAX_P2_ROUND_LIMIT:
                 p2_round_limit = raw_limit
             else:
                 raise ValueError("p2_round_limit must be null or an integer >= 1")
@@ -299,26 +299,22 @@ def is_blocked_publication_waived(comment: Mapping[str, Any], marker: Mapping[st
     if "delta_envelope" in marker or blk_sevs == frozenset(cm_config.VALID_BLOCKER_SEVERITIES):
         return cm_decisions.audit_blockers_are_decision_covered(body, decision_records, lane=lane)
     f_m, p_m = list(cm_decisions.AUDIT_FINDINGS_MARKER_RE.finditer(body)), list(cm_decisions.AUDIT_PUBLICATION_MARKER_RE.finditer(body))
-    if len(f_m) + len(p_m) != 1:
-        return False
+    if len(f_m) + len(p_m) != 1: return False  # noqa: E701
     if not p_m:
         blockers = [f for f in cm_decisions.extract_audit_findings(body, lane=lane) if f.severity in blk_sevs]
         return bool(blockers) and all(cm_decisions.decision_for_finding(f, decision_records) is not None for f in blockers)
     pl, exp_ln = cm_decisions._decode_json_object_no_dupes(p_m[0].group(1)), cm_decisions._normalized_lane(lane)
     if pl is None: return False  # noqa: E701
     if "delta_envelope" in pl: return cm_decisions.audit_blockers_are_decision_covered(body, decision_records, lane=lane)  # noqa: E701
-    if pl.get("schema") != cm_decisions.AUDIT_PUBLICATION_SCHEMA or pl.get("verdict") != "BLOCKED" or not (p_ln := cm_decisions._normalized_lane(str(pl.get("lane") or ""))) or (exp_ln and p_ln != exp_ln) or not isinstance(raw_f := pl.get("findings"), list) or pl.get("findings_truncated") is not False or ("findings_total" in pl and (isinstance(pl["findings_total"], bool) or not isinstance(pl["findings_total"], int) or pl["findings_total"] != len(raw_f))) or ((p_sha := str(pl.get("head_sha_start") or "").strip().lower()) and (p_end := str(pl.get("head_sha_end") or "").strip().lower()) and p_end != p_sha):
-        return False
+    if pl.get("schema") != cm_decisions.AUDIT_PUBLICATION_SCHEMA or pl.get("verdict") != "BLOCKED" or not (p_ln := cm_decisions._normalized_lane(str(pl.get("lane") or ""))) or (exp_ln and p_ln != exp_ln) or not isinstance(raw_f := pl.get("findings"), list) or pl.get("findings_truncated") is not False or ("findings_total" in pl and (isinstance(pl["findings_total"], bool) or not isinstance(pl["findings_total"], int) or pl["findings_total"] != len(raw_f))) or ((p_sha := str(pl.get("head_sha_start") or "").strip().lower()) and (p_end := str(pl.get("head_sha_end") or "").strip().lower()) and p_end != p_sha): return False  # noqa: E701
     blockers, seen = [], set()
     for raw in raw_f:
         if not isinstance(raw, Mapping): return False  # noqa: E701
         sev, title, fpath, fid, line = cm_decisions._compact(raw.get("severity")).upper(), cm_decisions._compact(raw.get("title"), 1_000), cm_decisions._compact(raw.get("file"), 1_000), cm_decisions._compact(raw.get("finding_id"), 1_000), raw.get("line")
         is_blk = sev in blk_sevs
-        if sev not in {"P0", "P1", "P2", "P3"} or not title or not fpath or not fid or fid in seen or (line is not None and (isinstance(line, bool) or not isinstance(line, int) or line < 0)) or (not (cm_decisions.AUDIT_PUBLICATION_STABLE_ID_RE.fullmatch(fid) is not None and fid.split(":", 1)[0] == p_ln) and (is_blk or cm_decisions.AUDIT_PUBLICATION_DISPLAY_ID_RE.fullmatch(fid) is None)):
-            return False
+        if sev not in {"P0", "P1", "P2", "P3"} or not title or not fpath or not fid or fid in seen or (line is not None and (isinstance(line, bool) or not isinstance(line, int) or line < 0)) or (not (cm_decisions.AUDIT_PUBLICATION_STABLE_ID_RE.fullmatch(fid) is not None and fid.split(":", 1)[0] == p_ln) and (is_blk or cm_decisions.AUDIT_PUBLICATION_DISPLAY_ID_RE.fullmatch(fid) is None)): return False  # noqa: E701
         seen.add(fid)
-        if is_blk:
-            blockers.append(cm_decisions.AuditFinding(severity=sev, title=title, location=f"{fpath}:{line}" if isinstance(line, int) and line >= 1 else fpath, detail="", lane=p_ln, finding_id=fid, title_is_sanitized=True, blocking=True, head_sha=p_sha if _FULL_SHA_RE.fullmatch(p_sha) else ""))
+        if is_blk: blockers.append(cm_decisions.AuditFinding(severity=sev, title=title, location=f"{fpath}:{line}" if isinstance(line, int) and line >= 1 else fpath, detail="", lane=p_ln, finding_id=fid, title_is_sanitized=True, blocking=True, head_sha=p_sha if _FULL_SHA_RE.fullmatch(p_sha) else ""))  # noqa: E701
     return bool(blockers) and all(cm_decisions.decision_for_finding(f, decision_records) is not None for f in blockers)
 def utc_iso_from_epoch(epoch: Any, fallback: str = "") -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z") if type(epoch) is int and epoch > 0 else str(fallback or "")
@@ -455,7 +451,7 @@ def collect_p2_history_evidence(client: Any, slug: str, *, repo_id: int | None, 
         return {}, {}
     by_slot: dict[tuple[str, str], list[int]] = {}
     [by_slot.setdefault((rsha, ln), []).append(rid) for rsha, ln, rid, *_ in sorted(cands, key=lambda x: (x[5], x[3], x[4]), reverse=True)]
-    tried, cap = set(), max(24, repo_policy.p2_round_limit * 4)
+    tried, cap = set(), min(cm_config.MAX_P2_ROUND_LIMIT, max(24, repo_policy.p2_round_limit * 4))
     [publication_runs.__setitem__(rid, run_obj) for rank in range(max((len(v) for v in by_slot.values()), default=0)) for rids in by_slot.values() if rank < len(rids) and (rid := rids[rank]) not in publication_runs and rid not in tried and len(tried) < cap and (tried.add(rid) or (run_obj := _safe_api(client.get_publication_workflow_run, slug, rid)) is not None)]
     if len(ordered := _order_shas_to_head(((rsha, (pts, cid, idx)) for rsha, _ln, rid, cid, idx, pts, _m, body in cands if _ok(body, rid, cid, rsha)), head_sha)) < repo_policy.p2_round_limit:
         return {}, {}
@@ -556,20 +552,16 @@ def _timeline_head_shas(timeline: Sequence[Mapping[str, Any]], *, head_sha: str,
     return [] if (head_sha in shas and shas[-1] != head_sha) else (shas if head_sha in shas else [*shas, head_sha])
 
 def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: int, head_sha: str, base_branch: str, repo_private: bool | None, labels: Sequence[str], check_runs: Sequence[Mapping[str, Any]], timeline: Sequence[Mapping[str, Any]], repo_policy: RepoPolicy | None, is_trusted_check_run: Callable[[Mapping[str, Any]], bool], is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], norm_builder: Callable[[str], str], norm_product: Callable[[str], str], recognized_builders: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None = None, base_touched_paths: frozenset[str] | None = None, diff_provider: Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None = None, latest_base_change_at: str = "", comments: Sequence[Mapping[str, Any]] = (), publication_runs: dict[int, Mapping[str, Any]] | None = None, repo_id: int | None = None, default_branch: str = "", parse_binding: Callable[..., Any] | None = None) -> tuple[dict[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]], dict[str, bool], tuple[Mapping[str, Any], ...]]:
-    if repo_policy is None or repo_policy.p2_round_limit is None or (repo_private is not False and diff_provider is None):
-        return {}, {}, ()
+    if repo_policy is None or repo_policy.p2_round_limit is None or repo_policy.p2_round_limit > cm_config.MAX_P2_ROUND_LIMIT or (repo_private is not False and diff_provider is None): return {}, {}, ()  # noqa: E701
     target, blocked_lanes, has_p2_head, head_order_items, order_items, hist_runs = head_sha.lower(), set(), False, [], [], []
     for (_s, lane), ((_st, rid, idx), run) in _latest_trusted_check_runs(check_runs, target_sha=target, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_product, expected_pr_number=pr_number).items():
-        if not _check_run_after_base_change(run, latest_base_change_at):
-            continue
+        if not _check_run_after_base_change(run, latest_base_change_at): continue  # noqa: E701
         rows = parse_check_run_findings(run, expected_lane=lane, expected_pr_number=pr_number, norm_lane=norm_product)
         is_pass = rows is None and _check_run_header_matches(run, expected_lane=lane, expected_pr_number=pr_number, expected_verdict="pass", norm_lane=norm_product)[0]
-        if (rows is not None or is_pass) and (pts := p2_cap._parse_timestamp(_check_run_timestamp(run)))[0] == 1:
-            head_order_items.append((lane, (target, (pts, rid, idx))))
+        if (rows is not None or is_pass) and (pts := p2_cap._parse_timestamp(_check_run_timestamp(run)))[0] == 1: head_order_items.append((lane, (target, (pts, rid, idx))))  # noqa: E701
         if rows is not None:
             blocked_lanes.add(lane)
-            if (counts := _p2_counts_from_rows(rows))[:2] == (0, 0) and counts[2] > 0:
-                has_p2_head = True
+            if (counts := _p2_counts_from_rows(rows))[:2] == (0, 0) and counts[2] > 0: has_p2_head = True  # noqa: E701
     can_read_pub = bool(comments and publication_runs is not None and parse_binding is not None and repo_id is not None and getattr(client, "actions_read_enabled", False))
     _ok = (lambda body, rid, cid, rsha: isinstance(run := publication_runs.get(rid), Mapping) and run.get("id") == rid and isinstance(rr := run.get("repository"), Mapping) and str(rr.get("full_name") or slug).lower() == slug.lower() and bool(audit_publication.attested(body=body, comment_id=cid, repo=str(rr.get("full_name") or slug), issue_number=pr_number, head_sha=rsha, run=dict(run), repository={"id": repo_id, "full_name": str(rr.get("full_name") or slug), "default_branch": default_branch, **({"private": True} if (repo_private is True or rr.get("private") is True) else ({"private": False} if (repo_private is False or rr.get("private") is False) else {}))}, base_ref=base_branch or None))) if can_read_pub and publication_runs is not None else None  # noqa: E731
     if can_read_pub and _ok is not None and parse_binding is not None:
@@ -587,7 +579,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     if not has_p2_head or (req_info := required_p2_lanes(labels, blocked_head_lanes=blocked_lanes, norm_builder=norm_builder, norm_product=norm_product, recognized_builders=recognized_builders)) is None:
         return {}, {}, ()
     order_items.extend(it for ln, it in head_order_items if ln in req_info[0])
-    cap = max(24, repo_policy.p2_round_limit * 4)
+    cap = min(cm_config.MAX_P2_ROUND_LIMIT, max(24, repo_policy.p2_round_limit * 4))
     if not (full_tl := _timeline_head_shas(timeline, head_sha=target, latest_base_change_at=latest_base_change_at)): return {}, {}, ()  # noqa: E701
     cand_shas, c_ts, bad_shas, bad_ts, runs_by_sha = full_tl[-cap:], {}, set(), {}, {}
     if can_read_pub and _ok is not None and publication_runs is not None and parse_binding is not None:
@@ -608,11 +600,8 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     all_hist_shas = [*extra_c, *tl_hist] if len(extra_c) + len(tl_hist) <= cap else tl_hist
     hist_scope = set(all_hist_shas) | {target}
     for s, pts in c_ts.items():
-        if s not in hist_scope:
-            bad_shas.add(s)
-            bad_ts[s] = max(bad_ts[s], pts) if s in bad_ts else pts
-    order_items = [it for it in order_items if it[0] in hist_scope]
-    hist_audit_shas: set[str] = {s for s in c_ts if s in hist_scope and s != target}
+        if s not in hist_scope: bad_shas.add(s); bad_ts[s] = max(bad_ts[s], pts) if s in bad_ts else pts  # noqa: E701, E702
+    order_items, hist_audit_shas = [it for it in order_items if it[0] in hist_scope], {s for s in c_ts if s in hist_scope and s != target}
     for rsha in all_hist_shas:
         if rsha == target: continue  # noqa: E701
         exp_runs, exp_ok = (None, False) if (runs := _safe_api(client.list_check_runs, slug, rsha)) is None else _expand_cross_pr_audit_check_runs(client, slug, rsha, runs, pr_number=pr_number, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_product)
@@ -622,8 +611,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
             continue
         runs_by_sha[rsha] = exp_runs
         for (_s, lane), ((_st, rid, idx), run) in _latest_trusted_check_runs(runs_by_sha[rsha], target_sha=rsha, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_product, expected_pr_number=pr_number).items():
-            if lane not in req_info[0]:
-                continue
+            if lane not in req_info[0]: continue  # noqa: E701
             after_bc, pts = _check_run_after_base_change(run, latest_base_change_at), p2_cap._parse_timestamp(_check_run_timestamp(run))
             if not after_bc:
                 if rsha in c_ts: bad_shas.add(rsha); bad_ts[rsha] = c_ts[rsha]  # noqa: E701, E702
@@ -631,22 +619,17 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
             hist_audit_shas.add(rsha)
             is_pass = _check_run_header_matches(run, expected_lane=lane, expected_pr_number=pr_number, expected_verdict="pass", norm_lane=norm_product)[0]
             is_parsed_blk = not is_pass and parse_check_run_findings(run, expected_lane=lane, expected_pr_number=pr_number, norm_lane=norm_product) is not None
-            if pts[0] == 1 and (is_pass or is_parsed_blk):
-                order_items.append((rsha, (pts, rid, idx)))
-                hist_runs.append(run if str(run.get("head_sha") or "").strip().lower() == rsha else {**run, "head_sha": rsha})
+            hist_runs.append(run if str(run.get("head_sha") or "").strip().lower() == rsha else {**run, "head_sha": rsha})
+            if pts[0] == 1 and (is_pass or is_parsed_blk): order_items.append((rsha, (pts, rid, idx)))  # noqa: E701
             else:
                 bad_shas.add(rsha)
                 if pts[0] == 1: bad_ts[rsha] = max(bad_ts[rsha], pts) if rsha in bad_ts else pts  # noqa: E701
                 elif rsha in c_ts: bad_ts[rsha] = max(bad_ts[rsha], c_ts[rsha]) if rsha in bad_ts else c_ts[rsha]  # noqa: E701
-                hist_runs.append(run if str(run.get("head_sha") or "").strip().lower() == rsha else {**run, "head_sha": rsha})
-    if len(ordered := _order_shas_to_head(order_items, target)) < repo_policy.p2_round_limit:
-        return {}, {}, tuple(hist_runs)
+    if len(ordered := _order_shas_to_head(order_items, target)) < repo_policy.p2_round_limit: return {}, {}, tuple(hist_runs)  # noqa: E701
     ordered_set, tl_pos, sha_ts = set(ordered), {sha: i for i, sha in enumerate(cand_shas)}, {}
     bad_shas.update(s for s in hist_audit_shas if s not in ordered_set)
-    for s, (pts, *_r) in order_items:
-        sha_ts[s] = min(sha_ts[s], pts) if s in sha_ts else pts
-    if any(b not in bad_ts and b not in tl_pos for b in bad_shas):
-        return {}, {}, tuple(hist_runs)
+    for s, (pts, *_r) in order_items: sha_ts[s] = min(sha_ts[s], pts) if s in sha_ts else pts  # noqa: E701
+    if any(b not in bad_ts and b not in tl_pos for b in bad_shas): return {}, {}, tuple(hist_runs)  # noqa: E701
     max_bad_tl = max((tl_pos[b] for b in bad_shas if b in tl_pos), default=-1)
     max_bad_ts = max((bad_ts[b] for b in bad_shas if b not in tl_pos and b in bad_ts), default=None)
     diffs, reset_idx = {}, 0
