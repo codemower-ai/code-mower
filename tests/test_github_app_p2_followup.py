@@ -23,12 +23,13 @@ class _P2FollowupFakeServer(_PolicyFakeServer):
         self.post_comment_status: int | None = None
         self.on_pr_get_hook: Any = None
         self.on_comments_get_hook: Any = None
+        self.commit_messages: list[str] = ["feat: update\n\nCODE_MOWER_BUILDER:antigravity"]
 
     def api_transport(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
         parts = url.split("https://api.github.com", 1)[1].partition("?")[0].strip("/").split("/")
         slug, tail = f"{parts[1]}/{parts[2]}".lower(), parts[3:]
         if method == "GET" and len(tail) == 3 and tail[0] == "pulls" and tail[2] == "commits":
-            return _json_response(200, [{"sha": HEAD, "commit": {"message": "feat: update\n\nCODE_MOWER_BUILDER:antigravity"}}])
+            return _json_response(200, [{"sha": HEAD if i == len(self.commit_messages) - 1 else SHAS[i], "commit": {"message": m}} for i, m in enumerate(self.commit_messages)])
         if method == "POST" and len(tail) == 3 and tail[0] == "issues" and tail[2] == "labels":
             pr = self.prs[(slug, int(tail[1]))]
             pr["labels"].extend({"name": n} for n in json.loads((body or b"{}").decode()).get("labels", []) if n not in {lbl["name"] for lbl in pr["labels"]})
@@ -72,11 +73,9 @@ def _setup_p2_eligible_server(*, profile_name: str = "active_pr_ops", policy_tex
         codex_pl = audit_dispatch.AuditVerdictPayload(repo=REPO, pr_number=PR_NUM, head_sha=sha, lane="codex", verdict="blocked", digest="a" * 64, summary="P2 findings", findings_count=len(fnds), findings=tuple(fnds)).to_check_run_payload()
         claude_pl = audit_dispatch.AuditVerdictPayload(repo=REPO, pr_number=PR_NUM, head_sha=sha, lane="claude", verdict="pass", digest="b" * 64, summary="Clean", findings_count=0).to_check_run_payload()
         server.set_checks(REPO, sha, [ci_pr, {**codex_pl, "id": 200 + idx * 2, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}, {**claude_pl, "id": 201 + idx * 2, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}])
-        if idx > 0:
-            server.compares[(REPO, SHAS[idx - 1], sha)] = {"status": "ahead", "files": [{"filename": "src/init.py" if idx == 1 else f"src/mod_{idx - 1}.py", "status": "modified"}]}
+        if idx > 0: server.compares[(REPO, SHAS[idx - 1], sha)] = {"status": "ahead", "files": [{"filename": "src/init.py" if idx == 1 else f"src/mod_{idx - 1}.py", "status": "modified"}]}  # noqa: E701
     server.set_pr(REPO, PR_NUM, head_sha=HEAD, labels=("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), repo_private=False)
-    server.prs[(REPO, PR_NUM)]["base"]["sha"] = BASE_SHA
-    server.prs[(REPO, PR_NUM)]["head"]["repo"] = {"id": 101, "full_name": REPO}
+    server.prs[(REPO, PR_NUM)]["base"]["sha"], server.prs[(REPO, PR_NUM)]["head"]["repo"] = BASE_SHA, {"id": 101, "full_name": REPO}
     server.files[(REPO, PR_NUM)], server.timelines[(REPO, PR_NUM)] = [{"filename": "src/mod_5.py", "status": "modified", "additions": 4, "deletions": 2}], timeline
     return server
 
@@ -92,14 +91,10 @@ class CloudGateAutoP2FollowupTests(unittest.TestCase):
         server = _setup_p2_eligible_server()
         _, rec = _make_reconciler(server)
         res = rec.reconcile_pr(REPO, PR_NUM)
-        self.assertEqual((res.status, res.verdict.state, res.verdict.reasons, len(server.created_issues), len(server.posted_comments)), ("published", "success", ("p2_round_limit_graduated",), 1, 1))
         issue, comment_body = server.created_issues[0], server.posted_comments[0]["body"]
-        self.assertEqual((issue["labels"], "#500" in res.verdict.description), (["code-mower:p2-followup"], True))
-        for tok in (f"codex:{6:020x}", "src/mod_5.py:15", "Close idle socket handle", "CODE_MOWER_P2_FOLLOWUP:"):
-            self.assertIn(tok, issue["body"])
-        for tok in ("CODE_MOWER_P2_CAP_GRADUATED:", '"followup_issue":"#500"', '"base_ref":"main"'):
-            self.assertIn(tok, comment_body)
-        # Graduated PR must not receive a fix-round dispatch comment; re-reconciling is idempotent.
+        self.assertEqual((res.status, res.verdict.state, res.verdict.reasons, len(server.created_issues), len(server.posted_comments), issue["labels"], "#500" in res.verdict.description), ("published", "success", ("p2_round_limit_graduated",), 1, 1, ["code-mower:p2-followup"], True))
+        self.assertTrue(all(t in issue["body"] for t in (f"codex:{6:020x}", "src/mod_5.py:15", "Close idle socket handle", "CODE_MOWER_P2_FOLLOWUP:")))
+        self.assertTrue(all(t in comment_body for t in ("CODE_MOWER_P2_CAP_GRADUATED:", '"followup_issue":"#500"', '"base_ref":"main"')))
         self.assertFalse(any("CODE_MOWER_FIX_ROUND:" in c["body"] for c in server.posted_comments))
         res2 = rec.reconcile_pr(REPO, PR_NUM)
         self.assertEqual((res2.status, res2.verdict.state, res2.verdict.reasons, len(server.created_issues), len(server.posted_comments)), ("skipped_unchanged", "success", ("p2_round_limit_graduated",), 1, 1))
@@ -166,23 +161,22 @@ class CloudGateAutoP2FollowupTests(unittest.TestCase):
         with self.assertLogs("code_mower.github_app.reconciler", level="WARNING"):
             res_nb = _make_reconciler(srv_nb, app_slug=None)[1].reconcile_pr(REPO, PR_NUM)
         self.assertEqual((res_nb.verdict.state, res_nb.verdict.reasons, len(srv_nb.created_issues), len(srv_nb.posted_comments)), ("pending", ("p2_cap_followup_logging_required",), 0, 0))
-        # Pinned p2_followup_issue round-trips through policy projection.
+        # Pinned, legacy, mixed-builder, >500-issue, and pre-issue/pre-comment CI-failure checks.
         pin_yml = "version: 1\naudit:\n  p2_round_limit: 6\n  p2_followup_issue: 42\ngate:\n  publisher: cloud_app\n"
         proj = policy_parity.export_repo_policy_projection(pin_yml)
-        self.assertEqual((proj["p2_followup_issue"], policy_parity.parse_repo_policy_projection(proj).p2_followup_issue), (42, 42))
-        # >500 open follow-ups (paginated cap) must not deadlock graduation.
-        srv_many = _setup_p2_eligible_server()
-        srv_many.issues_always_has_next = True
-        r_many = _make_reconciler(srv_many)[1].reconcile_pr(REPO, PR_NUM)
-        self.assertEqual((r_many.verdict.state, r_many.verdict.reasons, len(srv_many.created_issues), len(srv_many.posted_comments)), ("success", ("p2_round_limit_graduated",), 1, 1))
-        # If CI fails before posting graduation comment, must NOT post graduation marker or succeed.
-        srv_ev = _setup_p2_eligible_server()
-        def _fail_ci_before_post(count: int, slug: str, pr: int) -> None:
-            if count == 5:
-                srv_ev.check_runs[(slug, HEAD)][0] = {**srv_ev.check_runs[(slug, HEAD)][0], "conclusion": "failure"}
-        srv_ev.on_pr_get_hook = _fail_ci_before_post
-        res_ev = _make_reconciler(srv_ev)[1].reconcile_pr(REPO, PR_NUM)
-        self.assertEqual((res_ev.verdict.state, res_ev.verdict.reasons, len(srv_ev.posted_comments)), ("failure", ("ci_failed",), 0))
+        legacy_pol = policy_parity.parse_repo_policy_projection({"p2_round_limit": 6, "gate_publisher": "cloud_app"})
+        self.assertEqual((proj["p2_followup_issue"], policy_parity.parse_repo_policy_projection(proj).p2_followup_issue, legacy_pol.p2_followup_issue), (42, 42, None))
+        srv_mix, srv_many = _setup_p2_eligible_server(), _setup_p2_eligible_server()
+        srv_mix.commit_messages, srv_many.issues_always_has_next = ["feat: a\n\nCODE_MOWER_BUILDER:antigravity", "fix: b\n\nCODE_MOWER_BUILDER:claude"], True
+        r_mix, r_many = (_make_reconciler(s)[1].reconcile_pr(REPO, PR_NUM) for s in (srv_mix, srv_many))
+        self.assertEqual((r_mix.verdict.reasons, len(srv_mix.created_issues), len(srv_mix.posted_comments), r_many.verdict.state, r_many.verdict.reasons, len(srv_many.created_issues), len(srv_many.posted_comments)), (("p2_cap_followup_logging_required",), 0, 0, "success", ("p2_round_limit_graduated",), 1, 1))
+        for fail_at, want_issues in ((4, 0), (6, 1)):
+            srv_ev = _setup_p2_eligible_server()
+            def _fail_ci(count: int, slug: str, pr: int, at: int = fail_at, srv: _P2FollowupFakeServer = srv_ev) -> None:
+                if count == at: srv.check_runs[(slug, HEAD)][0] = {**srv.check_runs[(slug, HEAD)][0], "conclusion": "failure"}  # noqa: E701
+            srv_ev.on_pr_get_hook = _fail_ci
+            res_ev = _make_reconciler(srv_ev)[1].reconcile_pr(REPO, PR_NUM)
+            self.assertEqual((res_ev.verdict.state, res_ev.verdict.reasons, len(srv_ev.created_issues), len(srv_ev.posted_comments)), ("failure", ("ci_failed",), want_issues, 0))
 
 
 if __name__ == "__main__":

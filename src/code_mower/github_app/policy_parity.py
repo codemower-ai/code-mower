@@ -16,7 +16,7 @@ AutoMergePolicy = policy_spec.AutoMergePolicy
 RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None),
     ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None),
     ("max_pr_lines", int | None, None), ("max_pr_files", int | None, None),
-    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("policy_profile", str | None, None), ("p2_followup_issue", str | int, "auto")], frozen=True)
+    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("policy_profile", str | None, None), ("p2_followup_issue", str | int | None, None)], frozen=True)
 _PR_SIZE_KEYS, _PR_SIZE_TARGETS = ("max_pr_lines", "max_pr_files"), frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
 _AUDIT_CHECK_PREFIX, _MAX_CHECK_RUN_HINT_CHARS = "code-mower/audit/", 200
 _CHECK_RUN_TITLE_RE = re.compile(r"^PR #(?P<pr>[1-9][0-9]{0,9}) (?P<lane>[a-z0-9][a-z0-9_-]{0,31}) audit - (?P<verdict>pass|blocked)$")
@@ -173,7 +173,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
             p2_limit_require_owner = raw_req_owner
         else:
             p2_limit_require_owner = False
-        p2_followup_issue = cm_config.parse_p2_followup_issue(data["p2_followup_issue"], field_name="p2_followup_issue") if "p2_followup_issue" in data else "auto"
+        p2_followup_issue = cm_config.parse_p2_followup_issue(data["p2_followup_issue"], field_name="p2_followup_issue") if "p2_followup_issue" in data else None
         protected_paths = (
             cm_config.parse_protected_paths(data["protected_paths"], field_name="protected_paths")
             if "protected_paths" in data
@@ -250,7 +250,7 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
         projection["auto_merge"] = policy.auto_merge.to_dict()
     if policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: projection["blocker_severities"] = list(policy.blocker_severities)  # noqa: E701
     if policy.policy_profile is not None and policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: projection["policy_profile"] = policy.policy_profile  # noqa: E701
-    if policy.p2_followup_issue != "auto": projection["p2_followup_issue"] = policy.p2_followup_issue  # noqa: E701
+    if policy.p2_followup_issue is not None: projection["p2_followup_issue"] = policy.p2_followup_issue  # noqa: E701
     if parse_repo_policy_projection(projection).policy_error is not None:
         raise ValueError("repo_policy_invalid")
     return projection
