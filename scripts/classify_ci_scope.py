@@ -97,6 +97,10 @@ def _collect_unshadowed_str_consts(tree: ast.Module) -> dict[str, str]:
             blocked.update((a.asname or a.name.split(".", 1)[0]) for a in node.names)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             blocked.add(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            blocked.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            blocked.add(node.rest)
     return {k: v for k, v in top_consts.items() if k not in blocked}
 
 
@@ -124,7 +128,6 @@ def _parse_module_imports(
 ) -> tuple[set[str], set[str], bool]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     consts = _collect_unshadowed_str_consts(tree)
-    dyn_aliases: dict[str, str] = {n: n for n in _DYNAMIC_IMPORT_NAMES}
     imports, prefixes, opaque, safe_ref_ids = set(), set(), False, set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -139,17 +142,12 @@ def _parse_module_imports(
                 imports.add(base)
                 imports.update(f"{base}.{a.name}" for a in node.names if a.name != "*")
             if node.level == 0 and node.module in {"importlib", "importlib.util", "builtins"}:
-                dyn_aliases.update({a.asname or a.name: a.name for a in node.names if a.name in _DYNAMIC_IMPORT_NAMES})
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-            rhs = node.value
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if all(isinstance(t, ast.Name) for t in targets) and (canon := dyn_aliases.get(rhs.id if isinstance(rhs, ast.Name) else (rhs.attr if isinstance(rhs, ast.Attribute) else ""))):
-                dyn_aliases.update({t.id: canon for t in targets})  # type: ignore[union-attr]
-                safe_ref_ids.add(id(rhs))
+                if any(a.name in _DYNAMIC_IMPORT_NAMES and a.asname is not None for a in node.names):
+                    opaque = True
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             fn = node.func
-            if (canon := dyn_aliases.get(fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else ""), "")) in _DYNAMIC_IMPORT_NAMES:
+            if (canon := (fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else ""))) in _DYNAMIC_IMPORT_NAMES:
                 if canon != "spec_from_file_location" and len(node.args) == 1 and not node.keywords and not isinstance(node.args[0], ast.Starred) and (exact := _resolve_dynamic_arg(node.args[0], consts)):
                     imports.add(exact)
                     safe_ref_ids.add(id(fn))
@@ -160,7 +158,7 @@ def _parse_module_imports(
                 else:
                     opaque = True
     if not opaque and any(
-        id(n) not in safe_ref_ids and ((isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in dyn_aliases) or (isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and n.attr in _DYNAMIC_IMPORT_NAMES))
+        id(n) not in safe_ref_ids and ((isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in _DYNAMIC_IMPORT_NAMES) or (isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and n.attr in _DYNAMIC_IMPORT_NAMES))
         for n in ast.walk(tree)
     ):
         opaque = True

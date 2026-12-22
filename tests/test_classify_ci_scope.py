@@ -98,11 +98,11 @@ class ClassifyCiScopeTests(unittest.TestCase):
             ):
                 sc = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", path)), repo)
                 self.assertEqual((sc.docs_only, sc.run_board, sc.run_graph_containment, sc.run_release_rehearsal, sc.exclude_test_prefixes), (False, *jobs, excluded), msg=path)
-            # Escaped dynamic import (container/arg), AnnAssign alias, shadowed constant, formatted/fromlist dynamic, and prefix parents
+            # Escaped/exported dynamic import alias, match-case shadowed constant, fromlist dynamic, and prefix parents
             self.assertEqual(classifier._resolve_imports(set(), {"code_mower.plugins.sub"}, {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"}), {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"})
             (repo / "src" / "code_mower" / "cli.py").write_text("import importlib\nFNS = [importlib.import_module]\n", encoding="utf-8")
-            (repo / "src" / "code_mower" / "slack_ingress.py").write_text("import importlib\nimp: object = importlib.import_module\ndef f(x): return imp(f'code_mower.{x}')\n", encoding="utf-8")
-            (repo / "src" / "code_mower" / "release_campaigns.py").write_text("import importlib\nMOD = 'code_mower.cli'\ndef f(MOD): return importlib.import_module(MOD)\n", encoding="utf-8")
+            (repo / "src" / "code_mower" / "slack_ingress.py").write_text("import importlib\nimp: object = importlib.import_module\n", encoding="utf-8")
+            (repo / "src" / "code_mower" / "release_campaigns.py").write_text("import importlib\nMOD = 'code_mower.cli'\ndef f(x):\n    match x:\n        case MOD: return importlib.import_module(MOD)\n", encoding="utf-8")
             (repo / "src" / "code_mower" / "acp" / "client.py").write_text("def run(): return __import__('code_mower', fromlist=['isolated'])\n", encoding="utf-8")
             sc_dyn = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo)
             self.assertEqual((sc_dyn.run_release_rehearsal, sc_dyn.exclude_test_prefixes), (True, _without("test_acp", "test_slack", "test_release_campaigns")))
