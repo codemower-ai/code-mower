@@ -20,7 +20,7 @@ from code_mower.release_metadata import ReleaseMetadataError, load_release_metad
 START = "<!-- code-mower:release-facts:start -->"
 END = "<!-- code-mower:release-facts:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z|^docs/(?:.+/)?[^/]+-v[0-9])")
-_HISTORICAL_H2_RE = re.compile(r"(?i)^##\s+.*(?:\b(?:history|historical|changelog|prior|previous|archived|legacy|migration\s+from|upgrading\s+from)\b|\bv[0-9]+\.[0-9]+\.[0-9]+\s+post-merge\s+release\s+runbook\b)")
+_HISTORICAL_H2_RE = re.compile(r"(?i)^##\s+(?!.*\b(?:migrat\w*|upgrad\w*)\b).*(?:\b(?:history|historical|changelog|archived|legacy)\b|\bv[0-9]+\.[0-9]+\.[0-9]+\s+post-merge\s+release\s+runbook\b)")
 _HIST_HEADING_SKIP_RE = re.compile(r"(?i)\b(?:history|historical|changelog|prior|previous|archived|legacy|migration\s+from|upgrading\s+from|post-merge\s+release\s+runbook|onward|compatibility|shipped\s+in|foundation\s+in|complete\s+for|phase\s+[0-9])\b")
 _HEADING_VER_RE = re.compile(r"^#{1,6}\s+[^\n]*?`?v([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)[-_.]?[0-9]*)?)`?(?![0-9A-Za-z_-]|\.[0-9A-Za-z])")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:;|(?<!\be\.g)(?<!\bi\.e)\.(?=\s|$)|\band\b|\bbut\b)", re.IGNORECASE)

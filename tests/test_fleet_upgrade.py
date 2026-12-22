@@ -1,6 +1,6 @@
 """Offline unit tests for `code-mower upgrade --fleet`."""
 from __future__ import annotations
-import io, json, subprocess, unittest  # noqa: E401
+import inspect, io, json, subprocess, unittest  # noqa: E401
 from contextlib import redirect_stderr, redirect_stdout
 from code_mower import fleet_upgrade, runners, self_update, upgrade, worker_service
 
@@ -61,18 +61,18 @@ class FleetUpgradeTests(unittest.TestCase):
         def noid_run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if argv[:2] == ["railway", "redeploy"]: return _proc(argv, 0, stdout="{}")  # noqa: E701
             noid_polls[0] += 1
-            return _proc(argv, 0, stdout=json.dumps([{"id": "dep-old" if noid_polls[0] == 1 else "dep-fresh", "status": "SUCCESS"}]))
-        rep_noid = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, railway_service="cloud-gate", apply=True, run=noid_run, monotonic=lambda: 0.0)
-        self.assertEqual((rep_noid["ok"], rep_noid["steps"][0]["deployment_id"]), (True, "dep-fresh"))
-        now2 = [0.0]
-        self.assertTrue(fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, control_plane_url="https://gate.example.invalid", apply=True, timeout=2.0, http_probe=lambda _u, _t: (now2.__setitem__(0, now2[0] + 2.5), (200, json.dumps({"schema": fleet_upgrade.CLOUD_GATE_HEALTH_SCHEMA, "status": "ok"}), None))[1], monotonic=lambda: now2[0], sleep=lambda _: None)["ok"])
-        rep_ed = fleet_upgrade.run_fleet_upgrade(local_cli=True, skip_doctor=True, apply=True, self_update_fn=lambda **_: (_ for _ in ()).throw(self_update.SelfUpdateError("editable")))
+            return _proc(argv, 0, stdout=json.dumps([{"id": "dep-old", "status": "SUCCESS"}] if noid_polls[0] == 1 else [{"id": "dep-stale", "status": "SUCCESS", "createdAt": "2020-01-01T00:00:00Z"}, {"id": "dep-a", "status": "SUCCESS"}, {"id": "dep-b", "status": "BUILDING"}]))
+        rep_ambig = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, railway_service="cloud-gate", apply=True, run=noid_run, monotonic=lambda: 0.0)
+        self.assertIn("ambiguous Railway rollout: 2 concurrent", rep_ambig["steps"][0]["error"])
+        rep_smk = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 0, stdout=json.dumps({"action": "self-update", "ok": True})) if "self-update" in argv else _proc(argv, 1, stdout=json.dumps({"action": "smoke", "ok": False, "checks": [{"provider": "claude", "ok": False, "status": "auth_error", "detail": "token expired"}]})))
+        self.assertIn("claude:auth_error", rep_smk["steps"][0]["error"])
+        rep_ed = fleet_upgrade.run_fleet_upgrade(local_cli=True, skip_doctor=True, apply=True, self_update_fn=lambda **kw: (self.assertTrue(kw.keys() <= inspect.signature(self_update.run_self_update).parameters.keys()), (_ for _ in ()).throw(self_update.SelfUpdateError("editable")))[1])
         rep_wrk = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, version="3.0.0", worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 0, stdout=json.dumps({"action": "self-update", "ok": True, "dry_run": True, "after_version": "3.0.0"})))
         rep_doc = fleet_upgrade.run_fleet_upgrade(local_cli=False, apply=True, run=lambda argv, **_: _proc(argv, 1, stdout=json.dumps({"status": "fail", "summary": {"failures": 2}})))
-        self.assertEqual([(r["ok"], r["failed_step"]) for r in (rep_base, rep_ed, rep_wrk, rep_doc)], [(False, "railway"), (False, "local_cli"), (False, "worker:local"), (False, "doctor")])
+        self.assertEqual([(r["ok"], r["failed_step"]) for r in (rep_base, rep_ambig, rep_smk, rep_ed, rep_wrk, rep_doc)], [(False, "railway"), (False, "railway"), (False, "worker:local"), (False, "local_cli"), (False, "worker:local"), (False, "doctor")])
 
     def test_strict_validation_and_upgrade_cli_flag_guards(self) -> None:
-        for kwargs in ({"version": "--evil"}, {"version": "3.0.0;rm -rf /"}, {"railway_service": "-oProxyCommand=id"}, {"railway_env": "prod"}, {"railway_service": "svc", "control_plane_url": "https://gate.example.invalid"}, {"control_plane_url": "http://remote.example.com"}, {"control_plane_url": "https://user:pass@gate.example.com"}, {"control_plane_url": "https://[bad"}, {"control_plane_url": "https://gate.example.com/a/../b"}, {"worker_hosts": ("-oProxyCommand=id",)}, {"timeout": 0.0}, {"timeout": float("nan")}, {"local_cli": False, "skip_doctor": True}):
+        for kwargs in ({"version": "--evil"}, {"version": "3.0.0;rm -rf /"}, {"railway_service": "-oProxyCommand=id"}, {"railway_env": "prod"}, {"railway_service": "svc", "control_plane_url": "https://gate.example.invalid"}, {"railway_service": "svc", "version": "3.0.0"}, {"control_plane_url": "http://remote.example.com"}, {"control_plane_url": "https://user:pass@gate.example.com"}, {"control_plane_url": "https://[bad"}, {"control_plane_url": "https://gate.example.com/a/../b"}, {"worker_hosts": ("-oProxyCommand=id",)}, {"timeout": 0.0}, {"timeout": float("nan")}, {"local_cli": False, "skip_doctor": True}):
             with self.subTest(kwargs=kwargs), self.assertRaises(fleet_upgrade.FleetUpgradeError): fleet_upgrade.run_fleet_upgrade(**kwargs)  # noqa: E701
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err): self.assertEqual(upgrade.main(["--fleet", "--version", "3.0.0", "--no-local-cli", "--worker-host", "local", "--skip-doctor", "--json"]), 0)  # noqa: E701
