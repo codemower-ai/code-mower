@@ -98,9 +98,9 @@ class ClassifyCiScopeTests(unittest.TestCase):
             ):
                 sc = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", path)), repo)
                 self.assertEqual((sc.docs_only, sc.run_board, sc.run_graph_containment, sc.run_release_rehearsal, sc.exclude_test_prefixes), (False, *jobs, excluded), msg=path)
-            # Unrecognized dynamic call in cli.py, AnnAssign alias, shadowed constant, formatted dynamic, fromlist/relative dynamic, and prefix parents
+            # Escaped dynamic import (container/arg), AnnAssign alias, shadowed constant, formatted/fromlist dynamic, and prefix parents
             self.assertEqual(classifier._resolve_imports(set(), {"code_mower.plugins.sub"}, {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"}), {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"})
-            (repo / "src" / "code_mower" / "cli.py").write_text("import importlib\ndef f(x): return importlib.import_module(x)\n", encoding="utf-8")
+            (repo / "src" / "code_mower" / "cli.py").write_text("import importlib\nFNS = [importlib.import_module]\n", encoding="utf-8")
             (repo / "src" / "code_mower" / "slack_ingress.py").write_text("import importlib\nimp: object = importlib.import_module\ndef f(x): return imp(f'code_mower.{x}')\n", encoding="utf-8")
             (repo / "src" / "code_mower" / "release_campaigns.py").write_text("import importlib\nMOD = 'code_mower.cli'\ndef f(MOD): return importlib.import_module(MOD)\n", encoding="utf-8")
             (repo / "src" / "code_mower" / "acp" / "client.py").write_text("def run(): return __import__('code_mower', fromlist=['isolated'])\n", encoding="utf-8")
@@ -123,11 +123,15 @@ class ClassifyCiScopeTests(unittest.TestCase):
             git("commit", "-am", "edit")
             pr_sha = git("rev-parse", "HEAD")
             git("checkout", "main")
+            git("merge", "--no-ff", "antigravity/v300-isolated", "-m", "merge-exact")
+            sc_exact = classifier.classify_ci_scope("pull_request", "antigravity/v300-isolated", pr_sha, "main", repo)
+            self.assertEqual((sc_exact.docs_only, sc_exact.run_board, sc_exact.run_graph_containment, sc_exact.run_release_rehearsal, sc_exact.exclude_test_prefixes), (False, False, False, False, ALL_PREFIXES))
+            git("reset", "--hard", "HEAD~1")
             (repo / "README.md").write_text("main\n", encoding="utf-8")
-            for cmd in (("add", "README.md"), ("commit", "-m", "main"), ("merge", "--no-ff", "antigravity/v300-isolated", "-m", "merge")):
+            for cmd in (("add", "README.md"), ("commit", "-m", "main"), ("merge", "--no-ff", "antigravity/v300-isolated", "-m", "merge-behind")):
                 git(*cmd)
-            scope = classifier.classify_ci_scope("pull_request", "antigravity/v300-isolated", pr_sha, "main", repo)
-            self.assertEqual((scope.docs_only, scope.run_board, scope.run_graph_containment, scope.run_release_rehearsal, scope.exclude_test_prefixes), (False, False, False, False, ALL_PREFIXES))
+            sc_behind = classifier.classify_ci_scope("pull_request", "antigravity/v300-isolated", pr_sha, "main", repo)
+            self.assertEqual((sc_behind.docs_only, sc_behind.run_board, sc_behind.run_graph_containment, sc_behind.run_release_rehearsal, sc_behind.exclude_test_prefixes), (False, True, False, True, ALL_PREFIXES))
         full_lines = ["docs_only=false", "run_board=true", "run_graph_containment=true", "run_release_rehearsal=true", "exclude_test_prefixes="]
         for argv, expected in (([], ["docs_only=false"]), (["--all-outputs"], full_lines)):
             out, err = io.StringIO(), io.StringIO()

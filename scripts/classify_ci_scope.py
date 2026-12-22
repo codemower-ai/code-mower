@@ -22,16 +22,14 @@ _DYNAMIC_IMPORT_NAMES = frozenset({"import_module", "__import__", "spec_from_fil
 _ALWAYS_FULL_SCOPE_PATHS = frozenset({
     ".github/workflows/ci.yml", "scripts/classify_ci_scope.py", "scripts/run_unittest_parallel.py", "pyproject.toml",
 })
-_STATIC_DYNAMIC_DISPATCH: dict[tuple[str, str, tuple[str, ...]], tuple[tuple[str, ...], tuple[str, ...]]] = {
+_STATIC_DYNAMIC_DISPATCH = {
     ("code_mower.adapters", "import_module", ("module_name",)): ((), ("code_mower.adapters",)),
     ("code_mower.lane_configs", "import_module", ("module_name",)): ((), ("code_mower.lane_configs",)),
     ("code_mower.audit_labeler_lib", "spec_from_file_location", ("'_code_mower_src_decisions'", "src_mod")): (("code_mower.decisions",), ()),
     ("code_mower.migration_install", "import_module", ("module_name",)): (("code_mower.release_readiness",), ()),
     ("code_mower.cli", "import_module", ("plugin.target_for_command(command)[0]",)): (("code_mower.integration_plugins",), ()),
 }
-ALLOWED_EXCLUDE_TEST_PREFIXES: tuple[str, ...] = (
-    "test_acp", "test_context_graph", "test_jira", "test_release_campaigns", "test_slack",
-)
+ALLOWED_EXCLUDE_TEST_PREFIXES = ("test_acp", "test_context_graph", "test_jira", "test_release_campaigns", "test_slack")
 _ALLOWED_EXCLUDE_PREFIX_SET = frozenset(ALLOWED_EXCLUDE_TEST_PREFIXES)
 
 
@@ -127,7 +125,7 @@ def _parse_module_imports(
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     consts = _collect_unshadowed_str_consts(tree)
     dyn_aliases: dict[str, str] = {n: n for n in _DYNAMIC_IMPORT_NAMES}
-    imports, prefixes, opaque = set(), set(), False
+    imports, prefixes, opaque, safe_ref_ids = set(), set(), False, set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imports.update(alias.name for alias in node.names)
@@ -144,20 +142,28 @@ def _parse_module_imports(
                 dyn_aliases.update({a.asname or a.name: a.name for a in node.names if a.name in _DYNAMIC_IMPORT_NAMES})
         elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
             rhs = node.value
-            if (canon := dyn_aliases.get(rhs.id if isinstance(rhs, ast.Name) else (rhs.attr if isinstance(rhs, ast.Attribute) else ""))):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                dyn_aliases.update({tgt.id: canon for tgt in targets if isinstance(tgt, ast.Name)})
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if all(isinstance(t, ast.Name) for t in targets) and (canon := dyn_aliases.get(rhs.id if isinstance(rhs, ast.Name) else (rhs.attr if isinstance(rhs, ast.Attribute) else ""))):
+                dyn_aliases.update({t.id: canon for t in targets})  # type: ignore[union-attr]
+                safe_ref_ids.add(id(rhs))
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             fn = node.func
             if (canon := dyn_aliases.get(fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else ""), "")) in _DYNAMIC_IMPORT_NAMES:
                 if canon != "spec_from_file_location" and len(node.args) == 1 and not node.keywords and not isinstance(node.args[0], ast.Starred) and (exact := _resolve_dynamic_arg(node.args[0], consts)):
                     imports.add(exact)
+                    safe_ref_ids.add(id(fn))
                 elif not node.keywords and (call_key := (mod, canon, tuple(ast.unparse(a) for a in node.args))) in dynamic_dispatch:
                     imports.update(dynamic_dispatch[call_key][0])
                     prefixes.update(dynamic_dispatch[call_key][1])
+                    safe_ref_ids.add(id(fn))
                 else:
                     opaque = True
+    if not opaque and any(
+        id(n) not in safe_ref_ids and ((isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in dyn_aliases) or (isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and n.attr in _DYNAMIC_IMPORT_NAMES))
+        for n in ast.walk(tree)
+    ):
+        opaque = True
     return imports, prefixes, opaque
 
 
@@ -269,26 +275,15 @@ def _classify_code_scope(paths: list[str], repo_root: Path | None) -> tuple[bool
                     stack.extend(loaded[0] - visited)
         return False
 
-    board_seeds = [
-        scripts_dir / "qualify_board.py", tests_dir / "board_qualification_fixtures.py",
-        tests_dir / "test_session_current.py", tests_dir / "test_role_eligibility.py",
-        *sorted(p for p in tests_dir.rglob("test_board*.py") if _is_visible_rel(p, tests_dir)),
-    ]
-    rehearsal_seeds = [
-        scripts_dir / "rehearse_release.py", scripts_dir / "fresh_clone_rehearsal.py",
-        scripts_dir / "smoke_easy_mode.py", scripts_dir / "release_candidate.py", scripts_dir / "render_release.py",
-        src_root / "code_mower" / "__init__.py", src_root / "code_mower" / "cli.py", src_root / "code_mower" / "versioning.py",
-    ]
+    board_seeds = [scripts_dir / "qualify_board.py", tests_dir / "board_qualification_fixtures.py", tests_dir / "test_session_current.py", tests_dir / "test_role_eligibility.py", *sorted(p for p in tests_dir.rglob("test_board*.py") if _is_visible_rel(p, tests_dir))]
+    rehearsal_seeds = [scripts_dir / "rehearse_release.py", scripts_dir / "fresh_clone_rehearsal.py", scripts_dir / "smoke_easy_mode.py", scripts_dir / "release_candidate.py", scripts_dir / "render_release.py", src_root / "code_mower/__init__.py", src_root / "code_mower/cli.py", src_root / "code_mower/versioning.py"]
     release_required = _load_release_required_paths(repo_root)
-    run_board = has_non_py_code or seeds_affected(board_seeds)
-    run_graph = has_non_py_code or seeds_affected([tests_dir / "test_context_graph_lifecycle.py"])
-    run_rehearsal = has_non_py_code or release_required is None or bool(changed_paths & release_required) or seeds_affected(rehearsal_seeds)
-    excluded = tuple(
-        prefix for prefix in ALLOWED_EXCLUDE_TEST_PREFIXES
-        if only_scoped_py and not any(stem.startswith(prefix) for stem in changed_test_stems)
-        and not seeds_affected(sorted(p for p in tests_dir.rglob(f"{prefix}*.py") if _is_visible_rel(p, tests_dir)))
+    return (
+        has_non_py_code or seeds_affected(board_seeds),
+        has_non_py_code or seeds_affected([tests_dir / "test_context_graph_lifecycle.py"]),
+        has_non_py_code or release_required is None or bool(changed_paths & release_required) or seeds_affected(rehearsal_seeds),
+        tuple(p for p in ALLOWED_EXCLUDE_TEST_PREFIXES if only_scoped_py and not any(s.startswith(p) for s in changed_test_stems) and not seeds_affected(sorted(f for f in tests_dir.rglob(f"{p}*.py") if _is_visible_rel(f, tests_dir)))),
     )
-    return run_board, run_graph, run_rehearsal, excluded
 
 
 def classify_raw_diff_scope(raw: bytes, repo_root: Path | None = None, *, include_all: bool = True) -> CIScope:
@@ -303,20 +298,12 @@ def classify_raw_diff_scope(raw: bytes, repo_root: Path | None = None, *, includ
             fields, path = tokens[idx].decode("utf-8").split(" "), tokens[idx + 1].decode("utf-8")
         except UnicodeDecodeError:
             return _full_run_scope("non-utf8 diff entry")
-        if len(fields) != 5 or not fields[0].startswith(":"):
-            return _full_run_scope("malformed raw diff header")
-        if not _is_safe_repo_path(path):
-            return _full_run_scope(f"unsafe diff path: {path!r}")
+        if len(fields) != 5 or not fields[0].startswith(":") or not _is_safe_repo_path(path):
+            return _full_run_scope(f"malformed or unsafe diff entry: {path!r}")
         old_mode, new_mode, status = fields[0][1:], fields[1], fields[4]
-        valid_regular = (status == "A" and old_mode == "000000" and new_mode in _REGULAR_FILE_MODES) or (
-            status == "M" and old_mode == new_mode and new_mode in _REGULAR_FILE_MODES
-        )
-        if not valid_regular:
+        if not ((status == "A" and old_mode == "000000" and new_mode in _REGULAR_FILE_MODES) or (status == "M" and old_mode == new_mode and new_mode in _REGULAR_FILE_MODES)):
             return _full_run_scope(f"disallowed change ({status} {old_mode}->{new_mode}): {path}")
-        valid_docs = (status == "A" and old_mode == "000000" and new_mode == "100644") or (
-            status == "M" and old_mode == "100644" and new_mode == "100644"
-        )
-        if not (valid_docs and is_docs_only_path(path)):
+        if not (((status == "A" and old_mode == "000000" and new_mode == "100644") or (status == "M" and old_mode == "100644" and new_mode == "100644")) and is_docs_only_path(path)):
             all_docs_only = False
         paths.append(path)
     if not paths:
@@ -350,9 +337,16 @@ def classify_ci_scope(
         if len(parents) != 3 or not all(_HEX_SHA_RE.match(p) for p in parents) or parents[2] != pr_head_sha:
             return _full_run_scope("HEAD is not a 2-parent merge commit matching PR head SHA")
         raw = subprocess.check_output(["git", "diff", "--no-ext-diff", "--no-renames", "--raw", "-z", parents[1], parents[0], "--"], cwd=str(resolved_root))
+        scope = classify_raw_diff_scope(raw, repo_root=resolved_root, include_all=include_all)
+        if include_all and not scope.docs_only:
+            if subprocess.check_output(["git", "status", "--porcelain"], cwd=str(resolved_root), text=True).strip():
+                return _full_run_scope("dirty working tree")
+            trees = subprocess.check_output(["git", "rev-parse", f"{parents[0]}^{{tree}}", f"{pr_head_sha}^{{tree}}"], cwd=str(resolved_root), text=True).strip().splitlines()
+            if len(trees) != 2 or trees[0] != trees[1]:
+                return CIScope(False, True, scope.run_graph_containment, True, scope.exclude_test_prefixes, scope.reason)
     except (OSError, subprocess.CalledProcessError):
         return _full_run_scope("git inspection failed")
-    return classify_raw_diff_scope(raw, repo_root=resolved_root, include_all=include_all)
+    return scope
 
 
 def classify_pull_request(
