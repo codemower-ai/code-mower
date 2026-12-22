@@ -25,8 +25,7 @@ def _validate_commit_sha(raw: str | None) -> str | None:
     return raw.lower() if raw is not None else None
 def _validate_control_plane_url(raw: str | None) -> str | None:
     if raw is None: return None  # noqa: E701
-    if _bad_str(raw): raise FleetUpgradeError("invalid --control-plane-url")  # noqa: E701
-    try: return worker._validate_control_plane_url(raw, allow_insecure_localhost=True)  # noqa: E701
+    try: return worker._validate_control_plane_url("" if _bad_str(raw) else raw, allow_insecure_localhost=True)  # noqa: E701
     except (worker.WorkerError, ValueError) as exc: raise FleetUpgradeError(f"invalid --control-plane-url: {exc}") from exc  # noqa: E701
 def _is_loopback_host(url: str) -> bool:
     if (host := (urlsplit(url).hostname or "").strip().lower().rstrip(".")) == "localhost" or host.endswith(".localhost"): return True  # noqa: E701
@@ -38,9 +37,8 @@ def _validate_worker_hosts(raw_hosts: Sequence[str] | None) -> tuple[str, ...]:
     out: list[str] = []
     for raw in raw_hosts:
         if _bad_str(raw): raise FleetUpgradeError(f"invalid --worker-host: {raw!r}")  # noqa: E701
-        if raw != "local":
-            try: runners.validate_host(raw)  # noqa: E701
-            except runners.RunnerError as exc: raise FleetUpgradeError(str(exc)) from exc  # noqa: E701
+        try: None if raw == "local" else runners.validate_host(raw)  # noqa: E701
+        except runners.RunnerError as exc: raise FleetUpgradeError(str(exc)) from exc  # noqa: E701
         if raw not in out: out.append(raw)  # noqa: E701
     return tuple(out)
 def _validate_timeout(raw: float | None, *, label: str = "--timeout", allow_zero: bool = False) -> float | None:
@@ -126,7 +124,7 @@ def _poll_readyz(readyz_url: str, *, expected_version: str | None, require_versi
         health, owner_act, raw_ver, wp = (str(ok_p.get("status") or "").strip().lower(), bool(ok_p.get("owner_action")), ok_p.get("version"), ok_p.get("worker_pool") if isinstance(ok_p.get("worker_pool"), Mapping) else None) if ok_p is not None else (None, False, None, None)
         rep_ver = raw_ver.strip() if isinstance(raw_ver, str) and raw_ver.strip() else None
         ver_bad = (expected_version is not None and raw_ver is not None and rep_ver is None, expected_version is not None and require_version and raw_ver is None, expected_version is not None and rep_ver is not None and not _vers_match(rep_ver, expected_version))
-        workers_bad = require_workers and (wp is None or ok_p is None or ok_p.get("worker_api_enabled") is not True)
+        workers_bad = require_workers and (wp is None or ok_p is None or (ok_p.get("worker_api_enabled") is not True and (require_version or "worker_api_enabled" in ok_p)))
         if err is None and code == 200 and ok_p is not None and health == "ok" and not owner_act and not any(ver_bad) and not workers_bad: return True, attempts, "/readyz healthy (HTTP 200)", bool(expected_version and rep_ver is not None)  # noqa: E701
         reason = err or (f"HTTP {code}" if code != 200 else ("invalid Cloud Gate health payload" if ok_p is None else ("owner_action required" if owner_act else ("malformed /readyz version field" if ver_bad[0] else (f"/readyz omitted version (expected {expected_version!r}; pass --skip-version-check for legacy Cloud Gate)" if ver_bad[1] else (f"version={rep_ver!r} != {expected_version!r}" if ver_bad[2] else (("/readyz omitted worker_pool (worker state store not configured)" if wp is None else "/readyz does not report worker_api_enabled=true") if workers_bad else f"status={health or 'unknown'}")))))))
         if (rem := deadline - monotonic()) <= 0 or (poll_interval > 0 and rem <= poll_interval): break  # noqa: E701
@@ -136,6 +134,11 @@ def _local_cli_prefix(*, upd: Mapping[str, Any] | None, which_fn: WhichFn, env: 
     if isinstance(upd, Mapping) and isinstance(exe := upd.get("executable"), str) and exe.strip(): return [exe.strip()]  # noqa: E701
     if (argv := self_update._installed_cli_argv(self_update.detect_installation(env=env))) is not None: return argv  # noqa: E701
     return [resolved] if (allow_path_fallback and (resolved := which_fn("code-mower"))) else [sys.executable, "-P", "-m", "code_mower.cli"]
+def _shares_cli_env(dp: str, *, local_prefix: Sequence[str], which_fn: WhichFn, env: Mapping[str, str]) -> bool:
+    dp_bin, cli_bins = os.path.realpath(os.path.dirname(os.path.abspath(dp))), {os.path.realpath(os.path.dirname(os.path.abspath(sys.executable)))}
+    for raw in (*local_prefix[:1], which_fn("code-mower"), self_update.detect_installation(env=env).executable):
+        if isinstance(raw, str) and raw and (os.path.isabs(raw) or (raw := which_fn(raw))): cli_bins.update((os.path.realpath(os.path.dirname(os.path.abspath(raw))), *(() if os.path.basename(raw).lower().startswith("python") else (os.path.realpath(os.path.dirname(os.path.realpath(raw))),))))  # noqa: E701
+    return dp_bin in cli_bins or (os.path.basename(dp_bin) in {"bin", "Scripts"} and os.path.realpath(os.path.dirname(dp_bin)) == os.path.realpath(sys.prefix))
 def _worker_cmd(host: str, sub_argv: Sequence[str], *, local_prefix: Sequence[str], connect_timeout: int, remote_prefix: Sequence[str] = ("code-mower",)) -> list[str]: return [*local_prefix, *sub_argv] if host == "local" else ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={connect_timeout}", "--", host, runners._build_remote_ssh_command([*remote_prefix, *sub_argv])]  # noqa: E704
 def _smoke_failure_detail(payload: Mapping[str, Any] | None) -> str | None:
     return "; ".join(bad) if (isinstance(payload, Mapping) and isinstance(chks := payload.get("checks"), list) and (bad := [("malformed:invalid" if not isinstance(c, Mapping) else f"{c.get('provider') or 'unknown'}:{c.get('status') or 'failed'}" + (f" ({_redact(str(c['detail']))})" if c.get("detail") else "")) for c in chks if not isinstance(c, Mapping) or c.get("ok") is not True or (c.get("status") is not None and str(c.get("status")).strip().lower() != "ok")])) else None
@@ -178,23 +181,21 @@ def _run_worker_json(argv: Sequence[str], *, action: str, expected_version: str 
 def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, railway_service: str | None = None, railway_env: str | None = None, railway_commit: str | None = None, control_plane_url: str | None = None, worker_hosts: Sequence[str] | None = None, skip_version_check: bool = False, apply: bool = False, timeout: float | None = None, poll_interval: float = DEFAULT_POLL_INTERVAL, run: RunFn | None = None, http_probe: HttpProbeFn | None = None, which: WhichFn | None = None, self_update_fn: SelfUpdateFn | None = None, env: Mapping[str, str] | None = None, monotonic: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None) -> dict[str, Any]:
     valid_ver, valid_svc, valid_env, valid_commit = _validate_version(version), _validate_railway_name(railway_service, "--railway-service"), _validate_railway_name(railway_env, "--railway-env"), _validate_commit_sha(railway_commit)
     if (valid_env is not None or valid_commit is not None) and valid_svc is None: raise FleetUpgradeError("--railway-env and --railway-commit require --railway-service")  # noqa: E701
-    valid_url, valid_hosts, explicit_timeout, valid_poll = _validate_control_plane_url(control_plane_url), _validate_worker_hosts(worker_hosts), _validate_timeout(timeout), _validate_timeout(poll_interval, label="poll_interval", allow_zero=True)
-    assert valid_poll is not None
+    valid_url, valid_hosts, explicit_timeout, valid_poll = _validate_control_plane_url(control_plane_url), _validate_worker_hosts(worker_hosts), _validate_timeout(timeout), (_validate_timeout(poll_interval, label="poll_interval", allow_zero=True) or 0.0)
     if (valid_svc is not None or valid_hosts) and valid_ver is None: raise FleetUpgradeError("--version is required when upgrading Railway or worker hosts")  # noqa: E701
     if valid_svc is not None and (valid_url is None or valid_env is None or valid_commit is None): raise FleetUpgradeError("--railway-env, --railway-commit, and --control-plane-url are required with --railway-service")  # noqa: E701
     if valid_svc is not None and skip_version_check: raise FleetUpgradeError("--skip-version-check cannot be combined with --railway-service")  # noqa: E701
-    if valid_url is not None and valid_hosts and valid_ver is not None and self_update._parse_version(valid_ver) <= self_update._parse_version("2.3.0"): raise FleetUpgradeError(f"--version {valid_ver} does not support authenticated worker service verification (--check-control-plane requires > 2.3.0)")  # noqa: E701
+    if valid_hosts and valid_ver is not None and self_update._parse_version(valid_ver) <= self_update._parse_version("2.3.0"): raise FleetUpgradeError(f"--version {valid_ver} does not support authenticated worker service verification (--check-control-plane requires > 2.3.0)")  # noqa: E701
     if valid_url is not None and any(h != "local" for h in valid_hosts) and _is_loopback_host(valid_url): raise FleetUpgradeError("loopback --control-plane-url cannot be used with remote --worker-host targets")  # noqa: E701
     if not any((local_cli, valid_svc, valid_url, valid_hosts)): raise FleetUpgradeError("no fleet upgrade steps selected")  # noqa: E701
     step_timeout, readyz_timeout = (explicit_timeout if explicit_timeout is not None else DEFAULT_STEP_TIMEOUT), (explicit_timeout if explicit_timeout is not None else DEFAULT_READYZ_TIMEOUT)
     runner, probe, which_fn, base_env, clock, sleeper = (subprocess.run if run is None else run), (doctor_fleet._default_http_probe if http_probe is None else http_probe), (shutil.which if which is None else which), (os.environ if env is None else env), (time.monotonic if monotonic is None else monotonic), (time.sleep if sleep is None else sleep)
     steps, failed_step, local_prefix, local_env = [], None, (_local_cli_prefix(upd=None, which_fn=which_fn, env=base_env) if apply else ["code-mower"]), ({k: v for k, v in base_env.items() if k != "PYTHONPATH"} if apply else base_env)
     def _record(step: dict[str, Any]) -> bool:
-        nonlocal failed_step
-        steps.append(step)
+        nonlocal failed_step; steps.append(step)  # noqa: E702
         if not step.get("ok"): failed_step = str(step.get("step") or "unknown")  # noqa: E701
         return bool(step.get("ok"))
-    connect_timeout, pre_status_cmds, pre_lanes, pre_py, readyz_ver, exp_host_url = max(1, min(int(readyz_timeout), 10)), {}, {}, {}, valid_ver, valid_url
+    connect_timeout, pre_status_cmds, pre_lanes, pre_py, readyz_ver, exp_host_url, seen_wids = max(1, min(int(readyz_timeout), 10)), {}, {}, {}, valid_ver, valid_url, set[str]()
     if apply and valid_svc is not None and valid_url is not None and valid_env is not None and valid_commit is not None:
         cli_ok, cli_detail = _verify_railway_redeploy_cli(run=runner, env=base_env, timeout=min(15.0, step_timeout))
         dom_ok, dom_detail = worker_service._verify_railway_service_matches_url(valid_url, service=valid_svc, environment=valid_env, run=runner, env=base_env, timeout=min(15.0, step_timeout)) if cli_ok else (False, cli_detail)
@@ -206,7 +207,9 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
             if not ok_s: _record({"step": f"worker:{host}", "host": host, "ok": False, "status": "failed", "commands": [st_argv], **({"exit_code": rc_s} if rc_s is not None else {}), "error": err_s}); break  # noqa: E701, E702
             if exp_host_url is None and isinstance(st_pay, Mapping) and isinstance(st_pay.get("control_plane_url"), str): exp_host_url = _validate_control_plane_url(st_pay["control_plane_url"])  # noqa: E701
             if ls := _extract_lanes(st_pay): pre_lanes[host] = ls  # noqa: E701
-            if dp := _extract_daemon_py(st_pay): pre_py[host] = dp  # noqa: E701
+            if dp := _extract_daemon_py(st_pay):
+                if not local_cli and host == "local" and _shares_cli_env(dp, local_prefix=local_prefix, which_fn=which_fn, env=base_env): _record({"step": f"worker:{host}", "host": host, "ok": False, "status": "failed", "commands": [st_argv], "error": f"refusing --no-local-cli: local worker interpreter ({dp}) shares the local CLI environment"}); break  # noqa: E701, E702
+                pre_py[host] = dp
     def _run_local_cli(*, dry_run_preflight: bool = False) -> None:
         nonlocal local_prefix, readyz_ver
         env_ovr, plan_argv = {"UV_NO_CACHE": "1", "PIP_NO_CACHE_DIR": "1"}, [*(_local_cli_prefix(upd=None, which_fn=which_fn, env=base_env, allow_path_fallback=False) if apply else ["code-mower"]), "self-update", *(["--version", valid_ver] if valid_ver else []), "--skip-runner-venv", *(["--dry-run"] if dry_run_preflight else []), "--json"]
@@ -258,10 +261,10 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
                 _record({"step": step_name, "ok": healthy, "status": "ok" if healthy else "failed", **meta, **({"deployment_id": dep_id, "deployment_polls": dep_polls} if dep_id else {}), "readyz_attempts": attempts, "version_verified": ver_ok, "detail": detail, **({} if healthy else {"error": detail})})
             elif deploy_ok: _record({"step": step_name, "ok": True, "status": "ok", **meta, "deployment_id": dep_id, "deployment_polls": dep_polls})  # noqa: E701
     if failed_step is None and local_cli and not cli_before_cp: _run_local_cli()  # noqa: E701
-    seen_wids: set[str] = set()
+    verify_url = valid_url or exp_host_url
     for host in valid_hosts:
         if failed_step is not None: break  # noqa: E701
-        st_sub, st_v_sub, upd_sub, step_name = ["worker", "service", "status", "--json"], ["worker", "service", "status", *(["--check-control-plane", "--control-plane-url", valid_url] if valid_url is not None else []), "--json"], ["worker", "self-update", "--apply", *(["--version", valid_ver] if valid_ver else []), "--json"], f"worker:{host}"
+        st_sub, st_v_sub, upd_sub, step_name = ["worker", "service", "status", "--json"], ["worker", "service", "status", *(["--check-control-plane", "--control-plane-url", verify_url] if verify_url is not None else []), "--json"], ["worker", "self-update", "--apply", *(["--version", valid_ver] if valid_ver else []), "--json"], f"worker:{host}"
         w_env, w_prefix, r_prefix = (local_env if host == "local" else base_env), list(local_prefix), ["code-mower"]
         w_timeout = explicit_timeout if explicit_timeout is not None else (runners.REMOTE_UPGRADE_SSH_TIMEOUT if host != "local" else DEFAULT_STEP_TIMEOUT)
         if not apply:
@@ -272,30 +275,29 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
             if (w_rem := w_deadline - clock()) <= 0: _record({"step": step_name, "host": host, "ok": False, "status": "failed", "commands": cmds, "error": f"{lbl} timed out after {w_timeout:g}s"}); break  # noqa: E701, E702
             argv = _worker_cmd(host, ["worker", "smoke", "--timeout", f"{round(min(runners.MAX_SMOKE_TIMEOUT, max(0.1, w_rem / max(1, len(host_lanes) or len(worker_service.DEFAULT_LANES)))), 3):g}", "--json"] if sub is None else sub, local_prefix=w_prefix, connect_timeout=connect_timeout, remote_prefix=r_prefix)
             cmds.append(argv)
-            ok_w, rc_w, err_w, w_pay = _run_worker_json(argv, action=action, expected_version=valid_ver, expected_url=valid_url, expected_lanes=host_lanes, verify_running=False, label=lbl, run=(run if host == "local" else runner), timeout=w_rem, env=w_env, kill_pg=(host == "local"))
+            ok_w, rc_w, err_w, w_pay = _run_worker_json(argv, action=action, expected_version=valid_ver, expected_url=verify_url, expected_lanes=host_lanes, verify_running=False, label=lbl, run=(run if host == "local" else runner), timeout=w_rem, env=w_env, kill_pg=(host == "local"))
             if not ok_w: _record({"step": step_name, "host": host, "ok": False, "status": "failed", "commands": cmds, **({"exit_code": rc_w} if rc_w is not None else {}), "error": err_w}); break  # noqa: E701, E702
             if action == "self-update":
                 if ls := _extract_lanes(w_pay): host_lanes = tuple(dict.fromkeys((*host_lanes, *ls)))  # noqa: E701
                 if (dp := _extract_daemon_py(w_pay) or pre_py.get(host)) is not None: (w_prefix if host == "local" else r_prefix)[:] = [dp, "-P", "-m", "code_mower.cli"]  # noqa: E701
         else:
-            v_argv, v_deadline, base_seen, v_err, v_rc = _worker_cmd(host, st_v_sub, local_prefix=w_prefix, connect_timeout=connect_timeout, remote_prefix=r_prefix), (w_deadline if valid_url is None else min(w_deadline, clock() + readyz_timeout)), None, f"worker service verify ({host}) timed out", None
+            v_argv, v_deadline, base_seen, v_err, v_rc = _worker_cmd(host, st_v_sub, local_prefix=w_prefix, connect_timeout=connect_timeout, remote_prefix=r_prefix), (w_deadline if verify_url is None else min(w_deadline, clock() + readyz_timeout)), None, f"worker service verify ({host}) timed out", None
             while (v_rem := v_deadline - clock()) > 0:
                 cmds.append(v_argv)
-                ok_v, v_rc, err_v, v_pay = _run_worker_json(v_argv, action="service.status", expected_version=valid_ver, expected_url=valid_url, expected_lanes=host_lanes, verify_running=True, label=f"worker service verify ({host})", run=(run if host == "local" else runner), timeout=v_rem, env=w_env, kill_pg=(host == "local"))
-                if clock() > v_deadline or not ok_v or valid_url is None: v_err = (f"worker service verify ({host}) timed out" if clock() > v_deadline else (err_v if not ok_v else None)); break  # noqa: E701, E702
+                ok_v, v_rc, err_v, v_pay = _run_worker_json(v_argv, action="service.status", expected_version=valid_ver, expected_url=verify_url, expected_lanes=host_lanes, verify_running=True, label=f"worker service verify ({host})", run=(run if host == "local" else runner), timeout=v_rem, env=w_env, kill_pg=(host == "local"))
+                if clock() > v_deadline or not ok_v or verify_url is None: v_err = (f"worker service verify ({host}) timed out" if clock() > v_deadline else (err_v if not ok_v else None)); break  # noqa: E701, E702
                 if (wid := str((v_pay or {}).get("worker_id") or "").strip()) in seen_wids: v_err = f"duplicate worker_id {wid!r} across upgraded hosts"; break  # noqa: E701, E702
-                cp = (v_pay or {}).get("control_plane") if isinstance((v_pay or {}).get("control_plane"), Mapping) else None
-                ws = cp.get("worker_status") if (cp is not None and isinstance(cp.get("worker_status"), Mapping)) else None
+                ws = cp.get("worker_status") if (isinstance(cp := (v_pay or {}).get("control_plane"), Mapping) and isinstance(cp.get("worker_status"), Mapping)) else None
                 ts = float(raw_ts) if (ws is not None and isinstance(raw_ts := ws.get("worker_seen"), (int, float)) and not isinstance(raw_ts, bool)) else None
-                if cp is None or cp.get("ok") is not True or ws is None or ws.get("ok") is not True: v_err = str((ws or {}).get("detail") or (cp or {}).get("error") or f"worker ({host}) failed authenticated /worker/status check")  # noqa: E701
+                if not isinstance(cp, Mapping) or cp.get("ok") is not True or ws is None or ws.get("ok") is not True: v_err = str((ws or {}).get("detail") or (cp.get("error") if isinstance(cp, Mapping) else None) or f"worker ({host}) failed authenticated /worker/status check")  # noqa: E701
                 else:
                     base_seen = (wid, ts if ts is not None else -1.0) if (base_seen is None or base_seen[0] != wid) else base_seen
                     if ws.get("worker_online") is True and (valid_ver is None or _vers_match(ws.get("worker_version"), valid_ver)) and ts is not None and ts > base_seen[1]: seen_wids.add(wid); v_err = None; break  # noqa: E701, E702
                     v_err = f"worker ({host}) missing fresh authenticated post-restart check-in at {valid_ver!r}"
                 if (v_rem := v_deadline - clock()) <= 0 or (valid_poll > 0 and v_rem <= valid_poll): break  # noqa: E701
                 sleeper(min(valid_poll, v_rem))
-            _record({"step": step_name, "host": host, "ok": v_err is None, "status": "ok" if v_err is None else "failed", "commands": cmds, **({"exit_code": v_rc} if v_err is not None and v_rc is not None else {}), **({"error": v_err} if v_err is not None else {"self_update_ok": True, "smoke_ok": True, **({"checkin_ok": True} if valid_url is not None else {})})})
-    ok, next_step = failed_step is None and all(bool(s.get("ok")) for s in steps), shlex.join(["code-mower", "doctor", "--fleet", *(["--target-version", valid_ver] if valid_ver else []), *(["--cloud-gate-url", valid_url] if valid_url else [])])
+            _record({"step": step_name, "host": host, "ok": v_err is None, "status": "ok" if v_err is None else "failed", "commands": cmds, **({"exit_code": v_rc} if v_err is not None and v_rc is not None else {}), **({"error": v_err} if v_err is not None else {"self_update_ok": True, "smoke_ok": True, **({"checkin_ok": True} if verify_url is not None else {})})})
+    ok, next_step = failed_step is None and all(bool(s.get("ok")) for s in steps), shlex.join(["code-mower", "doctor", "--fleet", *(["--target-version", valid_ver] if valid_ver else []), *(["--cloud-gate-url", verify_url] if verify_url else [])])
     return {"schema_version": SCHEMA_VERSION, "mode": "apply" if apply else "dry_run", "ok": ok, "status": ("ok" if apply else "dry_run") if ok else "failed", "version": valid_ver, "failed_step": failed_step, "next_step": next_step, "steps": steps}
 def render_fleet_upgrade_text(report: Mapping[str, Any]) -> str:
     mode, lines = str(report.get("mode") or "dry_run"), [f"Code Mower fleet upgrade ({report.get('mode') or 'dry_run'}, version={report.get('version') or 'latest'}): {report.get('status')}"]
