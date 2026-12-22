@@ -2272,7 +2272,7 @@ class Reconciler:
         if repo_policies is None:
             policy_parity.assert_no_removed_repo_policy_env()
         self._repo_policies, self._p2_diff_provider = {normalize_repo_slug(k): v for k, v in ({} if repo_policies is None else repo_policies).items()}, (policy_parity.load_p2_diff_provider_from_env() if p2_diff_provider is None else p2_diff_provider)
-        self._pinned_policy_repos: set[str] = set(self._repo_policies)
+        self._pinned_policy_repos, self._p2_followup_identity_mismatch_repos = set(self._repo_policies), set()
         self._gate_override_label = (
             DEFAULT_GATE_OVERRIDE_LABEL if gate_override_label is None else str(gate_override_label).strip().lower()
         )
@@ -3752,7 +3752,7 @@ class Reconciler:
             return snapshot, verdict
         if is_followup_pending:
             with self._policy_lock:
-                if self._policy_generations.get(slug, 0) != snapshot_policy_gen: return snapshot, verdict  # noqa: E701
+                if self._policy_generations.get(slug, 0) != snapshot_policy_gen or slug in self._p2_followup_identity_mismatch_repos: return snapshot, verdict  # noqa: E701
 
         def _resolve_p2_ctx(snap: PullRequestSnapshot, pr_obj: Mapping[str, Any]) -> tuple[p2_cap.P2CapEvaluation, tuple[str, ...], tuple[str, ...], tuple[str, ...], Callable[[Mapping[str, Any]], bool] | None, tuple[str, ...]] | None:
             if snap.repo_policy is None: return None  # noqa: E701
@@ -3807,9 +3807,9 @@ class Reconciler:
                 if self._policy_generations.get(slug, 0) != snapshot_policy_gen: return _drift_event(cur_pr2)  # noqa: E701
             return fresh_snap, self._evaluator(fresh_snap), cur_pr2
 
-        bot_login = (getattr(self._client, "status_creator_login", None) or snapshot.app_bot_login or "").strip().lower()
-        if not bot_login:
-            LOGGER.warning("Cloud Gate auto P2 follow-up skipped for %s#%d: app bot login unknown", slug, snapshot.pr_number)
+        client_bot, snap_bot = str(getattr(self._client, "status_creator_login", None) or "").strip().lower(), str(snapshot.app_bot_login or "").strip().lower()
+        if (client_bot and snap_bot and client_bot != snap_bot) or not (bot_login := client_bot or snap_bot):
+            LOGGER.warning("Cloud Gate auto P2 follow-up skipped for %s#%d: app bot login unknown or mismatched", slug, snapshot.pr_number)
             return snapshot, verdict
 
         try:
@@ -3826,7 +3826,13 @@ class Reconciler:
                     LOGGER.warning("Cloud Gate auto P2 follow-up deferred for %s#%d: open follow-up issue search truncated", slug, snapshot.pr_number)
                     return live_snap, live_verdict
                 findings = _extract_p2_followup_findings(live_snap, remaining_ids=p2_eval.remaining_finding_ids, is_trusted_check_run=is_trusted_cr, blocker_severities=blk_sevs)
-                issue_number = self._client.create_issue(slug, title=f"Code Mower P2 follow-up: PR #{snapshot.pr_number} ({snapshot.head_sha[:12]})", body=_format_p2_followup_issue_body(repo_slug=slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=p2_eval, findings=findings), labels=(p2_cap.P2_FOLLOWUP_LABEL,), halt_on_forbidden=False)["number"]
+                created = self._client.create_issue(slug, title=f"Code Mower P2 follow-up: PR #{snapshot.pr_number} ({snapshot.head_sha[:12]})", body=_format_p2_followup_issue_body(repo_slug=slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=p2_eval, findings=findings), labels=(p2_cap.P2_FOLLOWUP_LABEL,), halt_on_forbidden=False)
+                created_login = str(((created.get("user") or {}).get("login")) or "").strip().lower()
+                if created_login != bot_login or created_login not in {a.strip().lower() for a in trusted_live}:
+                    with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
+                    LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: created issue author %r != expected bot login %r", slug, snapshot.pr_number, created_login, bot_login)
+                    return live_snap, live_verdict
+                issue_number = created["number"]
             pre_post = _refresh_confirmed()
             if isinstance(pre_post, _HeadMoved): return pre_post  # noqa: E701
             if pre_post[1].state != "pending" or pre_post[1].reasons != ("p2_cap_followup_logging_required",): return _guard_graduated(pre_post[0], pre_post[2], pre_post[1])  # noqa: E701
@@ -3834,7 +3840,11 @@ class Reconciler:
             if pre_ctx is None or pre_ctx[0] != p2_eval or not self._client.verify_p2_followup_issue(slug, issue_number, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=pre_ctx[0].remaining_finding_ids, trusted_authors=trusted_live):
                 return _drift_event(pre_post[2])
             grad_comment_body = p2_graduation.format_p2_graduation_comment(pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=pre_ctx[0], followup_issue_ref=f"#{issue_number}", base_ref=snapshot.base_ref or None)
-            self._client.post_managed_issue_comment(slug, snapshot.pr_number, grad_comment_body, halt_on_forbidden=False, allow_retry=False)
+            posted = self._client.post_managed_issue_comment(slug, snapshot.pr_number, grad_comment_body, halt_on_forbidden=False, allow_retry=False)
+            if (posted_login := str(((posted.get("user") or {}).get("login")) or "").strip().lower()) and posted_login != bot_login:
+                with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
+                LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: comment author %r != expected bot login %r", slug, snapshot.pr_number, posted_login, bot_login)
+                return pre_post[0], pre_post[1]
             post = _refresh_confirmed()
             return post if isinstance(post, _HeadMoved) else _guard_graduated(post[0], post[2], post[1])
         except _FATAL_AUTH_ERRORS:

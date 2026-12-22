@@ -1221,17 +1221,22 @@ class GitHubAppClient:
         return safe_ids, marker, trusted
 
     def find_p2_followup_issue(self, repo: str, *, pr_number: int, head_sha: str, remaining_finding_ids: Sequence[str], trusted_authors: Sequence[str], max_pages: int = 5) -> tuple[int | None, bool]:
-        """Find an existing open P2 follow-up issue; returns ``(issue_number, truncated)``."""
+        """Find an existing open P2 follow-up issue by trusted creator; returns ``(issue_number, truncated)``."""
         prefix, (safe_ids, marker, trusted) = self._repo_prefix(repo), self._p2_followup_lookup_spec(pr_number=pr_number, head_sha=head_sha, remaining_finding_ids=remaining_finding_ids, trusted_authors=trusted_authors)
         if not trusted: return None, False  # noqa: E701
-        matches, label_q = [], quote(p2_cap.P2_FOLLOWUP_LABEL, safe="")
-        for page in range(1, max_pages + 1):
-            path = f"{prefix}/issues?state=open&labels={label_q}&sort=created&direction=desc&per_page=100&page={page}"
-            resp = self.request("GET", path, halt_on_forbidden=False)
-            if not isinstance(resp.payload, list): raise GitHubAPIError("GET", path, 502, "issues listing response was not a JSON array")  # noqa: E701
-            matches.extend(it["number"] for it in resp.payload if self._issue_matches_p2_followup(it, marker=marker, safe_ids=safe_ids, trusted=trusted))
-            if not resp.has_next_page and (resp.has_link_header or len(resp.payload) < 100): return (min(matches) if matches else None), False  # noqa: E701
-        return (min(matches) if matches else None), True
+        matches, truncated = [], False
+        for creator in sorted(trusted):
+            creator_q, done = quote(creator, safe=""), False
+            for page in range(1, max_pages + 1):
+                path = f"{prefix}/issues?state=open&creator={creator_q}&sort=created&direction=desc&per_page=100&page={page}"
+                resp = self.request("GET", path, halt_on_forbidden=False)
+                if not isinstance(resp.payload, list): raise GitHubAPIError("GET", path, 502, "issues listing response was not a JSON array")  # noqa: E701
+                matches.extend(it["number"] for it in resp.payload if self._issue_matches_p2_followup(it, marker=marker, safe_ids=safe_ids, trusted=trusted))
+                if not resp.has_next_page and (resp.has_link_header or len(resp.payload) < 100):
+                    done = True
+                    break
+            truncated = truncated or not done
+        return (min(matches) if matches else None), truncated
 
     def verify_p2_followup_issue(self, repo: str, issue_number: int, *, pr_number: int, head_sha: str, remaining_finding_ids: Sequence[str], trusted_authors: Sequence[str]) -> bool:
         """Confirm ``issue_number`` is still an open, trusted, matching P2 follow-up issue."""
