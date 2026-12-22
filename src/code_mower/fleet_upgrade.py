@@ -147,12 +147,12 @@ def _shares_cli_env(dp: str, *, active_cli: Sequence[str] | None = None, env: Ma
     argv0 = os.path.abspath(sys.argv[0]) if (active_cli is None and sys.argv and sys.argv[0] and (os.path.isabs(sys.argv[0]) or os.path.sep in sys.argv[0]) and os.path.isfile(sys.argv[0])) else None
     for raw in (*(list(active_cli) if active_cli is not None else _local_cli_prefix(upd=None, which_fn=lambda _: None, env=env, allow_path_fallback=False))[:1], argv0, self_update.detect_installation(env=env).executable):
         if not (isinstance(raw, str) and raw and os.path.isabs(raw)): continue  # noqa: E701
-        cand = [os.path.realpath(os.path.dirname(os.path.abspath(raw)))]
-        if not os.path.basename(raw).lower().startswith("python"):
-            cand.append(os.path.realpath(os.path.dirname(rp := os.path.realpath(raw))))
+        cand: list[str] = []
+        if os.path.basename(raw).lower().startswith("python"): cand.append(os.path.realpath(os.path.dirname(os.path.abspath(raw))))  # noqa: E701
+        else:
             try:
-                with open(rp, "rb") as fh: head = fh.readline(256).decode("utf-8", errors="ignore").strip()  # noqa: E701
-                if head.startswith("#!") and (sp := shlex.split(head[2:])) and os.path.isabs(sh_e := (sp[1] if os.path.basename(sp[0]) == "env" and len(sp) > 1 else sp[0])): cand.append(os.path.realpath(os.path.dirname(os.path.abspath(sh_e))))  # noqa: E701
+                with open(os.path.realpath(raw), "rb") as fh: head = fh.readline(256).decode("utf-8", errors="ignore").strip()  # noqa: E701
+                if head.startswith("#!") and (sp := shlex.split(head[2:])) and os.path.isabs(sh_e := (sp[1] if os.path.basename(sp[0]) == "env" and len(sp) > 1 else sp[0])) and os.path.basename(sh_e).lower().startswith("python"): cand.append(os.path.realpath(os.path.dirname(os.path.abspath(sh_e))))  # noqa: E701
             except (OSError, ValueError): pass  # noqa: E701
         cli_bins.update(cand); cli_pfxs.update(os.path.realpath(os.path.dirname(b)) for b in cand if os.path.basename(b) in {"bin", "Scripts"})  # noqa: E702
     return dp_bin in cli_bins or (dp_pfx is not None and dp_pfx in cli_pfxs)
@@ -294,7 +294,8 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
             p_proc, p_err = _exec_cmd(p_argv, run=(run if host == "local" else runner), timeout=min(15.0, step_timeout), env=(local_env if host == "local" else base_env), kill_pg=(host == "local"))
             p_pay, p_cp, p_ws = (pp0 := _parse_json_dict(p_proc.stdout) if (p_err is None and p_proc is not None) else None), (cp0 := pp0.get("control_plane") if (isinstance(pp0, Mapping) and isinstance(pp0.get("control_plane"), Mapping)) else None), (cp0.get("worker_status") if (cp0 is not None and isinstance(cp0.get("worker_status"), Mapping)) else None)
             p_base_ok, p_ver_ok = (p_err is None and p_proc is not None and p_proc.returncode == 0 and isinstance(p_pay, Mapping) and p_pay.get("ok") is True and p_pay.get("action") == "service.status" and p_cp is not None and p_cp.get("ok") is True and p_ws is not None and p_ws.get("ok") is True), ((readyz_ver is None) or (isinstance(p_cp_ver := ((p_rz.get("version") if isinstance(p_rz := p_cp.get("readyz"), Mapping) else None) if p_cp is not None else None), str) and bool(p_cp_ver.strip()) and _vers_match(p_cp_ver, readyz_ver)) or (skip_version_check and p_cp_ver is None))
-            if not (p_base_ok and p_ver_ok): _record({"step": f"worker:{host}", "host": host, "ok": False, "status": "failed", "commands": [*([pre_status_cmds[host]] if host in pre_status_cmds else []), p_argv], **({"exit_code": p_proc.returncode} if p_proc is not None else {}), "error": _redact(f"control plane version {p_cp_ver!r} != {readyz_ver!r} during worker ({host}) auth preflight" if (p_base_ok and not p_ver_ok) else str((p_ws or {}).get("detail") or (p_cp or {}).get("error") or (p_pay or {}).get("error") or _proc_err(p_proc, p_err, f"worker auth preflight ({host})")))}); break  # noqa: E701, E702
+            p_reg_ok, p_idle_ok = (p_ws is not None and p_ws.get("worker_online") is True and (not pre_lanes.get(host) or (isinstance(p_wl := p_ws.get("worker_lanes"), list) and {x.strip() for x in p_wl if isinstance(x, str) and x.strip()} == set(pre_lanes[host])))), (p_ws is not None and type(p_jobs := p_ws.get("worker_active_jobs")) is int and p_jobs == 0)
+            if not (p_base_ok and p_ver_ok and p_reg_ok and p_idle_ok): _record({"step": f"worker:{host}", "host": host, "ok": False, "status": "failed", "commands": [*([pre_status_cmds[host]] if host in pre_status_cmds else []), p_argv], **({"exit_code": p_proc.returncode} if p_proc is not None else {}), "error": _redact((f"control plane version {p_cp_ver!r} != {readyz_ver!r} during worker ({host}) auth preflight" if not p_ver_ok else (f"worker ({host}) is not registered online with expected lanes on {verify_url}" if not p_reg_ok else f"worker ({host}) has {p_jobs!r} active audit job(s); wait for active jobs to finish before upgrading")) if p_base_ok else str((p_ws or {}).get("detail") or (p_cp or {}).get("error") or (p_pay or {}).get("error") or _proc_err(p_proc, p_err, f"worker auth preflight ({host})")))}); break  # noqa: E701, E702
     if failed_step is None and local_cli and not cli_before_cp and not shared_local_cli: _run_local_cli()  # noqa: E701
     for host in valid_hosts:
         if failed_step is not None: break  # noqa: E701
