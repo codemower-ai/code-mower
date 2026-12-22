@@ -253,14 +253,18 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
                     self.assertEqual(rc, 1)
                     self.assertIn(err_pat, stderr_buf.getvalue())
                     mock_run.assert_not_called()
-            # Unverified fetched descendant or stale fallback matching base.sha behind live branch fails closed.
+            # Unverified fetched descendant, stale fallback behind live branch, or unavailable live branch SHA fails closed.
             desc_sha = "d" * 40
-            for case_label, fetched_sha, live_sha in (("unverified_descendant", desc_sha, BASE_SHA), ("stale_fallback_behind_live", BASE_SHA, desc_sha)):
+            for case_label, fetched_sha, live_sha, err_pat in (
+                ("unverified_descendant", desc_sha, BASE_SHA, "does not match PR base SHA"),
+                ("stale_fallback_behind_live", BASE_SHA, desc_sha, "does not match PR base SHA"),
+                ("unavailable_live_branch_sha", BASE_SHA, None, "GitHub base branch head SHA unavailable"),
+            ):
                 with self.subTest(case=case_label):
                     stderr_desc = io.StringIO()
                     with mock.patch.dict(os.environ, senv, clear=False), mock.patch.object(ag_pr.gemini_cli_audit_pr, "fetch_pull_request", return_value={"base": {"ref": "main", "sha": BASE_SHA}}), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=fetched_sha), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=live_sha), mock.patch.object(ag_pr, "run_antigravity_cli_audit") as mock_run_desc, mock.patch.object(ag_pr._pr, "validate_repo_path_for_wrapper"), mock.patch.object(ag_pr._pr, "resolve_github_token_from_stdin_or_env", return_value="tok-123"), mock.patch("sys.stderr", stderr_desc):
                         self.assertEqual(ag_pr.main(["--read-token-from-stdin", "--repo", "owner/repo", "--pr", "42", "--repo-paths", f"owner/repo:{repo_dir}"]), 1)
-                    self.assertIn("does not match PR base SHA", stderr_desc.getvalue())
+                    self.assertIn(err_pat, stderr_desc.getvalue())
                     mock_run_desc.assert_not_called()
 
 

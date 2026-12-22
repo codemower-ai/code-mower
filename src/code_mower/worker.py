@@ -519,8 +519,9 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
     base_branch, base_sha = str((pr_base or {}).get("ref") or "").strip(), str((pr_base or {}).get("sha") or "").strip()
     _req(pr_worktree.is_safe_branch_ref(base_branch) and bool(base_sha), "GitHub pull request response did not include a valid base.ref and base.sha")
     base_ref_name = f"origin/{base_branch}"
+    live_base_sha = github_pr.fetch_branch_head_sha(repo, base_branch, token=token)
+    _req(isinstance(live_base_sha, str) and bool(_SHA40_RE.fullmatch(live_base_sha.strip().lower())), "GitHub base branch head SHA unavailable")
     with _authenticated_pr_worktree_git(pr_worktree, repo_path, token=token, gh_config_dir=gh_cfg):
-        live_base_sha = github_pr.fetch_branch_head_sha(repo, base_branch, token=token)
         verified_base = pr_worktree.fetch_base_ref_sha(repo_path, base_ref_name, expected_base_sha=live_base_sha, expected_base_ref=base_branch)
         _req(pr_worktree.verify_base_sha_is_ancestor(repo_path, base_sha, verified_base, authoritative_base_sha=live_base_sha), "local base revision does not match PR base SHA")
         run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
@@ -532,7 +533,7 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
         path_rules = cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else {}
         if canonical in {"codex", "claude"}:
             from . import claude_audit_pr, codex_audit_pr
-            res = codex_audit_pr.audit_pr(codex_audit_pr.AuditConfig(github_token=token, repo_paths={repo: repo_path}, codex_cli_path=os.environ.get("CODEX_CLI_PATH", codex_audit_pr.DEFAULT_CODEX_CLI_PATH), base_ref=base_ref_name, policy_profile=t_profile, path_profile_rules=path_rules, blocker_severities=t_blockers, disable_venv=True, dry_run=True), repo, pr_number) if canonical == "codex" else claude_audit_pr.audit_pr(claude_audit_pr.ClaudeAuditConfig(github_token=token, repo_paths={repo: repo_path}, claude_cli_path=os.environ.get("CLAUDE_CLI_PATH", claude_audit_pr.DEFAULT_CLAUDE_CLI_PATH), model=os.environ.get("CLAUDE_AUDIT_MODEL", claude_audit_pr.DEFAULT_CLAUDE_MODEL), effort=claude_audit_pr.resolve_claude_effort(None), base_ref=base_ref_name, policy_profile=t_profile, path_profile_rules=path_rules, blocker_severities=t_blockers, dry_run=True), repo, pr_number)
+            res = codex_audit_pr.audit_pr(codex_audit_pr.AuditConfig(github_token=token, repo_paths={repo: repo_path}, codex_cli_path=os.environ.get("CODEX_CLI_PATH", codex_audit_pr.DEFAULT_CODEX_CLI_PATH), base_ref=verified_base, policy_profile=t_profile, path_profile_rules=path_rules, blocker_severities=t_blockers, disable_venv=True, dry_run=True), repo, pr_number) if canonical == "codex" else claude_audit_pr.audit_pr(claude_audit_pr.ClaudeAuditConfig(github_token=token, repo_paths={repo: repo_path}, claude_cli_path=os.environ.get("CLAUDE_CLI_PATH", claude_audit_pr.DEFAULT_CLAUDE_CLI_PATH), model=os.environ.get("CLAUDE_AUDIT_MODEL", claude_audit_pr.DEFAULT_CLAUDE_MODEL), effort=claude_audit_pr.resolve_claude_effort(None), base_ref=verified_base, policy_profile=t_profile, path_profile_rules=path_rules, blocker_severities=t_blockers, dry_run=True), repo, pr_number)
             raw_list = list(res.parsed.structured_findings if canonical == "codex" else res.parsed.findings) if res.parsed else []
             findings = [normalize_structured_finding(it, lane=canonical, roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list]
             artifact = {"lane_id": canonical, "repo": res.repo, "pr_number": res.pr_number, "head_sha_start": res.head_sha_start, "head_sha_end": res.head_sha_end, "verdict": res.verdict, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings}

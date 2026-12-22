@@ -413,16 +413,23 @@ class WorkerDaemonTests(unittest.TestCase):
                     for lane in ("codex", "claude", "antigravity"):
                         out_p = root / f"v-{lane}.json"
                         self.assertEqual(worker._exec_lane_job_with_token(lane, token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=71, head_sha=pr_head_sha, repo_path=wt, verdict_out=out_p), 0)
-                self.assertEqual([(c[0], c[1].policy_profile, c[1].blocker_severities) for c in captured[-3:-1]], [("codex", "team", frozenset({"P0", "P1", "P2"})), ("claude", "team", frozenset({"P0", "P1", "P2"}))])
+                self.assertEqual([(c[0], c[1].base_ref, c[1].policy_profile, c[1].blocker_severities) for c in captured[-3:-1]], [("codex", new_base_sha, "team", frozenset({"P0", "P1", "P2"})), ("claude", new_base_sha, "team", frozenset({"P0", "P1", "P2"}))])
                 self.assertEqual(captured[-1][1]["base_ref"], new_base_sha)
                 # Antigravity P2 finding is BLOCKED under latest origin/main team policy (would have been PASS under stale solo old_base_sha).
                 self.assertEqual(json.loads((root / "v-antigravity.json").read_text(encoding="utf-8"))["verdict"], "BLOCKED")
-                # Also verify claude and codex base/diff helpers succeed cleanly on behind-main PR and diff ONLY pr_only.txt (not main_only.txt).
-                diff_ctx = claude_audit_pr._build_diff_context(wt, 71, "origin/main", 180_000, pr_head_sha, expected_base_sha=old_base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha)
+                # Even if origin/main advances later, pinned verified_base keeps claude and codex on new_base_sha and diffs ONLY pr_only.txt.
+                _git(seed, "checkout", "main")
+                (seed / "later_main.txt").write_text("later commit on main\n", encoding="utf-8")
+                _git(seed, "add", "later_main.txt"); _git(seed, "commit", "-m", "later main commit"); _git(seed, "push", "origin", "HEAD:refs/heads/main")  # noqa: E702
+                diff_ctx = claude_audit_pr._build_diff_context(wt, 71, new_base_sha, 180_000, pr_head_sha, expected_base_sha=old_base_sha, expected_base_ref="main", revalidate_base_sha=lambda: _git(seed, "rev-parse", "HEAD"))
                 self.assertEqual((diff_ctx.fetched_base_ref, diff_ctx.changed_files), (new_base_sha, ("pr_only.txt",)))
-                self.assertIsNone(codex_audit_pr._fetch_base_ref(wt, "origin/main", expected_base_sha=old_base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha))
-                self.assertEqual(codex_audit_pr._pinned_base_revision(wt, "origin/main"), new_base_sha)
-                # 3. Fail closed when local base is behind PR base SHA, stale fallback matches old base.sha while live branch advanced, diverged/force-pushed, unverified descendant, or unknown.
+                self.assertEqual(codex_audit_pr._fetch_base_ref(wt, new_base_sha, expected_base_sha=old_base_sha, expected_base_ref="main", revalidate_base_sha=lambda: _git(seed, "rev-parse", "HEAD")), new_base_sha)
+                # 3. Fail closed when live branch head is unavailable, local base is behind PR base SHA, stale fallback matches old base.sha while live branch advanced, diverged/force-pushed, unverified descendant, or unknown.
+                for unavailable_live in (None, ""):
+                    with self.subTest(unavailable_live=unavailable_live):
+                        with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=exact_meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=unavailable_live):
+                            with self.assertRaisesRegex(worker.WorkerError, "GitHub base branch head SHA unavailable"):
+                                worker._exec_lane_job_with_token("codex", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=71, head_sha=pr_head_sha, repo_path=wt, verdict_out=root / "v-unavail.json")
                 for label, mock_base_sha, mock_fetched, mock_live in (
                     ("stale_local_behind_pr_base", new_base_sha, old_base_sha, old_base_sha),
                     ("stale_fallback_matches_old_base_sha_behind_live", old_base_sha, old_base_sha, new_base_sha),

@@ -384,13 +384,20 @@ class ProviderRunnersPrWorktreeTests(unittest.TestCase):
         subprocess.run(["git", "tag", "-a", "v-ann", "-m", "annotated tag", base_sha], cwd=checkout, check=True)
         tag_sha = run_git_text(checkout, ["rev-parse", "refs/tags/v-ann"]).strip()
 
-        # Exact match (case-insensitive) and confirmed strict ancestor both pass.
-        self.assertTrue(verify_base_sha_is_ancestor(checkout, base_sha.upper(), base_sha))
+        # Exact match (case-insensitive) and confirmed strict ancestor both pass when authoritative_base_sha matches.
+        self.assertTrue(verify_base_sha_is_ancestor(checkout, base_sha.upper(), base_sha, authoritative_base_sha=base_sha))
         self.assertTrue(verify_base_sha_is_ancestor(checkout, base_sha, new_base_sha, authoritative_base_sha=new_base_sha))
-        # Descendant without authoritative GitHub confirmation (None/empty/mismatched) fails closed.
+        # Exact match and descendant both fail closed when authoritative GitHub confirmation is unavailable/mismatched.
+        for bad_auth in (None, "", "not-a-sha", new_base_sha):
+            with self.subTest(exact_bad_auth=bad_auth):
+                self.assertFalse(verify_base_sha_is_ancestor(checkout, base_sha, base_sha, authoritative_base_sha=bad_auth))
         for bad_auth in (None, "", base_sha):
-            with self.subTest(bad_auth=bad_auth):
+            with self.subTest(descendant_bad_auth=bad_auth):
                 self.assertFalse(verify_base_sha_is_ancestor(checkout, base_sha, new_base_sha, authoritative_base_sha=bad_auth))
+        # Immutable local 40-hex commit SHAs stay pinned without re-fetching a mutable remote tracking ref.
+        subprocess.run(["git", "remote", "set-url", "origin", str(checkout.parent / "missing.git")], cwd=checkout, check=True)
+        self.assertEqual(fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main"), new_base_sha)
+        self.assertEqual(fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main"), new_base_sha)
         # Valid Git branch names (including +, @, =, leading _) are accepted; unsafe refs fail closed.
         for valid_ref in ("main", "release/v1.0+hotfix", "_internal", "feat@v2", "release/2026=q4"):
             self.assertTrue(is_safe_branch_ref(valid_ref), valid_ref)

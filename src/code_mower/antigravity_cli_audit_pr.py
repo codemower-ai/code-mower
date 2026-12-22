@@ -1210,6 +1210,8 @@ def main(argv: list[str] | None = None) -> int:
                 if args.base_ref is not None and args.base_ref.strip() not in allowed_base_refs:
                     raise ValueError(f"--base-ref {args.base_ref!r} does not match PR base branch {base_branch!r}")
                 live_base_sha = github_pr.fetch_branch_head_sha(args.repo, base_branch, token=token)
+                if not isinstance(live_base_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", live_base_sha.strip()):
+                    raise ValueError("GitHub base branch head SHA unavailable")
                 verified_base = pr_worktree.fetch_base_ref_sha(resolved_repo_path, f"origin/{base_branch}", expected_base_sha=live_base_sha, expected_base_ref=base_branch)
                 if not pr_worktree.verify_base_sha_is_ancestor(resolved_repo_path, base_sha, verified_base, authoritative_base_sha=live_base_sha):
                     raise ValueError(f"local base revision {verified_base} does not match PR base SHA {base_sha}")

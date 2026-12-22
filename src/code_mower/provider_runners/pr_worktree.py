@@ -158,6 +158,20 @@ def _local_base_ref_matching_sha(
     return resolved
 
 
+def _local_commit_sha(repo_path: Path, ref_or_sha: str) -> str | None:
+    """Return normalized 40-hex SHA when ``ref_or_sha`` is already a local commit object."""
+
+    if not isinstance(ref_or_sha, str):
+        return None
+    norm = ref_or_sha.strip().lower()
+    if not _SHA40_RE.fullmatch(norm):
+        return None
+    completed = run_git(repo_path, ["cat-file", "-t", norm], check=False)
+    if completed.returncode == 0 and completed.stdout.strip() == "commit":
+        return norm
+    return None
+
+
 def fetch_base_ref(
     repo_path: Path,
     base_ref: str,
@@ -172,10 +186,15 @@ def fetch_base_ref(
     Only explicit remote-tracking refs (``<remote>/<branch>`` or
     ``refs/remotes/<remote>/<branch>``) are eligible for the skip-fetch fast path
     so bare local branches and ``refs/heads/*`` preserve their existing resolution
-    semantics. Returns the validated immutable commit SHA when the remote fetch
-    is skipped so callers can pin it directly without re-reading a mutable ref.
+    semantics. Immutable 40-hex local commit SHAs are returned directly so callers
+    pinned to a verified base revision do not drift onto a mutable tracking ref.
+    Returns the validated immutable commit SHA when the remote fetch is skipped so
+    callers can pin it directly without re-reading a mutable ref.
     """
 
+    pinned = _local_commit_sha(repo_path, base_ref)
+    if pinned is not None:
+        return pinned
     remote_tracking_prefix = f"refs/remotes/{remote}/"
     is_explicit_remote_tracking = base_ref.startswith(
         (f"{remote}/", remote_tracking_prefix)
@@ -229,6 +248,9 @@ def fetch_base_ref_sha(
     ``revalidate_base_sha`` if provided).
     """
 
+    pinned = _local_commit_sha(repo_path, base_ref)
+    if pinned is not None:
+        return pinned
     remote_branch, local_ref, fetch_refspec, temporary_ref = _base_ref_target(
         base_ref, remote=remote
     )
@@ -256,36 +278,37 @@ def verify_base_sha_is_ancestor(
     expected_base_sha: str,
     fetched_base_sha: str,
     *,
-    authoritative_base_sha: str | None = None,
+    authoritative_base_sha: str | None,
 ) -> bool:
-    """Return True when ``fetched_base_sha`` equals ``expected_base_sha`` or has it as a commit ancestor.
+    """Return True when ``fetched_base_sha`` matches ``authoritative_base_sha`` and equals or descends from ``expected_base_sha``.
 
-    Exact matches succeed immediately after validating both 40-hex SHAs (and
-    matching ``authoritative_base_sha`` if supplied). When the base branch has
-    advanced past the PR's recorded ``base.sha``, ``authoritative_base_sha`` is
-    mandatory and must match ``fetched_base_sha``, both objects must be valid
-    local commits, and ``expected_base_sha`` must be an ancestor of
-    ``fetched_base_sha``. Stale local mirrors behind ``expected_base_sha``,
-    unconfirmed descendants, force-pushed/diverged bases, non-commit objects, or
-    unknown SHAs fail closed.
+    ``authoritative_base_sha`` is always required and must be a valid 40-hex SHA
+    matching ``fetched_base_sha`` before either an exact match or an ancestor
+    match can succeed. When the base branch has advanced past the PR's recorded
+    ``base.sha``, both objects must also be valid local commits and
+    ``expected_base_sha`` must be an ancestor of ``fetched_base_sha``. Unavailable
+    live branch SHAs, stale local mirrors, unconfirmed descendants,
+    force-pushed/diverged bases, non-commit objects, or unknown SHAs fail closed.
     """
 
-    if not isinstance(expected_base_sha, str) or not isinstance(fetched_base_sha, str):
+    if (
+        not isinstance(expected_base_sha, str)
+        or not isinstance(fetched_base_sha, str)
+        or not isinstance(authoritative_base_sha, str)
+    ):
         return False
     norm_expected = expected_base_sha.strip().lower()
     norm_fetched = fetched_base_sha.strip().lower()
-    if not _SHA40_RE.fullmatch(norm_expected) or not _SHA40_RE.fullmatch(norm_fetched):
+    norm_auth = authoritative_base_sha.strip().lower()
+    if (
+        not _SHA40_RE.fullmatch(norm_expected)
+        or not _SHA40_RE.fullmatch(norm_fetched)
+        or not _SHA40_RE.fullmatch(norm_auth)
+        or norm_fetched != norm_auth
+    ):
         return False
-    if authoritative_base_sha is not None:
-        if not isinstance(authoritative_base_sha, str):
-            return False
-        norm_auth = authoritative_base_sha.strip().lower()
-        if not _SHA40_RE.fullmatch(norm_auth) or norm_fetched != norm_auth:
-            return False
     if norm_fetched == norm_expected:
         return True
-    if authoritative_base_sha is None:
-        return False
     try:
         expected_type = run_git(repo_path, ["cat-file", "-t", norm_expected], check=False)
         if expected_type.returncode != 0 or expected_type.stdout.strip() != "commit":
