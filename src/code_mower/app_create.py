@@ -1,7 +1,7 @@
 """1-click GitHub App Manifest wizard (`code-mower app create`)."""
 from __future__ import annotations
 
-import argparse, base64, html, http.client, json, os, re, secrets, shlex, shutil, stat, subprocess, sys, threading, time, webbrowser  # noqa: E401
+import argparse, base64, html, http.client, ipaddress, json, os, re, secrets, shlex, shutil, stat, subprocess, sys, threading, time, webbrowser  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +29,7 @@ MANIFEST_BASE_EVENTS: tuple[str, ...] = ("check_run", "check_suite", "issue_comm
 
 _MAX_APP_NAME_LEN, _MAX_PEM_BYTES, _MAX_SECRET_BYTES = 34, 32_768, 4096
 _ORG_RE, _CODE_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z"), re.compile(r"\A[A-Za-z0-9._-]{1,256}\Z")
+_HOST_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 _PEM_HEADER_RE, _PEM_FOOTER_RE = re.compile(r"\A-----" + r"BEGIN ((?:RSA )?PRIVATE KEY)" + r"-----\Z"), re.compile(r"\A-----" + r"END ((?:RSA )?PRIVATE KEY)" + r"-----\Z")
 _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -45,6 +46,10 @@ class AppCreateError(RuntimeError):
 def _req(cond: object, msg: str, val: Any = None) -> Any:
     if not cond: raise AppCreateError(msg)  # noqa: E701
     return val
+def _is_valid_webhook_host(host: str) -> bool:
+    try: ipaddress.ip_address(host); return True  # noqa: E701, E702
+    except ValueError: pass  # noqa: E701
+    return 1 <= len(host) <= 253 and not host.startswith(".") and not host.endswith(".") and all(bool(_HOST_LABEL_RE.fullmatch(lbl)) for lbl in host.split("."))
 def validate_webhook_url(raw: str, *, allow_insecure_localhost: bool = False) -> str:
     cleaned = raw.strip() if isinstance(raw, str) else ""
     _req(cleaned and "\\" not in cleaned and not any(ord(c) <= 32 or ord(c) >= 127 for c in cleaned), "webhook URL must be a valid non-empty printable ASCII URL")
@@ -52,7 +57,7 @@ def validate_webhook_url(raw: str, *, allow_insecure_localhost: bool = False) ->
         parsed = urlparse.urlsplit(cleaned)
         port = parsed.port
     except ValueError as exc: raise AppCreateError("webhook URL is malformed or has an invalid port") from exc  # noqa: E701
-    _req(parsed.username is None and parsed.password is None and not parsed.query and not parsed.fragment and parsed.hostname and port != 0 and not parsed.netloc.endswith(":") and parsed.path == "/webhook", "webhook URL must target exact /webhook path without credentials, query, fragment, or invalid port")
+    _req(parsed.username is None and parsed.password is None and not parsed.query and not parsed.fragment and parsed.hostname and _is_valid_webhook_host(parsed.hostname) and port != 0 and not parsed.netloc.endswith(":") and parsed.path == "/webhook", "webhook URL must target exact /webhook path with a valid hostname and without credentials, query, fragment, or invalid port")
     return _req(parsed.scheme == "https" or (parsed.scheme == "http" and allow_insecure_localhost and parsed.hostname.lower() in _LOCALHOST_HOSTS), "webhook URL must use https:// (or http://localhost with --allow-insecure-localhost)", cleaned)
 def validate_app_name(raw: str) -> str:
     cleaned = raw.strip() if isinstance(raw, str) else ""
@@ -326,8 +331,13 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
             _req(ok_pre, err_pre or "refusing --sync-railway")
         code, live_manifest, bound_port = _await_manifest_callback(port=valid_port, name=valid_name, webhook_url=valid_webhook, org=valid_org, state=secrets.token_urlsafe(32), profile=profile, allow_checks_write=allow_checks_write, allow_contents_read=allow_contents_read, allow_auto_merge=allow_auto_merge, no_browser=no_browser, timeout=valid_timeout, open_browser=open_browser, on_ready=on_ready)
         creds, meta = exchange_manifest_code(code, http_post=http_post)
-        write_cloud_gate_env_atomic(target_output, {**creds, ENV_WEBHOOK_URL: valid_webhook}, home=base_home, expected_sig=runners._env_stat_sig(initial_st))
-        report.update({"manifest": live_manifest, "callback_port": bound_port, "env_written": True, "app": meta})
+        report.update({"manifest": live_manifest, "callback_port": bound_port, "app_created": True, "app": meta})
+        try: write_cloud_gate_env_atomic(target_output, {**creds, ENV_WEBHOOK_URL: valid_webhook}, home=base_home, expected_sig=runners._env_stat_sig(initial_st))  # noqa: E701
+        except (OSError, AppCreateError) as exc:
+            app_url = meta.get("html_url") or f"{GITHUB_WEB_BASE}/settings/apps/{meta['slug']}"
+            report.update({"ok": False, "env_written": False, "error": f"GitHub App was created (id={meta['app_id']}, slug={meta['slug']}), but saving {target_output} failed: {exc}", "remediation": f"Manage the created GitHub App at {app_url} (generate a new private key and rotate webhook secret, or delete the App) after fixing {target_output}."})
+            return report
+        report["env_written"] = True
     if sync_railway:
         assert valid_r_svc is not None and valid_r_env is not None
         retry_cmd = _retry_railway_cmd(webhook_url=valid_webhook, output=target_output, service=valid_r_svc, environment=valid_r_env, allow_insecure_localhost=allow_insecure_localhost)

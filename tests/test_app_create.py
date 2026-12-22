@@ -58,7 +58,7 @@ class AppCreateTests(unittest.TestCase):
     def test_input_validation_preflight_guards_and_symlink_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            for bad_url in ("http://gate.example.com/webhook", "http://127.0.0.1:8080/webhook", "https://[::1/webhook", "https://gate.example.com/", "https://gate.example.com/hook", "https://gate.example.com/webhook?x=1"):
+            for bad_url in ("http://gate.example.com/webhook", "http://127.0.0.1:8080/webhook", "https://[::1/webhook", "https://gate.example.com/", "https://gate.example.com/hook", "https://gate.example.com/webhook?x=1", "https://-bad.example.com/webhook", "https://bad..example.com/webhook", "https://bad_host.example.com/webhook", "https://gate.example.com./webhook"):
                 self.assertRaises(app_create.AppCreateError, app_create.run_app_create, webhook_url=bad_url, env={}, home=home)
             self.assertEqual(app_create.run_app_create(webhook_url="http://127.0.0.1:8080/webhook", allow_insecure_localhost=True, env={}, home=home)["manifest"]["hook_attributes"]["url"], "http://127.0.0.1:8080/webhook")
             self.assertRaisesRegex(app_create.AppCreateError, "--webhook-url is required", app_create.run_app_create, apply=True, env={}, home=home)
@@ -161,6 +161,10 @@ class AppCreateTests(unittest.TestCase):
             try:
                 self.assertRaisesRegex(app_create.AppCreateError, "timed out", app_create._await_manifest_callback, port=0, name="Test", webhook_url="https://gate.example.com/webhook", org=None, state="st", profile="shadow", allow_checks_write=False, allow_contents_read=False, allow_auto_merge=False, no_browser=False, timeout=0.15, open_browser=lambda _u: hang_ev.wait(5.0), on_ready=None)
             finally: hang_ev.set()  # noqa: E701
+            # Post-conversion env write failure returns structured error report with App metadata and zero secrets.
+            with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", manifest, 9999)), mock.patch.object(app_create, "write_cloud_gate_env_atomic", side_effect=app_create.AppCreateError("disk full")):
+                wf_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=home / "fail-write.env", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(77), None), env=path_env, home=home)
+            self.assertTrue(not wf_rep["ok"] and wf_rep["app_created"] and not wf_rep["env_written"] and wf_rep["app"]["app_id"] == 77 and "github.com/apps/code-mower-cloud-gate" in wf_rep["remediation"] and _FAKE_SECRET not in json.dumps(wf_rep))
             # Post-callback Railway drift preserves 0600 env file and refuses variable push.
             dom_calls, drift_sets = [0], []
             def drift_run(a: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
