@@ -19,8 +19,6 @@ class FleetUpgradeTests(unittest.TestCase):
         self.assertEqual(report["steps"][3]["commands"][0][:6], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--"])
         self.assertEqual(report["steps"][4]["command"], ["code-mower", "doctor", "--fleet", "--json", "--target-version", "3.0.0", "--cloud-gate-url", "https://gate.example.invalid"])
         self.assertIn("Next: rerun with --apply", fleet_upgrade.render_fleet_upgrade_text(report))
-        dry_unpin = fleet_upgrade.run_fleet_upgrade(worker_hosts=("local",))
-        self.assertIn("<resolved-local-cli-version>", dry_unpin["steps"][1]["commands"][0])
 
     def test_apply_verifies_railway_domain_deploy_id_version_upgraded_cli_and_timeouts(self) -> None:
         calls, probes, dep_polls, now = [], [], [0], [0.0]
@@ -42,34 +40,33 @@ class FleetUpgradeTests(unittest.TestCase):
         def fake_probe(url: str, _t: float) -> tuple[int | None, str, str | None]:
             probes.append(url)
             ver = "2.3.0" if len(probes) == 1 else "3.0.0"
-            return 200, json.dumps({"schema": fleet_upgrade.CLOUD_GATE_HEALTH_SCHEMA, "status": "ok", "version": ver, "profile": "team", "allowlist_count": 3, "owner_action": None}), None
+            wp = {"online_workers": 2, "versions": ["2.3.0", "3.0.0"] if len(probes) <= 3 else ["3.0.0"]}
+            return 200, json.dumps({"schema": fleet_upgrade.CLOUD_GATE_HEALTH_SCHEMA, "status": "ok", "version": ver, "profile": "team", "allowlist_count": 3, "owner_action": None, "worker_pool": wp}), None
         report = fleet_upgrade.run_fleet_upgrade(version="v3.0.0", railway_service="cloud-gate", railway_env="production", control_plane_url="https://gate.example.invalid", worker_hosts=("local", "ops@worker-1.local"), apply=True, timeout=25.0, poll_interval=1.0, run=fake_run, http_probe=fake_probe, which=lambda _: "/usr/local/bin/code-mower", env={"PATH": "/usr/bin"}, monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
         self.assertTrue(report["ok"])
-        self.assertEqual((calls[0][1], dep_polls[0], report["steps"][1]["deployment_id"], report["steps"][1]["version_verified"], report["steps"][2]["commands"][0][0], report["steps"][-1]["command"][0], len(probes)), (25.0, 3, "dep-new", True, "/opt/cm/bin/code-mower", "/opt/cm/bin/code-mower", 2))
-        rep_noup = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=False, worker_hosts=("ops@worker-1.local",), apply=True, run=fake_run, which=lambda _: "/opt/existing/code-mower", monotonic=lambda: 0.0)
-        ssh_t = calls[-2][1]
-        rep_unpin = fleet_upgrade.run_fleet_upgrade(control_plane_url="https://gate.example.invalid", worker_hosts=("local",), skip_doctor=True, apply=True, run=fake_run, http_probe=lambda _u, _t: (200, json.dumps({"schema": fleet_upgrade.CLOUD_GATE_HEALTH_SCHEMA, "status": "ok", "version": "3.0.0"}), None), which=lambda _: "/opt/cm/bin/code-mower", monotonic=lambda: 0.0)
-        self.assertEqual((rep_noup["ok"], ssh_t, rep_noup["steps"][-1]["command"][0].startswith("/"), rep_unpin["ok"], rep_unpin["version"], "--version" in rep_unpin["steps"][2]["commands"][0]), (True, runners.REMOTE_UPGRADE_SSH_TIMEOUT, True, True, "3.0.0", True))
+        self.assertEqual((calls[0][1], dep_polls[0], report["steps"][1]["deployment_id"], report["steps"][1]["version_verified"], report["steps"][2]["commands"][0][0], report["steps"][4]["step"], report["steps"][-1]["command"][0], len(probes)), (25.0, 3, "dep-new", True, "/opt/cm/bin/code-mower", "worker_pool", "/opt/cm/bin/code-mower", 4))
+        rep_noup = fleet_upgrade.run_fleet_upgrade(version="3.0.0", local_cli=False, skip_doctor=False, worker_hosts=("ops@worker-1.local",), apply=True, run=fake_run, which=lambda _: "/opt/existing/code-mower", monotonic=lambda: 0.0)
+        self.assertEqual((rep_noup["ok"], calls[-2][1], rep_noup["steps"][-1]["command"][0].startswith("/")), (True, runners.REMOTE_UPGRADE_SSH_TIMEOUT, True))
 
     def test_railway_version_domain_baseline_and_failure_guards(self) -> None:
         dom_calls: list[list[str]] = []
-        rep_dom = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, railway_service="cloud-gate", railway_env="production", control_plane_url="https://gate.example.invalid", apply=True, run=lambda argv, **_: (dom_calls.append(argv), _proc(argv, 0, stdout=json.dumps({"serviceDomains": [{"domain": "other.example.invalid"}]})))[1])
+        rep_dom = fleet_upgrade.run_fleet_upgrade(version="3.0.0", local_cli=False, skip_doctor=True, railway_service="cloud-gate", railway_env="production", control_plane_url="https://gate.example.invalid", apply=True, run=lambda argv, **_: (dom_calls.append(argv), _proc(argv, 0, stdout=json.dumps({"serviceDomains": [{"domain": "other.example.invalid"}]})))[1])
         self.assertEqual((rep_dom["ok"], rep_dom["failed_step"], len(dom_calls)), (False, "railway", 1))
         now_v = [0.0]
         rep_nover = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, version="3.0.0", control_plane_url="https://gate.example.invalid", worker_hosts=("local",), apply=True, timeout=2.0, poll_interval=1.0, http_probe=lambda _u, _t: (200, json.dumps({"schema": fleet_upgrade.CLOUD_GATE_HEALTH_SCHEMA, "status": "ok"}), None), monotonic=lambda: now_v[0], sleep=lambda s: now_v.__setitem__(0, now_v[0] + max(s, 1.0)))
         self.assertEqual((rep_nover["ok"], rep_nover["failed_step"]), (False, "control_plane"))
         self.assertIn("omitted version", rep_nover["steps"][0]["error"])
         self.assertTrue(fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, version="3.0.0", skip_version_check=True, control_plane_url="https://gate.example.invalid", apply=True, timeout=2.0, http_probe=lambda _u, _t: (200, json.dumps({"schema": fleet_upgrade.CLOUD_GATE_HEALTH_SCHEMA, "status": "ok"}), None), monotonic=lambda: 0.0, sleep=lambda _: None)["ok"])
-        rep_base = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, railway_service="cloud-gate", worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 1, stderr="auth error"))
+        rep_base = fleet_upgrade.run_fleet_upgrade(version="3.0.0", skip_version_check=True, local_cli=False, skip_doctor=True, railway_service="cloud-gate", worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 1, stderr="auth error"))
         noid_polls = [0]
         def noid_run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if argv[:2] == ["railway", "redeploy"]: return _proc(argv, 0, stdout="{}")  # noqa: E701
             noid_polls[0] += 1
             return _proc(argv, 0, stdout=json.dumps([[{"id": "dep-old", "status": "SUCCESS"}], [{"id": "dep-stale", "status": "SUCCESS", "createdAt": "2020-01-01T00:00:00Z"}, {"id": "dep-a", "status": "BUILDING"}], [{"id": "dep-a", "status": "SUCCESS"}, {"id": "dep-b", "status": "BUILDING"}]][min(noid_polls[0] - 1, 2)]))
-        rep_ambig = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, railway_service="cloud-gate", apply=True, poll_interval=0.0, run=noid_run, monotonic=lambda: 0.0, sleep=lambda _: None)
+        rep_ambig = fleet_upgrade.run_fleet_upgrade(version="3.0.0", skip_version_check=True, local_cli=False, skip_doctor=True, railway_service="cloud-gate", apply=True, poll_interval=0.0, run=noid_run, monotonic=lambda: 0.0, sleep=lambda _: None)
         self.assertIn("ambiguous Railway rollout: 2 concurrent", rep_ambig["steps"][0]["error"])
-        rep_smk = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 0, stdout=json.dumps({"action": "self-update", "ok": True})) if "self-update" in argv else _proc(argv, 1, stdout=json.dumps({"action": "smoke", "ok": False, "checks": [{"provider": "claude", "ok": False, "status": "auth_error", "detail": "token expired"}]})))
-        rep_smk_inc = fleet_upgrade.run_fleet_upgrade(local_cli=False, skip_doctor=True, worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 0, stdout=json.dumps({"action": "self-update", "ok": True})) if "self-update" in argv else _proc(argv, 0, stdout=json.dumps({"schema_version": worker_service.SCHEMA_VERSION, "action": "smoke", "ok": True, "lanes": ["claude", "codex"], "checks": [{"provider": "codex", "ok": True, "status": "ok"}], "summary": {"total": 1, "passed": 1, "failed": 0}})))
+        rep_smk = fleet_upgrade.run_fleet_upgrade(version="3.0.0", local_cli=False, skip_doctor=True, worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 0, stdout=json.dumps({"action": "self-update", "ok": True, "after_version": "3.0.0"})) if "self-update" in argv else _proc(argv, 1, stdout=json.dumps({"action": "smoke", "ok": False, "checks": [{"provider": "claude", "ok": False, "status": "auth_error", "detail": "token expired"}]})))
+        rep_smk_inc = fleet_upgrade.run_fleet_upgrade(version="3.0.0", local_cli=False, skip_doctor=True, worker_hosts=("local",), apply=True, run=lambda argv, **_: _proc(argv, 0, stdout=json.dumps({"action": "self-update", "ok": True, "after_version": "3.0.0"})) if "self-update" in argv else _proc(argv, 0, stdout=json.dumps({"schema_version": worker_service.SCHEMA_VERSION, "action": "smoke", "ok": True, "lanes": ["claude", "codex"], "checks": [{"provider": "codex", "ok": True, "status": "ok"}], "summary": {"total": 1, "passed": 1, "failed": 0}})))
         self.assertIn("claude:auth_error", rep_smk["steps"][0]["error"])
         self.assertIn("missing required lane", rep_smk_inc["steps"][0]["error"])
         rep_ed = fleet_upgrade.run_fleet_upgrade(local_cli=True, skip_doctor=True, apply=True, self_update_fn=lambda **kw: (self.assertTrue(kw.keys() <= inspect.signature(self_update.run_self_update).parameters.keys()), (_ for _ in ()).throw(self_update.SelfUpdateError("editable")))[1])
@@ -78,7 +75,7 @@ class FleetUpgradeTests(unittest.TestCase):
         self.assertEqual([(r["ok"], r["failed_step"]) for r in (rep_base, rep_ambig, rep_smk, rep_ed, rep_wrk, rep_doc)], [(False, "railway"), (False, "railway"), (False, "worker:local"), (False, "local_cli"), (False, "worker:local"), (False, "doctor")])
 
     def test_strict_validation_and_upgrade_cli_flag_guards(self) -> None:
-        for kwargs in ({"version": "--evil"}, {"version": "3.0.0;rm -rf /"}, {"railway_service": "-oProxyCommand=id"}, {"railway_env": "prod"}, {"railway_service": "svc", "control_plane_url": "https://gate.example.invalid"}, {"railway_service": "svc", "version": "3.0.0"}, {"control_plane_url": "http://remote.example.com"}, {"control_plane_url": "https://user:pass@gate.example.com"}, {"control_plane_url": "https://[bad"}, {"control_plane_url": "https://gate.example.com/a/../b"}, {"worker_hosts": ("-oProxyCommand=id",)}, {"timeout": 0.0}, {"timeout": float("nan")}, {"local_cli": False, "skip_doctor": True}):
+        for kwargs in ({"version": "--evil"}, {"version": "3.0.0;rm -rf /"}, {"railway_service": "-oProxyCommand=id"}, {"railway_env": "prod"}, {"railway_service": "svc"}, {"worker_hosts": ("local",)}, {"railway_service": "svc", "version": "3.0.0", "control_plane_url": "https://gate.example.invalid"}, {"railway_service": "svc", "version": "3.0.0"}, {"control_plane_url": "http://remote.example.com"}, {"control_plane_url": "https://user:pass@gate.example.com"}, {"control_plane_url": "https://[bad"}, {"control_plane_url": "https://gate.example.com/a/../b"}, {"worker_hosts": ("-oProxyCommand=id",)}, {"timeout": 0.0}, {"timeout": float("nan")}, {"local_cli": False, "skip_doctor": True}):
             with self.subTest(kwargs=kwargs), self.assertRaises(fleet_upgrade.FleetUpgradeError): fleet_upgrade.run_fleet_upgrade(**kwargs)  # noqa: E701
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err): self.assertEqual(upgrade.main(["--fleet", "--version", "3.0.0", "--no-local-cli", "--worker-host", "local", "--skip-doctor", "--json"]), 0)  # noqa: E701
