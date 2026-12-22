@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import importlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,28 +22,18 @@ import yaml_subset  # noqa: E402
 
 GOOGLE_LANES = frozenset({"antigravity", "gemini"})
 _CANONICAL_BUILDER_TOKENS: tuple[tuple[str, str], ...] = (
-    ("codex", "codex"),
-    ("claude", "claude"),
-    ("cursor", "cursor"),
-    ("devin", "devin"),
-    ("antigravity", "antigravity"),
-    ("gitar", "gitar"),
-    ("grok-bot", "cursor"),
-    ("grok-build", "cursor"),
-    ("muse", "muse"),
+    ("codex", "codex"), ("claude", "claude"), ("cursor", "cursor"), ("devin", "devin"),
+    ("antigravity", "antigravity"), ("gitar", "gitar"), ("grok-bot", "cursor"), ("grok-build", "cursor"), ("muse", "muse"),
 )
 _CANONICAL_BUILDER_AUTHORS: dict[str, str] = {
-    "chatgpt-codex-connector[bot]": "codex",
-    "claude[bot]": "claude",
-    "cursor[bot]": "cursor",
-    "devin-ai-integration": "devin",
-    "devin-ai-integration[bot]": "devin",
-    "grok-bot[bot]": "cursor",
-    "grok-build[bot]": "cursor",
+    "chatgpt-codex-connector[bot]": "codex", "claude[bot]": "claude", "cursor[bot]": "cursor",
+    "devin-ai-integration": "devin", "devin-ai-integration[bot]": "devin",
+    "grok-bot[bot]": "cursor", "grok-build[bot]": "cursor",
 }
 
 
 _MAX_CONFIG_BYTES = 131072
+_SAFE_POLICY_PATH_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
 _V2_TOP_LEVEL_KEYS = frozenset({
     "version", "preset", "blocking", "lanes", "gate_publisher",
     "protected_paths", "budgets", "auto_approve", "auto_merge", "publication",
@@ -49,7 +41,24 @@ _V2_TOP_LEVEL_KEYS = frozenset({
 
 
 def _is_pos_int(val: Any) -> bool:
-    return (type(val) is int and val > 0) or (isinstance(val, str) and val.isdigit() and int(val) > 0)
+    return (type(val) is int and val > 0) or (isinstance(val, str) and val.isascii() and val.isdigit() and not val.startswith("0"))
+
+
+def _is_valid_usd(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)) or not (txt := str(val).strip()):
+        return False
+    try:
+        dec = Decimal(txt)
+        return dec.is_finite() and dec > 0 and dec == dec.quantize(Decimal("0.01"))
+    except InvalidOperation:
+        return False
+
+
+def _is_valid_protected_path(p: Any) -> bool:
+    if not isinstance(p, str) or not p or p.startswith("/") or "//" in p or not _SAFE_POLICY_PATH_RE.fullmatch(p):
+        return False
+    body = p[:-1] if p.endswith("/") else p
+    return bool(body) and all(seg not in {"", ".", ".."} for seg in body.split("/"))
 
 
 def _validate_stdlib_v2(cfg: dict[str, Any], target: Path) -> None:
@@ -67,7 +76,7 @@ def _validate_stdlib_v2(cfg: dict[str, Any], target: Path) -> None:
             raise yaml_subset.ConfigError(f"invalid policy lanes: {target}")
     if "protected_paths" in cfg:
         paths = cfg["protected_paths"]
-        if not isinstance(paths, list) or any(not isinstance(p, str) or not p.strip() or ".." in p or "*" in p for p in paths):
+        if not isinstance(paths, list) or any(not _is_valid_protected_path(p) for p in paths):
             raise yaml_subset.ConfigError(f"invalid protected_paths: {target}")
     if "blocking" in cfg:
         blk = cfg["blocking"]
@@ -75,7 +84,8 @@ def _validate_stdlib_v2(cfg: dict[str, Any], target: Path) -> None:
             raise yaml_subset.ConfigError(f"invalid blocking section: {target}")
         if "severities" in blk:
             sevs, req = blk["severities"], ({"P0", "P1"} if preset == "solo" else {"P0", "P1", "P2"})
-            if not isinstance(sevs, list) or not sevs or any(not isinstance(s, str) or s not in {"P0", "P1", "P2", "P3"} for s in sevs) or not req.issubset(sevs):
+            norm_sevs = [s.strip().upper() for s in sevs] if isinstance(sevs, list) and all(isinstance(s, str) for s in sevs) else []
+            if not norm_sevs or any(s not in {"P0", "P1", "P2", "P3"} for s in norm_sevs) or not req.issubset(norm_sevs):
                 raise yaml_subset.ConfigError(f"invalid blocking.severities: {target}")
         if "p2_round_limit" in blk and blk["p2_round_limit"] is not None and not _is_pos_int(blk["p2_round_limit"]):
             raise yaml_subset.ConfigError(f"invalid blocking.p2_round_limit: {target}")
@@ -83,7 +93,7 @@ def _validate_stdlib_v2(cfg: dict[str, Any], target: Path) -> None:
         bdg = cfg["budgets"]
         if not isinstance(bdg, dict) or not (set(bdg) <= {"max_diff_bytes", "max_pr_lines", "max_budget_usd"}):
             raise yaml_subset.ConfigError(f"invalid budgets section: {target}")
-        if any(k in bdg and not _is_pos_int(bdg[k]) for k in ("max_diff_bytes", "max_pr_lines")) or ("max_budget_usd" in bdg and (not isinstance(bdg["max_budget_usd"], str) or not bdg["max_budget_usd"].strip())):
+        if any(k in bdg and not _is_pos_int(bdg[k]) for k in ("max_diff_bytes", "max_pr_lines")) or ("max_budget_usd" in bdg and not _is_valid_usd(bdg["max_budget_usd"])):
             raise yaml_subset.ConfigError(f"invalid budgets value: {target}")
     for sec in ("auto_merge", "auto_approve"):
         if sec in cfg and (not isinstance(cfg[sec], dict) or set(cfg[sec]) != {"enabled"} or cfg[sec]["enabled"] is not False):

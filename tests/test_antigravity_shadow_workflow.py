@@ -187,6 +187,9 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
                 for cfg_arg in (missing_v1, policy_path):
                     ident, trailers = helper._load_builder_identity(cfg_arg)
                     self.assertEqual((dict(ident.labels).get("builder:antigravity"), trailers.get("antigravity")), ("antigravity", "antigravity"))
+                norm_v2 = repo / "norm-v2.yml"
+                norm_v2.write_text('version: 2\npreset: " Solo "\nblocking:\n  severities: [" p0 ", "p1"]\nbudgets:\n  max_budget_usd: "4.50"\nprotected_paths: ["billing/"]\n', encoding="utf-8")
+                self.assertEqual(helper.classify_google_provenance(ag_pr, config_path=norm_v2), ok_ag)
                 for bad_stdlib, pat in (
                     ("{version: 2, preset: team}\n", "flow-style YAML requires"),
                     ("version: 2\nauto_approve: {enabled: false}\n", "flow-style YAML requires"),
@@ -197,8 +200,12 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
                     ("version: 2\npreset: true\n", "invalid policy preset"),
                     ("version: 2\ngate_publisher: actions\n", "invalid gate_publisher"),
                     ("version: 2\npreset: team\nlanes: [codex]\n", "invalid policy lanes"),
+                    ("version: 2\nprotected_paths: [/abs/path]\n", "invalid protected_paths"),
+                    ("version: 2\nprotected_paths: [./dot]\n", "invalid protected_paths"),
                     ("version: 2\nblocking:\n  severities: [P0]\n", "invalid blocking.severities"),
                     ("version: 2\nbudgets:\n  max_pr_lines: 0\n", "invalid budgets value"),
+                    ('version: 2\nbudgets:\n  max_budget_usd: "-2.00"\n', "invalid budgets value"),
+                    ('version: 2\nbudgets:\n  max_budget_usd: "1.005"\n', "invalid budgets value"),
                     ("version: 2\nauto_approve:\n  enabled: true\n", "PyYAML / code_mower.policy_spec required"),
                     ("version: 2\npublication:\n  include_structured_findings: yes\n", "invalid publication"),
                     ("version: 2\n" + ("# " + "x" * 1000 + "\n") * 150, "exceeds 131072B limit"),
