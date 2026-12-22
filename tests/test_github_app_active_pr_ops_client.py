@@ -88,12 +88,7 @@ class ActivePrOpsTests(unittest.TestCase):
         issue_body = f'### PR #7\n\n<!-- CODE_MOWER_P2_FOLLOWUP: {{"head_sha":"{SHA_A}","pr_number":7,"remaining_finding_ids":["codex:11111111111111111111"]}} -->\n'
         self.transport.return_value = _json_response(201, {"id": 10, "number": 99})
         self.assertEqual(self.api.create_issue(REPO, title="Code Mower P2 follow-up: PR #7", body=issue_body, labels=("code-mower:p2-followup",))["number"], 99)
-        for bad_kw in (
-            {"title": "Unrelated issue", "body": issue_body},
-            {"title": "Code Mower P2 follow-up: PR #7", "body": "no marker"},
-            {"title": "Code Mower P2 follow-up: PR #7", "body": issue_body + "\nCODE_MOWER_DECISION: waive"},
-            {"title": "Code Mower P2 follow-up: PR #7", "body": issue_body, "labels": ("gate:override",)},
-        ):
+        for bad_kw in ({"title": "Unrelated issue", "body": issue_body}, {"title": "Code Mower P2 follow-up: PR #7", "body": "no marker"}, {"title": "Code Mower P2 follow-up: PR #7", "body": issue_body + "\nCODE_MOWER_DECISION: waive"}, {"title": "Code Mower P2 follow-up: PR #7", "body": issue_body, "labels": ("gate:override",)}):
             self.assertRaises(PermissionProfileError, self.api.create_issue, REPO, **bad_kw)
 
     def test_check_runs(self) -> None:
