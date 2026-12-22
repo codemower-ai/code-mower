@@ -34,7 +34,9 @@ _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
     ("runtime-image", False, re.compile(rf"code-mower-runtime:v({_PEP440_VER}){_VER_END}")),
     ("start-here", True, re.compile(rf"(?i)\bStart\s+here\s*\(v({_PEP440_VER})\)")),
     ("blob-tag", False, re.compile(rf"github\.com/codemower-ai/code-mower/blob/v({_PEP440_VER})/")),
-    ("release-link", True, re.compile(rf"(?i)\[[^\]]*GitHub\s+Release[^\]]*\]\(https://github\.com/codemower-ai/code-mower/releases/tag/v({_PEP440_VER})\)")),
+    ("blob-label", False, re.compile(rf"\[[^\]\n]*?`?v({_PEP440_VER})`?[^\]\n]*\]\(https://github\.com/codemower-ai/code-mower/blob/v{_PEP440_VER}/")),
+    ("release-link", False, re.compile(rf"github\.com/codemower-ai/code-mower/releases/tag/v({_PEP440_VER})")),
+    ("release-label", False, re.compile(rf"\[[^\]\n]*?`?v({_PEP440_VER})`?[^\]\n]*\]\(https://github\.com/codemower-ai/code-mower/releases/tag/v{_PEP440_VER}\)")),
     ("current-claim", True, re.compile(rf"(?i)\b(?:remain\s+outside|on\s+clean\s+repositories\s+in)\s+`?v({_PEP440_VER})`?{_VER_END}")),
 )
 
@@ -130,7 +132,7 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
         lines = path.read_text(encoding="utf-8").splitlines()
         if any(ln.lower().startswith("historical:") for ln in [s for s in (x.strip() for x in lines) if s][:5]):
             continue
-        in_fence = in_hist_sec = False
+        in_fence = in_hist_sec = in_hist_para = False
         sec_lines, prev_line, placeholders = 0, "", set[str]()
         for lineno, line in enumerate(lines, 1):
             stripped = line.strip()
@@ -139,9 +141,9 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
                 continue
             if not in_fence and stripped.startswith(("# ", "## ")):
                 m_h2 = _HISTORICAL_H2_RE.match(stripped)
-                in_hist_sec, sec_lines, prev_line, placeholders = bool(m_h2 and m_h2.group(1) != current_version), 0, "", set()
+                in_hist_sec, in_hist_para, sec_lines, prev_line, placeholders = bool(m_h2 and m_h2.group(1) != current_version), False, 0, "", set()
             if not stripped:
-                prev_line = ""
+                in_hist_para, prev_line = False, ""
                 continue
             if not in_fence and not stripped.startswith(("# ", "## ")):
                 sec_lines += 1
@@ -151,11 +153,13 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
             if not in_hist_sec:
                 for kind, strict_current, rx in _CURRENT_SURFACE_PATTERNS:
                     for m in rx.finditer(line):
-                        if (found := m.group(1)) == current_version or (kind == "runtime-image" and found in placeholders):
+                        if (found := m.group(1)) == current_version or (kind == "runtime-image" and found in placeholders) or (in_hist_para and kind in {"release-link", "release-label"}):
                             continue
                         clause = _CLAUSE_SPLIT_RE.split(f"{prev_line} {line[:m.start()]}" if prev_line else line[:m.start()])[-1][-48:]
                         if not (_EXAMPLE_PREFIX_RE if strict_current else _HISTORICAL_PREFIX_RE).search(clause):
                             findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")
+            if not in_fence and "building on" in stripped.lower():
+                in_hist_para = True
             prev_line = stripped
     return findings
 
