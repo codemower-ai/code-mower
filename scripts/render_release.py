@@ -22,7 +22,8 @@ END = "<!-- code-mower:release-facts:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z)")
 _HISTORICAL_H2_RE = re.compile(r"(?i)^##\s+(?!.*\b(?:migrat\w*|upgrad\w*)\b).*(?:\b(?:history|historical|changelog|archived|legacy)\b|\bv[0-9]+\.[0-9]+\.[0-9]+\s+post-merge\s+release\s+runbook\b)")
 _HIST_HEADING_SKIP_RE = re.compile(r"(?i)(?:^(?!.*\b(?:migrat\w*|upgrad\w*)\b).*\b(?:history|historical|changelog|prior|previous|archived|legacy)\b|\b(?:post-merge\s+release\s+runbook|onward|compatibility|shipped\s+in|foundation\s+in|complete\s+for|phase\s+[0-9])\b)")
-_HEADING_VER_RE = re.compile(r"(?<!\w)[`*_]*v([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)[-_.]?[0-9]*)?)[`*_]*(?![0-9A-Za-z_-]|\.[0-9A-Za-z])")
+_SEMVER_VER = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)[-_.]?[0-9]*)?"
+_HEADING_VER_RE = re.compile(rf"(?<!\w)[`*_]*v({_SEMVER_VER})[`*_]*(?![0-9A-Za-z_-]|\.[0-9A-Za-z])")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:;|(?<!\be\.g)(?<!\bi\.e)\.(?=\s|$)|\band\b|\bbut\b)", re.IGNORECASE)
 _HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:(?:\bsince|\bdeprecated\s+in|\bintroduced\s+in|\bsuperseded|\b(?:upgrad(?:e|ed|ing)|migrat(?:e|ed|ing|ion))\s+from(?:\s+(?:legacy|prior|previous))?)\s+[`'\"]?\s*\Z|\bfor\s+example\b|\be\.g\.|\bmcp\s+sdk\b)")
 _EXAMPLE_PREFIX_RE = re.compile(r"(?i)(?:\bfor\s+example\b|\be\.g\.)")
@@ -42,7 +43,9 @@ _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
     ("blob-label", False, re.compile(rf"\[[^\]\n]*?`?v({_PEP440_VER})`?[^\]\n]*\]\(https://github\.com/codemower-ai/code-mower/blob/v{_PEP440_VER}/")),
     ("release-link", False, re.compile(rf"github\.com/codemower-ai/code-mower/releases/tag/v({_PEP440_VER})")),
     ("release-label", False, re.compile(rf"\[[^\]\n]*?`?v({_PEP440_VER})`?[^\]\n]*\]\(https://github\.com/codemower-ai/code-mower/releases/tag/v{_PEP440_VER}\)")),
-    ("current-claim", True, re.compile(rf"(?i)\b(?:remain\s+outside|on\s+clean\s+repositories\s+in)\s+[`*_]*v({_PEP440_VER})[`*_]*{_VER_END}")),
+    ("release-tag", False, re.compile(rf"(?i)(?:\bCode\s+Mower\s+|\bConfirm\s+|(?<![A-Za-z0-9-])--tag(?:\s+|=))[`*_]*v({_SEMVER_VER})[`*_]*{_VER_END}")),
+    ("install-pin-tag", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])[`*_]*v({_SEMVER_VER})[`*_]*\s+(?:pin|source\s+pin|publication|uses\s+the\s+exact\s+install\s+pin)\b")),
+    ("current-claim", True, re.compile(rf"(?i)\b(?:remain(?:s)?\s+(?:outside|available\s+in|included\s+in)|are\s+outside|on\s+clean\s+repositories\s+in)\s+[`*_]*v({_SEMVER_VER})[`*_]*{_VER_END}")),
 )
 
 
