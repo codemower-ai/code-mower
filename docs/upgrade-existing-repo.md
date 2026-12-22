@@ -136,23 +136,31 @@ copied Actions workflows (`code-mower init` no longer accepts legacy `--easy`
 or `--profile` flags):
 
 ```bash
-code-mower policy preview-translate
+code-mower policy show
 code-mower init --dry-run
 code-mower init --apply --output-dir .code-mower.generated
 ```
 
-Carry over repository-specific policy settings (`preset`, `blocking`, `lanes`,
-`protected_paths`, `budgets`, `publication`, `auto_merge`) from legacy
-`code-mower.yml` into `.code-mower/policy.yml` using `policy preview-translate`
-output. After copying `.code-mower/policy.yml` in step 5, keep legacy
-`code-mower.yml` temporarily (with `gate.publisher: cloud_app`) while running
-`code-mower upgrade --to-zero-workflow` and
-`code-mower upgrade --to-zero-workflow --apply` (add `--keep-local-cli-audits`
-if retaining self-hosted `local_cli` audit workflows) so legacy lane config is
-preserved during workflow cleanup. After `--to-zero-workflow --apply` finishes,
-remove legacy `code-mower.yml` before committing or running `code-mower doctor`
-(keeping both files fails closed as ambiguous configuration). To update only
-standalone pins and `.code-mower/AGENT_RULES.md`, run
+Use `code-mower policy show` to review your existing `code-mower.yml` settings
+(and `code-mower policy preview-translate` if translating `CODEOWNERS` or
+`.claude/approvals.yml`), then choose one clean end state (keeping both
+`.code-mower/policy.yml` and root `code-mower.yml` fails closed as ambiguous):
+
+- **Pure zero-workflow Cloud Gate + `code-mower worker` (recommended):** copy
+  `.code-mower/policy.yml` in step 5 with custom settings (`preset`, `blocking`,
+  `lanes`, `protected_paths`, `budgets`, `publication`, `auto_merge`) carried
+  over, keep legacy `code-mower.yml` temporarily (with `gate.publisher: cloud_app`)
+  while running `code-mower upgrade --to-zero-workflow` and
+  `code-mower upgrade --to-zero-workflow --apply` so legacy lane config is
+  preserved during workflow cleanup, then remove `code-mower.yml` before
+  committing or running `code-mower doctor`.
+- **Retaining legacy `local-cli-audit.yml` (`--keep-local-cli-audits`):** keep
+  `code-mower.yml` (with `gate.publisher: cloud_app`), run
+  `code-mower upgrade --to-zero-workflow --keep-local-cli-audits --apply`, and
+  do **not** commit `.code-mower/policy.yml` until `local-cli-audit.yml` is
+  retired (retained `local_cli` workflows still read `code-mower.yml`).
+
+To update only standalone pins and `.code-mower/AGENT_RULES.md`, run
 `code-mower upgrade --pin-only --pin v3.0.0 --apply` separately.
 
 ## 5. Copy Only Intended Files
@@ -167,9 +175,10 @@ git status --short
 ```
 
 Review the diff before committing. Carry repository-specific policy settings
-into `.code-mower/policy.yml` (migrated from legacy `code-mower.yml`), and
-preserve custom local wrapper files, workflow permissions, and owner-surface
-labels unless this upgrade intentionally changes them.
+into `.code-mower/policy.yml` (or keep `code-mower.yml` alone when using
+`--keep-local-cli-audits`), and preserve custom local wrapper files, workflow
+permissions, and owner-surface labels unless this upgrade intentionally changes
+them.
 
 ## 6. Check Builder And Reviewer Identity
 

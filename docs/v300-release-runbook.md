@@ -4,25 +4,33 @@ The release PR for #1441 performs no tag or package publication. Qualification c
 
 ## 0. Prove the release entry gates
 
-Recheck #1063, #1104 and #978; require the exact accepted contract identity and stop on schema, version, or digest drift. Verify v2.3.0 (#1438) and all 20 merges in [source inventory](v300-qualification.md#source-inventory):
+Recheck #1063, #1104 and #978; require the exact accepted contract identity and stop on schema, version, or digest drift. Verify v2.3.0 (#1438) and all 20 merges in [source inventory](v300-qualification.md#source-inventory). Run in a full checkout of the proposed release head:
 
 ```bash
 set -euo pipefail
-BASE=aea8b50ba927c4b745de4bbc84c778c7231fae54 TIP=49bc852f1f64b5526cc14d7ad81f02225e52abf0
-git merge-base --is-ancestor "$BASE" "$TIP" && git merge-base --is-ancestor "$TIP" HEAD
+BASE=aea8b50ba927c4b745de4bbc84c778c7231fae54
+TIP=49bc852f1f64b5526cc14d7ad81f02225e52abf0
+git merge-base --is-ancestor "$BASE" "$TIP"
+git merge-base --is-ancestor "$TIP" HEAD
 test "$(git rev-list --count "$BASE..$TIP")" = 20
 ```
 
 ## 1. Review and merge the release PR
 
-Require one writer and an independent exact-head audit with zero P0–P2 findings, green Python 3.12–3.14 CI, docs lifecycle/rendering, wheel rehearsal, release integrity, and the authoritative gate. Bind the merged PR and SHA:
+Require one writer and an independent exact-head audit with zero P0–P2 findings, green Python 3.12–3.14 CI, docs lifecycle/rendering, wheel rehearsal, release integrity, and the authoritative gate. Bind the merged PR, verify its merge SHA is a descendant of `$TIP`, and record it:
 
 ```bash
 set -euo pipefail
-REPO=codemower-ai/code-mower RELEASE_PR=REPLACE_WITH_RELEASE_PR
+REPO=codemower-ai/code-mower
+RELEASE_PR=REPLACE_WITH_RELEASE_PR
+BASE=aea8b50ba927c4b745de4bbc84c778c7231fae54
+TIP=49bc852f1f64b5526cc14d7ad81f02225e52abf0
 test "$(gh pr view "$RELEASE_PR" --repo "$REPO" --json state --jq '.state')" = MERGED
 RELEASE_SHA="$(gh pr view "$RELEASE_PR" --repo "$REPO" --json mergeCommit --jq '.mergeCommit.oid')"
 [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+git fetch origin "$RELEASE_SHA"
+git merge-base --is-ancestor "$BASE" "$TIP"
+git merge-base --is-ancestor "$TIP" "$RELEASE_SHA"
 ```
 
 ## 2. Build and retain the merge-SHA candidate once
