@@ -26,7 +26,18 @@ from code_mower import trailer_comment_labeler as labeler
 from code_mower.builder_lineage import Chain, Episode, Target, render as render_lineage
 
 ROOT = Path(__file__).resolve().parents[1]
+STARTER_CONFIG = ROOT / "src/code_mower/templates/code-mower.example.yml"
 REPO = "owner/repo"
+
+
+def _materialize_starter_workflows(dest: Path) -> Path:
+    init.apply_init_plan(init.render_init_plan(config.load_config(STARTER_CONFIG), package_mode=True), dest, source_root=ROOT)
+    return dest
+
+
+def _render_starter_workflow(rel_path: str) -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        return (_materialize_starter_workflows(Path(tmp)) / rel_path).read_text(encoding="utf-8")
 HEAD = "b" * 40
 SOURCE = "a" * 40
 NOW = 1789698000
@@ -1154,7 +1165,7 @@ class WrapperTests(unittest.TestCase):
     def test_metadata_upload_imports_support_package_from_job_workspace(self):
         import yaml
 
-        workflow = yaml.safe_load((ROOT / ".github/workflows/local-cli-audit.yml").read_text())
+        workflow = yaml.safe_load(_render_starter_workflow(".github/workflows/local-cli-audit.yml"))
         step = next(
             s for s in workflow["jobs"]["audit"]["steps"]
             if s.get("name") == "Upload Code Mower audit metadata"
@@ -1167,6 +1178,11 @@ class WrapperTests(unittest.TestCase):
             selector = scripts / "dev-python"
             selector.write_bytes((ROOT / "scripts/dev-python").read_bytes())
             selector.chmod(0o755)
+            tools_dir = support / "tools"
+            tools_dir.mkdir(parents=True)
+            cli_shim = tools_dir / "code_mower"
+            cli_shim.write_text('#!/usr/bin/env bash\nexec "${SUPPORT_PATH}/scripts/dev-python" -m code_mower.cli "$@"\n')
+            cli_shim.chmod(0o755)
             for directory, source in (
                 (support / "src", "import sys; print(sys.argv[2])\n"),
                 (root / "ambient", "raise AssertionError('wrong package')\n"),
@@ -1199,7 +1215,7 @@ class WrapperTests(unittest.TestCase):
     def test_real_source_step_seals_blocked_without_leaking_tokens_or_output(self):
         import yaml
 
-        workflow = yaml.safe_load((ROOT / ".github/workflows/local-cli-audit.yml").read_text())
+        workflow = yaml.safe_load(_render_starter_workflow(".github/workflows/local-cli-audit.yml"))
         step = next(s for s in workflow["jobs"]["audit"]["steps"] if s.get("id") == "run_audit")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1651,7 +1667,7 @@ class ConsumerTests(unittest.TestCase):
             root = Path(tmp)
             dest = root / "product"
             init.apply_init_plan(
-                init.render_init_plan(cfg, package_mode=True, repo_root=ROOT),
+                init.render_init_plan(cfg, package_mode=True, repo_root=None),
                 dest,
                 source_root=ROOT,
             )
@@ -2007,7 +2023,7 @@ urllib.request.urlopen=response
             root = Path(tmp)
             dest = root / "product"
             init.apply_init_plan(
-                init.render_init_plan(cfg, package_mode=True, repo_root=ROOT),
+                init.render_init_plan(cfg, package_mode=True, repo_root=None),
                 dest,
                 source_root=ROOT,
             )
@@ -2244,16 +2260,14 @@ urllib.request.urlopen=response
             "&& format('live-branch-{0}-{1}', github.event.workflow_run.head_repository.full_name || github.repository, github.event.workflow_run.head_branch)) || "
             "format('live-run-{0}', github.run_id) }}"
         )
-        for rel_path in (
-            "src/code_mower/templates/workflows/code-mower-gate.yml.j2",
-            ".github/workflows/code-mower-gate.yml",
+        rendered_gate = _render_starter_workflow(".github/workflows/code-mower-gate.yml")
+        for label, text in (
+            ("src/code_mower/templates/workflows/code-mower-gate.yml.j2", (ROOT / "src/code_mower/templates/workflows/code-mower-gate.yml.j2").read_text(encoding="utf-8")),
+            (".github/workflows/code-mower-gate.yml", rendered_gate),
         ):
-            text = (ROOT / rel_path).read_text(encoding="utf-8")
-            self.assertIn(expected_group, text, rel_path)
-            self.assertIn("cancel-in-progress: false", text, rel_path)
-        parsed = yaml.safe_load(
-            (ROOT / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8")
-        )
+            self.assertIn(expected_group, text, label)
+            self.assertIn("cancel-in-progress: false", text, label)
+        parsed = yaml.safe_load(rendered_gate)
         # Job-level concurrency guarantees ignored issue_comment events skipped by jobs.gate.if
         # never enter the PR queue, synchronize runs live in a dedicated sync-<pr> group so
         # Clear stale Code Mower gate override cannot be evicted by other events, and
@@ -2269,13 +2283,12 @@ urllib.request.urlopen=response
             "group: code-mower-local-audit-publication-"
             "${{ github.event.client_payload.digest || github.run_id }}"
         )
-        for rel_path in (
-            "src/code_mower/templates/workflows/local-audit-publication.yml.j2",
-            ".github/workflows/local-audit-publication.yml",
+        for label, text in (
+            ("src/code_mower/templates/workflows/local-audit-publication.yml.j2", (ROOT / "src/code_mower/templates/workflows/local-audit-publication.yml.j2").read_text(encoding="utf-8")),
+            (".github/workflows/local-audit-publication.yml", _render_starter_workflow(".github/workflows/local-audit-publication.yml")),
         ):
-            text = (ROOT / rel_path).read_text(encoding="utf-8")
-            self.assertIn(expected_group, text, rel_path)
-            self.assertIn("cancel-in-progress: false", text, rel_path)
+            self.assertIn(expected_group, text, label)
+            self.assertIn("cancel-in-progress: false", text, label)
         # Distinct digests publish independently without colliding; duplicate digest still fails closed.
         codex_val = artifact(lane="codex", source_job_id=701)
         claude_val = artifact(lane="claude", source_job_id=702)
@@ -2307,10 +2320,7 @@ urllib.request.urlopen=response
         ).read_text(encoding="utf-8")
         rendered_with_gate = cm_init._render_workflow_template(template_text, entry_with_gate)
 
-        for label, text in (
-            ("rendered_with_gate", rendered_with_gate),
-            ("checked_in", (ROOT / ".github/workflows/local-cli-audit.yml").read_text(encoding="utf-8")),
-        ):
+        for label, text in (("rendered_with_gate", rendered_with_gate),):
             parsed = yaml.safe_load(text)
             self.assertEqual(parsed["permissions"]["actions"], "read", label)
             finalizer = parsed["jobs"]["recompute_gate"]
@@ -3807,17 +3817,19 @@ class SealPropagationRetryTests(unittest.TestCase):
         import yaml
 
         pinned = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc"
+        wf_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(wf_tmp.cleanup)
+        wf_root = _materialize_starter_workflows(Path(wf_tmp.name))
         expected_workflows = (
             ".github/workflows/code-mower-gate.yml",
-            ".github/workflows/code-mower-gate-reusable.yml",
-            ".github/workflows/code-mower-pr-ops-reusable.yml",
+            ".github/workflows/code-mower-gate-health.yml",
             ".github/workflows/local-audit-request.yml",
             ".github/workflows/codex-audit-labeler.yml",
             ".github/workflows/claude-audit-labeler.yml",
             ".github/workflows/local-cli-audit.yml",
         )
         for rel_path in expected_workflows:
-            parsed = yaml.safe_load((ROOT / rel_path).read_text(encoding="utf-8"))
+            parsed = yaml.safe_load((wf_root / rel_path).read_text(encoding="utf-8"))
             mint_steps = [
                 step
                 for job in parsed["jobs"].values()
@@ -3837,7 +3849,7 @@ class SealPropagationRetryTests(unittest.TestCase):
 
         # Gate and gate-health App tokens hold strictly read-only contents (for private-repo
         # compare/commit reads), never contents: write (no merge authority via GH_TOKEN).
-        gate = yaml.safe_load((ROOT / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
+        gate = yaml.safe_load((wf_root / ".github/workflows/code-mower-gate.yml").read_text(encoding="utf-8"))
         gate_mint = next(s for s in gate["jobs"]["gate"]["steps"] if s.get("id") == "app-token")
         self.assertEqual(gate_mint["with"].get("permission-contents"), "read")
 
@@ -3868,10 +3880,7 @@ class SealPropagationRetryTests(unittest.TestCase):
             ROOT / "src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2"
         ).read_text(encoding="utf-8")
         rendered_local = cm_init._render_workflow_template(local_template, local_entry)
-        for label, text in (
-            ("checked_in", (ROOT / ".github/workflows/local-cli-audit.yml").read_text(encoding="utf-8")),
-            ("rendered", rendered_local),
-        ):
+        for label, text in (("rendered", rendered_local),):
             parsed_local = yaml.safe_load(text)
             audit_job = parsed_local["jobs"]["audit"]
             serialized_audit_job = json.dumps(audit_job)
@@ -3954,11 +3963,14 @@ class SealPropagationRetryTests(unittest.TestCase):
     def test_publication_lane_routing_hint_filters_labelers_and_fails_closed(self):
         import yaml
 
-        for rel_path in (
-            ".github/workflows/local-audit-publication.yml",
-            "src/code_mower/templates/workflows/local-audit-publication.yml.j2",
+        wf_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(wf_tmp.cleanup)
+        wf_root = _materialize_starter_workflows(Path(wf_tmp.name))
+        for rel_path, base in (
+            (".github/workflows/local-audit-publication.yml", wf_root),
+            ("src/code_mower/templates/workflows/local-audit-publication.yml.j2", ROOT),
         ):
-            text = (ROOT / rel_path).read_text(encoding="utf-8")
+            text = (base / rel_path).read_text(encoding="utf-8")
             parsed = yaml.safe_load(text)
             self.assertEqual(
                 parsed["jobs"]["publish"]["outputs"].get("lane"),
@@ -3973,12 +3985,12 @@ class SealPropagationRetryTests(unittest.TestCase):
                 self.assertEqual(parsed["jobs"]["reconcile"]["needs"], ["publish", "receipt"], rel_path)
             self.assertIn('client_payload[lane]=${PUBLICATION_LANE}', text, rel_path)
 
-        for rel_path, expected_lane in (
-            (".github/workflows/codex-audit-labeler.yml", "codex"),
-            (".github/workflows/claude-audit-labeler.yml", "claude"),
-            ("src/code_mower/templates/workflows/trailer-comment-labeler.yml.j2", "__TRAILER_LANE__"),
+        for rel_path, base, expected_lane in (
+            (".github/workflows/codex-audit-labeler.yml", wf_root, "codex"),
+            (".github/workflows/claude-audit-labeler.yml", wf_root, "claude"),
+            ("src/code_mower/templates/workflows/trailer-comment-labeler.yml.j2", ROOT, "__TRAILER_LANE__"),
         ):
-            text = (ROOT / rel_path).read_text(encoding="utf-8")
+            text = (base / rel_path).read_text(encoding="utf-8")
             self.assertIn(
                 f"(!github.event.client_payload.lane || github.event.client_payload.lane == '{expected_lane}')",
                 text,
@@ -4125,12 +4137,15 @@ class SealPropagationRetryTests(unittest.TestCase):
     def test_labeler_uses_github_token_for_writes_and_app_token_for_gate_recompute(self):
         import yaml
 
-        for rel_path in (
-            ".github/workflows/codex-audit-labeler.yml",
-            ".github/workflows/claude-audit-labeler.yml",
-            "src/code_mower/templates/workflows/trailer-comment-labeler.yml.j2",
+        wf_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(wf_tmp.cleanup)
+        wf_root = _materialize_starter_workflows(Path(wf_tmp.name))
+        for rel_path, base in (
+            (".github/workflows/codex-audit-labeler.yml", wf_root),
+            (".github/workflows/claude-audit-labeler.yml", wf_root),
+            ("src/code_mower/templates/workflows/trailer-comment-labeler.yml.j2", ROOT),
         ):
-            text = (ROOT / rel_path).read_text(encoding="utf-8")
+            text = (base / rel_path).read_text(encoding="utf-8")
             self.assertIn("CODE_MOWER_LABEL_WRITE_TOKEN:", text, rel_path)
             self.assertIn("github.token", text, rel_path)
             self.assertIn("gh workflow run code-mower-gate.yml", text, rel_path)
