@@ -384,17 +384,19 @@ class ProviderRunnersPrWorktreeTests(unittest.TestCase):
         subprocess.run(["git", "tag", "-a", "v-ann", "-m", "annotated tag", base_sha], cwd=checkout, check=True)
         tag_sha = run_git_text(checkout, ["rev-parse", "refs/tags/v-ann"]).strip()
 
-        # Exact match (case-insensitive) and strict ancestor both pass.
+        # Exact match (case-insensitive) and confirmed strict ancestor both pass.
         self.assertTrue(verify_base_sha_is_ancestor(checkout, base_sha.upper(), base_sha))
         self.assertTrue(verify_base_sha_is_ancestor(checkout, base_sha, new_base_sha, authoritative_base_sha=new_base_sha))
-        # Unverified descendant that differs from authoritative GitHub branch head fails closed.
-        self.assertFalse(verify_base_sha_is_ancestor(checkout, base_sha, new_base_sha, authoritative_base_sha=base_sha))
+        # Descendant without authoritative GitHub confirmation (None/empty/mismatched) fails closed.
+        for bad_auth in (None, "", base_sha):
+            with self.subTest(bad_auth=bad_auth):
+                self.assertFalse(verify_base_sha_is_ancestor(checkout, base_sha, new_base_sha, authoritative_base_sha=bad_auth))
         # Valid Git branch names (including +, @, =, leading _) are accepted; unsafe refs fail closed.
         for valid_ref in ("main", "release/v1.0+hotfix", "_internal", "feat@v2", "release/2026=q4"):
             self.assertTrue(is_safe_branch_ref(valid_ref), valid_ref)
         for bad_ref in ("", "HEAD", "-bad", "../main", "a/.hidden", "a/b.lock", "feat~1", "refs/pull/1/head", base_sha):
             self.assertFalse(is_safe_branch_ref(bad_ref), bad_ref)
-        # Stale local base behind PR base SHA, diverged branch, unknown SHA, non-commit objects, and malformed inputs fail closed.
+        # Stale local base behind PR base SHA, diverged branch, unknown SHA, non-commit objects, and malformed inputs fail closed even when authoritative_base_sha matches fetched.
         for expected, fetched in (
             (new_base_sha, base_sha),
             (pr_sha, new_base_sha),
@@ -407,7 +409,9 @@ class ProviderRunnersPrWorktreeTests(unittest.TestCase):
             ("", new_base_sha),
         ):
             with self.subTest(expected=expected, fetched=fetched):
-                self.assertFalse(verify_base_sha_is_ancestor(checkout, expected, fetched))
+                self.assertFalse(
+                    verify_base_sha_is_ancestor(checkout, expected, fetched, authoritative_base_sha=fetched)
+                )
 
 
 if __name__ == "__main__":

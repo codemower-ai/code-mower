@@ -260,13 +260,14 @@ def verify_base_sha_is_ancestor(
 ) -> bool:
     """Return True when ``fetched_base_sha`` equals ``expected_base_sha`` or has it as a commit ancestor.
 
-    Exact matches succeed immediately after validating both 40-hex SHAs. When the
-    base branch has advanced past the PR's recorded ``base.sha``, both objects
-    must be valid local commits, ``expected_base_sha`` must be an ancestor of
-    ``fetched_base_sha``, and (when provided) ``fetched_base_sha`` must match
-    ``authoritative_base_sha`` from GitHub. Stale local mirrors behind
-    ``expected_base_sha``, unverified descendants, force-pushed/diverged bases,
-    non-commit objects, or unknown SHAs fail closed.
+    Exact matches succeed immediately after validating both 40-hex SHAs (and
+    matching ``authoritative_base_sha`` if supplied). When the base branch has
+    advanced past the PR's recorded ``base.sha``, ``authoritative_base_sha`` is
+    mandatory and must match ``fetched_base_sha``, both objects must be valid
+    local commits, and ``expected_base_sha`` must be an ancestor of
+    ``fetched_base_sha``. Stale local mirrors behind ``expected_base_sha``,
+    unconfirmed descendants, force-pushed/diverged bases, non-commit objects, or
+    unknown SHAs fail closed.
     """
 
     if not isinstance(expected_base_sha, str) or not isinstance(fetched_base_sha, str):
@@ -283,6 +284,8 @@ def verify_base_sha_is_ancestor(
             return False
     if norm_fetched == norm_expected:
         return True
+    if authoritative_base_sha is None:
+        return False
     try:
         expected_type = run_git(repo_path, ["cat-file", "-t", norm_expected], check=False)
         if expected_type.returncode != 0 or expected_type.stdout.strip() != "commit":
