@@ -239,9 +239,24 @@ _LEGACY_MANAGED_WORKFLOW_NAMES = frozenset({
     "antigravity-cli-clear-stale.yml",
     "builder-lineage-producer.yml",
 })
+_LEGACY_WORKFLOW_ENV_PREFIXES = (
+    "CODE_MOWER_STANDALONE_",
+    "CODE_MOWER_LOCAL_AUDIT_",
+    "CODE_MOWER_GATE_",
+    "CODE_MOWER_AGENT_PR_",
+    "CODE_MOWER_FIX_ROUND_",
+)
 _LEGACY_WORKFLOW_ENV_KEYS = frozenset({
-    "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED",
     "CODE_MOWER_EMBEDDED_GATE",
+    "CODE_MOWER_PUBLICATION_CONFIG",
+    "CODE_MOWER_AUDIT_STAGE_PATH",
+    "CODE_MOWER_AUTHOR_EXCLUSION_JSON",
+    "CODE_MOWER_BUILDER_LANES_JSON",
+    "CODE_MOWER_MAX_WIP",
+    "CODE_MOWER_READY_LABEL",
+    "CODE_MOWER_OWNER_LABELS_JSON",
+    "CODE_MOWER_TRUSTED_AUTHORS_JSON",
+    "CODE_MOWER_TRUSTED_AUTHORS_JSON_OVERRIDE",
 })
 _LEGACY_WORKFLOW_TITLES = frozenset({
     "code mower gate",
@@ -262,6 +277,9 @@ _LEGACY_WORKFLOW_TITLES = frozenset({
     "code mower weekly status",
     "code mower owner notify",
     "antigravity shadow audit",
+    "dispatch lanes",
+    "mac lane runner",
+    "staged lineage attribution",
 })
 _LEGACY_RUNNER_LABELS = frozenset({"code-mower-audit", "code-mower-lane"})
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
@@ -274,19 +292,23 @@ def _is_cm_uses(raw: Any) -> bool:
 
 def _env_has_legacy_cm_key(env_map: Any) -> bool:
     return isinstance(env_map, Mapping) and any(
-        isinstance(k, str) and ((norm := k.strip().upper()).startswith("CODE_MOWER_STANDALONE_") or norm in _LEGACY_WORKFLOW_ENV_KEYS)
+        isinstance(k, str) and ((norm := k.strip().upper()).startswith(_LEGACY_WORKFLOW_ENV_PREFIXES) or norm in _LEGACY_WORKFLOW_ENV_KEYS)
         for k in env_map
     )
 
 
-def _runs_on_has_cm_label(raw: Any) -> bool:
+def _label_seq_has_cm_runner(raw: Any) -> bool:
     if isinstance(raw, str):
         return raw.strip().lower() in _LEGACY_RUNNER_LABELS
     if isinstance(raw, list):
         return any(isinstance(v, str) and v.strip().lower() in _LEGACY_RUNNER_LABELS for v in raw)
-    if isinstance(raw, Mapping):
-        return _runs_on_has_cm_label(raw.get("labels")) or _runs_on_has_cm_label(raw.get("group"))
     return False
+
+
+def _runs_on_has_cm_label(raw: Any) -> bool:
+    if isinstance(raw, Mapping):
+        return _label_seq_has_cm_runner(raw.get("labels")) or _label_seq_has_cm_runner(raw.get("group"))
+    return _label_seq_has_cm_runner(raw)
 
 
 def _workflow_has_cm_invocation(doc: Any) -> bool:

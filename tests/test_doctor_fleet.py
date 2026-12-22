@@ -837,6 +837,8 @@ class DoctorFleetTests(unittest.TestCase):
             env.add_repo("owner/hybrid-custom-gate-job", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-checks.yml": "jobs:\n  g:\n    name: code-mower/gate\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-custom-runner", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-audit.yml": "jobs:\n  a:\n    runs-on: [self-hosted, code-mower-audit]\n    steps:\n      - run: echo audit\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-custom-runner-map", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-lane.yml": "jobs:\n  a:\n    runs-on:\n      labels: [self-hosted, code-mower-lane]\n    steps:\n      - run: echo lane\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-renamed-dispatch-title", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-dispatch.yml": "name: Dispatch lanes\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo dispatch\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-renamed-dispatch-env", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-scheduler.yml": "name: Custom Scheduler\njobs:\n  d:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_BUILDER_LANES_JSON: '[]'\n    steps:\n      - run: echo dispatch\n"}, variables=base_vars, secrets=[])
 
             rep_mix = doctor_fleet.run_fleet_doctor(
                 fleet_repos=[
@@ -845,6 +847,7 @@ class DoctorFleetTests(unittest.TestCase):
                     "owner/hybrid-legacy-wf", "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf", "owner/hybrid-cloud-audit-wf",
                     "owner/hybrid-step-uses", "owner/hybrid-env-standalone", "owner/hybrid-env-embedded",
                     "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-custom-runner-map",
+                    "owner/hybrid-renamed-dispatch-title", "owner/hybrid-renamed-dispatch-env",
                 ],
                 gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "2.3.0", rules_check_fn=_OK_RULES, env={}, home=home,
             )
@@ -875,8 +878,13 @@ class DoctorFleetTests(unittest.TestCase):
             "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf", "owner/hybrid-cloud-audit-wf",
             "owner/hybrid-step-uses", "owner/hybrid-env-standalone", "owner/hybrid-env-embedded",
             "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-custom-runner-map",
+            "owner/hybrid-renamed-dispatch-title", "owner/hybrid-renamed-dispatch-env",
         ):
             self.assertEqual(cm[f"fleet.repo.{warn_slug}.version_pin"].status, STATUS_WARN, warn_slug)
+        deep_runs_on: dict[str, object] = {"labels": "code-mower-audit"}
+        for _ in range(1500):
+            deep_runs_on = {"labels": deep_runs_on}
+        self.assertFalse(doctor_fleet._runs_on_has_cm_label(deep_runs_on))
 
     def test_fleet_upgrade_zero_workflow_cloud_gate_repos(self) -> None:
         env = FakeFleetEnv(latest_ver="2.3.0")
