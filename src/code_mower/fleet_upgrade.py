@@ -8,7 +8,7 @@ from . import doctor_fleet, runners, self_update, worker, worker_service
 from .audit_progress import redact_detail
 SCHEMA_VERSION, CLOUD_GATE_HEALTH_SCHEMA = "code_mower.fleetUpgrade.v1", doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA
 DEFAULT_READYZ_TIMEOUT, DEFAULT_STEP_TIMEOUT, MAX_TIMEOUT, DEFAULT_POLL_INTERVAL = 120.0, self_update.INSTALLER_TIMEOUT, 1200.0, 2.0
-_RAILWAY_NAME_RE, _RAILWAY_FAIL_STATES = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), frozenset({"FAILED", "CRASHED", "CANCELED", "CANCELLED", "REMOVED"})
+_RAILWAY_NAME_RE, _COMMIT_SHA_RE, _RAILWAY_FAIL_STATES = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), re.compile(r"\A[0-9a-fA-F]{40}\Z"), frozenset({"FAILED", "CRASHED", "CANCELED", "CANCELLED", "REMOVED"})
 RunFn, HttpProbeFn, WhichFn, SelfUpdateFn = Callable[..., subprocess.CompletedProcess[str]], Callable[[str, float], tuple[int | None, str, str | None]], Callable[[str], str | None], Callable[..., dict[str, Any]]
 class FleetUpgradeError(ValueError):
     """Raised when fleet upgrade inputs are invalid."""
@@ -22,6 +22,10 @@ def _validate_version(raw: str | None) -> str | None:
 def _validate_railway_name(raw: str | None, flag: str) -> str | None:
     if raw is not None and (not isinstance(raw, str) or not _RAILWAY_NAME_RE.fullmatch(raw)): raise FleetUpgradeError(f"invalid {flag}: must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}")  # noqa: E701
     return raw
+def _validate_commit_sha(raw: str | None) -> str | None:
+    if raw is None: return None  # noqa: E701
+    if not isinstance(raw, str) or not _COMMIT_SHA_RE.fullmatch(raw): raise FleetUpgradeError("invalid --railway-commit: must be a 40-character hex commit SHA")  # noqa: E701
+    return raw.lower()
 def _validate_control_plane_url(raw: str | None) -> str | None:
     if raw is None: return None  # noqa: E701
     if _bad_str(raw): raise FleetUpgradeError("invalid --control-plane-url")  # noqa: E701
@@ -89,11 +93,12 @@ def _list_railway_deploys(list_argv: Sequence[str], *, run: RunFn, timeout: floa
         out.append((did.strip(), st.strip().upper(), _parse_iso_ts(item.get("createdAt") or item.get("created_at"))))
     return out, None
 def _wait_railway_deploy(list_argv: Sequence[str], *, prior_ids: frozenset[str], expected_id: str | None, started_at: float, deadline: float, poll_interval: float, run: RunFn, env: Mapping[str, str], monotonic: Callable[[], float], sleep: Callable[[float], None]) -> tuple[bool, str | None, int, str]:
-    attempts, reason, explicit_id, tracked_id = 0, "no deployment observed", expected_id, expected_id
+    attempts, reason, explicit_id, tracked_id, final_try = 0, "no deployment observed", expected_id, expected_id, False
     while True:
-        if (rem := deadline - monotonic()) <= 0: return False, tracked_id, attempts, f"Railway deployment did not reach SUCCESS after {attempts} poll(s): {reason}"  # noqa: E701
+        rem = deadline - monotonic()
+        if rem <= 0 and not final_try: return False, tracked_id, attempts, f"Railway deployment did not reach SUCCESS after {attempts} poll(s): {reason}"  # noqa: E701
         attempts += 1
-        deploys, err = _list_railway_deploys(list_argv, run=run, timeout=min(30.0, rem), env=env)
+        deploys, err = _list_railway_deploys(list_argv, run=run, timeout=min(30.0, max(1.0, rem)), env=env)
         target: tuple[str, str] | None = None
         if err is None:
             if explicit_id is not None: target = next(((d, s) for d, s, _ in deploys if d == explicit_id), None)  # noqa: E701
@@ -110,14 +115,16 @@ def _wait_railway_deploy(list_argv: Sequence[str], *, prior_ids: frozenset[str],
             if status in _RAILWAY_FAIL_STATES: return False, dep_id, attempts, f"deployment {dep_id} ended in {status}"  # noqa: E701
             reason = f"deployment {dep_id} status={status}"
         else: reason = err or (f"waiting for deployment {tracked_id}" if tracked_id else "waiting for new deployment")  # noqa: E701
-        if (rem := deadline - monotonic()) <= 0: return False, (target[0] if target else tracked_id), attempts, f"Railway deployment did not reach SUCCESS after {attempts} poll(s): {reason}"  # noqa: E701
+        if final_try or (rem := deadline - monotonic()) <= 0: return False, (target[0] if target else tracked_id), attempts, f"Railway deployment did not reach SUCCESS after {attempts} poll(s): {reason}"  # noqa: E701
         sleep(min(poll_interval, rem))
-def _poll_readyz(readyz_url: str, *, expected_version: str | None, require_version: bool, deadline: float, poll_interval: float, http_probe: HttpProbeFn, monotonic: Callable[[], float], sleep: Callable[[float], None], wait_worker_versions: bool = False) -> tuple[bool, int, str, bool]:
-    attempts, reason = 0, "no response"
+        final_try = monotonic() >= deadline
+def _poll_readyz(readyz_url: str, *, expected_version: str | None, require_version: bool, deadline: float, poll_interval: float, http_probe: HttpProbeFn, monotonic: Callable[[], float], sleep: Callable[[float], None], min_online_workers: int | None = None) -> tuple[bool, int, str, bool]:
+    attempts, reason, final_try = 0, "no response", False
     while True:
-        if (rem := deadline - monotonic()) <= 0: return False, attempts, f"/readyz unhealthy after {attempts} attempt(s): {reason}", False  # noqa: E701
+        rem = deadline - monotonic()
+        if rem <= 0 and not final_try: return False, attempts, f"/readyz unhealthy after {attempts} attempt(s): {reason}", False  # noqa: E701
         attempts += 1
-        code, body, err = http_probe(readyz_url, min(10.0, rem))
+        code, body, err = http_probe(readyz_url, min(10.0, max(1.0, rem)))
         parsed = _parse_json_dict(body) if (err is None and code == 200) else None
         schema_ok = parsed is not None and parsed.get("schema") == CLOUD_GATE_HEALTH_SCHEMA
         health = str(parsed.get("status") or "").strip().lower() if schema_ok and parsed is not None else None
@@ -125,13 +132,14 @@ def _poll_readyz(readyz_url: str, *, expected_version: str | None, require_versi
         rep_ver = parsed.get("version") if (schema_ok and parsed is not None and isinstance(parsed.get("version"), str) and parsed.get("version").strip()) else None
         ver_missing = expected_version is not None and require_version and rep_ver is None
         ver_mismatch = expected_version is not None and rep_ver is not None and not _vers_match(rep_ver, expected_version)
-        wp = parsed.get("worker_pool") if (wait_worker_versions and schema_ok and parsed is not None and isinstance(parsed.get("worker_pool"), Mapping)) else None
+        wp = parsed.get("worker_pool") if (min_online_workers is not None and schema_ok and parsed is not None and isinstance(parsed.get("worker_pool"), Mapping)) else None
         wp_on, wp_vers = (wp.get("online_workers") if wp is not None else None), (wp.get("versions") if (wp is not None and isinstance(wp.get("versions"), list)) else None)
-        wp_stale = wait_worker_versions and (wp is None or type(wp_on) is not int or wp_on < 1 or not wp_vers or any(not isinstance(v, str) or (expected_version is not None and not _vers_match(v, expected_version)) for v in wp_vers))
+        wp_stale = min_online_workers is not None and (wp is None or type(wp_on) is not int or wp_on < min_online_workers or not wp_vers or any(not isinstance(v, str) or (expected_version is not None and not _vers_match(v, expected_version)) for v in wp_vers))
         if err is None and code == 200 and schema_ok and health == "ok" and not owner_act and not ver_missing and not ver_mismatch and not wp_stale: return True, attempts, "/readyz healthy (HTTP 200)", bool(expected_version and rep_ver is not None)  # noqa: E701
-        reason = err or (f"HTTP {code}" if code != 200 else ("invalid Cloud Gate health payload" if not schema_ok else ("owner_action required" if owner_act else (f"/readyz omitted version (expected {expected_version!r}; pass --skip-version-check for legacy Cloud Gate)" if ver_missing else (f"version={rep_ver!r} != {expected_version!r}" if ver_mismatch else (f"waiting for stale worker heartbeats to expire (online={wp_on!r}, versions={wp_vers!r})" if wp_stale else f"status={health or 'unknown'}"))))))
-        if (rem := deadline - monotonic()) <= 0: return False, attempts, f"/readyz unhealthy after {attempts} attempt(s): {reason}", False  # noqa: E701
+        reason = err or (f"HTTP {code}" if code != 200 else ("invalid Cloud Gate health payload" if not schema_ok else ("owner_action required" if owner_act else (f"/readyz omitted version (expected {expected_version!r}; pass --skip-version-check for legacy Cloud Gate)" if ver_missing else (f"version={rep_ver!r} != {expected_version!r}" if ver_mismatch else (f"waiting for >={min_online_workers} online worker(s) at {expected_version!r} without stale heartbeats (online={wp_on!r}, versions={wp_vers!r})" if wp_stale else f"status={health or 'unknown'}"))))))
+        if final_try or (rem := deadline - monotonic()) <= 0: return False, attempts, f"/readyz unhealthy after {attempts} attempt(s): {reason}", False  # noqa: E701
         sleep(min(poll_interval, rem))
+        final_try = monotonic() >= deadline
 def _local_cli_prefix(*, upd: Mapping[str, Any] | None, which_fn: WhichFn, env: Mapping[str, str], allow_path_fallback: bool = True) -> list[str]:
     if isinstance(upd, Mapping) and isinstance(exe := upd.get("executable"), str) and exe.strip(): return [exe.strip()]  # noqa: E701
     if (argv := self_update._installed_cli_argv(self_update.detect_installation(env=env))) is not None: return argv  # noqa: E701
@@ -187,13 +195,13 @@ def _run_worker_json(argv: Sequence[str], *, action: str, expected_version: str 
         if expected_lanes and not set(expected_lanes).issubset(set(provs)): return False, proc.returncode, f"{label} smoke report missing configured lane(s)", payload  # noqa: E701
         if (strict_s or smry is not None) and (not isinstance(smry, Mapping) or smry.get("failed") != 0 or smry.get("total") != len(chks) or smry.get("passed") != len(chks)): return False, proc.returncode, f"{label} smoke summary incomplete", payload  # noqa: E701
     return True, 0, None, payload
-def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, railway_service: str | None = None, railway_env: str | None = None, control_plane_url: str | None = None, worker_hosts: Sequence[str] | None = None, skip_doctor: bool = False, skip_version_check: bool = False, apply: bool = False, timeout: float | None = None, poll_interval: float = DEFAULT_POLL_INTERVAL, run: RunFn | None = None, http_probe: HttpProbeFn | None = None, which: WhichFn | None = None, self_update_fn: SelfUpdateFn | None = None, env: Mapping[str, str] | None = None, monotonic: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None) -> dict[str, Any]:
+def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, railway_service: str | None = None, railway_env: str | None = None, railway_commit: str | None = None, control_plane_url: str | None = None, worker_hosts: Sequence[str] | None = None, skip_doctor: bool = False, skip_version_check: bool = False, apply: bool = False, timeout: float | None = None, poll_interval: float = DEFAULT_POLL_INTERVAL, run: RunFn | None = None, http_probe: HttpProbeFn | None = None, which: WhichFn | None = None, self_update_fn: SelfUpdateFn | None = None, env: Mapping[str, str] | None = None, monotonic: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None) -> dict[str, Any]:
     valid_ver = _validate_version(version)
-    valid_svc, valid_env = _validate_railway_name(railway_service, "--railway-service"), _validate_railway_name(railway_env, "--railway-env")
-    if valid_env is not None and valid_svc is None: raise FleetUpgradeError("--railway-env requires --railway-service")  # noqa: E701
+    valid_svc, valid_env, valid_commit = _validate_railway_name(railway_service, "--railway-service"), _validate_railway_name(railway_env, "--railway-env"), _validate_commit_sha(railway_commit)
+    if (valid_env is not None or valid_commit is not None) and valid_svc is None: raise FleetUpgradeError("--railway-env and --railway-commit require --railway-service")  # noqa: E701
     valid_url, valid_hosts = _validate_control_plane_url(control_plane_url), _validate_worker_hosts(worker_hosts)
     if (valid_svc is not None or valid_hosts) and valid_ver is None: raise FleetUpgradeError("--version is required when upgrading Railway or worker hosts")  # noqa: E701
-    if valid_svc is not None and (valid_url is None or valid_env is None): raise FleetUpgradeError("--railway-env and --control-plane-url are required with --railway-service")  # noqa: E701
+    if valid_svc is not None and (valid_url is None or valid_env is None or valid_commit is None): raise FleetUpgradeError("--railway-env, --railway-commit, and --control-plane-url are required with --railway-service")  # noqa: E701
     if valid_svc is not None and skip_version_check: raise FleetUpgradeError("--skip-version-check cannot be combined with --railway-service")  # noqa: E701
     explicit_timeout, valid_poll = _validate_timeout(timeout), _validate_timeout(poll_interval, label="poll_interval", allow_zero=True)
     assert valid_poll is not None
@@ -208,9 +216,9 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
         if not step.get("ok"): failed_step = str(step.get("step") or "unknown"); return False  # noqa: E701, E702
         return True
     connect_timeout = max(1, min(int(readyz_timeout), 10))
-    if apply and valid_svc is not None and valid_url is not None and valid_env is not None:
+    if apply and valid_svc is not None and valid_url is not None and valid_env is not None and valid_commit is not None:
         dom_ok, dom_detail = worker_service._verify_railway_service_matches_url(valid_url, service=valid_svc, environment=valid_env, run=runner, env=base_env, timeout=min(15.0, step_timeout))
-        if not dom_ok: _record({"step": "railway", "ok": False, "status": "failed", "command": ["railway", "redeploy", "--service", valid_svc, "--environment", valid_env, "--from-source", "-y", "--json"], "readyz_url": f"{valid_url}/readyz", "error": f"refusing Railway redeploy: {dom_detail}"})  # noqa: E701
+        if not dom_ok: _record({"step": "railway", "ok": False, "status": "failed", "command": ["railway", "redeploy", "--service", valid_svc, "--environment", valid_env, "--commit", valid_commit, "-y", "--json"], "readyz_url": f"{valid_url}/readyz", "error": f"refusing Railway redeploy: {dom_detail}"})  # noqa: E701
     pre_status_cmds, pre_lanes = {}, {}
     if failed_step is None and apply and valid_url is not None:
         for host in valid_hosts:
@@ -241,7 +249,7 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
             _record({"step": "local_cli", "ok": ok_cli, "status": str((upd or {}).get("status") or ("ok" if ok_cli else "failed")), "command": plan_argv, **({"new_version": upd.get("new_version")} if upd and upd.get("new_version") else {}), **({"error": err_msg} if err_msg else {})})
     if failed_step is None and (valid_svc is not None or valid_url is not None):
         r_flags = ["--service", valid_svc, *(["--environment", valid_env] if valid_env else [])] if valid_svc else []
-        redeploy_argv = ["railway", "redeploy", *r_flags, "--from-source", "-y", "--json"] if valid_svc else None
+        redeploy_argv = ["railway", "redeploy", *r_flags, "--commit", valid_commit, "-y", "--json"] if (valid_svc and valid_commit) else None
         list_argv = ["railway", "deployment", "list", *r_flags, "--limit", "10", "--json"] if valid_svc else None
         readyz_url, step_name = (f"{valid_url}/readyz" if valid_url else None), ("railway" if valid_svc else "control_plane")
         meta = {**({"command": redeploy_argv} if redeploy_argv else {}), **({"readyz_url": readyz_url} if readyz_url else {})}
@@ -296,7 +304,7 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
         if not apply: _record({"step": "doctor", "ok": True, "status": "dry_run", "command": doc_argv})  # noqa: E701
         else:
             if valid_hosts and valid_url is not None:
-                wp_ok, _, wp_det, _ = _poll_readyz(f"{valid_url}/readyz", expected_version=valid_ver, require_version=(not skip_version_check), deadline=clock() + readyz_timeout, poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper, wait_worker_versions=True)
+                wp_ok, _, wp_det, _ = _poll_readyz(f"{valid_url}/readyz", expected_version=valid_ver, require_version=(not skip_version_check), deadline=clock() + readyz_timeout, poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper, min_online_workers=len(valid_hosts))
                 if not wp_ok: _record({"step": "doctor", "ok": False, "status": "failed", "command": doc_argv, "error": wp_det})  # noqa: E701
             if failed_step is None:
                 proc, err = _exec_cmd(doc_argv, run=runner, timeout=step_timeout, env=local_env)
