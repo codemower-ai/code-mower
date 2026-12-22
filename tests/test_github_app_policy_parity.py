@@ -598,14 +598,15 @@ class PolicyParityTests(unittest.TestCase):
         server.check_runs[("acme/widget", head)] = orig_head_runs
         server.prs[("acme/widget", 77)]["labels"] = [{"name": lbl} for lbl in ("builder:antigravity", "needs-codex-audit", "codex-audit-blocked")]
         server.comments[("acme/widget", 77)] = [*mixed_comments, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}]
-        # Attested comment rounds survive a full 24-commit timeline; latest head publication wins for independent passes; superseded blocked comment skips timeline fetch.
+        # Latest head publication wins for independent passes; unverified timeline truncation gap fails closed; superseded blocked comment skips timeline fetch.
         older_cl_blk, older_r, older_j = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=77, head_sha=head, lane="claude", verdict="BLOCKED", run_id=970, comment_id=3200, created_at=1_797_206_400, findings=[{"finding_id": "claude:" + "6" * 20, "severity": "P2", "file": "src/mod_5.py", "line": 4, "title": "Old claude P2"}])
         newer_cl_pass, newer_pr, newer_pj = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=77, head_sha=head, lane="claude", verdict="PASS", run_id=971, comment_id=3201, created_at=1_797_207_060, findings=[])
         server.workflow_runs[("acme/widget", 970)], server.workflow_run_jobs[("acme/widget", 970)] = older_r, older_j
         server.workflow_runs[("acme/widget", 971)], server.workflow_run_jobs[("acme/widget", 971)] = newer_pr, newer_pj
-        server.timelines[("acme/widget", 77)] = [*({"event": "committed", "sha": f"{(100 + i):040x}"} for i in range(25)), *timeline[3:]]
         server.comments[("acme/widget", 77)] = [*mixed_comments, older_cl_blk, newer_cl_pass, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}]
         v_mixed = rec_act.reconcile_pr("acme/widget", 77).verdict
+        server.timelines[("acme/widget", 77)] = [*({"event": "committed", "sha": f"{(100 + i):040x}"} for i in range(25)), *timeline[3:]]
+        v_gap_blocked = rec_act.reconcile_pr("acme/widget", 77).verdict
         server.timelines[("acme/widget", 77)] = timeline
         # Superseded blocked publication on current head (no blocked check runs) does not fetch timeline.
         server.check_runs[("acme/widget", head)] = [orig_head_runs[0]]
@@ -627,4 +628,4 @@ class PolicyParityTests(unittest.TestCase):
         trunc_r3 = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=77, head_sha=SHAS[3], lane="codex", verdict="blocked", digest="e" * 64, summary="Truncated", findings_count=1, findings=({"finding_id": f"codex:{4:020x}", "severity": "P2", "file": "src/mod_3.py", "line": 13, "title": titles[3]},), findings_truncated=True).to_check_run_payload()
         server.check_runs[("acme/widget", SHAS[3])] = [ci_pr, {**trunc_r3, "id": 399, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:07:00Z", "completed_at": "2026-12-14T00:07:00Z"}, server.check_runs[("acme/widget", SHAS[3])][2]]
         v_hist_trunc = rec_act.reconcile_pr("acme/widget", 77).verdict
-        self.assertEqual((v_need_log.reasons, v_grad.state, v_grad.reasons, v_prot.state, v_prot.reasons, v_status_blk.reasons, v_opaque.reasons, v_waived_peer.state, v_waived_peer.reasons, v_p1_masked.reasons, v_mixed.state, v_mixed.reasons, no_obs_tl, v_unfetched.reasons, v_other_pr.reasons, v_hist_trunc.reasons), (("p2_cap_followup_logging_required",), "success", ("p2_round_limit_graduated",), "pending", ("p2_round_limit_protected_path_owner_checkin",), ("audit_blocked",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), True, ("audit_blocked",), ("audit_blocked",), ("audit_blocked",)))
+        self.assertEqual((v_need_log.reasons, v_grad.state, v_grad.reasons, v_prot.state, v_prot.reasons, v_status_blk.reasons, v_opaque.reasons, v_waived_peer.state, v_waived_peer.reasons, v_p1_masked.reasons, v_mixed.state, v_mixed.reasons, v_gap_blocked.reasons, no_obs_tl, v_unfetched.reasons, v_other_pr.reasons, v_hist_trunc.reasons), (("p2_cap_followup_logging_required",), "success", ("p2_round_limit_graduated",), "pending", ("p2_round_limit_protected_path_owner_checkin",), ("audit_blocked",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), ("audit_blocked",), True, ("audit_blocked",), ("audit_blocked",), ("audit_blocked",)))

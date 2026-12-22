@@ -559,14 +559,14 @@ def _timeline_head_shas(timeline: Sequence[Mapping[str, Any]], *, head_sha: str,
 def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: int, head_sha: str, base_branch: str, repo_private: bool | None, labels: Sequence[str], check_runs: Sequence[Mapping[str, Any]], timeline: Sequence[Mapping[str, Any]], repo_policy: RepoPolicy | None, is_trusted_check_run: Callable[[Mapping[str, Any]], bool], is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], norm_builder: Callable[[str], str], norm_product: Callable[[str], str], recognized_builders: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None = None, base_touched_paths: frozenset[str] | None = None, diff_provider: Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None = None, latest_base_change_at: str = "", comments: Sequence[Mapping[str, Any]] = (), publication_runs: dict[int, Mapping[str, Any]] | None = None, repo_id: int | None = None, default_branch: str = "", parse_binding: Callable[..., Any] | None = None) -> tuple[dict[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]], dict[str, bool], tuple[Mapping[str, Any], ...]]:
     if repo_policy is None or repo_policy.p2_round_limit is None or (repo_private is not False and diff_provider is None):
         return {}, {}, ()
-    target, blocked_lanes, has_p2_head, order_items, hist_runs = head_sha.lower(), set(), False, [], []
+    target, blocked_lanes, has_p2_head, head_order_items, order_items, hist_runs = head_sha.lower(), set(), False, [], [], []
     for (_s, lane), ((_st, rid, idx), run) in _latest_trusted_check_runs(check_runs, target_sha=target, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_product, expected_pr_number=pr_number).items():
         if not _check_run_after_base_change(run, latest_base_change_at):
             continue
         rows = parse_check_run_findings(run, expected_lane=lane, expected_pr_number=pr_number, norm_lane=norm_product)
         is_pass = rows is None and _check_run_header_matches(run, expected_lane=lane, expected_pr_number=pr_number, expected_verdict="pass", norm_lane=norm_product)[0]
         if (rows is not None or is_pass) and (pts := p2_cap._parse_timestamp(_check_run_timestamp(run)))[0] == 1:
-            order_items.append((target, (pts, rid, idx)))
+            head_order_items.append((lane, (target, (pts, rid, idx))))
         if rows is not None:
             blocked_lanes.add(lane)
             if (counts := _p2_counts_from_rows(rows))[:2] == (0, 0) and counts[2] > 0:
@@ -587,8 +587,10 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
                 if (f := extract_p2_round_findings(m, body=body))[:2] == (0, 0) and f[2] > 0: has_p2_head = True  # noqa: E701
     if not has_p2_head or (req_info := required_p2_lanes(labels, blocked_head_lanes=blocked_lanes, norm_builder=norm_builder, norm_product=norm_product, recognized_builders=recognized_builders)) is None:
         return {}, {}, ()
+    order_items.extend(it for ln, it in head_order_items if ln in req_info[0])
     cap = max(24, repo_policy.p2_round_limit * 4)
-    cand_shas, c_ts, bad_shas, bad_ts, runs_by_sha = _timeline_head_shas(timeline, head_sha=target, latest_base_change_at=latest_base_change_at)[-cap:], {}, set(), {}, {}
+    full_tl = _timeline_head_shas(timeline, head_sha=target, latest_base_change_at=latest_base_change_at)
+    cand_shas, c_ts, bad_shas, bad_ts, runs_by_sha = full_tl[-cap:], {}, set(), {}, {}
     if can_read_pub and _ok is not None and publication_runs is not None and parse_binding is not None:
         c_cands, tried = [(str(m.get("head_sha_start") or "").lower(), rid, cid, idx, pts, str(c.get("body") or "")) for idx, c in enumerate(comments) if str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and _after_base_change(c, latest_base_change_at) and (p := parse_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=None)) is not None for m, rid, cid, _ in (p,) if norm_product(str(m.get("lane") or "")) in req_info[0] and _after_base_change({"created_at": (ts := utc_iso_from_epoch(m.get("created_at"), str(c.get("created_at") or "")))}, latest_base_change_at) and (pts := p2_cap._parse_timestamp(ts))[0] == 1], set()
         for rsha, rid, cid, idx, pts, body in sorted(c_cands, key=lambda x: (x[4], x[2], x[3]), reverse=True):
@@ -602,11 +604,14 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
             elif _ok(body, rid, cid, rsha):
                 order_items.append((rsha, (pts, cid, idx)))
                 c_ts[rsha] = min(c_ts[rsha], pts) if rsha in c_ts else pts
-    att_all, tl_all = sorted((s for s in c_ts if s != target), key=lambda s: c_ts[s]), [s for s in cand_shas if s != target]
-    tl_keep = tl_all[-max(cap // 2, cap - len(att_all)):]
-    att_keep = [s for s in att_all if s not in set(tl_keep)][-(cap - len(tl_keep)):] if len(tl_keep) < cap else []
-    all_hist_shas = [*att_keep, *tl_keep]
+    tl_hist = [s for s in cand_shas if s != target]
+    extra_c = [] if len(full_tl) > cap else sorted((s for s in c_ts if s != target and s not in cand_shas), key=lambda s: c_ts[s])
+    all_hist_shas = [*extra_c, *tl_hist] if len(extra_c) + len(tl_hist) <= cap else tl_hist
     hist_scope = set(all_hist_shas) | {target}
+    for s, pts in c_ts.items():
+        if s not in hist_scope:
+            bad_shas.add(s)
+            bad_ts[s] = max(bad_ts[s], pts) if s in bad_ts else pts
     order_items = [it for it in order_items if it[0] in hist_scope]
     for rsha in all_hist_shas:
         if rsha == target:
