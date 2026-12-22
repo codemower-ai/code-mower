@@ -42,6 +42,7 @@ _CANONICAL_BUILDER_AUTHORS: dict[str, str] = {
 
 
 _MAX_CONFIG_BYTES = 131072
+_V2_STDLIB_KEYS = frozenset({"version", "preset", "gate_publisher"})
 _V2_TOP_LEVEL_KEYS = frozenset({
     "version", "preset", "blocking", "lanes", "gate_publisher",
     "protected_paths", "budgets", "auto_approve", "auto_merge", "publication",
@@ -138,18 +139,18 @@ def _load_config_mapping(config_path: Path) -> dict[str, Any]:
             raise yaml_subset.ConfigError(f"policy file must declare version 2: {target}")
         if unknown := sorted(set(cfg) - _V2_TOP_LEVEL_KEYS):
             raise yaml_subset.ConfigError(f"unknown policy spec key(s): {', '.join(unknown)}")
-        if "preset" in cfg and (not isinstance(cfg["preset"], str) or cfg["preset"] not in {"solo", "team", "regulated"}):
+        if advanced := sorted(set(cfg) - _V2_STDLIB_KEYS):
+            raise yaml_subset.ConfigError(
+                f"PyYAML / code_mower.policy_spec required for advanced v2 policy section(s): {', '.join(advanced)}"
+            )
+        if "preset" in cfg and (
+            not isinstance(cfg["preset"], str) or cfg["preset"].strip().lower() not in {"solo", "team", "regulated"}
+        ):
             raise yaml_subset.ConfigError(f"invalid policy preset {cfg['preset']!r}: {target}")
         if "gate_publisher" in cfg and (
             not isinstance(cfg["gate_publisher"], str) or cfg["gate_publisher"] not in {"cloud_app", "github_actions"}
         ):
             raise yaml_subset.ConfigError(f"invalid gate_publisher {cfg['gate_publisher']!r}: {target}")
-        for key in ("blocking", "budgets", "auto_approve", "auto_merge", "publication"):
-            if key in cfg and not isinstance(cfg[key], dict):
-                raise yaml_subset.ConfigError(f"policy {key} must be a mapping: {target}")
-        for key in ("lanes", "protected_paths"):
-            if key in cfg and not isinstance(cfg[key], list):
-                raise yaml_subset.ConfigError(f"policy {key} must be a list: {target}")
         return {"builder_identity": _default_builder_identity()}
     if "version" in cfg and (type(ver) not in {int, str} or ver not in {1, "1"}):
         raise yaml_subset.ConfigError(f"unsupported config version {ver!r}: {target}")

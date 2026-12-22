@@ -231,20 +231,22 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
                 ):
                     helper.classify_google_provenance(ag_pr, config_path=bad_cfg)
 
-            # Pure-stdlib runtime supports block-style v2 policy.yml, and fails closed on flow/unknown/null inputs.
+            # Pure-stdlib runtime supports minimal v2 policy subset and fails closed on advanced/invalid inputs.
             with patch.object(helper, "_import_cm_config", return_value=None):
-                for v2_cfg in (missing_v1, policy_path):
-                    ident, trailers = helper._load_builder_identity(v2_cfg)
-                    self.assertEqual(dict(ident.labels).get("builder:antigravity"), "antigravity")
-                    self.assertEqual(trailers.get("antigravity"), "antigravity")
+                min_v2 = repo / "minimal-v2.yml"
+                min_v2.write_text('version: 2\npreset: " Team "\ngate_publisher: cloud_app\n', encoding="utf-8")
+                ident, trailers = helper._load_builder_identity(min_v2)
+                self.assertEqual(dict(ident.labels).get("builder:antigravity"), "antigravity")
+                self.assertEqual(trailers.get("antigravity"), "antigravity")
                 for bad_stdlib, pat in (
                     ("{version: 2, preset: team}\n", "flow-style YAML requires"),
                     ("version: 2\nauto_approve: {enabled: false}\n", "flow-style YAML requires"),
                     ("version: 2\nunknown_knob: true\n", "unknown policy spec key"),
                     ("version: 2\npreset: bogus\n", "invalid policy preset"),
+                    ("version: 2\npreset: true\n", "invalid policy preset"),
                     ("version: 2\ngate_publisher: actions\n", "invalid gate_publisher"),
-                    ("version: 2\nblocking: P0\n", "policy blocking must be a mapping"),
-                    ("version: 2\nlanes: codex\n", "policy lanes must be a list"),
+                    ("version: 2\nlanes: [codex, claude]\n", "PyYAML / code_mower.policy_spec required"),
+                    ("version: 2\nblocking:\n  p2_round_limit: 6\n", "PyYAML / code_mower.policy_spec required"),
                     ("version: 2\n" + ("# " + "x" * 1000 + "\n") * 150, "exceeds 131072B limit"),
                     ('"version": 2\npreset: team\n', "quoted version key requires"),
                     ("version: 1\nbuilder_identity: {labels: {a: antigravity}}\n", "flow-style YAML requires"),
