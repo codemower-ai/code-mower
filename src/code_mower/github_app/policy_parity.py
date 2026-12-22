@@ -16,7 +16,8 @@ AutoMergePolicy = policy_spec.AutoMergePolicy
 RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None),
     ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None),
     ("max_pr_lines", int | None, None), ("max_pr_files", int | None, None),
-    ("auto_merge", AutoMergePolicy, AutoMergePolicy())], frozen=True)
+    ("auto_merge", AutoMergePolicy, AutoMergePolicy()),
+    ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES)], frozen=True)
 _PR_SIZE_KEYS = ("max_pr_lines", "max_pr_files")
 _PR_SIZE_TARGETS = frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
 _AUDIT_CHECK_PREFIX = "code-mower/audit/"
@@ -116,7 +117,9 @@ def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     pub, auth = cm_config.gate_publisher_from_config(parsed), cm_decisions.decision_authorities_from_config(parsed)
     owners = cm_decisions._configured_owner_login(surface.get("owner_login")) if isinstance(surface := parsed.get("owner_surface"), Mapping) else ()
     # code-mower.yml forbids P3 in audit.blocker_severities (cm_config.VALID_BLOCKER_SEVERITIES); delta_envelope P3 blockers are enforced in decisions.py and extract_p2_round_findings.
-    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, **limits)
+    base_bsevs = cm_config.effective_blocker_severities_from_config(parsed, include_path_escalations=False)
+    norm_bsevs = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in base_bsevs)
+    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, **limits)
 def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not raw:
         try:
@@ -134,7 +137,7 @@ _POLICY_PROJECTION_KEYS = frozenset({
     "decision_authorities",
     "owner_logins",
     "gate_publisher",
-    "pr_ops_config", "auto_approve", "auto_merge",
+    "pr_ops_config", "auto_approve", "auto_merge", "blocker_severities",
 })
 
 
@@ -198,6 +201,13 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
             if gate_publisher_explicit
             else cm_config.DEFAULT_GATE_PUBLISHER
         )
+        if "blocker_severities" in data:
+            if isinstance(raw_bs := data["blocker_severities"], (str, bytes, bytearray)) or not isinstance(raw_bs, (list, tuple)):
+                raise ValueError("blocker_severities must be a list")
+            parsed_bs = cm_config.parse_blocker_severities(raw_bs, field_name="blocker_severities")
+            blocker_severities = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in parsed_bs)
+        else:
+            blocker_severities = cm_config.VALID_BLOCKER_SEVERITIES
     except (cm_config.ConfigError, ValueError, TypeError):
         return RepoPolicy(policy_error="repo_policy_invalid")
     return RepoPolicy(
@@ -213,6 +223,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
         pr_ops_cfg,
         auto_approve,
         auto_merge=auto_merge,
+        blocker_severities=blocker_severities,
         **limits,
     )
 
@@ -242,6 +253,8 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
         projection["auto_approve"] = policy.auto_approve.to_dict()
     if policy.auto_merge != AutoMergePolicy():
         projection["auto_merge"] = policy.auto_merge.to_dict()
+    if policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES:
+        projection["blocker_severities"] = list(policy.blocker_severities)
     if parse_repo_policy_projection(projection).policy_error is not None:
         raise ValueError("repo_policy_invalid")
     return projection
@@ -457,7 +470,7 @@ def _check_run_header_matches(run: Mapping[str, Any], *, expected_lane: str, exp
         return False, None
     return True, (int(sm.group("count")) if sm.group("count") is not None else None)
 
-def parse_check_run_findings(run: Mapping[str, Any], *, expected_lane: str, expected_pr_number: int, norm_lane: Callable[[str], str]) -> tuple[dict[str, Any], ...] | None:
+def parse_check_run_findings(run: Mapping[str, Any], *, expected_lane: str, expected_pr_number: int, norm_lane: Callable[[str], str], blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES) -> tuple[dict[str, Any], ...] | None:
     """Strictly parse a complete, non-truncated findings table from a blocked audit Check Run."""
     ok, declared_count = _check_run_header_matches(run, expected_lane=expected_lane, expected_pr_number=expected_pr_number, expected_verdict="blocked", norm_lane=norm_lane)
     if not ok or not isinstance(text := (run.get("output") or {}).get("text"), str) or not text or "\r" in text:
@@ -465,7 +478,7 @@ def parse_check_run_findings(run: Mapping[str, Any], *, expected_lane: str, expe
     lines = text.split("\n")
     if len(lines) < 5 or lines[0] != "### Findings" or lines[1] != "" or (spec := _CHECK_RUN_HEADERS.get(lines[2])) is None or lines[3] != spec[1]:
         return None
-    cols, data_lines = spec[0], lines[4:]
+    cols, data_lines, blk_sevs = spec[0], lines[4:], frozenset(blocker_severities)
     if not (1 <= len(data_lines) <= audit_publication.MAX_FINDINGS):
         return None
     rows, seen_ids = [], set()
@@ -478,7 +491,7 @@ def parse_check_run_findings(run: Mapping[str, Any], *, expected_lane: str, expe
         fid, sev, raw_file, raw_line, title = cells[:5]
         if sev not in {"P0", "P1", "P2", "P3"} or fid in seen_ids or not audit_publication.FINDING_ID_RE.fullmatch(fid):
             return None
-        is_blocker = sev in {"P0", "P1", "P2"}
+        is_blocker = sev in blk_sevs
         is_stable = cm_decisions.AUDIT_PUBLICATION_STABLE_ID_RE.fullmatch(fid) is not None and norm_lane(fid.split(":", 1)[0]) == expected_lane
         if (is_blocker and not is_stable) or (not is_blocker and not (is_stable or cm_decisions.AUDIT_PUBLICATION_DISPLAY_ID_RE.fullmatch(fid))):
             return None
@@ -491,17 +504,18 @@ def parse_check_run_findings(run: Mapping[str, Any], *, expected_lane: str, expe
             return None
         seen_ids.add(fid)
         rows.append({"finding_id": fid, "severity": sev, "file": fpath, "line": line_num, "title": title, **({"fix_hint": cells[5]} if cols == 6 and cells[5] != "-" else {})})
-    return None if ((declared_count is not None and declared_count != len(rows)) or not any(r["severity"] in {"P0", "P1", "P2"} for r in rows)) else tuple(rows)
+    return None if ((declared_count is not None and declared_count != len(rows)) or not any(r["severity"] in blk_sevs for r in rows)) else tuple(rows)
 
 def _p2_counts_from_rows(rows: Sequence[Mapping[str, Any]]) -> tuple[int, int, int, tuple[str, ...], tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
     p0, p1, p2i = sum(r["severity"] == "P0" for r in rows), sum(r["severity"] == "P1" for r in rows), [r for r in rows if r["severity"] == "P2"]
     return _FAIL_CLOSED_FINDINGS if (p0, p1, len(p2i)) == (0, 0, 0) else (p0, p1, len(p2i), tuple(r["finding_id"] for r in p2i), tuple((r["finding_id"], r["file"]) for r in p2i), tuple((r["finding_id"], r["title"]) for r in p2i))
 
-def is_blocked_check_run_waived(run: Mapping[str, Any], *, lane: str, pr_number: int, head_sha: str, decision_records: Sequence[cm_decisions.DecisionRecord], norm_lane: Callable[[str], str], latest_base_change_at: str = "") -> bool:
-    if not decision_records or not _check_run_after_base_change(run, latest_base_change_at) or (rows := parse_check_run_findings(run, expected_lane=lane, expected_pr_number=pr_number, norm_lane=norm_lane)) is None:
+def is_blocked_check_run_waived(run: Mapping[str, Any], *, lane: str, pr_number: int, head_sha: str, decision_records: Sequence[cm_decisions.DecisionRecord], norm_lane: Callable[[str], str], latest_base_change_at: str = "", blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES) -> bool:
+    blk_sevs = frozenset(blocker_severities)
+    if not decision_records or not _check_run_after_base_change(run, latest_base_change_at) or (rows := parse_check_run_findings(run, expected_lane=lane, expected_pr_number=pr_number, norm_lane=norm_lane, blocker_severities=blk_sevs)) is None:
         return False
     target = str(head_sha or "").strip().lower()
-    blockers = [cm_decisions.AuditFinding(severity=r["severity"], title=r["title"], location=f"{r['file']}:{r['line']}" if r["line"] >= 1 else r["file"], detail="", lane=lane, finding_id=r["finding_id"], title_is_sanitized=True, blocking=True, head_sha=target if _FULL_SHA_RE.fullmatch(target) else "") for r in rows if r["severity"] in {"P0", "P1", "P2"}]
+    blockers = [cm_decisions.AuditFinding(severity=r["severity"], title=r["title"], location=f"{r['file']}:{r['line']}" if r["line"] >= 1 else r["file"], detail="", lane=lane, finding_id=r["finding_id"], title_is_sanitized=True, blocking=True, head_sha=target if _FULL_SHA_RE.fullmatch(target) else "") for r in rows if r["severity"] in blk_sevs]
     return bool(blockers) and all(cm_decisions.decision_for_finding(f, decision_records) is not None for f in blockers)
 
 def _latest_trusted_check_runs(check_runs: Sequence[Mapping[str, Any]], *, target_sha: str | None, is_trusted_check_run: Callable[[Mapping[str, Any]], bool], norm_lane: Callable[[str], str]) -> dict[tuple[str, str], tuple[tuple[str, int, int], Mapping[str, Any]]]:
@@ -539,7 +553,7 @@ def _timeline_head_shas(timeline: Sequence[Mapping[str, Any]], *, head_sha: str,
             shas.append(cand)
     return shas[: shas.index(head_sha) + 1] if head_sha in shas else [*shas, head_sha]
 
-def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: int, head_sha: str, base_branch: str, repo_private: bool | None, labels: Sequence[str], check_runs: Sequence[Mapping[str, Any]], timeline: Sequence[Mapping[str, Any]], repo_policy: RepoPolicy | None, is_trusted_check_run: Callable[[Mapping[str, Any]], bool], is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], norm_builder: Callable[[str], str], norm_product: Callable[[str], str], recognized_builders: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None = None, base_touched_paths: frozenset[str] | None = None, diff_provider: Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None = None, latest_base_change_at: str = "") -> tuple[dict[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]], dict[str, bool], tuple[Mapping[str, Any], ...]]:
+def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: int, head_sha: str, base_branch: str, repo_private: bool | None, labels: Sequence[str], check_runs: Sequence[Mapping[str, Any]], timeline: Sequence[Mapping[str, Any]], repo_policy: RepoPolicy | None, is_trusted_check_run: Callable[[Mapping[str, Any]], bool], is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], norm_builder: Callable[[str], str], norm_product: Callable[[str], str], recognized_builders: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None = None, base_touched_paths: frozenset[str] | None = None, diff_provider: Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None = None, latest_base_change_at: str = "", comments: Sequence[Mapping[str, Any]] = (), publication_runs: dict[int, Mapping[str, Any]] | None = None, repo_id: int | None = None, default_branch: str = "", parse_binding: Callable[..., Any] | None = None) -> tuple[dict[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]], dict[str, bool], tuple[Mapping[str, Any], ...]]:
     if repo_policy is None or repo_policy.p2_round_limit is None or (repo_private is not False and diff_provider is None):
         return {}, {}, ()
     target, blocked_lanes, has_p2_head, order_items, hist_runs = head_sha.lower(), set(), False, [], []
@@ -554,9 +568,8 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
                 has_p2_head = True
     if not has_p2_head or (req_info := required_p2_lanes(labels, blocked_head_lanes=blocked_lanes, norm_builder=norm_builder, norm_product=norm_product, recognized_builders=recognized_builders)) is None:
         return {}, {}, ()
-    cand_shas = _timeline_head_shas(timeline, head_sha=target, latest_base_change_at=latest_base_change_at)[-max(24, repo_policy.p2_round_limit * 4) :]
-    if len(cand_shas) < repo_policy.p2_round_limit:
-        return {}, {}, ()
+    cap = max(24, repo_policy.p2_round_limit * 4)
+    cand_shas = _timeline_head_shas(timeline, head_sha=target, latest_base_change_at=latest_base_change_at)[-cap:]
     for rsha in cand_shas:
         if rsha == target or not (runs := _safe_api(client.list_check_runs, slug, rsha)):
             continue
@@ -566,6 +579,16 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
             if _check_run_header_matches(run, expected_lane=lane, expected_pr_number=pr_number, expected_verdict="pass", norm_lane=norm_product)[0] or (str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure"):
                 order_items.append((rsha, (pts, rid, idx)))
                 hist_runs.append(run if str(run.get("head_sha") or "").strip().lower() == rsha else {**run, "head_sha": rsha})
+    if comments and publication_runs is not None and parse_binding is not None and repo_id is not None and getattr(client, "actions_read_enabled", False):
+        _ok = lambda body, rid, cid, rsha: isinstance(run := publication_runs.get(rid), Mapping) and run.get("id") == rid and isinstance(rr := run.get("repository"), Mapping) and str(rr.get("full_name") or slug).lower() == slug.lower() and bool(audit_publication.attested(body=body, comment_id=cid, repo=str(rr.get("full_name") or slug), issue_number=pr_number, head_sha=rsha, run=dict(run), repository={"id": repo_id, "full_name": str(rr.get("full_name") or slug), "default_branch": default_branch, **({"private": True} if (repo_private is True or rr.get("private") is True) else ({"private": False} if (repo_private is False or rr.get("private") is False) else {}))}, base_ref=base_branch or None))  # noqa: E731
+        c_cands, tried = [(str(m.get("head_sha_start") or "").lower(), rid, cid, idx, pts, str(c.get("body") or "")) for idx, c in enumerate(comments) if str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and _after_base_change(c, latest_base_change_at) and (p := parse_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=None)) is not None for m, rid, cid, _ in (p,) if norm_product(str(m.get("lane") or "")) in req_info[0] and _after_base_change({"created_at": (ts := utc_iso_from_epoch(m.get("created_at"), str(c.get("created_at") or "")))}, latest_base_change_at) and (pts := p2_cap._parse_timestamp(ts))[0] == 1], set()
+        for rsha, rid, cid, idx, pts, body in sorted(c_cands, key=lambda x: (x[4], x[2], x[3]), reverse=True):
+            if rid not in publication_runs and rid not in tried and len(tried) < cap:
+                tried.add(rid)
+                if (run_obj := _safe_api(client.get_publication_workflow_run, slug, rid)) is not None:
+                    publication_runs[rid] = run_obj
+            if _ok(body, rid, cid, rsha):
+                order_items.append((rsha, (pts, cid, idx)))
     if len(ordered := _order_shas_to_head(order_items, target)) < repo_policy.p2_round_limit:
         return {}, {}, ()
     diffs, reset_idx = {}, 0
@@ -578,8 +601,17 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     ci_map = {sha: _check_historical_ci_passed(client, slug, sha, pr_number=pr_number, base_branch=base_branch, is_internal_check=is_internal_check, housekeeping_re=housekeeping_re, passing_conclusions=passing_conclusions, verify_hk=verify_hk, touched_paths=touched) for sha in verified if sha != target}
     return diffs, ci_map, tuple(r for r in hist_runs if str(r.get("head_sha") or "").strip().lower() in verified_set)
 
-def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozenset[str], exact_head_verdicts: Mapping[str, str], collect_p2_history: bool, parse_binding: Callable[..., Any], is_attested: Callable[..., bool], norm_lane: Callable[[str], str], allow_solo_owner_self: bool = False, repo_owner: str = "", is_trusted_check_run: Callable[[Mapping[str, Any]], bool] | None = None) -> tuple[frozenset[str], bool, tuple[P2RoundEntry, ...], frozenset[str]]:
+def effective_snapshot_blocker_severities(snapshot: Any, changed_paths: Sequence[str] | None = None) -> tuple[str, ...]:
+    base = snapshot.repo_policy.blocker_severities if snapshot.repo_policy is not None else cm_config.VALID_BLOCKER_SEVERITIES
+    if "P2" in base or snapshot.changed_files_incomplete or changed_paths is None:
+        return cm_config.VALID_BLOCKER_SEVERITIES
+    _, eff, _ = cm_config.resolve_live_blocker_policy(None, None, frozenset(base), changed_paths)
+    return tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in eff)
+
+
+def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozenset[str], exact_head_verdicts: Mapping[str, str], collect_p2_history: bool, parse_binding: Callable[..., Any], is_attested: Callable[..., bool], norm_lane: Callable[[str], str], allow_solo_owner_self: bool = False, repo_owner: str = "", is_trusted_check_run: Callable[[Mapping[str, Any]], bool] | None = None, blocker_severities: Sequence[str] | frozenset[str] | None = None) -> tuple[frozenset[str], bool, tuple[P2RoundEntry, ...], frozenset[str]]:
     target_sha, owners = snapshot.head_sha.lower(), merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
+    blk_sevs = tuple(blocker_severities) if blocker_severities is not None else (snapshot.repo_policy.blocker_severities if snapshot.repo_policy is not None else cm_config.VALID_BLOCKER_SEVERITIES)
     decision_records, protected_waived = collect_trusted_decisions(snapshot.comments, authorities=effective_decision_authorities(snapshot, owners=owners), owner_authorities=owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=allow_solo_owner_self, repo_owner=repo_owner)
     trusted_lower, latest_head, p2_entries, comment_slots = {a.lower() for a in trusted_audit_authors}, {}, [], {}
     for idx, c in enumerate(snapshot.comments):
@@ -598,18 +630,24 @@ def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozens
         def _append_cr_p2(rsha: str, lane: str, verdict: str, counts: tuple[Any, ...], ts: str, rid: int, idx: int) -> None:
             entry = P2RoundEntry(rsha, lane, verdict, *counts, ts, rid, idx)
             if (rsha, lane) in comment_slots:
-                prev_e = [p2_entries[i] for i in comment_slots[(rsha, lane)]]
-                if (verdict == "pass" and any(e.verdict == "blocked" for e in prev_e)) or (verdict == "blocked" and (entry.p0 > 0 or entry.p1 > 0 or any(e.p0 > 0 or e.p1 > 0 or e.verdict != "blocked" for e in prev_e))):
+                prev_idxs = comment_slots[(rsha, lane)]
+                conflict = (verdict == "pass" and any(p2_entries[i].verdict == "blocked" for i in prev_idxs)) or (verdict == "blocked" and (entry.p0 > 0 or entry.p1 > 0 or any(p2_entries[i].p0 > 0 or p2_entries[i].p1 > 0 or p2_entries[i].verdict != "blocked" or set(p2_entries[i].finding_ids) != set(entry.finding_ids) for i in prev_idxs)))
+                if conflict:
+                    for i in prev_idxs:
+                        old = p2_entries[i]
+                        p2_entries[i] = P2RoundEntry(old.head_sha, old.lane, "blocked", *_FAIL_CLOSED_FINDINGS, old.timestamp, old.comment_id, old.order_index)
                     entry = P2RoundEntry(rsha, lane, "blocked", *_FAIL_CLOSED_FINDINGS, ts, rid, idx)
             p2_entries.append(entry)
         for (rsha, lane), ((_st, rid, idx), run) in (*cr_hist.items(), *cr_head.items()):
             is_fail = str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure"
             if rsha == target_sha and is_fail:
-                if is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=norm_lane, latest_base_change_at=snapshot.latest_base_change_at):
+                if is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=norm_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs):
                     if exact_head_verdicts.get(lane) == "pass":
                         waived_lanes.add(lane)
+                        if collect_p2_history and (ts := _check_run_timestamp(run)):
+                            _append_cr_p2(rsha, lane, "pass", (0, 0, 0, (), (), ()), ts, rid, idx)
                     continue
-                if _check_run_after_base_change(run, snapshot.latest_base_change_at) and (rows := parse_check_run_findings(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, norm_lane=norm_lane)) is not None:
+                if _check_run_after_base_change(run, snapshot.latest_base_change_at) and (rows := parse_check_run_findings(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, norm_lane=norm_lane, blocker_severities=blk_sevs)) is not None:
                     pub_blocked_lanes.add(lane)
                     if collect_p2_history and (ts := _check_run_timestamp(run)):
                         _append_cr_p2(rsha, lane, "blocked", _p2_counts_from_rows(rows), ts, rid, idx)
@@ -619,6 +657,6 @@ def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozens
                 if _check_run_header_matches(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, expected_verdict="pass", norm_lane=norm_lane)[0]:
                     _append_cr_p2(rsha, lane, "pass", (0, 0, 0, (), (), ()), ts, rid, idx)
                 elif is_fail:
-                    rows = parse_check_run_findings(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, norm_lane=norm_lane)
+                    rows = parse_check_run_findings(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, norm_lane=norm_lane, blocker_severities=blk_sevs)
                     _append_cr_p2(rsha, lane, "blocked", _p2_counts_from_rows(rows) if rows is not None else _FAIL_CLOSED_FINDINGS, ts, rid, idx)
     return frozenset(waived_lanes), protected_waived, tuple(p2_entries), frozenset(pub_blocked_lanes)

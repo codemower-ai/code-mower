@@ -1345,7 +1345,10 @@ def extract_exact_head_audit_verdicts(
 
     eff_owners = policy_parity.merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
     eff_auth = policy_parity.effective_decision_authorities(snapshot, owners=eff_owners)
-    decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
+    repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
+    decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner)
+    changed_paths = None if snapshot.changed_files is None else tuple(p for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)))
+    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, changed_paths)
 
     # 2. Authenticated exact-HEAD check runs (latest per lane by execution recency:
     #    started_at/id, NOT completed_at first so an in-progress/queued rerun overrides
@@ -1407,6 +1410,7 @@ def extract_exact_head_audit_verdicts(
                 decision_records=decision_records,
                 norm_lane=_normalize_audit_product_lane,
                 latest_base_change_at=snapshot.latest_base_change_at,
+                blocker_severities=blk_sevs,
             )
         ):
             mapped = "pass"
@@ -1708,8 +1712,10 @@ def _evaluate_metadata_gate_core(
         if trusted_app_slugs_lower
         else None
     )
+    changed_paths = None if snapshot.changed_files is None else tuple(p for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)))
+    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, changed_paths)
     p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
-    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, is_trusted_check_run=is_trusted_cr)
+    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, is_trusted_check_run=is_trusted_cr, blocker_severities=blk_sevs)
     blocked_labels = sorted(
         label for label in label_set if label.endswith(("-audit-blocked", "-review-blocked"))
         and _normalize_audit_product_lane(label.removesuffix("-audit-blocked").removesuffix("-review-blocked")) not in decision_waived_lanes
@@ -3368,7 +3374,9 @@ class Reconciler:
                 norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES,
                 verify_hk=_verify_hist_hk if self._client.actions_read_enabled else None,
                 base_touched_paths=base_touched, diff_provider=self._p2_diff_provider,
-                latest_base_change_at=latest_base_change_at,
+                latest_base_change_at=latest_base_change_at, comments=comments,
+                publication_runs=publication_runs, repo_id=repo_id, default_branch=default_branch,
+                parse_binding=_parse_publication_comment_binding,
             )
             p2_round_diffs = {**cr_diffs, **p2_round_diffs}
             p2_round_ci_passed = {**cr_ci, **p2_round_ci_passed}

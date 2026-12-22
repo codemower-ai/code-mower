@@ -403,6 +403,8 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
     }
     if spec.max_pr_lines_explicit:
         projection["max_pr_lines"] = spec.max_pr_lines
+    if spec.blocking_severities != cm_config.VALID_BLOCKER_SEVERITIES:
+        projection["blocker_severities"] = list(spec.blocking_severities)
     return projection
 
 
