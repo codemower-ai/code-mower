@@ -16,19 +16,6 @@ from typing import Any, Mapping, Sequence
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from code_mower import __version__ as CODE_MOWER_VERSION
-    from code_mower.migration_mirror import (
-        PRODUCT_SUPPORT_PATTERNS,
-        RUNNER_ALIASES,
-        _default_local_command,
-        _line_requires_workflow_file,
-        _relative_existing_files,
-        _workflow_file_references,
-        _workflow_local_fallback_references,
-        render_mirror_removal_plan,
-        render_mirror_removal_text,
-        render_runner_aliases,
-        render_runner_aliases_text,
-    )
     from code_mower.migration_rehearsal import (
         FIRST_USER_ARTIFACTS,
         MIRRORED_IMPLEMENTATION_PATTERNS,
@@ -59,19 +46,6 @@ if __package__ in {None, ""}:
 else:
     try:
         from . import __version__ as CODE_MOWER_VERSION
-        from .migration_mirror import (
-            PRODUCT_SUPPORT_PATTERNS,
-            RUNNER_ALIASES,
-            _default_local_command,
-            _line_requires_workflow_file,
-            _relative_existing_files,
-            _workflow_file_references,
-            _workflow_local_fallback_references,
-            render_mirror_removal_plan,
-            render_mirror_removal_text,
-            render_runner_aliases,
-            render_runner_aliases_text,
-        )
         from .migration_rehearsal import (
             FIRST_USER_ARTIFACTS,
             MIRRORED_IMPLEMENTATION_PATTERNS,
@@ -102,19 +76,6 @@ else:
     except ImportError:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from code_mower import __version__ as CODE_MOWER_VERSION
-        from code_mower.migration_mirror import (
-            PRODUCT_SUPPORT_PATTERNS,
-            RUNNER_ALIASES,
-            _default_local_command,
-            _line_requires_workflow_file,
-            _relative_existing_files,
-            _workflow_file_references,
-            _workflow_local_fallback_references,
-            render_mirror_removal_plan,
-            render_mirror_removal_text,
-            render_runner_aliases,
-            render_runner_aliases_text,
-        )
         from code_mower.migration_rehearsal import (
             FIRST_USER_ARTIFACTS,
             MIRRORED_IMPLEMENTATION_PATTERNS,
@@ -147,8 +108,6 @@ __all__ = [
     "FIRST_USER_ARTIFACTS",
     "MIRRORED_IMPLEMENTATION_PATTERNS",
     "PRIVACY_EXCLUDED_CONTENT",
-    "PRODUCT_SUPPORT_PATTERNS",
-    "RUNNER_ALIASES",
     "CommandResult",
     "RehearsalError",
     "RunOutput",
@@ -158,26 +117,18 @@ __all__ = [
     "_first_user_readiness_scorecard",
     "_glob_relative_files",
     "_json_payload",
-    "_line_requires_workflow_file",
     "_load_release_readiness",
     "_package_spec_uses_package_index",
     "_pip_install_command",
     "_pip_install_policy",
     "_pip_upgrade_command",
-    "_relative_existing_files",
     "_resolve_python_executable",
     "_resolve_install_package_spec",
     "_run",
     "_run_pip_install_with_retries",
     "_run_rehearsal_step",
     "_run_rehearsal_step_to_file",
-    "_workflow_file_references",
-    "_workflow_local_fallback_references",
-    "render_mirror_removal_plan",
-    "render_mirror_removal_text",
     "render_package_install_rehearsal_text",
-    "render_runner_aliases",
-    "render_runner_aliases_text",
     "render_setup_drift_report",
     "render_setup_drift_text",
     "run_package_install_rehearsal",
@@ -623,6 +574,10 @@ def _resolve_command(command_text: str) -> tuple[str, ...]:
     if not parts:
         raise ValueError("command must not be empty")
     return parts
+
+
+def _default_local_command(repo_path: Path) -> tuple[str, ...] | None:
+    return (str(p),) if (p := repo_path / "tools" / "code_mower").is_file() else ((sys.executable, str(p)) if (p := repo_path / "tools" / "code_mower_cli.py").is_file() else None)
 
 
 def _default_package_command() -> tuple[str, ...]:
@@ -1266,13 +1221,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     wrapper.add_argument("--timeout", type=int, default=60)
     wrapper.add_argument("--json", action="store_true")
-    mirror = subparsers.add_parser("mirror-removal-plan")
-    mirror.add_argument("--repo-path", type=Path, default=Path.cwd())
-    mirror.add_argument("--shadow-cycles", type=int, default=0)
-    mirror.add_argument("--required-shadow-cycles", type=int, default=1)
-    mirror.add_argument("--standalone-default-cycles", type=int, default=0)
-    mirror.add_argument("--required-standalone-default-cycles", type=int, default=1)
-    mirror.add_argument("--json", action="store_true")
     setup_drift = subparsers.add_parser("setup-drift")
     setup_drift.add_argument(
         "config",
@@ -1302,13 +1250,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     setup_drift.add_argument("--limit", type=int, default=50, help="changed paths to show in text output")
     setup_drift.add_argument("--json", action="store_true")
-    aliases = subparsers.add_parser("runner-aliases")
-    aliases.add_argument(
-        "--legacy",
-        default=None,
-        help="optional legacy script path or basename to filter, e.g. run_codex_audit_pr.sh",
-    )
-    aliases.add_argument("--json", action="store_true")
     release = subparsers.add_parser("release-readiness")
     release.add_argument("--repo-path", type=Path, default=Path.cwd())
     release.add_argument("--json", action="store_true")
@@ -1395,8 +1336,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="seconds to wait between pip install attempts",
     )
     package_install.add_argument("--timeout", type=int, default=180)
-    package_install.add_argument("--shadow-cycles", type=int, default=1)
-    package_install.add_argument("--standalone-default-cycles", type=int, default=1)
     package_install.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
@@ -1427,32 +1366,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(render_text(payload), end="")
         return 0 if payload["status"] == "pass" else 1
 
-    if args.command == "mirror-removal-plan":
-        try:
-            payload = render_mirror_removal_plan(
-                repo_path=args.repo_path,
-                shadow_cycles=args.shadow_cycles,
-                required_shadow_cycles=args.required_shadow_cycles,
-                standalone_default_cycles=args.standalone_default_cycles,
-                required_standalone_default_cycles=args.required_standalone_default_cycles,
-            )
-        except ValueError as exc:
-            payload = {
-                "mode": "code-mower-mirror-removal-plan",
-                "status": "fail",
-                "error": str(exc),
-            }
-            if args.json:
-                print(json.dumps(payload, indent=2, sort_keys=True))
-            else:
-                print(f"mirror-removal plan failed: {exc}", file=sys.stderr)
-            return 1
-        if args.json:
-            print(json.dumps(payload, indent=2, sort_keys=True))
-        else:
-            print(render_mirror_removal_text(payload), end="")
-        return 0
-
     if args.command == "setup-drift":
         try:
             payload = render_setup_drift_report(
@@ -1481,14 +1394,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(render_setup_drift_text(payload, limit=args.limit), end="")
         return 0
 
-    if args.command == "runner-aliases":
-        payload = render_runner_aliases(legacy=args.legacy)
-        if args.json:
-            print(json.dumps(payload, indent=2, sort_keys=True))
-        else:
-            print(render_runner_aliases_text(payload), end="")
-        return 0
-
     if args.command == "release-readiness":
         release_readiness = _load_release_readiness()
         payload = release_readiness.render_release_readiness(repo_path=args.repo_path)
@@ -1507,8 +1412,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 python=args.python,
                 work_dir=args.work_dir,
                 timeout=args.timeout,
-                shadow_cycles=args.shadow_cycles,
-                standalone_default_cycles=args.standalone_default_cycles,
                 pip_index_url=args.pip_index_url,
                 pip_extra_index_urls=args.pip_extra_index_url,
                 allow_package_index=args.allow_package_index,

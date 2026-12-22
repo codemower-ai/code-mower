@@ -61,20 +61,7 @@ evidence generation when a local calibration corpus is available. A pass means
 the repo is ready for standalone shadow mode. It does not mean the repo-local
 tools can be deleted yet.
 
-After at least one pinned standalone release is available in a product repo,
-render the mirror-removal plan:
-
-```bash
-code-mower migration mirror-removal-plan \
-  --repo-path /path/to/product-repo \
-  --shadow-cycles 1 \
-  --standalone-default-cycles 0 \
-  --json
-```
-
-The plan inventories mirrored files and reports whether the repo has completed
-enough clean shadow cycles to flip product wrappers to standalone by default.
-Deleting mirrors requires a later clean standalone-default cycle. The plan is
+Deleting mirrors requires a later clean standalone-default cycle; migration is
 deliberately conservative: inventory is not deletion approval, and product
 feature work should not depend on mirror removal.
 
@@ -97,8 +84,7 @@ As of `v0.1.0-alpha.22`, the private reference/product repos have proved the
 standalone checkout path, the standalone-default wrapper path, and the
 mirror-removal path. Their product wrappers prefer the pinned standalone
 command, workflows call `tools/code_mower` entrypoints, and mirrored
-implementation files can be absent while `migration mirror-removal-plan` reports
-`mirrors_removed`.
+implementation files can be absent.
 
 The package should now be treated as the source of truth for product-support
 wrapper behavior. Product repos may keep a small reviewed copy of generated
@@ -154,9 +140,7 @@ contract remains one repo at a time:
 2. run `migration wrapper-rehearsal`
 3. run `migration package-install-rehearsal` with the pinned package spec
 4. run at least one clean standalone-default cycle
-5. render `migration mirror-removal-plan --shadow-cycles 1
-   --standalone-default-cycles 1`
-6. remove mirrored implementation files only when the plan reports no blockers
+5. remove mirrored implementation files once workflows no longer reference local mirrors or `CODE_MOWER_USE_LOCAL=1` fallbacks
 
 Now that `code-mower` is public, GitHub Actions can fetch public source over
 HTTPS without a deploy key. Deploy keys and fine-grained tokens are still useful
