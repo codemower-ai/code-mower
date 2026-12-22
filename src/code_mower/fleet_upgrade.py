@@ -229,13 +229,13 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
         if ok_cli and isinstance(upd, Mapping): local_prefix, readyz_ver = _local_cli_prefix(upd=upd, which_fn=which_fn, env=base_env), (readyz_ver or cli_ver)  # noqa: E701
         err_msg = None if ok_cli else (_redact(str(upd["error"])) if (isinstance(upd, Mapping) and upd.get("error")) else ("local CLI self-update did not report new_version" if (err is None and (proc is None or proc.returncode == 0) and isinstance(upd, Mapping) and upd.get("ok") is True) else _proc_err(proc, err, "local CLI self-update")))
         _record({"step": "local_cli", "ok": ok_cli, "status": str((upd or {}).get("status") if isinstance(upd, Mapping) else "") or ("ok" if ok_cli else "failed"), "command": upd.get("command") if (isinstance(upd, Mapping) and isinstance(upd.get("command"), list)) else plan_argv, **({"new_version": upd.get("new_version")} if isinstance(upd, Mapping) and upd.get("new_version") else {}), **({"error": err_msg} if err_msg else {})})
-    cli_before_cp, verify_url = (local_cli and valid_ver is None), (valid_url or exp_host_url)
+    cli_before_cp, verify_url, plan_cp_url = (local_cli and valid_ver is None), (v_u := valid_url or exp_host_url), (v_u or ("<inferred-control-plane-url>" if (not apply and valid_hosts) else None))
     if failed_step is None and apply and local_cli and not cli_before_cp and (valid_svc is not None or verify_url is not None): _run_local_cli(dry_run_preflight=True)  # noqa: E701
     if failed_step is None and cli_before_cp: _run_local_cli()  # noqa: E701
-    if failed_step is None and (valid_svc is not None or verify_url is not None):
+    if failed_step is None and (valid_svc is not None or plan_cp_url is not None):
         r_flags = ["--service", valid_svc, *(["--environment", valid_env] if valid_env else [])] if valid_svc else []
         redeploy_argv, list_argv = (["railway", "redeploy", *r_flags, "--commit", valid_commit, "-y", "--json"] if (valid_svc and valid_commit) else None), (["railway", "deployment", "list", *r_flags, "--limit", "10", "--json"] if valid_svc else None)
-        readyz_url, step_name = (f"{verify_url}/readyz" if verify_url else None), ("railway" if valid_svc else "control_plane")
+        readyz_url, step_name = (f"{plan_cp_url}/readyz" if plan_cp_url else None), ("railway" if valid_svc else "control_plane")
         meta = {**({"command": redeploy_argv} if redeploy_argv else {}), **({"readyz_url": readyz_url} if readyz_url else {})}
         if not apply: _record({"step": step_name, "ok": True, "status": "dry_run", **meta})  # noqa: E701
         else:
@@ -264,7 +264,7 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
     if failed_step is None and local_cli and not cli_before_cp: _run_local_cli()  # noqa: E701
     for host in valid_hosts:
         if failed_step is not None: break  # noqa: E701
-        st_sub, st_v_sub, upd_sub, step_name = ["worker", "service", "status", "--json"], ["worker", "service", "status", *(["--check-control-plane", "--control-plane-url", verify_url] if verify_url is not None else []), "--json"], ["worker", "self-update", "--apply", *(["--version", valid_ver] if valid_ver else []), "--json"], f"worker:{host}"
+        st_sub, st_v_sub, upd_sub, step_name = ["worker", "service", "status", "--json"], ["worker", "service", "status", *(["--check-control-plane", "--control-plane-url", plan_cp_url] if plan_cp_url is not None else []), "--json"], ["worker", "self-update", "--apply", *(["--version", valid_ver] if valid_ver else []), "--json"], f"worker:{host}"
         w_env, w_prefix, r_prefix = (local_env if host == "local" else base_env), list(local_prefix), ["code-mower"]
         w_timeout = explicit_timeout if explicit_timeout is not None else (runners.REMOTE_UPGRADE_SSH_TIMEOUT if host != "local" else DEFAULT_STEP_TIMEOUT)
         if not apply:
@@ -291,8 +291,8 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
                 ts = float(raw_ts) if (ws is not None and isinstance(raw_ts := ws.get("worker_seen"), (int, float)) and not isinstance(raw_ts, bool)) else None
                 if not isinstance(cp, Mapping) or cp.get("ok") is not True or ws is None or ws.get("ok") is not True: v_err = str((ws or {}).get("detail") or (cp.get("error") if isinstance(cp, Mapping) else None) or f"worker ({host}) failed authenticated /worker/status check")  # noqa: E701
                 else:
-                    base_seen = (wid, ts if ts is not None else -1.0) if (base_seen is None or base_seen[0] != wid) else base_seen
-                    if ws.get("worker_online") is True and (valid_ver is None or _vers_match(ws.get("worker_version"), valid_ver)) and ts is not None and ts > base_seen[1]: seen_wids.add(wid); v_err = None; break  # noqa: E701, E702
+                    base_seen, exp_l, hb_l = ((wid, ts if ts is not None else -1.0) if (base_seen is None or base_seen[0] != wid) else base_seen), set(_extract_lanes(v_pay) or host_lanes), ({x.strip() for x in raw_hl if isinstance(x, str) and x.strip()} if isinstance(raw_hl := ws.get("worker_lanes"), list) else set())
+                    if ws.get("worker_online") is True and (valid_ver is None or _vers_match(ws.get("worker_version"), valid_ver)) and (not exp_l or hb_l == exp_l) and ts is not None and ts > base_seen[1]: seen_wids.add(wid); v_err = None; break  # noqa: E701, E702
                     v_err = f"worker ({host}) missing fresh authenticated post-restart check-in at {valid_ver!r}"
                 if (v_rem := v_deadline - clock()) <= 0 or (valid_poll > 0 and v_rem <= valid_poll): break  # noqa: E701
                 sleeper(min(valid_poll, v_rem))
