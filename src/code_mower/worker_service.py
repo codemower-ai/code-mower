@@ -447,7 +447,8 @@ def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = 
     rz_ok = rz_err is None and rz_code == 200 and rz_schema_ok and rz_health == "ok" and not rz_owner_action
     rz_detail = "/readyz healthy (HTTP 200)" if rz_ok else f"/readyz unhealthy ({rz_err or (f'HTTP {rz_code}' if rz_code != 200 else ('invalid Cloud Gate health payload' if not rz_schema_ok else ('owner_action required' if rz_owner_action else f'status={rz_health or "unknown"}')))})"
     rz_wp = rz_body.get("worker_pool") if (rz_schema_ok and rz_body is not None and isinstance(rz_body.get("worker_pool"), Mapping)) else None
-    readyz: dict[str, Any] = {"ok": rz_ok, "status": "ok" if rz_ok else ("unreachable" if rz_code is None else "unhealthy"), "http_status": rz_code, "health_status": rz_health, "worker_pool_enabled": rz_wp is not None if (rz_schema_ok and rz_body is not None) else None, "detail": rz_detail}
+    rz_online = rz_wp.get("online_workers") if (rz_wp is not None and type(rz_wp.get("online_workers")) is int) else None
+    readyz: dict[str, Any] = {"ok": rz_ok, "status": "ok" if rz_ok else ("unreachable" if rz_code is None else "unhealthy"), "http_status": rz_code, "health_status": rz_health, "worker_pool_enabled": rz_wp is not None if (rz_schema_ok and rz_body is not None) else None, "online_workers": rz_online, "detail": rz_detail}
     worker_status: dict[str, Any] | None = None
     if check_auth:
         if not rz_ok:
@@ -484,6 +485,15 @@ def _verify_railway_service_matches_url(resolved_url: str, *, service: str, envi
             if isinstance(item, Mapping) and isinstance(d := item.get("domain"), str) and d.strip(): hosts.add(d.strip().lower().rstrip("."))  # noqa: E701
     if expected_host not in hosts: return False, f"Railway service {service!r} ({environment!r}) domains do not match control-plane hostname {expected_host!r}"  # noqa: E701
     return True, expected_host
+def _railway_check_var_present(keys: Sequence[str], *, service: str, environment: str, run: RunFn, env: Mapping[str, str], timeout: float = 15.0) -> tuple[bool, list[str], str | None]:
+    cmd = ["railway", "variable", "list", "--service", service, "--environment", environment, "--json"]
+    try: proc = run(cmd, shell=False, capture_output=True, text=True, check=False, timeout=timeout, stdin=subprocess.DEVNULL, env=dict(env))  # noqa: E701
+    except (OSError, subprocess.SubprocessError) as exc: return False, [], f"railway variable list failed ({type(exc).__name__})"  # noqa: E701
+    if proc.returncode != 0: return False, [], f"railway variable list failed for service {service!r} in environment {environment!r} (exit {proc.returncode})"  # noqa: E701
+    try: parsed = json.loads(proc.stdout or "")  # noqa: E701
+    except ValueError: return False, [], f"railway variable list returned invalid JSON for service {service!r}"  # noqa: E701
+    if not isinstance(parsed, Mapping): return False, [], f"railway variable list returned unexpected JSON for service {service!r}"  # noqa: E701
+    return True, [k for k in keys if k in parsed and parsed[k] != ""], None
 def _sync_railway_worker_token(cmd: Sequence[str], *, token: str, run: RunFn, env: Mapping[str, str], timeout: float = 30.0) -> dict[str, Any]:
     try: proc = run(list(cmd), shell=False, capture_output=True, text=True, check=False, timeout=timeout, input=token, env=dict(env))  # noqa: E701
     except (OSError, subprocess.SubprocessError) as exc: return {"enabled": True, "applied": False, "ok": False, "command": list(cmd), "error": f"railway CLI failed ({type(exc).__name__})"}  # noqa: E701
@@ -654,6 +664,15 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
             report.update({"ok": False, "paired": False, "env_written": False, "railway_hint": None, "error": f"refusing --sync-railway without --rotate-token: Cloud Gate /worker/status rejected the current token ({ws_pre.get('status')})", "remediation": "Supply the active Cloud Gate token via --token-file / --token-stdin, or pass --rotate-token --sync-railway --railway-service <svc> --railway-env <env> --apply to explicitly rotate CODE_MOWER_WORKER_TOKEN on Railway."})
             return report
         else:
+            if ws_pre.get("status") == "worker_api_disabled" and not rotate_token:
+                if cp["readyz"].get("online_workers") != 0:
+                    report.update({"ok": False, "paired": False, "env_written": False, "railway_hint": None, "error": "refusing --sync-railway without --rotate-token: Cloud Gate /readyz does not confirm zero online workers", "remediation": "Pass --rotate-token --sync-railway --railway-service <svc> --railway-env <env> --apply to explicitly write or rotate CODE_MOWER_WORKER_TOKEN on Railway."})
+                    return report
+                vars_ok, existing_vars, vars_err = _railway_check_var_present((worker.WORKER_TOKEN_ENV_KEY,), service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
+                if not vars_ok or existing_vars:
+                    err_reason = vars_err or f"{worker.WORKER_TOKEN_ENV_KEY} is already configured on Railway (redeploy may still be pending)"
+                    report.update({"ok": False, "paired": False, "env_written": False, "railway_hint": None, "error": f"refusing --sync-railway without --rotate-token: {err_reason}", "remediation": "Wait for any pending Railway redeploy, supply the active token via --token-file/--token-stdin, or pass --rotate-token to explicitly replace CODE_MOWER_WORKER_TOKEN."})
+                    return report
             _write_worker_env_atomic(target_env, merged, home=base_home, expected_sig=initial_sig)
             env_written = True
             report["railway_hint"] = _build_railway_hint(railway_cmd, target_env=target_env, env_has_active_token=True, token_file=tok_path)
