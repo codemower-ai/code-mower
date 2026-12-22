@@ -40,12 +40,20 @@ class AppCreateTests(unittest.TestCase):
             self.assertEqual(rep["github_action_url"], "https://github.com/organizations/example-org/settings/apps/new")
             m = rep["manifest"]
             self.assertEqual((m["name"], m["public"], m["hook_attributes"]), ("My Gate App", False, {"url": "https://gate.example.com/webhook", "active": True}))
-            self.assertEqual(m["default_permissions"], {"checks": "write", "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "write", "statuses": "write"})
-            self.assertEqual(m["default_events"], ["check_run", "check_suite", "issue_comment", "pull_request", "pull_request_review", "push", "status"])
+            self.assertEqual(m["default_permissions"], {"checks": "read", "issues": "read", "metadata": "read", "pull_requests": "read", "statuses": "read"})
+            self.assertEqual(m["default_events"], ["check_run", "check_suite", "issue_comment", "pull_request", "pull_request_review", "status"])
+            self.assertEqual(["--skip-deploys" in c for c in rep["railway_sync"]["commands"]], [True, True, False])
             self.assertFalse((home / app_create.DEFAULT_OUTPUT_REL).exists())
             self.assertIn("example-org", app_create.render_app_create_text(rep))
-            opt = app_create.run_app_create(allow_auto_merge=True, apply=False, env={}, home=home)
-            self.assertEqual((opt["github_action_url"], opt["manifest"]["default_permissions"]["contents"]), ("https://github.com/settings/apps/new", "write"))
+            act = app_create.run_app_create(profile="active", allow_checks_write=True, apply=False, env={}, home=home)
+            self.assertEqual((act["github_action_url"], act["manifest"]["default_permissions"]), ("https://github.com/settings/apps/new", {"checks": "write", "issues": "read", "metadata": "read", "pull_requests": "read", "statuses": "write"}))
+            opt = app_create.run_app_create(profile="active_pr_ops", allow_checks_write=True, allow_contents_read=True, apply=False, env={}, home=home)
+            self.assertEqual((opt["manifest"]["default_permissions"], "push" in opt["manifest"]["default_events"]), ({"checks": "write", "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "write", "statuses": "write"}, True))
+            am = app_create.run_app_create(profile="active_pr_ops", allow_auto_merge=True, apply=False, env={}, home=home)
+            self.assertEqual((am["manifest"]["default_permissions"]["contents"], "push" in am["manifest"]["default_events"]), ("write", True))
+            self.assertRaisesRegex(app_create.AppCreateError, "allow-checks-write", app_create.run_app_create, profile="shadow", allow_checks_write=True, env={}, home=home)
+            self.assertRaisesRegex(app_create.AppCreateError, "active_pr_ops", app_create.run_app_create, profile="active", allow_contents_read=True, env={}, home=home)
+            self.assertRaisesRegex(app_create.AppCreateError, "active_pr_ops", app_create.run_app_create, profile="active", allow_auto_merge=True, env={}, home=home)
 
     def test_input_validation_preflight_guards_and_symlink_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,7 +141,7 @@ class AppCreateTests(unittest.TestCase):
             self.assertEqual((posted[0][0], stat.S_IMODE(os.lstat(out_path).st_mode), rep["railway_sync"]["verified_host"]), ("https://api.github.com/app-manifests/valid-code-42/conversions", 0o600, "gate.example.com"))
             env_text = out_path.read_text(encoding="utf-8")
             self.assertTrue("CODE_MOWER_GITHUB_APP_ID=123456\n" in env_text and 'CODE_MOWER_GITHUB_APP_PRIVATE_KEY="' in env_text and f"CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET={_FAKE_SECRET}\n" in env_text and _FAKE_CLIENT_SECRET not in env_text)
-            self.assertEqual(([c[3] for c, _ in rw_calls], [inp for _, inp in rw_calls]), (list(app_create.CREDENTIAL_ENV_KEYS), ["123456", _FAKE_PEM, _FAKE_SECRET]))
+            self.assertEqual(([c[3] for c, _ in rw_calls], ["--skip-deploys" in c for c, _ in rw_calls], [inp for _, inp in rw_calls]), (list(app_create.CREDENTIAL_ENV_KEYS), [True, True, False], ["123456", _FAKE_PEM, _FAKE_SECRET]))
             for text in (json.dumps(rep), app_create.render_app_create_text(rep), ev["ok_body"], *(" ".join(c) for c, _ in rw_calls)):
                 self.assertTrue(_FAKE_SECRET not in text and "FakeKeyMaterial" not in text and _FAKE_CLIENT_SECRET not in text)
 

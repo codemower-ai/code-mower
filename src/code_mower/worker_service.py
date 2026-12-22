@@ -485,15 +485,6 @@ def _verify_railway_service_matches_url(resolved_url: str, *, service: str, envi
             if isinstance(item, Mapping) and isinstance(d := item.get("domain"), str) and d.strip(): hosts.add(d.strip().lower().rstrip("."))  # noqa: E701
     if expected_host not in hosts: return False, f"Railway service {service!r} ({environment!r}) domains do not match control-plane hostname {expected_host!r}"  # noqa: E701
     return True, expected_host
-def _railway_check_var_present(keys: Sequence[str], *, service: str, environment: str, run: RunFn, env: Mapping[str, str], timeout: float = 15.0) -> tuple[bool, list[str], str | None]:
-    cmd = ["railway", "variable", "list", "--service", service, "--environment", environment, "--json"]
-    try: proc = run(cmd, shell=False, capture_output=True, text=True, check=False, timeout=timeout, stdin=subprocess.DEVNULL, env=dict(env))  # noqa: E701
-    except (OSError, subprocess.SubprocessError) as exc: return False, [], f"railway variable list failed ({type(exc).__name__})"  # noqa: E701
-    if proc.returncode != 0: return False, [], f"railway variable list failed for service {service!r} in environment {environment!r} (exit {proc.returncode})"  # noqa: E701
-    try: parsed = json.loads(proc.stdout or "")  # noqa: E701
-    except ValueError: return False, [], f"railway variable list returned invalid JSON for service {service!r}"  # noqa: E701
-    if not isinstance(parsed, Mapping): return False, [], f"railway variable list returned unexpected JSON for service {service!r}"  # noqa: E701
-    return True, [k for k in keys if k in parsed], None
 def _sync_railway_worker_token(cmd: Sequence[str], *, token: str, run: RunFn, env: Mapping[str, str], timeout: float = 30.0) -> dict[str, Any]:
     try: proc = run(list(cmd), shell=False, capture_output=True, text=True, check=False, timeout=timeout, input=token, env=dict(env))  # noqa: E701
     except (OSError, subprocess.SubprocessError) as exc: return {"enabled": True, "applied": False, "ok": False, "command": list(cmd), "error": f"railway CLI failed ({type(exc).__name__})"}  # noqa: E701
@@ -540,14 +531,15 @@ def _build_railway_hint(railway_cmd: Sequence[str], *, target_env: Path, env_has
     if env_has_active_token: return f"grep '^{worker.WORKER_TOKEN_ENV_KEY}=' {shlex.quote(str(target_env))} | cut -d= -f2- | {shlex.join(railway_cmd)}"  # noqa: E701
     if token_file is not None: return f"{shlex.join(railway_cmd)} < {shlex.quote(str(token_file))}"  # noqa: E701
     return None
-def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequence[str] | None = None, concurrency: int = worker.DEFAULT_CONCURRENCY, env_file: str | Path | None = None, plist_path: str | Path | None = None, railway_service: str | None = None, railway_env: str | None = None, sync_railway: bool = False, token_stdin: bool = False, token_file: str | Path | None = None, rotate_token: bool = False, apply: bool = False, skip_smoke: bool = False, no_launchctl: bool = False, allow_insecure_localhost: bool = False, python_exe: str | Path | None = None, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, stdin: TextIO | None = None, http_get: HttpGetFn | None = None) -> dict[str, Any]:
+def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequence[str] | None = None, concurrency: int = worker.DEFAULT_CONCURRENCY, env_file: str | Path | None = None, plist_path: str | Path | None = None, railway_service: str | None = None, railway_env: str | None = None, sync_railway: bool = False, bootstrap_token: bool = False, token_stdin: bool = False, token_file: str | Path | None = None, rotate_token: bool = False, apply: bool = False, skip_smoke: bool = False, no_launchctl: bool = False, allow_insecure_localhost: bool = False, python_exe: str | Path | None = None, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, stdin: TextIO | None = None, http_get: HttpGetFn | None = None) -> dict[str, Any]:
     eff_env, base_home, runner = (os.environ if env is None else env), _home(home, env), (subprocess.run if run is None else run)
     valid_lanes, valid_conc = _validate_lanes(lanes), _validate_concurrency(concurrency)
     valid_r_svc, valid_r_env = _validate_railway_name(railway_service, flag="--railway-service"), _validate_railway_name(railway_env, flag="--railway-env")
+    if bootstrap_token: _req(sync_railway, "--bootstrap-token requires --sync-railway")  # noqa: E701
     if sync_railway: _req(valid_r_svc is not None and valid_r_env is not None, "--sync-railway requires explicit --railway-service and --railway-env")  # noqa: E701
     try: valid_timeout = worker._pos_float(timeout, "timeout")  # noqa: E701
     except worker.WorkerError as exc: raise WorkerServiceError(str(exc)) from None  # noqa: E701
-    _req(sum(bool(x) for x in (token_stdin, token_file is not None, rotate_token)) <= 1, "pass at most one of --token-stdin, --token-file, or --rotate-token")
+    _req(sum(bool(x) for x in (token_stdin, token_file is not None, rotate_token, bootstrap_token)) <= 1, "pass at most one of --token-stdin, --token-file, --bootstrap-token, or --rotate-token")
     target_env, target_plist, default_plist = _env_path(env_file, home=base_home), _plist_path(plist_path, home=base_home), _plist_path(None, home=base_home)
     _assert_distinct_paths(target_plist, target_env, _env_path(None, home=base_home))
     existing_pl = _load_owned_plist(target_plist, "overwrite") if os.path.lexists(target_plist) else None
@@ -559,6 +551,7 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
     resolved_url = _resolve_control_plane_url(control_plane_url, existing_env=merged, env=eff_env, home=base_home, allow_insecure_localhost=allow_insecure_localhost)
     if resolved_url: merged[CLOUD_GATE_URL_ENV_KEY] = merged[worker.CONTROL_PLANE_URL_ENV_KEY] = resolved_url  # noqa: E701
     had_token, tok_path = bool(existing.get(worker.WORKER_TOKEN_ENV_KEY)), None
+    if bootstrap_token and had_token: raise WorkerServiceError(f"existing {target_env} already has a worker token; use --rotate-token to replace it")  # noqa: E701
     pl_prog = existing_pl.get("ProgramArguments") if (existing_pl is not None and isinstance(existing_pl.get("ProgramArguments"), list)) else []
     pl_url = (_plist_flag(pl_prog, "--control-plane-url") or "").strip() if existing_pl is not None else ""
     pl_env_matches = existing_pl is not None and os.path.realpath(_env_path(_plist_flag(pl_prog, "--env-file"), home=base_home)) == os.path.realpath(target_env)
@@ -663,16 +656,13 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
         elif ws_pre.get("status") == "auth_mismatch" and not rotate_token:
             report.update({"ok": False, "paired": False, "env_written": False, "railway_hint": None, "error": f"refusing --sync-railway without --rotate-token: Cloud Gate /worker/status rejected the current token ({ws_pre.get('status')})", "remediation": "Supply the active Cloud Gate token via --token-file / --token-stdin, or pass --rotate-token --sync-railway --railway-service <svc> --railway-env <env> --apply to explicitly rotate CODE_MOWER_WORKER_TOKEN on Railway."})
             return report
+        elif ws_pre.get("status") == "worker_api_disabled" and not (bootstrap_token or rotate_token):
+            report.update({"ok": False, "paired": False, "env_written": False, "railway_hint": None, "error": "refusing --sync-railway without --bootstrap-token or --rotate-token: Cloud Gate /worker/status returned 404 (worker_api_disabled)", "remediation": "For first-time Cloud Gate setup (no active token configured yet), pass --bootstrap-token --sync-railway --railway-service <svc> --railway-env <env> --apply; or pass --rotate-token to replace an existing token."})
+            return report
+        elif ws_pre.get("status") == "worker_api_disabled" and bootstrap_token and cp["readyz"].get("online_workers") != 0:
+            report.update({"ok": False, "paired": False, "env_written": False, "railway_hint": None, "error": "refusing --bootstrap-token: Cloud Gate /readyz does not confirm zero online workers", "remediation": "Pass --rotate-token --sync-railway --railway-service <svc> --railway-env <env> --apply to explicitly replace CODE_MOWER_WORKER_TOKEN on Railway."})
+            return report
         else:
-            if ws_pre.get("status") == "worker_api_disabled" and not rotate_token:
-                if cp["readyz"].get("online_workers") != 0:
-                    report.update({"ok": False, "paired": False, "env_written": False, "railway_hint": None, "error": "refusing --sync-railway without --rotate-token: Cloud Gate /readyz does not confirm zero online workers", "remediation": "Pass --rotate-token --sync-railway --railway-service <svc> --railway-env <env> --apply to explicitly write or rotate CODE_MOWER_WORKER_TOKEN on Railway."})
-                    return report
-                vars_ok, existing_vars, vars_err = _railway_check_var_present((worker.WORKER_TOKEN_ENV_KEY,), service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
-                if not vars_ok or existing_vars:
-                    err_reason = vars_err or f"{worker.WORKER_TOKEN_ENV_KEY} is already configured on Railway (redeploy may still be pending)"
-                    report.update({"ok": False, "paired": False, "env_written": False, "railway_hint": None, "error": f"refusing --sync-railway without --rotate-token: {err_reason}", "remediation": "Wait for any pending Railway redeploy, supply the active token via --token-file/--token-stdin, or pass --rotate-token to explicitly replace CODE_MOWER_WORKER_TOKEN."})
-                    return report
             _write_worker_env_atomic(target_env, merged, home=base_home, expected_sig=initial_sig)
             env_written = True
             report["railway_hint"] = _build_railway_hint(railway_cmd, target_env=target_env, env_has_active_token=True, token_file=tok_path)
@@ -793,6 +783,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tok_grp = p.add_mutually_exclusive_group()
             tok_grp.add_argument("--token-stdin", action="store_true")
             tok_grp.add_argument("--token-file", type=Path, default=None)
+            tok_grp.add_argument("--bootstrap-token", action="store_true")
             tok_grp.add_argument("--rotate-token", action="store_true")
     svc_sub = sub.add_parser("service", help="Install, inspect, restart, or remove the worker LaunchAgent.").add_subparsers(dest="service_cmd", required=True)
     for name, specs in (("install", (("--control-plane-url", {"default": None}), *lc, *ep, ("--python", {"dest": "python_exe", "type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("status", (("--host", {"default": None}), *ep)), ("restart", (("--plist-path", {"type": Path, "default": None}), ("--host", {"default": None}), ("--no-launchctl", {"action": "store_true"}), ("--json", {"action": "store_true"}))), ("remove", (("--remove-env", {"action": "store_true"}), ("--host", {"default": None}), *ep))):
