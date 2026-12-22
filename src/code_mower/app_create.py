@@ -1,0 +1,322 @@
+"""1-click GitHub App Manifest wizard (`code-mower app create`)."""
+from __future__ import annotations
+
+import argparse, html, http.client, json, os, re, secrets, stat, subprocess, sys, threading, webbrowser  # noqa: E401
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib import error as urlerror, parse as urlparse, request as urlrequest
+
+from . import __version__, runners, worker, worker_service
+
+SCHEMA_VERSION, DEFAULT_APP_NAME, DEFAULT_HOMEPAGE_URL = "code_mower.app_create.v1", "Code Mower Cloud Gate", "https://github.com/codemower-ai/code-mower"
+DEFAULT_OUTPUT_REL, DEFAULT_CALLBACK_TIMEOUT_SECONDS, DEFAULT_HTTP_TIMEOUT_SECONDS = Path(".config/code-mower/cloud-gate.env"), 300.0, 20.0
+GITHUB_WEB_BASE, GITHUB_API_BASE = "https://github.com", "https://api.github.com"
+ENV_APP_ID: str = "CODE_MOWER_GITHUB_APP_ID"
+ENV_PRIVATE_KEY_PEM: str = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY_PEM"
+ENV_WEBHOOK_SECRET: str = "CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET"
+CREDENTIAL_ENV_KEYS: tuple[str, ...] = (ENV_APP_ID, ENV_PRIVATE_KEY_PEM, ENV_WEBHOOK_SECRET)
+MANIFEST_PERMISSIONS: dict[str, str] = {"checks": "write", "contents": "write", "issues": "write", "metadata": "read", "pull_requests": "write", "statuses": "write"}
+MANIFEST_EVENTS: tuple[str, ...] = ("check_run", "check_suite", "issue_comment", "pull_request", "pull_request_review", "push", "status")
+
+_MAX_APP_NAME_LEN, _MAX_PEM_BYTES, _MAX_SECRET_BYTES = 34, 32_768, 4096
+_ORG_RE, _CODE_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z"), re.compile(r"\A[A-Za-z0-9._-]{1,256}\Z")
+_PEM_HEADER_RE, _PEM_FOOTER_RE = re.compile(r"\A-----" + r"BEGIN (?:RSA )?PRIVATE KEY" + r"-----\Z"), re.compile(r"\A-----" + r"END (?:RSA )?PRIVATE KEY" + r"-----\Z")
+_LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+HttpPostFn = Callable[[str, Mapping[str, str], float], tuple[int | None, bytes, str | None]]
+RunFn = Callable[..., subprocess.CompletedProcess[str]]
+BrowserFn = Callable[[str], bool]
+ReadyFn = Callable[[str], None]
+
+
+class AppCreateError(RuntimeError):
+    """Fail-closed error for `code-mower app create`."""
+
+
+def _req(cond: object, msg: str, val: Any = None) -> Any:
+    if not cond:
+        raise AppCreateError(msg)
+    return val
+
+
+def validate_webhook_url(raw: str, *, allow_insecure_localhost: bool = False) -> str:
+    cleaned = raw.strip() if isinstance(raw, str) else ""
+    _req(cleaned and "\\" not in cleaned and not any(ord(c) <= 32 or ord(c) >= 127 for c in cleaned), "webhook URL must be a valid non-empty printable ASCII URL")
+    parsed = urlparse.urlsplit(cleaned)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise AppCreateError("webhook URL has an invalid port") from exc
+    _req(parsed.username is None and parsed.password is None and not parsed.query and not parsed.fragment and parsed.hostname and port != 0 and not parsed.netloc.endswith(":") and ".." not in parsed.path.split("/"), "webhook URL must not include credentials, query, fragment, or invalid path/port")
+    return _req(parsed.scheme == "https" or (parsed.scheme == "http" and allow_insecure_localhost and parsed.hostname.lower() in _LOCALHOST_HOSTS), "webhook URL must use https:// (or http://localhost with --allow-insecure-localhost)", cleaned)
+
+
+def validate_app_name(raw: str) -> str:
+    cleaned = raw.strip() if isinstance(raw, str) else ""
+    _req(1 <= len(cleaned) <= _MAX_APP_NAME_LEN, f"app name must be 1..{_MAX_APP_NAME_LEN} characters")
+    return _req(not any(ord(c) < 32 or ord(c) == 127 or c in worker._UNICODE_LINE_SEPS for c in cleaned), "app name contains forbidden control characters", cleaned)
+def validate_org(raw: str | None) -> str | None: return None if raw is None else _req(isinstance(raw, str) and raw == raw.strip() and bool(_ORG_RE.fullmatch(raw)), f"invalid --org {raw!r}; expected a GitHub organization login", raw)  # noqa: E704
+def validate_port(raw: int) -> int: return _req(type(raw) is int and 0 <= raw <= 65535, f"invalid --port {raw!r}; expected integer 0..65535", raw)  # noqa: E704
+def validate_conversion_code(raw: str) -> str: return _req(isinstance(raw, str) and raw not in {".", ".."} and bool(_CODE_RE.fullmatch(raw)), "invalid GitHub App manifest conversion code", raw)  # noqa: E704
+def build_manifest(*, name: str, webhook_url: str, redirect_url: str) -> dict[str, Any]: return {"name": validate_app_name(name), "url": DEFAULT_HOMEPAGE_URL, "hook_attributes": {"url": webhook_url, "active": True}, "redirect_url": redirect_url, "public": False, "default_permissions": dict(MANIFEST_PERMISSIONS), "default_events": list(MANIFEST_EVENTS)}  # noqa: E704
+def build_manifest_action_url(*, org: str | None = None, state: str | None = None) -> str:
+    valid_org = validate_org(org)
+    base = f"{GITHUB_WEB_BASE}/organizations/{valid_org}/settings/apps/new" if valid_org else f"{GITHUB_WEB_BASE}/settings/apps/new"
+    return f"{base}?{urlparse.urlencode({'state': state})}" if state else base
+
+
+def render_manifest_form_html(*, action_url: str, manifest: Mapping[str, Any], nonce: str) -> bytes:
+    manifest_json = json.dumps(dict(manifest), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return (
+        "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><title>Code Mower GitHub App Setup</title></head><body>"
+        "<p>Redirecting to GitHub to create your Code Mower GitHub App...</p>"
+        f'<form id="manifest-form" method="post" action="{html.escape(action_url, quote=True)}">'
+        f'<input type="hidden" name="manifest" value="{html.escape(manifest_json, quote=True)}">'
+        '<button type="submit">Continue to GitHub</button></form>'
+        f'<script nonce="{html.escape(nonce, quote=True)}">document.getElementById("manifest-form").submit();</script>'
+        "</body></html>"
+    ).encode("utf-8")
+
+
+def validate_callback_query(query: str, *, expected_state: str) -> str:
+    params = urlparse.parse_qs(query, keep_blank_values=False, strict_parsing=False)
+    states, codes = params.get("state") or [], params.get("code") or []
+    _req(len(states) == 1 and secrets.compare_digest(states[0], expected_state), "CSRF state validation failed on GitHub App callback")
+    _req(len(codes) == 1, "missing or duplicate code parameter on GitHub App callback")
+    return validate_conversion_code(codes[0])
+
+
+def _default_http_post(url: str, headers: Mapping[str, str], timeout: float) -> tuple[int | None, bytes, str | None]:
+    req = urlrequest.Request(url, data=b"", method="POST", headers=dict(headers))
+    try:
+        with urlrequest.build_opener(worker._NoRedirectHandler()).open(req, timeout=timeout) as resp:
+            status, raw = int(getattr(resp, "status", 200)), resp.read(worker.MAX_RESPONSE_BYTES + 1)
+    except urlerror.HTTPError as exc:
+        code = int(exc.code)
+        with suppress(Exception):
+            exc.close()
+        return code, b"", None
+    except worker.WorkerControlPlaneError as exc:
+        return exc.status_code, b"", str(exc)
+    except (urlerror.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
+        return None, b"", type(exc).__name__
+    return (status, b"", f"response exceeded {worker.MAX_RESPONSE_BYTES} bytes") if len(raw) > worker.MAX_RESPONSE_BYTES else (status, raw, None)
+
+
+def _normalize_pem(raw: Any) -> str:
+    _req(isinstance(raw, str), "GitHub App conversion response missing valid PEM private key")
+    text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    _req(text and len(text.encode("utf-8")) <= _MAX_PEM_BYTES, "GitHub App conversion response PEM private key is empty or oversized")
+    _req(not any((ord(c) < 32 and c != "\n") or ord(c) >= 127 or c in {'"', "\\"} for c in text), "GitHub App conversion response PEM private key contains unsupported characters")
+    lines = text.splitlines()
+    _req(len(lines) >= 3 and bool(_PEM_HEADER_RE.fullmatch(lines[0])) and bool(_PEM_FOOTER_RE.fullmatch(lines[-1])), "GitHub App conversion response PEM private key has invalid PEM framing")
+    return "\n".join(lines) + "\n"
+
+
+def exchange_manifest_code(code: str, *, http_post: HttpPostFn | None = None, timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS) -> tuple[dict[str, str], dict[str, Any]]:
+    valid_code = validate_conversion_code(code)
+    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": f"code-mower/{__version__}"}
+    status, raw, err = (_default_http_post if http_post is None else http_post)(f"{GITHUB_API_BASE}/app-manifests/{valid_code}/conversions", headers, timeout)
+    _req(err is None, f"GitHub App manifest conversion request failed ({err})")
+    _req(status in {200, 201}, f"GitHub App manifest conversion failed with HTTP {status}")
+    try:
+        payload = json.loads(raw.decode("utf-8")) if raw.strip() else None
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise AppCreateError("GitHub App manifest conversion returned invalid JSON") from exc
+    _req(isinstance(payload, dict), "GitHub App manifest conversion returned non-object JSON")
+    assert isinstance(payload, dict)
+    raw_id = payload.get("id")
+    _req(type(raw_id) is int and raw_id > 0, "GitHub App manifest conversion response missing positive integer id")
+    pem, raw_secret = _normalize_pem(payload.get("pem")), payload.get("webhook_secret")
+    _req(isinstance(raw_secret, str) and len(raw_secret.encode("utf-8")) <= _MAX_SECRET_BYTES, "GitHub App manifest conversion response missing valid webhook_secret")
+    try:
+        webhook_secret = worker._validate_secret_token(raw_secret, ENV_WEBHOOK_SECRET)
+    except worker.WorkerError as exc:
+        raise AppCreateError(str(exc)) from None
+    creds = {ENV_APP_ID: str(raw_id), ENV_PRIVATE_KEY_PEM: pem, ENV_WEBHOOK_SECRET: webhook_secret}
+    meta = {"app_id": raw_id, **{k: (payload.get(k) if isinstance(payload.get(k), str) else None) for k in ("slug", "name", "html_url")}}
+    return creds, meta
+
+
+def format_cloud_gate_env(creds: Mapping[str, str]) -> bytes:
+    app_id = _req(creds[ENV_APP_ID].isdigit(), "invalid app id", creds[ENV_APP_ID])
+    pem_escaped = _normalize_pem(creds[ENV_PRIVATE_KEY_PEM]).rstrip("\n").replace("\n", "\\n")
+    try:
+        secret_line = worker_service._format_env_line(ENV_WEBHOOK_SECRET, worker._validate_secret_token(creds[ENV_WEBHOOK_SECRET], ENV_WEBHOOK_SECRET))
+    except (worker.WorkerError, worker_service.WorkerServiceError) as exc:
+        raise AppCreateError(str(exc)) from None
+    return f'{ENV_APP_ID}={app_id}\n{ENV_PRIVATE_KEY_PEM}="{pem_escaped}"\n{secret_line}\n'.encode("utf-8")
+
+
+def _resolve_output_path(output: str | Path | None, *, home: Path) -> Path:
+    if output is None: return Path(os.path.abspath(str(home / DEFAULT_OUTPUT_REL)))  # noqa: E701
+    try: return Path(os.path.abspath(str(runners._expand_path(output, home=home))))  # noqa: E701
+    except runners.RunnerError as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
+def write_cloud_gate_env_atomic(path: Path, creds: Mapping[str, str], *, home: Path, expected_sig: tuple[int, int, int, int, int] | None) -> None:
+    try:
+        worker_service._ensure_safe_dir(path.parent, mode=0o700, label="cloud-gate env directory", anchor=home)
+        runners._atomic_write_secret_env(path, format_cloud_gate_env(creds), expected_sig=expected_sig)
+    except (worker_service.WorkerServiceError, runners.RunnerError) as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
+def _railway_set_command(key: str, *, service: str, environment: str) -> list[str]: return ["railway", "variable", "set", key, "--stdin", "--service", service, "--environment", environment]  # noqa: E704
+
+
+def sync_railway_credentials(creds: Mapping[str, str], *, service: str, environment: str, run: RunFn, env: Mapping[str, str], timeout: float = 30.0) -> dict[str, Any]:
+    synced_keys, commands = [], []
+    base = {"enabled": True, "service": service, "environment": environment}
+    for key in CREDENTIAL_ENV_KEYS:
+        cmd = _railway_set_command(key, service=service, environment=environment)
+        commands.append(cmd)
+        try:
+            proc = run(cmd, shell=False, capture_output=True, text=True, check=False, timeout=timeout, input=creds[key], env=dict(env))
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {**base, "applied": False, "ok": False, "synced_keys": synced_keys, "failed_key": key, "commands": commands, "error": f"railway CLI failed for {key} ({type(exc).__name__})"}
+        if proc.returncode != 0:
+            return {**base, "applied": False, "ok": False, "synced_keys": synced_keys, "failed_key": key, "exit_code": proc.returncode, "commands": commands, "error": f"railway variable set failed for {key} (exit {proc.returncode})"}
+        synced_keys.append(key)
+    return {**base, "applied": True, "ok": True, "synced_keys": synced_keys, "commands": commands}
+
+
+def _await_manifest_callback(*, port: int, name: str, webhook_url: str, org: str | None, state: str, no_browser: bool, timeout: float, open_browser: BrowserFn | None, on_ready: ReadyFn | None) -> tuple[str, dict[str, Any], int]:
+    done, lock, result, holder = threading.Event(), threading.Lock(), {}, {}
+    nonce, action_url = secrets.token_urlsafe(16), build_manifest_action_url(org=org, state=state)
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, body: bytes, ctype: str, extra: Mapping[str, str] | None = None) -> None:
+            self.send_response(code)
+            for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), *(extra or {}).items()):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if host_hdr and host_hdr not in {f"127.0.0.1:{holder['port']}", f"localhost:{holder['port']}"}:
+                return self._send(403, b"Forbidden host.\n", "text/plain; charset=utf-8")
+            parsed = urlparse.urlsplit(self.path)
+            if parsed.path in {"/", "/start"}:
+                return self._send(200, holder["form_html"], "text/html; charset=utf-8", {"Content-Security-Policy": f"default-src 'none'; form-action {GITHUB_WEB_BASE}; script-src 'nonce-{nonce}'"})
+            if parsed.path != "/callback":
+                return self._send(404, b"Not found.\n", "text/plain; charset=utf-8")
+            try:
+                code = validate_callback_query(parsed.query, expected_state=state)
+            except AppCreateError:
+                return self._send(400, b"Invalid callback state or code.\n", "text/plain; charset=utf-8")
+            accepted = False
+            with lock:
+                if "code" not in result:
+                    result["code"], accepted = code, True
+            self._send(200, b"<!DOCTYPE html><html><body><p>Code Mower GitHub App authorized. You may close this tab.</p></body></html>", "text/html; charset=utf-8")
+            if accepted:
+                done.set()
+
+    class _CallbackHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+
+    try:
+        server = _CallbackHTTPServer(("127.0.0.1", port), _Handler)
+    except OSError as exc:
+        raise AppCreateError(f"failed to bind local callback server on 127.0.0.1:{port}: {exc}") from exc
+    bound_port = int(server.server_address[1])
+    manifest = build_manifest(name=name, webhook_url=webhook_url, redirect_url=f"http://127.0.0.1:{bound_port}/callback")
+    holder.update({"port": bound_port, "form_html": render_manifest_form_html(action_url=action_url, manifest=manifest, nonce=nonce)})
+    start_url = f"http://127.0.0.1:{bound_port}/"
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        if on_ready is not None:
+            on_ready(start_url)
+        if not no_browser:
+            with suppress(Exception):
+                (webbrowser.open if open_browser is None else open_browser)(start_url)
+        _req(done.wait(timeout=timeout), f"timed out waiting for GitHub App manifest callback after {timeout:g}s")
+        return result["code"], manifest, bound_port
+    finally:
+        server.shutdown()
+        thread.join(timeout=2.0)
+        server.server_close()
+
+
+def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: bool = False, name: str = DEFAULT_APP_NAME, org: str | None = None, output: str | Path | None = None, sync_railway: bool = False, railway_service: str | None = None, railway_env: str | None = None, port: int = 0, timeout: float = DEFAULT_CALLBACK_TIMEOUT_SECONDS, no_browser: bool = False, apply: bool = False, http_post: HttpPostFn | None = None, run: RunFn | None = None, open_browser: BrowserFn | None = None, on_ready: ReadyFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
+    eff_env = os.environ if env is None else env
+    try:
+        base_home, valid_r_svc, valid_r_env, valid_timeout = worker_service._home(home, env), worker_service._validate_railway_name(railway_service, flag="--railway-service"), worker_service._validate_railway_name(railway_env, flag="--railway-env"), worker._pos_float(timeout, "timeout")
+    except (worker_service.WorkerServiceError, worker.WorkerError) as exc:
+        raise AppCreateError(str(exc)) from exc
+    valid_name, valid_org, valid_port = validate_app_name(name), validate_org(org), validate_port(port)
+    _req(not sync_railway or (valid_r_svc is not None and valid_r_env is not None), "--sync-railway requires explicit --railway-service and --railway-env")
+    valid_webhook = validate_webhook_url(webhook_url, allow_insecure_localhost=allow_insecure_localhost) if webhook_url is not None else _req(not apply, "--webhook-url is required with --apply", "https://example.invalid/webhook")
+    target_output = _resolve_output_path(output, home=base_home)
+    initial_st = os.lstat(target_output) if os.path.lexists(target_output) else None
+    _req(initial_st is None or (not stat.S_ISLNK(initial_st.st_mode) and stat.S_ISREG(initial_st.st_mode)), f"refusing symlinked or non-regular output file: {target_output}")
+    manifest, action_url_preview = build_manifest(name=valid_name, webhook_url=valid_webhook, redirect_url=f"http://127.0.0.1:{valid_port}/callback"), build_manifest_action_url(org=valid_org)
+    rw_commands = [_railway_set_command(k, service=valid_r_svc, environment=valid_r_env) for k in CREDENTIAL_ENV_KEYS] if (sync_railway and valid_r_svc and valid_r_env) else []
+    report: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "app.create", "ok": True, "dry_run": not apply, "org": valid_org, "github_action_url": action_url_preview, "manifest": manifest, "output_path": str(target_output), "credential_keys": list(CREDENTIAL_ENV_KEYS), "railway_sync": {"enabled": sync_railway, "applied": False, "service": valid_r_svc, "environment": valid_r_env, "commands": rw_commands}, "env_written": False}
+    if not apply:
+        report["planned_actions"] = [f"Bind local 127.0.0.1:{valid_port} callback server with cryptographic CSRF state", f"POST GitHub App manifest to {action_url_preview}", f"Exchange callback code via POST {GITHUB_API_BASE}/app-manifests/{{code}}/conversions", f"Atomically write 0600 env file at {target_output} ({', '.join(CREDENTIAL_ENV_KEYS)})", *([f"Sync {', '.join(CREDENTIAL_ENV_KEYS)} via Railway CLI stdin to {valid_r_svc} ({valid_r_env})"] if sync_railway else [])]
+        return report
+    code, live_manifest, bound_port = _await_manifest_callback(port=valid_port, name=valid_name, webhook_url=valid_webhook, org=valid_org, state=secrets.token_urlsafe(32), no_browser=no_browser, timeout=valid_timeout, open_browser=open_browser, on_ready=on_ready)
+    creds, meta = exchange_manifest_code(code, http_post=http_post)
+    write_cloud_gate_env_atomic(target_output, creds, home=base_home, expected_sig=runners._env_stat_sig(initial_st))
+    report.update({"manifest": live_manifest, "callback_port": bound_port, "env_written": True, "app": meta})
+    if sync_railway:
+        assert valid_r_svc is not None and valid_r_env is not None
+        rs = sync_railway_credentials(creds, service=valid_r_svc, environment=valid_r_env, run=subprocess.run if run is None else run, env=eff_env)
+        report["railway_sync"] = rs
+        if not rs["ok"]:
+            report.update({"ok": False, "error": rs["error"], "remediation": f"Credentials were saved to {target_output} (0600); verify Railway CLI login/project and retry."})
+    return report
+
+
+def render_app_create_text(report: Mapping[str, Any]) -> str:
+    lines = ["code-mower app create"]
+    if report.get("error"):
+        lines.extend([f"error: {report['error']}", *([f"remediation: {report['remediation']}"] if report.get("remediation") else [])])
+        return "\n".join(lines) + "\n"
+    lines.extend([f"Mode: {'dry-run (pass --apply to create GitHub App)' if report.get('dry_run') else 'applied'}", f"Target: {report.get('github_action_url')}", f"Output: {report.get('output_path')} (0600; keys: {', '.join(report.get('credential_keys') or ())})"])
+    if report.get("dry_run"):
+        lines.extend(["Manifest:", json.dumps(report.get("manifest") or {}, indent=2, sort_keys=True), *(f"- {a}" for a in (report.get("planned_actions") or ()))])
+    else:
+        app = report.get("app") if isinstance(report.get("app"), Mapping) else {}
+        rw = report.get("railway_sync") if isinstance(report.get("railway_sync"), Mapping) else {}
+        lines.extend([f"App ID: {app.get('app_id')}  Slug: {app.get('slug') or 'unknown'}", *([f"App URL: {app['html_url']}"] if app.get("html_url") else []), *([f"Railway sync: {'applied' if rw.get('applied') else 'failed'} ({rw.get('service')}/{rw.get('environment')})"] if rw.get("enabled") else [])])
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="code-mower app", description="Create and configure a GitHub App for Code Mower Cloud Gate.")
+    create = parser.add_subparsers(dest="command", required=True).add_parser("create", help="Create a GitHub App via the 1-click GitHub App Manifest flow.")
+    for flag, kw in (
+        ("--webhook-url", {"default": None, "help": "Cloud Gate webhook URL (required with --apply; HTTPS unless --allow-insecure-localhost)."}),
+        ("--allow-insecure-localhost", {"action": "store_true", "help": "Allow http://localhost or http://127.0.0.1 webhook URLs."}),
+        ("--name", {"default": DEFAULT_APP_NAME, "help": "GitHub App name (1..34 characters)."}),
+        ("--org", {"default": None, "help": "Optional GitHub organization login (defaults to personal account)."}),
+        ("--output", {"default": None, "help": "Output 0600 env file path (default: ~/.config/code-mower/cloud-gate.env)."}),
+        ("--sync-railway", {"action": "store_true", "help": "Push the 3 credentials to Railway via CLI stdin."}),
+        ("--railway-service", {"default": None, "help": "Target Railway service name (required with --sync-railway)."}),
+        ("--railway-env", {"default": None, "help": "Target Railway environment name (required with --sync-railway)."}),
+        ("--port", {"type": int, "default": 0, "help": "Local 127.0.0.1 callback port (default: 0 for ephemeral port)."}),
+        ("--timeout", {"type": float, "default": DEFAULT_CALLBACK_TIMEOUT_SECONDS, "help": "Callback wait timeout in seconds."}),
+        ("--no-browser", {"action": "store_true", "help": "Do not open the browser automatically; print the local URL instead."}),
+        ("--apply", {"action": "store_true", "help": "Start local callback flow, exchange code, and write credentials."}),
+        ("--json", {"action": "store_true", "help": "Emit JSON output (never includes secrets)."}),
+    ):
+        create.add_argument(flag, **kw)
+    args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+    try:
+        report = run_app_create(
+            webhook_url=args.webhook_url, allow_insecure_localhost=args.allow_insecure_localhost, name=args.name, org=args.org, output=args.output,
+            sync_railway=args.sync_railway, railway_service=args.railway_service, railway_env=args.railway_env, port=args.port, timeout=args.timeout,
+            no_browser=args.no_browser, apply=args.apply, on_ready=(lambda u: print(f"Open {u} in your browser to create the GitHub App.", file=sys.stderr)) if args.no_browser else None,
+        )
+    except AppCreateError as exc:
+        print(json.dumps({"schema_version": SCHEMA_VERSION, "action": "app.create", "ok": False, "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
+        return 1
+    ok = bool(report.get("ok"))
+    print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_app_create_text(report), end="\n" if args.json else "", file=sys.stdout if (args.json or ok) else sys.stderr)
+    return 0 if ok else 1

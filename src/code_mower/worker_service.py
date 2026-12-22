@@ -647,11 +647,11 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
         elif cp["readyz"].get("worker_pool_enabled") is not True:
             report.update({"ok": False, "paired": False, "env_written": False, "error": "refusing --sync-railway: Cloud Gate /readyz does not report a configured worker state store (worker_pool missing)", "remediation": "Configure the Cloud Gate worker state store (CODE_MOWER_GATE_STATE_DB) on Railway and redeploy before syncing CODE_MOWER_WORKER_TOKEN."})
             return report
-        elif not rotate_token:
-            report.update({"ok": False, "paired": False, "env_written": False, "railway_hint": None, "error": f"refusing --sync-railway without --rotate-token: Cloud Gate /worker/status did not accept the current token ({ws_pre.get('status') or 'unverified'})", "remediation": "Supply the active Cloud Gate token via --token-file / --token-stdin, or pass --rotate-token --sync-railway --railway-service <svc> --railway-env <env> --apply to explicitly write or rotate CODE_MOWER_WORKER_TOKEN on Railway."})
-            return report
         elif ws_pre.get("status") not in {"worker_api_disabled", "auth_mismatch"}:
             report.update({"ok": False, "paired": False, "env_written": False, "error": str(ws_pre.get("detail") or "control-plane /worker/status check failed"), "remediation": "Verify Cloud Gate /worker/status health before syncing CODE_MOWER_WORKER_TOKEN to Railway."})
+            return report
+        elif ws_pre.get("status") == "auth_mismatch" and not rotate_token:
+            report.update({"ok": False, "paired": False, "env_written": False, "railway_hint": None, "error": f"refusing --sync-railway without --rotate-token: Cloud Gate /worker/status rejected the current token ({ws_pre.get('status')})", "remediation": "Supply the active Cloud Gate token via --token-file / --token-stdin, or pass --rotate-token --sync-railway --railway-service <svc> --railway-env <env> --apply to explicitly rotate CODE_MOWER_WORKER_TOKEN on Railway."})
             return report
         else:
             _write_worker_env_atomic(target_env, merged, home=base_home, expected_sig=initial_sig)

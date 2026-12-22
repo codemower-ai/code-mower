@@ -282,7 +282,7 @@ class WorkerServiceTests(unittest.TestCase):
             # Dry-run without --railway-service/--railway-env or active token file never emits a placeholder or untargeted Railway command.
             dry_no_rw = worker_service.run_worker_pair(apply=False, env={}, home=home, http_get=fake_http)
             self.assertIsNone(dry_no_rw["railway_hint"])
-            # Bootstrap (--sync-railway --rotate-token on 404 with worker_pool present): verifies Railway service domain, writes 0600 env first, pushes token on stdin, verifies GET /worker/status Bearer auth, installs plist, runs smoke.
+            # First-time bootstrap (--sync-railway on 404 with worker_pool present, NO --rotate-token needed): verifies Railway service domain, writes 0600 env first, pushes token on stdin, verifies GET /worker/status Bearer auth, installs plist, runs smoke.
             seen_reqs.clear()
             seen_runs: list[tuple[list[str], object]] = []
             def fake_run(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
@@ -293,7 +293,7 @@ class WorkerServiceTests(unittest.TestCase):
                 if argv[0] == "claude": return subprocess.CompletedProcess(argv, 0, json.dumps({"result": "ok", "is_error": False}), "")  # noqa: E701
                 if argv[0] == "codex": return subprocess.CompletedProcess(argv, 0, "codex 0.25.0\n" if argv[1] == "--version" else "ok\n", "")  # noqa: E701
                 raise AssertionError(f"unexpected argv: {argv}")
-            applied = worker_service.run_worker_pair(railway_service="cloud-gate", railway_env="production", sync_railway=True, rotate_token=True, lanes="codex,claude", concurrency=3, apply=True, skip_smoke=False, no_launchctl=True, run=fake_run, env={"PATH": "/usr/bin:/bin"}, home=home, http_get=fake_http)
+            applied = worker_service.run_worker_pair(railway_service="cloud-gate", railway_env="production", sync_railway=True, lanes="codex,claude", concurrency=3, apply=True, skip_smoke=False, no_launchctl=True, run=fake_run, env={"PATH": "/usr/bin:/bin"}, home=home, http_get=fake_http)
             env_path, pl_path = cfg_dir / "worker.env", home / worker_service.DEFAULT_PLIST_REL
             saved_tok = worker.load_worker_env(env_path, env={})[worker.WORKER_TOKEN_ENV_KEY]
             self.assertEqual((applied["ok"], applied["paired"], applied["dry_run"], applied["railway_sync"]["applied"], applied["railway_sync"]["verified_host"], applied["railway_hint"], applied["smoke"]["ok"], stat.S_IMODE(os.lstat(env_path).st_mode), pl_path.exists()), (True, True, False, True, "gate.example.com", None, True, 0o600, True))
@@ -342,11 +342,19 @@ class WorkerServiceTests(unittest.TestCase):
                 wrong_dom_sets, wrong_dom_http = [], []
                 w_rep = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", railway_service="wrong-svc", railway_env="production", sync_railway=True, rotate_token=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, _dp=dom_proc, _ws=wrong_dom_sets, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (_dp if a[:3] == ["railway", "domain", "list"] else (_ws.append(list(a)), subprocess.CompletedProcess(a, 0, "", ""))[1]), env={}, home=home, http_get=lambda u, _h, _t, _wh=wrong_dom_http: (_wh.append(u), (200, readyz_ok, None))[1])
                 self.assertTrue(not w_rep["ok"] and not w_rep["env_written"] and not wrong_dom_sets and not wrong_dom_http and not env_path.exists() and "refusing --sync-railway" in w_rep["error"])
-            # --sync-railway without --rotate-token refuses on both 401 and ambiguous 404 (prevents unconsented shared token replacement).
-            for blocked_code in (401, 404):
+            # --sync-railway without --rotate-token still refuses on auth_mismatch (401/403) and transient errors (503) to prevent unconsented rotation of an active token.
+            for blocked_code in (401, 403):
                 busy_sets: list[list[str]] = []
                 busy_rep = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", railway_service="cloud-gate", railway_env="production", sync_railway=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, _br=busy_sets, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (subprocess.CompletedProcess(a, 0, rw_domains, "") if a[:3] == ["railway", "domain", "list"] else (_br.append(list(a)), subprocess.CompletedProcess(a, 0, "", ""))[1]), env={}, home=home, http_get=lambda u, _h, _t, _c=blocked_code: (200, readyz_ok, None) if u.endswith("/readyz") else (_c, b"", None))
                 self.assertTrue(not busy_rep["ok"] and not busy_rep["env_written"] and not busy_sets and not env_path.exists() and busy_rep["railway_hint"] is None and "--rotate-token" in busy_rep["remediation"])
+            err_sets: list[list[str]] = []
+            err_rep = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", railway_service="cloud-gate", railway_env="production", sync_railway=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (subprocess.CompletedProcess(a, 0, rw_domains, "") if a[:3] == ["railway", "domain", "list"] else (err_sets.append(list(a)), subprocess.CompletedProcess(a, 0, "", ""))[1]), env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (503, b"", None))
+            self.assertTrue(not err_rep["ok"] and not err_rep["env_written"] and not err_sets and not env_path.exists())
+            # On brand-new Cloud Gate (404 worker_api_disabled with worker_pool enabled), --sync-railway bootstraps without --rotate-token (redeploy pending keeps saved 0600 worker.env).
+            boot_sets: list[tuple[list[str], object]] = []
+            boot_rep = worker_service.run_worker_pair(control_plane_url="https://gate.example.com", railway_service="cloud-gate", railway_env="production", sync_railway=True, apply=True, skip_smoke=True, no_launchctl=True, run=lambda a, **kw: subprocess.CompletedProcess(a, 113, "", "not loaded") if a[:2] == ["launchctl", "print"] else (subprocess.CompletedProcess(a, 0, rw_domains, "") if a[:3] == ["railway", "domain", "list"] else (boot_sets.append((list(a), kw.get("input"))), subprocess.CompletedProcess(a, 0, "", ""))[1]), env={}, home=home, http_get=lambda u, _h, _t: (200, readyz_ok, None) if u.endswith("/readyz") else (404, b"", None))
+            self.assertTrue(not boot_rep["ok"] and boot_rep["env_written"] and boot_rep.get("redeploy_pending") is True and len(boot_sets) == 1 and env_path.exists() and stat.S_IMODE(os.lstat(env_path).st_mode) == 0o600)
+            env_path.unlink()
             for code in (401, 403):
                 def mismatch_http(url: str, _h: dict[str, str], _t: float, _c: int = code) -> tuple[int | None, bytes, str | None]:
                     return (200, readyz_ok, None) if url.endswith("/readyz") else (_c, b'{"error":"unauthorized"}', None)
