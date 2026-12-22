@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
 from code_mower import config as cfg_mod
 from code_mower import decisions, p2_cap, p2_gate_bridge
+from tests.legacy_config_fixtures import write_dogfood_config
 
 STARTER_CONFIG = Path(__file__).resolve().parents[1] / "src" / "code_mower" / "templates" / "code-mower.example.yml"
 
@@ -444,8 +446,9 @@ class P2CapEvaluatorTests(unittest.TestCase):
         ev_stale_b = p2_cap.evaluate_p2_cap([*base_chain, _rec(h4, "codex", 0, 0, 4, True, (c1, f_b0, f_c0, c5), "2026-04-01T10:04:00Z", files=((c1, "src/c.py"), (f_b0, "src/b.py"), (f_c0, "src/c.py"), (c5, "src/z.py")), changed=("src/b.py",))], current_head_sha=h4, p2_round_limit=2)
         ev_honest_c = p2_cap.evaluate_p2_cap([*base_chain, _rec(h4, "codex", 0, 0, 4, True, (f_b0, f_b_new, f_c0, c5), "2026-04-01T10:04:00Z", files=((f_b0, "src/b.py"), (f_b_new, "src/b.py"), (f_c0, "src/c.py"), (c5, "src/z.py")), changed=("src/c.py",)), _rec(h5, "codex", 0, 0, 3, True, (f_b0, f_c0, c5), "2026-04-01T10:05:00Z", files=((f_b0, "src/b.py"), (f_c0, "src/c.py"), (c5, "src/z.py")), changed=("src/b.py",))], current_head_sha=h5, p2_round_limit=2)
         self.assertEqual(((ev_stale_b.eligible, ev_stale_b.counted_rounds, ev_stale_b.resolved_progress_count), (ev_honest_c.eligible, ev_honest_c.counted_rounds, ev_honest_c.resolved_progress_count)), ((False, 1, 0), (True, 2, 1)))
-        # 4. Repo root code-mower.yml explicitly dogfoods audit.p2_round_limit: 6.
-        root_cfg = cfg_mod.load_config(Path(__file__).resolve().parents[1] / "code-mower.yml")
+        # 4. Dogfood-style config with audit.p2_round_limit: 6 loads and validates cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            root_cfg = cfg_mod.load_config(write_dogfood_config(Path(tmp)))
         self.assertEqual((cfg_mod.validate_config(root_cfg), root_cfg["audit"]["p2_round_limit"], cfg_mod.p2_cap_config_from_config(root_cfg).p2_round_limit), ([], "6", 6))
 
     def test_issue_1305_same_file_churn_genuine_and_anti_gaming(self) -> None:

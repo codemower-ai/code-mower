@@ -19,6 +19,7 @@ from code_mower.builder_lineage import (
 )
 from code_mower.provider_runners.lineage import acquire
 from lineage_consumer_fixtures import HEAD, REPO, complete_pr, git, pinned_repo, policy
+from tests.legacy_config_fixtures import materialize_workflows
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -152,7 +153,10 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
         codex_pass = {"user": {"login": "codex-audit-bot"},
                       "body": f"Head SHA: `{HEAD}`\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"}
         marker = 'python3 - "${labels_file}" "${comments_file}" "${events_file}" "${pr_file}" "${audit_runs_file}" <<\'PY\'\n'
-        for source in (ROOT / ".github/workflows/code-mower-gate.yml",
+        mat_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(mat_tmp.cleanup)
+        rendered_gate = materialize_workflows(Path(mat_tmp.name)) / ".github/workflows/code-mower-gate.yml"
+        for source in (rendered_gate,
                        ROOT / "src/code_mower/templates/workflows/code-mower-gate.yml.j2"):
             script = textwrap.dedent(source.read_text(encoding="utf-8").split(marker, 1)[1].split("\n          PY", 1)[0])
             with tempfile.TemporaryDirectory() as tmp:

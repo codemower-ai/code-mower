@@ -12,6 +12,7 @@ from pathlib import Path
 from code_mower import cli as code_mower_cli
 from code_mower import config as code_mower_config
 from code_mower import policy_profiles, preflight
+from tests.legacy_config_fixtures import write_dogfood_config
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -260,20 +261,20 @@ class PolicyProfilesTests(unittest.TestCase):
             self.assertEqual(json.loads(out_invalid)["error_code"], "INVALID_POLICY_PROFILE")
 
     def test_policy_show_control_knobs_text_and_json_across_configs(self) -> None:
-        root_cfg = Path(__file__).resolve().parents[1] / "code-mower.yml"
-        out, err, out_j = StringIO(), StringIO(), StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            rc = code_mower_cli.main(["policy", "show", "--config", str(root_cfg)])
-        self.assertEqual((rc, err.getvalue()), (0, ""))
-        self.assertLessEqual(len(out.getvalue().strip().splitlines()), 15)
-        self.assertIn("1. Profile:         team (default)", out.getvalue())
-        self.assertIn("merge_authority=codex, claude_audit | info=gitar", out.getvalue())
-        self.assertIn("builder_wip_cap=5", out.getvalue())
-        with redirect_stdout(out_j):
-            self.assertEqual(code_mower_cli.main(["policy", "show", "--config", str(root_cfg), "--json"]), 0)
-        data = json.loads(out_j.getvalue())
-        self.assertEqual((data["profile"]["name"], data["severities"]["blocking"], data["severities"]["p2_round_limit"], data["gate"]["publisher"], data["budgets"]["builder_wip_cap"], data["reviewer_lanes"]["merge_authority"], data["reviewer_lanes"]["informational"]), ("team", ["P0", "P1", "P2"], 6, "actions", 5, ["codex", "claude_audit"], ["gitar"]))
         with tempfile.TemporaryDirectory() as tmp:
+            root_cfg = write_dogfood_config(Path(tmp))
+            out, err, out_j = StringIO(), StringIO(), StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = code_mower_cli.main(["policy", "show", "--config", str(root_cfg)])
+            self.assertEqual((rc, err.getvalue()), (0, ""))
+            self.assertLessEqual(len(out.getvalue().strip().splitlines()), 15)
+            self.assertIn("1. Profile:         team (default)", out.getvalue())
+            self.assertIn("merge_authority=codex, claude_audit | info=gitar", out.getvalue())
+            self.assertIn("builder_wip_cap=5", out.getvalue())
+            with redirect_stdout(out_j):
+                self.assertEqual(code_mower_cli.main(["policy", "show", "--config", str(root_cfg), "--json"]), 0)
+            data = json.loads(out_j.getvalue())
+            self.assertEqual((data["profile"]["name"], data["severities"]["blocking"], data["severities"]["p2_round_limit"], data["gate"]["publisher"], data["budgets"]["builder_wip_cap"], data["reviewer_lanes"]["merge_authority"], data["reviewer_lanes"]["informational"]), ("team", ["P0", "P1", "P2"], 6, "actions", 5, ["codex", "claude_audit"], ["gitar"]))
             for name, yml, want in (
                 ("solo", "version: 1\naudit:\n  policy_profile: solo\n  budget_usd: '3.50'\n", ("solo", ["P0", "P1"], "actions")),
                 ("regulated", "version: 1\naudit:\n  policy_profile: regulated\n  p2_round_limit: 4\n  p2_limit_require_owner: true\n  protected_paths:\n    - security/\ngate:\n  publisher: cloud_app\nowner_surface:\n  owner_login: repo-owner\ndecisions:\n  authorities:\n    - triage-bot\nmerge_authority_excludes_author: false\n", ("regulated", ["P0", "P1", "P2"], "cloud_app")),

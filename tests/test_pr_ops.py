@@ -8,10 +8,11 @@ import tempfile
 import unittest
 from unittest import mock
 import yaml
-from code_mower import audit_labeler_lib as lib, audit_publication as pub, config as cm_config, pr_ops, provider_capabilities
+from code_mower import audit_labeler_lib as lib, audit_publication as pub, pr_ops, provider_capabilities
+from tests.legacy_config_fixtures import dogfood_config, write_dogfood_config
 ROOT, REPO, SHA1, SHA2 = Path(__file__).resolve().parents[1], "owner/repo", "a" * 40, "b" * 40
 def _base_cfg() -> dict:
-    return dict(provider_capabilities.normalize_config(cm_config.load_config(ROOT / "code-mower.yml")))
+    return dict(provider_capabilities.normalize_config(dogfood_config()))
 def _make_pr(*, number: int = 42, head_sha: str = SHA1, state: str = "open", author: str = "octocat", branch: str = "fix/neutral", labels: tuple[str, ...] = (), head_repo: str | None = REPO) -> dict:
     return {"number": number, "state": state, "commits": 1, "user": {"login": author}, "labels": [{"name": lbl} for lbl in labels], "head": {"sha": head_sha, "ref": branch, "repo": ({"full_name": head_repo} if head_repo else None)}, "base": {"ref": "main", "repo": {"full_name": REPO, "default_branch": "main"}}}
 def _attested_pub_comment(*, pr_number: int = 42, head_sha: str = SHA1, lane: str = "codex", verdict: str = "PASS", run_id: int = 9001, comment_id: int = 7001, repo_id: int = 12345) -> tuple[dict, str, dict]:
@@ -106,20 +107,28 @@ class PrOpsTests(unittest.TestCase):
             for bad in ("../escape.yml", "link.yml"):
                 self.assertRaises(ValueError, pr_ops.resolve_safe_config_path, bad, caller_root=root)
             [self.assertRaises(ValueError, pr_ops.render_pr_ops_caller_workflow, **kw) for kw in ({"reusable_ref": "main"}, {"reusable_ref": "v1.12.0", "config_path": "${{ secrets.X }}/code-mower.yml"})]
-            reusable, rendered_text = ROOT / ".github/workflows/code-mower-pr-ops-reusable.yml", pr_ops.render_pr_ops_caller_workflow(reusable_ref="v1.12.0", runner_enabled_var="CUSTOM_RUNNER_ON")
+            rendered_text = pr_ops.render_pr_ops_caller_workflow(reusable_ref="v1.12.0", runner_enabled_var="CUSTOM_RUNNER_ON")
             self.assertIn("vars.CUSTOM_RUNNER_ON", rendered_text); self.assertNotIn("secrets: inherit", rendered_text)  # noqa: E702
             rendered = root / "code-mower-pr-ops.yml"; rendered.write_text(rendered_text, encoding="utf-8")  # noqa: E702
-            parsed_wf = yaml.safe_load(reusable.read_text(encoding="utf-8"))
-            self.assertTrue((parsed_wf.get("on") or parsed_wf[True])["workflow_call"]["inputs"]["runtime_ref"]["required"]); self.assertIn("-{0}-{1}", str(parsed_wf["jobs"]["pr-ops"]["concurrency"]["group"]))  # noqa: E702
+            parsed_caller = yaml.safe_load(rendered_text)
+            self.assertEqual(parsed_caller["jobs"]["pr-ops"]["with"]["runtime_ref"], "v1.12.0"); self.assertTrue(parsed_caller["jobs"]["pr-ops"]["uses"].endswith("/code-mower-pr-ops-reusable.yml@v1.12.0"))  # noqa: E702
+            lint_targets = [rendered]
+            if (reusable := ROOT / ".github/workflows/code-mower-pr-ops-reusable.yml").is_file():
+                parsed_wf = yaml.safe_load(reusable.read_text(encoding="utf-8"))
+                self.assertTrue((parsed_wf.get("on") or parsed_wf[True])["workflow_call"]["inputs"]["runtime_ref"]["required"]); self.assertIn("-{0}-{1}", str(parsed_wf["jobs"]["pr-ops"]["concurrency"]["group"]))  # noqa: E702
+                lint_targets.append(reusable)
             if actionlint_bin := shutil.which("actionlint"):
-                for wf in (reusable, rendered):
+                for wf in lint_targets:
                     proc = subprocess.run([actionlint_bin, str(wf)], capture_output=True, text=True, check=False); self.assertEqual(proc.returncode, 0, f"{wf}: {proc.stdout}\n{proc.stderr}")  # noqa: E702
 
     def test_main_comment_fetch_retries_transient_drift_once_and_fails_closed_on_persistent_drift(self) -> None:
         pr = _make_pr(labels=("builder:antigravity",))
         c1 = [{"id": 1, "body": "initial", "user": {"login": "octocat"}}]
         c2 = c1 + [{"id": 2, "body": "concurrent", "user": {"login": "octocat"}}]
-        argv = ["--repo", REPO, "--pr", "42", "--event-action", "opened", "--config", str(ROOT / "code-mower.yml"), "--dry-run"]
+        cfg_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(cfg_tmp.cleanup)
+        cfg_path = write_dogfood_config(Path(cfg_tmp.name))
+        argv = ["--repo", REPO, "--pr", "42", "--event-action", "opened", "--config", str(cfg_path), "--dry-run"]
         env = {"GITHUB_TOKEN": "tok"}
         for name, snaps, expected_rc in (
             ("transient_recovers", [c1, c2, c2, c2], 0),

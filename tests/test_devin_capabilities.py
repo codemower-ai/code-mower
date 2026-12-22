@@ -131,7 +131,7 @@ class DevinCapabilityTests(unittest.TestCase):
             normalize_lane("devin_cli", legacy)
 
     def test_shipped_root_config_loads_without_semantic_normalization(self):
-        loaded = config.load_config(ROOT / "code-mower.yml")
+        loaded = config.load_config(STARTER)
         self.assertIn(loaded["version"], (1, "1"))
         self.assertTrue(loaded["lanes"])
         self.assertEqual(config.validate_config(loaded), [])

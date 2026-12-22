@@ -17,6 +17,7 @@ from unittest import mock
 from code_mower import init as initialization
 from code_mower import config, devin_sessions, lane_delivery, lane_handoff, lane_runtime
 from code_mower.remote_session import FakeProvider, RemoteError, RemoteSessions
+from tests.legacy_config_fixtures import dogfood_config
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
@@ -278,7 +279,7 @@ exec(sys.argv[-1])
                 self.assertEqual(Path(result), Path(sys.executable))
 
     def test_checked_in_runner_is_generated_from_canonical_configuration(self):
-        plan = initialization.render_init_plan(config.load_config(ROOT / "code-mower.yml"), package_mode=True)
+        plan = initialization.render_init_plan(dogfood_config(), package_mode=True)
         entry = next(row for row in plan.data["generated_files"]
                      if row["path"] == initialization.LANE_MAC_RUNNER_SCRIPT_PATH)
         template = (ROOT / "src/code_mower" / initialization.LANE_MAC_RUNNER_SCRIPT_TEMPLATE).read_text()
@@ -314,7 +315,7 @@ exec(sys.argv[-1])
             self.assertIn("configured LANE_PYTHON executable is unavailable", result.stderr)
 
     def test_canonical_execution_selection_is_explicit_and_validated(self):
-        cfg = config.load_config(ROOT / "code-mower.yml")
+        cfg = dogfood_config()
         cfg["owner_surface"]["lane_runner_builders"] = ["devin"]
         plan = initialization.render_init_plan(cfg, package_mode=True)
         entry = next(row for row in plan.data["generated_files"]

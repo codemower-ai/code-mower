@@ -375,7 +375,9 @@ class ContextConfigurationTests(unittest.TestCase):
                     context.normalize_policy({**policy(), key: value})
 
     def test_existing_configs_are_unchanged_and_invalid_context_is_reported(self) -> None:
-        cfg = config.load_config(Path(__file__).resolve().parents[1] / "code-mower.yml")
+        cfg = config.load_config(
+            Path(__file__).resolve().parents[1] / "src/code_mower/templates/code-mower.example.yml"
+        )
         self.assertEqual(config.validate_config(cfg), [])
         self.assertEqual(config.validate_config({**cfg, "context": policy()}), [])
         errors = config.validate_config(
