@@ -177,20 +177,32 @@ def _verified_local_base_sha(
     base_ref: str,
     *,
     expected_base_sha: str | None,
+    revalidate_base_sha: Callable[[], str | None] | None = None,
 ) -> str | None:
-    """Return local 40-hex commit SHA when compatible with ``expected_base_sha``, raising on divergence."""
+    """Return local 40-hex commit SHA when compatible with ``expected_base_sha`` and live target, raising on drift."""
 
     pinned = _local_commit_sha(repo_path, base_ref)
     if pinned is None:
         return None
-    if expected_base_sha is not None and not verify_base_sha_is_ancestor(
-        repo_path,
-        expected_base_sha,
-        pinned,
-        authoritative_base_sha=pinned,
-    ):
+    authoritative = pinned
+    if revalidate_base_sha is not None:
+        fresh_sha = revalidate_base_sha()
+        if not isinstance(fresh_sha, str) or not _SHA40_RE.fullmatch(fresh_sha.strip()):
+            raise ValueError("GitHub base branch head SHA unavailable")
+        authoritative = fresh_sha.strip().lower()
+    if expected_base_sha is not None:
+        if not verify_base_sha_is_ancestor(
+            repo_path,
+            expected_base_sha,
+            pinned,
+            authoritative_base_sha=authoritative,
+        ):
+            raise ValueError(
+                f"verified base revision {pinned} does not match live target or PR base SHA {expected_base_sha}"
+            )
+    elif authoritative != pinned:
         raise ValueError(
-            f"verified base revision {pinned} does not match or descend from PR base SHA {expected_base_sha}"
+            f"verified base revision {pinned} does not match live base branch head {authoritative}"
         )
     return pinned
 
@@ -218,7 +230,12 @@ def fetch_base_ref(
     """
 
     if allow_verified_local_sha:
-        pinned = _verified_local_base_sha(repo_path, base_ref, expected_base_sha=expected_base_sha)
+        pinned = _verified_local_base_sha(
+            repo_path,
+            base_ref,
+            expected_base_sha=expected_base_sha,
+            revalidate_base_sha=revalidate_base_sha,
+        )
         if pinned is not None:
             return pinned
     remote_tracking_prefix = f"refs/remotes/{remote}/"
@@ -277,7 +294,12 @@ def fetch_base_ref_sha(
     """
 
     if allow_verified_local_sha:
-        pinned = _verified_local_base_sha(repo_path, base_ref, expected_base_sha=expected_base_sha)
+        pinned = _verified_local_base_sha(
+            repo_path,
+            base_ref,
+            expected_base_sha=expected_base_sha,
+            revalidate_base_sha=revalidate_base_sha,
+        )
         if pinned is not None:
             return pinned
     remote_branch, local_ref, fetch_refspec, temporary_ref = _base_ref_target(

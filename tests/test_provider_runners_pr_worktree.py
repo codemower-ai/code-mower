@@ -405,8 +405,15 @@ class ProviderRunnersPrWorktreeTests(unittest.TestCase):
             fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main")
         with self.assertRaises(subprocess.CalledProcessError):
             fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main")
-        self.assertEqual(fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", allow_verified_local_sha=True), new_base_sha)
-        self.assertEqual(fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", allow_verified_local_sha=True), new_base_sha)
+        self.assertEqual(fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha, allow_verified_local_sha=True), new_base_sha)
+        self.assertEqual(fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha, allow_verified_local_sha=True), new_base_sha)
+        # Revalidation reporting a moved target branch or unavailable SHA fails closed even with allow_verified_local_sha=True!
+        for bad_live in (base_sha, pr_sha, None, ""):
+            with self.subTest(bad_live=bad_live):
+                with self.assertRaises(ValueError):
+                    fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda v=bad_live: v, allow_verified_local_sha=True)
+                with self.assertRaises(ValueError):
+                    fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", revalidate_base_sha=lambda v=bad_live: v, allow_verified_local_sha=True)
         # Even with allow_verified_local_sha=True, a diverged or advanced expected_base_sha fails closed!
         for incompatible_base in (pr_sha, "f" * 40, tree_sha, "not-a-sha"):
             with self.subTest(incompatible_base=incompatible_base):

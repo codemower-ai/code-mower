@@ -1751,6 +1751,10 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
     if config.verified_base_sha is not None:
         if not isinstance(config.verified_base_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", config.verified_base_sha.strip()):
             raise ValueError(f"invalid verified_base_sha: {config.verified_base_sha!r}")
+        if not isinstance(pr_base_ref, str) or not pr_base_ref.strip():
+            raise ValueError("GitHub pull request response did not include base.ref")
+        if config.base_ref.strip() not in {f"origin/{pr_base_ref.strip()}", f"refs/remotes/origin/{pr_base_ref.strip()}"}:
+            raise ValueError(f"PR base branch {pr_base_ref!r} does not match verified base ref {config.base_ref!r}")
         if not isinstance(pr_base.get("sha"), str) or not str(pr_base.get("sha")).strip():
             raise ValueError("GitHub pull request response did not include base.sha")
         verified_pin = config.verified_base_sha.strip().lower()
