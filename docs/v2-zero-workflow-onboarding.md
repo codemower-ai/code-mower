@@ -153,9 +153,10 @@ To load policy into the Hosted Cloud Gate, enable automatic
   `CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE` are removed; setting the removed
   `REPO_POLICIES` env vars now fails closed at startup.)
 
-Also set `CODE_MOWER_GITHUB_APP_OWNER_LOGINS` on the Hosted Cloud Gate (or
-populate `owner_logins` and `decision_authorities` in `.code-mower/policy.yml`)
-so repository owner approvals can unblock protected-path guardrails.
+Also set `CODE_MOWER_GITHUB_APP_OWNER_LOGINS` on the Hosted Cloud Gate so
+repository owner approvals can unblock protected-path guardrails (or, if using
+legacy `code-mower.yml`, configure `owner_surface.owner_login` and
+`decisions.authorities`).
 
 ### Step 3 (Optional): Preview Existing Governance Translation
 
