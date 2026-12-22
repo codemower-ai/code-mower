@@ -1,0 +1,55 @@
+"""Unit tests for active-doc version drift detection in scripts/render_release.py."""
+
+from __future__ import annotations
+
+import importlib.util, tempfile, unittest  # noqa: E401
+from pathlib import Path
+import yaml
+
+from code_mower import release_metadata
+
+ROOT = Path(__file__).resolve().parents[1]
+_SPEC = importlib.util.spec_from_file_location("render_release_drift_mod", ROOT / "scripts/render_release.py")
+assert _SPEC and _SPEC.loader
+render_release = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(render_release)
+
+
+class RenderReleaseActiveDocDriftTests(unittest.TestCase):
+    def _make_repo(self, version: str = "2.3.0") -> Path:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        repo = Path(td.name)
+        (repo / "pyproject.toml").write_text(f'[project]\nname = "code-mower"\nversion = "{version}"\n', encoding="utf-8")
+        docs = {"notes": "docs/v230-release-notes.md", "qualification": "docs/v230-qualification.md", "runbook": "docs/v230-release-runbook.md", "installation": "docs/install.md", "publication": "docs/pypi-release.md"}
+        for rel in docs.values():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text("synthetic\n", encoding="utf-8")
+        marker = f"{render_release.START}\nplaceholder\n{render_release.END}\n"
+        for rel in ("README.md", "docs/install.md", "docs/pypi-release.md"): (repo / rel).write_text(marker, encoding="utf-8")  # noqa: E701
+        manifest = {"schema": release_metadata.SCHEMA, "version": version, "previous_version": "2.2.0", "previous_wheel_sha256": "a" * 64, "tag": f"v{version}", "package_spec": f"code-mower=={version}", "stage": "stable", "python": {"minimum": "3.12", "tested": ["3.12"]}, "documents": docs, "required_modules": ["release_metadata.py"], "required_docs": list(docs.values()), "rehearsal_schema": "code_mower.release_rehearsal.v1"}
+        (repo / release_metadata.MANIFEST_PATH).write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+        render_release.render(repo, check=False)
+        return repo
+
+    def test_current_repo_passes_active_doc_drift_check(self) -> None:
+        self.assertEqual(render_release.render(ROOT, check=True), [])
+
+    def test_stale_current_surface_claims_are_flagged(self) -> None:
+        repo = self._make_repo("2.3.0")
+        (repo / "docs/guide.md").write_text("## Current v2.2.0 Client Surface\nAvailable since `code-mower==1.4.0` and present in the current `code-mower==2.2.0`.\nInstall from PyPI: `code-mower==2.2.0`.\nCODE_MOWER_IMAGE=code-mower-runtime:v2.2.0-rc1\nStart here (v2.2.0):\nhttps://github.com/codemower-ai/code-mower/blob/v2.2.0/docs/quickstart.md\nRemains available in current v2.2.0.\n", encoding="utf-8")
+        self.assertEqual(len(render_release.find_active_doc_version_drift(repo, "2.3.0")), 7)
+        with self.assertRaisesRegex(ValueError, "active-doc version drift detected"):
+            render_release.render(repo, check=True)
+
+    def test_excluded_paths_and_historical_mentions_are_allowed(self) -> None:
+        repo = self._make_repo("2.3.0")
+        for rel in ("docs/archive/old.md", "docs/v220-release-notes.md", "docs/release-history.md", "docs/early-adopter-v05.md"):
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text("Install `code-mower==2.2.0`.\n## Current v2.2.0\n", encoding="utf-8")
+        (repo / "docs/guide.md").write_text("Available since `code-mower==1.4.0` and present in `code-mower==2.3.0`.\nLegacy flag (deprecated in `v2.2.0`, introduced in `v1.5.0`).\nFor example, `code-mower==2.2.0`.\ne.g. `code-mower==2.2.0` or MCP SDK 2.2.0.\n## v1.4.2 Historical Runbook\npip install code-mower==1.4.2\n", encoding="utf-8")
+        self.assertEqual((render_release.find_active_doc_version_drift(repo, "2.3.0"), render_release.render(repo, check=True)), ([], []))
+
+
+if __name__ == "__main__":
+    unittest.main()

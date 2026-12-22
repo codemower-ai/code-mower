@@ -5,7 +5,11 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import sys
+import tomllib
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -15,6 +19,19 @@ from code_mower.release_metadata import ReleaseMetadataError, load_release_metad
 
 START = "<!-- code-mower:release-facts:start -->"
 END = "<!-- code-mower:release-facts:end -->"
+_EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v|^docs/release-history\.md\Z|^docs/(?:.+/)?[^/]+-v[0-9])")
+_HISTORICAL_H2_RE = re.compile(r"^##\s+v([0-9]+\.[0-9]+\.[0-9]+)\b")
+_CLAUSE_SPLIT_RE = re.compile(r"(?:;|(?<!\be\.g)(?<!\bi\.e)\.(?=\s|$)|\band\b|\bbut\b)", re.IGNORECASE)
+_HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:\b(?:since|deprecated\s+in|introduced\s+in|superseded|upgraded?\s+from|for\s+example|mcp\s+sdk|sdk)\b|\be\.g\.)")
+_EXAMPLE_PREFIX_RE = re.compile(r"(?i)(?:\bfor\s+example\b|\be\.g\.)")
+_CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
+    ("package-spec", False, re.compile(r"code-mower(?:\[[A-Za-z0-9._,-]+\])?==([0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc|post|dev)[0-9]+)?)(?![0-9A-Za-z_-]|\.[0-9])")),
+    ("current-version", True, re.compile(r"(?i)\bcurrent\s+v([0-9]+\.[0-9]+\.[0-9]+)(?![0-9A-Za-z_-]|\.[0-9])")),
+    ("runtime-image", False, re.compile(r"code-mower-runtime:v([0-9]+\.[0-9]+\.[0-9]+)(?:-[A-Za-z0-9._-]+)?(?![0-9A-Za-z_-]|\.[0-9])")),
+    ("start-here", True, re.compile(r"(?i)\bStart\s+here\s*\(v([0-9]+\.[0-9]+\.[0-9]+)\)")),
+    ("blob-tag", False, re.compile(r"github\.com/codemower-ai/code-mower/blob/v([0-9]+\.[0-9]+\.[0-9]+)/")),
+    ("current-claim", True, re.compile(r"(?i)\b(?:remain\s+outside|on\s+clean\s+repositories\s+in)\s+`?v([0-9]+\.[0-9]+\.[0-9]+)`?(?![0-9A-Za-z_-]|\.[0-9])")),
+)
 
 
 def _replace_region(text: str, body: str, path: Path) -> str:
@@ -68,6 +85,73 @@ def _publication_body(metadata) -> str:
     )
 
 
+def _current_package_version(repo_root: Path, metadata_version: str) -> str:
+    pyproject = repo_root / "pyproject.toml"
+    if not pyproject.is_file():
+        return metadata_version
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    version = data.get("project", {}).get("version") if isinstance(data.get("project"), dict) else None
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError("pyproject.toml is missing [project].version")
+    if version.strip() != metadata_version:
+        raise ValueError(f"pyproject.toml version ({version.strip()}) does not match release.yml ({metadata_version})")
+    return version.strip()
+
+
+def _load_frozen_doc_paths(repo_root: Path) -> set[str]:
+    manifest = repo_root / "docs" / "docs-manifest.yml"
+    if not manifest.is_file() or manifest.is_symlink():
+        return set()
+    try:
+        data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"cannot parse docs/docs-manifest.yml: {exc}") from exc
+    docs = data.get("documents") if isinstance(data, dict) else None
+    return {str(e["path"]) for e in docs if isinstance(e, dict) and isinstance(e.get("path"), str) and e.get("status") in {"frozen", "archived"}} if isinstance(docs, list) else set()
+
+
+def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list[str]:
+    docs_dir = repo_root / "docs"
+    if not docs_dir.is_dir():
+        return []
+    frozen, findings = _load_frozen_doc_paths(repo_root), []
+    for path in sorted(docs_dir.rglob("*.md")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        if rel in frozen or _EXCLUDED_DOC_RE.search(rel):
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if any(ln.lower().startswith("historical:") for ln in [s for s in (x.strip() for x in lines) if s][:5]):
+            continue
+        in_fence = in_hist_sec = False
+        sec_lines, prev_line = 0, ""
+        for lineno, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if stripped.startswith(("```", "~~~")):
+                in_fence, prev_line = not in_fence, ""
+                continue
+            if not in_fence and stripped.startswith(("# ", "## ")):
+                m_h2 = _HISTORICAL_H2_RE.match(stripped)
+                in_hist_sec, sec_lines, prev_line = bool(m_h2 and m_h2.group(1) != current_version), 0, ""
+            if not stripped:
+                prev_line = ""
+                continue
+            if not in_fence and not stripped.startswith(("# ", "## ")):
+                sec_lines += 1
+                in_hist_sec = in_hist_sec or (sec_lines <= 3 and "historical evidence" in stripped.lower())
+            if not in_hist_sec:
+                for kind, strict_current, rx in _CURRENT_SURFACE_PATTERNS:
+                    for m in rx.finditer(line):
+                        if (found := m.group(1)) == current_version:
+                            continue
+                        clause = _CLAUSE_SPLIT_RE.split(f"{prev_line} {line[:m.start()]}" if prev_line else line[:m.start()])[-1][-48:]
+                        if not (_EXAMPLE_PREFIX_RE if strict_current else _HISTORICAL_PREFIX_RE).search(clause):
+                            findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")
+            prev_line = stripped
+    return findings
+
+
 def render(repo_root: Path, *, check: bool) -> list[str]:
     metadata = load_release_metadata(repo_root)
     regions = {
@@ -84,8 +168,11 @@ def render(repo_root: Path, *, check: bool) -> list[str]:
             changed.append(relative.as_posix())
             if not check:
                 path.write_text(rendered, encoding="utf-8")
-    if check and changed:
-        raise ValueError("release facts are stale in: " + ", ".join(changed))
+    if check:
+        drift = find_active_doc_version_drift(repo_root, _current_package_version(repo_root, metadata.version))
+        errors = [*(["release facts are stale in: " + ", ".join(changed)] if changed else []), *(["active-doc version drift detected:\n  " + "\n  ".join(drift)] if drift else [])]
+        if errors:
+            raise ValueError("; ".join(errors))
     return changed
 
 
