@@ -43,8 +43,9 @@ _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
     ("blob-label", False, re.compile(rf"\[[^\]\n]*?`?v({_PEP440_VER})`?[^\]\n]*\]\(https://github\.com/codemower-ai/code-mower/blob/v{_PEP440_VER}/")),
     ("release-link", False, re.compile(rf"github\.com/codemower-ai/code-mower/releases/tag/v({_PEP440_VER})")),
     ("release-label", False, re.compile(rf"\[[^\]\n]*?`?v({_PEP440_VER})`?[^\]\n]*\]\(https://github\.com/codemower-ai/code-mower/releases/tag/v{_PEP440_VER}\)")),
-    ("release-tag", False, re.compile(rf"(?i)(?:\bCode\s+Mower\s+|\bConfirm\s+|(?<![A-Za-z0-9-])--tag(?:\s+|=))[`*_]*v({_SEMVER_VER})[`*_]*{_VER_END}")),
-    ("install-pin-tag", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])[`*_]*v({_SEMVER_VER})[`*_]*\s+(?:pin|source\s+pin|publication|uses\s+the\s+exact\s+install\s+pin)\b")),
+    ("release-tag", False, re.compile(rf"(?i)(?:\bCode\s+Mower\s+|\bConfirm\s+|\bGitHub\s+tag\s+|\bLive\s+|\brecommended\s+in\s+|(?<![A-Za-z0-9-])--tag(?:\s+|=))[`*_]*v({_SEMVER_VER})[`*_]*{_VER_END}")),
+    ("install-pin-tag", False, re.compile(rf"(?i)(?<![A-Za-z0-9=-])[`*_]*v({_SEMVER_VER})[`*_]*\s+(?:pin|source\s+pin|publication|uses\s+the\s+exact\s+install\s+pin|posture|deployment\s+posture|supervised-pilot\s+source|hosted\s+app|retains\s+the|qualification\s+contract|runbook)\b")),
+    ("release-line", False, re.compile(rf"(?i)(?<![A-Za-z0-9=-])[`*_]*v?({_SEMVER_VER})[`*_]*\s+is\s+the\s+supervised-pilot\s+release\s+line\b")),
     ("current-claim", True, re.compile(rf"(?i)\b(?:remain(?:s)?\s+(?:outside|available\s+in|included\s+in)|are\s+outside|on\s+clean\s+repositories\s+in)\s+[`*_]*v({_SEMVER_VER})[`*_]*{_VER_END}")),
 )
 
