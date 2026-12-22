@@ -1164,8 +1164,11 @@ class GitHubAppClient:
         return payload
 
     @staticmethod
+    def _body_matches_p2_followup(it: Any, *, marker: str, safe_ids: Sequence[str], trusted: frozenset[str]) -> bool:
+        return isinstance(it, Mapping) and str(((it.get("user") or {}).get("login")) or "").strip().lower() in trusted and marker in (body_str := str(it.get("body") or "")) and all(f"`{fid}`" in body_str.split(p2_graduation.P2_FOLLOWUP_ENTRY_MARKER_PREFIX, 1)[0] for fid in safe_ids)
+    @staticmethod
     def _issue_matches_p2_followup(it: Any, *, marker: str, safe_ids: Sequence[str], trusted: frozenset[str], expected_number: int | None = None) -> bool:
-        return isinstance(it, Mapping) and "pull_request" not in it and str(it.get("state") or "").lower() == "open" and type(it.get("number")) is int and it["number"] >= 1 and (expected_number is None or it["number"] == expected_number) and str(((it.get("user") or {}).get("login")) or "").strip().lower() in trusted and marker in (body_str := str(it.get("body") or "")) and all(f"`{fid}`" in body_str.split(p2_graduation.P2_FOLLOWUP_ENTRY_MARKER_PREFIX, 1)[0] for fid in safe_ids)
+        return isinstance(it, Mapping) and "pull_request" not in it and str(it.get("state") or "").lower() == "open" and type(it.get("number")) is int and it["number"] >= 1 and (expected_number is None or it["number"] == expected_number) and GitHubAppClient._body_matches_p2_followup(it, marker=marker, safe_ids=safe_ids, trusted=trusted)
     @staticmethod
     def _p2_followup_lookup_spec(*, pr_number: int, head_sha: str, remaining_finding_ids: Sequence[str], trusted_authors: Sequence[str]) -> tuple[tuple[str, ...], str, frozenset[str]]:
         safe_ids = p2_cap._normalize_finding_ids(remaining_finding_ids)
@@ -1185,15 +1188,15 @@ class GitHubAppClient:
                 if not resp.has_next_page and (resp.has_link_header or len(resp.payload) < 100): done = True; break  # noqa: E701,E702
             truncated = truncated or not done
         return (min(matches) if matches else None), truncated
-    def verify_p2_followup_issue(self, repo: str, issue_number: int, *, pr_number: int, head_sha: str, remaining_finding_ids: Sequence[str], trusted_authors: Sequence[str]) -> bool:
-        """Confirm ``issue_number`` is still an open, trusted, matching P2 follow-up issue."""
+    def verify_p2_followup_issue(self, repo: str, issue_number: int, *, pr_number: int, head_sha: str, remaining_finding_ids: Sequence[str], trusted_authors: Sequence[str], check_comments: bool = True) -> bool:
         num, (safe_ids, marker, trusted) = _positive_id(issue_number), self._p2_followup_lookup_spec(pr_number=pr_number, head_sha=head_sha, remaining_finding_ids=remaining_finding_ids, trusted_authors=trusted_authors)
         if not trusted: return False  # noqa: E701
         try: resp = self.request("GET", f"{self._repo_prefix(repo)}/issues/{num}", halt_on_forbidden=False, halt_on_not_found=False)  # noqa: E701
         except GitHubAPIError as exc:
             if exc.status in {404, 410}: return False  # noqa: E701
             raise
-        return self._issue_matches_p2_followup(resp.payload, marker=marker, safe_ids=safe_ids, trusted=trusted, expected_number=num)
+        if not (isinstance(it := resp.payload, Mapping) and "pull_request" not in it and str(it.get("state") or "").lower() == "open" and it.get("number") == num): return False  # noqa: E701
+        return self._body_matches_p2_followup(it, marker=marker, safe_ids=safe_ids, trusted=trusted) or (check_comments and any(self._body_matches_p2_followup(c, marker=marker, safe_ids=safe_ids, trusted=trusted) for c in self.list_issue_comments(repo, num)))
     def get_issue_comment(self, repo: str, comment_id: int) -> dict[str, Any] | None:
         try: resp = self.request("GET", f"{self._repo_prefix(repo)}/issues/comments/{_positive_id(comment_id)}", halt_on_forbidden=False, halt_on_not_found=False)  # noqa: E701
         except GitHubAPIError as exc:
