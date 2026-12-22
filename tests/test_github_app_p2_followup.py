@@ -71,7 +71,7 @@ def _setup_p2_eligible_server(*, profile_name: str = "active_pr_ops", policy_tex
         server.set_checks(REPO, sha, [ci_pr, {**codex_pl, "id": 200 + idx * 2, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}, {**claude_pl, "id": 201 + idx * 2, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}])
         if idx > 0: server.compares[(REPO, SHAS[idx - 1], sha)] = {"status": "ahead", "files": [{"filename": "src/init.py" if idx == 1 else f"src/mod_{idx - 1}.py", "status": "modified"}]}  # noqa: E701
     server.set_pr(REPO, PR_NUM, head_sha=HEAD, labels=("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), repo_private=False)
-    server.prs[(REPO, PR_NUM)]["base"]["sha"], server.prs[(REPO, PR_NUM)]["head"]["repo"] = BASE_SHA, {"id": 101, "full_name": REPO}
+    server.prs[(REPO, PR_NUM)]["base"]["sha"], server.prs[(REPO, PR_NUM)]["head"]["repo"], server.prs[(REPO, PR_NUM)]["commits"] = BASE_SHA, {"id": 101, "full_name": REPO}, 1
     server.files[(REPO, PR_NUM)], server.timelines[(REPO, PR_NUM)] = [{"filename": "src/mod_5.py", "status": "modified", "additions": 4, "deletions": 2}], timeline
     return server
 
@@ -85,17 +85,16 @@ def _make_reconciler(server: _P2FollowupFakeServer, *, profile_name: str = "acti
 class CloudGateAutoP2FollowupTests(unittest.TestCase):
     def test_happy_path_auto_creates_issue_posts_graduation_and_succeeds_same_pass(self) -> None:
         server = _setup_p2_eligible_server()
+        server.check_runs[(REPO, HEAD)].insert(1, {**audit_dispatch.AuditVerdictPayload(repo=REPO, pr_number=PR_NUM, head_sha=HEAD, lane="codex", verdict="blocked", digest="9" * 64, summary="Old", findings_count=1, findings=({"finding_id": f"codex:{6:020x}", "severity": "P2", "file": "src/old.py", "line": 1, "title": "Stale superseded title"},)).to_check_run_payload(), "id": 199, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:09:00Z", "completed_at": "2026-12-14T00:09:00Z"})
         res = (rec := _make_reconciler(server)[1]).reconcile_pr(REPO, PR_NUM)
         issue, comment_body = server.created_issues[0], server.posted_comments[0]["body"]
         self.assertEqual((res.status, res.verdict.state, res.verdict.reasons, len(server.created_issues), len(server.posted_comments), issue["labels"], "#500" in res.verdict.description), ("published", "success", ("p2_round_limit_graduated",), 1, 1, ["code-mower:p2-followup"], True))
-        self.assertTrue(all(t in issue["body"] for t in (f"codex:{6:020x}", "src/mod_5.py:15", "Close idle socket handle", "CODE_MOWER_P2_FOLLOWUP:")) and all(t in comment_body for t in ("CODE_MOWER_P2_CAP_GRADUATED:", '"followup_issue":"#500"', '"base_ref":"main"')) and not any("CODE_MOWER_FIX_ROUND:" in c["body"] for c in server.posted_comments))
+        self.assertTrue(all(t in issue["body"] for t in (f"codex:{6:020x}", "src/mod_5.py:15", "Close idle socket handle", "CODE_MOWER_P2_FOLLOWUP:")) and "Stale superseded title" not in issue["body"] and all(t in comment_body for t in ("CODE_MOWER_P2_CAP_GRADUATED:", '"followup_issue":"#500"', '"base_ref":"main"', f'"base_sha":"{BASE_SHA}"')) and not any("CODE_MOWER_FIX_ROUND:" in c["body"] for c in server.posted_comments))
         res2 = rec.reconcile_pr(REPO, PR_NUM)
         self.assertEqual((res2.status, res2.verdict.state, res2.verdict.reasons, len(server.created_issues), len(server.posted_comments)), ("skipped_unchanged", "success", ("p2_round_limit_graduated",), 1, 1))
         srv_c, out_c, bar = _setup_p2_eligible_server(), [], threading.Barrier(2)
-        rec_c = _make_reconciler(srv_c)[1]
-        rec_c.reconcile_pr(REPO, PR_NUM, dry_run=True)
-        snap_c = rec_c._build_snapshot(REPO, pr_c := rec_c._client.get_pull_request(REPO, PR_NUM))
-        verd_c = rec_c._evaluator(snap_c)
+        (rec_c := _make_reconciler(srv_c)[1]).reconcile_pr(REPO, PR_NUM, dry_run=True)
+        verd_c = rec_c._evaluator(snap_c := rec_c._build_snapshot(REPO, pr_c := rec_c._client.get_pull_request(REPO, PR_NUM)))
         threads = [threading.Thread(target=lambda: (bar.wait(), out_c.append(rec_c._maybe_log_p2_cap_followup(snap_c, pr_c, verdict=verd_c, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)[1].reasons))) for _ in range(2)]
         [t.start() for t in threads]; [t.join() for t in threads]  # noqa: E702
         self.assertEqual((out_c, len(srv_c.created_issues), len(srv_c.posted_comments)), ([("p2_round_limit_graduated",), ("p2_round_limit_graduated",)], 1, 1))
@@ -128,34 +127,30 @@ class CloudGateAutoP2FollowupTests(unittest.TestCase):
 
     def test_api_errors_reuse_existing_issue_and_live_evidence_recheck_blocks_stale_success(self) -> None:
         for err_kind, status in (("create_issue", 403), ("create_issue", 422), ("post_comment", 403), ("post_comment", 422)):
-            with self.subTest(err_kind=err_kind, status=status):
-                server, seen_skip = _setup_p2_eligible_server(), []
-                setattr(server, "create_issue_status" if err_kind == "create_issue" else "post_comment_status", status)
-                cli, rec = _make_reconciler(server)
-                orig_ops = rec._reconcile_active_pr_ops
-                rec._reconcile_active_pr_ops = lambda *a, _s=seen_skip, _o=orig_ops, **k: (_s.append(k.get("skip_fix_round_dispatch")), _o(*a, **k))[1]
-                with self.assertLogs("code_mower.github_app.reconciler", level="WARNING"):
-                    res = rec.reconcile_pr(REPO, PR_NUM)
-                self.assertEqual((res.status, res.verdict.state, res.verdict.reasons, cli.token_provider.is_halted, len(server.posted_comments), len(server.created_issues), seen_skip), ("published", "pending", ("p2_cap_followup_logging_required",), False, 0, 0 if err_kind == "create_issue" else 1, [True]))
-                if err_kind == "post_comment" and status == 422:
-                    server.post_comment_status, server.created_issues[0]["labels"] = None, []
-                    res_retry = rec.reconcile_pr(REPO, PR_NUM)
-                    self.assertEqual((res_retry.verdict.state, res_retry.verdict.reasons, len(server.created_issues), len(server.posted_comments)), ("success", ("p2_round_limit_graduated",), 1, 1))
+            server, seen_skip = _setup_p2_eligible_server(), []
+            setattr(server, "create_issue_status" if err_kind == "create_issue" else "post_comment_status", status)
+            cli, rec = _make_reconciler(server)
+            orig_ops = rec._reconcile_active_pr_ops
+            rec._reconcile_active_pr_ops = lambda *a, _s=seen_skip, _o=orig_ops, **k: (_s.append(k.get("skip_fix_round_dispatch")), _o(*a, **k))[1]
+            with self.assertLogs("code_mower.github_app.reconciler", level="WARNING"): res = rec.reconcile_pr(REPO, PR_NUM)  # noqa: E701
+            self.assertEqual((err_kind, status, res.status, res.verdict.state, res.verdict.reasons, cli.token_provider.is_halted, len(server.posted_comments), len(server.created_issues), seen_skip), (err_kind, status, "published", "pending", ("p2_cap_followup_logging_required",), False, 0, 0 if err_kind == "create_issue" else 1, [True]))
+            if err_kind == "post_comment" and status == 422:
+                server.post_comment_status, server.created_issues[0]["labels"] = None, []
+                res_retry = rec.reconcile_pr(REPO, PR_NUM)
+                self.assertEqual((res_retry.verdict.state, res_retry.verdict.reasons, len(server.created_issues), len(server.posted_comments)), ("success", ("p2_round_limit_graduated",), 1, 1))
         srv_nb, srv_mm = _setup_p2_eligible_server(), _setup_p2_eligible_server()
         srv_mm.issue_author_login, rec_mm = "actual-other-app[bot]", _make_reconciler(srv_mm)[1]
-        with self.assertLogs("code_mower.github_app.reconciler", level="WARNING"):
-            res_nb, res_mm1 = _make_reconciler(srv_nb, app_slug=None)[1].reconcile_pr(REPO, PR_NUM), rec_mm.reconcile_pr(REPO, PR_NUM)
-        res_mm2 = rec_mm.reconcile_pr(REPO, PR_NUM)
-        self.assertEqual((res_nb.verdict.reasons, len(srv_nb.created_issues), res_mm1.verdict.reasons, res_mm2.verdict.reasons, len(srv_mm.created_issues), len(srv_mm.posted_comments)), (("p2_cap_followup_logging_required",), 0, ("p2_cap_followup_logging_required",), ("p2_cap_followup_logging_required",), 1, 0))
+        with self.assertLogs("code_mower.github_app.reconciler", level="WARNING"): res_nb, res_mm1 = _make_reconciler(srv_nb, app_slug=None)[1].reconcile_pr(REPO, PR_NUM), rec_mm.reconcile_pr(REPO, PR_NUM)  # noqa: E701
+        self.assertEqual((res_nb.verdict.reasons, len(srv_nb.created_issues), res_mm1.verdict.reasons, rec_mm.reconcile_pr(REPO, PR_NUM).verdict.reasons, len(srv_mm.created_issues), len(srv_mm.posted_comments)), (("p2_cap_followup_logging_required",), 0, ("p2_cap_followup_logging_required",), ("p2_cap_followup_logging_required",), 1, 0))
         proj = policy_parity.export_repo_policy_projection("version: 1\naudit:\n  p2_round_limit: 6\n  p2_followup_issue: 42\ngate:\n  publisher: cloud_app\n")
         self.assertEqual((proj["p2_followup_issue"], policy_parity.parse_repo_policy_projection(proj).p2_followup_issue, policy_parity.parse_repo_policy_projection({"p2_round_limit": 6, "gate_publisher": "cloud_app"}).p2_followup_issue), (42, 42, None))
-        srv_mix, srv_many, srv_cl = _setup_p2_eligible_server(), _setup_p2_eligible_server(), _setup_p2_eligible_server()
-        srv_mix.commit_messages, srv_many.issues_always_has_next = ["feat: a\n\nCODE_MOWER_BUILDER:antigravity", "fix: b\n\nCODE_MOWER_BUILDER:claude"], True
-        r_mix = _make_reconciler(srv_mix)[1].reconcile_pr(REPO, PR_NUM)
-        grad_m = [{"id": 9100, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:24:00Z", "body": p2_cap.format_p2_cap_graduation_marker(head_sha=HEAD, followup_issue="#777", counted_rounds=6, limit=6, remaining_finding_ids=(f"codex:{6:020x}",), pr_number=PR_NUM, base_ref="main")}]
-        srv_mix.comments[(REPO, PR_NUM)], srv_nobi = list(grad_m), _setup_p2_eligible_server(policy_text="version: 1\naudit:\n  p2_round_limit: 6\ngate:\n  publisher: cloud_app\n")
+        srv_mix, srv_many, srv_cl, srv_inc = _setup_p2_eligible_server(), _setup_p2_eligible_server(), _setup_p2_eligible_server(), _setup_p2_eligible_server()
+        srv_mix.commit_messages, srv_mix.prs[(REPO, PR_NUM)]["commits"], srv_many.issues_always_has_next, srv_inc.prs[(REPO, PR_NUM)]["commits"] = ["feat: a\n\nCODE_MOWER_BUILDER:antigravity", "fix: b\n\nCODE_MOWER_BUILDER:claude"], 2, True, 5
+        r_mix, r_inc = _make_reconciler(srv_mix)[1].reconcile_pr(REPO, PR_NUM), _make_reconciler(srv_inc)[1].reconcile_pr(REPO, PR_NUM)
+        grad_m = [{"id": 9100, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:24:00Z", "body": p2_cap.format_p2_cap_graduation_marker(head_sha=HEAD, followup_issue="#777", counted_rounds=6, limit=6, remaining_finding_ids=(f"codex:{6:020x}",), pr_number=PR_NUM, base_ref="main", base_sha=BASE_SHA)}]
+        srv_mix.comments[(REPO, PR_NUM)], srv_inc.comments[(REPO, PR_NUM)], srv_nobi = list(grad_m), list(grad_m), _setup_p2_eligible_server(policy_text="version: 1\naudit:\n  p2_round_limit: 6\ngate:\n  publisher: cloud_app\n")
         srv_nobi.comments[(REPO, PR_NUM)] = list(grad_m)
-        r_mix_grad, r_nobi_grad = _make_reconciler(srv_mix)[1].reconcile_pr(REPO, PR_NUM), _make_reconciler(srv_nobi)[1].reconcile_pr(REPO, PR_NUM)
+        r_mix_grad, r_inc_grad, r_nobi_grad = (_make_reconciler(s)[1].reconcile_pr(REPO, PR_NUM) for s in (srv_mix, srv_inc, srv_nobi))
         srv_mix.set_pr(REPO, 78, head_sha=HEAD, labels=("builder:antigravity",), repo_private=False)
         srv_mix.files[(REPO, 78)], _ = [{"filename": "src/ok.py", "status": "modified", "additions": 1, "deletions": 0}], srv_mix.check_runs[(REPO, HEAD)][0]["pull_requests"].append({"number": 78, "base": {"ref": "main"}})
         srv_mix.check_runs[(REPO, HEAD)].extend({**audit_dispatch.AuditVerdictPayload(repo=REPO, pr_number=78, head_sha=HEAD, lane=ln, verdict="pass", digest="c" * 64, summary="Clean", findings_count=0).to_check_run_payload(), "id": 900 + i, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:25:00Z", "completed_at": "2026-12-14T00:25:00Z"} for i, ln in enumerate(("codex", "claude")))
@@ -163,7 +158,7 @@ class CloudGateAutoP2FollowupTests(unittest.TestCase):
         with self.assertLogs("code_mower.github_app.reconciler", level="WARNING"): r_many = _make_reconciler(srv_many)[1].reconcile_pr(REPO, PR_NUM)  # noqa: E701
         srv_cl.on_pr_get_hook = lambda cnt, _s, _p, s=srv_cl: s.created_issues[-1].__setitem__("state", "closed") if s.created_issues else None
         r_cl = _make_reconciler(srv_cl)[1].reconcile_pr(REPO, PR_NUM)
-        self.assertEqual((r_mix.verdict.reasons, r_mix_grad.verdict.reasons, r_nobi_grad.verdict.reasons, r_peer_grad.verdict.state, len(srv_mix.created_issues), r_many.verdict.reasons, len(srv_many.created_issues), r_cl.verdict.reasons, len(srv_cl.posted_comments)), (("p2_cap_followup_logging_required",), ("audit_blocked",), ("audit_blocked",), "failure", 0, ("p2_cap_followup_logging_required",), 0, ("pr_metadata_drifted",), 0))
+        self.assertEqual((r_mix.verdict.reasons, r_mix_grad.verdict.reasons, r_inc.verdict.reasons, r_inc_grad.verdict.reasons, r_nobi_grad.verdict.reasons, r_peer_grad.verdict.state, len(srv_mix.created_issues), len(srv_inc.created_issues), r_many.verdict.reasons, len(srv_many.created_issues), r_cl.verdict.reasons, len(srv_cl.posted_comments)), (("p2_cap_followup_logging_required",), ("audit_blocked",), ("p2_cap_followup_logging_required",), ("audit_blocked",), ("audit_blocked",), "failure", 0, 0, ("p2_cap_followup_logging_required",), 0, ("pr_metadata_drifted",), 0))
         for fail_at, want_issues in ((4, 0), (6, 1)):
             srv_ev = _setup_p2_eligible_server()
             srv_ev.on_pr_get_hook = lambda cnt, sl, _p, at=fail_at, s=srv_ev: s.check_runs[(sl, HEAD)].__setitem__(0, {**s.check_runs[(sl, HEAD)][0], "conclusion": "failure"}) if cnt == at else None
