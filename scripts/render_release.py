@@ -108,23 +108,21 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
     findings: list[str] = []
     for path in candidates:
         if path.is_symlink() or not path.is_file() or _EXCLUDED_DOC_RE.search(rel := path.relative_to(repo_root).as_posix()): continue  # noqa: E701
-        in_hist, prev = False, ""
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        in_hist, prev, cont_buf, cont_ln = False, "", "", 0
+        for lineno, line in enumerate([*path.read_text(encoding="utf-8").splitlines(), ""], 1):
             stripped = line.strip()
-            if stripped == HIST_START:
-                if in_hist: raise ValueError(f"{rel}:{lineno}: nested {HIST_START} marker")  # noqa: E701
-                in_hist, prev = True, ""; continue  # noqa: E702
-            if stripped == HIST_END:
-                if not in_hist: raise ValueError(f"{rel}:{lineno}: unmatched {HIST_END} marker")  # noqa: E701
-                in_hist, prev = False, ""; continue  # noqa: E702
+            if stripped in (HIST_START, HIST_END):
+                if (want := stripped == HIST_START) == in_hist: raise ValueError(f"{rel}:{lineno}: {'nested' if want else 'unmatched'} {stripped} marker")  # noqa: E701
+                in_hist, prev, cont_buf, cont_ln = want, "", "", 0; continue  # noqa: E702
             if not in_hist:
+                if (len(stripped) - len(stripped.rstrip("\\"))) % 2: cont_buf, cont_ln = (f"{cont_buf} {stripped[:-1].rstrip()}" if cont_buf else stripped[:-1].rstrip()), (cont_ln or lineno); continue  # noqa: E701, E702
+                eff_line, eff_ln, cont_buf, cont_ln = (f"{cont_buf} {stripped}" if cont_buf else line), (cont_ln or lineno), "", 0
                 for kind, rx in _PIN_PATTERNS:
-                    for m in rx.finditer(line):
+                    for m in rx.finditer(eff_line):
                         if (found := m.group(1)) == current_version: continue  # noqa: E701
-                        seg = re.split(r"[`;|]|&&|\|\|", line[:m.start()])[-1]
+                        seg = re.split(r"[`;|]|&&|\|\|", eff_line[:m.start()])[-1]
                         if (kind == "cli-version-flag" and not re.search(r"(?i)\bcode-mower\s+(?:self-update|upgrade(?:\s+--fleet)?|worker\s+self-update)\b", seg)) or (kind == "release-tag-flag" and not re.search(r"(?i)\brelease_identity\.py\b", seg)): continue  # noqa: E701
-                        ctx = (f"{prev} {line[:m.start()]}" if prev else line[:m.start()])[-40:]
-                        if not _LINE_EXEMPT_RE.search(ctx): findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
+                        if not _LINE_EXEMPT_RE.search((f"{prev} {eff_line[:m.start()]}" if prev else eff_line[:m.start()])[-40:]): findings.append(f"{rel}:{eff_ln}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
             prev = stripped
         if in_hist: raise ValueError(f"{rel}: unclosed {HIST_START} marker")  # noqa: E701
     return findings
