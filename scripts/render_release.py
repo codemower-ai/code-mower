@@ -26,12 +26,15 @@ _HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:(?:\bsince|\bdeprecated\s+in|\bintro
 _EXAMPLE_PREFIX_RE = re.compile(r"(?i)(?:\bfor\s+example\b|\be\.g\.)")
 _PEP440_VER = r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?"
 _VER_END = r"(?![0-9A-Za-z_-]|\.[0-9A-Za-z])"
+_PLACEHOLDER_TAG_RE = re.compile(rf"`v({_PEP440_VER})`")
 _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
     ("package-spec", False, re.compile(rf"code-mower(?:\[[A-Za-z0-9._,-]+\])?==({_PEP440_VER}){_VER_END}")),
+    ("cli-version", False, re.compile(rf"`code-mower\s+({_PEP440_VER})`")),
     ("current-version", True, re.compile(rf"(?i)\bcurrent\s+v({_PEP440_VER}){_VER_END}")),
-    ("runtime-image", False, re.compile(r"code-mower-runtime:v([0-9]+\.[0-9]+\.[0-9]+)(?:-[A-Za-z0-9._-]+)?" + _VER_END)),
+    ("runtime-image", False, re.compile(rf"code-mower-runtime:v({_PEP440_VER}){_VER_END}")),
     ("start-here", True, re.compile(rf"(?i)\bStart\s+here\s*\(v({_PEP440_VER})\)")),
     ("blob-tag", False, re.compile(rf"github\.com/codemower-ai/code-mower/blob/v({_PEP440_VER})/")),
+    ("release-link", True, re.compile(rf"(?i)\[[^\]]*GitHub\s+Release[^\]]*\]\(https://github\.com/codemower-ai/code-mower/releases/tag/v({_PEP440_VER})\)")),
     ("current-claim", True, re.compile(rf"(?i)\b(?:remain\s+outside|on\s+clean\s+repositories\s+in)\s+`?v({_PEP440_VER})`?{_VER_END}")),
 )
 
@@ -113,11 +116,12 @@ def _load_frozen_doc_paths(repo_root: Path) -> set[str]:
 
 
 def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list[str]:
-    docs_dir = repo_root / "docs"
-    if not docs_dir.is_dir():
+    docs_dir, readme = repo_root / "docs", repo_root / "README.md"
+    candidates = ([readme] if readme.is_file() and not readme.is_symlink() else []) + (sorted(docs_dir.rglob("*.md")) if docs_dir.is_dir() else [])
+    if not candidates:
         return []
     frozen, findings = _load_frozen_doc_paths(repo_root), []
-    for path in sorted(docs_dir.rglob("*.md")):
+    for path in candidates:
         if path.is_symlink() or not path.is_file():
             continue
         rel = path.relative_to(repo_root).as_posix()
@@ -127,7 +131,7 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
         if any(ln.lower().startswith("historical:") for ln in [s for s in (x.strip() for x in lines) if s][:5]):
             continue
         in_fence = in_hist_sec = False
-        sec_lines, prev_line = 0, ""
+        sec_lines, prev_line, placeholders = 0, "", set[str]()
         for lineno, line in enumerate(lines, 1):
             stripped = line.strip()
             if stripped.startswith(("```", "~~~")):
@@ -135,17 +139,19 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
                 continue
             if not in_fence and stripped.startswith(("# ", "## ")):
                 m_h2 = _HISTORICAL_H2_RE.match(stripped)
-                in_hist_sec, sec_lines, prev_line = bool(m_h2 and m_h2.group(1) != current_version), 0, ""
+                in_hist_sec, sec_lines, prev_line, placeholders = bool(m_h2 and m_h2.group(1) != current_version), 0, "", set()
             if not stripped:
                 prev_line = ""
                 continue
             if not in_fence and not stripped.startswith(("# ", "## ")):
                 sec_lines += 1
                 in_hist_sec = in_hist_sec or (sec_lines <= 3 and "historical evidence" in stripped.lower())
+                if sec_lines <= 5 and ("placeholder" in stripped.lower() or "placeholder" in prev_line.lower()):
+                    placeholders.update(t for t in _PLACEHOLDER_TAG_RE.findall(f"{prev_line} {stripped}") if t.startswith(f"{current_version}-"))
             if not in_hist_sec:
                 for kind, strict_current, rx in _CURRENT_SURFACE_PATTERNS:
                     for m in rx.finditer(line):
-                        if (found := m.group(1)) == current_version:
+                        if (found := m.group(1)) == current_version or (kind == "runtime-image" and found in placeholders):
                             continue
                         clause = _CLAUSE_SPLIT_RE.split(f"{prev_line} {line[:m.start()]}" if prev_line else line[:m.start()])[-1][-48:]
                         if not (_EXAMPLE_PREFIX_RE if strict_current else _HISTORICAL_PREFIX_RE).search(clause):

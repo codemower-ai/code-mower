@@ -116,15 +116,14 @@ def _latest_railway_deploy(list_argv: Sequence[str], *, run: RunFn, timeout: flo
     return dep_id.strip(), status.strip().upper(), None
 
 
-def _wait_railway_deploy(list_argv: Sequence[str], *, prior_id: str | None, timeout: float, poll_interval: float, run: RunFn, env: Mapping[str, str], monotonic: Callable[[], float], sleep: Callable[[float], None]) -> tuple[bool, str | None, int, str]:
-    deadline, attempts, reason = monotonic() + timeout, 0, "no deployment observed"
+def _wait_railway_deploy(list_argv: Sequence[str], *, prior_id: str, expected_id: str | None, deadline: float, poll_interval: float, run: RunFn, env: Mapping[str, str], monotonic: Callable[[], float], sleep: Callable[[float], None]) -> tuple[bool, str | None, int, str]:
+    attempts, reason = 0, "no deployment observed"
     while True:
-        rem = deadline - monotonic()
-        if attempts > 0 and rem <= 0: return False, None, attempts, f"Railway deployment did not reach SUCCESS after {attempts} poll(s): {reason}"  # noqa: E701
+        if (rem := deadline - monotonic()) <= 0: return False, None, attempts, f"Railway deployment did not reach SUCCESS after {attempts} poll(s): {reason}"  # noqa: E701
         attempts += 1
-        dep_id, status, err = _latest_railway_deploy(list_argv, run=run, timeout=min(30.0, max(1.0, rem)), env=env)
+        dep_id, status, err = _latest_railway_deploy(list_argv, run=run, timeout=min(30.0, rem), env=env)
         if err is None and dep_id is not None and status is not None:
-            if prior_id is not None and dep_id == prior_id: reason = f"waiting for new deployment (still on {prior_id})"  # noqa: E701
+            if (expected_id is not None and dep_id != expected_id) or dep_id == prior_id: reason = f"waiting for new deployment (latest={dep_id})"  # noqa: E701
             elif status == "SUCCESS": return True, dep_id, attempts, f"deployment {dep_id} reached SUCCESS"  # noqa: E701
             elif status in _RAILWAY_FAIL_STATES: return False, dep_id, attempts, f"deployment {dep_id} ended in {status}"  # noqa: E701
             else: reason = f"deployment {dep_id} status={status}"  # noqa: E701
@@ -133,13 +132,12 @@ def _wait_railway_deploy(list_argv: Sequence[str], *, prior_id: str | None, time
         sleep(min(poll_interval, rem))
 
 
-def _poll_readyz(readyz_url: str, *, expected_version: str | None, timeout: float, poll_interval: float, http_probe: HttpProbeFn, monotonic: Callable[[], float], sleep: Callable[[float], None]) -> tuple[bool, int, str, bool]:
-    deadline, attempts, reason = monotonic() + timeout, 0, "no response"
+def _poll_readyz(readyz_url: str, *, expected_version: str | None, deadline: float, poll_interval: float, http_probe: HttpProbeFn, monotonic: Callable[[], float], sleep: Callable[[float], None]) -> tuple[bool, int, str, bool]:
+    attempts, reason = 0, "no response"
     while True:
-        rem = deadline - monotonic()
-        if attempts > 0 and rem <= 0: return False, attempts, f"/readyz unhealthy after {attempts} attempt(s): {reason}", False  # noqa: E701
+        if (rem := deadline - monotonic()) <= 0: return False, attempts, f"/readyz unhealthy after {attempts} attempt(s): {reason}", False  # noqa: E701
         attempts += 1
-        code, body, err = http_probe(readyz_url, min(10.0, max(0.05, rem)))
+        code, body, err = http_probe(readyz_url, min(10.0, rem))
         parsed = _parse_json_dict(body) if (err is None and code == 200) else None
         schema_ok = parsed is not None and parsed.get("schema") == CLOUD_GATE_HEALTH_SCHEMA
         health = str(parsed.get("status") or "").strip().lower() if schema_ok and parsed is not None else None
@@ -236,24 +234,33 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
 
     if failed_step is None and (valid_svc is not None or valid_url is not None):
         r_flags = ["--service", valid_svc, *(["--environment", valid_env] if valid_env else [])] if valid_svc else []
-        redeploy_argv = ["railway", "redeploy", *r_flags, "--from-source", "-y"] if valid_svc else None
+        redeploy_argv = ["railway", "redeploy", *r_flags, "--from-source", "-y", "--json"] if valid_svc else None
         list_argv = ["railway", "deployment", "list", *r_flags, "--limit", "1", "--json"] if valid_svc else None
         readyz_url, step_name = (f"{valid_url}/readyz" if valid_url else None), ("railway" if valid_svc else "control_plane")
         meta = {**({"command": redeploy_argv} if redeploy_argv else {}), **({"readyz_url": readyz_url} if readyz_url else {})}
         if not apply: _record({"step": step_name, "ok": True, "status": "dry_run", **meta})  # noqa: E701
         else:
+            rail_deadline = clock() + (step_timeout if redeploy_argv is not None else readyz_timeout)
             deploy_ok, dep_id, dep_polls = True, None, 0
             if redeploy_argv is not None and list_argv is not None:
-                prior_id, _, _ = _latest_railway_deploy(list_argv, run=runner, timeout=min(30.0, step_timeout), env=base_env)
-                proc, err = _exec_cmd(redeploy_argv, run=runner, timeout=step_timeout, env=base_env)
-                if err or proc is None or proc.returncode != 0:
-                    deploy_ok = _record({"step": step_name, "ok": False, "status": "failed", **meta, **({"exit_code": proc.returncode} if proc else {}), "error": _proc_err(proc, err, "railway redeploy")})
+                rem0 = rail_deadline - clock()
+                prior_id, _, prior_err = (None, None, "Railway timeout expired before baseline check") if rem0 <= 0 else _latest_railway_deploy(list_argv, run=runner, timeout=min(30.0, rem0), env=base_env)
+                if prior_err or prior_id is None:
+                    deploy_ok = _record({"step": step_name, "ok": False, "status": "failed", **meta, "error": f"unable to determine current Railway deployment baseline: {prior_err or 'missing deployment id'}"})
+                elif (rem1 := rail_deadline - clock()) <= 0:
+                    deploy_ok = _record({"step": step_name, "ok": False, "status": "failed", **meta, "error": "Railway timeout expired before redeploy"})
                 else:
-                    deploy_ok, dep_id, dep_polls, dep_detail = _wait_railway_deploy(list_argv, prior_id=prior_id, timeout=step_timeout, poll_interval=valid_poll, run=runner, env=base_env, monotonic=clock, sleep=sleeper)
-                    if not deploy_ok:
-                        _record({"step": step_name, "ok": False, "status": "failed", **meta, "deployment_id": dep_id, "deployment_polls": dep_polls, "error": dep_detail})
+                    proc, err = _exec_cmd(redeploy_argv, run=runner, timeout=rem1, env=base_env)
+                    if err or proc is None or proc.returncode != 0:
+                        deploy_ok = _record({"step": step_name, "ok": False, "status": "failed", **meta, **({"exit_code": proc.returncode} if proc else {}), "error": _proc_err(proc, err, "railway redeploy")})
+                    else:
+                        redep_json = _parse_json_dict(proc.stdout)
+                        exp_id = str(v).strip() if (redep_json and isinstance((v := redep_json.get("id") or redep_json.get("deploymentId")), str) and v.strip()) else None
+                        deploy_ok, dep_id, dep_polls, dep_detail = _wait_railway_deploy(list_argv, prior_id=prior_id, expected_id=exp_id, deadline=rail_deadline, poll_interval=valid_poll, run=runner, env=base_env, monotonic=clock, sleep=sleeper)
+                        if not deploy_ok:
+                            _record({"step": step_name, "ok": False, "status": "failed", **meta, "deployment_id": dep_id, "deployment_polls": dep_polls, "error": dep_detail})
             if deploy_ok and readyz_url is not None:
-                healthy, attempts, detail, ver_ok = _poll_readyz(readyz_url, expected_version=valid_ver, timeout=readyz_timeout, poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper)
+                healthy, attempts, detail, ver_ok = _poll_readyz(readyz_url, expected_version=valid_ver, deadline=rail_deadline, poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper)
                 _record({"step": step_name, "ok": healthy, "status": "ok" if healthy else "failed", **meta, **({"deployment_id": dep_id, "deployment_polls": dep_polls} if dep_id else {}), "readyz_attempts": attempts, "version_verified": ver_ok, "detail": detail, **({} if healthy else {"error": detail})})
             elif deploy_ok: _record({"step": step_name, "ok": True, "status": "ok", **meta, "deployment_id": dep_id, "deployment_polls": dep_polls})  # noqa: E701
 
@@ -267,8 +274,12 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
         if not apply:
             _record({"step": step_name, "host": host, "ok": True, "status": "dry_run", "commands": cmds})
             continue
+        w_deadline = clock() + w_timeout
         for action, lbl, argv in (("self-update", f"worker self-update ({host})", upd_argv), ("smoke", f"worker smoke ({host})", smk_argv)):
-            ok_w, rc_w, err_w = _run_worker_json(argv, action=action, expected_version=valid_ver, label=lbl, run=runner, timeout=w_timeout, env=base_env)
+            if (w_rem := w_deadline - clock()) <= 0:
+                _record({"step": step_name, "host": host, "ok": False, "status": "failed", "commands": cmds, "error": f"{lbl} timed out after {w_timeout:g}s"})
+                break
+            ok_w, rc_w, err_w = _run_worker_json(argv, action=action, expected_version=valid_ver, label=lbl, run=runner, timeout=w_rem, env=base_env)
             if not ok_w:
                 _record({"step": step_name, "host": host, "ok": False, "status": "failed", "commands": cmds, **({"exit_code": rc_w} if rc_w is not None else {}), "error": err_w})
                 break
