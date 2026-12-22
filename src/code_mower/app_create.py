@@ -1,7 +1,7 @@
 """1-click GitHub App Manifest wizard (`code-mower app create`)."""
 from __future__ import annotations
 
-import argparse, html, http.client, json, os, re, secrets, shlex, shutil, stat, subprocess, sys, threading, webbrowser  # noqa: E401
+import argparse, base64, html, http.client, json, os, re, secrets, shlex, shutil, stat, subprocess, sys, threading, webbrowser  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -111,6 +111,9 @@ def _normalize_pem(raw: Any) -> str:
     lines = text.splitlines()
     hm, fm = (_PEM_HEADER_RE.fullmatch(lines[0]) if lines else None), (_PEM_FOOTER_RE.fullmatch(lines[-1]) if lines else None)
     _req(len(lines) >= 3 and hm is not None and fm is not None and hm.group(1) == fm.group(1), "GitHub App conversion response PEM private key has invalid PEM framing")
+    try: der = base64.b64decode("".join(lines[1:-1]), validate=True)  # noqa: E701
+    except ValueError as exc: raise AppCreateError("GitHub App PEM private key has invalid base64 body") from exc  # noqa: E701
+    _req(hm.group(1) == "RSA PRIVATE KEY" or b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01" in der[:32], "GitHub App PEM private key must be an RSA private key")
     normalized = "\n".join(lines) + "\n"
     try: github_app_auth.sign_rs256(b"code-mower-key-check", normalized)  # noqa: E701
     except github_app_auth.GitHubAppAuthError as exc: raise AppCreateError("GitHub App PEM private key is not a valid RSA private key") from exc  # noqa: E701
