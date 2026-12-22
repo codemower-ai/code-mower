@@ -32,7 +32,7 @@ _PLACEHOLDER_TAG_RE = re.compile(rf"`v({_PEP440_VER})`")
 _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
     ("package-spec", False, re.compile(rf"code-mower(?:\[[A-Za-z0-9._,-]+\])?==({_PEP440_VER}){_VER_END}")),
     ("cli-version", False, re.compile(rf"`code-mower\s+({_PEP440_VER})`")),
-    ("reusable-ref", False, re.compile(rf"--reusable-ref\s+v({_PEP440_VER}){_VER_END}")),
+    ("reusable-ref", False, re.compile(rf"--(?:reusable-)?ref(?:\s+|=)v({_PEP440_VER}){_VER_END}")),
     ("release-var", False, re.compile(rf"RELEASE_VERSION:?-({_PEP440_VER}){_VER_END}")),
     ("git-pin", False, re.compile(rf"codemower-ai/code-mower\.git@v({_PEP440_VER}){_VER_END}")),
     ("current-version", True, re.compile(rf"(?i)\bcurrent\s+[`*_]*v({_PEP440_VER})[`*_]*{_VER_END}")),
