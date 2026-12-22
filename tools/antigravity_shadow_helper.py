@@ -49,8 +49,7 @@ def _default_builder_identity() -> dict[str, dict[str, str]]:
     }
 
 
-def _load_policy_v2_config(policy_path: Path) -> dict[str, Any] | None:
-    """Compile `.code-mower/policy.yml` via `code_mower.policy_spec` when importable."""
+def _import_policy_spec() -> Any | None:
     src_dir = TOOLS_DIR.parent / "src"
     if src_dir.is_dir() and str(src_dir) not in sys.path:
         sys.path.append(str(src_dir))
@@ -58,41 +57,69 @@ def _load_policy_v2_config(policy_path: Path) -> dict[str, Any] | None:
         from code_mower import policy_spec
     except ImportError:
         return None
+    return policy_spec
+
+
+def _validate_policy_path(policy_path: Path, *, repo_root: Path) -> None:
+    policy_dir = repo_root / ".code-mower"
+    if policy_dir.is_symlink():
+        raise yaml_subset.ConfigError(f"policy directory must not be a symlink: {policy_dir}")
+    if policy_path.is_symlink():
+        raise yaml_subset.ConfigError(f"policy file must not be a symlink: {policy_path}")
+    if policy_path.exists():
+        try:
+            resolved_root = repo_root.resolve(strict=True)
+            resolved_policy = policy_path.resolve(strict=True)
+            resolved_policy.relative_to(resolved_root)
+        except (OSError, ValueError) as exc:
+            raise yaml_subset.ConfigError(f"policy file escapes repository root: {policy_path}") from exc
+        if not resolved_policy.is_file():
+            raise yaml_subset.ConfigError(f"policy path must be a regular file: {policy_path}")
+
+
+def _load_policy_v2_config(policy_path: Path) -> dict[str, Any] | None:
+    """Compile `.code-mower/policy.yml` via `code_mower.policy_spec` when importable."""
+    policy_spec = _import_policy_spec()
+    if policy_spec is None:
+        return None
     return policy_spec.compile_policy_spec_to_config(policy_spec.load_policy_spec(policy_path))
 
 
 def _load_config_mapping(config_path: Path) -> dict[str, Any]:
     if not config_path.exists() and not config_path.is_symlink():
-        policy_path = (
-            config_path.parent / ".code-mower" / "policy.yml"
-            if config_path.parent.name != ".code-mower"
-            else config_path
-        )
-        if policy_path.exists() or policy_path.is_symlink():
+        if config_path.name != "code-mower.yml" or config_path.parent.name == ".code-mower":
+            raise FileNotFoundError(f"config file not found: {config_path}")
+        repo_root = config_path.parent
+        policy_path = repo_root / ".code-mower" / "policy.yml"
+        _validate_policy_path(policy_path, repo_root=repo_root)
+        if policy_path.exists():
             compiled = _load_policy_v2_config(policy_path)
             if compiled is not None:
                 return compiled
         return {"builder_identity": _default_builder_identity()}
 
     if config_path.parts[-2:] == (".code-mower", "policy.yml"):
+        _validate_policy_path(config_path, repo_root=config_path.parents[1])
         compiled = _load_policy_v2_config(config_path)
         return compiled if compiled is not None else {"builder_identity": _default_builder_identity()}
 
     text = config_path.read_text(encoding="utf-8")
-    try:
-        cfg = yaml_subset._YamlSubsetParser(text).parse()
-    except yaml_subset.ConfigError:
-        if any(
-            line.split("#", 1)[0].strip() in {'version: 2', 'version: "2"', "version: '2'"}
-            for line in text.splitlines()
-        ):
+    policy_spec = _import_policy_spec()
+    if policy_spec is not None:
+        raw = policy_spec._parse_strict_yaml(text, label=str(config_path))
+        if not isinstance(raw, dict):
+            raise yaml_subset.ConfigError(f"config top-level document must be a mapping: {config_path}")
+        if policy_spec._is_v2_version(raw.get("version")):
             compiled = _load_policy_v2_config(config_path)
             return compiled if compiled is not None else {"builder_identity": _default_builder_identity()}
-        raise
-    if isinstance(cfg, dict) and str(cfg.get("version") or "").strip() == "2":
-        compiled = _load_policy_v2_config(config_path)
-        return compiled if compiled is not None else {"builder_identity": _default_builder_identity()}
-    return cfg if isinstance(cfg, dict) else {}
+        return raw
+
+    cfg = yaml_subset._YamlSubsetParser(text).parse()
+    if not isinstance(cfg, dict):
+        raise yaml_subset.ConfigError(f"config top-level document must be a mapping: {config_path}")
+    if str(cfg.get("version") or "").strip() == "2":
+        return {"builder_identity": _default_builder_identity()}
+    return cfg
 
 
 def _load_builder_identity(config_path: Path) -> tuple[builder_lineage.Identity, dict[str, Any]]:
