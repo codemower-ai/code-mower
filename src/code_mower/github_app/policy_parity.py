@@ -546,8 +546,8 @@ def _timeline_head_shas(timeline: Sequence[Mapping[str, Any]], *, head_sha: str,
         if latest_base_change_at and str(ev.get("created_at") or "").strip() and not _after_base_change(ev, latest_base_change_at): continue  # noqa: E701
         cand = str(ev.get("sha") or "").strip().lower() if kind == "committed" else ((str(after.get("sha") or after.get("id") or "") if isinstance(after := ev.get("after_commit"), Mapping) else str(after or "")).strip().lower() or str(ev.get("commit_id") or "").strip().lower() if kind == "head_ref_force_pushed" else (str(ev.get("commit_id") or "").strip().lower() if kind == "head_ref_restored" else ""))
         if _FULL_SHA_RE.fullmatch(cand):
-            if cand == head_sha and head_sha in shas: return []  # noqa: E701
-            if cand in shas: shas.remove(cand)  # noqa: E701
+            if shas and shas[-1] == cand: continue  # noqa: E701
+            if cand in shas: return []  # noqa: E701
             shas.append(cand)
     return [] if (head_sha in shas and shas[-1] != head_sha) else (shas if head_sha in shas else [*shas, head_sha])
 
@@ -633,13 +633,15 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     if any(b not in bad_ts and b not in tl_pos for b in bad_shas): return {}, {}, tuple(hist_runs)  # noqa: E701
     max_bad_tl = max((tl_pos[b] for b in bad_shas if b in tl_pos), default=-1)
     max_bad_ts = max((bad_ts[b] for b in bad_shas if b not in tl_pos and b in bad_ts), default=None)
-    diffs, reset_idx = {}, 0
+    diffs, reset_idx, max_seen_ts, max_seen_tl = {}, 0, sha_max_ts.get(ordered[0], (1, 0.0)), tl_pos.get(ordered[0], -1)
     for idx in range(1, len(ordered)):
         prev_s, cur_s = ordered[idx - 1], ordered[idx]
         bad_prev = prev_s in bad_shas or (max_bad_ts is not None and sha_ts.get(prev_s, (1, 0.0)) <= max_bad_ts) or (max_bad_tl >= 0 and tl_pos.get(prev_s, -1) <= max_bad_tl)
         bad_cur = cur_s in bad_shas or (max_bad_ts is not None and sha_ts.get(cur_s, (1, 0.0)) <= max_bad_ts) or (max_bad_tl >= 0 and tl_pos.get(cur_s, -1) <= max_bad_tl)
-        if bad_prev or bad_cur or (prev_s in tl_pos and cur_s in tl_pos and tl_pos[prev_s] > tl_pos[cur_s]) or sha_max_ts.get(prev_s, (1, 0.0)) > sha_ts.get(cur_s, (1, float("inf"))):
-            reset_idx = idx + (1 if bad_cur else 0); continue  # noqa: E702
+        oo_ts, oo_tl = max_seen_ts > sha_ts.get(cur_s, (1, float("inf"))), cur_s in tl_pos and max_seen_tl > tl_pos[cur_s]
+        max_seen_ts, max_seen_tl = max(max_seen_ts, sha_max_ts.get(cur_s, (1, 0.0))), max(max_seen_tl, tl_pos.get(cur_s, -1))
+        if bad_prev or bad_cur or oo_ts or oo_tl:
+            reset_idx = idx + (1 if (bad_cur or oo_ts or oo_tl) else 0); continue  # noqa: E702
         cmp_res = (_norm_diff_pair(_safe_api(diff_provider, slug, ordered[idx - 1], ordered[idx])) if diff_provider is not None else None) or (_safe_api(client.compare_commits_metadata, slug, ordered[idx - 1], ordered[idx], repo_private=repo_private) if repo_private is False else None)
         reset_idx = idx if cmp_res is None else (diffs.__setitem__((ordered[idx - 1], ordered[idx]), cmp_res) or reset_idx)
     if len(verified := ordered[reset_idx:]) < repo_policy.p2_round_limit:
@@ -679,6 +681,8 @@ def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozens
                 if rsha == target_sha and sk >= (latest_head[lane][0] if lane in latest_head else (-1, -1, -1)):
                     latest_head[lane] = (sk, c_waived, vval == "BLOCKED" and not c_waived)
     waived_lanes, pub_blocked_lanes = {ln for ln, (_sk, w, _b) in latest_head.items() if w and exact_head_verdicts.get(ln) == "pass"}, {ln for ln, (_sk, _w, b) in latest_head.items() if b}
+    for ln in (pub_blocked_lanes if collect_p2_history else ()):
+        if (target_sha, ln) not in comment_slots: comment_slots[(target_sha, ln)], _ = ((0, 0, 0), len(p2_entries)), p2_entries.append(P2RoundEntry(target_sha, ln, "blocked", *_FAIL_CLOSED_FINDINGS, "1970-01-01T00:00:01Z", 0, 0))  # noqa: E701
     if is_trusted_check_run is not None:
         cr_head = _latest_trusted_check_runs(snapshot.check_runs, target_sha=target_sha, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_lane, expected_pr_number=snapshot.pr_number)
         cr_hist = _latest_trusted_check_runs((*(getattr(snapshot, "p2_historical_check_runs", ()) or ()), *(r for r in snapshot.check_runs if isinstance(r, Mapping) and str(r.get("head_sha") or "").strip().lower() not in {"", target_sha})), target_sha=None, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_lane, expected_pr_number=snapshot.pr_number) if collect_p2_history else {}

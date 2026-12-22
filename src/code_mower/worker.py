@@ -18,7 +18,6 @@ import sys
 import tempfile
 import threading
 import time
-import unicodedata
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
@@ -234,10 +233,9 @@ def _sanitize_summary(raw: Any, *, lane: str, verdict: str, findings_count: int)
     fallback = f"{lane} audit {verdict} ({findings_count} {'finding' if findings_count == 1 else 'findings'})"
     cleaned = re.sub(r"\s+", " ", re.sub(r"[^\x20-\x7e]+", " ", raw)).strip()[:240].strip() if isinstance(raw, str) else ""
     return fallback if (not cleaned or _SUMMARY_PROSE_RE.search(cleaned) or any(p.search(cleaned) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.contains_unsafe_finding_text(cleaned)) else cleaned
-_EXTRA_UNICODE_DELIMS = frozenset("\u201e\u201a\uff02\uff07\uff40\u3008\u3009\u300a\u300b\u300c\u300d\u300e\u300f\u3010\u3011\u301d\u301e\u301f\u2032\u2033\u2035\u2036\u00b4\u02b9\u02ba\u02bb\u02bc\u02bd\u02ca\u02cb")
 _UNSAFE_APOSTROPHE_RE = re.compile(r"(?<![A-Za-z])'|'(?!(?:s|t|re|ve|ll|d|m)(?![A-Za-z0-9_']))", re.IGNORECASE)
 def _has_unsafe_delim(text: str) -> bool:
-    return '"' in text or "`" in text or bool(_UNSAFE_APOSTROPHE_RE.search(text)) or any(ord(c) >= 128 and (unicodedata.category(c) in {"Pi", "Pf"} or c in _EXTRA_UNICODE_DELIMS) for c in text)
+    return not text.isascii() or '"' in text or "`" in text or bool(_UNSAFE_APOSTROPHE_RE.search(text))
 def _sanitize_fix_hint(raw: Any) -> str | None:
     if not isinstance(raw, str) or not raw.strip() or _has_unsafe_delim(raw) or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS):
         return None
