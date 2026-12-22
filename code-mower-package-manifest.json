@@ -1794,6 +1794,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/fleet_upgrade.py",
+      "target": "src/code_mower/fleet_upgrade.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/gate_health.py",
       "target": "src/code_mower/gate_health.py"
     },

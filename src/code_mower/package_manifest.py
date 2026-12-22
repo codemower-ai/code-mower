@@ -232,6 +232,7 @@ PACKAGE_FILES = (
     ("src/code_mower/doctor.py", "src/code_mower/doctor.py", "core"),
     ("src/code_mower/doctor_fleet.py", "src/code_mower/doctor_fleet.py", "core"),
     ("src/code_mower/fleet_heartbeat.py", "src/code_mower/fleet_heartbeat.py", "core"),
+    ("src/code_mower/fleet_upgrade.py", "src/code_mower/fleet_upgrade.py", "core"),
     ("src/code_mower/doctor_checks/__init__.py", "src/code_mower/doctor_checks/__init__.py", "core"),
     ("src/code_mower/doctor_checks/adoption.py", "src/code_mower/doctor_checks/adoption.py", "core"),
     ("src/code_mower/doctor_checks/audit_limits.py", "src/code_mower/doctor_checks/audit_limits.py", "core"),

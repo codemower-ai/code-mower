@@ -37,8 +37,10 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
 
     def test_stale_current_surface_claims_are_flagged(self) -> None:
         repo = self._make_repo("2.3.0")
-        (repo / "docs/guide.md").write_text("## Current v2.2.0 Client Surface\nAvailable since `code-mower==1.4.0` and present in the current `code-mower==2.2.0`.\nInstall from PyPI: `code-mower==2.2.0`.\nCODE_MOWER_IMAGE=code-mower-runtime:v2.2.0-rc1\nStart here (v2.2.0):\nhttps://github.com/codemower-ai/code-mower/blob/v2.2.0/docs/quickstart.md\nRemains available in current v2.2.0.\n", encoding="utf-8")
-        self.assertEqual(len(render_release.find_active_doc_version_drift(repo, "2.3.0")), 7)
+        (repo / "docs/guide.md").write_text("## Current v2.2.0 Client Surface\nAvailable since `code-mower==1.4.0` and present in the current `code-mower==2.2.0`.\nInstall from PyPI: `code-mower==2.3.0.post1` or `code-mower==2.3.0rc1`.\nUsers upgraded since the 2.0 release, install `code-mower==2.2.0`.\nCODE_MOWER_IMAGE=code-mower-runtime:v2.2.0-rc1\nStart here (v2.2.0):\nhttps://github.com/codemower-ai/code-mower/blob/v2.2.0/docs/quickstart.md\nRemains available in current v2.2.0.\n", encoding="utf-8")
+        (repo / "docs/v2-zero-workflow-onboarding.md").write_text("Verify `code-mower==2.2.0`.\n", encoding="utf-8")
+        (repo / "docs/verification.md").write_text("Install `code-mower==2.2.0`.\n", encoding="utf-8")
+        self.assertEqual(len(render_release.find_active_doc_version_drift(repo, "2.3.0")), 11)
         with self.assertRaisesRegex(ValueError, "active-doc version drift detected"):
             render_release.render(repo, check=True)
 

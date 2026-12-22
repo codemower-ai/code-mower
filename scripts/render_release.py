@@ -19,18 +19,20 @@ from code_mower.release_metadata import ReleaseMetadataError, load_release_metad
 
 START = "<!-- code-mower:release-facts:start -->"
 END = "<!-- code-mower:release-facts:end -->"
-_EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v|^docs/release-history\.md\Z|^docs/(?:.+/)?[^/]+-v[0-9])")
+_EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z|^docs/(?:.+/)?[^/]+-v[0-9])")
 _HISTORICAL_H2_RE = re.compile(r"^##\s+v([0-9]+\.[0-9]+\.[0-9]+)\b")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:;|(?<!\be\.g)(?<!\bi\.e)\.(?=\s|$)|\band\b|\bbut\b)", re.IGNORECASE)
-_HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:\b(?:since|deprecated\s+in|introduced\s+in|superseded|upgraded?\s+from|for\s+example|mcp\s+sdk|sdk)\b|\be\.g\.)")
+_HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:(?:\bsince|\bdeprecated\s+in|\bintroduced\s+in|\bsuperseded|\bupgraded?\s+from)\s+[`'\"]?\s*\Z|\bfor\s+example\b|\be\.g\.|\bmcp\s+sdk\b)")
 _EXAMPLE_PREFIX_RE = re.compile(r"(?i)(?:\bfor\s+example\b|\be\.g\.)")
+_PEP440_VER = r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?"
+_VER_END = r"(?![0-9A-Za-z_-]|\.[0-9A-Za-z])"
 _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
-    ("package-spec", False, re.compile(r"code-mower(?:\[[A-Za-z0-9._,-]+\])?==([0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc|post|dev)[0-9]+)?)(?![0-9A-Za-z_-]|\.[0-9])")),
-    ("current-version", True, re.compile(r"(?i)\bcurrent\s+v([0-9]+\.[0-9]+\.[0-9]+)(?![0-9A-Za-z_-]|\.[0-9])")),
-    ("runtime-image", False, re.compile(r"code-mower-runtime:v([0-9]+\.[0-9]+\.[0-9]+)(?:-[A-Za-z0-9._-]+)?(?![0-9A-Za-z_-]|\.[0-9])")),
-    ("start-here", True, re.compile(r"(?i)\bStart\s+here\s*\(v([0-9]+\.[0-9]+\.[0-9]+)\)")),
-    ("blob-tag", False, re.compile(r"github\.com/codemower-ai/code-mower/blob/v([0-9]+\.[0-9]+\.[0-9]+)/")),
-    ("current-claim", True, re.compile(r"(?i)\b(?:remain\s+outside|on\s+clean\s+repositories\s+in)\s+`?v([0-9]+\.[0-9]+\.[0-9]+)`?(?![0-9A-Za-z_-]|\.[0-9])")),
+    ("package-spec", False, re.compile(rf"code-mower(?:\[[A-Za-z0-9._,-]+\])?==({_PEP440_VER}){_VER_END}")),
+    ("current-version", True, re.compile(rf"(?i)\bcurrent\s+v({_PEP440_VER}){_VER_END}")),
+    ("runtime-image", False, re.compile(r"code-mower-runtime:v([0-9]+\.[0-9]+\.[0-9]+)(?:-[A-Za-z0-9._-]+)?" + _VER_END)),
+    ("start-here", True, re.compile(rf"(?i)\bStart\s+here\s*\(v({_PEP440_VER})\)")),
+    ("blob-tag", False, re.compile(rf"github\.com/codemower-ai/code-mower/blob/v({_PEP440_VER})/")),
+    ("current-claim", True, re.compile(rf"(?i)\b(?:remain\s+outside|on\s+clean\s+repositories\s+in)\s+`?v({_PEP440_VER})`?{_VER_END}")),
 )
 
 
