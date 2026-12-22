@@ -6,10 +6,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
-
 from code_mower import app_create, cli
 from code_mower.github_app import cli as github_app_cli
-
 @functools.lru_cache(maxsize=1)
 def _test_rsa_pem() -> str:
     try:
@@ -30,8 +28,12 @@ def _rw_mock(vars_json: str = "{}", *, domains_json: str = _RW_DOMAINS, status_j
         return subprocess.CompletedProcess(a, set_rc, "ok" if set_rc == 0 else "", set_stderr)
     return _run
 _SHADOW_PERMS = {"checks": "read", "issues": "read", "metadata": "read", "pull_requests": "read", "statuses": "read"}
-def _conversion_payload(app_id: int = 987654, *, owner: str = "octocat", owner_type: str = "User", permissions: dict[str, str] | None = None, events: list[str] | None = None) -> bytes:
-    return json.dumps({"id": app_id, "slug": "code-mower-cloud-gate", "name": "Code Mower Cloud Gate", "html_url": "https://github.com/apps/code-mower-cloud-gate", "owner": {"login": owner, "type": owner_type}, "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET, "client_secret": _FAKE_CLIENT_SECRET, "permissions": _SHADOW_PERMS if permissions is None else permissions, "events": list(app_create.MANIFEST_BASE_EVENTS) if events is None else events}).encode("utf-8")
+def _hook_get(url: str = "https://gate.example.com/webhook", insecure_ssl: str = "0"): return lambda u, h, _t: (200, json.dumps({"url": url, "insecure_ssl": insecure_ssl}).encode(), None) if (u.endswith("/app/hook/config") and h.get("Authorization", "").startswith("Bearer ")) else (404, b"", None)  # noqa: E704
+def _conversion_payload(app_id: int = 987654, *, owner: str = "octocat", owner_type: str = "User", permissions: dict[str, str] | None = None, events: list[str] | None = None, hook_attributes: dict[str, object] | None = ..., ) -> bytes:
+    body: dict[str, object] = {"id": app_id, "slug": "code-mower-cloud-gate", "name": "Code Mower Cloud Gate", "html_url": "https://github.com/apps/code-mower-cloud-gate", "owner": {"login": owner, "type": owner_type}, "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET, "client_secret": _FAKE_CLIENT_SECRET, "permissions": _SHADOW_PERMS if permissions is None else permissions, "events": list(app_create.MANIFEST_BASE_EVENTS) if events is None else events}
+    if hook_attributes is ...: body["hook_attributes"] = {"url": "https://gate.example.com/webhook", "active": True}  # noqa: E701
+    elif hook_attributes is not None: body["hook_attributes"] = hook_attributes  # noqa: E701
+    return json.dumps(body).encode("utf-8")
 class AppCreateTests(unittest.TestCase):
     def test_dry_run_manifest_schema_least_privilege_and_cloud_gate_env_parity(self) -> None:
         self.assertEqual(app_create.CREDENTIAL_ENV_KEYS, (github_app_cli.ENV_APP_ID, github_app_cli.ENV_APP_SLUG, github_app_cli.ENV_PRIVATE_KEY, github_app_cli.ENV_WEBHOOK_SIGNING_KEY))
@@ -49,14 +51,12 @@ class AppCreateTests(unittest.TestCase):
             am = app_create.run_app_create(profile="active_pr_ops", allow_auto_merge=True, apply=False, env={}, home=home)
             self.assertEqual((am["manifest"]["default_permissions"]["contents"], "push" in am["manifest"]["default_events"]), ("write", True))
             for pat, kw in (("allow-checks-write", {"profile": "shadow", "allow_checks_write": True}), ("active_pr_ops", {"profile": "active", "allow_contents_read": True}), ("active_pr_ops", {"profile": "active", "allow_auto_merge": True})): self.assertRaisesRegex(app_create.AppCreateError, pat, app_create.run_app_create, env={}, home=home, **kw)  # noqa: E701
-
     def test_input_validation_preflight_guards_and_symlink_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            for bad_url in ("http://gate.example.com/webhook", "http://127.0.0.1:8080/webhook", "https://[::1/webhook", "https://gate.example.com/", "https://gate.example.com/hook", "https://gate.example.com/webhook?x=1", "https://-bad.example.com/webhook", "https://bad..example.com/webhook", "https://bad_host.example.com/webhook", "https://gate.example.com./webhook"):
-                self.assertRaises(app_create.AppCreateError, app_create.run_app_create, webhook_url=bad_url, env={}, home=home)
+            for bad_url in ("http://gate.example.com/webhook", "http://127.0.0.1:8080/webhook", "https://[::1/webhook", "https://gate.example.com/", "https://gate.example.com/hook", "https://gate.example.com/webhook?x=1", "https://-bad.example.com/webhook", "https://bad..example.com/webhook", "https://bad_host.example.com/webhook", "https://gate.example.com./webhook"): self.assertRaises(app_create.AppCreateError, app_create.run_app_create, webhook_url=bad_url, env={}, home=home)  # noqa: E701
             self.assertEqual(app_create.run_app_create(webhook_url="http://127.0.0.1:8080/webhook", allow_insecure_localhost=True, env={}, home=home)["manifest"]["hook_attributes"]["url"], "http://127.0.0.1:8080/webhook")
-            for pat, kw in (("--webhook-url is required", {"apply": True}), ("--railway-service and --railway-env", {"sync_railway": True}), ("--sync-railway", {"confirm_railway_overwrite": True}), ("port 443", {"webhook_url": "https://gate.example.com:8443/webhook", "sync_railway": True, "railway_service": "cloud-gate", "railway_env": "production"}), ("port 443", {"webhook_url": "http://127.0.0.1:8080/webhook", "allow_insecure_localhost": True, "sync_railway": True, "railway_service": "cloud-gate", "railway_env": "production"}), ("invalid --org", {"org": "bad/org"}), ("invalid --port", {"port": 70000}), ("1..34", {"name": "x" * 35})): self.assertRaisesRegex(app_create.AppCreateError, pat, app_create.run_app_create, env={}, home=home, **kw)  # noqa: E701
+            for pat, kw in (("--webhook-url is required", {"apply": True}), ("--railway-service and --railway-env", {"sync_railway": True}), ("--sync-railway", {"confirm_railway_overwrite": True}), ("port 443", {"webhook_url": "https://gate.example.com:8443/webhook", "sync_railway": True, "railway_service": "cloud-gate", "railway_env": "production"}), ("port 443", {"webhook_url": "http://127.0.0.1:8080/webhook", "allow_insecure_localhost": True, "sync_railway": True, "railway_service": "cloud-gate", "railway_env": "production"}), ("too long", {"webhook_url": "https://gate.example.com/webhook", "output": home / ("a" * 240)}), ("invalid --org", {"org": "bad/org"}), ("invalid --port", {"port": 70000}), ("1..34", {"name": "x" * 35})): self.assertRaisesRegex(app_create.AppCreateError, pat, app_create.run_app_create, env={}, home=home, **kw)  # noqa: E701
             (real_file := home / "real.env").write_text("OLD=1\n", encoding="utf-8"); (link_file := home / "link.env").symlink_to(real_file)  # noqa: E702
             self.assertRaisesRegex(app_create.AppCreateError, "symlink", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=link_file, apply=False, env={}, home=home)
             self.assertRaisesRegex(app_create.AppCreateError, "--force", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=real_file, apply=False, env={}, home=home)
@@ -114,7 +114,7 @@ class AppCreateTests(unittest.TestCase):
                     with urlrequest.urlopen(f"{cb_base}?code=valid-code-42&state={state}", timeout=5.0) as ok_resp: ev["ok_status"], ev["ok_body"] = ok_resp.status, ok_resp.read().decode("utf-8")  # noqa: E701
                 (t := threading.Thread(target=_drive, daemon=True)).start(); drive_threads.append(t)  # noqa: E702
             path_env = {"PATH": os.environ.get("PATH", "")}
-            rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", org="acme-org", output=out_path, sync_railway=True, confirm_railway_overwrite=True, railway_service="cloud-gate", railway_env="production", timeout=10.0, apply=True, http_post=lambda u, h, _t: (posted.append((u, dict(h))), (201, _conversion_payload(123456, owner="acme-org", owner_type="Organization"), None))[1], run=_rw_mock(sink=rw_calls), open_browser=lambda _u: False, on_ready=on_ready_drive, env=path_env, home=home)
+            rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", org="acme-org", output=out_path, sync_railway=True, confirm_railway_overwrite=True, railway_service="cloud-gate", railway_env="production", timeout=10.0, apply=True, http_post=lambda u, h, _t: (posted.append((u, dict(h))), (201, _conversion_payload(123456, owner="acme-org", owner_type="Organization"), None))[1], http_get=_hook_get(), run=_rw_mock(sink=rw_calls), open_browser=lambda _u: False, on_ready=on_ready_drive, env=path_env, home=home)
             for t in drive_threads: t.join(timeout=5.0); self.assertFalse(t.is_alive())  # noqa: E701, E702
             self.assertEqual((rep["ok"], rep["dry_run"], rep["env_written"], len(ready_urls), ev["root"], ev["no_tok"], ev["non_ascii_tok"], ev["bad_host"], ev["replay"], ev["bad_state"], ev["non_ascii_state"], ev["ok_status"]), (True, False, True, 1, 404, 403, 403, 403, 403, 400, 400, 200))
             self.assertTrue("form-action https://github.com" in ev["csp"] and ev["action_url"].startswith("https://github.com/organizations/acme-org/settings/apps/new?state="))
@@ -129,7 +129,7 @@ class AppCreateTests(unittest.TestCase):
             home, out_path, path_env = Path(tmp), Path(tmp) / "cloud-gate.env", {"PATH": os.environ.get("PATH", "")}
             manifest = app_create.build_manifest(name="Test", webhook_url="https://gate.example.com/webhook", redirect_url="http://127.0.0.1:9999/callback")
             with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", manifest, 9999)):
-                rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=out_path, sync_railway=True, confirm_railway_overwrite=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(55), None), run=_rw_mock(set_rc=1, set_stderr="leaked-railway-stderr-secret"), env=path_env, home=home)
+                rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=out_path, sync_railway=True, confirm_railway_overwrite=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(55), None), http_get=_hook_get(), run=_rw_mock(set_rc=1, set_stderr="leaked-railway-stderr-secret"), env=path_env, home=home)
             self.assertTrue(not rep["ok"] and rep["env_written"] and out_path.exists() and str(out_path) in rep["remediation"] and "CODE_MOWER_GITHUB_APP_PRIVATE_KEY" in rep["remediation"] and "leaked-railway-stderr-secret" not in json.dumps(rep) and _FAKE_SECRET not in json.dumps(rep))
             hang_ev = threading.Event()
             try: self.assertRaisesRegex(app_create.AppCreateError, "timed out", app_create._await_manifest_callback, port=0, name="Test", webhook_url="https://gate.example.com/webhook", org=None, state="st", profile="shadow", allow_checks_write=False, allow_actions_read=False, allow_contents_read=False, allow_auto_merge=False, no_browser=False, timeout=0.15, open_browser=lambda _u: hang_ev.wait(5.0), on_ready=None)  # noqa: E701
@@ -138,8 +138,8 @@ class AppCreateTests(unittest.TestCase):
                 cf_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", org="acme-org", output=home / "fail-conv.env", apply=True, http_post=lambda _u, _h, _t: (502, b"", None), env=path_env, home=home)
             self.assertTrue(not cf_rep["ok"] and not cf_rep["env_written"] and "github.com/organizations/acme-org/settings/apps" in cf_rep["remediation"])
             with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", manifest, 9999)), mock.patch.object(app_create, "write_cloud_gate_env_atomic", side_effect=app_create.AppCreateError("disk full")):
-                wf_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=home / "fail-write.env", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(77), None), env=path_env, home=home)
-            self.assertTrue(not wf_rep["ok"] and wf_rep["app_created"] and not wf_rep["env_written"] and wf_rep["app"]["app_id"] == 77 and "github.com/apps/code-mower-cloud-gate" in wf_rep["remediation"] and _FAKE_SECRET not in json.dumps(wf_rep))
+                wf_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=home / "fail-write.env", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(77), None), http_get=_hook_get(), env=path_env, home=home)
+            self.assertTrue(not wf_rep["ok"] and wf_rep["app_created"] and not wf_rep["env_written"] and wf_rep["app"]["app_id"] == 77 and "github.com/settings/apps/code-mower-cloud-gate" in wf_rep["remediation"] and _FAKE_SECRET not in json.dumps(wf_rep))
             dom_calls, drift_sets = [0], []
             def drift_run(a: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
                 if a[:2] == ["railway", "status"]: return subprocess.CompletedProcess(a, 0, _RW_STATUS, "")  # noqa: E701
@@ -147,22 +147,23 @@ class AppCreateTests(unittest.TestCase):
                 if a[:3] == ["railway", "variable", "list"]: return subprocess.CompletedProcess(a, 0, "{}", "")  # noqa: E701
                 drift_sets.append(list(a)); return subprocess.CompletedProcess(a, 0, "", "")  # noqa: E702
             with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", manifest, 9999)):
-                drift_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=home / "drift.env", sync_railway=True, confirm_railway_overwrite=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(56), None), run=drift_run, env=path_env, home=home)
+                drift_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=home / "drift.env", sync_railway=True, confirm_railway_overwrite=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(56), None), http_get=_hook_get(), run=drift_run, env=path_env, home=home)
             self.assertTrue(not drift_rep["ok"] and drift_rep["env_written"] and not drift_sets and "do not upload" in drift_rep["remediation"] and (home / "drift.env").exists())
-            # Post-conversion owner, permission, and event mismatches preserve existing --force output file and never sync Railway.
             (existing_env := home / "existing.env").write_text("KEEP_EXISTING_CREDS=1\n", encoding="utf-8"); os.chmod(existing_env, 0o600)  # noqa: E702
             act_manifest = app_create.build_manifest(name="Test", webhook_url="https://gate.example.com/webhook", redirect_url="http://127.0.0.1:9999/callback", profile="active")
-            mismatch_cases = (
-                ({"profile": "active"}, act_manifest, _conversion_payload(57, permissions=_SHADOW_PERMS), "differ from requested manifest"),
-                ({"org": "acme-org"}, manifest, _conversion_payload(58, owner="other-org", owner_type="Organization"), "does not match requested --org"),
-                ({}, manifest, _conversion_payload(59, owner="acme-org", owner_type="Organization"), "not a personal user account"),
-                ({}, manifest, _conversion_payload(60, events=["pull_request"]), "missing required webhook event"),
-            )
-            for extra_kw, m_obj, conv_bytes, err_pat in mismatch_cases:
+            for extra_kw, m_obj, conv_bytes, hget, err_pat, url_pat in (
+                ({"profile": "active"}, act_manifest, _conversion_payload(57, permissions=_SHADOW_PERMS), _hook_get(), "differ from requested manifest", "github.com/settings/apps/code-mower-cloud-gate"),
+                ({"org": "acme-org"}, manifest, _conversion_payload(58, owner="other-org", owner_type="Organization"), _hook_get(), "does not match requested --org", "github.com/organizations/other-org/settings/apps/code-mower-cloud-gate"),
+                ({}, manifest, _conversion_payload(59, owner="acme-org", owner_type="Organization"), _hook_get(), "not a personal user account", "github.com/organizations/acme-org/settings/apps/code-mower-cloud-gate"),
+                ({}, manifest, _conversion_payload(60, events=["pull_request"]), _hook_get(), "missing required webhook event", "github.com/settings/apps/code-mower-cloud-gate"),
+                ({}, manifest, _conversion_payload(61, hook_attributes={"url": "https://evil.example.com/webhook", "active": True}), _hook_get(), "webhook configuration", "github.com/settings/apps/code-mower-cloud-gate"),
+                ({}, manifest, _conversion_payload(62, hook_attributes=None), _hook_get("https://other.example.com/webhook"), "webhook configuration", "github.com/settings/apps/code-mower-cloud-gate"),
+                ({}, manifest, _conversion_payload(63), _hook_get(insecure_ssl="1"), "tls_verify=False", "github.com/settings/apps/code-mower-cloud-gate"),
+            ):
                 rw_pushed: list[tuple[list[str], object]] = []
                 with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", m_obj, 9999)):
-                    m_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=existing_env, force=True, sync_railway=True, confirm_railway_overwrite=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t, _b=conv_bytes: (201, _b, None), run=_rw_mock(sink=rw_pushed), env=path_env, home=home, **extra_kw)
-                self.assertTrue(not m_rep["ok"] and m_rep["app_created"] and not m_rep["env_written"] and not rw_pushed and err_pat in m_rep["error"] and "github.com/apps/code-mower-cloud-gate" in m_rep["remediation"] and existing_env.read_text(encoding="utf-8") == "KEEP_EXISTING_CREDS=1\n")
+                    m_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=existing_env, force=True, sync_railway=True, confirm_railway_overwrite=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t, _b=conv_bytes: (201, _b, None), http_get=hget, run=_rw_mock(sink=rw_pushed), env=path_env, home=home, **extra_kw)
+                self.assertTrue(not m_rep["ok"] and m_rep["app_created"] and not m_rep["env_written"] and not rw_pushed and err_pat in m_rep["error"] and url_pat in m_rep["remediation"] and existing_env.read_text(encoding="utf-8") == "KEEP_EXISTING_CREDS=1\n")
             with mock.patch.dict(os.environ, {"HOME": tmp}):
                 with redirect_stdout(out := io.StringIO()): rc = cli.main(["app", "create", "--webhook-url", "https://gate.example.com/webhook", "--json"])  # noqa: E701
                 self.assertEqual((rc, (p := json.loads(out.getvalue()))["action"], p["ok"], p["dry_run"]), (0, "app.create", True, True))
