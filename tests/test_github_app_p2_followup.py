@@ -4,17 +4,8 @@ from __future__ import annotations
 import json
 import unittest
 from typing import Any
-
 from code_mower import p2_cap
-from code_mower.github_app import (
-    GATE_SHADOW_STATUS_CONTEXT,
-    GitHubAppClient,
-    InstallationTokenProvider,
-    PermissionProfileError,
-    RawHttpResponse,
-    Reconciler,
-    audit_dispatch,
-)
+from code_mower.github_app import GATE_SHADOW_STATUS_CONTEXT, GitHubAppClient, InstallationTokenProvider, PermissionProfileError, RawHttpResponse, Reconciler, audit_dispatch, policy_parity
 from tests.test_github_app import _dummy_signer, _json_response, _make_config
 from tests.test_github_app_policy_parity import CI_OK, FID_B, SHAS, _PolicyFakeServer
 
@@ -27,22 +18,20 @@ class _P2FollowupFakeServer(_PolicyFakeServer):
         super().__init__(**kw)
         self.created_issues: list[dict[str, Any]] = []
         self.posted_comments: list[dict[str, Any]] = []
-        self.next_issue_number, self.next_comment_id, self.pr_get_count = 500, 9000, 0
+        self.next_issue_number, self.next_comment_id, self.pr_get_count, self.issues_always_has_next = 500, 9000, 0, False
         self.create_issue_status: int | None = None
         self.post_comment_status: int | None = None
         self.on_pr_get_hook: Any = None
         self.on_comments_get_hook: Any = None
 
     def api_transport(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
-        base, _, _ = url.split("https://api.github.com", 1)[1].partition("?")
-        parts = base.strip("/").split("/")
+        parts = url.split("https://api.github.com", 1)[1].partition("?")[0].strip("/").split("/")
         slug, tail = f"{parts[1]}/{parts[2]}".lower(), parts[3:]
         if method == "GET" and len(tail) == 3 and tail[0] == "pulls" and tail[2] == "commits":
             return _json_response(200, [{"sha": HEAD, "commit": {"message": "feat: update\n\nCODE_MOWER_BUILDER:antigravity"}}])
         if method == "POST" and len(tail) == 3 and tail[0] == "issues" and tail[2] == "labels":
             pr = self.prs[(slug, int(tail[1]))]
-            existing = {lbl["name"] for lbl in pr["labels"]}
-            pr["labels"].extend({"name": n} for n in json.loads((body or b"{}").decode()).get("labels", []) if n not in existing)
+            pr["labels"].extend({"name": n} for n in json.loads((body or b"{}").decode()).get("labels", []) if n not in {lbl["name"] for lbl in pr["labels"]})
             return _json_response(200, pr["labels"])
         if method == "DELETE" and len(tail) == 4 and tail[0] == "issues" and tail[2] == "labels":
             pr = self.prs[(slug, int(tail[1]))]
@@ -50,23 +39,20 @@ class _P2FollowupFakeServer(_PolicyFakeServer):
             return _json_response(200, pr["labels"])
         if method == "GET" and len(tail) == 2 and tail[0] == "pulls" and tail[1].isdigit():
             self.pr_get_count += 1
-            if self.on_pr_get_hook is not None:
-                self.on_pr_get_hook(self.pr_get_count, slug, int(tail[1]))
+            if self.on_pr_get_hook is not None: self.on_pr_get_hook(self.pr_get_count, slug, int(tail[1]))  # noqa: E701
         if method == "GET" and len(tail) == 3 and tail[0] == "issues" and tail[2] == "comments" and self.on_comments_get_hook is not None:
             self.on_comments_get_hook(slug, int(tail[1]))
         if method == "GET" and tail == ["issues"]:
-            return _json_response(200, [{**it, "state": "open"} for it in self.created_issues])
+            return _json_response(200, [{**it, "state": "open"} for it in self.created_issues], headers={"link": '<https://api.github.com/next>; rel="next"'} if self.issues_always_has_next else None)
         if method == "POST" and tail == ["issues"]:
-            if self.create_issue_status is not None:
-                return _json_response(self.create_issue_status, {"message": "issues write error"})
+            if self.create_issue_status is not None: return _json_response(self.create_issue_status, {"message": "issues write error"})  # noqa: E701
             pl, num = json.loads((body or b"{}").decode()), self.next_issue_number
             self.next_issue_number += 1
             rec = {"id": num * 10, "number": num, "title": pl["title"], "body": pl["body"], "labels": pl.get("labels", []), "user": {"login": "code-mower-app[bot]"}}
             self.created_issues.append(rec)
             return _json_response(201, rec)
         if method == "POST" and len(tail) == 3 and tail[0] == "issues" and tail[2] == "comments":
-            if self.post_comment_status is not None:
-                return _json_response(self.post_comment_status, {"message": "comment write error"})
+            if self.post_comment_status is not None: return _json_response(self.post_comment_status, {"message": "comment write error"})  # noqa: E701
             pl, cid = json.loads((body or b"{}").decode()), self.next_comment_id
             self.next_comment_id += 1
             rec = {"id": cid, "user": {"login": "code-mower-app[bot]"}, "body": pl["body"], "created_at": "2026-12-14T00:25:00Z"}
@@ -129,19 +115,19 @@ class CloudGateAutoP2FollowupTests(unittest.TestCase):
         res = _make_reconciler(server)[1].reconcile_pr(REPO, PR_NUM)
         self.assertEqual((res.verdict.state, res.verdict.reasons, "#777" in res.verdict.description, len(server.created_issues), len(server.posted_comments)), ("success", ("p2_round_limit_graduated",), True, 0, 0))
 
-    def test_stale_head_base_or_closed_live_pr_aborts_fail_closed(self) -> None:
-        for kind in ("head_sha", "base_ref", "base_sha", "closed"):
+    def test_stale_head_base_or_closed_live_pr_propagates_drift_and_aborts(self) -> None:
+        for kind, want in (("head_sha", ("published", "failure", ("audit_blocked",), SHAS[6])), ("base_ref", ("published", "failure", ("audit_blocked",), HEAD)), ("base_sha", ("head_moving", "pending", ("pr_metadata_drifted",), HEAD)), ("closed", ("pr_closed", None, None, HEAD))):
             with self.subTest(kind=kind):
                 server = _setup_p2_eligible_server()
                 def _drift(count: int, slug: str, pr: int, k: str = kind, srv: _P2FollowupFakeServer = server) -> None:
-                    if count == 4:
-                        if k == "head_sha": srv.prs[(slug, pr)]["head"]["sha"] = SHAS[6]  # noqa: E701
-                        elif k == "base_ref": srv.prs[(slug, pr)]["base"]["ref"] = "release/2.0"  # noqa: E701
-                        elif k == "base_sha": srv.prs[(slug, pr)]["base"]["sha"] = "d" * 40  # noqa: E701
-                        else: srv.prs[(slug, pr)]["state"] = "closed"  # noqa: E701
+                    if count == 4 and k == "head_sha": srv.prs[(slug, pr)]["head"]["sha"] = SHAS[6]  # noqa: E701
+                    elif count == 4 and k == "base_ref": srv.prs[(slug, pr)]["base"]["ref"] = "release/2.0"  # noqa: E701
+                    elif count >= 4 and k == "base_sha": srv.prs[(slug, pr)]["base"]["sha"] = f"{count:040x}"  # noqa: E701
+                    elif count == 4 and k == "closed": srv.prs[(slug, pr)]["state"] = "closed"  # noqa: E701
                 server.on_pr_get_hook = _drift
                 res = _make_reconciler(server)[1].reconcile_pr(REPO, PR_NUM)
-                self.assertEqual((res.verdict.state, res.verdict.reasons, len(server.created_issues), len(server.posted_comments)), ("pending", ("p2_cap_followup_logging_required",), 0, 0))
+                got = (res.status, res.verdict.state if res.verdict else None, res.verdict.reasons if res.verdict else None, res.head_sha)
+                self.assertEqual((got, len(server.created_issues), len(server.posted_comments)), (want, 0, 0))
 
     def test_profile_mode_dry_run_fork_protected_and_owner_guards(self) -> None:
         for label, kw in (("shadow", {"profile_name": "shadow"}), ("active_only", {"profile_name": "active"}), ("repo_shadow", {"profile_name": "active_pr_ops", "repo_modes": {REPO: "shadow"}, "shadow_ctx": GATE_SHADOW_STATUS_CONTEXT}), ("dry_run_init", {"profile_name": "active_pr_ops", "dry_run": True})):
@@ -180,14 +166,23 @@ class CloudGateAutoP2FollowupTests(unittest.TestCase):
         with self.assertLogs("code_mower.github_app.reconciler", level="WARNING"):
             res_nb = _make_reconciler(srv_nb, app_slug=None)[1].reconcile_pr(REPO, PR_NUM)
         self.assertEqual((res_nb.verdict.state, res_nb.verdict.reasons, len(srv_nb.created_issues), len(srv_nb.posted_comments)), ("pending", ("p2_cap_followup_logging_required",), 0, 0))
-        # If CI fails before post-graduation snapshot re-read, must NOT publish success.
+        # Pinned p2_followup_issue round-trips through policy projection.
+        pin_yml = "version: 1\naudit:\n  p2_round_limit: 6\n  p2_followup_issue: 42\ngate:\n  publisher: cloud_app\n"
+        proj = policy_parity.export_repo_policy_projection(pin_yml)
+        self.assertEqual((proj["p2_followup_issue"], policy_parity.parse_repo_policy_projection(proj).p2_followup_issue), (42, 42))
+        # >500 open follow-ups (paginated cap) must not deadlock graduation.
+        srv_many = _setup_p2_eligible_server()
+        srv_many.issues_always_has_next = True
+        r_many = _make_reconciler(srv_many)[1].reconcile_pr(REPO, PR_NUM)
+        self.assertEqual((r_many.verdict.state, r_many.verdict.reasons, len(srv_many.created_issues), len(srv_many.posted_comments)), ("success", ("p2_round_limit_graduated",), 1, 1))
+        # If CI fails before posting graduation comment, must NOT post graduation marker or succeed.
         srv_ev = _setup_p2_eligible_server()
-        def _fail_ci_after_post(count: int, slug: str, pr: int) -> None:
+        def _fail_ci_before_post(count: int, slug: str, pr: int) -> None:
             if count == 5:
                 srv_ev.check_runs[(slug, HEAD)][0] = {**srv_ev.check_runs[(slug, HEAD)][0], "conclusion": "failure"}
-        srv_ev.on_pr_get_hook = _fail_ci_after_post
+        srv_ev.on_pr_get_hook = _fail_ci_before_post
         res_ev = _make_reconciler(srv_ev)[1].reconcile_pr(REPO, PR_NUM)
-        self.assertEqual((res_ev.verdict.state, res_ev.verdict.reasons), ("failure", ("ci_failed",)))
+        self.assertEqual((res_ev.verdict.state, res_ev.verdict.reasons, len(srv_ev.posted_comments)), ("failure", ("ci_failed",), 0))
 
 
 if __name__ == "__main__":

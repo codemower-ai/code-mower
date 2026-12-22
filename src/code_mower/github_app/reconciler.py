@@ -3737,7 +3737,7 @@ class Reconciler:
         # concurrent pushes or stacked PRs.
         return True
 
-    def _maybe_log_p2_cap_followup(self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *, verdict: GateVerdict, repo_mode: str, publish_context: str | None, snapshot_policy_gen: int, dry_run: bool = False) -> tuple[PullRequestSnapshot, GateVerdict]:
+    def _maybe_log_p2_cap_followup(self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *, verdict: GateVerdict, repo_mode: str, publish_context: str | None, snapshot_policy_gen: int, dry_run: bool = False) -> tuple[PullRequestSnapshot, GateVerdict] | _HeadMoved:
         """Auto-file sanitized P2 follow-up issue + PR graduation comment in ``active_pr_ops``."""
         slug, profile, policy = snapshot.repo, self._client.profile, snapshot.repo_policy
         conf_head_repo = confirmed_pr.get("head", {}).get("repo") if isinstance(confirmed_pr.get("head"), Mapping) else None
@@ -3758,18 +3758,24 @@ class Reconciler:
             if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
                 return snapshot, verdict
 
-        exact_head_verdicts = extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
-        slugs_l, creators_l = validate_trusted_audit_identities(trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
-        pr_author_l = str(snapshot.author or "").strip().lower()
-        is_trusted_cr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pr_author_l, trusted_creators_lower=creators_l, trusted_app_slugs_lower=slugs_l)) if slugs_l else None
-        blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
-        _, _, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=DEFAULT_TRUSTED_AUDIT_AUTHORS, exact_head_verdicts=exact_head_verdicts, collect_p2_history=True, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=slug.split("/", 1)[0].lower() if "/" in slug else "", is_trusted_check_run=is_trusted_cr, blocker_severities=blk_sevs)
-        ctx = _compute_p2_cap_context(snapshot, label_set=set(snapshot.labels), blocked_head_lanes=sorted(ln for ln, st in exact_head_verdicts.items() if st == "blocked"), pub_blocked_lanes=pub_blocked_lanes, exact_head_verdicts=exact_head_verdicts, p2_entries=p2_entries, require_changed_files=True, protected_paths=tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *policy.protected_paths))), has_test_integrity_approval=snapshot.owner_approved, trusted_audit_creators=self._trusted_audit_creators)
-        if not isinstance(ctx, tuple):
+        def _resolve_p2_ctx(snap: PullRequestSnapshot) -> tuple[p2_cap.P2CapEvaluation, tuple[str, ...], tuple[str, ...], tuple[str, ...], Callable[[Mapping[str, Any]], bool] | None, tuple[str, ...]] | None:
+            if snap.repo_policy is None:
+                return None
+            ehv = extract_exact_head_audit_verdicts(snap, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
+            sl, cl = validate_trusted_audit_identities(trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
+            pa = str(snap.author or "").strip().lower()
+            itcr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pa, trusted_creators_lower=cl, trusted_app_slugs_lower=sl)) if sl else None
+            bsevs = policy_parity.effective_snapshot_blocker_severities(snap, _snapshot_changed_paths(snap))
+            _, _, p2e, pbl = policy_parity.collect_publication_signals(snap, trusted_audit_authors=DEFAULT_TRUSTED_AUDIT_AUTHORS, exact_head_verdicts=ehv, collect_p2_history=True, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snap.labels), repo_owner=slug.split("/", 1)[0].lower() if "/" in slug else "", is_trusted_check_run=itcr, blocker_severities=bsevs)
+            c = _compute_p2_cap_context(snap, label_set=set(snap.labels), blocked_head_lanes=sorted(ln for ln, st in ehv.items() if st == "blocked"), pub_blocked_lanes=pbl, exact_head_verdicts=ehv, p2_entries=p2e, require_changed_files=True, protected_paths=tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *snap.repo_policy.protected_paths))), has_test_integrity_approval=snap.owner_approved, trusted_audit_creators=self._trusted_audit_creators)
+            if not isinstance(c, tuple) or c[1] or not c[0].eligible or c[0].require_owner or not c[2]:
+                return None
+            return c[0], c[1], c[2], c[3], itcr, bsevs
+
+        resolved_ctx = _resolve_p2_ctx(snapshot)
+        if resolved_ctx is None:
             return snapshot, verdict
-        p2_eval, prot_hits, independent_passed, trusted_authors = ctx
-        if prot_hits or not p2_eval.eligible or p2_eval.require_owner or not independent_passed:
-            return snapshot, verdict
+        p2_eval, _prot_hits, independent_passed, trusted_authors, is_trusted_cr, blk_sevs = resolved_ctx
 
         def _live_pr_unchanged(pr_obj: Any, ref_pr: Mapping[str, Any]) -> bool:
             if not isinstance(pr_obj, Mapping) or str(pr_obj.get("state") or "").strip().lower() != "open" or bool(pr_obj.get("draft", False)) or bool(pr_obj.get("merged_at")):
@@ -3786,47 +3792,59 @@ class Reconciler:
                 and _pr_metadata_fingerprint(pr_obj) == _pr_metadata_fingerprint(ref_pr)
             )
 
+        def _drift_event(pr_obj: Any = None) -> _HeadMoved:
+            lh = pr_obj.get("head") if isinstance(pr_obj, Mapping) and isinstance(pr_obj.get("head"), Mapping) else {}
+            lr = (pr_obj.get("base") or {}).get("repo") if isinstance(pr_obj, Mapping) and isinstance(pr_obj.get("base"), Mapping) else None
+            live_sha = str(lh.get("sha") or "").strip().lower()
+            rid = lr["id"] if isinstance(lr, Mapping) and type(lr.get("id")) is int and lr["id"] > 0 else snapshot.repo_id
+            return _HeadMoved(head_sha=live_sha, repo_id=rid, reason="head_moving") if (live_sha and live_sha != snapshot.head_sha.lower()) else _HeadMoved(head_sha=snapshot.head_sha, repo_id=rid, reason="pr_metadata_drifted")
+
+        def _refresh_confirmed() -> tuple[PullRequestSnapshot, GateVerdict] | _HeadMoved:
+            cur_pr = self._client.get_pull_request(slug, snapshot.pr_number)
+            if not _live_pr_unchanged(cur_pr, confirmed_pr):
+                return _drift_event(cur_pr)
+            fresh_snap = self._build_snapshot(slug, cur_pr)
+            cur_pr2 = self._client.get_pull_request(slug, snapshot.pr_number)
+            if not _live_pr_unchanged(cur_pr2, cur_pr) or fresh_snap.repo_policy != policy or self._effective_publish_context(slug, self.publish_context_for_repo(slug), fresh_snap.repo_policy) != GATE_STATUS_CONTEXT:
+                return _drift_event(cur_pr2)
+            with self._policy_lock:
+                if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
+                    return _drift_event(cur_pr2)
+            return fresh_snap, self._evaluator(fresh_snap)
+
         bot_login = (getattr(self._client, "status_creator_login", None) or snapshot.app_bot_login or "").strip().lower()
         if not bot_login:
             LOGGER.warning("Cloud Gate auto P2 follow-up skipped for %s#%d: app bot login unknown", slug, snapshot.pr_number)
             return snapshot, verdict
 
         try:
-            if not _live_pr_unchanged(self._client.get_pull_request(slug, snapshot.pr_number), confirmed_pr):
-                return snapshot, verdict
+            live_pr = self._client.get_pull_request(slug, snapshot.pr_number)
+            if not _live_pr_unchanged(live_pr, confirmed_pr):
+                return _drift_event(live_pr)
             live_comments = tuple(self._client.list_issue_comments(slug, snapshot.pr_number))
             trusted_live = tuple(dict.fromkeys((*trusted_authors, bot_login)))
             existing = policy_parity.resolve_p2_cap_verdict(p2_eval, comments=live_comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=(), independent_passed=independent_passed, trusted_authors=trusted_live, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
             if not (existing is not None and existing[0] == "success" and existing[2] == ("p2_round_limit_graduated",)):
                 with self._policy_lock:
                     if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
-                        return snapshot, verdict
+                        return _drift_event(live_pr)
                 issue_number = self._client.find_p2_followup_issue(slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live)
                 if issue_number is None:
                     findings = _extract_p2_followup_findings(snapshot, remaining_ids=p2_eval.remaining_finding_ids, is_trusted_check_run=is_trusted_cr, blocker_severities=blk_sevs)
-                    issue_number = self._client.create_issue(
-                        slug,
-                        title=f"Code Mower P2 follow-up: PR #{snapshot.pr_number} ({snapshot.head_sha[:12]})",
-                        body=_format_p2_followup_issue_body(repo_slug=slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=p2_eval, findings=findings),
-                        labels=(p2_cap.P2_FOLLOWUP_LABEL,),
-                        halt_on_forbidden=False,
-                    )["number"]
+                    issue_number = self._client.create_issue(slug, title=f"Code Mower P2 follow-up: PR #{snapshot.pr_number} ({snapshot.head_sha[:12]})", body=_format_p2_followup_issue_body(repo_slug=slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=p2_eval, findings=findings), labels=(p2_cap.P2_FOLLOWUP_LABEL,), halt_on_forbidden=False)["number"]
+                # Revalidate live eligibility & exact P2 evaluation on a fresh snapshot before posting graduation marker.
+                pre_post = _refresh_confirmed()
+                if isinstance(pre_post, _HeadMoved) or pre_post[1].state != "pending" or pre_post[1].reasons != ("p2_cap_followup_logging_required",):
+                    return pre_post
+                pre_ctx = _resolve_p2_ctx(pre_post[0])
+                if pre_ctx is None or pre_ctx[0] != p2_eval:
+                    return _drift_event(confirmed_pr)
                 # Bind base_ref (not base_sha) in the marker so base retargets invalidate it while
                 # unrelated merges advancing main do not trigger duplicate follow-up issues.
-                grad_comment_body = p2_graduation.format_p2_graduation_comment(pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=p2_eval, followup_issue_ref=f"#{issue_number}", base_ref=snapshot.base_ref or None)
+                grad_comment_body = p2_graduation.format_p2_graduation_comment(pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=pre_ctx[0], followup_issue_ref=f"#{issue_number}", base_ref=snapshot.base_ref or None)
                 self._client.post_managed_issue_comment(slug, snapshot.pr_number, grad_comment_body, halt_on_forbidden=False, allow_retry=False)
 
-            # Re-read live PR + complete fresh snapshot and re-confirm no metadata drift before graduating.
-            post_pr = self._client.get_pull_request(slug, snapshot.pr_number)
-            if not _live_pr_unchanged(post_pr, confirmed_pr):
-                return snapshot, verdict
-            fresh_snapshot = self._build_snapshot(slug, post_pr)
-            if not _live_pr_unchanged(self._client.get_pull_request(slug, snapshot.pr_number), post_pr):
-                return snapshot, verdict
-            with self._policy_lock:
-                if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
-                    return snapshot, verdict
-            return fresh_snapshot, self._evaluator(fresh_snapshot)
+            return _refresh_confirmed()
         except _FATAL_AUTH_ERRORS:
             raise
         except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError) as exc:
@@ -4062,15 +4080,10 @@ class Reconciler:
                         )
 
                     verdict = self._evaluator(snapshot)
-                    snapshot, verdict = self._maybe_log_p2_cap_followup(
-                        snapshot,
-                        confirmed_pr,
-                        verdict=verdict,
-                        repo_mode=repo_mode,
-                        publish_context=publish_context,
-                        snapshot_policy_gen=snapshot_policy_gen,
-                        dry_run=effective_dry_run,
-                    )
+                    followup_res = self._maybe_log_p2_cap_followup(snapshot, confirmed_pr, verdict=verdict, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen, dry_run=effective_dry_run)
+                    if isinstance(followup_res, _HeadMoved):
+                        return followup_res
+                    snapshot, verdict = followup_res
                     with self._checkpoint_lock:
                         self._set_pr_head_locked(slug, pr_number, snapshot.head_sha)
                         self._set_pr_verdict_locked(slug, pr_number, verdict)

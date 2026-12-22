@@ -1213,7 +1213,7 @@ class GitHubAppClient:
         matches: list[int] = []
         label_q = quote(p2_cap.P2_FOLLOWUP_LABEL, safe="")
         for page in range(1, max_pages + 1):
-            path = f"{prefix}/issues?state=open&labels={label_q}&per_page=100&page={page}"
+            path = f"{prefix}/issues?state=open&labels={label_q}&sort=created&direction=desc&per_page=100&page={page}"
             resp = self.request("GET", path, halt_on_forbidden=False)
             if not isinstance(resp.payload, list):
                 raise GitHubAPIError("GET", path, 502, "issues listing response was not a JSON array")
@@ -1223,8 +1223,8 @@ class GitHubAppClient:
                 if isinstance(it, Mapping) and "pull_request" not in it and str(it.get("state") or "").lower() == "open" and type(it.get("number")) is int and it["number"] >= 1 and str(((it.get("user") or {}).get("login")) or "").strip().lower() in trusted and marker in body_str and all(f"`{fid}`" in visible for fid in safe_ids):
                     matches.append(it["number"])
             if not resp.has_next_page and (resp.has_link_header or len(resp.payload) < 100):
-                return min(matches) if matches else None
-        raise GitHubAPIError("GET", f"{prefix}/issues", 502, f"P2 follow-up issues listing exceeded max_pages={max_pages}")
+                break
+        return min(matches) if matches else None
 
     def create_issue(self, repo: str, *, title: str, body: str, labels: Sequence[str] = (), halt_on_forbidden: bool = False) -> dict[str, Any]:
         """Create a bounded P2 follow-up issue under ``active_pr_ops`` (``issues: write``)."""

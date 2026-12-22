@@ -126,6 +126,7 @@ _POLICY_PROJECTION_KEYS = frozenset({
     *_PR_SIZE_KEYS,
     "p2_round_limit",
     "p2_limit_require_owner",
+    "p2_followup_issue",
     "protected_paths",
     "decision_authorities",
     "owner_logins",
@@ -172,6 +173,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
             p2_limit_require_owner = raw_req_owner
         else:
             p2_limit_require_owner = False
+        p2_followup_issue = cm_config.parse_p2_followup_issue(data["p2_followup_issue"], field_name="p2_followup_issue") if "p2_followup_issue" in data else "auto"
         protected_paths = (
             cm_config.parse_protected_paths(data["protected_paths"], field_name="protected_paths")
             if "protected_paths" in data
@@ -216,6 +218,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
         auto_merge=auto_merge,
         blocker_severities=blocker_severities,
         policy_profile=policy_profile,
+        p2_followup_issue=p2_followup_issue,
         **limits,
     )
 
@@ -247,6 +250,7 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
         projection["auto_merge"] = policy.auto_merge.to_dict()
     if policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: projection["blocker_severities"] = list(policy.blocker_severities)  # noqa: E701
     if policy.policy_profile is not None and policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: projection["policy_profile"] = policy.policy_profile  # noqa: E701
+    if policy.p2_followup_issue != "auto": projection["p2_followup_issue"] = policy.p2_followup_issue  # noqa: E701
     if parse_repo_policy_projection(projection).policy_error is not None:
         raise ValueError("repo_policy_invalid")
     return projection
