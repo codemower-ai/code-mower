@@ -132,9 +132,7 @@ class PublicationPolicy:
         return {"include_structured_findings": self.include_structured_findings}
 
 
-def default_include_structured_findings_for_preset(preset: str) -> bool:
-    return preset in {"solo", "team"}
-
+def default_include_structured_findings_for_preset(preset: str) -> bool: return preset in {"solo", "team"}  # noqa: E701
 def parse_publication_policy(raw: Mapping[str, Any] | None, *, default_include_structured_findings: bool = False) -> PublicationPolicy:
     """Strictly parse a `publication` mapping, failing closed on any unknown key or invalid type."""
     if raw is None:
@@ -328,10 +326,7 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         raw_publication = raw.get("publication")
         if "publication" in raw and not isinstance(raw_publication, Mapping):
             raise PolicySpecError("publication must be a mapping")
-        publication = parse_publication_policy(
-            raw_publication,
-            default_include_structured_findings=default_include_structured_findings_for_preset(profile.name),
-        )
+        publication = parse_publication_policy(raw_publication, default_include_structured_findings=default_include_structured_findings_for_preset(profile.name))
         if "budgets" in raw and raw["budgets"] is None: raise PolicySpecError("budgets must be a mapping")  # noqa: E701
         max_diff, max_lines, max_budget = _parse_budgets(raw.get("budgets"))
         max_pr_lines_explicit = isinstance(raw_budgets := raw.get("budgets"), Mapping) and "max_pr_lines" in raw_budgets

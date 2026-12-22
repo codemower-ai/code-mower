@@ -596,7 +596,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
                 c_ts[rsha] = min(c_ts[rsha], pts) if rsha in c_ts else pts
     tl_hist = [s for s in cand_shas if s != target]
     extra_c = [] if len(full_tl) > cap else sorted((s for s in c_ts if s != target and s not in cand_shas), key=lambda s: c_ts[s])
-    all_hist_shas = [*extra_c, *tl_hist] if len(extra_c) + len(tl_hist) <= cap else tl_hist
+    all_hist_shas = [*extra_c, *tl_hist][-cap:]
     hist_scope = set(all_hist_shas) | {target}
     if len(hist_scope) < repo_policy.p2_round_limit: return {}, {}, ()  # noqa: E701
     for s, pts in c_ts.items():
