@@ -132,7 +132,7 @@ class PublicationPolicy:
         return {"include_structured_findings": self.include_structured_findings}
 
 
-def default_include_structured_findings_for_preset(preset: str) -> bool: return preset in {"solo", "team"}  # noqa: E701
+def default_include_structured_findings_for_preset(preset: str, *, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER) -> bool: return gate_publisher == "cloud_app" and preset in {"solo", "team"}  # noqa: E701
 def parse_publication_policy(raw: Mapping[str, Any] | None, *, default_include_structured_findings: bool = False) -> PublicationPolicy:
     """Strictly parse a `publication` mapping, failing closed on any unknown key or invalid type."""
     if raw is None:
@@ -158,7 +158,7 @@ class PolicySpec:
 
     def __post_init__(self) -> None:
         if self.publication is _UNSET_PUBLICATION:
-            object.__setattr__(self, "publication", PublicationPolicy(include_structured_findings=default_include_structured_findings_for_preset(self.preset)))
+            object.__setattr__(self, "publication", PublicationPolicy(include_structured_findings=default_include_structured_findings_for_preset(self.preset, gate_publisher=self.gate_publisher)))
         if not isinstance(self.auto_approve, cm_auto_approve.AutoApprovePolicy):
             raise PolicySpecError("auto_approve must be an AutoApprovePolicy")
         if not isinstance(self.auto_merge, AutoMergePolicy):
@@ -326,7 +326,7 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         raw_publication = raw.get("publication")
         if "publication" in raw and not isinstance(raw_publication, Mapping):
             raise PolicySpecError("publication must be a mapping")
-        publication = parse_publication_policy(raw_publication, default_include_structured_findings=default_include_structured_findings_for_preset(profile.name))
+        publication = parse_publication_policy(raw_publication, default_include_structured_findings=default_include_structured_findings_for_preset(profile.name, gate_publisher=gate_pub))
         if "budgets" in raw and raw["budgets"] is None: raise PolicySpecError("budgets must be a mapping")  # noqa: E701
         max_diff, max_lines, max_budget = _parse_budgets(raw.get("budgets"))
         max_pr_lines_explicit = isinstance(raw_budgets := raw.get("budgets"), Mapping) and "max_pr_lines" in raw_budgets
