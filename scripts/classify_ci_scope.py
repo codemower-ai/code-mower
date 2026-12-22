@@ -21,12 +21,12 @@ _DYNAMIC_IMPORT_NAMES = frozenset({"import_module", "__import__", "spec_from_fil
 _ALWAYS_FULL_SCOPE_PATHS = frozenset({
     ".github/workflows/ci.yml", "scripts/classify_ci_scope.py", "scripts/run_unittest_parallel.py", "pyproject.toml",
 })
-_STATIC_DYNAMIC_DISPATCH: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "code_mower.adapters": ((), ("code_mower.adapters",)),
-    "code_mower.lane_configs": ((), ("code_mower.lane_configs",)),
-    "code_mower.audit_labeler_lib": (("code_mower.decisions",), ()),
-    "code_mower.migration_install": (("code_mower.release_readiness",), ()),
-    "code_mower.cli": (("code_mower.integration_plugins",), ()),
+_STATIC_DYNAMIC_DISPATCH: dict[tuple[str, str, tuple[str, ...]], tuple[tuple[str, ...], tuple[str, ...]]] = {
+    ("code_mower.adapters", "import_module", ("module_name",)): ((), ("code_mower.adapters",)),
+    ("code_mower.lane_configs", "import_module", ("module_name",)): ((), ("code_mower.lane_configs",)),
+    ("code_mower.audit_labeler_lib", "spec_from_file_location", ("'_code_mower_src_decisions'", "src_mod")): (("code_mower.decisions",), ()),
+    ("code_mower.migration_install", "import_module", ("module_name",)): (("code_mower.release_readiness",), ()),
+    ("code_mower.cli", "import_module", ("plugin.target_for_command(command)[0]",)): (("code_mower.integration_plugins",), ()),
 }
 ALLOWED_EXCLUDE_TEST_PREFIXES: tuple[str, ...] = (
     "test_acp", "test_context_graph", "test_jira", "test_release_campaigns", "test_slack",
@@ -123,7 +123,7 @@ def _resolve_dynamic_arg(expr: ast.expr | None, consts: dict[str, str]) -> tuple
 
 
 def _parse_module_imports(
-    path: Path, mod: str, pkg: str, dynamic_dispatch: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]
+    path: Path, mod: str, pkg: str, dynamic_dispatch: dict[tuple[str, str, tuple[str, ...]], tuple[tuple[str, ...], tuple[str, ...]]]
 ) -> tuple[set[str], set[str], bool]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     consts = _collect_unshadowed_str_consts(tree)
@@ -157,9 +157,9 @@ def _parse_module_imports(
                     imports.add(exact)
                 elif pfx:
                     prefixes.add(pfx)
-                elif mod in dynamic_dispatch:
-                    imports.update(dynamic_dispatch[mod][0])
-                    prefixes.update(dynamic_dispatch[mod][1])
+                elif not node.keywords and (call_key := (mod, canon, tuple(ast.unparse(a) for a in node.args))) in dynamic_dispatch:
+                    imports.update(dynamic_dispatch[call_key][0])
+                    prefixes.update(dynamic_dispatch[call_key][1])
                 else:
                     opaque = True
     return imports, prefixes, opaque
@@ -167,11 +167,11 @@ def _parse_module_imports(
 
 def _resolve_imports(raw_imports: set[str], raw_prefixes: set[str], known_mods: set[str]) -> set[str]:
     resolved: set[str] = set()
-    for imp in raw_imports:
+    for imp in raw_imports | raw_prefixes:
         parts = imp.split(".")
         resolved.update(c for i in range(1, len(parts) + 1) if (c := ".".join(parts[:i])) in known_mods)
     for pfx in raw_prefixes:
-        resolved.update(m for m in known_mods if m == pfx or m.startswith(pfx + "."))
+        resolved.update(m for m in known_mods if m.startswith(pfx + "."))
     return resolved
 
 
@@ -198,14 +198,14 @@ def _load_release_required_paths(repo_root: Path) -> frozenset[str] | None:
     return frozenset(required) if required else None
 
 
-def _build_dynamic_dispatch(src_root: Path) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]] | None:
+def _build_dynamic_dispatch(src_root: Path) -> dict[tuple[str, str, tuple[str, ...]], tuple[tuple[str, ...], tuple[str, ...]]] | None:
     dispatch = dict(_STATIC_DYNAMIC_DISPATCH)
     if (plugins_py := src_root / "code_mower" / "integration_plugins.py").is_file():
         try:
             tree = ast.parse(plugins_py.read_text(encoding="utf-8"), filename=str(plugins_py))
         except (OSError, UnicodeDecodeError, SyntaxError):
             return None
-        dispatch["code_mower.integration_plugins"] = (tuple(sorted({n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith("code_mower.")})), ())
+        dispatch[("code_mower.integration_plugins", "import_module", ("module_path",))] = (tuple(sorted({n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith("code_mower.")})), ())
     return dispatch
 
 

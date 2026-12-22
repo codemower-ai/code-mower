@@ -54,8 +54,7 @@ def _build_synthetic_repo(root: Path) -> None:
 
 class ClassifyCiScopeTests(unittest.TestCase):
     def _assert_full_run(self, scope: classifier.CIScope) -> None:
-        self.assertEqual((scope.docs_only, scope.run_board, scope.run_graph_containment, scope.run_release_rehearsal), (False, True, True, True))
-        self.assertEqual(scope.exclude_test_prefixes, ())
+        self.assertEqual((scope.docs_only, scope.run_board, scope.run_graph_containment, scope.run_release_rehearsal, scope.exclude_test_prefixes), (False, True, True, True, ()))
 
     def test_full_run_events_refs_deletions_and_mode_changes_fail_closed(self) -> None:
         for event in ("push", "schedule", "workflow_dispatch", ""):
@@ -63,16 +62,12 @@ class ClassifyCiScopeTests(unittest.TestCase):
         for kwargs in (
             {"head_ref": "release/v3.0.0", "base_ref": "main"}, {"head_ref": "feat/x", "base_ref": "release-3.0.0"},
             {"head_ref": "V3.0.0", "base_ref": "main"}, {"head_ref": "feat/x", "base_ref": "main", "github_ref": "refs/tags/v3.0.0"},
-            {"head_ref": "feat/x", "base_ref": "main", "github_ref_type": "tag", "github_ref_name": "v3.0.0"},
-            {"head_ref": "feat/x", "base_ref": "main", "pr_head_sha": "bad-sha"},
+            {"head_ref": "feat/x", "base_ref": "main", "github_ref_type": "tag", "github_ref_name": "v3.0.0"}, {"head_ref": "feat/x", "base_ref": "main", "pr_head_sha": "bad-sha"},
         ):
             self._assert_full_run(classifier.classify_ci_scope(**{"event_name": "pull_request", "pr_head_sha": SHA, **kwargs}))
         with tempfile.TemporaryDirectory() as non_repo:
             self._assert_full_run(classifier.classify_ci_scope("pull_request", "feat/x", SHA, "main", Path(non_repo)))
-        for bad_raw in (
-            b"", b"no-nul", _raw_diff(("000000", "120000", "A", "src/code_mower/link.py")), _raw_diff(("100644", "100644", "M", "../escape.py")),
-            _raw_diff(("100644", "000000", "D", "src/code_mower/isolated.py")), _raw_diff(("100644", "100755", "M", "src/code_mower/isolated.py")),
-        ):
+        for bad_raw in (b"", b"no-nul", _raw_diff(("000000", "120000", "A", "src/code_mower/link.py")), _raw_diff(("100644", "100644", "M", "../escape.py")), _raw_diff(("100644", "000000", "D", "src/code_mower/isolated.py")), _raw_diff(("100644", "100755", "M", "src/code_mower/isolated.py"))):
             self._assert_full_run(classifier.classify_raw_diff_scope(bad_raw, REPO_ROOT))
 
     def test_real_repo_and_synthetic_ast_reachability(self) -> None:
@@ -98,13 +93,18 @@ class ClassifyCiScopeTests(unittest.TestCase):
                 ("src/code_mower/versioning.py", (False, False, True), ALL_PREFIXES),
                 ("src/code_mower/jira_dep.py", (False, False, False), _without("test_jira")),
                 ("src/code_mower/plugins/p1.py", (False, False, False), _without("test_jira")),
+                ("src/code_mower/plugins/__init__.py", (False, False, False), _without("test_jira")),
                 ("pyproject.toml", (True, True, True), ()), ("tests/fixtures/fake_acp_agent.py", (True, True, True), ()),
             ):
                 sc = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", path)), repo)
                 self.assertEqual((sc.docs_only, sc.run_board, sc.run_graph_containment, sc.run_release_rehearsal, sc.exclude_test_prefixes), (False, *jobs, excluded), msg=path)
+            # Unrecognized dynamic call in cli.py, AnnAssign alias, shadowed constant, and prefix parent packages
+            self.assertEqual(classifier._resolve_imports(set(), {"code_mower.plugins.sub"}, {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"}), {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"})
+            (repo / "src" / "code_mower" / "cli.py").write_text("import importlib\ndef f(x): return importlib.import_module(x)\n", encoding="utf-8")
             (repo / "src" / "code_mower" / "slack_ingress.py").write_text("import importlib\nimp: object = importlib.import_module\ndef f(x): return imp(x)\n", encoding="utf-8")
             (repo / "src" / "code_mower" / "release_campaigns.py").write_text("import importlib\nMOD = 'code_mower.cli'\ndef f(MOD): return importlib.import_module(MOD)\n", encoding="utf-8")
-            self.assertEqual(classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo).exclude_test_prefixes, _without("test_slack", "test_release_campaigns"))
+            sc_dyn = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo)
+            self.assertEqual((sc_dyn.run_release_rehearsal, sc_dyn.exclude_test_prefixes), (True, _without("test_slack", "test_release_campaigns")))
             with mock.patch.object(classifier, "_classify_code_scope", side_effect=AssertionError("legacy mode should skip AST")):
                 self.assertFalse(classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo, include_all=False).docs_only)
             self._assert_full_run(classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py"))))
