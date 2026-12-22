@@ -2006,7 +2006,7 @@ def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[s
 
 
 def _extract_p2_followup_findings(snapshot: PullRequestSnapshot, *, remaining_ids: Sequence[str], blocked_lanes: Sequence[str] = (), is_trusted_check_run: Callable[[Mapping[str, Any]], bool] | None, blocker_severities: Sequence[str]) -> tuple[p2_cap.P2FollowupFinding, ...]:
-    """Extract sanitized remaining P2 findings from winning current-head publications and Check Runs."""
+    """Extract sanitized remaining P2 findings from newest winning current-head publications and Check Runs."""
     remaining_set, blocked_set, target_sha = set(remaining_ids), set(blocked_lanes), snapshot.head_sha.lower()
     if not remaining_set: return ()  # noqa: E701
     by_id, win_pub = {}, {}
@@ -2014,20 +2014,21 @@ def _extract_p2_followup_findings(snapshot: PullRequestSnapshot, *, remaining_id
         if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and policy_parity._after_base_change(c, snapshot.latest_base_change_at) and (parsed := _parse_publication_comment_binding(c, repo_id=snapshot.repo_id, pr_number=snapshot.pr_number, head_sha=target_sha)) is not None:
             marker, run_id, comment_id, _ = parsed
             if _is_publication_comment_attested(snapshot, body=str(c.get("body") or ""), run_id=run_id, comment_id=comment_id, target_head_sha=target_sha) and (lane := _normalize_audit_product_lane(str(marker.get("lane") or ""))) and (not blocked_set or lane in blocked_set):
-                sk = (marker.get("created_at") if type(marker.get("created_at")) is int else 0, comment_id, idx)
-                if lane not in win_pub or sk >= win_pub[lane][0]: win_pub[lane] = (sk, marker)  # noqa: E701
-    for lane, (_sk, marker) in win_pub.items():
+                sk, pts = (marker.get("created_at") if type(marker.get("created_at")) is int else 0, comment_id, idx), policy_parity.p2_cap._parse_timestamp(policy_parity.utc_iso_from_epoch(marker.get("created_at"), str(c.get("created_at") or "")))
+                if lane not in win_pub or sk >= win_pub[lane][0]: win_pub[lane] = (sk, marker, pts)  # noqa: E701
+    for lane, (_sk, marker, pts) in win_pub.items():
         if str(marker.get("verdict") or "").strip().upper() == "BLOCKED" and isinstance(raw_f := marker.get("findings"), list):
             for it in raw_f:
-                if isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2" and (fid := str(it.get("finding_id") or "").strip()) in remaining_set:
-                    by_id[fid] = p2_cap.P2FollowupFinding(finding_id=fid, file=str(it.get("file") or ""), line=ln if type(ln := it.get("line")) is int and ln > 0 else None, summary=str(it.get("title") or ""), lane=lane)
+                if isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2" and (fid := str(it.get("finding_id") or "").strip()) in remaining_set and (fid not in by_id or pts >= by_id[fid][0]):
+                    by_id[fid] = (pts, p2_cap.P2FollowupFinding(finding_id=fid, file=str(it.get("file") or ""), line=ln if type(ln := it.get("line")) is int and ln > 0 else None, summary=str(it.get("title") or ""), lane=lane))
     if is_trusted_check_run is not None:
         for (_sha, lane), (_k, run) in policy_parity._latest_trusted_check_runs(snapshot.check_runs, target_sha=target_sha, is_trusted_check_run=is_trusted_check_run, norm_lane=_normalize_audit_product_lane, expected_pr_number=snapshot.pr_number).items():
-            if (not blocked_set or lane in blocked_set) and str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure" and policy_parity._valid_check_run_ts(run) and policy_parity._check_run_after_base_change(run, snapshot.latest_base_change_at) and (rows := policy_parity.parse_check_run_findings(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, norm_lane=_normalize_audit_product_lane, blocker_severities=blocker_severities)) is not None:
+            if (not blocked_set or lane in blocked_set) and str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure" and (ts := policy_parity._valid_check_run_ts(run)) and policy_parity._check_run_after_base_change(run, snapshot.latest_base_change_at) and (rows := policy_parity.parse_check_run_findings(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, norm_lane=_normalize_audit_product_lane, blocker_severities=blocker_severities)) is not None:
+                pts = policy_parity.p2_cap._parse_timestamp(ts)
                 for row in rows:
-                    if row["severity"] == "P2" and (fid := row["finding_id"]) in remaining_set:
-                        by_id[fid] = p2_cap.P2FollowupFinding(finding_id=fid, file=str(row["file"]), line=ln if type(ln := row.get("line")) is int and ln > 0 else None, summary=str(row["title"]), lane=lane)
-    return tuple(by_id[fid] for fid in sorted(by_id))
+                    if row["severity"] == "P2" and (fid := row["finding_id"]) in remaining_set and (fid not in by_id or pts >= by_id[fid][0]):
+                        by_id[fid] = (pts, p2_cap.P2FollowupFinding(finding_id=fid, file=str(row["file"]), line=ln if type(ln := row.get("line")) is int and ln > 0 else None, summary=str(row["title"]), lane=lane))
+    return tuple(by_id[fid][1] for fid in sorted(by_id))
 
 
 def _format_p2_followup_issue_body(*, repo_slug: str, pr_number: int, head_sha: str, evaluation: p2_cap.P2CapEvaluation, findings: Sequence[p2_cap.P2FollowupFinding] = ()) -> str:
@@ -3771,7 +3772,7 @@ class Reconciler:
             cfg = (snap.repo_policy.pr_ops_config if isinstance(snap.repo_policy.pr_ops_config, Mapping) else None) or {}
             if require_config_bi and "builder_identity" not in cfg: return None  # noqa: E701
             commits = self._client.list_pull_commits(slug, snap.pr_number)
-            shas = [s for r in commits if (s := str(r.get("sha") or "").strip().lower())]
+            shas = [s for r in commits if isinstance(r, Mapping) and policy_parity._FULL_SHA_RE.fullmatch(s := str(r.get("sha") or "").strip().lower())]
             if type(exp_c := pr_obj.get("commits")) is not int or exp_c < 1 or len(commits) != exp_c or len(set(shas)) != exp_c or shas[-1] != snap.head_sha.lower() or any(not isinstance(r.get("commit"), Mapping) or not isinstance(r["commit"].get("message"), str) for r in commits): return None  # noqa: E701
             owners = policy_parity.merge_decision_authorities(snap.repo_policy.owner_logins, snap.owner_logins)
             lin_cfg = cfg if "builder_identity" in cfg else {"builder_identity": policy_parity.policy_spec._canonical_builder_identity()}
@@ -3881,7 +3882,7 @@ class Reconciler:
                     with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
                     _rel(); LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: comment author %r != expected bot login %r", slug, snapshot.pr_number, posted_login, bot_login); return pre_post[0], pre_post[1]  # noqa: E702
                 if posted_graduation is not None: posted_graduation.append(True)  # noqa: E701
-                _rel(); post = _refresh_confirmed()  # noqa: E702
+                post = _refresh_confirmed()
                 return post if isinstance(post, _HeadMoved) else _guard_graduated(post[0], post[2], post[1])
         except _FATAL_AUTH_ERRORS: raise  # noqa: E701
         except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, GateStateStoreError, sqlite3.Error) as exc:
