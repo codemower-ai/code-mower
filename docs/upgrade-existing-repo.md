@@ -147,16 +147,15 @@ Use `code-mower policy show` to review your existing `code-mower.yml` settings
 `.code-mower/policy.yml` and root `code-mower.yml` fails closed as ambiguous):
 
 - **Pure zero-workflow Cloud Gate + `code-mower worker` (recommended):** copy or
-  merge `.code-mower/policy.yml` in step 5 with custom settings (`preset`,
-  `blocking`, `lanes`, `protected_paths`, `budgets`, `publication`,
-  `auto_merge`) carried over. If legacy `code-mower.yml` still lists active
-  `driver: local_cli` lanes, retire/switch those lanes off `code-mower.yml` (or
-  remove `code-mower.yml` once settings are ported to `.code-mower/policy.yml`
-  and no custom lane workflows remain) before running
-  `code-mower upgrade --to-zero-workflow` and
-  `code-mower upgrade --to-zero-workflow --apply` (which otherwise fails closed
-  on active `local_cli` lanes); remove any remaining legacy `code-mower.yml`
-  before committing or running `code-mower doctor`.
+  merge `.code-mower/policy.yml` in step 5, carrying over supported settings
+  (`preset`, `blocking`, `lanes` — `codex`, `claude`, `antigravity` only —
+  `protected_paths`, `budgets`, `publication`, `auto_merge`). Before running
+  `code-mower upgrade --to-zero-workflow` / `--apply`, update legacy
+  `code-mower.yml` to set `gate.publisher: cloud_app` (if explicitly set to
+  `github_actions`/`direct`) and retire active `driver: local_cli` lanes — or
+  remove `code-mower.yml` once `.code-mower/policy.yml` (`gate_publisher: cloud_app`)
+  is in place and no custom lane workflows remain — then remove any remaining
+  legacy `code-mower.yml` before committing or running `code-mower doctor`.
 - **Retaining legacy `local-cli-audit.yml` (`--keep-local-cli-audits`):** keep
   `code-mower.yml` (with `gate.publisher: cloud_app`), run
   `code-mower upgrade --to-zero-workflow --keep-local-cli-audits --apply`, and
