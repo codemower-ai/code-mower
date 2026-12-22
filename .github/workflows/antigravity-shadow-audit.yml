@@ -91,7 +91,7 @@ jobs:
 
           prov_json="$("${GITHUB_WORKSPACE}/scripts/dev-python" "${GITHUB_WORKSPACE}/tools/antigravity_shadow_helper.py" provenance \
             --pr-json-file "${pr_file}" \
-            --config "${GITHUB_WORKSPACE}/code-mower.yml" \
+            --config "${GITHUB_WORKSPACE}/.code-mower/policy.yml" \
             --repo "${GITHUB_REPOSITORY}" \
             --base-sha "${base_sha}" \
             --head-sha "${head_sha}")"
@@ -269,7 +269,7 @@ jobs:
             if [ "${EVENT_NAME}" = "pull_request_target" ]; then
               live_prov="$("${SUPPORT_PATH}/scripts/dev-python" "${SUPPORT_PATH}/tools/antigravity_shadow_helper.py" provenance \
                 --pr-json-file "${live_pr_file}" \
-                --config "${SUPPORT_PATH}/code-mower.yml")"
+                --config "${SUPPORT_PATH}/.code-mower/policy.yml")"
               if [ "$(jq -r '.exclude_auto' <<< "${live_prov}")" = "true" ]; then
                 status_override="skipped"
                 skip_reason="self_authored_label_added"

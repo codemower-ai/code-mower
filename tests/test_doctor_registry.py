@@ -481,6 +481,8 @@ class DoctorRegistryTests(unittest.TestCase):
                     )
 
                 with (
+                    tempfile.TemporaryDirectory() as cwd_tmp,
+                    mock.patch.object(Path, "cwd", return_value=Path(cwd_tmp)),
                     mock.patch.object(
                         code_mower_doctor,
                         "resolve_doctor_config_path",
@@ -522,6 +524,8 @@ class DoctorRegistryTests(unittest.TestCase):
                     )
 
                 with (
+                    tempfile.TemporaryDirectory() as cwd_tmp,
+                    mock.patch.object(Path, "cwd", return_value=Path(cwd_tmp)),
                     mock.patch.object(
                         code_mower_doctor,
                         "resolve_doctor_config_path",
@@ -564,6 +568,8 @@ class DoctorRegistryTests(unittest.TestCase):
                     )
 
                 with (
+                    tempfile.TemporaryDirectory() as cwd_tmp,
+                    mock.patch.object(Path, "cwd", return_value=Path(cwd_tmp)),
                     mock.patch.object(
                         code_mower_doctor,
                         "resolve_doctor_config_path",

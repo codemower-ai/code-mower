@@ -194,6 +194,7 @@ class ReleaseHygieneTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 
         self.assertIn('tags: ["v*"]', workflow)
+        self.assertIn('cron: "0 7 * * *"', workflow)
         self.assertIn(
             "python-version: ${{ fromJson((github.event_name == 'pull_request' && "
             "!(startsWith(github.head_ref, 'release/') || startsWith(github.head_ref, 'release-'))) "
@@ -205,19 +206,31 @@ class ReleaseHygieneTests(unittest.TestCase):
         self.assertIn("  package:\n    name: package\n", workflow)
         jobs = yaml.safe_load(workflow)["jobs"]
         package = jobs["package"]
-        self.assertCountEqual(package["needs"],
-                              ["package_matrix", "board_qualification", "release_rehearsal"])
+        self.assertCountEqual(
+            package["needs"],
+            ["classify", "package_matrix", "board_qualification", "release_rehearsal", "graph_containment", "graph_containment_macos"],
+        )
         self.assertEqual(package["if"], "always()")
-        result_checks = "\n".join(step.get("run", "") for step in package["steps"])
-        for dependency in package["needs"]:
-            self.assertIn('test "${{ needs.' + dependency + '.result }}" = "success"', result_checks)
+        package_step = package["steps"][0]
+        package_env = package_step["env"]
+        for env_key, dep in (
+            ("CLASSIFY_RESULT", "classify"),
+            ("PACKAGE_MATRIX_RESULT", "package_matrix"),
+            ("BOARD_RESULT", "board_qualification"),
+            ("REHEARSAL_RESULT", "release_rehearsal"),
+            ("GRAPH_LINUX_RESULT", "graph_containment"),
+            ("GRAPH_MACOS_RESULT", "graph_containment_macos"),
+        ):
+            self.assertEqual(package_env[env_key], "${{ needs." + dep + ".result }}")
+            self.assertIn(f'test "${env_key}" = "success"', package_step["run"])
         self.assertNotIn("continue-on-error", package)
         self.assertTrue(all(not step.get("continue-on-error") for step in package["steps"]))
         qualification = jobs["board_qualification"]
         self.assertEqual(qualification["steps"][0]["with"]["ref"],
                          "${{ github.event.pull_request.head.sha || github.sha }}")
         self.assertNotIn("continue-on-error", qualification)
-        self.assertIn("      - name: Unit tests\n        run: python scripts/run_unittest_parallel.py\n", workflow)
+        self.assertIn("python scripts/run_unittest_parallel.py --exclude-prefix \"$EXCLUDE_TEST_PREFIXES\"", workflow)
+        self.assertIn("python scripts/run_unittest_parallel.py\n", workflow)
         self.assertIn("      - name: Compile sources\n", workflow)
         self.assertIn('          --package-spec "$GITHUB_WORKSPACE"\n', workflow)
         self.assertNotIn("--allow-package-index", workflow)
@@ -227,23 +240,37 @@ class ReleaseHygieneTests(unittest.TestCase):
         parsed = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
         triggers = parsed.get("on", parsed.get(True))
         self.assertNotIn("paths-ignore", triggers.get("pull_request") or {})
+        self.assertEqual(triggers.get("schedule"), [{"cron": "0 7 * * *"}])
         jobs = parsed["jobs"]
-        self.assertEqual(jobs["classify"]["outputs"]["docs_only"], "${{ steps.scope.outputs.docs_only }}")
+        for output_name in ("docs_only", "run_board", "run_graph_containment", "run_release_rehearsal", "exclude_test_prefixes"):
+            self.assertEqual(jobs["classify"]["outputs"][output_name], f"${{{{ steps.scope.outputs.{output_name} }}}}")
         self.assertEqual(jobs["classify"]["steps"][0]["if"], "github.event_name == 'pull_request'")
         self.assertEqual(jobs["classify"]["steps"][0]["with"]["fetch-depth"], 2)
         self.assertIn('git show "$base_parent:scripts/classify_ci_scope.py"', jobs["classify"]["steps"][1]["run"])
-        self.assertIn("python3 -I -", jobs["classify"]["steps"][1]["run"])
+        self.assertIn("python3 -I - --all-outputs", jobs["classify"]["steps"][1]["run"])
         for job_name in ("package_matrix", "release_rehearsal", "board_qualification", "graph_containment", "graph_containment_macos"):
             self.assertIn("classify", jobs[job_name]["needs"])
-        for job_name in ("package_matrix", "release_rehearsal", "board_qualification"):
-            self.assertEqual(jobs[job_name]["if"], "always() && !cancelled()")
+        self.assertEqual(jobs["package_matrix"]["if"], "always() && !cancelled()")
+        self.assertEqual(
+            jobs["release_rehearsal"]["if"],
+            "always() && !cancelled() && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_release_rehearsal != 'false'",
+        )
+        self.assertEqual(
+            jobs["board_qualification"]["if"],
+            "always() && !cancelled() && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_board != 'false'",
+        )
         for job_name in ("graph_containment", "graph_containment_macos"):
-            self.assertEqual(jobs[job_name]["if"], "always() && !cancelled() && needs.classify.outputs.docs_only != 'true'")
-        for job_name in ("release_rehearsal", "board_qualification"):
-            self.assertTrue(all("needs.classify.outputs.docs_only != 'true'" in str(s.get("if", "")) for s in jobs[job_name]["steps"]))
+            self.assertEqual(
+                jobs[job_name]["if"],
+                "always() && !cancelled() && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_graph_containment != 'false'",
+            )
         steps_by_name = {s["name"]: s for s in jobs["package_matrix"]["steps"]}
         for kept in ("Privacy scan", "Documentation lifecycle", "Current release documentation", "Guard package workflow templates", "Release readiness"):
             self.assertNotIn("docs_only != 'true'", str(steps_by_name[kept].get("if", "")))
+        self.assertEqual(
+            steps_by_name["Unit tests"]["env"]["EXCLUDE_TEST_PREFIXES"],
+            "${{ needs.classify.outputs.exclude_test_prefixes }}",
+        )
         doc_tests_run = steps_by_name["Documentation unit tests"]["run"]
         for expected in (
             "run_unittest_parallel.py --modules",
@@ -259,6 +286,13 @@ class ReleaseHygieneTests(unittest.TestCase):
             self.assertIn(expected, doc_tests_run)
         for skipped in ("Unit tests", "Compile sources", "Fresh-clone rehearsal", "Package-install first-user rehearsal"):
             self.assertIn("needs.classify.outputs.docs_only != 'true'", str(steps_by_name[skipped].get("if", "")))
+        for rehearsal_step in (
+            "Verify the base install without optional dependencies",
+            "Easy-mode smoke with the base install",
+            "Fresh-clone rehearsal",
+            "Package-install first-user rehearsal",
+        ):
+            self.assertIn("needs.classify.outputs.run_release_rehearsal != 'false'", str(steps_by_name[rehearsal_step].get("if", "")))
 
     def test_classify_ci_scope_script_is_fail_closed(self) -> None:
         spec = importlib.util.spec_from_file_location("classify_ci_scope", ROOT / "scripts/classify_ci_scope.py")

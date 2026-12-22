@@ -322,10 +322,10 @@ def status_payload(
 ) -> dict[str, Any]:
     policy = None
     try:
-        candidate = code_mower_config.load_config(Path(config.repo_path) / "code-mower.yml")
+        candidate = code_mower_config.load_repo_config(Path(config.repo_path))
         if not code_mower_config.validate_config(candidate):
             policy = candidate
-    except (OSError, ValueError):
+    except (OSError, code_mower_config.ConfigError, ValueError):
         pass
     payload = lane_status.collect_status(
         lineage_config=policy,
@@ -936,11 +936,12 @@ def supervised_pilot_payload(
     tracker_links: Mapping[tuple[str, str, str], int] | None = None,
 ) -> dict[str, Any]:
     """Return pilot state and its optional tracker view without modifying status."""
-    config_path = Path(config.repo_path) / "code-mower.yml"
-    if not config_path.is_file():
+    repo_root = Path(config.repo_path)
+    policy_path = repo_root / code_mower_config.POLICY_SPEC_REL_PATH
+    if not (policy_path.exists() or policy_path.is_symlink() or (repo_root / "code-mower.yml").is_file()):
         return _supervised_disabled("code-mower.yml not found; supervised pilot state is unavailable")
     try:
-        raw_config = code_mower_config.load_config(config_path)
+        raw_config = code_mower_config.load_repo_config(repo_root)
         issues = code_mower_config.validate_config(raw_config)
     except (OSError, code_mower_config.ConfigError, ValueError):
         return _supervised_disabled("could not read Code Mower config; run code-mower config validate")

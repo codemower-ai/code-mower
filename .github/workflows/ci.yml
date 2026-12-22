@@ -5,6 +5,8 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: "0 7 * * *"
   workflow_dispatch:
 
 jobs:
@@ -13,6 +15,10 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      run_board: ${{ steps.scope.outputs.run_board }}
+      run_graph_containment: ${{ steps.scope.outputs.run_graph_containment }}
+      run_release_rehearsal: ${{ steps.scope.outputs.run_release_rehearsal }}
+      exclude_test_prefixes: ${{ steps.scope.outputs.exclude_test_prefixes }}
     steps:
       - name: Check out PR merge ref
         if: github.event_name == 'pull_request'
@@ -28,17 +34,36 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
           BASE_REF: ${{ github.base_ref }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
         run: |
+          emit_full_run() {
+            {
+              echo "docs_only=false"
+              echo "run_board=true"
+              echo "run_graph_containment=true"
+              echo "run_release_rehearsal=true"
+              echo "exclude_test_prefixes="
+            } >> "$GITHUB_OUTPUT"
+          }
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_HEAD_SHA" ] && \
              read -r _ base_parent head_parent extra < <(git rev-list --parents -n 1 HEAD 2>/dev/null) && \
              [ -z "$extra" ] && [ -n "$base_parent" ] && [ "$head_parent" = "$PR_HEAD_SHA" ] && \
              script="$(git show "$base_parent:scripts/classify_ci_scope.py" 2>/dev/null)" && \
-             out="$(printf '%s\n' "$script" | python3 -I -)" && \
-             [ "$out" = "docs_only=true" ]; then
-            echo "docs_only=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+             out="$(printf '%s\n' "$script" | python3 -I - --all-outputs)"; then
+            mapfile -t lines <<< "$out"
+            if [ "${#lines[@]}" -eq 5 ] && \
+               [[ "${lines[0]}" =~ ^docs_only=(true|false)$ ]] && \
+               [[ "${lines[1]}" =~ ^run_board=(true|false)$ ]] && \
+               [[ "${lines[2]}" =~ ^run_graph_containment=(true|false)$ ]] && \
+               [[ "${lines[3]}" =~ ^run_release_rehearsal=(true|false)$ ]] && \
+               [[ "${lines[4]}" =~ ^exclude_test_prefixes=([A-Za-z_][A-Za-z0-9_]*( [A-Za-z_][A-Za-z0-9_]*)*)?$ ]]; then
+              printf '%s\n' "${lines[@]}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
+          emit_full_run
 
   package_matrix:
     needs: [classify]
@@ -107,8 +132,15 @@ jobs:
             test_devin_builder_lane.DevinLaneDocTests
 
       - name: Unit tests
-        run: python scripts/run_unittest_parallel.py
         if: needs.classify.outputs.docs_only != 'true'
+        env:
+          EXCLUDE_TEST_PREFIXES: ${{ needs.classify.outputs.exclude_test_prefixes }}
+        run: |
+          if [ -n "${EXCLUDE_TEST_PREFIXES:-}" ]; then
+            python scripts/run_unittest_parallel.py --exclude-prefix "$EXCLUDE_TEST_PREFIXES"
+          else
+            python scripts/run_unittest_parallel.py
+          fi
 
       - name: Compile sources
         if: needs.classify.outputs.docs_only != 'true'
@@ -185,18 +217,18 @@ jobs:
         run: python -m code_mower.migration release-readiness --json
 
       - name: Verify the base install without optional dependencies
-        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true'
+        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_release_rehearsal != 'false'
         run: |
           python -m venv "$RUNNER_TEMP/code-mower-base"
           "$RUNNER_TEMP/code-mower-base/bin/python" -m pip install "$GITHUB_WORKSPACE"
           "$RUNNER_TEMP/code-mower-base/bin/python" -c 'import importlib.util; assert all(importlib.util.find_spec(name) is None for name in ("mcp", "keyring", "httpx2", "jwt"))'
 
       - name: Easy-mode smoke with the base install
-        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true'
+        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_release_rehearsal != 'false'
         run: python scripts/smoke_easy_mode.py --code-mower-bin "$RUNNER_TEMP/code-mower-base/bin/code-mower" --work-dir "$RUNNER_TEMP/code-mower-smoke" --json
 
       - name: Fresh-clone rehearsal
-        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true'
+        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_release_rehearsal != 'false'
         run: >-
           python scripts/fresh_clone_rehearsal.py
           --repo-url "$GITHUB_WORKSPACE"
@@ -205,7 +237,7 @@ jobs:
           --json
 
       - name: Package-install first-user rehearsal
-        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true'
+        if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_release_rehearsal != 'false'
         run: >-
           python -m code_mower.migration package-install-rehearsal
           --package-spec "$GITHUB_WORKSPACE"
@@ -217,35 +249,30 @@ jobs:
   release_rehearsal:
     name: release wheel rehearsal
     needs: [classify]
-    if: always() && !cancelled()
+    if: always() && !cancelled() && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_release_rehearsal != 'false'
     runs-on: ubuntu-latest
     env:
       SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Check out the exact rehearsal source
-        if: needs.classify.outputs.docs_only != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.SOURCE_SHA }}
       - name: Set up Python
-        if: needs.classify.outputs.docs_only != 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
       - name: Build a pre-merge rehearsal pair
-        if: needs.classify.outputs.docs_only != 'true'
         # No --release-pr: these bytes are explicitly ineligible for publication.
         run: |
           python -m pip install build twine PyYAML packaging
           python scripts/release_candidate.py build --source "$GITHUB_WORKSPACE" \
             --source-sha "$SOURCE_SHA" --dist "$RUNNER_TEMP/rehearsal-dist"
       - name: Rehearse the exact installed wheel offline
-        if: needs.classify.outputs.docs_only != 'true'
         run: |
           python scripts/rehearse_release.py --dist "$RUNNER_TEMP/rehearsal-dist" \
             --source-sha "$SOURCE_SHA" --work-dir "$RUNNER_TEMP/rehearsal"
       - name: Upload sanitized pre-merge evidence
-        if: needs.classify.outputs.docs_only != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: release-rehearsal-evidence
@@ -262,7 +289,7 @@ jobs:
     # that skip into a failure.
     name: graph containment
     needs: [classify]
-    if: always() && !cancelled() && needs.classify.outputs.docs_only != 'true'
+    if: always() && !cancelled() && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_graph_containment != 'false'
     runs-on: ubuntu-latest
     steps:
       - name: Check out
@@ -317,7 +344,7 @@ jobs:
     # one-round fix.
     name: graph containment (macOS)
     needs: [classify]
-    if: always() && !cancelled() && needs.classify.outputs.docs_only != 'true'
+    if: always() && !cancelled() && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_graph_containment != 'false'
     runs-on: macos-latest
     steps:
       - name: Check out
@@ -342,23 +369,20 @@ jobs:
   board_qualification:
     name: Board qualification
     needs: [classify]
-    if: always() && !cancelled()
+    if: always() && !cancelled() && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_board != 'false'
     runs-on: ubuntu-latest
     env:
       QUALIFICATION_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Check out
-        if: needs.classify.outputs.docs_only != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Set up Python
-        if: needs.classify.outputs.docs_only != 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
       - name: Install package and browser test tool
-        if: needs.classify.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           python -m pip install -e .
@@ -382,17 +406,16 @@ jobs:
             exit 1
           fi
       - name: Local contract scorecard
-        if: needs.classify.outputs.docs_only != 'true'
         run: >-
           python scripts/qualify_board.py --head-sha "$QUALIFICATION_HEAD_SHA"
           --output "$RUNNER_TEMP/board-qualification/scorecard.json"
       - name: Desktop and phone Board fixtures
-        if: always() && needs.classify.outputs.docs_only != 'true'
+        if: always()
         run: |
           python tests/board_qualification_fixtures.py "$RUNNER_TEMP/board-qualification"
           NODE_PATH="$RUNNER_TEMP/board-browser/node_modules" node tests/board_qualification_browser.cjs "$RUNNER_TEMP/board-qualification"
       - name: Upload allowlisted qualification metadata
-        if: always() && needs.classify.outputs.docs_only != 'true'
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: board-qualification
@@ -405,11 +428,39 @@ jobs:
   package:
     name: package
     runs-on: ubuntu-latest
-    needs: [package_matrix, board_qualification, release_rehearsal]
+    needs: [classify, package_matrix, board_qualification, release_rehearsal, graph_containment, graph_containment_macos]
     if: always()
     steps:
       - name: Check matrix result
+        env:
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          PACKAGE_MATRIX_RESULT: ${{ needs.package_matrix.result }}
+          BOARD_RESULT: ${{ needs.board_qualification.result }}
+          REHEARSAL_RESULT: ${{ needs.release_rehearsal.result }}
+          GRAPH_LINUX_RESULT: ${{ needs.graph_containment.result }}
+          GRAPH_MACOS_RESULT: ${{ needs.graph_containment_macos.result }}
+          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
+          RUN_BOARD: ${{ needs.classify.outputs.run_board }}
+          RUN_RELEASE_REHEARSAL: ${{ needs.classify.outputs.run_release_rehearsal }}
+          RUN_GRAPH_CONTAINMENT: ${{ needs.classify.outputs.run_graph_containment }}
         run: |
-          test "${{ needs.package_matrix.result }}" = "success"
-          test "${{ needs.board_qualification.result }}" = "success"
-          test "${{ needs.release_rehearsal.result }}" = "success"
+          set -euo pipefail
+          test "$CLASSIFY_RESULT" = "success"
+          test "$PACKAGE_MATRIX_RESULT" = "success"
+          if [ "$DOCS_ONLY" = "true" ] || [ "$RUN_BOARD" = "false" ]; then
+            test "$BOARD_RESULT" = "skipped" || test "$BOARD_RESULT" = "success"
+          else
+            test "$BOARD_RESULT" = "success"
+          fi
+          if [ "$DOCS_ONLY" = "true" ] || [ "$RUN_RELEASE_REHEARSAL" = "false" ]; then
+            test "$REHEARSAL_RESULT" = "skipped" || test "$REHEARSAL_RESULT" = "success"
+          else
+            test "$REHEARSAL_RESULT" = "success"
+          fi
+          if [ "$DOCS_ONLY" = "true" ] || [ "$RUN_GRAPH_CONTAINMENT" = "false" ]; then
+            test "$GRAPH_LINUX_RESULT" = "skipped" || test "$GRAPH_LINUX_RESULT" = "success"
+            test "$GRAPH_MACOS_RESULT" = "skipped" || test "$GRAPH_MACOS_RESULT" = "success"
+          else
+            test "$GRAPH_LINUX_RESULT" = "success"
+            test "$GRAPH_MACOS_RESULT" = "success"
+          fi

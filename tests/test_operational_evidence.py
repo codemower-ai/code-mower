@@ -281,7 +281,11 @@ class InputAndCliTests(unittest.TestCase):
     def test_doctor_reuses_report_without_reading_provider_state(self):
         output = io.StringIO()
         initial = DoctorReport("test-config", "test-templates", None, ())
-        with patch.object(doctor, "run_doctor", return_value=initial), patch("sys.stdout", output):
+        with (
+            patch.object(Path, "cwd", return_value=self.root),
+            patch.object(doctor, "run_doctor", return_value=initial),
+            patch("sys.stdout", output),
+        ):
             status = doctor.main(["--operational-evidence", str(self.path), "--json"])
         result = json.loads(output.getvalue())
         self.assertEqual(status, 0)
@@ -293,7 +297,11 @@ class InputAndCliTests(unittest.TestCase):
         self.path.write_text('{"secret":"private text"}')
         output = io.StringIO()
         initial = DoctorReport("test-config", "test-templates", None, ())
-        with patch.object(doctor, "run_doctor", return_value=initial), patch("sys.stdout", output):
+        with (
+            patch.object(Path, "cwd", return_value=self.root),
+            patch.object(doctor, "run_doctor", return_value=initial),
+            patch("sys.stdout", output),
+        ):
             status = doctor.main(["--operational-evidence", str(self.path), "--json"])
         self.assertEqual(status, 1)
         self.assertNotIn("private text", output.getvalue())

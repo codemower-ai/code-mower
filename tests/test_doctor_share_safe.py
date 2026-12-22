@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import tempfile
 from unittest import TestCase, mock
 
 from code_mower import doctor
@@ -201,6 +202,8 @@ class DoctorShareSafeTests(TestCase):
         def run(extra: list[str]) -> dict[str, object]:
             stdout = StringIO()
             with (
+                tempfile.TemporaryDirectory() as cwd_tmp,
+                mock.patch.object(Path, "cwd", return_value=Path(cwd_tmp)),
                 mock.patch.object(doctor, "run_doctor", return_value=_report()),
                 mock.patch.object(
                     doctor,

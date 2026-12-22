@@ -1,0 +1,12 @@
+version: 2
+preset: solo
+blocking:
+  severities: [P0, P1, P2]
+  p2_round_limit: 6
+lanes: [claude, codex]
+gate_publisher: cloud_app
+budgets:
+  max_diff_bytes: 1500000
+  max_pr_lines: 600
+publication:
+  include_structured_findings: true

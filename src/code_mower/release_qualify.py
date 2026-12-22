@@ -19,6 +19,7 @@ from typing import Any, Sequence
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from code_mower import board as code_mower_board
+    from code_mower import config as code_mower_config
     from code_mower import doctor_checks
     from code_mower import lane_status
     from code_mower.migration_install import (
@@ -32,6 +33,7 @@ if __package__ in {None, ""}:
     from code_mower.package import DEFAULT_PROVIDER_TEMPLATES
 else:
     from . import board as code_mower_board
+    from . import config as code_mower_config
     from . import doctor_checks
     from . import lane_status
     from .migration_install import (
@@ -652,18 +654,26 @@ def _run_doctor_check(config_path: Path, repo_slug: str, config_source: str) -> 
     try:
         from code_mower.package import resolve_provider_templates_path
         provider_templates_path = resolve_provider_templates_path(DEFAULT_PROVIDER_TEMPLATES)
-        report = doctor_checks.run_doctor(
-            config_path=config_path,
-            provider_templates_path=provider_templates_path,
-            profile="recommended",
-            repo_slug=repo_slug,
-            config_source=config_source,
-            adoption=True,
-            adoption_posture="reviewer-gate",
-            probe_runtime=True,
-            github=True,
-            cloud=True,
-        )
+        if config_path.parts[-2:] == (".code-mower", "policy.yml"):
+            report = doctor_checks.run_policy_v2_doctor(
+                policy_path=config_path,
+                repo_root=config_path.parent.parent,
+                provider_templates_path=provider_templates_path,
+                profile="recommended",
+            )
+        else:
+            report = doctor_checks.run_doctor(
+                config_path=config_path,
+                provider_templates_path=provider_templates_path,
+                profile="recommended",
+                repo_slug=repo_slug,
+                config_source=config_source,
+                adoption=True,
+                adoption_posture="reviewer-gate",
+                probe_runtime=True,
+                github=True,
+                cloud=True,
+            )
         status = report.status
         warnings = report.warnings
         actions = report.owner_actions
@@ -756,7 +766,11 @@ def _infer_repo_slug(repo_path: Path | None) -> str:
 
 
 def _resolve_config_path(repo_path: Path | None) -> Path:
-    """Resolve repository config path."""
+    """Resolve repository config path (preferring Policy Spec v2 when present)."""
+    base = repo_path if repo_path else Path.cwd()
+    policy_path = base / code_mower_config.POLICY_SPEC_REL_PATH
+    if policy_path.is_file() or policy_path.is_symlink():
+        return policy_path
     if repo_path:
         return repo_path / "code-mower.yml"
     return Path("code-mower.yml")
