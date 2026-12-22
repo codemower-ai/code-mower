@@ -67,6 +67,7 @@ class AppCreateTests(unittest.TestCase):
             (real_file := home / "real.env").write_text("OLD=1\n", encoding="utf-8")
             (link_file := home / "link.env").symlink_to(real_file)
             self.assertRaisesRegex(app_create.AppCreateError, "symlink", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=link_file, apply=False, env={}, home=home)
+            self.assertRaisesRegex(app_create.AppCreateError, "path traversal", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "sym/../real.env", apply=False, env={}, home=home)
             self.assertRaisesRegex(app_create.AppCreateError, "--force", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=real_file, apply=True, env={}, home=home)
             (real_dir := home / "realdir").mkdir(mode=0o700)
             (sym_dir := home / "symdir").symlink_to(real_dir)

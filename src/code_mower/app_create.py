@@ -175,6 +175,7 @@ def load_cloud_gate_env(path: Path, *, allow_insecure_localhost: bool = False) -
 
 def _resolve_output_path(output: str | Path | None, *, home: Path) -> Path:
     if output is None: return Path(os.path.abspath(str(home / DEFAULT_OUTPUT_REL)))  # noqa: E701
+    _req(".." not in Path(str(output)).parts, f"refusing '..' path traversal in --output: {output}")
     try: return Path(os.path.abspath(str(runners._expand_path(output, home=home))))  # noqa: E701
     except runners.RunnerError as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
 def _preflight_output_dir(path: Path, *, home: Path) -> None:
@@ -340,7 +341,8 @@ def render_app_create_text(report: Mapping[str, Any]) -> str:
     if report.get("error"):
         lines.extend([f"error: {report['error']}", *([f"remediation: {report['remediation']}"] if report.get("remediation") else [])])
         return "\n".join(lines) + "\n"
-    lines.extend([f"Mode: {'dry-run (pass --apply to create GitHub App)' if report.get('dry_run') else 'applied'}", f"Target: {report.get('github_action_url')}", f"Output: {report.get('output_path')} (0600; keys: {', '.join(report.get('credential_keys') or ())})"])
+    dry_msg = "dry-run (pass --apply to retry Railway sync)" if report.get("manifest") is None else "dry-run (pass --apply to create GitHub App)"
+    lines.extend([f"Mode: {dry_msg if report.get('dry_run') else 'applied'}", *([f"Target: {report['github_action_url']}"] if report.get("github_action_url") else []), f"Output: {report.get('output_path')} (0600; keys: {', '.join(report.get('credential_keys') or ())})"])
     if report.get("dry_run"): lines.extend([*(["Manifest:", json.dumps(report["manifest"], indent=2, sort_keys=True)] if report.get("manifest") is not None else []), *(f"- {a}" for a in (report.get("planned_actions") or ()))])  # noqa: E701
     else:
         app, rw = (report.get("app") if isinstance(report.get("app"), Mapping) else {}), (report.get("railway_sync") if isinstance(report.get("railway_sync"), Mapping) else {})
