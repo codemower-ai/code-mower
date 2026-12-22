@@ -67,7 +67,8 @@ class AppCreateTests(unittest.TestCase):
             (sym_dir := home / "symdir").symlink_to(real_dir)
             self.assertRaisesRegex(app_create.AppCreateError, "symlink", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=sym_dir / "cloud-gate.env", apply=True, env={}, home=home)
             self.assertRaisesRegex(app_create.AppCreateError, "refusing --sync-railway", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "a.env", sync_railway=True, railway_service="wrong", railway_env="production", apply=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, json.dumps({"serviceDomains": [{"domain": "other.up.railway.app"}]}), ""), env={}, home=home)
-            self.assertRaisesRegex(app_create.AppCreateError, "--force", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "a.env", sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS if a[:3] == ["railway", "domain", "list"] else json.dumps({"CODE_MOWER_GITHUB_APP_ID": "9"}), ""), env={}, home=home)
+            self.assertRaisesRegex(app_create.AppCreateError, "--force", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "a.env", sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS if a[:3] == ["railway", "domain", "list"] else json.dumps({"CODE_MOWER_GITHUB_APP_ID": ""}), ""), env={}, home=home)
+            self.assertRaisesRegex(app_create.AppCreateError, "PRIVATE_KEY_FILE", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "a.env", force=True, sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS if a[:3] == ["railway", "domain", "list"] else json.dumps({"CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE": "/run/secrets/k.pem"}), ""), env={}, home=home)
 
     def test_csrf_validation_and_conversion_errors(self) -> None:
         self.assertEqual(app_create.validate_callback_query("code=abc_123&state=tok99", expected_state="tok99"), "abc_123")
@@ -147,6 +148,18 @@ class AppCreateTests(unittest.TestCase):
                     run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS, "") if a[:3] == ["railway", "domain", "list"] else (subprocess.CompletedProcess(a, 0, "{}", "") if a[:3] == ["railway", "variable", "list"] else subprocess.CompletedProcess(a, 1, "", "leaked-railway-stderr-secret")), env={}, home=home,
                 )
             self.assertTrue(not rep["ok"] and rep["env_written"] and out_path.exists() and "leaked-railway-stderr-secret" not in json.dumps(rep) and _FAKE_SECRET not in json.dumps(rep))
+            # Post-callback Railway drift (domain changed during browser flow) preserves 0600 env file and refuses variable push.
+            dom_calls, drift_sets = [0], []
+            def drift_run(a: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if a[:3] == ["railway", "domain", "list"]:
+                    dom_calls[0] += 1
+                    return subprocess.CompletedProcess(a, 0, _RW_DOMAINS if dom_calls[0] == 1 else json.dumps({"serviceDomains": [{"domain": "moved.up.railway.app"}]}), "")
+                if a[:3] == ["railway", "variable", "list"]: return subprocess.CompletedProcess(a, 0, "{}", "")  # noqa: E701
+                drift_sets.append(list(a))
+                return subprocess.CompletedProcess(a, 0, "", "")
+            with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", manifest, 9999)):
+                drift_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=home / "drift.env", sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(56), None), run=drift_run, env={}, home=home)
+            self.assertTrue(not drift_rep["ok"] and drift_rep["env_written"] and not drift_sets and (home / "drift.env").exists())
             with mock.patch.dict(os.environ, {"HOME": tmp}):
                 with redirect_stdout(out := io.StringIO()):
                     rc = cli.main(["app", "create", "--webhook-url", "https://gate.example.com/webhook", "--json"])

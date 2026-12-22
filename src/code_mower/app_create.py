@@ -16,6 +16,7 @@ DEFAULT_OUTPUT_REL, DEFAULT_CALLBACK_TIMEOUT_SECONDS, DEFAULT_HTTP_TIMEOUT_SECON
 GITHUB_WEB_BASE, GITHUB_API_BASE = "https://github.com", "https://api.github.com"
 ENV_APP_ID: str = "CODE_MOWER_GITHUB_APP_ID"
 ENV_PRIVATE_KEY: str = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY"
+ENV_PRIVATE_KEY_FILE: str = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE"
 ENV_WEBHOOK_SECRET: str = "CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET"
 CREDENTIAL_ENV_KEYS: tuple[str, ...] = (ENV_APP_ID, ENV_PRIVATE_KEY, ENV_WEBHOOK_SECRET)
 MANIFEST_PERMISSIONS: dict[str, str] = {"checks": "write", "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "write", "statuses": "write"}
@@ -132,23 +133,16 @@ def write_cloud_gate_env_atomic(path: Path, creds: Mapping[str, str], *, home: P
     try: runners._atomic_write_secret_env(path, format_cloud_gate_env(creds), expected_sig=expected_sig)  # noqa: E701
     except runners.RunnerError as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
 def _railway_set_command(key: str, *, service: str, environment: str) -> list[str]: return ["railway", "variable", "set", key, "--stdin", "--service", service, "--environment", environment]  # noqa: E704
-
-
 def sync_railway_credentials(creds: Mapping[str, str], *, service: str, environment: str, run: RunFn, env: Mapping[str, str], timeout: float = 30.0) -> dict[str, Any]:
     synced_keys, commands, base = [], [], {"enabled": True, "service": service, "environment": environment}
     for key in CREDENTIAL_ENV_KEYS:
         cmd = _railway_set_command(key, service=service, environment=environment)
         commands.append(cmd)
-        try:
-            proc = run(cmd, shell=False, capture_output=True, text=True, check=False, timeout=timeout, input=creds[key], env=dict(env))
-        except (OSError, subprocess.SubprocessError) as exc:
-            return {**base, "applied": False, "ok": False, "synced_keys": synced_keys, "failed_key": key, "commands": commands, "error": f"railway CLI failed for {key} ({type(exc).__name__})"}
-        if proc.returncode != 0:
-            return {**base, "applied": False, "ok": False, "synced_keys": synced_keys, "failed_key": key, "exit_code": proc.returncode, "commands": commands, "error": f"railway variable set failed for {key} (exit {proc.returncode})"}
+        try: proc = run(cmd, shell=False, capture_output=True, text=True, check=False, timeout=timeout, input=creds[key], env=dict(env))  # noqa: E701
+        except (OSError, subprocess.SubprocessError) as exc: return {**base, "applied": False, "ok": False, "synced_keys": synced_keys, "failed_key": key, "commands": commands, "error": f"railway CLI failed for {key} ({type(exc).__name__})"}  # noqa: E701
+        if proc.returncode != 0: return {**base, "applied": False, "ok": False, "synced_keys": synced_keys, "failed_key": key, "exit_code": proc.returncode, "commands": commands, "error": f"railway variable set failed for {key} (exit {proc.returncode})"}  # noqa: E701
         synced_keys.append(key)
     return {**base, "applied": True, "ok": True, "synced_keys": synced_keys, "commands": commands}
-
-
 def _await_manifest_callback(*, port: int, name: str, webhook_url: str, org: str | None, state: str, allow_auto_merge: bool, no_browser: bool, timeout: float, open_browser: BrowserFn | None, on_ready: ReadyFn | None) -> tuple[str, dict[str, Any], int]:
     done, lock, result, holder = threading.Event(), threading.Lock(), {}, {"launch_used": False}
     nonce, launch_token, action_url = secrets.token_urlsafe(16), secrets.token_urlsafe(24), build_manifest_action_url(org=org, state=state)
@@ -202,6 +196,17 @@ def _await_manifest_callback(*, port: int, name: str, webhook_url: str, org: str
         server.shutdown(); thread.join(timeout=2.0); server.server_close()  # noqa: E702
 
 
+def _verify_railway_target(webhook_url: str, *, service: str, environment: str, force: bool, run: RunFn, env: Mapping[str, str]) -> tuple[bool, str | None, str | None]:
+    dom_ok, dom_detail = worker_service._verify_railway_service_matches_url(webhook_url, service=service, environment=environment, run=run, env=env)
+    if not dom_ok: return False, None, f"refusing --sync-railway: {dom_detail}"  # noqa: E701
+    check_keys = (*CREDENTIAL_ENV_KEYS, ENV_PRIVATE_KEY_FILE) if not force else (ENV_PRIVATE_KEY_FILE,)
+    vars_ok, existing_vars, vars_err = worker_service._railway_check_var_present(check_keys, service=service, environment=environment, run=run, env=env)
+    if not vars_ok: return False, None, f"refusing --sync-railway: {vars_err}"  # noqa: E701
+    if ENV_PRIVATE_KEY_FILE in existing_vars: return False, None, f"refusing --sync-railway: Railway defines {ENV_PRIVATE_KEY_FILE}, which overrides {ENV_PRIVATE_KEY}; remove it first"  # noqa: E701
+    if existing_vars: return False, None, f"refusing --sync-railway without --force: Railway already defines {', '.join(existing_vars)}"  # noqa: E701
+    return True, dom_detail, None
+
+
 def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: bool = False, allow_auto_merge: bool = False, name: str = DEFAULT_APP_NAME, org: str | None = None, output: str | Path | None = None, force: bool = False, sync_railway: bool = False, railway_service: str | None = None, railway_env: str | None = None, port: int = 0, timeout: float = DEFAULT_CALLBACK_TIMEOUT_SECONDS, no_browser: bool = False, apply: bool = False, http_post: HttpPostFn | None = None, run: RunFn | None = None, open_browser: BrowserFn | None = None, on_ready: ReadyFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     eff_env, runner = (os.environ if env is None else env), (subprocess.run if run is None else run)
     try:
@@ -222,21 +227,20 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
         return report
     _req(initial_st is None or force, f"output file already exists: {target_output} (pass --force to overwrite or choose a distinct --output path)")
     _preflight_output_dir(target_output, home=base_home)
-    verified_host: str | None = None
     if sync_railway:
         assert valid_r_svc is not None and valid_r_env is not None
-        dom_ok, dom_detail = worker_service._verify_railway_service_matches_url(valid_webhook, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
-        _req(dom_ok, f"refusing --sync-railway: {dom_detail}")
-        verified_host = dom_detail
-        if not force:
-            vars_ok, existing_vars, vars_err = worker_service._railway_check_var_present(CREDENTIAL_ENV_KEYS, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
-            _req(vars_ok and not existing_vars, f"refusing --sync-railway without --force: {vars_err or ('Railway already defines ' + ', '.join(existing_vars))}")
+        ok_pre, _, err_pre = _verify_railway_target(valid_webhook, service=valid_r_svc, environment=valid_r_env, force=force, run=runner, env=eff_env)
+        _req(ok_pre, err_pre or "refusing --sync-railway")
     code, live_manifest, bound_port = _await_manifest_callback(port=valid_port, name=valid_name, webhook_url=valid_webhook, org=valid_org, state=secrets.token_urlsafe(32), allow_auto_merge=allow_auto_merge, no_browser=no_browser, timeout=valid_timeout, open_browser=open_browser, on_ready=on_ready)
     creds, meta = exchange_manifest_code(code, http_post=http_post)
     write_cloud_gate_env_atomic(target_output, creds, home=base_home, expected_sig=runners._env_stat_sig(initial_st))
     report.update({"manifest": live_manifest, "callback_port": bound_port, "env_written": True, "app": meta})
     if sync_railway:
         assert valid_r_svc is not None and valid_r_env is not None
+        ok_post, verified_host, err_post = _verify_railway_target(valid_webhook, service=valid_r_svc, environment=valid_r_env, force=force, run=runner, env=eff_env)
+        if not ok_post:
+            report.update({"ok": False, "error": err_post, "remediation": f"Credentials were saved to {target_output} (0600); verify Railway service/variables and retry."})
+            return report
         rs = sync_railway_credentials(creds, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
         rs["verified_host"] = verified_host
         report["railway_sync"] = rs
@@ -251,22 +255,18 @@ def render_app_create_text(report: Mapping[str, Any]) -> str:
         lines.extend([f"error: {report['error']}", *([f"remediation: {report['remediation']}"] if report.get("remediation") else [])])
         return "\n".join(lines) + "\n"
     lines.extend([f"Mode: {'dry-run (pass --apply to create GitHub App)' if report.get('dry_run') else 'applied'}", f"Target: {report.get('github_action_url')}", f"Output: {report.get('output_path')} (0600; keys: {', '.join(report.get('credential_keys') or ())})"])
-    if report.get("dry_run"):
-        lines.extend(["Manifest:", json.dumps(report.get("manifest") or {}, indent=2, sort_keys=True), *(f"- {a}" for a in (report.get("planned_actions") or ()))])
+    if report.get("dry_run"): lines.extend(["Manifest:", json.dumps(report.get("manifest") or {}, indent=2, sort_keys=True), *(f"- {a}" for a in (report.get("planned_actions") or ()))])  # noqa: E701
     else:
-        app = report.get("app") if isinstance(report.get("app"), Mapping) else {}
-        rw = report.get("railway_sync") if isinstance(report.get("railway_sync"), Mapping) else {}
+        app, rw = (report.get("app") if isinstance(report.get("app"), Mapping) else {}), (report.get("railway_sync") if isinstance(report.get("railway_sync"), Mapping) else {})
         lines.extend([f"App ID: {app.get('app_id')}  Slug: {app.get('slug') or 'unknown'}", *([f"App URL: {app['html_url']}"] if app.get("html_url") else []), *([f"Railway sync: {'applied' if rw.get('applied') else 'failed'} ({rw.get('service')}/{rw.get('environment')})"] if rw.get("enabled") else [])])
     return "\n".join(lines) + "\n"
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="code-mower app", description="Create and configure a GitHub App for Code Mower Cloud Gate.")
     create = parser.add_subparsers(dest="command", required=True).add_parser("create", help="Create a GitHub App via the 1-click GitHub App Manifest flow.")
     for flag, kw in (
         ("--webhook-url", {"default": None, "help": "Cloud Gate webhook URL (required with --apply; HTTPS unless --allow-insecure-localhost)."}),
         ("--allow-insecure-localhost", {"action": "store_true", "help": "Allow http://localhost or http://127.0.0.1 webhook URLs."}),
-        ("--allow-auto-merge", {"action": "store_true", "help": "Opt in to contents:write permission for gate-managed squash auto-merge (default: contents:read)."}),
+        ("--allow-auto-merge", {"action": "store_true", "help": "Opt in to contents:write for gate-managed squash auto-merge (default: contents:read)."}),
         ("--name", {"default": DEFAULT_APP_NAME, "help": "GitHub App name (1..34 characters)."}),
         ("--org", {"default": None, "help": "Optional GitHub organization login (defaults to personal account)."}),
         ("--output", {"default": None, "help": "Output 0600 env file path (default: ~/.config/code-mower/cloud-gate.env)."}),
@@ -279,15 +279,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("--no-browser", {"action": "store_true", "help": "Do not open the browser automatically; print the local setup URL instead."}),
         ("--apply", {"action": "store_true", "help": "Start local callback flow, exchange code, and write credentials."}),
         ("--json", {"action": "store_true", "help": "Emit JSON output (never includes secrets)."}),
-    ):
-        create.add_argument(flag, **kw)
+    ): create.add_argument(flag, **kw)  # noqa: E701
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
-    try:
-        report = run_app_create(
-            webhook_url=args.webhook_url, allow_insecure_localhost=args.allow_insecure_localhost, allow_auto_merge=args.allow_auto_merge, name=args.name, org=args.org, output=args.output, force=args.force,
-            sync_railway=args.sync_railway, railway_service=args.railway_service, railway_env=args.railway_env, port=args.port, timeout=args.timeout,
-            no_browser=args.no_browser, apply=args.apply, on_ready=lambda u: print(f"Open {u} in your browser to create the GitHub App.", file=sys.stderr),
-        )
+    try: report = run_app_create(webhook_url=args.webhook_url, allow_insecure_localhost=args.allow_insecure_localhost, allow_auto_merge=args.allow_auto_merge, name=args.name, org=args.org, output=args.output, force=args.force, sync_railway=args.sync_railway, railway_service=args.railway_service, railway_env=args.railway_env, port=args.port, timeout=args.timeout, no_browser=args.no_browser, apply=args.apply, on_ready=lambda u: print(f"Open {u} in your browser to create the GitHub App.", file=sys.stderr))  # noqa: E701
     except AppCreateError as exc:
         print(json.dumps({"schema_version": SCHEMA_VERSION, "action": "app.create", "ok": False, "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
         return 1
