@@ -130,34 +130,21 @@ before copying generated setup if those builder lanes are still enabled.
 
 ## 4. Generate Fresh Setup Output
 
-> **Thin reusable callers (`code-mower-pr-ops.yml`):** If the repository is
-> already migrated to `.github/workflows/code-mower-pr-ops.yml` (or is
-> migrating to zero-workflow Cloud Gate), do **not** run legacy copied-workflow
-> setup below — instead, run `code-mower init --apply` (to write
-> `.code-mower/policy.yml`) followed by `code-mower upgrade --to-zero-workflow`
-> (dry-run by default; pass `--apply` after reviewing the plan) to retire
-> legacy Actions control-plane workflows.
-
-From a clean repository checkout (copied-workflow repositories):
+In v3.0.0, legacy copied-workflow and thin-reusable repositories migrate to
+zero-workflow Cloud Gate (`.code-mower/policy.yml`) rather than regenerating
+copied Actions workflows (`code-mower init` no longer accepts legacy `--easy`
+or `--profile` flags):
 
 ```bash
-code-mower init --easy
-code-mower init code-mower.yml --profile PROFILE --dry-run
-code-mower init code-mower.yml --profile PROFILE --apply \
-  --output-dir .code-mower.generated
+code-mower init --dry-run
+code-mower init --apply
+code-mower upgrade --to-zero-workflow
+code-mower upgrade --to-zero-workflow --apply
 ```
 
-Easy mode now detects a root `code-mower.yml` and previews from it. Replace
-`PROFILE` with the profile the repository already uses when you run the explicit
-commands. Both forms preserve participant, lane, and policy choices while
-rendering the installed package's support files. If the repository truly has no
-`code-mower.yml`, use `code-mower init --easy --apply --output-dir
-.code-mower.generated` and review the packaged starter as a new adoption. If a
-root config exists and you intentionally want starter defaults, make that choice
-explicit with `--packaged-starter`.
-
-Treat `.code-mower.generated` as review input. Do not copy it wholesale until
-you have compared it with the existing repository files.
+Pass `--keep-local-cli-audits` to `upgrade --to-zero-workflow` if retaining
+existing self-hosted `local_cli` audit workflows, or `--pin-only` to update
+only `tools/code_mower_standalone_pin.env` and `.code-mower/AGENT_RULES.md`.
 
 ## 5. Copy Only Intended Files
 

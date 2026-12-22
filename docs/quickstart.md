@@ -253,12 +253,14 @@ do not put them in repository configuration.
 ```bash
 PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" \
   'code-mower[coworker]==3.0.0'
-code-mower init --dry-run
-code-mower init --apply
 code-mower context connect coworker --connection example-context
-# Select `example-context` in repository config per docs/context-setup.md.
 code-mower context doctor --connection example-context --online --json
 ```
+
+Add the repository `context` policy block to `code-mower.yml`
+(`schema: code_mower.contextPolicy.v1`, `connection: example-context`,
+`policy_version: "1"`, `required: false`) so `code-mower session start`
+selects `example-context` (never store account or workspace identity in git).
 
 Then let the session carry repository, ticket, participants, connection,
 packet and review revision through the existing work-order and review flow:
