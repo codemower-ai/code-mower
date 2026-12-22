@@ -1,21 +1,15 @@
 """Day-2 fleet upgrade orchestrator for `code-mower upgrade --fleet`."""
 from __future__ import annotations
-import json, math, os, re, shlex, shutil, signal, subprocess, sys, time  # noqa: E401
+import json, math, os, re, shlex, shutil, signal, socket, subprocess, sys, time  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 from . import doctor_fleet, runners, self_update, worker, worker_service
 from .audit_progress import redact_detail
-
 SCHEMA_VERSION, CLOUD_GATE_HEALTH_SCHEMA = "code_mower.fleetUpgrade.v1", doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA
 DEFAULT_READYZ_TIMEOUT, DEFAULT_STEP_TIMEOUT, MAX_TIMEOUT, DEFAULT_POLL_INTERVAL = 120.0, self_update.INSTALLER_TIMEOUT, 1200.0, 2.0
-_RAILWAY_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-_RAILWAY_FAIL_STATES = frozenset({"FAILED", "CRASHED", "CANCELED", "CANCELLED", "REMOVED"})
-RunFn = Callable[..., subprocess.CompletedProcess[str]]
-HttpProbeFn = Callable[[str, float], tuple[int | None, str, str | None]]
-WhichFn, SelfUpdateFn = Callable[[str], str | None], Callable[..., dict[str, Any]]
-
-
+_RAILWAY_NAME_RE, _RAILWAY_FAIL_STATES = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), frozenset({"FAILED", "CRASHED", "CANCELED", "CANCELLED", "REMOVED"})
+RunFn, HttpProbeFn, WhichFn, SelfUpdateFn = Callable[..., subprocess.CompletedProcess[str]], Callable[[str, float], tuple[int | None, str, str | None]], Callable[[str], str | None], Callable[..., dict[str, Any]]
 class FleetUpgradeError(ValueError):
     """Raised when fleet upgrade inputs are invalid."""
 def _bad_str(raw: object) -> bool: return not isinstance(raw, str) or not raw or raw.startswith("-") or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw)  # noqa: E704
@@ -92,8 +86,7 @@ def _list_railway_deploys(list_argv: Sequence[str], *, run: RunFn, timeout: floa
     if not items: return [], "railway deployment list returned no deployment entries"  # noqa: E701
     out: list[tuple[str, str, float | None]] = []
     for item in items:
-        if not isinstance(item, Mapping) or not isinstance(did := item.get("id"), str) or not did.strip() or not isinstance(st := item.get("status"), str) or not st.strip():
-            return [], "railway deployment list returned malformed deployment entry"
+        if not isinstance(item, Mapping) or not isinstance(did := item.get("id"), str) or not did.strip() or not isinstance(st := item.get("status"), str) or not st.strip(): return [], "railway deployment list returned malformed deployment entry"  # noqa: E701
         out.append((did.strip(), st.strip().upper(), _parse_iso_ts(item.get("createdAt") or item.get("created_at"))))
     return out, None
 def _wait_railway_deploy(list_argv: Sequence[str], *, prior_ids: frozenset[str], expected_id: str | None, started_at: float, deadline: float, poll_interval: float, run: RunFn, env: Mapping[str, str], monotonic: Callable[[], float], sleep: Callable[[float], None]) -> tuple[bool, str | None, int, str]:
@@ -106,9 +99,10 @@ def _wait_railway_deploy(list_argv: Sequence[str], *, prior_ids: frozenset[str],
         if err is None:
             if explicit_id is not None: target = next(((d, s) for d, s, _ in deploys if d == explicit_id), None)  # noqa: E701
             else:
-                unseen = [(d, s) for d, s, ts in deploys if d not in prior_ids and (ts is None or ts >= started_at)]
-                if len(unseen) > 1 or (tracked_id is not None and any(d != tracked_id for d, _ in unseen)):
-                    return False, None, attempts, f"ambiguous Railway rollout: {max(len(unseen), 2)} concurrent deployments observed"
+                raw_unseen = [(d, s, ts) for d, s, ts in deploys if d not in prior_ids]
+                if any(ts is None for _, _, ts in raw_unseen): return False, None, attempts, "Railway deployment list omitted createdAt timestamp for unseen deployment"  # noqa: E701
+                unseen = [(d, s) for d, s, ts in raw_unseen if ts is not None and ts >= started_at]
+                if len(unseen) > 1 or (tracked_id is not None and any(d != tracked_id for d, _ in unseen)): return False, None, attempts, f"ambiguous Railway rollout: {max(len(unseen), 2)} concurrent deployments observed"  # noqa: E701
                 if tracked_id is not None: target = next(((d, s) for d, s, _ in deploys if d == tracked_id), None)  # noqa: E701
                 elif unseen: target, tracked_id = unseen[0], unseen[0][0]  # noqa: E701
         if target is not None:
@@ -119,8 +113,25 @@ def _wait_railway_deploy(list_argv: Sequence[str], *, prior_ids: frozenset[str],
         else: reason = err or (f"waiting for deployment {tracked_id}" if tracked_id else "waiting for new deployment")  # noqa: E701
         if (rem := deadline - monotonic()) <= 0: return False, (target[0] if target else tracked_id), attempts, f"Railway deployment did not reach SUCCESS after {attempts} poll(s): {reason}"  # noqa: E701
         sleep(min(poll_interval, rem))
-def _poll_readyz(readyz_url: str, *, expected_version: str | None, require_version: bool, deadline: float, poll_interval: float, http_probe: HttpProbeFn, monotonic: Callable[[], float], sleep: Callable[[float], None], min_online_workers: int | None = None) -> tuple[bool, int, str, bool]:
-    attempts, reason = 0, "no response"
+def _host_matches(target: str, reported: str, local_names: frozenset[str]) -> bool:
+    rep = reported.strip().lower().rstrip(".")
+    if not rep: return False  # noqa: E701
+    if target == "local": return rep in local_names or rep.split(".", 1)[0] in local_names  # noqa: E701
+    key = target.rsplit("@", 1)[-1].strip().lower().rstrip(".")
+    return rep == key or ("." not in rep and key.split(".", 1)[0] == rep) or ("." not in key and rep.split(".", 1)[0] == key)
+def _workers_converged(workers: object, *, expected_targets: Sequence[tuple[str, int | None, float]], expected_version: str | None, local_names: frozenset[str]) -> tuple[bool, str]:
+    if not isinstance(workers, list): return False, "missing per-worker entries"  # noqa: E701
+    online = [w for w in workers if isinstance(w, Mapping) and w.get("stale") is not True]
+    if expected_version is not None and any(not _vers_match(w.get("version"), expected_version) for w in online): return False, f"online worker version drift vs {expected_version!r}"  # noqa: E701
+    used: set[int] = set()
+    for h, pid, min_seen in expected_targets:
+        idx = next((i for i, w in enumerate(online) if i not in used and ((pid is not None and str(w.get("worker_id") or "").strip().endswith(f"-{pid}")) or _host_matches(h, str(w.get("host") or ""), local_names)) and (not isinstance(w.get("last_seen_at"), (int, float)) or float(w["last_seen_at"]) >= min_seen)), None)
+        if idx is None: return False, f"upgraded worker {h!r} not yet online at {expected_version!r}"  # noqa: E701
+        used.add(idx)
+    return True, "all upgraded workers online"
+def _poll_readyz(readyz_url: str, *, expected_version: str | None, require_version: bool, deadline: float, poll_interval: float, http_probe: HttpProbeFn, monotonic: Callable[[], float], sleep: Callable[[float], None], expected_targets: Sequence[tuple[str, int | None, float]] = (), worker_token: str | None = None, http_get: worker_service.HttpGetFn | None = None) -> tuple[bool, int, str, bool]:
+    attempts, reason, local_names = 0, "no response", frozenset({"local", (hn := socket.gethostname().strip().lower().rstrip(".")), hn.split(".", 1)[0]})
+    ws_url, getter = (f"{readyz_url.rsplit('/readyz', 1)[0]}/worker/status" if worker_token else None), (worker_service._default_http_get if http_get is None else http_get)
     while True:
         if (rem := deadline - monotonic()) <= 0: return False, attempts, f"/readyz unhealthy after {attempts} attempt(s): {reason}", False  # noqa: E701
         attempts += 1
@@ -134,10 +145,21 @@ def _poll_readyz(readyz_url: str, *, expected_version: str | None, require_versi
         ver_mismatch = expected_version is not None and rep_ver is not None and not _vers_match(rep_ver, expected_version)
         wp = parsed.get("worker_pool") if (schema_ok and parsed is not None and isinstance(parsed.get("worker_pool"), Mapping)) else None
         wp_on, wp_vers = (wp.get("online_workers") if wp is not None else None), (wp.get("versions") if (wp is not None and isinstance(wp.get("versions"), list)) else None)
-        wp_bad = min_online_workers is not None and (wp is None or type(wp_on) is not int or wp_on < min_online_workers or not wp_vers or any(not isinstance(v, str) or (expected_version is not None and not _vers_match(v, expected_version)) for v in wp_vers))
-        if err is None and code == 200 and schema_ok and health == "ok" and not owner_act and not ver_missing and not ver_mismatch and not wp_bad:
-            return True, attempts, "/readyz healthy (HTTP 200)", bool(expected_version and rep_ver is not None)
-        reason = err or (f"HTTP {code}" if code != 200 else ("invalid Cloud Gate health payload" if not schema_ok else ("owner_action required" if owner_act else (f"/readyz omitted version (expected {expected_version!r}; pass --skip-version-check for legacy Cloud Gate)" if ver_missing else (f"version={rep_ver!r} != {expected_version!r}" if ver_mismatch else (f"worker_pool waiting for >={min_online_workers} online at {expected_version!r} (online={wp_on!r}, versions={wp_vers!r})" if wp_bad else f"status={health or 'unknown'}"))))))
+        wp_err: str | None = None
+        if expected_targets and err is None and code == 200 and schema_ok and health == "ok" and not owner_act and not ver_missing and not ver_mismatch:
+            if wp is None or type(wp_on) is not int or wp_on < len(expected_targets) or not wp_vers or any(not isinstance(v, str) or (expected_version is not None and not _vers_match(v, expected_version)) for v in wp_vers):
+                wp_err = f"worker_pool waiting for >={len(expected_targets)} online at {expected_version!r} (online={wp_on!r}, versions={wp_vers!r})"
+            elif ws_url is not None and worker_token:
+                ws_c, ws_b, ws_e = getter(ws_url, {"Authorization": f"Bearer {worker_token}", "Accept": "application/json"}, min(10.0, max(0.1, deadline - monotonic())))
+                ws_p = _parse_json_dict(ws_b) if (ws_e is None and ws_c == 200) else None
+                ok_w, w_det = _workers_converged(ws_p.get("workers") if ws_p else None, expected_targets=expected_targets, expected_version=expected_version, local_names=local_names) if ws_p else (False, ws_e or f"/worker/status HTTP {ws_c}")
+                if not ok_w: wp_err = w_det  # noqa: E701
+            elif isinstance(wp.get("workers"), list):
+                ok_w, w_det = _workers_converged(wp.get("workers"), expected_targets=expected_targets, expected_version=expected_version, local_names=local_names)
+                if not ok_w: wp_err = w_det  # noqa: E701
+            else: wp_err = "/readyz omits worker_pool.workers and CODE_MOWER_WORKER_TOKEN is unset; set CODE_MOWER_WORKER_TOKEN to verify each upgraded worker"  # noqa: E701
+        if err is None and code == 200 and schema_ok and health == "ok" and not owner_act and not ver_missing and not ver_mismatch and wp_err is None: return True, attempts, "/readyz healthy (HTTP 200)", bool(expected_version and rep_ver is not None)  # noqa: E701
+        reason = err or (f"HTTP {code}" if code != 200 else ("invalid Cloud Gate health payload" if not schema_ok else ("owner_action required" if owner_act else (f"/readyz omitted version (expected {expected_version!r}; pass --skip-version-check for legacy Cloud Gate)" if ver_missing else (f"version={rep_ver!r} != {expected_version!r}" if ver_mismatch else (wp_err or f"status={health or 'unknown'}"))))))
         if (rem := deadline - monotonic()) <= 0: return False, attempts, f"/readyz unhealthy after {attempts} attempt(s): {reason}", False  # noqa: E701
         sleep(min(poll_interval, rem))
 def _local_cli_prefix(*, upd: Mapping[str, Any] | None, which_fn: WhichFn, env: Mapping[str, str], allow_path_fallback: bool = True) -> list[str]:
@@ -188,7 +210,7 @@ def _run_worker_json(argv: Sequence[str], *, action: str, expected_version: str 
         if (strict_s or lanes is not None) and (not isinstance(lanes, list) or not lanes or any(not isinstance(x, str) or not x.strip() for x in lanes) or not {x.strip() for x in lanes}.issubset(set(provs))): return False, proc.returncode, f"{label} smoke report missing required lane check(s)", payload  # noqa: E701
         if (strict_s or smry is not None) and (not isinstance(smry, Mapping) or smry.get("failed") != 0 or smry.get("total") != len(chks) or smry.get("passed") != len(chks)): return False, proc.returncode, f"{label} smoke summary incomplete", payload  # noqa: E701
     return True, 0, None, payload
-def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, railway_service: str | None = None, railway_env: str | None = None, control_plane_url: str | None = None, worker_hosts: Sequence[str] | None = None, skip_doctor: bool = False, skip_version_check: bool = False, apply: bool = False, timeout: float | None = None, poll_interval: float = DEFAULT_POLL_INTERVAL, run: RunFn | None = None, http_probe: HttpProbeFn | None = None, which: WhichFn | None = None, self_update_fn: SelfUpdateFn | None = None, env: Mapping[str, str] | None = None, monotonic: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None) -> dict[str, Any]:
+def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, railway_service: str | None = None, railway_env: str | None = None, control_plane_url: str | None = None, worker_hosts: Sequence[str] | None = None, skip_doctor: bool = False, skip_version_check: bool = False, apply: bool = False, timeout: float | None = None, poll_interval: float = DEFAULT_POLL_INTERVAL, run: RunFn | None = None, http_probe: HttpProbeFn | None = None, http_get: worker_service.HttpGetFn | None = None, which: WhichFn | None = None, self_update_fn: SelfUpdateFn | None = None, env: Mapping[str, str] | None = None, monotonic: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None) -> dict[str, Any]:
     valid_ver = _validate_version(version)
     valid_svc, valid_env = _validate_railway_name(railway_service, "--railway-service"), _validate_railway_name(railway_env, "--railway-env")
     if valid_env is not None and valid_svc is None: raise FleetUpgradeError("--railway-env requires --railway-service")  # noqa: E701
@@ -250,7 +272,8 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
                     if prior_err or not prior_deploys: deploy_ok = _record({"step": step_name, "ok": False, "status": "failed", **meta, "error": f"unable to determine current Railway deployment baseline: {prior_err or 'no deployments'}"})  # noqa: E701
                     elif (rem1 := rail_deadline - clock()) <= 0: deploy_ok = _record({"step": step_name, "ok": False, "status": "failed", **meta, "error": "Railway timeout expired before redeploy"})  # noqa: E701
                     else:
-                        started_at = float(math.floor(time.time()))
+                        prior_max_ts = max((ts for _, _, ts in prior_deploys if ts is not None), default=None)
+                        started_at = max(float(math.floor(time.time())), prior_max_ts) if prior_max_ts is not None else float(math.floor(time.time()))
                         proc, err = _exec_cmd(redeploy_argv, run=runner, timeout=rem1, env=base_env)
                         if err or proc is None or proc.returncode != 0: deploy_ok = _record({"step": step_name, "ok": False, "status": "failed", **meta, **({"exit_code": proc.returncode} if proc else {}), "error": _proc_err(proc, err, "railway redeploy")})  # noqa: E701
                         else:
@@ -266,7 +289,7 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
                 healthy, attempts, detail, ver_ok = _poll_readyz(readyz_url, expected_version=valid_ver, require_version=(not skip_version_check), deadline=rail_deadline, poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper)
                 _record({"step": step_name, "ok": healthy, "status": "ok" if healthy else "failed", **meta, **({"deployment_id": dep_id, "deployment_polls": dep_polls} if dep_id else {}), "readyz_attempts": attempts, "version_verified": ver_ok, "detail": detail, **({} if healthy else {"error": detail})})
             elif deploy_ok: _record({"step": step_name, "ok": True, "status": "ok", **meta, "deployment_id": dep_id, "deployment_polls": dep_polls})  # noqa: E701
-    connect_timeout = max(1, min(int(readyz_timeout), 10))
+    connect_timeout, upgraded_targets = max(1, min(int(readyz_timeout), 10)), []
     for host in valid_hosts:
         if failed_step is not None: break  # noqa: E701
         st_sub, upd_sub, smk_sub = ["worker", "service", "status", "--json"], ["worker", "self-update", "--apply", *(["--version", valid_ver] if valid_ver else []), "--json"], ["worker", "smoke", "--json"]
@@ -274,20 +297,29 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
         step_name, w_env, w_prefix, r_prefix = f"worker:{host}", (local_env if host == "local" else base_env), list(local_prefix), ["code-mower"]
         w_timeout = explicit_timeout if explicit_timeout is not None else (runners.REMOTE_UPGRADE_SSH_TIMEOUT if host != "local" else DEFAULT_STEP_TIMEOUT)
         if not apply: _record({"step": step_name, "host": host, "ok": True, "status": "dry_run", "commands": [_worker_cmd(host, s, local_prefix=w_prefix, connect_timeout=connect_timeout) for _, _, _, s in w_plan]}); continue  # noqa: E701, E702
-        w_deadline, cmds = clock() + w_timeout, []
+        w_deadline, cmds, host_pid, host_after = clock() + w_timeout, [], None, float(math.floor(time.time()))
         for action, verify_run, lbl, sub in w_plan:
             argv = _worker_cmd(host, sub, local_prefix=w_prefix, connect_timeout=connect_timeout, remote_prefix=r_prefix)
             cmds.append(argv)
             if (w_rem := w_deadline - clock()) <= 0: _record({"step": step_name, "host": host, "ok": False, "status": "failed", "commands": cmds, "error": f"{lbl} timed out after {w_timeout:g}s"}); break  # noqa: E701, E702
             ok_w, rc_w, err_w, w_pay = _run_worker_json(argv, action=action, expected_version=valid_ver, expected_url=valid_url, verify_running=verify_run, label=lbl, run=(run if host == "local" else runner), timeout=w_rem, env=w_env, kill_pg=(host == "local"))
             if not ok_w: _record({"step": step_name, "host": host, "ok": False, "status": "failed", "commands": cmds, **({"exit_code": rc_w} if rc_w is not None else {}), "error": err_w}); break  # noqa: E701, E702
-            if action == "self-update" and (dp := _extract_daemon_py(w_pay)) is not None:
-                if host == "local": w_prefix = [dp, "-P", "-m", "code_mower.cli"]  # noqa: E701
-                else: r_prefix = [dp, "-P", "-m", "code_mower.cli"]  # noqa: E701
-        else: _record({"step": step_name, "host": host, "ok": True, "status": "ok", "commands": cmds, "self_update_ok": True, "smoke_ok": True})  # noqa: E701
-    if apply and failed_step is None and valid_hosts and valid_url is not None:
-        wp_ok, wp_att, wp_det, _ = _poll_readyz(f"{valid_url}/readyz", expected_version=valid_ver, require_version=(not skip_version_check), deadline=clock() + readyz_timeout, poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper, min_online_workers=len(valid_hosts))
-        _record({"step": "worker_pool", "ok": wp_ok, "status": "ok" if wp_ok else "failed", "readyz_url": f"{valid_url}/readyz", "readyz_attempts": wp_att, "detail": wp_det, **({} if wp_ok else {"error": wp_det})})
+            if action == "self-update":
+                host_after = float(math.floor(time.time()))
+                if (dp := _extract_daemon_py(w_pay)) is not None:
+                    if host == "local": w_prefix = [dp, "-P", "-m", "code_mower.cli"]  # noqa: E701
+                    else: r_prefix = [dp, "-P", "-m", "code_mower.cli"]  # noqa: E701
+            elif verify_run and isinstance(w_pay, Mapping) and type(p_val := w_pay.get("pid")) is int and p_val > 0: host_pid = p_val  # noqa: E701
+        else:
+            upgraded_targets.append((host, host_pid, host_after))
+            _record({"step": step_name, "host": host, "ok": True, "status": "ok", "commands": cmds, "self_update_ok": True, "smoke_ok": True})
+    if failed_step is None and valid_hosts and valid_url is not None:
+        w_tok = str(base_env.get(worker.WORKER_TOKEN_ENV_KEY) or "").strip() or None
+        wp_meta = {"readyz_url": f"{valid_url}/readyz", **({"worker_status_url": f"{valid_url}/worker/status"} if w_tok else {})}
+        if not apply: _record({"step": "worker_pool", "ok": True, "status": "dry_run", **wp_meta})  # noqa: E701
+        else:
+            wp_ok, wp_att, wp_det, _ = _poll_readyz(f"{valid_url}/readyz", expected_version=valid_ver, require_version=(not skip_version_check), deadline=clock() + readyz_timeout, poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper, expected_targets=upgraded_targets, worker_token=w_tok, http_get=http_get)
+            _record({"step": "worker_pool", "ok": wp_ok, "status": "ok" if wp_ok else "failed", **wp_meta, "readyz_attempts": wp_att, "detail": wp_det, **({} if wp_ok else {"error": wp_det})})
     if failed_step is None and not skip_doctor:
         doc_argv = [*local_prefix, "doctor", "--fleet", "--json", *(["--target-version", valid_ver] if valid_ver else []), *(["--cloud-gate-url", valid_url] if valid_url else [])]
         if not apply: _record({"step": "doctor", "ok": True, "status": "dry_run", "command": doc_argv})  # noqa: E701

@@ -21,10 +21,10 @@ START = "<!-- code-mower:release-facts:start -->"
 END = "<!-- code-mower:release-facts:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z)")
 _HISTORICAL_H2_RE = re.compile(r"(?i)^##\s+(?!.*\b(?:migrat\w*|upgrad\w*)\b).*(?:\b(?:history|historical|changelog|archived|legacy)\b|\bv[0-9]+\.[0-9]+\.[0-9]+\s+post-merge\s+release\s+runbook\b)")
-_HIST_HEADING_SKIP_RE = re.compile(r"(?i)\b(?:history|historical|changelog|prior|previous|archived|legacy|migration\s+from|upgrading\s+from|post-merge\s+release\s+runbook|onward|compatibility|shipped\s+in|foundation\s+in|complete\s+for|phase\s+[0-9])\b")
+_HIST_HEADING_SKIP_RE = re.compile(r"(?i)(?:^(?!.*\b(?:migrat\w*|upgrad\w*)\b).*\b(?:history|historical|changelog|prior|previous|archived|legacy)\b|\b(?:post-merge\s+release\s+runbook|onward|compatibility|shipped\s+in|foundation\s+in|complete\s+for|phase\s+[0-9])\b)")
 _HEADING_VER_RE = re.compile(r"(?<!\w)[`*_]*v([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)[-_.]?[0-9]*)?)[`*_]*(?![0-9A-Za-z_-]|\.[0-9A-Za-z])")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:;|(?<!\be\.g)(?<!\bi\.e)\.(?=\s|$)|\band\b|\bbut\b)", re.IGNORECASE)
-_HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:(?:\bsince|\bdeprecated\s+in|\bintroduced\s+in|\bsuperseded|\bupgraded?\s+from)\s+[`'\"]?\s*\Z|\bfor\s+example\b|\be\.g\.|\bmcp\s+sdk\b)")
+_HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:(?:\bsince|\bdeprecated\s+in|\bintroduced\s+in|\bsuperseded|\b(?:upgrad(?:e|ed|ing)|migrat(?:e|ed|ing|ion))\s+from(?:\s+(?:legacy|prior|previous))?)\s+[`'\"]?\s*\Z|\bfor\s+example\b|\be\.g\.|\bmcp\s+sdk\b)")
 _EXAMPLE_PREFIX_RE = re.compile(r"(?i)(?:\bfor\s+example\b|\be\.g\.)")
 _PEP440_VER = r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?"
 _VER_END = r"(?![0-9A-Za-z_-]|\.[0-9A-Za-z])"
@@ -98,78 +98,53 @@ def _publication_body(metadata) -> str:
 
 
 def _current_package_version(repo_root: Path, metadata_version: str) -> str:
-    pyproject = repo_root / "pyproject.toml"
-    if not pyproject.is_file():
-        return metadata_version
+    if not (pyproject := repo_root / "pyproject.toml").is_file(): return metadata_version  # noqa: E701
     data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
     version = data.get("project", {}).get("version") if isinstance(data.get("project"), dict) else None
-    if not isinstance(version, str) or not version.strip():
-        raise ValueError("pyproject.toml is missing [project].version")
-    if version.strip() != metadata_version:
-        raise ValueError(f"pyproject.toml version ({version.strip()}) does not match release.yml ({metadata_version})")
+    if not isinstance(version, str) or not version.strip(): raise ValueError("pyproject.toml is missing [project].version")  # noqa: E701
+    if version.strip() != metadata_version: raise ValueError(f"pyproject.toml version ({version.strip()}) does not match release.yml ({metadata_version})")  # noqa: E701
     return version.strip()
-
-
 def _load_frozen_doc_paths(repo_root: Path) -> set[str]:
     manifest = repo_root / "docs" / "docs-manifest.yml"
-    if not manifest.is_file() or manifest.is_symlink():
-        return set()
-    try:
-        data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
-        raise ValueError(f"cannot parse docs/docs-manifest.yml: {exc}") from exc
+    if not manifest.is_file() or manifest.is_symlink(): return set()  # noqa: E701
+    try: data = yaml.safe_load(manifest.read_text(encoding="utf-8"))  # noqa: E701
+    except yaml.YAMLError as exc: raise ValueError(f"cannot parse docs/docs-manifest.yml: {exc}") from exc  # noqa: E701
     docs = data.get("documents") if isinstance(data, dict) else None
     return {str(e["path"]) for e in docs if isinstance(e, dict) and isinstance(e.get("path"), str) and e.get("status") in {"frozen", "archived"}} if isinstance(docs, list) else set()
-
-
 def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list[str]:
     docs_dir, readme = repo_root / "docs", repo_root / "README.md"
     candidates = ([readme] if readme.is_file() and not readme.is_symlink() else []) + (sorted(docs_dir.rglob("*.md")) if docs_dir.is_dir() else [])
-    if not candidates:
-        return []
+    if not candidates: return []  # noqa: E701
     frozen, findings = _load_frozen_doc_paths(repo_root), []
     for path in candidates:
-        if path.is_symlink() or not path.is_file():
-            continue
+        if path.is_symlink() or not path.is_file(): continue  # noqa: E701
         rel = path.relative_to(repo_root).as_posix()
-        if rel in frozen or _EXCLUDED_DOC_RE.search(rel):
-            continue
+        if rel in frozen or _EXCLUDED_DOC_RE.search(rel): continue  # noqa: E701
         lines = path.read_text(encoding="utf-8").splitlines()
-        if any(ln.lower().startswith(("historical:", "this document records the historical ")) for ln in [s for s in (x.strip() for x in lines) if s][:8]):
-            continue
+        if any(ln.lower().startswith(("historical:", "this document records the historical ")) for ln in [s for s in (x.strip() for x in lines) if s][:8]): continue  # noqa: E701
         in_fence = in_hist_sec = in_hist_para = False
         sec_lines, prev_line, placeholders = 0, "", set[str]()
         for lineno, line in enumerate(lines, 1):
             stripped = line.strip()
-            if stripped.startswith(("```", "~~~")):
-                in_fence, prev_line = not in_fence, ""
-                continue
-            if not in_fence and stripped.startswith(("# ", "## ")):
-                in_hist_sec, in_hist_para, sec_lines, prev_line, placeholders = bool(_HISTORICAL_H2_RE.match(stripped)), False, 0, "", set()
-            if not stripped:
-                in_hist_para, prev_line = False, ""
-                continue
+            if stripped.startswith(("```", "~~~")): in_fence, prev_line = not in_fence, ""; continue  # noqa: E701, E702
+            if not in_fence and stripped.startswith(("# ", "## ")): in_hist_sec, in_hist_para, sec_lines, prev_line, placeholders = bool(_HISTORICAL_H2_RE.match(stripped)), False, 0, "", set()  # noqa: E701
+            if not stripped: in_hist_para, prev_line = False, ""; continue  # noqa: E701, E702
             if not in_fence and not stripped.startswith(("# ", "## ")):
                 sec_lines += 1
                 in_hist_sec = in_hist_sec or (sec_lines <= 3 and "historical evidence" in stripped.lower())
-                if sec_lines <= 5 and ("placeholder" in stripped.lower() or "placeholder" in prev_line.lower()):
-                    placeholders.update(t for t in _PLACEHOLDER_TAG_RE.findall(f"{prev_line} {stripped}") if t.startswith(f"{current_version}-"))
+                if sec_lines <= 5 and ("placeholder" in stripped.lower() or "placeholder" in prev_line.lower()): placeholders.update(t for t in _PLACEHOLDER_TAG_RE.findall(f"{prev_line} {stripped}") if t.startswith(f"{current_version}-"))  # noqa: E701
             if not in_hist_sec:
                 if not in_fence and re.match(r"^#{1,6}\s+", stripped) and not _HIST_HEADING_SKIP_RE.search(stripped):
                     for m in _HEADING_VER_RE.finditer(stripped):
-                        if (found := m.group(1)) != current_version and not _HISTORICAL_PREFIX_RE.search(_CLAUSE_SPLIT_RE.split(stripped[:m.start()])[-1][-48:]):
-                            findings.append(f"{rel}:{lineno}: stale heading-version {found!r} (expected {current_version!r})")
+                        if (found := m.group(1)) != current_version and not _HISTORICAL_PREFIX_RE.search(_CLAUSE_SPLIT_RE.split(stripped[:m.start()])[-1][-48:]): findings.append(f"{rel}:{lineno}: stale heading-version {found!r} (expected {current_version!r})")  # noqa: E701
                 for kind, strict_current, rx in _CURRENT_SURFACE_PATTERNS:
                     for m in rx.finditer(line):
-                        if (found := m.group(1)) == current_version or (kind == "runtime-image" and found in placeholders) or (in_hist_para and kind in {"release-link", "release-label"}):
-                            continue
+                        if (found := m.group(1)) == current_version or (kind == "runtime-image" and found in placeholders) or (in_hist_para and kind in {"release-link", "release-label"}): continue  # noqa: E701
                         pfx = line[:m.start()]
                         if kind in {"blob-tag", "release-link"} and (lb := pfx.rfind("[")) != -1 and "](" in pfx[lb:]: pfx = pfx[:lb]  # noqa: E701
                         clause = _CLAUSE_SPLIT_RE.split(f"{prev_line} {pfx}" if prev_line else pfx)[-1][-48:]
-                        if not (_EXAMPLE_PREFIX_RE if strict_current else _HISTORICAL_PREFIX_RE).search(clause):
-                            findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")
-            if not in_fence and "building on" in stripped.lower():
-                in_hist_para = True
+                        if not (_EXAMPLE_PREFIX_RE if strict_current else _HISTORICAL_PREFIX_RE).search(clause): findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
+            if not in_fence and "building on" in stripped.lower(): in_hist_para = True  # noqa: E701
             prev_line = stripped
     return findings
 
