@@ -115,6 +115,81 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
         self.assertTrue(malformed["incomplete_provenance"])
         self.assertTrue(malformed["exclude_auto"])
 
+    def test_provenance_loads_policy_v2_and_falls_back_to_canonical_defaults(self) -> None:
+        from code_mower import policy_spec
+
+        self.assertEqual(helper._default_builder_identity(), policy_spec._canonical_builder_identity())
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            missing_v1 = repo / "code-mower.yml"
+            policy_path = repo / ".code-mower" / "policy.yml"
+            policy_path.parent.mkdir(parents=True)
+            policy_path.write_text(
+                "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n",
+                encoding="utf-8",
+            )
+
+            ag_pr = {
+                "user": {"login": "octocat"},
+                "head": {"ref": "antigravity/v3-test"},
+                "labels": [{"name": "builder:antigravity"}],
+            }
+            codex_pr = {
+                "user": {"login": "octocat"},
+                "head": {"ref": "codex/v3-test"},
+                "labels": [{"name": "builder:codex"}],
+            }
+
+            # Missing code-mower.yml resolves sibling .code-mower/policy.yml via policy_spec.
+            for cfg_arg in (missing_v1, policy_path):
+                with self.subTest(cfg_arg=cfg_arg.name), patch.object(
+                    helper, "_load_policy_v2_config", wraps=helper._load_policy_v2_config
+                ) as load_v2:
+                    ag_res = helper.classify_google_provenance(
+                        ag_pr, config_path=cfg_arg, commit_messages=["feat: x\n\nCODE_MOWER_BUILDER:antigravity"]
+                    )
+                    self.assertEqual(ag_res, {"self_authored": True, "incomplete_provenance": False, "exclude_auto": True})
+                    load_v2.assert_called_once_with(policy_path)
+                    cx_res = helper.classify_google_provenance(
+                        codex_pr, config_path=cfg_arg, commit_messages=["feat: y\n\nCODE_MOWER_BUILDER:codex"]
+                    )
+                    self.assertEqual(cx_res, {"self_authored": False, "incomplete_provenance": False, "exclude_auto": False})
+
+            # Explicit v1 config named policy.yml is still parsed as v1 (not misclassified as v2).
+            v1_named_policy = repo / "policy.yml"
+            v1_named_policy.write_text(
+                "version: 1\nbuilder_identity:\n  labels:\n    custom-google-label: antigravity\n",
+                encoding="utf-8",
+            )
+            custom_v1 = helper.classify_google_provenance(
+                {"user": {"login": "octocat"}, "head": {"ref": "feat/x"}, "labels": [{"name": "custom-google-label"}]},
+                config_path=v1_named_policy,
+            )
+            self.assertEqual(custom_v1, {"self_authored": True, "incomplete_provenance": False, "exclude_auto": True})
+
+            # Pure-stdlib runtime without code_mower.policy_spec falls back to canonical identity.
+            with patch.object(helper, "_load_policy_v2_config", return_value=None):
+                res = helper.classify_google_provenance(
+                    ag_pr, config_path=missing_v1, commit_messages=["feat: stdlib\n\nCODE_MOWER_BUILDER:antigravity"]
+                )
+                self.assertEqual(res, {"self_authored": True, "incomplete_provenance": False, "exclude_auto": True})
+
+            # Invalid .code-mower/policy.yml fails closed instead of silently falling back.
+            policy_path.write_text("version: 2\nunknown_knob: true\n", encoding="utf-8")
+            with self.assertRaises(policy_spec.PolicySpecError):
+                helper.classify_google_provenance(ag_pr, config_path=missing_v1)
+
+            # Missing both code-mower.yml and .code-mower/policy.yml falls back to canonical identity.
+            policy_path.unlink()
+            fallback_ag = helper.classify_google_provenance(
+                ag_pr, config_path=missing_v1, commit_messages=["feat: z\n\nCODE_MOWER_BUILDER:antigravity"]
+            )
+            self.assertEqual(fallback_ag, {"self_authored": True, "incomplete_provenance": False, "exclude_auto": True})
+            fallback_cx = helper.classify_google_provenance(
+                codex_pr, config_path=missing_v1, commit_messages=["feat: z\n\nCODE_MOWER_BUILDER:codex"]
+            )
+            self.assertEqual(fallback_cx, {"self_authored": False, "incomplete_provenance": False, "exclude_auto": False})
+
     def test_telemetry_sanitizes_usage_and_clears_stale_verdict_on_head_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             raw_p = Path(tmp) / "raw.json"

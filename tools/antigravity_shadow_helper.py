@@ -18,10 +18,85 @@ import builder_lineage  # noqa: E402
 import yaml_subset  # noqa: E402
 
 GOOGLE_LANES = frozenset({"antigravity", "gemini"})
+_CANONICAL_BUILDER_TOKENS: tuple[tuple[str, str], ...] = (
+    ("codex", "codex"),
+    ("claude", "claude"),
+    ("cursor", "cursor"),
+    ("devin", "devin"),
+    ("antigravity", "antigravity"),
+    ("gitar", "gitar"),
+    ("grok-bot", "cursor"),
+    ("grok-build", "cursor"),
+    ("muse", "muse"),
+)
+_CANONICAL_BUILDER_AUTHORS: dict[str, str] = {
+    "chatgpt-codex-connector[bot]": "codex",
+    "claude[bot]": "claude",
+    "cursor[bot]": "cursor",
+    "devin-ai-integration": "devin",
+    "devin-ai-integration[bot]": "devin",
+    "grok-bot[bot]": "cursor",
+    "grok-build[bot]": "cursor",
+}
+
+
+def _default_builder_identity() -> dict[str, dict[str, str]]:
+    return {
+        "labels": {f"builder:{tok}": lane for tok, lane in _CANONICAL_BUILDER_TOKENS},
+        "authors": dict(_CANONICAL_BUILDER_AUTHORS),
+        "branch_prefixes": {f"{tok}/": lane for tok, lane in _CANONICAL_BUILDER_TOKENS},
+        "trailers": {f"CODE_MOWER_BUILDER:{tok}": lane for tok, lane in _CANONICAL_BUILDER_TOKENS},
+    }
+
+
+def _load_policy_v2_config(policy_path: Path) -> dict[str, Any] | None:
+    """Compile `.code-mower/policy.yml` via `code_mower.policy_spec` when importable."""
+    src_dir = TOOLS_DIR.parent / "src"
+    if src_dir.is_dir() and str(src_dir) not in sys.path:
+        sys.path.append(str(src_dir))
+    try:
+        from code_mower import policy_spec
+    except ImportError:
+        return None
+    return policy_spec.compile_policy_spec_to_config(policy_spec.load_policy_spec(policy_path))
+
+
+def _load_config_mapping(config_path: Path) -> dict[str, Any]:
+    if not config_path.exists() and not config_path.is_symlink():
+        policy_path = (
+            config_path.parent / ".code-mower" / "policy.yml"
+            if config_path.parent.name != ".code-mower"
+            else config_path
+        )
+        if policy_path.exists() or policy_path.is_symlink():
+            compiled = _load_policy_v2_config(policy_path)
+            if compiled is not None:
+                return compiled
+        return {"builder_identity": _default_builder_identity()}
+
+    if config_path.parts[-2:] == (".code-mower", "policy.yml"):
+        compiled = _load_policy_v2_config(config_path)
+        return compiled if compiled is not None else {"builder_identity": _default_builder_identity()}
+
+    text = config_path.read_text(encoding="utf-8")
+    try:
+        cfg = yaml_subset._YamlSubsetParser(text).parse()
+    except yaml_subset.ConfigError:
+        if any(
+            line.split("#", 1)[0].strip() in {'version: 2', 'version: "2"', "version: '2'"}
+            for line in text.splitlines()
+        ):
+            compiled = _load_policy_v2_config(config_path)
+            return compiled if compiled is not None else {"builder_identity": _default_builder_identity()}
+        raise
+    if isinstance(cfg, dict) and str(cfg.get("version") or "").strip() == "2":
+        compiled = _load_policy_v2_config(config_path)
+        return compiled if compiled is not None else {"builder_identity": _default_builder_identity()}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def _load_builder_identity(config_path: Path) -> tuple[builder_lineage.Identity, dict[str, Any]]:
-    cfg = yaml_subset._YamlSubsetParser(config_path.read_text(encoding="utf-8")).parse()
+    cfg = _load_config_mapping(config_path)
     bi = cfg.get("builder_identity") if isinstance(cfg, dict) else {}
     raw_tr = bi.get("trailers", {}) if isinstance(bi, dict) else {}
     trailers: dict[str, Any] = {}
