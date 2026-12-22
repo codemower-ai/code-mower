@@ -232,7 +232,8 @@ _LEGACY_WORKFLOW_ENV_KEYS = frozenset({"CODE_MOWER_AUTHOR_EXCLUSION_JSON", "CODE
 _LEGACY_RUN_PIN_RE = re.compile(
     r"CODE_MOWER_STANDALONE_|CODE_MOWER_AUTHOR_EXCLUSION_JSON|CODE_MOWER_AGENT_PR_RULES_JSON"
     r"|tools/code_mower_standalone|code_mower_standalone_pin\.env"
-    r"|codemower-ai/code-mower(?:/\.github/workflows/|\.git@|@)",
+    r"|codemower-ai/code-mower(?:/\.github/workflows/|\.git@|@)"
+    r"|\bcode-mower[ \t]+(?:audit|gate|pr-ops|local-cli-audit|codex-audit|claude-audit)\b",
     re.IGNORECASE,
 )
 _SIMPLE_INFO_LINE_RE = re.compile(r"^(?:echo|printf)(?:[ \t]+|$)", re.IGNORECASE)

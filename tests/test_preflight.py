@@ -969,16 +969,15 @@ class PreflightTests(unittest.TestCase):
             rc_txt, prot_txt, _ = _run_main(["--repo-root", str(repo), "--base", "main", "--builder", "antigravity"], runner=p2_runner)
             self.assertTrue(rc_txt == 1 and "Policy profile: regulated (source: .code-mower/policy.yml)" in prot_txt and "in .code-mower/policy.yml." in prot_txt)
 
-            # Stricter blocking.severities ([P0, P1, P2]) under preset=solo blocks P2 on non-protected files; PR-only policy edits cannot weaken base.
+            # Stricter blocking.severities ([P0, P1, P2]) under preset=solo blocks P2 on non-protected files; untrusted working-tree edits cannot weaken base.
             _git(repo, "checkout", "main")
             _commit(".code-mower/policy.yml", "version: 2\npreset: solo\nblocking:\n  severities: [P0, P1, P2]\nlanes: [codex, claude]\n", "strict solo with P2", branch="main")
             _git(repo, "checkout", "-b", "feat/strict-solo")
             _commit("app.py", "def greet():\n    return 'strict'\n", "non-protected edit under strict solo")
+            (repo / ".code-mower/policy.yml").write_text(policy_solo, encoding="utf-8")
             rc_st, st_data = run_cli("--builder", "antigravity")
             self.assertEqual((rc_st, st_data["policy_profile"], st_data["fail_on"], st_data["verdict"]), (1, "solo", "P2", "blocked"))
-            _commit(".code-mower/policy.yml", policy_solo, "attempt PR-only weaken")
-            rc_wk, wk_data = run_cli("--builder", "antigravity")
-            self.assertEqual((rc_wk, wk_data["fail_on"], wk_data["verdict"]), (1, "P2", "blocked"))
+            _git(repo, "checkout", "--", ".code-mower/policy.yml")
             _commit(".code-mower/policy.yml", "version: 2\npreset: SECRET_INVALID\n", "bad policy on base", branch="main")
             rc_inv, inv_data = run_cli("--builder", "antigravity")
             self.assertTrue(rc_inv == 2 and inv_data["error_code"] == "INVALID_CONFIG" and "SECRET_INVALID" not in json.dumps(inv_data))
