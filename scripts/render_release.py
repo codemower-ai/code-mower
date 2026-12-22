@@ -29,7 +29,7 @@ _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("git-pin", re.compile(rf"codemower-ai/code-mower\.git@v({_PEP440_VER}){_VER_END}")),
     ("cli-version", re.compile(rf"(?<![A-Za-z0-9_.-])code-mower\s+v?({_PEP440_VER}){_VER_END}")),
     ("cli-version-flag", re.compile(rf"(?i)(?<![A-Za-z0-9-])--version(?:\s+|=)[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
-    ("reusable-ref", re.compile(rf"(?i)(?<![A-Za-z0-9-])--reusable-ref(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
+    ("reusable-ref", re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:reusable|standalone)-ref(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("release-tag-flag", re.compile(rf"(?i)(?<![A-Za-z0-9-])--tag(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("release-var", re.compile(rf"(?:(?:RELEASE_(?:VERSION|TAG)|CODE_MOWER_(?:STANDALONE_REF|VERSION|TAG))(?:=|:?-))[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("github-tag-url", re.compile(rf"github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
