@@ -516,8 +516,10 @@ def _expand_cross_pr_audit_check_runs(client: Any, slug: str, sha: str, runs: Se
     if is_trusted_check_run is None or not (colliding := {name for r in runs if isinstance(r, Mapping) and (name := str(r.get("name") or "").strip()).startswith(_AUDIT_CHECK_PREFIX) and is_trusted_check_run(r) and norm_lane(name[len(_AUDIT_CHECK_PREFIX):]) and isinstance(out := r.get("output"), Mapping) and (tm := _CHECK_RUN_TITLE_RE.fullmatch(str(out.get("title") or ""))) is not None and int(tm.group("pr")) != pr_number}): return tuple(runs), True  # noqa: E701
     merged, seen, ok = list(runs), {r["id"] for r in runs if isinstance(r, Mapping) and type(r.get("id")) is int}, True
     for cname in sorted(colliding):
-        try: extra = client.list_check_runs(slug, sha, check_name=cname, filter_mode="all") if raise_on_error else _safe_api(client.list_check_runs, slug, sha, check_name=cname, filter_mode="all")  # noqa: E701
-        except TypeError: extra = ()  # noqa: E701
+        if raise_on_error: extra = client.list_check_runs(slug, sha, check_name=cname, filter_mode="all")  # noqa: E701
+        else:
+            try: extra = _safe_api(client.list_check_runs, slug, sha, check_name=cname, filter_mode="all")  # noqa: E701
+            except TypeError: extra = None  # noqa: E701
         if extra is None: ok = False; continue  # noqa: E701, E702
         for er in extra:
             if isinstance(er, Mapping) and (type(er.get("id")) is not int or er["id"] not in seen):
@@ -547,8 +549,11 @@ def _timeline_head_shas(timeline: Sequence[Mapping[str, Any]], *, head_sha: str,
         if kind in {"base_ref_changed", "automatic_base_change_succeeded", "base_ref_force_pushed"}: shas.clear(); continue  # noqa: E701, E702
         if latest_base_change_at and str(ev.get("created_at") or "").strip() and not _after_base_change(ev, latest_base_change_at): continue  # noqa: E701
         cand = str(ev.get("sha") or "").strip().lower() if kind == "committed" else ((str(after.get("sha") or after.get("id") or "") if isinstance(after := ev.get("after_commit"), Mapping) else str(after or "")).strip().lower() or str(ev.get("commit_id") or "").strip().lower() if kind == "head_ref_force_pushed" else (str(ev.get("commit_id") or "").strip().lower() if kind == "head_ref_restored" else ""))
-        if _FULL_SHA_RE.fullmatch(cand) and cand not in shas: shas.append(cand)  # noqa: E701
-    return shas[: shas.index(head_sha) + 1] if head_sha in shas else [*shas, head_sha]
+        if _FULL_SHA_RE.fullmatch(cand):
+            if cand == head_sha and head_sha in shas: return []  # noqa: E701
+            if cand in shas: shas.remove(cand)  # noqa: E701
+            shas.append(cand)
+    return [] if (head_sha in shas and shas[-1] != head_sha) else (shas if head_sha in shas else [*shas, head_sha])
 
 def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: int, head_sha: str, base_branch: str, repo_private: bool | None, labels: Sequence[str], check_runs: Sequence[Mapping[str, Any]], timeline: Sequence[Mapping[str, Any]], repo_policy: RepoPolicy | None, is_trusted_check_run: Callable[[Mapping[str, Any]], bool], is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], norm_builder: Callable[[str], str], norm_product: Callable[[str], str], recognized_builders: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None = None, base_touched_paths: frozenset[str] | None = None, diff_provider: Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None = None, latest_base_change_at: str = "", comments: Sequence[Mapping[str, Any]] = (), publication_runs: dict[int, Mapping[str, Any]] | None = None, repo_id: int | None = None, default_branch: str = "", parse_binding: Callable[..., Any] | None = None) -> tuple[dict[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]], dict[str, bool], tuple[Mapping[str, Any], ...]]:
     if repo_policy is None or repo_policy.p2_round_limit is None or (repo_private is not False and diff_provider is None):
@@ -583,7 +588,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
         return {}, {}, ()
     order_items.extend(it for ln, it in head_order_items if ln in req_info[0])
     cap = max(24, repo_policy.p2_round_limit * 4)
-    full_tl = _timeline_head_shas(timeline, head_sha=target, latest_base_change_at=latest_base_change_at)
+    if not (full_tl := _timeline_head_shas(timeline, head_sha=target, latest_base_change_at=latest_base_change_at)): return {}, {}, ()  # noqa: E701
     cand_shas, c_ts, bad_shas, bad_ts, runs_by_sha = full_tl[-cap:], {}, set(), {}, {}
     if can_read_pub and _ok is not None and publication_runs is not None and parse_binding is not None:
         c_cands, tried = [(str(m.get("head_sha_start") or "").lower(), rid, cid, idx, pts, str(c.get("body") or "")) for idx, c in enumerate(comments) if str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and _after_base_change(c, latest_base_change_at) and (p := parse_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=None)) is not None for m, rid, cid, _ in (p,) if norm_product(str(m.get("lane") or "")) in req_info[0] and _after_base_change({"created_at": (ts := utc_iso_from_epoch(m.get("created_at"), str(c.get("created_at") or "")))}, latest_base_change_at) and (pts := p2_cap._parse_timestamp(ts))[0] == 1], set()

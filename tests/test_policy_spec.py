@@ -256,7 +256,9 @@ auto_approve:
             flow_v1.write_text('version: 1\nproject: {name: demo, state_dir: /tmp/s}\nrepositories: [{slug: org/repo, default_branch: main}]\naudit: {protected_paths: ["billing/"]}\nlanes: {codex: {type: audit, driver: local_cli, provider: codex, merge_authority: true, labels: {needs: n, done: d, blocked: b}}}\n', encoding="utf-8")
             rc_bp, _, err_bp = _run_policy(["show", "--config", str(bad_v1), "--cloud-projection"])
             rc_fp, out_fp, err_fp = _run_policy(["show", "--config", str(flow_v1), "--cloud-projection"])
-            self.assertEqual((rc_bad, json.loads(out_bad)["ok"], rc_bad_txt, "error:" in err_bad_txt, rc_v1, err_v1, json.loads(out_v1)["ok"], json.loads(out_v1)["format"], rc_bp, "error:" in err_bp, rc_fp, err_fp, json.loads(out_fp)["protected_paths"]), (1, False, 1, True, 0, "", True, "config_v1", 1, True, 0, "", ["billing/"]))
+            p2.write_text(policy_spec.render_policy_yml("solo"), encoding="utf-8")
+            rc_sp, out_sp, _ = _run_policy(["show", "--repo-root", str(root), "--cloud-projection"])
+            self.assertEqual((rc_bad, json.loads(out_bad)["ok"], rc_bad_txt, "error:" in err_bad_txt, rc_v1, err_v1, json.loads(out_v1)["ok"], json.loads(out_v1)["format"], rc_bp, "error:" in err_bp, rc_fp, err_fp, json.loads(out_fp)["protected_paths"], rc_sp, json.loads(out_sp)["blocker_severities"], json.loads(out_sp)["policy_profile"]), (1, False, 1, True, 0, "", True, "config_v1", 1, True, 0, "", ["billing/"], 0, ["P0", "P1"], "solo"))
 
     def test_v2_builder_identity_full_projection_and_active_pr_ops_parity(self) -> None:
         yml = """version: 2
