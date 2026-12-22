@@ -1284,7 +1284,7 @@ def has_exact_head_owner_gate_override(
 
 def _snapshot_changed_paths(snapshot: PullRequestSnapshot) -> tuple[str, ...] | None:
     if snapshot.changed_files is None or snapshot.changed_files_incomplete: return None  # noqa: E701
-    norm = [e for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None and not (isinstance(raw, Mapping) and raw.get("previous_filename") is not None and not e.previous_filename)]
+    norm = [e for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None and not (isinstance(raw, Mapping) and raw.get("previous_filename") is not None and not e.previous_filename) and not (str(e.status or "").strip().lower() == "renamed" and not (e.previous_filename and e.previous_filename.strip()))]
     return None if (len(norm) != len(snapshot.changed_files) or snapshot.changed_files_count not in (None, len(norm))) else tuple(p for e in norm for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)))
 
 

@@ -477,8 +477,7 @@ def _check_run_header_matches(run: Mapping[str, Any], *, expected_lane: str, exp
     if str(run.get("status") or "").lower() != "completed" or str(run.get("conclusion") or "").lower() != ("success" if expected_verdict == "pass" else "failure") or not isinstance(output := run.get("output"), Mapping): return False, None  # noqa: E701
     title = str(output.get("title") or "")
     if (m := _CHECK_RUN_TITLE_RE.fullmatch(title)) is None or int(m.group("pr")) != expected_pr_number or norm_lane(m.group("lane")) != expected_lane or m.group("verdict") != expected_verdict: return False, None  # noqa: E701
-    if (raw_summary := output.get("summary")) in (None, ""): return True, None  # noqa: E701
-    if not isinstance(raw_summary, str) or (sm := _CHECK_RUN_SUMMARY_HEAD_RE.fullmatch(raw_summary.split("\n", 1)[0])) is None or sm.group("title") != title: return False, None  # noqa: E701
+    if not isinstance(raw_summary := output.get("summary"), str) or not raw_summary or (sm := _CHECK_RUN_SUMMARY_HEAD_RE.fullmatch(raw_summary.split("\n", 1)[0])) is None or sm.group("title") != title: return False, None  # noqa: E701
     return True, (int(sm.group("count")) if sm.group("count") is not None else None)
 def parse_check_run_findings(run: Mapping[str, Any], *, expected_lane: str, expected_pr_number: int, norm_lane: Callable[[str], str], blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES) -> tuple[dict[str, Any], ...] | None:
     """Strictly parse a complete, non-truncated findings table from a blocked audit Check Run."""
@@ -498,7 +497,7 @@ def parse_check_run_findings(run: Mapping[str, Any], *, expected_lane: str, expe
         if (fpath != audit_publication.REDACTED_PATH and (len(fpath) > audit_publication.MAX_FINDING_FILE_CHARS or ".." in fpath.split("/") or audit_publication.SAFE_RELATIVE_PATH_RE.fullmatch(fpath) is None)) or _LINE_NUM_RE.fullmatch(raw_line) is None or (line_num := int(raw_line)) > audit_publication.MAX_FINDING_LINE or len(title) > audit_publication.MAX_FINDING_TITLE_CHARS or (cols == 6 and len(cells[5]) > _MAX_CHECK_RUN_HINT_CHARS): return None  # noqa: E701
         seen_ids.add(fid)
         rows.append({"finding_id": fid, "severity": sev, "file": fpath, "line": line_num, "title": title, **({"fix_hint": cells[5]} if cols == 6 and cells[5] != "-" else {})})
-    return None if ((declared_count is not None and declared_count != len(rows)) or not any(r["severity"] in blk_sevs for r in rows)) else tuple(rows)
+    return None if (declared_count != len(rows) or not any(r["severity"] in blk_sevs for r in rows)) else tuple(rows)
 def _p2_counts_from_rows(rows: Sequence[Mapping[str, Any]]) -> tuple[int, int, int, tuple[str, ...], tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
     p0, p1, p2i = sum(r["severity"] == "P0" for r in rows), sum(r["severity"] == "P1" for r in rows), [r for r in rows if r["severity"] == "P2"]
     return _FAIL_CLOSED_FINDINGS if (p0, p1, len(p2i)) == (0, 0, 0) else (p0, p1, len(p2i), tuple(r["finding_id"] for r in p2i), tuple((r["finding_id"], r["file"]) for r in p2i), tuple((r["finding_id"], r["title"]) for r in p2i))
