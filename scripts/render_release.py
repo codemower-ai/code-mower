@@ -35,8 +35,8 @@ _CURRENT_SURFACE_PATTERNS: tuple[tuple[str, bool, re.Pattern[str]], ...] = (
     ("package-spec", False, re.compile(rf"(?i)(?<![A-Za-z0-9_.-])code[-_]mower(?:\[[A-Za-z0-9._,\s-]+\])?\s*={{2,3}}\s*v?({_PEP440_VER}){_VER_END}")),
     ("upgrade-version", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:target-|to-)?version(?:\s+|=)[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("cli-version", False, re.compile(rf"(?<![A-Za-z0-9_.-])code-mower\s+v?({_PEP440_VER}){_VER_END}")),
-    ("reusable-ref", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:reusable|target)-ref(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
-    ("cmd-ref", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:ref|pin|tag)(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
+    ("reusable-ref", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--reusable-ref(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
+    ("cmd-ref", False, re.compile(rf"(?i)(?<![A-Za-z0-9-])--(?:target-ref|ref|pin|tag)(?:\s+|=)[`'\"]?v({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("release-var", False, re.compile(rf"(?:(?:RELEASE_(?:VERSION|TAG)|CODE_MOWER_(?:STANDALONE_REF|VERSION|TAG))(?:=|:?-))[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("git-pin", False, re.compile(rf"codemower-ai/code-mower\.git@v({_PEP440_VER}){_VER_END}")),
     ("current-version", True, re.compile(rf"(?i)\bcurrent\s+[`*_]*v({_PEP440_VER})[`*_]*{_VER_END}")),
@@ -112,26 +112,19 @@ def _current_package_version(repo_root: Path, metadata_version: str) -> str:
     if version.strip() != metadata_version: raise ValueError(f"pyproject.toml version ({version.strip()}) does not match release.yml ({metadata_version})")  # noqa: E701
     return version.strip()
 def _load_frozen_doc_paths(repo_root: Path) -> set[str]:
-    manifest = repo_root / "docs" / "docs-manifest.yml"
-    if not manifest.is_file() or manifest.is_symlink(): return set()  # noqa: E701
+    if not (manifest := repo_root / "docs" / "docs-manifest.yml").is_file() or manifest.is_symlink(): return set()  # noqa: E701
     try: data = yaml.safe_load(manifest.read_text(encoding="utf-8"))  # noqa: E701
     except yaml.YAMLError as exc: raise ValueError(f"cannot parse docs/docs-manifest.yml: {exc}") from exc  # noqa: E701
-    docs = data.get("documents") if isinstance(data, dict) else None
-    return {str(e["path"]) for e in docs if isinstance(e, dict) and isinstance(e.get("path"), str) and e.get("status") in {"frozen", "archived"}} if isinstance(docs, list) else set()
+    return {str(e["path"]) for e in docs if isinstance(e, dict) and isinstance(e.get("path"), str) and e.get("status") in {"frozen", "archived"}} if isinstance(data, dict) and isinstance(docs := data.get("documents"), list) else set()
 def find_active_doc_version_drift(repo_root: Path, current_version: str, *, previous_version: str | None = None) -> list[str]:
-    docs_dir, readme = repo_root / "docs", repo_root / "README.md"
-    candidates = ([readme] if readme.is_file() and not readme.is_symlink() else []) + (sorted(docs_dir.rglob("*.md")) if docs_dir.is_dir() else [])
+    candidates = ([r] if (r := repo_root / "README.md").is_file() and not r.is_symlink() else []) + (sorted(d.rglob("*.md")) if (d := repo_root / "docs").is_dir() else [])
     if not candidates: return []  # noqa: E701
     frozen, findings = _load_frozen_doc_paths(repo_root), []
     for path in candidates:
-        if path.is_symlink() or not path.is_file(): continue  # noqa: E701
-        rel = path.relative_to(repo_root).as_posix()
-        if rel in frozen or _EXCLUDED_DOC_RE.search(rel): continue  # noqa: E701
+        if path.is_symlink() or not path.is_file() or (rel := path.relative_to(repo_root).as_posix()) in frozen or _EXCLUDED_DOC_RE.search(rel): continue  # noqa: E701
         lines = path.read_text(encoding="utf-8").splitlines()
         if re.search(r"\b(?:this document records the historical |historical:\s+this (?:transcript|document) is pinned to .*not current installation guidance)\b", " ".join(s.lower() for s in (x.strip() for x in lines) if s)[:400]): continue  # noqa: E701
-        in_fence = in_hist_para = in_cm_cmd = False
-        scopes: list[tuple[int, bool]] = []
-        pending_hist, cur_depth, sec_lines, prev_line, placeholders = None, 0, 0, "", set[str]()
+        in_fence, in_hist_para, in_cm_cmd, scopes, pending_hist, cur_depth, sec_lines, prev_line, placeholders = False, False, False, list[tuple[int, bool]](), None, 0, 0, "", set[str]()
         for lineno, line in enumerate(lines, 1):
             stripped = line.strip()
             if stripped.startswith(("```", "~~~")): in_fence, prev_line, in_cm_cmd = not in_fence, "", False; continue  # noqa: E701, E702
@@ -145,8 +138,7 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str, *, prev
             if not stripped:
                 if pending_hist is not None and not (scopes and scopes[-1][1]): scopes.append((pending_hist, True)); pending_hist = None  # noqa: E701, E702
                 in_hist_para, prev_line, in_cm_cmd = False, "", False; continue  # noqa: E702
-            is_cm_cmd = in_cm_cmd or bool(_CM_CMD_RE.search(line))
-            in_hist = bool(scopes and scopes[-1][1])
+            is_cm_cmd, in_hist = in_cm_cmd or bool(_CM_CMD_RE.search(line)), bool(scopes and scopes[-1][1])
             if not in_fence and hm is None:
                 sec_lines += 1
                 if not in_hist and pending_hist is None and sec_lines <= 3 and re.search(r"(?i)\bthe\s+following\b(?:(?!\.\s|[!?;]).)*\b(?:is|are)\s+historical\s+evidence\b", stripped): pending_hist = cur_depth or 1  # noqa: E701
