@@ -520,8 +520,8 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
     _req(pr_worktree.is_safe_branch_ref(base_branch) and bool(base_sha), "GitHub pull request response did not include a valid base.ref and base.sha")
     base_ref_name = f"origin/{base_branch}"
     with _authenticated_pr_worktree_git(pr_worktree, repo_path, token=token, gh_config_dir=gh_cfg):
-        verified_base = pr_worktree.fetch_base_ref_sha(repo_path, base_ref_name, expected_base_sha=base_sha, expected_base_ref=base_branch, revalidate_base_sha=lambda: github_pr.fetch_branch_head_sha(repo, base_branch, token=token))
-        live_base_sha = github_pr.fetch_branch_head_sha(repo, base_branch, token=token) if verified_base.lower() != base_sha.lower() else None
+        live_base_sha = github_pr.fetch_branch_head_sha(repo, base_branch, token=token)
+        verified_base = pr_worktree.fetch_base_ref_sha(repo_path, base_ref_name, expected_base_sha=live_base_sha, expected_base_ref=base_branch)
         _req(pr_worktree.verify_base_sha_is_ancestor(repo_path, base_sha, verified_base, authoritative_base_sha=live_base_sha), "local base revision does not match PR base SHA")
         run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
         t_blockers, t_profile = cm_config.load_trusted_audit_policy(repo_path, verified_base, run_git)

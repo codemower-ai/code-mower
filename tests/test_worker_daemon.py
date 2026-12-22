@@ -422,9 +422,10 @@ class WorkerDaemonTests(unittest.TestCase):
                 self.assertEqual((diff_ctx.fetched_base_ref, diff_ctx.changed_files), (new_base_sha, ("pr_only.txt",)))
                 self.assertIsNone(codex_audit_pr._fetch_base_ref(wt, "origin/main", expected_base_sha=old_base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha))
                 self.assertEqual(codex_audit_pr._pinned_base_revision(wt, "origin/main"), new_base_sha)
-                # 3. Fail closed when local base is behind PR base SHA, diverged/force-pushed, unverified descendant, or unknown.
+                # 3. Fail closed when local base is behind PR base SHA, stale fallback matches old base.sha while live branch advanced, diverged/force-pushed, unverified descendant, or unknown.
                 for label, mock_base_sha, mock_fetched, mock_live in (
                     ("stale_local_behind_pr_base", new_base_sha, old_base_sha, old_base_sha),
+                    ("stale_fallback_matches_old_base_sha_behind_live", old_base_sha, old_base_sha, new_base_sha),
                     ("diverged_force_pushed", diverged_sha, new_base_sha, new_base_sha),
                     ("unverified_local_descendant", old_base_sha, new_base_sha, old_base_sha),
                     ("unknown_spoofed_base", "d" * 40, new_base_sha, new_base_sha),
