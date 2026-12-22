@@ -409,7 +409,7 @@ class GateStateStore:
             oldest = conn.execute("SELECT MIN(created_at) FROM audit_jobs WHERE status='queued'").fetchone()
             expired = conn.execute("SELECT COUNT(*) FROM audit_jobs WHERE status='leased' AND lease_expires_at<=?", (ts,)).fetchone()
         return {"schema_version": SCHEMA_VERSION, "counts": counts, "total": sum(counts.values()), "expired_leases": int(expired[0]) if expired is not None else 0, "oldest_queued_age_seconds": None if oldest is None or oldest[0] is None else round(max(0.0, ts - float(oldest[0])), 3)}
-    def upsert_repo_policy(self, repo: str, policy_projection: Mapping[str, Any], *, updated_by: str = "policy-sync", now: float | None = None, preserve_pinned: bool = False) -> dict[str, Any]:
+    def upsert_repo_policy(self, repo: str, policy_projection: Mapping[str, Any], *, updated_by: str = "operator", now: float | None = None, preserve_pinned: bool = False) -> dict[str, Any]:
         slug, actor = _normalize_repo(repo), _req_str("updated_by", updated_by)
         _req(isinstance(policy_projection, Mapping) and parse_repo_policy_projection(policy_projection).policy_error is None, "invalid repo policy projection")
         try:

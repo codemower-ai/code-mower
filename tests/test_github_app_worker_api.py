@@ -13,7 +13,7 @@ from code_mower.github_app.audit_dispatch import AuditDispatchKey
 from code_mower.github_app.state_store import GateStateStore
 
 REPO, OTHER_REPO, SHA_A, SHA_B, DIGEST = "acme/widget", "acme/unlisted", "a" * 40, "b" * 40, "c" * 64
-TOKEN_FIXTURE, POLICY_FIXTURE, AUDIT_FIXTURE = "worker-test-hmac-val", "policy-sync-hmac-val", "audit-legacy-hmac-val"
+TOKEN_FIXTURE, AUDIT_FIXTURE = "worker-test-hmac-val", "audit-legacy-hmac-val"
 
 def _make_reconciler(*, check_runs: list | None = None, repo_modes: dict[str, str] | None = None, profile: str = "active_pr_ops", allow_policy_auto_read: bool = False) -> Reconciler:
     cfg = GitHubAppConfig(app_id="123", installation_id=456, private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile(profile), app_slug="code-mower-gate", allow_checks_write=(profile == "active_pr_ops"), allow_contents_read=(allow_policy_auto_read and profile == "active_pr_ops"))
@@ -106,27 +106,28 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             v4 = base_v | {"lease_token": self._req(port, "POST", "/worker/claim", {"worker_id": "w2", "version": "2.2.0", "lanes": ["claude"]})[1]["job"]["lease_token"], "worker_id": "w2", "pr_number": 12, "lane": "claude"}
             with mock.patch.object(store, "complete_job", side_effect=worker_api.sqlite3.OperationalError("disk full")): st_db_err = self._req(port, "POST", "/audit-verdicts", v4)[0]  # noqa: E701
             self.assertEqual((dup_status, st_amb, st_amb_retry, reap_none, tuple(row_unc), st_lkp, st_ok, pl_ok["status"], len(checks), worker_api._has_matching_check_run(rec.client, REPO, checks[0], "code-mower-gate"), worker_api._has_matching_check_run(rec.client, REPO, checks[0] | {"details_url": "https://example.com/run/2"}, "code-mower-gate"), st_sh, pl_sh["status"], pl_sh["reason"], shadow_skip, re_active, forced, st_db_err, self._req(port, "POST", "/audit-verdicts", v4)[0]), ([409], (503, {"error": "audit_verdict_handler_failed", "retryable": False}), (409, {"ok": False, "status": "rejected", "reason": "lease_in_progress"}), None, ("failed", "publication_state_uncertain"), (503, {"error": "audit_verdict_handler_failed", "retryable": True}), 202, "completed", 2, True, False, 409, "superseded", "shadow_mode_blocked", False, "queued", "queued", 503, 409))
-    def test_status_readyz_policy_sync_and_cli_e2e(self) -> None:
+    def test_status_readyz_policy_store_and_cli_e2e(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             r = Path(tmp)
             db_path, pol_file, rec = r / "state" / "gate.db", r / "policy.yml", _make_reconciler()
             pol_file.write_text(policy_spec.render_policy_yml("team", protected_paths=["billing/"], max_pr_lines=450), encoding="utf-8")
             with GateStateStore(db_path) as store:
-                port_no_pol = self._start_server(rec, store)
-                st_ret0, body_ret0 = self._req(port_no_pol, "POST", "/policy-sync", {"repo": REPO, "projection": {}})
-                port = self._start_server(rec, store, policy_sync_token=POLICY_FIXTURE)
+                port = self._start_server(rec, store)
                 store.record_worker_heartbeat("w1", version="2.2.0", lanes=["codex", "claude"], host="secret-host")
                 store.enqueue_job(AuditDispatchKey(REPO, 20, SHA_A, "codex"))
                 self.assertEqual((self._req(port, "GET", "/worker/status")[0], self._req(port, "GET", "/worker/status", headers={"Authorization": "Bearer wrong"})[0]), (401, 401))
                 st_ws, ws = self._req(port, "GET", "/worker/status", headers={"Authorization": f"Bearer {TOKEN_FIXTURE}"})
                 st_rz, rz = self._req(port, "GET", "/readyz")
                 self.assertEqual((st_ws, ws["schema"], len(ws["workers"]), ws["queue"]["counts"]["queued"], st_rz, rz["worker_pool"]["online_workers"], rz["worker_pool"]["versions"], rz["policy_auto_read_enabled"], rz["worker_clone_tokens_enabled"]), (200, "code_mower.workerStatus.v1", 1, 1, 200, 1, ["2.2.0"], False, False))
-                self.assertTrue(all(leak not in json.dumps(rz) for leak in (REPO, "secret-host", "w1", TOKEN_FIXTURE, POLICY_FIXTURE)))
-                st_ret1, body_ret1 = self._req(port, "POST", "/policy-sync", {"repo": REPO, "projection": {}}, sign=POLICY_FIXTURE)
-                st_ret2, body_ret2 = self._req(port, "POST", "/policy-sync", {"repo": REPO, "projection": {}}, sign=None)
-                st_ret3, body_ret3 = worker_api.dispatch_worker_post("/policy-sync", [], b"{}", state_store=store, worker_token=TOKEN_FIXTURE, reconciler=rec, policy_sync_token=POLICY_FIXTURE)
-                expected_410 = (410, {"error": "policy_sync_retired", "detail": "POST /policy-sync is retired; commit .code-mower/policy.yml and enable CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ=1"})
-                self.assertEqual(((st_ret0, body_ret0), (st_ret1, body_ret1), (st_ret2, body_ret2), (st_ret3, body_ret3)), (expected_410, expected_410, expected_410, expected_410))
+                self.assertTrue(all(leak not in json.dumps(rz) for leak in (REPO, "secret-host", "w1", TOKEN_FIXTURE)))
+                st_gone1, body_gone1 = self._req(port, "POST", "/policy-sync", {"repo": REPO, "projection": {}})
+                st_gone2, body_gone2 = self._req(port, "POST", "/policy-sync", {"repo": REPO, "projection": {}}, sign=None)
+                sig_ok = [compute_webhook_signature(b"{}", TOKEN_FIXTURE)]
+                st_gone3, body_gone3 = worker_api.dispatch_worker_post("/policy-sync", sig_ok, b"{}", state_store=store, worker_token=TOKEN_FIXTURE, reconciler=rec)
+                expected_404 = (404, {"error": "not_found"})
+                self.assertEqual(((st_gone1, body_gone1), (st_gone2, body_gone2), (st_gone3, body_gone3)), (expected_404, expected_404, expected_404))
+                default_pin = store.upsert_repo_policy(REPO, {"p2_round_limit": 4})
+                self.assertEqual((default_pin["updated_by"], store.delete_repo_policy(REPO, auto_read_only=True)), ("operator", False))
                 store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(pol_file.read_text(encoding="utf-8")), updated_by=f"github_api_auto_read:{rec._branch_tag('main')}")
             with GateStateStore(db_path) as reopened, GateStateStore(db_path) as peer_conn:
                 rec2, shadow_rec = _make_reconciler(allow_policy_auto_read=True), _make_reconciler(profile="shadow")

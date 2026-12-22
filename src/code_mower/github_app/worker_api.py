@@ -19,8 +19,6 @@ MAX_CLAIM_WAIT_SECONDS, DEFAULT_INFRA_ERROR_CODE = 25.0, "worker_infra_error"
 WORKER_POST_LIMITS: Mapping[str, int] = {"/worker/claim": MAX_WORKER_REQUEST_BYTES, "/worker/heartbeat": MAX_WORKER_REQUEST_BYTES}
 _CLAIM_KEYS, _HEARTBEAT_KEYS = frozenset({"worker_id", "version", "lanes", "host", "active_jobs", "wait_seconds"}), frozenset({"lease_token", "worker_id", "version", "lanes", "host", "active_jobs"})
 _KEY_FIELDS = ("repo", "pr_number", "head_sha", "lane")
-def policy_sync_retired_response() -> tuple[int, dict[str, str]]:
-    return 410, {"error": "policy_sync_retired", "detail": "POST /policy-sync is retired; commit .code-mower/policy.yml and enable CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ=1"}
 _INFRA_ERR_KEYS, _STORE_ERRORS = frozenset({"lease_token", "worker_id", "infra_error", "error_code", *_KEY_FIELDS}), (GateStateStoreError, sqlite3.Error)
 _STORE_503 = (503, {"error": "state_store_unavailable", "retryable": True})
 class _ShadowModeBlockedError(RuntimeError): ...
@@ -109,9 +107,7 @@ def _sanitize_clone_token_error(exc: Exception) -> str:
         if "http 422" in msg or "repository scope" in msg: return "clone_token_scope_rejected"  # noqa: E701
         return "clone_token_auth_unavailable"
     return "clone_token_unavailable"
-def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes, *, state_store: GateStateStore, worker_token: str, reconciler: Reconciler, policy_sync_token: str = "", mint_clone_token: Callable[[str], Mapping[str, Any] | Any] | None = None) -> tuple[int, dict[str, Any]]:
-    del policy_sync_token
-    if path == "/policy-sync": return policy_sync_retired_response()  # noqa: E701
+def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes, *, state_store: GateStateStore, worker_token: str, reconciler: Reconciler, mint_clone_token: Callable[[str], Mapping[str, Any] | Any] | None = None) -> tuple[int, dict[str, Any]]:
     if not verify_hmac_headers(sig_headers, raw_body, worker_token): return 403, {"error": "invalid_signature"}  # noqa: E701
     try:
         if path == "/worker/claim":

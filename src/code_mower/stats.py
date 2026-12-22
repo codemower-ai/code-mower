@@ -10,13 +10,15 @@ import hashlib
 import json
 import re
 import statistics
+import subprocess
 import sys
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
 
-from . import audit_findings, audit_publication, delta_audit, policy_sync
+from . import audit_findings, audit_publication, delta_audit
 
 SCHEMA, ERROR_SCHEMA = "code_mower.repoStats.v1", "code_mower.repoStatsError.v1"
 DEFAULT_SINCE_DAYS, MAX_SINCE_DAYS, DEFAULT_LIMIT, MAX_LIMIT = 30, 365, 50, 200
@@ -364,6 +366,46 @@ def render_stats_markdown(report: Mapping[str, Any]) -> str:
     return "\n".join([f"### Code Mower ROI Stats — `{report.get('repo', 'repository')}` (last {report.get('since_days', '?')}d, {report['total_prs']} PRs)", "", "| Metric | Value | Detail |", "| --- | ---: | --- |", *(f"| {label} | {val} | {detail} |" for label, val, detail in _metric_rows(report))]) + "\n"
 
 
+def _slug_from_github_remote(raw_url: str) -> str | None:
+    text = raw_url.strip()
+    if not text or any(ch.isspace() for ch in text) or "\\" in text:
+        return None
+    if text.lower().startswith("git@github.com:"):
+        raw_path = text.split(":", 1)[1]
+        raw_path = raw_path[1:] if raw_path.startswith("/") else raw_path
+    else:
+        try:
+            parsed = urllib.parse.urlparse(text)
+            port = parsed.port
+        except ValueError:
+            return None
+        scheme = parsed.scheme.lower()
+        if scheme not in {"https", "http", "ssh"} or (parsed.hostname or "").lower() != "github.com" or parsed.netloc.count("@") > 1:
+            return None
+        if parsed.query or parsed.fragment or parsed.params or port is not None or (scheme == "ssh" and (parsed.username or "").lower() != "git"):
+            return None
+        raw_path = parsed.path[1:] if parsed.path.startswith("/") else parsed.path
+    path = raw_path[:-1] if raw_path.endswith("/") else raw_path
+    if "//" in path:
+        return None
+    path = path[:-4] if path.endswith(".git") else path
+    parts = path.split("/")
+    return "/".join(parts) if len(parts) == 2 and all(parts) else None
+
+
+def _infer_repo_slug(repo_root: Path | None = None, *, git_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None) -> str:
+    try:
+        proc = (subprocess.run if git_runner is None else git_runner)(["git", "remote", "get-url", "origin"], cwd=str(repo_root) if repo_root is not None else None, check=False, shell=False, text=True, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StatsError("INVALID_INPUT", f"unable to infer --repo from git origin: {type(exc).__name__}") from None
+    if proc.returncode != 0 or (slug := _slug_from_github_remote(proc.stdout)) is None:
+        raise StatsError("INVALID_INPUT", "unable to infer --repo from GitHub git remote 'origin'; pass --repo OWNER/REPO")
+    try:
+        return audit_findings.validate_repo(slug).lower()
+    except audit_findings.AuditFindingsError as exc:
+        raise StatsError(exc.code, exc.message) from None
+
+
 class _StatsArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         raise StatsError("INVALID_ARGS", "invalid stats arguments; run 'code-mower stats --help' for usage")
@@ -382,10 +424,7 @@ def main(argv: list[str] | None = None, *, gh_api: Callable[[Sequence[str]], Any
         args = parser.parse_args(raw_argv)
         want_json, repo_slug = bool(args.json), args.repo
         if repo_slug is None:
-            try:
-                repo_slug = policy_sync.infer_repo_slug()
-            except policy_sync.PolicySyncError as exc:
-                raise StatsError("INVALID_INPUT", str(exc)) from None
+            repo_slug = _infer_repo_slug()
         history = fetch_repo_pr_history(repo_slug, since_days=args.since, limit=args.last, gh_api=gh_api, now=now)
         report = {**compute_repo_stats(history["prs"], comments_by_pr=history["comments_by_pr"], default_branch_commits=history["default_branch_commits"], now=now, repository_id=history.get("repository_id"), commits_truncated=history.get("commits_truncated", False)), "repo": history["repo"], "since_days": args.since, "limit": args.last}
     except StatsError as exc:

@@ -252,6 +252,18 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
     return projection
 
 
+_REMOVED_REPO_POLICY_ENV_VARS = ("CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON", "CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE")
+
+
+def assert_no_removed_repo_policy_env(env: Mapping[str, str] | None = None) -> None:
+    src = os.environ if env is None else env
+    present = [name for name in _REMOVED_REPO_POLICY_ENV_VARS if str(src.get(name) or "").strip()]
+    if present:
+        raise ValueError(
+            f"{', '.join(present)} removed; commit .code-mower/policy.yml and enable CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ=1"
+        )
+
+
 def _parse_repo_policy_entry(value: Any) -> RepoPolicy:
     if isinstance(value, str):
         return parse_repo_policy_text(value)
@@ -260,9 +272,6 @@ def _parse_repo_policy_entry(value: Any) -> RepoPolicy:
     return RepoPolicy(policy_error="repo_policy_invalid")
 
 
-def load_repo_policies_from_env(env: Mapping[str, str] | None = None) -> dict[str, RepoPolicy]:
-    raw, fp = str((src := os.environ if env is None else env).get("CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON") or "").strip(), str(src.get("CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE") or "").strip()
-    return {} if (not raw and not fp) else {k: _parse_repo_policy_entry(v) for k, v in _read_strict_json_map(raw, fp).items()}
 def load_p2_diff_provider_from_env(env: Mapping[str, str] | None = None) -> Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None:
     raw, fp = str((src := os.environ if env is None else env).get("CODE_MOWER_GITHUB_APP_P2_DIFFS_JSON") or "").strip(), str(src.get("CODE_MOWER_GITHUB_APP_P2_DIFFS_FILE") or "").strip()
     return None if (not raw and not fp) else (lambda cached: lambda repo, base_sha, head_sha: _norm_diff_pair((rec.get("changed"), rec.get("renamed", ()))) if (isinstance(data := cached if raw else _safe_api(_read_strict_json_map, "", fp), Mapping) and isinstance(ent := data.get(repo.strip().lower()), Mapping) and isinstance(rec := ent.get(f"{base_sha.lower()}...{head_sha.lower()}"), Mapping) and str(rec.get("status") or "") in {"ahead", "identical"} and rec.get("truncated") is False) else None)(_read_strict_json_map(raw, fp))

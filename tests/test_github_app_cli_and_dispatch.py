@@ -194,13 +194,15 @@ class CliAndDispatchTests(unittest.TestCase):
                     rc,
                     "warning:" in err.getvalue(),
                     "policy_sync_token" in captured["kwargs"],
+                    hasattr(cli, "ENV_POLICY_SYNC_TOKEN"),
+                    hasattr(cli, "ENV_REPO_POLICIES_JSON"),
                     rec.client.allow_policy_auto_read,
                     rec.client.allow_private_policy_read,
                     rec.client.token_provider.config.allow_contents_read,
                     rec.client.token_provider.config.allow_worker_clone_tokens,
                     rec.client.token_provider.config.installation_id,
                 ),
-                (2, False, False, True, True, True, True, None),
+                (2, False, False, False, False, True, True, True, True, None),
             )
 
             with patch.object(cli.ThreadingHTTPServer, "server_bind"), patch.object(cli.ThreadingHTTPServer, "server_activate"):
@@ -222,18 +224,20 @@ class CliAndDispatchTests(unittest.TestCase):
                                 (200, want_auto, want_clone),
                             )
 
-            legacy_env = min_env | {
-                cli.ENV_POLICY_SYNC_TOKEN: "legacy-pol-val",
-                cli.ENV_REPO_POLICIES_JSON: '{"owner/repo":{"p2_round_limit":4}}',
-            }
-            warn_err = io.StringIO()
-            with redirect_stderr(warn_err), patch.object(cli, "create_webhook_http_server", side_effect=_capture_server):
-                cli.main(["serve"], env=legacy_env)
-            warn_text = warn_err.getvalue()
-            self.assertIn(cli.ENV_POLICY_SYNC_TOKEN, warn_text)
-            self.assertIn(cli.ENV_REPO_POLICIES_JSON, warn_text)
-            self.assertNotIn("legacy-pol-val", warn_text)
-            self.assertNotIn("p2_round_limit", warn_text)
+            for bad_key, bad_val in (
+                ("CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON", '{"owner/repo":{"p2_round_limit":4}}'),
+                ("CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE", str(Path(tmp) / "policies.json")),
+            ):
+                rej_err = io.StringIO()
+                with redirect_stderr(rej_err), patch.object(cli, "create_webhook_http_server") as srv_mock:
+                    self.assertEqual(cli.main(["serve"], env=min_env | {bad_key: bad_val}), 2)
+                    srv_mock.assert_not_called()
+                self.assertIn(bad_key, rej_err.getvalue())
+                self.assertNotIn("p2_round_limit", rej_err.getvalue())
+
+            from code_mower import policy_sync
+            self.assertRaisesRegex(policy_sync.PolicySyncError, "REPO_POLICIES_JSON", policy_sync.apply_railway_variable, "cloud-gate", {REPO: {}})
+            self.assertRaisesRegex(policy_sync.PolicySyncError, "POST /policy-sync", policy_sync.apply_cloud_gate_policy, "https://gate.example.com", REPO, {}, worker_token="tok")
 
             # Retired /policy-sync rows in gate.db are purged ONLY for allowlisted migrating repos when private auto-read is enabled.
             from code_mower.github_app.state_store import GateStateStore
@@ -247,7 +251,7 @@ class CliAndDispatchTests(unittest.TestCase):
                 seed_store.upsert_repo_policy("other/unlisted", {"p2_round_limit": 4}, updated_by="policy-sync")
             no_auto_env = {k: v for k, v in multi_env.items() if k != cli.ENV_ALLOW_POLICY_AUTO_READ}
             pub_only_env = {k: v for k, v in multi_env.items() if k != cli.ENV_ALLOW_WORKER_CLONE_TOKENS} | {cli.ENV_PROFILE: "active"}
-            for preserve_env in (no_auto_env, pub_only_env, legacy_env):
+            for preserve_env in (no_auto_env, pub_only_env):
                 with redirect_stderr(io.StringIO()), patch.object(cli, "create_webhook_http_server", side_effect=_capture_server):
                     cli.main(["serve"], env=preserve_env)
                 with GateStateStore(db_path) as check_kept:

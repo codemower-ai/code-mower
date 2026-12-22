@@ -168,9 +168,18 @@ class StatsFetcherAndCliTests(unittest.TestCase):
     def test_cli_infers_repo_handles_errors_and_cli_dispatch(self) -> None:
         _, runner = self._mock_gh()
         self.assertEqual(stats.fetch_repo_pr_history("acme/demo", gh_api=runner, now=NOW)["comments_by_pr"][7][0]["id"], 7875378856)
-        with mock.patch.object(stats.policy_sync, "infer_repo_slug", return_value="acme/demo"), redirect_stdout(StringIO()) as out:
+        with mock.patch.object(stats, "_infer_repo_slug", return_value="acme/demo"), redirect_stdout(StringIO()) as out:
             self.assertEqual(stats.main(["--json"], gh_api=runner, now=NOW), 0)
         self.assertEqual(json.loads(out.getvalue())["repo"], "acme/demo")
+        for url in ("git@github.com:Acme/Demo.git", "git@GitHub.com:/Acme/Demo/", "https://x-access-token@github.com/Acme/Demo.git", "HTTPS://GitHub.com/acme/demo/", "ssh://git@github.com/acme/demo.git"):
+            proc = stats.subprocess.CompletedProcess(["git"], 0, f"{url}\n", "")
+            self.assertEqual(stats._infer_repo_slug(git_runner=mock.Mock(return_value=proc)), "acme/demo")
+        for bad_url in ("https://gitlab.com/acme/demo.git", "https://github.com:8443/acme/demo.git", "ssh://other@github.com/acme/demo.git", "https://github.com/acme/demo/extra", r"https://evil.example\@github.com/acme/demo.git", "https://[bad/acme/demo"):
+            proc = stats.subprocess.CompletedProcess(["git"], 0, f"{bad_url}\n", "")
+            self.assertRaises(stats.StatsError, stats._infer_repo_slug, git_runner=mock.Mock(return_value=proc))
+        with mock.patch.object(stats.subprocess, "run", return_value=stats.subprocess.CompletedProcess(["git"], 1, "", "no origin")), redirect_stdout(StringIO()) as out:
+            self.assertEqual(stats.main(["--json"], gh_api=runner, now=NOW), 1)
+        self.assertEqual(json.loads(out.getvalue())["error"], "INVALID_INPUT")
 
         with redirect_stdout(StringIO()) as out:
             self.assertEqual(stats.main(["--repo", "../bad", "--json"], gh_api=runner, now=NOW), 1)

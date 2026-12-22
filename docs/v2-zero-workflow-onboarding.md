@@ -139,24 +139,24 @@ not change the Hosted GitHub App. The compact projection omits budgets and
 auto-approval. The App also accepts a v2 policy object or an extended
 projection with explicit limits (`max_pr_lines` and `max_pr_files`).
 `max_pr_files` is a projection field, outside the v2 YAML `budgets` keys.
-To load policy into the Hosted Cloud Gate, use either:
+To load policy into the Hosted Cloud Gate, enable automatic
+`.code-mower/policy.yml` reading:
 
-- **Automatic `.code-mower/policy.yml` reading (recommended in `v2.3.0`):**
-  Grant `contents: read` and subscribe to `push` webhooks on the GitHub App
+- Grant `contents: read` and subscribe to `push` webhooks on the GitHub App
   installation, then enable `--allow-policy-auto-read` /
   `CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ=1` on `active_pr_ops`. The App
   reads default-branch `.code-mower/policy.yml` via the GitHub App API, caches
   the compiled projection in SQLite (`CODE_MOWER_GATE_STATE_DB`), and
-  invalidates it on default-branch `push` webhooks. (`POST /policy-sync` and
-  `CODE_MOWER_POLICY_SYNC_TOKEN` were retired in `v2.3.0`.)
-- **Manual zero-`contents` env/file map:** Keep `contents` ungranted on the
-  GitHub App installation and supply a `{"owner/repo": <projection>}` JSON map
-  via `CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` or
-  `CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE`.
+  invalidates it on default-branch `push` webhooks. (`POST /policy-sync`,
+  `CODE_MOWER_POLICY_SYNC_TOKEN`, and
+  `CODE_MOWER_GITHUB_APP_REPO_POLICIES_JSON` /
+  `CODE_MOWER_GITHUB_APP_REPO_POLICIES_FILE` are removed; setting the removed
+  `REPO_POLICIES` env vars now fails closed at startup.)
 
-In either mode, set `CODE_MOWER_GITHUB_APP_OWNER_LOGINS` on the Hosted Cloud
-Gate (or populate `owner_logins` and `decision_authorities` in the policy
-projection) so repository owner approvals can unblock protected-path guardrails.
+Also set `CODE_MOWER_GITHUB_APP_OWNER_LOGINS` on the Hosted Cloud Gate so
+repository owner approvals can unblock protected-path guardrails (or, if using
+legacy `code-mower.yml`, configure `owner_surface.owner_login` and
+`decisions.authorities`).
 
 ### Step 3 (Optional): Preview Existing Governance Translation
 
