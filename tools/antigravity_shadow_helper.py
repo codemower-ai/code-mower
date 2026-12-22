@@ -42,11 +42,56 @@ _CANONICAL_BUILDER_AUTHORS: dict[str, str] = {
 
 
 _MAX_CONFIG_BYTES = 131072
-_V2_STDLIB_KEYS = frozenset({"version", "preset", "gate_publisher"})
 _V2_TOP_LEVEL_KEYS = frozenset({
     "version", "preset", "blocking", "lanes", "gate_publisher",
     "protected_paths", "budgets", "auto_approve", "auto_merge", "publication",
 })
+
+
+def _is_pos_int(val: Any) -> bool:
+    return (type(val) is int and val > 0) or (isinstance(val, str) and val.isdigit() and int(val) > 0)
+
+
+def _validate_stdlib_v2(cfg: dict[str, Any], target: Path) -> None:
+    if unknown := sorted(set(cfg) - _V2_TOP_LEVEL_KEYS):
+        raise yaml_subset.ConfigError(f"unknown policy spec key(s): {', '.join(unknown)}")
+    preset = cfg.get("preset", "team")
+    if not isinstance(preset, str) or (preset := preset.strip().lower()) not in {"solo", "team", "regulated"}:
+        raise yaml_subset.ConfigError(f"invalid policy preset {cfg.get('preset')!r}: {target}")
+    if "gate_publisher" in cfg and (not isinstance(cfg["gate_publisher"], str) or cfg["gate_publisher"] not in {"cloud_app", "github_actions"}):
+        raise yaml_subset.ConfigError(f"invalid gate_publisher {cfg['gate_publisher']!r}: {target}")
+    if "lanes" in cfg:
+        lanes = cfg["lanes"]
+        norm = [x.strip().lower() for x in lanes] if isinstance(lanes, list) and all(isinstance(x, str) for x in lanes) else []
+        if not norm or any(x not in {"codex", "claude", "antigravity"} for x in norm) or len(set(norm)) != len(norm) or (preset != "solo" and len(norm) < 2):
+            raise yaml_subset.ConfigError(f"invalid policy lanes: {target}")
+    if "protected_paths" in cfg:
+        paths = cfg["protected_paths"]
+        if not isinstance(paths, list) or any(not isinstance(p, str) or not p.strip() or ".." in p or "*" in p for p in paths):
+            raise yaml_subset.ConfigError(f"invalid protected_paths: {target}")
+    if "blocking" in cfg:
+        blk = cfg["blocking"]
+        if not isinstance(blk, dict) or not (set(blk) <= {"severities", "p2_round_limit"}):
+            raise yaml_subset.ConfigError(f"invalid blocking section: {target}")
+        if "severities" in blk:
+            sevs, req = blk["severities"], ({"P0", "P1"} if preset == "solo" else {"P0", "P1", "P2"})
+            if not isinstance(sevs, list) or not sevs or any(not isinstance(s, str) or s not in {"P0", "P1", "P2", "P3"} for s in sevs) or not req.issubset(sevs):
+                raise yaml_subset.ConfigError(f"invalid blocking.severities: {target}")
+        if "p2_round_limit" in blk and blk["p2_round_limit"] is not None and not _is_pos_int(blk["p2_round_limit"]):
+            raise yaml_subset.ConfigError(f"invalid blocking.p2_round_limit: {target}")
+    if "budgets" in cfg:
+        bdg = cfg["budgets"]
+        if not isinstance(bdg, dict) or not (set(bdg) <= {"max_diff_bytes", "max_pr_lines", "max_budget_usd"}):
+            raise yaml_subset.ConfigError(f"invalid budgets section: {target}")
+        if any(k in bdg and not _is_pos_int(bdg[k]) for k in ("max_diff_bytes", "max_pr_lines")) or ("max_budget_usd" in bdg and (not isinstance(bdg["max_budget_usd"], str) or not bdg["max_budget_usd"].strip())):
+            raise yaml_subset.ConfigError(f"invalid budgets value: {target}")
+    for sec in ("auto_merge", "auto_approve"):
+        if sec in cfg and (not isinstance(cfg[sec], dict) or set(cfg[sec]) != {"enabled"} or cfg[sec]["enabled"] is not False):
+            raise yaml_subset.ConfigError(f"PyYAML / code_mower.policy_spec required for {sec}: {target}")
+    if "publication" in cfg:
+        pub = cfg["publication"]
+        if not isinstance(pub, dict) or not (set(pub) <= {"include_structured_findings"}) or ("include_structured_findings" in pub and type(pub["include_structured_findings"]) is not bool):
+            raise yaml_subset.ConfigError(f"invalid publication section: {target}")
 
 
 def _default_builder_identity() -> dict[str, dict[str, str]]:
@@ -120,12 +165,25 @@ def _load_config_mapping(config_path: Path) -> dict[str, Any]:
     if len(raw_bytes) > _MAX_CONFIG_BYTES:
         raise yaml_subset.ConfigError(f"config exceeds {_MAX_CONFIG_BYTES}B limit: {target}")
     text = raw_bytes.decode("utf-8")
-    for _line_no, stripped, _indent in yaml_subset._strip_comments_and_blank_lines(text):
-        rhs = stripped[1:].strip() if stripped.startswith("-") else (
-            stripped.split(":", 1)[1].strip() if ":" in stripped else ""
-        )
+    key_stack: list[tuple[int, set[str]]] = []
+    for indent, stripped, _line_no in yaml_subset._strip_comments_and_blank_lines(text):
+        sep = yaml_subset._mapping_separator_index(stripped)
+        rhs = stripped[1:].strip() if stripped.startswith("-") else (stripped[sep + 1 :].strip() if sep is not None else "")
         if stripped.startswith(("{", "[")) or (rhs.startswith("{") and rhs != "{}"):
             raise yaml_subset.ConfigError(f"flow-style YAML requires code_mower.policy_spec / PyYAML: {target}")
+        while key_stack and key_stack[-1][0] > indent:
+            key_stack.pop()
+        if stripped.startswith("-"):
+            if key_stack and key_stack[-1][0] == indent:
+                key_stack.pop()
+            continue
+        if sep is not None:
+            key_tok = str(yaml_subset._parse_scalar(stripped[:sep].strip()))
+            if not key_stack or key_stack[-1][0] < indent:
+                key_stack.append((indent, set()))
+            if key_tok in key_stack[-1][1]:
+                raise yaml_subset.ConfigError(f"duplicate YAML key {key_tok!r}: {target}")
+            key_stack[-1][1].add(key_tok)
     cfg = yaml_subset._YamlSubsetParser(text).parse()
     if not isinstance(cfg, dict):
         raise yaml_subset.ConfigError(f"config top-level document must be a mapping: {target}")
@@ -137,20 +195,7 @@ def _load_config_mapping(config_path: Path) -> dict[str, Any]:
     if is_policy_v2_path or is_v2:
         if not is_v2:
             raise yaml_subset.ConfigError(f"policy file must declare version 2: {target}")
-        if unknown := sorted(set(cfg) - _V2_TOP_LEVEL_KEYS):
-            raise yaml_subset.ConfigError(f"unknown policy spec key(s): {', '.join(unknown)}")
-        if advanced := sorted(set(cfg) - _V2_STDLIB_KEYS):
-            raise yaml_subset.ConfigError(
-                f"PyYAML / code_mower.policy_spec required for advanced v2 policy section(s): {', '.join(advanced)}"
-            )
-        if "preset" in cfg and (
-            not isinstance(cfg["preset"], str) or cfg["preset"].strip().lower() not in {"solo", "team", "regulated"}
-        ):
-            raise yaml_subset.ConfigError(f"invalid policy preset {cfg['preset']!r}: {target}")
-        if "gate_publisher" in cfg and (
-            not isinstance(cfg["gate_publisher"], str) or cfg["gate_publisher"] not in {"cloud_app", "github_actions"}
-        ):
-            raise yaml_subset.ConfigError(f"invalid gate_publisher {cfg['gate_publisher']!r}: {target}")
+        _validate_stdlib_v2(cfg, target)
         return {"builder_identity": _default_builder_identity()}
     if "version" in cfg and (type(ver) not in {int, str} or ver not in {1, "1"}):
         raise yaml_subset.ConfigError(f"unsupported config version {ver!r}: {target}")
