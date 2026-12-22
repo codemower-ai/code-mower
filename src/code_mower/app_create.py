@@ -136,14 +136,18 @@ def _normalize_pem(raw: Any) -> str:
     return normalized
 def exchange_manifest_code(code: str, *, http_post: HttpPostFn | None = None, timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS) -> tuple[dict[str, str], dict[str, Any]]:
     payload = _gh_api_json("POST", f"{GITHUB_API_BASE}/app-manifests/{validate_conversion_code(code)}/conversions", http_fn=http_post, timeout=timeout, ok_statuses=frozenset({200, 201}), label="GitHub App manifest conversion")
-    raw_id = payload.get("id")
+    raw_id, raw_owner, raw_events = payload.get("id"), payload.get("owner"), payload.get("events")
     _req(type(raw_id) is int and raw_id > 0, "GitHub App manifest conversion response missing positive integer id")
-    app_slug, granted_perms = _validate_app_slug(payload.get("slug")), _validate_perms_map(payload.get("permissions"), label="GitHub App conversion response permissions")
+    owner_login = raw_owner.get("login") if isinstance(raw_owner, Mapping) else None
+    owner_type = raw_owner.get("type") if isinstance(raw_owner, Mapping) else None
+    _req(isinstance(owner_login, str) and bool(owner_login) and owner_login == owner_login.strip() and bool(_ORG_RE.fullmatch(owner_login)) and owner_type in ("User", "Organization"), "GitHub App manifest conversion response missing valid owner.login or owner.type")
+    _req(isinstance(raw_events, list) and all(isinstance(e, str) and bool(e) and e == e.strip() for e in raw_events), "GitHub App manifest conversion response missing valid events list")
+    app_slug, granted_perms, granted_events = _validate_app_slug(payload.get("slug")), _validate_perms_map(payload.get("permissions"), label="GitHub App conversion response permissions"), sorted(set(raw_events))
     pem, raw_secret = _normalize_pem(payload.get("pem")), payload.get("webhook_secret")
     _req(isinstance(raw_secret, str) and len(raw_secret.encode("utf-8")) <= _MAX_SECRET_BYTES, "GitHub App manifest conversion response missing valid webhook_secret")
     try: webhook_secret = worker._validate_secret_token(raw_secret, ENV_WEBHOOK_SECRET)  # noqa: E701
     except worker.WorkerError as exc: raise AppCreateError(str(exc)) from None  # noqa: E701
-    return {ENV_APP_ID: str(raw_id), ENV_APP_SLUG: app_slug, ENV_PRIVATE_KEY: pem, ENV_WEBHOOK_SECRET: webhook_secret}, {"app_id": raw_id, "slug": app_slug, "permissions": granted_perms, **{k: (payload.get(k) if isinstance(payload.get(k), str) else None) for k in ("name", "html_url")}}
+    return {ENV_APP_ID: str(raw_id), ENV_APP_SLUG: app_slug, ENV_PRIVATE_KEY: pem, ENV_WEBHOOK_SECRET: webhook_secret}, {"app_id": raw_id, "slug": app_slug, "owner": owner_login, "owner_type": owner_type, "permissions": granted_perms, "events": granted_events, **{k: (payload.get(k) if isinstance(payload.get(k), str) else None) for k in ("name", "html_url")}}
 def format_cloud_gate_env(creds: Mapping[str, str]) -> bytes:
     app_id, app_slug, pem_escaped = _validate_app_id(creds.get(ENV_APP_ID)), _validate_app_slug(creds.get(ENV_APP_SLUG)), _normalize_pem(creds[ENV_PRIVATE_KEY]).rstrip("\n").replace("\n", "\\n")
     try: secret_line = worker_service._format_env_line(ENV_WEBHOOK_SECRET, worker._validate_secret_token(creds[ENV_WEBHOOK_SECRET], ENV_WEBHOOK_SECRET))  # noqa: E701
@@ -321,14 +325,23 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
         return report
     granted_perms, app_url = meta["permissions"], meta.get("html_url") or f"{GITHUB_WEB_BASE}/settings/apps/{meta['slug']}"
     report.update({"manifest": live_manifest, "callback_port": bound_port, "app_created": True, "app": meta})
+    mismatch_err: str | None = None
+    if valid_org is not None and (meta["owner"].lower() != valid_org.lower() or meta["owner_type"] != "Organization"):
+        mismatch_err = f"GitHub App owner {meta['owner']!r} does not match requested --org {valid_org!r}"
+    elif valid_org is None and meta["owner_type"] != "User":
+        mismatch_err = f"GitHub App owner {meta['owner']!r} is not a personal user account (pass --org if targeting an organization)"
+    elif granted_perms != live_manifest["default_permissions"]:
+        mismatch_err = f"GitHub App granted permissions ({_format_perms(granted_perms)}) differ from requested manifest ({_format_perms(live_manifest['default_permissions'])})"
+    elif missing_events := sorted(set(live_manifest["default_events"]) - set(meta["events"])):
+        mismatch_err = f"GitHub App is missing required webhook event subscription(s): {', '.join(missing_events)}"
+    if mismatch_err is not None:
+        report.update({"ok": False, "env_written": False, "error": mismatch_err, "remediation": f"Did not modify {target_output} or sync Railway; inspect, update, or delete the created App at {app_url} (generate a new private key if keeping it) before updating credentials."})
+        return report
     try: write_cloud_gate_env_atomic(target_output, creds, home=base_home, expected_sig=runners._env_stat_sig(initial_st))  # noqa: E701
     except (OSError, AppCreateError) as exc:
         report.update({"ok": False, "env_written": False, "error": f"GitHub App was created (id={meta['app_id']}, slug={meta['slug']}), but saving {target_output} failed: {exc}", "remediation": f"Manage the created GitHub App at {app_url} (generate a new private key and rotate webhook secret, or delete the App) after fixing {target_output}."})
         return report
     report["env_written"] = True
-    if granted_perms != live_manifest["default_permissions"]:
-        report.update({"ok": False, "error": f"GitHub App granted permissions ({_format_perms(granted_perms)}) differ from requested manifest ({_format_perms(live_manifest['default_permissions'])})", "remediation": f"Saved 0600 credentials in {target_output}; reconcile App permissions at {app_url} before uploading {', '.join(CREDENTIAL_ENV_KEYS)} to Railway."})
-        return report
     if sync_railway:
         assert valid_r_svc is not None and valid_r_env is not None
         ok_post, verified_host, err_post = _verify_railway_target(valid_webhook, manifest_perms=granted_perms, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
