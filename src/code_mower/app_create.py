@@ -147,7 +147,8 @@ def _fetch_app_hook_url(creds: Mapping[str, str], *, http_get: HttpPostFn | None
     try: cfg = _gh_api_json("GET", f"{GITHUB_API_BASE}/app/hook/config", extra_headers={"Authorization": f"Bearer {github_app_auth.mint_app_jwt(creds[ENV_APP_ID], creds[ENV_PRIVATE_KEY])}"}, http_fn=http_get, timeout=timeout, label="GitHub App webhook config")  # noqa: E701
     except (github_app_auth.GitHubAppAuthError, AppCreateError) as exc: return None, False, str(exc)  # noqa: E701
     if not (url := cfg.get("url").strip() if isinstance(cfg.get("url"), str) else ""): return None, False, "GitHub App webhook config missing url"  # noqa: E701
-    return url, (cfg.get("insecure_ssl") is None or str(cfg.get("insecure_ssl")).strip() in {"0", "false", "False"}), None
+    raw_ins = cfg.get("insecure_ssl")
+    return url, (raw_ins == "0" or (type(raw_ins) is int and raw_ins == 0) or raw_ins is False), None
 def format_cloud_gate_env(creds: Mapping[str, str]) -> bytes:
     app_id, app_slug, pem_escaped = _validate_app_id(creds.get(ENV_APP_ID)), _validate_app_slug(creds.get(ENV_APP_SLUG)), _normalize_pem(creds[ENV_PRIVATE_KEY]).rstrip("\n").replace("\n", "\\n")
     try: secret_line = worker_service._format_env_line(ENV_WEBHOOK_SECRET, worker._validate_secret_token(creds[ENV_WEBHOOK_SECRET], ENV_WEBHOOK_SECRET))  # noqa: E701
@@ -296,32 +297,33 @@ def _railway_list_vars(*, project: str, service: str, environment: str, run: Run
     if not isinstance(parsed, Mapping) or not all(isinstance(k, str) and (v is None or isinstance(v, str)) for k, v in parsed.items()): return False, {}, f"railway variable list returned unexpected JSON schema for service {service!r}"  # noqa: E701
     return True, dict(parsed), None
 def _rw_truthy(rw_vars: Mapping[str, str | None], key: str) -> bool: return isinstance(v := rw_vars.get(key), str) and v.strip().lower() in {"1", "true", "yes", "on"}  # noqa: E704
-def _railway_required_permissions(rw_vars: Mapping[str, str | None]) -> tuple[dict[str, str], str]:
+def _railway_required_permissions(rw_vars: Mapping[str, str | None]) -> tuple[dict[str, str], set[str], str]:
     if sealed := [k for k in _RAILWAY_PERM_KEYS if k in rw_vars and rw_vars[k] is None]: raise github_app_profiles.PermissionProfileError(f"cannot verify sealed/null Railway permission setting(s): {', '.join(sealed)}")  # noqa: E701
     raw_prof = (rw_vars["CODE_MOWER_GITHUB_APP_PROFILE"] or "").strip().lower() if "CODE_MOWER_GITHUB_APP_PROFILE" in rw_vars else DEFAULT_PROFILE
     if raw_prof not in PROFILE_CHOICES: raise github_app_profiles.PermissionProfileError(f"invalid CODE_MOWER_GITHUB_APP_PROFILE; expected one of: {', '.join(PROFILE_CHOICES)}")  # noqa: E701
     prof = github_app_profiles.get_profile(raw_prof)
-    cw, ar = _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ALLOW_CHECKS_WRITE"), _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ACTIONS_READ")
-    cr = (prof.allows_pr_ops and _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ")) or _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ALLOW_WORKER_CLONE_TOKENS")
+    cw, ar, par = _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ALLOW_CHECKS_WRITE"), _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ACTIONS_READ"), _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ALLOW_POLICY_AUTO_READ")
+    cr = (prof.allows_pr_ops and par) or _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ALLOW_WORKER_CLONE_TOKENS")
     req = prof.token_request_permissions(allow_checks_write=cw, allow_actions_read=ar, allow_contents_read=cr)
     if _rw_truthy(rw_vars, "CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE"):
         if not prof.allows_pr_ops: raise github_app_profiles.PermissionProfileError("CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE requires active_pr_ops")  # noqa: E701
         req["contents"] = "write"
-    flags = [f"--profile {prof.name}", *(["--allow-checks-write"] if (cw and "checks" in prof.optional_permissions) else []), *(["--allow-actions-read"] if ar else []), *(["--allow-contents-read"] if req.get("contents") == "read" else []), *(["--allow-auto-merge"] if req.get("contents") == "write" else [])]
-    return req, " ".join(flags)
-def _verify_railway_target(webhook_url: str, *, manifest_perms: Mapping[str, str], project: str, service: str, environment: str, run: RunFn, env: Mapping[str, str]) -> tuple[bool, str | None, str | None]:
+    req_events = {*MANIFEST_BASE_EVENTS, *({"workflow_run"} if ar else ()), *({"push"} if (par or "contents" in req) else ())}
+    eff_prof = "active_pr_ops" if ("push" in req_events and not prof.allows_pr_ops) else prof.name
+    flags = [f"--profile {eff_prof}", *(["--allow-checks-write"] if (cw and "checks" in prof.optional_permissions) else []), *(["--allow-actions-read"] if ar else []), *(["--allow-contents-read"] if (req.get("contents") == "read" or ("push" in req_events and req.get("contents") != "write")) else []), *(["--allow-auto-merge"] if req.get("contents") == "write" else [])]
+    return req, req_events, " ".join(flags)
+def _verify_railway_target(webhook_url: str, *, manifest_perms: Mapping[str, str], manifest_events: Sequence[str], project: str, service: str, environment: str, run: RunFn, env: Mapping[str, str]) -> tuple[bool, str | None, str | None]:
     if (pw := urlparse.urlsplit(webhook_url)).scheme != "https" or pw.port not in (None, 443): return False, None, "refusing --sync-railway: Railway public domains require https:// on default port 443"  # noqa: E701
     dom_ok, dom_detail = _verify_railway_domain(webhook_url, project=project, service=service, environment=environment, run=run, env=env)
     if not dom_ok: return False, None, f"refusing --sync-railway: {dom_detail}"  # noqa: E701
     vars_ok, rw_vars, vars_err = _railway_list_vars(project=project, service=service, environment=environment, run=run, env=env)
     if not vars_ok: return False, None, f"refusing --sync-railway: {vars_err}"  # noqa: E701
     if conflicts := [k for k in _RAILWAY_CONFLICT_KEYS if k in rw_vars]: return False, None, f"refusing --sync-railway: Railway already defines existing/conflicting {', '.join(conflicts)}; remove or update manually instead of bootstrapping over an existing App"  # noqa: E701
-    if "CODE_MOWER_GITHUB_APP_API_BASE_URL" in rw_vars and (rw_vars["CODE_MOWER_GITHUB_APP_API_BASE_URL"] or "").strip().rstrip("/") != GITHUB_API_BASE:
-        return False, None, f"refusing --sync-railway: Railway sets CODE_MOWER_GITHUB_APP_API_BASE_URL to an endpoint other than {GITHUB_API_BASE}"
-    try: req_perms, flag_hint = _railway_required_permissions(rw_vars)  # noqa: E701
+    if "CODE_MOWER_GITHUB_APP_API_BASE_URL" in rw_vars and (rw_vars["CODE_MOWER_GITHUB_APP_API_BASE_URL"] or "").strip().rstrip("/") != GITHUB_API_BASE: return False, None, f"refusing --sync-railway: Railway sets CODE_MOWER_GITHUB_APP_API_BASE_URL to an endpoint other than {GITHUB_API_BASE}"  # noqa: E701
+    try: req_perms, req_events, flag_hint = _railway_required_permissions(rw_vars)  # noqa: E701
     except github_app_profiles.PermissionProfileError as exc: return False, None, f"refusing --sync-railway: Railway service has invalid Cloud Gate permission settings ({exc})"  # noqa: E701
-    if missing := [f"{k}:{v}" for k, v in sorted(req_perms.items()) if github_app_profiles._LEVEL_RANK.get(manifest_perms.get(k, "none"), 0) < github_app_profiles._LEVEL_RANK.get(v, 0)]:
-        return False, None, f"refusing --sync-railway: Railway requires permissions {', '.join(missing)} not granted by this App manifest (re-run with {flag_hint})"
+    if missing := [f"{k}:{v}" for k, v in sorted(req_perms.items()) if github_app_profiles._LEVEL_RANK.get(manifest_perms.get(k, "none"), 0) < github_app_profiles._LEVEL_RANK.get(v, 0)]: return False, None, f"refusing --sync-railway: Railway requires permissions {', '.join(missing)} not granted by this App manifest (re-run with {flag_hint})"  # noqa: E701
+    if missing_ev := sorted(req_events - set(manifest_events)): return False, None, f"refusing --sync-railway: Railway requires webhook event(s) {', '.join(missing_ev)} not subscribed by this App manifest (re-run with {flag_hint})"  # noqa: E701
     return True, dom_detail, None
 def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: bool = False, profile: str = DEFAULT_PROFILE, allow_checks_write: bool = False, allow_actions_read: bool = False, allow_contents_read: bool = False, allow_auto_merge: bool = False, name: str | None = None, org: str | None = None, output: str | Path | None = None, force: bool = False, sync_railway: bool = False, confirm_railway_overwrite: bool = False, railway_project: str | None = None, railway_service: str | None = None, railway_env: str | None = None, port: int = 0, timeout: float = DEFAULT_CALLBACK_TIMEOUT_SECONDS, no_browser: bool = False, apply: bool = False, http_post: HttpPostFn | None = None, http_get: HttpPostFn | None = None, run: RunFn | None = None, open_browser: BrowserFn | None = None, on_ready: ReadyFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     eff_env, runner = (os.environ if env is None else env), (subprocess.run if run is None else run)
@@ -353,7 +355,7 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
         proj_ok, pinned_r_proj, proj_err = _resolve_railway_project_id(project=valid_r_proj, run=runner, env=eff_env)
         _req(proj_ok and pinned_r_proj is not None, f"refusing --sync-railway: {proj_err}"); assert pinned_r_proj is not None  # noqa: E702
         report["railway_sync"]["project"] = pinned_r_proj
-        ok_pre, _, err_pre = _verify_railway_target(valid_webhook, manifest_perms=manifest["default_permissions"], project=pinned_r_proj, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
+        ok_pre, _, err_pre = _verify_railway_target(valid_webhook, manifest_perms=manifest["default_permissions"], manifest_events=manifest["default_events"], project=pinned_r_proj, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
         _req(ok_pre, err_pre or "refusing --sync-railway")
     code, live_manifest, bound_port = _await_manifest_callback(port=valid_port, name=valid_name, webhook_url=valid_webhook, org=valid_org, state=secrets.token_urlsafe(32), profile=profile, allow_checks_write=allow_checks_write, allow_actions_read=allow_actions_read, allow_contents_read=allow_contents_read, allow_auto_merge=allow_auto_merge, no_browser=no_browser, timeout=valid_timeout, open_browser=open_browser, on_ready=on_ready)
     try: creds, meta = exchange_manifest_code(code, http_post=http_post)  # noqa: E701
@@ -370,7 +372,7 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
     if valid_org is not None and (meta["owner"].lower() != valid_org.lower() or meta["owner_type"] != "Organization"): mismatch_err = f"GitHub App owner {meta['owner']!r} does not match requested --org {valid_org!r}"  # noqa: E701
     elif valid_org is None and meta["owner_type"] != "User": mismatch_err = f"GitHub App owner {meta['owner']!r} is not a personal user account (pass --org if targeting an organization)"  # noqa: E701
     elif hook_err is not None: mismatch_err = f"failed to verify created GitHub App webhook URL: {hook_err}"  # noqa: E701
-    elif not meta["webhook_active"] or actual_hook_url != valid_webhook or (meta.get("hook_url_inline") not in (None, valid_webhook)) or (valid_webhook.startswith("https://") and not hook_ssl_ok): mismatch_err = f"GitHub App webhook configuration ({actual_hook_url!r}, active={meta['webhook_active']}, tls_verify={hook_ssl_ok}) does not match requested --webhook-url {valid_webhook!r}"  # noqa: E701
+    elif not meta["webhook_active"] or actual_hook_url != valid_webhook or (meta.get("hook_url_inline") not in (None, valid_webhook)) or (urlparse.urlsplit(valid_webhook).scheme == "https" and not hook_ssl_ok): mismatch_err = f"GitHub App webhook configuration ({actual_hook_url!r}, active={meta['webhook_active']}, tls_verify={hook_ssl_ok}) does not match requested --webhook-url {valid_webhook!r}"  # noqa: E701
     elif granted_perms != live_manifest["default_permissions"]: mismatch_err = f"GitHub App granted permissions ({_format_perms(granted_perms)}) differ from requested manifest ({_format_perms(live_manifest['default_permissions'])})"  # noqa: E701
     elif missing_events := sorted(set(live_manifest["default_events"]) - set(meta["events"])): mismatch_err = f"GitHub App is missing required webhook event subscription(s): {', '.join(missing_events)}"  # noqa: E701
     if mismatch_err is not None:
@@ -383,7 +385,7 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
     report["env_written"] = True
     if sync_railway:
         assert valid_r_svc is not None and valid_r_env is not None and pinned_r_proj is not None
-        ok_post, verified_host, err_post = _verify_railway_target(valid_webhook, manifest_perms=granted_perms, project=pinned_r_proj, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
+        ok_post, verified_host, err_post = _verify_railway_target(valid_webhook, manifest_perms=granted_perms, manifest_events=meta["events"], project=pinned_r_proj, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
         if not ok_post:
             report.update({"ok": False, "error": err_post, "remediation": f"Saved 0600 credentials in {target_output}; do not upload them to Railway service {valid_r_svc!r} ({valid_r_env!r}) until you resolve the Railway domain, conflicting variables, or permission mismatch and confirm target ownership."})
             return report
